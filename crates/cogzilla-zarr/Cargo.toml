@@ -22,10 +22,11 @@ thiserror.workspace = true
 base64.workspace = true
 crc32c = "0.6"
 half.workspace = true
-lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode", "frame"] }
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode"] }
 pco.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+twox-hash = { version = "2", default-features = false, features = ["xxhash32"] }
 futures-util.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -34,7 +35,7 @@ tokio = { workspace = true, optional = true }
 [dev-dependencies]
 cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
 cogzilla-tiff = { path = "../cogzilla-tiff", default-features = false }
-lz4_flex = { version = "0.14", default-features = false, features = ["safe-encode"] }
+lz4_flex = { version = "0.14", default-features = false, features = ["safe-encode", "frame"] }
 tokio.workspace = true
 
 [lints]

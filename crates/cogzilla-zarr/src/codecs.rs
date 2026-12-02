@@ -5,6 +5,7 @@
 //! `bytes` endianness, and `transpose`.
 
 use serde_json::Value;
+use twox_hash::XxHash32;
 
 use crate::scientific::{self, native_endian};
 use crate::{ArrayMeta, CodecSpec, Endianness, SampleType, StringDtype, ZarrError, ZarrVersion};
@@ -927,6 +928,17 @@ pub fn decompress_lz4(src: &[u8], expected: usize, chunk_key: &str) -> Result<Ve
             ),
         });
     }
+    // An LZ4 block expands at most 255 times, so a larger claim is false whatever the block holds.
+    if declared > (src.len() - 4).saturating_mul(255) {
+        return Err(ZarrError::Codec {
+            codec: "lz4".into(),
+            chunk_key: chunk_key.into(),
+            detail: format!(
+                "lz4 header declares {declared} bytes, more than {} input bytes can decode to",
+                src.len() - 4
+            ),
+        });
+    }
     let mut out = Vec::new();
     out.try_reserve_exact(declared).map_err(|e| ZarrError::Codec {
         codec: "lz4".into(),
@@ -944,33 +956,176 @@ pub fn decompress_lz4(src: &[u8], expected: usize, chunk_key: &str) -> Result<Ve
     Ok(out)
 }
 
+fn lz4_error(chunk_key: &str, detail: impl Into<String>) -> ZarrError {
+    ZarrError::Codec {
+        codec: "lz4".into(),
+        chunk_key: chunk_key.into(),
+        detail: detail.into(),
+    }
+}
+
+/// Decode one LZ4 frame. The container is parsed here and each block is decoded straight into
+/// the output by `lz4_flex`; stored (uncompressed) blocks are copied once.
+///
+/// A frame is complete only when its EndMark (and content checksum, when the header announces
+/// one) has been read, so every proper prefix of a frame is an error. Header, block and content
+/// checksums are verified, and a declared content size must match the decoded length. Content
+/// size, block checksums and content checksum are optional in the format and may be absent.
+/// Frames that need a dictionary are rejected. Bytes after the frame are ignored, as
+/// `lz4.frame.decompress` ignores them.
+///
+/// Memory is reserved and written in proportion to the input. The header's content size
+/// (rejected when above `expected`) is reserved up front, capped at 255 times the input length,
+/// which is the most LZ4 can expand it to. Without one the vector starts at four times the input
+/// length, capped at `expected`, and grows as blocks arrive.
 fn decompress_lz4_frame(
     src: &[u8],
     expected: usize,
     chunk_key: &str,
 ) -> Result<Vec<u8>, ZarrError> {
-    use std::io::Read;
-
-    let codec_error = |detail| ZarrError::Codec {
-        codec: "lz4".into(),
-        chunk_key: chunk_key.into(),
-        detail,
+    const WINDOW: usize = 64 * 1024;
+    let error = |detail: &str| lz4_error(chunk_key, detail);
+    let word_at = |pos: usize, what: &str| {
+        src.get(pos..)
+            .and_then(|tail| tail.first_chunk::<4>())
+            .map(|bytes| u32::from_le_bytes(*bytes))
+            .ok_or_else(|| lz4_error(chunk_key, format!("truncated lz4 frame: missing {what}")))
     };
-    let limit = expected
-        .checked_add(1)
-        .ok_or_else(|| codec_error("lz4 frame output size limit overflows usize".into()))?;
-    // Grow incrementally rather than pre-allocating `limit`: when paired with a variable-size
-    // stage like `pcodec`, `expected` is the 128 MiB cap, so a truncated 4-byte payload must
-    // not allocate and zero-fill 128 MiB before failing.
-    let mut out = Vec::with_capacity(src.len().min(65_536).min(limit));
-    let mut reader = lz4_flex::frame::FrameDecoder::new(src).take(limit as u64);
-    reader
-        .read_to_end(&mut out)
-        .map_err(|error| codec_error(error.to_string()))?;
-    if out.len() > expected {
-        return Err(codec_error(format!(
-            "lz4 frame output exceeds expected size {expected}"
-        )));
+
+    // Magic(4) FLG(1) BD(1) [content size(8)] [dictionary id(4)] header checksum(1).
+    if src.len() < 7 {
+        return Err(error("truncated lz4 frame header"));
+    }
+    if src[..4] != [0x04, 0x22, 0x4D, 0x18] {
+        return Err(error("not an lz4 frame"));
+    }
+    let (flg, bd) = (src[4], src[5]);
+    if flg >> 6 != 0b01 {
+        return Err(lz4_error(
+            chunk_key,
+            format!("unsupported lz4 frame version {}", flg >> 6),
+        ));
+    }
+    if flg & 0x02 != 0 || bd & 0x8F != 0 {
+        return Err(error("lz4 frame header has reserved bits set"));
+    }
+    if flg & 0x01 != 0 {
+        return Err(error("lz4 frames that need a dictionary are not supported"));
+    }
+    let linked = flg & 0x20 == 0;
+    let block_checksums = flg & 0x10 != 0;
+    let max_block = match bd >> 4 {
+        4 => 64 * 1024,
+        5 => 256 * 1024,
+        6 => 1024 * 1024,
+        7 => 4 * 1024 * 1024,
+        _ => return Err(error("unsupported lz4 frame block size")),
+    };
+    let mut pos = 6;
+    let mut content_size = None;
+    if flg & 0x08 != 0 {
+        let Some(bytes) = src[pos..].first_chunk::<8>() else {
+            return Err(error("truncated lz4 frame header"));
+        };
+        content_size = Some(u64::from_le_bytes(*bytes));
+        pos += 8;
+    }
+    let Some(&header_checksum) = src.get(pos) else {
+        return Err(error("truncated lz4 frame header"));
+    };
+    if (XxHash32::oneshot(0, &src[4..pos]) >> 8) as u8 != header_checksum {
+        return Err(error("lz4 frame header checksum mismatch"));
+    }
+    pos += 1;
+
+    if let Some(size) = content_size.filter(|&size| size > expected as u64) {
+        return Err(lz4_error(
+            chunk_key,
+            format!("lz4 frame content size {size} exceeds expected {expected}"),
+        ));
+    }
+    // The most this frame may decode to: what its header declares, else the caller's limit.
+    let limit = content_size.map_or(expected, |size| size as usize);
+    // Reserve what the header declares. Without a declared size `expected` may be the 128 MiB
+    // cap, so start from four times the input and let the vector grow from there.
+    let reserve = match content_size {
+        Some(_) => limit.min(src.len().saturating_mul(255)),
+        None => limit.min(src.len().saturating_mul(4)),
+    };
+    let mut out = Vec::new();
+    out.try_reserve_exact(reserve)
+        .map_err(|e| lz4_error(chunk_key, e.to_string()))?;
+
+    let mut content_hasher = (flg & 0x04 != 0).then(|| XxHash32::with_seed(0));
+    loop {
+        let block_info = word_at(pos, "block size or end mark")?;
+        pos += 4;
+        if block_info == 0 {
+            break; // EndMark
+        }
+        let stored = block_info & 0x8000_0000 != 0;
+        let len = (block_info & 0x7FFF_FFFF) as usize;
+        if len > max_block {
+            return Err(error("lz4 frame block exceeds the frame's block size"));
+        }
+        let Some(block) = src.get(pos..pos + len) else {
+            return Err(error("truncated lz4 frame block"));
+        };
+        pos += len;
+        if block_checksums {
+            if XxHash32::oneshot(0, block) != word_at(pos, "block checksum")? {
+                return Err(error("lz4 frame block checksum mismatch"));
+            }
+            pos += 4;
+        }
+
+        let start = out.len();
+        let room = limit - start;
+        if stored {
+            if len > room {
+                return Err(lz4_error(
+                    chunk_key,
+                    format!("lz4 frame output exceeds {limit} bytes"),
+                ));
+            }
+            out.try_reserve(len)
+                .map_err(|e| lz4_error(chunk_key, e.to_string()))?;
+            out.extend_from_slice(block);
+        } else {
+            // Safe-mode `lz4_flex` writes into an initialised slice. Its length is bounded by the
+            // block size, the output limit and LZ4's maximum expansion of this block.
+            let fill = max_block.min(room).min(len.saturating_mul(255));
+            out.try_reserve(fill)
+                .map_err(|e| lz4_error(chunk_key, e.to_string()))?;
+            out.resize(start + fill, 0);
+            let (decoded, target) = out.split_at_mut(start);
+            let written = if linked && start > 0 {
+                let window = &decoded[start.saturating_sub(WINDOW)..];
+                lz4_flex::block::decompress_into_with_dict(block, target, window)
+            } else {
+                lz4_flex::block::decompress_into(block, target)
+            }
+            .map_err(|e| lz4_error(chunk_key, e.to_string()))?;
+            out.truncate(start + written);
+        }
+        if let Some(hasher) = &mut content_hasher {
+            std::hash::Hasher::write(hasher, &out[start..]);
+        }
+    }
+
+    if let Some(size) = content_size.filter(|&size| size != out.len() as u64) {
+        return Err(lz4_error(
+            chunk_key,
+            format!(
+                "lz4 frame decoded {} bytes, header declared {size}",
+                out.len()
+            ),
+        ));
+    }
+    if let Some(hasher) = content_hasher
+        && hasher.finish_32() != word_at(pos, "content checksum")?
+    {
+        return Err(error("lz4 frame content checksum mismatch"));
     }
     Ok(out)
 }
