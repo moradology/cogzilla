@@ -9,6 +9,7 @@ use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
+use futures_util::stream::{FuturesOrdered, StreamExt};
 
 use crate::array_type::wider_type;
 use crate::bbox::render_crs_bbox_style_with_ortho;
@@ -543,85 +544,172 @@ where
     let mut any_ok = false;
     let mut last_err: Option<TilerError> = None;
 
-    for (scene_i, scene) in scenes.iter().enumerate() {
-        if scene_i > 0 {
-            tokio::task::consume_budget().await;
+    // Non-`First` pixel selections never early-exit, so pipeline up to `MOSAIC_SCENES_AHEAD`
+    // scenes concurrently in `FuturesOrdered` while preserving 100% deterministic scene ordering
+    // for `first_lut`, `resolve_lut` error ordering, tie-breaking, `failed_out`, and `last_err`.
+    struct OpenedSceneOutcome {
+        lut_info: (Arc<OpenedCog>, RenderStyle),
+        step: Result<SceneRenderStep, TilerError>,
+        integer: bool,
+        absent: f32,
+    }
+    struct ScenePipelineOutcome {
+        local_failed: Vec<String>,
+        local_err: Option<TilerError>,
+        opened: Option<Box<OpenedSceneOutcome>>,
+    }
+
+    let make_scene_fut = |scene_idx: usize| {
+        let scene = &scenes[scene_idx];
+        let apply_unscale = &apply_unscale;
+        let resolve_resample = &resolve_resample;
+        let treq_style = &treq.style;
+        async move {
+            let mut local_failed = Vec::new();
+            let mut local_err: Option<TilerError> = None;
+            let Some(cogs) = try_open_scene_cogs(
+                &tiler.store,
+                scene,
+                opts.nodata,
+                Some(&mut local_failed),
+                &mut local_err,
+            )
+            .await?
+            else {
+                return Ok::<_, TilerError>(ScenePipelineOutcome {
+                    local_failed,
+                    local_err,
+                    opened: None,
+                });
+            };
+            let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
+            let mut scene_bands = treq_style.clone();
+            scene_bands.drop_terrain_nodata_height();
+            if method.by_last_band()
+                && opts.bidx_empty
+                && !opts.has_expr
+                && !opts.has_algorithm
+                && data_bands >= 2
+                && matches!(
+                    scene_bands,
+                    RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. }
+                )
+            {
+                scene_bands = RenderStyle::MultiBand {
+                    bands_1based: (1..=data_bands).collect(),
+                };
+            }
+            if opts.unscale {
+                apply_unscale(&mut scene_bands, &cogs);
+            }
+            let resample = resolve_resample(&cogs[0]);
+            let step = classify_scene_render_result(
+                render_scene_crs_bbox(
+                    tiler,
+                    &SceneCrsBboxParams {
+                        cogs: &cogs,
+                        bbox: bbox_3857,
+                        dst_crs: &CrsModel::Epsg3857,
+                        out_w: out_dim,
+                        out_h: out_dim,
+                        poly_mask: None,
+                        bands: &scene_bands,
+                        resample,
+                        fmt: OutputFormat::RawF32,
+                        nodata: None,
+                        custom_lut: None,
+                        cf: None,
+                        return_mask: opts.return_mask,
+                        unscale: opts.unscale,
+                    },
+                )
+                .await,
+                scene,
+                Some(&mut local_failed),
+                &mut local_err,
+            );
+            let integer = reads_whole_numbers(opts.unscale, &scene_bands, sample_type);
+            let absent = opts
+                .nodata
+                .map(|v| v as f32)
+                .or(cogs[0].index.nodata)
+                .unwrap_or(0.0);
+            let lut_info = (Arc::clone(&cogs[0]), scene_bands);
+            Ok(ScenePipelineOutcome {
+                local_failed,
+                local_err,
+                opened: Some(Box::new(OpenedSceneOutcome {
+                    lut_info,
+                    step,
+                    integer,
+                    absent,
+                })),
+            })
         }
-        let Some(cogs) =
-            try_open_scene_cogs(&tiler.store, scene, opts.nodata, Some(failed_out), &mut last_err)
-                .await?
-        else {
+    };
+
+    let mut in_flight = FuturesOrdered::new();
+    let mut next_idx = 0usize;
+    let initial = scenes.len().min(super::MOSAIC_SCENES_AHEAD);
+    while next_idx < initial {
+        in_flight.push_back(make_scene_fut(next_idx));
+        next_idx += 1;
+    }
+
+    while let Some(res) = in_flight.next().await {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        tokio::task::consume_budget().await;
+        if next_idx < scenes.len() {
+            in_flight.push_back(make_scene_fut(next_idx));
+            next_idx += 1;
+        }
+        let ScenePipelineOutcome {
+            local_failed,
+            local_err,
+            opened,
+        } = res?;
+        let Some(opened) = opened else {
+            failed_out.extend(local_failed);
+            if let Some(e) = local_err {
+                last_err = Some(e);
+            }
             continue;
         };
-        let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
-        let mut scene_bands = treq.style.clone();
-        scene_bands.drop_terrain_nodata_height();
-        if method.by_last_band()
-            && opts.bidx_empty
-            && !opts.has_expr
-            && !opts.has_algorithm
-            && data_bands >= 2
-            && matches!(scene_bands, RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. })
-        {
-            scene_bands = RenderStyle::MultiBand {
-                bands_1based: (1..=data_bands).collect(),
-            };
-        }
-        if opts.unscale {
-            apply_unscale(&mut scene_bands, &cogs);
-        }
+        let OpenedSceneOutcome {
+            lut_info: (first_cog, scene_bands),
+            step,
+            integer,
+            absent,
+        } = *opened;
         if first_lut.is_none() && (opts.has_custom_colormap || !method.skips_custom_lut()) {
-            first_lut = resolve_lut(&cogs[0], &scene_bands)?;
+            first_lut = resolve_lut(&first_cog, &scene_bands)?;
         }
-        let resample = resolve_resample(&cogs[0]);
-        let raw = match classify_scene_render_result(
-            render_scene_crs_bbox(
-                tiler,
-                &SceneCrsBboxParams {
-                    cogs: &cogs,
-                    bbox: bbox_3857,
-                    dst_crs: &CrsModel::Epsg3857,
-                    out_w: out_dim,
-                    out_h: out_dim,
-                    poly_mask: None,
-                    bands: &scene_bands,
-                    resample,
-                    fmt: OutputFormat::RawF32,
-                    nodata: None,
-                    custom_lut: None,
-                    cf: None,
-                    return_mask: opts.return_mask,
-                    unscale: opts.unscale,
-                },
-            )
-            .await,
-            scene,
-            Some(failed_out),
-            &mut last_err,
-        )? {
-            SceneRenderStep::Rendered(b) => b,
+        failed_out.extend(local_failed);
+        if let Some(e) = local_err {
+            last_err = Some(e);
+        }
+        match step? {
+            SceneRenderStep::Rendered(raw) => {
+                any_ok = true;
+                push_raw_f32_scene_to_fold(
+                    &mut fold,
+                    &mut taken,
+                    &RawSceneFoldParams {
+                        raw: &raw,
+                        n_px,
+                        method,
+                        integer,
+                        absent,
+                        quality_expr: opts.quality_expr,
+                        limit_hint: "tile_size, buffer, or band count",
+                    },
+                )?;
+            }
             SceneRenderStep::OutOfBounds => {
                 any_ok = true;
-                continue;
             }
-            SceneRenderStep::Skipped => continue,
-        };
-        any_ok = true;
-        let integer = reads_whole_numbers(opts.unscale, &scene_bands, sample_type);
-        let absent = opts.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
-        push_raw_f32_scene_to_fold(
-            &mut fold,
-            &mut taken,
-            &RawSceneFoldParams {
-                raw: &raw,
-                n_px,
-                method,
-                integer,
-                absent,
-                quality_expr: opts.quality_expr,
-                limit_hint: "tile_size, buffer, or band count",
-            },
-        )?;
+            SceneRenderStep::Skipped => {}
+        }
     }
 
     if !any_ok
