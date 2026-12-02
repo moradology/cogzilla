@@ -182,6 +182,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             raw_req.format = OutputFormat::RawF32;
             let (raw, path) = match raw_req.tile_size {
                 256 => self.render_multi_cog_sized_with_ortho::<256>(cogs, raw_req, ortho).await?,
+                #[cfg(not(target_arch = "wasm32"))]
                 512 => self.render_multi_cog_sized_with_ortho::<512>(cogs, raw_req, ortho).await?,
                 other => {
                     return Err(TilerError::BadRequest(format!(
@@ -194,6 +195,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
         match req.tile_size {
             256 => self.render_multi_cog_sized_with_ortho::<256>(cogs, req, ortho).await,
+            #[cfg(not(target_arch = "wasm32"))]
             512 => self.render_multi_cog_sized_with_ortho::<512>(cogs, req, ortho).await,
             other => Err(TilerError::BadRequest(format!(
                 "unsupported tile_size={other}, expected 256 or 512"

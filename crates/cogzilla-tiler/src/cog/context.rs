@@ -213,6 +213,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             raw_req.format = OutputFormat::RawF32;
             let (raw, path) = match raw_req.tile_size {
                 256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, raw_req, ortho)).await?,
+                #[cfg(not(target_arch = "wasm32"))]
                 512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, raw_req, ortho)).await?,
                 other => {
                     return Err(TilerError::BadRequest(format!(
@@ -223,6 +224,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             let continuous_alpha = if has_alpha_channel {
                 let sample = match req.tile_size {
                     256 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<256>(cog, req.tile, req.resample, ortho)).await?,
+                    #[cfg(not(target_arch = "wasm32"))]
                     512 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<512>(cog, req.tile, req.resample, ortho)).await?,
                     _ => AlphaTileSample::NoIntermediateAlpha,
                 };
@@ -254,6 +256,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         {
             let alpha_sample = match req.tile_size {
                 256 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<256>(cog, req.tile, req.resample, ortho)).await?,
+                #[cfg(not(target_arch = "wasm32"))]
                 512 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<512>(cog, req.tile, req.resample, ortho)).await?,
                 other => {
                     return Err(TilerError::BadRequest(format!(
@@ -276,6 +279,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     rgba_req.format = OutputFormat::RawRgba;
                     let (raw, path) = match rgba_req.tile_size {
                         256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, rgba_req, ortho)).await?,
+                        #[cfg(not(target_arch = "wasm32"))]
                         512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, rgba_req, ortho)).await?,
                         _ => unreachable!(),
                     };
@@ -298,6 +302,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
         match req.tile_size {
             256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, req, ortho)).await,
+            #[cfg(not(target_arch = "wasm32"))]
             512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, req, ortho)).await,
             other => Err(TilerError::BadRequest(format!(
                 "unsupported tile_size={other}, expected 256 or 512"
@@ -585,6 +590,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                             _ => None,
                         })
                     } else {
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            None
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
                         CoordPlan::<512>::build(
                             &crs,
                             &ifd.crs_to_pixel,

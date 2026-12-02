@@ -79,6 +79,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
         match req.tile_size {
             256 => self.try_auto_jpeg_passthrough_sized::<256>(cog, req).await,
+            #[cfg(not(target_arch = "wasm32"))]
             512 => self.try_auto_jpeg_passthrough_sized::<512>(cog, req).await,
             _ => Ok(None),
         }
