@@ -68,6 +68,26 @@ pub fn encode_auto_image(
     }
 }
 
+/// Colorize a single-band `f32` plane into a compact 8-bit indexed/grayscale PNG via
+/// [`cogzilla_kernel::render_f32_array`] (4× smaller & faster than 32-bit RGBA PNG).
+pub fn encode_f32_plane_png(
+    data: &[f32],
+    width: u32,
+    height: u32,
+    rescale_min: f32,
+    rescale_max: f32,
+    colormap: cogzilla_kernel::ColormapName,
+) -> Result<Bytes, String> {
+    let style = cogzilla_kernel::SingleBandStyle {
+        rescale_min,
+        rescale_max,
+        colormap,
+        resample: cogzilla_kernel::ResampleMode::Nearest,
+        format: OutputFormat::Png,
+    };
+    cogzilla_kernel::render_f32_array(data, width, height, &style).map_err(|e| e.to_string())
+}
+
 /// Encode an interleaved `RGBA8` buffer (`w * h * 4` bytes) into PNG, WebP, JPEG, or RawRgba.
 pub fn encode_rgba_output(w: usize, h: usize, rgba: &[u8], format: OutputFormat, return_mask: bool) -> Bytes {
     encode_rgba_output_as(w, h, rgba, format, return_mask, true)

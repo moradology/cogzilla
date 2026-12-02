@@ -725,6 +725,68 @@ impl WasmEngine {
             .await
     }
 
+    /// Render a 256×256 raw little-endian `f32` tile plane (`262,144` bytes per band, CHW order)
+    /// for WebGL2 `R32F` shader upload or instant client-side re-styling via
+    /// [`Self::colorize_f32_plane_rgba`] / [`Self::colorize_f32_plane_png`].
+    pub async fn render_tile_f32(
+        &self,
+        url: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        opts: &RenderOptions,
+    ) -> Result<Bytes, WasmError> {
+        self.render_tile_with_format(url, z, x, y, opts, OutputFormat::RawF32)
+            .await
+    }
+
+    /// Colorize a cached single-band `f32` tile plane (`NaN` = transparent) into uncompressed RGBA8
+    /// (`plane.len() * 4` bytes) without re-decoding or re-resampling the COG.
+    pub fn colorize_f32_plane_rgba(
+        plane: &[f32],
+        rescale_min: f32,
+        rescale_max: f32,
+        colormap_name: Option<&str>,
+    ) -> Result<Vec<u8>, WasmError> {
+        let cmap = parse_colormap(colormap_name, ColormapName::Viridis)
+            .map_err(WasmError::bad_request)?;
+        let lut = cmap.lut();
+        let denom = rescale_max - rescale_min;
+        let inv = if denom.is_finite() && denom.abs() > 1e-12 {
+            255.0 / denom
+        } else {
+            0.0
+        };
+        let mut rgba = vec![0u8; plane.len() * 4];
+        for (dst, &v) in rgba.chunks_exact_mut(4).zip(plane.iter()) {
+            if v.is_finite() {
+                let idx = ((v - rescale_min) * inv).clamp(0.0, 255.0) as usize;
+                let [r, g, b] = lut.rgb[idx];
+                dst[0] = r;
+                dst[1] = g;
+                dst[2] = b;
+                dst[3] = 255;
+            }
+        }
+        Ok(rgba)
+    }
+
+    /// Colorize a cached single-band `f32` tile plane (`NaN` = transparent) into a compact 8-bit
+    /// indexed/grayscale PNG for instant MapLibre `addProtocol` re-styling without re-resampling.
+    pub fn colorize_f32_plane_png(
+        plane: &[f32],
+        width: u32,
+        height: u32,
+        rescale_min: f32,
+        rescale_max: f32,
+        colormap_name: Option<&str>,
+    ) -> Result<Bytes, WasmError> {
+        let cmap = parse_colormap(colormap_name, ColormapName::Viridis)
+            .map_err(WasmError::bad_request)?;
+        cogzilla_tiler::encode_f32_plane_png(plane, width, height, rescale_min, rescale_max, cmap)
+            .map_err(WasmError::bad_request)
+    }
+
     async fn render_tile_with_format(
         &self,
         url: &str,
@@ -1240,6 +1302,20 @@ impl WasmEngine {
             .with_tables(|t| t.compiled_render_opts.get(&handle).cloned())
             .ok_or_else(|| WasmError::bad_request(format!("unknown render options handle {handle}")))?;
         self.render_tile_rgba(url, z, x, y, &opts).await
+    }
+
+    pub async fn render_tile_f32_with_handle(
+        &self,
+        url: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<Bytes, WasmError> {
+        let opts = self
+            .with_tables(|t| t.compiled_render_opts.get(&handle).cloned())
+            .ok_or_else(|| WasmError::bad_request(format!("unknown render options handle {handle}")))?;
+        self.render_tile_f32(url, z, x, y, &opts).await
     }
 
     /// Pre-validate and store [`ZarrRenderOptions`] under an integer handle so repeated Zarr tile

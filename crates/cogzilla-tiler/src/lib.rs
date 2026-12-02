@@ -294,7 +294,9 @@ pub use crate::cog_reader::CogReader;
 #[cfg(any(feature = "stac", feature = "mosaic"))]
 pub use crate::context::{BoundedValidatedCache, CatalogCaches};
 pub use crate::context::TilerContext;
-pub use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
+pub use crate::encode::{
+    encode_f32_plane_png, encode_npy_f32_planes, encode_rgba_output, raster_content_type,
+};
 pub use crate::engine_stats::EngineStats;
 pub use crate::error::{ErrorKind, TilerError, asset_fetch_error, tolerate_asset_failure};
 pub use crate::gpu_impl::GpuBackend;
