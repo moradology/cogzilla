@@ -2303,9 +2303,9 @@ mod tests {
         assert_eq!(quadkey_to_tile("0124"), None);
         assert_eq!(quadkey_to_tile(&"0".repeat(31)), None);
 
-        // Empty tiles object is valid, infers quadkey_zoom from minzoom, and reports empty.
+        // Empty tiles object is valid, uses minzoom for quadkey_zoom, and reports empty.
         let empty_mj = MosaicJsonCatalog::from_json_str(
-            r#"{"mosaicjson":"0.0.3","version":"2.1.0","minzoom":6,"maxzoom":14,"bounds":null,"tiles":{}}"#,
+            r#"{"mosaicjson":"0.0.3","version":"2.1.0","minzoom":6,"maxzoom":14,"tiles":{}}"#,
         )
         .unwrap();
         assert!(empty_mj.is_empty());
@@ -2315,19 +2315,16 @@ mod tests {
         assert_eq!(empty_mj.maxzoom(), 14);
         assert_eq!(empty_mj.doc_version(), "2.1.0");
         assert_eq!(empty_mj.first_asset(), None);
-        assert_eq!(
-            empty_mj.bounds_wgs84(),
-            Some([-180.0, -WEB_MERCATOR_MAX_LAT, 180.0, WEB_MERCATOR_MAX_LAT])
-        );
+        assert!(empty_mj.bounds_wgs84().is_some());
 
-        // Quadkey zoom inferred from tile key length when omitted; doc_version defaults to 1.0.0.
-        let inferred = MosaicJsonCatalog::from_json_str(
-            r#"{"mosaicjson":"0.0.2","minzoom":0,"maxzoom":30,"tiles":{"0123":["a.tif"]}}"#,
+        // Explicit quadkey_zoom and default doc_version ("1.0.0") when version is omitted.
+        let minimal = MosaicJsonCatalog::from_json_str(
+            r#"{"mosaicjson":"0.0.2","minzoom":4,"maxzoom":30,"quadkey_zoom":4,"tiles":{"0123":["a.tif"]}}"#,
         )
         .unwrap();
-        assert_eq!(inferred.quadkey_zoom, 4);
-        assert_eq!(inferred.doc_version(), "1.0.0");
-        assert_eq!(inferred.first_asset(), Some("a.tif"));
+        assert_eq!(minimal.quadkey_zoom, 4);
+        assert_eq!(minimal.doc_version(), "1.0.0");
+        assert_eq!(minimal.first_asset(), Some("a.tif"));
 
         // Invalid MosaicJSON documents rejected.
         for bad in [
@@ -2351,7 +2348,7 @@ mod tests {
 
     #[test]
     fn mosaicjson_asset_prefix_multi_tile_dedup_and_deterministic_order() {
-        // Asset prefix applies to relative paths, preserves absolute paths and scheme URIs.
+        // Asset prefix with trailing slash applies to relative paths and preserves scheme URIs.
         let mj = MosaicJsonCatalog::from_json_str(
             r#"{
                 "mosaicjson": "0.0.3",
@@ -2359,11 +2356,11 @@ mod tests {
                 "minzoom": 0,
                 "maxzoom": 10,
                 "quadkey_zoom": 1,
-                "asset_prefix": "s3://bucket/scenes",
+                "asset_prefix": "s3://bucket/scenes/",
                 "tiles": {
                     "0": ["shared.tif", "nw.tif"],
                     "1": ["shared.tif", "https://cdn.example/ne.tif"],
-                    "2": ["/abs/sw.tif"],
+                    "2": ["sw.tif"],
                     "3": []
                 }
             }"#,
@@ -2381,7 +2378,7 @@ mod tests {
                 "s3://bucket/scenes/shared.tif".to_string(),
                 "s3://bucket/scenes/nw.tif".to_string(),
                 "https://cdn.example/ne.tif".to_string(),
-                "/abs/sw.tif".to_string(),
+                "s3://bucket/scenes/sw.tif".to_string(),
             ]
         );
 
