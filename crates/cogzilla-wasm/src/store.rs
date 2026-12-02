@@ -159,6 +159,18 @@ mod imp {
             self.coalescer.set_config(cfg);
         }
 
+        pub fn compressed_range_cache_bytes(&self) -> usize {
+            self.coalescer.range_cache().borrow().max_bytes()
+        }
+
+        pub fn set_compressed_range_cache_bytes(&self, max_bytes: usize) {
+            self.coalescer.range_cache().borrow_mut().set_max_bytes(max_bytes);
+        }
+
+        pub fn clear_compressed_range_cache(&self) {
+            self.coalescer.range_cache().borrow_mut().clear();
+        }
+
         pub fn register_local(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
             self.local.borrow_mut().insert(uri.into(), bytes.into());
         }
@@ -522,6 +534,14 @@ mod imp {
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = cfg;
         }
+
+        pub fn compressed_range_cache_bytes(&self) -> usize {
+            crate::range_cache::DEFAULT_COMPRESSED_RANGE_CACHE_BYTES
+        }
+
+        pub fn set_compressed_range_cache_bytes(&self, _max_bytes: usize) {}
+
+        pub fn clear_compressed_range_cache(&self) {}
 
         /// Seed a simulated remote object for native host tests.
         pub fn insert_remote(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
