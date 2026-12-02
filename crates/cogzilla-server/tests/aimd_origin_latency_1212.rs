@@ -145,7 +145,7 @@ async fn fire_viewport(
         for dx in 0..4u32 {
             let eng = Arc::clone(engine);
             let uri = format!(
-                "/cog/tiles/WebMercatorQuad/{z}/{}/{}.npy?url={cog_url}",
+                "/cog/tiles/WebMercatorQuad/{z}/{}/{}.npy?url={cog_url}&tilesize=64",
                 x0 + dx,
                 y0 + dy
             );
@@ -184,10 +184,10 @@ async fn cold_4vcpu_defaults_serve_16_tile_viewport_from_250ms_origin_with_zero_
         y: 512,
     };
     let cog_bytes = build_8x8_tiled_3857_cog(base);
-    let origin = DelayedOrigin::start(cog_bytes, Duration::from_millis(500)).await;
+    let origin = DelayedOrigin::start(cog_bytes, Duration::from_millis(750)).await;
 
     let (init_limit, min_limit) = AimdLimiter::default_limits(false, 4);
-    let aimd = AimdLimiter::new(true, init_limit, min_limit, 4096, 300);
+    let aimd = AimdLimiter::new(true, init_limit, min_limit, 4096, 500);
     let store = Arc::new(CogStore::builder().cache_mb(32).build());
     let engine = Arc::new(TileEngine::with_store_and_tile_cache(store, 0).with_aimd(aimd));
 
@@ -229,9 +229,9 @@ async fn tight_16_limit_does_not_shrink_across_multiple_cold_viewports_from_250m
         y: 512,
     };
     let cog_bytes = build_8x8_tiled_3857_cog(base);
-    let origin = DelayedOrigin::start(cog_bytes, Duration::from_millis(500)).await;
+    let origin = DelayedOrigin::start(cog_bytes, Duration::from_millis(750)).await;
 
-    let aimd = AimdLimiter::new(true, 16, 4, 4096, 300);
+    let aimd = AimdLimiter::new(true, 16, 4, 4096, 500);
     let store = Arc::new(CogStore::builder().cache_mb(32).build());
     let engine = Arc::new(TileEngine::with_store_and_tile_cache(store, 0).with_aimd(aimd));
 
