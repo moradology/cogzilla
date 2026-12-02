@@ -1451,7 +1451,20 @@ impl BandStatsAcc {
         sort_vals(&mut vals);
         let min = vals[0];
         let max = vals[valid_px - 1];
+        let min_f: f64 = min.into();
+        let max_f: f64 = max.into();
+        // Scale variance accumulation when values exceed ~1e150 so `(v - anchor)^2` never
+        // overflows `f64::MAX` to `+inf` (which JSON serializes as `null`).
+        let max_abs = min_f.abs().max(max_f.abs());
+        let var_scale = if max_abs > 1e150 { max_abs } else { 1.0 };
+        let inv_var_scale = 1.0 / var_scale;
+        // Centering variance around the median removes DC offset in one pass (avoiding a
+        // second full DRAM scan over `vals` while preserving numerical stability).
+        let anchor_f: f64 = vals[valid_px / 2].into();
+        let anchor_scaled = anchor_f * inv_var_scale;
         let mut sum = 0.0f64;
+        let mut sum_d = 0.0f64;
+        let mut sum_d2 = 0.0f64;
         let mut unique = 0usize;
         let mut maj_val = min;
         let mut maj_cnt = 0usize;
@@ -1465,37 +1478,129 @@ impl BandStatsAcc {
             None
         };
         let mut cat_observed: Vec<(f64, u64)> = Vec::new();
-        for &v in &vals {
-            sum += f64::from(v);
-            if v == run_val {
-                run_cnt += 1;
-            } else {
-                unique += 1;
-                if let Some(ref mut cats) = categories {
-                    let vf: f64 = run_val.into();
-                    cat_observed.push((vf, run_cnt as u64));
-                    if matches_category_filter(vf, &opts.categories) {
-                        cats.insert(format_category_key(vf), serde_json::json!(run_cnt));
+        if let Some(ref mut cats) = categories {
+            for &v in &vals {
+                let vf = f64::from(v);
+                sum += vf;
+                let d = vf * inv_var_scale - anchor_scaled;
+                sum_d += d;
+                sum_d2 += d * d;
+                if v == run_val {
+                    run_cnt += 1;
+                } else {
+                    unique += 1;
+                    let rf: f64 = run_val.into();
+                    cat_observed.push((rf, run_cnt as u64));
+                    if matches_category_filter(rf, &opts.categories) {
+                        cats.insert(format_category_key(rf), serde_json::json!(run_cnt));
+                    }
+                    if run_cnt > maj_cnt {
+                        maj_cnt = run_cnt;
+                        maj_val = run_val;
+                    }
+                    if run_cnt < min_cnt {
+                        min_cnt = run_cnt;
+                        min_val = run_val;
+                    }
+                    run_val = v;
+                    run_cnt = 1;
+                }
+            }
+        } else {
+            // Process in L1-resident 256-element blocks:
+            // (1) 4-way unrolled sum/variance loop auto-vectorizes cleanly with AVX2/NEON FMAs,
+            // (2) run-length scan reuses the hot L1 block with zero extra DRAM traffic.
+            let mut s0 = 0.0f64;
+            let mut s1 = 0.0f64;
+            let mut s2 = 0.0f64;
+            let mut s3 = 0.0f64;
+            let mut d0 = 0.0f64;
+            let mut d1 = 0.0f64;
+            let mut d2 = 0.0f64;
+            let mut d3 = 0.0f64;
+            let mut q0 = 0.0f64;
+            let mut q1 = 0.0f64;
+            let mut q2 = 0.0f64;
+            let mut q3 = 0.0f64;
+            for block in vals.chunks(256) {
+                let mut chunks = block.chunks_exact(4);
+                for c in &mut chunks {
+                    let v0 = f64::from(c[0]);
+                    let v1 = f64::from(c[1]);
+                    let v2 = f64::from(c[2]);
+                    let v3 = f64::from(c[3]);
+                    s0 += v0;
+                    s1 += v1;
+                    s2 += v2;
+                    s3 += v3;
+                    let x0 = v0 * inv_var_scale - anchor_scaled;
+                    let x1 = v1 * inv_var_scale - anchor_scaled;
+                    let x2 = v2 * inv_var_scale - anchor_scaled;
+                    let x3 = v3 * inv_var_scale - anchor_scaled;
+                    d0 += x0;
+                    d1 += x1;
+                    d2 += x2;
+                    d3 += x3;
+                    q0 += x0 * x0;
+                    q1 += x1 * x1;
+                    q2 += x2 * x2;
+                    q3 += x3 * x3;
+                }
+                for &v in chunks.remainder() {
+                    let vf = f64::from(v);
+                    s0 += vf;
+                    let x = vf * inv_var_scale - anchor_scaled;
+                    d0 += x;
+                    q0 += x * x;
+                }
+                // Fast O(1) skip when the entire sorted block is a single constant run.
+                let first = block[0];
+                if first == block[block.len() - 1] {
+                    if first == run_val {
+                        run_cnt += block.len();
+                    } else {
+                        unique += 1;
+                        if run_cnt > maj_cnt {
+                            maj_cnt = run_cnt;
+                            maj_val = run_val;
+                        }
+                        if run_cnt < min_cnt {
+                            min_cnt = run_cnt;
+                            min_val = run_val;
+                        }
+                        run_val = first;
+                        run_cnt = block.len();
+                    }
+                } else {
+                    for &v in block {
+                        if v == run_val {
+                            run_cnt += 1;
+                        } else {
+                            unique += 1;
+                            if run_cnt > maj_cnt {
+                                maj_cnt = run_cnt;
+                                maj_val = run_val;
+                            }
+                            if run_cnt < min_cnt {
+                                min_cnt = run_cnt;
+                                min_val = run_val;
+                            }
+                            run_val = v;
+                            run_cnt = 1;
+                        }
                     }
                 }
-                if run_cnt > maj_cnt {
-                    maj_cnt = run_cnt;
-                    maj_val = run_val;
-                }
-                if run_cnt < min_cnt {
-                    min_cnt = run_cnt;
-                    min_val = run_val;
-                }
-                run_val = v;
-                run_cnt = 1;
             }
+            sum = (s0 + s1) + (s2 + s3);
+            sum_d = (d0 + d1) + (d2 + d3);
+            sum_d2 = (q0 + q1) + (q2 + q3);
         }
         unique += 1;
         if let Some(ref mut cats) = categories {
-            let vf: f64 = run_val.into();
-            cat_observed.push((vf, run_cnt as u64));
-            if matches_category_filter(vf, &opts.categories) {
-                cats.insert(format_category_key(vf), serde_json::json!(run_cnt));
+            let rf: f64 = run_val.into();
+            cat_observed.push((rf, run_cnt as u64));
+            if matches_category_filter(rf, &opts.categories) {
+                cats.insert(format_category_key(rf), serde_json::json!(run_cnt));
             }
         }
         if run_cnt > maj_cnt {
@@ -1510,25 +1615,14 @@ impl BandStatsAcc {
         } else {
             vals.iter().map(|&v| f64::from(v) / n_f).sum::<f64>()
         };
-        let min_f: f64 = min.into();
-        let max_f: f64 = max.into();
-        // Scale variance accumulation when values exceed ~1e150 so `(v - mean)^2` never
-        // overflows `f64::MAX` to `+inf` (which JSON serializes as `null`).
-        let max_abs = min_f.abs().max(max_f.abs());
-        let var_scale = if max_abs > 1e150 { max_abs } else { 1.0 };
-        let inv_var_scale = 1.0 / var_scale;
-        let mean_scaled = mean * inv_var_scale;
-        let mut var_sum = 0.0f64;
-        for &v in &vals {
-            let d = f64::from(v) * inv_var_scale - mean_scaled;
-            var_sum += d * d;
-        }
+        let mean_d = sum_d / n_f;
+        let var_scaled = (sum_d2 / n_f - mean_d * mean_d).max(0.0);
         let edges = opts.histogram_bin_edges(Some((min_f, max_f)), dtype);
         let counts: Vec<u64> = sorted_bin_ranges(&vals, &edges, |&v| v.into())
             .iter()
             .map(|r| r.len() as u64)
             .collect();
-        let std = (var_sum / n_f).sqrt() * var_scale;
+        let std = var_scaled.sqrt() * var_scale;
         let median = vals[quantile_rank(valid_px, 0.5)];
         let p_vals: Vec<T> = opts
             .percentiles
@@ -1656,7 +1750,7 @@ impl BandStatsAcc {
                 description,
                 opts,
                 dtype.unwrap_or(HistDtype::Float64),
-                |s| s.sort_unstable_by(f64::total_cmp),
+                sort_f64_radix,
             ),
         }
     }
@@ -1664,7 +1758,7 @@ impl BandStatsAcc {
 
 #[inline(always)]
 pub(crate) fn f32_to_sortable_u32(v: f32) -> u32 {
-    let bits = if v == 0.0 { 0u32 } else { v.to_bits() };
+    let bits = (v + 0.0).to_bits();
     let mask = ((bits as i32) >> 31) as u32 | 0x8000_0000;
     bits ^ mask
 }
@@ -1675,53 +1769,229 @@ pub(crate) fn sortable_u32_to_f32(k: u32) -> f32 {
     f32::from_bits(k ^ mask)
 }
 
-/// 4-pass 8-bit LSD radix sort keyed by an order-preserving `u32` (skips uniform byte passes).
+#[inline(always)]
+fn f64_to_sortable_u64(v: f64) -> u64 {
+    let bits = (v + 0.0).to_bits();
+    let mask = ((bits as i64) >> 63) as u64 | 0x8000_0000_0000_0000;
+    bits ^ mask
+}
+
+#[inline]
+fn prefix_sum_in_place(counts: &mut [usize]) {
+    let mut sum = 0usize;
+    for c in counts {
+        let v = *c;
+        *c = sum;
+        sum += v;
+    }
+}
+
+/// Fused-histogram 3-pass `11 + 11 + 10`-bit LSD radix sort keyed by an order-preserving `u32`:
+/// computes all 3 histograms in ONE sequential read pass, skips uniform passes (e.g. narrow-range
+/// floats where the top 10 bits are constant), and uses `O(N)` sequential-read scatter passes.
 #[inline]
 pub(crate) fn radix_sort_by_u32<T: Copy + Default>(data: &mut [T], key: impl Fn(&T) -> u32) {
     let n = data.len();
-    if n < 1024 {
+    if n < 512 {
         data.sort_unstable_by_key(|x| key(x));
         return;
     }
+
+    // For >8 MiB slices (>2M elements), 2048-bucket 11-bit scatters exceed the 2048-entry
+    // L2 sTLB and cause hardware page-table walks on every write. Using 256-bucket 8-bit
+    // passes keeps all scatter streams well inside the L2 sTLB.
+    if n > 2_097_152 {
+        let mut c0 = [0usize; 256];
+        let mut c1 = [0usize; 256];
+        let mut c2 = [0usize; 256];
+        let mut c3 = [0usize; 256];
+        for item in data.iter() {
+            let k = key(item);
+            c0[(k & 0xFF) as usize] += 1;
+            c1[((k >> 8) & 0xFF) as usize] += 1;
+            c2[((k >> 16) & 0xFF) as usize] += 1;
+            c3[(k >> 24) as usize] += 1;
+        }
+        let k0 = key(&data[0]);
+        let mut passes: [(u32, &mut [usize; 256]); 4] = [
+            (0, &mut c0),
+            (8, &mut c1),
+            (16, &mut c2),
+            (24, &mut c3),
+        ];
+        if !passes
+            .iter()
+            .any(|(sh, c)| c[((k0 >> sh) & 0xFF) as usize] != n)
+        {
+            return;
+        }
+        let mut tmp = vec![T::default(); n];
+        let mut in_tmp = false;
+        for (sh, counts) in &mut passes {
+            let sh = *sh;
+            if counts[((k0 >> sh) & 0xFF) as usize] == n {
+                continue;
+            }
+            prefix_sum_in_place(&mut counts[..]);
+            let (src, dst): (&[T], &mut [T]) = if in_tmp {
+                (&tmp, data)
+            } else {
+                (data, &mut tmp)
+            };
+            for &item in src {
+                let b = ((key(&item) >> sh) & 0xFF) as usize;
+                let pos = counts[b];
+                counts[b] = pos + 1;
+                dst[pos] = item;
+            }
+            in_tmp = !in_tmp;
+        }
+        if in_tmp {
+            data.copy_from_slice(&tmp);
+        }
+        return;
+    }
+
+    let mut c0 = [0usize; 2048];
+    let mut c1 = [0usize; 2048];
+    let mut c2 = [0usize; 1024];
+    for item in data.iter() {
+        let k = key(item);
+        c0[(k & 0x7FF) as usize] += 1;
+        c1[((k >> 11) & 0x7FF) as usize] += 1;
+        c2[(k >> 22) as usize] += 1;
+    }
+
+    let k0 = key(&data[0]);
+    let a0 = c0[(k0 & 0x7FF) as usize] != n;
+    let a1 = c1[((k0 >> 11) & 0x7FF) as usize] != n;
+    let a2 = c2[(k0 >> 22) as usize] != n;
+    if !a0 && !a1 && !a2 {
+        return;
+    }
+
     let mut tmp = vec![T::default(); n];
     let mut in_tmp = false;
-    for shift in [0u32, 8, 16, 24] {
+
+    if a0 {
+        prefix_sum_in_place(&mut c0);
+        for &item in data.iter() {
+            let b = (key(&item) & 0x7FF) as usize;
+            let pos = c0[b];
+            c0[b] = pos + 1;
+            tmp[pos] = item;
+        }
+        in_tmp = true;
+    }
+    if a1 {
+        prefix_sum_in_place(&mut c1);
         let (src, dst): (&[T], &mut [T]) = if in_tmp {
             (&tmp, data)
         } else {
             (data, &mut tmp)
         };
-        let mut counts = [0usize; 256];
-        for item in src {
-            counts[((key(item) >> shift) & 0xFF) as usize] += 1;
-        }
-        if counts[((key(&src[0]) >> shift) & 0xFF) as usize] == n {
-            continue;
-        }
-        let mut sum = 0usize;
-        for c in &mut counts {
-            let v = *c;
-            *c = sum;
-            sum += v;
-        }
         for &item in src {
-            let b = ((key(&item) >> shift) & 0xFF) as usize;
-            let pos = counts[b];
-            counts[b] = pos + 1;
+            let b = ((key(&item) >> 11) & 0x7FF) as usize;
+            let pos = c1[b];
+            c1[b] = pos + 1;
             dst[pos] = item;
         }
         in_tmp = !in_tmp;
     }
+    if a2 {
+        prefix_sum_in_place(&mut c2);
+        let (src, dst): (&[T], &mut [T]) = if in_tmp {
+            (&tmp, data)
+        } else {
+            (data, &mut tmp)
+        };
+        for &item in src {
+            let b = (key(&item) >> 22) as usize;
+            let pos = c2[b];
+            c2[b] = pos + 1;
+            dst[pos] = item;
+        }
+        in_tmp = !in_tmp;
+    }
+
     if in_tmp {
         data.copy_from_slice(&tmp);
     }
 }
 
-/// Sort finite `f32` slices in ascending numerical order using 4-pass 8-bit LSD radix sort
-/// (`O(N)`, skipping uniform byte passes). For slices shorter than 1,024 elements, falls back
-/// to `sort_unstable_by_key`.
+/// Sort finite `f32` slices in ascending numerical order using fused-histogram 3-pass
+/// `11 + 11 + 10`-bit LSD radix sort (`O(N)`).
 pub fn sort_f32_radix(data: &mut [f32]) {
     radix_sort_by_u32(data, |&v| f32_to_sortable_u32(v));
+}
+
+/// Sort finite `f64` slices in ascending numerical order using fused-histogram 6-pass
+/// `11 + 11 + 11 + 11 + 10 + 10`-bit LSD radix sort (`O(N)`), skipping uniform passes
+/// (e.g. `f32`-promoted or integer-valued `f64` rasters skip the bottom 2–3 passes).
+pub fn sort_f64_radix(data: &mut [f64]) {
+    let n = data.len();
+    if n < 512 {
+        data.sort_unstable_by(f64::total_cmp);
+        return;
+    }
+
+    let mut c0 = [0usize; 2048];
+    let mut c1 = [0usize; 2048];
+    let mut c2 = [0usize; 2048];
+    let mut c3 = [0usize; 2048];
+    let mut c4 = [0usize; 1024];
+    let mut c5 = [0usize; 1024];
+    for &v in data.iter() {
+        let k = f64_to_sortable_u64(v);
+        c0[(k & 0x7FF) as usize] += 1;
+        c1[((k >> 11) & 0x7FF) as usize] += 1;
+        c2[((k >> 22) & 0x7FF) as usize] += 1;
+        c3[((k >> 33) & 0x7FF) as usize] += 1;
+        c4[((k >> 44) & 0x3FF) as usize] += 1;
+        c5[(k >> 54) as usize] += 1;
+    }
+
+    let k0 = f64_to_sortable_u64(data[0]);
+    let passes: [(u32, u64, &mut [usize]); 6] = [
+        (0, 0x7FF, &mut c0),
+        (11, 0x7FF, &mut c1),
+        (22, 0x7FF, &mut c2),
+        (33, 0x7FF, &mut c3),
+        (44, 0x3FF, &mut c4),
+        (54, 0x3FF, &mut c5),
+    ];
+    let any_active = passes
+        .iter()
+        .any(|(sh, mask, counts)| counts[((k0 >> sh) & mask) as usize] != n);
+    if !any_active {
+        return;
+    }
+
+    let mut tmp = vec![0.0f64; n];
+    let mut in_tmp = false;
+
+    for (sh, mask, counts) in passes {
+        if counts[((k0 >> sh) & mask) as usize] == n {
+            continue;
+        }
+        prefix_sum_in_place(counts);
+        let (src, dst): (&[f64], &mut [f64]) = if in_tmp {
+            (&tmp, data)
+        } else {
+            (data, &mut tmp)
+        };
+        for &v in src {
+            let b = ((f64_to_sortable_u64(v) >> sh) & mask) as usize;
+            let pos = counts[b];
+            counts[b] = pos + 1;
+            dst[pos] = v;
+        }
+        in_tmp = !in_tmp;
+    }
+
+    if in_tmp {
+        data.copy_from_slice(&tmp);
+    }
 }
 
 #[cfg(test)]
