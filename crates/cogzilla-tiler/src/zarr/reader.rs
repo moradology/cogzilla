@@ -47,9 +47,12 @@ use super::store_adapter::{ByteStoreZarrAdapter, ZarrByteStore, zarr_err_to_tile
 use super::store_open::open_store_and_hierarchy_with_ref;
 use super::tile::{
     ZarrPointQueryParams, ZarrTileRenderParams, ZarrWholeStatsParams,
-    compute_zarr_whole_stats_json, query_zarr_point_result, render_zarr_tile_raster_bytes_with_path,
+    compute_zarr_whole_stats_bands_json, compute_zarr_whole_stats_json,
+    query_zarr_point_bands_result, query_zarr_point_result, render_zarr_tile_raster_bytes_with_path,
 };
-use super::zonal::{ZarrMaskStatsParams, compute_zarr_mask_stats};
+use super::zonal::{
+    ZarrMaskStatsParams, compute_zarr_mask_stats, compute_zarr_mask_stats_bands,
+};
 
 fn finite_alpha_mask<T: Copy>(vals: &[T], is_finite: impl Fn(T) -> bool) -> RasterMask {
     let alpha: Vec<u8> = vals
@@ -900,6 +903,110 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             mode_override: resample_override,
             gpu: self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
         })
+        .await
+    }
+
+    /// Sample a single `(px, py)` coordinate across one or more `(band_name, selection)` slices
+    /// and optionally evaluate a pointwise `expression`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn point_zarr_bands(
+        &self,
+        px: f64,
+        py: f64,
+        coord_crs: Option<u16>,
+        unscale: bool,
+        nodata: Option<f64>,
+        complex_mode: Option<ComplexMode>,
+        bands: &[(String, ZarrBandSelection)],
+        expression: Option<&str>,
+    ) -> Result<PointResult, ZarrError> {
+        let sel_var = self.asset.selected_variable();
+        query_zarr_point_bands_result(
+            &ZarrPointQueryParams {
+                caches: &self.asset.caches,
+                store: &self.asset.store,
+                sel_var: &sel_var,
+                geo: &self.asset.geo,
+                selection: &self.selection,
+                px,
+                py,
+                coord_crs,
+                unscale,
+                nodata,
+                complex_mode,
+            },
+            bands,
+            expression,
+        )
+        .await
+    }
+
+    /// Compute whole-array TiTiler statistics JSON across one or more `(band_name, selection)`
+    /// slices, optionally evaluating a pointwise `expression`.
+    pub async fn whole_statistics_bands_json(
+        &self,
+        unscale: bool,
+        nodata: Option<f64>,
+        opts: &StatsOptions,
+        bands: &[(String, ZarrBandSelection)],
+        expression: Option<&str>,
+    ) -> Result<Value, ZarrError> {
+        let sel_var = self.asset.selected_variable();
+        compute_zarr_whole_stats_bands_json(
+            &ZarrWholeStatsParams {
+                gpu: self.gpu.as_deref(),
+                stats: self.stats.as_deref(),
+                caches: &self.asset.caches,
+                store_url: &self.asset.store_url,
+                validator: &self.asset.validator,
+                store: &self.asset.store,
+                sel_var: &sel_var,
+                selection: &self.selection,
+                unscale,
+                nodata,
+                opts,
+            },
+            bands,
+            expression,
+        )
+        .await
+    }
+
+    /// Compute zonal statistics JSON over a polygon mask across one or more `(band_name, selection)`
+    /// slices, optionally evaluating a pointwise `expression`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mask_statistics_bands_json(
+        &self,
+        mask: &PolygonMask,
+        area_weighted: bool,
+        unscale: bool,
+        nodata: Option<f64>,
+        opts: &StatsOptions,
+        empty_if_outside: bool,
+        bands: &[(String, ZarrBandSelection)],
+        expression: Option<&str>,
+    ) -> Result<Value, ZarrError> {
+        let sel_var = self.asset.selected_variable();
+        compute_zarr_mask_stats_bands(
+            &ZarrMaskStatsParams {
+                gpu_backend: self.gpu.as_deref(),
+                stats: self.stats.as_deref(),
+                caches: &self.asset.caches,
+                store: &self.asset.store,
+                sel_var: &sel_var,
+                geo: &self.asset.geo,
+                selection: &self.selection,
+                mask,
+                area_weighted,
+                unscale,
+                nodata,
+                opts,
+                empty_if_outside,
+                temporal_gpu: self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
+            },
+            bands,
+            expression,
+        )
         .await
     }
 

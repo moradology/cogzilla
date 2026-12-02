@@ -25,7 +25,7 @@ use crate::error::asset_fetch_error;
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
 #[cfg(feature = "zarr")]
-use crate::point_batch::{normalize_batch_coords, sample_zarr_points};
+use crate::point_batch::{normalize_batch_coords, sample_zarr_points_bands};
 use crate::point_batch::{SampledPointMatrix, sample_cog_points_at_ifd_with_ortho};
 #[cfg(feature = "zarr")]
 use crate::profile::DiscretizedProfile;
@@ -633,17 +633,60 @@ pub async fn sample_zarr_points_json(
     max_batch_blocks: usize,
     map_zarr_err: impl FnOnce(cogzilla_zarr::ZarrError) -> TilerError,
 ) -> Result<serde_json::Value, TilerError> {
-    let (raw_coords, body_crs) = parse_points_body(body_bytes, max_batch_points)?;
-    let eff_crs = coord_crs.or(body_crs.as_ref());
-    let lonlat_pts = normalize_batch_coords(&raw_coords, eff_crs, max_batch_points)?;
-    let mat = sample_zarr_points(
+    let single = [("b1".to_string(), band_idx)];
+    sample_zarr_points_bands_json(
         store,
         array_prefix,
         meta,
         x_axis,
         y_axis,
         geo,
-        band_idx,
+        &single,
+        coord_crs,
+        resample,
+        unscale,
+        nodata,
+        expression,
+        body_bytes,
+        max_batch_points,
+        max_batch_blocks,
+        map_zarr_err,
+    )
+    .await
+}
+
+/// Sample Zarr batch points across one or more `(band_name, band_idx)` slices and build the JSON response object.
+#[cfg(feature = "zarr")]
+#[allow(clippy::too_many_arguments)]
+pub async fn sample_zarr_points_bands_json(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    x_axis: usize,
+    y_axis: usize,
+    geo: &ZarrGeo,
+    bands: &[(String, Option<u64>)],
+    coord_crs: Option<&CrsModel>,
+    resample: ResampleMode,
+    unscale: bool,
+    nodata: Option<f32>,
+    expression: Option<&str>,
+    body_bytes: &[u8],
+    max_batch_points: usize,
+    max_batch_blocks: usize,
+    map_zarr_err: impl FnOnce(cogzilla_zarr::ZarrError) -> TilerError,
+) -> Result<serde_json::Value, TilerError> {
+    let (raw_coords, body_crs) = parse_points_body(body_bytes, max_batch_points)?;
+    let eff_crs = coord_crs.or(body_crs.as_ref());
+    let lonlat_pts = normalize_batch_coords(&raw_coords, eff_crs, max_batch_points)?;
+    let mat = sample_zarr_points_bands(
+        store,
+        array_prefix,
+        meta,
+        x_axis,
+        y_axis,
+        geo,
+        bands,
         &lonlat_pts,
         resample,
         unscale,
@@ -675,14 +718,53 @@ pub async fn finish_zarr_profile_json(
     max_batch_blocks: usize,
     map_zarr_err: impl FnOnce(cogzilla_zarr::ZarrError) -> TilerError,
 ) -> Result<serde_json::Value, TilerError> {
-    let mat = sample_zarr_points(
+    let single = [("b1".to_string(), band_idx)];
+    finish_zarr_profile_bands_json(
         store,
         array_prefix,
         meta,
         x_axis,
         y_axis,
         geo,
-        band_idx,
+        &single,
+        prof,
+        resample,
+        unscale,
+        nodata,
+        expression,
+        max_batch_blocks,
+        map_zarr_err,
+    )
+    .await
+}
+
+/// Complete Zarr profile sampling across one or more `(band_name, band_idx)` slices and build the JSON response object.
+#[cfg(feature = "zarr")]
+#[allow(clippy::too_many_arguments)]
+pub async fn finish_zarr_profile_bands_json(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    x_axis: usize,
+    y_axis: usize,
+    geo: &ZarrGeo,
+    bands: &[(String, Option<u64>)],
+    prof: &DiscretizedProfile,
+    resample: ResampleMode,
+    unscale: bool,
+    nodata: Option<f32>,
+    expression: Option<&str>,
+    max_batch_blocks: usize,
+    map_zarr_err: impl FnOnce(cogzilla_zarr::ZarrError) -> TilerError,
+) -> Result<serde_json::Value, TilerError> {
+    let mat = sample_zarr_points_bands(
+        store,
+        array_prefix,
+        meta,
+        x_axis,
+        y_axis,
+        geo,
+        bands,
         &prof.lonlat_pts,
         resample,
         unscale,

@@ -13,7 +13,7 @@ use cogzilla_raster::ComplexMode;
 use cogzilla_zarr::{SelectedVariable, ZarrCaps, ZarrError, ZarrGeo, ZarrStore};
 use cogzilla_zonal::histogram::HistDtype;
 use cogzilla_zonal::{StatsOptions, compute_f64_band_stats};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::band_stats::{compute_f32_band_stats_with_gpu, gpu_band_stats_to_json};
 use crate::engine_stats::EngineStats;
@@ -123,7 +123,7 @@ pub async fn render_zarr_tile_raster_bytes_with_path<Z: ZarrStore>(
     } = *params;
     let use_wide_f64 = zarr_wide_f64_dtype(sel_var.meta, opts, selection).is_some()
         && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32);
-    let styled_tif = fmt == OutputFormat::RawF32
+    let styled_array = matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy)
         && (opts.rescale.is_some()
             || opts.colormap_explicit
             || opts.has_colormap_override
@@ -135,7 +135,7 @@ pub async fn render_zarr_tile_raster_bytes_with_path<Z: ZarrStore>(
         || buffer > 0.0
         || !opts.return_mask;
 
-    if !use_wide_f64 && tile_size == 256 && !needs_general && !styled_tif {
+    if !use_wide_f64 && tile_size == 256 && !needs_general && !styled_array {
         render_zarr_tile_fast_256_with_path(&ZarrTileFast256Params {
             gpu,
             stats,
@@ -392,23 +392,33 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrPointQueryParams<'_, Z> {
     }
 }
 
-/// returning a typed [`PointResult`].
-pub async fn query_zarr_point_result<Z: ZarrStore>(
+/// Sample a single `(px, py)` coordinate across one or more `(band_name, selection)` slices
+/// and optionally evaluate a pointwise expression, returning a typed [`PointResult`].
+pub async fn query_zarr_point_bands_result<Z: ZarrStore>(
     params: &ZarrPointQueryParams<'_, Z>,
+    bands: &[(String, ZarrBandSelection)],
+    expression: Option<&str>,
 ) -> Result<PointResult, ZarrError> {
     let ZarrPointQueryParams {
         caches,
         store,
         sel_var,
         geo,
-        selection,
         px,
         py,
         coord_crs,
         unscale,
         nodata,
         complex_mode,
+        ..
     } = *params;
+    let compiled_exprs = match expression {
+        Some(raw) => Some(crate::zarr::ops::compile_zarr_pointwise_expressions(
+            raw,
+            bands.len(),
+        )?),
+        None => None,
+    };
     let (lon, lat) = if let Some(epsg) = coord_crs {
         let src_crs = CrsModel::from_epsg(epsg).map_err(|e| ZarrError::UnsupportedCrs {
             crs: format!("EPSG:{epsg}"),
@@ -442,43 +452,97 @@ pub async fn query_zarr_point_result<Z: ZarrStore>(
     }
 
     let caps = ZarrCaps::from_env();
-    let wb = read_zarr_window(&ZarrWindowReadParams {
-        store,
-        caches,
-        sel_var,
-        selection,
-        x0: col as u32,
-        y0: row as u32,
-        x1: (col as u32) + 1,
-        y1: (row as u32) + 1,
-        max_concurrency: 1,
-        caps: &caps,
-        nodata,
-        unscale,
-        gpu: None,
-    })
-    .await?;
-    let refs = wb.block_refs();
-    let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
+    let mut values = Vec::with_capacity(bands.len());
+    let mut band_names = Vec::with_capacity(bands.len());
+    for (label, selection) in bands {
+        let wb = read_zarr_window(&ZarrWindowReadParams {
+            store,
+            caches,
+            sel_var,
+            selection,
+            x0: col as u32,
+            y0: row as u32,
+            x1: (col as u32) + 1,
+            y1: (row as u32) + 1,
+            max_concurrency: 1,
+            caps: &caps,
+            nodata,
+            unscale,
+            gpu: None,
+        })
+        .await?;
+        let refs = wb.block_refs();
+        let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
 
-    let val = if sel_var.meta.dtype.is_complex() && !selection.is_temporal() {
-        let cm = complex_mode.unwrap_or(ComplexMode::Amplitude);
-        let (re, im) = src.sample_complex_checked(col, row);
-        let v = cogzilla_kernel::project_complex(re, im, cm);
-        v.is_finite().then_some(f64::from(v))
-    } else if sel_var.meta.dtype.needs_f64() || selection.is_temporal() {
-        let v = src.sample_f64_checked(col, row);
-        (!v.is_nan()).then_some(v)
-    } else {
-        let v = src.sample_checked(col, row);
-        (!v.is_nan()).then_some(f64::from(v))
-    };
+        let val = if sel_var.meta.dtype.is_complex() && !selection.is_temporal() {
+            let cm = complex_mode.unwrap_or(ComplexMode::Amplitude);
+            let (re, im) = src.sample_complex_checked(col, row);
+            let v = cogzilla_kernel::project_complex(re, im, cm);
+            v.is_finite().then_some(f64::from(v))
+        } else if sel_var.meta.dtype.needs_f64() || selection.is_temporal() {
+            let v = src.sample_f64_checked(col, row);
+            (!v.is_nan()).then_some(v)
+        } else {
+            let v = src.sample_checked(col, row);
+            (!v.is_nan()).then_some(f64::from(v))
+        };
+        values.push(val);
+        band_names.push(label.clone());
+    }
+
+    if let Some(exprs) = compiled_exprs {
+        let mut out_vals = Vec::with_capacity(exprs.len());
+        let mut out_names = Vec::with_capacity(exprs.len());
+        for (i, (_, prog)) in exprs.iter().enumerate() {
+            let val = if prog.used_bands.is_empty() {
+                if values.iter().all(Option::is_none) {
+                    None
+                } else {
+                    let r = prog.eval(&[]);
+                    r.is_finite().then_some(f64::from(r))
+                }
+            } else {
+                let mut slot_vals = Vec::with_capacity(prog.used_bands.len());
+                let mut any_fin = false;
+                for &b in &prog.used_bands {
+                    match values[usize::from(b - 1)] {
+                        Some(v) if v.is_finite() => {
+                            any_fin = true;
+                            slot_vals.push(v as f32);
+                        }
+                        _ => slot_vals.push(f32::NAN),
+                    }
+                }
+                if !any_fin {
+                    None
+                } else {
+                    let r = prog.eval(&slot_vals);
+                    r.is_finite().then_some(f64::from(r))
+                }
+            };
+            out_vals.push(val);
+            out_names.push(format!("b{}", i + 1));
+        }
+        return Ok(PointResult {
+            coordinates: [px, py],
+            values: out_vals,
+            band_names: out_names,
+        });
+    }
 
     Ok(PointResult {
         coordinates: [px, py],
-        values: vec![val],
-        band_names: vec!["b1".into()],
+        values,
+        band_names,
     })
+}
+
+/// returning a typed [`PointResult`].
+pub async fn query_zarr_point_result<Z: ZarrStore>(
+    params: &ZarrPointQueryParams<'_, Z>,
+) -> Result<PointResult, ZarrError> {
+    let single = [("b1".to_string(), params.selection.clone())];
+    query_zarr_point_bands_result(params, &single, None).await
 }
 
 /// Compute output preview dimensions from native `(ifd_w, ifd_h)`, optional explicit `dims`,
@@ -579,10 +643,12 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrWholeStatsParams<'_, Z> {
     }
 }
 
-/// Compute whole-array TiTiler band statistics JSON (`{ "b1": ... }`) for a Zarr variable,
-/// using the GPU reducer when available and beneficial.
-pub async fn compute_zarr_whole_stats_json<Z: ZarrStore>(
+/// Compute whole-array TiTiler band statistics JSON (`{ "b1": ... }`) for one or more Zarr
+/// band selections, optionally applying a pointwise `expression`.
+pub async fn compute_zarr_whole_stats_bands_json<Z: ZarrStore>(
     params: &ZarrWholeStatsParams<'_, Z>,
+    bands: &[(String, ZarrBandSelection)],
+    expression: Option<&str>,
 ) -> Result<Value, ZarrError> {
     let ZarrWholeStatsParams {
         gpu,
@@ -592,109 +658,170 @@ pub async fn compute_zarr_whole_stats_json<Z: ZarrStore>(
         validator,
         store,
         sel_var,
-        selection,
         unscale,
         nodata,
         opts,
+        ..
     } = *params;
+    let compiled_exprs = match expression {
+        Some(raw) => Some(crate::zarr::ops::compile_zarr_pointwise_expressions(
+            raw,
+            bands.len(),
+        )?),
+        None => None,
+    };
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
+    let n_pix = (ifd_w as usize).saturating_mul(ifd_h as usize);
     let caps = ZarrCaps::from_env();
-    let wb = read_zarr_window(&ZarrWindowReadParams {
-        store,
-        caches,
-        sel_var,
-        selection,
-        x0: 0,
-        y0: 0,
-        x1: ifd_w,
-        y1: ifd_h,
-        max_concurrency: 16,
-        caps: &caps,
-        nodata,
-        unscale,
-        gpu: gpu.and_then(|g| g.temporal_cube_gpu()),
-    })
-    .await?;
-    let refs = wb.block_refs();
-    let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
 
-    let is_wide_f64 = sel_var.meta.dtype.needs_f64() && !selection.is_temporal();
-    let b1 = if is_wide_f64 {
-        let mut pixels = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
-        for r in 0..ifd_h as i32 {
-            for c in 0..ifd_w as i32 {
-                pixels.push(src.sample_f64_checked(c, r));
-            }
-        }
-        compute_f64_band_stats(&pixels, &sel_var.name, opts)
-    } else {
-        let gpu_b1 = if !opts.categorical
-            && opts.histogram_edges.is_none()
-            && let Some(gpu) = gpu
-            && ifd_w > 0
-            && ifd_h > 0
-        {
-            let u_cols: Vec<f32> = (0..ifd_w).map(|c| c as f32).collect();
-            let v_rows: Vec<f32> = (0..ifd_h).map(|r| r as f32).collect();
-            let coords = BboxCoordSource::Separable {
-                u: &u_cols,
-                v: &v_rows,
-            };
-            let cache_key = make_zarr_slab_key(
-                store_url,
-                validator,
-                &sel_var.store_prefix,
+    if let Some(exprs) = compiled_exprs {
+        let mut band_planes: Vec<Vec<f32>> = Vec::with_capacity(bands.len());
+        for (_, selection) in bands {
+            let wb = read_zarr_window(&ZarrWindowReadParams {
+                store,
+                caches,
+                sel_var,
                 selection,
-                false,
-                &src,
-            );
-            let hist_bins = opts.histogram_bins.clamp(1, 1000);
-            gpu.try_render_bbox(
-                coords,
-                &GpuBboxBands::Single {
-                    cache_key,
-                    src: &src,
-                },
-                &GpuBboxOutput::Stats {
-                    resample: ResampleMode::Nearest,
-                    num_bins: hist_bins,
-                    hist_range: opts.histogram_range,
-                    percentiles: &opts.percentiles,
-                },
-            )
-            .and_then(GpuBboxResult::into_stats)
-            .map(|gs| {
-                if let Some(st) = stats {
-                    st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                }
-                let dtype = if selection.is_temporal() {
-                    HistDtype::Float64
-                } else {
-                    HistDtype::for_sample_type(
-                        sel_var.meta.dtype,
-                        unscale && src.scale_offset().is_some(),
-                    )
-                };
-                let total_pixels = (ifd_w as usize) * (ifd_h as usize);
-                gpu_band_stats_to_json(&gs, total_pixels, &sel_var.name, opts, dtype, None)
+                x0: 0,
+                y0: 0,
+                x1: ifd_w,
+                y1: ifd_h,
+                max_concurrency: 16,
+                caps: &caps,
+                nodata,
+                unscale,
+                gpu: gpu.and_then(|g| g.temporal_cube_gpu()),
             })
-        } else {
-            None
-        };
-        if let Some(val) = gpu_b1 {
-            val
-        } else {
-            let mut pixels = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
+            .await?;
+            let refs = wb.block_refs();
+            let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
+            let mut pixels = Vec::with_capacity(n_pix);
             for r in 0..ifd_h as i32 {
                 for c in 0..ifd_w as i32 {
                     pixels.push(src.sample_checked(c, r));
                 }
             }
-            compute_f32_band_stats_with_gpu(gpu, &pixels, &sel_var.name, opts)
+            band_planes.push(pixels);
         }
-    };
-    Ok(json!({ "b1": b1 }))
+        let mut out = serde_json::Map::with_capacity(exprs.len());
+        let mut expr_opts = opts.clone();
+        expr_opts.hist_dtype = Some(HistDtype::Float32);
+        for (idx, (expr_name, prog)) in exprs.iter().enumerate() {
+            let eval_pixels = crate::zarr::ops::eval_zarr_expr_plane(prog, &band_planes, n_pix);
+            let stat = compute_f32_band_stats_with_gpu(gpu, &eval_pixels, expr_name, &expr_opts);
+            out.insert(format!("b{}", idx + 1), stat);
+        }
+        return Ok(Value::Object(out));
+    }
+
+    let mut out = serde_json::Map::with_capacity(bands.len());
+    for (label, selection) in bands {
+        let wb = read_zarr_window(&ZarrWindowReadParams {
+            store,
+            caches,
+            sel_var,
+            selection,
+            x0: 0,
+            y0: 0,
+            x1: ifd_w,
+            y1: ifd_h,
+            max_concurrency: 16,
+            caps: &caps,
+            nodata,
+            unscale,
+            gpu: gpu.and_then(|g| g.temporal_cube_gpu()),
+        })
+        .await?;
+        let refs = wb.block_refs();
+        let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
+
+        let is_wide_f64 = sel_var.meta.dtype.needs_f64() && !selection.is_temporal();
+        let band_stat = if is_wide_f64 {
+            let mut pixels = Vec::with_capacity(n_pix);
+            for r in 0..ifd_h as i32 {
+                for c in 0..ifd_w as i32 {
+                    pixels.push(src.sample_f64_checked(c, r));
+                }
+            }
+            compute_f64_band_stats(&pixels, &sel_var.name, opts)
+        } else {
+            let gpu_b1 = if !opts.categorical
+                && opts.histogram_edges.is_none()
+                && let Some(gpu) = gpu
+                && ifd_w > 0
+                && ifd_h > 0
+            {
+                let u_cols: Vec<f32> = (0..ifd_w).map(|c| c as f32).collect();
+                let v_rows: Vec<f32> = (0..ifd_h).map(|r| r as f32).collect();
+                let coords = BboxCoordSource::Separable {
+                    u: &u_cols,
+                    v: &v_rows,
+                };
+                let cache_key = make_zarr_slab_key(
+                    store_url,
+                    validator,
+                    &sel_var.store_prefix,
+                    selection,
+                    false,
+                    &src,
+                );
+                let hist_bins = opts.histogram_bins.clamp(1, 1000);
+                gpu.try_render_bbox(
+                    coords,
+                    &GpuBboxBands::Single {
+                        cache_key,
+                        src: &src,
+                    },
+                    &GpuBboxOutput::Stats {
+                        resample: ResampleMode::Nearest,
+                        num_bins: hist_bins,
+                        hist_range: opts.histogram_range,
+                        percentiles: &opts.percentiles,
+                    },
+                )
+                .and_then(GpuBboxResult::into_stats)
+                .map(|gs| {
+                    if let Some(st) = stats {
+                        st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let dtype = if selection.is_temporal() {
+                        HistDtype::Float64
+                    } else {
+                        HistDtype::for_sample_type(
+                            sel_var.meta.dtype,
+                            unscale && src.scale_offset().is_some(),
+                        )
+                    };
+                    gpu_band_stats_to_json(&gs, n_pix, &sel_var.name, opts, dtype, None)
+                })
+            } else {
+                None
+            };
+            if let Some(val) = gpu_b1 {
+                val
+            } else {
+                let mut pixels = Vec::with_capacity(n_pix);
+                for r in 0..ifd_h as i32 {
+                    for c in 0..ifd_w as i32 {
+                        pixels.push(src.sample_checked(c, r));
+                    }
+                }
+                compute_f32_band_stats_with_gpu(gpu, &pixels, &sel_var.name, opts)
+            }
+        };
+        out.insert(label.clone(), band_stat);
+    }
+    Ok(Value::Object(out))
+}
+
+/// Compute whole-array TiTiler band statistics JSON (`{ "b1": ... }`) for a Zarr variable,
+/// using the GPU reducer when available and beneficial.
+pub async fn compute_zarr_whole_stats_json<Z: ZarrStore>(
+    params: &ZarrWholeStatsParams<'_, Z>,
+) -> Result<Value, ZarrError> {
+    let single = [("b1".to_string(), params.selection.clone())];
+    compute_zarr_whole_stats_bands_json(params, &single, None).await
 }
 
 /// Parse a `"{W}x{H}[.{ext}]"` path segment into `((width, height), ext)` within `1..=2048`.

@@ -735,12 +735,52 @@ pub async fn sample_zarr_points(
     nodata_override: Option<f32>,
     max_blocks: usize,
 ) -> Result<SampledPointMatrix, cogzilla_zarr::ZarrError> {
+    let single = [("b1".to_string(), band_idx)];
+    sample_zarr_points_bands(
+        store,
+        array_prefix,
+        meta,
+        x_axis,
+        y_axis,
+        geo,
+        &single,
+        lonlat_pts,
+        resample,
+        unscale,
+        nodata_override,
+        max_blocks,
+    )
+    .await
+}
+
+/// Sample a batch of WGS84 `(lon, lat)` points across one or more `(band_name, band_idx)` slices
+/// of a Zarr 2-D/3-D array using sparse Morton-sorted chunks.
+#[cfg(feature = "zarr")]
+#[allow(clippy::too_many_arguments)]
+pub async fn sample_zarr_points_bands(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &cogzilla_zarr::ArrayMeta,
+    x_axis: usize,
+    y_axis: usize,
+    geo: &ZarrGeo,
+    bands: &[(String, Option<u64>)],
+    lonlat_pts: &[(f64, f64)],
+    resample: ResampleMode,
+    unscale: bool,
+    nodata_override: Option<f32>,
+    max_blocks: usize,
+) -> Result<SampledPointMatrix, cogzilla_zarr::ZarrError> {
     let mode = PointResample::from_mode(resample).map_err(|e| ZarrError::InvalidSelection {
         detail: e.to_string(),
     })?;
-    let band_names = vec!["b1".to_string()];
-    if lonlat_pts.is_empty() {
-        return Ok(SampledPointMatrix::empty(band_names.clone(), band_names, 0));
+    let band_names: Vec<String> = bands.iter().map(|(name, _)| name.clone()).collect();
+    if lonlat_pts.is_empty() || bands.is_empty() {
+        return Ok(SampledPointMatrix::empty(
+            band_names.clone(),
+            band_names,
+            lonlat_pts.len(),
+        ));
     }
 
     let proj = ZarrPointProjection::new(meta, x_axis, y_axis, geo)?;
@@ -773,10 +813,11 @@ pub async fn sample_zarr_points(
     morton_chunks.sort_unstable_by_key(|&(tx, ty)| (morton2d(tx, ty), ty, tx));
 
     let mut caps = ZarrCaps::from_env();
-    if max_blocks > 0 && morton_chunks.len() > max_blocks {
+    let total_chunk_reads = morton_chunks.len().saturating_mul(bands.len());
+    if max_blocks > 0 && total_chunk_reads > max_blocks {
         return Err(ZarrError::CapExceeded {
             kind: "covering chunk count",
-            computed: morton_chunks.len(),
+            computed: total_chunk_reads,
             cap: max_blocks,
         });
     }
@@ -784,67 +825,76 @@ pub async fn sample_zarr_points(
         caps.max_chunks_per_request = usize::MAX;
     }
 
-    let ZarrSparseChunks {
-        ifd_w: cw_full,
-        ifd_h: ch_full,
-        tile_w,
-        tile_h,
-        scale_offset,
-        chunks,
-    } = read_sparse_chunks_for_band_with_caps(
-        store,
-        array_prefix,
-        meta,
-        band_idx,
-        &morton_chunks,
-        16,
-        &caps,
-    )
-    .await?;
-
-    let tw = tile_w as i64;
-    let th = tile_h as i64;
-    let tw_usize = tile_w as usize;
     let nodata_f64 = nodata_override.and_then(|v| (!v.is_nan()).then_some(v as f64));
-    let read_band_val = |band: &DecodedBand, pidx: usize| -> f64 {
-        let mut v = band.data.get_f64(pidx);
-        if let Some(nd) = nodata_f64
-            && v == nd
-        {
-            return f64::NAN;
-        }
-        if unscale && !v.is_nan()
-            && let Some((sc, off)) = scale_offset
-        {
-            v = v * (sc as f64) + (off as f64);
-        }
-        v
-    };
+    let mut out_rows: Vec<Vec<f64>> = (0..lonlat_pts.len())
+        .map(|_| Vec::with_capacity(bands.len()))
+        .collect();
+    let mut blocks_fetched = 0usize;
 
-    let mut out_rows = Vec::with_capacity(lonlat_pts.len());
-    for pc in pixel_coords {
-        let Some((col_f, row_f)) = pc else {
-            out_rows.push(vec![f64::NAN]);
-            continue;
+    for &(_, band_idx) in bands {
+        let ZarrSparseChunks {
+            ifd_w: cw_full,
+            ifd_h: ch_full,
+            tile_w,
+            tile_h,
+            scale_offset,
+            chunks,
+        } = read_sparse_chunks_for_band_with_caps(
+            store,
+            array_prefix,
+            meta,
+            band_idx,
+            &morton_chunks,
+            16,
+            &caps,
+        )
+        .await?;
+        blocks_fetched += morton_chunks.len();
+
+        let tw = tile_w as i64;
+        let th = tile_h as i64;
+        let tw_usize = tile_w as usize;
+        let read_band_val = |band: &DecodedBand, pidx: usize| -> f64 {
+            let mut v = band.data.get_f64(pidx);
+            if let Some(nd) = nodata_f64
+                && v == nd
+            {
+                return f64::NAN;
+            }
+            if unscale
+                && !v.is_nan()
+                && let Some((sc, off)) = scale_offset
+            {
+                v = v * (sc as f64) + (off as f64);
+            }
+            v
         };
-        let v = eval_stencil_f64(col_f, row_f, cw_full as i64, ch_full as i64, mode, |px, py| {
-            let tx = (px / tw) as u32;
-            let ty = (py / th) as u32;
-            let pidx = ((py % th) as usize) * tw_usize + ((px % tw) as usize);
-            chunks
-                .get(&(tx, ty))
-                .and_then(|opt| opt.as_ref())
-                .map(|band| read_band_val(band, pidx))
-                .unwrap_or(f64::NAN)
-        });
-        out_rows.push(vec![v]);
+
+        for (pt_i, pc) in pixel_coords.iter().enumerate() {
+            let Some((col_f, row_f)) = *pc else {
+                out_rows[pt_i].push(f64::NAN);
+                continue;
+            };
+            let v =
+                eval_stencil_f64(col_f, row_f, cw_full as i64, ch_full as i64, mode, |px, py| {
+                    let tx = (px / tw) as u32;
+                    let ty = (py / th) as u32;
+                    let pidx = ((py % th) as usize) * tw_usize + ((px % tw) as usize);
+                    chunks
+                        .get(&(tx, ty))
+                        .and_then(|opt| opt.as_ref())
+                        .map(|band| read_band_val(band, pidx))
+                        .unwrap_or(f64::NAN)
+                });
+            out_rows[pt_i].push(v);
+        }
     }
 
     Ok(SampledPointMatrix {
         band_names: band_names.clone(),
         band_descriptions: band_names,
         rows: out_rows,
-        blocks_fetched: morton_chunks.len(),
+        blocks_fetched,
         in_bounds_points,
     })
 }
