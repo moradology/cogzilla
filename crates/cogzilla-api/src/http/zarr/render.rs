@@ -566,6 +566,9 @@ pub(super) async fn handle_tile(
 
     let reader = open_zarr_reader_for_tile(engine, q, &dst_crs, tile_bounds, out_dim).await?;
     let validator = reader.asset.validator.clone();
+    // Bypass Tier-0 encoded-tile retention for local filesystem Zarr stores so in-place
+    // chunk-only writes (`to_zarr(region=...)`) take effect immediately without stale ETags.
+    let cache_ready = !validator.starts_with("fs:");
     let cache_key = format!("{path}?{raw_query}#{validator}");
 
     if let Some(vfmt) = vector_fmt {
@@ -593,7 +596,7 @@ pub(super) async fn handle_tile(
         .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
         let rendered = engine
             .tile_cache
-            .get_or_render(cache_key, || async {
+            .get_or_render_maybe_cached(cache_key, cache_ready, || async {
                 let render_spec = zarr_render_spec_from_query(q)?;
                 let (plane, render_spec, _) = reader
                     .render_scalar_plane(
@@ -623,7 +626,7 @@ pub(super) async fn handle_tile(
     };
     let rendered = engine
         .tile_cache
-        .get_or_render_with_etag(cache_key, || async {
+        .get_or_render_with_etag_maybe_cached(cache_key, cache_ready, || async {
             let (q_res, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
             let opts = q_res.to_render_opts();
             let spec = zarr_render_spec_from_query(&q_res)?;

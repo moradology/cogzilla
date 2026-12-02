@@ -79,6 +79,11 @@ pub(super) async fn handle_tile(
         }
     };
     let zarr_val = zarr::zarr_validators_hash(&engine.store, &plan.zarr_urls).await;
+    // Bypass Tier-0 encoded-tile retention whenever any selected STAC asset is a local
+    // filesystem Zarr store so in-place chunk-only writes take effect immediately.
+    let cache_ready = !zarr_val
+        .as_deref()
+        .is_some_and(|v| v.split(',').any(|p| p.starts_with("fs:")));
     let source_id = stac_plan_source_identity(&plan);
     let cache_key = match zarr_val {
         Some(zv) => format!("{path}?{raw_query}#{source_id:x}:{zv}"),
@@ -90,13 +95,13 @@ pub(super) async fn handle_tile(
     if let (Some(z), Some(x), Some((y, sc, Some(ext)))) = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys))
         && let Some(vfmt) = cogzilla_tiler::vector::VectorTileFormat::from_ext(ext)
     {
-        let cached = engine.tile_cache.get_or_render(cache_key, || {
+        let cached = engine.tile_cache.get_or_render_maybe_cached(cache_key, cache_ready, || {
             contours::handle_stac_vector_tile(engine, &pq, stac_tile_source, tms, TileCoord { z, x, y }, sc, vfmt)
         }).await;
         return to_http_response_cached(engine, cached, if_none_match);
     }
 
-    let cached = engine.tile_cache.get_or_render_with_etag_and_headers(cache_key, || async move {
+    let cached = engine.tile_cache.get_or_render_with_etag_and_headers_maybe_cached(cache_key, cache_ready, || async move {
         let mut extra_headers = Vec::new();
         push_redacted_asset_header(&mut extra_headers, "x-assets", &plan.names);
         let (bytes, ct, auto_etag) = stac_tile_in_its_type(engine, stac_array.clone(), stac_tile_source, async {
