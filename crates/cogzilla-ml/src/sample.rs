@@ -1083,6 +1083,20 @@ mod tests {
             assert!(p.scene_ids.iter().all(|s| s == "scene-clear"));
         }
 
+        let strict_cfg = SampleConfig {
+            min_positive_fraction: Some(1.0),
+            ..cfg
+        };
+        let strict_patches = sample_patches_with_store(store.clone(), &strict_cfg)
+            .await
+            .unwrap();
+        assert!(
+            strict_patches.len() < patches.len(),
+            "min_positive_fraction=1.0 should filter out partial edge patches ({} vs {})",
+            strict_patches.len(),
+            patches.len()
+        );
+
         // Degenerate point bbox projection helper handles zero-area bboxes without error.
         let utm = CrsModel::from_epsg(32610).unwrap();
         let pt_wgs = bbox_to_wgs84(&utm, [500_000.0, 4_200_000.0, 500_000.0, 4_200_000.0]).unwrap();
