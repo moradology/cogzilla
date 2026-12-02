@@ -130,6 +130,16 @@ pub(crate) fn local_path_from_uri(uri: &str) -> Result<&str, ZarrError> {
     }
 }
 
+/// Suffix slice returned by [`ZarrStore::get_shard_index_tail`], covering `[start..total_size)`
+/// where the last `index_bytes` hold the encoded shard index and any leading bytes are
+/// speculatively fetched shard payload bytes.
+#[derive(Debug, Clone)]
+pub struct ShardIndexTail {
+    pub raw: Vec<u8>,
+    pub start: u64,
+    pub total_size: u64,
+}
+
 /// Minimal async key-value store abstraction for Zarr metadata and chunk reads.
 ///
 /// `cogzilla-zarr` does not own HTTP/S3/GCS/Azure transport; callers can pass an implementation
@@ -186,6 +196,31 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
                 return Ok(None);
             };
             Ok(Some((raw, total_size)))
+        })
+    }
+
+    /// Fetch the trailing shard index (`index_bytes`) and optionally a bounded speculative tail of
+    /// payload bytes in a single round-trip when `demanded_chunks` / `total_inner_chunks` /
+    /// `uncompressed_shard_bytes` warrants it. Default delegates to [`Self::get_suffix_with_size`]
+    /// for the exact `index_bytes`.
+    fn get_shard_index_tail<'a>(
+        &'a self,
+        key: &'a str,
+        index_bytes: u64,
+        _demanded_chunks: usize,
+        _total_inner_chunks: usize,
+        _uncompressed_shard_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<ShardIndexTail>, ZarrError>> {
+        Box::pin(async move {
+            let Some((raw, total_size)) = self.get_suffix_with_size(key, index_bytes).await? else {
+                return Ok(None);
+            };
+            let start = total_size.saturating_sub(raw.len() as u64);
+            Ok(Some(ShardIndexTail {
+                raw,
+                start,
+                total_size,
+            }))
         })
     }
 

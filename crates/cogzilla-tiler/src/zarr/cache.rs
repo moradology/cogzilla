@@ -544,11 +544,87 @@ impl EvictTarget for ZarrHierarchyCache {
     }
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+const RANGE_FLIGHT_STRIPES: usize = 64;
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) type RangeFlightOutcome = Result<Option<Bytes>, Arc<cogzilla_io::IoError>>;
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct RangeFlight {
+    tx: tokio::sync::watch::Sender<Option<RangeFlightOutcome>>,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+type RangeFlightStripe = std::sync::Mutex<std::collections::HashMap<Arc<str>, Arc<RangeFlight>>>;
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) struct OwnedRangeFlight<'a> {
+    stripe: &'a RangeFlightStripe,
+    key: Arc<str>,
+    flight: Arc<RangeFlight>,
+    cache: &'a ZarrRemoteChunkCache,
+    finished: bool,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl OwnedRangeFlight<'_> {
+    fn remove_from_stripe(&self) {
+        let mut guard = self
+            .stripe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cur) = guard.get(&self.key)
+            && Arc::ptr_eq(cur, &self.flight)
+        {
+            guard.remove(&self.key);
+        }
+    }
+
+    pub(crate) fn finish_ok(mut self, compact: Bytes) {
+        self.cache.put(Arc::clone(&self.key), compact.clone());
+        self.remove_from_stripe();
+        let _ = self.flight.tx.send(Some(Ok(Some(compact))));
+        self.finished = true;
+    }
+
+    pub(crate) fn finish_missing(mut self) {
+        self.remove_from_stripe();
+        let _ = self.flight.tx.send(Some(Ok(None)));
+        self.finished = true;
+    }
+
+    pub(crate) fn finish_err(mut self, err: Arc<cogzilla_io::IoError>) {
+        self.remove_from_stripe();
+        let _ = self.flight.tx.send(Some(Err(err)));
+        self.finished = true;
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl Drop for OwnedRangeFlight<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.remove_from_stripe();
+        }
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) enum RangeClaim<'a> {
+    Hit(Bytes),
+    Owner(OwnedRangeFlight<'a>),
+    Follower(tokio::sync::watch::Receiver<Option<RangeFlightOutcome>>),
+}
+
 /// Bounded LRU remote Zarr chunk & shard-range cache backed by [`SingleflightLruCache`] with
-/// per-key singleflight deduplication and a bounded LRU `size_cache` (up to 8,192 entries).
+/// per-key singleflight deduplication, per-object striped batch singleflight (`claim_many`),
+/// and a bounded LRU `size_cache` (up to 8,192 entries).
 pub struct ZarrRemoteChunkCache {
     inner: SingleflightLruCache<Bytes>,
     size_cache: SingleflightLruCache<Option<u64>>,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    range_flights: Box<[RangeFlightStripe]>,
 }
 
 impl std::fmt::Debug for ZarrRemoteChunkCache {
@@ -570,7 +646,49 @@ impl ZarrRemoteChunkCache {
         Self {
             inner: SingleflightLruCache::with_max_entry_bytes(max_bytes, 16 * 1024 * 1024),
             size_cache: SingleflightLruCache::new(max_size_entries.max(1)),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            range_flights: (0..RANGE_FLIGHT_STRIPES)
+                .map(|_| std::sync::Mutex::new(std::collections::HashMap::new()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
         }
+    }
+
+    /// Atomically classify a batch of byte-range cache keys belonging to `uri` as cache hits,
+    /// followers of an in-flight batch, or newly owned misses under a single short per-object
+    /// striped lock. This preserves batch coalescing across concurrent overlapping viewports
+    /// without fragmenting identical multi-range misses across leaders.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) fn claim_many(&self, uri: &str, keys: &[Arc<str>]) -> Vec<RangeClaim<'_>> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        uri.hash(&mut hasher);
+        let stripe_idx = (hasher.finish() as usize) % self.range_flights.len();
+        let stripe = &self.range_flights[stripe_idx];
+
+        let mut guard = stripe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut claims = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(hit) = self.inner.get(key) {
+                claims.push(RangeClaim::Hit(hit));
+            } else if let Some(existing) = guard.get(key) {
+                claims.push(RangeClaim::Follower(existing.tx.subscribe()));
+            } else {
+                let (tx, _rx) = tokio::sync::watch::channel(None);
+                let flight = Arc::new(RangeFlight { tx });
+                guard.insert(Arc::clone(key), Arc::clone(&flight));
+                claims.push(RangeClaim::Owner(OwnedRangeFlight {
+                    stripe,
+                    key: Arc::clone(key),
+                    flight,
+                    cache: self,
+                    finished: false,
+                }));
+            }
+        }
+        claims
     }
 
     pub fn get(&self, uri: &str) -> Option<Bytes> {
@@ -604,6 +722,10 @@ impl ZarrRemoteChunkCache {
         self.size_cache.put(Arc::from(uri), sz, 1);
     }
 
+    pub fn cached_size(&self, uri: &str) -> Option<u64> {
+        self.size_cache.get(uri).flatten()
+    }
+
     pub fn put(&self, uri: Arc<str>, bytes: Bytes) {
         let len = bytes.len() as u64;
         self.inner.put(uri, bytes, len);
@@ -628,11 +750,86 @@ impl ZarrRemoteChunkCache {
     }
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) type TailFlightOutcome = Result<Option<(Bytes, u64, u64)>, Arc<cogzilla_io::IoError>>;
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct TailFlight {
+    tx: tokio::sync::watch::Sender<Option<TailFlightOutcome>>,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+type TailFlightStripe = std::sync::Mutex<std::collections::HashMap<Arc<str>, Arc<TailFlight>>>;
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) struct OwnedTailFlight<'a> {
+    stripe: &'a TailFlightStripe,
+    key: Arc<str>,
+    flight: Arc<TailFlight>,
+    finished: bool,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl OwnedTailFlight<'_> {
+    fn remove_from_stripe(&self) {
+        let mut guard = self
+            .stripe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cur) = guard.get(&self.key)
+            && Arc::ptr_eq(cur, &self.flight)
+        {
+            guard.remove(&self.key);
+        }
+    }
+
+    pub(crate) fn finish(mut self, outcome: TailFlightOutcome) {
+        self.remove_from_stripe();
+        let _ = self.flight.tx.send(Some(outcome));
+        self.finished = true;
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl Drop for OwnedTailFlight<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.remove_from_stripe();
+        }
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) enum TailClaim<'a> {
+    Owner(OwnedTailFlight<'a>),
+    Follower(tokio::sync::watch::Receiver<Option<TailFlightOutcome>>),
+}
+
+/// Nonblocking reservation against the process/context-wide speculative suffix byte budget.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) struct SpeculativeCreditGuard<'a> {
+    counter: &'a AtomicU64,
+    bytes: u64,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl Drop for SpeculativeCreditGuard<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.counter.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Dedicated bounded LRU cache for Zarr v3 `sharding_indexed` footer bytes + shard sizes,
 /// separated from [`ZarrRemoteChunkCache`] so large inner-chunk reads can never evict tiny
 /// shard indexes.
 pub struct ZarrShardIndexCache {
     inner: SingleflightLruCache<(Bytes, u64)>,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    tail_flights: Box<[TailFlightStripe]>,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    speculative_inflight_bytes: AtomicU64,
 }
 
 impl std::fmt::Debug for ZarrShardIndexCache {
@@ -648,6 +845,77 @@ impl ZarrShardIndexCache {
     pub fn new(max_bytes: u64) -> Self {
         Self {
             inner: SingleflightLruCache::new(max_bytes),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            tail_flights: (0..RANGE_FLIGHT_STRIPES)
+                .map(|_| std::sync::Mutex::new(std::collections::HashMap::new()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            speculative_inflight_bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// Canonical singleflight claim per shard URI (independent of speculative probe width), so
+    /// concurrent tiles requesting the same cold shard share one suffix GET and its transient
+    /// tail buffer before waking.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) fn claim_tail_flight(&self, canonical_key: &Arc<str>) -> TailClaim<'_> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        canonical_key.hash(&mut hasher);
+        let stripe_idx = (hasher.finish() as usize) % self.tail_flights.len();
+        let stripe = &self.tail_flights[stripe_idx];
+        let mut guard = stripe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.get(canonical_key) {
+            TailClaim::Follower(existing.tx.subscribe())
+        } else {
+            let (tx, _rx) = tokio::sync::watch::channel(None);
+            let flight = Arc::new(TailFlight { tx });
+            guard.insert(Arc::clone(canonical_key), Arc::clone(&flight));
+            TailClaim::Owner(OwnedTailFlight {
+                stripe,
+                key: Arc::clone(canonical_key),
+                flight,
+                finished: false,
+            })
+        }
+    }
+
+    /// Nonblocking speculative-byte credit reservation (returns `None` when `budget` is full).
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) fn try_reserve_speculative(
+        &self,
+        extra_bytes: u64,
+        budget: u64,
+    ) -> Option<SpeculativeCreditGuard<'_>> {
+        if extra_bytes == 0 {
+            return Some(SpeculativeCreditGuard {
+                counter: &self.speculative_inflight_bytes,
+                bytes: 0,
+            });
+        }
+        let mut cur = self.speculative_inflight_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.checked_add(extra_bytes)?;
+            if next > budget {
+                return None;
+            }
+            match self.speculative_inflight_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(SpeculativeCreditGuard {
+                        counter: &self.speculative_inflight_bytes,
+                        bytes: extra_bytes,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
         }
     }
 

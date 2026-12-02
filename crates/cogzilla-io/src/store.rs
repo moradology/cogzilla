@@ -4924,7 +4924,19 @@ impl CogStore {
         uri: &str,
         ranges: &[(u64, u64)],
     ) -> Result<Vec<bytes::Bytes>, IoError> {
-        self.fetch_uri_ranges_with(uri, ranges, |&r| r).await
+        self.fetch_uri_ranges_with(uri, ranges, None, |&r| r).await
+    }
+
+    /// Like [`Self::fetch_uri_ranges`], but allows overriding `gap_threshold` (e.g. `Some(0)` for
+    /// strictly adjacent range merging without bridging unrequested gap bytes).
+    pub async fn fetch_uri_ranges_with_gap(
+        &self,
+        uri: &str,
+        ranges: &[(u64, u64)],
+        gap_threshold_override: Option<u64>,
+    ) -> Result<Vec<bytes::Bytes>, IoError> {
+        self.fetch_uri_ranges_with(uri, ranges, gap_threshold_override, |&r| r)
+            .await
     }
 
     /// Fetch multiple typed [`crate::ByteRange`]s from `uri` in caller order, coalescing
@@ -4937,7 +4949,7 @@ impl CogStore {
         uri: &str,
         ranges: &[crate::ByteRange],
     ) -> Result<Vec<bytes::Bytes>, IoError> {
-        self.fetch_uri_ranges_with(uri, ranges, |r| r.to_offset_len())
+        self.fetch_uri_ranges_with(uri, ranges, None, |r| r.to_offset_len())
             .await
     }
 
@@ -4945,6 +4957,7 @@ impl CogStore {
         &self,
         uri: &str,
         ranges: &[T],
+        gap_threshold_override: Option<u64>,
         to_offset_len: fn(&T) -> (u64, u64),
     ) -> Result<Vec<bytes::Bytes>, IoError> {
         use crate::backend::{TileByteReq, coalesce_ranges};
@@ -4956,7 +4969,10 @@ impl CogStore {
 
         let source = self.open_source_unchecked(uri)?;
 
-        if ranges.len() == 1 && self.range_coalescer.is_enabled() {
+        if ranges.len() == 1
+            && self.range_coalescer.is_enabled()
+            && gap_threshold_override.is_none()
+        {
             let (offset, len) = to_offset_len(&ranges[0]);
             if len == 0 {
                 return Ok(vec![bytes::Bytes::new()]);
@@ -5005,9 +5021,10 @@ impl CogStore {
             }
         }
 
+        let gap = gap_threshold_override.unwrap_or_else(|| self.range_coalescer.gap_threshold());
         let spans = coalesce_ranges(
             reqs,
-            self.range_coalescer.gap_threshold(),
+            gap,
             self.range_coalescer.max_span_bytes(),
         );
         let mut out = vec![bytes::Bytes::new(); ranges.len()];

@@ -16,6 +16,7 @@ use crate::codecs::max_decoded_bytes_per_sample;
 use crate::decode_pool::{DecodeWork, decode_parallel};
 use crate::sharding::{
     ShardIndexCache, ShardingConfig, decode_sharded_inner_chunk, fetch_sharded_inner_chunk_raw,
+    fetch_sharded_raw_batch,
 };
 use crate::temporal::{
     TemporalOp, TemporalParams, TemporalSlice, TileTemporalAccumulator, compute_stats_f64,
@@ -1521,31 +1522,26 @@ where
             }
         }
         if !misses.is_empty() {
-            let fetched: Vec<_> = stream::iter(misses)
-                .map(|(slot, tx, ty, cache_key, chunk_coords)| {
-                    let scfg = Arc::clone(scfg);
-                    let index_cache = Arc::clone(&index_cache);
-                    async move {
-                        fetch_sharded_inner_chunk_raw(
-                            store,
-                            prefix,
-                            meta,
-                            &scfg,
-                            &index_cache,
-                            &chunk_coords,
-                        )
-                        .await
-                        .transpose()
-                        .map(|result| result.map(|(raw, key)| (slot, tx, ty, cache_key, key, raw)))
-                    }
+            let inner_indices: Vec<Vec<u64>> =
+                misses.iter().map(|(_, _, _, _, c)| c.clone()).collect();
+            let raw_slots = fetch_sharded_raw_batch(
+                store,
+                prefix,
+                meta,
+                scfg,
+                &index_cache,
+                &inner_indices,
+                concurrency,
+            )
+            .await?;
+            let fetched: Vec<_> = misses
+                .into_iter()
+                .zip(raw_slots)
+                .filter_map(|((slot, tx, ty, cache_key, _), raw_opt)| {
+                    raw_opt.map(|(raw, key)| (slot, tx, ty, cache_key, key, raw))
                 })
-                .buffer_unordered(concurrency)
-                .filter_map(std::future::ready)
-                .collect()
-                .await;
+                .collect();
 
-            // Short-circuit on any fetch error before spending CPU decoding the rest of the window.
-            let fetched: Vec<_> = fetched.into_iter().collect::<Result<Vec<_>, _>>()?;
             let work = DecodeWork::new(&scfg.inner_codecs, fetched.len(), decoded_chunk_bytes);
             let results = decode_parallel(fetched, work, |(slot, tx, ty, cache_key, key, raw)| {
                 let decoded_vec = decode_sharded_inner_chunk(meta, scfg, &raw, &key)?;
@@ -2075,30 +2071,51 @@ pub async fn read_timeseries_tz_slab(
     let concurrency = max_concurrency.max(1);
     let sharding = plan.sharding.as_deref();
     let mut chunks = vec![None; spatial_coords.len()];
-    let fetched: Vec<_> = stream::iter(spatial_coords.iter().copied().enumerate())
-        .map(|(slot, (tx, ty))| {
-            let idx = plan.chunk_coords_for(tz, tx, ty);
-            async move {
-                fetch_nd_chunk_raw(
-                    store,
-                    prefix,
-                    meta,
-                    sharding,
-                    index_cache,
-                    &idx,
-                    plan.has_fill,
-                )
-                .await
-                .transpose()
-                .map(|result| result.map(|(raw, key)| (slot, raw, key)))
-            }
-        })
-        .buffered(concurrency)
-        .filter_map(std::future::ready)
-        .collect()
-        .await;
-
-    let fetched: Vec<_> = fetched.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let fetched: Vec<(usize, Vec<u8>, String)> = if let Some(scfg) = sharding {
+        let inner_indices: Vec<Vec<u64>> = spatial_coords
+            .iter()
+            .map(|&(tx, ty)| plan.chunk_coords_for(tz, tx, ty))
+            .collect();
+        let raw_slots = fetch_sharded_raw_batch(
+            store,
+            prefix,
+            meta,
+            scfg,
+            index_cache,
+            &inner_indices,
+            concurrency,
+        )
+        .await?;
+        raw_slots
+            .into_iter()
+            .enumerate()
+            .filter_map(|(slot, opt)| opt.map(|(raw, key)| (slot, raw, key)))
+            .collect()
+    } else {
+        let fetched: Vec<_> = stream::iter(spatial_coords.iter().copied().enumerate())
+            .map(|(slot, (tx, ty))| {
+                let idx = plan.chunk_coords_for(tz, tx, ty);
+                async move {
+                    fetch_nd_chunk_raw(
+                        store,
+                        prefix,
+                        meta,
+                        sharding,
+                        index_cache,
+                        &idx,
+                        plan.has_fill,
+                    )
+                    .await
+                    .transpose()
+                    .map(|result| result.map(|(raw, key)| (slot, raw, key)))
+                }
+            })
+            .buffered(concurrency)
+            .filter_map(std::future::ready)
+            .collect()
+            .await;
+        fetched.into_iter().collect::<Result<Vec<_>, _>>()?
+    };
     let codecs = sharding.map_or(&meta.codecs, |scfg| &scfg.inner_codecs);
     let work = DecodeWork::new(codecs, fetched.len(), plan.chunk_bytes);
     let results = decode_parallel(fetched, work, |(slot, raw, key)| {
