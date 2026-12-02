@@ -249,6 +249,10 @@ async fn handle_cog_wms_inner(
                 geotiff_stage_options(pq, fmt, ct, false),
             );
             *geo_meta = Some((bbox, Some(dst_epsg), is_crs84));
+            // "the Content-type header of the response shall be exactly the MIME type given in
+            // the valid request" (WMS 1.3.0 §6.10, WMS 1.1.1 §6.6): the GeoTIFF the other routes
+            // label `image/tiff; application=geotiff` is the `image/tiff` this one advertises.
+            let ct = if ct.starts_with("image/tiff") { "image/tiff" } else { ct };
             Ok(WmsOutcome::Payload(data, ct))
         }
         // GetFeatureInfo is optional and not offered; WMS 1.3.0 Table E.1 has a code for that,

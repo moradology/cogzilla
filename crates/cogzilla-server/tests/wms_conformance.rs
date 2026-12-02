@@ -324,3 +324,26 @@ async fn mandatory_parameters_are_mandatory() {
     let capabilities = wms(&engine, &url, "service=WMS&request=GetCapabilities").await;
     assert_eq!(capabilities.status, StatusCode::OK, "{}", text(&capabilities));
 }
+
+// WMS 1.3.0 §6.10: "The return value of a valid Service request shall correspond to the type
+// requested in the FORMAT parameter. In an HTTP environment, the Content-type header of the
+// response shall be exactly the MIME type given in the valid request." WMS 1.1.1 §6.6 says the
+// same. §7.3.3.7: "Supported values for a GetMap request on a WMS server are listed in one or
+// more <Request><GetMap><Format> elements of its service metadata."
+#[tokio::test]
+async fn getmap_content_type_is_exactly_the_requested_format() {
+    let (_temp, url) = fixture();
+    let engine = test_engine();
+    for (version, crs) in [("1.3.0", "CRS=CRS:84"), ("1.1.1", "SRS=EPSG:4326")] {
+        let document = text(&wms(&engine, &url, &format!("SERVICE=WMS&REQUEST=GetCapabilities&VERSION={version}")).await);
+        let listed = document.split("<GetMap>").nth(1).unwrap().split("</GetMap>").next().unwrap();
+        let formats: Vec<&str> = listed.split("<Format>").skip(1).map(|f| f.split("</Format>").next().unwrap()).collect();
+        assert_eq!(formats, ["image/png", "image/jpeg", "image/webp", "image/tiff"], "{version}");
+        for format in formats {
+            let query = format!("REQUEST=GetMap&VERSION={version}&LAYERS=cog&STYLES=&{crs}&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT={format}");
+            let response = wms(&engine, &url, &query).await;
+            assert_eq!(response.status, StatusCode::OK, "{version} {format}: {}", text(&response));
+            assert_eq!(response.content_type(), Some(format), "{version} {format}");
+        }
+    }
+}
