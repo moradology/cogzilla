@@ -450,6 +450,11 @@ pub fn multi_epoch_slot_epochs<S: ByteStore>(
     out
 }
 
+/// Finalized multi-epoch expression assets, optional expanded slot bands, rewritten expression,
+/// and per-slot descriptions.
+pub type FinalizedMultiEpochExpr<S> =
+    (Vec<StacRasterAsset<S>>, Option<Vec<u16>>, Option<String>, Vec<String>);
+
 /// Finalize slot expansion and exact `b1..bN` expression rewriting once all multi-epoch
 /// assets have been opened and their actual band counts are known.
 pub fn finalize_multi_epoch_expr<S: ByteStore>(
@@ -458,7 +463,7 @@ pub fn finalize_multi_epoch_expr<S: ByteStore>(
     assets: Vec<StacRasterAsset<S>>,
     expr_raw: Option<&str>,
     asset_as_band: bool,
-) -> Result<(Vec<StacRasterAsset<S>>, Option<Vec<u16>>, Option<String>, Vec<String>), TilerError> {
+) -> Result<FinalizedMultiEpochExpr<S>, TilerError> {
     if assets.len() != plan.selections.len() {
         return Err(TilerError::BadRequest("multi-epoch asset count mismatch".into()));
     }

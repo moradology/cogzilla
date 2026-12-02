@@ -556,12 +556,14 @@ pub fn parse_respelled_headers(bbox: &str, crs: &str) -> Option<([f64; 4], u16)>
     }
 }
 
+/// Parsed item asset band selections: `(asset_bidx_by_name, top_level_bidx)`.
+pub type ItemAssetOptions = (Vec<(String, Vec<u16>)>, Vec<u16>);
+
 /// Parse per-asset `|bidx=` / `|expression=` options for `/collections/{c}/items/{i}/...`.
-#[allow(clippy::type_complexity)]
 pub fn check_item_asset_options(
     rest: &[&str],
     pairs: &[(String, String)],
-) -> Result<Option<(Vec<(String, Vec<u16>)>, Vec<u16>)>, super::query_params::ParamError> {
+) -> Result<Option<ItemAssetOptions>, super::query_params::ParamError> {
     use super::query_params::{ParamError, parse_assets_only_raw};
     if item_preview_route(rest) || matches!(rest, ["statistics"]) {
         return Ok(None);

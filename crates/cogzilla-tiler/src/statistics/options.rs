@@ -32,11 +32,15 @@ pub struct StatsInputs<'a> {
     pub band_math_type: Option<SampleType>,
 }
 
+/// Compiled expression parts and optional histogram dtype for statistics evaluation.
+pub type CompiledStatsParts =
+    (Vec<(String, ExprProgram)>, Option<cogzilla_zonal::histogram::HistDtype>);
+
 pub fn compile_stats_parts(
     q: &StatsInputs<'_>,
     parts: Vec<(String, String)>,
     read: Option<SampleType>,
-) -> Result<(Vec<(String, ExprProgram)>, Option<cogzilla_zonal::histogram::HistDtype>), TilerError> {
+) -> Result<CompiledStatsParts, TilerError> {
     if parts.len() > 16 {
         return Err(TilerError::BadRequest(
             "expression exceeds max 16 semicolon-separated outputs".into(),

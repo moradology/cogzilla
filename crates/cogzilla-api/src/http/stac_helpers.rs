@@ -1,7 +1,7 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::stac::tile_helpers`].
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::kernel::{ColorFormula, CustomColormap, ExprProgram, OutputFormat, ResampleMode};
+use cogzilla_tiler::deps::kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_tiler::RenderStyle;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::format::{StacAssetLike, item_stack_names};
@@ -73,14 +73,16 @@ pub(super) fn expand_stac_asset_bidx<A: StacAssetLike>(
     Ok((expanded_cogs, Some(slot_bands)))
 }
 
-#[allow(clippy::type_complexity)]
+pub(super) type StacStatsBandMathResult<A> =
+    (Vec<A>, Option<Vec<u16>>, Option<cogzilla_tiler::statistics::options::CompiledStatsParts>);
+
 pub(super) fn stac_stats_band_math<A: StacAssetLike>(
     pq: &ParsedQuery,
     names: &[String],
     cogs: Vec<A>,
     rewritten_expr: Option<String>,
     on_stac: bool,
-) -> Result<(Vec<A>, Option<Vec<u16>>, Option<(Vec<(String, ExprProgram)>, Option<cogzilla_tiler::deps::zonal::histogram::HistDtype>)>), EngineError> {
+) -> Result<StacStatsBandMathResult<A>, EngineError> {
     let options = stac_entry_options(pq, names);
     if rewritten_expr.is_none() && options.iter().all(|(own, _)| own.is_none()) {
         return Ok((cogs, None, None));
@@ -163,7 +165,9 @@ pub(super) fn stac_asset_selected_bands<'a>(pq: &'a ParsedQuery, asset_name: &st
     pq.asset_bidx.iter().find(|(n, _)| n == asset_name).map(|(_, bands)| bands.as_slice())
 }
 
-pub(super) fn parse_dims_and_ext<'a>(dims_ext_opt: Option<&'a str>, fallback_ext: Option<&'a str>) -> Result<(Option<(u32, u32)>, Option<&'a str>), EngineError> {
+pub(super) type ParsedDimsAndExt<'a> = (Option<(u32, u32)>, Option<&'a str>);
+
+pub(super) fn parse_dims_and_ext<'a>(dims_ext_opt: Option<&'a str>, fallback_ext: Option<&'a str>) -> Result<ParsedDimsAndExt<'a>, EngineError> {
     match dims_ext_opt {
         Some(de) => { let (w, h, e) = parse_wxh_ext(de).map_err(|err| EngineError::BadRequest(err.to_string()))?; Ok((Some((w, h)), e)) }
         None => Ok((None, fallback_ext)),

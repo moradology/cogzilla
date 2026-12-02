@@ -109,6 +109,9 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
     }
 }
 
+type CachedRowGroupEntries = Arc<Vec<Option<ChunkLocation>>>;
+type RowGroupCache = BoundedCache<(String, usize), CachedRowGroupEntries>;
+
 /// Virtual Zarr v2 store backed by Kerchunk Parquet partition files (`refs.<N>.parq`).
 pub struct ParquetRefStore<S> {
     inner: S,
@@ -119,7 +122,7 @@ pub struct ParquetRefStore<S> {
     /// Sorted descending by variable prefix length so nested paths match longest prefix first.
     vars: Vec<(String, VarGrid)>,
     footers: Mutex<BoundedCache<String, CachedFooterEntry>>,
-    row_groups: Mutex<BoundedCache<(String, usize), Arc<Vec<Option<ChunkLocation>>>>>,
+    row_groups: Mutex<RowGroupCache>,
     key_validator: Option<Arc<dyn ParquetKeyValidator>>,
     generation: AtomicU64,
 }

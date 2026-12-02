@@ -56,11 +56,15 @@ struct PendingBatch {
     gap_stash: Option<GapStashTarget>,
 }
 
+type PendingBatchSlot = Arc<Mutex<Option<PendingBatch>>>;
+type PendingBatchMap = DashMap<u64, PendingBatchSlot, ahash::RandomState>;
+type RangeResultSender = oneshot::Sender<Result<Bytes, Arc<IoError>>>;
+
 pub struct RemoteRangeCoalescer {
     window: Duration,
     gap_threshold: u64,
     max_span_bytes: u64,
-    pending: Arc<DashMap<u64, Arc<Mutex<Option<PendingBatch>>>, ahash::RandomState>>,
+    pending: Arc<PendingBatchMap>,
 }
 
 impl std::fmt::Debug for RemoteRangeCoalescer {
@@ -239,14 +243,14 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
             len: item.len,
         })
         .collect();
-    let mut senders: Vec<Option<oneshot::Sender<Result<Bytes, Arc<IoError>>>>> =
+    let mut senders: Vec<Option<RangeResultSender>> =
         items.into_iter().map(|it| Some(it.tx)).collect();
 
     let spans = coalesce_ranges(reqs, gap_threshold, max_span_bytes);
 
     let deliver_span = |span: crate::backend::CoalescedSpan,
                         res: Result<Bytes, IoError>,
-                        senders: &mut [Option<oneshot::Sender<Result<Bytes, Arc<IoError>>>>],
+                        senders: &mut [Option<RangeResultSender>],
                         gap_stash: Option<&GapStashTarget>| {
         match res {
             Ok(data) => {

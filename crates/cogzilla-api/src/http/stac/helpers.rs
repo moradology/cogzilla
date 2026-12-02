@@ -150,9 +150,12 @@ pub(super) fn asset_info_json(
     Ok(info)
 }
 
+pub(super) type PreResolvedStacEpochAssets<'a> =
+    (&'a [StacRasterAsset], &'a [usize], &'a [usize], EpochFootprintMode);
+
 pub(super) async fn compute_epochs_wgs84_bounds(
     engine: &TileEngine, items: &[Arc<StacItem>],
-    pre_resolved: Option<(&[StacRasterAsset], &[usize], &[usize], EpochFootprintMode)>, pq: &ParsedQuery,
+    pre_resolved: Option<PreResolvedStacEpochAssets<'_>>, pq: &ParsedQuery,
 ) -> Result<[f64; 4], EngineError> {
     let ortho = pq.ortho_options();
     let specs: Vec<crate::stac::AssetSpec> = pq.asset_entries.iter().map(|e| crate::stac::AssetSpec {

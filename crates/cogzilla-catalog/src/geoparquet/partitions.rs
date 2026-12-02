@@ -213,13 +213,13 @@ pub(super) async fn open_parquet_partition<S: ByteStore>(
     }))
 }
 
-pub(super) fn parse_hive_partition_metadata(
-    rel_path: &str,
-) -> (
+pub(super) type HivePartitionMetadata = (
     Option<(i128, i128)>,
     Option<Vec<String>>,
     HashMap<String, ColumnStatSummary>,
-) {
+);
+
+pub(super) fn parse_hive_partition_metadata(rel_path: &str) -> HivePartitionMetadata {
     let mut year: Option<i64> = None;
     let mut month: Option<i64> = None;
     let mut day: Option<i64> = None;
@@ -410,19 +410,18 @@ fn parse_min_max_pair(
     })
 }
 
+pub(super) type ParsedJsonManifest = (
+    CatalogSourceKind,
+    Vec<PartitionSource>,
+    Option<[f64; 4]>,
+    Vec<String>,
+);
+
 pub(super) fn parse_json_manifest(
     manifest_uri: &str,
     is_remote: bool,
     val: &Value,
-) -> Result<
-    (
-        CatalogSourceKind,
-        Vec<PartitionSource>,
-        Option<[f64; 4]>,
-        Vec<String>,
-    ),
-    CatalogError,
-> {
+) -> Result<ParsedJsonManifest, CatalogError> {
     let arr = val
         .get("partitions")
         .and_then(Value::as_array)

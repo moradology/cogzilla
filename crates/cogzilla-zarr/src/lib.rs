@@ -1216,13 +1216,12 @@ enum V2CodecKind {
     ByteToByte,
 }
 
+type ParsedV2Codecs = (Vec<CodecSpec>, Option<usize>, Option<UnreadableArray>);
+
 /// The v2 `filters` then `compressor` as one chain, the index at which the `bytes` codec belongs
 /// (`None` when an array-to-bytes codec is already there), and the first reason the chain cannot
 /// be converted, if any. With a reason, the chain is still returned in full for listing.
-#[allow(clippy::type_complexity)]
-fn parse_v2_codecs(
-    v: &Value,
-) -> Result<(Vec<CodecSpec>, Option<usize>, Option<UnreadableArray>), ZarrError> {
+fn parse_v2_codecs(v: &Value) -> Result<ParsedV2Codecs, ZarrError> {
     let filters = match v.get("filters") {
         None | Some(Value::Null) => &[][..],
         Some(Value::Array(filters)) => filters.as_slice(),

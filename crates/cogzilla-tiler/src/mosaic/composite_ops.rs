@@ -1085,13 +1085,15 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     Ok((Value::Object(out), used_assets))
 }
 
+type ResolvedMosaicStatsBands = (Vec<u16>, Vec<String>, Option<RenderStyle>);
+
 fn resolve_mosaic_stats_bands(
     cogs: &[Arc<OpenedCog>],
     data_bands: u16,
     sample_type: SampleType,
     opts: &MosaicStatsOpts<'_>,
     build_expr_bands: &impl Fn(u16, SampleType) -> Result<RenderStyle, TilerError>,
-) -> Result<(Vec<u16>, Vec<String>, Option<RenderStyle>), TilerError> {
+) -> Result<ResolvedMosaicStatsBands, TilerError> {
     if opts.expr_raw.is_some() {
         let req = build_expr_bands(data_bands, sample_type)?;
         let out_count = req.output_bands();

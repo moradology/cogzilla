@@ -36,11 +36,12 @@ pub(in crate::http) fn point_asset_math_reads(pq: &mut ParsedQuery, raw_query: &
 
 const POINT_ITEMS_IN_FLIGHT: usize = 8;
 
-#[allow(clippy::type_complexity)]
+pub(super) type PointJob = (String, Vec<(AssetSpec, String)>);
+
 pub(super) fn collect_point_jobs(
     items: &[MosaicItem],
     specs: &[AssetSpec],
-) -> Result<Vec<(String, Vec<(AssetSpec, String)>)>, Resp> {
+) -> Result<Vec<PointJob>, Resp> {
     let names: Vec<String> = specs.iter().map(|spec| spec.name.clone()).collect();
     let named = collect_named_scenes(items, &names, MAX_SCENES_PER_POINT)?;
     Ok(named

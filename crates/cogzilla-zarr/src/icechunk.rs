@@ -1679,6 +1679,9 @@ pub mod tests {
         wrap_icechunk_binary(FILE_TYPE_MANIFEST, true, &fb.finish(root))
     }
 
+    /// Manifest reference entry for [`TestArraySpec`]: `(manifest_id, chunk_index_ranges)`.
+    pub type TestManifestRef = ([u8; 12], Vec<(u32, u32)>);
+
     #[derive(Debug)]
     pub struct TestArraySpec {
         pub node_id: [u8; 8],
@@ -1686,7 +1689,7 @@ pub mod tests {
         pub zarr_json: Vec<u8>,
         pub shape: Vec<(u64, u32)>,
         pub dim_names: Vec<String>,
-        pub manifests: Vec<([u8; 12], Vec<(u32, u32)>)>,
+        pub manifests: Vec<TestManifestRef>,
     }
 
     pub fn build_test_snapshot(

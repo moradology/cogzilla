@@ -40,19 +40,21 @@ pub(super) fn parse_points_body(body_bytes: &[u8]) -> Result<(Vec<[f64; 2]>, Opt
     tiler_analytics::parse_points_body(body_bytes, crate::config::Config::global().max_batch_points)
 }
 
-fn parse_normalized_points(pq: &ParsedQuery, body_bytes: &[u8]) -> Result<(Vec<[f64; 2]>, Vec<(f64, f64)>), EngineError> {
+type NormalizedPoints = (Vec<[f64; 2]>, Vec<(f64, f64)>);
+type NormalizedProfile = (ProfileParams, Vec<Vec<(f64, f64)>>, bool);
+
+fn parse_normalized_points(pq: &ParsedQuery, body_bytes: &[u8]) -> Result<NormalizedPoints, EngineError> {
     let (raw_coords, body_crs) = parse_points_body(body_bytes)?;
     let eff_crs = pq.coord_crs.as_ref().or(body_crs.as_ref());
     let lonlat_pts = normalize_batch_coords(&raw_coords, eff_crs, crate::config::Config::global().max_batch_points)?;
     Ok((raw_coords, lonlat_pts))
 }
 
-#[allow(clippy::type_complexity)]
 fn parse_normalized_profile(
     pq: &ParsedQuery,
     raw_query: &str,
     body_bytes: &[u8],
-) -> Result<(ProfileParams, Vec<Vec<(f64, f64)>>, bool), EngineError> {
+) -> Result<NormalizedProfile, EngineError> {
     let resample_explicit = pq.keys.iter().any(|k| matches!(k.as_str(), "resample" | "resampling"));
     let params = parse_profile_params(raw_query, pq.resample, resample_explicit)?;
     let (raw_parts, is_multi, body_crs) = parse_profile_body(body_bytes)?;

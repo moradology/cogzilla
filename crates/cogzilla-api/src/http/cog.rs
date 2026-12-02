@@ -64,11 +64,13 @@ fn cog_bounds(engine: &TileEngine, cog: &Arc<cogzilla_tiler::deps::io::OpenedCog
     Ok(cog_reader(engine, cog).info_with_ortho(ortho)?.bounds_wgs84)
 }
 
+type NativeCrsAndBounds = (cogzilla_tiler::deps::proj::CrsModel, Option<u16>, [f64; 4]);
+
 fn cog_native_crs_and_bounds_opt(
     engine: &TileEngine,
     cog: &cogzilla_tiler::deps::io::OpenedCog,
     ortho: &cogzilla_tiler::OrthoOptions,
-) -> Result<Option<(cogzilla_tiler::deps::proj::CrsModel, Option<u16>, [f64; 4])>, EngineError> {
+) -> Result<Option<NativeCrsAndBounds>, EngineError> {
     if cog.index.full_res().gcp_poly.is_some() {
         return Ok(None);
     }
@@ -384,9 +386,11 @@ async fn handle_cog_tile(
     resp
 }
 
+type ParsedTileXyz<'a> = ((u8, u32), (u32, Option<u32>, Option<&'a str>));
+
 async fn render_cog_raster_tile(
     engine: &Arc<TileEngine>, mut pq: ParsedQuery, tms: &str,
-    parsed_xyz: Option<((u8, u32), (u32, Option<u32>, Option<&str>))>,
+    parsed_xyz: Option<ParsedTileXyz<'_>>,
     cog_has_typed_retype: bool,
 ) -> Result<(Bytes, &'static str, Option<String>), EngineError> {
     let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;

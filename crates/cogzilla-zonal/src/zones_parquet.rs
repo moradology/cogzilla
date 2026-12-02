@@ -1615,8 +1615,8 @@ pub mod test_parquet_builder {
         cfg: &GeoParquetBuildConfig<'_>,
     ) -> (Vec<u8>, Vec<(u64, u64)>) {
         let mut file = Vec::from(*PARQUET_MAGIC);
-        let mut rg_metas: Vec<(Vec<(i64, i64, Option<i64>, i64, i64, Option<(Vec<u8>, Vec<u8>)>)>, i64)> =
-            Vec::new();
+        type ColChunkMeta = (i64, i64, Option<i64>, i64, i64, Option<(Vec<u8>, Vec<u8>)>);
+        let mut rg_metas: Vec<(Vec<ColChunkMeta>, i64)> = Vec::new();
         let mut rg_spans: Vec<(u64, u64)> = Vec::new();
 
         for (rg_i, rows) in row_groups.iter().enumerate() {

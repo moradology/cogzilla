@@ -317,6 +317,9 @@ pub async fn compute_cog_whole_dem_stats<S: CogBlockStore>(
 }
 
 /// Resolve CRS, WGS84 bbox, and output bbox for OGC API - Maps (`GET /cog/map`).
+/// Resolved map CRS and bounding boxes: `(dst_crs, dst_epsg, used_native_crs, wgs84_bbox, out_bbox)`.
+pub type ResolvedCogMapBboxes = (CrsModel, Option<u16>, bool, [f64; 4], [f64; 4]);
+
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_cog_map_crs_and_bboxes<S: CogBlockStore>(
     tiler: &TilerContext<S>,
@@ -329,7 +332,7 @@ pub fn resolve_cog_map_crs_and_bboxes<S: CogBlockStore>(
     is_geotiff: bool,
     resolved_raw_bbox: Option<[f64; 4]>,
     bbox_crs: Option<&(CrsModel, u16)>,
-) -> Result<(CrsModel, Option<u16>, bool, [f64; 4], [f64; 4]), TilerError> {
+) -> Result<ResolvedCogMapBboxes, TilerError> {
     let (dst_crs, dst_epsg, used_native_crs) = match explicit_crs {
         Some((c, e)) => (c, Some(e), native_epsg == Some(e)),
         None if is_geotiff && native_epsg.is_none() => (CrsModel::Geographic, Some(4326), false),

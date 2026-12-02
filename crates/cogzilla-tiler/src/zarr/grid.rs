@@ -471,8 +471,9 @@ pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<ZarrRectPlan> 
     })
 }
 
+pub(super) type AdaptiveUvGrid = (Vec<f32>, Vec<f32>, f32, f32, f32, f32, bool);
+
 /// Adaptive error-bounded quadtree filling `(u, v)` coordinates across `(out_w + 2*halo) x (out_h + 2*halo)`.
-#[allow(clippy::type_complexity)]
 pub(super) fn fill_adaptive_uv_grid(
     geo: &ZarrGeo,
     dst_crs: &CrsModel,
@@ -480,7 +481,7 @@ pub(super) fn fill_adaptive_uv_grid(
     out_w: u32,
     out_h: u32,
     halo: usize,
-) -> (Vec<f32>, Vec<f32>, f32, f32, f32, f32, bool) {
+) -> AdaptiveUvGrid {
     let grid_w = (out_w as usize) + 2 * halo;
     let grid_h = (out_h as usize) + 2 * halo;
     let [min_x, min_y, max_x, max_y] = dst_bounds;

@@ -169,6 +169,8 @@ pub enum OwnedCoordPlan {
     },
 }
 
+type CoordPlanSlices<'a> = (usize, usize, u32, &'a [u8], &'a [u8]);
+
 impl OwnedCoordPlan {
     fn dims(&self) -> (usize, usize) {
         match self {
@@ -180,7 +182,7 @@ impl OwnedCoordPlan {
         }
     }
 
-    fn dims_mode_slices(&self) -> Result<(usize, usize, u32, &[u8], &[u8]), GpuError> {
+    fn dims_mode_slices(&self) -> Result<CoordPlanSlices<'_>, GpuError> {
         match self {
             Self::Separable1D { u, v } => Ok((
                 u.len(),
@@ -1718,7 +1720,7 @@ impl WorkerGpu {
     }
 
     #[inline]
-    fn validate_plan(plan: &OwnedCoordPlan) -> Result<(usize, usize, u32, &[u8], &[u8]), GpuError> {
+    fn validate_plan(plan: &OwnedCoordPlan) -> Result<CoordPlanSlices<'_>, GpuError> {
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = plan.dims_mode_slices()?;
         if dst_w == 0 || dst_h == 0 {
             return Err(GpuError::InvalidDimensions("zero dst dims".into()));

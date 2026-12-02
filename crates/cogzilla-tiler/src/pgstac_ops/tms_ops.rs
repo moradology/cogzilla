@@ -504,6 +504,9 @@ pub fn parse_pixel_selection_with_quality(
 
 pub use crate::geo::pad_degenerate_wgs84_bbox;
 
+/// Resolved part bounding boxes in `(drawn_crs_bbox, wgs84_bbox)` order.
+pub type ResolvedPartBboxes = ([f64; 4], [f64; 4]);
+
 /// Reproject a part bbox from `(given_crs, given_epsg)` through WGS84 to `(drawn_crs, drawn_epsg)`.
 /// Returns `Ok(None)` when a posted mask covers a zero-area point/line (HTTP 204).
 #[allow(clippy::too_many_arguments)]
@@ -516,7 +519,7 @@ pub fn resolve_part_bboxes(
     has_mask: bool,
     to_wgs84: impl FnOnce([f64; 4], &CrsModel) -> Result<[f64; 4], TilerError>,
     reproj_wgs84: impl FnOnce([f64; 4], &CrsModel) -> Result<[f64; 4], TilerError>,
-) -> Result<Option<([f64; 4], [f64; 4])>, TilerError> {
+) -> Result<Option<ResolvedPartBboxes>, TilerError> {
     let corners = |b: [f64; 4], to: fn(f64, f64) -> (f64, f64)| {
         let ((w, s), (e, n)) = (to(b[0], b[1]), to(b[2], b[3]));
         [w, s, e, n]

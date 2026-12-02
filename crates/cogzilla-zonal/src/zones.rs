@@ -2111,10 +2111,13 @@ pub mod test_fgb_builder {
         Offset(usize),
     }
 
+    /// Input polygon feature tuple for [`build_polygon_fgb`]: `(bbox, rings, properties)`.
+    pub type PolygonFgbFeature = ([f64; 4], Vec<Vec<[f64; 2]>>, BTreeMap<String, ZoneValue>);
+
     /// Encode a size-prefixed FlatGeobuf file with Polygon / MultiPolygon features, typed columns,
     /// optional CRS EPSG/WKT, and optional packed Hilbert R-tree spatial index (`index_node_size > 0`).
     pub fn build_polygon_fgb(
-        features: &[([f64; 4], Vec<Vec<[f64; 2]>>, BTreeMap<String, ZoneValue>)],
+        features: &[PolygonFgbFeature],
         columns: &[(&str, ColumnType)],
         epsg: Option<i32>,
         wkt: Option<&str>,

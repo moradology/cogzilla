@@ -2036,13 +2036,15 @@ fn build_ic_repo_v2(snaps: &[[u8; 12]], branches: &[(&str, u32)]) -> Vec<u8> {
     wrap_ic_zstd(6, &fb.finish(root))
 }
 
-fn build_ic_two_commit_fixtures() -> (
+type IcTwoCommitFixtures = (
     String,
     String,
     Vec<u8>,
     Vec<u8>,
     Vec<(String, Vec<u8>)>,
-) {
+);
+
+fn build_ic_two_commit_fixtures() -> IcTwoCommitFixtures {
     use cogzilla_tiler::deps::zarr::icechunk::encode_crockford;
 
     let dim = 16u64;

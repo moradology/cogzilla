@@ -18,6 +18,10 @@ use crate::stac::item::{
 #[cfg(feature = "zarr")]
 use crate::zarr::{OpenedZarrAsset, zarr_zoom_range};
 
+/// Asset CRS, dimensions, WGS84 bounds, overview factor, optional EPSG, and optional native bounds.
+pub type AssetCrsAndBounds =
+    (cogzilla_proj::CrsModel, u32, u32, [f64; 4], f64, Option<u16>, Option<[f64; 4]>);
+
 /// Format-polymorphic raster handle (`Cog` or `Zarr`) shared across `/stac/*` routes.
 #[derive(Debug, Clone)]
 pub enum NativeStacAsset<S: ByteStore = cogzilla_io::CogStore> {
@@ -90,7 +94,7 @@ impl<S: ByteStore> NativeStacAsset<S> {
         &self,
         ctx: &TilerContext<T>,
         ortho: &OrthoOptions,
-    ) -> Result<(cogzilla_proj::CrsModel, u32, u32, [f64; 4], f64, Option<u16>, Option<[f64; 4]>), TilerError> {
+    ) -> Result<AssetCrsAndBounds, TilerError> {
         match self {
             Self::Cog(cog) => {
                 let crs = ctx.get_or_build_crs(cog)?;
@@ -226,6 +230,10 @@ pub async fn open_stac_cog_asset<S: CogBlockStore>(
     Ok(store.with_nodata(&cog, nodata))
 }
 
+/// Resolved STAC Zarr open parameters: `(variable, group, sel, bidx_0based, cube_hint)`.
+pub type ResolvedStacZarrOpenParams =
+    (Option<String>, Option<String>, Vec<String>, Option<u64>, Option<Vec<String>>);
+
 /// Resolve effective Zarr open arguments (`variable`, `group`, `sel`, `cube_hint`) from STAC
 /// asset metadata, per-slot overrides, and top-level query defaults.
 pub fn resolve_stac_zarr_open_params(
@@ -235,7 +243,7 @@ pub fn resolve_stac_zarr_open_params(
     top_group: Option<String>,
     top_sel: Vec<String>,
     cube_hint: Option<Vec<String>>,
-) -> (Option<String>, Option<String>, Vec<String>, Option<u64>, Option<Vec<String>>) {
+) -> ResolvedStacZarrOpenParams {
     let kw_str = |key: &str| {
         meta.open_kwargs
             .as_ref()
@@ -471,6 +479,11 @@ where
     .await
 }
 
+/// Finalized native multi-epoch assets, optional expanded slot bands, rewritten expression,
+/// and per-slot descriptions.
+pub type FinalizedNativeMultiEpochExpr =
+    (Vec<NativeStacAsset>, Option<Vec<u16>>, Option<String>, Vec<String>);
+
 /// Finalize a multi-epoch expression and expand [`NativeStacAsset`] slots when band expansion applies.
 pub fn finalize_multi_epoch_expr_native(
     items: &[Arc<StacItem>],
@@ -478,7 +491,7 @@ pub fn finalize_multi_epoch_expr_native(
     assets: Vec<NativeStacAsset>,
     expr_raw: Option<&str>,
     asset_as_band: bool,
-) -> Result<(Vec<NativeStacAsset>, Option<Vec<u16>>, Option<String>, Vec<String>), TilerError> {
+) -> Result<FinalizedNativeMultiEpochExpr, TilerError> {
     if assets.len() != plan.selections.len() {
         return Err(TilerError::BadRequest("multi-epoch asset count mismatch".into()));
     }

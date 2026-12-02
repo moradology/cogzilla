@@ -561,7 +561,8 @@ fn polar_stereographic_zoom_range_and_tile_resolution() {
 #[test]
 fn ease_grid_6933_3410_and_equal_earth_8857_match_proj() {
     // Reference coordinates computed via pyproj / PROJ 9.x
-    let cases: &[(u16, &[(f64, f64, f64, f64)])] = &[
+    type ProjRefPoint = (f64, f64, f64, f64);
+    let cases: &[(u16, &[ProjRefPoint])] = &[
         (
             6933,
             &[

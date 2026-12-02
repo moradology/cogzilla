@@ -9,14 +9,16 @@ use crate::error::TilerError;
 
 use super::warp_math::{AssetSpec, asset_bands};
 
+/// Result of evaluating a point expression: `(values, band_names, band_descriptions)`.
+pub type PointExpressionResult = (Vec<Value>, Vec<String>, Vec<String>);
+
 /// Turn the stacked band values of a point into the results of `expression`, with the
 /// names and descriptions TiTiler gives them.
-#[allow(clippy::type_complexity)]
 pub fn point_expression(
     expression: &str,
     values: &[Value],
     descriptions: &[String],
-) -> Result<(Vec<Value>, Vec<String>, Vec<String>), TilerError> {
+) -> Result<PointExpressionResult, TilerError> {
     let numbers: Vec<Option<f64>> = values.iter().map(Value::as_f64).collect();
     let (results, described) =
         cogzilla_kernel::point_expr::apply(expression, &numbers, descriptions)

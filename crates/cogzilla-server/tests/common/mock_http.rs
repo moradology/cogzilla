@@ -28,6 +28,9 @@ enum MockBackend {
     Dir { root: PathBuf, strip_run_prefix: bool },
 }
 
+/// Recorded HTTP request entry: `(method, path, optional_byte_range)`.
+pub type MockRequestLogEntry = (String, String, Option<(u64, u64)>);
+
 /// Statistics and fault injection controls for [`MockHttpRangeServer`] and [`spawn_range_server`].
 pub struct RangeMockStats {
     pub requests: AtomicUsize,
@@ -38,7 +41,7 @@ pub struct RangeMockStats {
     pub return_403: AtomicBool,
     pub slow_delay_ms: AtomicU64,
     pub ranges_requested: Mutex<Vec<(usize, usize)>>,
-    pub request_log: Mutex<Vec<(String, String, Option<(u64, u64)>)>>,
+    pub request_log: Mutex<Vec<MockRequestLogEntry>>,
 }
 
 impl RangeMockStats {

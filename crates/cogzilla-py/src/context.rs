@@ -94,6 +94,8 @@ impl ForkSafeRuntime {
     }
 }
 
+type PidTilerState = (u32, Arc<CogStore>, Arc<TilerContext<PyByteStore>>);
+
 /// Shared execution context holding block caches, connection pools, optional tier-2 disk cache,
 /// and a `fork()`-safe Tokio runtime.
 #[derive(Clone)]
@@ -105,7 +107,7 @@ pub struct ContextInner {
     pub runtime: Arc<ForkSafeRuntime>,
     /// PID-keyed `(pid, Arc<CogStore>, Arc<TilerContext<PyByteStore>>)` so forked children also
     /// get a fresh HTTP connection pool / store rather than sharing pre-fork sockets.
-    tiler_state: Arc<Mutex<(u32, Arc<CogStore>, Arc<TilerContext<PyByteStore>>)>>,
+    tiler_state: Arc<Mutex<PidTilerState>>,
 }
 
 impl ContextInner {
