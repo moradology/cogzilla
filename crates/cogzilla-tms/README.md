@@ -8,7 +8,7 @@ Provides all 13 built-in OGC TileMatrixSets (including `WebMercatorQuad`, `World
 
 - `TmsDef::by_id`, `TmsDef::tile_at`, `TmsDef::tiles_covering_wgs84` — built-in OGC TMS lookup and tile-index math.
 - `GeoBox` (`from_tms_tile`, `from_bbox`, `window`, `window_of`) — target raster grid construction and sub-windowing.
-- Re-exports `CrsModel` (from `cogzilla-proj`) and `Affine2D` / `PixelWindow` (from `cogzilla-raster`) at the crate root.
+- Re-exports `CrsModel` (from `cogzilla-proj`) and `Affine2D` (from `cogzilla-raster`) at the crate root.
 
 ## Installation
 

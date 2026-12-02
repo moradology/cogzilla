@@ -578,6 +578,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = &[
     TileMatrixDef { id: "24", scale_denominator: 33.3238997476528_f64, cell_size: 0.0093306919293428_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 16777216, matrix_height: 16777216 },
 ];
 
+/// All 13 built-in OGC TileMatrixSet 2.0 definitions.
 pub const ALL_TMS: &[TmsDef] = &[
     TmsDef::new("CDB1GlobalGrid", "CDB 1 Global Grid", "http://www.opengis.net/def/crs/EPSG/0/4326", 4326, ["Lat", "Lon"], true, MATRICES_CDB1GLOBALGRID),
     TmsDef::new("CanadianNAD83_LCC", "Lambert conformal conic NAD83 for Canada", "http://www.opengis.net/def/crs/EPSG/0/3978", 3978, ["E", "N"], false, MATRICES_CANADIANNAD83_LCC),
@@ -594,6 +595,7 @@ pub const ALL_TMS: &[TmsDef] = &[
     TmsDef::new("WorldMercatorWGS84Quad", "World Mercator WGS84 (ellipsoid)", "http://www.opengis.net/def/crs/EPSG/0/3395", 3395, ["E", "N"], false, MATRICES_WORLDMERCATORWGS84QUAD),
 ];
 
+/// Look up a built-in OGC TileMatrixSet by its canonical identifier, returning `None` if unknown.
 pub fn lookup_tms(id: &str) -> Option<&'static TmsDef> {
     ALL_TMS.iter().find(|t| t.id == id)
 }
@@ -651,6 +653,7 @@ impl TmsDef {
         }
     }
 
+    /// Resolve this TileMatrixSet's [`CrsModel`] from [`Self::epsg`].
     pub fn crs_model(&self) -> Result<CrsModel, TmsError> {
         CrsModel::from_epsg(self.epsg).map_err(|source| TmsError::UnsupportedCrs {
             epsg: self.epsg,
@@ -668,6 +671,7 @@ impl TmsDef {
         self.matrices.iter().find(|m| parse_ascii_u8(m.id) == Some(z))
     }
 
+    /// Look up a tile matrix by its OGC string identifier (including negative IDs such as `"-10"`).
     #[inline]
     pub fn matrix_by_id(&self, id: &str) -> Option<&'static TileMatrixDef> {
         if let Some(z) = parse_ascii_u8(id) {
@@ -1086,6 +1090,7 @@ impl TmsDef {
         (min_z.clamp(first_z, max_z), max_z)
     }
 
+    /// Serialize this TileMatrixSet definition to an OGC TileMatrixSet 2.0 JSON object.
     pub fn to_ogc_json(&self) -> serde_json::Value {
         let matrices: Vec<serde_json::Value> = self
             .matrices
@@ -1127,6 +1132,7 @@ impl TmsDef {
     }
 }
 
+/// Look up a built-in TileMatrixSet by `id` and serialize it as OGC TileMatrixSet 2.0 JSON.
 pub fn get_tms_def_json(id: &str) -> Result<serde_json::Value, TmsError> {
     lookup_tms(id)
         .map(TmsDef::to_ogc_json)
