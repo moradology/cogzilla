@@ -299,14 +299,14 @@ pub fn encode_zarr_raw_tif(
     opts: &ZarrRenderOpts,
     kind: SampleType,
 ) -> Bytes {
-    if kind == SampleType::Float32 {
+    if kind == SampleType::Float32 && !opts.return_mask {
         return encode_geotiff_f32_with_options(
             out_w,
             out_h,
             raw_f32_le,
             dst_bounds,
             dst_epsg,
-            opts.return_mask,
+            false,
             opts.tiff_options,
         );
     }

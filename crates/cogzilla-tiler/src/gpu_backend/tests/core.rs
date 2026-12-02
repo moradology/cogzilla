@@ -1258,7 +1258,12 @@ async fn zarr_tif_gpu_and_cpu_have_identical_dtype_and_mask_1284() {
             let gpu_cog = cogzilla_tiff::parse_cog(&gpu_tif).unwrap();
             let c_ifd = &cpu_cog.ifds[0];
             let g_ifd = &gpu_cog.ifds[0];
-            let expected_spp = if return_mask { 2 } else { 1 };
+            let use_extra_alpha = return_mask
+                && matches!(
+                    expected_st,
+                    cogzilla_raster::SampleType::Uint8 | cogzilla_raster::SampleType::Uint16
+                );
+            let expected_spp = if use_extra_alpha { 2 } else { 1 };
             assert_eq!(c_ifd.sample_type, expected_st, "{dtype} cpu sample_type");
             assert_eq!(g_ifd.sample_type, expected_st, "{dtype} gpu sample_type");
             assert_eq!(c_ifd.samples_per_pixel, expected_spp, "{dtype} cpu spp");
@@ -1266,6 +1271,11 @@ async fn zarr_tif_gpu_and_cpu_have_identical_dtype_and_mask_1284() {
             assert_eq!(
                 g_ifd.extra_samples, c_ifd.extra_samples,
                 "{dtype} return_mask={return_mask} extra_samples mismatch"
+            );
+            assert_eq!(
+                g_ifd.mask_ifd.is_some(),
+                c_ifd.mask_ifd.is_some(),
+                "{dtype} return_mask={return_mask} mask_ifd presence mismatch"
             );
             assert_eq!(
                 gpu_tif, cpu_tif,

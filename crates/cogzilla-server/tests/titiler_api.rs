@@ -2275,10 +2275,11 @@ async fn sweep43_oo1_exact_wide_dtype_roundtrip() {
     // Audit #94 regressions: wide-dtype mask, styled .npy |u1, multi-COG uint32 .tif, extreme f64 stats
     let tif_m = srv.get_bytes(&format!("/cog/bbox/0,0,16,8/16x8.tif?url={p_u32}&resampling=nearest")).await;
     let idx_m = cogzilla_tiff::parse_cog(&tif_m).unwrap();
-    assert_eq!((idx_m.full_res().samples_per_pixel, idx_m.full_res().sample_type), (2, cogzilla_raster::SampleType::Uint32));
-    let (moff, mlen) = (idx_m.full_res().tile_offsets[1] as usize, idx_m.full_res().tile_byte_counts[1] as usize);
-    let mslice = &tif_m[moff..moff + mlen];
-    assert_eq!((u32::from_le_bytes(mslice[0..4].try_into().unwrap()), u32::from_le_bytes(mslice[48..52].try_into().unwrap())), (u32::MAX, 0));
+    assert_eq!((idx_m.full_res().samples_per_pixel, idx_m.full_res().sample_type), (1, cogzilla_raster::SampleType::Uint32));
+    let mask_ifd_m = idx_m.full_res().mask_ifd.as_ref().expect("Uint32 internal mask IFD");
+    let (moff, mlen) = (mask_ifd_m.tile_offsets[0] as usize, mask_ifd_m.tile_byte_counts[0] as usize);
+    let mask_px = cogzilla_codec::decode_mask_tile_rows(&tif_m[moff..moff + mlen], &mask_ifd_m.layout, 8).unwrap();
+    assert_eq!((mask_px[0], mask_px[12]), (255, 0));
 
     assert_eq!(srv.get_npy(&format!("/cog/preview.npy?url={p_u32}&rescale=0,4294967295")).await.descr, "|u1");
 
