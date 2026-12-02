@@ -2163,4 +2163,381 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn cql2_boolean_precedence_and_kleene_three_valued_logic() {
+        // Exhaustive Kleene truth table for TriBool.
+        use TriBool::{False as F, True as T, Unknown as U};
+        assert_eq!(T.and(T), T);
+        assert_eq!(T.and(F), F);
+        assert_eq!(T.and(U), U);
+        assert_eq!(F.and(U), F);
+        assert_eq!(U.and(F), F);
+        assert_eq!(U.and(U), U);
+        assert_eq!(T.or(F), T);
+        assert_eq!(T.or(U), T);
+        assert_eq!(U.or(T), T);
+        assert_eq!(F.or(F), F);
+        assert_eq!(F.or(U), U);
+        assert_eq!(U.or(U), U);
+        assert_eq!(!T, F);
+        assert_eq!(!F, T);
+        assert_eq!(!U, U);
+
+        // Precedence: AND binds tighter than OR.
+        let f_prec = Cql2Filter::parse("a = 1 OR b = 2 AND c = 3", None).unwrap();
+        let f_paren = Cql2Filter::parse("(a = 1 OR b = 2) AND c = 3", None).unwrap();
+        let row = |p: &str| match p {
+            "a" => Some(RowValue::Int(1)),
+            "b" => Some(RowValue::Int(0)),
+            "c" => Some(RowValue::Int(0)),
+            _ => None,
+        };
+        assert!(f_prec.eval_row(&row));
+        assert!(!f_paren.eval_row(&row));
+
+        // Precedence: NOT binds tighter than AND.
+        let f_not_and = Cql2Filter::parse("NOT a = 1 AND b = 2", None).unwrap();
+        assert!(f_not_and.eval_row(&|p| match p {
+            "a" => Some(RowValue::Int(0)),
+            "b" => Some(RowValue::Int(2)),
+            _ => None,
+        }));
+        assert!(!f_not_and.eval_row(&|p| match p {
+            "a" => Some(RowValue::Int(1)),
+            "b" => Some(RowValue::Int(2)),
+            _ => None,
+        }));
+
+        // Missing property & Null follow SQL/CQL2 3-valued logic.
+        let f_eq = Cql2Filter::parse("missing = 1", None).unwrap();
+        let f_not_eq = Cql2Filter::parse("NOT (missing = 1)", None).unwrap();
+        let f_or_true = Cql2Filter::parse("missing = 1 OR a = 1", None).unwrap();
+        let f_not_and_false = Cql2Filter::parse("NOT (missing = 1 AND a = 0)", None).unwrap();
+        let row_a1 = |p: &str| (p == "a").then_some(RowValue::Int(1));
+        assert!(!f_eq.eval_row(&row_a1));
+        assert!(!f_not_eq.eval_row(&row_a1));
+        assert!(f_or_true.eval_row(&row_a1));
+        // Unknown AND False == False; NOT False == True.
+        assert!(f_not_and_false.eval_row(&row_a1));
+    }
+
+    #[test]
+    fn cql2_in_between_and_is_null_edge_cases() {
+        // BETWEEN / NOT BETWEEN: inclusive endpoints, inverted range, int/float coercion, missing.
+        let f_btw = Cql2Filter::parse("x BETWEEN 5 AND 15", None).unwrap();
+        let f_not_btw = Cql2Filter::parse("x NOT BETWEEN 5 AND 15", None).unwrap();
+        assert!(f_btw.eval_row(&|_| Some(RowValue::Int(5))));
+        assert!(f_btw.eval_row(&|_| Some(RowValue::Float(15.0))));
+        assert!(!f_btw.eval_row(&|_| Some(RowValue::Float(4.99))));
+        assert!(!f_btw.eval_row(&|_| Some(RowValue::Int(16))));
+        assert!(!f_btw.eval_row(&|_| None));
+        assert!(!f_btw.eval_row(&|_| Some(RowValue::Null)));
+        assert!(f_not_btw.eval_row(&|_| Some(RowValue::Int(4))));
+        assert!(!f_not_btw.eval_row(&|_| Some(RowValue::Int(10))));
+        // Unknown negated is still Unknown -> false.
+        assert!(!f_not_btw.eval_row(&|_| None));
+
+        let f_inv_btw = Cql2Filter::parse("x BETWEEN 15 AND 5", None).unwrap();
+        assert!(!f_inv_btw.eval_row(&|_| Some(RowValue::Int(10))));
+
+        // IN / NOT IN with int/float coercion and missing property.
+        let f_in = Cql2Filter::parse("x IN (1, 2.5, 3)", None).unwrap();
+        let f_not_in = Cql2Filter::parse("x NOT IN (1, 2.5, 3)", None).unwrap();
+        assert!(f_in.eval_row(&|_| Some(RowValue::Float(1.0))));
+        assert!(f_in.eval_row(&|_| Some(RowValue::Float(2.5))));
+        assert!(!f_in.eval_row(&|_| Some(RowValue::Int(4))));
+        assert!(!f_in.eval_row(&|_| None));
+        assert!(f_not_in.eval_row(&|_| Some(RowValue::Int(4))));
+        assert!(!f_not_in.eval_row(&|_| Some(RowValue::Int(1))));
+        assert!(!f_not_in.eval_row(&|_| Some(RowValue::Null)));
+
+        // IS NULL / IS NOT NULL on Null, missing (None), and present value.
+        let f_null = Cql2Filter::parse("x IS NULL", None).unwrap();
+        let f_not_null = Cql2Filter::parse("x IS NOT NULL", None).unwrap();
+        assert!(f_null.eval_row(&|_| Some(RowValue::Null)));
+        assert!(f_null.eval_row(&|_| None));
+        assert!(!f_null.eval_row(&|_| Some(RowValue::Int(0))));
+        assert!(!f_not_null.eval_row(&|_| Some(RowValue::Null)));
+        assert!(!f_not_null.eval_row(&|_| None));
+        assert!(f_not_null.eval_row(&|_| Some(RowValue::Int(0))));
+
+        // Pruning with null counts and StrValues.
+        let all_null = ColumnStatSummary {
+            bound: None,
+            null_count: Some(10),
+            num_rows: Some(10),
+        };
+        let no_null = ColumnStatSummary {
+            bound: Some(PropertyBound::Int(1, 3)),
+            null_count: Some(0),
+            num_rows: Some(10),
+        };
+        let some_null = ColumnStatSummary {
+            bound: Some(PropertyBound::Int(1, 3)),
+            null_count: Some(2),
+            num_rows: Some(10),
+        };
+        assert_eq!(f_null.prune_with(&|_| Some(all_null.clone())), PruneDecision::MaybeMatch);
+        assert_eq!(f_null.prune_with(&|_| Some(no_null.clone())), PruneDecision::DefiniteSkip);
+        assert_eq!(f_null.prune_with(&|_| Some(some_null.clone())), PruneDecision::MaybeMatch);
+        assert_eq!(f_not_null.prune_with(&|_| Some(all_null.clone())), PruneDecision::DefiniteSkip);
+        assert_eq!(f_not_null.prune_with(&|_| Some(no_null.clone())), PruneDecision::MaybeMatch);
+        assert_eq!(f_btw.prune_with(&|_| Some(no_null.clone())), PruneDecision::DefiniteSkip);
+        assert_eq!(f_btw.prune_with(&|_| Some(all_null.clone())), PruneDecision::DefiniteSkip);
+
+        let f_str_in = Cql2Filter::parse("platform IN ('s2a', 's2b')", None).unwrap();
+        assert_eq!(
+            f_str_in.prune_with(&|_| Some(ColumnStatSummary {
+                bound: Some(PropertyBound::StrValues(vec!["l8".into(), "l9".into()])),
+                null_count: Some(0),
+                num_rows: Some(5),
+            })),
+            PruneDecision::DefiniteSkip
+        );
+        assert_eq!(
+            f_str_in.prune_with(&|_| Some(ColumnStatSummary {
+                bound: Some(PropertyBound::StrValues(vec!["l8".into(), "s2b".into()])),
+                null_count: Some(0),
+                num_rows: Some(5),
+            })),
+            PruneDecision::MaybeMatch
+        );
+    }
+
+    #[test]
+    fn cql2_like_wildcards_escapes_and_nulls() {
+        let cases: &[(&str, &str, bool)] = &[
+            // `%` matches 0, 1, or many chars including consecutive `%%`
+            ("s LIKE '%'", "", true),
+            ("s LIKE '%%'", "abc", true),
+            ("s LIKE ''", "", true),
+            ("s LIKE ''", "a", false),
+            ("s LIKE '%bar'", "foobar", true),
+            ("s LIKE '%bar'", "bar", true),
+            ("s LIKE '%bar'", "barx", false),
+            // `_` matches exactly one char (ASCII or multi-byte UTF-8)
+            ("s LIKE 'a_c'", "abc", true),
+            ("s LIKE 'a_c'", "aéc", true),
+            ("s LIKE 'a_c'", "a🌍c", true),
+            ("s LIKE 'a_c'", "ac", false),
+            ("s LIKE 'a_c'", "abbc", false),
+            // Escaped `%`, `_`, and `\\`
+            (r"s LIKE '50\%'", "50%", true),
+            (r"s LIKE '50\%'", "500", false),
+            (r"s LIKE 'a\_b'", "a_b", true),
+            (r"s LIKE 'a\_b'", "a1b", false),
+            (r"s LIKE 'a\\b'", r"a\b", true),
+            (r"s LIKE 'a\\b'", "ab", false),
+            // NOT LIKE
+            ("s NOT LIKE 'S2%'", "L9_001", true),
+            ("s NOT LIKE 'S2%'", "S2A_001", false),
+        ];
+        for &(expr, val, expected) in cases {
+            let f = Cql2Filter::parse(expr, None).unwrap();
+            assert_eq!(
+                f.eval_row(&|_| Some(RowValue::Str(val.into()))),
+                expected,
+                "{expr} on {val:?}"
+            );
+        }
+
+        // Null, missing, or non-string property evaluates to Unknown (false) for both LIKE and NOT LIKE.
+        let f_like = Cql2Filter::parse("s LIKE '%'", None).unwrap();
+        let f_not_like = Cql2Filter::parse("s NOT LIKE 'x%'", None).unwrap();
+        for val in [None, Some(RowValue::Null), Some(RowValue::Int(42))] {
+            assert!(!f_like.eval_row(&|_| val.clone()), "LIKE with {val:?}");
+            assert!(!f_not_like.eval_row(&|_| val.clone()), "NOT LIKE with {val:?}");
+        }
+    }
+
+    #[test]
+    fn cql2_temporal_operators_eval_and_pruning() {
+        let t_may = parse_rfc3339_to_utc_ns("2024-05-15T00:00:00Z").unwrap().0;
+        let t_jun1 = parse_rfc3339_to_utc_ns("2024-06-01T00:00:00Z").unwrap().0;
+        let t_jun15 = parse_rfc3339_to_utc_ns("2024-06-15T12:00:00Z").unwrap().0;
+        let t_jun30 = parse_rfc3339_to_utc_ns("2024-06-30T23:59:59Z").unwrap().0;
+        let t_jul = parse_rfc3339_to_utc_ns("2024-07-15T00:00:00Z").unwrap().0;
+
+        // t_before / t_after strict boundary semantics
+        let f_before = Cql2Filter::parse("T_BEFORE(dt, TIMESTAMP('2024-06-01T00:00:00Z'))", None).unwrap();
+        assert!(f_before.eval_row(&|_| Some(RowValue::TimestampNs(t_may))));
+        assert!(!f_before.eval_row(&|_| Some(RowValue::TimestampNs(t_jun1))));
+        assert!(!f_before.eval_row(&|_| Some(RowValue::TimestampNs(t_jul))));
+
+        let f_after = Cql2Filter::parse("T_AFTER(dt, TIMESTAMP('2024-06-01T00:00:00Z'))", None).unwrap();
+        assert!(!f_after.eval_row(&|_| Some(RowValue::TimestampNs(t_may))));
+        assert!(!f_after.eval_row(&|_| Some(RowValue::TimestampNs(t_jun1))));
+        assert!(f_after.eval_row(&|_| Some(RowValue::TimestampNs(t_jul))));
+        // Also works when row stores an RFC 3339 string with a timezone offset.
+        assert!(f_after.eval_row(&|_| Some(RowValue::Str("2024-06-01T03:00:00+02:00".into()))));
+        assert!(!f_after.eval_row(&|_| Some(RowValue::Str("2024-06-01T01:00:00+02:00".into()))));
+
+        // Open-ended intervals in T_DURING
+        let f_open_lo = Cql2Filter::parse("T_DURING(dt, INTERVAL('..', '2024-06-30'))", None).unwrap();
+        assert!(f_open_lo.eval_row(&|_| Some(RowValue::TimestampNs(t_may))));
+        assert!(f_open_lo.eval_row(&|_| Some(RowValue::TimestampNs(t_jun30))));
+        assert!(!f_open_lo.eval_row(&|_| Some(RowValue::TimestampNs(t_jul))));
+
+        let f_open_hi = Cql2Filter::parse("T_DURING(dt, INTERVAL('2024-06-01', '..'))", None).unwrap();
+        assert!(!f_open_hi.eval_row(&|_| Some(RowValue::TimestampNs(t_may))));
+        assert!(f_open_hi.eval_row(&|_| Some(RowValue::TimestampNs(t_jun1))));
+        assert!(f_open_hi.eval_row(&|_| Some(RowValue::TimestampNs(t_jul))));
+
+        // t_disjoint, t_intersects, t_equals, t_meets, t_starts, t_finishes, t_overlaps
+        let f_disjoint = Cql2Filter::parse("T_DISJOINT(dt, INTERVAL('2024-06-01', '2024-06-30'))", None).unwrap();
+        assert!(f_disjoint.eval_row(&|_| Some(RowValue::TimestampNs(t_may))));
+        assert!(!f_disjoint.eval_row(&|_| Some(RowValue::TimestampNs(t_jun15))));
+        assert!(f_disjoint.eval_row(&|_| Some(RowValue::TimestampNs(t_jul))));
+
+        let f_eq = Cql2Filter::parse("T_EQUALS(dt, TIMESTAMP('2024-06-15T12:00:00Z'))", None).unwrap();
+        assert!(f_eq.eval_row(&|_| Some(RowValue::TimestampNs(t_jun15))));
+        assert!(!f_eq.eval_row(&|_| Some(RowValue::TimestampNs(t_jun1))));
+
+        let f_overlaps = Cql2Filter::parse(
+            "T_OVERLAPS(INTERVAL('2024-06-01T00:00:00Z', '2024-07-01T00:00:00Z'), INTERVAL('2024-06-15T00:00:00Z', '2024-08-01T00:00:00Z'))",
+            None,
+        )
+        .unwrap();
+        assert!(f_overlaps.eval_row(&|_| None));
+
+        // Pruning on TimestampNs, canonical UTC StrRange, and non-UTC StrRange.
+        let jun_summary = ColumnStatSummary {
+            bound: Some(PropertyBound::TimestampNs(t_jun1, t_jun30)),
+            null_count: Some(0),
+            num_rows: Some(10),
+        };
+        assert_eq!(f_before.prune_with(&|_| Some(jun_summary.clone())), PruneDecision::DefiniteSkip);
+        assert_eq!(f_after.prune_with(&|_| Some(jun_summary.clone())), PruneDecision::MaybeMatch);
+        assert_eq!(f_disjoint.prune_with(&|_| Some(jun_summary.clone())), PruneDecision::DefiniteSkip);
+
+        let utc_str_summary = ColumnStatSummary {
+            bound: Some(PropertyBound::StrRange(
+                "2024-07-01T00:00:00Z".into(),
+                "2024-07-31T23:59:59Z".into(),
+            )),
+            null_count: Some(0),
+            num_rows: Some(5),
+        };
+        assert_eq!(f_open_lo.prune_with(&|_| Some(utc_str_summary.clone())), PruneDecision::DefiniteSkip);
+
+        // Non-UTC offset string stats cannot be ordered lexicographically -> conservative MaybeMatch.
+        let non_utc_summary = ColumnStatSummary {
+            bound: Some(PropertyBound::StrRange(
+                "2024-07-01T00:00:00+02:00".into(),
+                "2024-07-31T23:59:59+02:00".into(),
+            )),
+            null_count: Some(0),
+            num_rows: Some(5),
+        };
+        assert_eq!(f_open_lo.prune_with(&|_| Some(non_utc_summary.clone())), PruneDecision::MaybeMatch);
+    }
+
+    #[test]
+    fn cql2_numeric_coercion_arithmetic_and_parse_errors() {
+        // Mixed int/float arithmetic and comparisons.
+        let f_arith = Cql2Filter::parse("a + b * 2 - 1 = 10", None).unwrap();
+        assert!(f_arith.eval_row(&|p| match p {
+            "a" => Some(RowValue::Int(3)),
+            "b" => Some(RowValue::Int(4)),
+            _ => None,
+        }));
+        assert!(f_arith.eval_row(&|p| match p {
+            "a" => Some(RowValue::Float(3.0)),
+            "b" => Some(RowValue::Int(4)),
+            _ => None,
+        }));
+
+        // Integer `div`, `%`, `/`, `^`, and division-by-zero returning Unknown (false).
+        let f_div = Cql2Filter::parse("a div b = 3", None).unwrap();
+        assert!(f_div.eval_row(&|p| match p {
+            "a" => Some(RowValue::Int(10)),
+            "b" => Some(RowValue::Int(3)),
+            _ => None,
+        }));
+        assert!(!f_div.eval_row(&|p| match p {
+            "a" => Some(RowValue::Int(10)),
+            "b" => Some(RowValue::Int(0)),
+            _ => None,
+        }));
+
+        let f_mod = Cql2Filter::parse("a % b = 1", None).unwrap();
+        assert!(f_mod.eval_row(&|p| match p {
+            "a" => Some(RowValue::Int(10)),
+            "b" => Some(RowValue::Int(3)),
+            _ => None,
+        }));
+        assert!(!f_mod.eval_row(&|p| match p {
+            "a" => Some(RowValue::Int(10)),
+            "b" => Some(RowValue::Int(0)),
+            _ => None,
+        }));
+
+        let f_fdiv = Cql2Filter::parse("a / b = 2.5", None).unwrap();
+        assert!(f_fdiv.eval_row(&|p| match p {
+            "a" => Some(RowValue::Int(5)),
+            "b" => Some(RowValue::Int(2)),
+            _ => None,
+        }));
+        assert!(!f_fdiv.eval_row(&|p| match p {
+            "a" => Some(RowValue::Float(5.0)),
+            "b" => Some(RowValue::Float(0.0)),
+            _ => None,
+        }));
+
+        let f_pow = Cql2Filter::parse("a ^ 3 = 8", None).unwrap();
+        assert!(f_pow.eval_row(&|_| Some(RowValue::Int(2))));
+
+        // NaN / Inf row values never match comparisons.
+        let f_lt = Cql2Filter::parse("x < 100", None).unwrap();
+        assert!(!f_lt.eval_row(&|_| Some(RowValue::Float(f64::NAN))));
+        assert!(!f_lt.eval_row(&|_| Some(RowValue::Float(f64::INFINITY))));
+
+        // Flipped literal-on-left comparison in both eval_row and prune_with.
+        let f_flipped = Cql2Filter::parse("10 < eo:cloud_cover", None).unwrap();
+        assert!(f_flipped.eval_row(&|_| Some(RowValue::Float(15.0))));
+        assert!(!f_flipped.eval_row(&|_| Some(RowValue::Float(10.0))));
+        assert_eq!(
+            f_flipped.prune_with(&|_| Some(ColumnStatSummary {
+                bound: Some(PropertyBound::Float(0.0, 10.0)),
+                null_count: Some(0),
+                num_rows: Some(5),
+            })),
+            PruneDecision::DefiniteSkip
+        );
+        assert_eq!(
+            f_flipped.prune_with(&|_| Some(ColumnStatSummary {
+                bound: Some(PropertyBound::Float(5.0, 20.0)),
+                null_count: Some(0),
+                num_rows: Some(5),
+            })),
+            PruneDecision::MaybeMatch
+        );
+
+        // Parse error paths: unsupported filter-lang, malformed JSON, auto-detected JSON error.
+        assert!(matches!(
+            Cql2Filter::parse("a = 1", Some("sql")),
+            Err(CatalogError::BadRequest(_))
+        ));
+        assert!(matches!(
+            Cql2Filter::parse("{not valid json", Some("cql2-json")),
+            Err(CatalogError::InvalidCql2(_))
+        ));
+        assert!(matches!(
+            Cql2Filter::parse("{not valid json", None),
+            Err(CatalogError::InvalidCql2(_))
+        ));
+        // Auto-detected valid JSON when filter_lang is None.
+        let auto_json = Cql2Filter::parse(
+            r#"{"op":"=","args":[{"property":"platform"},"s2b"]}"#,
+            None,
+        )
+        .unwrap();
+        assert!(auto_json.eval_row(&|_| Some(RowValue::Str("s2b".into()))));
+
+        // Timestamp scaling helper.
+        assert_eq!(scale_ts_to_ns(1_000, TimeUnit::Millis), 1_000_000_000);
+        assert_eq!(scale_ts_to_ns(1_000, TimeUnit::Micros), 1_000_000);
+        assert_eq!(scale_ts_to_ns(1_000, TimeUnit::Nanos), 1_000);
+    }
 }

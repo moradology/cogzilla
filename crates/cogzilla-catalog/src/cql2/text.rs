@@ -1212,4 +1212,189 @@ mod tests {
         assert_eq!(frac["args"][1].as_f64(), Some(10.5));
         assert!(frac["args"][1].is_f64());
     }
+
+    #[test]
+    fn boolean_operator_precedence_and_flattening() {
+        // AND binds tighter than OR: `a = 1 OR b = 2 AND c = 3` => `or(=(a,1), and(=(b,2), =(c,3)))`
+        let parsed = to_json_exact("a = 1 OR b = 2 AND c = 3").unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "op": "or",
+                "args": [
+                    { "op": "=", "args": [{ "property": "a" }, 1] },
+                    {
+                        "op": "and",
+                        "args": [
+                            { "op": "=", "args": [{ "property": "b" }, 2] },
+                            { "op": "=", "args": [{ "property": "c" }, 3] }
+                        ]
+                    }
+                ]
+            })
+        );
+
+        // Parentheses override precedence.
+        let grouped = to_json_exact("(a = 1 OR b = 2) AND c = 3").unwrap();
+        assert_eq!(
+            grouped,
+            json!({
+                "op": "and",
+                "args": [
+                    {
+                        "op": "or",
+                        "args": [
+                            { "op": "=", "args": [{ "property": "a" }, 1] },
+                            { "op": "=", "args": [{ "property": "b" }, 2] }
+                        ]
+                    },
+                    { "op": "=", "args": [{ "property": "c" }, 3] }
+                ]
+            })
+        );
+
+        // NOT binds tighter than AND: `NOT a = 1 AND b = 2` => `and(not(=(a,1)), =(b,2))`
+        let not_and = to_json_exact("NOT a = 1 AND b = 2").unwrap();
+        assert_eq!(
+            not_and,
+            json!({
+                "op": "and",
+                "args": [
+                    { "op": "not", "args": [{ "op": "=", "args": [{ "property": "a" }, 1] }] },
+                    { "op": "=", "args": [{ "property": "b" }, 2] }
+                ]
+            })
+        );
+
+        // Double negation nests cleanly.
+        let dbl_not = to_json_exact("NOT NOT a = 1").unwrap();
+        assert_eq!(
+            dbl_not,
+            json!({
+                "op": "not",
+                "args": [{
+                    "op": "not",
+                    "args": [{ "op": "=", "args": [{ "property": "a" }, 1] }]
+                }]
+            })
+        );
+
+        // Chained AND / OR flatten even across parentheses.
+        let flat = to_json_exact("(a = 1 AND b = 2) AND c = 3").unwrap();
+        assert_eq!(flat["op"], "and");
+        assert_eq!(flat["args"].as_array().unwrap().len(), 3);
+
+        // Negated predicates wrap the underlying operator in `not`.
+        for (text, inner_op) in [
+            ("a IS NOT NULL", "isNull"),
+            ("a NOT LIKE 's2%'", "like"),
+            ("a NOT BETWEEN 1 AND 5", "between"),
+            ("a NOT IN (1, 2)", "in"),
+        ] {
+            let v = to_json_exact(text).unwrap();
+            assert_eq!(v["op"], "not", "{text}");
+            assert_eq!(v["args"][0]["op"], inner_op, "{text}");
+        }
+    }
+
+    #[test]
+    fn arithmetic_unary_and_quoting_parsing() {
+        // `*` binds tighter than `+`, `^` binds tighter than `*`.
+        let v = to_json_exact("a + b * c ^ 2 = 10").unwrap();
+        assert_eq!(
+            v["args"][0],
+            json!({
+                "op": "+",
+                "args": [
+                    { "property": "a" },
+                    {
+                        "op": "*",
+                        "args": [
+                            { "property": "b" },
+                            { "op": "^", "args": [{ "property": "c" }, 2] }
+                        ]
+                    }
+                ]
+            })
+        );
+
+        // Leading minus on a property becomes `*( -1, property )`; on a number it negates directly.
+        let neg_prop = to_json_exact("-a = -5").unwrap();
+        assert_eq!(
+            neg_prop,
+            json!({
+                "op": "=",
+                "args": [
+                    { "op": "*", "args": [-1, { "property": "a" }] },
+                    -5
+                ]
+            })
+        );
+
+        // Leading plus is accepted before digits and rejected before a property.
+        let pos_num = to_json_exact("a = +42").unwrap();
+        assert_eq!(pos_num["args"][1], json!(42));
+        assert!(to_json_exact("+a = 1").is_err());
+
+        // Doubled single quotes in strings and doubled double quotes in property names.
+        let quoted = to_json_exact(r#""eo:""cloud""" = 'it''s ok'"#).unwrap();
+        assert_eq!(quoted["args"][0], json!({ "property": r#"eo:"cloud""# }));
+        assert_eq!(quoted["args"][1], json!("it's ok"));
+    }
+
+    #[test]
+    fn malformed_syntax_wkt_and_json_normalization_errors() {
+        let bad_texts = [
+            "a IS TRUE",
+            "a IS NOT",
+            "a BETWEEN 1",
+            "a BETWEEN 1 OR 2",
+            "a NOT 1",
+            "a IN ()",
+            "a IN (1, 2",
+            "TIMESTAMP(123)",
+            "DATE()",
+            "a = 1e400",
+            r#""unclosed = 1"#,
+            "S_INTERSECTS(g, POINT EMPTY)",
+            "S_INTERSECTS(g, LINESTRING(0 0, 1 1 1))",
+            "S_INTERSECTS(g, POINT(1e2 3))",
+            "S_INTERSECTS(g, POINT(1))",
+            "S_INTERSECTS(g, POINT Z (1 2))",
+            "a = 1 trailing",
+        ];
+        for text in bad_texts {
+            assert!(
+                matches!(to_json(text), Err(CatalogError::InvalidCql2(_))),
+                "expected InvalidCql2 for text: {text}"
+            );
+        }
+
+        // Malformed CQL2-JSON structures rejected by `json_to_json_exact`.
+        let bad_jsons = [
+            json!(null),
+            json!({ "op": "=", "args": "not-an-array" }),
+            json!({ "op": "=", "args": [{ "property": 123 }, 1] }),
+            json!({ "op": "=", "args": [{ "property": "d" }, { "date": "not-a-date" }] }),
+            json!({ "op": "t_during", "args": [{ "property": "d" }, { "interval": ["2024-01-01"] }] }),
+            json!({ "op": "t_during", "args": [{ "property": "d" }, { "interval": ["bad", "2024-01-01"] }] }),
+            json!({ "op": "in", "args": [{ "property": "a" }, []] }),
+        ];
+        for val in &bad_jsons {
+            assert!(
+                matches!(json_to_json_exact(val), Err(CatalogError::InvalidCql2(_))),
+                "expected InvalidCql2 for json: {val}"
+            );
+        }
+
+        // Deeply nested CQL2-JSON is also rejected by MAX_DEPTH guard.
+        let mut deep_json = json!({ "op": "=", "args": [{ "property": "a" }, 1] });
+        for _ in 0..80 {
+            deep_json = json!({ "op": "not", "args": [deep_json] });
+        }
+        assert!(matches!(
+            json_to_json_exact(&deep_json),
+            Err(CatalogError::InvalidCql2(ref msg)) if msg == "the filter is nested too deeply"
+        ));
+    }
 }
