@@ -435,6 +435,23 @@ mod browser_bindings {
         Ok(js_sys::Uint8Array::from(bytes.as_ref()))
     }
 
+    /// Cancelable variant of [`render_tile_rgba_with_handle`] keyed by `request_id` (`#1385`, `#1393`, `#1520`).
+    #[wasm_bindgen]
+    pub async fn render_tile_rgba_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let eng = engine();
+        run_cancelable(request_id, async move {
+            eng.render_tile_rgba_with_handle(&url, z, x, y, handle).await
+        })
+        .await
+    }
+
     /// Pre-parse and validate `ZarrRenderOptions` JSON once per layer, returning an integer handle
     /// for use with [`render_zarr_tile_with_handle`].
     #[wasm_bindgen]
@@ -528,6 +545,24 @@ mod browser_bindings {
         Ok(js_sys::Uint8Array::from(bytes.as_ref()))
     }
 
+    /// Cancelable variant of [`render_zarr_tile_rgba_with_handle`] keyed by `request_id` (`#1385`, `#1393`, `#1520`).
+    #[wasm_bindgen]
+    pub async fn render_zarr_tile_rgba_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let eng = engine();
+        run_cancelable(request_id, async move {
+            eng.render_zarr_tile_rgba_with_handle(&url, z, x, y, handle)
+                .await
+        })
+        .await
+    }
+
     /// Configure the freshness TTL (in milliseconds) for cached dynamic Zarr selectors
     /// such as `init_time=latest` (defaults to 60,000 ms; `0` revalidates on every call).
     #[wasm_bindgen]
@@ -573,9 +608,11 @@ pub use browser_bindings::{
     WasmCacheStatsJs, block_cache_bytes, cache_stats, cancel_render, clear_caches,
     compile_render_options, compile_zarr_options, drop_render_options, drop_zarr_options, open_cog,
     open_zarr, register_local_cog, register_local_file, render_tile, render_tile_rgba,
-    render_tile_rgba_with_handle, render_tile_with_handle, render_tile_with_handle_cancelable,
-    render_zarr_tile, render_zarr_tile_rgba, render_zarr_tile_rgba_with_handle,
-    render_zarr_tile_with_handle, render_zarr_tile_with_handle_cancelable, set_block_cache_bytes,
+    render_tile_rgba_with_handle, render_tile_rgba_with_handle_cancelable,
+    render_tile_with_handle, render_tile_with_handle_cancelable, render_zarr_tile,
+    render_zarr_tile_rgba, render_zarr_tile_rgba_with_handle,
+    render_zarr_tile_rgba_with_handle_cancelable, render_zarr_tile_with_handle,
+    render_zarr_tile_with_handle_cancelable, set_block_cache_bytes,
     set_compressed_range_cache_bytes, set_range_coalescer_config, set_range_coalescer_streaming,
     set_zarr_latest_ttl_ms,
 };
