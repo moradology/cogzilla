@@ -144,6 +144,20 @@ impl<K: Eq + Hash + Copy, V> LruByteCache<K, V> {
         g.map.clear();
         g.used_bytes = 0;
     }
+
+    fn retain_keys(&self, keep: impl Fn(&K) -> bool) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed = 0usize;
+        g.map.retain(|k, entry| {
+            if keep(k) {
+                true
+            } else {
+                removed = removed.saturating_add(entry.bytes);
+                false
+            }
+        });
+        g.used_bytes = g.used_bytes.saturating_sub(removed);
+    }
 }
 
 /// Thread-safe byte-bounded LRU cache of GPU-resident `GpuSlab` buffers.
@@ -205,6 +219,11 @@ impl GpuSlabCache {
     pub fn clear(&self) {
         self.inner.clear();
     }
+
+    /// Evict all GPU slabs belonging to `dataset_id`.
+    pub fn evict_dataset(&self, dataset_id: u64) {
+        self.inner.retain_keys(|k| k.dataset_id != dataset_id);
+    }
 }
 
 /// Cache key identifying a stacked multi-band `GpuMultiBandSlab` resident on the GPU.
@@ -261,6 +280,11 @@ impl GpuMultiBandCache {
 
     pub fn clear(&self) {
         self.inner.clear();
+    }
+
+    /// Evict all GPU slabs belonging to `dataset_id`.
+    pub fn evict_dataset(&self, dataset_id: u64) {
+        self.inner.retain_keys(|k| k.dataset_id != dataset_id);
     }
 }
 
