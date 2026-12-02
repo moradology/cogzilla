@@ -109,7 +109,10 @@ pub struct ModalitySpec {
     /// Optional SAR speckle filter (`"lee"`, `"refined_lee"`, `"frost"`, `"gamma_map"`).
     #[serde(default)]
     pub sar_filter: Option<String>,
-    /// Resampling mode (`"nearest"`, `"bilinear"`, `"cubic"`, `"lanczos"`, `"average"`).
+    /// Resampling mode (any canonical [`ResampleMode`] name such as `"nearest"`, `"bilinear"`,
+    /// `"cubic"`, `"cubic_spline"`, `"lanczos"`, `"average"`, `"mode"`, `"gauss"`, `"rms"`,
+    /// `"min"`, `"max"`, `"med"`, `"q1"`, `"q3"`, `"sum"`, or backwards-compatible aliases
+    /// `"near"`, `"linear"`, `"cubicspline"`, `"avg"`, `"median"`).
     #[serde(default = "default_resample")]
     pub resample: String,
     /// Optional nodata override.
@@ -121,7 +124,7 @@ pub struct ModalitySpec {
 }
 
 fn default_resample() -> String {
-    "bilinear".to_string()
+    ResampleMode::Bilinear.as_str().to_string()
 }
 
 /// Vector supervision label specification burned onto each patch `GeoBox`.
@@ -174,27 +177,22 @@ pub fn validate_recipe(recipe: &DatasetRecipe) -> Result<(), MlError> {
             "unsupported recipe version {v} (supported: {SUPPORTED_RECIPE_VERSION})"
         )));
     }
+    for m in &recipe.modalities {
+        parse_resample_mode(&m.resample)?;
+    }
     Ok(())
 }
 
-/// Parse a resampling mode string into [`ResampleMode`].
+/// Parse a resampling mode string into [`ResampleMode`] using the canonical
+/// [`ResampleMode::from_str`] parser.
+///
+/// Accepts all canonical [`ResampleMode`] names (`nearest`, `bilinear`, `cubic`,
+/// `cubic_spline`, `lanczos`, `average`, `mode`, `gauss`, `rms`, `min`, `max`,
+/// `med`, `q1`, `q3`, `sum`) and backwards-compatible aliases (`near`, `linear`,
+/// `cubicspline`, `avg`, `median`), case-insensitively with surrounding whitespace
+/// trimmed.
 pub fn parse_resample_mode(s: &str) -> Result<ResampleMode, MlError> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "nearest" | "near" => Ok(ResampleMode::Nearest),
-        "bilinear" | "linear" => Ok(ResampleMode::Bilinear),
-        "cubic" => Ok(ResampleMode::Cubic),
-        "cubicspline" | "cubic_spline" => Ok(ResampleMode::CubicSpline),
-        "lanczos" => Ok(ResampleMode::Lanczos),
-        "average" | "avg" => Ok(ResampleMode::Average),
-        "mode" => Ok(ResampleMode::Mode),
-        "gauss" => Ok(ResampleMode::Gauss),
-        "min" => Ok(ResampleMode::Min),
-        "max" => Ok(ResampleMode::Max),
-        "med" | "median" => Ok(ResampleMode::Med),
-        other => Err(MlError::InvalidArgument(format!(
-            "unsupported resample mode {other:?}"
-        ))),
-    }
+    ResampleMode::from_str(s).map_err(|e| MlError::InvalidArgument(e.to_string()))
 }
 
 /// Load a [`DatasetRecipe`] from a `.json` or `.toml` file.
@@ -239,8 +237,8 @@ const LABEL_KEYS: &[&str] = &[
 /// optional `version = 1`, `[[modalities]]` array-of-tables, and `[labels]` table with
 /// string, int, float, bool, and inline array/table values.
 ///
-/// Rejects unknown sections, unknown keys, unsupported versions, and unknown modality kinds
-/// with line numbers.
+/// Rejects unknown sections, unknown keys, unsupported versions, unknown modality kinds,
+/// and unknown resample modes with line numbers.
 pub fn parse_simple_toml_recipe(src: &str) -> Result<DatasetRecipe, MlError> {
     enum Section {
         Root,
@@ -325,6 +323,18 @@ pub fn parse_simple_toml_recipe(src: &str) -> Result<DatasetRecipe, MlError> {
                         )));
                     };
                     if let Err(e) = ModalityKind::from_str(s) {
+                        return Err(MlError::InvalidArgument(format!(
+                            "{e} at line {lineno}"
+                        )));
+                    }
+                }
+                if key == "resample" {
+                    let Some(s) = val.as_str() else {
+                        return Err(MlError::InvalidArgument(format!(
+                            "invalid resample mode at line {lineno}: expected string"
+                        )));
+                    };
+                    if let Err(e) = parse_resample_mode(s) {
                         return Err(MlError::InvalidArgument(format!(
                             "{e} at line {lineno}"
                         )));
@@ -512,29 +522,115 @@ mod tests {
     }
 
     #[test]
-    fn parse_resample_mode_covers_all_aliases_and_rejects_unknown() {
-        let cases = [
+    fn parse_resample_mode_covers_all_canonical_names() {
+        let canonical = [
             ("nearest", ResampleMode::Nearest),
-            ("NEAR", ResampleMode::Nearest),
             ("bilinear", ResampleMode::Bilinear),
-            (" linear ", ResampleMode::Bilinear),
             ("cubic", ResampleMode::Cubic),
-            ("cubicspline", ResampleMode::CubicSpline),
             ("cubic_spline", ResampleMode::CubicSpline),
             ("lanczos", ResampleMode::Lanczos),
             ("average", ResampleMode::Average),
-            ("avg", ResampleMode::Average),
             ("mode", ResampleMode::Mode),
             ("gauss", ResampleMode::Gauss),
+            ("rms", ResampleMode::Rms),
             ("min", ResampleMode::Min),
             ("max", ResampleMode::Max),
             ("med", ResampleMode::Med),
+            ("q1", ResampleMode::Q1),
+            ("q3", ResampleMode::Q3),
+            ("sum", ResampleMode::Sum),
+        ];
+        for (name, expected) in canonical {
+            assert_eq!(expected.as_str(), name);
+            assert_eq!(parse_resample_mode(name).unwrap(), expected, "name={name}");
+        }
+    }
+
+    #[test]
+    fn parse_resample_mode_covers_backwards_compatible_aliases_and_case_insensitivity() {
+        let cases = [
+            ("near", ResampleMode::Nearest),
+            ("NEAR", ResampleMode::Nearest),
+            ("  Nearest  ", ResampleMode::Nearest),
+            ("linear", ResampleMode::Bilinear),
+            (" linear ", ResampleMode::Bilinear),
+            ("BiLinear", ResampleMode::Bilinear),
+            ("CUBIC", ResampleMode::Cubic),
+            ("cubicspline", ResampleMode::CubicSpline),
+            ("CubicSpline", ResampleMode::CubicSpline),
+            ("  CUBIC_SPLINE ", ResampleMode::CubicSpline),
+            ("LaNcZoS", ResampleMode::Lanczos),
+            ("avg", ResampleMode::Average),
+            (" AVG ", ResampleMode::Average),
+            ("Average", ResampleMode::Average),
+            ("MODE", ResampleMode::Mode),
+            ("GAUSS", ResampleMode::Gauss),
+            ("  RMS  ", ResampleMode::Rms),
+            ("MIN", ResampleMode::Min),
+            ("MAX", ResampleMode::Max),
             ("median", ResampleMode::Med),
+            ("Median", ResampleMode::Med),
+            ("Q1", ResampleMode::Q1),
+            ("q3", ResampleMode::Q3),
+            ("  SuM ", ResampleMode::Sum),
         ];
         for (input, expected) in cases {
             assert_eq!(parse_resample_mode(input).unwrap(), expected, "input={input}");
         }
-        assert!(parse_resample_mode("bicubic_typo").is_err());
+    }
+
+    #[test]
+    fn parse_resample_mode_rejects_invalid_names_with_descriptive_error() {
+        for invalid in ["bicubic_typo", "", "   ", "q2", "average2"] {
+            let err = parse_resample_mode(invalid).unwrap_err();
+            assert!(
+                matches!(err, MlError::InvalidArgument(_)),
+                "expected InvalidArgument for {invalid:?}, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains(invalid),
+                "error for {invalid:?} should echo input: {msg}"
+            );
+            assert!(
+                msg.contains("nearest") && msg.contains("rms") && msg.contains("q1") && msg.contains("sum"),
+                "error for {invalid:?} should list canonical modes: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn recipe_validation_accepts_canonical_resample_and_rejects_unknown() {
+        let toml_ok = r#"
+            [[modalities]]
+            name = "dem"
+            uri = "mem://dem.tif"
+            resample = "rms"
+
+            [[modalities]]
+            name = "precip"
+            uri = "mem://precip.tif"
+            resample = "sum"
+
+            [[modalities]]
+            name = "q1_band"
+            uri = "mem://q1.tif"
+            resample = "q1"
+        "#;
+        let rec = parse_simple_toml_recipe(toml_ok).unwrap();
+        assert_eq!(rec.modalities[0].resample, "rms");
+        assert_eq!(rec.modalities[1].resample, "sum");
+        assert_eq!(rec.modalities[2].resample, "q1");
+
+        let toml_bad = "[[modalities]]\nname = \"rgb\"\nuri = \"mem://rgb.tif\"\nresample = \"bicubic_typo\"\n";
+        let err = parse_simple_toml_recipe(toml_bad).unwrap_err().to_string();
+        assert!(err.contains("bicubic_typo"), "error should mention bad resample: {err}");
+        assert!(err.contains("line 4"), "error should mention line number: {err}");
+
+        let json_bad = r#"{"modalities": [{"name": "rgb", "uri": "mem://rgb.tif", "resample": "bicubic_typo"}]}"#;
+        let rec_bad: DatasetRecipe = serde_json::from_str(json_bad).unwrap();
+        let json_err = validate_recipe(&rec_bad).unwrap_err().to_string();
+        assert!(json_err.contains("bicubic_typo"), "validate_recipe error should mention bad resample: {json_err}");
     }
 
     #[test]
