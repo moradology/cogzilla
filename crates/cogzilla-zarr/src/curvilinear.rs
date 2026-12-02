@@ -494,6 +494,9 @@ impl CurvilinearGrid2D {
             cursor.last_quad = Some((h.ix, h.iy));
             Some((h.ix as f64 + 0.5 + h.s, h.iy as f64 + 0.5 + h.t))
         } else {
+            // Clear stale cursor on miss so sparse-coverage tiles don't pay 16 wasted warm
+            // Newton iterations on every subsequent out-of-swath pixel.
+            cursor.last_quad = None;
             None
         }
     }
@@ -545,7 +548,15 @@ impl CurvilinearGrid2D {
                         }
                     }
                     self.search_patch_leaf(leaf, sx, sy, &q_sph, &mut best);
-                    if !leaf.may_overlap && best.as_ref().is_some_and(|b| b.in_unit) {
+                    if !leaf.may_overlap
+                        && best.as_ref().is_some_and(|b| {
+                            b.in_unit
+                                && b.ix >= leaf.px0
+                                && b.ix < leaf.px1
+                                && b.iy >= leaf.py0
+                                && b.iy < leaf.py1
+                        })
+                    {
                         return best;
                     }
                 }
@@ -1442,7 +1453,14 @@ fn mark_overlapping_patches(
                     }
                     let gx_b = (patches[q].px0 as usize) / PATCH_DIM;
                     let gy_b = (patches[q].py0 as usize) / PATCH_DIM;
-                    if gx_a.abs_diff(gx_b) > 1 || gy_a.abs_diff(gy_b) > 1 || has_invalid[q] {
+                    // Adjacent patches sharing a seam normally have overlapping AABBs at the shared
+                    // edge; skip them UNLESS either patch spans > 180° (wrapping > 360° in <= 2 patches).
+                    let wraps_globe = is_geographic
+                        && !patches[p_idx].use_tangent
+                        && !patches[q].use_tangent
+                        && ((patches[p_idx].tight_2d[2] - patches[p_idx].tight_2d[0]) > 180.0
+                            || (patches[q].tight_2d[2] - patches[q].tight_2d[0]) > 180.0);
+                    if wraps_globe || gx_a.abs_diff(gx_b) > 1 || gy_a.abs_diff(gy_b) > 1 || has_invalid[q] {
                         let tight_hit = if is_geographic {
                             aabb3_intersects(&a3, &patches[q].tight_3d)
                         } else {

@@ -496,7 +496,6 @@ pub(super) fn fill_adaptive_uv_grid(
     let mut u = vec![f32::NAN; n_px];
     let mut v = vec![f32::NAN; n_px];
 
-    let cursor = std::cell::Cell::new(cogzilla_zarr::CurvilinearCursor::new());
     let project_px = |px_g: usize, py_g: usize| -> (f32, f32) {
         let px_s = px_g as isize - halo as isize;
         let py_s = py_g as isize - halo as isize;
@@ -511,10 +510,7 @@ pub(super) fn fill_adaptive_uv_grid(
             }
             geo.crs.model.from_lonlat_deg(lon, lat)
         };
-        let mut c = cursor.get();
-        let pixel = geo.crs_to_pixel_with_cursor(sx, sy, &mut c);
-        cursor.set(c);
-        let Some((col, row)) = pixel else {
+        let Some((col, row)) = geo.crs_to_pixel(sx, sy) else {
             return (f32::NAN, f32::NAN);
         };
         ((col - 0.5) as f32, (row - 0.5) as f32)
