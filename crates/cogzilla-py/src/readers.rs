@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_tiler::{
-    ByteStore, CatalogError, CatalogQuery, CogReader, ColormapName, DatasetInfo, DatasetReader,
-    DatasetStatistics, DatasetStatsOpts, EncodedOutput, GeoBox, GeoparquetCatalog,
-    GeoparquetOptions, MaybeSend, MosaicJsonCatalog, MosaicQuery, MosaicReader, OrthoOptions,
-    PointOpts, PointResult, RasterBuffer, ReadOpts, RenderOptions, RenderPlan, ResampleMode,
-    SceneCatalog, Selection, StacItem, StacReader, StatsOptions, TilerContext, TilerError,
-    TilerOutputFormat, WEB_MERCATOR_MAX_LAT, ZarrOpenOpts, ZarrReader,
+    ByteStore, CatalogError, CatalogQuery, CogReader, ColormapName, DEFAULT_WEBP_QUALITY,
+    DatasetInfo, DatasetReader, DatasetStatistics, DatasetStatsOpts, EncodedOutput, GeoBox,
+    GeoparquetCatalog, GeoparquetOptions, MaybeSend, MosaicJsonCatalog, MosaicQuery, MosaicReader,
+    OrthoOptions, OutputFormat, PointOpts, PointResult, RasterBuffer, ReadOpts, RenderOptions,
+    RenderPlan, ResampleMode, SceneCatalog, Selection, StacItem, StacReader, StatsOptions,
+    TilerContext, TilerError, TilerOutputFormat, WEB_MERCATOR_MAX_LAT, ZarrOpenOpts, ZarrReader,
     is_geoparquet_catalog_uri, load_catalog_json_str, lookup_tms, stac_item_from_json,
     wgs84_bbox_to_3857,
 };
@@ -42,12 +42,37 @@ pub fn parse_resample(name: &str) -> PyResult<ResampleMode> {
 
 /// Parse an output format name via the canonical `TilerOutputFormat::from_str` parser.
 ///
-/// Accepts all canonical format names (`auto`, `png`, `webp`, `jpeg`, `raw_f32`, `raw_f64`,
-/// `npy`, `npy_f64`, `raw_rgba`, `geotiff`, `geojson`, `mvt`) plus Python/TiTiler aliases
-/// (`jpg`, `tif`, `tiff`, `pbf`), ASCII case-insensitively with surrounding whitespace trimmed.
+/// Accepts Python-supported formats (`auto`, `png`, `webp`, `jpg`/`jpeg`, `npy`,
+/// `tif`/`tiff`/`geotiff`, `geojson`, `mvt`), ASCII case-insensitively with surrounding
+/// whitespace trimmed, preserving Python's default WebP quality (`DEFAULT_WEBP_QUALITY = 85.0`).
+/// Rejects raw/f64 formats (`raw_f32`, `raw_f64`, `npy_f64`, `raw_rgba`), `pbf`, and unknown
+/// or empty inputs with `BadRequestError`.
 pub fn parse_output_format(name: &str) -> PyResult<TilerOutputFormat> {
-    name.parse::<TilerOutputFormat>()
-        .map_err(|e| BadRequestError::new_err(e.to_string()))
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("pbf") {
+        return Err(BadRequestError::new_err(
+            "unsupported output format 'pbf' (use 'mvt' for Mapbox Vector Tiles)",
+        ));
+    }
+    let parsed = trimmed
+        .parse::<TilerOutputFormat>()
+        .map_err(|e| BadRequestError::new_err(e.to_string()))?;
+    match parsed {
+        TilerOutputFormat::Raster(OutputFormat::Webp { .. }) => {
+            Ok(TilerOutputFormat::Raster(OutputFormat::Webp {
+                quality: Some(DEFAULT_WEBP_QUALITY),
+            }))
+        }
+        TilerOutputFormat::Raster(
+            OutputFormat::RawF32
+            | OutputFormat::RawF64
+            | OutputFormat::NpyF64
+            | OutputFormat::RawRgba,
+        ) => Err(BadRequestError::new_err(format!(
+            "unsupported Python output format '{trimmed}'"
+        ))),
+        other => Ok(other),
+    }
 }
 
 /// Parse a colormap name via the canonical `ColormapName::from_str` parser.
@@ -2104,13 +2129,13 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             type FormatCheck = fn(&TilerOutputFormat) -> bool;
-            let valid: [(&str, FormatCheck); 21] = [
+            let valid: [(&str, FormatCheck); 16] = [
                 ("auto", |f| matches!(f, TilerOutputFormat::Auto)),
                 ("png", |f| {
                     matches!(f, TilerOutputFormat::Raster(OutputFormat::Png))
                 }),
                 ("webp", |f| {
-                    matches!(f, TilerOutputFormat::Raster(OutputFormat::Webp { .. }))
+                    matches!(f, TilerOutputFormat::Raster(OutputFormat::Webp { quality: Some(q) }) if (*q - 85.0).abs() < 1e-6)
                 }),
                 ("jpeg", |f| {
                     matches!(f, TilerOutputFormat::Raster(OutputFormat::Jpeg { .. }))
@@ -2118,27 +2143,14 @@ mod tests {
                 ("jpg", |f| {
                     matches!(f, TilerOutputFormat::Raster(OutputFormat::Jpeg { .. }))
                 }),
-                ("raw_f32", |f| {
-                    matches!(f, TilerOutputFormat::Raster(OutputFormat::RawF32))
-                }),
-                ("raw_f64", |f| {
-                    matches!(f, TilerOutputFormat::Raster(OutputFormat::RawF64))
-                }),
                 ("npy", |f| {
                     matches!(f, TilerOutputFormat::Raster(OutputFormat::Npy))
-                }),
-                ("npy_f64", |f| {
-                    matches!(f, TilerOutputFormat::Raster(OutputFormat::NpyF64))
-                }),
-                ("raw_rgba", |f| {
-                    matches!(f, TilerOutputFormat::Raster(OutputFormat::RawRgba))
                 }),
                 ("geotiff", |f| matches!(f, TilerOutputFormat::GeoTiff(_))),
                 ("tif", |f| matches!(f, TilerOutputFormat::GeoTiff(_))),
                 ("tiff", |f| matches!(f, TilerOutputFormat::GeoTiff(_))),
                 ("geojson", |f| matches!(f, TilerOutputFormat::GeoJson)),
                 ("mvt", |f| matches!(f, TilerOutputFormat::Mvt)),
-                ("pbf", |f| matches!(f, TilerOutputFormat::Mvt)),
                 // Case-insensitivity & whitespace trimming
                 ("PNG", |f| {
                     matches!(f, TilerOutputFormat::Raster(OutputFormat::Png))
@@ -2149,7 +2161,7 @@ mod tests {
                 ("GeoTiff", |f| matches!(f, TilerOutputFormat::GeoTiff(_))),
                 (" TiFf\t", |f| matches!(f, TilerOutputFormat::GeoTiff(_))),
                 (" WebP ", |f| {
-                    matches!(f, TilerOutputFormat::Raster(OutputFormat::Webp { .. }))
+                    matches!(f, TilerOutputFormat::Raster(OutputFormat::Webp { quality: Some(q) }) if (*q - 85.0).abs() < 1e-6)
                 }),
             ];
             for (raw, check) in valid {
@@ -2511,6 +2523,16 @@ mod tests {
             )
             .expect_err("empty colormap must fail");
             assert!(empty_cmap.is_instance_of::<BadRequestError>(py));
+
+            // WebP preserves DEFAULT_WEBP_QUALITY (85.0) and unsupported raw/pbf formats fail.
+            assert!(matches!(
+                parse_output_format("webp").unwrap(),
+                TilerOutputFormat::Raster(OutputFormat::Webp { quality: Some(q) }) if (q - 85.0).abs() < 1e-6
+            ));
+            for rejected in ["pbf", "raw_f32", "raw_f64", "npy_f64", "raw_rgba"] {
+                let err = parse_output_format(rejected).expect_err("must reject unsupported format");
+                assert!(err.is_instance_of::<BadRequestError>(py), "format={rejected}");
+            }
         });
     }
 
