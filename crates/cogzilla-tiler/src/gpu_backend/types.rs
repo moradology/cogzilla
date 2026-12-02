@@ -561,8 +561,8 @@ pub struct WeightedZonalConfig<'a> {
 }
 
 /// Dual-`CoordPlan` pansharpening request for `GpuBackend::try_render_pansharpen_dual`.
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) struct PansharpenDualRequest<'a> {
     pub ms_cache_key: Option<MultiBandSlabKey>,
     pub ms_coords: BboxCoordSource<'a>,

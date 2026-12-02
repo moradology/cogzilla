@@ -358,14 +358,6 @@ impl GpuBackend {
     }
 
     #[inline(always)]
-    pub(crate) fn try_render_pansharpen_dual(
-        &self,
-        _req: &PansharpenDualRequest<'_>,
-    ) -> Option<Bytes> {
-        None
-    }
-
-    #[inline(always)]
     pub async fn try_render_speckle<const N: usize>(
         &self,
         _source_id: CogMultiBandSourceId<'_>,

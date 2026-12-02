@@ -1,6 +1,7 @@
 //! Multi-asset pansharpening: GPU dual-grid fast path + CPU strip-streaming fallback (HPM/Brovey/IHS/etc.).
 
 use std::sync::Arc;
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 use std::sync::atomic::Ordering;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -8,21 +9,26 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColorFormula, ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_zonal::PolygonMask;
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 use futures_util::future::try_join;
 
 use crate::bbox::core::{BboxRenderRequest, render_same_grid_bbox_with_ortho};
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 use crate::bbox::grid::cogs_share_base_grid;
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 use crate::bbox::resolved_grid::{ResolvedCogGrid, resolve_cog_grid_for_bbox};
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
 use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 use crate::gpu::GpuBackend;
 use crate::ortho::OrthoOptions;
 
 use super::{inv3, le_bytes_to_f32_vec, pad_bbox_for_halo, slot_band_at, wrap_raw_or_npy};
 
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 fn build_band_source<'a>(
     grid: &'a ResolvedCogGrid,
     refs: &'a [Option<&'a cogzilla_codec::DecodedBand>],
@@ -59,6 +65,7 @@ pub(crate) struct PansharpenStripParams<'a> {
     pub unscale: bool,
 }
 
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 async fn try_render_pansharpen_gpu<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
@@ -234,6 +241,7 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
     cogs: &[Arc<OpenedCog>],
     p: &PansharpenStripParams<'_>,
 ) -> Result<Bytes, TilerError> {
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     if let Some(bytes) = try_render_pansharpen_gpu(ctx, cogs, p).await? {
         return Ok(bytes);
     }
