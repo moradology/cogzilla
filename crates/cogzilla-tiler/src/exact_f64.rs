@@ -519,3 +519,457 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
     };
     Ok(bytes)
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::ortho::OrthoOptions;
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_proj::CrsModel;
+    use cogzilla_raster::SampleType;
+    use cogzilla_tiff::geotiff::{
+        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
+        write_geotiff_with_options,
+    };
+
+    fn parse_npy(bytes: &[u8]) -> (&str, &[u8]) {
+        assert!(bytes.len() >= 10);
+        assert_eq!(&bytes[..6], b"\x93NUMPY");
+        let hlen = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+        let header = std::str::from_utf8(&bytes[10..10 + hlen]).expect("utf8 npy header");
+        (header, &bytes[10 + hlen..])
+    }
+
+    fn decode_raw_f64(bytes: &[u8]) -> Vec<f64> {
+        assert_eq!(bytes.len() % 8, 0);
+        bytes
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_tif(
+        width: u32,
+        height: u32,
+        bands: u16,
+        sample: GeoTiffSample,
+        layout: GeoTiffLayout,
+        extra_samples: &[u16],
+        nodata: Option<&str>,
+        bbox: [f64; 4],
+        raw: &[u8],
+    ) -> Bytes {
+        let spec = GeoTiffSpec {
+            width,
+            height,
+            bands,
+            sample,
+            sample_format_tag: true,
+            layout,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples,
+            nodata,
+            bbox,
+            epsg: 4326,
+        };
+        let opts = GeoTiffWriteOptions {
+            tile_size: Some(16),
+            ..GeoTiffWriteOptions::default()
+        };
+        write_geotiff_with_options(&spec, opts, |buf| buf.extend_from_slice(raw))
+    }
+
+    #[tokio::test]
+    async fn f64_exact_raw_and_npy_preserve_precision_nodata_override_and_unscale() {
+        let store = MemoryByteStore::new();
+        // 4x4 Float64 COG over [0, 0, 4, 4] (1 deg/pixel).
+        let base = 1_000_000_000.125_f64; // loses precision in f32
+        let mut vals = [base; 16];
+        vals[0] = -9999.0; // file nodata
+        vals[1] = 42.0; // will be overridden as nodata in second check
+        vals[5] = -9_007_199_254_740_991.0; // exact 53-bit integer
+        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        store.insert(
+            "mem://f64.tif",
+            make_tif(
+                4,
+                4,
+                1,
+                GeoTiffSample::F64,
+                GeoTiffLayout::Chunky,
+                &[],
+                Some("-9999"),
+                [0.0, 0.0, 4.0, 4.0],
+                &raw,
+            ),
+        );
+
+        let ctx = TilerContext::new(store, 1024 * 1024);
+        let cog = ctx.open_cog("mem://f64.tif").await.unwrap();
+        let ortho = OrthoOptions::default();
+
+        // 1. Raw f64 preserves bit-exact values and maps file nodata (-9999) to NaN.
+        let req = ExactF64RenderRequest {
+            bbox: [0.0, 0.0, 4.0, 4.0],
+            dst_crs: &CrsModel::Geographic,
+            native_preview: false,
+            width: 4,
+            height: 4,
+            poly_mask: None,
+            bands_1based: &[1],
+            resample: ResampleMode::Nearest,
+            nodata_override: None,
+            unscale: false,
+            out_kind: SampleType::Float64,
+            return_mask: true,
+            as_raw_f64: true,
+            allow_empty: false,
+            ortho: &ortho,
+        };
+        let out_raw = render_exact_f64_array_with_ortho(&ctx, &cog, &req).await.unwrap();
+        let decoded = decode_raw_f64(&out_raw);
+        assert_eq!(decoded.len(), 16);
+        assert!(decoded[0].is_nan());
+        assert_eq!(decoded[1], 42.0);
+        assert_eq!(decoded[2], base);
+        assert_eq!(decoded[5], -9_007_199_254_740_991.0);
+
+        // 2. nodata_override masks value 42.0 to NaN.
+        let req_nd = ExactF64RenderRequest {
+            nodata_override: Some(42.0),
+            ..req
+        };
+        let decoded_nd = decode_raw_f64(
+            &render_exact_f64_array_with_ortho(&ctx, &cog, &req_nd)
+                .await
+                .unwrap(),
+        );
+        assert!(decoded_nd[1].is_nan());
+        assert_eq!(decoded_nd[2], base);
+
+        // 3. Unscale applies scale and offset from cog.index.
+        let mut scaled_index = cog.index.clone();
+        scaled_index.scales = vec![2.0];
+        scaled_index.offsets = vec![10.0];
+        let scaled_cog = OpenedCog::from_index(501, cog.uri.clone(), scaled_index);
+        let req_unscale = ExactF64RenderRequest {
+            unscale: true,
+            ..req
+        };
+        let decoded_scaled = decode_raw_f64(
+            &render_exact_f64_array_with_ortho(&ctx, &scaled_cog, &req_unscale)
+                .await
+                .unwrap(),
+        );
+        assert!(decoded_scaled[0].is_nan());
+        assert_eq!(decoded_scaled[1], 42.0 * 2.0 + 10.0);
+
+        // 4. NPY encoding emits valid Float64 .npy payload.
+        let req_npy = ExactF64RenderRequest {
+            as_raw_f64: false,
+            return_mask: false,
+            ..req
+        };
+        let npy_bytes = render_exact_f64_array_with_ortho(&ctx, &cog, &req_npy)
+            .await
+            .unwrap();
+        let (header, payload) = parse_npy(&npy_bytes);
+        assert!(header.contains("<f8"), "unexpected header: {header}");
+        assert_eq!(payload.len(), 16 * 8);
+        let npy_vals = decode_raw_f64(payload);
+        assert_eq!(npy_vals[2], base);
+        assert_eq!(npy_vals[5], -9_007_199_254_740_991.0);
+    }
+
+    #[tokio::test]
+    async fn exact_int64_and_uint64_npy_fast_paths_preserve_64bit_values_chunky_and_planar() {
+        let store = MemoryByteStore::new();
+        // 2x2, 2-band Int64 Chunky with values beyond f64 53-bit exact range.
+        let i64_b1 = [i64::MAX - 5, i64::MIN + 7, 0, -1];
+        let i64_b2 = [1_000_000_000_000_000_123_i64, -1_000_000_000_000_000_456_i64, 42, 99];
+        let mut i64_chunky = Vec::with_capacity(4 * 2 * 8);
+        for i in 0..4 {
+            i64_chunky.extend_from_slice(&i64_b1[i].to_le_bytes());
+            i64_chunky.extend_from_slice(&i64_b2[i].to_le_bytes());
+        }
+        store.insert(
+            "mem://i64_chunky.tif",
+            make_tif(
+                2,
+                2,
+                2,
+                GeoTiffSample::I64,
+                GeoTiffLayout::Chunky,
+                &[0],
+                None,
+                [0.0, 0.0, 2.0, 2.0],
+                &i64_chunky,
+            ),
+        );
+
+        // 2x2, 2-band Uint64 Planar with values beyond f64 53-bit exact range.
+        let u64_b1 = [u64::MAX - 3, 1u64 << 60, 0, 7];
+        let u64_b2 = [u64::MAX - 11, (1u64 << 61) + 9, 123, 456];
+        let mut u64_planar = Vec::with_capacity(4 * 2 * 8);
+        for &v in &u64_b1 {
+            u64_planar.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &u64_b2 {
+            u64_planar.extend_from_slice(&v.to_le_bytes());
+        }
+        store.insert(
+            "mem://u64_planar.tif",
+            make_tif(
+                2,
+                2,
+                2,
+                GeoTiffSample::U64,
+                GeoTiffLayout::Planar,
+                &[0],
+                None,
+                [0.0, 0.0, 2.0, 2.0],
+                &u64_planar,
+            ),
+        );
+
+        let ctx = TilerContext::new(store, 1024 * 1024);
+        let ortho = OrthoOptions::default();
+
+        // Int64 chunky exact .npy
+        let cog_i64 = ctx.open_cog("mem://i64_chunky.tif").await.unwrap();
+        let req_i64 = ExactF64RenderRequest {
+            bbox: [0.0, 0.0, 2.0, 2.0],
+            dst_crs: &CrsModel::Geographic,
+            native_preview: false,
+            width: 2,
+            height: 2,
+            poly_mask: None,
+            bands_1based: &[1, 2],
+            resample: ResampleMode::Nearest,
+            nodata_override: None,
+            unscale: false,
+            out_kind: SampleType::Int64,
+            return_mask: false,
+            as_raw_f64: false,
+            allow_empty: false,
+            ortho: &ortho,
+        };
+        let npy_i64 = render_exact_f64_array_with_ortho(&ctx, &cog_i64, &req_i64)
+            .await
+            .unwrap();
+        let (hdr_i64, pay_i64) = parse_npy(&npy_i64);
+        assert!(hdr_i64.contains("<i8"), "unexpected header: {hdr_i64}");
+        let got_i64: Vec<i64> = pay_i64
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(&got_i64[0..4], &i64_b1);
+        assert_eq!(&got_i64[4..8], &i64_b2);
+
+        // Uint64 planar exact .npy
+        let cog_u64 = ctx.open_cog("mem://u64_planar.tif").await.unwrap();
+        let req_u64 = ExactF64RenderRequest {
+            out_kind: SampleType::Uint64,
+            ..req_i64
+        };
+        let npy_u64 = render_exact_f64_array_with_ortho(&ctx, &cog_u64, &req_u64)
+            .await
+            .unwrap();
+        let (hdr_u64, pay_u64) = parse_npy(&npy_u64);
+        assert!(hdr_u64.contains("<u8"), "unexpected header: {hdr_u64}");
+        let got_u64: Vec<u64> = pay_u64
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(&got_u64[0..4], &u64_b1);
+        assert_eq!(&got_u64[4..8], &u64_b2);
+    }
+
+    #[tokio::test]
+    async fn resampling_modes_native_preview_bounds_errors_and_polygon_mask() {
+        let store = MemoryByteStore::new();
+        // 4x4 Float64 ramp: values 1.0..=16.0
+        let vals: Vec<f64> = (1..=16).map(|v| v as f64).collect();
+        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        store.insert(
+            "mem://ramp.tif",
+            make_tif(
+                4,
+                4,
+                1,
+                GeoTiffSample::F64,
+                GeoTiffLayout::Chunky,
+                &[],
+                None,
+                [0.0, 0.0, 4.0, 4.0],
+                &raw,
+            ),
+        );
+
+        let ctx = TilerContext::new(store, 1024 * 1024);
+        let cog = ctx.open_cog("mem://ramp.tif").await.unwrap();
+        let ortho = OrthoOptions::default();
+
+        // 1. Invalid band indices -> BadRequest.
+        let bad_band = ExactF64RenderRequest {
+            bbox: [0.0, 0.0, 4.0, 4.0],
+            dst_crs: &CrsModel::Geographic,
+            native_preview: false,
+            width: 2,
+            height: 2,
+            poly_mask: None,
+            bands_1based: &[0],
+            resample: ResampleMode::Nearest,
+            nodata_override: None,
+            unscale: false,
+            out_kind: SampleType::Float64,
+            return_mask: true,
+            as_raw_f64: true,
+            allow_empty: false,
+            ortho: &ortho,
+        };
+        assert!(matches!(
+            render_exact_f64_array_with_ortho(&ctx, &cog, &bad_band).await,
+            Err(TilerError::BadRequest(_))
+        ));
+        let bad_band_hi = ExactF64RenderRequest {
+            bands_1based: &[2],
+            ..bad_band
+        };
+        assert!(matches!(
+            render_exact_f64_array_with_ortho(&ctx, &cog, &bad_band_hi).await,
+            Err(TilerError::BadRequest(_))
+        ));
+
+        // 2. Outside dataset bounds -> NotFound when allow_empty=false, all-NaN when allow_empty=true.
+        let outside_req = ExactF64RenderRequest {
+            bbox: [50.0, 50.0, 54.0, 54.0],
+            bands_1based: &[1],
+            ..bad_band
+        };
+        assert!(matches!(
+            render_exact_f64_array_with_ortho(&ctx, &cog, &outside_req).await,
+            Err(TilerError::NotFound(_))
+        ));
+        let allow_empty_req = ExactF64RenderRequest {
+            allow_empty: true,
+            ..outside_req
+        };
+        let empty_vals = decode_raw_f64(
+            &render_exact_f64_array_with_ortho(&ctx, &cog, &allow_empty_req)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(empty_vals.len(), 4);
+        assert!(empty_vals.iter().all(|v| v.is_nan()));
+
+        // 3. Footprint resampling (Average) downsampling 4x4 -> 1x1 yields mean of 1..=16 = 8.5.
+        let avg_req = ExactF64RenderRequest {
+            bbox: [0.0, 0.0, 4.0, 4.0],
+            width: 1,
+            height: 1,
+            bands_1based: &[1],
+            resample: ResampleMode::Average,
+            ..bad_band
+        };
+        let avg_vals = decode_raw_f64(
+            &render_exact_f64_array_with_ortho(&ctx, &cog, &avg_req)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(avg_vals.len(), 1);
+        assert!((avg_vals[0] - 8.5).abs() < 1e-9, "got {}", avg_vals[0]);
+
+        // 4. Widened Bilinear downsampling 4x4 -> 1x1 produces a finite interpolated value.
+        let bilin_req = ExactF64RenderRequest {
+            resample: ResampleMode::Bilinear,
+            ..avg_req
+        };
+        let bilin_vals = decode_raw_f64(
+            &render_exact_f64_array_with_ortho(&ctx, &cog, &bilin_req)
+                .await
+                .unwrap(),
+        );
+        assert!(bilin_vals[0].is_finite());
+
+        // 5. Native preview works on a non-georeferenced COG.
+        let mut ungeo_index = cog.index.clone();
+        ungeo_index.is_georeferenced = false;
+        let ungeo_cog = OpenedCog::from_index(502, cog.uri.clone(), ungeo_index);
+        let native_req = ExactF64RenderRequest {
+            native_preview: true,
+            width: 4,
+            height: 4,
+            bands_1based: &[1],
+            resample: ResampleMode::Nearest,
+            ..bad_band
+        };
+        let native_vals = decode_raw_f64(
+            &render_exact_f64_array_with_ortho(&ctx, &ungeo_cog, &native_req)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(native_vals, vals);
+
+        // 6. PolygonMask restricts sampling to pixels intersecting the polygon (left half [0..2, 0..4]).
+        let gj = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[[0.0, 0.0], [2.0, 0.0], [2.0, 4.0], [0.0, 4.0], [0.0, 0.0]]]
+        });
+        let (poly_mask, _) = PolygonMask::from_geojson(&gj).expect("polygon mask");
+        let masked_req = ExactF64RenderRequest {
+            bbox: [0.0, 0.0, 4.0, 4.0],
+            width: 4,
+            height: 4,
+            poly_mask: Some(&poly_mask),
+            bands_1based: &[1],
+            resample: ResampleMode::Nearest,
+            ..bad_band
+        };
+        let masked_vals = decode_raw_f64(
+            &render_exact_f64_array_with_ortho(&ctx, &cog, &masked_req)
+                .await
+                .unwrap(),
+        );
+        // Col 0 is inside polygon; col 3 is strictly outside.
+        assert!(masked_vals[0].is_finite());
+        assert!(masked_vals[3].is_nan());
+    }
+
+    #[tokio::test]
+    async fn fetch_blocks_for_mask_mode_respects_return_mask_on_alpha_cog() {
+        let store = MemoryByteStore::new();
+        let mut pixels = vec![0u8; 16 * 16 * 2];
+        for i in 0..(16 * 16) {
+            pixels[i * 2] = 77;
+            pixels[i * 2 + 1] = if i == 0 { 0 } else { 255 };
+        }
+        store.insert(
+            "mem://alpha_f64.tif",
+            make_tif(
+                16,
+                16,
+                2,
+                GeoTiffSample::U8,
+                GeoTiffLayout::Chunky,
+                &[2],
+                None,
+                [0.0, 0.0, 16.0, 16.0],
+                &pixels,
+            ),
+        );
+        let ctx = TilerContext::new(store, 1024 * 1024);
+        let cog = ctx.open_cog("mem://alpha_f64.tif").await.unwrap();
+
+        let masked = fetch_blocks_for_mask_mode(&ctx, &cog, 0, &[Some(0)], true)
+            .await
+            .unwrap();
+        assert!(masked[0].as_ref().unwrap().bands[0].data.get_f64(0).is_nan());
+
+        let unmasked = fetch_blocks_for_mask_mode(&ctx, &cog, 0, &[Some(0)], false)
+            .await
+            .unwrap();
+        assert_eq!(unmasked[0].as_ref().unwrap().bands[0].data.get_f64(0), 77.0);
+    }
+}
