@@ -684,7 +684,7 @@ impl<'a> BandSource<'a> {
             _ => None,
         }?;
         if let Some(nd) = self.nodata_override
-            && cogzilla_raster::exact_i64_from_f64(f64::from(nd)) == Some(v)
+            && cogzilla_raster::exact_i64_from_f64(nd) == Some(v)
         {
             return None;
         }
@@ -724,7 +724,7 @@ impl<'a> BandSource<'a> {
             _ => None,
         }?;
         if let Some(nd) = self.nodata_override
-            && cogzilla_raster::exact_u64_from_f64(f64::from(nd)) == Some(v)
+            && cogzilla_raster::exact_u64_from_f64(nd) == Some(v)
         {
             return None;
         }
@@ -1464,7 +1464,7 @@ pub fn copy_band_data_rect_to_f32(
             }
         }
         BandData::I64 { .. } | BandData::U64 { .. } => {
-            let nd_ovr_f64 = nd_ovr.map(f64::from);
+            let nd_ovr_f64 = nd_ovr;
             for dy in 0..copy_h {
                 let s0 = (ly0 + dy) * src_stride + lx0;
                 let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
