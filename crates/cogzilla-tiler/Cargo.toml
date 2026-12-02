@@ -11,6 +11,12 @@ readme = "README.md"
 keywords = ["cog", "zarr", "stac", "tiler", "gis"]
 categories = ["science::geo", "multimedia::images", "asynchronous"]
 
+[package.metadata.docs.rs]
+no-default-features = true
+features = ["native-io", "full-codecs", "zarr", "pmtiles", "stac", "mosaic", "gpu"]
+targets = ["x86_64-unknown-linux-gnu"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["native", "zarr", "pmtiles", "stac", "mosaic"]
 native = ["native-io", "c-codecs", "mozjpeg", "full-codecs"]

@@ -11,6 +11,10 @@ readme = "README.md"
 keywords = ["wgpu", "gpu", "gis", "raster", "compute"]
 categories = ["science::geo", "graphics", "multimedia::images"]
 
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 cogzilla-raster.workspace = true
 bytemuck = { version = "1", features = ["derive"] }

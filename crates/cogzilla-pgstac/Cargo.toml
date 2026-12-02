@@ -11,6 +11,10 @@ readme = "README.md"
 keywords = ["pgstac", "stac", "postgres", "postgis", "gis"]
 categories = ["database", "science::geo", "asynchronous"]
 
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 base64.workspace = true
 cogzilla-catalog.workspace = true

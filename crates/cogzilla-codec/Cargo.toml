@@ -11,6 +11,11 @@ readme = "README.md"
 keywords = ["compression", "codec", "geotiff", "raster", "image"]
 categories = ["compression", "encoding", "multimedia::images", "science::geo"]
 
+[package.metadata.docs.rs]
+no-default-features = true
+features = ["all-pure"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["all-pure", "c-codecs"]
 all-pure = ["deflate", "zstd", "brotli", "jpeg", "webp", "jxl", "lerc"]

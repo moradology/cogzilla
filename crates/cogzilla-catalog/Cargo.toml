@@ -11,6 +11,12 @@ readme = "README.md"
 keywords = ["stac", "geoparquet", "cql2", "mosaic", "gis"]
 categories = ["science::geo", "data-structures", "parsing"]
 
+[package.metadata.docs.rs]
+no-default-features = true
+features = ["native-io", "brotli"]
+targets = ["x86_64-unknown-linux-gnu"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["native-io", "c-codecs", "brotli"]
 test-fixtures = []

@@ -11,6 +11,12 @@ readme = "README.md"
 keywords = ["zonal-stats", "gis", "raster", "histogram", "exactextract"]
 categories = ["science::geo", "algorithms", "mathematics"]
 
+[package.metadata.docs.rs]
+no-default-features = true
+features = ["native-io", "parquet"]
+targets = ["x86_64-unknown-linux-gnu"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["native-io", "parquet"]
 native-io = ["cogzilla-io/native-io"]

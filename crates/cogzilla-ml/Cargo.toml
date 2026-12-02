@@ -11,6 +11,12 @@ readme = "README.md"
 keywords = ["geoai", "ml", "safetensors", "webdataset", "gis"]
 categories = ["science::geo", "command-line-utilities", "science"]
 
+[package.metadata.docs.rs]
+no-default-features = true
+features = ["gpu"]
+targets = ["x86_64-unknown-linux-gnu"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [[bin]]
 name = "cogzilla-ml"
 path = "src/main.rs"
