@@ -18,13 +18,17 @@ use cogzilla_proj::{TileCoord, WEB_MERCATOR_R, tile_bounds_3857};
 /// Canonical 4-scene fixture shared verbatim across all `SceneCatalog` backends.
 #[derive(Clone, Copy)]
 struct SharedScene {
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     id: &'static str,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     collection: &'static str,
     bbox_wgs84: [f64; 4],
     datetime_iso: &'static str,
     priority: i64,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     cloud_cover: f64,
     red_href: &'static str,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     nir_href: &'static str,
 }
 
@@ -69,7 +73,9 @@ fn shared_scenes() -> [SharedScene; 4] {
 
     [
         SharedScene {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             id: "scene_mar",
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             collection: "sentinel-2-l2a",
             bbox_wgs84: [
                 west_wgs84[0] + w_dx,
@@ -79,12 +85,16 @@ fn shared_scenes() -> [SharedScene; 4] {
             ],
             datetime_iso: "2024-03-15T12:00:00Z",
             priority: 10,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             cloud_cover: 5.0,
             red_href: "https://cdn.example/1021/s1_mar_red.tif",
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             nir_href: "https://cdn.example/1021/s1_mar_nir.tif",
         },
         SharedScene {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             id: "scene_jun",
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             collection: "sentinel-2-l2a",
             bbox_wgs84: [
                 west_wgs84[0] + w_dx * 0.5,
@@ -94,12 +104,16 @@ fn shared_scenes() -> [SharedScene; 4] {
             ],
             datetime_iso: "2024-06-15T12:00:00Z",
             priority: 20,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             cloud_cover: 15.0,
             red_href: "https://cdn.example/1021/s2_jun_red.tif",
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             nir_href: "https://cdn.example/1021/s2_jun_nir.tif",
         },
         SharedScene {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             id: "scene_sep",
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             collection: "sentinel-2-l2a",
             bbox_wgs84: [
                 west_wgs84[0] + w_dx,
@@ -109,18 +123,24 @@ fn shared_scenes() -> [SharedScene; 4] {
             ],
             datetime_iso: "2024-09-15T12:00:00Z",
             priority: 30,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             cloud_cover: 40.0,
             red_href: "https://cdn.example/1021/s3_sep_red.tif",
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             nir_href: "https://cdn.example/1021/s3_sep_nir.tif",
         },
         SharedScene {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             id: "scene_dec",
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             collection: "landsat-c2-l2",
             bbox_wgs84: shrink_bbox(east_wgs84, 0.05),
             datetime_iso: "2024-12-15T12:00:00Z",
             priority: 40,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             cloud_cover: 2.0,
             red_href: "https://cdn.example/1021/s4_dec_red.tif",
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             nir_href: "https://cdn.example/1021/s4_dec_nir.tif",
         },
     ]
