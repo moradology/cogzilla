@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use cogzilla_api::{Api, ApiBody, TileEngine};
 use cogzilla_tiler::deps::raster::SampleType;
-use cogzilla_tiler::deps::tiff::geotiff::write_geotiff_typed_f64;
+use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
 use http_body_util::{BodyExt, Full};
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, VARY};
 use hyper::{Method, Request, Response, StatusCode};
@@ -49,12 +49,8 @@ impl TempGeoTiff {
         let tif_bytes = write_geotiff_typed_f64(
             &pixels,
             1,
-            width,
-            height,
             SampleType::Uint8,
-            [-10.0, 40.0, -9.0, 41.0],
-            4326,
-            false,
+            GeoTiffGridSpec::uncompressed(width, height, [-10.0, 40.0, -9.0, 41.0], 4326, false),
         );
         std::fs::write(&path, tif_bytes.as_ref()).expect("write temp GeoTIFF fixture");
         Self { path }

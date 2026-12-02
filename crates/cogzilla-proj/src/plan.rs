@@ -64,6 +64,21 @@ pub struct AdaptiveCell {
     pub c11: (f32, f32),
 }
 
+/// Raster and elevation parameters for [`CoordPlan::build_rpc`].
+#[derive(Debug, Clone, Copy)]
+pub struct RpcPlanSpec {
+    /// Fallback or constant ellipsoidal height in metres (used when `dem` is `None` or returns `None`).
+    pub rpc_height: f64,
+    /// Full-resolution to IFD overview X scale factor.
+    pub scale_x: f64,
+    /// Full-resolution to IFD overview Y scale factor.
+    pub scale_y: f64,
+    /// Target IFD width in pixels.
+    pub ifd_w: u32,
+    /// Target IFD height in pixels.
+    pub ifd_h: u32,
+}
+
 /// Recursively fill `(u, v)` source-pixel coordinates for `cell` using adaptive error-bounded
 /// quadtree subdivision.
 ///
@@ -1025,13 +1040,16 @@ impl<const N: usize> CoordPlan<N> {
     pub fn build_rpc(
         rpc: &RpcModel,
         dem: Option<&dyn ElevationSampler>,
-        rpc_height: f64,
-        scale_x: f64,
-        scale_y: f64,
-        ifd_w: u32,
-        ifd_h: u32,
+        spec: RpcPlanSpec,
         tile: TileCoord,
     ) -> Option<Self> {
+        let RpcPlanSpec {
+            rpc_height,
+            scale_x,
+            scale_y,
+            ifd_w,
+            ifd_h,
+        } = spec;
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
         let step_x = (max_x - min_x) / (N as f64);
         let step_y = (max_y - min_y) / (N as f64);
@@ -1410,17 +1428,38 @@ mod rpc_plan_tests {
             .floor() as u32;
         let tile = TileCoord { z: 14, x: tx, y: ty };
 
-        let const_plan = CoordPlan::<256>::build_rpc(&rpc, None, 100.0, 1.0, 1.0, 4096, 4096, tile)
-            .expect("constant height tile intersects");
+        let const_plan = CoordPlan::<256>::build_rpc(
+            &rpc,
+            None,
+            RpcPlanSpec {
+                rpc_height: 100.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                ifd_w: 4096,
+                ifd_h: 4096,
+            },
+            tile,
+        )
+        .expect("constant height tile intersects");
         assert!(
             matches!(const_plan, CoordPlan::Grid2D { .. }),
             "constant-height z14 RPC tile must use 17x17 Grid2D fast path"
         );
 
         let dem = RidgeDem;
-        let dem_plan =
-            CoordPlan::<256>::build_rpc(&rpc, Some(&dem), 0.0, 1.0, 1.0, 4096, 4096, tile)
-                .expect("DEM tile intersects");
+        let dem_plan = CoordPlan::<256>::build_rpc(
+            &rpc,
+            Some(&dem),
+            RpcPlanSpec {
+                rpc_height: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                ifd_w: 4096,
+                ifd_h: 4096,
+            },
+            tile,
+        )
+        .expect("DEM tile intersects");
         let CoordPlan::Exact2D { ref u, ref v, .. } = dem_plan else {
             panic!("steep ridge DEM must subdivide to Exact2D instead of aliasing on 17x17 Grid2D");
         };

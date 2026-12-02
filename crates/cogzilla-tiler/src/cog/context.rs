@@ -9,7 +9,7 @@ use cogzilla_kernel::{
     BandSource, ColormapName, ExprProgram, OutputFormat, ResampleMode, SingleBandStyle,
     render_single_band,
 };
-use cogzilla_proj::{CoordPlan, CrsModel, tile_bounds_3857};
+use cogzilla_proj::{CoordPlan, CrsModel, RpcPlanSpec, tile_bounds_3857};
 use cogzilla_tiff::PlanarConfig;
 
 use crate::block_store::CogBlockStore;
@@ -312,6 +312,13 @@ impl<S: CogBlockStore> TilerContext<S> {
             let ifd = &cog.index.ifds[ifd_idx];
             let scale_x = (full.width as f64) / (ifd.width.max(1) as f64);
             let scale_y = (full.height as f64) / (ifd.height.max(1) as f64);
+            let rpc_spec = RpcPlanSpec {
+                rpc_height: resolved_rpc.base_height,
+                scale_x,
+                scale_y,
+                ifd_w: ifd.width,
+                ifd_h: ifd.height,
+            };
             let plan = if let Some(ref dem_url) = ortho.dem_url {
                 let (mx0, my0, mx1, my1) = tile_bounds_3857(tile);
                 let (w, s) = cogzilla_proj::mercator_to_lonlat_deg(mx0, my0);
@@ -324,27 +331,9 @@ impl<S: CogBlockStore> TilerContext<S> {
                     ortho.rpc_height_offset,
                 )
                 .await?;
-                CoordPlan::<N>::build_rpc(
-                    &resolved_rpc.model,
-                    Some(&dem),
-                    resolved_rpc.base_height,
-                    scale_x,
-                    scale_y,
-                    ifd.width,
-                    ifd.height,
-                    tile,
-                )
+                CoordPlan::<N>::build_rpc(&resolved_rpc.model, Some(&dem), rpc_spec, tile)
             } else {
-                CoordPlan::<N>::build_rpc(
-                    &resolved_rpc.model,
-                    None,
-                    resolved_rpc.base_height,
-                    scale_x,
-                    scale_y,
-                    ifd.width,
-                    ifd.height,
-                    tile,
-                )
+                CoordPlan::<N>::build_rpc(&resolved_rpc.model, None, rpc_spec, tile)
             };
             return Ok(plan.map(|p| (crs, ifd_idx, p)));
         }

@@ -927,7 +927,7 @@ mod bounds_crs_tests {
     use bytes::Bytes;
     use cogzilla_tiler::deps::proj::CrsModel;
     use cogzilla_tiler::deps::raster::SampleType;
-    use cogzilla_tiler::deps::tiff::geotiff::write_geotiff_typed_f64;
+    use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
     use http_body_util::{BodyExt, Full};
     use hyper::{Method, Request, StatusCode};
 
@@ -973,12 +973,8 @@ mod bounds_crs_tests {
             let tif = write_geotiff_typed_f64(
                 &[1.0f64; 16],
                 1,
-                4,
-                4,
                 SampleType::Uint8,
-                native_bounds,
-                epsg,
-                false,
+                GeoTiffGridSpec::uncompressed(4, 4, native_bounds, epsg, false),
             );
             std::fs::write(&tmp, tif.as_ref()).unwrap();
             let url = tmp.to_string_lossy();

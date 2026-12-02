@@ -284,31 +284,42 @@ fn astroid(x: f64, y: f64) -> f64 {
     }
 }
 
+/// Endpoint on the auxiliary sphere along a geodesic arc (`sin(sigma)`, `cos(sigma)`, `dn`).
+#[derive(Clone, Copy)]
+struct ArcEndpoint {
+    ssig: f64,
+    csig: f64,
+    dn: f64,
+}
+
+/// Reduced-latitude endpoint for the inverse geodesic solver (`sin(beta)`, `cos(beta)`, `dn`).
+#[derive(Clone, Copy)]
+struct ReducedEndpoint {
+    sbet: f64,
+    cbet: f64,
+    dn: f64,
+}
+
 /// Compute scaled distance `s12 / b` and reduced length `m12 / b` along the auxiliary sphere arc.
-#[allow(clippy::too_many_arguments)]
 fn lengths(
     eps: f64,
     sig12: f64,
-    ssig1: f64,
-    csig1: f64,
-    dn1: f64,
-    ssig2: f64,
-    csig2: f64,
-    dn2: f64,
+    p1: ArcEndpoint,
+    p2: ArcEndpoint,
     need_m12: bool,
 ) -> (f64, f64) {
     let a1m1 = a1m1f(eps);
     let c1 = c1f(eps);
-    let ab1 =
-        (1.0 + a1m1) * (sin_cos_series(ssig2, csig2, &c1) - sin_cos_series(ssig1, csig1, &c1));
+    let ab1 = (1.0 + a1m1)
+        * (sin_cos_series(p2.ssig, p2.csig, &c1) - sin_cos_series(p1.ssig, p1.csig, &c1));
     let s12b = (1.0 + a1m1) * sig12 + ab1;
     let m12b = if need_m12 {
         let a2m1 = a2m1f(eps);
         let c2 = c2f(eps);
-        let ab2 =
-            (1.0 + a2m1) * (sin_cos_series(ssig2, csig2, &c2) - sin_cos_series(ssig1, csig1, &c2));
+        let ab2 = (1.0 + a2m1)
+            * (sin_cos_series(p2.ssig, p2.csig, &c2) - sin_cos_series(p1.ssig, p1.csig, &c2));
         let j12 = (a1m1 - a2m1) * sig12 + (ab1 - ab2);
-        dn2 * (csig1 * ssig2) - dn1 * (ssig1 * csig2) - csig1 * csig2 * j12
+        p2.dn * (p1.csig * p2.ssig) - p1.dn * (p1.ssig * p2.csig) - p1.csig * p2.csig * j12
     } else {
         0.0
     };
@@ -331,20 +342,25 @@ struct Lambda12Eval {
 
 /// Evaluate `lambda12(alpha1) - lam12_target` and `d(lambda12)/d(alpha1)` in the canonical domain
 /// (`lat1 <= 0`, `lat1 <= lat2 <= -lat1`, `lon12 in (0, 180)`).
-#[allow(clippy::too_many_arguments)]
 fn eval_lambda12(
-    sbet1: f64,
-    cbet1: f64,
-    dn1: f64,
-    sbet2: f64,
-    cbet2: f64,
-    dn2: f64,
-    salp1: f64,
-    mut calp1: f64,
-    slam120: f64,
-    clam120: f64,
+    p1: ReducedEndpoint,
+    p2: ReducedEndpoint,
+    alp1: (f64, f64),
+    lam120: (f64, f64),
     diffp: bool,
 ) -> Lambda12Eval {
+    let (salp1, mut calp1) = alp1;
+    let (slam120, clam120) = lam120;
+    let ReducedEndpoint {
+        sbet: sbet1,
+        cbet: cbet1,
+        dn: dn1,
+    } = p1;
+    let ReducedEndpoint {
+        sbet: sbet2,
+        cbet: cbet2,
+        dn: dn2,
+    } = p2;
     if sbet1 == 0.0 && calp1 == 0.0 {
         // Break degeneracy on the equator.
         calp1 = -TINY;
@@ -396,7 +412,13 @@ fn eval_lambda12(
         if calp2 == 0.0 {
             -2.0 * F1 * dn1 / sbet1
         } else {
-            let (_, m12b) = lengths(eps, sig12, ssig1, csig1, dn1, ssig2, csig2, dn2, true);
+            let (_, m12b) = lengths(
+                eps,
+                sig12,
+                ArcEndpoint { ssig: ssig1, csig: csig1, dn: dn1 },
+                ArcEndpoint { ssig: ssig2, csig: csig2, dn: dn2 },
+                true,
+            );
             F1 * dn2 * (m12b / (calp2 * cbet2))
         }
     } else {
@@ -418,18 +440,23 @@ fn eval_lambda12(
 }
 
 /// Initial azimuth guess for Newton iteration in the canonical domain (Karney 2013, Section 5).
-#[allow(clippy::too_many_arguments)]
 fn inverse_start(
-    sbet1: f64,
-    cbet1: f64,
-    dn1: f64,
-    sbet2: f64,
-    cbet2: f64,
-    dn2: f64,
+    p1: ReducedEndpoint,
+    p2: ReducedEndpoint,
     lam12: f64,
     slam12: f64,
     clam12: f64,
 ) -> (f64, f64) {
+    let ReducedEndpoint {
+        sbet: sbet1,
+        cbet: cbet1,
+        dn: dn1,
+    } = p1;
+    let ReducedEndpoint {
+        sbet: sbet2,
+        cbet: cbet2,
+        dn: dn2,
+    } = p2;
     let sbet12 = sbet2 * cbet1 - cbet2 * sbet1;
     let cbet12 = cbet2 * cbet1 + sbet2 * sbet1;
     let sbet12a = sbet2 * cbet1 + cbet2 * sbet1;
@@ -532,6 +559,17 @@ pub fn geodesic_inverse(
     let (slam12, clam12) = sincosd(lon12);
     let lam12 = lon12.to_radians();
 
+    let p1 = ReducedEndpoint {
+        sbet: sbet1,
+        cbet: cbet1,
+        dn: dn1,
+    };
+    let p2 = ReducedEndpoint {
+        sbet: sbet2,
+        cbet: cbet2,
+        dn: dn2,
+    };
+
     let (s12, mut salp1, mut calp1, mut salp2, mut calp2) = if lat1 == -90.0 {
         // Meridian from South Pole (covers all polar endpoints via canonicalization).
         let (sa1, ca1) = (slam12, clam12);
@@ -540,7 +578,13 @@ pub fn geodesic_inverse(
         let (ssig2, csig2) = (sbet2, cbet2);
         let sig12 = cbet2.atan2(-sbet2);
         let eps = EP2 / (2.0 * (1.0 + (1.0 + EP2).sqrt()) + EP2);
-        let (s12b, _) = lengths(eps, sig12, ssig1, csig1, dn1, ssig2, csig2, dn2, false);
+        let (s12b, _) = lengths(
+            eps,
+            sig12,
+            ArcEndpoint { ssig: ssig1, csig: csig1, dn: dn1 },
+            ArcEndpoint { ssig: ssig2, csig: csig2, dn: dn2 },
+            false,
+        );
         (WGS84_B * s12b, sa1, ca1, sa2, ca2)
     } else if lon12 == 0.0 || lon12 == 180.0 {
         // Meridian (same longitude or exact opposite meridians / antipodes).
@@ -552,29 +596,30 @@ pub fn geodesic_inverse(
         let csig12 = csig1 * csig2 + ssig1 * ssig2;
         let sig12 = ssig12.atan2(csig12);
         let eps = EP2 / (2.0 * (1.0 + (1.0 + EP2).sqrt()) + EP2);
-        let (s12b, _) = lengths(eps, sig12, ssig1, csig1, dn1, ssig2, csig2, dn2, false);
+        let (s12b, _) = lengths(
+            eps,
+            sig12,
+            ArcEndpoint { ssig: ssig1, csig: csig1, dn: dn1 },
+            ArcEndpoint { ssig: ssig2, csig: csig2, dn: dn2 },
+            false,
+        );
         (WGS84_B * s12b, sa1, ca1, sa2, ca2)
     } else if lat1 == 0.0 && lat2 == 0.0 && lon12 <= 180.0 * F1 {
         // Strictly equatorial geodesic.
         (WGS84_A * lam12, 1.0, 0.0, 1.0, 0.0)
     } else {
         // General ellipsoidal inverse via Karney's bracketed Newton iteration.
-        let (mut sa1, mut ca1) =
-            inverse_start(sbet1, cbet1, dn1, sbet2, cbet2, dn2, lam12, slam12, clam12);
+        let (mut sa1, mut ca1) = inverse_start(p1, p2, lam12, slam12, clam12);
         let (mut sa1a, mut ca1a) = (TINY, 1.0);
         let (mut sa1b, mut ca1b) = (TINY, -1.0);
         let mut tripn = false;
         let mut tripb = false;
 
-        let mut last_eval = eval_lambda12(
-            sbet1, cbet1, dn1, sbet2, cbet2, dn2, sa1, ca1, slam12, clam12, true,
-        );
+        let mut last_eval = eval_lambda12(p1, p2, (sa1, ca1), (slam12, clam12), true);
 
         for iter in 0..100 {
             if iter > 0 {
-                last_eval = eval_lambda12(
-                    sbet1, cbet1, dn1, sbet2, cbet2, dn2, sa1, ca1, slam12, clam12, !tripn,
-                );
+                last_eval = eval_lambda12(p1, p2, (sa1, ca1), (slam12, clam12), !tripn);
             }
             let v = last_eval.v;
             if tripb || v.abs() <= if tripn { 8.0 } else { 1.0 } * TOL0 {
@@ -600,10 +645,8 @@ pub fn geodesic_inverse(
                         if dalp1.abs() < TOL1 {
                             sa1 = nsa1;
                             ca1 = nca1;
-                            last_eval = eval_lambda12(
-                                sbet1, cbet1, dn1, sbet2, cbet2, dn2, sa1, ca1, slam12, clam12,
-                                false,
-                            );
+                            last_eval =
+                                eval_lambda12(p1, p2, (sa1, ca1), (slam12, clam12), false);
                             break;
                         }
                         sa1 = nsa1;
@@ -625,12 +668,16 @@ pub fn geodesic_inverse(
         let (s12b, _) = lengths(
             last_eval.eps,
             last_eval.sig12,
-            last_eval.ssig1,
-            last_eval.csig1,
-            dn1,
-            last_eval.ssig2,
-            last_eval.csig2,
-            dn2,
+            ArcEndpoint {
+                ssig: last_eval.ssig1,
+                csig: last_eval.csig1,
+                dn: dn1,
+            },
+            ArcEndpoint {
+                ssig: last_eval.ssig2,
+                csig: last_eval.csig2,
+                dn: dn2,
+            },
             false,
         );
         (WGS84_B * s12b, sa1, ca1, last_eval.salp2, last_eval.calp2)

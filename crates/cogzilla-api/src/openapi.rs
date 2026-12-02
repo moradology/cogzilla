@@ -935,7 +935,16 @@ mod tests {
         let engine = Arc::new(crate::engine::TileEngine::new(8 * 1024 * 1024));
         let tmp_tif = std::env::temp_dir().join(format!("cogzilla_openapi_x_{}.tif", std::process::id()));
         let tif_bytes = cogzilla_tiler::deps::tiff::geotiff::write_geotiff_typed_f64(
-            &[1.0f64; 16], 1, 4, 4, cogzilla_tiler::deps::raster::SampleType::Uint8, [-10.0, -10.0, 10.0, 10.0], 4326, false,
+            &[1.0f64; 16],
+            1,
+            cogzilla_tiler::deps::raster::SampleType::Uint8,
+            cogzilla_tiler::deps::tiff::geotiff::GeoTiffGridSpec::uncompressed(
+                4,
+                4,
+                [-10.0, -10.0, 10.0, 10.0],
+                4326,
+                false,
+            ),
         );
         std::fs::write(&tmp_tif, tif_bytes.as_ref()).unwrap();
         let cat = cogzilla_tiler::deps::catalog::catalog::InMemoryCatalog::new(vec![cogzilla_tiler::deps::catalog::catalog::SceneEntry {

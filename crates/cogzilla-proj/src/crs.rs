@@ -4,9 +4,9 @@ use thiserror::Error;
 
 use crate::ellipsoid::{
     AlbersEqualArea, CylindricalEqualArea, Ellipsoid, EqualEarth, Equirectangular, Geostationary,
-    HelmertTransform, HotineObliqueMercator, Krovak, LambertAzimuthalEqualArea,
-    LambertConformalConic, Mercator, ObliqueStereographic, PolarStereographic, RotatedPole,
-    Sinusoidal, SwissObliqueMercator, TransverseMercator,
+    HelmertTransform, HotineObliqueMercator, HotineObliqueMercatorParams, Krovak,
+    LambertAzimuthalEqualArea, LambertConformalConic, Mercator, ObliqueStereographic,
+    PolarStereographic, RotatedPole, Sinusoidal, SwissObliqueMercator, TransverseMercator,
 };
 use crate::epsg_def::{EpsgDef, Method, unit_metres};
 use crate::mercator::{
@@ -236,30 +236,34 @@ fn well_known_special_projected_epsg(code: u16) -> Option<CrsModel> {
         // Kertau (RSO) / RSO Malaya (m) (Everest 1830 RSO 1969 + Kertau Helmert)
         3168 => Some(CrsModel::DatumShifted {
             inner: Box::new(CrsModel::HotineObliqueMercator(HotineObliqueMercator::new(
-                Ellipsoid::EVEREST_1830_RSO,
-                4.0,
-                102.25,
-                323.025_790_5,
-                323.130_102_361_111_1,
-                0.999_84,
-                804_670.24,
-                0.0,
-                true,
+                HotineObliqueMercatorParams {
+                    ellip: Ellipsoid::EVEREST_1830_RSO,
+                    lat0_deg: 4.0,
+                    lonc_deg: 102.25,
+                    alpha_deg: 323.025_790_5,
+                    gamma_deg: 323.130_102_361_111_1,
+                    k0: 0.999_84,
+                    false_easting: 804_670.24,
+                    false_northing: 0.0,
+                    no_uoff: true,
+                },
             ))),
             helmert: HelmertTransform::KERTAU_TO_WGS84,
         }),
         // Tananarive (Paris) / Laborde Grid approximation (Intl 1924 + Paris PM + Tananarive Helmert)
         29702 => Some(CrsModel::DatumShifted {
             inner: Box::new(CrsModel::HotineObliqueMercator(HotineObliqueMercator::new(
-                Ellipsoid::INTL_1924,
-                -18.9,
-                44.1 + (2.0 + 20.0 / 60.0 + 14.025 / 3600.0),
-                18.9,
-                18.9,
-                0.9995,
-                400_000.0,
-                800_000.0,
-                false,
+                HotineObliqueMercatorParams {
+                    ellip: Ellipsoid::INTL_1924,
+                    lat0_deg: -18.9,
+                    lonc_deg: 44.1 + (2.0 + 20.0 / 60.0 + 14.025 / 3600.0),
+                    alpha_deg: 18.9,
+                    gamma_deg: 18.9,
+                    k0: 0.9995,
+                    false_easting: 400_000.0,
+                    false_northing: 800_000.0,
+                    no_uoff: false,
+                },
             ))),
             helmert: HelmertTransform::TANANARIVE_TO_WGS84,
         }),
@@ -856,9 +860,17 @@ impl CrsModel {
                         9815 => false,
                         _ => gk.center_easting.is_none() && gk.center_northing.is_none(),
                     };
-                    let mut p = HotineObliqueMercator::new(
-                        ellip, lat0, lonc, alpha, gamma, k0, fe, fn_m, no_uoff,
-                    );
+                    let mut p = HotineObliqueMercator::new(HotineObliqueMercatorParams {
+                        ellip,
+                        lat0_deg: lat0,
+                        lonc_deg: lonc,
+                        alpha_deg: alpha,
+                        gamma_deg: gamma,
+                        k0,
+                        false_easting: fe,
+                        false_northing: fn_m,
+                        no_uoff,
+                    });
                     p.unit = unit;
                     Ok(Self::HotineObliqueMercator(p))
                 }
@@ -1908,9 +1920,17 @@ impl EpsgDef {
             }
             Method::OmercA | Method::OmercB => {
                 let no_uoff = matches!(self.method, Method::OmercA);
-                let mut m = HotineObliqueMercator::new(
-                    ellip, p[0], p[1], p[2], p[3], p[4], p[5], p[6], no_uoff,
-                );
+                let mut m = HotineObliqueMercator::new(HotineObliqueMercatorParams {
+                    ellip,
+                    lat0_deg: p[0],
+                    lonc_deg: p[1],
+                    alpha_deg: p[2],
+                    gamma_deg: p[3],
+                    k0: p[4],
+                    false_easting: p[5],
+                    false_northing: p[6],
+                    no_uoff,
+                });
                 m.unit = unit;
                 CrsModel::HotineObliqueMercator(m)
             }

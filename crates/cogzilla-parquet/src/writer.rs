@@ -519,15 +519,19 @@ fn encode_def_levels_bitwidth1(present: &[bool], out: &mut Vec<u8>) {
     out.extend_from_slice(&rle);
 }
 
+struct PageStats {
+    null_count: i64,
+    min_value: Option<Vec<u8>>,
+    max_value: Option<Vec<u8>>,
+}
+
 fn emit_data_page(
     file: &mut Vec<u8>,
     leaf: usize,
     num_values: usize,
     raw_page: &[u8],
     options: &ParquetWriterOptions,
-    null_count: i64,
-    min_value: Option<Vec<u8>>,
-    max_value: Option<Vec<u8>>,
+    stats: PageStats,
 ) -> Result<WrittenChunk, ParquetError> {
     let data_page_offset = file.len() as i64;
     let codec = options.compression;
@@ -543,9 +547,9 @@ fn emit_data_page(
         total_uncompressed_size: (hdr_len + raw_page.len()) as i64,
         total_compressed_size: total_comp as i64,
         data_page_offset,
-        null_count,
-        min_value,
-        max_value,
+        null_count: stats.null_count,
+        min_value: stats.min_value,
+        max_value: stats.max_value,
     })
 }
 
@@ -595,7 +599,18 @@ fn write_f64_chunk(
             max_v.map(|v| v.to_le_bytes().to_vec()),
         )
     };
-    emit_data_page(file, leaf, values.len(), &raw, options, null_count, min_b, max_b)
+    emit_data_page(
+        file,
+        leaf,
+        values.len(),
+        &raw,
+        options,
+        PageStats {
+            null_count,
+            min_value: min_b,
+            max_value: max_b,
+        },
+    )
 }
 
 fn write_scalar_chunk(
@@ -654,9 +669,11 @@ fn write_scalar_chunk(
                 n,
                 &raw,
                 options,
-                null_count,
-                min_v.map(|b| vec![u8::from(b)]),
-                max_v.map(|b| vec![u8::from(b)]),
+                PageStats {
+                    null_count,
+                    min_value: min_v.map(|b| vec![u8::from(b)]),
+                    max_value: max_v.map(|b| vec![u8::from(b)]),
+                },
             )
         }
         WriteColumnData::Int32(vals) => {
@@ -690,9 +707,11 @@ fn write_scalar_chunk(
                 n,
                 &raw,
                 options,
-                null_count,
-                min_v.map(|v| v.to_le_bytes().to_vec()),
-                max_v.map(|v| v.to_le_bytes().to_vec()),
+                PageStats {
+                    null_count,
+                    min_value: min_v.map(|v| v.to_le_bytes().to_vec()),
+                    max_value: max_v.map(|v| v.to_le_bytes().to_vec()),
+                },
             )
         }
         WriteColumnData::Int64(vals) => {
@@ -726,9 +745,11 @@ fn write_scalar_chunk(
                 n,
                 &raw,
                 options,
-                null_count,
-                min_v.map(|v| v.to_le_bytes().to_vec()),
-                max_v.map(|v| v.to_le_bytes().to_vec()),
+                PageStats {
+                    null_count,
+                    min_value: min_v.map(|v| v.to_le_bytes().to_vec()),
+                    max_value: max_v.map(|v| v.to_le_bytes().to_vec()),
+                },
             )
         }
         WriteColumnData::Float32(vals) => {
@@ -769,7 +790,18 @@ fn write_scalar_chunk(
                     max_v.map(|v| v.to_le_bytes().to_vec()),
                 )
             };
-            emit_data_page(file, leaf, n, &raw, options, null_count, min_b, max_b)
+            emit_data_page(
+                file,
+                leaf,
+                n,
+                &raw,
+                options,
+                PageStats {
+                    null_count,
+                    min_value: min_b,
+                    max_value: max_b,
+                },
+            )
         }
         WriteColumnData::Float64(vals) => {
             write_f64_chunk(file, leaf, &vals[range], nullable, options)
@@ -807,9 +839,11 @@ fn write_scalar_chunk(
                 n,
                 &raw,
                 options,
-                null_count,
-                min_v.map(|s| s.as_bytes().to_vec()),
-                max_v.map(|s| s.as_bytes().to_vec()),
+                PageStats {
+                    null_count,
+                    min_value: min_v.map(|s| s.as_bytes().to_vec()),
+                    max_value: max_v.map(|s| s.as_bytes().to_vec()),
+                },
             )
         }
         WriteColumnData::Binary(vals) => {
@@ -844,9 +878,11 @@ fn write_scalar_chunk(
                 n,
                 &raw,
                 options,
-                null_count,
-                min_v.map(|b| b.to_vec()),
-                max_v.map(|b| b.to_vec()),
+                PageStats {
+                    null_count,
+                    min_value: min_v.map(|b| b.to_vec()),
+                    max_value: max_v.map(|b| b.to_vec()),
+                },
             )
         }
         WriteColumnData::BboxStruct(_) => unreachable!("handled by caller"),
