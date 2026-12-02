@@ -1560,7 +1560,7 @@ where
                 let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
                 let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
                 let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
-                let cached = cache_decoded.then(|| Arc::<[u8]>::from(decoded_vec));
+                let cached = cache_decoded.then(|| Arc::new(decoded_vec));
                 Ok::<_, ZarrError>((slot, cache_key, cached, band))
             });
 
@@ -1633,7 +1633,7 @@ where
                 let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
                 let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
                 let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
-                let cached = cache_decoded.then(|| Arc::<[u8]>::from(decoded_vec));
+                let cached = cache_decoded.then(|| Arc::new(decoded_vec));
                 Ok::<_, ZarrError>((slot, key, cached, band))
             });
             for result in results {
@@ -5375,7 +5375,7 @@ mod tests {
         struct CachingCountingStore {
             inner: MemoryStore,
             gets: AtomicUsize,
-            decoded: Mutex<HashMap<String, Arc<[u8]>>>,
+            decoded: Mutex<HashMap<String, Arc<Vec<u8>>>>,
         }
 
         impl ZarrStore for CachingCountingStore {
@@ -5387,15 +5387,33 @@ mod tests {
                 self.inner.get(key)
             }
 
+            fn get_range<'a>(
+                &'a self,
+                key: &'a str,
+                start: u64,
+                end: u64,
+            ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                self.inner.get_range(key, start, end)
+            }
+
+            fn get_suffix_with_size<'a>(
+                &'a self,
+                key: &'a str,
+                suffix_bytes: u64,
+            ) -> crate::BoxFuture<'a, Result<Option<(Vec<u8>, u64)>, ZarrError>> {
+                self.inner.get_suffix_with_size(key, suffix_bytes)
+            }
+
             fn has_decoded_chunk_cache(&self) -> bool {
                 true
             }
 
-            fn get_decoded_chunk(&self, key: &str) -> Option<Arc<[u8]>> {
+            fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
                 self.decoded.lock().unwrap().get(key).cloned()
             }
 
-            fn put_decoded_chunk(&self, key: &str, bytes: Arc<[u8]>) {
+            fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
                 self.decoded.lock().unwrap().insert(key.to_string(), bytes);
             }
         }
@@ -5457,6 +5475,71 @@ mod tests {
             store.gets.load(Ordering::SeqCst),
             1,
             "all 6 distinct 5D slices in the same chunk must share 1 decoded-chunk entry"
+        );
+
+        // Sharded 3D array: (time=2, y=4, x=4), shard=[2, 4, 4], inner chunk=[2, 4, 4].
+        // Reading t=0 then t=1 must hit the sharded decoded-chunk cache on t=1 (zero extra range GETs).
+        let sharded_meta = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 4, 4],
+            "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 4, 4]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": "NaN",
+            "codecs": [{
+                "name": "sharding_indexed",
+                "configuration": {
+                    "chunk_shape": [2, 4, 4],
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "index_codecs": [
+                        {"name": "bytes", "configuration": {"endian": "little"}},
+                        {"name": "crc32c"}
+                    ],
+                    "index_location": "end"
+                }
+            }],
+            "dimension_names": ["time", "y", "x"],
+            "attributes": {},
+        }))
+        .unwrap();
+        let mut inner_bytes = Vec::with_capacity(2 * 4 * 4 * 4);
+        for t in 0..2u32 {
+            for y in 0..4u32 {
+                for x in 0..4u32 {
+                    inner_bytes.extend_from_slice(&((t * 100 + y * 4 + x) as f32).to_le_bytes());
+                }
+            }
+        }
+        let mut shard_blob = inner_bytes.clone();
+        let mut index_raw = Vec::with_capacity(20);
+        index_raw.extend_from_slice(&0u64.to_le_bytes());
+        index_raw.extend_from_slice(&(inner_bytes.len() as u64).to_le_bytes());
+        let crc = crc32c::crc32c(&index_raw);
+        index_raw.extend_from_slice(&crc.to_le_bytes());
+        shard_blob.extend_from_slice(&index_raw);
+
+        let mut sharded_inner = MemoryStore::new();
+        sharded_inner.insert("sh3d/c/0/0/0", shard_blob);
+        let sharded_store = CachingCountingStore {
+            inner: sharded_inner,
+            gets: AtomicUsize::new(0),
+            decoded: Mutex::new(HashMap::new()),
+        };
+        let sharded_dims = crate::select::arrange_dims(&sharded_meta).unwrap();
+        for t in [0u64, 1u64] {
+            let wb = ChunkWindowRequest::new("sh3d", &sharded_meta, 0, 0, 4, 4)
+                .with_slices(&sharded_dims, &[(0usize, t)])
+                .read_chunk_window(&sharded_store)
+                .await
+                .unwrap();
+            let blk = wb.blocks[0].as_ref().expect("sharded 3D slice present");
+            assert_eq!(blk.data.get_f64(2 * 4 + 3), (t as u32 * 100 + 2 * 4 + 3) as f64);
+        }
+        assert_eq!(
+            sharded_store.gets.load(Ordering::SeqCst),
+            1,
+            "second slice of sharded 3D inner chunk must hit decoded cache with 0 extra range GETs"
         );
     }
 }
