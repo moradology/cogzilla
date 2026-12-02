@@ -1125,9 +1125,15 @@ impl PlanarParts {
         if !self.multi {
             return;
         }
-        match shifts.iter().position(|&s| s == 0.0) {
-            Some(i) => self.polys_px.push(copies[i].clone()),
-            None => self.polys_px.push(project(0.0)),
+        if copies.len() == 1 {
+            // A single copy is already normalized into the raster's periodic longitude frame
+            // (e.g. `[-20, -10]` shifted by `+360` aligns with `[340, 350]` on a `0..360` raster).
+            self.polys_px.push(copies[0].clone());
+        } else {
+            match shifts.iter().position(|&s| s == 0.0) {
+                Some(i) => self.polys_px.push(copies[i].clone()),
+                None => self.polys_px.push(project(0.0)),
+            }
         }
     }
 
@@ -1739,6 +1745,20 @@ mod tests {
         single.add(&[0.0], &[a], |_| unreachable!());
         assert!(single.polys_px.is_empty());
         assert!(single.coverage_matches());
+    }
+
+    #[test]
+    fn planar_parts_align_mixed_periodic_longitude_frames() {
+        // On a 0..360° raster, [-20,-10]x[10,20] (shifted +360 -> [340,350]x[10,20]) and
+        // [340,350]x[10,20] (unshifted) represent the exact same footprint. Their union must be
+        // 100 px², not 200 px².
+        let footprint = sq(340.0, 10.0, 350.0, 20.0);
+        let mut planar = PlanarParts::new(2);
+        planar.add(&[360.0], &[footprint.clone()], |_| sq(-20.0, 10.0, -10.0, 20.0));
+        planar.add(&[0.0], &[footprint], |_| unreachable!());
+        assert_eq!(planar.polys_px.len(), 2);
+        let union = polygon_union_area_px(&planar.polys_px, 200.0, None, 340, 10, 350, 20);
+        assert!((union - 100.0).abs() < 1e-9, "expected 100.0, got {union}");
     }
 
     fn test_ifd(width: u32, height: u32, p2c: Affine2D) -> IfdMeta {

@@ -56,11 +56,8 @@ except ImportError:
 
 class OracleLibTests(unittest.TestCase):
 
+    @unittest.skipIf(np is None or rasterio is None, "numpy or rasterio not installed")
     def test_validity_band_is_positive_for_int8_internal_mask(self):
-        import numpy as np
-        import rasterio
-        from rasterio.io import MemoryFile
-
         data = np.array([[[-5, 3], [7, -1]]], dtype=np.int8)
         with MemoryFile() as mem:
             with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True):
