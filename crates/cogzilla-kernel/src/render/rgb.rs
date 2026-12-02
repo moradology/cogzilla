@@ -1867,7 +1867,12 @@ pub fn render_rgb_bands<const N: usize>(
     match (style.resample, clean) {
         (ResampleMode::Nearest, true) => render_rgb_specialized::<N, false, true>(plan, srcs, style),
         (ResampleMode::Nearest, false) => render_rgb_specialized::<N, false, false>(plan, srcs, style),
-        (mode, _) if plan_separable_conv_scale(plan, mode).is_some() => {
+        (mode, clean_flag)
+            if plan_separable_conv_scale(plan, mode).is_some()
+                || (!clean_flag
+                    && mode == ResampleMode::Bilinear
+                    && matches!(plan, CoordPlan::Separable1D { .. })) =>
+        {
             let (sx, sy) = coord_plan_scale(plan);
             let same_dims = srcs[1].ifd_w() == srcs[0].ifd_w()
                 && srcs[1].ifd_h() == srcs[0].ifd_h()
