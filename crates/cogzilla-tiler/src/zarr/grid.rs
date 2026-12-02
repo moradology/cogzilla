@@ -4,10 +4,12 @@
 //! renders, and `/stac/*` format-polymorphic Zarr assets so every consumer handles `Regular`,
 //! `Rectilinear1D`, and `Curvilinear2D` grids identically.
 
-use cogzilla_kernel::{BandSource, ResampleMode, sample_general};
+use cogzilla_kernel::{BandSource, ResampleMode, exact_coord_scale, sample_general_scaled};
 use cogzilla_proj::{AdaptiveGridConfig, CrsModel, fill_adaptive_grid};
 use cogzilla_zarr::{ZarrGeo, ZarrGrid};
 use cogzilla_zonal::PolygonMask;
+
+use super::grid_coords::{axis_steps_1d, exact2d_pixel_scale, zarr_resample_pad};
 
 pub(super) fn unshifted_crs(mut crs: &CrsModel) -> &CrsModel {
     while let CrsModel::DatumShifted { inner, .. } = crs {
@@ -46,6 +48,48 @@ impl ZarrRectPlan {
         }
     }
 
+    pub fn expand_window_for_resample(
+        &mut self,
+        mode: ResampleMode,
+        grid_w: usize,
+        grid_h: usize,
+        ifd_w: u32,
+        ifd_h: u32,
+    ) {
+        let (max_sx, max_sy) = match self {
+            Self::Separable { u_cols, v_rows, .. } => {
+                let sx = axis_steps_1d(u_cols, grid_w, ifd_w, 1.0)
+                    .into_iter()
+                    .filter(|s| s.is_finite())
+                    .fold(1.0f32, f32::max);
+                let sy = axis_steps_1d(v_rows, grid_h, ifd_h, 1.0)
+                    .into_iter()
+                    .filter(|s| s.is_finite())
+                    .fold(1.0f32, f32::max);
+                (sx, sy)
+            }
+            Self::Dense { u_coords, v_coords, .. } => {
+                if grid_w > 1 && grid_h > 1 {
+                    exact_coord_scale(u_coords, v_coords, grid_w, grid_h)
+                } else {
+                    (1.0, 1.0)
+                }
+            }
+        };
+        let (pad_x, pad_y) = zarr_resample_pad(mode, max_sx, max_sy);
+        let extra_x = pad_x.saturating_sub(2);
+        let extra_y = pad_y.saturating_sub(2);
+        match self {
+            Self::Separable { wx0, wy0, wx1, wy1, .. }
+            | Self::Dense { wx0, wy0, wx1, wy1, .. } => {
+                *wx0 = wx0.saturating_sub(extra_x);
+                *wy0 = wy0.saturating_sub(extra_y);
+                *wx1 = wx1.saturating_add(extra_x).min(ifd_w);
+                *wy1 = wy1.saturating_add(extra_y).min(ifd_h);
+            }
+        }
+    }
+
     pub fn sample_plane(
         &self,
         src: &BandSource<'_>,
@@ -55,28 +99,46 @@ impl ZarrRectPlan {
     ) -> Vec<f32> {
         let n_px = grid_w * grid_h;
         let mut plane = vec![f32::NAN; n_px];
+        let src_w = src.ifd_w().max(0) as u32;
+        let src_h = src.ifd_h().max(0) as u32;
         match self {
             Self::Separable { u_cols, v_rows, .. } => {
+                let sx_cols = axis_steps_1d(u_cols, grid_w, src_w, 1.0);
+                let sy_rows = axis_steps_1d(v_rows, grid_h, src_h, 1.0);
                 for py in 0..grid_h {
                     let v = v_rows[py];
                     if !v.is_finite() {
                         continue;
                     }
+                    let sy = sy_rows[py];
                     let row_off = py * grid_w;
                     for px in 0..grid_w {
                         let u = u_cols[px];
                         if u.is_finite() {
-                            plane[row_off + px] = sample_general(src, u, v, mode);
+                            plane[row_off + px] =
+                                sample_general_scaled(src, u, v, sx_cols[px], sy, mode);
                         }
                     }
                 }
             }
             Self::Dense { u_coords, v_coords, .. } => {
-                for i in 0..n_px {
-                    let u = u_coords[i];
-                    let v = v_coords[i];
-                    if u.is_finite() && v.is_finite() {
-                        plane[i] = sample_general(src, u, v, mode);
+                let fb = if grid_w > 1 && grid_h > 1 {
+                    exact_coord_scale(u_coords, v_coords, grid_w, grid_h)
+                } else {
+                    (1.0, 1.0)
+                };
+                for py in 0..grid_h {
+                    let row_off = py * grid_w;
+                    for px in 0..grid_w {
+                        let i = row_off + px;
+                        let u = u_coords[i];
+                        let v = v_coords[i];
+                        if u.is_finite() && v.is_finite() {
+                            let (sx, sy) = exact2d_pixel_scale(
+                                u_coords, v_coords, grid_w, grid_h, px, py, src_w, src_h, fb,
+                            );
+                            plane[i] = sample_general_scaled(src, u, v, sx, sy, mode);
+                        }
                     }
                 }
             }

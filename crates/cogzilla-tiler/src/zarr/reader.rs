@@ -407,6 +407,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             out_h,
             halo,
             poly_mask: None,
+            resample: opts.resample,
         })
         .map_err(zarr_err_to_tiler_err)?
         else {
@@ -460,12 +461,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             && matches!(opts.bands, BandSelection::All | BandSelection::Indices(_))
             && halo == 0
         {
-            let vals = built.coords.sample_plane_cpu_f64(
-                &src,
-                built.grid_w,
-                built.grid_h,
-                opts.resample,
-            );
+            let vals = built.sample_plane_cpu_f64(&src, opts.resample);
             let mask = finite_alpha_mask(&vals, f64::is_finite);
             return Ok(RasterBuffer {
                 geobox: geobox.clone(),
@@ -483,13 +479,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             BandSelection::Speckle { .. } => Some(ComplexMode::Intensity),
             _ => None,
         };
-        let raw_plane = built.coords.sample_plane_cpu(
-            &src,
-            built.grid_w,
-            built.grid_h,
-            opts.resample,
-            complex_mode,
-        );
+        let raw_plane = built.sample_plane_cpu(&src, opts.resample, complex_mode);
         let plane = match &opts.bands {
             BandSelection::Expr(prog) => {
                 if halo > 0 {
