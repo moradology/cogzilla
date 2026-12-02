@@ -15,7 +15,10 @@ pub mod range_cache;
 pub mod store;
 
 pub use coalescer::CoalescerConfig;
-pub use engine::{DEFAULT_ZARR_LATEST_TTL, WasmEngine, WasmError};
+pub use engine::{
+    DEFAULT_WASM_BLOCK_CACHE_BYTES, DEFAULT_ZARR_LATEST_TTL, WasmEngine, WasmError,
+    normalize_block_cache_bytes,
+};
 pub use range_cache::{CompressedRangeCache, DEFAULT_COMPRESSED_RANGE_CACHE_BYTES};
 pub use options::{
     CogMetadata, ParsedWasmZarrSel, RenderOptions, WasmCacheStats, ZarrMetadata, ZarrRenderOptions,
@@ -185,17 +188,18 @@ mod browser_bindings {
     }
 
     /// Clear all registered `local://` COGs, opened dataset handles, and decoded block/chunk
-    /// caches held by the WASM engine.
+    /// caches held by the WASM engine, preserving the configured decoded-block cache budget.
     #[wasm_bindgen]
     pub fn clear_caches() {
         ENGINE.with(|cell| {
             let cfg = cell.borrow().ctx.store.coalescer_config();
             let rc_bytes = cell.borrow().ctx.store.compressed_range_cache_bytes();
+            let budget = cell.borrow().block_cache_bytes();
             cell.borrow().clear_caches();
-            let next = WasmEngine::default();
-            next.ctx.store.set_coalescer_config(cfg);
-            next.ctx.store.set_compressed_range_cache_bytes(rc_bytes);
-            *cell.borrow_mut() = Rc::new(next);
+            let store = crate::WasmByteStore::new();
+            store.set_coalescer_config(cfg);
+            store.set_compressed_range_cache_bytes(rc_bytes);
+            *cell.borrow_mut() = Rc::new(WasmEngine::with_block_cache_bytes(store, budget));
         });
     }
 
@@ -237,6 +241,29 @@ mod browser_bindings {
             cfg.early_flush_bytes = cfg.early_flush_bytes.max(cfg.max_span_bytes);
         }
         engine().ctx.store.set_coalescer_config(cfg);
+    }
+
+    /// Configure the decoded-block cache budget (in bytes) for this WASM instance (`#1409`).
+    ///
+    /// Intended to be called once during worker initialization so a multi-worker pool can split
+    /// an aggregate budget across workers (e.g. `64 MiB / N`). Passing `0` restores the default
+    /// 64 MiB budget; small non-zero values clamp to at least 1 MiB. Returns the effective budget.
+    #[wasm_bindgen]
+    pub fn set_block_cache_bytes(bytes: u32) -> u32 {
+        let budget = crate::normalize_block_cache_bytes(bytes as usize);
+        ENGINE.with(|cell| {
+            let prev = Rc::clone(&cell.borrow());
+            let store = prev.ctx.store.clone();
+            let next = WasmEngine::with_block_cache_bytes(store, budget);
+            *cell.borrow_mut() = Rc::new(next);
+        });
+        u32::try_from(budget).unwrap_or(u32::MAX)
+    }
+
+    /// Return the current decoded-block cache budget in bytes.
+    #[wasm_bindgen]
+    pub fn block_cache_bytes() -> u32 {
+        u32::try_from(engine().block_cache_bytes()).unwrap_or(u32::MAX)
     }
 
     /// Open a remote (CORS-enabled) or registered local COG and return its bounds & metadata.
@@ -543,12 +570,12 @@ mod browser_bindings {
 
 #[cfg(target_arch = "wasm32")]
 pub use browser_bindings::{
-    WasmCacheStatsJs, cache_stats, cancel_render, clear_caches, compile_render_options,
-    compile_zarr_options, drop_render_options, drop_zarr_options, open_cog, open_zarr,
-    register_local_cog, register_local_file, render_tile, render_tile_rgba,
+    WasmCacheStatsJs, block_cache_bytes, cache_stats, cancel_render, clear_caches,
+    compile_render_options, compile_zarr_options, drop_render_options, drop_zarr_options, open_cog,
+    open_zarr, register_local_cog, register_local_file, render_tile, render_tile_rgba,
     render_tile_rgba_with_handle, render_tile_with_handle, render_tile_with_handle_cancelable,
-    render_zarr_tile,
-    render_zarr_tile_rgba, render_zarr_tile_rgba_with_handle, render_zarr_tile_with_handle,
-    render_zarr_tile_with_handle_cancelable, set_compressed_range_cache_bytes,
-    set_range_coalescer_config, set_range_coalescer_streaming, set_zarr_latest_ttl_ms,
+    render_zarr_tile, render_zarr_tile_rgba, render_zarr_tile_rgba_with_handle,
+    render_zarr_tile_with_handle, render_zarr_tile_with_handle_cancelable, set_block_cache_bytes,
+    set_compressed_range_cache_bytes, set_range_coalescer_config, set_range_coalescer_streaming,
+    set_zarr_latest_ttl_ms,
 };
