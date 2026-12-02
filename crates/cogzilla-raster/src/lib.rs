@@ -57,8 +57,8 @@ pub use georef::{
 };
 pub use mercator::{
     ORIGIN_SHIFT, TileCoord, WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_R, lonlat_deg_to_mercator,
-    mercator_cos_lat, mercator_to_lonlat_deg, mercator_to_lonlat_rad, tile_bounds_3857,
-    tile_ground_dxy_3857,
+    lonlat_deg_to_mercator_checked, mercator_cos_lat, mercator_to_lonlat_deg,
+    mercator_to_lonlat_rad, tile_bounds_3857, tile_ground_dxy_3857,
 };
 pub use pansharpen::{PansharpenMethod, PansharpenParams};
 pub use slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
