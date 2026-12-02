@@ -14,6 +14,14 @@
 //!
 //! # Capabilities
 //!
+//! - **High-level array handle** ([`ZarrArray`], [`ZarrWindow`], [`ZarrWindowData`]):
+//!   - [`ZarrArray::open`] opens a Zarr v2 or v3 array by path inside any [`ZarrStore`].
+//!   - [`ZarrArray::select_index`] and [`ZarrArray::select_coord`] pin non-spatial dimensions by
+//!     positional index or coordinate label (including CF time coordinates).
+//!   - [`ZarrArray::read_window`] reads an exact half-open 2-D pixel window preserving the native
+//!     stored dtype and sample values.
+//!   - [`ZarrArray::read_cf_window`] reads an exact half-open 2-D pixel window with explicit CF
+//!     `_FillValue` / `missing_value` masking and `scale_factor` / `add_offset` unpacking.
 //! - **Metadata & hierarchies** ([`ArrayMeta`], [`ZarrHierarchy`], [`GroupView`]): parses Zarr v2
 //!   (`.zarray`, `.zattrs`, `.zgroup`, consolidated `.zmetadata`) and Zarr v3 (`zarr.json` with
 //!   inline `consolidated_metadata` or unconsolidated group walking), plus multiscale pyramids
@@ -35,7 +43,7 @@
 //!   ([`CurvilinearGrid2D`]) coordinate grids.
 //! - **N-D selection, window reads & temporal reductions** ([`select_variable`], [`arrange_dims`],
 //!   [`parse_sel_params`], [`resolve_sel_indices`], [`ChunkWindowRequest`],
-//!   [`TemporalWindowRequest`], [`TemporalOp`]): slices arbitrary `rank >= 2` arrays with `sel=`
+//!   [`TemporalWindowRequest`], [`TemporalOp`]): slices arbitrary `rank >= 2` arrays with
 //!   coordinate pinning, reads spatial chunk windows into [`ZarrWindowBlocks`] for
 //!   `cogzilla_kernel::BandSource`, and streams single-pass temporal reductions (with optional
 //!   [`TemporalCubeGpu`] offload), all guarded by pre-fetch [`ZarrCaps`] and
@@ -43,14 +51,12 @@
 //!
 //! # Example
 //!
-//! Open an in-memory Zarr v3 array with [`ZarrHierarchy`], inspect its default safety caps
-//! ([`ZarrCaps`]), and parse a `sel=` dimension selector:
+//! Open an in-memory Zarr v3 array via [`ZarrArray::open`], pin a non-spatial slice with
+//! [`ZarrArray::select_index`], and read a 2-D pixel window via [`ZarrArray::read_window`]:
 //!
 //! ```
-//! use cogzilla_zarr::{
-//!     MemoryStore, OpenMode, SelMethod, ZarrCaps, ZarrHierarchy, ZarrNode, ZarrVersion,
-//!     parse_sel_params,
-//! };
+//! use cogzilla_raster::PixelWindow;
+//! use cogzilla_zarr::{MemoryStore, ZarrArray, ZarrCaps};
 //!
 //! let mut store = MemoryStore::new();
 //! store.insert(
@@ -58,25 +64,30 @@
 //!     br#"{
 //!         "zarr_format": 3,
 //!         "node_type": "array",
-//!         "shape": [4, 16, 16],
+//!         "shape": [2, 2, 2],
 //!         "data_type": "float32",
-//!         "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 16, 16] } },
+//!         "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 2, 2] } },
 //!         "chunk_key_encoding": { "name": "default" },
 //!         "fill_value": "NaN",
 //!         "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
 //!         "dimension_names": ["time", "y", "x"]
 //!     }"#,
 //! );
+//! let chunk_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+//!     .into_iter()
+//!     .flat_map(f32::to_le_bytes)
+//!     .collect();
+//! store.insert("c/1/0/0", chunk_bytes);
 //!
 //! let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-//! let hierarchy = rt.block_on(ZarrHierarchy::open(&store)).unwrap();
-//! assert_eq!(hierarchy.version, ZarrVersion::V3);
-//! assert_eq!(hierarchy.open_mode, OpenMode::V3RootArray);
-//! assert!(matches!(hierarchy.nodes.get(""), Some(ZarrNode::Array(meta)) if meta.shape == [4, 16, 16]));
+//! rt.block_on(async {
+//!     let array = ZarrArray::open(&store, "/").await.unwrap();
+//!     assert_eq!(array.shape(), &[2, 2, 2]);
 //!
-//! let sel = parse_sel_params(&["time=nearest::2024-01-15".to_string()]).unwrap();
-//! assert_eq!(sel[0].dim, "time");
-//! assert_eq!(sel[0].method, SelMethod::Nearest);
+//!     let slice = array.select_index("time", 1).unwrap();
+//!     let window = slice.read_window(PixelWindow::new(0..2, 0..2).unwrap()).await.unwrap();
+//!     assert_eq!(window.as_f32_slice(), Some([1.0, 2.0, 3.0, 4.0].as_slice()));
+//! });
 //!
 //! let caps = ZarrCaps::default();
 //! assert!(caps.max_chunks_per_request > 0);
@@ -535,7 +546,8 @@ pub struct ArrayMeta {
     pub codecs: Vec<CodecSpec>,
     pub chunk_key: ChunkKeyEncoding,
     /// v3 `dimension_names`, or the `_ARRAY_DIMENSIONS` attribute that xarray writes in v2. This is
-    /// what lets `?sel=time=...` name a dimension.
+    /// what lets dimension selectors (such as [`ZarrArray::select_coord`] or [`parse_sel_params`])
+    /// name a dimension.
     pub dimension_names: Option<Vec<Option<String>>>,
     /// `.zattrs` in v2, the `attributes` object in v3. Carries CF and GeoZarr georeferencing
     /// consumed by [`resolve_crs`] and [`resolve_geo`].

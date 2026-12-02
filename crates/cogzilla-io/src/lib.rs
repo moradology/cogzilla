@@ -24,6 +24,9 @@
 //! - [`open_cog_with_store`] and [`fetch_cog_blocks_with_store`] — target-portable COG header
 //!   parsing and block fetching over any [`ByteStore`].
 //! - [`SingleflightBlockCache`] — concurrent singleflight LRU cache for decoded raster blocks.
+//! - [`ByteBudget`] & [`SingleflightLruCache`] — lock-free, byte- or entry-bounded LRU eviction
+//!   budget with 25% hysteresis and two-pass thundering-herd eviction, shared across block, disk,
+//!   and metadata caches.
 //!
 //! ## Runtime & Feature Gates
 //!

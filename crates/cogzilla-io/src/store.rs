@@ -2116,9 +2116,8 @@ impl CogStore {
 
     /// Process-unique monotonic identifier for this store instance (preserved across `Clone`).
     ///
-    /// Downstream caches (such as PMTiles archive/tile caches) key entries by `store_id()` so
-    /// distinct `CogStore` / `TilerContext` instances never share HTTP clients, credentials,
-    /// limiters, or cached private payloads.
+    /// Downstream caches can key entries by `store_id()` so distinct `CogStore` instances
+    /// never share HTTP clients, credentials, limiters, or cached private payloads.
     pub fn store_id(&self) -> u64 {
         self.inner.store_id
     }
@@ -2524,7 +2523,7 @@ impl CogStore {
     }
 
     /// Look up a dataset registered via [`Self::register_local`] and validate its backing file's
-    /// `stat(len, mtime, inode)` freshness — identical to `?url=` local COGs.
+    /// `stat(len, mtime, inode)` freshness — identical to dynamically opened local COGs.
     ///
     /// When the backing file has changed on disk, this evicts stale URI/view entries, advances
     /// `invalidation_epoch` (so downstream tile caches flush stale tiles), reopens the COG with a

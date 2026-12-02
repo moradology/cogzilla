@@ -1121,8 +1121,8 @@ pub fn tile_to_quadkey(z: u8, x: u32, y: u32) -> String {
 
 /// MosaicJSON 0.0.2 / 0.0.3 quadkey-indexed spatial catalog.
 ///
-/// Implements `SceneCatalog` so MosaicJSON documents plug straight into both
-/// `/mosaic/{name}/tiles` (via `--mosaic`) and `/mosaicjson/tiles?...&url=...`.
+/// Implements [`SceneCatalog`] so MosaicJSON documents can be queried through the same
+/// spatial catalog interface as STAC and in-memory catalogs.
 pub struct MosaicJsonCatalog {
     pub version: String,
     pub doc_version: String,

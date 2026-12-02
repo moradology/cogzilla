@@ -1,15 +1,20 @@
 //! `wgpu`-based GPU compute acceleration for Cogzilla raster rendering and analytics.
 //!
 //! `cogzilla-gpu` is the optional native hardware-acceleration crate backing Metal, Vulkan, and
-//! DX12 compute pipelines across the workspace. Callers that want automatic CPU fallback typically
-//! access it through higher-level crates (`cogzilla-tiler` / `cogzilla-server`), while direct
-//! library consumers can drive GPU compute pipelines explicitly via the types below.
+//! DX12 compute pipelines across the workspace. Callers that want automatic CPU fallback can pair
+//! this crate with a higher-level rendering pipeline, while direct library consumers can drive GPU
+//! compute pipelines explicitly via the types below.
 //!
 //! ## Core Types
 //!
-//! - [`GpuContext`] — shared `wgpu` device, queue, and [`GpuAdapterInfo`] created via
-//!   [`GpuContext::new`] (which blocks on adapter/device selection and honors `COGZILLA_GPU_INDEX`
-//!   unless overridden in [`GpuOptions`]).
+//! - [`GpuContext`] & [`GpuAdapterInfo`] — shared `wgpu` device, queue, and selected adapter
+//!   metadata (backend, device type, driver info, unified-memory flag, and
+//!   [`GpuAdapterInfo::is_software`]). Created via [`GpuContext::new`], which blocks on
+//!   adapter/device selection and honors `COGZILLA_GPU_INDEX` unless overridden in [`GpuOptions`].
+//! - **Software-adapter opt-in**: hardware GPU adapters are preferred by default and CPU/software
+//!   rasterizers (such as Mesa Lavapipe / llvmpipe) are excluded unless explicitly enabled via
+//!   [`GpuOptions::allow_software`] or by setting `COGZILLA_ALLOW_SOFTWARE_GPU` to a truthy value
+//!   (`1`, `true`, `yes`).
 //! - [`GpuCoalescer`] — heterogeneous command-buffer micro-batcher that amortizes GPU submission
 //!   overhead across concurrent single-band, RGB/SAR/pansharpening, band-math ([`expr`]), DEM
 //!   terrain, and speckle-filtering jobs (complemented by [`GpuTileBatcher`] for homogeneous 3D

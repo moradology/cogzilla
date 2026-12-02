@@ -1,9 +1,9 @@
 //! Task-local wall-clock tracker for upstream network I/O waits.
 //!
-//! Used by HTTP admission control (`cogzilla-api`) to distinguish time spent waiting on remote
-//! origins (HTTP/S3/GCS/Azure range GETs, retries, upstream limiter queues, and remote
-//! singleflight/coalescer waits) from local server saturation (CPU decode/warp/encode work and
-//! blocking-pool or GPU queueing).
+//! Allows callers (such as admission controllers or telemetry hooks) to distinguish time spent
+//! waiting on remote origins (HTTP/S3/GCS/Azure range GETs, retries, upstream limiter queues, and
+//! remote singleflight/coalescer waits) from local compute saturation (CPU decode, resampling,
+//! encoding, or blocking-pool/GPU queueing).
 //!
 //! Concurrent overlapping waits (for example, parallel range GETs via `JoinSet` or `join_all`
 //! sharing the same tracker) are merged into their non-overlapping wall-clock union via an
