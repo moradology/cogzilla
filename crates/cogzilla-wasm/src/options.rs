@@ -513,4 +513,254 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn empty_json_deserializes_to_defaults_and_invalid_types_fail() {
+        let opts: RenderOptions = serde_json::from_str("{}").unwrap();
+        assert!(opts.extra_urls.is_empty());
+        assert!(opts.algorithm.is_none());
+        assert!(opts.expression.is_none());
+        assert!(opts.pixel_selection.is_none());
+        assert!(opts.colormap_name.is_none());
+        assert!(opts.rescale.is_none());
+        assert!(opts.rescale_rgb.is_none());
+        assert!(opts.reproject.is_none());
+        assert!(opts.bidx.is_none());
+        assert!(opts.tms.is_none());
+
+        let zopts: ZarrRenderOptions = serde_json::from_str("{}").unwrap();
+        assert!(zopts.variable.is_empty());
+        assert!(zopts.sel.is_empty());
+        assert!(zopts.colormap_name.is_none());
+        assert!(zopts.rescale.is_none());
+        assert!(zopts.reproject.is_none());
+        assert!(zopts.tms.is_none());
+
+        // Malformed field types fail deserialization
+        assert!(serde_json::from_str::<RenderOptions>(r#"{"rescale":[0.0]}"#).is_err());
+        assert!(serde_json::from_str::<RenderOptions>(r#"{"bidx":"one"}"#).is_err());
+        assert!(serde_json::from_str::<ZarrRenderOptions>(r#"{"sel":"not_a_list"}"#).is_err());
+    }
+
+    #[test]
+    fn metadata_and_stats_serde_round_trip() {
+        let cog = CogMetadata {
+            bounds: [-180.0, -85.0, 180.0, 85.0],
+            minzoom: 0,
+            maxzoom: 14,
+            width: 4096,
+            height: 2048,
+            bands: 3,
+            dtype: "uint8".into(),
+            epsg: 3857,
+        };
+        let cog_json = serde_json::to_string(&cog).unwrap();
+        assert_eq!(serde_json::from_str::<CogMetadata>(&cog_json).unwrap(), cog);
+
+        let stats = WasmCacheStats::default();
+        assert_eq!(stats.opened_cogs, 0);
+        assert_eq!(stats.cached_blocks, 0);
+        assert_eq!(stats.cache_hits, 0);
+        assert_eq!(stats.cache_misses, 0);
+        assert_eq!(stats.remote_bytes_fetched, 0);
+        assert_eq!(stats.tiles_rendered, 0);
+        let stats_json = serde_json::to_string(&stats).unwrap();
+        assert_eq!(serde_json::from_str::<WasmCacheStats>(&stats_json).unwrap(), stats);
+
+        let zarr = ZarrMetadata {
+            bounds: [-120.0, 30.0, -70.0, 50.0],
+            minzoom: 1,
+            maxzoom: 8,
+            width: 1024,
+            height: 512,
+            variable: "temperature_2m".into(),
+            dtype: "float32".into(),
+            time_steps: 24,
+            selected_time_idx: 23,
+        };
+        let zarr_json = serde_json::to_string(&zarr).unwrap();
+        assert_eq!(serde_json::from_str::<ZarrMetadata>(&zarr_json).unwrap(), zarr);
+    }
+
+    #[test]
+    fn build_dem_params_overlays_fields_clamps_blend_and_filters_non_finite_nodata() {
+        let default_params = build_dem_params(&RenderOptions::default());
+        let canonical = DemParams::default();
+        assert_eq!(default_params.azimuth, canonical.azimuth);
+        assert_eq!(default_params.azimuth_param, canonical.azimuth_param);
+        assert_eq!(default_params.altitude, canonical.altitude);
+        assert_eq!(default_params.z_factor, canonical.z_factor);
+        assert_eq!(default_params.blend_intensity, canonical.blend_intensity);
+        assert_eq!(default_params.curvature_kind, canonical.curvature_kind);
+        assert_eq!(default_params.nodata_height, canonical.nodata_height);
+
+        let opts = RenderOptions {
+            azimuth: Some(270.0),
+            altitude: Some(30.0),
+            z_factor: Some(2.5),
+            blend_intensity: Some(1.75), // clamped to 1.0
+            multidirectional: Some(true),
+            cast_shadows: Some(true),
+            ambient_svf: Some(0.35),
+            shadow_radius: Some(12),
+            penumbra_deg: Some(4.5),
+            curvature_kind: Some("profile".into()),
+            normalize: Some(true),
+            radius: Some(5),
+            radius_m: Some(250.0),
+            interval: Some(50.0),
+            contour_thickness: Some(3),
+            contour_minz: Some(100.0),
+            contour_maxz: Some(3000.0),
+            nodata_height: Some(-9999.0),
+            rescale: Some([10.0, 2000.0]),
+            ..Default::default()
+        };
+        let p = build_dem_params(&opts);
+        assert_eq!(p.azimuth, 270.0);
+        assert_eq!(p.azimuth_param, Some(270.0));
+        assert_eq!(p.altitude, Some(30.0));
+        assert_eq!(p.z_factor, 2.5);
+        assert_eq!(p.blend_intensity, 1.0);
+        assert!(p.multidirectional);
+        assert!(p.cast_shadows);
+        assert_eq!(p.ambient_svf, 0.35);
+        assert_eq!(p.shadow_radius, 12);
+        assert_eq!(p.penumbra_deg, 4.5);
+        assert_eq!(p.curvature_kind, CurvatureKind::Profile);
+        assert!(p.dem_normalize);
+        assert_eq!(p.radius, Some(5));
+        assert_eq!(p.tpi_radius_m, Some(250.0));
+        assert_eq!(p.contour_increment, 50.0);
+        assert_eq!(p.contour_thickness, 3);
+        assert_eq!(p.contour_minz, 100.0);
+        assert_eq!(p.contour_maxz, 3000.0);
+        assert_eq!(p.nodata_height, Some(-9999.0));
+        assert_eq!(p.minz_opt, Some(10.0));
+        assert_eq!(p.maxz_opt, Some(2000.0));
+
+        // Negative blend_intensity clamps to 0.0; non-finite nodata_height is ignored
+        for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let edge = RenderOptions {
+                blend_intensity: Some(-0.5),
+                nodata_height: Some(non_finite),
+                curvature_kind: Some("not_a_curvature".into()),
+                ..Default::default()
+            };
+            let ep = build_dem_params(&edge);
+            assert_eq!(ep.blend_intensity, 0.0);
+            assert_eq!(ep.nodata_height, canonical.nodata_height);
+            assert_eq!(ep.curvature_kind, canonical.curvature_kind);
+        }
+    }
+
+    #[test]
+    fn resolve_tile_geobox_defaults_trims_and_rejects_invalid_inputs() {
+        let def = resolve_tile_geobox(None, 0, 0, 0, 256).unwrap();
+        let blank = resolve_tile_geobox(Some("   "), 0, 0, 0, 256).unwrap();
+        let explicit = resolve_tile_geobox(Some(" WebMercatorQuad "), 0, 0, 0, 256).unwrap();
+        assert_eq!(def.width, 256);
+        assert_eq!(def.height, 256);
+        assert_eq!(def.bounds(), blank.bounds());
+        assert_eq!(def.bounds(), explicit.bounds());
+
+        let unknown = resolve_tile_geobox(Some("DoesNotExistTMS"), 0, 0, 0, 256).unwrap_err();
+        assert!(
+            unknown.contains("unknown TileMatrixSet"),
+            "unexpected error: {unknown}"
+        );
+
+        let oob = resolve_tile_geobox(None, 0, 1, 0, 256).unwrap_err();
+        assert!(oob.contains("invalid tile"), "unexpected error: {oob}");
+    }
+
+    #[test]
+    fn resolve_render_style_and_build_render_plan_handle_valid_blank_and_invalid_options() {
+        // Default single-band & 3-band RGB
+        assert!(resolve_render_style(&RenderOptions::default(), 1, 1).is_ok());
+        assert!(resolve_render_style(&RenderOptions::default(), 3, 1).is_ok());
+        assert!(build_render_plan(&RenderOptions::default(), 3, 1).is_ok());
+
+        // Blank/whitespace strings treated as omitted
+        let blanks = RenderOptions {
+            algorithm: Some("   ".into()),
+            expression: Some("".into()),
+            colormap_name: Some("  ".into()),
+            reproject: Some(" ".into()),
+            ..Default::default()
+        };
+        assert!(build_render_plan(&blanks, 1, 1).is_ok());
+
+        // Named DEM algorithm & multi-COG expression
+        let hillshade = RenderOptions {
+            algorithm: Some("hillshade".into()),
+            azimuth: Some(315.0),
+            altitude: Some(45.0),
+            ..Default::default()
+        };
+        assert!(build_render_plan(&hillshade, 1, 1).is_ok());
+
+        let ndvi = RenderOptions {
+            expression: Some("ndvi".into()),
+            colormap_name: Some("rdylgn".into()),
+            rescale: Some([-1.0, 1.0]),
+            ..Default::default()
+        };
+        assert!(resolve_render_style(&ndvi, 1, 2).is_ok());
+        assert!(build_render_plan(&ndvi, 1, 2).is_ok());
+
+        // Unknown algorithm, colormap, and resample fail
+        let bad_alg = RenderOptions {
+            algorithm: Some("nonexistent_alg".into()),
+            ..Default::default()
+        };
+        assert!(resolve_render_style(&bad_alg, 1, 1).is_err());
+
+        let bad_cmap = RenderOptions {
+            colormap_name: Some("not_a_cmap".into()),
+            ..Default::default()
+        };
+        assert!(build_render_plan(&bad_cmap, 1, 1).is_err());
+
+        let bad_resample = RenderOptions {
+            reproject: Some("not_a_resample".into()),
+            ..Default::default()
+        };
+        assert!(build_render_plan(&bad_resample, 1, 1).is_err());
+    }
+
+    #[test]
+    fn split_zarr_sel_shorthands_separates_latest_first_and_explicit_entries() {
+        assert_eq!(split_zarr_sel_shorthands(&[]), ParsedWasmZarrSel::default());
+
+        let input = vec![
+            "init_time=latest".to_string(),
+            " lead_time = FIRST ".to_string(),
+            "time=nearest::2026-01-01".to_string(),
+            "ensemble=LATEST".to_string(),
+            "level=first".to_string(),
+            "bare_token".to_string(),
+        ];
+        let parsed = split_zarr_sel_shorthands(&input);
+        assert_eq!(parsed.latest_dims, vec!["init_time", "ensemble"]);
+        assert_eq!(parsed.first_dims, vec!["lead_time", "level"]);
+        assert_eq!(
+            parsed.explicit_sel,
+            vec!["time=nearest::2026-01-01", "bare_token"]
+        );
+    }
+
+    #[test]
+    fn is_dem_algorithm_id_distinguishes_dem_from_non_dem_algorithms() {
+        assert!(is_dem_algorithm_id(AlgorithmId::Hillshade));
+        assert!(is_dem_algorithm_id(AlgorithmId::Slope));
+        assert!(is_dem_algorithm_id(AlgorithmId::Aspect));
+        assert!(is_dem_algorithm_id(AlgorithmId::Curvature));
+        assert!(is_dem_algorithm_id(AlgorithmId::Terrarium));
+        assert!(is_dem_algorithm_id(AlgorithmId::TerrainRgb));
+
+        assert!(!is_dem_algorithm_id(AlgorithmId::Lee));
+        assert!(!is_dem_algorithm_id(AlgorithmId::Grayscale));
+        assert!(!is_dem_algorithm_id(AlgorithmId::NormalizedIndex));
+    }
 }
