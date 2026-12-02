@@ -567,7 +567,7 @@ mod tests {
         // Complex sample types must be rejected consistently with vector.rs.
         let mut complex_ifd = stac.cogs[0].index.full_res().clone();
         complex_ifd.sample_type = cogzilla_tiler::deps::raster::SampleType::CFloat32;
-        let mut complex_index = stac.cogs[0].index.clone();
+        let mut complex_index = (*stac.cogs[0].index).clone();
         complex_index.ifds = vec![complex_ifd].into();
         let complex_cog = Arc::new(OpenedCog::from_index(999, "mem://complex.tif", complex_index));
         let err = scalar_band_request_for_contours(

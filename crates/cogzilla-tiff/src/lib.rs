@@ -66,7 +66,9 @@ pub use cogzilla_codec::{
     PlanarConfig, Predictor,
 };
 pub use cogzilla_raster::{Affine2D, GcpFit, GcpPoly, GeoKeys, RpcCoeffs, SampleType, fit_gcps};
-pub use parser::{parse_cog, parse_cog_sparse, parse_gdal_nodata};
+pub use parser::{
+    SparseParseResult, parse_cog, parse_cog_sparse, parse_cog_sparse_batch, parse_gdal_nodata,
+};
 pub use types::{
     CogIndex, ErrorKind, IfdMeta, MaskIfdMeta, TiffError, TileLocation, photometric_name,
 };

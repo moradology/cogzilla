@@ -2366,7 +2366,7 @@ mod tests {
         let opened = ctx.open_cog("mem://scale.tif").await.unwrap();
 
         // Attach scale=0.5, offset=10.0 to band 1 and scale=2.0, offset=-5.0 to band 2
-        let mut idx = opened.index.clone();
+        let mut idx = (*opened.index).clone();
         idx.scales = vec![0.5, 2.0];
         idx.offsets = vec![10.0, -5.0];
         idx.scales_f64 = vec![0.5, 2.0];

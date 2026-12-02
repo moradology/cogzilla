@@ -24,7 +24,9 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
 use crate::backend::{CogSource, IoError, RemoteValidator, TileByteReq, coalesce_ranges};
-use crate::cache::{BlockKey, RawBlockCache};
+use crate::cache::RawBlockCache;
+use crate::store::{GapStashContext, PhysicalBlockIndex, stash_gap_blocks_indexed};
+use cogzilla_tiff::CogIndex;
 
 const DEFAULT_COALESCE_MS: u64 = 0;
 const FLUSH_ITEM_THRESHOLD: usize = 32;
@@ -36,15 +38,17 @@ struct PendingItem {
     tx: oneshot::Sender<Result<Bytes, Arc<IoError>>>,
 }
 
-/// Optional IFD block table for opportunistic gap-block stashing into L2 `RawBlockCache`.
+/// Optional IFD physical block table for opportunistic gap-block stashing into L2 `RawBlockCache`.
+///
+/// Shares `Arc<CogIndex>` and a lazily-built `Arc<PhysicalBlockIndex>` per IFD (zero array cloning).
 #[derive(Clone)]
 pub(crate) struct GapStashTarget {
     pub raw_cache: Arc<RawBlockCache>,
     pub dataset_id: u64,
-    pub ifd_idx: u16,
+    pub ifd_idx: usize,
     pub decoded_block_bytes: usize,
-    pub tile_offsets: Arc<[u64]>,
-    pub tile_byte_counts: Arc<[u32]>,
+    pub index: Arc<CogIndex>,
+    pub phys_index: Arc<PhysicalBlockIndex>,
 }
 
 struct PendingBatch {
@@ -53,7 +57,7 @@ struct PendingBatch {
     items: Vec<PendingItem>,
     total_bytes: u64,
     flush_notify: Arc<Notify>,
-    gap_stash: Option<GapStashTarget>,
+    gap_stashes: Vec<GapStashTarget>,
 }
 
 type PendingBatchSlot = Arc<Mutex<Option<PendingBatch>>>;
@@ -153,8 +157,12 @@ impl RemoteRangeCoalescer {
             if let Some(batch) = guard.as_mut() {
                 batch.items.extend(new_items);
                 batch.total_bytes = batch.total_bytes.saturating_add(added_bytes);
-                if batch.gap_stash.is_none() {
-                    batch.gap_stash = gap_stash;
+                if let Some(gs) = gap_stash
+                    && !batch.gap_stashes.iter().any(|existing| {
+                        existing.dataset_id == gs.dataset_id && existing.ifd_idx == gs.ifd_idx
+                    })
+                {
+                    batch.gap_stashes.push(gs);
                 }
                 if batch.items.len() >= FLUSH_ITEM_THRESHOLD
                     || batch.total_bytes >= FLUSH_BYTE_THRESHOLD
@@ -166,13 +174,17 @@ impl RemoteRangeCoalescer {
                 let notify = Arc::new(Notify::new());
                 let immediate =
                     new_items.len() >= FLUSH_ITEM_THRESHOLD || added_bytes >= FLUSH_BYTE_THRESHOLD;
+                let mut gap_stashes = Vec::new();
+                if let Some(gs) = gap_stash {
+                    gap_stashes.push(gs);
+                }
                 *guard = Some(PendingBatch {
                     source,
                     validator,
                     items: new_items,
                     total_bytes: added_bytes,
                     flush_notify: notify.clone(),
-                    gap_stash,
+                    gap_stashes,
                 });
                 Some((notify, immediate))
             }
@@ -220,7 +232,7 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
         source,
         validator,
         items,
-        gap_stash,
+        gap_stashes,
         ..
     } = batch;
 
@@ -251,13 +263,13 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
     let deliver_span = |span: crate::backend::CoalescedSpan,
                         res: Result<Bytes, IoError>,
                         senders: &mut [Option<RangeResultSender>],
-                        gap_stash: Option<&GapStashTarget>| {
+                        gap_stashes: &[GapStashTarget]| {
         match res {
             Ok(data) => {
-                if let Some(gs) = gap_stash
-                    && span.items.len() >= 2
-                {
-                    stash_gap_blocks(gs, &span, &data);
+                if !gap_stashes.is_empty() && span.items.len() >= 2 {
+                    for gs in gap_stashes {
+                        stash_gap_blocks(gs, &span, &data);
+                    }
                 }
                 for item in span.items {
                     let Some(tx) = senders[item.slot].take() else {
@@ -304,7 +316,7 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
                 .fetch_range_with_meta(span.start, span.end, validator.as_ref())
                 .await
                 .map(|r| r.bytes);
-            deliver_span(span, res, &mut senders, gap_stash.as_ref());
+            deliver_span(span, res, &mut senders, &gap_stashes);
         }
         return;
     }
@@ -324,45 +336,25 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
 
     while let Some(joined) = join_set.join_next().await {
         if let Ok((span, res)) = joined {
-            deliver_span(span, res, &mut senders, gap_stash.as_ref());
+            deliver_span(span, res, &mut senders, &gap_stashes);
         }
     }
 }
 
 fn stash_gap_blocks(gs: &GapStashTarget, span: &crate::backend::CoalescedSpan, data: &Bytes) {
-    let requested_bytes: u64 = span.items.iter().map(|i| i.len as u64).sum();
-    if span.end.saturating_sub(span.start) <= requested_bytes {
+    let Some(ifd) = gs.index.ifds.get(gs.ifd_idx) else {
         return;
-    }
-    let n_blocks = gs.tile_offsets.len().min(gs.tile_byte_counts.len());
-    if n_blocks > 16_384 {
-        return;
-    }
-    let req_offs: Vec<u64> = span.items.iter().map(|i| i.offset).collect();
-    for tidx in 0..n_blocks {
-        let off = gs.tile_offsets[tidx];
-        let len = gs.tile_byte_counts[tidx];
-        if len == 0 || off < span.start {
-            continue;
-        }
-        let end = off.saturating_add(len as u64);
-        if end > span.end || req_offs.contains(&off) {
-            continue;
-        }
-        let rel_start = (off - span.start) as usize;
-        let rel_end = rel_start + len as usize;
-        if rel_end <= data.len() {
-            gs.raw_cache.put(
-                BlockKey {
-                    dataset_id: gs.dataset_id,
-                    ifd_idx: gs.ifd_idx,
-                    tile_idx: tidx as u32,
-                },
-                Bytes::copy_from_slice(&data[rel_start..rel_end]),
-                gs.decoded_block_bytes,
-            );
-        }
-    }
+    };
+    let ctx = GapStashContext {
+        raw_cache: &gs.raw_cache,
+        dataset_id: gs.dataset_id,
+        ifd_idx: gs.ifd_idx as u16,
+        decoded_block_bytes: gs.decoded_block_bytes,
+        tile_offsets: &ifd.tile_offsets,
+        tile_byte_counts: &ifd.tile_byte_counts,
+        phys_index: &gs.phys_index,
+    };
+    stash_gap_blocks_indexed(&ctx, span, data);
 }
 
 #[cfg(test)]
@@ -583,13 +575,17 @@ mod tests {
 
         // stash_gap_blocks populates only unrequested, non-empty intermediate blocks inside span.
         let raw_cache = Arc::new(RawBlockCache::new(64 * 1024));
-        let gs = GapStashTarget {
-            raw_cache: Arc::clone(&raw_cache),
+        let tile_offsets = [100u64, 200, 300, 400, 500];
+        let tile_byte_counts = [50u32, 0, 50, 50, 50];
+        let phys_index = PhysicalBlockIndex::build(&tile_offsets, &tile_byte_counts);
+        let gs = GapStashContext {
+            raw_cache: &raw_cache,
             dataset_id: 7,
             ifd_idx: 0,
             decoded_block_bytes: 256,
-            tile_offsets: Arc::from([100u64, 200, 300, 400, 500]),
-            tile_byte_counts: Arc::from([50u32, 0, 50, 50, 50]),
+            tile_offsets: &tile_offsets,
+            tile_byte_counts: &tile_byte_counts,
+            phys_index: &phys_index,
         };
         let span = crate::backend::CoalescedSpan {
             start: 100,
@@ -600,10 +596,11 @@ mod tests {
             ],
         };
         let data = Bytes::from((0..350u32).map(|i| (i & 0xff) as u8).collect::<Vec<u8>>());
-        stash_gap_blocks(&gs, &span, &data);
+        stash_gap_blocks_indexed(&gs, &span, &data);
 
         // Tile 0 & 3 were requested -> not stashed; tile 1 has len=0 -> skipped;
         // tile 4 is outside span -> skipped; ONLY tile 2 (offset 300, len 50) is stashed!
+        use crate::BlockKey;
         assert!(raw_cache.get(&BlockKey { dataset_id: 7, ifd_idx: 0, tile_idx: 0 }).is_none());
         assert!(raw_cache.get(&BlockKey { dataset_id: 7, ifd_idx: 0, tile_idx: 1 }).is_none());
         assert!(raw_cache.get(&BlockKey { dataset_id: 7, ifd_idx: 0, tile_idx: 3 }).is_none());

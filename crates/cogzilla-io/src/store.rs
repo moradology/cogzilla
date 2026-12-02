@@ -49,7 +49,10 @@ fn decode_tile_rows_for_mode<const APPLY_MASK: bool>(
 }
 #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_tiff::parse_cog;
-use cogzilla_tiff::{CogIndex, IfdMeta, PlanarConfig, TiffError, parse_cog_sparse};
+use cogzilla_tiff::{
+    CogIndex, IfdMeta, PlanarConfig, SparseParseResult, TiffError, parse_cog_sparse,
+    parse_cog_sparse_batch,
+};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use dashmap::DashMap;
 
@@ -414,65 +417,185 @@ pub fn range_gap_threshold_bytes() -> u64 {
     *THRESHOLD.get_or_init(|| range_gap_threshold_bytes_from_lookup(&|k| std::env::var(k).ok()))
 }
 
-/// Opportunistically stash any complete unrequested IFD blocks that fell inside a coalesced
-/// remote byte span `[span.start, span.end)` into `RawBlockCache` (L2).
+/// Lazily-initialized physical byte-offset index for a single IFD's tile/strip table.
 ///
-/// Copies each gap block's exact compressed bytes into a tight `Bytes` (never pinning the full
-/// coalesced span buffer) so subsequent pan/zoom tiles hit RAM in ~0.2 ms with zero extra
-/// blobstore GETs and zero extra decode CPU.
+/// Built on the first coalesced span that actually bridges a gap, so single-block opens and
+/// non-gapped reads pay zero construction cost.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-fn stash_gap_blocks_in_span(
-    raw_cache: &crate::cache::RawBlockCache,
-    dataset_id: u64,
-    ifd_idx: u16,
-    ifd: &IfdMeta,
+pub(crate) enum PhysicalBlockIndex {
+    /// Non-empty blocks are already monotone non-decreasing by physical offset in tile-index
+    /// order (standard GDAL COG layout): binary-search `tile_offsets` directly with zero extra RAM.
+    Monotone,
+    /// Non-monotone (shuffled or sparse-with-zero-offsets) layout: sorted permutation of
+    /// non-empty tile indices ordered by `(tile_offsets[id], id)`. At 65,536 blocks this is
+    /// only 256 KiB (`Box<[u32]>`).
+    Sorted(Box<[u32]>),
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl PhysicalBlockIndex {
+    pub(crate) fn build(offsets: &[u64], counts: &[u32]) -> Self {
+        let n = offsets.len().min(counts.len());
+        let mut monotone = true;
+        let mut prev = 0u64;
+        for (i, &off) in offsets[..n].iter().enumerate() {
+            if i > 0 && off < prev {
+                monotone = false;
+                break;
+            }
+            prev = off;
+        }
+        if monotone {
+            return Self::Monotone;
+        }
+        let mut perm: Vec<u32> = (0..n)
+            .filter(|&i| counts[i] > 0)
+            .map(|i| i as u32)
+            .collect();
+        perm.sort_unstable_by_key(|&id| (offsets[id as usize], id));
+        Self::Sorted(perm.into_boxed_slice())
+    }
+}
+
+/// Borrowed IFD and cache context for [`stash_gap_blocks_indexed`].
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) struct GapStashContext<'a> {
+    pub raw_cache: &'a crate::cache::RawBlockCache,
+    pub dataset_id: u64,
+    pub ifd_idx: u16,
+    pub decoded_block_bytes: usize,
+    pub tile_offsets: &'a [u64],
+    pub tile_byte_counts: &'a [u32],
+    pub phys_index: &'a PhysicalBlockIndex,
+}
+
+/// Opportunistically stash complete unrequested IFD blocks that fell inside a coalesced
+/// remote byte span `[span.start, span.end)` into `RawBlockCache` (L2) in `O(log N + K + M)`.
+///
+/// - Computes gaps from the **union** of demanded intervals in `span.items` (sorted by offset).
+/// - Uses `PhysicalBlockIndex` (`Monotone` binary search or `Sorted` permutation) with NO
+///   16,384-block cutoff, capped per span (`MAX_STASH_BLOCKS_PER_SPAN` / `MAX_STASH_BYTES_PER_SPAN`).
+/// - Runs non-touching `raw_cache.would_admit` BEFORE copying compressed bytes, and tight-copies
+///   admitted blocks so a 4 KiB L2 entry never pins a multi-MiB span buffer.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) fn stash_gap_blocks_indexed(
+    ctx: &GapStashContext<'_>,
     span: &crate::backend::CoalescedSpan,
     data: &bytes::Bytes,
-    requested_offsets: &[u64],
-) {
-    // Only scan when the coalesced span actually bridged a gap between items.
-    let requested_bytes: u64 = span.items.iter().map(|i| i.len as u64).sum();
-    if span.end.saturating_sub(span.start) <= requested_bytes {
-        return;
+) -> usize {
+    const MAX_STASH_BLOCKS_PER_SPAN: usize = 64;
+    const MAX_STASH_BYTES_PER_SPAN: usize = 2 * 1024 * 1024;
+
+    if !ctx.raw_cache.is_enabled() || span.items.len() < 2 {
+        return 0;
     }
-    // Skip very large IFDs (>16,384 blocks) to keep per-span scan strictly bounded in microseconds.
-    let n_blocks = ifd.tile_offsets.len().min(ifd.tile_byte_counts.len());
-    if n_blocks > 16_384 {
-        return;
-    }
-    let decoded_block_bytes = (ifd.tile_width as usize)
-        .saturating_mul(ifd.tile_height as usize)
-        .saturating_mul(ifd.samples_per_pixel.max(1) as usize)
-        .saturating_mul(ifd.sample_type.bytes_per_sample().max(1));
-    for tidx in 0..n_blocks {
-        let off = ifd.tile_offsets[tidx];
-        let len = ifd.tile_byte_counts[tidx];
-        if len == 0 || off < span.start {
-            continue;
+
+    // Compute union of demanded byte intervals (`span.items` is sorted by `offset` from `coalesce_ranges`).
+    let mut covered_bytes = 0u64;
+    let mut cur_start = span.items[0].offset;
+    let mut cur_end = cur_start.saturating_add(span.items[0].len as u64);
+    for item in &span.items[1..] {
+        let s = item.offset;
+        let e = s.saturating_add(item.len as u64);
+        if s <= cur_end {
+            cur_end = cur_end.max(e);
+        } else {
+            covered_bytes = covered_bytes.saturating_add(cur_end.saturating_sub(cur_start));
+            cur_start = s;
+            cur_end = e;
         }
-        let end = off.saturating_add(len as u64);
+    }
+    covered_bytes = covered_bytes.saturating_add(cur_end.saturating_sub(cur_start));
+    if span.end.saturating_sub(span.start) <= covered_bytes {
+        return 0;
+    }
+
+    let n_blocks = ctx.tile_offsets.len().min(ctx.tile_byte_counts.len());
+    if n_blocks == 0 {
+        return 0;
+    }
+
+    let mut req_i = 0usize;
+    let mut stashed_blocks = 0usize;
+    let mut stashed_bytes = 0usize;
+
+    let mut try_stash = |tidx: usize| -> bool {
+        let off = ctx.tile_offsets[tidx];
+        let len = ctx.tile_byte_counts[tidx];
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = off.checked_add(len as u64) else {
+            return true;
+        };
         if end > span.end {
-            continue;
+            return true;
         }
-        if requested_offsets.contains(&off) {
-            continue;
+        // Advance sorted demand cursor in amortized O(M).
+        while req_i < span.items.len() && span.items[req_i].offset < off {
+            req_i += 1;
+        }
+        let mut j = req_i;
+        while j < span.items.len() && span.items[j].offset == off {
+            if span.items[j].len == len {
+                return true;
+            }
+            j += 1;
         }
         let rel_start = (off - span.start) as usize;
-        let rel_end = rel_start + len as usize;
-        if rel_end <= data.len() {
-            let bkey = BlockKey {
-                dataset_id,
-                ifd_idx,
-                tile_idx: tidx as u32,
-            };
-            // Tight copy so we never pin the entire coalesced span buffer in L2.
-            raw_cache.put(
-                bkey,
-                bytes::Bytes::copy_from_slice(&data[rel_start..rel_end]),
-                decoded_block_bytes,
-            );
+        let rel_end = rel_start.saturating_add(len as usize);
+        if rel_end > data.len() {
+            return true;
+        }
+        let bkey = BlockKey {
+            dataset_id: ctx.dataset_id,
+            ifd_idx: ctx.ifd_idx,
+            tile_idx: tidx as u32,
+        };
+        if !ctx
+            .raw_cache
+            .would_admit(&bkey, len as usize, ctx.decoded_block_bytes)
+        {
+            return true;
+        }
+        // Tight copy so we never pin the entire coalesced span buffer in L2.
+        ctx.raw_cache.put(
+            bkey,
+            bytes::Bytes::copy_from_slice(&data[rel_start..rel_end]),
+            ctx.decoded_block_bytes,
+        );
+        stashed_blocks += 1;
+        stashed_bytes = stashed_bytes.saturating_add(len as usize);
+        stashed_blocks < MAX_STASH_BLOCKS_PER_SPAN && stashed_bytes < MAX_STASH_BYTES_PER_SPAN
+    };
+
+    match ctx.phys_index {
+        PhysicalBlockIndex::Monotone => {
+            let start_pos = ctx.tile_offsets[..n_blocks].partition_point(|&o| o < span.start);
+            for tidx in start_pos..n_blocks {
+                if ctx.tile_offsets[tidx] >= span.end {
+                    break;
+                }
+                if !try_stash(tidx) {
+                    break;
+                }
+            }
+        }
+        PhysicalBlockIndex::Sorted(perm) => {
+            let start_pos = perm.partition_point(|&id| ctx.tile_offsets[id as usize] < span.start);
+            for &id in &perm[start_pos..] {
+                let tidx = id as usize;
+                if ctx.tile_offsets[tidx] >= span.end {
+                    break;
+                }
+                if !try_stash(tidx) {
+                    break;
+                }
+            }
         }
     }
+
+    stashed_blocks
 }
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 const DEFAULT_MAX_OPEN_URIS: usize = 4096;
@@ -618,12 +741,14 @@ pub struct OpenedCog {
     /// mask/alpha band, or `Some(file_nodata)` on a `?nodata=` view whose override differs from it.
     pub sparse_fill: Option<f64>,
     pub uri: String,
-    pub index: CogIndex,
+    pub index: Arc<CogIndex>,
     /// HTTP cache validators (`ETag` / `Last-Modified`) captured when opening a remote source.
     pub validator: Option<crate::backend::RemoteValidator>,
     /// Lazily-computed WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds cached per opened COG
     /// so warm tile requests avoid repeating the 68-point inverse-projection edge walk (#955).
     wgs84_bounds: std::sync::OnceLock<[f64; 4]>,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) physical_indices: Arc<[std::sync::OnceLock<Arc<PhysicalBlockIndex>>]>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) source: Option<CogSource>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -664,19 +789,35 @@ impl OpenedCog {
     /// Construct a store-agnostic [`OpenedCog`] from an already-parsed [`CogIndex`].
     pub fn from_index(id: u64, uri: impl Into<String>, index: CogIndex) -> Self {
         let sparse_fill = default_sparse_fill(&index);
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        let n_ifds = index.ifds.len();
         Self {
             id,
             source_id: id,
             sparse_fill,
             uri: uri.into(),
-            index,
+            index: Arc::new(index),
             validator: None,
             wgs84_bounds: std::sync::OnceLock::new(),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            physical_indices: Arc::from_iter((0..n_ifds).map(|_| std::sync::OnceLock::new())),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             source: None,
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             freshness: None,
         }
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) fn physical_index_for_ifd(&self, ifd_idx: usize) -> Option<&Arc<PhysicalBlockIndex>> {
+        let ifd = self.index.ifds.get(ifd_idx)?;
+        let cell = self.physical_indices.get(ifd_idx)?;
+        Some(cell.get_or_init(|| {
+            Arc::new(PhysicalBlockIndex::build(
+                &ifd.tile_offsets,
+                &ifd.tile_byte_counts,
+            ))
+        }))
     }
 
     /// Return the cached WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds for this opened
@@ -945,83 +1086,287 @@ fn parse_local_cog(source: &CogSource) -> Result<CogIndex, IoError> {
     }
 }
 
-/// Incrementally parse a COG header from an initial chunk at offset 0, fetching additional
-/// growing-window byte ranges via `fetch_more(start, end)` until `parse_cog_sparse` succeeds.
+/// Insert a newly fetched `(start, bytes)` chunk into a sorted, non-overlapping, non-adjacent
+/// chunk list, merging any overlapping or touching chunks into one contiguous `Vec<u8>` so
+/// `Backing::Sparse` never re-requests an extent that straddles two chunks.
+fn merge_sparse_chunk(chunks: &mut Vec<(u64, Vec<u8>)>, start: u64, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    let end = start.saturating_add(data.len() as u64);
+    // Find first chunk that overlaps or touches `[start, end]`.
+    let mut i = 0;
+    while i < chunks.len() {
+        let cend = chunks[i].0.saturating_add(chunks[i].1.len() as u64);
+        if cend >= start {
+            break;
+        }
+        i += 1;
+    }
+    // Check if the chunk at `i` is strictly after `end` (no overlap/touch).
+    if i == chunks.len() || chunks[i].0 > end {
+        chunks.insert(i, (start, data.to_vec()));
+        return;
+    }
+    // Merge all chunks `[i..j)` that overlap or touch `[start, end]`.
+    let mut j = i;
+    let mut merged_start = start.min(chunks[i].0);
+    let mut merged_end = end;
+    while j < chunks.len() && chunks[j].0 <= merged_end {
+        let cend = chunks[j].0.saturating_add(chunks[j].1.len() as u64);
+        merged_start = merged_start.min(chunks[j].0);
+        merged_end = merged_end.max(cend);
+        j += 1;
+    }
+    // Fast path: pure append to the single chunk `chunks[i]`.
+    if j == i + 1 && chunks[i].0 == merged_start {
+        let cur_end = chunks[i].0.saturating_add(chunks[i].1.len() as u64);
+        if start <= cur_end && end > cur_end {
+            let skip = (cur_end - start) as usize;
+            chunks[i].1.extend_from_slice(&data[skip..]);
+        }
+        return;
+    }
+    // General merge of 2+ chunks + new slice.
+    let mut buf = vec![0u8; (merged_end - merged_start) as usize];
+    for (base, bytes) in &chunks[i..j] {
+        let dst_off = (*base - merged_start) as usize;
+        buf[dst_off..dst_off + bytes.len()].copy_from_slice(bytes);
+    }
+    let new_off = (start - merged_start) as usize;
+    buf[new_off..new_off + data.len()].copy_from_slice(data);
+    chunks.splice(i..j, std::iter::once((merged_start, buf)));
+}
+
+/// Subtract already-resident coverage in sorted `chunks` from `[start, end)`.
+fn subtract_resident_ranges(
+    chunks: &[(u64, Vec<u8>)],
+    mut start: u64,
+    end: u64,
+    out: &mut Vec<(u64, u64)>,
+) {
+    if start >= end {
+        return;
+    }
+    for (base, data) in chunks {
+        let cend = base.saturating_add(data.len() as u64);
+        if cend <= start {
+            continue;
+        }
+        if *base >= end {
+            break;
+        }
+        if *base > start {
+            out.push((start, *base));
+        }
+        start = cend;
+        if start >= end {
+            return;
+        }
+    }
+    if start < end {
+        out.push((start, end));
+    }
+}
+
+/// Check if `[start, end)` is fully covered by one contiguous chunk in `chunks`.
+fn is_range_covered(chunks: &[(u64, Vec<u8>)], start: u64, end: u64) -> bool {
+    chunks
+        .iter()
+        .any(|(base, data)| *base <= start && base.saturating_add(data.len() as u64) >= end)
+}
+
+/// Coalesce sorted `(start, end)` ranges separated by `<= gap` (up to `max_span`).
+fn coalesce_discovery_spans(
+    mut ranges: Vec<(u64, u64)>,
+    gap: u64,
+    max_span: u64,
+) -> Vec<(u64, u64)> {
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if s >= e {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            let new_end = last.1.max(e);
+            if s <= last.1.saturating_add(gap) && new_end.saturating_sub(last.0) <= max_span {
+                last.1 = new_end;
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+/// Incrementally parse a COG header from an initial chunk at offset 0, discovering ALL
+/// currently-knowable missing IFD/tag ranges in each wave via `parse_cog_sparse_batch`
+/// and fetching them concurrently via `fetch_more(start, end)`.
 async fn parse_cog_with_growing_header<F, Fut>(
     first_chunk: Vec<u8>,
-    mut fetch_more: F,
+    fetch_more: F,
 ) -> Result<CogIndex, IoError>
 where
-    F: FnMut(u64, u64) -> Fut,
+    F: Fn(u64, u64) -> Fut,
     Fut: std::future::Future<Output = Result<bytes::Bytes, IoError>>,
 {
+    use futures_util::stream::{self, StreamExt};
+
     const MIN_SEEK_WINDOW: u64 = 32 * 1024;
+    const WAVE_COALESCE_GAP: u64 = 64 * 1024;
+    const WAVE_MAX_SPAN: u64 = 2 * 1024 * 1024;
+    const WAVE_CONCURRENCY: usize = 8;
+    const MAX_HEADER_DISCOVERY_SPANS_PER_WAVE: usize = 128;
+    const MAX_HEADER_DISCOVERY_TOTAL_SPANS: usize = 256;
 
     let mut total_fetched = first_chunk.len() as u64;
     let mut chunks: Vec<(u64, Vec<u8>)> = vec![(0, first_chunk)];
-    let mut header_fetches = 0u32;
+    let mut header_waves = 0u32;
+    let mut total_header_spans = 0usize;
 
     loop {
-        match parse_cog_sparse(&chunks) {
-            Ok(idx) => return Ok(idx),
-            Err(TiffError::NeedRange { offset, end }) => {
-                let needed_len = end.saturating_sub(offset);
-                if needed_len > MAX_HEADER_DISCOVERY_BYTES {
-                    return Err(IoError::LimitExceeded {
-                        what: "TIFF header/IFD bytes",
-                        limit: MAX_HEADER_DISCOVERY_BYTES,
-                        actual: needed_len,
-                    });
+        match parse_cog_sparse_batch(&chunks) {
+            Ok(SparseParseResult::Complete(idx)) => return Ok(*idx),
+            Ok(SparseParseResult::NeedsRanges(mut mandatory)) => {
+                mandatory.sort_unstable();
+                mandatory.dedup();
+                for &(offset, end) in &mandatory {
+                    let needed_len = end.saturating_sub(offset);
+                    if needed_len > MAX_HEADER_DISCOVERY_BYTES {
+                        return Err(IoError::LimitExceeded {
+                            what: "TIFF header/IFD bytes",
+                            limit: MAX_HEADER_DISCOVERY_BYTES,
+                            actual: needed_len,
+                        });
+                    }
                 }
-                header_fetches += 1;
-                if header_fetches > MAX_HEADER_DISCOVERY_ITERS {
+                header_waves += 1;
+                if header_waves > MAX_HEADER_DISCOVERY_ITERS {
                     return Err(IoError::LimitExceeded {
                         what: "TIFF header incremental range fetches",
                         limit: MAX_HEADER_DISCOVERY_ITERS as u64,
-                        actual: header_fetches as u64,
+                        actual: header_waves as u64,
                     });
                 }
-                // If `offset` falls inside or right at the end of an existing chunk,
-                // extend that chunk from its end so we don't re-fetch the overlapping prefix.
-                let extend_idx = chunks.iter().position(|(base, data)| {
-                    let cend = base.saturating_add(data.len() as u64);
-                    *base <= offset && offset <= cend && end > cend
-                });
-                // Exponentially double the extension window (64 -> 128 -> 256 -> 512 -> 1024 KiB)
-                // so large-IFD COGs open in 1-2 sequential RTTs instead of 6-10.
-                let seek_window =
-                    (MIN_SEEK_WINDOW << header_fetches.min(5)).min(1024 * 1024);
-                let (fetch_start, fetch_end) = if let Some(idx) = extend_idx {
-                    let cend = chunks[idx]
-                        .0
-                        .saturating_add(chunks[idx].1.len() as u64);
-                    let want_end = end.max(cend.saturating_add(seek_window));
-                    (cend, want_end)
-                } else {
-                    let want_end = end.max(offset.saturating_add(seek_window));
-                    (offset, want_end)
-                };
-                let fetch_len = fetch_end.saturating_sub(fetch_start);
-                let next_total = total_fetched.saturating_add(fetch_len);
-                if next_total > MAX_HEADER_DISCOVERY_BYTES {
+
+                // Subtract resident bytes from mandatory ranges first.
+                let mut exact_missing = Vec::with_capacity(mandatory.len());
+                for &(s, e) in &mandatory {
+                    subtract_resident_ranges(&chunks, s, e, &mut exact_missing);
+                }
+                if exact_missing.is_empty() {
+                    return Err(IoError::Tiff(TiffError::Corrupt(
+                        "TIFF header discovery made no progress",
+                    )));
+                }
+
+                // Apply bounded lookahead: exponentially growing window for single-range growth
+                // (preserving classic growing-header behavior), or modest 32 KiB lookahead only on
+                // small directory probes (<= 4 KiB) when fetching a multi-range batch.
+                let seek_window = (MIN_SEEK_WINDOW << header_waves.min(5)).min(1024 * 1024);
+                let expanded: Vec<(u64, u64)> = exact_missing
+                    .iter()
+                    .map(|&(s, e)| {
+                        let len = e.saturating_sub(s);
+                        if exact_missing.len() == 1 {
+                            (s, e.max(s.saturating_add(seek_window)))
+                        } else if len <= 4096 {
+                            (s, e.max(s.saturating_add(MIN_SEEK_WINDOW)))
+                        } else {
+                            (s, e)
+                        }
+                    })
+                    .collect();
+
+                // Coalesce nearby expanded spans, then clip again against resident chunks so we
+                // never re-fetch already-resident bytes.
+                let coalesced_expanded =
+                    coalesce_discovery_spans(expanded, WAVE_COALESCE_GAP, WAVE_MAX_SPAN);
+                let mut spans = Vec::with_capacity(coalesced_expanded.len());
+                for (s, e) in coalesced_expanded {
+                    subtract_resident_ranges(&chunks, s, e, &mut spans);
+                }
+
+                // Reserve aggregate discovery byte budget BEFORE launching the wave.
+                let planned_bytes: u64 = spans
+                    .iter()
+                    .fold(0u64, |acc, &(s, e)| acc.saturating_add(e.saturating_sub(s)));
+                if total_fetched.saturating_add(planned_bytes) > MAX_HEADER_DISCOVERY_BYTES {
+                    // Fall back to exact un-expanded missing ranges before failing the 32 MiB cap.
+                    spans = coalesce_discovery_spans(exact_missing, 0, WAVE_MAX_SPAN);
+                    let exact_bytes: u64 = spans
+                        .iter()
+                        .fold(0u64, |acc, &(s, e)| acc.saturating_add(e.saturating_sub(s)));
+                    let next_total = total_fetched.saturating_add(exact_bytes);
+                    if next_total > MAX_HEADER_DISCOVERY_BYTES {
+                        return Err(IoError::LimitExceeded {
+                            what: "TIFF header/IFD bytes",
+                            limit: MAX_HEADER_DISCOVERY_BYTES,
+                            actual: next_total,
+                        });
+                    }
+                }
+
+                // Cap total GETs per wave and across all waves so hostile files with scattered
+                // out-of-line tags cannot amplify header discovery into thousands of HTTP requests.
+                if spans.len() > MAX_HEADER_DISCOVERY_SPANS_PER_WAVE {
                     return Err(IoError::LimitExceeded {
-                        what: "TIFF header/IFD bytes",
-                        limit: MAX_HEADER_DISCOVERY_BYTES,
-                        actual: next_total,
+                        what: "TIFF header/IFD ranges per wave",
+                        limit: MAX_HEADER_DISCOVERY_SPANS_PER_WAVE as u64,
+                        actual: spans.len() as u64,
                     });
                 }
-                let more = fetch_more(fetch_start, fetch_end).await?;
-                if more.is_empty() || fetch_start.saturating_add(more.len() as u64) < end {
-                    return Err(IoError::Tiff(TiffError::NeedMoreBytes {
-                        required: end,
-                        available: fetch_start.saturating_add(more.len() as u64),
-                    }));
+                let next_total_spans = total_header_spans.saturating_add(spans.len());
+                if next_total_spans > MAX_HEADER_DISCOVERY_TOTAL_SPANS {
+                    return Err(IoError::LimitExceeded {
+                        what: "TIFF header/IFD total range fetches",
+                        limit: MAX_HEADER_DISCOVERY_TOTAL_SPANS as u64,
+                        actual: next_total_spans as u64,
+                    });
                 }
-                total_fetched = total_fetched.saturating_add(more.len() as u64);
-                if let Some(idx) = extend_idx {
-                    chunks[idx].1.extend_from_slice(&more);
+                total_header_spans = next_total_spans;
+
+                // Fetch all spans in this wave concurrently (direct await for 1 span).
+                if spans.len() == 1 {
+                    let (fetch_start, fetch_end) = spans[0];
+                    let more = fetch_more(fetch_start, fetch_end).await?;
+                    total_fetched = total_fetched.saturating_add(more.len() as u64);
+                    merge_sparse_chunk(&mut chunks, fetch_start, &more);
                 } else {
-                    chunks.push((fetch_start, more.to_vec()));
+                    let fetch_ref = &fetch_more;
+                    let fetched: Vec<Result<(u64, bytes::Bytes), IoError>> = stream::iter(spans)
+                        .map(|(fetch_start, fetch_end)| async move {
+                            let more = fetch_ref(fetch_start, fetch_end).await?;
+                            Ok((fetch_start, more))
+                        })
+                        .buffer_unordered(WAVE_CONCURRENCY)
+                        .collect()
+                        .await;
+                    for res in fetched {
+                        let (fetch_start, more) = res?;
+                        total_fetched = total_fetched.saturating_add(more.len() as u64);
+                        merge_sparse_chunk(&mut chunks, fetch_start, &more);
+                    }
+                }
+
+                // Verify every mandatory range requested by `parse_cog_sparse_batch` is now covered.
+                for &(offset, end) in &mandatory {
+                    if !is_range_covered(&chunks, offset, end) {
+                        let available = chunks
+                            .iter()
+                            .filter(|(b, _)| *b <= offset)
+                            .map(|(b, d)| b.saturating_add(d.len() as u64))
+                            .max()
+                            .unwrap_or(0);
+                        return Err(IoError::Tiff(TiffError::NeedMoreBytes {
+                            required: end,
+                            available,
+                        }));
+                    }
                 }
             }
             Err(e) => return Err(IoError::Tiff(e)),
@@ -2415,14 +2760,16 @@ impl CogStore {
         let index = parse_local_cog(&source)?;
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let sparse_fill = default_sparse_fill(&index);
+        let n_ifds = index.ifds.len();
         Ok(Arc::new(OpenedCog {
             id,
             source_id: id,
             sparse_fill,
             uri,
-            index,
+            index: Arc::new(index),
             validator: None,
             wgs84_bounds: std::sync::OnceLock::new(),
+            physical_indices: Arc::from_iter((0..n_ifds).map(|_| std::sync::OnceLock::new())),
             source: Some(source),
             freshness: Some(SourceFreshness::Local {
                 path: path.to_path_buf(),
@@ -2487,7 +2834,7 @@ impl CogStore {
                 || cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples).is_some()
         });
         let sparse_fill = (!fill.is_nan() && fill != nd && !masked).then_some(fill);
-        let mut index = cog.index.clone();
+        let mut index = (*cog.index).clone();
         index.nodata = Some(nd as f32);
         index.nodata_f64 = Some(nd);
         index.nodata_i64 = nd_i64;
@@ -2497,7 +2844,7 @@ impl CogStore {
             source_id: cog.source_id,
             sparse_fill,
             uri: cog.uri.clone(),
-            index,
+            index: Arc::new(index),
             validator: cog.validator.clone(),
             wgs84_bounds: cog
                 .wgs84_bounds
@@ -2505,6 +2852,7 @@ impl CogStore {
                 .copied()
                 .map(std::sync::OnceLock::from)
                 .unwrap_or_default(),
+            physical_indices: cog.physical_indices.clone(),
             source: cog.source.clone(),
             freshness: cog.freshness.as_ref().map(SourceFreshness::snapshot),
         });
@@ -2530,16 +2878,17 @@ impl CogStore {
         if let Some(v) = self.inner.rpc_views.get(&key) {
             return v;
         }
-        let mut index = cog.index.clone();
+        let mut index = (*cog.index).clone();
         index.attach_rpc(rpc);
         let view = Arc::new(OpenedCog {
             id: self.inner.next_id.fetch_add(1, Ordering::Relaxed),
             source_id: cog.source_id,
             sparse_fill: cog.sparse_fill,
             uri: cog.uri.clone(),
-            index,
+            index: Arc::new(index),
             validator: cog.validator.clone(),
             wgs84_bounds: std::sync::OnceLock::new(),
+            physical_indices: cog.physical_indices.clone(),
             source: cog.source.clone(),
             freshness: cog.freshness.as_ref().map(SourceFreshness::snapshot),
         });
@@ -3021,14 +3370,18 @@ impl CogStore {
                     SourceFreshness::Remote { validator, .. } => Some(validator.clone()),
                     SourceFreshness::Local { .. } => None,
                 };
+                let n_ifds = index.ifds.len();
                 Ok(Arc::new(OpenedCog {
                     id,
                     source_id: id,
                     sparse_fill,
                     uri: uri.to_string(),
-                    index,
+                    index: Arc::new(index),
                     validator,
                     wgs84_bounds: std::sync::OnceLock::new(),
+                    physical_indices: Arc::from_iter(
+                        (0..n_ifds).map(|_| std::sync::OnceLock::new()),
+                    ),
                     source: Some(source),
                     freshness: Some(freshness),
                 }))
@@ -3881,19 +4234,23 @@ impl CogStore {
             .iter()
             .map(|item| (item.offset, item.count))
             .collect();
-        let gap_stash = (ctx.ifd.tile_offsets.len() <= 16_384).then(|| {
-            crate::coalescer::GapStashTarget {
-                raw_cache: self.raw_cache.clone(),
-                dataset_id: ctx.cog.id,
-                ifd_idx: ctx.ifd_idx as u16,
-                decoded_block_bytes: (ctx.ifd.tile_width as usize)
-                    .saturating_mul(ctx.ifd.tile_height as usize)
-                    .saturating_mul(ctx.ifd.samples_per_pixel.max(1) as usize)
-                    .saturating_mul(ctx.ifd.sample_type.bytes_per_sample().max(1)),
-                tile_offsets: Arc::from(&ctx.ifd.tile_offsets[..]),
-                tile_byte_counts: Arc::from(&ctx.ifd.tile_byte_counts[..]),
-            }
-        });
+        let gap_stash = if self.raw_cache.is_enabled() {
+            ctx.cog.physical_index_for_ifd(ctx.ifd_idx).map(|phys_idx| {
+                crate::coalescer::GapStashTarget {
+                    raw_cache: self.raw_cache.clone(),
+                    dataset_id: ctx.cog.id,
+                    ifd_idx: ctx.ifd_idx,
+                    decoded_block_bytes: (ctx.ifd.tile_width as usize)
+                        .saturating_mul(ctx.ifd.tile_height as usize)
+                        .saturating_mul(ctx.ifd.samples_per_pixel.max(1) as usize)
+                        .saturating_mul(ctx.ifd.sample_type.bytes_per_sample().max(1)),
+                    index: ctx.cog.index.clone(),
+                    phys_index: phys_idx.clone(),
+                }
+            })
+        } else {
+            None
+        };
         let fetched = {
             let _upstream_wait = crate::upstream_wait::track_upstream_wait();
             self.range_coalescer
@@ -3991,6 +4348,223 @@ impl CogStore {
         Ok(())
     }
 
+    /// Fetch primary imagery + internal `mask_ifd` + `planar_alpha` sidecar ranges in ONE
+    /// unified `coalesce_ranges` wave, collapsing adjacent image/mask pairs into 1 GET / 1 RTT
+    /// and fetching distant sidecars concurrently in 1 RTT instead of 2–3 serial rounds.
+    async fn fetch_remote_joint_sidecars<const APPLY_MASK: bool>(
+        &self,
+        ctx: &BlockFetchContext<'_>,
+        owned: &mut Vec<OwnedBlockSlot>,
+        results: &mut [Option<Arc<DecodedTile>>],
+    ) -> Result<(), IoError> {
+        let n = owned.len();
+        let mut reqs: Vec<TileByteReq> = Vec::with_capacity(n * 2);
+        let mut sparse_transparent = vec![false; n];
+
+        let mask_ifd_opt = if APPLY_MASK {
+            ctx.ifd.mask_ifd.as_deref().filter(|m| {
+                m.tile_width == ctx.ifd.tile_width && m.tile_height == ctx.ifd.tile_height
+            })
+        } else {
+            None
+        };
+        let per_plane = ((ctx.ifd.tiles_across as usize) * (ctx.ifd.tiles_down as usize)).max(1);
+
+        for (i, item) in owned.iter().enumerate() {
+            // Slot encoding:
+            //   0..n       => primary imagery block `i`
+            //   n..2*n     => internal `mask_ifd` block `i`
+            //   2*n..3*n   => `planar_alpha` block `i`
+            reqs.push(TileByteReq {
+                slot: i,
+                offset: item.offset,
+                len: item.count,
+            });
+            if let Some(Some(tidx)) = ctx.tile_indices.get(item.slot) {
+                if let Some(mask_ifd) = mask_ifd_opt {
+                    let mask_idx = (*tidx as usize) % per_plane;
+                    match mask_tile_range(mask_ifd, mask_idx) {
+                        SidecarTileRange::Present(moff, mlen) => {
+                            reqs.push(TileByteReq {
+                                slot: n + i,
+                                offset: moff,
+                                len: mlen,
+                            });
+                        }
+                        SidecarTileRange::SparseTransparent => {
+                            sparse_transparent[i] = true;
+                        }
+                        SidecarTileRange::NotApplicable => {}
+                    }
+                }
+                if let Some(ap) = ctx.alpha_plane {
+                    match planar_alpha_tile_range(ctx.ifd, *tidx, ap) {
+                        SidecarTileRange::Present(aoff, alen) => {
+                            reqs.push(TileByteReq {
+                                slot: 2 * n + i,
+                                offset: aoff,
+                                len: alen,
+                            });
+                        }
+                        SidecarTileRange::SparseTransparent => {
+                            sparse_transparent[i] = true;
+                        }
+                        SidecarTileRange::NotApplicable => {}
+                    }
+                }
+            }
+        }
+
+        let mut spans = coalesce_ranges(reqs, range_gap_threshold_bytes(), MAX_COALESCED_SPAN);
+        let remote_val = ctx.cog.remote_validator().cloned();
+        let mut primary_bytes: Vec<Option<bytes::Bytes>> = vec![None; n];
+        let mut mask_bytes: Vec<Option<bytes::Bytes>> = vec![None; n];
+        let mut alpha_bytes: Vec<Option<bytes::Bytes>> = vec![None; n];
+        let mut fetch_err: Option<IoError> = None;
+
+        let mut record_span = |span: crate::backend::CoalescedSpan,
+                               data: bytes::Bytes,
+                               fetch_err: &mut Option<IoError>| {
+            for item in span.items {
+                let rel_start = (item.offset - span.start) as usize;
+                let rel_end = rel_start.saturating_add(item.len as usize);
+                if rel_end > data.len() {
+                    if fetch_err.is_none() {
+                        *fetch_err = Some(IoError::Tiff(TiffError::NeedMoreBytes {
+                            required: item.offset.saturating_add(item.len as u64),
+                            available: span.start.saturating_add(data.len() as u64),
+                        }));
+                    }
+                    continue;
+                }
+                let slice = data.slice(rel_start..rel_end);
+                if item.slot < n {
+                    primary_bytes[item.slot] = Some(slice);
+                } else if item.slot < 2 * n {
+                    mask_bytes[item.slot - n] = Some(slice);
+                } else {
+                    alpha_bytes[item.slot - 2 * n] = Some(slice);
+                }
+            }
+        };
+
+        if spans.len() == 1
+            && let Some(span) = spans.pop()
+        {
+            let res = {
+                let _upstream_wait = crate::upstream_wait::track_upstream_wait();
+                ctx.cog_source
+                    .fetch_range_with_meta(span.start, span.end, remote_val.as_ref())
+                    .await
+            };
+            match res {
+                Ok(resp) => record_span(span, resp.bytes, &mut fetch_err),
+                Err(e) => fetch_err = Some(e),
+            }
+        } else {
+            let mut join_set = tokio::task::JoinSet::new();
+            for span in spans {
+                let src = ctx.cog_source.clone();
+                let rv = remote_val.clone();
+                join_set.spawn(async move {
+                    let resp = src
+                        .fetch_range_with_meta(span.start, span.end, rv.as_ref())
+                        .await?;
+                    Ok::<_, IoError>((span, resp.bytes))
+                });
+            }
+            loop {
+                let joined = {
+                    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
+                    join_set.join_next().await
+                };
+                let Some(joined) = joined else {
+                    break;
+                };
+                match joined {
+                    Ok(Ok((span, data))) => record_span(span, data, &mut fetch_err),
+                    Ok(Err(e)) => {
+                        if fetch_err.is_none() {
+                            fetch_err = Some(e);
+                        }
+                    }
+                    Err(e) => {
+                        if fetch_err.is_none() {
+                            fetch_err = Some(IoError::Fs(std::io::Error::other(format!(
+                                "remote joint fetch task failed: {e}"
+                            ))));
+                        }
+                    }
+                }
+            }
+        }
+
+        if fetch_err.is_none() {
+            let byte_order = ctx.cog.index.byte_order;
+            let nodata = cog_tile_nodata(&ctx.cog.index);
+            for (i, owned_slot) in owned.iter_mut().enumerate() {
+                let orig_slot = owned_slot.slot;
+                let Some(ref raw_primary) = primary_bytes[i] else {
+                    fetch_err = Some(IoError::Tiff(TiffError::NeedMoreBytes {
+                        required: owned_slot.offset.saturating_add(owned_slot.count as u64),
+                        available: 0,
+                    }));
+                    break;
+                };
+                let rows = ctx.block_rows(orig_slot);
+                match decode_tile_rows_for_mode::<APPLY_MASK>(
+                    raw_primary,
+                    ctx.ifd,
+                    byte_order,
+                    nodata,
+                    rows,
+                ) {
+                    Ok(mut decoded) => {
+                        if let Err(e) = apply_sidecar_bytes_to_tile(
+                            &mut decoded,
+                            ctx.ifd,
+                            byte_order,
+                            ctx.tile_indices.get(orig_slot).and_then(|o| *o),
+                            rows,
+                            SidecarBytes {
+                                sparse_transparent: sparse_transparent[i],
+                                mask: mask_bytes[i].as_deref(),
+                                alpha: alpha_bytes[i].as_deref(),
+                            },
+                        ) {
+                            fetch_err = Some(e);
+                            break;
+                        }
+                        let arc = Arc::new(decoded);
+                        if let Some(guard) = owned_slot.guard.take() {
+                            guard.complete(arc.clone());
+                        }
+                        results[orig_slot] = Some(arc);
+                    }
+                    Err(e) => {
+                        fetch_err = Some(IoError::Codec(e));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(e) = fetch_err {
+            if matches!(e.root(), IoError::SourceChanged { .. }) {
+                self.invalidate_uri(&ctx.cog.uri, Some(ctx.cog.source_id));
+            }
+            let shared = Arc::new(e);
+            for item in owned.drain(..) {
+                if let Some(guard) = item.guard {
+                    guard.fail(shared.clone());
+                }
+            }
+            return Err(IoError::Shared(shared));
+        }
+
+        Ok(())
+    }
+
     /// Fetch remaining remote misses by coalescing spans directly (used when sidecar masks
     /// are present or the cross-request coalescer is disabled).
     async fn fetch_remote_coalesced_spans<const APPLY_MASK: bool>(
@@ -3999,6 +4573,15 @@ impl CogStore {
         owned: &mut Vec<OwnedBlockSlot>,
         results: &mut [Option<Arc<DecodedTile>>],
     ) -> Result<(), IoError> {
+        // When an internal `mask_ifd` or `planar_alpha` sidecar is active, batch primary +
+        // sidecar byte ranges into ONE `coalesce_ranges` wave so adjacent image/mask pairs
+        // collapse to 1 GET / 1 RTT and distant sidecars fetch in parallel in 1 RTT.
+        if !ctx.no_sidecar_mask {
+            return self
+                .fetch_remote_joint_sidecars::<APPLY_MASK>(ctx, owned, results)
+                .await;
+        }
+
         let reqs: Vec<TileByteReq> = owned
             .iter()
             .enumerate()
@@ -4080,17 +4663,25 @@ impl CogStore {
             };
             match span_res {
                 Ok((span, data)) => {
-                    if ctx.no_sidecar_mask && span.items.len() >= 2 {
-                        let req_offs: Vec<u64> = span.items.iter().map(|i| i.offset).collect();
-                        stash_gap_blocks_in_span(
-                            &self.raw_cache,
-                            ctx.cog.id,
-                            ctx.ifd_idx as u16,
-                            ctx.ifd,
-                            &span,
-                            &data,
-                            &req_offs,
-                        );
+                    if ctx.no_sidecar_mask
+                        && span.items.len() >= 2
+                        && self.raw_cache.is_enabled()
+                        && let Some(phys_idx) = ctx.cog.physical_index_for_ifd(ctx.ifd_idx)
+                    {
+                        let decoded_block_bytes = (ctx.ifd.tile_width as usize)
+                            .saturating_mul(ctx.ifd.tile_height as usize)
+                            .saturating_mul(ctx.ifd.samples_per_pixel.max(1) as usize)
+                            .saturating_mul(ctx.ifd.sample_type.bytes_per_sample().max(1));
+                        let stash_ctx = GapStashContext {
+                            raw_cache: &self.raw_cache,
+                            dataset_id: ctx.cog.id,
+                            ifd_idx: ctx.ifd_idx as u16,
+                            decoded_block_bytes,
+                            tile_offsets: &ctx.ifd.tile_offsets,
+                            tile_byte_counts: &ctx.ifd.tile_byte_counts,
+                            phys_index: phys_idx,
+                        };
+                        stash_gap_blocks_indexed(&stash_ctx, &span, &data);
                     }
                     let has_more_fetches = !join_set.is_empty();
                     let can_parallel = ctx.no_sidecar_mask
@@ -7026,5 +7617,135 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
         }
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stash_gap_blocks_indexed_handles_64k_monotone_and_shuffled_with_admission_check() {
+        let n = 65_536usize;
+        let stride = 8_192u64;
+        let len = 4_096u32;
+        let decoded_bytes = 65_536usize;
+
+        // 1. Monotone layout (65,536 blocks — previously skipped by 16,384 cutoff).
+        let offsets_mono: Vec<u64> = (0..n).map(|i| 1024 + (i as u64) * stride).collect();
+        let counts_mono = vec![len; n];
+        let idx_mono = PhysicalBlockIndex::build(&offsets_mono, &counts_mono);
+        assert!(matches!(idx_mono, PhysicalBlockIndex::Monotone));
+
+        let span_start = offsets_mono[1000];
+        let span_end = offsets_mono[1004] + len as u64;
+        let span = crate::backend::CoalescedSpan {
+            start: span_start,
+            end: span_end,
+            items: vec![
+                TileByteReq {
+                    slot: 0,
+                    offset: offsets_mono[1000],
+                    len,
+                },
+                TileByteReq {
+                    slot: 1,
+                    offset: offsets_mono[1004],
+                    len,
+                },
+            ],
+        };
+        let payload = bytes::Bytes::from(vec![0xABu8; (span_end - span_start) as usize]);
+
+        // Disabled cache -> 0 stashed, zero copies.
+        let disabled = crate::cache::RawBlockCache::new(0);
+        let ctx_disabled = GapStashContext {
+            raw_cache: &disabled,
+            dataset_id: 1,
+            ifd_idx: 0,
+            decoded_block_bytes: decoded_bytes,
+            tile_offsets: &offsets_mono,
+            tile_byte_counts: &counts_mono,
+            phys_index: &idx_mono,
+        };
+        assert_eq!(stash_gap_blocks_indexed(&ctx_disabled, &span, &payload), 0);
+
+        // Enabled cache -> stashes exactly 1001, 1002, 1003 (not requested 1000 or 1004).
+        let raw = crate::cache::RawBlockCache::new(4 * 1024 * 1024);
+        let ctx_mono = GapStashContext {
+            raw_cache: &raw,
+            dataset_id: 1,
+            ifd_idx: 0,
+            decoded_block_bytes: decoded_bytes,
+            tile_offsets: &offsets_mono,
+            tile_byte_counts: &counts_mono,
+            phys_index: &idx_mono,
+        };
+        assert_eq!(stash_gap_blocks_indexed(&ctx_mono, &span, &payload), 3);
+        assert!(
+            raw.get(&BlockKey {
+                dataset_id: 1,
+                ifd_idx: 0,
+                tile_idx: 1000
+            })
+            .is_none()
+        );
+        assert!(
+            raw.get(&BlockKey {
+                dataset_id: 1,
+                ifd_idx: 0,
+                tile_idx: 1001
+            })
+            .is_some()
+        );
+        assert!(
+            raw.get(&BlockKey {
+                dataset_id: 1,
+                ifd_idx: 0,
+                tile_idx: 1002
+            })
+            .is_some()
+        );
+        assert!(
+            raw.get(&BlockKey {
+                dataset_id: 1,
+                ifd_idx: 0,
+                tile_idx: 1003
+            })
+            .is_some()
+        );
+        assert!(
+            raw.get(&BlockKey {
+                dataset_id: 1,
+                ifd_idx: 0,
+                tile_idx: 1004
+            })
+            .is_none()
+        );
+        // Second pass skips already-cached blocks via non-touching `would_admit`.
+        assert_eq!(stash_gap_blocks_indexed(&ctx_mono, &span, &payload), 0);
+
+        // 2. Shuffled layout (reversed physical offsets -> `PhysicalBlockIndex::Sorted`).
+        let mut offsets_shuf = offsets_mono.clone();
+        offsets_shuf.reverse();
+        let idx_shuf = PhysicalBlockIndex::build(&offsets_shuf, &counts_mono);
+        assert!(matches!(idx_shuf, PhysicalBlockIndex::Sorted(_)));
+        let raw2 = crate::cache::RawBlockCache::new(4 * 1024 * 1024);
+        let ctx_shuf = GapStashContext {
+            raw_cache: &raw2,
+            dataset_id: 2,
+            ifd_idx: 0,
+            decoded_block_bytes: decoded_bytes,
+            tile_offsets: &offsets_shuf,
+            tile_byte_counts: &counts_mono,
+            phys_index: &idx_shuf,
+        };
+        assert_eq!(stash_gap_blocks_indexed(&ctx_shuf, &span, &payload), 3);
+        for orig in 1001..=1003 {
+            let rev = (n - 1 - orig) as u32;
+            assert!(
+                raw2.get(&BlockKey {
+                    dataset_id: 2,
+                    ifd_idx: 0,
+                    tile_idx: rev
+                })
+                .is_some()
+            );
+        }
     }
 }
