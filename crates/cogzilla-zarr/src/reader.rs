@@ -411,7 +411,7 @@ fn exact_int64_list_from_json(
 }
 
 #[derive(Debug, Clone)]
-enum ExactInt64NodataList {
+pub(crate) enum ExactInt64NodataList {
     I64(Vec<i64>),
     U64(Vec<u64>),
 }
@@ -433,7 +433,7 @@ impl ExactInt64NodataList {
     }
 }
 
-async fn resolve_exact_int64_nodata(
+pub(crate) async fn resolve_exact_int64_nodata(
     store: &dyn ZarrStore,
     prefix: &str,
     meta: &ArrayMeta,
@@ -1649,6 +1649,46 @@ where
     }
 
     Ok(blocks)
+}
+
+/// Fetch and decode raw native-endian 2-D chunk planes intersecting `window`, returning `None`
+/// for unwritten chunks without applying CF masking, nodata substitution, or scaling.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn read_raw_chunk_planes_with_slices_and_caps(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    dims: &ArrangedDims,
+    pinned: &[(usize, u64)],
+    window: &ChunkWindow,
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+) -> Result<Vec<Option<Vec<u8>>>, ZarrError> {
+    window.check_caps(meta, caps)?;
+    let mut coords = Vec::with_capacity(window.chunk_count());
+    for gy in 0..window.grid_h {
+        for gx in 0..window.grid_w {
+            coords.push((window.tx0 + gx, window.ty0 + gy));
+        }
+    }
+    let req = ChunkCoordsReadRequest {
+        array_prefix,
+        meta,
+        grid: ChunkGridDims {
+            ifd_w: window.ifd_w,
+            ifd_h: window.ifd_h,
+            tile_w: window.tile_w,
+            tile_h: window.tile_h,
+        },
+        coords: &coords,
+        max_concurrency,
+        caps,
+        nodata_override: None,
+    };
+    read_chunk_coords_with_slices_and_caps_map(store, &req, dims, pinned, |plane_bytes, _, _| {
+        plane_bytes.to_vec()
+    })
+    .await
 }
 
 async fn fetch_and_decode_nd_chunk(

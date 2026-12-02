@@ -282,6 +282,36 @@ pub async fn coord_range_hint<Z: ZarrStore>(
                 }
                 return format!("[{min}..{max}] (len={len})");
             }
+            CoordValues::Int64(nums) if !nums.is_empty() => {
+                let min = nums.iter().copied().min().unwrap_or(0);
+                let max = nums.iter().copied().max().unwrap_or(0);
+                if decode_times
+                    && !meta.is_string()
+                    && let Ok(Some(cf)) = CfTimeUnits::from_meta(meta)
+                {
+                    return format!(
+                        "[{}..{}] (len={len})",
+                        cf.decode_to_iso(min as f64),
+                        cf.decode_to_iso(max as f64)
+                    );
+                }
+                return format!("[{min}..{max}] (len={len})");
+            }
+            CoordValues::Uint64(nums) if !nums.is_empty() => {
+                let min = nums.iter().copied().min().unwrap_or(0);
+                let max = nums.iter().copied().max().unwrap_or(0);
+                if decode_times
+                    && !meta.is_string()
+                    && let Ok(Some(cf)) = CfTimeUnits::from_meta(meta)
+                {
+                    return format!(
+                        "[{}..{}] (len={len})",
+                        cf.decode_to_iso(min as f64),
+                        cf.decode_to_iso(max as f64)
+                    );
+                }
+                return format!("[{min}..{max}] (len={len})");
+            }
             _ => {}
         }
     }
@@ -646,6 +676,66 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
                     let lbl = match &cf {
                         Some(cft) => json!(cft.decode_to_iso(val)),
                         None => json!(val),
+                    };
+                    time_labels.insert(idx, lbl);
+                }
+                (pairs, cf)
+            }
+            CoordValues::Int64(nums) => {
+                let cf = if decode_times {
+                    CfTimeUnits::from_meta(cm)?
+                } else {
+                    None
+                };
+                let fnums: Vec<f64> = nums.iter().map(|&v| v as f64).collect();
+                let pairs: Vec<(usize, f64)> = if let Some(spec) = matching_spec {
+                    if spec.values.iter().any(|v| v.contains("..")) {
+                        resolve_sel_range_indices(spec, &fnums, cf.as_ref())?
+                    } else {
+                        let idxs = resolve_sel_indices_values(
+                            spec,
+                            &CoordValues::Int64(nums.clone()),
+                            cf.as_ref(),
+                        )?;
+                        idxs.into_iter().map(|i| (i, fnums[i])).collect()
+                    }
+                } else {
+                    fnums.iter().copied().enumerate().collect()
+                };
+                for &(idx, val) in &pairs {
+                    let lbl = match &cf {
+                        Some(cft) => json!(cft.decode_to_iso(val)),
+                        None => json!(nums[idx]),
+                    };
+                    time_labels.insert(idx, lbl);
+                }
+                (pairs, cf)
+            }
+            CoordValues::Uint64(nums) => {
+                let cf = if decode_times {
+                    CfTimeUnits::from_meta(cm)?
+                } else {
+                    None
+                };
+                let fnums: Vec<f64> = nums.iter().map(|&v| v as f64).collect();
+                let pairs: Vec<(usize, f64)> = if let Some(spec) = matching_spec {
+                    if spec.values.iter().any(|v| v.contains("..")) {
+                        resolve_sel_range_indices(spec, &fnums, cf.as_ref())?
+                    } else {
+                        let idxs = resolve_sel_indices_values(
+                            spec,
+                            &CoordValues::Uint64(nums.clone()),
+                            cf.as_ref(),
+                        )?;
+                        idxs.into_iter().map(|i| (i, fnums[i])).collect()
+                    }
+                } else {
+                    fnums.iter().copied().enumerate().collect()
+                };
+                for &(idx, val) in &pairs {
+                    let lbl = match &cf {
+                        Some(cft) => json!(cft.decode_to_iso(val)),
+                        None => json!(nums[idx]),
                     };
                     time_labels.insert(idx, lbl);
                 }

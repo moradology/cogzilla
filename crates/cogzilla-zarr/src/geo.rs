@@ -1034,6 +1034,64 @@ pub async fn read_coord_1d_values_with_caps(
     )
     .await?;
 
+    if meta.scale_offset_f64().is_none() && meta.dtype == SampleType::Int64 {
+        let fill_i64 = resolve_storage_fill_i64(store, prefix, meta).await;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|_| ZarrError::CapExceeded {
+            kind: "1D coordinate bytes",
+            computed: est_bytes,
+            cap: caps.max_curvilinear_coord_bytes,
+        })?;
+        for (ci, (full_key, raw_opt)) in keys.into_iter().zip(payloads).enumerate() {
+            let valid_elems = len.saturating_sub(ci.saturating_mul(c)).min(c);
+            let Some(raw) = raw_opt else {
+                if let Some(fv) = fill_i64 {
+                    out.extend(std::iter::repeat_n(fv, valid_elems));
+                    continue;
+                }
+                return Err(ZarrError::MissingChunk {
+                    chunk_key: full_key,
+                });
+            };
+            let decoded = decode_chunk_bytes(meta, &raw, &full_key)?;
+            for chunk in decoded.chunks_exact(8).take(valid_elems) {
+                out.push(i64::from_ne_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]));
+            }
+        }
+        return Ok(CoordValues::Int64(out));
+    }
+
+    if meta.scale_offset_f64().is_none() && meta.dtype == SampleType::Uint64 {
+        let fill_u64 = resolve_storage_fill_u64(store, prefix, meta).await;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|_| ZarrError::CapExceeded {
+            kind: "1D coordinate bytes",
+            computed: est_bytes,
+            cap: caps.max_curvilinear_coord_bytes,
+        })?;
+        for (ci, (full_key, raw_opt)) in keys.into_iter().zip(payloads).enumerate() {
+            let valid_elems = len.saturating_sub(ci.saturating_mul(c)).min(c);
+            let Some(raw) = raw_opt else {
+                if let Some(fv) = fill_u64 {
+                    out.extend(std::iter::repeat_n(fv, valid_elems));
+                    continue;
+                }
+                return Err(ZarrError::MissingChunk {
+                    chunk_key: full_key,
+                });
+            };
+            let decoded = decode_chunk_bytes(meta, &raw, &full_key)?;
+            for chunk in decoded.chunks_exact(8).take(valid_elems) {
+                out.push(u64::from_ne_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]));
+            }
+        }
+        return Ok(CoordValues::Uint64(out));
+    }
+
     let mut out = Vec::new();
     out.try_reserve_exact(len).map_err(|_| ZarrError::CapExceeded {
         kind: "1D coordinate bytes",
@@ -1056,6 +1114,65 @@ pub async fn read_coord_1d_values_with_caps(
     }
     apply_coord_cf_decode(meta, &mut out);
     Ok(CoordValues::Numeric(out))
+}
+
+async fn resolve_storage_fill_i64(
+    store: &dyn ZarrStore,
+    prefix: &str,
+    meta: &ArrayMeta,
+) -> Option<i64> {
+    let fv = meta.fill_value?;
+    if fv.is_finite() && fv.abs() >= 9_007_199_254_740_992.0 {
+        let meta_file = match meta.version {
+            crate::ZarrVersion::V2 => ".zarray",
+            crate::ZarrVersion::V3 => "zarr.json",
+        };
+        let meta_key = if prefix.is_empty() {
+            meta_file.to_string()
+        } else {
+            format!("{prefix}/{meta_file}")
+        };
+        if let Ok(Some(raw)) = store.get(&meta_key).await
+            && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw)
+            && let Some(v) = parsed.get("fill_value").and_then(serde_json::Value::as_i64)
+        {
+            return Some(v);
+        }
+    }
+    cogzilla_raster::exact_i64_from_f64(fv)
+}
+
+async fn resolve_storage_fill_u64(
+    store: &dyn ZarrStore,
+    prefix: &str,
+    meta: &ArrayMeta,
+) -> Option<u64> {
+    let fv = meta.fill_value?;
+    if fv.is_finite() && fv.abs() >= 9_007_199_254_740_992.0 {
+        let meta_file = match meta.version {
+            crate::ZarrVersion::V2 => ".zarray",
+            crate::ZarrVersion::V3 => "zarr.json",
+        };
+        let meta_key = if prefix.is_empty() {
+            meta_file.to_string()
+        } else {
+            format!("{prefix}/{meta_file}")
+        };
+        if let Ok(Some(raw)) = store.get(&meta_key).await
+            && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw)
+            && let Some(n) = parsed.get("fill_value")
+        {
+            if let Some(u) = n.as_u64() {
+                return Some(u);
+            }
+            if meta.cf_unsigned
+                && let Some(i) = n.as_i64()
+            {
+                return Some(i as u64);
+            }
+        }
+    }
+    cogzilla_raster::exact_u64_from_f64(fv)
 }
 
 /// Apply CF nodata masking and `scale_factor` / `add_offset` unpacking (in `f64`) to decoded
@@ -1101,6 +1218,8 @@ pub async fn read_coord_1d_with_caps(
 ) -> Result<Vec<f64>, ZarrError> {
     match read_coord_1d_values_with_caps(store, array_prefix, meta, caps).await? {
         CoordValues::Numeric(v) => Ok(v),
+        CoordValues::Int64(v) => Ok(v.into_iter().map(|x| x as f64).collect()),
+        CoordValues::Uint64(v) => Ok(v.into_iter().map(|x| x as f64).collect()),
         CoordValues::String(_) => Err(ZarrError::UnsupportedSampleType(meta.dtype_label())),
     }
 }
