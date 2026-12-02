@@ -241,6 +241,16 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         false
     }
 
+    /// Look up already-decoded native-endian N-D chunk bytes for a logical chunk key
+    /// (covering 2D, 3D, 4D, 5D, and arbitrary N-D chunks — both sharded inner chunks and
+    /// unsharded chunks). Returns `None` on miss or when decoded-chunk caching is disabled.
+    fn get_decoded_chunk(&self, _key: &str) -> Option<Arc<[u8]>> {
+        None
+    }
+
+    /// Cache decoded native-endian N-D chunk bytes for a logical chunk key.
+    fn put_decoded_chunk(&self, _key: &str, _bytes: Arc<[u8]>) {}
+
     /// Pre-flight SSRF & allowlist check for an external URI resolved from a virtual manifest.
     fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
         if self.is_remote_store() && is_local_or_non_remote_uri(uri) {

@@ -1197,6 +1197,14 @@ impl VirtualChunkResolver for IcechunkStore {
 }
 
 impl ZarrStore for IcechunkStore {
+    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<[u8]>> {
+        self.backing.get_decoded_chunk(key)
+    }
+
+    fn put_decoded_chunk(&self, key: &str, bytes: Arc<[u8]>) {
+        self.backing.put_decoded_chunk(key, bytes);
+    }
+
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         Box::pin(async move {
             let norm = key.trim_matches('/');

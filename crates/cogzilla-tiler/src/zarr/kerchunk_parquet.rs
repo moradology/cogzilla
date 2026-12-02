@@ -621,6 +621,14 @@ impl<S: ZarrStore> VirtualChunkResolver for ParquetRefStore<S> {
 }
 
 impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
+    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<[u8]>> {
+        self.inner.get_decoded_chunk(key)
+    }
+
+    fn put_decoded_chunk(&self, key: &str, bytes: Arc<[u8]>) {
+        self.inner.put_decoded_chunk(key, bytes);
+    }
+
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         let trimmed = key.trim_start_matches('/');
         Box::pin(async move {
