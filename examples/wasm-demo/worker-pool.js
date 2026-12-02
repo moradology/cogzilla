@@ -145,11 +145,20 @@ class WorkerClient {
   }
 
   call(payload, transfer = []) {
-    return new Promise((resolve, reject) => {
-      const id = this.nextId++;
+    return this.callWithId(payload, transfer).promise;
+  }
+
+  callWithId(payload, transfer = []) {
+    const id = this.nextId++;
+    const promise = new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       this.worker.postMessage({ ...payload, id }, transfer);
     });
+    return { id, promise };
+  }
+
+  cancelRender(targetId) {
+    this.worker.postMessage({ op: 'cancel_render', targetId });
   }
 
   terminate() {
@@ -347,7 +356,7 @@ export class CogzillaWorkerPool {
     const idx =
       this.clients[targetIdx]?.ready && poolHandle.handles[targetIdx] != null ? targetIdx : 0;
     const handle = poolHandle.handles[idx];
-    const p = this.clients[idx].call({
+    const { id: reqId, promise: p } = this.clients[idx].callWithId({
       op: 'render_tile',
       kind: poolHandle.kind,
       url,
@@ -358,7 +367,10 @@ export class CogzillaWorkerPool {
     });
     if (!signal) return p;
     return await new Promise((resolve, reject) => {
-      const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+      const onAbort = () => {
+        this.clients[idx].cancelRender(reqId);
+        reject(new DOMException('Aborted', 'AbortError'));
+      };
       signal.addEventListener('abort', onAbort, { once: true });
       p.then(
         (res) => {

@@ -92,6 +92,12 @@ self.onmessage = async (event) => {
   }
 
   const { id, op } = msg;
+  if (op === 'cancel_render') {
+    if (mod && typeof mod.cancel_render === 'function') {
+      mod.cancel_render(msg.targetId);
+    }
+    return;
+  }
   try {
     if (op === 'init') {
       await ensureInit(msg.jsUrl, msg.module, msg.blockCacheBytes || 0, !!msg.useSharedFetch);
@@ -133,8 +139,12 @@ self.onmessage = async (event) => {
       }
       case 'render_tile': {
         const u8 = msg.kind === 'zarr'
-          ? await mod.render_zarr_tile_with_handle(msg.url, msg.z, msg.x, msg.y, msg.handle)
-          : await mod.render_tile_with_handle(msg.url, msg.z, msg.x, msg.y, msg.handle);
+          ? (typeof mod.render_zarr_tile_with_handle_cancelable === 'function'
+            ? await mod.render_zarr_tile_with_handle_cancelable(id, msg.url, msg.z, msg.x, msg.y, msg.handle)
+            : await mod.render_zarr_tile_with_handle(msg.url, msg.z, msg.x, msg.y, msg.handle))
+          : (typeof mod.render_tile_with_handle_cancelable === 'function'
+            ? await mod.render_tile_with_handle_cancelable(id, msg.url, msg.z, msg.x, msg.y, msg.handle)
+            : await mod.render_tile_with_handle(msg.url, msg.z, msg.x, msg.y, msg.handle));
         const buf = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
           ? u8.buffer
           : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
