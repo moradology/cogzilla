@@ -360,7 +360,10 @@ impl<S: ByteStore> SceneCatalog for GeoparquetCatalog<S> {
                 .query_scenes_wgs84_with_opts_and_range(
                     [west, south, east, north],
                     grid,
-                    &CatalogQuery::default(),
+                    &CatalogQuery {
+                        allow_coverage_pruning: grid.is_some(),
+                        ..Default::default()
+                    },
                     dt_range,
                 )
                 .await?;

@@ -382,7 +382,9 @@ pub(super) async fn handle_mosaic_get(
                 Some(b) => bbox_to_wgs84(resolve_input_bbox(b, pq.coord_crs.as_ref())?, pq.coord_crs.as_ref())?,
                 None => mosaic_reader(engine, &mosaic, pq).info().bounds_wgs84,
             };
-            let (_, grouped) = query_scenes_wgs84(&mosaic, wgs_bbox, pq, None).await?;
+            let mut params = filter_params_from_pq(pq);
+            params.allow_coverage_pruning = false;
+            let (_, grouped) = cogzilla_tiler::mosaic::catalog_ops::query_scenes_wgs84(&mosaic, wgs_bbox, &params, None).await?;
             Ok((Bytes::from(serde_json::json!(flatten_grouped_hrefs(&grouped)).to_string()), "application/json"))
         }
         ["bounds"] => Ok((Bytes::from(build_mosaic_bounds_json(&endpoint.resolve(engine).await?, pq.bounds_crs.as_ref().map(|(c, epsg)| (c, *epsg)))?.to_string()), "application/json")),
@@ -390,7 +392,9 @@ pub(super) async fn handle_mosaic_get(
         ["bbox", bbox_seg, "assets"] => {
             let Some((raw_bbox, _)) = parse_bbox4(bbox_seg) else { return Err(EngineError::BadRequest("invalid bbox".into())); };
             let (mosaic, wgs_bbox) = (endpoint.resolve(engine).await?, bbox_to_wgs84(resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?, pq.coord_crs.as_ref())?);
-            let (_, grouped) = query_scenes_wgs84(&mosaic, wgs_bbox, pq, None).await?;
+            let mut params = filter_params_from_pq(pq);
+            params.allow_coverage_pruning = false;
+            let (_, grouped) = cogzilla_tiler::mosaic::catalog_ops::query_scenes_wgs84(&mosaic, wgs_bbox, &params, None).await?;
             Ok((Bytes::from(serde_json::json!(flatten_grouped_hrefs(&grouped)).to_string()), "application/json"))
         }
         ["bbox", bbox_seg, dims_ext] => handle_mosaic_bbox(engine, endpoint, pq, &MosaicBboxPath { bbox_seg, dims_ext_opt: Some(dims_ext), last_seg }, geo_meta, x_assets).await,
