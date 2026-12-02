@@ -2,7 +2,9 @@
 //! `delta`, `astype`, and `pcodec`).
 
 use half::f16;
+#[cfg(feature = "pcodec")]
 use pco::data_types::{Number, NumberType};
+#[cfg(feature = "pcodec")]
 use pco::standalone::{DecompressorItem, FileDecompressor};
 use serde_json::Value;
 
@@ -625,16 +627,29 @@ pub(crate) fn decode_astype(
 
 /// Validate that `dtype` is supported by `pcodec` (`u16/u32/u64/i16/i32/i64/f16/f32/f64`).
 pub(crate) fn validate_pcodec_dtype(dtype: SampleType, chunk_key: &str) -> Result<(), ZarrError> {
-    if pco_number_type(dtype).is_none() {
-        return Err(codec_err(
+    #[cfg(not(feature = "pcodec"))]
+    {
+        let _ = dtype;
+        Err(codec_err(
             "pcodec",
             chunk_key,
-            format!("unsupported pcodec sample type {}", dtype.numpy_name()),
-        ));
+            "pcodec decoding disabled (enable the `pcodec` feature)",
+        ))
     }
-    Ok(())
+    #[cfg(feature = "pcodec")]
+    {
+        if pco_number_type(dtype).is_none() {
+            return Err(codec_err(
+                "pcodec",
+                chunk_key,
+                format!("unsupported pcodec sample type {}", dtype.numpy_name()),
+            ));
+        }
+        Ok(())
+    }
 }
 
+#[cfg(feature = "pcodec")]
 fn pco_number_type(dtype: SampleType) -> Option<NumberType> {
     match dtype {
         SampleType::Uint16 => Some(NumberType::U16),
@@ -650,6 +665,7 @@ fn pco_number_type(dtype: SampleType) -> Option<NumberType> {
     }
 }
 
+#[cfg(feature = "pcodec")]
 fn decode_pco_typed<T, F>(
     src: &[u8],
     expected_num_type: NumberType,
@@ -766,6 +782,23 @@ where
 
 /// Decode a standalone `pcodec` (`pco`) payload into native-endian sample bytes, verifying chunk
 /// element counts against `expected_elems` and `MAX_DECODED_CHUNK_BYTES` before allocating.
+#[cfg(not(feature = "pcodec"))]
+pub(crate) fn decode_pcodec(
+    _src: &[u8],
+    _dtype: SampleType,
+    _expected_elems: usize,
+    chunk_key: &str,
+) -> Result<Vec<u8>, ZarrError> {
+    Err(codec_err(
+        "pcodec",
+        chunk_key,
+        "pcodec decoding disabled (enable the `pcodec` feature)",
+    ))
+}
+
+/// Decode a standalone `pcodec` (`pco`) payload into native-endian sample bytes, verifying chunk
+/// element counts against `expected_elems` and `MAX_DECODED_CHUNK_BYTES` before allocating.
+#[cfg(feature = "pcodec")]
 pub(crate) fn decode_pcodec(
     src: &[u8],
     dtype: SampleType,
