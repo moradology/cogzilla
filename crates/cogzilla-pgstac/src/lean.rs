@@ -660,3 +660,121 @@ async fn owed_hrefs(
     }
     Ok(filled == owed.len())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ts(secs: u64) -> Bound {
+        Timestamp::Value(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+    }
+
+    #[test]
+    fn set_hrefs_validates_length_presence_and_absoluteness() {
+        let mut item = MosaicItem {
+            id: "i1".into(),
+            collection: Some("c".into()),
+            bbox: None,
+            assets: Default::default(),
+            self_href: None,
+        };
+        let assets = vec!["visual".to_string(), "nir".to_string()];
+
+        // Matching absolute URLs and root paths succeed.
+        assert!(set_hrefs(
+            &mut item,
+            &assets,
+            vec![
+                Some("https://example.test/v.tif".into()),
+                Some("/data/nir.tif".into()),
+            ],
+        ));
+        assert_eq!(item.asset_href("visual").as_deref(), Some("https://example.test/v.tif"));
+        assert_eq!(item.asset_href("nir").as_deref(), Some("/data/nir.tif"));
+
+        // /vsi* paths also count as absolute.
+        let mut vsi_item = MosaicItem {
+            id: "i2".into(),
+            collection: None,
+            bbox: None,
+            assets: Default::default(),
+            self_href: None,
+        };
+        assert!(set_hrefs(
+            &mut vsi_item,
+            &["b1".to_string()],
+            vec![Some("/vsis3/bucket/b1.tif".into())],
+        ));
+
+        // Length mismatch, missing href, and relative href all return false.
+        assert!(!set_hrefs(&mut item, &assets, vec![Some("https://example.test/v.tif".into())]));
+        assert!(!set_hrefs(
+            &mut item,
+            &assets,
+            vec![Some("https://example.test/v.tif".into()), None],
+        ));
+        assert!(!set_hrefs(
+            &mut item,
+            &assets,
+            vec![Some("./relative.tif".into()), Some("https://example.test/n.tif".into())],
+        ));
+        assert!(!set_hrefs(
+            &mut item,
+            &assets,
+            vec![Some("relative.tif".into()), Some("https://example.test/n.tif".into())],
+        ));
+
+        // Empty asset list with empty hrefs succeeds.
+        assert!(set_hrefs(&mut item, &[], vec![]));
+    }
+
+    #[test]
+    fn runs_groups_chunks_exponentially_folding_empty_chunks() {
+        // Unbounded plan yields one run and then terminates.
+        let unbounded = Plan {
+            sql: String::new(),
+            chunks: None,
+            descending: false,
+        };
+        let mut runs = Runs { plan: &unbounded, next: 0, span: 1 };
+        assert!(runs.more());
+        assert!(runs.next().is_some());
+        assert!(!runs.more());
+        assert!(runs.next().is_none());
+
+        // Ascending chunks: empty chunks do not count toward span (1, 2, 4).
+        let asc = Plan {
+            sql: String::new(),
+            chunks: Some(vec![
+                (ts(0), ts(10), false),  // empty before 1st non-empty
+                (ts(10), ts(20), true),  // run 1 (span=1)
+                (ts(20), ts(30), false), // trailing empty folded into run 1
+                (ts(30), ts(40), true),  // run 2 (span=2)
+                (ts(40), ts(50), true),  // run 2
+                (ts(50), ts(60), true),  // run 3 (span=4)
+            ]),
+            descending: false,
+        };
+        let mut runs = Runs { plan: &asc, next: 0, span: 1 };
+        assert_eq!(runs.next(), Some((&ts(0), &ts(30))));
+        assert_eq!(runs.next(), Some((&ts(30), &ts(50))));
+        assert_eq!(runs.next(), Some((&ts(50), &ts(60))));
+        assert_eq!(runs.next(), None);
+
+        // Descending chunks: run bounds are (last.0, first.1).
+        let desc = Plan {
+            sql: String::new(),
+            chunks: Some(vec![
+                (ts(50), ts(60), false),
+                (ts(40), ts(50), true),
+                (ts(30), ts(40), true),
+                (ts(20), ts(30), true),
+            ]),
+            descending: true,
+        };
+        let mut runs = Runs { plan: &desc, next: 0, span: 1 };
+        assert_eq!(runs.next(), Some((&ts(40), &ts(60))));
+        assert_eq!(runs.next(), Some((&ts(20), &ts(40))));
+        assert_eq!(runs.next(), None);
+    }
+}

@@ -1783,4 +1783,171 @@ mod tests {
         assert_eq!(cov[9], 1.0); // (10, 0) -> top-right cell (9, 0)
     }
 
+    #[test]
+    fn weighted_reducers_all_nan_zero_weight_single_pixel_and_f64_precision() {
+        let opts = StatsOptions {
+            percentiles: vec![0.0, 25.0, 50.0, 75.0, 100.0],
+            ..Default::default()
+        };
+
+        // 1. All-NaN pixels across Polygon, Line, and Point geometry kinds.
+        let nan_px = [f32::NAN; 4];
+        let full_cov = [1.0; 4];
+        let poly_nan = compute_weighted_band_stats_with_params(
+            &nan_px,
+            &WeightedStatsParams {
+                cov: &full_cov,
+                win_w: 2,
+                win_h: 2,
+                area_model: &PixelAreaModel::Constant(100.0),
+                area_weighted: true,
+                geom_kind: ZonalGeomKind::Polygon,
+                line_len_m: None,
+                total_geom_area_px: Some(4.0),
+                description: "b1",
+                opts: &opts,
+            },
+        );
+        assert!(poly_nan["min"].is_null());
+        assert!(poly_nan["mean"].is_null());
+        assert_eq!(poly_nan["valid_pixels"].as_f64().unwrap(), 0.0);
+        assert_eq!(poly_nan["masked_pixels"].as_f64().unwrap(), 4.0);
+        assert_eq!(poly_nan["area"].as_f64().unwrap(), 0.0);
+
+        let line_nan = compute_weighted_band_stats_with_params(
+            &nan_px,
+            &WeightedStatsParams {
+                cov: &full_cov,
+                win_w: 2,
+                win_h: 2,
+                area_model: &PixelAreaModel::Constant(0.0),
+                area_weighted: true,
+                geom_kind: ZonalGeomKind::Line,
+                line_len_m: None,
+                total_geom_area_px: None,
+                description: "b1",
+                opts: &opts,
+            },
+        );
+        assert!(line_nan["area"].is_null());
+        assert_eq!(line_nan["length"].as_f64().unwrap(), 0.0);
+
+        // 2. All-zero coverage weights -> empty stats even with finite pixels.
+        let zero_cov = compute_weighted_band_stats_with_params(
+            &[10.0f32, 20.0, 30.0, 40.0],
+            &WeightedStatsParams {
+                cov: &[0.0; 4],
+                win_w: 2,
+                win_h: 2,
+                area_model: &PixelAreaModel::Constant(100.0),
+                area_weighted: true,
+                geom_kind: ZonalGeomKind::Polygon,
+                line_len_m: None,
+                total_geom_area_px: None,
+                description: "b1",
+                opts: &opts,
+            },
+        );
+        assert!(zero_cov["min"].is_null());
+        assert_eq!(zero_cov["count"].as_f64().unwrap(), 0.0);
+        assert_eq!(zero_cov["valid_pixels"].as_f64().unwrap(), 0.0);
+
+        // 3. Single-pixel f64 raster with fractional coverage.
+        let single_f64 = compute_weighted_f64_band_stats_with_params(
+            &[1_000_000_000_001.0f64],
+            &WeightedStatsParams {
+                cov: &[0.25],
+                win_w: 1,
+                win_h: 1,
+                area_model: &PixelAreaModel::Constant(400.0),
+                area_weighted: true,
+                geom_kind: ZonalGeomKind::Polygon,
+                line_len_m: None,
+                total_geom_area_px: Some(0.25),
+                description: "id64",
+                opts: &opts,
+            },
+        );
+        assert_eq!(single_f64["min"].as_f64().unwrap(), 1_000_000_000_001.0);
+        assert_eq!(single_f64["mean"].as_f64().unwrap(), 1_000_000_000_001.0);
+        assert_eq!(single_f64["std"].as_f64().unwrap(), 0.0);
+        assert_eq!(single_f64["count"].as_f64().unwrap(), 0.25);
+        assert_eq!(single_f64["area"].as_f64().unwrap(), 100.0);
+        assert_eq!(single_f64["valid_percent"].as_f64().unwrap(), 100.0);
+
+        // 4. f64 categorical stats with category_areas preserves >24-bit integer keys.
+        let cat_opts = StatsOptions {
+            categorical: true,
+            ..Default::default()
+        };
+        let cat_f64 = compute_weighted_f64_band_stats_with_params(
+            &[1_000_000_000_001.0, 1_000_000_000_003.0],
+            &WeightedStatsParams {
+                cov: &[0.5, 1.0],
+                win_w: 2,
+                win_h: 1,
+                area_model: &PixelAreaModel::Constant(100.0),
+                area_weighted: true,
+                geom_kind: ZonalGeomKind::Polygon,
+                line_len_m: None,
+                total_geom_area_px: Some(1.5),
+                description: "cat64",
+                opts: &cat_opts,
+            },
+        );
+        assert_eq!(cat_f64["categories"]["1000000000001"].as_f64().unwrap(), 0.5);
+        assert_eq!(cat_f64["categories"]["1000000000003"].as_f64().unwrap(), 1.0);
+        assert_eq!(cat_f64["category_areas"]["1000000000001"].as_f64().unwrap(), 50.0);
+        assert_eq!(cat_f64["category_areas"]["1000000000003"].as_f64().unwrap(), 100.0);
+        assert_eq!(cat_f64["majority"].as_f64().unwrap(), 1_000_000_000_003.0);
+        assert_eq!(cat_f64["minority"].as_f64().unwrap(), 1_000_000_000_001.0);
+    }
+
+    #[test]
+    fn streaming_zonal_acc_and_valid_percent_snapping_edge_cases() {
+        // 1. Empty / all-NaN StreamingZonalAcc
+        let mut acc = StreamingZonalAcc::default();
+        acc.push(f64::NAN, 1.0, 1.0, 100.0, true);
+        acc.push_masked(1, 1);
+        let empty = acc.finalize_json(ZonalGeomKind::Polygon, Some(2.0), "t0");
+        assert!(empty["min"].is_null());
+        assert_eq!(empty["valid_pixels"], 0);
+        assert_eq!(empty["masked_pixels"].as_f64().unwrap(), 2.0);
+        assert_eq!(empty["area"].as_f64().unwrap(), 0.0);
+        assert_eq!(empty["description"], "t0");
+
+        let empty_pt = acc.finalize_json(ZonalGeomKind::Point, None, "");
+        assert!(empty_pt["area"].is_null());
+        assert!(empty_pt.get("description").is_none());
+
+        // 2. reset() clears state; weighted mean & std match exact weighted formula.
+        acc.reset();
+        acc.push(10.0, 0.25, 0.25, 25.0, true);
+        acc.push(30.0, 0.75, 0.75, 75.0, true);
+        let res = acc.finalize_json(ZonalGeomKind::Polygon, Some(1.0), "t1");
+        // mean = 0.25*10 + 0.75*30 = 25.0; var = 0.25*(15^2) + 0.75*(5^2) = 75.0; std = sqrt(75)
+        assert!((res["mean"].as_f64().unwrap() - 25.0).abs() < 1e-12);
+        assert!((res["std"].as_f64().unwrap() - 75.0f64.sqrt()).abs() < 1e-12);
+        assert_eq!(res["min"].as_f64().unwrap(), 10.0);
+        assert_eq!(res["max"].as_f64().unwrap(), 30.0);
+        assert_eq!(res["area"].as_f64().unwrap(), 100.0);
+        assert_eq!(res["valid_percent"].as_f64().unwrap(), 100.0);
+
+        // 3. Sub-pixel fallback when all pixels have in_pixel_set = false.
+        acc.reset();
+        acc.push(7.0, 1e-8, 1e-8, 1e-6, false);
+        let tiny = acc.finalize_json(ZonalGeomKind::Polygon, None, "tiny");
+        assert_eq!(tiny["min"].as_f64().unwrap(), 7.0);
+        assert_eq!(tiny["valid_pixels"].as_f64().unwrap(), 1.0);
+
+        // 4. weighted_valid_percent_and_masked drift-snapping vs partial coverage vs None total_area.
+        assert_eq!(
+            weighted_valid_percent_and_masked(9.999_999, 10, 0, Some(10.0)),
+            (100.0, 0.0)
+        );
+        let (vp, mp) = weighted_valid_percent_and_masked(5.0, 5, 5, Some(10.0));
+        assert!((vp - 50.0).abs() < 1e-12 && (mp - 5.0).abs() < 1e-12);
+        assert_eq!(weighted_valid_percent_and_masked(0.0, 0, 0, None), (0.0, 0.0));
+        assert_eq!(weighted_valid_percent_and_masked(3.0, 3, 1, None), (75.0, 1.0));
+    }
 }

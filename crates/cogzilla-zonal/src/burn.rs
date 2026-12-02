@@ -1832,4 +1832,180 @@ mod tests {
             "expected ~11.2 px on antimeridian plane 1, got {plane1_sum}"
         );
     }
+
+    #[test]
+    fn empty_out_of_bounds_and_zero_dimension_burn_edge_cases() {
+        let (utm, affine) = utm_grid(0.0, 10.0, 1.0);
+
+        // Zero width or height is rejected with BadRequest.
+        for (w, h) in [(0, 4), (4, 0), (0, 0)] {
+            assert!(matches!(
+                burn_zones_to_grid(
+                    &utm,
+                    affine,
+                    w,
+                    h,
+                    &[],
+                    &utm,
+                    BurnMode::Constant {
+                        fill_value: 1,
+                        background: 0,
+                        all_touched: false,
+                    }
+                ),
+                Err(ZonalError::BadRequest(_))
+            ));
+        }
+
+        // Empty polygon, Null geometry, and completely out-of-bounds polygon leave background untouched.
+        let empty_poly = feat(ZoneGeometry::Polygon(vec![]), vec![("cls", ZoneValue::Int(2))]);
+        let null_geom = feat(ZoneGeometry::Null, vec![("cls", ZoneValue::Int(2))]);
+        let oob_poly = feat(
+            ZoneGeometry::Polygon(vec![rect(50.0, 50.0, 60.0, 60.0)]),
+            vec![("cls", ZoneValue::Int(2))],
+        );
+        let feats = [empty_poly, null_geom, oob_poly];
+
+        let BurnedLabels::I32 { data, .. } = burn_zones_to_grid(
+            &utm,
+            affine,
+            8,
+            8,
+            &feats,
+            &utm,
+            BurnMode::Constant {
+                fill_value: 1,
+                background: -9,
+                all_touched: true,
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected I32");
+        };
+        assert!(data.iter().all(|&v| v == -9));
+
+        let BurnedLabels::FractionalF32 { data: fdata, .. } = burn_zones_to_grid(
+            &utm,
+            affine,
+            8,
+            8,
+            &feats,
+            &utm,
+            BurnMode::ExactFractional {
+                attribute: Some("cls"),
+                num_classes: 3,
+                class_map: None,
+                max_bytes: None,
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected FractionalF32");
+        };
+        assert!(fdata.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn multi_hole_polygon_and_overlapping_zones_fractional_and_instance_merge() {
+        let (utm, affine) = utm_grid(0.0, 10.0, 1.0);
+
+        // Outer [0..10]x[0..10] (100 px) with two disjoint holes:
+        // hole1: [1..3]x[1..3] (4 px), hole2: [6..9]x[6..9] (9 px) => exact area = 87.0 px.
+        let multi_hole = feat(
+            ZoneGeometry::Polygon(vec![
+                rect(0.0, 0.0, 10.0, 10.0),
+                rect(1.0, 1.0, 3.0, 3.0),
+                rect(6.0, 6.0, 9.0, 9.0),
+            ]),
+            vec![],
+        );
+        let BurnedLabels::FractionalF32 { data, .. } = burn_zones_to_grid(
+            &utm,
+            affine,
+            10,
+            10,
+            &[multi_hole],
+            &utm,
+            BurnMode::ExactFractional {
+                attribute: None,
+                num_classes: 1,
+                class_map: None,
+                max_bytes: None,
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected FractionalF32");
+        };
+        let total: f64 = data.iter().map(|&v| v as f64).sum();
+        assert!((total - 87.0).abs() < 1e-4, "expected 87.0 px, got {total}");
+        // Centers of both holes must be 0.0 (y=10-row => hole1 y in [1..3] is rows 7..9, hole2 y in [6..9] is rows 1..4).
+        assert_eq!(data[8 * 10 + 1], 0.0);
+        assert_eq!(data[2 * 10 + 7], 0.0);
+
+        // Overlapping zones on separate classes in ExactFractional accumulate independently per plane.
+        let z0 = feat(
+            ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 6.0, 10.0)]),
+            vec![("cls", ZoneValue::Int(0))],
+        );
+        let z1 = feat(
+            ZoneGeometry::Polygon(vec![rect(4.0, 0.0, 10.0, 10.0)]),
+            vec![("cls", ZoneValue::Int(1))],
+        );
+        let BurnedLabels::FractionalF32 {
+            data: frac,
+            classes,
+            ..
+        } = burn_zones_to_grid(
+            &utm,
+            affine,
+            10,
+            10,
+            &[z0.clone(), z1.clone()],
+            &utm,
+            BurnMode::ExactFractional {
+                attribute: Some("cls"),
+                num_classes: 2,
+                class_map: None,
+                max_bytes: None,
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected FractionalF32");
+        };
+        assert_eq!(classes, 2);
+        // Overlap column x=4..6 has 1.0 on BOTH plane 0 and plane 1.
+        assert_eq!(frac[5 * 10 + 4], 1.0);
+        assert_eq!(frac[100 + 5 * 10 + 4], 1.0);
+
+        // Overlapping zones in InstanceId: First keeps 1, Last/MaxClassId keeps 2, MinClassId keeps 1.
+        for (merge, expected_overlap) in [
+            (BurnMerge::First, 1u32),
+            (BurnMerge::Last, 2u32),
+            (BurnMerge::MaxClassId, 2u32),
+            (BurnMerge::MinClassId, 1u32),
+        ] {
+            let BurnedLabels::U32 { data: inst, .. } = burn_zones_to_grid(
+                &utm,
+                affine,
+                10,
+                10,
+                &[z0.clone(), z1.clone()],
+                &utm,
+                BurnMode::InstanceId {
+                    all_touched: false,
+                    merge,
+                },
+            )
+            .unwrap()
+            else {
+                panic!("expected U32");
+            };
+            assert_eq!(inst[5 * 10 + 4], expected_overlap, "merge={merge}");
+            assert_eq!(inst[5 * 10 + 1], 1, "merge={merge}");
+            assert_eq!(inst[5 * 10 + 8], 2, "merge={merge}");
+        }
+    }
 }

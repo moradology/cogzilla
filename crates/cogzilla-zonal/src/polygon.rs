@@ -780,3 +780,182 @@ pub fn zone_geometry_to_geojson(
         }),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zones::{ZoneGeometry, ZoneValue};
+    use serde_json::json;
+
+    #[test]
+    fn empty_mask_and_null_zone_geometry() {
+        let empty = PolygonMask::empty();
+        assert!(empty.is_empty());
+        assert_eq!(empty.vertex_count(), 0);
+        assert!(!empty.contains(0.0, 0.0));
+        assert!(empty.bbox_in_crs(&cogzilla_proj::CrsModel::Geographic).is_none());
+        assert!(empty.check_work_budget(1_000_000).is_ok());
+
+        let (m_null, bbox_null) =
+            PolygonMask::from_zone_geometry_in_crs(&ZoneGeometry::Null, None).unwrap();
+        assert!(m_null.is_empty());
+        assert_eq!(bbox_null, [0.0, 0.0, 0.0, 0.0]);
+
+        let (m_gc, _) = PolygonMask::from_zone_geometry_in_crs(
+            &ZoneGeometry::GeometryCollection(vec![ZoneGeometry::Null]),
+            None,
+        )
+        .unwrap();
+        assert!(m_gc.is_empty());
+    }
+
+    #[test]
+    fn polygon_with_hole_multipolygon_contains_and_work_budget() {
+        // Outer [0..10] x [0..10] with inner hole [3..7] x [3..7]
+        let donut = json!({
+            "type": "Polygon",
+            "coordinates": [
+                [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+                [[3.0, 3.0], [7.0, 3.0], [7.0, 7.0], [3.0, 7.0], [3.0, 3.0]]
+            ]
+        });
+        let (mask, bbox) = PolygonMask::from_geojson(&donut).unwrap();
+        assert!(!mask.is_empty());
+        assert_eq!(bbox, [0.0, 0.0, 10.0, 10.0]);
+        assert_eq!(mask.vertex_count(), 10);
+        assert!(mask.contains(1.5, 1.5), "inside outer ring");
+        assert!(mask.contains(8.5, 8.5), "inside outer ring");
+        assert!(!mask.contains(5.0, 5.0), "inside hole must be excluded");
+        assert!(!mask.contains(-1.0, 5.0), "out of bounds must be excluded");
+        assert!(!mask.contains(15.0, 15.0), "out of bounds must be excluded");
+
+        // MultiPolygon with two disjoint squares
+        let mp = json!({
+            "type": "MultiPolygon",
+            "coordinates": [
+                [[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]]],
+                [[[8.0, 8.0], [10.0, 8.0], [10.0, 10.0], [8.0, 10.0], [8.0, 8.0]]]
+            ]
+        });
+        let (mp_mask, mp_bbox) = PolygonMask::from_geojson(&mp).unwrap();
+        assert_eq!(mp_bbox, [0.0, 0.0, 10.0, 10.0]);
+        assert!(mp_mask.contains(1.0, 1.0));
+        assert!(mp_mask.contains(9.0, 9.0));
+        assert!(!mp_mask.contains(5.0, 5.0));
+
+        // Work budget guard
+        assert!(mask.check_work_budget(1_000).is_ok());
+        assert!(mask.check_work_budget(30_000_000).is_err());
+    }
+
+    #[test]
+    fn geojson_validation_errors_and_legacy_crs_extraction() {
+        // Degenerate / empty polygons and collections are rejected
+        assert!(
+            PolygonMask::from_geojson(&json!({
+                "type": "Polygon",
+                "coordinates": [[[0.0, 0.0], [5.0, 0.0], [10.0, 0.0]]]
+            }))
+            .is_err()
+        );
+        assert!(
+            PolygonMask::from_geojson(&json!({
+                "type": "Polygon",
+                "coordinates": [[[0.0, 0.0], [1.0, 1.0]]]
+            }))
+            .is_err()
+        );
+        assert!(
+            PolygonMask::from_geojson(&json!({
+                "type": "FeatureCollection",
+                "features": []
+            }))
+            .is_err()
+        );
+        // Projected coordinates without CRS are rejected with helpful error
+        assert!(
+            PolygonMask::from_geojson(&json!({
+                "type": "Point",
+                "coordinates": [500_000.0, 4_200_000.0]
+            }))
+            .is_err()
+        );
+        // Unsupported geometry type
+        assert!(
+            PolygonMask::from_geojson(&json!({
+                "type": "CurvePolygon",
+                "coordinates": []
+            }))
+            .is_err()
+        );
+        // Deeply nested GeometryCollection exceeds MAX_GEOM_COLLECTION_DEPTH
+        let mut nested = json!({"type": "Point", "coordinates": [1.0, 2.0]});
+        for _ in 0..=MAX_GEOM_COLLECTION_DEPTH {
+            nested = json!({"type": "GeometryCollection", "geometries": [nested]});
+        }
+        assert!(PolygonMask::from_geojson(&nested).is_err());
+
+        // Legacy GeoJSON CRS extraction
+        assert!(extract_geojson_crs(&json!({"type": "Point"})).unwrap().is_none());
+        assert!(extract_geojson_crs(&json!({"type": "Point", "crs": null})).unwrap().is_none());
+        assert!(
+            extract_geojson_crs(&json!({
+                "type": "Feature",
+                "geometry": {
+                    "type": "Point",
+                    "coordinates": [500_000.0, 4_200_000.0],
+                    "crs": { "type": "name", "properties": { "name": "EPSG:32610" } }
+                }
+            }))
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            extract_geojson_crs(&json!({
+                "crs": { "type": "EPSG", "properties": { "code": 3857 } }
+            }))
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            extract_geojson_crs(&json!({
+                "crs": { "type": "EPSG", "properties": { "code": "4326" } }
+            }))
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            extract_geojson_crs(&json!({
+                "crs": { "type": "link", "properties": { "href": "http://example.test" } }
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn zone_value_and_geometry_to_geojson_conversions() {
+        assert_eq!(zone_value_to_json(&ZoneValue::Null), json!(null));
+        assert_eq!(zone_value_to_json(&ZoneValue::Bool(true)), json!(true));
+        assert_eq!(zone_value_to_json(&ZoneValue::Int(-7)), json!(-7));
+        assert_eq!(zone_value_to_json(&ZoneValue::UInt(42)), json!(42));
+        assert_eq!(zone_value_to_json(&ZoneValue::Float(1.5)), json!(1.5));
+        assert_eq!(zone_value_to_json(&ZoneValue::Float(f64::NAN)), json!(null));
+        assert_eq!(zone_value_to_json(&ZoneValue::String("forest".into())), json!("forest"));
+        assert_eq!(zone_value_to_json(&ZoneValue::Json(r#"{"a":1}"#.into())), json!({"a": 1}));
+        assert_eq!(zone_value_to_json(&ZoneValue::Json("not-json".into())), json!("not-json"));
+
+        assert_eq!(zone_geometry_to_geojson(&ZoneGeometry::Null, None), json!(null));
+        assert_eq!(
+            zone_geometry_to_geojson(&ZoneGeometry::Point([1.0, 2.0]), None),
+            json!({"type": "Point", "coordinates": [1.0, 2.0]})
+        );
+        let gc = ZoneGeometry::GeometryCollection(vec![
+            ZoneGeometry::LineString(vec![[0.0, 0.0], [1.0, 1.0]]),
+            ZoneGeometry::MultiPoint(vec![[2.0, 3.0]]),
+        ]);
+        let gc_json = zone_geometry_to_geojson(&gc, None);
+        assert_eq!(gc_json["type"], "GeometryCollection");
+        assert_eq!(gc_json["geometries"][0]["type"], "LineString");
+        assert_eq!(gc_json["geometries"][1]["type"], "MultiPoint");
+    }
+}

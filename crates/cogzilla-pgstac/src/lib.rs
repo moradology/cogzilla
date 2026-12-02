@@ -1422,4 +1422,271 @@ mod tests {
             ErrorKind::Upstream
         );
     }
+
+    #[test]
+    fn is_remote_uri_accepts_remote_schemes_and_rejects_local_or_uppercase_or_disallowed() {
+        for remote in [
+            "http://example.test/a.tif",
+            "https://example.test/a.tif",
+            "  https://example.test/trimmed.tif  ",
+            "s3://bucket/key.tif",
+            "gs://bucket/key.tif",
+            "az://container/blob.tif",
+            "abfs://container/blob.tif",
+            "abfss://container/blob.tif",
+            "/vsicurl/http://example.test/a.tif",
+            "/vsicurl/https://example.test/a.tif",
+            "/vsis3/bucket/key.tif",
+            "/vsigs/bucket/key.tif",
+            "/vsiaz/container/blob.tif",
+        ] {
+            assert!(is_remote_uri(remote), "expected remote: {remote:?}");
+        }
+
+        for non_remote in [
+            "",
+            "   ",
+            "relative/path.tif",
+            "./local.tif",
+            "../parent.tif",
+            "/etc/passwd",
+            "file:///etc/passwd",
+            "FILE:///etc/passwd",
+            "HTTP://example.test/a.tif",
+            "HTTPS://example.test/a.tif",
+            "S3://bucket/key.tif",
+            "GS://bucket/key.tif",
+            "ftp://example.test/a.tif",
+            "data:image/png;base64,AAAA",
+            "/vsicurl/ftp://example.test/a.tif",
+            "/vsicurl//etc/passwd",
+            "/vsizip//tmp/archive.zip/a.tif",
+            "/vsimem/a.tif",
+        ] {
+            assert!(!is_remote_uri(non_remote), "expected non-remote: {non_remote:?}");
+        }
+    }
+
+    #[test]
+    fn mosaic_item_asset_href_and_remote_policy_edge_cases() {
+        // Without self_href: absolute URLs, /vsi*, and root paths work; relative paths return None.
+        let mut item = MosaicItem {
+            id: "item-1".into(),
+            collection: None,
+            bbox: None,
+            assets: BTreeMap::from([
+                ("https".into(), serde_json::json!({ "href": "https://cdn.test/a.tif" })),
+                ("vsi".into(), serde_json::json!({ "href": "/vsis3/b/k.tif" })),
+                ("file".into(), serde_json::json!({ "href": "file:///data/a.tif" })),
+                ("root_local".into(), serde_json::json!({ "href": "/data/a.tif" })),
+                ("rel_dot".into(), serde_json::json!({ "href": "./sub/a.tif" })),
+                ("rel_plain".into(), serde_json::json!({ "href": "sub/a.tif" })),
+                ("no_href".into(), serde_json::json!({ "type": "image/tiff" })),
+                ("non_str_href".into(), serde_json::json!({ "href": 123 })),
+            ]),
+            self_href: None,
+        };
+        assert_eq!(item.asset_href("https").as_deref(), Some("https://cdn.test/a.tif"));
+        assert_eq!(item.asset_href("vsi").as_deref(), Some("/vsis3/b/k.tif"));
+        assert_eq!(item.asset_href("file").as_deref(), Some("file:///data/a.tif"));
+        assert_eq!(item.asset_href("root_local").as_deref(), Some("/data/a.tif"));
+        assert_eq!(item.asset_href("rel_dot"), None);
+        assert_eq!(item.asset_href("rel_plain"), None);
+        assert_eq!(item.asset_href("no_href"), None);
+        assert_eq!(item.asset_href("non_str_href"), None);
+        // No self_href => local policy allows local paths.
+        assert!(item.check_asset_href_remote_policy("/data/a.tif").is_ok());
+        assert!(item.check_asset_href_remote_policy("file:///data/a.tif").is_ok());
+
+        // With remote self_href carrying query + fragment: stripped before resolving relative paths.
+        item.self_href = Some("https://stac.test/col/items/item-1.json?token=abc#frag".into());
+        assert_eq!(
+            item.asset_href("rel_dot").as_deref(),
+            Some("https://stac.test/col/items/sub/a.tif")
+        );
+        assert_eq!(
+            item.asset_href("rel_plain").as_deref(),
+            Some("https://stac.test/col/items/sub/a.tif")
+        );
+        assert_eq!(
+            item.asset_href("root_local").as_deref(),
+            Some("https://stac.test/data/a.tif")
+        );
+
+        // Origin-only self_href (no path slash after host) still resolves root-relative href.
+        let mut origin_only = item.clone();
+        origin_only.self_href = Some("https://stac.test".into());
+        assert_eq!(
+            origin_only.asset_href("root_local").as_deref(),
+            Some("https://stac.test/data/a.tif")
+        );
+
+        // Remote policy rejects local, file://, uppercase, and disallowed schemes when self_href is remote.
+        for forbidden in [
+            "file:///etc/passwd",
+            "/etc/passwd",
+            "./local.tif",
+            "ftp://example.test/a.tif",
+            "HTTPS://cdn.test/a.tif",
+        ] {
+            let err = item.check_asset_href_remote_policy(forbidden).unwrap_err();
+            assert!(matches!(err, PgStacError::ForbiddenLocalAsset(ref h) if h == forbidden));
+            assert_eq!(err.kind(), ErrorKind::Forbidden);
+        }
+        // Remote policy allows supported remote hrefs.
+        for allowed in [
+            "https://cdn.test/a.tif",
+            "s3://bucket/a.tif",
+            "/vsicurl/https://cdn.test/a.tif",
+            "/vsis3/bucket/a.tif",
+        ] {
+            assert!(item.check_asset_href_remote_policy(allowed).is_ok(), "{allowed}");
+        }
+
+        // Local self_href (file://) does NOT trigger remote policy rejection.
+        let mut local_self = item;
+        local_self.self_href = Some("file:///catalog/items/item-1.json".into());
+        assert!(local_self.check_asset_href_remote_policy("file:///data/a.tif").is_ok());
+        assert!(local_self.check_asset_href_remote_policy("/data/a.tif").is_ok());
+    }
+
+    #[test]
+    fn mosaic_item_from_feature_links_bbox_and_to_json_edge_cases() {
+        // Non-string id -> None.
+        assert!(MosaicItem::from_feature(&serde_json::json!({ "id": 42 })).is_none());
+
+        // Relative self link is ignored; non-self links are ignored; optional fields omitted in to_json.
+        let item = MosaicItem::from_feature(&serde_json::json!({
+            "id": "minimal",
+            "bbox": [1.0, 2.0, "bad", 4.0],
+            "links": [
+                { "rel": "collection", "href": "https://stac.test/col" },
+                { "rel": "self", "href": "./items/minimal.json" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(item.collection, None);
+        assert_eq!(item.bbox, None);
+        assert_eq!(item.self_href, None);
+        assert!(item.assets.is_empty());
+        let j = item.to_json();
+        assert_eq!(j["id"], "minimal");
+        assert!(j.get("bbox").is_none());
+        assert!(j.get("collection").is_none());
+        assert_eq!(j["assets"], serde_json::json!({}));
+
+        // Absolute self link is captured.
+        let with_self = MosaicItem::from_feature(&serde_json::json!({
+            "id": "abs",
+            "links": [
+                { "rel": "parent", "href": "https://stac.test/col" },
+                { "rel": "self", "href": "s3://bucket/items/abs.json" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(with_self.self_href.as_deref(), Some("s3://bucket/items/abs.json"));
+    }
+
+    #[test]
+    fn sample_grid_for_image_and_jsonb_key_order_edge_cases() {
+        // Zero dimensions return None.
+        assert!(SampleGrid::for_image(0, 256, true).is_none());
+        assert!(SampleGrid::for_image(256, 0, false).is_none());
+        assert!(SampleGrid::for_image(0, 0, true).is_none());
+
+        // Oversampling factor thresholds: 5x (<=819), 3x (<=1365), 1x (<=4096), None (>4096).
+        assert_eq!(
+            SampleGrid::for_image(1, 1, false),
+            Some(SampleGrid { cols: 5, rows: 5, mercator_rows: false })
+        );
+        assert_eq!(
+            SampleGrid::for_image(819, 100, true),
+            Some(SampleGrid { cols: 4095, rows: 500, mercator_rows: true })
+        );
+        assert_eq!(
+            SampleGrid::for_image(820, 100, true),
+            Some(SampleGrid { cols: 2460, rows: 300, mercator_rows: true })
+        );
+        assert_eq!(
+            SampleGrid::for_image(1365, 200, false),
+            Some(SampleGrid { cols: 4095, rows: 600, mercator_rows: false })
+        );
+        assert_eq!(
+            SampleGrid::for_image(1366, 200, false),
+            Some(SampleGrid { cols: 1366, rows: 200, mercator_rows: false })
+        );
+        assert_eq!(
+            SampleGrid::for_image(SampleGrid::MAX_SIDE, SampleGrid::MAX_SIDE, true),
+            Some(SampleGrid {
+                cols: SampleGrid::MAX_SIDE,
+                rows: SampleGrid::MAX_SIDE,
+                mercator_rows: true,
+            })
+        );
+        assert!(SampleGrid::for_image(SampleGrid::MAX_SIDE + 1, 256, true).is_none());
+        assert!(SampleGrid::for_image(256, SampleGrid::MAX_SIDE + 1, false).is_none());
+
+        // jsonb_key_order edge cases: empty, single, equal-length bytewise, UTF-8 byte length, duplicates.
+        let mut empty: Vec<String> = Vec::new();
+        jsonb_key_order(&mut empty);
+        assert!(empty.is_empty());
+
+        let mut single = vec!["only".to_string()];
+        jsonb_key_order(&mut single);
+        assert_eq!(single, ["only"]);
+
+        let mut mixed: Vec<String> = ["b", "a", "B", "aa", "a", "é", "zz"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        jsonb_key_order(&mut mixed);
+        // Byte lengths: "B"(1), "a"(1), "a"(1), "b"(1), "aa"(2), "zz"(2), "é"(2 bytes: 0xC3 0xA9 > 'z'=0x7A)
+        assert_eq!(mixed, ["B", "a", "a", "b", "aa", "zz", "é"]);
+    }
+
+    #[test]
+    fn search_types_stats_debug_and_server_message() {
+        let ord = SearchOrder {
+            field: SearchField::Metadata("name".into()),
+            descending: true,
+        };
+        assert_eq!(ord.clone(), ord);
+        assert_eq!(Lookup::default(), Lookup::Configured);
+
+        let stats = PgStacStats {
+            pool_size: 4,
+            pool_available: 3,
+            pool_waiting: 1,
+            cache_items: 2,
+            cache_searches: 3,
+            cache_collections: 5,
+            cache_item_docs: 7,
+            cache_plans: 11,
+        };
+        assert_eq!(stats.total_cache_entries(), 28);
+
+        let cfg = PgStacConfig::from_lookup(&|k| match k {
+            "PGHOST" => Some("127.0.0.1".into()),
+            "PGPASSWORD" => Some("never-logged-pw".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let client = PgStac::new(cfg).unwrap();
+        let dbg = format!("{client:?}");
+        assert!(dbg.contains("PgStac"), "{dbg}");
+        assert!(!dbg.contains("never-logged-pw"), "{dbg}");
+        assert_eq!(client.stats().total_cache_entries(), 0);
+        client.clear_caches();
+        assert_eq!(client.stats().total_cache_entries(), 0);
+
+        // server_message is None for non-server errors.
+        assert_eq!(PgStacError::ReadOnly.server_message(), None);
+        assert_eq!(PgStacError::Config("x".into()).server_message(), None);
+        assert_eq!(PgStacError::Unavailable("x".into()).server_message(), None);
+        assert_eq!(PgStacError::Shape("x".into()).server_message(), None);
+        assert_eq!(PgStacError::ForbiddenLocalAsset("x".into()).server_message(), None);
+        let parse_err = "port=bad".parse::<tokio_postgres::Config>().unwrap_err();
+        assert_eq!(PgStacError::Db(parse_err).server_message(), None);
+    }
 }

@@ -1653,5 +1653,48 @@ mod tests {
         assert_eq!(out_none[0], (1.0, 2.0));
         assert!(out_none[1].0.is_nan() && out_none[1].1.is_nan());
     }
+
+    #[test]
+    fn rasterize_all_touched_empty_oob_hole_and_bitset_parity() {
+        let geo = CrsModel::Geographic;
+        let bbox = [0.0, 0.0, 10.0, 10.0];
+
+        // 1. Empty mask & zero dimensions
+        let empty = PolygonMask::empty();
+        assert_eq!(empty.rasterize_all_touched(4, 4, bbox, &geo), vec![false; 16]);
+        assert_eq!(empty.rasterize_all_touched_bits(4, 4, bbox, &geo).1, 0);
+        assert!(empty.rasterize_all_touched(0, 4, bbox, &geo).is_empty());
+        assert!(empty.rasterize_all_touched(4, 0, bbox, &geo).is_empty());
+
+        // 2. Out-of-bounds polygon leaves mask all false
+        let (oob, _) = PolygonMask::from_geojson(&serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[[20.0, 20.0], [25.0, 20.0], [25.0, 25.0], [20.0, 25.0], [20.0, 20.0]]]
+        }))
+        .unwrap();
+        assert!(oob.rasterize_all_touched(10, 10, bbox, &geo).iter().all(|&b| !b));
+        assert_eq!(oob.rasterize_all_touched_bits(10, 10, bbox, &geo).1, 0);
+
+        // 3. Multi-ring polygon with hole: hole center is false, bitset matches bool mask bit-for-bit
+        let (donut, _) = PolygonMask::from_geojson(&serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [
+                [[1.0, 1.0], [9.0, 1.0], [9.0, 9.0], [1.0, 9.0], [1.0, 1.0]],
+                [[3.0, 3.0], [7.0, 3.0], [7.0, 7.0], [3.0, 7.0], [3.0, 3.0]]
+            ]
+        }))
+        .unwrap();
+        let bools = donut.rasterize_all_touched(10, 10, bbox, &geo);
+        let (bits, covered) = donut.rasterize_all_touched_bits(10, 10, bbox, &geo);
+        // Center pixel (5, 5) is strictly inside the hole [3..7]x[3..7]
+        assert!(!bools[5 * 10 + 5]);
+        // Outer ring pixel (2, 2) is inside the donut
+        assert!(bools[2 * 10 + 2]);
+        assert_eq!(covered, bools.iter().filter(|&&b| b).count());
+        for (i, &b) in bools.iter().enumerate() {
+            let bit_set = (bits[i / 32] & (1u32 << (i % 32))) != 0;
+            assert_eq!(bit_set, b, "bitset mismatch at pixel {i}");
+        }
+    }
 }
 

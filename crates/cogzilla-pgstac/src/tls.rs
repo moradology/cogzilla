@@ -341,4 +341,20 @@ mod tests {
         assert!(make_connector(TlsVerify::Ca, Some("/no/such/file.pem")).is_err());
         assert!(make_connector(TlsVerify::Full, Some("/no/such/file.pem")).is_err());
     }
+
+    #[test]
+    fn pem_and_root_file_edge_cases() {
+        // Empty input, unclosed BEGIN block, and invalid base64 blocks are handled safely.
+        assert!(pem_certificates(b"").is_empty());
+        assert!(pem_certificates(b"-----BEGIN CERTIFICATE-----\nAQID\n").is_empty());
+        let mixed = b"-----BEGIN CERTIFICATE-----\nnot*base64\n-----END CERTIFICATE-----\n\
+                      -----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n";
+        assert_eq!(pem_certificates(mixed), vec![vec![1, 2, 3]]);
+
+        // A readable file with no PEM certificates returns a Config error.
+        let cargo_toml = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let err = load_root_file(cargo_toml).unwrap_err();
+        assert!(err.to_string().contains("no usable certificates"), "{err}");
+        assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
+    }
 }
