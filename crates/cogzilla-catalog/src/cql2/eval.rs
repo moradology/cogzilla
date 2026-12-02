@@ -1,5 +1,5 @@
 //! Pure-Rust CQL2 evaluator for STAC-GeoParquet partition pruning, RowGroup statistics
-//! pushdown, and row-level filtering (`--no-default-features` / `cogzilla-lambda` compatible).
+//! pushdown, and row-level filtering (compatible with `default-features = false` builds).
 
 use std::collections::BTreeSet;
 

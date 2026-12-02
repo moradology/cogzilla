@@ -1,7 +1,7 @@
 //! Request sample grids, ISO/EWKB polygon extraction, and bitset coverage tracking.
 //!
-//! Used by both `cogzilla-pgstac` and `cogzilla-catalog`'s serverless STAC-GeoParquet backend
-//! (`#716`) to stop scanning scenes as soon as every sample in the tile or bbox is covered.
+//! Used by `cogzilla-catalog`'s STAC-GeoParquet backend and downstream mosaic scanners
+//! to stop scanning scenes as soon as every sample in the target window or bbox is covered.
 
 pub type Ring = Vec<[f64; 2]>;
 /// An outer ring and its holes; a point is inside when it is inside an odd number of rings.

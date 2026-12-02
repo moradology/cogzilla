@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Shared lock-free LRU eviction policy used by `SingleflightBlockCache`, `DiskBlockCache`,
-//! `TileCache`, `CogStore`'s URI cache, `/zarr`'s caches, and `/pmtiles`'s caches.
+//! Shared lock-free LRU eviction policy used by [`crate::SingleflightBlockCache`],
+//! `DiskBlockCache`, `CogStore`'s URI cache, and downstream byte- or entry-bounded caches.
 //!
 //! All caches share:
 //! - atomic usage accounting (`add` / saturating `sub`) or live target-reported count

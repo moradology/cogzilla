@@ -1,12 +1,13 @@
-//! Optional allowlist for user-supplied source locations.
+//! Optional allowlist for caller-supplied source locations.
 //!
-//! By default the server opens any `url=` it is handed: remote objects, local
-//! paths, anything the process can reach. That is right for a private
-//! deployment and wrong for a public one, where it makes the server an open
-//! proxy onto its own filesystem and network. Setting
-//! `COGZILLA_ALLOWED_URL_PREFIXES` to a comma-separated list of prefixes
-//! restricts every dynamically opened location to that list. Datasets
-//! registered at startup (`--dataset`, `--scene`, `--mosaic`) are not affected.
+//! By default a store opens any URI it is handed: remote objects, local
+//! paths, anything the process can reach. That is convenient for trusted
+//! callers and unsafe for untrusted inputs, where it would turn the process
+//! into an open proxy onto its own filesystem and network. Configuring a
+//! [`UrlAllowlist`] (explicitly via [`UrlAllowlist::new`] or from the
+//! [`ALLOWED_URL_PREFIXES_ENV`] environment variable) restricts every
+//! dynamically opened location to the configured prefixes; pre-registered
+//! local datasets opened directly by the host application are not affected.
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use std::sync::OnceLock;

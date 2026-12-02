@@ -124,7 +124,7 @@ pub fn select_variable_in_group<'a>(
     build_selected(name, prefix, meta)
 }
 
-/// Select multiple variables (matching `?variables=a&variables=b` on multi-band routes).
+/// Select multiple variables by name from a Zarr hierarchy for multi-band reads.
 pub fn select_variables<'a>(
     hierarchy: &'a ZarrHierarchy,
     group_path: Option<&str>,

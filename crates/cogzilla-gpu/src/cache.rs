@@ -243,7 +243,7 @@ pub struct MultiBandSlabKey {
 /// Thread-safe byte-bounded LRU cache of GPU-resident `GpuMultiBandSlab` buffers.
 ///
 /// Eliminates repeated CPU multi-band stitching and host->device PCIe uploads across warm
-/// `CustomExpr` (NDVI/EVI/SAR) and 3-band `RGB` tile and `/cog/{preview,bbox}` requests.
+/// `CustomExpr` (NDVI/EVI/SAR) and 3-band `RGB` tile, preview, and bounding-box renders.
 pub struct GpuMultiBandCache {
     inner: LruByteCache<MultiBandSlabKey, GpuMultiBandSlab>,
 }
