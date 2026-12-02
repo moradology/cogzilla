@@ -1818,14 +1818,16 @@ pub fn reconstruct_int32(
     )
 }
 
-/// Reconstruct 64-bit unsigned (`Uint64`) or signed (`Int64`) integer tiles into `BandData::F64`,
-/// supporting both `Predictor::None` and `Predictor::HorizontalInt`.
-pub fn reconstruct_int64(
+/// Reconstruct 64-bit unsigned (`Uint64`) or signed (`Int64`) integer tiles into exact
+/// `BandData::U64` / `BandData::I64`, supporting both `Predictor::None` and
+/// `Predictor::HorizontalInt` with optional exact `i64`/`u64` nodata matching.
+pub fn reconstruct_int64_exact(
     raw: &[u8],
     tile: super::ReconstructTileSpec,
     signed: bool,
     horizontal_diff: bool,
-    nodata: Option<f64>,
+    nodata_i64: Option<i64>,
+    nodata_u64: Option<u64>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
     let super::ReconstructTileSpec {
         tile_w,
@@ -1833,27 +1835,167 @@ pub fn reconstruct_int64(
         bands_in_tile,
         byte_order,
     } = tile;
+    let (pixels, _, _) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 8)?;
+    let w = tile_w as usize;
+    let h = tile_h as usize;
     let (chunks, _) = raw.as_chunks::<8>();
-    reconstruct_int_to_f64(
-        raw,
-        IntTileSpec {
-            tile_w,
-            tile_h,
-            bands_in_tile,
-            bytes_per_sample: 8,
-            horizontal_diff,
-        },
-        nodata,
-        |_, idx| {
-            let bytes = chunks[idx];
-            match byte_order {
-                ByteOrder::Little => u64::from_le_bytes(bytes),
-                ByteOrder::Big => u64::from_be_bytes(bytes),
+    let read_u64 = |idx: usize| -> u64 {
+        let bytes = chunks[idx];
+        match byte_order {
+            ByteOrder::Little => u64::from_le_bytes(bytes),
+            ByteOrder::Big => u64::from_be_bytes(bytes),
+        }
+    };
+
+    if signed {
+        let mut datas: Vec<Vec<i64>> = (0..bands_in_tile)
+            .map(|_| vec![0i64; pixels])
+            .collect();
+        let mut any_valid = vec![false; bands_in_tile];
+        let mut any_nodata = vec![false; bands_in_tile];
+        let mut min_val = vec![i64::MAX; bands_in_tile];
+        let mut max_val = vec![i64::MIN; bands_in_tile];
+        let mut acc = vec![0u64; bands_in_tile];
+        for row in 0..h {
+            if horizontal_diff {
+                acc.fill(0);
             }
-        },
-        u64::wrapping_add,
-        |bits| if signed { (bits as i64) as f64 } else { bits as f64 },
-    )
+            let row_px = row * w;
+            for col in 0..w {
+                let p = row_px + col;
+                let base = p * bands_in_tile;
+                for b in 0..bands_in_tile {
+                    let bits = if horizontal_diff {
+                        acc[b] = acc[b].wrapping_add(read_u64(base + b));
+                        acc[b]
+                    } else {
+                        read_u64(base + b)
+                    };
+                    let v = bits as i64;
+                    datas[b][p] = v;
+                    if nodata_i64 == Some(v) {
+                        any_nodata[b] = true;
+                    } else {
+                        any_valid[b] = true;
+                        if v < min_val[b] {
+                            min_val[b] = v;
+                        }
+                        if v > max_val[b] {
+                            max_val[b] = v;
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(datas
+            .into_iter()
+            .enumerate()
+            .map(|(b, data)| DecodedBand {
+                data: BandData::I64 {
+                    data: data.into_boxed_slice(),
+                    nodata: nodata_i64,
+                    valid: None,
+                },
+                width: tile_w,
+                height: tile_h,
+                stats: crate::slab::BlockStats {
+                    all_nodata: !any_valid[b],
+                    no_nodata: !any_nodata[b],
+                    min: if any_valid[b] {
+                        (min_val[b] as f32).clamp(f32::MIN, f32::MAX)
+                    } else {
+                        f32::NAN
+                    },
+                    max: if any_valid[b] {
+                        (max_val[b] as f32).clamp(f32::MIN, f32::MAX)
+                    } else {
+                        f32::NAN
+                    },
+                },
+            })
+            .collect());
+    }
+
+    let mut datas: Vec<Vec<u64>> = (0..bands_in_tile)
+        .map(|_| vec![0u64; pixels])
+        .collect();
+    let mut any_valid = vec![false; bands_in_tile];
+    let mut any_nodata = vec![false; bands_in_tile];
+    let mut min_val = vec![u64::MAX; bands_in_tile];
+    let mut max_val = vec![u64::MIN; bands_in_tile];
+    let mut acc = vec![0u64; bands_in_tile];
+    for row in 0..h {
+        if horizontal_diff {
+            acc.fill(0);
+        }
+        let row_px = row * w;
+        for col in 0..w {
+            let p = row_px + col;
+            let base = p * bands_in_tile;
+            for b in 0..bands_in_tile {
+                let v = if horizontal_diff {
+                    acc[b] = acc[b].wrapping_add(read_u64(base + b));
+                    acc[b]
+                } else {
+                    read_u64(base + b)
+                };
+                datas[b][p] = v;
+                if nodata_u64 == Some(v) {
+                    any_nodata[b] = true;
+                } else {
+                    any_valid[b] = true;
+                    if v < min_val[b] {
+                        min_val[b] = v;
+                    }
+                    if v > max_val[b] {
+                        max_val[b] = v;
+                    }
+                }
+            }
+        }
+    }
+    Ok(datas
+        .into_iter()
+        .enumerate()
+        .map(|(b, data)| DecodedBand {
+            data: BandData::U64 {
+                data: data.into_boxed_slice(),
+                nodata: nodata_u64,
+                valid: None,
+            },
+            width: tile_w,
+            height: tile_h,
+            stats: crate::slab::BlockStats {
+                all_nodata: !any_valid[b],
+                no_nodata: !any_nodata[b],
+                min: if any_valid[b] {
+                    (min_val[b] as f32).clamp(f32::MIN, f32::MAX)
+                } else {
+                    f32::NAN
+                },
+                max: if any_valid[b] {
+                    (max_val[b] as f32).clamp(f32::MIN, f32::MAX)
+                } else {
+                    f32::NAN
+                },
+            },
+        })
+        .collect())
+}
+
+/// Reconstruct 64-bit unsigned (`Uint64`) or signed (`Int64`) integer tiles into exact
+/// `BandData::U64` / `BandData::I64`, supporting both `Predictor::None` and
+/// `Predictor::HorizontalInt`.
+pub fn reconstruct_int64(
+    raw: &[u8],
+    tile: super::ReconstructTileSpec,
+    signed: bool,
+    horizontal_diff: bool,
+    nodata: Option<f64>,
+) -> Result<Vec<DecodedBand>, CodecError> {
+    let nodata_i64 = nodata.and_then(cogzilla_raster::exact_i64_from_f64);
+    let nodata_u64 = nodata.and_then(cogzilla_raster::exact_u64_from_f64);
+    reconstruct_int64_exact(raw, tile, signed, horizontal_diff, nodata_i64, nodata_u64)
 }
 
 /// Reconstruct complex signed integer tiles (`CInt16` when `!is_i32` -> `ComplexF32`,

@@ -243,7 +243,14 @@ pub fn geotiff_render_format(
         );
     if wants_f32_geotiff(ct, q, source_cog, bands, sample_type) {
         if can_exact_f64 {
-            OutputFormat::RawF64
+            if matches!(sample_type, SampleType::Int64 | SampleType::Uint64)
+                && q.resample == ResampleMode::Nearest
+                && q.reproject == ResampleMode::Nearest
+            {
+                OutputFormat::NpyF64
+            } else {
+                OutputFormat::RawF64
+            }
         } else if q.return_mask
             && source_cog.is_some_and(|c| {
                 let full = c.index.full_res();
@@ -370,7 +377,16 @@ pub fn wrap_geotiff_fmt(
     tiff_options: GeoTiffWriteOptions,
 ) -> Bytes {
     if ct == GEOTIFF_CONTENT_TYPE {
-        if matches!(fmt, OutputFormat::RawF64) {
+        if matches!(fmt, OutputFormat::NpyF64) {
+            cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_options(
+                &data,
+                bbox,
+                epsg,
+                return_mask,
+                tiff_options,
+            )
+            .unwrap_or_default()
+        } else if matches!(fmt, OutputFormat::RawF64) {
             let n_px = (w as usize).saturating_mul(h as usize).max(1);
             let n_bands = (data.len() / (n_px * 8)).max(1);
             let vals: Vec<f64> = data
@@ -557,6 +573,13 @@ mod tests {
                     OutputFormat::NpyF64,
                     "npy {st:?} {mode:?}"
                 );
+                let expected_geotiff_fmt = if matches!(st, SampleType::Int64 | SampleType::Uint64)
+                    && mode == ResampleMode::Nearest
+                {
+                    OutputFormat::NpyF64
+                } else {
+                    OutputFormat::RawF64
+                };
                 assert_eq!(
                     geotiff_render_format(
                         OutputFormat::RawF32,
@@ -567,7 +590,7 @@ mod tests {
                         st,
                         true,
                     ),
-                    OutputFormat::RawF64,
+                    expected_geotiff_fmt,
                     "geotiff {st:?} {mode:?}"
                 );
             }

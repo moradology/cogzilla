@@ -291,6 +291,10 @@ pub struct CogIndex {
     pub nodata: Option<f32>,
     /// Full-precision `f64` GDAL_NODATA value for wide sample types (`Uint32`/`Int32`/`Uint64`/`Int64`/`Float64`).
     pub nodata_f64: Option<f64>,
+    /// Exact 64-bit signed integer `GDAL_NODATA` when the tag string parses cleanly as `i64`.
+    pub nodata_i64: Option<i64>,
+    /// Exact 64-bit unsigned integer `GDAL_NODATA` when the tag string parses cleanly as `u64`.
+    pub nodata_u64: Option<u64>,
     /// Raw `GDAL_NODATA` tag string when present and non-empty but lacking any parseable numeric
     /// prefix (e.g. `"none"`), preserved so `/cog/info` and `/cog/validate` can report it instead
     /// of silently dropping it.
@@ -470,6 +474,8 @@ mod tests {
             gcp_residual_px: None,
             nodata: None,
             nodata_f64: None,
+            nodata_i64: None,
+            nodata_u64: None,
             nodata_raw: None,
             scales: vec![1.0],
             offsets: vec![0.0],

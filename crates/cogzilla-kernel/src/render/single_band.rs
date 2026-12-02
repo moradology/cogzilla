@@ -257,6 +257,11 @@ fn sample_nearest_block_run(
                 *o = unsafe { *row.get_unchecked(x as usize) } as f32;
             }
         }
+        BandData::I64 { .. } | BandData::U64 { .. } => {
+            for (o, &x) in dst.iter_mut().zip(lx.iter()) {
+                *o = unsafe { data.get_f32_unchecked(row_off + x as usize) };
+            }
+        }
         BandData::RgbU8Channel {
             rgb,
             channel,
@@ -625,6 +630,15 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
                 dst,
                 |v| v as f32,
             );
+        }
+        BandData::I64 { .. } | BandData::U64 { .. } => {
+            let r0: Vec<f32> = (0..span)
+                .map(|i| unsafe { data.get_f32_unchecked(row0_off + i) })
+                .collect();
+            let r1: Vec<f32> = (0..span)
+                .map(|i| unsafe { data.get_f32_unchecked(row1_off + i) })
+                .collect();
+            bilinear_typed_loop::<CLEAN, f32>(&r0, &r1, run, dst, |v| v);
         }
         BandData::RgbU8Channel {
             rgb,

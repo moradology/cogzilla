@@ -9,10 +9,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use cogzilla_codec::{
-    BandData, DecodedTile, apply_alpha_band_to_tile, apply_mask_to_tile, decode_mask_tile_rows,
-    decode_tile_rows_exact as decode_tile_rows,
-    decode_tile_rows_exact_unmasked as decode_tile_rows_unmasked,
+    BandData, DecodedTile, TileNodata, apply_alpha_band_to_tile, apply_mask_to_tile,
+    decode_mask_tile_rows, decode_tile_rows_exact_unmasked as decode_tile_rows_unmasked,
+    decode_tile_rows_unmasked_with_nodata, decode_tile_rows_with_nodata,
 };
+
+#[inline]
+fn cog_tile_nodata(index: &CogIndex) -> TileNodata {
+    TileNodata {
+        f64: index.nodata_f64,
+        i64: index.nodata_i64,
+        u64: index.nodata_u64,
+    }
+}
 
 /// Returns `true` if `ifd` carries an internal 1-bit transparency mask (`mask_ifd`) or an
 /// `ExtraSamples` alpha channel (e.g. RGBA / Gray+Alpha) whose zeroed pixels should be preserved
@@ -29,13 +38,13 @@ fn decode_tile_rows_for_mode<const APPLY_MASK: bool>(
     compressed: &[u8],
     ifd: &IfdMeta,
     _byte_order: cogzilla_tiff::ByteOrder,
-    nodata_f64: Option<f64>,
+    nodata: TileNodata,
     actual_rows: u32,
 ) -> Result<DecodedTile, cogzilla_codec::CodecError> {
     if APPLY_MASK {
-        decode_tile_rows(compressed, &ifd.layout, nodata_f64, actual_rows)
+        decode_tile_rows_with_nodata(compressed, &ifd.layout, nodata, actual_rows)
     } else {
-        decode_tile_rows_unmasked(compressed, &ifd.layout, nodata_f64, actual_rows)
+        decode_tile_rows_unmasked_with_nodata(compressed, &ifd.layout, nodata, actual_rows)
     }
 }
 #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
@@ -65,10 +74,15 @@ enum SidecarTileRange {
 
 fn mark_tile_all_nodata(tile: &mut DecodedTile) {
     for b in &mut tile.bands {
-        if let BandData::F64(ref mut s) = b.data {
-            s.fill(f64::NAN);
-        } else {
-            b.data.make_f32_mut().fill(f32::NAN);
+        match b.data {
+            BandData::F64(ref mut s) => s.fill(f64::NAN),
+            BandData::I64 { ref data, ref mut valid, .. } => {
+                *valid = Some(vec![0u8; data.len()].into_boxed_slice());
+            }
+            BandData::U64 { ref data, ref mut valid, .. } => {
+                *valid = Some(vec![0u8; data.len()].into_boxed_slice());
+            }
+            _ => b.data.make_f32_mut().fill(f32::NAN),
         }
         b.stats = cogzilla_codec::BlockStats::ALL_NODATA;
     }
@@ -805,6 +819,18 @@ pub(crate) fn sparse_tile_for_cog(
                 re: cogzilla_codec::AlignedF32Slab::filled(px, fill as f32),
                 im: cogzilla_codec::AlignedF32Slab::filled(px, 0.0),
             }
+        } else if ifd.sample_type == cogzilla_raster::SampleType::Int64 {
+            BandData::I64 {
+                data: vec![fill as i64; px].into_boxed_slice(),
+                nodata: None,
+                valid: None,
+            }
+        } else if ifd.sample_type == cogzilla_raster::SampleType::Uint64 {
+            BandData::U64 {
+                data: vec![fill as u64; px].into_boxed_slice(),
+                nodata: None,
+                valid: None,
+            }
         } else if wide {
             BandData::F64(vec![fill; px].into_boxed_slice())
         } else {
@@ -1188,10 +1214,23 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                 let mut tile = DecodedTile {
                     bands: (0..bands)
                         .map(|_| cogzilla_codec::DecodedBand {
-                            data: if ifd.sample_type.needs_f64() {
-                                BandData::F64(vec![f64::NAN; px].into_boxed_slice())
-                            } else {
-                                BandData::F32(cogzilla_codec::AlignedF32Slab::filled(px, f32::NAN))
+                            data: match ifd.sample_type {
+                                cogzilla_raster::SampleType::Int64 => BandData::I64 {
+                                    data: vec![0i64; px].into_boxed_slice(),
+                                    nodata: None,
+                                    valid: Some(vec![0u8; px].into_boxed_slice()),
+                                },
+                                cogzilla_raster::SampleType::Uint64 => BandData::U64 {
+                                    data: vec![0u64; px].into_boxed_slice(),
+                                    nodata: None,
+                                    valid: Some(vec![0u8; px].into_boxed_slice()),
+                                },
+                                st if st.needs_f64() => {
+                                    BandData::F64(vec![f64::NAN; px].into_boxed_slice())
+                                }
+                                _ => {
+                                    BandData::F32(cogzilla_codec::AlignedF32Slab::filled(px, f32::NAN))
+                                }
                             },
                             width: ifd.tile_width,
                             height: actual_rows,
@@ -1224,7 +1263,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                 &raw,
                 ifd,
                 cog.index.byte_order,
-                cog.index.nodata_f64,
+                cog_tile_nodata(&cog.index),
                 actual_rows,
             )
             .map_err(IoError::Codec)
@@ -2297,8 +2336,14 @@ impl CogStore {
         // NaN is no data whatever the file says, so a NaN override over no nodata is no change.
         // The file's value is compared at full f64 precision so large integer nodata overrides
         // (> 2^24, e.g. UInt32 4294967295 or Int32 16777217) are never rounded to f32.
+        let nd_i64 = cogzilla_raster::exact_i64_from_f64(nd);
+        let nd_u64 = cogzilla_raster::exact_u64_from_f64(nd);
         let same = match cog.index.nodata_f64.or(cog.index.nodata.map(f64::from)) {
-            Some(own) => own == nd || (own.is_nan() && nd.is_nan()),
+            Some(own) => {
+                (own == nd || (own.is_nan() && nd.is_nan()))
+                    && cog.index.nodata_i64 == nd_i64
+                    && cog.index.nodata_u64 == nd_u64
+            }
             None => nd.is_nan(),
         };
         if same {
@@ -2323,6 +2368,8 @@ impl CogStore {
         let mut index = cog.index.clone();
         index.nodata = Some(nd as f32);
         index.nodata_f64 = Some(nd);
+        index.nodata_i64 = nd_i64;
+        index.nodata_u64 = nd_u64;
         let view = Arc::new(OpenedCog {
             id: self.inner.next_id.fetch_add(1, Ordering::Relaxed),
             source_id: cog.source_id,
@@ -3003,10 +3050,10 @@ impl CogStore {
                                 available: 0,
                             }));
                         };
-                        let mut decoded = decode_tile_rows(
+                        let mut decoded = decode_tile_rows_with_nodata(
                             &bytes,
                             &ifd.layout,
-                            cog.index.nodata_f64,
+                            cog_tile_nodata(&cog.index),
                             rows,
                         )?;
                         apply_local_sidecar_to_tile(
@@ -3296,7 +3343,7 @@ impl CogStore {
     ) -> Result<(), IoError> {
         let decode_meta = Arc::new(clone_for_decode(ctx.ifd));
         let byte_order = ctx.cog.index.byte_order;
-        let nodata = ctx.cog.index.nodata_f64;
+        let nodata = cog_tile_nodata(&ctx.cog.index);
         let mut decode_set = tokio::task::JoinSet::new();
         let mut decode_err: Option<IoError> = None;
 
@@ -3376,7 +3423,7 @@ impl CogStore {
     ) -> Result<(), IoError> {
         let decode_meta = Arc::new(clone_for_decode(ctx.ifd));
         let byte_order = ctx.cog.index.byte_order;
-        let nodata = ctx.cog.index.nodata_f64;
+        let nodata = cog_tile_nodata(&ctx.cog.index);
         let mut decode_set = tokio::task::JoinSet::new();
         let mut decode_err: Option<IoError> = None;
 
@@ -3456,7 +3503,7 @@ impl CogStore {
         // Zero-copy inline mmap decode (covers single-block, 1-vCPU, trivial
         // uncompressed blocks, and local COGs with an internal mask_ifd).
         let byte_order = ctx.cog.index.byte_order;
-        let nodata = ctx.cog.index.nodata_f64;
+        let nodata = cog_tile_nodata(&ctx.cog.index);
         for item in owned.drain(..) {
             let decode_res: Result<DecodedTile, IoError> = (|| {
                 let Some(bytes) = ctx.cog_source.read_local_exact(item.offset, item.count)? else {
@@ -3551,7 +3598,7 @@ impl CogStore {
                         &compressed,
                         ctx.ifd,
                         ctx.cog.index.byte_order,
-                        ctx.cog.index.nodata_f64,
+                        cog_tile_nodata(&ctx.cog.index),
                         rows,
                     ) {
                         let arc = Arc::new(decoded);
@@ -3600,7 +3647,7 @@ impl CogStore {
 
         let meta = Arc::new(clone_for_decode(ctx.ifd));
         let byte_order = ctx.cog.index.byte_order;
-        let nodata = ctx.cog.index.nodata_f64;
+        let nodata = cog_tile_nodata(&ctx.cog.index);
         let max_disk_conc = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -3743,7 +3790,7 @@ impl CogStore {
         };
 
         let byte_order = ctx.cog.index.byte_order;
-        let nodata = ctx.cog.index.nodata_f64;
+        let nodata = cog_tile_nodata(&ctx.cog.index);
         let mut fetch_err: Option<IoError> = None;
         for (item, slice_res) in owned.drain(..).zip(fetched) {
             match slice_res {
@@ -4014,7 +4061,7 @@ impl CogStore {
             fetch_err,
         } = state;
         let byte_order = ctx.cog.index.byte_order;
-        let nodata = ctx.cog.index.nodata_f64;
+        let nodata = cog_tile_nodata(&ctx.cog.index);
         for item in span.items {
             if decode_set.len() >= ctx.num_workers
                 && let Some(res) = decode_set.join_next().await
@@ -4151,7 +4198,7 @@ impl CogStore {
             fetch_err,
         } = state;
         let byte_order = ctx.cog.index.byte_order;
-        let nodata = ctx.cog.index.nodata_f64;
+        let nodata = cog_tile_nodata(&ctx.cog.index);
         let mut mask_bytes_by_slot: Vec<Option<bytes::Bytes>> = vec![None; span.items.len()];
         let mut sparse_transparent_by_slot: Vec<bool> = vec![false; span.items.len()];
 

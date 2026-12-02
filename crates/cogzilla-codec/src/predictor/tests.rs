@@ -1357,3 +1357,82 @@ fn chunky_3band_u8_uses_shared_interleaved_rgb_slab() {
     assert_eq!(b_p2[2].data.get_f32(3), 39.0);
     assert_eq!(b_p2[0].data.get_f32(5), 10.0);
 }
+
+#[test]
+fn reconstruct_int64_exact_preserves_values_beyond_2_pow_53_and_exact_nodata() {
+    let u64_vals: [u64; 6] = [
+        9_007_199_254_740_992,
+        9_007_199_254_740_993,
+        9_007_199_254_740_995,
+        u64::MAX - 1,
+        u64::MAX,
+        0,
+    ];
+    let i64_vals: [i64; 6] = [
+        -9_007_199_254_740_992,
+        -9_007_199_254_740_993,
+        -9_007_199_254_740_995,
+        i64::MIN + 1,
+        9_007_199_254_740_993,
+        i64::MAX - 1,
+    ];
+
+    for horiz in [false, true] {
+        // Unsigned 64-bit, Predictor 1 and Predictor 2, with exact nodata = 9007199254740993.
+        let mut raw_u64: Vec<u8> = u64_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        if horiz {
+            encode_predictor2_le(&mut raw_u64, 3, 2, 1, 8).unwrap();
+        }
+        let bands = reconstruct_int64_exact(
+            &raw_u64,
+            ReconstructTileSpec {
+                tile_w: 3,
+                tile_h: 2,
+                bands_in_tile: 1,
+                byte_order: ByteOrder::Little,
+            },
+            false,
+            horiz,
+            None,
+            Some(9_007_199_254_740_993),
+        )
+        .unwrap();
+        assert_eq!(bands.len(), 1);
+        assert!(matches!(bands[0].data, BandData::U64 { .. }));
+        // 9007199254740992 shares f64 representation with 9007199254740993 but must NOT be masked!
+        assert_eq!(bands[0].data.get_u64(0), Some(9_007_199_254_740_992));
+        assert_eq!(bands[0].data.get_u64(1), None);
+        assert_eq!(bands[0].data.get_u64(2), Some(9_007_199_254_740_995));
+        assert_eq!(bands[0].data.get_u64(3), Some(u64::MAX - 1));
+        assert_eq!(bands[0].data.get_u64(4), Some(u64::MAX));
+        assert_eq!(bands[0].data.get_u64(5), Some(0));
+
+        // Signed 64-bit, Predictor 1 and Predictor 2, with exact nodata = -9007199254740993.
+        let mut raw_i64: Vec<u8> = i64_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        if horiz {
+            encode_predictor2_le(&mut raw_i64, 3, 2, 1, 8).unwrap();
+        }
+        let bands = reconstruct_int64_exact(
+            &raw_i64,
+            ReconstructTileSpec {
+                tile_w: 3,
+                tile_h: 2,
+                bands_in_tile: 1,
+                byte_order: ByteOrder::Little,
+            },
+            true,
+            horiz,
+            Some(-9_007_199_254_740_993),
+            None,
+        )
+        .unwrap();
+        assert_eq!(bands.len(), 1);
+        assert!(matches!(bands[0].data, BandData::I64 { .. }));
+        assert_eq!(bands[0].data.get_i64(0), Some(-9_007_199_254_740_992));
+        assert_eq!(bands[0].data.get_i64(1), None);
+        assert_eq!(bands[0].data.get_i64(2), Some(-9_007_199_254_740_995));
+        assert_eq!(bands[0].data.get_i64(3), Some(i64::MIN + 1));
+        assert_eq!(bands[0].data.get_i64(4), Some(9_007_199_254_740_993));
+        assert_eq!(bands[0].data.get_i64(5), Some(i64::MAX - 1));
+    }
+}

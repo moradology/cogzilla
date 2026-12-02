@@ -79,6 +79,36 @@ pub fn is_valid_mask_sample(m: f64) -> bool {
     m.is_finite() && m > 0.0
 }
 
+/// Convert a finite integral `f64` into an exact `i64` if it lies within `i64::MIN..=i64::MAX`.
+///
+/// Rejects `NaN`, infinities, fractional values, and `2^63` (`i64::MAX as f64` rounds up to `2^63`).
+#[inline]
+pub fn exact_i64_from_f64(v: f64) -> Option<i64> {
+    if v.is_finite()
+        && v.fract() == 0.0
+        && ((i64::MIN as f64)..9_223_372_036_854_775_808.0).contains(&v)
+    {
+        Some(v as i64)
+    } else {
+        None
+    }
+}
+
+/// Convert a finite non-negative integral `f64` into an exact `u64` if it lies within `0..=u64::MAX`.
+///
+/// Rejects `NaN`, infinities, negative values, fractional values, and `2^64`.
+#[inline]
+pub fn exact_u64_from_f64(v: f64) -> Option<u64> {
+    if v.is_finite()
+        && v.fract() == 0.0
+        && (0.0..18_446_744_073_709_551_616.0).contains(&v)
+    {
+        Some(v as u64)
+    } else {
+        None
+    }
+}
+
 /// Normalize a sample `v` against its pixel's optional mask sample before retyping:
 /// a `NaN` on a pixel the mask marks valid (e.g. an asymmetric per-band nodata pixel in a
 /// multi-band raster) becomes `nodata_fill.unwrap_or(0.0)` so the raster's own nodata

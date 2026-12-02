@@ -309,6 +309,62 @@ pub fn encode_npy_typed_f64(
     Bytes::from(out)
 }
 
+/// Encode exact CHW `i64` planes (`Option<i64>`, where `None` is nodata -> `0` with mask `i64::MIN`)
+/// as a `<i8` `.npy` payload without any `f64` round-trip.
+pub fn encode_npy_exact_i64(
+    values: &[Option<i64>],
+    bands: usize,
+    height: usize,
+    width: usize,
+    mask: bool,
+) -> Bytes {
+    let pixels = width * height;
+    let planes = bands + usize::from(mask);
+    let hdr = encode_npy_header("<i8", &[planes, height, width]);
+    let mut out = Vec::with_capacity(hdr.len() + planes * pixels * 8);
+    out.extend_from_slice(&hdr);
+    let data = &values[..(bands * pixels).min(values.len())];
+    for &v in data {
+        out.extend_from_slice(&v.unwrap_or(0).to_le_bytes());
+    }
+    if mask {
+        for i in 0..pixels {
+            let valid = (0..bands).any(|b| data.get(b * pixels + i).is_some_and(Option::is_some));
+            let m = if valid { i64::MAX } else { i64::MIN };
+            out.extend_from_slice(&m.to_le_bytes());
+        }
+    }
+    Bytes::from(out)
+}
+
+/// Encode exact CHW `u64` planes (`Option<u64>`, where `None` is nodata -> `0` with mask `u64::MIN`)
+/// as a `<u8` `.npy` payload without any `f64` round-trip.
+pub fn encode_npy_exact_u64(
+    values: &[Option<u64>],
+    bands: usize,
+    height: usize,
+    width: usize,
+    mask: bool,
+) -> Bytes {
+    let pixels = width * height;
+    let planes = bands + usize::from(mask);
+    let hdr = encode_npy_header("<u8", &[planes, height, width]);
+    let mut out = Vec::with_capacity(hdr.len() + planes * pixels * 8);
+    out.extend_from_slice(&hdr);
+    let data = &values[..(bands * pixels).min(values.len())];
+    for &v in data {
+        out.extend_from_slice(&v.unwrap_or(0).to_le_bytes());
+    }
+    if mask {
+        for i in 0..pixels {
+            let valid = (0..bands).any(|b| data.get(b * pixels + i).is_some_and(Option::is_some));
+            let m = if valid { u64::MAX } else { u64::MIN };
+            out.extend_from_slice(&m.to_le_bytes());
+        }
+    }
+    Bytes::from(out)
+}
+
 /// Prepend a NumPy v1.0 `.npy` `<f4` header to raw CHW little-endian float32 bytes.
 pub fn wrap_raw_f32_as_npy(raw: Bytes, bands: usize, height: u32, width: u32) -> Bytes {
     wrap_raw_f32_as_npy_with_mask(raw, bands, height, width, false)

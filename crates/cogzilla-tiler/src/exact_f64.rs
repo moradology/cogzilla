@@ -224,6 +224,130 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
             )));
         }
     }
+    let exact_int64_kind = (!as_raw_f64
+        && !unscale
+        && resample == ResampleMode::Nearest
+        && ifd.sample_type == out_kind
+        && matches!(
+            out_kind,
+            cogzilla_raster::SampleType::Int64 | cogzilla_raster::SampleType::Uint64
+        ))
+    .then_some(out_kind);
+
+    if let Some(exact_kind) = exact_int64_kind {
+        let mut out_i64 = if exact_kind == cogzilla_raster::SampleType::Int64 {
+            vec![None; n_bands * pixels]
+        } else {
+            Vec::new()
+        };
+        let mut out_u64 = if exact_kind == cogzilla_raster::SampleType::Uint64 {
+            vec![None; n_bands * pixels]
+        } else {
+            Vec::new()
+        };
+        if min_u.is_finite() && min_v.is_finite() {
+            let max_c = (ifd.width as i32 - 1).max(0);
+            let max_r = (ifd.height as i32 - 1).max(0);
+            let c0 = (min_u.floor() as i32).saturating_sub(1).clamp(0, max_c) as u32;
+            let c1 = (max_u.ceil() as i32).saturating_add(1).clamp(0, max_c) as u32;
+            let r0 = (min_v.floor() as i32).saturating_sub(1).clamp(0, max_r) as u32;
+            let r1 = (max_v.ceil() as i32).saturating_add(1).clamp(0, max_r) as u32;
+            let tx0 = c0 / ifd.tile_width;
+            let tx1 = c1 / ifd.tile_width;
+            let ty0 = r0 / ifd.tile_height;
+            let ty1 = r1 / ifd.tile_height;
+            let gw = tx1 - tx0 + 1;
+            let gh = ty1 - ty0 + 1;
+
+            let sample_band = |src: &cogzilla_kernel::BandSource<'_>,
+                               bi: usize,
+                               out_i64: &mut [Option<i64>],
+                               out_u64: &mut [Option<u64>]| {
+                match exact_kind {
+                    cogzilla_raster::SampleType::Int64 => {
+                        let dst = &mut out_i64[bi * pixels..(bi + 1) * pixels];
+                        for i in 0..pixels {
+                            let (u, v) = (us[i], vs[i]);
+                            if u.is_finite() && v.is_finite() && src.contains_sample_f64(u, v) {
+                                let ix = (u + 0.5).floor() as i32;
+                                let iy = (v + 0.5).floor() as i32;
+                                dst[i] = src.sample_i64_checked(ix, iy);
+                            }
+                        }
+                    }
+                    cogzilla_raster::SampleType::Uint64 => {
+                        let dst = &mut out_u64[bi * pixels..(bi + 1) * pixels];
+                        for i in 0..pixels {
+                            let (u, v) = (us[i], vs[i]);
+                            if u.is_finite() && v.is_finite() && src.contains_sample_f64(u, v) {
+                                let ix = (u + 0.5).floor() as i32;
+                                let iy = (v + 0.5).floor() as i32;
+                                dst[i] = src.sample_u64_checked(ix, iy);
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            };
+
+            match ifd.planar_config {
+                PlanarConfig::Chunky => {
+                    let mut indices = Vec::with_capacity((gw * gh) as usize);
+                    for ty in ty0..=ty1 {
+                        for tx in tx0..=tx1 {
+                            indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
+                        }
+                    }
+                    let tiles = fetch_blocks_for_mask_mode(engine, cog, ifd_idx, &indices, return_mask).await?;
+                    for (bi, &b1) in bands_1based.iter().enumerate() {
+                        let b0 = (b1 - 1) as usize;
+                        let band_refs: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles
+                            .iter()
+                            .map(|t| t.as_ref().and_then(|dt| dt.bands.get(b0)))
+                            .collect();
+                        let src = cogzilla_kernel::BandSource::new(
+                            ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
+                            tx0, ty0, gw, gh, &band_refs,
+                        )
+                        .with_nodata_override(nodata_override);
+                        sample_band(&src, bi, &mut out_i64, &mut out_u64);
+                    }
+                }
+                PlanarConfig::Planar => {
+                    for (bi, &b1) in bands_1based.iter().enumerate() {
+                        let b0 = (b1 - 1) as usize;
+                        let mut indices = Vec::with_capacity((gw * gh) as usize);
+                        for ty in ty0..=ty1 {
+                            for tx in tx0..=tx1 {
+                                indices.push(Some(ifd.tile_index(tx, ty, b0 as u16) as u32));
+                            }
+                        }
+                        let tiles = fetch_blocks_for_mask_mode(engine, cog, ifd_idx, &indices, return_mask).await?;
+                        let band_refs: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles
+                            .iter()
+                            .map(|t| t.as_ref().and_then(|dt| dt.bands.first()))
+                            .collect();
+                        let src = cogzilla_kernel::BandSource::new(
+                            ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
+                            tx0, ty0, gw, gh, &band_refs,
+                        )
+                        .with_nodata_override(nodata_override);
+                        sample_band(&src, bi, &mut out_i64, &mut out_u64);
+                    }
+                }
+            }
+        }
+        return Ok(match exact_kind {
+            cogzilla_raster::SampleType::Int64 => {
+                cogzilla_kernel::encode_npy_exact_i64(&out_i64, n_bands, h, w, return_mask)
+            }
+            cogzilla_raster::SampleType::Uint64 => {
+                cogzilla_kernel::encode_npy_exact_u64(&out_u64, n_bands, h, w, return_mask)
+            }
+            _ => unreachable!(),
+        });
+    }
+
     let mut out_f64 = vec![f64::NAN; n_bands * pixels];
     if min_u.is_finite() && min_v.is_finite() {
         let is_footprint_mode = matches!(

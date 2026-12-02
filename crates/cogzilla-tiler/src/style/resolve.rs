@@ -1345,6 +1345,8 @@ mod tests {
             geo_keys,
             nodata: None,
             nodata_f64: None,
+            nodata_i64: None,
+            nodata_u64: None,
             nodata_raw: None,
             scales: vec![0.5, 0.25, 1.0, 2.0],
             offsets: vec![10.0, -5.0, 0.0, 3.0],

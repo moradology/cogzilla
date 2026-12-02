@@ -549,6 +549,8 @@ struct CogParseState {
     geo_keys: GeoKeys,
     nodata: Option<f32>,
     nodata_f64: Option<f64>,
+    nodata_i64: Option<i64>,
+    nodata_u64: Option<u64>,
     nodata_raw: Option<String>,
     gdal_metadata_xml: Option<String>,
     color_map: Option<Vec<[u8; 4]>>,
@@ -574,6 +576,8 @@ impl CogParseState {
             geo_keys: GeoKeys::default(),
             nodata: None,
             nodata_f64: None,
+            nodata_i64: None,
+            nodata_u64: None,
             nodata_raw: None,
             gdal_metadata_xml: None,
             color_map: None,
@@ -653,6 +657,8 @@ struct RawIfdTags {
     gdal_metadata_xml: Option<String>,
     nodata: Option<f32>,
     nodata_f64: Option<f64>,
+    nodata_i64: Option<i64>,
+    nodata_u64: Option<u64>,
     nodata_raw: Option<String>,
 }
 
@@ -684,6 +690,8 @@ impl Default for RawIfdTags {
             gdal_metadata_xml: None,
             nodata: None,
             nodata_f64: None,
+            nodata_i64: None,
+            nodata_u64: None,
             nodata_raw: None,
         }
     }
@@ -950,6 +958,13 @@ fn decode_ifd_tags(
             TAG_GDAL_NODATA if is_first_image_ifd => {
                 state.charge_tag(entry.count, 1)?;
                 let s = entry.read_ascii(r)?;
+                let clean = s.split('\0').next().unwrap_or("").trim();
+                if let Ok(v) = clean.parse::<i64>() {
+                    raw.nodata_i64 = Some(v);
+                }
+                if let Ok(v) = clean.parse::<u64>() {
+                    raw.nodata_u64 = Some(v);
+                }
                 if let Some(v) = parse_gdal_nodata(&s) {
                     raw.nodata = Some(v as f32);
                     raw.nodata_f64 = Some(v);
@@ -1307,6 +1322,12 @@ fn parse_single_ifd(
         if state.nodata_f64.is_none() {
             state.nodata_f64 = raw.nodata_f64;
         }
+        if state.nodata_i64.is_none() {
+            state.nodata_i64 = raw.nodata_i64;
+        }
+        if state.nodata_u64.is_none() {
+            state.nodata_u64 = raw.nodata_u64;
+        }
         if state.nodata_raw.is_none() {
             state.nodata_raw = raw.nodata_raw;
         }
@@ -1589,6 +1610,8 @@ fn finalize_cog_index(
         gcp_residual_px: state.gcp_residual_px,
         nodata: state.nodata,
         nodata_f64: state.nodata_f64,
+        nodata_i64: state.nodata_i64,
+        nodata_u64: state.nodata_u64,
         nodata_raw: state.nodata_raw,
         scales,
         offsets,
@@ -2220,6 +2243,18 @@ mod tests {
         let idx_empty = parse_cog(&build_minimal_tiff_with_tags(1, Some(""))).unwrap();
         assert_eq!(idx_empty.nodata_f64, None);
         assert_eq!(idx_empty.nodata_raw, None);
+
+        let idx_u64 = parse_cog(&build_minimal_tiff_with_tags(1, Some("9007199254740993"))).unwrap();
+        assert_eq!(idx_u64.nodata_i64, Some(9_007_199_254_740_993));
+        assert_eq!(idx_u64.nodata_u64, Some(9_007_199_254_740_993));
+
+        let idx_neg_i64 = parse_cog(&build_minimal_tiff_with_tags(1, Some("-9007199254740993"))).unwrap();
+        assert_eq!(idx_neg_i64.nodata_i64, Some(-9_007_199_254_740_993));
+        assert_eq!(idx_neg_i64.nodata_u64, None);
+
+        let idx_u64_max = parse_cog(&build_minimal_tiff_with_tags(1, Some("18446744073709551614"))).unwrap();
+        assert_eq!(idx_u64_max.nodata_i64, None);
+        assert_eq!(idx_u64_max.nodata_u64, Some(u64::MAX - 1));
     }
 
     #[test]
