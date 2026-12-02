@@ -1505,7 +1505,7 @@ mod tests {
         let err = crate::reader::read_chunk_window(store, "packed", packed, 0, 0, 4, 4)
             .await
             .unwrap_err();
-        assert!(matches!(err, ZarrError::BadField { .. }), "{err:?}");
+        assert!(matches!(err, ZarrError::UnsupportedCodecId { .. }), "{err:?}");
         assert_eq!(err.to_string(), strict);
         let err =
             crate::decode_chunk_bytes(packed, &unhex(V2_PACKED_CHUNK), "packed/0.0").unwrap_err();

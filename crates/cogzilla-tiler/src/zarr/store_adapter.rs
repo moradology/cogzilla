@@ -517,6 +517,7 @@ pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
         ZarrError::UnsupportedOperation { detail } => {
             TilerError::NotImplemented(format!("unsupported store operation: {detail}"))
         }
+        e @ ZarrError::UnsupportedCodecId { .. } => TilerError::NotImplemented(e.to_string()),
         ZarrError::MissingChunk { chunk_key } => {
             let safe = cogzilla_io::redact_http_url(&chunk_key);
             TilerError::BadGateway(format!(

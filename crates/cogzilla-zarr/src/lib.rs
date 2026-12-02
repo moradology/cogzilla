@@ -222,6 +222,14 @@ pub enum ZarrError {
     GroupNotFound { path: String },
     #[error("store I/O error on key {key:?}: {message}")]
     Io { key: String, message: String },
+    /// The metadata names a codec this build does not implement (HTTP 501), as opposed to
+    /// malformed metadata ([`ZarrError::BadField`], HTTP 400).
+    #[error("metadata field {field} has an unsupported codec id {codec} (accepted ids: {supported})")]
+    UnsupportedCodecId {
+        field: &'static str,
+        codec: String,
+        supported: String,
+    },
     #[error("unsupported codec {codec:?} on chunk {chunk_key:?} (supported: {supported})")]
     UnsupportedCodec {
         codec: String,
@@ -308,6 +316,7 @@ impl ZarrError {
             | Self::UnsupportedSampleType(_)
             | Self::UnsupportedRank(_)
             | Self::UnsupportedCodec { .. }
+            | Self::UnsupportedCodecId { .. }
             | Self::UnsupportedCrs { .. }
             | Self::IrregularGrid { .. }
             | Self::UnsupportedCalendar { .. }
@@ -532,13 +541,7 @@ impl CodecSpec {
                     name: id.as_str().map_or_else(|| id.to_string(), str::to_string),
                     configuration,
                 },
-                UnreadableArray::bad_field(
-                    field,
-                    format!(
-                        "unsupported codec id {id} (accepted ids: {})",
-                        V2_CODEC_IDS.join(", ")
-                    ),
-                ),
+                UnreadableArray::unsupported_codec(field, id.to_string()),
             ))),
         }
     }
@@ -637,6 +640,9 @@ pub struct UnreadableArray {
     /// When set, the array is unreadable because its data type is unsupported, and
     /// [`ArrayMeta::require_readable`] returns [`ZarrError::UnsupportedSampleType`].
     pub unsupported_dtype: Option<String>,
+    /// When set, the array names a codec id this build does not implement, and
+    /// [`ArrayMeta::require_readable`] returns [`ZarrError::UnsupportedCodecId`].
+    pub unsupported_codec: Option<String>,
 }
 
 impl UnreadableArray {
@@ -645,6 +651,16 @@ impl UnreadableArray {
             field,
             detail,
             unsupported_dtype: None,
+            unsupported_codec: None,
+        }
+    }
+
+    fn unsupported_codec(field: &'static str, codec: String) -> Self {
+        Self {
+            field,
+            detail: format!("unsupported codec id {codec} (accepted ids: {})", V2_CODEC_IDS.join(", ")),
+            unsupported_dtype: None,
+            unsupported_codec: Some(codec),
         }
     }
 
@@ -653,6 +669,7 @@ impl UnreadableArray {
             field,
             detail: format!("unsupported data type {dtype_name}"),
             unsupported_dtype: Some(dtype_name),
+            unsupported_codec: None,
         }
     }
 }
@@ -684,6 +701,12 @@ impl ArrayMeta {
             Some(why) => {
                 if let Some(dtype_name) = &why.unsupported_dtype {
                     Err(ZarrError::UnsupportedSampleType(dtype_name.clone()))
+                } else if let Some(codec) = &why.unsupported_codec {
+                    Err(ZarrError::UnsupportedCodecId {
+                        field: why.field,
+                        codec: codec.clone(),
+                        supported: V2_CODEC_IDS.join(", "),
+                    })
                 } else {
                     Err(ZarrError::BadField {
                         field: why.field,

@@ -3143,6 +3143,8 @@ def compare_point_strict(j_cw: dict, j_tt: dict) -> tuple[bool, str]:
 
 def start_cogzilla(bin_path: Path, port: int, cpu_only: bool) -> subprocess.Popen:
     env = os.environ.copy()
+    # W7 checks X-Forwarded-* URL rewriting, which is opt-in since #1238.
+    env.setdefault("COGZILLA_TRUST_PROXY_HEADERS", "true")
     if cpu_only:
         env["COGZILLA_GPU_POLICY"] = "never"
     else:
@@ -4244,7 +4246,7 @@ def _build_zarr_v3_sharded(store: Path) -> tuple[Path, np.ndarray]:
             },
         }],
         "dimension_names": ["lat", "lon"],
-        "attributes": {},
+        "attributes": {"_FillValue": -9999.0},  # v3 fill_value alone is not nodata (#1334)
     }))
 
     buf = bytearray()
@@ -6827,7 +6829,7 @@ def run_wave29_http_protocol_checks(
                     {"name": "bytes", "configuration": {"endian": "little"}},
                     {"name": "gzip", "configuration": {"level": 5}},
                 ],
-                "dimension_names": ["lat", "lon"], "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"]},
+                "dimension_names": ["lat", "lon"], "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"], "_FillValue": -9999.0},
             }).encode(),
             "/z3/temp/c/0/0": chunk_gz,
             "/z3/sharded/zarr.json": json.dumps({
@@ -6847,7 +6849,7 @@ def run_wave29_http_protocol_checks(
                         "index_location": "end",
                     },
                 }],
-                "dimension_names": ["lat", "lon"], "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"]},
+                "dimension_names": ["lat", "lon"], "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"], "_FillValue": -9999.0},
             }).encode(),
             "/z3/sharded/c/0/0": shard_bytes,
             "/z3/sf/zarr.json": json.dumps({
@@ -8201,7 +8203,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                     {"name": "gzip", "configuration": {"level": 1}},
                 ],
                 "dimension_names": ["lat", "lon"],
-                "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"], "scale_factor": 0.01, "add_offset": 273.15},
+                "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"], "scale_factor": 0.01, "add_offset": 273.15, "_FillValue": -32768},
             }))
             (dd / "c" / "0").mkdir(parents=True, exist_ok=True)
             (dd / "c" / "0" / "0").write_bytes(gzip.compress(np.ascontiguousarray(i16_z3).tobytes()))
@@ -8354,7 +8356,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 "fill_value": -9999.0,
                 "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
                 "dimension_names": ["lat", "lon"],
-                "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"]},
+                "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"], "_FillValue": -9999.0},
             }))
             (dd / "c" / "0").mkdir(parents=True, exist_ok=True)
             (dd / "c" / "0" / "0").write_bytes(np.ascontiguousarray(d_f16).tobytes())
@@ -8523,7 +8525,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
             if wanted(lb):
                 p = f"/zarr/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(z_f16)}&variable=temp&dst_crs=EPSG:9999"
                 r = client.get(cw_base + p)
-                rec(lb, r.status_code == 400, f"status={r.status_code}", p)
+                rec(lb, r.status_code in (400, 422), f"status={r.status_code}", p)  # 422 = validation error, as /cog and TiTiler
 
             lb = "W101 ZARR v3 POST /feature shape_mask=false vs true .npy"
             if wanted(lb):
@@ -9121,7 +9123,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
             if wanted(lb):
                 p = f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={q(z_cat)}&variable=ramp&algorithm=not_a_real_alg"
                 r = client.get(cw_base + p)
-                rec(lb, r.status_code == 400, f"status={r.status_code}", p)
+                rec(lb, r.status_code in (400, 422), f"status={r.status_code}", p)  # 422 = validation error, as /cog and TiTiler
 
             lb = "W109 ZARR v3 /bbox expression=b1*2+10 .npy (exact band math)"
             if wanted(lb):

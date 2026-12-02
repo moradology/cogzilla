@@ -127,7 +127,9 @@ pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
             super::HttpErrorClass::Forbidden
         }
         ZarrError::UpstreamTimeout { .. } => super::HttpErrorClass::UpstreamTimeout,
-        ZarrError::UnsupportedCodec { .. } | ZarrError::UnsupportedOperation { .. } => {
+        ZarrError::UnsupportedCodec { .. }
+        | ZarrError::UnsupportedCodecId { .. }
+        | ZarrError::UnsupportedOperation { .. } => {
             super::HttpErrorClass::NotImplemented
         }
         ZarrError::MissingChunk { .. }
