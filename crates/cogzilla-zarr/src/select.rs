@@ -300,4 +300,188 @@ mod tests {
         let err1 = select_variable(&h, None, Some("y")).unwrap_err();
         assert!(matches!(err1, ZarrError::UnsupportedRank(1)));
     }
+
+    #[tokio::test]
+    async fn arrange_dims_recognizes_aliases_transposed_and_unnamed_axes() {
+        let mut store = MemoryStore::new();
+        let root = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {},
+            "consolidated_metadata": {
+                "kind": "inline",
+                "metadata": {
+                    "transposed": array_json(&[10, 20], &["longitude", "latitude"], serde_json::json!({})),
+                    "upper": array_json(&[3, 12, 16], &["time", "LAT", "LON"], serde_json::json!({})),
+                    "unnamed": {
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [4, 8, 12],
+                        "data_type": "float32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 8, 12]}},
+                        "codecs": ["bytes"],
+                        "fill_value": "NaN",
+                        "attributes": {}
+                    },
+                    "partial_named": array_json(&[4, 8, 12], &["y", "a", "b"], serde_json::json!({})),
+                    "scalar0d": {
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [],
+                        "data_type": "float32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
+                        "codecs": ["bytes"],
+                        "fill_value": 0.0,
+                        "attributes": {}
+                    }
+                }
+            }
+        });
+        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let h = ZarrHierarchy::open(&store).await.unwrap();
+        let g = h.group(None).unwrap();
+
+        // Transposed (longitude, latitude) -> y_axis = 1, x_axis = 0
+        let tr = arrange_dims(g.array("transposed").unwrap()).unwrap();
+        assert!(!tr.is_canonical());
+        assert_eq!((tr.y_axis, tr.x_axis), (1, 0));
+        assert_eq!(tr.y_name.as_deref(), Some("latitude"));
+        assert_eq!(tr.x_name.as_deref(), Some("longitude"));
+        assert!(tr.non_spatial.is_empty());
+        assert_eq!(tr.extra_axis(), None);
+        assert_eq!(tr.extra_name(), None);
+
+        // Uppercase LAT/LON in canonical position
+        let up = arrange_dims(g.array("upper").unwrap()).unwrap();
+        assert!(up.is_canonical());
+        assert_eq!((up.y_axis, up.x_axis), (1, 2));
+        assert_eq!(up.extra_axis(), Some(0));
+        assert_eq!(up.extra_name(), Some("time"));
+
+        // Unnamed falls back to (rank - 2, rank - 1)
+        let un = arrange_dims(g.array("unnamed").unwrap()).unwrap();
+        assert!(un.is_canonical());
+        assert_eq!((un.y_axis, un.x_axis), (1, 2));
+        assert_eq!(un.extra_axis(), Some(0));
+        assert_eq!(un.extra_name(), None);
+
+        // Only y named (no x) falls back to (rank - 2, rank - 1)
+        let pn = arrange_dims(g.array("partial_named").unwrap()).unwrap();
+        assert!(pn.is_canonical());
+        assert_eq!((pn.y_axis, pn.x_axis), (1, 2));
+
+        // 0-D scalar refused with UnsupportedRank(0)
+        assert!(matches!(
+            arrange_dims(g.array("scalar0d").unwrap()),
+            Err(ZarrError::UnsupportedRank(0))
+        ));
+    }
+
+    #[tokio::test]
+    async fn select_variable_handles_root_array_auto_select_and_multi_variable() {
+        // 1. Bare root array
+        let mut root_store = MemoryStore::new();
+        root_store.insert(
+            "zarr.json",
+            serde_json::to_vec(&array_json(&[4, 6], &["y", "x"], serde_json::json!({}))).unwrap(),
+        );
+        let h_root = ZarrHierarchy::open(&root_store).await.unwrap();
+        let sel = select_variable(&h_root, None, None).unwrap();
+        assert_eq!(sel.name, "");
+        assert_eq!(sel.store_prefix, "");
+        assert_eq!(sel.meta.shape, vec![4, 6]);
+
+        let sel_empty = select_variable(&h_root, Some("/"), Some("")).unwrap();
+        assert_eq!(sel_empty.name, "");
+
+        let err_named = select_variable(&h_root, None, Some("other")).unwrap_err();
+        assert!(matches!(err_named, ZarrError::VariableNotFound { ref requested, .. } if requested == "other"));
+
+        // 2. Single-variable auto-select and multi-variable select_variables in a subgroup
+        let mut group_store = MemoryStore::new();
+        let root = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {},
+            "consolidated_metadata": {
+                "kind": "inline",
+                "metadata": {
+                    "solo": {"zarr_format": 3, "node_type": "group", "attributes": {}},
+                    "solo/y": array_json(&[4], &["y"], serde_json::json!({})),
+                    "solo/x": array_json(&[4], &["x"], serde_json::json!({})),
+                    "solo/temp": array_json(&[4, 4], &["y", "x"], serde_json::json!({})),
+                    "multi": {"zarr_format": 3, "node_type": "group", "attributes": {}},
+                    "multi/r": array_json(&[4, 4], &["y", "x"], serde_json::json!({})),
+                    "multi/g": array_json(&[4, 4], &["y", "x"], serde_json::json!({})),
+                }
+            }
+        });
+        group_store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let h = ZarrHierarchy::open(&group_store).await.unwrap();
+
+        let auto = select_variable(&h, Some("solo"), None).unwrap();
+        assert_eq!(auto.name, "temp");
+        assert_eq!(auto.store_prefix, "solo/temp");
+
+        // Whitespace-trimmed variable name
+        let trimmed = select_variable(&h, Some("/solo/"), Some("  temp  ")).unwrap();
+        assert_eq!(trimmed.name, "temp");
+
+        // select_variables preserves requested order and rejects empty or unknown
+        let multi = select_variables(&h, Some("multi"), &["g".into(), "r".into()]).unwrap();
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].name, "g");
+        assert_eq!(multi[0].store_prefix, "multi/g");
+        assert_eq!(multi[1].name, "r");
+
+        assert!(matches!(
+            select_variables(&h, Some("multi"), &[]),
+            Err(ZarrError::AmbiguousVariable { .. })
+        ));
+        assert!(matches!(
+            select_variables(&h, Some("multi"), &["r".into(), "missing".into()]),
+            Err(ZarrError::VariableNotFound { ref requested, .. }) if requested == "missing"
+        ));
+    }
+
+    #[tokio::test]
+    async fn valid_min_max_precedence_and_partial_fallback() {
+        let mut store = MemoryStore::new();
+        let root = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {},
+            "consolidated_metadata": {
+                "kind": "inline",
+                "metadata": {
+                    "explicit": array_json(&[4, 4], &["y", "x"], serde_json::json!({
+                        "valid_min": -10.0,
+                        "valid_max": 50.0,
+                        "valid_range": [0.0, 100.0]
+                    })),
+                    "min_plus_range": array_json(&[4, 4], &["y", "x"], serde_json::json!({
+                        "valid_min": 5.0,
+                        "valid_range": [0.0, 99.0]
+                    })),
+                    "max_plus_range": array_json(&[4, 4], &["y", "x"], serde_json::json!({
+                        "valid_max": 42.0,
+                        "valid_range": [-5.0, 99.0]
+                    })),
+                    "bad_range": array_json(&[4, 4], &["y", "x"], serde_json::json!({
+                        "valid_range": [1.0, 2.0, 3.0]
+                    })),
+                    "none": array_json(&[4, 4], &["y", "x"], serde_json::json!({})),
+                }
+            }
+        });
+        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let h = ZarrHierarchy::open(&store).await.unwrap();
+        let g = h.group(None).unwrap();
+
+        assert_eq!(valid_min_max(g.array("explicit").unwrap()), (Some(-10.0), Some(50.0)));
+        assert_eq!(valid_min_max(g.array("min_plus_range").unwrap()), (Some(5.0), Some(99.0)));
+        assert_eq!(valid_min_max(g.array("max_plus_range").unwrap()), (Some(-5.0), Some(42.0)));
+        assert_eq!(valid_min_max(g.array("bad_range").unwrap()), (None, None));
+        assert_eq!(valid_min_max(g.array("none").unwrap()), (None, None));
+    }
 }

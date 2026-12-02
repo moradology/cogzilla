@@ -1212,3 +1212,311 @@ fn scale_window_to_f64(
             .collect(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemoryStore;
+
+    #[test]
+    fn parent_group_path_splits_nested_and_root_paths() {
+        assert_eq!(parent_group_path(""), "");
+        assert_eq!(parent_group_path("temp"), "");
+        assert_eq!(parent_group_path("g/temp"), "g");
+        assert_eq!(parent_group_path("a/b/c/temp"), "a/b/c");
+    }
+
+    #[test]
+    fn window_data_and_window_accessors_cover_all_variants_and_bounds() {
+        let win = PixelWindow::new(2..4, 3..4).unwrap();
+
+        let cases: Vec<(SampleType, ZarrWindowData, SampleValue)> = vec![
+            (SampleType::Uint8, ZarrWindowData::U8(vec![1, 2]), SampleValue::U8(2)),
+            (SampleType::Int8, ZarrWindowData::I8(vec![-1, 2]), SampleValue::I8(2)),
+            (SampleType::Uint16, ZarrWindowData::U16(vec![1, 2]), SampleValue::U16(2)),
+            (SampleType::Int16, ZarrWindowData::I16(vec![-1, 2]), SampleValue::I16(2)),
+            (SampleType::Uint32, ZarrWindowData::U32(vec![1, 2]), SampleValue::U32(2)),
+            (SampleType::Int32, ZarrWindowData::I32(vec![-1, 2]), SampleValue::I32(2)),
+            (SampleType::Uint64, ZarrWindowData::U64(vec![1, 2]), SampleValue::U64(2)),
+            (SampleType::Int64, ZarrWindowData::I64(vec![-1, 2]), SampleValue::I64(2)),
+            (SampleType::Float32, ZarrWindowData::F32(vec![1.0, 2.5]), SampleValue::F32(2.5)),
+            (SampleType::Float64, ZarrWindowData::F64(vec![1.0, 2.5]), SampleValue::F64(2.5)),
+            (
+                SampleType::CFloat32,
+                ZarrWindowData::ComplexF32(vec![(1.0, 0.0), (3.0, 4.0)]),
+                SampleValue::ComplexF32(3.0, 4.0),
+            ),
+            (
+                SampleType::CFloat64,
+                ZarrWindowData::ComplexF64(vec![(1.0, 0.0), (3.0, 4.0)]),
+                SampleValue::ComplexF64(3.0, 4.0),
+            ),
+        ];
+
+        for (dtype, data, expected_second) in cases {
+            assert_eq!(data.len(), 2);
+            assert!(!data.is_empty());
+            assert_eq!(data.value(1), Some(expected_second));
+            assert_eq!(data.value(2), None);
+
+            let zw = ZarrWindow {
+                window: win.clone(),
+                dtype,
+                data,
+                valid: Some(vec![true, false]),
+            };
+            assert_eq!(zw.origin(), (2, 3));
+            assert_eq!(zw.window(), &win);
+            assert_eq!(zw.size(), Size::new(2, 1));
+            assert_eq!((zw.width(), zw.height()), (2, 1));
+            assert_eq!(zw.dtype(), dtype);
+            assert_eq!(zw.len(), 2);
+            assert!(!zw.is_empty());
+            assert_eq!(zw.validity(), Some(&[true, false][..]));
+            assert_eq!(zw.is_valid(0, 0), Some(true));
+            assert_eq!(zw.is_valid(1, 0), Some(false));
+            assert_eq!(zw.is_valid(2, 0), None);
+            assert_eq!(zw.is_valid(0, 1), None);
+            assert_eq!(zw.value(1, 0), Some(expected_second));
+            assert_eq!(zw.value(2, 0), None);
+            assert_eq!(
+                zw.sample(1, 0),
+                Some(Sample {
+                    value: expected_second,
+                    valid: false,
+                })
+            );
+            assert_eq!(zw.sample(2, 0), None);
+        }
+
+        // Typed slice accessors match only their own variant
+        let u8_win = ZarrWindow {
+            window: win,
+            dtype: SampleType::Uint8,
+            data: ZarrWindowData::U8(vec![7, 8]),
+            valid: None,
+        };
+        assert_eq!(u8_win.as_u8_slice(), Some(&[7_u8, 8][..]));
+        assert!(u8_win.as_i8_slice().is_none());
+        assert!(u8_win.as_u16_slice().is_none());
+        assert!(u8_win.as_i16_slice().is_none());
+        assert!(u8_win.as_u32_slice().is_none());
+        assert!(u8_win.as_i32_slice().is_none());
+        assert!(u8_win.as_u64_slice().is_none());
+        assert!(u8_win.as_i64_slice().is_none());
+        assert!(u8_win.as_f32_slice().is_none());
+        assert!(u8_win.as_f64_slice().is_none());
+        assert!(u8_win.as_complex_f32_slice().is_none());
+        assert!(u8_win.as_complex_f64_slice().is_none());
+        // Raw read (valid: None) treats all in-bounds pixels as valid
+        assert_eq!(u8_win.is_valid(0, 0), Some(true));
+        assert_eq!(u8_win.is_valid(1, 0), Some(true));
+    }
+
+    #[test]
+    fn cf_validity_and_scaling_handle_nodata_valid_range_exact_int64_and_complex() {
+        assert!(!is_f64_valid(f64::NAN, &[], None, None));
+        assert!(!is_f64_valid(-9999.0, &[-9999.0, f64::NAN], None, None));
+        assert!(is_f64_valid(0.0, &[f64::NAN], Some(0.0), Some(10.0)));
+        assert!(is_f64_valid(10.0, &[], Some(0.0), Some(10.0)));
+        assert!(!is_f64_valid(-0.1, &[], Some(0.0), Some(10.0)));
+        assert!(!is_f64_valid(10.1, &[], Some(0.0), Some(10.0)));
+
+        // Exact i64 nodata distinguishes values above 2^53
+        let big_nd: i64 = (1_i64 << 55) + 1;
+        let big_ok: i64 = (1_i64 << 55) + 2;
+        let data_i64 = ZarrWindowData::I64(vec![big_nd, big_ok]);
+        let mut valid_i64 = vec![true; 2];
+        compute_cf_validity(
+            &data_i64,
+            &[],
+            Some(&ExactInt64NodataList::I64(vec![big_nd])),
+            None,
+            None,
+            &mut valid_i64,
+        );
+        assert_eq!(valid_i64, vec![false, true]);
+
+        // Exact u64 nodata
+        let ubig_nd: u64 = (1_u64 << 55) + 3;
+        let ubig_ok: u64 = (1_u64 << 55) + 4;
+        let data_u64 = ZarrWindowData::U64(vec![ubig_nd, ubig_ok]);
+        let mut valid_u64 = vec![true; 2];
+        compute_cf_validity(
+            &data_u64,
+            &[],
+            Some(&ExactInt64NodataList::U64(vec![ubig_nd])),
+            None,
+            None,
+            &mut valid_u64,
+        );
+        assert_eq!(valid_u64, vec![false, true]);
+
+        // Complex validity checks finiteness and scaling uses hypot magnitude
+        let data_c = ZarrWindowData::ComplexF32(vec![(3.0, 4.0), (f32::NAN, 1.0), (1.0, f32::INFINITY)]);
+        let mut valid_c = vec![true; 3];
+        compute_cf_validity(&data_c, &[], None, None, None, &mut valid_c);
+        assert_eq!(valid_c, vec![true, false, false]);
+        let scaled_c = scale_window_to_f64(&data_c, &valid_c, 2.0, 1.0);
+        assert_eq!(scaled_c[0], 11.0);
+        assert!(scaled_c[1].is_nan());
+        assert!(scaled_c[2].is_nan());
+    }
+
+    #[tokio::test]
+    async fn open_select_and_read_window_and_cf_window_end_to_end() {
+        let mut store = MemoryStore::new();
+        // 3-D array [time=2, y=4, x=4] chunked [1, 2, 2], i16 with fill_value = -100,
+        // CF _FillValue = -999, valid_range = [0, 100], scale_factor = 0.5, add_offset = 10.0.
+        let root = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {},
+            "consolidated_metadata": {
+                "kind": "inline",
+                "metadata": {
+                    "time": {
+                        "zarr_format": 3, "node_type": "array", "shape": [2],
+                        "data_type": "int64",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "fill_value": 0,
+                        "dimension_names": ["time"],
+                        "attributes": {}
+                    },
+                    "temp": {
+                        "zarr_format": 3, "node_type": "array", "shape": [2, 4, 4],
+                        "data_type": "int16",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 2, 2]}},
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "fill_value": -100,
+                        "dimension_names": ["time", "y", "x"],
+                        "attributes": {
+                            "_FillValue": -999,
+                            "valid_range": [-200, 100],
+                            "scale_factor": 0.5,
+                            "add_offset": 10.0
+                        }
+                    }
+                }
+            }
+        });
+        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        // Descending time coords [200, 100]
+        let time_bytes: Vec<u8> = [200_i64, 100_i64]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        store.insert("time/c/0", time_bytes);
+
+        // Write only chunk (t=1, ty=0, tx=0): [[10, -999], [200, 20]]
+        // Leave chunk (t=1, ty=0, tx=1) unwritten -> materialized as storage fill_value (-100)
+        let chunk_100: Vec<u8> = [10_i16, -999_i16, 200_i16, 20_i16]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        store.insert("temp/c/1/0/0", chunk_100);
+
+        // Missing array path lists available arrays
+        let miss = ZarrArray::open(&store, "/nope").await.unwrap_err();
+        assert!(matches!(
+            miss,
+            ZarrError::VariableNotFound { ref requested, ref available }
+                if requested == "/nope" && available.contains(&"/temp".to_string())
+        ));
+
+        let arr = ZarrArray::open(&store, "/temp").await.unwrap();
+        assert_eq!(arr.path(), "temp");
+        assert_eq!(arr.shape(), &[2, 4, 4]);
+        assert_eq!(arr.dtype(), SampleType::Int16);
+        assert!(arr.selected_dims().is_empty());
+
+        // Reading before pinning non-spatial dim fails
+        let win = PixelWindow::new(0..3, 0..2).unwrap();
+        assert!(matches!(
+            arr.read_window(win.clone()).await,
+            Err(ZarrError::InvalidSelection { .. })
+        ));
+
+        // Out-of-range index and unknown dim fail
+        assert!(arr.select_index("time", 2).is_err());
+        assert!(arr.select_index("band", 0).is_err());
+
+        // select_index and replacing an existing selection
+        let p0 = arr.select_index("time", 0).unwrap();
+        assert_eq!(p0.selected_index("time"), Some(0));
+        assert_eq!(p0.selected_label("time"), None);
+        let p1_idx = p0.select_index("time", 1).unwrap();
+        assert_eq!(p1_idx.selected_dims().len(), 1);
+        assert_eq!(p1_idx.selected_index("time"), Some(1));
+
+        // select_coord resolves descending coordinate "100" -> index 1
+        let plane = arr.select_coord("time", "100").await.unwrap();
+        assert_eq!(plane.selected_index("time"), Some(1));
+        assert_eq!(plane.selected_label("time"), Some("100"));
+
+        // Out-of-bounds window fails
+        let oob = PixelWindow::new(2..5, 0..2).unwrap();
+        assert!(matches!(
+            plane.read_window(oob).await,
+            Err(ZarrError::InvalidSelection { .. })
+        ));
+
+        // Raw read_window spans written chunk (tx=0) and unwritten chunk (tx=1 -> fill -100)
+        let raw = plane.read_window(win.clone()).await.unwrap();
+        assert_eq!(raw.dtype(), SampleType::Int16);
+        assert_eq!(raw.validity(), None);
+        assert_eq!(raw.as_i16_slice(), Some(&[10, -999, -100, 200, 20, -100][..]));
+
+        // CF read_cf_window:
+        // -999 -> invalid (_FillValue), 200 -> invalid (> valid_max 100),
+        // -100 -> valid (Zarr v3 storage fill is NOT nodata, and inside valid_range [-200, 100])
+        // valid samples scaled by * 0.5 + 10.0; invalid samples become NaN
+        let cf = plane.read_cf_window(win).await.unwrap();
+        assert_eq!(cf.dtype(), SampleType::Float64);
+        assert_eq!(
+            cf.validity(),
+            Some(&[true, false, true, false, true, true][..])
+        );
+        let vals = cf.as_f64_slice().unwrap();
+        assert_eq!(vals[0], 15.0);
+        assert!(vals[1].is_nan());
+        assert_eq!(vals[2], -40.0);
+        assert!(vals[3].is_nan());
+        assert_eq!(vals[4], 20.0);
+        assert_eq!(vals[5], -40.0);
+    }
+
+    #[tokio::test]
+    async fn root_v2_array_read_cf_window_treats_storage_fill_value_as_nodata() {
+        let mut store = MemoryStore::new();
+        let zarray = serde_json::json!({
+            "zarr_format": 2,
+            "shape": [2, 2],
+            "chunks": [2, 2],
+            "dtype": "<f4",
+            "compressor": null,
+            "fill_value": -9999.0,
+            "order": "C",
+            "filters": null
+        });
+        store.insert(".zarray", serde_json::to_vec(&zarray).unwrap());
+        let chunk: Vec<u8> = [1.0_f32, -9999.0, f32::NAN, 4.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        store.insert("0.0", chunk);
+
+        let arr = ZarrArray::open(&store, "/").await.unwrap();
+        assert_eq!(arr.path(), "");
+        let win = PixelWindow::new(0..2, 0..2).unwrap();
+
+        let raw = arr.read_window(win.clone()).await.unwrap();
+        assert_eq!(raw.validity(), None);
+        assert_eq!(raw.as_f32_slice().unwrap()[1], -9999.0);
+
+        let cf = arr.read_cf_window(win).await.unwrap();
+        assert_eq!(cf.dtype(), SampleType::Float32);
+        assert_eq!(cf.validity(), Some(&[true, false, false, true][..]));
+    }
+}
