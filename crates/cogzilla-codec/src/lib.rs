@@ -1867,30 +1867,20 @@ fn decode_tile_rows_exact_impl(
             Compression::Jxl => unreachable!("Compression::Jxl handled before reconstruct_bands"),
             Compression::None => {
                 if compressed.len() < expected_bytes {
-                    if ifd.is_stripped {
-                        raw_slice[..compressed.len()].copy_from_slice(compressed);
-                        raw_slice[compressed.len()..].fill(0);
-                    } else {
-                        return Err(CodecError::SizeMismatch {
-                            expected: expected_bytes,
-                            got: compressed.len(),
-                        });
-                    }
-                } else {
-                    raw_slice.copy_from_slice(&compressed[..expected_bytes]);
+                    return Err(CodecError::SizeMismatch {
+                        expected: expected_bytes,
+                        got: compressed.len(),
+                    });
                 }
+                raw_slice.copy_from_slice(&compressed[..expected_bytes]);
             }
             Compression::PackBits => {
                 let written = decode_packbits(compressed, raw_slice)?;
                 if written < expected_bytes {
-                    if ifd.is_stripped {
-                        raw_slice[written..].fill(0);
-                    } else {
-                        return Err(CodecError::SizeMismatch {
-                            expected: expected_bytes,
-                            got: written,
-                        });
-                    }
+                    return Err(CodecError::SizeMismatch {
+                        expected: expected_bytes,
+                        got: written,
+                    });
                 }
             }
             Compression::Deflate => {
@@ -1907,7 +1897,10 @@ fn decode_tile_rows_exact_impl(
                 let written = inflate_into(compressed, raw_slice, DeflateWrapper::Zlib)
                     .or_else(|_| inflate_into(compressed, raw_slice, DeflateWrapper::Raw))?;
                 if written < expected_bytes {
-                    raw_slice[written..].fill(0);
+                    return Err(CodecError::SizeMismatch {
+                        expected: expected_bytes,
+                        got: written,
+                    });
                 }
             }
             Compression::Zstd => {
@@ -1933,13 +1926,19 @@ fn decode_tile_rows_exact_impl(
                 #[cfg(not(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32"))))]
                 let code = zstd_into(compressed, raw_slice)?;
                 if code < expected_bytes {
-                    raw_slice[code..].fill(0);
+                    return Err(CodecError::SizeMismatch {
+                        expected: expected_bytes,
+                        got: code,
+                    });
                 }
             }
             Compression::Lzw => {
                 let written = st.lzw.decode(compressed, raw_slice)?;
                 if written < expected_bytes {
-                    raw_slice[written..].fill(0);
+                    return Err(CodecError::SizeMismatch {
+                        expected: expected_bytes,
+                        got: written,
+                    });
                 }
             }
             Compression::Jpeg => {
@@ -2933,7 +2932,10 @@ pub fn decode_mask_tile_rows(
             }
         };
         if written < dst.len() {
-            dst[written..].fill(0);
+            return Err(CodecError::SizeMismatch {
+                expected: dst.len(),
+                got: written,
+            });
         }
         Ok(())
     };
@@ -3705,5 +3707,280 @@ mod tests {
                 Err(CodecError::Unsupported(_))
             ));
         }
+    }
+
+    /// Minimal TIFF MSB-first early-change LZW encoder for codec regression tests.
+    fn encode_tiff_lzw(data: &[u8]) -> Vec<u8> {
+        const CLEAR: u16 = 256;
+        const EOI: u16 = 257;
+        let mut out = Vec::new();
+        let mut bit_buf: u64 = 0;
+        let mut bit_count: u32 = 0;
+        let push_code = |code: u16, bits: u32, buf: &mut u64, cnt: &mut u32, dst: &mut Vec<u8>| {
+            *buf = (*buf << bits) | u64::from(code);
+            *cnt += bits;
+            while *cnt >= 8 {
+                *cnt -= 8;
+                dst.push((*buf >> *cnt) as u8);
+            }
+        };
+
+        let mut table: std::collections::HashMap<(u16, u8), u16> = std::collections::HashMap::new();
+        let mut next_code: u16 = 258;
+        let mut code_bits: u32 = 9;
+        push_code(CLEAR, code_bits, &mut bit_buf, &mut bit_count, &mut out);
+
+        if let Some((&first, rest)) = data.split_first() {
+            let mut prefix = u16::from(first);
+            for &b in rest {
+                if let Some(&entry) = table.get(&(prefix, b)) {
+                    prefix = entry;
+                } else {
+                    push_code(prefix, code_bits, &mut bit_buf, &mut bit_count, &mut out);
+                    if next_code < 4094 {
+                        table.insert((prefix, b), next_code);
+                        next_code += 1;
+                        // TIFF LZW early-change: encoder is 1 code ahead of decoder, so bump
+                        // when `next_code == 2^code_bits` (decoder bumps at `2^code_bits - 1`).
+                        if next_code == (1u16 << code_bits) && code_bits < 12 {
+                            code_bits += 1;
+                        }
+                    } else {
+                        push_code(CLEAR, code_bits, &mut bit_buf, &mut bit_count, &mut out);
+                        table.clear();
+                        next_code = 258;
+                        code_bits = 9;
+                    }
+                    prefix = u16::from(b);
+                }
+            }
+            push_code(prefix, code_bits, &mut bit_buf, &mut bit_count, &mut out);
+        }
+        push_code(EOI, code_bits, &mut bit_buf, &mut bit_count, &mut out);
+        if bit_count > 0 {
+            out.push((bit_buf << (8 - bit_count)) as u8);
+        }
+        out
+    }
+
+    /// Minimal PackBits literal encoder for codec regression tests.
+    fn encode_packbits_literals(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in data.chunks(128) {
+            out.push((chunk.len() - 1) as u8);
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    #[test]
+    fn short_tile_and_strip_decodes_return_size_mismatch_1190() {
+        let tile_w = 256u32;
+        let tile_h = 256u32;
+        let full_len = (tile_w * tile_h) as usize;
+        let half_len = full_len / 2;
+        let full_raw: Vec<u8> = (0..full_len)
+            .map(|i| (((i * 31) ^ (i >> 3)) % 251 + 1) as u8)
+            .collect();
+        let half_raw = &full_raw[..half_len];
+
+        let make_layout = |compression: Compression, predictor: Predictor, is_stripped: bool| {
+            BlockLayout {
+                tile_width: tile_w,
+                tile_height: tile_h,
+                samples_per_pixel: 1,
+                sample_type: SampleType::Uint8,
+                compression,
+                predictor,
+                planar_config: PlanarConfig::Chunky,
+                byte_order: ByteOrder::Little,
+                photometric: 1,
+                extra_samples: Vec::new(),
+                jpeg_tables: None,
+                is_stripped,
+            }
+        };
+
+        // 1. LZW: halved TileByteCounts (truncated stream) and valid short stream (with EOI)
+        // must both return SizeMismatch, for both Predictor::None and Predictor::HorizontalInt,
+        // and for both tiled and stripped layouts.
+        let lzw_full = encode_tiff_lzw(&full_raw);
+        let lzw_halved = &lzw_full[..lzw_full.len() / 2];
+        let lzw_short_eoi = encode_tiff_lzw(half_raw);
+
+        for is_stripped in [false, true] {
+            for pred in [Predictor::None, Predictor::HorizontalInt] {
+                let layout = make_layout(Compression::Lzw, pred, is_stripped);
+                assert!(
+                    decode_tile(&lzw_full, &layout, None).is_ok(),
+                    "valid full LZW tile should decode (stripped={is_stripped}, pred={pred:?})"
+                );
+                assert!(
+                    matches!(
+                        decode_tile(lzw_halved, &layout, None),
+                        Err(CodecError::SizeMismatch { expected, got })
+                            if expected == full_len && got < full_len
+                    ),
+                    "halved LZW stream must fail with SizeMismatch (stripped={is_stripped}, pred={pred:?})"
+                );
+                assert!(
+                    matches!(
+                        decode_tile(&lzw_short_eoi, &layout, None),
+                        Err(CodecError::SizeMismatch { expected, got })
+                            if expected == full_len && got == half_len
+                    ),
+                    "short EOI LZW stream must fail with SizeMismatch (stripped={is_stripped}, pred={pred:?})"
+                );
+            }
+        }
+
+        // 2. Deflate: valid stream decoding to half a tile must return SizeMismatch.
+        #[cfg(feature = "deflate")]
+        {
+            let deflate_full = CompressionCodec::Deflate.compress(&full_raw, 6).unwrap();
+            let deflate_half = CompressionCodec::Deflate.compress(half_raw, 6).unwrap();
+            for is_stripped in [false, true] {
+                for pred in [Predictor::None, Predictor::HorizontalInt] {
+                    let layout = make_layout(Compression::Deflate, pred, is_stripped);
+                    assert!(decode_tile(&deflate_full, &layout, None).is_ok());
+                    assert!(
+                        matches!(
+                            decode_tile(&deflate_half, &layout, None),
+                            Err(CodecError::SizeMismatch { expected, got })
+                                if expected == full_len && got == half_len
+                        ),
+                        "short Deflate stream must fail with SizeMismatch (stripped={is_stripped}, pred={pred:?})"
+                    );
+                }
+            }
+        }
+
+        // 3. Zstd: valid stream decoding to half a tile must return SizeMismatch.
+        #[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
+        {
+            let zstd_full = CompressionCodec::Zstd.compress(&full_raw, 3).unwrap();
+            let zstd_half = CompressionCodec::Zstd.compress(half_raw, 3).unwrap();
+            for is_stripped in [false, true] {
+                for pred in [Predictor::None, Predictor::HorizontalInt] {
+                    let layout = make_layout(Compression::Zstd, pred, is_stripped);
+                    assert!(decode_tile(&zstd_full, &layout, None).is_ok());
+                    assert!(
+                        matches!(
+                            decode_tile(&zstd_half, &layout, None),
+                            Err(CodecError::SizeMismatch { expected, got })
+                                if expected == full_len && got == half_len
+                        ),
+                        "short Zstd stream must fail with SizeMismatch (stripped={is_stripped}, pred={pred:?})"
+                    );
+                }
+            }
+        }
+
+        // 4. Uncompressed and PackBits: short tiled AND short stripped payloads must return SizeMismatch.
+        let packbits_full = encode_packbits_literals(&full_raw);
+        let packbits_half = encode_packbits_literals(half_raw);
+        for is_stripped in [false, true] {
+            let raw_layout = make_layout(Compression::None, Predictor::None, is_stripped);
+            assert!(decode_tile(&full_raw, &raw_layout, None).is_ok());
+            assert!(matches!(
+                decode_tile(half_raw, &raw_layout, None),
+                Err(CodecError::SizeMismatch { expected, got })
+                    if expected == full_len && got == half_len
+            ));
+
+            let pb_layout = make_layout(Compression::PackBits, Predictor::None, is_stripped);
+            assert!(decode_tile(&packbits_full, &pb_layout, None).is_ok());
+            assert!(matches!(
+                decode_tile(&packbits_half, &pb_layout, None),
+                Err(CodecError::SizeMismatch { expected, got })
+                    if expected == full_len && got == half_len
+            ));
+        }
+
+        // 5. Valid partial final strips (exact actual_rows < tile_height) continue to decode cleanly.
+        let strip_w = 32u32;
+        let rows_per_strip = 16u32;
+        let actual_rows = 5u32;
+        let partial_len = (strip_w * actual_rows) as usize;
+        let partial_raw: Vec<u8> = (0..partial_len).map(|i| ((i * 7) % 250 + 1) as u8).collect();
+        let make_strip_layout = |compression: Compression| BlockLayout {
+            tile_width: strip_w,
+            tile_height: rows_per_strip,
+            samples_per_pixel: 1,
+            sample_type: SampleType::Uint8,
+            compression,
+            predictor: Predictor::None,
+            planar_config: PlanarConfig::Chunky,
+            byte_order: ByteOrder::Little,
+            photometric: 1,
+            extra_samples: Vec::new(),
+            jpeg_tables: None,
+            is_stripped: true,
+        };
+
+        let mut strip_cases: Vec<(Compression, Vec<u8>)> = vec![
+            (Compression::None, partial_raw.clone()),
+            (Compression::PackBits, encode_packbits_literals(&partial_raw)),
+            (Compression::Lzw, encode_tiff_lzw(&partial_raw)),
+        ];
+        #[cfg(feature = "deflate")]
+        strip_cases.push((
+            Compression::Deflate,
+            CompressionCodec::Deflate.compress(&partial_raw, 6).unwrap(),
+        ));
+        #[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
+        strip_cases.push((
+            Compression::Zstd,
+            CompressionCodec::Zstd.compress(&partial_raw, 3).unwrap(),
+        ));
+
+        for (comp, encoded) in strip_cases {
+            let layout = make_strip_layout(comp);
+            let tile = decode_tile_rows(&encoded, &layout, None, actual_rows).unwrap();
+            assert_eq!(tile.bands[0].width, strip_w);
+            assert_eq!(tile.bands[0].height, actual_rows);
+            for (i, &px) in partial_raw.iter().enumerate() {
+                assert_eq!(tile.bands[0].data.get_f32(i), f32::from(px));
+            }
+        }
+
+        // 6. Internal mask tiles also reject short decodes instead of zero-filling transparency.
+        let mask_raw = vec![255u8; 16 * 16];
+        let mask_half = &mask_raw[..16 * 8];
+        let make_mask = |compression: Compression| MaskBlockLayout {
+            tile_width: 16,
+            tile_height: 16,
+            bits_per_sample: 8,
+            compression,
+            predictor: Predictor::None,
+        };
+        assert!(matches!(
+            decode_mask_tile(mask_half, &make_mask(Compression::None)),
+            Err(CodecError::SizeMismatch { expected: 256, got: 128 })
+        ));
+        assert!(matches!(
+            decode_mask_tile(&encode_tiff_lzw(mask_half), &make_mask(Compression::Lzw)),
+            Err(CodecError::SizeMismatch { expected: 256, got: 128 })
+        ));
+        assert!(matches!(
+            decode_mask_tile(&encode_packbits_literals(mask_half), &make_mask(Compression::PackBits)),
+            Err(CodecError::SizeMismatch { expected: 256, got: 128 })
+        ));
+        #[cfg(feature = "deflate")]
+        assert!(matches!(
+            decode_mask_tile(
+                &CompressionCodec::Deflate.compress(mask_half, 6).unwrap(),
+                &make_mask(Compression::Deflate)
+            ),
+            Err(CodecError::SizeMismatch { expected: 256, got: 128 })
+        ));
+        #[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
+        assert!(matches!(
+            decode_mask_tile(
+                &CompressionCodec::Zstd.compress(mask_half, 3).unwrap(),
+                &make_mask(Compression::Zstd)
+            ),
+            Err(CodecError::SizeMismatch { expected: 256, got: 128 })
+        ));
     }
 }
