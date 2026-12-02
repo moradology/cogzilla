@@ -1458,15 +1458,99 @@ impl RpcViewKey {
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+const MAX_NODATA_VIEWS: usize = 256;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+const MAX_RPC_VIEWS: usize = 256;
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct ViewCacheEntry {
+    view: Arc<OpenedCog>,
+    stamp: AtomicU64,
+}
+
+/// Bounded concurrent LRU cache of derived [`OpenedCog`] views (`?nodata=` overrides and external
+/// RPC sensor models). Evicts only the least-recently-used view at capacity rather than clearing
+/// every warm client's view and invalidating their decoded block cache IDs (#1022).
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct BoundedViewCache<K: Eq + std::hash::Hash + Clone> {
+    map: DashMap<K, ViewCacheEntry, ahash::RandomState>,
+    clock: AtomicU64,
+    cap: usize,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl<K: Eq + std::hash::Hash + Clone> BoundedViewCache<K> {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: DashMap::with_hasher(ahash::RandomState::new()),
+            clock: AtomicU64::new(0),
+            cap: cap.max(1),
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &K) -> Option<Arc<OpenedCog>> {
+        self.map.get(key).map(|entry| {
+            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+            entry.value().stamp.store(ts, Ordering::Relaxed);
+            Arc::clone(&entry.value().view)
+        })
+    }
+
+    fn get_or_insert(&self, key: K, view: Arc<OpenedCog>) -> Arc<OpenedCog> {
+        while self.map.len() >= self.cap && !self.map.contains_key(&key) {
+            let mut oldest: Option<(K, u64)> = None;
+            for entry in self.map.iter() {
+                let s = entry.value().stamp.load(Ordering::Relaxed);
+                if oldest.as_ref().is_none_or(|(_, best)| s < *best) {
+                    oldest = Some((entry.key().clone(), s));
+                }
+            }
+            match oldest {
+                Some((evict_key, _)) => {
+                    self.map.remove(&evict_key);
+                }
+                None => break,
+            }
+        }
+        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        let entry = self.map.entry(key).or_insert_with(|| ViewCacheEntry {
+            view,
+            stamp: AtomicU64::new(ts),
+        });
+        entry.stamp.store(ts, Ordering::Relaxed);
+        Arc::clone(&entry.view)
+    }
+
+    fn retain(&self, mut f: impl FnMut(&K, &Arc<OpenedCog>) -> bool) {
+        self.map.retain(|k, entry| f(k, &entry.view));
+    }
+
+    fn clear(&self) {
+        self.map.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 struct CogStoreInner {
     store_id: u64,
     next_id: AtomicU64,
     datasets_by_name: DashMap<String, Arc<OpenedCog>, ahash::RandomState>,
     datasets_by_uri: DashMap<String, OpenSlot, ahash::RandomState>,
     /// `?nodata=` views keyed by `(parent OpenedCog::id, override bits)`; see [`CogStore::with_nodata`].
-    nodata_views: DashMap<(u64, u64), Arc<OpenedCog>, ahash::RandomState>,
+    nodata_views: BoundedViewCache<(u64, u64)>,
     /// External RPC views keyed by `(parent OpenedCog::id, canonical RpcCoeffs bits)`; see [`CogStore::with_rpc`].
-    rpc_views: DashMap<RpcViewKey, Arc<OpenedCog>, ahash::RandomState>,
+    rpc_views: BoundedViewCache<RpcViewKey>,
     uri_budget: crate::budget::ByteBudget,
     dynamic_creds: Arc<crate::s3::DynamicCredsCache>,
     gcs_token_cache: Arc<crate::cloud::GcsTokenCache>,
@@ -2105,8 +2189,8 @@ impl CogStore {
                 next_id: AtomicU64::new(1),
                 datasets_by_name: DashMap::with_hasher(ahash::RandomState::new()),
                 datasets_by_uri: DashMap::with_hasher(ahash::RandomState::new()),
-                nodata_views: DashMap::with_hasher(ahash::RandomState::new()),
-                rpc_views: DashMap::with_hasher(ahash::RandomState::new()),
+                nodata_views: BoundedViewCache::new(MAX_NODATA_VIEWS),
+                rpc_views: BoundedViewCache::new(MAX_RPC_VIEWS),
                 uri_budget: crate::budget::ByteBudget::new(max_open_uris.max(1) as u64),
                 dynamic_creds: Arc::new(crate::s3::DynamicCredsCache::default()),
                 gcs_token_cache: Arc::new(crate::cloud::GcsTokenCache::default()),
@@ -2329,9 +2413,8 @@ impl CogStore {
     /// which TiTiler's `?nodata=` is): pixels equal to `nodata` are masked and pixels equal to
     /// the file's own nodata become valid data. Returns `cog` itself when there is no override or
     /// it matches the file's nodata. The view has its own id, so its decoded blocks are cached
-    /// apart from the file's; views are kept per `(cog, nodata)` and dropped in bulk past a bound.
+    /// apart from the file's; views are kept per `(cog, nodata)` in a bounded LRU cache.
     pub fn with_nodata(&self, cog: &Arc<OpenedCog>, nodata: Option<f64>) -> Arc<OpenedCog> {
-        const MAX_NODATA_VIEWS: usize = 256;
         let Some(nd) = nodata else { return cog.clone() };
         // NaN is no data whatever the file says, so a NaN override over no nodata is no change.
         // The file's value is compared at full f64 precision so large integer nodata overrides
@@ -2351,10 +2434,7 @@ impl CogStore {
         }
         let key = (cog.id, if nd.is_nan() { f64::NAN.to_bits() } else { nd.to_bits() });
         if let Some(v) = self.inner.nodata_views.get(&key) {
-            return v.clone();
-        }
-        if self.inner.nodata_views.len() >= MAX_NODATA_VIEWS {
-            self.inner.nodata_views.clear();
+            return v;
         }
         // GDAL fills an unwritten tile with the file's nodata (0 with none); under the override
         // that is data unless it is NaN or the override itself. A mask or alpha band still
@@ -2386,7 +2466,7 @@ impl CogStore {
             source: cog.source.clone(),
             freshness: cog.freshness.as_ref().map(SourceFreshness::snapshot),
         });
-        self.inner.nodata_views.entry(key).or_insert(view).clone()
+        self.inner.nodata_views.get_or_insert(key, view)
     }
 
     /// Return a memoized view of `cog` with an external RPC00B sensor model attached (e.g. from
@@ -2398,7 +2478,6 @@ impl CogStore {
         cog: &Arc<OpenedCog>,
         rpc: cogzilla_tiff::RpcCoeffs,
     ) -> Arc<OpenedCog> {
-        const MAX_RPC_VIEWS: usize = 256;
         if !cogzilla_tiff::rpc::rpc_is_valid(&rpc) {
             return cog.clone();
         }
@@ -2407,10 +2486,7 @@ impl CogStore {
         }
         let key = RpcViewKey::new(cog.id, &rpc);
         if let Some(v) = self.inner.rpc_views.get(&key) {
-            return v.clone();
-        }
-        if self.inner.rpc_views.len() >= MAX_RPC_VIEWS {
-            self.inner.rpc_views.clear();
+            return v;
         }
         let mut index = cog.index.clone();
         index.attach_rpc(rpc);
@@ -2425,7 +2501,7 @@ impl CogStore {
             source: cog.source.clone(),
             freshness: cog.freshness.as_ref().map(SourceFreshness::snapshot),
         });
-        self.inner.rpc_views.entry(key).or_insert(view).clone()
+        self.inner.rpc_views.get_or_insert(key, view)
     }
 
     fn sparse_tile(&self, cog: &OpenedCog, ifd_idx: usize) -> Option<Arc<DecodedTile>> {
@@ -6219,6 +6295,115 @@ mod tests {
         // clear_open_uris clears remaining rpc_views cleanly.
         store.clear_open_uris();
         assert!(store.inner.rpc_views.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn with_nodata_evicts_lru_without_clearing_warm_views() {
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla-io-nodata-lru-1022-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.tif");
+        std::fs::write(&path, build_non_sparse_tiled_u8_tiff(16)).unwrap();
+
+        let store = CogStore::new(4 * 1024 * 1024);
+        let cog = store.open_uri(&path.to_string_lossy()).await.unwrap();
+
+        let mut views = Vec::with_capacity(MAX_NODATA_VIEWS);
+        for i in 0..MAX_NODATA_VIEWS {
+            views.push(store.with_nodata(&cog, Some((i + 1) as f64)));
+        }
+        assert_eq!(store.inner.nodata_views.len(), MAX_NODATA_VIEWS);
+
+        // Touch view 0 so view 1 becomes the coldest entry.
+        let hot0 = store.with_nodata(&cog, Some(1.0));
+        assert!(Arc::ptr_eq(&hot0, &views[0]));
+
+        // Inserting the (N+1)th distinct nodata override must evict only view 1 (coldest),
+        // keeping view 0 and all other warm entries intact with their original view IDs.
+        let extra = store.with_nodata(&cog, Some((MAX_NODATA_VIEWS + 1) as f64));
+        assert_eq!(
+            store.inner.nodata_views.len(),
+            MAX_NODATA_VIEWS,
+            "nodata_views must stay at cap rather than clearing all entries"
+        );
+        assert!(
+            Arc::ptr_eq(&store.with_nodata(&cog, Some(1.0)), &views[0]),
+            "hot entry 0 must remain cached after (N+1)th insert"
+        );
+        assert!(
+            Arc::ptr_eq(&store.with_nodata(&cog, Some(3.0)), &views[2]),
+            "warm entry 2 must remain cached after (N+1)th insert"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &store.with_nodata(&cog, Some((MAX_NODATA_VIEWS + 1) as f64)),
+                &extra
+            ),
+            "newly inserted entry must be cached"
+        );
+        let reopened_1 = store.with_nodata(&cog, Some(2.0));
+        assert_ne!(
+            reopened_1.id, views[1].id,
+            "coldest entry 1 must have been evicted and re-created with a fresh id"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn with_rpc_evicts_lru_without_clearing_warm_views() {
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla-io-rpc-lru-1022-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.tif");
+        std::fs::write(&path, build_non_sparse_tiled_u8_tiff(16)).unwrap();
+
+        let store = CogStore::new(4 * 1024 * 1024);
+        let cog = store.open_uri(&path.to_string_lossy()).await.unwrap();
+
+        let mut views = Vec::with_capacity(MAX_RPC_VIEWS);
+        for i in 0..MAX_RPC_VIEWS {
+            let rpc = sample_valid_rpc(30.0 + (i as f64) * 0.01);
+            views.push(store.with_rpc(&cog, rpc));
+        }
+        assert_eq!(store.inner.rpc_views.len(), MAX_RPC_VIEWS);
+
+        // Touch view 0 so view 1 becomes the coldest entry.
+        let hot0 = store.with_rpc(&cog, sample_valid_rpc(30.0));
+        assert!(Arc::ptr_eq(&hot0, &views[0]));
+
+        // Inserting the (N+1)th distinct RPC must evict only view 1 (coldest), keeping
+        // view 0 and all other warm entries cached with identical IDs.
+        let extra_rpc = sample_valid_rpc(30.0 + (MAX_RPC_VIEWS as f64) * 0.01);
+        let extra = store.with_rpc(&cog, extra_rpc.clone());
+        assert_eq!(
+            store.inner.rpc_views.len(),
+            MAX_RPC_VIEWS,
+            "rpc_views must stay at cap rather than clearing all entries"
+        );
+        assert!(
+            Arc::ptr_eq(&store.with_rpc(&cog, sample_valid_rpc(30.0)), &views[0]),
+            "hot entry 0 must remain cached after (N+1)th insert"
+        );
+        assert!(
+            Arc::ptr_eq(&store.with_rpc(&cog, sample_valid_rpc(30.02)), &views[2]),
+            "warm entry 2 must remain cached after (N+1)th insert"
+        );
+        assert!(
+            Arc::ptr_eq(&store.with_rpc(&cog, extra_rpc), &extra),
+            "newly inserted RPC view must be cached"
+        );
+        let reopened_1 = store.with_rpc(&cog, sample_valid_rpc(30.01));
+        assert_ne!(
+            reopened_1.id, views[1].id,
+            "coldest entry 1 must have been evicted and re-created with a fresh id"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
