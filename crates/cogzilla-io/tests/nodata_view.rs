@@ -3,14 +3,38 @@ use std::sync::Arc;
 
 use cogzilla_io::CogStore;
 
+fn require_fixture(rel: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../benches/fixtures")
+        .join(rel);
+    if path.exists() {
+        return Some(path);
+    }
+    let is_ci = matches!(
+        std::env::var("CI").ok().as_deref(),
+        Some("true" | "1" | "TRUE")
+    );
+    let allow_missing = matches!(
+        std::env::var("COGZILLA_ALLOW_MISSING_FIXTURES").ok().as_deref(),
+        Some("true" | "1" | "TRUE")
+    );
+    if is_ci && !allow_missing {
+        panic!(
+            "CI is set, but required fixture {} is missing (generate with benches/generate_landsat_sar_fixtures.py)",
+            path.display()
+        );
+    }
+    eprintln!("skipping: fixture {} not generated", path.display());
+    None
+}
+
 /// A `?nodata=` view of an opened raster: the file itself when nothing changes, else one view
 /// per value with an id of its own, its parent's source id, and the parent's IFD tables shared.
 #[tokio::test]
 async fn nodata_view_shares_the_parent_and_keeps_its_source() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../benches/fixtures/landsat_c2_B4.tif");
-    if !path.exists() {
+    let Some(path) = require_fixture("landsat_c2_B4.tif") else {
         return;
-    }
+    };
     let uri = path.canonicalize().unwrap().to_string_lossy().to_string();
     let store = CogStore::new(16 * 1024 * 1024);
     let cog = store.open_uri(&uri).await.unwrap();

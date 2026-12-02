@@ -655,7 +655,13 @@ async fn dem_url_enforces_allowed_url_prefixes_403() {
                 .output()
         }).await.unwrap().unwrap();
 
-        assert!(out.status.success(), "allowlist child failed:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "allowlist child failed:\n{stdout}\n{stderr}");
+        assert!(
+            stdout.contains("1 passed; 0 failed"),
+            "allowlist child did not run exactly 1 passing test (was the test renamed?):\n{stdout}\n{stderr}"
+        );
         return;
     }
 

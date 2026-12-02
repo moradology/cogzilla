@@ -522,11 +522,18 @@ async fn dem_with_expr_gpu_cpu_parity_at_high_latitude() {
     #[cfg_attr(not(all(feature = "gpu", not(target_arch = "wasm32"))), allow(unused_mut))]
     let mut gpu_ctx = TilerContext::new(store.clone(), 16 * 1024 * 1024);
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    if let Some(gpu_arc) = gpu_ctx.gpu.take()
-        && let Ok(mut backend) = Arc::try_unwrap(gpu_arc)
     {
-        backend.policy.override_mode = cogzilla_gpu::PolicyOverride::Always;
-        gpu_ctx.gpu = Some(Arc::new(backend));
+        if gpu_ctx.gpu.is_none() && cogzilla_gpu::gpu_required_by_env() {
+            panic!(
+                "COGZILLA_REQUIRE_GPU is set, but TilerContext::new initialized without a GPU adapter"
+            );
+        }
+        if let Some(gpu_arc) = gpu_ctx.gpu.take()
+            && let Ok(mut backend) = Arc::try_unwrap(gpu_arc)
+        {
+            backend.policy.override_mode = cogzilla_gpu::PolicyOverride::Always;
+            gpu_ctx.gpu = Some(Arc::new(backend));
+        }
     }
     let mut cpu_ctx = TilerContext::new(store, 16 * 1024 * 1024);
     cpu_ctx.gpu = None;
@@ -815,11 +822,18 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
     #[cfg_attr(not(all(feature = "gpu", not(target_arch = "wasm32"))), allow(unused_mut))]
     let mut gpu_ctx = TilerContext::new(store, 8 * 1024 * 1024);
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    if let Some(gpu_arc) = gpu_ctx.gpu.take()
-        && let Ok(mut backend) = Arc::try_unwrap(gpu_arc)
     {
-        backend.policy.override_mode = cogzilla_gpu::PolicyOverride::Always;
-        gpu_ctx.gpu = Some(Arc::new(backend));
+        if gpu_ctx.gpu.is_none() && cogzilla_gpu::gpu_required_by_env() {
+            panic!(
+                "COGZILLA_REQUIRE_GPU is set, but TilerContext::new initialized without a GPU adapter"
+            );
+        }
+        if let Some(gpu_arc) = gpu_ctx.gpu.take()
+            && let Ok(mut backend) = Arc::try_unwrap(gpu_arc)
+        {
+            backend.policy.override_mode = cogzilla_gpu::PolicyOverride::Always;
+            gpu_ctx.gpu = Some(Arc::new(backend));
+        }
     }
     if gpu_ctx.gpu.is_some() {
         let gpu_png = crate::bbox::render_crs_bbox_style_with_ortho(

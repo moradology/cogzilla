@@ -1040,7 +1040,7 @@ mod tests {
 
     #[test]
     fn gpu_temporal_reducer_matches_f64_across_all_ops_with_300k_offset_and_t120() {
-        let Ok(ctx) = GpuContext::new_default() else {
+        let Some(ctx) = crate::context::test_gpu_context("gpu_temporal_reducer_matches_f64_across_all_ops_with_300k_offset_and_t120") else {
             return;
         };
         let mut reducer = GpuTemporalReducer::new(&ctx);

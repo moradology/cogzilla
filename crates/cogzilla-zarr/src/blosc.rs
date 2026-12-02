@@ -616,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "manual benchmark requiring /tmp/blosc_bench/*.blosc fixtures"]
     fn bench_blosc_throughput_4mb() {
         let dir = std::path::Path::new("/tmp/blosc_bench");
         for name in ["zstd", "lz4", "blosclz", "zlib"] {

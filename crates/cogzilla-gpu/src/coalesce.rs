@@ -4132,8 +4132,7 @@ mod tests {
 
     #[test]
     fn heterogeneous_concurrent_burst_coalesces_and_matches_serial() {
-        let Ok(ctx) = GpuContext::new_default() else {
-            eprintln!("skipping GPU coalescer test (no adapter)");
+        let Some(ctx) = crate::context::test_gpu_context("heterogeneous_concurrent_burst_coalesces_and_matches_serial") else {
             return;
         };
 
@@ -4284,8 +4283,7 @@ mod tests {
 
     #[test]
     fn five_family_multiband_burst_matches_serial() {
-        let Ok(ctx) = GpuContext::new(crate::context::GpuOptions::default()) else {
-            eprintln!("skipping five_family_multiband_burst_matches_serial (no GPU adapter)");
+        let Some(ctx) = crate::context::test_gpu_context("five_family_multiband_burst_matches_serial") else {
             return;
         };
 
@@ -4611,8 +4609,7 @@ mod tests {
 
     #[test]
     fn unsupported_mode_returns_unsupported_distinct_from_invalid_dimensions() {
-        let Some(ctx) = GpuContext::new_default().ok() else {
-            eprintln!("skipping GpuError::Unsupported test (no adapter)");
+        let Some(ctx) = crate::context::test_gpu_context("unsupported_mode_returns_unsupported_distinct_from_invalid_dimensions") else {
             return;
         };
         let coalescer = GpuCoalescer::new(&ctx, 4, 200);
@@ -4676,8 +4673,7 @@ mod tests {
 
     #[test]
     fn failed_or_timed_out_map_drops_staging_buffer_so_frame_reuses_cleanly() {
-        let Ok(ctx) = GpuContext::new_default() else {
-            eprintln!("skipping staging timeout reuse test (no hardware GPU adapter)");
+        let Some(ctx) = crate::context::test_gpu_context("failed_or_timed_out_map_drops_staging_buffer_so_frame_reuses_cleanly") else {
             return;
         };
         let mut state = WorkerState::new(&ctx, 1);

@@ -108,11 +108,15 @@ async fn run_self_child(test_name: &str, envs: Vec<(&str, String)>) {
     .await
     .unwrap()
     .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
-        "{test_name} child failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        "{test_name} child failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("1 passed; 0 failed"),
+        "{test_name} child did not run exactly 1 passing test (was the test renamed?):\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
 

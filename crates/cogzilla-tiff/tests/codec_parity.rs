@@ -8,6 +8,29 @@ fn fixtures_dir() -> PathBuf {
         .join("../../benches/fixtures")
 }
 
+fn require_fixture(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+    let path = dir.join(name);
+    if path.exists() {
+        return Some(path);
+    }
+    let is_ci = matches!(
+        std::env::var("CI").ok().as_deref(),
+        Some("true" | "1" | "TRUE")
+    );
+    let allow_missing = matches!(
+        std::env::var("COGZILLA_ALLOW_MISSING_FIXTURES").ok().as_deref(),
+        Some("true" | "1" | "TRUE")
+    );
+    if is_ci && !allow_missing {
+        panic!(
+            "CI is set, but required fixture {} is missing (generate with benches/generate_fixtures.py)",
+            path.display()
+        );
+    }
+    eprintln!("skipping: fixture {} not generated", path.display());
+    None
+}
+
 fn decode_all_tiles_band0(path: &PathBuf) -> Vec<f32> {
     let bytes = std::fs::read(path).expect("read fixture");
     let cog = parse_cog(&bytes).expect("parse cog");
@@ -27,11 +50,9 @@ fn decode_all_tiles_band0(path: &PathBuf) -> Vec<f32> {
 #[test]
 fn all_codecs_and_predictors_are_bit_exact_against_uncompressed() {
     let dir = fixtures_dir();
-    let ref_path = dir.join("codec_none_p1.tif");
-    if !ref_path.exists() {
-        eprintln!("fixtures not generated; skipping");
+    let Some(ref_path) = require_fixture(&dir, "codec_none_p1.tif") else {
         return;
-    }
+    };
     let reference = decode_all_tiles_band0(&ref_path);
     assert_eq!(reference.len(), 1024 * 1024);
 
@@ -62,10 +83,9 @@ fn all_codecs_and_predictors_are_bit_exact_against_uncompressed() {
 #[test]
 fn satellite_multiband_chunky_zstd_p3_and_coastal_sparse() {
     let dir = fixtures_dir();
-    let sat_path = dir.join("satellite_utm10n_rgb_zstd_p3.tif");
-    if !sat_path.exists() {
+    let Some(sat_path) = require_fixture(&dir, "satellite_utm10n_rgb_zstd_p3.tif") else {
         return;
-    }
+    };
     let bytes = std::fs::read(&sat_path).unwrap();
     let cog = parse_cog(&bytes).unwrap();
     assert_eq!(cog.ifds.len(), 4); // full res + 2, 4, 8 overviews
