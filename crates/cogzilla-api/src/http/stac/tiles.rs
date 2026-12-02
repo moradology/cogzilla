@@ -137,8 +137,8 @@ pub(super) async fn handle_tile(
             };
             let ct = if item_route && ext == Some("jpg") { "image/jpg" } else { ct };
             if pq_stac.unscale { apply_unscale_cogs(&mut treq.style, &r.assets, slot_bands.as_deref()); }
-            if slot_bands.is_none() && matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
-                treq.format = geotiff_render_format(treq.format, ct, &pq_stac, first_cog, &treq.style, st, true);
+            if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
+                treq.format = geotiff_render_format(treq.format, ct, &pq_stac, first_cog, &treq.style, st, all_cog);
             }
             check_stac_tile_bounds_native(
                 &engine.tiler, &r.assets, all_cog, &r.slot_epochs, &r.referenced_epochs,

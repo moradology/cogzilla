@@ -40,6 +40,7 @@ async fn prepare_render_style(
     let st = widest_sample_type(assets);
     let style = build_resolved_style_for_assets(engine, pq, assets, &OutputStyleSpec { slot_bands, default_bands: db, sample_type: st, fmt: raw_fmt, ct }).await?;
     let first_cog = target_grid_asset(assets, &style).as_cog().map(|c| c.as_ref());
+    let all_cog = assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)));
     finalize_prepared_render_style(
         pq,
         assets,
@@ -51,7 +52,7 @@ async fn prepare_render_style(
             auto_fmt,
             sample_type: st,
             primary_cog: first_cog,
-            single_source: slot_bands.is_none(),
+            single_source: all_cog,
         },
     )
 }
