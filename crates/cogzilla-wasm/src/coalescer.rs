@@ -42,7 +42,11 @@ impl Default for CoalescerConfig {
         Self {
             enabled: true,
             window_ms: 0,
-            max_gap_bytes: 64 * 1024,
+            // Matches `cogzilla_io::store::DEFAULT_RANGE_GAP_KB` (32 KiB): bridges COG
+            // inter-tile alignment/leader padding (4B..32KiB) with 0% measured byte
+            // amplification across dense/sparse COGs and sharded Zarr v3 while capping
+            // worst-case bridged gap bytes at 32 KiB for browser/mobile links.
+            max_gap_bytes: 32 * 1024,
             max_span_bytes: 2 * 1024 * 1024,
             early_flush_items: 32,
             early_flush_bytes: 2 * 1024 * 1024,
@@ -406,11 +410,11 @@ mod tests {
     use cogzilla_tiler::{TileByteReq, coalesce_ranges};
 
     #[test]
-    fn default_config_uses_microtask_64k_gap_coalescing() {
+    fn default_config_uses_microtask_32k_gap_coalescing() {
         let cfg = CoalescerConfig::default();
         assert!(cfg.enabled);
         assert_eq!(cfg.window_ms, 0);
-        assert_eq!(cfg.max_gap_bytes, 64 * 1024);
+        assert_eq!(cfg.max_gap_bytes, 32 * 1024);
         assert_eq!(cfg.max_span_bytes, 2 * 1024 * 1024);
         assert!(cfg.early_flush_items >= 16);
         assert!(cfg.early_flush_bytes >= cfg.max_span_bytes);
@@ -423,21 +427,21 @@ mod tests {
             TileByteReq { slot: 1, offset: 1500, len: 500 }, // adjacent
             TileByteReq { slot: 2, offset: 1200, len: 400 }, // overlapping
             TileByteReq { slot: 3, offset: 2001, len: 100 }, // 1-byte gap
-            TileByteReq { slot: 4, offset: 100_000, len: 100 }, // > 64 KiB gap
+            TileByteReq { slot: 4, offset: 50_000, len: 100 }, // > 32 KiB gap
         ];
         // Zero-gap mode splits at the 1-byte gap
         let zero_spans = coalesce_ranges(reqs.clone(), 0, 2 * 1024 * 1024);
         assert_eq!(zero_spans.len(), 3);
         assert_eq!((zero_spans[0].start, zero_spans[0].end), (1000, 2000));
         assert_eq!((zero_spans[1].start, zero_spans[1].end), (2001, 2101));
-        assert_eq!((zero_spans[2].start, zero_spans[2].end), (100_000, 100_100));
+        assert_eq!((zero_spans[2].start, zero_spans[2].end), (50_000, 50_100));
 
-        // Default 64 KiB gap bridges the 1-byte gap but splits the >64 KiB gap
+        // Default 32 KiB gap bridges the 1-byte gap but splits the >32 KiB gap
         let cfg = CoalescerConfig::default();
         let default_spans = coalesce_ranges(reqs, cfg.max_gap_bytes, cfg.max_span_bytes);
         assert_eq!(default_spans.len(), 2);
         assert_eq!((default_spans[0].start, default_spans[0].end), (1000, 2101));
         assert_eq!(default_spans[0].items.len(), 4);
-        assert_eq!((default_spans[1].start, default_spans[1].end), (100_000, 100_100));
+        assert_eq!((default_spans[1].start, default_spans[1].end), (50_000, 50_100));
     }
 }
