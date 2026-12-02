@@ -133,7 +133,7 @@ pub use render::{
     pansharpen_scanline, render_bandmath, render_bandmath1, render_bandmath2, render_bandmath3,
     render_bandmath4, render_dem_algorithm, render_expr_vm, render_lupton_rgb, render_rgb_bands,
     render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
-    empty_terrain_tile_bytes, terrain_missing_planes, terrain_missing_rgba, safe_rescale_denom, sample_cubic, kernel_widens, sample_f64_general, sample_f64_kernel_widened,
+    empty_terrain_tile_bytes, terrain_missing_planes, terrain_missing_rgba, safe_rescale_denom, sample_cubic, kernel_widens, sample_f64_general, sample_f64_kernel_widened, sample_f64_scaled,
     sample_general, sample_general_scaled, sample_general_unwidened, sample_kernel_widened,
     speckle_filter_plane, speckle_filter_plane_f64_cropped, speckle_filter_plane_into,
     speckle_filter_unpadded, widened_kernel_radius, wrap_raw_f32_as_npy, WidenedSampler,

@@ -1853,6 +1853,325 @@ fn for_each_pixel_in_row<const N: usize, F: FnMut(usize, f32, f32)>(
     }
 }
 
+/// Area-exact `f64` footprint sampler for `Average`, `Mode`, `Rms`, `Min`, `Max`, `Med`, `Q1`,
+/// `Q3`, and `Sum` on wide dtypes (`Uint32`, `Int32`, `Uint64`, `Int64`, `Float64`).
+///
+/// Mirrors [`sample_footprint_exact`] while keeping every sample read, mode bin key (`f64::to_bits`),
+/// and reduction in full `f64` precision so native-grid values and adjacent wide-integer categories
+/// (e.g. `16777217` vs `16777218` / `16777219`) are never quantized through `f32`.
+#[inline]
+fn sample_f64_footprint_exact(
+    src: &BandSource<'_>,
+    u: f64,
+    v: f64,
+    scale_x: f64,
+    scale_y: f64,
+    mode: ResampleMode,
+) -> f64 {
+    let sx = scale_x.abs().max(1e-6);
+    let sy = scale_y.abs().max(1e-6);
+    let cx = u + 0.5;
+    let cy = v + 0.5;
+    let x0 = (cx - 0.5 * sx).clamp(0.0, src.ifd_w() as f64);
+    let x1 = (cx + 0.5 * sx).clamp(0.0, src.ifd_w() as f64);
+    let y0 = (cy - 0.5 * sy).clamp(0.0, src.ifd_h() as f64);
+    let y1 = (cy + 0.5 * sy).clamp(0.0, src.ifd_h() as f64);
+    if x1 <= x0 + 1e-12 || y1 <= y0 + 1e-12 {
+        return f64::NAN;
+    }
+
+    let ix0 = x0.floor() as i32;
+    let ix1 = x1.next_down().floor() as i32;
+    let iy0 = y0.floor() as i32;
+    let iy1 = y1.next_down().floor() as i32;
+
+    // Fast 1-pixel path: exact 1:1 native-grid read or upsampling strictly inside one source pixel.
+    if ix0 == ix1 && iy0 == iy1 {
+        let s = src.sample_f64_checked(ix0, iy0);
+        return if matches!(mode, ResampleMode::Sum) && !s.is_nan() {
+            s * (x1 - x0) * (y1 - y0)
+        } else {
+            s
+        };
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct FootprintBoundsF64 {
+        x0: f64,
+        x1: f64,
+        y0: f64,
+        y1: f64,
+        ix0: i32,
+        ix1: i32,
+        iy0: i32,
+        iy1: i32,
+    }
+
+    #[inline(always)]
+    fn visit_footprint_f64<F: FnMut(f64, f64)>(
+        src: &BandSource<'_>,
+        fp: FootprintBoundsF64,
+        mut cb: F,
+    ) {
+        let FootprintBoundsF64 {
+            x0,
+            x1,
+            y0,
+            y1,
+            ix0,
+            ix1,
+            iy0,
+            iy1,
+        } = fp;
+        const MAX_EXACT_SPAN: i32 = 64;
+        let nx = ix1 - ix0 + 1;
+        let ny = iy1 - iy0 + 1;
+        if nx <= MAX_EXACT_SPAN && ny <= MAX_EXACT_SPAN {
+            for iy in iy0..=iy1 {
+                let wy = ((iy + 1) as f64).min(y1) - (iy as f64).max(y0);
+                if wy <= 1e-9 {
+                    continue;
+                }
+                for ix in ix0..=ix1 {
+                    let wx = ((ix + 1) as f64).min(x1) - (ix as f64).max(x0);
+                    if wx <= 1e-9 {
+                        continue;
+                    }
+                    let s = src.sample_f64_checked(ix, iy);
+                    if !s.is_nan() {
+                        cb(s, wx * wy);
+                    }
+                }
+            }
+        } else {
+            let steps_x = nx.min(MAX_EXACT_SPAN) as usize;
+            let steps_y = ny.min(MAX_EXACT_SPAN) as usize;
+            let dx = (x1 - x0) / (steps_x as f64);
+            let dy = (y1 - y0) / (steps_y as f64);
+            let cell_w = dx * dy;
+            for gy in 0..steps_y {
+                let iy = (y0 + (gy as f64 + 0.5) * dy).floor() as i32;
+                for gx in 0..steps_x {
+                    let ix = (x0 + (gx as f64 + 0.5) * dx).floor() as i32;
+                    let s = src.sample_f64_checked(ix, iy);
+                    if !s.is_nan() {
+                        cb(s, cell_w);
+                    }
+                }
+            }
+        }
+    }
+
+    let fp = FootprintBoundsF64 {
+        x0,
+        x1,
+        y0,
+        y1,
+        ix0,
+        ix1,
+        iy0,
+        iy1,
+    };
+
+    match mode {
+        ResampleMode::Average => {
+            let mut sum = 0.0f64;
+            let mut wsum = 0.0f64;
+            let mut count = 0usize;
+            let mut first = f64::NAN;
+            visit_footprint_f64(src, fp, |s, w| {
+                if count == 0 {
+                    first = s;
+                }
+                count += 1;
+                sum += s * w;
+                wsum += w;
+            });
+            if count == 1 {
+                first
+            } else if wsum > 0.0 {
+                sum / wsum
+            } else {
+                f64::NAN
+            }
+        }
+        ResampleMode::Sum => {
+            let mut sum = 0.0f64;
+            let mut any = false;
+            visit_footprint_f64(src, fp, |s, w| {
+                sum += s * w;
+                any = true;
+            });
+            if any { sum } else { f64::NAN }
+        }
+        ResampleMode::Rms => {
+            let mut sq = 0.0f64;
+            let mut wsum = 0.0f64;
+            visit_footprint_f64(src, fp, |s, w| {
+                sq += s * s * w;
+                wsum += w;
+            });
+            if wsum > 0.0 {
+                (sq / wsum).sqrt()
+            } else {
+                f64::NAN
+            }
+        }
+        ResampleMode::Min => {
+            let mut best = f64::INFINITY;
+            let mut any = false;
+            visit_footprint_f64(src, fp, |s, _| {
+                if s < best {
+                    best = s;
+                }
+                any = true;
+            });
+            if any { best } else { f64::NAN }
+        }
+        ResampleMode::Max => {
+            let mut best = f64::NEG_INFINITY;
+            let mut any = false;
+            visit_footprint_f64(src, fp, |s, _| {
+                if s > best {
+                    best = s;
+                }
+                any = true;
+            });
+            if any { best } else { f64::NAN }
+        }
+        ResampleMode::Mode => {
+            // Stack-allocated fast path for <= 64 distinct values (covers up to 8x8 exact blocks
+            // with zero heap allocation); falls back to Vec only for larger footprints.
+            let mut stack_bins = [(0u64, 0.0f64, 0.0f64); 64];
+            let mut stack_len = 0usize;
+            let mut heap_bins: Option<Vec<(u64, f64, f64)>> = None;
+            visit_footprint_f64(src, fp, |s, w| {
+                // Normalize -0.0 to +0.0 so they bin together.
+                let norm = if s == 0.0 { 0.0f64 } else { s };
+                let bits = norm.to_bits();
+                if let Some(ref mut bins) = heap_bins {
+                    for b in bins.iter_mut() {
+                        if b.0 == bits {
+                            b.2 += w;
+                            return;
+                        }
+                    }
+                    bins.push((bits, norm, w));
+                } else {
+                    for b in &mut stack_bins[..stack_len] {
+                        if b.0 == bits {
+                            b.2 += w;
+                            return;
+                        }
+                    }
+                    if stack_len < stack_bins.len() {
+                        stack_bins[stack_len] = (bits, norm, w);
+                        stack_len += 1;
+                    } else {
+                        let mut v = Vec::with_capacity(128);
+                        v.extend_from_slice(&stack_bins);
+                        v.push((bits, norm, w));
+                        heap_bins = Some(v);
+                    }
+                }
+            });
+            let bins: &[(u64, f64, f64)] = match heap_bins {
+                Some(ref v) => v.as_slice(),
+                None => &stack_bins[..stack_len],
+            };
+            if bins.is_empty() {
+                return f64::NAN;
+            }
+            let mut best_val = bins[0].1;
+            let mut best_w = bins[0].2;
+            for &(_, val, wt) in &bins[1..] {
+                if wt > best_w {
+                    best_w = wt;
+                    best_val = val;
+                }
+            }
+            best_val
+        }
+        ResampleMode::Med | ResampleMode::Q1 | ResampleMode::Q3 => {
+            let mut stack_vals = [0.0f64; 64];
+            let mut stack_len = 0usize;
+            let mut heap_vals: Option<Vec<f64>> = None;
+            visit_footprint_f64(src, fp, |s, _| {
+                if let Some(ref mut v) = heap_vals {
+                    v.push(s);
+                } else if stack_len < stack_vals.len() {
+                    stack_vals[stack_len] = s;
+                    stack_len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(128);
+                    v.extend_from_slice(&stack_vals);
+                    v.push(s);
+                    heap_vals = Some(v);
+                }
+            });
+            let slice: &mut [f64] = match heap_vals {
+                Some(ref mut v) => v.as_mut_slice(),
+                None => &mut stack_vals[..stack_len],
+            };
+            if slice.is_empty() {
+                return f64::NAN;
+            }
+            slice.sort_unstable_by(f64::total_cmp);
+            let q = match mode {
+                ResampleMode::Q1 => 0.25f64,
+                ResampleMode::Med => 0.50f64,
+                ResampleMode::Q3 => 0.75f64,
+                _ => 0.50f64,
+            };
+            let pos = q * ((slice.len() - 1) as f64);
+            let lo = pos.floor() as usize;
+            let hi = (lo + 1).min(slice.len() - 1);
+            let frac = pos - lo as f64;
+            if frac == 0.0 || lo == hi || slice[lo] == slice[hi] {
+                slice[lo]
+            } else {
+                slice[lo] * (1.0 - frac) + slice[hi] * frac
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Full-precision `f64` sampler supporting footprint scaling `(scale_x, scale_y)` for wide dtypes
+/// (`Uint32`, `Int32`, `Uint64`, `Int64`, `Float64`) on data-array routes (`.npy` / unstyled `.tif`).
+#[inline]
+pub fn sample_f64_scaled(
+    src: &BandSource<'_>,
+    u: f64,
+    v: f64,
+    scale_x: f64,
+    scale_y: f64,
+    mode: ResampleMode,
+) -> f64 {
+    if !u.is_finite() || !v.is_finite() {
+        return f64::NAN;
+    }
+    if matches!(
+        mode,
+        ResampleMode::Average
+            | ResampleMode::Mode
+            | ResampleMode::Rms
+            | ResampleMode::Min
+            | ResampleMode::Max
+            | ResampleMode::Med
+            | ResampleMode::Q1
+            | ResampleMode::Q3
+            | ResampleMode::Sum
+    ) {
+        return sample_f64_footprint_exact(src, u, v, scale_x, scale_y, mode);
+    }
+    let (sx32, sy32) = (scale_x as f32, scale_y as f32);
+    if kernel_widens(mode, sx32, sy32) {
+        return sample_f64_kernel_widened(src, u, v, sx32, sy32, mode);
+    }
+    sample_f64_general(src, u, v, mode)
+}
+
 /// Full-precision `f64` point/resampling sampler for wide dtypes (`Uint32`, `Int32`, `Uint64`,
 /// `Int64`, `Float64`) on data-array routes (`.npy` / unstyled data `.tif`).
 #[inline]
@@ -1862,6 +2181,23 @@ pub fn sample_f64_general(
     v: f64,
     mode: ResampleMode,
 ) -> f64 {
+    if !u.is_finite() || !v.is_finite() {
+        return f64::NAN;
+    }
+    if matches!(
+        mode,
+        ResampleMode::Average
+            | ResampleMode::Mode
+            | ResampleMode::Rms
+            | ResampleMode::Min
+            | ResampleMode::Max
+            | ResampleMode::Med
+            | ResampleMode::Q1
+            | ResampleMode::Q3
+            | ResampleMode::Sum
+    ) {
+        return sample_f64_footprint_exact(src, u, v, 1.0, 1.0, mode);
+    }
     if !src.contains_sample_f64(u, v) {
         return f64::NAN;
     }
@@ -1895,7 +2231,7 @@ pub fn sample_f64_general(
             if wsum >= 0.5 { sum / wsum } else { f64::NAN }
         }
         _ => {
-            // For higher-order / footprint modes on wide dtypes, fall back to nearest when exact
+            // For higher-order modes on wide dtypes, fall back to nearest when exact
             // 1:1 or bilinear in f64 to avoid f32 quantization on large integers/doubles.
             let x0 = u.floor() as i32;
             let y0 = v.floor() as i32;

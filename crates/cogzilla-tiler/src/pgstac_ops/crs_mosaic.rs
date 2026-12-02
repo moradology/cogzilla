@@ -176,7 +176,7 @@ where
             let use_f64 = raw_values
                 && !p.unscale
                 && raw_reads.iter().any(|st| st.needs_f64())
-                && matches!(resample, ResampleMode::Nearest | ResampleMode::Bilinear)
+                && matches!(resample, ResampleMode::Nearest | ResampleMode::Bilinear | ResampleMode::Average | ResampleMode::Mode)
                 && matches!(
                     bands,
                     BandRequest::Single { .. } | BandRequest::Rgb { .. } | BandRequest::MultiBand { .. }

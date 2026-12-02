@@ -641,7 +641,7 @@ impl XyzFastPathCheck<'_> {
                 return false;
             }
             return !self.unscale
-                && matches!(self.resample, ResampleMode::Nearest | ResampleMode::Bilinear)
+                && matches!(self.resample, ResampleMode::Nearest | ResampleMode::Bilinear | ResampleMode::Average | ResampleMode::Mode)
                 && matches!(
                     self.style,
                     RenderStyle::SingleBand { .. }

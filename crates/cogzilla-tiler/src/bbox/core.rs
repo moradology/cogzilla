@@ -121,7 +121,7 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
     if !cogs.is_empty()
         && !unscale
         && color_formula.is_none()
-        && matches!(resample, ResampleMode::Nearest | ResampleMode::Bilinear)
+        && matches!(resample, ResampleMode::Nearest | ResampleMode::Bilinear | ResampleMode::Average | ResampleMode::Mode)
         && matches!(*format, OutputFormat::RawF64 | OutputFormat::NpyF64)
     {
         let bands_1based: Option<Vec<u16>> = match bands {

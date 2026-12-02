@@ -96,19 +96,20 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
         }
     };
     let ifd = &cog.index.ifds[ifd_idx];
-    // Source-pixel footprint of one output pixel, for GDAL's widened bilinear when shrinking.
-    let (scale_x, scale_y) = if native_preview {
-        ((ifd.width as f64 / w as f64) as f32, (ifd.height as f64 / h as f64) as f32)
+    // Source-pixel footprint of one output pixel, for widened kernels and footprint modes.
+    let (scale_x_f64, scale_y_f64) = if native_preview {
+        (ifd.width as f64 / w as f64, ifd.height as f64 / h as f64)
     } else if let Some((rx, ry)) = target_res {
         let ifd_rx = ifd.pixel_to_crs.a.hypot(ifd.pixel_to_crs.d);
         let ifd_ry = ifd.pixel_to_crs.b.hypot(ifd.pixel_to_crs.e);
         (
-            if ifd_rx > 0.0 { (rx / ifd_rx) as f32 } else { 1.0 },
-            if ifd_ry > 0.0 { (ry / ifd_ry) as f32 } else { 1.0 },
+            if ifd_rx > 0.0 { rx / ifd_rx } else { 1.0 },
+            if ifd_ry > 0.0 { ry / ifd_ry } else { 1.0 },
         )
     } else {
         (1.0, 1.0)
     };
+    let (scale_x, scale_y) = (scale_x_f64 as f32, scale_y_f64 as f32);
     let widen_kernel = resample != ResampleMode::Nearest
         && cogzilla_kernel::kernel_widens(resample, scale_x, scale_y);
     let n_bands = bands_1based.len();
@@ -225,18 +226,45 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
     }
     let mut out_f64 = vec![f64::NAN; n_bands * pixels];
     if min_u.is_finite() && min_v.is_finite() {
-        let (mx, my) = if widen_kernel {
+        let is_footprint_mode = matches!(
+            resample,
+            ResampleMode::Average
+                | ResampleMode::Mode
+                | ResampleMode::Rms
+                | ResampleMode::Min
+                | ResampleMode::Max
+                | ResampleMode::Med
+                | ResampleMode::Q1
+                | ResampleMode::Q3
+                | ResampleMode::Sum
+        );
+        let max_c = (ifd.width as i32 - 1).max(0);
+        let max_r = (ifd.height as i32 - 1).max(0);
+        let (c0, c1, r0, r1) = if widen_kernel {
+            let mx = cogzilla_kernel::widened_kernel_radius(resample, scale_x).ceil() as i32 + 1;
+            let my = cogzilla_kernel::widened_kernel_radius(resample, scale_y).ceil() as i32 + 1;
             (
-                cogzilla_kernel::widened_kernel_radius(resample, scale_x).ceil() as i32 + 1,
-                cogzilla_kernel::widened_kernel_radius(resample, scale_y).ceil() as i32 + 1,
+                (min_u.floor() as i32).saturating_sub(mx).clamp(0, max_c) as u32,
+                (max_u.ceil() as i32).saturating_add(mx).clamp(0, max_c) as u32,
+                (min_v.floor() as i32).saturating_sub(my).clamp(0, max_r) as u32,
+                (max_v.ceil() as i32).saturating_add(my).clamp(0, max_r) as u32,
             )
+        } else if is_footprint_mode {
+            let hx = 0.5 * scale_x_f64.abs();
+            let hy = 0.5 * scale_y_f64.abs();
+            let c0 = ((min_u + 0.5 - hx).floor() as i32).clamp(0, max_c) as u32;
+            let c1 = ((((max_u + 0.5 + hx).ceil() as i32) - 1).clamp(0, max_c) as u32).max(c0);
+            let r0 = ((min_v + 0.5 - hy).floor() as i32).clamp(0, max_r) as u32;
+            let r1 = ((((max_v + 0.5 + hy).ceil() as i32) - 1).clamp(0, max_r) as u32).max(r0);
+            (c0, c1, r0, r1)
         } else {
-            (1, 1)
+            (
+                (min_u.floor() as i32).saturating_sub(1).clamp(0, max_c) as u32,
+                (max_u.ceil() as i32).saturating_add(1).clamp(0, max_c) as u32,
+                (min_v.floor() as i32).saturating_sub(1).clamp(0, max_r) as u32,
+                (max_v.ceil() as i32).saturating_add(1).clamp(0, max_r) as u32,
+            )
         };
-        let c0 = (min_u.floor() as i32).saturating_sub(mx).clamp(0, ifd.width as i32 - 1) as u32;
-        let c1 = (max_u.ceil() as i32).saturating_add(mx).clamp(0, ifd.width as i32 - 1) as u32;
-        let r0 = (min_v.floor() as i32).saturating_sub(my).clamp(0, ifd.height as i32 - 1) as u32;
-        let r1 = (max_v.ceil() as i32).saturating_add(my).clamp(0, ifd.height as i32 - 1) as u32;
         let tx0 = c0 / ifd.tile_width;
         let tx1 = c1 / ifd.tile_width;
         let ty0 = r0 / ifd.tile_height;
@@ -274,7 +302,7 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
                         dst[i] = if widen_kernel {
                             cogzilla_kernel::sample_f64_kernel_widened(&src, us[i], vs[i], scale_x, scale_y, resample)
                         } else {
-                            cogzilla_kernel::sample_f64_general(&src, us[i], vs[i], resample)
+                            cogzilla_kernel::sample_f64_scaled(&src, us[i], vs[i], scale_x_f64, scale_y_f64, resample)
                         };
                     }
                 }
@@ -308,7 +336,7 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
                         dst[i] = if widen_kernel {
                             cogzilla_kernel::sample_f64_kernel_widened(&src, us[i], vs[i], scale_x, scale_y, resample)
                         } else {
-                            cogzilla_kernel::sample_f64_general(&src, us[i], vs[i], resample)
+                            cogzilla_kernel::sample_f64_scaled(&src, us[i], vs[i], scale_x_f64, scale_y_f64, resample)
                         };
                     }
                 }

@@ -1481,3 +1481,102 @@ fn multiblock_separable_row_run_is_bit_identical_to_generic_reference() {
     let plan_npot = sep_plan::<64>((24.5, 45.0 / 63.0), (24.5, 45.0 / 63.0), (24, 70), (24, 70));
     check_all("U16 non-pot tx0=1 ty0=1", &src_npot, &plan_npot, 0.0, 4096.0);
 }
+
+#[test]
+fn sample_f64_scaled_mode_and_average_preserve_wide_values_and_reduced_mode() {
+    let a = 16_777_217.0_f64;
+    let b = 16_777_219.0_f64;
+    // 4x4 grid with 9 copies of `a` and 7 copies of `b`; top-left 2x2 has 3x `a` + 1x `b`.
+    let vals = vec![
+        a, a, b, b,
+        a, b, b, b,
+        a, a, a, b,
+        a, a, a, b,
+    ];
+    let band = DecodedBand {
+        width: 4,
+        height: 4,
+        data: BandData::F64(vals.clone().into_boxed_slice()),
+        stats: clean_stats(a as f32, b as f32),
+    };
+    let blocks = [Some(&band)];
+    let src = BandSource::new(4, 4, 4, 4, 0, 0, 1, 1, &blocks);
+
+    // Native 1:1 grid preserves exact source values for Mode and Average (even with tiny jitter).
+    for row in 0..4 {
+        for col in 0..4 {
+            let want = vals[row * 4 + col];
+            for mode in [ResampleMode::Mode, ResampleMode::Average] {
+                assert_eq!(
+                    sample_f64_scaled(&src, col as f64, row as f64, 1.0, 1.0, mode).to_bits(),
+                    want.to_bits(),
+                    "native 1:1 ({col},{row}) {mode:?}"
+                );
+                assert_eq!(
+                    sample_f64_scaled(&src, col as f64 + 1e-13, row as f64 - 1e-13, 1.0, 1.0, mode)
+                        .to_bits(),
+                    want.to_bits(),
+                    "native 1:1 jitter ({col},{row}) {mode:?}"
+                );
+            }
+        }
+    }
+
+    // Reduced 2x2 top-left quadrant (3x a, 1x b).
+    assert_eq!(
+        sample_f64_scaled(&src, 0.5, 0.5, 2.0, 2.0, ResampleMode::Mode).to_bits(),
+        a.to_bits()
+    );
+    assert_eq!(
+        sample_f64_scaled(&src, 0.5, 0.5, 2.0, 2.0, ResampleMode::Average).to_bits(),
+        ((3.0 * a + b) / 4.0).to_bits()
+    );
+
+    // Reduced 1x1 over full 4x4 (9x a, 7x b) -> exact mode `a`.
+    assert_eq!(
+        sample_f64_scaled(&src, 1.5, 1.5, 4.0, 4.0, ResampleMode::Mode).to_bits(),
+        a.to_bits()
+    );
+
+    // Adjacent f32-colliding integers (16_777_216, 16_777_217, 16_777_218) must not merge.
+    let adj = vec![16_777_216.0_f64, 16_777_217.0_f64, 16_777_218.0_f64, 16_777_218.0_f64];
+    let adj_band = DecodedBand {
+        width: 2,
+        height: 2,
+        data: BandData::F64(adj.into_boxed_slice()),
+        stats: clean_stats(16_777_216.0, 16_777_218.0),
+    };
+    let adj_blocks = [Some(&adj_band)];
+    let adj_src = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &adj_blocks);
+    assert_eq!(
+        sample_f64_scaled(&adj_src, 0.5, 0.5, 2.0, 2.0, ResampleMode::Mode).to_bits(),
+        16_777_218.0_f64.to_bits()
+    );
+
+    // High-precision float64 values above f32 significand precision.
+    let f1 = 1.000_000_000_000_000_2_f64;
+    let f2 = 1.000_000_000_000_000_4_f64;
+    let fvals = vec![f1, f1, f1, f2];
+    let fband = DecodedBand {
+        width: 2,
+        height: 2,
+        data: BandData::F64(fvals.clone().into_boxed_slice()),
+        stats: clean_stats(1.0, 1.0),
+    };
+    let fblocks = [Some(&fband)];
+    let fsrc = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &fblocks);
+    for (i, &want) in fvals.iter().enumerate() {
+        let col = (i % 2) as f64;
+        let row = (i / 2) as f64;
+        for mode in [ResampleMode::Mode, ResampleMode::Average] {
+            assert_eq!(
+                sample_f64_scaled(&fsrc, col, row, 1.0, 1.0, mode).to_bits(),
+                want.to_bits()
+            );
+        }
+    }
+    assert_eq!(
+        sample_f64_scaled(&fsrc, 0.5, 0.5, 2.0, 2.0, ResampleMode::Mode).to_bits(),
+        f1.to_bits()
+    );
+}
