@@ -184,9 +184,22 @@ pub(crate) fn unshuffle_into(src: &[u8], dst: &mut [u8], elem_size: usize) {
 
     let count = src.len() / elem_size;
     match elem_size {
-        2 => unshuffle_n::<2>(src, dst),
-        4 => unshuffle_n::<4>(src, dst),
-        8 => unshuffle_n::<8>(src, dst),
+        2 => cogzilla_codec::unshuffle::unshuffle_planes_2(
+            &src[..count],
+            &src[count..2 * count],
+            dst,
+        ),
+        4 => cogzilla_codec::unshuffle::unshuffle_planes_4(
+            &src[..count],
+            &src[count..2 * count],
+            &src[2 * count..3 * count],
+            &src[3 * count..4 * count],
+            dst,
+        ),
+        8 => cogzilla_codec::unshuffle::unshuffle_planes_8(
+            std::array::from_fn(|b| &src[b * count..(b + 1) * count]),
+            dst,
+        ),
         16 => unshuffle_16(src, dst),
         _ => {
             for i in 0..count {
@@ -199,16 +212,6 @@ pub(crate) fn unshuffle_into(src: &[u8], dst: &mut [u8], elem_size: usize) {
     let tail = count * elem_size;
     if tail < src.len() {
         dst[tail..].copy_from_slice(&src[tail..]);
-    }
-}
-
-fn unshuffle_n<const N: usize>(src: &[u8], dst: &mut [u8]) {
-    let count = src.len() / N;
-    let planes: [&[u8]; N] = std::array::from_fn(|b| &src[b * count..(b + 1) * count]);
-    for (i, out) in dst[..count * N].chunks_exact_mut(N).enumerate() {
-        for b in 0..N {
-            out[b] = planes[b][i];
-        }
     }
 }
 
@@ -350,6 +353,21 @@ fn transpose_bit_tile32(planes: &[&[u8]; 8], g_start: usize, dst: &mut [u8; 256]
 
 #[inline(always)]
 fn unshuffle_tile256<const N: usize>(tile: &[[u8; 256]; N], dst: &mut [u8]) {
+    if N == 2 {
+        cogzilla_codec::unshuffle::unshuffle_planes_2(&tile[0], &tile[1], dst);
+        return;
+    }
+    if N == 4 {
+        cogzilla_codec::unshuffle::unshuffle_planes_4(&tile[0], &tile[1], &tile[2], &tile[3], dst);
+        return;
+    }
+    if N == 8 {
+        cogzilla_codec::unshuffle::unshuffle_planes_8(
+            std::array::from_fn(|k| tile[k].as_slice()),
+            dst,
+        );
+        return;
+    }
     if N == 16 {
         let (dst_blocks, _) = dst.as_chunks_mut::<256>();
         for (blk_idx, out_blk) in dst_blocks.iter_mut().enumerate() {
