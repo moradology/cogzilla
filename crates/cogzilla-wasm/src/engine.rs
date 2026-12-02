@@ -157,7 +157,20 @@ impl From<ZarrError> for WasmError {
 }
 
 /// Default decoded-block cache budget for browser sessions (64 MiB).
-const WASM_BLOCK_CACHE_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_WASM_BLOCK_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Minimum decoded-block cache budget (1 MiB) when a non-zero custom budget is configured.
+const MIN_WASM_BLOCK_CACHE_BYTES: usize = 1024 * 1024;
+
+/// Normalize a requested decoded-block cache budget (`0` restores [`DEFAULT_WASM_BLOCK_CACHE_BYTES`],
+/// otherwise clamps to at least 1 MiB).
+#[inline]
+pub fn normalize_block_cache_bytes(bytes: usize) -> usize {
+    if bytes == 0 {
+        DEFAULT_WASM_BLOCK_CACHE_BYTES
+    } else {
+        bytes.max(MIN_WASM_BLOCK_CACHE_BYTES)
+    }
+}
 
 /// Default freshness TTL for cached dynamic Zarr selectors (e.g. `init_time=latest`).
 ///
@@ -508,6 +521,7 @@ impl Default for EngineTables {
 /// host unit/parity tests.
 pub struct WasmEngine {
     pub ctx: Arc<TilerContext<WasmByteStore>>,
+    block_cache_bytes: usize,
     tables: EngineLock<EngineTables>,
     tiles_rendered: AtomicU64,
 }
@@ -520,17 +534,33 @@ impl Default for WasmEngine {
 
 impl WasmEngine {
     pub fn new(store: WasmByteStore) -> Self {
+        Self::with_block_cache_bytes(store, DEFAULT_WASM_BLOCK_CACHE_BYTES)
+    }
+
+    /// Construct a [`WasmEngine`] with an explicit decoded-block cache budget (in bytes).
+    ///
+    /// Useful for multi-worker pools (`#1409`) to divide an aggregate memory budget across `N`
+    /// workers (e.g. `64 MiB / 4 = 16 MiB` per worker) instead of multiplying the default 64 MiB
+    /// budget by the pool size. Passing `0` restores [`DEFAULT_WASM_BLOCK_CACHE_BYTES`].
+    pub fn with_block_cache_bytes(store: WasmByteStore, block_cache_bytes: usize) -> Self {
+        let budget = normalize_block_cache_bytes(block_cache_bytes);
         #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-        let ctx = Arc::new(TilerContext::new(store, WASM_BLOCK_CACHE_BYTES));
+        let ctx = Arc::new(TilerContext::new(store, budget));
         #[cfg(target_arch = "wasm32")]
         let tables = std::cell::RefCell::new(EngineTables::default());
         #[cfg(not(target_arch = "wasm32"))]
         let tables = std::sync::RwLock::new(EngineTables::default());
         Self {
             ctx,
+            block_cache_bytes: budget,
             tables,
             tiles_rendered: AtomicU64::new(0),
         }
+    }
+
+    /// Return the configured decoded-block cache budget in bytes.
+    pub fn block_cache_bytes(&self) -> usize {
+        self.block_cache_bytes
     }
 
     /// Builder-style helper to configure the freshness TTL for dynamic Zarr selectors such as
@@ -1427,5 +1457,18 @@ mod tests {
             .unwrap();
         assert_ne!(h3, h1);
         assert_ne!(h3, h2);
+    }
+
+    #[test]
+    fn block_cache_budget_normalizes_and_configures_engine() {
+        assert_eq!(normalize_block_cache_bytes(0), DEFAULT_WASM_BLOCK_CACHE_BYTES);
+        assert_eq!(normalize_block_cache_bytes(64), MIN_WASM_BLOCK_CACHE_BYTES);
+        assert_eq!(normalize_block_cache_bytes(16 * 1024 * 1024), 16 * 1024 * 1024);
+
+        let e_default = WasmEngine::default();
+        assert_eq!(e_default.block_cache_bytes(), DEFAULT_WASM_BLOCK_CACHE_BYTES);
+
+        let e_split = WasmEngine::with_block_cache_bytes(WasmByteStore::new(), 16 * 1024 * 1024);
+        assert_eq!(e_split.block_cache_bytes(), 16 * 1024 * 1024);
     }
 }
