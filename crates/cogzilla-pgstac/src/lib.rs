@@ -466,19 +466,56 @@ pub struct SearchOrder {
     pub descending: bool,
 }
 
+trait ShareableError: Send + Sync + 'static {
+    fn share_for_waiter(&self) -> Self;
+}
+
+impl ShareableError for PgStacError {
+    fn share_for_waiter(&self) -> Self {
+        match self {
+            Self::Config(s) => Self::Config(s.clone()),
+            Self::Unavailable(s) => Self::Unavailable(s.clone()),
+            Self::Db(e) => Self::Unavailable(format!("coalesced query failed: {e}")),
+            Self::ReadOnly => Self::ReadOnly,
+            Self::Shape(s) => Self::Shape(s.clone()),
+            Self::ForbiddenLocalAsset(s) => Self::ForbiddenLocalAsset(s.clone()),
+        }
+    }
+}
+
+#[cfg(test)]
+impl ShareableError for () {
+    fn share_for_waiter(&self) -> Self {}
+}
+
+#[cfg(test)]
+impl ShareableError for String {
+    fn share_for_waiter(&self) -> Self {
+        self.clone()
+    }
+}
+
 struct TtlEntry<V> {
     inserted_at: Instant,
     last_used_seq: u64,
     value: V,
 }
 
-struct TtlCacheState<V> {
+struct InFlightSlot<V, E> {
+    notify: Arc<tokio::sync::Notify>,
+    /// Populated by the leader before removing the slot and waking waiters.
+    /// `None` means the leader was cancelled/dropped without completing, so a
+    /// waiting follower should promote to leader and retry.
+    outcome: Mutex<Option<Result<Option<V>, E>>>,
+}
+
+struct TtlCacheState<V, E> {
     entries: std::collections::HashMap<String, TtlEntry<V>>,
-    in_flight: std::collections::HashMap<String, Arc<tokio::sync::Notify>>,
+    in_flight: std::collections::HashMap<String, Arc<InFlightSlot<V, E>>>,
     access_seq: u64,
 }
 
-impl<V> Default for TtlCacheState<V> {
+impl<V, E> Default for TtlCacheState<V, E> {
     fn default() -> Self {
         Self {
             entries: std::collections::HashMap::new(),
@@ -490,33 +527,33 @@ impl<V> Default for TtlCacheState<V> {
 
 /// Drop guard that removes a singleflight key and wakes waiting followers even if the
 /// leader future is cancelled or returns an error.
-struct InFlightGuard<'a, V> {
-    state: &'a Mutex<TtlCacheState<V>>,
+struct InFlightGuard<'a, V, E> {
+    state: &'a Mutex<TtlCacheState<V, E>>,
     key: String,
-    notify: Arc<tokio::sync::Notify>,
+    slot: Arc<InFlightSlot<V, E>>,
 }
 
-impl<V> Drop for InFlightGuard<'_, V> {
+impl<V, E> Drop for InFlightGuard<'_, V, E> {
     fn drop(&mut self) {
         let mut st = self.state.lock();
-        if st.in_flight.get(&self.key).is_some_and(|n| Arc::ptr_eq(n, &self.notify)) {
+        if st.in_flight.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
             st.in_flight.remove(&self.key);
         }
         drop(st);
-        self.notify.notify_waiters();
+        self.slot.notify.notify_waiters();
     }
 }
 
 /// A bounded, time-limited LRU memo with per-key async singleflight, standing in for
 /// titiler-pgstac's `TTLCache` so repeated or concurrent requests for a tile do not
 /// stampede Postgres.
-struct TtlCache<V> {
+struct TtlCache<V, E = PgStacError> {
     ttl: Duration,
     max_entries: usize,
-    state: Mutex<TtlCacheState<V>>,
+    state: Mutex<TtlCacheState<V, E>>,
 }
 
-impl<V: Clone> TtlCache<V> {
+impl<V: Clone, E: ShareableError> TtlCache<V, E> {
     fn new(ttl: Duration, max_entries: usize) -> Option<Self> {
         (!ttl.is_zero() && max_entries > 0).then(|| Self {
             ttl,
@@ -550,7 +587,7 @@ impl<V: Clone> TtlCache<V> {
         }
     }
 
-    fn put_locked(&self, st: &mut TtlCacheState<V>, key: String, value: V) {
+    fn put_locked(&self, st: &mut TtlCacheState<V, E>, key: String, value: V) {
         let now = Instant::now();
         st.access_seq = st.access_seq.wrapping_add(1);
         let seq = st.access_seq;
@@ -584,49 +621,31 @@ impl<V: Clone> TtlCache<V> {
     }
 
     /// Look up `key`, coalescing concurrent misses on the same key into one `load` call.
-    async fn get_or_try_init<E, F, Fut>(&self, key: String, mut load: F) -> Result<V, E>
+    async fn get_or_try_init<F, Fut>(&self, key: String, mut load: F) -> Result<V, E>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<V, E>>,
     {
-        loop {
-            let wait_or_lead = {
-                let mut st = self.state.lock();
-                let next_seq = st.access_seq.wrapping_add(1);
-                if let Some(entry) = st.entries.get_mut(&key) {
-                    if entry.inserted_at.elapsed() < self.ttl {
-                        entry.last_used_seq = next_seq;
-                        let value = entry.value.clone();
-                        st.access_seq = next_seq;
-                        return Ok(value);
-                    }
-                    st.entries.remove(&key);
-                }
-                if let Some(existing) = st.in_flight.get(&key) {
-                    Err(Arc::clone(existing).notified_owned())
-                } else {
-                    let notify = Arc::new(tokio::sync::Notify::new());
-                    st.in_flight.insert(key.clone(), Arc::clone(&notify));
-                    Ok(notify)
-                }
-            };
-            match wait_or_lead {
-                Ok(notify) => {
-                    let _guard = InFlightGuard { state: &self.state, key: key.clone(), notify };
-                    let value = load().await?;
-                    let mut st = self.state.lock();
-                    self.put_locked(&mut st, key, value.clone());
-                    return Ok(value);
-                }
-                Err(notified) => {
-                    notified.await;
-                }
-            }
+        match self
+            .get_or_try_init_opt(key, || {
+                let fut = load();
+                async move { fut.await.map(Some) }
+            })
+            .await
+        {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => load().await,
+            Err(e) => Err(e),
         }
     }
 
     /// Look up `key`, coalescing concurrent misses into one `load` call and caching only `Some(V)`.
-    async fn get_or_try_init_opt<E, F, Fut>(&self, key: String, mut load: F) -> Result<Option<V>, E>
+    ///
+    /// Both `Ok(None)` misses and `Err(e)` failures are shared with already-queued waiters for the
+    /// same flight (without caching them) so bursts do not serialize N sequential backend queries
+    /// or N sequential timeouts. If the leader future is cancelled before completing, a waiter
+    /// promotes to leader and retries.
+    async fn get_or_try_init_opt<F, Fut>(&self, key: String, mut load: F) -> Result<Option<V>, E>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<Option<V>, E>>,
@@ -645,25 +664,52 @@ impl<V: Clone> TtlCache<V> {
                     st.entries.remove(&key);
                 }
                 if let Some(existing) = st.in_flight.get(&key) {
-                    Err(Arc::clone(existing).notified_owned())
+                    let slot = Arc::clone(existing);
+                    let notified = Arc::clone(&slot.notify).notified_owned();
+                    Err((slot, notified))
                 } else {
-                    let notify = Arc::new(tokio::sync::Notify::new());
-                    st.in_flight.insert(key.clone(), Arc::clone(&notify));
-                    Ok(notify)
+                    let slot = Arc::new(InFlightSlot {
+                        notify: Arc::new(tokio::sync::Notify::new()),
+                        outcome: Mutex::new(None),
+                    });
+                    st.in_flight.insert(key.clone(), Arc::clone(&slot));
+                    Ok(slot)
                 }
             };
             match wait_or_lead {
-                Ok(notify) => {
-                    let _guard = InFlightGuard { state: &self.state, key: key.clone(), notify };
-                    let Some(value) = load().await? else {
-                        return Ok(None);
+                Ok(slot) => {
+                    let _guard = InFlightGuard {
+                        state: &self.state,
+                        key: key.clone(),
+                        slot: Arc::clone(&slot),
                     };
-                    let mut st = self.state.lock();
-                    self.put_locked(&mut st, key, value.clone());
-                    return Ok(Some(value));
+                    match load().await {
+                        Ok(Some(value)) => {
+                            let mut st = self.state.lock();
+                            self.put_locked(&mut st, key, value.clone());
+                            *slot.outcome.lock() = Some(Ok(Some(value.clone())));
+                            return Ok(Some(value));
+                        }
+                        Ok(None) => {
+                            *slot.outcome.lock() = Some(Ok(None));
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            *slot.outcome.lock() = Some(Err(err.share_for_waiter()));
+                            return Err(err);
+                        }
+                    }
                 }
-                Err(notified) => {
+                Err((slot, notified)) => {
                     notified.await;
+                    let shared = slot.outcome.lock();
+                    if let Some(res) = shared.as_ref() {
+                        return match res {
+                            Ok(opt) => Ok(opt.clone()),
+                            Err(err) => Err(err.share_for_waiter()),
+                        };
+                    }
+                    // Leader was cancelled before setting an outcome; loop to promote and retry.
                 }
             }
         }
@@ -1350,7 +1396,7 @@ mod tests {
 
     #[test]
     fn item_cache_expires_and_stays_bounded() {
-        let cache = TtlCache::new(Duration::from_millis(30), 2).unwrap();
+        let cache = TtlCache::<_, ()>::new(Duration::from_millis(30), 2).unwrap();
         let v: Arc<Vec<MosaicItem>> = Arc::new(Vec::new());
         cache.put("a".into(), v.clone());
         cache.put("b".into(), v.clone());
@@ -1393,7 +1439,7 @@ mod tests {
 
     #[test]
     fn ttl_cache_clear_and_len() {
-        let cache = TtlCache::new(Duration::from_secs(60), 8).unwrap();
+        let cache = TtlCache::<_, ()>::new(Duration::from_secs(60), 8).unwrap();
         assert_eq!(cache.len(), 0);
         cache.put("k1".into(), 1usize);
         cache.put("k2".into(), 2usize);
@@ -1405,7 +1451,7 @@ mod tests {
 
     #[test]
     fn ttl_cache_lru_preserves_hot_working_set_above_capacity() {
-        let cache = TtlCache::new(Duration::from_secs(60), 512).unwrap();
+        let cache = TtlCache::<_, ()>::new(Duration::from_secs(60), 512).unwrap();
         for i in 0..512 {
             cache.put(format!("tile-{i}"), i);
         }
@@ -1424,7 +1470,7 @@ mod tests {
     async fn ttl_cache_singleflight_coalesces_concurrent_misses_and_handles_leader_cancel() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let cache = Arc::new(TtlCache::<usize>::new(Duration::from_secs(60), 64).unwrap());
+        let cache = Arc::new(TtlCache::<usize, ()>::new(Duration::from_secs(60), 64).unwrap());
         let loads = Arc::new(AtomicUsize::new(0));
 
         // 1. 64 concurrent misses on the same key must execute only 1 loader call.
@@ -1433,7 +1479,7 @@ mod tests {
             let c = Arc::clone(&cache);
             let l = Arc::clone(&loads);
             handles.push(tokio::spawn(async move {
-                c.get_or_try_init::<(), _, _>("hot-key".into(), || {
+                c.get_or_try_init("hot-key".into(), || {
                     let l = Arc::clone(&l);
                     async move {
                         l.fetch_add(1, Ordering::SeqCst);
@@ -1455,7 +1501,7 @@ mod tests {
         let c1 = Arc::clone(&cache);
         let s1 = Arc::clone(&started);
         let leader = tokio::spawn(async move {
-            c1.get_or_try_init::<(), _, _>("cancel-key".into(), || {
+            c1.get_or_try_init("cancel-key".into(), || {
                 let s1 = Arc::clone(&s1);
                 async move {
                     s1.notify_waiters();
@@ -1468,7 +1514,7 @@ mod tests {
         started.notified().await;
         let c2 = Arc::clone(&cache);
         let follower = tokio::spawn(async move {
-            c2.get_or_try_init::<(), _, _>("cancel-key".into(), || async { Ok(99) })
+            c2.get_or_try_init("cancel-key".into(), || async { Ok(99) })
                 .await
                 .unwrap()
         });
@@ -1476,6 +1522,75 @@ mod tests {
         leader.abort();
         let _ = leader.await;
         assert_eq!(follower.await.unwrap(), 99);
+    }
+
+    #[tokio::test]
+    async fn ttl_cache_singleflight_shares_errors_and_none_without_caching() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Concurrent callers on a failing key share the leader's error in one round-trip
+        //    instead of serializing N sequential timeouts, and errors are not cached.
+        let err_cache = Arc::new(TtlCache::<usize, String>::new(Duration::from_secs(60), 16).unwrap());
+        let err_loads = Arc::new(AtomicUsize::new(0));
+        let mut err_handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let c = Arc::clone(&err_cache);
+            let l = Arc::clone(&err_loads);
+            err_handles.push(tokio::spawn(async move {
+                c.get_or_try_init("fail-key".into(), || {
+                    let l = Arc::clone(&l);
+                    async move {
+                        l.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Err("db timeout".to_string())
+                    }
+                })
+                .await
+            }));
+        }
+        for h in err_handles {
+            assert_eq!(h.await.unwrap(), Err("db timeout".to_string()));
+        }
+        assert_eq!(err_loads.load(Ordering::SeqCst), 1, "16 concurrent failures must share 1 load");
+        assert_eq!(err_cache.len(), 0, "errors must not be cached");
+
+        // 2. Concurrent callers on a None miss in get_or_try_init_opt share None without caching.
+        let opt_cache = Arc::new(TtlCache::<usize, String>::new(Duration::from_secs(60), 16).unwrap());
+        let opt_loads = Arc::new(AtomicUsize::new(0));
+        let mut opt_handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let c = Arc::clone(&opt_cache);
+            let l = Arc::clone(&opt_loads);
+            opt_handles.push(tokio::spawn(async move {
+                c.get_or_try_init_opt("missing-key".into(), || {
+                    let l = Arc::clone(&l);
+                    async move {
+                        l.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Ok(None)
+                    }
+                })
+                .await
+            }));
+        }
+        for h in opt_handles {
+            assert_eq!(h.await.unwrap(), Ok(None));
+        }
+        assert_eq!(opt_loads.load(Ordering::SeqCst), 1, "16 concurrent None misses must share 1 load");
+        assert_eq!(opt_cache.len(), 0, "None misses must not be cached");
+
+        // A subsequent request after the flight finishes must execute a fresh load.
+        let next = opt_cache
+            .get_or_try_init_opt("missing-key".into(), || {
+                let l = Arc::clone(&opt_loads);
+                async move {
+                    l.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(7))
+                }
+            })
+            .await;
+        assert_eq!(next, Ok(Some(7)));
+        assert_eq!(opt_loads.load(Ordering::SeqCst), 2);
     }
 
     #[test]
