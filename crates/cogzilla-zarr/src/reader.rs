@@ -1038,7 +1038,7 @@ fn pin_band_dims(
         r => {
             return Err(ZarrError::InvalidSelection {
                 detail: format!(
-                    "{r}D array requires explicit ?sel= pinning for all non-spatial dimensions"
+                    "{r}D array requires explicit 'sel' pinning for all non-spatial dimensions"
                 ),
             });
         }
@@ -1436,7 +1436,7 @@ where
             None => {
                 return Err(ZarrError::InvalidSelection {
                     detail: format!(
-                        "missing ?sel= pinning for non-spatial dimension {:?} (axis {ax}, size {})",
+                        "missing 'sel' pinning for non-spatial dimension {:?} (axis {ax}, size {})",
                         ns.name.as_deref().unwrap_or("unnamed"),
                         ns.len
                     ),
@@ -1799,7 +1799,7 @@ impl TemporalChunkPlan {
                 None => {
                     return Err(ZarrError::InvalidSelection {
                         detail: format!(
-                            "missing ?sel= pinning for non-spatial dimension {:?} (axis {ax}, size {})",
+                            "missing 'sel' pinning for non-spatial dimension {:?} (axis {ax}, size {})",
                             ns.name.as_deref().unwrap_or("unnamed"),
                             ns.len
                         ),
