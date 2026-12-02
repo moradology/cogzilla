@@ -69,10 +69,12 @@ COGZILLA_BIN = ROOT / "target" / "release" / "cogzilla-server"
 
 sys.path.insert(0, str(ROOT / "benches"))
 from oracle_lib import (
+    check_stats_coverage,
     compare_geotiffs,
     compare_images,
     compare_npy,
     first_json_diff,
+    require_nonzero_cases,
     same_place,
     wait_ready,
 )
@@ -3045,6 +3047,10 @@ def compare_stats_strict(j_cw: dict, j_tt: dict) -> tuple[bool, str]:
                     diffs.append(f"{k}.{fld}: cw={va} vs tt={vb}")
                     continue
                 fa, fb = float(va), float(vb)
+                if not (math.isfinite(fa) and math.isfinite(fb)):
+                    if not (math.isnan(fa) and math.isnan(fb)) and fa != fb:
+                        diffs.append(f"{k}.{fld}: cw={fa} vs tt={fb}")
+                    continue
                 if abs(fa - fb) / max(1e-3, abs(fb)) > 2e-2 and abs(fa - fb) > 1e-3:
                     diffs.append(f"{k}.{fld}: cw={fa} vs tt={fb}")
         if "values" in b and a.get("values") != b.get("values"):
@@ -3059,32 +3065,40 @@ def compare_stats_strict(j_cw: dict, j_tt: dict) -> tuple[bool, str]:
                 if len(ca_h) != len(cb_h) or len(ea_h) != len(eb_h):
                     diffs.append(f"{k}.histogram len: cw=({len(ca_h)},{len(ea_h)}) vs tt=({len(cb_h)},{len(eb_h)})")
                 elif eb_h:
-                    edge_err = max(abs(float(x) - float(y)) for x, y in zip(ea_h, eb_h))
-                    edge_scale = max(1.0, max(abs(float(y)) for y in eb_h))
-                    if edge_err / edge_scale > 2e-2:
-                        diffs.append(f"{k}.histogram edges err={edge_err:.4g}")
-                    sa_h = sum(float(x) for x in ca_h)
-                    sb_h = sum(float(y) for y in cb_h)
-                    ca_ref = float(a.get("count") or a.get("valid_pixels") or 0.0)
-                    cb_ref = float((b.get("count") if "area" in b else b.get("valid_pixels")) or b.get("count") or 0.0)
-                    if sb_h > 0.0:
-                        if ca_ref > 0.0 and cb_ref > 0.0:
-                            if abs(sa_h / ca_ref - sb_h / cb_ref) > 3e-2:
-                                diffs.append(f"{k}.histogram frac: cw={sa_h/ca_ref:.3f} vs tt={sb_h/cb_ref:.3f}")
-                        elif abs(sa_h - sb_h) / sb_h > 5e-2:
-                            diffs.append(f"{k}.histogram sum: cw={sa_h:.1f} vs tt={sb_h:.1f}")
-                        if sa_h > 0.0:
-                            l1 = sum(abs(float(x) / sa_h - float(y) / sb_h) for x, y in zip(ca_h, cb_h))
-                            if l1 > 0.08:
-                                diffs.append(f"{k}.histogram counts L1={l1:.3f}")
-                    elif sa_h > 0.0:
-                        diffs.append(f"{k}.histogram sum: cw={sa_h:.1f} vs tt=0")
+                    if not (
+                        all(math.isfinite(float(x)) for x in ea_h)
+                        and all(math.isfinite(float(y)) for y in eb_h)
+                        and all(math.isfinite(float(x)) for x in ca_h)
+                        and all(math.isfinite(float(y)) for y in cb_h)
+                    ):
+                        diffs.append(f"{k}.histogram: non-finite edges or counts")
+                    else:
+                        edge_err = max(abs(float(x) - float(y)) for x, y in zip(ea_h, eb_h))
+                        edge_scale = max(1.0, max(abs(float(y)) for y in eb_h))
+                        if edge_err / edge_scale > 2e-2:
+                            diffs.append(f"{k}.histogram edges err={edge_err:.4g}")
+                        sa_h = sum(float(x) for x in ca_h)
+                        sb_h = sum(float(y) for y in cb_h)
+                        ca_ref = float(a.get("count") or a.get("valid_pixels") or 0.0)
+                        cb_ref = float((b.get("count") if "area" in b else b.get("valid_pixels")) or b.get("count") or 0.0)
+                        if sb_h > 0.0:
+                            if ca_ref > 0.0 and cb_ref > 0.0:
+                                if abs(sa_h / ca_ref - sb_h / cb_ref) > 3e-2:
+                                    diffs.append(f"{k}.histogram frac: cw={sa_h/ca_ref:.3f} vs tt={sb_h/cb_ref:.3f}")
+                            elif abs(sa_h - sb_h) / sb_h > 5e-2:
+                                diffs.append(f"{k}.histogram sum: cw={sa_h:.1f} vs tt={sb_h:.1f}")
+                            if sa_h > 0.0:
+                                l1 = sum(abs(float(x) / sa_h - float(y) / sb_h) for x, y in zip(ca_h, cb_h))
+                                if l1 > 0.08:
+                                    diffs.append(f"{k}.histogram counts L1={l1:.3f}")
+                        elif sa_h > 0.0:
+                            diffs.append(f"{k}.histogram sum: cw={sa_h:.1f} vs tt=0")
         ca, cb = a.get("count"), b.get("count")
         if (ca is None) != (cb is None):
             diffs.append(f"{k}.count: cw={ca} vs tt={cb}")
-        elif ca is not None and cb is not None:
-            if abs(float(ca) - float(cb)) / max(1.0, float(cb)) > 3e-2:
-                diffs.append(f"{k}.count: cw={ca} vs tt={cb}")
+        cov_diff = check_stats_coverage(a, b, k)
+        if cov_diff is not None:
+            diffs.append(cov_diff)
     if diffs:
         return False, "; ".join(diffs[:4])
     return True, f"keys={sorted(j_cw.keys())} ok"
@@ -3101,8 +3115,13 @@ def compare_point_strict(j_cw: dict, j_tt: dict) -> tuple[bool, str]:
         if (a is None) != (b is None):
             diffs.append(f"[{i}] cw={a} vs tt={b}")
             continue
-        scale = max(1.0, abs(float(b)))
-        if abs(float(a) - float(b)) / scale > 1e-3:
+        fa, fb = float(a), float(b)
+        if not (math.isfinite(fa) and math.isfinite(fb)):
+            if fa != fb:
+                diffs.append(f"[{i}] cw={a} vs tt={b}")
+            continue
+        scale = max(1.0, abs(fb))
+        if abs(fa - fb) / scale > 1e-3:
             diffs.append(f"[{i}] cw={a} vs tt={b}")
     if diffs:
         return False, "; ".join(diffs)
@@ -13203,12 +13222,11 @@ def main() -> int:
                     "gpu_diffs": gpu_diffs,
                     "failures": failures,
                 }, indent=2))
-            if total_checks == 0:
-                filter_note = f" for --only {args.only!r}" if args.only else ""
-                print(
-                    f"\nERROR: 0 checks matched{filter_note}; refusing to pass an empty run.",
-                    file=sys.stderr,
-                )
+            nonzero_ok, nonzero_msg = require_nonzero_cases(
+                total_checks, f"--only {args.only!r}" if args.only else ""
+            )
+            if not nonzero_ok:
+                print(f"\nERROR: {nonzero_msg}", file=sys.stderr)
                 return 1
             print(f"\nSummary ({mode_str}): {total_checks - len(failures)}/{total_checks} passed, {len(failures)} failed" + (f", {len(gpu_diffs)} CPU-vs-GPU diffs" if args.check_cpu_vs_gpu else ""))
             return 1 if (failures or gpu_diffs) else 0

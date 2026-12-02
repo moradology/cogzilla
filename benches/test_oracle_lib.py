@@ -45,6 +45,11 @@ try:
 except ImportError:
     toracle = None
 
+try:
+    import adversarial_diff_oracle as aoracle
+except ImportError:
+    aoracle = None
+
 
 class OracleLibTests(unittest.TestCase):
     def test_compare_json_normalizes_base_and_volatile(self):
@@ -646,6 +651,257 @@ class OracleLibTests(unittest.TestCase):
         failing = FakeClient([SimpleNamespace(status_code=503)] * 20)
         with self.assertRaises(RuntimeError):
             olib.wait_ready("http://127.0.0.1:1/healthz", timeout_s=0.01, poll_s=0.002, client=failing)
+
+    def test_stats_diff_and_zonal_diff_reject_nan_inf_and_bool(self):
+        base = {
+            "b1": {
+                "mean": 50.0,
+                "std": 5.0,
+                "count": 1000,
+                "valid_pixels": 1000,
+                "masked_pixels": 200,
+                "valid_percent": 83.33,
+                "histogram": [[300, 500, 200], [0.0, 33.3, 66.6, 100.0]],
+            }
+        }
+        # NaN / Inf in any numeric stats field must never silently pass (#950).
+        for field in ("mean", "valid_percent", "count", "valid_pixels", "masked_pixels"):
+            bad = json.loads(json.dumps(base))
+            bad["b1"][field] = float("nan")
+            d = olib.stats_diff(bad, base)
+            self.assertIsNotNone(d, f"expected NaN in {field} to fail stats_diff")
+            self.assertIn(field, d)
+
+        bad_inf = json.loads(json.dumps(base))
+        bad_inf["b1"]["mean"] = float("inf")
+        self.assertIsNotNone(olib.stats_diff(bad_inf, base))
+
+        bad_hist_edge_nan = json.loads(json.dumps(base))
+        bad_hist_edge_nan["b1"]["histogram"][1][1] = float("nan")
+        self.assertIsNotNone(olib.stats_diff(bad_hist_edge_nan, base))
+
+        bad_hist_cnt_nan = json.loads(json.dumps(base))
+        bad_hist_cnt_nan["b1"]["histogram"][0][0] = float("nan")
+        self.assertIsNotNone(olib.stats_diff(bad_hist_cnt_nan, base))
+
+        # zonal_diff must reject NaN and bool masquerading as int/float.
+        z_ref = {"properties": {"statistics": {"b1": {"mean": 1.0, "count": 100.0}}}}
+        z_nan = {"properties": {"statistics": {"b1": {"mean": float("nan"), "count": 100.0}}}}
+        z_bool = {"properties": {"statistics": {"b1": {"mean": True, "count": 100.0}}}}
+        self.assertIsNotNone(olib.zonal_diff(z_nan, z_ref))
+        self.assertIsNotNone(olib.zonal_diff(z_bool, z_ref))
+
+    def test_same_place_rejects_nan_and_inf_bbox(self):
+        good = SimpleNamespace(
+            headers={
+                "content-crs": "<http://www.opengis.net/def/crs/EPSG/0/4326>",
+                "content-bbox": "0.0,1.0,2.0,3.0",
+            }
+        )
+        for bad_box in ("nan,1.0,2.0,3.0", "0.0,inf,2.0,3.0", "0.0,1.0,2.0"):
+            bad = SimpleNamespace(
+                headers={
+                    "content-crs": "<http://www.opengis.net/def/crs/EPSG/0/4326>",
+                    "content-bbox": bad_box,
+                }
+            )
+            ok, _ = olib.same_place(bad, good)
+            self.assertFalse(ok, f"expected content-bbox {bad_box!r} to fail same_place")
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_compare_arrays_float_per_band_no_cancellation_and_nonfinite_parity(self):
+        def to_npy(arr):
+            buf = io.BytesIO()
+            np.save(buf, arr)
+            return buf.getvalue()
+
+        # Negative control 1: cross-band cancellation (+20 on band 0, -20 on band 1 -> identical combined mean).
+        ref = np.full((3, 8, 8), 100.0, dtype=np.float32)
+        ref[2] = np.finfo(np.float32).max
+        canc = ref.copy()
+        canc[0] = 120.0
+        canc[1] = 80.0
+        ok_canc, note_canc = olib.compare_arrays(to_npy(canc), to_npy(ref))
+        self.assertFalse(ok_canc, f"expected cross-band float cancellation to fail, got pass: {note_canc}")
+        ok_npy_canc, _ = olib.compare_npy(to_npy(canc), to_npy(ref))
+        self.assertFalse(ok_npy_canc)
+
+        # Negative control 2: matching +inf pixel must not hide wildly wrong finite pixels.
+        inf_ref = np.full((2, 8, 8), 10.0, dtype=np.float32)
+        inf_ref[1] = np.finfo(np.float32).max
+        inf_ref[0, 0, 0] = np.inf
+        inf_bad = inf_ref.copy()
+        inf_bad[0] = 500.0
+        inf_bad[0, 0, 0] = np.inf
+        ok_inf_bad, _ = olib.compare_arrays(to_npy(inf_bad), to_npy(inf_ref))
+        self.assertFalse(ok_inf_bad, "expected matching +inf to not mask finite pixel divergence")
+        # Positive control: matching +inf and matching finite pixels pass.
+        ok_inf_same, _ = olib.compare_arrays(to_npy(inf_ref), to_npy(inf_ref))
+        self.assertTrue(ok_inf_same)
+
+        # Negative control 3: NaN at a valid pixel where reference is finite must fail.
+        nan_bad = ref.copy()
+        nan_bad[0, 0, 0] = np.nan
+        ok_nan, note_nan = olib.compare_arrays(to_npy(nan_bad), to_npy(ref))
+        self.assertFalse(ok_nan)
+        self.assertIn("non-finite", note_nan)
+
+    def test_check_stats_coverage_and_require_nonzero_cases(self):
+        ref = {"valid_percent": 80.0, "count": 1000, "valid_pixels": 1000, "masked_pixels": 250}
+        close = {"valid_percent": 80.5, "count": 1015, "valid_pixels": 1015, "masked_pixels": 252}
+        self.assertIsNone(olib.check_stats_coverage(close, ref, "b1"))
+
+        # Absent keys in one or both payloads are ignored without error.
+        self.assertIsNone(olib.check_stats_coverage({"mean": 1.0}, {"mean": 1.0}, "b1"))
+
+        for field, bad_val in (
+            ("valid_percent", 100.0),
+            ("count", 900),
+            ("valid_pixels", 900),
+            ("masked_pixels", 300),
+            ("valid_percent", float("nan")),
+            ("count", None),
+        ):
+            bad = dict(ref)
+            bad[field] = bad_val
+            diff = olib.check_stats_coverage(bad, ref, "b1")
+            self.assertIsNotNone(diff, f"expected {field}={bad_val!r} to fail check_stats_coverage")
+            self.assertIn(field, diff)
+
+        ok_zero, msg_zero = olib.require_nonzero_cases(0, "--only 'nonexistent_typo'")
+        self.assertFalse(ok_zero)
+        self.assertIn("0 checks matched", msg_zero)
+        self.assertIn("nonexistent_typo", msg_zero)
+        ok_pos, _ = olib.require_nonzero_cases(5, "--only 'cog'")
+        self.assertTrue(ok_pos)
+
+    @unittest.skipIf(toracle is None, "titiler_diff_oracle dependencies not installed")
+    def test_titiler_evaluate_response_rejects_unknown_kind(self):
+        dummy = SimpleNamespace(content=b"{}", headers={}, json=lambda: {})
+        ok, detail = toracle.evaluate_response("unknown_made_up_kind", "/cog/info", dummy, dummy)
+        self.assertFalse(ok)
+        self.assertIn("unknown kind", detail.lower())
+        self.assertIn("unknown_made_up_kind", detail)
+
+    @unittest.skipIf(toracle is None, "titiler_diff_oracle dependencies not installed")
+    def test_titiler_evaluate_response_stats_check_coverage_and_nan(self):
+        def make_resp(payload, headers=None):
+            return SimpleNamespace(content=b"", headers=headers or {}, json=lambda: payload)
+
+        ref_stats = {
+            "b1": {
+                "mean": 100.0,
+                "std": 10.0,
+                "count": 1000,
+                "valid_pixels": 1000,
+                "masked_pixels": 250,
+                "valid_percent": 80.0,
+            }
+        }
+        # Positive control: matching stats pass.
+        self.assertTrue(toracle.evaluate_response("json_stats", "/cog/statistics", make_resp(ref_stats), make_resp(ref_stats))[0])
+
+        # Negative controls: matching mean/std but wrong valid_percent / count / masked_pixels or NaN fail.
+        for field, bad_val in (
+            ("valid_percent", 100.0),
+            ("count", 800),
+            ("valid_pixels", 800),
+            ("masked_pixels", 0),
+            ("mean", float("nan")),
+        ):
+            bad = json.loads(json.dumps(ref_stats))
+            bad["b1"][field] = bad_val
+            ok, detail = toracle.evaluate_response("json_stats", "/cog/statistics", make_resp(bad), make_resp(ref_stats))
+            self.assertFalse(ok, f"expected json_stats to fail on {field}={bad_val!r}, got pass: {detail}")
+
+        # Same for json_post_stats (Feature with properties.statistics).
+        ref_feat = {"type": "Feature", "properties": {"statistics": ref_stats}}
+        bad_feat = json.loads(json.dumps(ref_feat))
+        bad_feat["properties"]["statistics"]["b1"]["valid_percent"] = 100.0
+        self.assertTrue(
+            toracle.evaluate_response("json_post_stats", "/cog/statistics", make_resp(ref_feat), make_resp(ref_feat))[0]
+        )
+        ok_post, detail_post = toracle.evaluate_response(
+            "json_post_stats", "/cog/statistics", make_resp(bad_feat), make_resp(ref_feat)
+        )
+        self.assertFalse(ok_post)
+        self.assertIn("valid_percent", detail_post)
+
+        # json_point and geo_headers must reject NaN.
+        pt_ref = {"values": [1.0, 2.0], "band_names": ["b1", "b2"]}
+        pt_nan = {"values": [float("nan"), 2.0], "band_names": ["b1", "b2"]}
+        self.assertFalse(toracle.evaluate_response("json_point", "/cog/point", make_resp(pt_nan), make_resp(pt_ref))[0])
+
+        hdr_ref = {"content-crs": "<EPSG:4326>", "content-bbox": "0,1,2,3"}
+        hdr_nan = {"content-crs": "<EPSG:4326>", "content-bbox": "nan,1,2,3"}
+        self.assertFalse(
+            toracle.evaluate_response("geo_headers", "/cog/tiles", make_resp({}, hdr_nan), make_resp({}, hdr_ref))[0]
+        )
+
+    @unittest.skipIf(toracle is None or np is None, "titiler_diff_oracle or numpy not installed")
+    def test_titiler_evaluate_response_npy_checks_values_not_shape_only(self):
+        def to_resp(arr):
+            buf = io.BytesIO()
+            np.save(buf, arr)
+            return SimpleNamespace(content=buf.getvalue(), headers={})
+
+        a = np.zeros((2, 8, 8), dtype=np.uint8)
+        a[0] = 42
+        a[1] = 255
+        b = a.copy()
+        b[0] = 99
+        self.assertTrue(toracle.evaluate_response("npy", "/cog/tiles/12/652/1583.npy", to_resp(a), to_resp(a))[0])
+        self.assertFalse(toracle.evaluate_response("npy", "/cog/tiles/12/652/1583.npy", to_resp(a), to_resp(b))[0])
+
+    def test_adversarial_oracle_wires_shared_coverage_and_nonzero_guards(self):
+        # Even in slim CI environments without mercantile/pyproj, verify adversarial_diff_oracle.py
+        # wires the shared oracle_lib guards (and run direct unit tests when deps are installed).
+        adv_path = Path(__file__).resolve().parent / "adversarial_diff_oracle.py"
+        src = adv_path.read_text()
+        self.assertIn("check_stats_coverage(", src)
+        self.assertIn("require_nonzero_cases(", src)
+
+        if aoracle is not None:
+            ref = {
+                "b1": {
+                    "min": 0.0,
+                    "max": 100.0,
+                    "mean": 50.0,
+                    "std": 10.0,
+                    "median": 50.0,
+                    "percentile_2": 2.0,
+                    "percentile_98": 98.0,
+                    "count": 1000,
+                    "valid_pixels": 1000,
+                    "masked_pixels": 250,
+                    "valid_percent": 80.0,
+                }
+            }
+            self.assertTrue(aoracle.compare_stats_strict(ref, ref)[0])
+            bad_vp = json.loads(json.dumps(ref))
+            bad_vp["b1"]["valid_percent"] = 100.0
+            ok_vp, det_vp = aoracle.compare_stats_strict(bad_vp, ref)
+            self.assertFalse(ok_vp)
+            self.assertIn("valid_percent", det_vp)
+
+            self.assertFalse(
+                aoracle.compare_point_strict({"values": [float("nan")]}, {"values": [1.0]})[0]
+            )
+
+        # One-sided missing coverage key must be flagged.
+        missing_cov = olib.check_stats_coverage({"valid_percent": 100.0}, {}, "$")
+        self.assertIsNotNone(missing_cov)
+        self.assertIn("valid_percent", missing_cov)
+
+        # Explicit atol=0.0 on all-zero float arrays must not divide by zero.
+        if np is not None:
+            zeros = np.zeros((2, 4, 4), dtype=np.float32)
+            zeros[1] = 1.0
+            buf = io.BytesIO()
+            np.save(buf, zeros)
+            raw = buf.getvalue()
+            ok_z, _ = olib.compare_arrays(raw, raw, atol=0.0)
+            self.assertTrue(ok_z)
 
 
 if __name__ == "__main__":
