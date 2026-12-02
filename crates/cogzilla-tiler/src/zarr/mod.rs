@@ -79,10 +79,11 @@ pub use self::metadata::{
 };
 pub use self::ops::{
     ResolvedProfileTarget, ZarrRenderSpecParams, build_zarr_render_spec,
-    eval_scalar_plane_expr_f64, format_zarr_stats_json, parse_lon_lat_pair,
-    reproject_bbox_between_crs, reproject_zarr_wgs84_bounds, resolve_zarr_bbox_request,
-    resolve_zarr_contours_bounds, resolve_zarr_feature_bounds, resolve_zarr_profile_target,
-    validate_point_query_spec, wrap_feature_statistics, zarr_bbox_to_wgs84,
+    compile_zarr_pointwise_expressions, eval_scalar_plane_expr_f64, eval_zarr_expr_plane,
+    format_zarr_stats_json, parse_lon_lat_pair, reproject_bbox_between_crs,
+    reproject_zarr_wgs84_bounds, resolve_zarr_bbox_request, resolve_zarr_contours_bounds,
+    resolve_zarr_feature_bounds, resolve_zarr_profile_target, validate_point_query_spec,
+    wrap_feature_statistics, zarr_bbox_to_wgs84, zarr_expression_max_band,
 };
 pub use self::tile::{
     ZarrPointQueryParams, ZarrTileFast256Params, ZarrTileRenderParams, ZarrWholeStatsParams,

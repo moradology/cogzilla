@@ -161,6 +161,116 @@ pub fn validate_point_query_spec(spec: &ZarrRenderSpec) -> Result<(), ZarrError>
     Ok(())
 }
 
+/// Compile one or more semicolon-separated pointwise expressions for Zarr point/statistics queries.
+///
+/// Rejects syntax errors, empty expressions, >16 outputs, spatial operators (`halo_pixels() > 0`),
+/// and references to bands beyond `available_bands`.
+pub fn compile_zarr_pointwise_expressions(
+    raw_expr: &str,
+    available_bands: usize,
+) -> Result<Vec<(String, cogzilla_kernel::ExprProgram)>, ZarrError> {
+    let parts: Vec<&str> = crate::algorithm_math::expression_parts(raw_expr).collect();
+    if parts.is_empty() {
+        return Err(ZarrError::InvalidSelection {
+            detail: "empty expression".into(),
+        });
+    }
+    if parts.len() > 16 {
+        return Err(ZarrError::InvalidSelection {
+            detail: "expression exceeds max 16 semicolon-separated outputs".into(),
+        });
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        let prog = crate::algorithm_math::compile_expr_or_preset(
+            part,
+            cogzilla_kernel::ExprProgram::MAX_OPS,
+            &[],
+        )
+        .map_err(|e| ZarrError::InvalidSelection {
+            detail: e.to_string(),
+        })?;
+        if prog.halo_pixels() > 0 {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "spatial operator '{}' requires a 2D neighborhood and cannot be evaluated on point/statistics queries",
+                    prog.first_spatial_op_name().unwrap_or("focal")
+                ),
+            });
+        }
+        for &b in &prog.used_bands {
+            if b == 0 || usize::from(b) > available_bands {
+                let noun = if available_bands == 1 { "band" } else { "bands" };
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!(
+                        "expression references b{b} but query only has {available_bands} {noun}"
+                    ),
+                });
+            }
+        }
+        out.push((part.to_string(), prog));
+    }
+    Ok(out)
+}
+
+/// Return the highest 1-based band index referenced by `raw_expr` (or `1` if none/invalid).
+pub fn zarr_expression_max_band(raw_expr: &str) -> u16 {
+    let mut max_b = 1u16;
+    for part in crate::algorithm_math::expression_parts(raw_expr) {
+        if let Ok(prog) = crate::algorithm_math::compile_expr_or_preset(
+            part,
+            cogzilla_kernel::ExprProgram::MAX_OPS,
+            &[],
+        ) {
+            for &b in &prog.used_bands {
+                max_b = max_b.max(b);
+            }
+        }
+    }
+    max_b
+}
+
+/// Evaluate a pointwise [`cogzilla_kernel::ExprProgram`] over one or more `f32` band planes.
+pub fn eval_zarr_expr_plane(
+    prog: &cogzilla_kernel::ExprProgram,
+    band_planes: &[Vec<f32>],
+    len: usize,
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity(len);
+    let mut slot_vals = vec![0.0f32; prog.used_bands.len()];
+    for i in 0..len {
+        if prog.used_bands.is_empty() {
+            let any_fin = band_planes
+                .iter()
+                .any(|p| p.get(i).is_some_and(|v| v.is_finite()));
+            if !any_fin {
+                out.push(f32::NAN);
+            } else {
+                let r = prog.eval(&[]);
+                out.push(if r.is_finite() { r } else { f32::NAN });
+            }
+            continue;
+        }
+        let mut any_fin = false;
+        for (slot, &b) in prog.used_bands.iter().enumerate() {
+            let v = band_planes[usize::from(b - 1)][i];
+            if v.is_finite() {
+                any_fin = true;
+                slot_vals[slot] = v;
+            } else {
+                slot_vals[slot] = f32::NAN;
+            }
+        }
+        if !any_fin {
+            out.push(f32::NAN);
+        } else {
+            let r = prog.eval(&slot_vals);
+            out.push(if r.is_finite() { r } else { f32::NAN });
+        }
+    }
+    out
+}
+
 /// Parse a `"{lon},{lat}"` path segment into finite `(x, y)` coordinates.
 pub fn parse_lon_lat_pair(coords: &str, route_hint: &str) -> Result<(f64, f64), ZarrError> {
     let Some((xs, ys)) = coords.split_once(',') else {

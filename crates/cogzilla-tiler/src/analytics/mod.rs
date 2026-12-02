@@ -20,5 +20,8 @@ pub use sample::{MosaicSampleOpts, sample_mosaic_matrix};
 #[cfg(feature = "stac")]
 pub use sample::{StacSampleOpts, sample_stac_matrix};
 #[cfg(feature = "zarr")]
-pub use sample::{finish_zarr_profile_json, sample_zarr_points_json};
+pub use sample::{
+    finish_zarr_profile_bands_json, finish_zarr_profile_json, sample_zarr_points_bands_json,
+    sample_zarr_points_json,
+};
 pub use sample::sample_cog_matrix;

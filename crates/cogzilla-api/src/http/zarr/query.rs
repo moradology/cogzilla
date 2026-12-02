@@ -6,8 +6,8 @@ use cogzilla_tiler::deps::kernel::OutputFormat;
 use cogzilla_tiler::deps::proj::CrsModel;
 use cogzilla_tiler::algorithms::DemParams;
 use cogzilla_tiler::zarr::{
-    ResolvedTemporalAxis, ZarrOpenOpts, ZarrRenderOpts, ZarrRenderSpec, ZarrRenderSpecParams,
-    build_zarr_render_spec,
+    ResolvedTemporalAxis, ZarrBandSelection, ZarrOpenOpts, ZarrRenderOpts, ZarrRenderSpec,
+    ZarrRenderSpecParams, build_zarr_render_spec, zarr_expression_max_band,
 };
 use cogzilla_tiler::deps::zarr::{IcechunkRef, SelectedVariable, ZarrError, ZarrHierarchy};
 
@@ -116,6 +116,16 @@ impl ZarrQuery {
             has_color_formula: c.color_formula.is_some(),
         }
     }
+    pub(super) fn validate_single_band_bidx(&self) -> Result<(), ZarrError> {
+        if self.common.bidx.len() > 1 {
+            return Err(ZarrError::InvalidSelection {
+                detail: "multiple bidx values are not supported on single-band Zarr rendering routes"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn to_open_opts(
         &self,
         require_pinned: bool,
@@ -126,10 +136,16 @@ impl ZarrQuery {
             self.zp.branch.as_deref(),
             self.zp.tag.as_deref(),
         )?;
+        let first_bidx = self
+            .common
+            .bidx
+            .first()
+            .map(|&b| u64::from(b - 1))
+            .or(self.zp.bidx);
         Ok(ZarrOpenOpts {
             icechunk_ref,
             sel: if require_pinned { self.zp.sel.clone() } else { Vec::new() },
-            bidx_0based: if require_pinned { self.zp.bidx } else { None },
+            bidx_0based: if require_pinned { first_bidx } else { None },
             decode_times: self.zp.decode_times,
             temporal_op: if require_pinned { self.zp.temporal_op.clone() } else { None },
             trend_unit: if require_pinned { self.zp.trend_unit.clone() } else { None },
@@ -140,6 +156,76 @@ impl ZarrQuery {
             caps: None,
         })
     }
+}
+
+/// Resolve all requested `(band_label, ZarrBandSelection)` pairs for multi-band-capable Zarr
+/// routes (`/zarr/point`, `/zarr/points`, `/zarr/profile`, `/zarr/statistics`).
+pub(super) fn resolve_zarr_band_selections(
+    reader: &ServerZarrReader,
+    q: &ZarrQuery,
+) -> Result<Vec<(String, ZarrBandSelection)>, ZarrError> {
+    let sel_var = reader.asset.selected_variable();
+    if !q.common.bidx.is_empty() {
+        if reader.selection.is_temporal() {
+            if q.common.bidx.len() > 1 || q.common.bidx[0] != 1 {
+                return Err(ZarrError::InvalidSelection {
+                    detail: "bidx > 1 or multiple bidx values are not supported with temporal_op"
+                        .into(),
+                });
+            }
+            return Ok(vec![("b1".to_string(), reader.selection.clone())]);
+        }
+        if sel_var.dims.non_spatial.len() == 1 {
+            if !q.zp.sel.is_empty() {
+                if q.common.bidx.len() > 1 || q.common.bidx[0] != 1 {
+                    return Err(ZarrError::InvalidSelection {
+                        detail: "cannot combine sel= with multiple or >1 bidx on a single non-spatial dimension"
+                            .into(),
+                    });
+                }
+                return Ok(vec![("b1".to_string(), reader.selection.clone())]);
+            }
+            let axis = sel_var.dims.non_spatial[0].axis;
+            return Ok(q
+                .common
+                .bidx
+                .iter()
+                .map(|&b| (format!("b{b}"), ZarrBandSelection::Single(vec![(axis, u64::from(b - 1))])))
+                .collect());
+        }
+        return Ok(q
+            .common
+            .bidx
+            .iter()
+            .map(|&b| (format!("b{b}"), reader.selection.clone()))
+            .collect());
+    }
+
+    if let Some(expr_raw) = q.common.expr_raw.as_deref()
+        && !reader.selection.is_temporal()
+        && sel_var.dims.non_spatial.len() == 1
+        && q.zp.sel.is_empty()
+    {
+        let max_band = zarr_expression_max_band(expr_raw);
+        if max_band > 1 {
+            let band_count = sel_var.dims.non_spatial[0].len.max(1);
+            if u64::from(max_band) > band_count {
+                let noun = if band_count == 1 { "band" } else { "bands" };
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!(
+                        "expression references b{max_band} but variable {:?} only has {band_count} {noun}",
+                        sel_var.name
+                    ),
+                });
+            }
+            let axis = sel_var.dims.non_spatial[0].axis;
+            return Ok((1..=max_band)
+                .map(|b| (format!("b{b}"), ZarrBandSelection::Single(vec![(axis, u64::from(b - 1))])))
+                .collect());
+        }
+    }
+
+    Ok(vec![("b1".to_string(), reader.selection.clone())])
 }
 
 pub(super) fn zarr_render_spec_from_query(q: &ZarrQuery) -> Result<ZarrRenderSpec, ZarrError> {

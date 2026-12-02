@@ -182,7 +182,12 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
         (eff_alg, dx as f32, dy as f32)
     };
 
-    if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32) {
+    let styled_array = matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy)
+        && (opts.rescale.is_some()
+            || opts.colormap_explicit
+            || spec.custom_cmap.is_some()
+            || spec.color_formula.is_some());
+    if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32) && !styled_array {
         let f32_out = GpuBboxOutput::F32 {
             resample: opts.resample,
         };

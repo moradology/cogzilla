@@ -15,7 +15,7 @@ use cogzilla_zonal::{
     polygon_total_area_px, rasterize_exact_coverage, ring_lon_shifts,
     wgs84_geographic_cell_area_m2, wgs84_radii_and_cos,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::engine_stats::EngineStats;
 use crate::gpu::{GpuBackend, try_gpu_weighted_polygon_bands};
@@ -258,11 +258,12 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrMaskStatsParams<'_, Z> {
     }
 }
 
-/// Compute exact analytical coverage-weighted zonal statistics JSON `{ "b1": ... }` for a Zarr
-/// selection over `mask`, dispatching through `cogzilla_tiler::gpu::try_gpu_weighted_polygon_bands`
-/// when a hardware GPU backend is available.
-pub async fn compute_zarr_mask_stats<Z: ZarrStore>(
+/// Compute exact analytical coverage-weighted zonal statistics JSON for one or more Zarr
+/// band selections over `mask`, optionally applying a pointwise `expression`.
+pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
     params: &ZarrMaskStatsParams<'_, Z>,
+    bands: &[(String, ZarrBandSelection)],
+    expression: Option<&str>,
 ) -> Result<Value, ZarrError> {
     let ZarrMaskStatsParams {
         gpu_backend,
@@ -271,7 +272,6 @@ pub async fn compute_zarr_mask_stats<Z: ZarrStore>(
         store,
         sel_var,
         geo,
-        selection,
         mask,
         area_weighted,
         unscale,
@@ -279,112 +279,255 @@ pub async fn compute_zarr_mask_stats<Z: ZarrStore>(
         opts,
         empty_if_outside,
         temporal_gpu,
+        ..
     } = *params;
+    let compiled_exprs = match expression {
+        Some(raw) => Some(crate::zarr::ops::compile_zarr_pointwise_expressions(
+            raw,
+            bands.len(),
+        )?),
+        None => None,
+    };
     let var_name = sel_var.name.as_str();
     let var_meta = sel_var.meta;
     let Some(zone) =
         PreparedZarrZone::prepare(var_meta, &sel_var.dims, geo, mask, empty_if_outside)?
     else {
-        return Ok(crate::zonal_native::empty_single_band_stats_json(
-            var_name, opts,
-        ));
+        if let Some(exprs) = compiled_exprs {
+            let mut out = serde_json::Map::with_capacity(exprs.len());
+            for (i, (name, _)) in exprs.iter().enumerate() {
+                let empty = crate::zonal_native::empty_single_band_stats_json(name, opts);
+                if let Some(v) = empty.get("b1") {
+                    out.insert(format!("b{}", i + 1), v.clone());
+                }
+            }
+            return Ok(Value::Object(out));
+        }
+        let mut out = serde_json::Map::with_capacity(bands.len());
+        let empty = crate::zonal_native::empty_single_band_stats_json(var_name, opts);
+        if let Some(v) = empty.get("b1") {
+            for (label, _) in bands {
+                out.insert(label.clone(), v.clone());
+            }
+        }
+        return Ok(Value::Object(out));
     };
 
     let caps = ZarrCaps::from_env();
-    let wb = read_zarr_window(&ZarrWindowReadParams {
-        store,
-        caches,
-        sel_var,
-        selection,
-        x0: zone.c0 as u32,
-        y0: zone.r0 as u32,
-        x1: (zone.c0 + zone.win_w) as u32,
-        y1: (zone.r0 + zone.win_h) as u32,
-        max_concurrency: 16,
-        caps: &caps,
-        nodata,
-        unscale,
-        gpu: temporal_gpu,
-    })
-    .await?;
+    let win_len = zone.win_w * zone.win_h;
 
-    let refs = wb.block_refs();
-    let src = configure_band_source(&wb, &refs, var_meta.dtype, unscale, nodata, selection);
-
-    let b1 = if var_meta.dtype.needs_f64() && !selection.is_temporal() {
-        let mut pixels = Vec::with_capacity(zone.win_w * zone.win_h);
-        for r in zone.r0..zone.r0 + zone.win_h {
-            for c in zone.c0..zone.c0 + zone.win_w {
-                pixels.push(src.sample_f64_checked(c as i32, r as i32));
+    if let Some(exprs) = compiled_exprs {
+        let mut band_planes: Vec<Vec<f32>> = Vec::with_capacity(bands.len());
+        for (_, selection) in bands {
+            let wb = read_zarr_window(&ZarrWindowReadParams {
+                store,
+                caches,
+                sel_var,
+                selection,
+                x0: zone.c0 as u32,
+                y0: zone.r0 as u32,
+                x1: (zone.c0 + zone.win_w) as u32,
+                y1: (zone.r0 + zone.win_h) as u32,
+                max_concurrency: 16,
+                caps: &caps,
+                nodata,
+                unscale,
+                gpu: temporal_gpu,
+            })
+            .await?;
+            let refs = wb.block_refs();
+            let src = configure_band_source(&wb, &refs, var_meta.dtype, unscale, nodata, selection);
+            let mut pixels = Vec::with_capacity(win_len);
+            for r in zone.r0..zone.r0 + zone.win_h {
+                for c in zone.c0..zone.c0 + zone.win_w {
+                    pixels.push(src.sample_checked(c as i32, r as i32));
+                }
             }
+            band_planes.push(pixels);
         }
-        compute_weighted_f64_band_stats_with_geom(
-            &pixels,
-            &zone.cov,
-            zone.win_w,
-            zone.win_h,
-            &zone.area_model,
-            area_weighted,
-            zone.geom_kind,
-            None,
-            zone.total_poly_area_px,
-            var_name,
-            opts,
-        )
-    } else {
-        let mut pixels = Vec::with_capacity(zone.win_w * zone.win_h);
-        for r in zone.r0..zone.r0 + zone.win_h {
-            for c in zone.c0..zone.c0 + zone.win_w {
-                pixels.push(src.sample_checked(c as i32, r as i32));
-            }
-        }
-        if zone.geom_kind == ZonalGeomKind::Polygon
-            && let Some(gpu) = gpu_backend
-        {
-            let mut opts_eff = opts.clone();
-            opts_eff.area_weighted = area_weighted;
-            opts_eff.hist_dtype = opts_eff.hist_dtype.or_else(|| {
-                Some(if selection.is_temporal() {
-                    HistDtype::Float64
+        let mut expr_opts = opts.clone();
+        expr_opts.hist_dtype = Some(HistDtype::Float32);
+        let mut out = serde_json::Map::with_capacity(exprs.len());
+        for (i, (expr_name, prog)) in exprs.iter().enumerate() {
+            let eval_pixels = crate::zarr::ops::eval_zarr_expr_plane(prog, &band_planes, win_len);
+            let stat = if zone.geom_kind == ZonalGeomKind::Polygon
+                && let Some(gpu) = gpu_backend
+            {
+                let mut opts_eff = expr_opts.clone();
+                opts_eff.area_weighted = area_weighted;
+                if let Some(mut vals) = try_gpu_weighted_polygon_bands(
+                    gpu,
+                    &[(expr_name.as_str(), &eval_pixels)],
+                    &zone.cov,
+                    zone.win_w,
+                    zone.win_h,
+                    &zone.area_model,
+                    zone.total_poly_area_px,
+                    &opts_eff,
+                ) && vals.len() == 1
+                {
+                    if let Some(st) = stats {
+                        st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                    }
+                    vals.remove(0)
                 } else {
-                    HistDtype::for_sample_type(
-                        var_meta.dtype,
-                        unscale && src.scale_offset().is_some(),
+                    compute_weighted_band_stats_with_geom(
+                        &eval_pixels,
+                        &zone.cov,
+                        zone.win_w,
+                        zone.win_h,
+                        &zone.area_model,
+                        area_weighted,
+                        zone.geom_kind,
+                        None,
+                        zone.total_poly_area_px,
+                        expr_name,
+                        &expr_opts,
                     )
-                })
-            });
-            if let Some(mut vals) = try_gpu_weighted_polygon_bands(
-                gpu,
-                &[(var_name, &pixels)],
+                }
+            } else {
+                compute_weighted_band_stats_with_geom(
+                    &eval_pixels,
+                    &zone.cov,
+                    zone.win_w,
+                    zone.win_h,
+                    &zone.area_model,
+                    area_weighted,
+                    zone.geom_kind,
+                    None,
+                    zone.total_poly_area_px,
+                    expr_name,
+                    &expr_opts,
+                )
+            };
+            out.insert(format!("b{}", i + 1), stat);
+        }
+        return Ok(Value::Object(out));
+    }
+
+    let mut out = serde_json::Map::with_capacity(bands.len());
+    for (label, selection) in bands {
+        let wb = read_zarr_window(&ZarrWindowReadParams {
+            store,
+            caches,
+            sel_var,
+            selection,
+            x0: zone.c0 as u32,
+            y0: zone.r0 as u32,
+            x1: (zone.c0 + zone.win_w) as u32,
+            y1: (zone.r0 + zone.win_h) as u32,
+            max_concurrency: 16,
+            caps: &caps,
+            nodata,
+            unscale,
+            gpu: temporal_gpu,
+        })
+        .await?;
+
+        let refs = wb.block_refs();
+        let src = configure_band_source(&wb, &refs, var_meta.dtype, unscale, nodata, selection);
+
+        let band_stat = if var_meta.dtype.needs_f64() && !selection.is_temporal() {
+            let mut pixels = Vec::with_capacity(win_len);
+            for r in zone.r0..zone.r0 + zone.win_h {
+                for c in zone.c0..zone.c0 + zone.win_w {
+                    pixels.push(src.sample_f64_checked(c as i32, r as i32));
+                }
+            }
+            compute_weighted_f64_band_stats_with_geom(
+                &pixels,
                 &zone.cov,
                 zone.win_w,
                 zone.win_h,
                 &zone.area_model,
+                area_weighted,
+                zone.geom_kind,
+                None,
                 zone.total_poly_area_px,
-                &opts_eff,
-            ) && vals.len() == 1
-            {
-                if let Some(st) = stats {
-                    st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                var_name,
+                opts,
+            )
+        } else {
+            let mut pixels = Vec::with_capacity(win_len);
+            for r in zone.r0..zone.r0 + zone.win_h {
+                for c in zone.c0..zone.c0 + zone.win_w {
+                    pixels.push(src.sample_checked(c as i32, r as i32));
                 }
-                return Ok(json!({ "b1": vals.remove(0) }));
             }
-        }
-        compute_weighted_band_stats_with_geom(
-            &pixels,
-            &zone.cov,
-            zone.win_w,
-            zone.win_h,
-            &zone.area_model,
-            area_weighted,
-            zone.geom_kind,
-            None,
-            zone.total_poly_area_px,
-            var_name,
-            opts,
-        )
-    };
-    Ok(json!({ "b1": b1 }))
+            if zone.geom_kind == ZonalGeomKind::Polygon
+                && let Some(gpu) = gpu_backend
+            {
+                let mut opts_eff = opts.clone();
+                opts_eff.area_weighted = area_weighted;
+                opts_eff.hist_dtype = opts_eff.hist_dtype.or_else(|| {
+                    Some(if selection.is_temporal() {
+                        HistDtype::Float64
+                    } else {
+                        HistDtype::for_sample_type(
+                            var_meta.dtype,
+                            unscale && src.scale_offset().is_some(),
+                        )
+                    })
+                });
+                if let Some(mut vals) = try_gpu_weighted_polygon_bands(
+                    gpu,
+                    &[(var_name, &pixels)],
+                    &zone.cov,
+                    zone.win_w,
+                    zone.win_h,
+                    &zone.area_model,
+                    zone.total_poly_area_px,
+                    &opts_eff,
+                ) && vals.len() == 1
+                {
+                    if let Some(st) = stats {
+                        st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                    }
+                    vals.remove(0)
+                } else {
+                    compute_weighted_band_stats_with_geom(
+                        &pixels,
+                        &zone.cov,
+                        zone.win_w,
+                        zone.win_h,
+                        &zone.area_model,
+                        area_weighted,
+                        zone.geom_kind,
+                        None,
+                        zone.total_poly_area_px,
+                        var_name,
+                        opts,
+                    )
+                }
+            } else {
+                compute_weighted_band_stats_with_geom(
+                    &pixels,
+                    &zone.cov,
+                    zone.win_w,
+                    zone.win_h,
+                    &zone.area_model,
+                    area_weighted,
+                    zone.geom_kind,
+                    None,
+                    zone.total_poly_area_px,
+                    var_name,
+                    opts,
+                )
+            }
+        };
+        out.insert(label.clone(), band_stat);
+    }
+    Ok(Value::Object(out))
+}
+
+/// Compute exact analytical coverage-weighted zonal statistics JSON `{ "b1": ... }` for a Zarr
+/// selection over `mask`, dispatching through `cogzilla_tiler::gpu::try_gpu_weighted_polygon_bands`
+/// when a hardware GPU backend is available.
+pub async fn compute_zarr_mask_stats<Z: ZarrStore>(
+    params: &ZarrMaskStatsParams<'_, Z>,
+) -> Result<Value, ZarrError> {
+    let single = [("b1".to_string(), params.selection.clone())];
+    compute_zarr_mask_stats_bands(params, &single, None).await
 }
 
 /// Parameters for [`compute_zarr_mask_stats_for_asset`].

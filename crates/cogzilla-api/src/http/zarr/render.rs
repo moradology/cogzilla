@@ -6,17 +6,17 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::{ColormapName, OutputFormat, ResampleMode};
-use cogzilla_tiler::deps::proj::{CrsModel, TileCoord, normalize_geographic_lon};
+use cogzilla_tiler::deps::proj::{CrsModel, TileCoord};
 use cogzilla_tiler::deps::raster::ComplexMode;
 use cogzilla_tiler::zarr::{
-    ZarrAlg, ZarrBandSelection, ZarrRenderSpec, compute_contour_grid_dims,
-    eval_scalar_plane_expr_f64, parse_lon_lat_pair, resolve_zarr_bbox_request,
-    resolve_zarr_contours_bounds, validate_point_query_spec,
+    ZarrAlg, ZarrBandSelection, ZarrRenderSpec, compile_zarr_pointwise_expressions,
+    compute_contour_grid_dims, eval_scalar_plane_expr_f64, parse_lon_lat_pair,
+    resolve_zarr_bbox_request, resolve_zarr_contours_bounds,
 };
 #[cfg(test)]
 pub(super) use cogzilla_tiler::zarr::reproject_bbox_between_crs;
 use cogzilla_tiler::{
-    DatasetReader, PointOpts, RenderPath, RenderPlan, RenderStyle, TilerError, TilerOutputFormat,
+    DatasetReader, RenderPath, RenderPlan, RenderStyle, TilerError, TilerOutputFormat,
 };
 use cogzilla_tiler::deps::tms::GeoBox;
 use cogzilla_tiler::deps::zarr::ZarrError;
@@ -29,7 +29,7 @@ use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
 use super::metadata::require_tms;
 use super::query::{
     ZarrQuery, open_zarr_reader, open_zarr_reader_for_tile, parse_output_format,
-    zarr_contour_spec, zarr_render_spec_from_query,
+    resolve_zarr_band_selections, zarr_contour_spec, zarr_render_spec_from_query,
 };
 use crate::http::responses::json_full_ok as json_ok;
 use super::routes::{binary_ok_from_cached_tile, binary_ok_with_etag};
@@ -535,6 +535,7 @@ pub(super) async fn handle_tile(
 
     let tile_size = resolve_zarr_tile_size(q, tms_id, matrix.tile_width, scale_opt)?;
 
+    q.validate_single_band_bidx()?;
     let _spec = zarr_render_spec_from_query(q)?;
     let vector_fmt = ext_opt.and_then(cogzilla_tiler::vector::VectorTileFormat::from_ext);
     let raster_fmt = if vector_fmt.is_none() {
@@ -690,6 +691,7 @@ pub(super) async fn handle_get_contours(
     raw_query: &str,
     if_none_match: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
+    q.validate_single_band_bidx()?;
     let contour_spec = zarr_contour_spec(q)?;
     let reader = open_zarr_reader(engine, q, true, true).await?;
     let render_spec = zarr_render_spec_from_query(q)?;
@@ -788,41 +790,35 @@ pub(super) async fn handle_point(
     q: &ZarrQuery,
     coords: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    if q.common.expr_raw.is_some() {
-        validate_point_query_spec(&zarr_render_spec_from_query(q)?)?;
+    if let Some(ref alg) = q.common.algorithm {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!("algorithm '{alg}' is not supported on /zarr/point"),
+        });
+    }
+    if let Some(ref msg) = q.common.complex_mode_error {
+        return Err(ZarrError::InvalidSelection {
+            detail: msg.clone(),
+        });
+    }
+    if let Some(raw_expr) = q.common.expr_raw.as_deref() {
+        // Validate syntax and reject spatial operators before opening the store.
+        let _ = compile_zarr_pointwise_expressions(raw_expr, usize::MAX)?;
     }
     let (px, py) = parse_lon_lat_pair(coords, "/zarr/point/{lon},{lat}")?;
     let reader = open_zarr_reader(engine, q, true, false).await?;
-    let pt = if q.common.complex_mode.is_none() {
-        let (lon, lat) = if let Some(epsg) = q.coord_crs {
-            let src_crs = CrsModel::from_epsg(epsg).map_err(|e| ZarrError::UnsupportedCrs {
-                crs: format!("EPSG:{epsg}"),
-                detail: e.to_string(),
-            })?;
-            let (lon, lat) = src_crs.to_lonlat_deg(px, py);
-            let norm = normalize_geographic_lon(lon).ok_or_else(|| ZarrError::NotFound {
-                key: format!("longitude {px} out of range"),
-            })?;
-            (norm, lat)
-        } else {
-            (px, py)
-        };
-        let opts = PointOpts {
-            unscale: q.common.unscale,
-            nodata_override: q.common.nodata.map(|v| v as f32),
-            ..Default::default()
-        };
-        let mut pt = reader
-            .point(lon, lat, &opts)
-            .await
-            .map_err(tiler_err_to_zarr_err)?;
-        pt.coordinates = [px, py];
-        pt
-    } else {
-        reader
-            .point_zarr(px, py, q.coord_crs, q.common.unscale, q.common.nodata, q.common.complex_mode)
-            .await?
-    };
+    let bands = resolve_zarr_band_selections(&reader, q)?;
+    let pt = reader
+        .point_zarr_bands(
+            px,
+            py,
+            q.coord_crs,
+            q.common.unscale,
+            q.common.nodata,
+            q.common.complex_mode,
+            &bands,
+            q.common.expr_raw.as_deref(),
+        )
+        .await?;
     Ok(json_ok(&serde_json::json!(pt), "application/json"))
 }
 
@@ -842,6 +838,7 @@ async fn handle_rect_common(
     dims: Option<(u32, u32)>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let RectReqMeta { ext, raw_query, if_none_match, etag_prefix } = *meta;
+    q.validate_single_band_bidx()?;
     let _spec = zarr_render_spec_from_query(q)?;
     let (fmt, content_type) = parse_output_format(ext, q)?;
     let reader = open_zarr_reader(engine, q, true, false).await?;

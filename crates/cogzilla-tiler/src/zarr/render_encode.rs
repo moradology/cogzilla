@@ -702,13 +702,16 @@ pub fn encode_zarr_plane_with_halo_typed(
         return encode_rgba_for_format(&rgba, out_w, out_h, dst_bounds, dst_epsg, opts, fmt);
     }
 
-    let styled_tif = fmt == OutputFormat::RawF32
-        && (opts.rescale.is_some()
-            || opts.colormap_explicit
-            || spec.custom_cmap.is_some()
-            || spec.color_formula.is_some());
+    let is_styled = opts.rescale.is_some()
+        || opts.colormap_explicit
+        || spec.custom_cmap.is_some()
+        || spec.color_formula.is_some();
+    let styled_tif = fmt == OutputFormat::RawF32 && is_styled;
+    let styled_npy = fmt == OutputFormat::Npy && is_styled;
     match fmt {
-        OutputFormat::Npy => encode_zarr_npy(final_plane, out_w, out_h, opts.return_mask),
+        OutputFormat::Npy if !styled_npy => {
+            encode_zarr_npy(final_plane, out_w, out_h, opts.return_mask)
+        }
         OutputFormat::RawF32 if !styled_tif => {
             let raw = f32_plane_to_le_bytes(final_plane);
             let kind = resolve_zarr_tif_dtype(src_dtype, opts, Some(spec), is_temporal);
@@ -718,6 +721,7 @@ pub fn encode_zarr_plane_with_halo_typed(
             let mut rgba = vec![0u8; final_plane.len() * 4];
             let (rmin, rmax) = opts.rescale.unwrap_or(default_rescale);
             let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rmin, rmax);
+            let mut grey_npy = false;
             if let Some(ref custom) = spec.custom_cmap {
                 for (i, &val) in final_plane.iter().enumerate() {
                     if val.is_finite() {
@@ -733,6 +737,7 @@ pub fn encode_zarr_plane_with_halo_typed(
                 } else {
                     opts.colormap
                 };
+                grey_npy = cmap == ColormapName::Grayscale;
                 let lut = cmap.lut();
                 let cf_lut: Option<[u8; 256]> = spec.color_formula.as_ref().map(|cf| {
                     let mut t = [0u8; 256];
@@ -744,7 +749,7 @@ pub fn encode_zarr_plane_with_halo_typed(
                 });
                 for (i, &val) in final_plane.iter().enumerate() {
                     if val.is_finite() {
-                        let mut idx = ((val - rmin) * inv).clamp(0.0, 255.0) as usize;
+                        let mut idx = usize::from(crate::style::paint::rescale_byte(val, rmin, rmax));
                         if let Some(ref t) = cf_lut {
                             idx = t[idx] as usize;
                         }
@@ -752,6 +757,21 @@ pub fn encode_zarr_plane_with_halo_typed(
                         rgba[i * 4..i * 4 + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
                     }
                 }
+            }
+            if fmt == OutputFormat::Npy && grey_npy {
+                let out_planes = 1 + usize::from(opts.return_mask);
+                let hdr = encode_npy_header("|u1", &[out_planes, h, w]);
+                let mut out = Vec::with_capacity(hdr.len() + out_planes * w * h);
+                out.extend_from_slice(&hdr);
+                for px in rgba.chunks_exact(4) {
+                    out.push(if px[3] > 0 { px[0] } else { 0 });
+                }
+                if opts.return_mask {
+                    for px in rgba.chunks_exact(4) {
+                        out.push(if px[3] > 0 { 255 } else { 0 });
+                    }
+                }
+                return Bytes::from(out);
             }
             encode_rgba_for_format(&rgba, out_w, out_h, dst_bounds, dst_epsg, opts, fmt)
         }
