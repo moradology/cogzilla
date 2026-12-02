@@ -5,16 +5,30 @@ pub use cogzilla_tiler::stac::server_helpers::apply_point_filters;
 
 use super::parsing::{filter_tile_template_query, query_key};
 
-pub fn build_ogc_tileset_json(
-    host: &str,
-    forwarded_prefix: &str,
-    route_prefix: &str,
-    tms_def: &cogzilla_tiler::deps::tms::TmsDef,
-    raw_query: &str,
-    bounds: Option<[f64; 4]>,
-    minzoom: Option<u8>,
-    maxzoom: Option<u8>,
-) -> serde_json::Value {
+/// Parameters for [`build_ogc_tileset_json`].
+#[derive(Debug, Clone, Copy)]
+pub struct OgcTilesetParams<'a> {
+    pub host: &'a str,
+    pub forwarded_prefix: &'a str,
+    pub route_prefix: &'a str,
+    pub tms_def: &'a cogzilla_tiler::deps::tms::TmsDef,
+    pub raw_query: &'a str,
+    pub bounds: Option<[f64; 4]>,
+    pub minzoom: Option<u8>,
+    pub maxzoom: Option<u8>,
+}
+
+pub fn build_ogc_tileset_json(params: &OgcTilesetParams<'_>) -> serde_json::Value {
+    let OgcTilesetParams {
+        host,
+        forwarded_prefix,
+        route_prefix,
+        tms_def,
+        raw_query,
+        bounds,
+        minzoom,
+        maxzoom,
+    } = *params;
     let origin = super::normalize_http_origin_with_prefix(host, forwarded_prefix);
     let q_suffix = if raw_query.is_empty() {
         String::new()
@@ -101,16 +115,16 @@ pub fn build_ogc_tilesets_list(
     let tilesets: Vec<serde_json::Value> = cogzilla_tiler::deps::tms::ALL_TMS
         .iter()
         .map(|t| {
-            build_ogc_tileset_json(
+            build_ogc_tileset_json(&OgcTilesetParams {
                 host,
                 forwarded_prefix,
                 route_prefix,
-                t,
+                tms_def: t,
                 raw_query,
                 bounds,
-                None,
-                None,
-            )
+                minzoom: None,
+                maxzoom: None,
+            })
         })
         .collect();
     serde_json::json!({ "tilesets": tilesets })

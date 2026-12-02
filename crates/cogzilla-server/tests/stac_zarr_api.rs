@@ -7,7 +7,7 @@ use std::path::Path;
 
 use common::{
     TempDir, decode_npy_f32, get, get_json, get_ok_json, post_json, test_engine,
-    write_stripped_f32_geotiff, write_zarr_v3_array_raw, write_zarr_v3_coord_f64,
+    ZarrV3ArraySpec, write_stripped_f32_geotiff, write_zarr_v3_array_raw, write_zarr_v3_coord_f64,
     write_zarr_v3_group,
 };
 
@@ -17,7 +17,7 @@ use serde_json::json;
 fn write_v3_array_f32(dir: &Path, name: &str, shape: &[usize], dim_names: &[&str], values: &[f32], fill: &str) {
     assert_eq!(values.len(), shape.iter().product::<usize>());
     let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    write_zarr_v3_array_raw(dir, name, shape, "float32", dim_names, json!(fill), None, &raw);
+    write_zarr_v3_array_raw(dir, &ZarrV3ArraySpec { name, shape, dtype: "float32", dims: dim_names, fill: json!(fill), extra_attrs: None }, &raw);
 }
 
 /// Write a tiny root+group Zarr v3 store covering EPSG:4326 `[10.0..12.0, 20.0..22.0]`.
@@ -272,9 +272,9 @@ async fn stac_curvilinear_and_rectilinear_zarr_assets_end_to_end() {
     let lon_raw: Vec<u8> = lon2d.iter().flat_map(|v| v.to_le_bytes()).collect();
     let lat_raw: Vec<u8> = lat2d.iter().flat_map(|v| v.to_le_bytes()).collect();
     let chla_raw: Vec<u8> = chla.iter().flat_map(|v| v.to_le_bytes()).collect();
-    write_zarr_v3_array_raw(&zdir, "nav_lon", &[h, w], "float64", &["y", "x"], json!("NaN"), Some(json!({ "standard_name": "longitude" })), &lon_raw);
-    write_zarr_v3_array_raw(&zdir, "nav_lat", &[h, w], "float64", &["y", "x"], json!("NaN"), Some(json!({ "standard_name": "latitude" })), &lat_raw);
-    write_zarr_v3_array_raw(&zdir, "chla", &[h, w], "float32", &["y", "x"], json!("NaN"), Some(json!({ "coordinates": "nav_lat nav_lon" })), &chla_raw);
+    write_zarr_v3_array_raw(&zdir, &ZarrV3ArraySpec { name: "nav_lon", shape: &[h, w], dtype: "float64", dims: &["y", "x"], fill: json!("NaN"), extra_attrs: Some(json!({ "standard_name": "longitude" })) }, &lon_raw);
+    write_zarr_v3_array_raw(&zdir, &ZarrV3ArraySpec { name: "nav_lat", shape: &[h, w], dtype: "float64", dims: &["y", "x"], fill: json!("NaN"), extra_attrs: Some(json!({ "standard_name": "latitude" })) }, &lat_raw);
+    write_zarr_v3_array_raw(&zdir, &ZarrV3ArraySpec { name: "chla", shape: &[h, w], dtype: "float32", dims: &["y", "x"], fill: json!("NaN"), extra_attrs: Some(json!({ "coordinates": "nav_lat nav_lon" })) }, &chla_raw);
 
     let item_path = tmp.join("item.json");
     fs::write(&item_path, serde_json::to_vec(&json!({

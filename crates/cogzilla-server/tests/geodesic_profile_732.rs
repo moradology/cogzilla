@@ -9,7 +9,8 @@ mod common;
 use std::path::Path;
 
 use common::{
-    TempDir, get, get_ok_json, post_json, test_engine, write_stac_item_json, write_tiled_f32_cog,
+    Grid4326, TempDir, ZarrV3ArraySpec, get, get_ok_json, post_json, test_engine,
+    write_stac_item_json, write_tiled_f32_cog,
     write_zarr_v3_array_raw, write_zarr_v3_coord_f64, write_zarr_v3_group,
 };
 
@@ -30,8 +31,15 @@ fn write_multiscale_zarr_v3(dir: &Path, origin_lon: f64, origin_lat: f64, px_deg
         write_zarr_v3_group(&grp_dir, json!({}));
         let raw: Vec<u8> = (0..(dim * dim)).flat_map(|_| fill.to_le_bytes()).collect();
         write_zarr_v3_array_raw(
-            &grp_dir, "temp", &[dim as usize, dim as usize], "float32", &["y", "x"], json!("NaN"),
-            Some(json!({ "crs": "EPSG:4326", "transform": [scale, 0.0, origin_lon, 0.0, -scale, origin_lat] })),
+            &grp_dir,
+            &ZarrV3ArraySpec {
+                name: "temp",
+                shape: &[dim as usize, dim as usize],
+                dtype: "float32",
+                dims: &["y", "x"],
+                fill: json!("NaN"),
+                extra_attrs: Some(json!({ "crs": "EPSG:4326", "transform": [scale, 0.0, origin_lon, 0.0, -scale, origin_lat] })),
+            },
             &raw,
         );
         let xs: Vec<f64> = (0..dim).map(|i| origin_lon + (i as f64 + 0.5) * scale).collect();
@@ -47,14 +55,15 @@ async fn cog_profile_matches_geodesic_truth_bilinear_parity_and_semicolon_expr()
     let b4_path = tmp.join("synth_b4.tif");
     write_tiled_f32_cog(
         &b4_path,
-        256,
-        256,
-        64,
-        64,
-        -122.6,
-        37.9,
-        0.0003,
-        0.0003,
+        Grid4326 {
+            width: 256,
+            height: 256,
+            origin_lon: -122.6,
+            origin_lat: 37.9,
+            px_w: 0.0003,
+            px_h: 0.0003,
+        },
+        (64, 64),
         |x, y| 7000.0 + (x as f32) * 20.0 + (y as f32) * 15.0,
         None,
     );
@@ -113,7 +122,7 @@ async fn step_m_mode_native_antimeridian_and_overview_selection_work() {
 
     // 1. Gradient 64x64 EPSG:4326 COG + step_m + mode=native
     let grad_tif = tmp.join("grad.tif");
-    write_tiled_f32_cog(&grad_tif, 64, 64, 32, 32, -122.0, 47.0, 0.001, 0.001, |x, y| (x + y * 100) as f32, None);
+    write_tiled_f32_cog(&grad_tif, Grid4326 { width: 64, height: 64, origin_lon: -122.0, origin_lat: 47.0, px_w: 0.001, px_h: 0.001 }, (32, 32), |x, y| (x + y * 100) as f32, None);
     let grad_url = grad_tif.to_string_lossy().to_string();
 
     let (st_step, r_step) = post_json(
@@ -138,7 +147,7 @@ async fn step_m_mode_native_antimeridian_and_overview_selection_work() {
 
     // 2. Antimeridian-crossing COG (179.95 .. 180.05) + shortest-arc crossing LineString
     let anti_tif = tmp.join("anti.tif");
-    write_tiled_f32_cog(&anti_tif, 100, 64, 64, 64, 179.95, 10.05, 0.001, 0.001, |x, _| 500.0 + (x as f32), None);
+    write_tiled_f32_cog(&anti_tif, Grid4326 { width: 100, height: 64, origin_lon: 179.95, origin_lat: 10.05, px_w: 0.001, px_h: 0.001 }, (64, 64), |x, _| 500.0 + (x as f32), None);
     let anti_url = anti_tif.to_string_lossy().to_string();
     let (st_anti, r_anti) = post_json(
         &engine, &format!("/cog/profile?url={anti_url}&samples=17&resampling=nearest"),
@@ -154,7 +163,7 @@ async fn step_m_mode_native_antimeridian_and_overview_selection_work() {
 
     // 3. Overview IFD selection via ds_m (`IFD0 = 512x512 @ 100.0`, `IFD1 = 64x64 @ 200.0`)
     let ovr_tif = tmp.join("with_ovr.tif");
-    write_tiled_f32_cog(&ovr_tif, 512, 512, 128, 128, -122.5, 47.5, 0.001, 0.001, |_, _| 100.0, Some((64, 64, 200.0)));
+    write_tiled_f32_cog(&ovr_tif, Grid4326 { width: 512, height: 512, origin_lon: -122.5, origin_lat: 47.5, px_w: 0.001, px_h: 0.001 }, (128, 128), |_, _| 100.0, Some((64, 64, 200.0)));
     let ovr_url = ovr_tif.to_string_lossy().to_string();
     let cog = engine.store.open_uri(&ovr_url).await.unwrap();
     let crs = engine.get_or_build_crs(&cog).unwrap();
@@ -190,8 +199,8 @@ async fn stac_mosaicjson_zarr_multilinestring_404_and_405_contracts() {
 
     // 1. Self-contained MosaicJSON with two overlapping scenes
     let (tif_a, tif_b) = (tmp.join("a.tif"), tmp.join("b.tif"));
-    write_tiled_f32_cog(&tif_a, 64, 64, 32, 32, -122.5, 47.5, 0.005, 0.005, |_, _| 10.0, None);
-    write_tiled_f32_cog(&tif_b, 64, 64, 32, 32, -122.4, 47.5, 0.005, 0.005, |_, _| 30.0, None);
+    write_tiled_f32_cog(&tif_a, Grid4326 { width: 64, height: 64, origin_lon: -122.5, origin_lat: 47.5, px_w: 0.005, px_h: 0.005 }, (32, 32), |_, _| 10.0, None);
+    write_tiled_f32_cog(&tif_b, Grid4326 { width: 64, height: 64, origin_lon: -122.4, origin_lat: 47.5, px_w: 0.005, px_h: 0.005 }, (32, 32), |_, _| 30.0, None);
 
     let tx_min = ((-122.5_f64 + 180.0) / 360.0 * 256.0).floor() as u32;
     let tx_max = ((-122.08_f64 + 180.0) / 360.0 * 256.0).floor() as u32;
@@ -254,8 +263,9 @@ async fn stac_mosaicjson_zarr_multilinestring_404_and_405_contracts() {
 
     // 3. STAC MultiLineString with part_breaks + band expression + 404 OOB
     let (stac_green, stac_red) = (tmp.join("stac_green.tif"), tmp.join("stac_red.tif"));
-    write_tiled_f32_cog(&stac_green, 128, 128, 32, 32, -122.5, 47.5, 0.5 / 128.0, 0.5 / 128.0, |x, y| 12_000.0 + (x + y) as f32 * 10.0, None);
-    write_tiled_f32_cog(&stac_red, 128, 128, 32, 32, -122.5, 47.5, 0.5 / 128.0, 0.5 / 128.0, |x, y| 8_000.0 + (x + y) as f32 * 5.0, None);
+    let stac_grid = Grid4326 { width: 128, height: 128, origin_lon: -122.5, origin_lat: 47.5, px_w: 0.5 / 128.0, px_h: 0.5 / 128.0 };
+    write_tiled_f32_cog(&stac_green, stac_grid, (32, 32), |x, y| 12_000.0 + (x + y) as f32 * 10.0, None);
+    write_tiled_f32_cog(&stac_red, stac_grid, (32, 32), |x, y| 8_000.0 + (x + y) as f32 * 5.0, None);
     let stac_path = tmp.join("synth_stac.json");
     write_stac_item_json(&stac_path, "synth-732", [-122.5, 47.0, -122.0, 47.5], &[("green", &stac_green), ("red", &stac_red)]);
     let s_url = stac_path.to_string_lossy().to_string();

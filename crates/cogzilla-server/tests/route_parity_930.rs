@@ -10,7 +10,7 @@ use std::fs;
 use std::path::Path;
 
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
-use common::{TempDir, decode_png_rgba, get, test_engine, write_stripped_geotiff};
+use common::{StrippedGeoTiffSpec, TempDir, decode_png_rgba, get, test_engine, write_stripped_geotiff};
 use hyper::StatusCode;
 use serde_json::json;
 
@@ -26,18 +26,26 @@ fn png_ihdr(bytes: &[u8]) -> (u32, u32, u8, u8) {
     (w, h, bit_depth, color_type)
 }
 
-/// Write a multi-band uncompressed single-strip Classic GeoTIFF (uint8, EPSG:3857)
-/// with optional `ExtraSamples` tag (`extra_samples = Some(2)` for unassociated alpha).
-fn write_multiband_u8_geotiff(
-    path: &Path,
+struct MultibandGeoTiffSpec {
     width: u32,
     height: u32,
     bbox: [f64; 4],
     samples_per_pixel: u16,
     photometric: u16,
     extra_samples: Option<u16>,
-    pixels: &[u8],
-) {
+}
+
+/// Write a multi-band uncompressed single-strip Classic GeoTIFF (uint8, EPSG:3857)
+/// with optional `ExtraSamples` tag (`extra_samples = Some(2)` for unassociated alpha).
+fn write_multiband_u8_geotiff(path: &Path, spec: &MultibandGeoTiffSpec, pixels: &[u8]) {
+    let MultibandGeoTiffSpec {
+        width,
+        height,
+        bbox,
+        samples_per_pixel,
+        photometric,
+        extra_samples,
+    } = *spec;
     assert_eq!(pixels.len(), (width as usize) * (height as usize) * (samples_per_pixel as usize));
     let push_tag = |buf: &mut Vec<u8>, tag: u16, typ: u16, cnt: u32, val: u32| {
         buf.extend_from_slice(&tag.to_le_bytes());
@@ -177,7 +185,7 @@ async fn uint16_single_band_png_parity_across_routes() {
         }
     }
     let cog_path = dir.join("u16_single.tif");
-    write_stripped_geotiff(&cog_path, 16, 16, bbox, 3857, 16, 1, &pixels);
+    write_stripped_geotiff(&cog_path, &StrippedGeoTiffSpec { width: 16, height: 16, bbox, epsg: 3857, bits_per_sample: 16, sample_format: 1 }, &pixels);
     let mj_path = dir.join("u16_single.json");
     write_single_scene_mosaicjson(&mj_path, tile, &cog_path);
 
@@ -232,7 +240,18 @@ async fn rgba_alpha_zero_return_mask_false_parity_across_routes() {
         }
     }
     let cog_path = dir.join("rgba_alpha0.tif");
-    write_multiband_u8_geotiff(&cog_path, 16, 16, bbox, 4, 2, Some(2), &pixels);
+    write_multiband_u8_geotiff(
+        &cog_path,
+        &MultibandGeoTiffSpec {
+            width: 16,
+            height: 16,
+            bbox,
+            samples_per_pixel: 4,
+            photometric: 2,
+            extra_samples: Some(2),
+        },
+        &pixels,
+    );
     let mj_path = dir.join("rgba_alpha0.json");
     write_single_scene_mosaicjson(&mj_path, tile, &cog_path);
 
@@ -304,7 +323,18 @@ async fn opaque_rgb_omitted_extension_auto_jpeg_parity_across_routes() {
         }
     }
     let cog_path = dir.join("opaque_rgb.tif");
-    write_multiband_u8_geotiff(&cog_path, 16, 16, bbox, 3, 2, None, &pixels);
+    write_multiband_u8_geotiff(
+        &cog_path,
+        &MultibandGeoTiffSpec {
+            width: 16,
+            height: 16,
+            bbox,
+            samples_per_pixel: 3,
+            photometric: 2,
+            extra_samples: None,
+        },
+        &pixels,
+    );
     let mj_path = dir.join("opaque_rgb.json");
     write_single_scene_mosaicjson(&mj_path, tile, &cog_path);
 
@@ -348,12 +378,23 @@ async fn multi_cog_first_grey_alpha_keeps_second_cog() {
         ga_pixels.extend_from_slice(&[42, 255]);
     }
     let cog1 = dir.join("grey_alpha.tif");
-    write_multiband_u8_geotiff(&cog1, 16, 16, bbox, 2, 1, Some(2), &ga_pixels);
+    write_multiband_u8_geotiff(
+        &cog1,
+        &MultibandGeoTiffSpec {
+            width: 16,
+            height: 16,
+            bbox,
+            samples_per_pixel: 2,
+            photometric: 1,
+            extra_samples: Some(2),
+        },
+        &ga_pixels,
+    );
 
     // Second COG: single-band grey (samples_per_pixel = 1), value = 99.
     let g_pixels = vec![99u8; 16 * 16];
     let cog2 = dir.join("second.tif");
-    write_stripped_geotiff(&cog2, 16, 16, bbox, 3857, 8, 1, &g_pixels);
+    write_stripped_geotiff(&cog2, &StrippedGeoTiffSpec { width: 16, height: 16, bbox, epsg: 3857, bits_per_sample: 8, sample_format: 1 }, &g_pixels);
 
     let engine = test_engine();
     let uri = format!(

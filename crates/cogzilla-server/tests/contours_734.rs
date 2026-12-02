@@ -8,7 +8,7 @@
 mod common;
 
 use common::{
-    TempDir, get, send, test_engine, write_f32_cog_4326, write_stac_item_json,
+    Grid4326, TempDir, get, send, test_engine, write_f32_cog_4326, write_stac_item_json,
     write_zarr_v3_f32_4326,
 };
 
@@ -24,7 +24,7 @@ async fn analytical_gaussian_cog_contours_close_topologically_and_avoid_half_px_
     // 128x128 analytical Gaussian hill centered strictly at (0.0, 0.0) over [-1..1, -1..1]
     let hill_fn = |lon: f64, lat: f64| -> f32 { (100.0 * (-4.0 * (lon * lon + lat * lat)).exp()) as f32 };
     let hill_tif = tmp.join("gaussian_hill.tif");
-    write_f32_cog_4326(&hill_tif, 128, 128, -1.0, 1.0, 2.0 / 128.0, 2.0 / 128.0, hill_fn);
+    write_f32_cog_4326(&hill_tif, Grid4326 { width: 128, height: 128, origin_lon: -1.0, origin_lat: 1.0, px_w: 2.0 / 128.0, px_h: 2.0 / 128.0 }, hill_fn);
     let url = hill_tif.to_string_lossy().to_string();
 
     // Query with optional bbox omitted (full extent) + explicit 128x128 bilinear grid
@@ -105,7 +105,7 @@ async fn adjacent_geojson_tiles_across_cog_and_zarr_share_exact_boundary_coordin
     let orig_lat = lat_max + 0.1;
 
     let slope_tif = tmp.join("slope.tif");
-    write_f32_cog_4326(&slope_tif, 128, 128, orig_lon, orig_lat, span_lon / 128.0, span_lat / 128.0, slope_fn);
+    write_f32_cog_4326(&slope_tif, Grid4326 { width: 128, height: 128, origin_lon: orig_lon, origin_lat: orig_lat, px_w: span_lon / 128.0, px_h: span_lat / 128.0 }, slope_fn);
     let cog_url = slope_tif.to_string_lossy().to_string();
 
     // 1. .geojson tile WITHOUT algorithm=contours MUST return 400!
@@ -150,7 +150,7 @@ async fn adjacent_geojson_tiles_across_cog_and_zarr_share_exact_boundary_coordin
     // 3. Zarr contours + adjacent .geojson tiles parity + 400 without algorithm=contours!
     let zarr_dir = tmp.join("slope_zarr");
     let (zw, zh) = (span_lon / 64.0, span_lat / 64.0);
-    write_zarr_v3_f32_4326(&zarr_dir, "elev", 64, 64, 64, 64, orig_lon, orig_lat, zw, zh, |gx, gy| {
+    write_zarr_v3_f32_4326(&zarr_dir, "elev", Grid4326 { width: 64, height: 64, origin_lon: orig_lon, origin_lat: orig_lat, px_w: zw, px_h: zh }, (64, 64), |gx, gy| {
         slope_fn(orig_lon + (gx as f64 + 0.5) * zw, orig_lat - (gy as f64 + 0.5) * zh)
     });
     let z_url = zarr_dir.to_string_lossy().to_string();
@@ -178,10 +178,11 @@ async fn adjacent_geojson_tiles_across_cog_and_zarr_share_exact_boundary_coordin
 
     // 4. STAC contours with band-math expression + 405 Allow: GET, HEAD on POST /*/contours
     let (stac_green, stac_red) = (tmp.join("stac_green.tif"), tmp.join("stac_red.tif"));
-    write_f32_cog_4326(&stac_green, 64, 64, orig_lon, orig_lat, span_lon / 64.0, span_lat / 64.0, |lon, lat| {
+    let stac_grid = Grid4326 { width: 64, height: 64, origin_lon: orig_lon, origin_lat: orig_lat, px_w: span_lon / 64.0, px_h: span_lat / 64.0 };
+    write_f32_cog_4326(&stac_green, stac_grid, |lon, lat| {
         (10_000.0 + 3_000.0 * ((lon - orig_lon) / span_lon) + 1_500.0 * ((orig_lat - lat) / span_lat)) as f32
     });
-    write_f32_cog_4326(&stac_red, 64, 64, orig_lon, orig_lat, span_lon / 64.0, span_lat / 64.0, |_, _| 10_000.0);
+    write_f32_cog_4326(&stac_red, stac_grid, |_, _| 10_000.0);
     let stac_path = tmp.join("synth_stac.json");
     write_stac_item_json(
         &stac_path,

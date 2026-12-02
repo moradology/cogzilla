@@ -266,16 +266,27 @@ fn make_mixed_request(tile: TileCoord, seed: u64, ndvi_prog: &ExprProgram) -> Ti
     }
 }
 
+#[derive(Clone, Copy)]
+struct TileSoakConfig {
+    concurrency: usize,
+    duration: Duration,
+    max_jitter_ms: u64,
+    rgb_only: bool,
+}
+
 async fn run_tile_soak(
     engine: Arc<TileEngine>,
     cog: Arc<cogzilla_io::OpenedCog>,
     pool: Arc<Vec<TileCoord>>,
     ndvi_prog: ExprProgram,
-    concurrency: usize,
-    duration: Duration,
-    max_jitter_ms: u64,
-    rgb_only: bool,
+    cfg: TileSoakConfig,
 ) -> LatencyStats {
+    let TileSoakConfig {
+        concurrency,
+        duration,
+        max_jitter_ms,
+        rgb_only,
+    } = cfg;
     let deadline = Instant::now() + duration;
     let start = Instant::now();
     let mut handles = Vec::with_capacity(concurrency);
@@ -552,15 +563,18 @@ async fn main() {
     );
 
     // Warm up block cache + GPU slabs on both engines
+    let warmup_cfg = TileSoakConfig {
+        concurrency: 8,
+        duration: Duration::from_secs(1),
+        max_jitter_ms: 0,
+        rgb_only: false,
+    };
     let _ = run_tile_soak(
         Arc::clone(&cpu_engine),
         Arc::clone(&cpu_cog),
         Arc::clone(&pool),
         ndvi_prog.clone(),
-        8,
-        Duration::from_secs(1),
-        0,
-        false,
+        warmup_cfg,
     )
     .await;
     let _ = run_tile_soak(
@@ -568,10 +582,7 @@ async fn main() {
         Arc::clone(&gpu_cog),
         Arc::clone(&pool),
         ndvi_prog.clone(),
-        8,
-        Duration::from_secs(1),
-        0,
-        false,
+        warmup_cfg,
     )
     .await;
 
@@ -583,15 +594,18 @@ async fn main() {
     println!("| :--- | :--- | :--- | ---: |");
 
     // Scenario 1: 16 clients staggered pan & zoom (0-6 ms jitter), 8s
+    let s1_cfg = TileSoakConfig {
+        concurrency: 16,
+        duration: Duration::from_secs(8),
+        max_jitter_ms: 6,
+        rgb_only: false,
+    };
     let cpu_s1 = run_tile_soak(
         Arc::clone(&cpu_engine),
         Arc::clone(&cpu_cog),
         Arc::clone(&pool),
         ndvi_prog.clone(),
-        16,
-        Duration::from_secs(8),
-        6,
-        false,
+        s1_cfg,
     )
     .await;
     let gpu_s1 = run_tile_soak(
@@ -599,24 +613,24 @@ async fn main() {
         Arc::clone(&gpu_cog),
         Arc::clone(&pool),
         ndvi_prog.clone(),
-        16,
-        Duration::from_secs(8),
-        6,
-        false,
+        s1_cfg,
     )
     .await;
     print_row("Pan & Zoom (16 clients, 0–6ms jitter, mixed)", &cpu_s1, &gpu_s1);
 
     // Scenario 2: 32 clients flood (0 ms think time), 8s
+    let s2_cfg = TileSoakConfig {
+        concurrency: 32,
+        duration: Duration::from_secs(8),
+        max_jitter_ms: 0,
+        rgb_only: false,
+    };
     let cpu_s2 = run_tile_soak(
         Arc::clone(&cpu_engine),
         Arc::clone(&cpu_cog),
         Arc::clone(&pool),
         ndvi_prog.clone(),
-        32,
-        Duration::from_secs(8),
-        0,
-        false,
+        s2_cfg,
     )
     .await;
     let gpu_s2 = run_tile_soak(
@@ -624,10 +638,7 @@ async fn main() {
         Arc::clone(&gpu_cog),
         Arc::clone(&pool),
         ndvi_prog.clone(),
-        32,
-        Duration::from_secs(8),
-        0,
-        false,
+        s2_cfg,
     )
     .await;
     print_row("Mixed Tile Flood (32 clients, 0ms think)", &cpu_s2, &gpu_s2);
@@ -660,15 +671,18 @@ async fn main() {
     println!("| Concurrency | CPU-Only | GPU Continuous Batching | Throughput Speedup |");
     println!("| :--- | :--- | :--- | ---: |");
     for &conc in &[1usize, 4, 16, 32] {
+        let sweep_cfg = TileSoakConfig {
+            concurrency: conc,
+            duration: Duration::from_secs(4),
+            max_jitter_ms: 0,
+            rgb_only: true,
+        };
         let cpu_c = run_tile_soak(
             Arc::clone(&cpu_engine),
             Arc::clone(&cpu_cog),
             Arc::clone(&pool),
             ndvi_prog.clone(),
-            conc,
-            Duration::from_secs(4),
-            0,
-            true,
+            sweep_cfg,
         )
         .await;
         let gpu_c = run_tile_soak(
@@ -676,10 +690,7 @@ async fn main() {
             Arc::clone(&gpu_cog),
             Arc::clone(&pool),
             ndvi_prog.clone(),
-            conc,
-            Duration::from_secs(4),
-            0,
-            true,
+            sweep_cfg,
         )
         .await;
         print_row(&format!("{conc} client(s)"), &cpu_c, &gpu_c);

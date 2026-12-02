@@ -69,19 +69,25 @@ fn parse_f32_npy(npy: &[u8], w: usize, h: usize) -> (Vec<f32>, Vec<f32>) {
     (vals, mask)
 }
 
-/// Verify that every valid pixel in `(vals, mask)` matches the analytic `3 * lon + 100 * lat`
-/// value within `tol` (accounting for the equivalent `±180°` longitude representation right on
-/// the antimeridian).
-fn assert_matches_analytic(
-    label: &str,
-    dst_crs: &CrsModel,
+struct AnalyticGrid<'a> {
+    dst_crs: &'a CrsModel,
     bbox: [f64; 4],
     w: usize,
     h: usize,
-    vals: &[f32],
-    mask: &[f32],
     tol: f64,
-) {
+}
+
+/// Verify that every valid pixel in `(vals, mask)` matches the analytic `3 * lon + 100 * lat`
+/// value within `tol` (accounting for the equivalent `±180°` longitude representation right on
+/// the antimeridian).
+fn assert_matches_analytic(label: &str, grid: &AnalyticGrid<'_>, vals: &[f32], mask: &[f32]) {
+    let AnalyticGrid {
+        dst_crs,
+        bbox,
+        w,
+        h,
+        tol,
+    } = *grid;
     let dlx = (bbox[2] - bbox[0]) / (w as f64);
     let dly = (bbox[3] - bbox[1]) / (h as f64);
     let mut valid_count = 0usize;
@@ -162,13 +168,15 @@ async fn polar_tiles_and_crops_have_no_antimeridian_seam_strip() {
             let (vals, mask) = parse_f32_npy(&resp.body, 256, 256);
             assert_matches_analytic(
                 &format!("{tms_id}/{z}/{x}/{y} ({resampling})"),
-                &dst_crs,
-                bbox,
-                256,
-                256,
+                &AnalyticGrid {
+                    dst_crs: &dst_crs,
+                    bbox,
+                    w: 256,
+                    h: 256,
+                    tol,
+                },
                 &vals,
                 &mask,
-                tol,
             );
         }
     }
@@ -196,13 +204,15 @@ async fn polar_tiles_and_crops_have_no_antimeridian_seam_strip() {
             let (vals, mask) = parse_f32_npy(&resp.body, 256, 256);
             assert_matches_analytic(
                 &format!("{crs_str} bbox ({resampling})"),
-                &dst_crs,
-                bbox,
-                256,
-                256,
+                &AnalyticGrid {
+                    dst_crs: &dst_crs,
+                    bbox,
+                    w: 256,
+                    h: 256,
+                    tol,
+                },
                 &vals,
                 &mask,
-                tol,
             );
         }
     }

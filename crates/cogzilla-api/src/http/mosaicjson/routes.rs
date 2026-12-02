@@ -16,7 +16,7 @@ use crate::http::format::{data_band_count, geotiff_render_format, wants_u16_png}
 use crate::http::geo::{bbox_to_wgs84, coord_to_lonlat};
 use crate::http::mosaic_composite::{MosaicCompositeTarget, render_mosaic_scenes_bbox_composite};
 use crate::http::mosaic_render::{prepare_mosaic_pq, render_mosaic_tile_styled, validate_mosaic_tile_params};
-use crate::http::ogc::{TileRequestParams, apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_tile_request, strip_null_object_fields};
+use crate::http::ogc::{OgcTilesetParams, TileRequestParams, apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_tile_request, strip_null_object_fields};
 use crate::http::parsing::{apply_info_bounds_crs, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_y_scale_ext, resolve_input_bbox, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{ensure_sources_fresh_for_cache, open_first_mosaic_cog, plain_resp, read_limited_body, web_mercator_buffered_3857_bbox};
@@ -408,7 +408,22 @@ pub(super) async fn handle_mosaic_get(
                 }
                 None => (None, pq.minzoom, pq.maxzoom),
             };
-            Ok((Bytes::from(build_ogc_tileset_json(host, forwarded_prefix, &prefix, tms_def, raw_query, bounds, minz, maxz).to_string()), "application/json"))
+            Ok((
+                Bytes::from(
+                    build_ogc_tileset_json(&OgcTilesetParams {
+                        host,
+                        forwarded_prefix,
+                        route_prefix: &prefix,
+                        tms_def,
+                        raw_query,
+                        bounds,
+                        minzoom: minz,
+                        maxzoom: maxz,
+                    })
+                    .to_string(),
+                ),
+                "application/json",
+            ))
         }
         ["point", coord] => {
             let mosaic = endpoint.resolve(engine).await?;

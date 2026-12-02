@@ -10,7 +10,7 @@ use crate::http::band_request::{algorithm_over_expression, aspect_preserving_dim
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, wants_f32_geotiff, wants_u16_png, wrap_geotiff_fmt};
 use crate::http::geo::{bbox_to_wgs84, cog_standard_epsg, native_bbox_dims_in_crs, normalize_render_bbox, parse_coord_crs_with_epsg, reproject_wgs84_bounds, wgs84_bboxes_intersect};
 use crate::http::mosaic_render::{MAX_MEDIAN_BUFFER_BYTES, paint_selected};
-use crate::http::ogc::{TileRequestParams, build_ogc_tileset_json, build_stac_render_entry, build_tile_request, build_tile_request_for_tms};
+use crate::http::ogc::{OgcTilesetParams, TileRequestParams, build_ogc_tileset_json, build_stac_render_entry, build_tile_request, build_tile_request_for_tms};
 use crate::http::parsing::{apply_tilejson_overrides, parse_ext_format, parse_pixel_selection, parse_y_scale_ext, reads_whole_numbers, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range, validate_query};
 use crate::http::query::{RescaleSpec, parse_query};
 use crate::http::request_helpers::{MAX_POST_BODY_BYTES, check_feature_collection_len, read_limited_body_with_timeout};
@@ -572,7 +572,17 @@ fn geospatial_bounds_reproject_and_user_defined_crs_parity() {
     }
 
     let tms = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad").unwrap();
-    let ts_str = build_ogc_tileset_json("https://api.example.com/prod", "/prod", "cog", tms, "url=a.tif", Some([-122.5, 37.5, -122.0, 38.0]), Some(0), Some(12)).to_string();
+    let ts_str = build_ogc_tileset_json(&OgcTilesetParams {
+        host: "https://api.example.com/prod",
+        forwarded_prefix: "/prod",
+        route_prefix: "cog",
+        tms_def: tms,
+        raw_query: "url=a.tif",
+        bounds: Some([-122.5, 37.5, -122.0, 38.0]),
+        minzoom: Some(0),
+        maxzoom: Some(12),
+    })
+    .to_string();
     assert!(!ts_str.contains("/prod/prod") && ts_str.contains("https://api.example.com/prod/cog/"));
 }
 
@@ -601,7 +611,16 @@ async fn sweep22_body_limits_timeout_and_feature_collection_cap() {
 #[test]
 fn ogc_tileset_filters_template_query_and_skips_negative_cdb_matrices_and_stac_renders_encodes() {
     let cdb = cogzilla_tiler::deps::tms::lookup_tms("CDB1GlobalGrid").unwrap();
-    let ts = build_ogc_tileset_json("example.com", "", "cog", cdb, "url=a.tif&minzoom=0&maxzoom=2&crs=EPSG:4326&bidx=1", Some([-10.0, -10.0, 10.0, 10.0]), Some(0), Some(2));
+    let ts = build_ogc_tileset_json(&OgcTilesetParams {
+        host: "example.com",
+        forwarded_prefix: "",
+        route_prefix: "cog",
+        tms_def: cdb,
+        raw_query: "url=a.tif&minzoom=0&maxzoom=2&crs=EPSG:4326&bidx=1",
+        bounds: Some([-10.0, -10.0, 10.0, 10.0]),
+        minzoom: Some(0),
+        maxzoom: Some(2),
+    });
     assert!(ts["tileMatrixSetLimits"].as_array().unwrap().iter().all(|l| !l["tileMatrix"].as_str().unwrap().starts_with('-')));
     let item_href = ts["links"].as_array().unwrap().iter().find(|l| l["rel"] == "item").unwrap()["href"].as_str().unwrap();
     assert!(item_href.contains("url=a.tif") && item_href.contains("bidx=1") && !item_href.contains("minzoom=") && !item_href.contains("maxzoom=") && !item_href.contains("crs="));

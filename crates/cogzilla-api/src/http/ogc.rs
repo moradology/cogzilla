@@ -23,7 +23,7 @@ use crate::api::ogc as core_ogc;
 
 pub(super) use cogzilla_tiler::output::select::reads_type;
 pub(super) use core_ogc::{
-    build_ogc_tileset_json, build_ogc_tilesets_list, build_stac_render_entry,
+    OgcTilesetParams, build_ogc_tileset_json, build_ogc_tilesets_list, build_stac_render_entry,
     percent_encode_component, strip_null_object_fields, utc_now_rfc3339,
 };
 

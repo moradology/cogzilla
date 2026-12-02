@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 use cogzilla_api::TileEngine;
 use cogzilla_io::CogStore;
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
-use common::{TempDir, decode_png_rgba, get, write_stripped_geotiff};
+use common::{StrippedGeoTiffSpec, TempDir, decode_png_rgba, get, write_stripped_geotiff};
 use hyper::StatusCode;
 
 /// Write a 2x1 tiled (2 tiles across, 1 down) uncompressed uint8 EPSG:3857 GeoTIFF where
@@ -113,7 +113,7 @@ async fn registered_dataset_truncate_in_place_returns_error_and_server_keeps_run
     let other_path = dir.join("other.tif");
     let v1 = write_two_tile_geotiff_u8(&reg_path, 64, bbox, 42);
     assert!(v1.len() > 8192);
-    write_stripped_geotiff(&other_path, 16, 16, bbox, 3857, 8, 1, &vec![99u8; 16 * 16]);
+    write_stripped_geotiff(&other_path, &StrippedGeoTiffSpec { width: 16, height: 16, bbox, epsg: 3857, bits_per_sample: 8, sample_format: 1 }, &vec![99u8; 16 * 16]);
 
     let engine = engine_with_tile_cache();
     engine.store.register_local("d", &reg_path).unwrap();

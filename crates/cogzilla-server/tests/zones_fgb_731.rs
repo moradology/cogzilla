@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use common::{
     GeoTiffBuilder, TempDir, get_json, get_ok_json, post_json, send, spawn_range_server,
-    test_engine, write_stac_item_json, write_tiled_f32_cog, write_zarr_v3_f32_4326,
+    Grid4326, test_engine, write_stac_item_json, write_tiled_f32_cog, write_zarr_v3_f32_4326,
 };
 use cogzilla_zonal::zones::{ColumnType, ZoneValue, test_fgb_builder::build_polygon_fgb};
 use cogzilla_server::http::{handle_request, serve_listener_with_shutdown};
@@ -30,14 +30,15 @@ async fn fgb_rtree_prunes_10k_zones_matches_post_stats_and_streams_ndjson() {
     let b4_path = tmp.join("synth_b4.tif");
     write_tiled_f32_cog(
         &b4_path,
-        128,
-        128,
-        32,
-        32,
-        -122.8,
-        37.9,
-        0.4 / 128.0,
-        0.4 / 128.0,
+        Grid4326 {
+            width: 128,
+            height: 128,
+            origin_lon: -122.8,
+            origin_lat: 37.9,
+            px_w: 0.4 / 128.0,
+            px_h: 0.4 / 128.0,
+        },
+        (32, 32),
         |x, y| 7000.0 + (x as f32) * 30.0 + (y as f32) * 20.0,
         None,
     );
@@ -206,7 +207,7 @@ async fn fgb_projected_crs_zarr_and_max_features_cap() {
     let engine = test_engine();
 
     let zarr_dir = tmp.join("synth_zarr");
-    write_zarr_v3_f32_4326(&zarr_dir, "temp", 64, 64, 32, 32, -122.5, 38.0, 0.01, 0.01, |x, y| 200.0 + (x + y) as f32);
+    write_zarr_v3_f32_4326(&zarr_dir, "temp", Grid4326 { width: 64, height: 64, origin_lon: -122.5, origin_lat: 38.0, px_w: 0.01, px_h: 0.01 }, (32, 32), |x, y| 200.0 + (x + y) as f32);
     let zurl = zarr_dir.to_string_lossy().to_string();
     let bjson = get_ok_json(&engine, &format!("/zarr/bounds?url={zurl}")).await;
     let b = bjson["bounds"].as_array().unwrap();
@@ -244,7 +245,7 @@ async fn fgb_projected_crs_zarr_and_max_features_cap() {
 
     // Matching features > default COGZILLA_MAX_STATISTICS_FEATURES (10,000) -> 400 Bad Request
     let b4_path = tmp.join("synth_b4_cap.tif");
-    write_tiled_f32_cog(&b4_path, 64, 64, 32, 32, -122.5, 38.0, 0.005, 0.005, |x, y| 100.0 + (x + y) as f32, None);
+    write_tiled_f32_cog(&b4_path, Grid4326 { width: 64, height: 64, origin_lon: -122.5, origin_lat: 38.0, px_w: 0.005, px_h: 0.005 }, (32, 32), |x, y| 100.0 + (x + y) as f32, None);
     let b4 = b4_path.to_string_lossy().to_string();
     let bjson = get_ok_json(&engine, &format!("/cog/bounds?url={b4}")).await;
     let b = bjson["bounds"].as_array().unwrap();

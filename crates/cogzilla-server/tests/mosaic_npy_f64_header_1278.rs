@@ -140,16 +140,24 @@ fn mask_sample_state(descr: &str, chunk: &[u8]) -> Option<bool> {
     }
 }
 
-fn verify_npy_tile(
-    label: &str,
-    bytes: &[u8],
-    expected_descr: &str,
-    expected_data_bands: usize,
-    expected_dim: usize,
-    expected_masked_px: usize,
-    expected_b1_valid: f64,
-    expected_b2_valid: Option<f64>,
-) {
+struct ExpectedNpyTile<'a> {
+    descr: &'a str,
+    data_bands: usize,
+    dim: usize,
+    masked_px: usize,
+    b1_valid: f64,
+    b2_valid: Option<f64>,
+}
+
+fn verify_npy_tile(label: &str, bytes: &[u8], expected: &ExpectedNpyTile<'_>) {
+    let ExpectedNpyTile {
+        descr: expected_descr,
+        data_bands: expected_data_bands,
+        dim: expected_dim,
+        masked_px: expected_masked_px,
+        b1_valid: expected_b1_valid,
+        b2_valid: expected_b2_valid,
+    } = *expected;
     let npy = parse_npy(bytes);
     assert_eq!(npy.descr, expected_descr, "{label}: dtype mismatch");
     assert_eq!(
@@ -194,8 +202,7 @@ fn verify_npy_tile(
     }
 }
 
-fn write_2band_wide_cog(
-    path: &Path,
+struct WideCogSpec {
     tile: TileCoord,
     dim: u32,
     sample: GeoTiffSample,
@@ -203,7 +210,18 @@ fn write_2band_wide_cog(
     b1_valid: f64,
     b2_valid: f64,
     masked_rows: u32,
-) {
+}
+
+fn write_2band_wide_cog(path: &Path, cog: &WideCogSpec) {
+    let WideCogSpec {
+        tile,
+        dim,
+        sample,
+        nodata_val,
+        b1_valid,
+        b2_valid,
+        masked_rows,
+    } = *cog;
     let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
     let spec = GeoTiffSpec {
         width: dim,
@@ -263,13 +281,15 @@ async fn mosaic_npy_with_nodata_preserves_header_bands_and_f64_precision_for_wid
         let cog_path = dir.join(format!("{label}.tif"));
         write_2band_wide_cog(
             &cog_path,
-            tile,
-            dim,
-            sample,
-            nodata_val,
-            b1_valid,
-            b2_valid,
-            masked_rows,
+            &WideCogSpec {
+                tile,
+                dim,
+                sample,
+                nodata_val,
+                b1_valid,
+                b2_valid,
+                masked_rows,
+            },
         );
 
         let mj_doc = single_scene_mosaicjson_doc(tile, &cog_path);
@@ -297,16 +317,15 @@ async fn mosaic_npy_with_nodata_preserves_header_bands_and_f64_precision_for_wid
         )
         .await;
         assert_eq!(r_cog_1b.status, StatusCode::OK, "{label} /cog 1b");
-        verify_npy_tile(
-            &format!("{label} /cog 1b"),
-            &r_cog_1b.body,
+        let expected_1b = ExpectedNpyTile {
             descr,
-            1,
-            256,
-            masked_px_1x,
+            data_bands: 1,
+            dim: 256,
+            masked_px: masked_px_1x,
             b1_valid,
-            None,
-        );
+            b2_valid: None,
+        };
+        verify_npy_tile(&format!("{label} /cog 1b"), &r_cog_1b.body, &expected_1b);
 
         for (route_name, uri) in [
             (
@@ -338,16 +357,7 @@ async fn mosaic_npy_with_nodata_preserves_header_bands_and_f64_precision_for_wid
                 "{label} {route_name}: {}",
                 String::from_utf8_lossy(&r.body)
             );
-            verify_npy_tile(
-                &format!("{label} {route_name}"),
-                &r.body,
-                descr,
-                1,
-                256,
-                masked_px_1x,
-                b1_valid,
-                None,
-            );
+            verify_npy_tile(&format!("{label} {route_name}"), &r.body, &expected_1b);
             assert_eq!(
                 r.body, r_cog_1b.body,
                 "{label} {route_name} must be byte-identical to /cog"
@@ -364,16 +374,15 @@ async fn mosaic_npy_with_nodata_preserves_header_bands_and_f64_precision_for_wid
         )
         .await;
         assert_eq!(r_cog_2b.status, StatusCode::OK, "{label} /cog 2b");
-        verify_npy_tile(
-            &format!("{label} /cog 2b"),
-            &r_cog_2b.body,
+        let expected_2b = ExpectedNpyTile {
             descr,
-            2,
-            256,
-            masked_px_1x,
+            data_bands: 2,
+            dim: 256,
+            masked_px: masked_px_1x,
             b1_valid,
-            Some(b2_valid),
-        );
+            b2_valid: Some(b2_valid),
+        };
+        verify_npy_tile(&format!("{label} /cog 2b"), &r_cog_2b.body, &expected_2b);
 
         for (route_name, uri) in [
             (
@@ -398,16 +407,7 @@ async fn mosaic_npy_with_nodata_preserves_header_bands_and_f64_precision_for_wid
                 "{label} {route_name}: {}",
                 String::from_utf8_lossy(&r.body)
             );
-            verify_npy_tile(
-                &format!("{label} {route_name}"),
-                &r.body,
-                descr,
-                2,
-                256,
-                masked_px_1x,
-                b1_valid,
-                Some(b2_valid),
-            );
+            verify_npy_tile(&format!("{label} {route_name}"), &r.body, &expected_2b);
             assert_eq!(
                 r.body, r_cog_2b.body,
                 "{label} {route_name} must be byte-identical to /cog"
@@ -415,6 +415,14 @@ async fn mosaic_npy_with_nodata_preserves_header_bands_and_f64_precision_for_wid
         }
 
         // 3. `@2x` (`512x512`) with `bidx=1&bidx=2&nodata=` across /mosaicjson and /mosaic/{name}
+        let expected_2b_2x = ExpectedNpyTile {
+            descr,
+            data_bands: 2,
+            dim: 512,
+            masked_px: masked_px_2x,
+            b1_valid,
+            b2_valid: Some(b2_valid),
+        };
         for (route_name, uri) in [
             (
                 "mosaicjson 2b @2x",
@@ -438,16 +446,7 @@ async fn mosaic_npy_with_nodata_preserves_header_bands_and_f64_precision_for_wid
                 "{label} {route_name}: {}",
                 String::from_utf8_lossy(&r.body)
             );
-            verify_npy_tile(
-                &format!("{label} {route_name}"),
-                &r.body,
-                descr,
-                2,
-                512,
-                masked_px_2x,
-                b1_valid,
-                Some(b2_valid),
-            );
+            verify_npy_tile(&format!("{label} {route_name}"), &r.body, &expected_2b_2x);
         }
     }
 }

@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{TempDir, get, get_hdrs, test_engine, write_f32_cog_4326, write_zarr_v3_f32_4326};
+use common::{Grid4326, TempDir, get, get_hdrs, test_engine, write_f32_cog_4326, write_zarr_v3_f32_4326};
 
 use cogzilla_proj::{TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
 use cogzilla_kernel::vector::mvt::{shoelace_2x_f64, shoelace_2x_i64};
@@ -184,11 +184,11 @@ async fn mvt_contours_isobands_and_polygonize_across_cog_stac_and_zarr() {
     let (px_w, px_h) = (span_lon / 128.0, span_lat / 128.0);
 
     let hill_tif = tmp.join("hill.tif");
-    write_f32_cog_4326(&hill_tif, 128, 128, orig_lon, orig_lat, px_w, px_h, hill_fn);
+    write_f32_cog_4326(&hill_tif, Grid4326 { width: 128, height: 128, origin_lon: orig_lon, origin_lat: orig_lat, px_w, px_h }, hill_fn);
     let cog_url = hill_tif.to_string_lossy().to_string();
 
     let zarr_dir = tmp.join("hill.zarr");
-    write_zarr_v3_f32_4326(&zarr_dir, "elev", 128, 128, 128, 128, orig_lon, orig_lat, px_w, px_h, |gx, gy| {
+    write_zarr_v3_f32_4326(&zarr_dir, "elev", Grid4326 { width: 128, height: 128, origin_lon: orig_lon, origin_lat: orig_lat, px_w, px_h }, (128, 128), |gx, gy| {
         hill_fn(orig_lon + (gx as f64 + 0.5) * px_w, orig_lat - (gy as f64 + 0.5) * px_h)
     });
     let zarr_url = zarr_dir.to_string_lossy().to_string();
@@ -333,7 +333,7 @@ async fn mvt_contours_isobands_and_polygonize_across_cog_stac_and_zarr() {
             1.0
         }
     };
-    write_f32_cog_4326(&cat_tif, 128, 128, orig_lon, orig_lat, px_w, px_h, cat_fn);
+    write_f32_cog_4326(&cat_tif, Grid4326 { width: 128, height: 128, origin_lon: orig_lon, origin_lat: orig_lat, px_w, px_h }, cat_fn);
     let cat_url = cat_tif.to_string_lossy().to_string();
 
     let r_pg = get(&engine, &format!("/cog/contours?url={cat_url}&algorithm=polygonize&width=128&height=128")).await;

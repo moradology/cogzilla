@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cogzilla_server::{TileEngine, serve_listener};
-use common::{GeoTiffBuilder, write_f32_projected_geotiff as write_synthetic_f32_projected_geotiff};
+use common::{GeoTiffBuilder, ProjectedGrid, write_f32_projected_geotiff as write_synthetic_f32_projected_geotiff};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -1125,7 +1125,7 @@ async fn sweep11_l1_l2_and_sweep12_m1_self_contained() {
     let (w, h) = (64u32, 64u32);
     let grad: Vec<f32> = (0..h).flat_map(|y| (0..w).map(move |x| ((y * 7 + x * 3) % 97) as f32 / 100.0 + (x as f32) * 0.01)).collect();
     let grad_path = tmp.path("grad_64_utm10n.tif");
-    write_synthetic_f32_projected_geotiff(&grad_path, w, h, 32610, 500_000.0, 4_200_000.0, 30.0, &grad);
+    write_synthetic_f32_projected_geotiff(&grad_path, &ProjectedGrid { width: w, height: h, epsg: 32610, origin_x: 500_000.0, origin_y: 4_200_000.0, pixel_size: 30.0 }, &grad);
 
     let mut cat = vec![0.0f32; (w * h) as usize];
     for by in 0..16u32 {
@@ -1140,16 +1140,16 @@ async fn sweep11_l1_l2_and_sweep12_m1_self_contained() {
         }
     }
     let cat_path = tmp.path("cat_64_utm10n.tif");
-    write_synthetic_f32_projected_geotiff(&cat_path, w, h, 32610, 500_000.0, 4_200_000.0, 30.0, &cat);
+    write_synthetic_f32_projected_geotiff(&cat_path, &ProjectedGrid { width: w, height: h, epsg: 32610, origin_x: 500_000.0, origin_y: 4_200_000.0, pixel_size: 30.0 }, &cat);
 
     let unsup_path = tmp.path("robinson_54030.tif");
-    write_synthetic_f32_projected_geotiff(&unsup_path, 16, 16, 54030, 0.0, 100_000.0, 1000.0, &vec![42.0; 256]);
+    write_synthetic_f32_projected_geotiff(&unsup_path, &ProjectedGrid { width: 16, height: 16, epsg: 54030, origin_x: 0.0, origin_y: 100_000.0, pixel_size: 1000.0 }, &vec![42.0; 256]);
     let ease6933_path = tmp.path("ease_6933.tif");
-    write_synthetic_f32_projected_geotiff(&ease6933_path, 32, 32, 6933, -1_000_000.0, 4_000_000.0, 25_000.0, &(0..1024).map(|i| (i % 50) as f32 + 10.0).collect::<Vec<_>>());
+    write_synthetic_f32_projected_geotiff(&ease6933_path, &ProjectedGrid { width: 32, height: 32, epsg: 6933, origin_x: -1_000_000.0, origin_y: 4_000_000.0, pixel_size: 25_000.0 }, &(0..1024).map(|i| (i % 50) as f32 + 10.0).collect::<Vec<_>>());
     let ease3410_path = tmp.path("ease_3410.tif");
-    write_synthetic_f32_projected_geotiff(&ease3410_path, 32, 32, 3410, -1_000_000.0, 4_000_000.0, 25_000.0, &vec![7.0; 1024]);
+    write_synthetic_f32_projected_geotiff(&ease3410_path, &ProjectedGrid { width: 32, height: 32, epsg: 3410, origin_x: -1_000_000.0, origin_y: 4_000_000.0, pixel_size: 25_000.0 }, &vec![7.0; 1024]);
     let ee8857_path = tmp.path("equal_earth_8857.tif");
-    write_synthetic_f32_projected_geotiff(&ee8857_path, 32, 32, 8857, -1_000_000.0, 4_000_000.0, 25_000.0, &vec![13.0; 1024]);
+    write_synthetic_f32_projected_geotiff(&ee8857_path, &ProjectedGrid { width: 32, height: 32, epsg: 8857, origin_x: -1_000_000.0, origin_y: 4_000_000.0, pixel_size: 25_000.0 }, &vec![13.0; 1024]);
 
     let srv = TestServer::start().await;
     let (grad_url, cat_url, unsup_url) = (grad_path.to_string_lossy(), cat_path.to_string_lossy(), unsup_path.to_string_lossy());
@@ -1224,9 +1224,9 @@ async fn sweep11_l1_l2_and_sweep12_m1_self_contained() {
 async fn uniform_semantic_http_statuses_across_all_tms() {
     let tmp = TempDir::new("statuses");
     let utm_path = tmp.path("small_utm10n.tif");
-    write_synthetic_f32_projected_geotiff(&utm_path, 32, 32, 32610, 500_000.0, 4_200_000.0, 30.0, &vec![123.0; 1024]);
+    write_synthetic_f32_projected_geotiff(&utm_path, &ProjectedGrid { width: 32, height: 32, epsg: 32610, origin_x: 500_000.0, origin_y: 4_200_000.0, pixel_size: 30.0 }, &vec![123.0; 1024]);
     let nodata_path = tmp.path("all_nodata_utm10n.tif");
-    write_synthetic_f32_projected_geotiff(&nodata_path, 32, 32, 32610, 500_000.0, 4_200_000.0, 30.0, &vec![f32::NAN; 1024]);
+    write_synthetic_f32_projected_geotiff(&nodata_path, &ProjectedGrid { width: 32, height: 32, epsg: 32610, origin_x: 500_000.0, origin_y: 4_200_000.0, pixel_size: 30.0 }, &vec![f32::NAN; 1024]);
 
     let utm_url = utm_path.to_string_lossy().to_string();
     let nodata_url = nodata_path.to_string_lossy().to_string();
@@ -1262,9 +1262,9 @@ async fn s1_cylindrical_equal_area_exact_in_worldcrs84_and_worldmercator() {
     let (w, h) = (512u32, 256u32);
     let ramp: Vec<f32> = (0..(w * h)).map(|i| i as f32).collect();
     let g6933 = tmp.path("g6933_ramp.tif");
-    write_synthetic_f32_projected_geotiff(&g6933, w, h, 6933, -17_367_520.0, 7_314_540.0, 34_735_040.0 / w as f64, &ramp);
+    write_synthetic_f32_projected_geotiff(&g6933, &ProjectedGrid { width: w, height: h, epsg: 6933, origin_x: -17_367_520.0, origin_y: 7_314_540.0, pixel_size: 34_735_040.0 / w as f64 }, &ramp);
     let g3410 = tmp.path("g3410_ramp.tif");
-    write_synthetic_f32_projected_geotiff(&g3410, w, h, 3410, -17_334_200.0, 7_344_784.0, 34_668_400.0 / w as f64, &ramp);
+    write_synthetic_f32_projected_geotiff(&g3410, &ProjectedGrid { width: w, height: h, epsg: 3410, origin_x: -17_334_200.0, origin_y: 7_344_784.0, pixel_size: 34_668_400.0 / w as f64 }, &ramp);
 
     let srv = TestServer::with_cache(32 * 1024 * 1024).await;
     for (epsg, path, ox, oy, px_sz) in [
@@ -1315,12 +1315,12 @@ async fn sweep15_t1_t2_t3_t4_self_contained() {
         }
     }
     let utm_path = tmp.path("t1_t2_t3_utm.tif");
-    write_synthetic_f32_projected_geotiff(&utm_path, w, h, 32610, ox, oy, px, &data);
+    write_synthetic_f32_projected_geotiff(&utm_path, &ProjectedGrid { width: w, height: h, epsg: 32610, origin_x: ox, origin_y: oy, pixel_size: px }, &data);
 
     let mut merc_cat = vec![1.0f32; 256];
     merc_cat[128..].fill(2.0);
     let merc_path = tmp.path("t4_merc_cat.tif");
-    write_synthetic_f32_projected_geotiff(&merc_path, 16, 16, 3857, 0.0, 6_446_275.841_017_158, 180_000.0, &merc_cat);
+    write_synthetic_f32_projected_geotiff(&merc_path, &ProjectedGrid { width: 16, height: 16, epsg: 3857, origin_x: 0.0, origin_y: 6_446_275.841_017_158, pixel_size: 180_000.0 }, &merc_cat);
 
     let srv = TestServer::with_cache(32 * 1024 * 1024).await;
     let (utm_url, merc_url) = (utm_path.to_string_lossy(), merc_path.to_string_lossy());
@@ -1360,8 +1360,9 @@ async fn sweep16_u1_stac_post_expr_and_u2a_gcp_message() {
     let tmp = TempDir::new("sweep16");
     let (w, h, ox, oy, px) = (64u32, 64u32, 500_000.0_f64, 4_200_000.0_f64, 30.0_f64);
     let (red_path, green_path) = (tmp.path("red.tif"), tmp.path("green.tif"));
-    write_synthetic_f32_projected_geotiff(&red_path, w, h, 32610, ox, oy, px, &vec![30.0; 4096]);
-    write_synthetic_f32_projected_geotiff(&green_path, w, h, 32610, ox, oy, px, &vec![10.0; 4096]);
+    let rg_grid = ProjectedGrid { width: w, height: h, epsg: 32610, origin_x: ox, origin_y: oy, pixel_size: px };
+    write_synthetic_f32_projected_geotiff(&red_path, &rg_grid, &vec![30.0; 4096]);
+    write_synthetic_f32_projected_geotiff(&green_path, &rg_grid, &vec![10.0; 4096]);
 
     let stac_path = tmp.write_json("item.json", &json!({"type":"Feature","stac_version":"1.0.0","id":"u1-test","bbox":[-123.0,37.9,-122.9,38.0],"geometry":null,"properties":{},"assets":{"red":stac_asset(&red_path),"green":stac_asset(&green_path)}}));
     let gcp_path = tmp.path("gcp_only.tif");
@@ -1687,7 +1688,7 @@ async fn sweep18_w1_source_freshness_and_w2_referenced_asset_errors() {
 async fn sweep23_cc1_null_geometry_and_indexed_fc_errors() {
     let tmp = TempDir::new("sweep23_cc1");
     let cog_path = tmp.path("scene.tif");
-    write_synthetic_f32_projected_geotiff(&cog_path, 64, 64, 32610, 500_000.0, 4_200_000.0, 30.0, &vec![42.0; 64 * 64]);
+    write_synthetic_f32_projected_geotiff(&cog_path, &ProjectedGrid { width: 64, height: 64, epsg: 32610, origin_x: 500_000.0, origin_y: 4_200_000.0, pixel_size: 30.0 }, &vec![42.0; 64 * 64]);
     let cog_url = cog_path.to_string_lossy().to_string();
     let stac_url = tmp.write_json("item.json", &stac_item("cc1-item", [-123.5, 37.5, -122.5, 38.5], json!({"data": stac_asset(&cog_path)}))).to_string_lossy().to_string();
     let mj_url = tmp.write_json("mosaic.json", &json!({"mosaicjson":"0.0.3","minzoom":8,"maxzoom":12,"quadkey_zoom":8,"bounds":[-124.0,37.0,-122.0,39.0],"tiles":{"02301020":[cog_url]}})).to_string_lossy().to_string();
@@ -1735,8 +1736,9 @@ async fn audit53_color_formula_with_custom_colormap_and_where_nan_zonal() {
     let tmp = TempDir::new("audit53");
     let b1: Vec<f32> = (0..64 * 64).map(|i| 10.0 + (i % 64) as f32).collect();
     let (a_path, b_path) = (tmp.path("a.tif"), tmp.path("b.tif"));
-    write_synthetic_f32_projected_geotiff(&a_path, 64, 64, 32610, 500_000.0, 4_200_640.0, 10.0, &b1);
-    write_synthetic_f32_projected_geotiff(&b_path, 64, 64, 32610, 500_000.0, 4_200_640.0, 10.0, &vec![f32::NAN; 64 * 64]);
+    let ab_grid = ProjectedGrid { width: 64, height: 64, epsg: 32610, origin_x: 500_000.0, origin_y: 4_200_640.0, pixel_size: 10.0 };
+    write_synthetic_f32_projected_geotiff(&a_path, &ab_grid, &b1);
+    write_synthetic_f32_projected_geotiff(&b_path, &ab_grid, &vec![f32::NAN; 64 * 64]);
     let stac_path = tmp.write_json("item.json", &json!({"type":"Feature","stac_version":"1.0.0","id":"audit53","geometry":null,"bbox":[-123.0,37.9,-122.9,38.0],"properties":{},"assets":{"a":{"href":a_path.to_string_lossy()},"b":{"href":b_path.to_string_lossy()}}}));
 
     let srv = TestServer::with_cache(16 * 1024 * 1024).await;
@@ -1761,7 +1763,7 @@ async fn audit55_admin_clear_cache_and_mosaic_tile_cache_freshness() {
     let (w, h, tile_span) = (64u32, 64u32, 20_037_508.342789244 / 2.0);
     let px = tile_span / w as f64;
     let tif_path = tmp.path("fresh_mosaic.tif");
-    write_synthetic_f32_projected_geotiff(&tif_path, w, h, 3857, -tile_span, tile_span, px, &vec![10.0; (w * h) as usize]);
+    write_synthetic_f32_projected_geotiff(&tif_path, &ProjectedGrid { width: w, height: h, epsg: 3857, origin_x: -tile_span, origin_y: tile_span, pixel_size: px }, &vec![10.0; (w * h) as usize]);
 
     let engine = Arc::new(TileEngine::with_store_and_tile_cache(Arc::new(cogzilla_io::CogStore::new(16 * 1024 * 1024)), 16 * 1024 * 1024));
     let srv = TestServer::with_engine(engine.clone()).await;
@@ -1769,7 +1771,7 @@ async fn audit55_admin_clear_cache_and_mosaic_tile_cache_freshness() {
 
     let b1 = srv.get_bytes(&format!("/mosaic/tiles/2/1/1.png?url={tif_url}&rescale=0,100")).await;
     let tmp_swap = tmp.path("fresh_mosaic_v2.tif");
-    write_synthetic_f32_projected_geotiff(&tmp_swap, w, h, 3857, -tile_span, tile_span, px, &vec![90.0; (w * h) as usize]);
+    write_synthetic_f32_projected_geotiff(&tmp_swap, &ProjectedGrid { width: w, height: h, epsg: 3857, origin_x: -tile_span, origin_y: tile_span, pixel_size: px }, &vec![90.0; (w * h) as usize]);
     std::fs::rename(&tmp_swap, &tif_path).unwrap();
     let b2 = srv.get_bytes(&format!("/mosaic/tiles/2/1/1.png?url={tif_url}&rescale=0,100")).await;
     assert_ne!(b1, b2, "warm tile_cache on /mosaic/tiles must invalidate when backing file is replaced");
@@ -1784,9 +1786,9 @@ async fn sweep26_dd1_antimeridian_bbox_and_dd2_partial_polygon_valid_percent() {
     let tmp = TempDir::new("sweep26");
     let am_px: Vec<f32> = (0..512u32).flat_map(|_| (1..=1024u32).map(|c| c as f32)).collect();
     let am_path = tmp.path("am32701.tif");
-    write_synthetic_f32_projected_geotiff(&am_path, 1024, 512, 32701, 70_000.0, 8_230_000.0, 500.0, &am_px);
+    write_synthetic_f32_projected_geotiff(&am_path, &ProjectedGrid { width: 1024, height: 512, epsg: 32701, origin_x: 70_000.0, origin_y: 8_230_000.0, pixel_size: 500.0 }, &am_px);
     let z_path = tmp.path("dd2_utm10n.tif");
-    write_synthetic_f32_projected_geotiff(&z_path, 64, 64, 32610, 500_000.0, 4_200_640.0, 10.0, &vec![42.0; 64 * 64]);
+    write_synthetic_f32_projected_geotiff(&z_path, &ProjectedGrid { width: 64, height: 64, epsg: 32610, origin_x: 500_000.0, origin_y: 4_200_640.0, pixel_size: 10.0 }, &vec![42.0; 64 * 64]);
 
     let srv = TestServer::with_cache(16 * 1024 * 1024).await;
     let (am_url, z_url) = (am_path.to_string_lossy(), z_path.to_string_lossy());
@@ -1950,7 +1952,7 @@ async fn sweep31_gg1_mosaic_and_stac_exact_zonal_statistics() {
     let tmp = TempDir::new("sweep31_gg1");
     let utm_path = tmp.path("utm10n.tif");
     let utm_px: Vec<f32> = (0..64).flat_map(|r| (0..64).map(move |c| ((r * 3 + c * 5) % 17 + 1) as f32)).collect();
-    write_synthetic_f32_projected_geotiff(&utm_path, 64, 64, 32610, 500_000.0, 4_200_640.0, 10.0, &utm_px);
+    write_synthetic_f32_projected_geotiff(&utm_path, &ProjectedGrid { width: 64, height: 64, epsg: 32610, origin_x: 500_000.0, origin_y: 4_200_640.0, pixel_size: 10.0 }, &utm_px);
     let one_mj = tmp.write_json("one.json", &json!({"mosaicjson":"0.0.3","minzoom":0,"maxzoom":14,"quadkey_zoom":0,"bounds":[-124.0,37.0,-122.0,39.0],"center":[-123.0,38.0,10],"tiles":{"":[utm_path.to_str().unwrap()]}}));
 
     let g_bounds = [-122.6953125, 37.71859032558816, -122.34375, 37.996162679728116];
@@ -3587,7 +3589,7 @@ async fn cog_tiles_bbox_point_support_omerc_and_krovak_5514() {
         let crs = cogzilla_proj::CrsModel::from_epsg(epsg).unwrap();
         let (cx, cy) = crs.from_lonlat_deg(lon, lat);
         let p = tmp.path(name);
-        write_synthetic_f32_projected_geotiff(&p, w, h, epsg, cx - 32.0 * 500.0, cy + 32.0 * 500.0, 500.0, &data);
+        write_synthetic_f32_projected_geotiff(&p, &ProjectedGrid { width: w, height: h, epsg, origin_x: cx - 32.0 * 500.0, origin_y: cy + 32.0 * 500.0, pixel_size: 500.0 }, &data);
         p
     };
     let p_26931 = make_proj(26931, "alaska_26931.tif", -134.42, 58.30);

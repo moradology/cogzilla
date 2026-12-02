@@ -7,7 +7,8 @@ mod common;
 
 use cogzilla_catalog::geoparquet::test_fixtures::build_custom_stac_geoparquet;
 use common::{
-    GeoTiffBuilder, MockHttpRangeServer, TempDir, post_json, test_engine, write_zarr_v3_f32_4326,
+    GeoTiffBuilder, Grid4326, MockHttpRangeServer, TempDir, post_json, test_engine,
+    write_zarr_v3_f32_4326,
 };
 use hyper::StatusCode;
 use serde_json::{Value, json};
@@ -133,14 +134,15 @@ async fn statistics_oob_polygon_returns_empty_stats_across_all_route_families() 
     write_zarr_v3_f32_4326(
         &zarr_dir,
         "temp",
-        64,
-        64,
-        32,
-        32,
-        0.0,
-        1.0,
-        1.0 / 64.0,
-        1.0 / 64.0,
+        Grid4326 {
+            width: 64,
+            height: 64,
+            origin_lon: 0.0,
+            origin_lat: 1.0,
+            px_w: 1.0 / 64.0,
+            px_h: 1.0 / 64.0,
+        },
+        (32, 32),
         |gx, gy| 10.0 + gx as f32 + gy as f32,
     );
     let zarr_url = zarr_dir.to_string_lossy().to_string();

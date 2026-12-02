@@ -6,7 +6,7 @@ use std::fs;
 
 use common::{
     TempDir, decode_npy_f32, get, get_ok_json, post_json, post_json_raw, test_engine,
-    write_f32_projected_geotiff as write_f32_projected_cog,
+    ProjectedGrid, write_f32_projected_geotiff as write_f32_projected_cog,
 };
 
 use cogzilla_proj::CrsModel;
@@ -43,10 +43,12 @@ async fn multi_item_stac_cross_utm_dnbr_and_sar_log_ratio_all_routes() {
     // Post-fire: NBR = (0.3 - 0.5) / (0.3 + 0.5) = -0.25
     // dNBR = pre_NBR - post_NBR = 0.75
     // SAR VV ratio in linear space (post_nir=0.3, pre_nir=0.6) -> 10*log10(0.3/0.6) = -3.0103 dB
-    write_f32_projected_cog(&pre_nir_path, 64, 64, 32610, ox10, oy10, 80.0, &vec![0.6f32; px_count]);
-    write_f32_projected_cog(&pre_swir_path, 64, 64, 32610, ox10, oy10, 80.0, &vec![0.2f32; px_count]);
-    write_f32_projected_cog(&post_nir_path, 64, 64, 32611, ox11, oy11, 90.0, &vec![0.3f32; px_count]);
-    write_f32_projected_cog(&post_swir_path, 64, 64, 32611, ox11, oy11, 90.0, &vec![0.5f32; px_count]);
+    let g10 = ProjectedGrid { width: 64, height: 64, epsg: 32610, origin_x: ox10, origin_y: oy10, pixel_size: 80.0 };
+    let g11 = ProjectedGrid { width: 64, height: 64, epsg: 32611, origin_x: ox11, origin_y: oy11, pixel_size: 90.0 };
+    write_f32_projected_cog(&pre_nir_path, &g10, &vec![0.6f32; px_count]);
+    write_f32_projected_cog(&pre_swir_path, &g10, &vec![0.2f32; px_count]);
+    write_f32_projected_cog(&post_nir_path, &g11, &vec![0.3f32; px_count]);
+    write_f32_projected_cog(&post_swir_path, &g11, &vec![0.5f32; px_count]);
 
     // Derive exact WGS84 bboxes matching each COG so bounds/tiles tests are consistent
     let wgs10 = utm10.wgs84_bounds(
@@ -226,11 +228,13 @@ async fn mosaic_dual_window_stac_catalog_and_validation() {
     let t2_low = p.join("t2_low.tif");
     let t2_high = p.join("t2_high.tif");
 
-    write_f32_projected_cog(&t1_low, 64, 64, 32610, ox, oy, 150.0, &vec![0.2f32; n_px]);
-    write_f32_projected_cog(&t1_high, 64, 64, 32610, ox, oy, 150.0, &vec![0.6f32; n_px]);
-    write_f32_projected_cog(&t1_only, 64, 64, 32610, ox_t1_only, oy_t1_only, 150.0, &vec![0.5f32; n_px]);
-    write_f32_projected_cog(&t2_low, 64, 64, 32610, ox, oy, 150.0, &vec![0.8f32; n_px]);
-    write_f32_projected_cog(&t2_high, 64, 64, 32610, ox, oy, 150.0, &vec![1.0f32; n_px]);
+    let g_main = ProjectedGrid { width: 64, height: 64, epsg: 32610, origin_x: ox, origin_y: oy, pixel_size: 150.0 };
+    let g_t1_only = ProjectedGrid { width: 64, height: 64, epsg: 32610, origin_x: ox_t1_only, origin_y: oy_t1_only, pixel_size: 150.0 };
+    write_f32_projected_cog(&t1_low, &g_main, &vec![0.2f32; n_px]);
+    write_f32_projected_cog(&t1_high, &g_main, &vec![0.6f32; n_px]);
+    write_f32_projected_cog(&t1_only, &g_t1_only, &vec![0.5f32; n_px]);
+    write_f32_projected_cog(&t2_low, &g_main, &vec![0.8f32; n_px]);
+    write_f32_projected_cog(&t2_high, &g_main, &vec![1.0f32; n_px]);
 
     let wgs_main = utm.wgs84_bounds(
         &cogzilla_raster::Affine2D { a: 150.0, b: 0.0, c: ox, d: 0.0, e: -150.0, f: oy },

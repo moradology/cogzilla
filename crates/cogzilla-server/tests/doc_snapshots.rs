@@ -16,7 +16,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_server::TileEngine;
 use common::{
-    GeoTiffBuilder, TempDir, fixture_str, get_hdrs, test_engine, write_zarr_v3_array_raw,
+    GeoTiffBuilder, TempDir, ZarrV3ArraySpec, fixture_str, get_hdrs, test_engine,
+    write_zarr_v3_array_raw,
     write_zarr_v3_coord_f64, write_zarr_v3_group,
 };
 use hyper::StatusCode;
@@ -231,12 +232,14 @@ fn stac_fixture() -> (TempDir, String) {
         .collect();
     write_zarr_v3_array_raw(
         &zarr,
-        "temp",
-        &[8, 8],
-        "float32",
-        &["lat", "lon"],
-        json!("NaN"),
-        None,
+        &ZarrV3ArraySpec {
+            name: "temp",
+            shape: &[8, 8],
+            dtype: "float32",
+            dims: &["lat", "lon"],
+            fill: json!("NaN"),
+            extra_attrs: None,
+        },
         &raw,
     );
 
@@ -498,12 +501,14 @@ fn zarr_twin_fixture() -> (TempDir, String) {
     write_zarr_v3_coord_f64(&path, "y", "y", &ys, Some("m"));
     write_zarr_v3_array_raw(
         &path,
-        "data",
-        &[h, w],
-        "float32",
-        &["y", "x"],
-        json!("NaN"),
-        Some(json!({"grid_mapping": "spatial_ref"})),
+        &ZarrV3ArraySpec {
+            name: "data",
+            shape: &[h, w],
+            dtype: "float32",
+            dims: &["y", "x"],
+            fill: json!("NaN"),
+            extra_attrs: Some(json!({"grid_mapping": "spatial_ref"})),
+        },
         &raw,
     );
     (temp, path.to_string_lossy().into_owned())

@@ -297,18 +297,26 @@ pub fn write_zarr_v3_coord_f64(dir: &Path, name: &str, axis: &str, values: &[f64
     fs::write(ax_dir.join("c/0"), raw).unwrap();
 }
 
+/// Parameters for [`write_zarr_v3_array_raw`].
+pub struct ZarrV3ArraySpec<'a> {
+    pub name: &'a str,
+    pub shape: &'a [usize],
+    pub dtype: &'a str,
+    pub dims: &'a [&'a str],
+    pub fill: Value,
+    pub extra_attrs: Option<Value>,
+}
+
 /// Write a single-chunk Zarr v3 array (`c/0/.../0`) from raw little-endian bytes.
-#[allow(clippy::too_many_arguments)]
-pub fn write_zarr_v3_array_raw(
-    dir: &Path,
-    name: &str,
-    shape: &[usize],
-    dtype: &str,
-    dims: &[&str],
-    fill: Value,
-    extra_attrs: Option<Value>,
-    raw: &[u8],
-) {
+pub fn write_zarr_v3_array_raw(dir: &Path, spec: &ZarrV3ArraySpec<'_>, raw: &[u8]) {
+    let ZarrV3ArraySpec {
+        name,
+        shape,
+        dtype,
+        dims,
+        ref fill,
+        ref extra_attrs,
+    } = *spec;
     let var_dir = dir.join(name);
     let zeros: Vec<&str> = vec!["0"; shape.len()];
     let chunk_path = var_dir.join(format!("c/{}", zeros.join("/")));
@@ -317,7 +325,7 @@ pub fn write_zarr_v3_array_raw(
     if let Some(Value::Object(map)) = extra_attrs {
         let obj = attrs.as_object_mut().unwrap();
         for (k, v) in map {
-            obj.insert(k, v);
+            obj.insert(k.clone(), v.clone());
         }
     }
     let meta = json!({
@@ -337,20 +345,22 @@ pub fn write_zarr_v3_array_raw(
 }
 
 /// Write a 2D chunked Float32 EPSG:4326 Zarr v3 store with 1D `x`/`y` coordinates.
-#[allow(clippy::too_many_arguments)]
 pub fn write_zarr_v3_f32_4326(
     dir: &Path,
     var: &str,
-    width: u32,
-    height: u32,
-    chunk_w: u32,
-    chunk_h: u32,
-    origin_lon: f64,
-    origin_lat: f64,
-    px_w: f64,
-    px_h: f64,
+    grid: Grid4326,
+    chunk_size: (u32, u32),
     val_at: impl Fn(u32, u32) -> f32,
 ) {
+    let Grid4326 {
+        width,
+        height,
+        origin_lon,
+        origin_lat,
+        px_w,
+        px_h,
+    } = grid;
+    let (chunk_w, chunk_h) = chunk_size;
     write_zarr_v3_group(dir, json!({}));
     let arr_dir = dir.join(var);
     fs::create_dir_all(&arr_dir).unwrap();

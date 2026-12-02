@@ -9,7 +9,7 @@ use std::fs;
 use cogzilla_proj::CrsModel;
 use cogzilla_tiler::pgstac_ops::point_expression;
 use common::{
-    TempDir, decode_npy_f32, get, get_ok_json, test_engine,
+    ProjectedGrid, TempDir, decode_npy_f32, get, get_ok_json, test_engine,
     write_f32_projected_geotiff as write_f32_projected_cog,
 };
 use hyper::StatusCode;
@@ -33,16 +33,12 @@ async fn bitemporal_mosaic_point_and_tile_logical_not_over_predicates() {
     let t2_path = p.join("t2.tif");
     let t1_only_path = p.join("t1_only.tif");
 
-    write_f32_projected_cog(&t1_path, 64, 64, 32610, ox, oy, 150.0, &vec![5.0f32; n_px]);
-    write_f32_projected_cog(&t2_path, 64, 64, 32610, ox, oy, 150.0, &vec![2.0f32; n_px]);
+    let grid_main = ProjectedGrid { width: 64, height: 64, epsg: 32610, origin_x: ox, origin_y: oy, pixel_size: 150.0 };
+    write_f32_projected_cog(&t1_path, &grid_main, &vec![5.0f32; n_px]);
+    write_f32_projected_cog(&t2_path, &grid_main, &vec![2.0f32; n_px]);
     write_f32_projected_cog(
         &t1_only_path,
-        64,
-        64,
-        32610,
-        ox_t1_only,
-        oy_t1_only,
-        150.0,
+        &ProjectedGrid { width: 64, height: 64, epsg: 32610, origin_x: ox_t1_only, origin_y: oy_t1_only, pixel_size: 150.0 },
         &vec![5.0f32; n_px],
     );
 
