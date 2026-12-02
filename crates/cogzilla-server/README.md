@@ -1,0 +1,79 @@
+# cogzilla-server
+
+High-performance HTTP/1.1 + HTTP/2 dynamic COG, Zarr, STAC, mosaic, and PMTiles tile server powered by `cogzilla-api` and [Cogzilla](https://github.com/moradology/cogzilla).
+
+Ships a ready-to-run TiTiler-compatible server binary using `mimalloc` and `hyper`, and re-exports the `cogzilla-api` library surface alongside TCP listener helpers (`serve`, `serve_listener`, `serve_listener_with_shutdown`).
+
+## Main Entry Points
+
+- **Binary**: `cogzilla-server` (`--bind`, `--cache-mb`, `--tile-cache-mb`, `--disk-cache-dir`, `--disk-cache-mb`, `--dataset`, `--scene`, `--mosaic`, `--public-url`, `--trust-proxy-headers`, `--disable-html-ui`, `--print-config`).
+- **Library**: `serve`, `serve_listener`, `serve_listener_with_shutdown`, plus re-exports of `TileEngine`, `Config`, `CliOverrides`, `boot_engine`, and `handle_request` from `cogzilla-api`.
+
+## Installation
+
+Install the server binary:
+
+```sh
+cargo install --locked cogzilla-server
+```
+
+Without GPU or pgSTAC support:
+
+```sh
+cargo install --locked --no-default-features cogzilla-server
+```
+
+Or add as a library dependency:
+
+```sh
+cargo add cogzilla-server
+```
+
+Requires Rust **1.88+**.
+
+## Usage
+
+Start the tile server locally:
+
+```sh
+cogzilla-server --bind 127.0.0.1:8080 --cache-mb 256
+```
+
+Inspect effective configuration without starting the listener:
+
+```sh
+cogzilla-server --print-config
+```
+
+Library example (binding an ephemeral port with graceful shutdown):
+
+```rust,no_run
+use std::sync::Arc;
+use cogzilla_server::{TileEngine, serve_listener_with_shutdown};
+use tokio::net::TcpListener;
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let engine = Arc::new(TileEngine::new(64 * 1024 * 1024));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let shutdown = async { let _ = tokio::signal::ctrl_c().await; };
+    serve_listener_with_shutdown(engine, listener, shutdown).await?;
+    Ok(())
+}
+```
+
+## Features & Toolchain Requirements
+
+- `default` = `["gpu", "pgstac"]`
+- `gpu` — enables `cogzilla-api/gpu` (`wgpu` Metal/Vulkan/DX12 acceleration).
+- `pgstac` — enables `cogzilla-api/pgstac` dynamic pgSTAC mosaic endpoints.
+- Builds `mimalloc`, `c-codecs`, `mozjpeg`, and `ring`, which **require a C compiler** (and `nasm` on x86/x86_64 for MozJPEG).
+
+## Pre-1.0 Compatibility
+
+`cogzilla-server` is in the `0.x` pre-1.0 release series. CLI flags, environment variables, and library re-exports may change between minor `0.x` releases; install with `--locked` or pin to a minor series (for example `0.14`).
+
+## Links
+
+- Documentation: https://docs.rs/cogzilla-server
+- Repository: https://github.com/moradology/cogzilla
+- License: [MIT](https://github.com/moradology/cogzilla/blob/main/LICENSE)

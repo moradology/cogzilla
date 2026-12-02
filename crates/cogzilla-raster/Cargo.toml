@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Format-agnostic raster vocabulary (SampleType, Affine2D, and DemAlgorithm) shared across cogzilla crates"
+readme = "README.md"
+keywords = ["gis", "geospatial", "raster", "geotiff", "dem"]
+categories = ["science::geo", "data-structures"]
 
 [lints]
 workspace = true

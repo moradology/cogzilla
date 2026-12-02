@@ -7,6 +7,26 @@
 //!
 //! Shared by `cogzilla-server` (standalone HTTP/1.1+HTTP/2 binary), `cogzilla-lambda`
 //! (AWS Lambda API Gateway / ALB adapter), and embedders.
+//!
+//! # Example
+//!
+//! ```
+//! use std::sync::Arc;
+//! use bytes::Bytes;
+//! use cogzilla_api::{Api, TileEngine};
+//! use http_body_util::Empty;
+//!
+//! let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+//! let api = Api::new(engine);
+//!
+//! let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+//! let req = hyper::Request::builder()
+//!     .uri("/healthz")
+//!     .body(Empty::<Bytes>::new())
+//!     .unwrap();
+//! let resp = rt.block_on(api.handle(req));
+//! assert_eq!(resp.status(), hyper::StatusCode::OK);
+//! ```
 
 pub mod aimd;
 pub mod api;

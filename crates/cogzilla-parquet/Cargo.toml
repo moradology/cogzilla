@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Minimal pure-Rust ranged Apache Parquet reader for Kerchunk reference stores and STAC-GeoParquet catalogs"
+readme = "README.md"
+keywords = ["parquet", "geoparquet", "kerchunk", "stac", "gis"]
+categories = ["parsing", "encoding", "science::geo"]
 
 [features]
 default = ["brotli"]

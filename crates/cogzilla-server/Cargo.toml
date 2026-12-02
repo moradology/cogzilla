@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "High-performance HTTP/2 dynamic COG, Zarr, and STAC tile server powered by cogzilla-api"
+readme = "README.md"
+keywords = ["tile-server", "titiler", "cog", "zarr", "stac"]
+categories = ["web-programming::http-server", "command-line-utilities", "science::geo"]
 
 [features]
 default = ["gpu", "pgstac"]

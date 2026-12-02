@@ -26,10 +26,12 @@
 //! ```
 //! use cogzilla_proj::CrsModel;
 //!
-//! let crs = CrsModel::from_epsg(3857)?;
-//! assert!(crs.is_web_mercator());
-//! let (x, y) = crs.from_lonlat_deg(-122.4194, 37.7749);
-//! let (lon, lat) = crs.to_lonlat_deg(x, y);
+//! let mercator = CrsModel::from_epsg(3857)?;
+//! assert!(mercator.is_web_mercator());
+//! let (x, y) = CrsModel::Geographic
+//!     .transform_point(&mercator, -122.4194, 37.7749)
+//!     .expect("valid WGS84 coordinate");
+//! let (lon, lat) = mercator.to_lonlat_deg(x, y);
 //! assert!((lon - (-122.4194)).abs() < 1e-6);
 //! assert!((lat - 37.7749).abs() < 1e-6);
 //! # Ok::<(), cogzilla_proj::ProjError>(())

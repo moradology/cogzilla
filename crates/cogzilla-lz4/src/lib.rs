@@ -3,6 +3,19 @@
 
 //! Pure safe-Rust (`#![forbid(unsafe_code)]`, `#![no_std]`-compatible) LZ4 block decoder
 //! matching lz4 1.10.0 `LZ4_decompress_safe` acceptance rules 1:1.
+//!
+//! # Example
+//!
+//! ```
+//! use cogzilla_lz4::decompress_into;
+//!
+//! // Literal-only LZ4 block encoding b"hello" (token 0x50 = 5 literals, 0 match).
+//! let compressed = [0x50, b'h', b'e', b'l', b'l', b'o'];
+//! let mut out = [0u8; 5];
+//! let n = decompress_into(&compressed, &mut out)?;
+//! assert_eq!(&out[..n], b"hello");
+//! # Ok::<(), cogzilla_lz4::DecodeError>(())
+//! ```
 
 /// The input is not a valid LZ4 block for this output buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

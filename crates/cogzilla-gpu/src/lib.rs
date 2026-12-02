@@ -35,6 +35,30 @@
 //! the full `wgpu` Metal / Vulkan / DX12 compute backend (native targets only; not compiled for
 //! `wasm32`). Downstream workspace crates gate it behind their own `gpu` Cargo feature (disabled by
 //! default) so CPU-only and WebAssembly builds never pull in `wgpu` or GPU drivers.
+//!
+//! # Example
+//!
+//! ```
+//! use cogzilla_gpu::{GPU_POLICY_ENV, GpuOptions, PolicyOverride};
+//!
+//! let policy = PolicyOverride::from_lookup(&|key| {
+//!     (key == GPU_POLICY_ENV).then(|| "auto".to_string())
+//! });
+//! assert_eq!(policy, PolicyOverride::Auto);
+//!
+//! let opts = GpuOptions::default();
+//! assert!(opts.adapter_index.is_none());
+//! ```
+//!
+//! Initializing a live GPU device when hardware is available:
+//!
+//! ```no_run
+//! use cogzilla_gpu::{GpuContext, GpuOptions};
+//!
+//! let ctx = GpuContext::new(GpuOptions::default())?;
+//! println!("GPU adapter: {}", ctx.info.name);
+//! # Ok::<(), cogzilla_gpu::GpuError>(())
+//! ```
 
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations, unreachable_pub)]

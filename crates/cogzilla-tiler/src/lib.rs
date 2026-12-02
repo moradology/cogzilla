@@ -33,10 +33,10 @@
 //!
 //! # Feature Flags
 //!
-//! - `default` = `["native", "gpu"]`
-//! - `native` = `["native-io", "c-codecs", "mozjpeg"]`
+//! - `default` = `["native", "zarr", "pmtiles", "stac", "mosaic"]`
+//! - `native` = `["native-io", "c-codecs", "mozjpeg", "full-codecs"]`
 //! - `native-io` — Tokio/DashMap async I/O and concurrent caches (disable for `wasm32`)
-//! - `gpu` — optional wgpu/Metal/Vulkan compute acceleration via [`GpuBackend`]
+//! - `gpu` *(opt-in)* — optional wgpu/Metal/Vulkan compute acceleration via [`GpuBackend`]
 //!
 //! ## Runtime
 //!

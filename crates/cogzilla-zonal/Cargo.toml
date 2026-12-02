@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Exact analytical scanline zonal statistics, band statistics, histograms, and GeoBox vector rasterization"
+readme = "README.md"
+keywords = ["zonal-stats", "gis", "raster", "histogram", "exactextract"]
+categories = ["science::geo", "algorithms", "mathematics"]
 
 [features]
 default = ["native-io", "parquet"]

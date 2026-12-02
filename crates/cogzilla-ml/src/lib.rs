@@ -1,6 +1,33 @@
 #![forbid(unsafe_code)]
 //! `cogzilla-ml`: standalone, zero-unsafe Rust GeoAI CLI built on `cogzilla-tiler`
 //! and local SafeTensors / WebDataset `.tar` framing (`tensor`).
+//!
+//! # Example
+//!
+//! ```
+//! use std::collections::BTreeMap;
+//! use cogzilla_ml::morton::{morton2d, parse_shard_spec};
+//! use cogzilla_ml::tensor::{SafeTensorDtype, TensorEntry, decode_safetensors, encode_safetensors};
+//!
+//! let key = morton2d(3, 5);
+//! assert!(key > 0);
+//! assert_eq!(parse_shard_spec("0/4").unwrap(), (0, 4));
+//!
+//! let payload: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+//! let bytes: Vec<u8> = payload.iter().flat_map(|v| v.to_le_bytes()).collect();
+//! let encoded = encode_safetensors(
+//!     &[TensorEntry {
+//!         name: "image",
+//!         dtype: SafeTensorDtype::F32,
+//!         shape: &[1, 2, 2],
+//!         data: &bytes,
+//!     }],
+//!     &BTreeMap::new(),
+//! )?;
+//! let decoded = decode_safetensors(&encoded)?;
+//! assert_eq!(decoded.tensors["image"].1, vec![1, 2, 2]);
+//! # Ok::<(), cogzilla_ml::tensor::TensorError>(())
+//! ```
 
 use thiserror::Error;
 
