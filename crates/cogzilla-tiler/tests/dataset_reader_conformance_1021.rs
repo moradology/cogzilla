@@ -455,10 +455,9 @@ async fn dataset_reader_conformance_stac_and_multi_epoch_1021() {
     .unwrap();
     run_dataset_reader_conformance(&multi_epoch, "StacMultiEpochReader").await;
 
-    // Documented discrepancy: when `expr_raw` is set on `StacMultiEpochReader`, `info().band_count`
-    // reports the underlying input asset-slot count (2) whereas `read()` evaluates the expression
-    // and returns 1 output band (unlike `MosaicDiffReader`, where `info().band_count` counts
-    // expression outputs = 1).
+    // When `expr_raw` is set on `StacMultiEpochReader`, `info().band_count` and `try_info()`
+    // report the expression output band count (1), matching `read()`, `point()`, `statistics()`,
+    // and `MosaicDiffReader`.
     let multi_epoch_expr = StacMultiEpochReader::from_items(
         ctx,
         vec![item1, item2],
@@ -473,13 +472,9 @@ async fn dataset_reader_conformance_stac_and_multi_epoch_1021() {
     )
     .await
     .unwrap();
-    assert_eq!(multi_epoch_expr.info().band_count, 2);
-    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::Geographic, 8, 8).unwrap();
-    let expr_buf = multi_epoch_expr
-        .read(&geobox, &ReadOpts::default())
-        .await
-        .unwrap();
-    assert_eq!(expr_buf.bands(), 1);
+    assert_eq!(multi_epoch_expr.info().band_count, 1);
+    assert_eq!(multi_epoch_expr.try_info().unwrap().band_count, 1);
+    run_dataset_reader_conformance(&multi_epoch_expr, "StacMultiEpochReader (expr)").await;
 }
 
 #[cfg(feature = "mosaic")]

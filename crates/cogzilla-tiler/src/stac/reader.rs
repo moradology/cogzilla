@@ -731,23 +731,40 @@ impl<S: CogBlockStore + ZarrByteStore> StacMultiEpochReader<S> {
     }
 }
 
+fn apply_multi_epoch_expr_info(mut info: DatasetInfo, rewritten_expr: Option<&str>) -> DatasetInfo {
+    if let Some(expr_str) = rewritten_expr {
+        let expr_count = expression_parts(expr_str).count();
+        if expr_count > 0 {
+            info.band_count = expr_count as u16;
+            info.sample_type = SampleType::Float32;
+            info.band_descriptions = (1..=expr_count).map(|i| format!("b{i}")).collect();
+        }
+    }
+    info
+}
+
 impl<S: CogBlockStore + ZarrByteStore> DatasetReader for StacMultiEpochReader<S> {
     fn info(&self) -> DatasetInfo {
-        compute_assets_info(
-            &self.ctx, &self.assets, &self.slot_descriptions,
-            self.items.first().and_then(|i| i.bbox), self.plan.footprint_mode,
-        )
+        let info = compute_assets_info(
+            &self.ctx,
+            &self.assets,
+            &self.slot_descriptions,
+            self.items.first().and_then(|i| i.bbox),
+            self.plan.footprint_mode,
+        );
+        apply_multi_epoch_expr_info(info, self.rewritten_expr.as_deref())
     }
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
-        compute_assets_info_with_ortho(
+        let info = compute_assets_info_with_ortho(
             &self.ctx,
             &self.assets,
             &self.slot_descriptions,
             self.items.first().and_then(|i| i.bbox),
             self.plan.footprint_mode,
             &crate::ortho::OrthoOptions::default(),
-        )
+        )?;
+        Ok(apply_multi_epoch_expr_info(info, self.rewritten_expr.as_deref()))
     }
 
     fn read(
