@@ -58,7 +58,7 @@ async fn validatorless_uri_invalidation_preserves_unrelated_tiles_and_bounds_blo
     let url_c = srv.put("/c.tif", cog_c, "\"c-v1\"").await;
 
     let mut store = CogStore::builder().cache_mb(32).build();
-    store.remote_cache_ttl = Duration::from_millis(40);
+    store.remote_cache_ttl = Duration::from_millis(250);
     let engine = Arc::new(TileEngine::with_store_and_tile_cache(
         Arc::new(store),
         32 * 1024 * 1024,
@@ -91,7 +91,7 @@ async fn validatorless_uri_invalidation_preserves_unrelated_tiles_and_bounds_blo
     // Clear upstream request log and expire validator-less COG A 5 times in a row.
     srv.stats.reset();
     for round in 0..5 {
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
 
         // Re-requesting COG A triggers TTL expiry -> validator-less invalidation -> reopen.
         let ra_i = get(&engine, &tile_a).await;
@@ -127,7 +127,7 @@ async fn validatorless_uri_invalidation_preserves_unrelated_tiles_and_bounds_blo
     // revalidation of B, then verify B's previously cached tile serves v2 while C stays cached.
     srv.stats.reset();
     srv.put("/b.tif", cog_b_v2, "\"b-v2\"").await;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
 
     let rb_other = get(&engine, &tile_b_other).await;
     assert_eq!(rb_other.status, StatusCode::OK);
