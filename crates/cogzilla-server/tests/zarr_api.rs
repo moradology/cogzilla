@@ -12,7 +12,8 @@ use bytes::Bytes;
 use cogzilla_server::engine::TileEngine;
 use common::{
     GeoTiffBuilder, MockHttpRangeServer, TempDir, decode_npy_f32, decode_png_rgba, get, get_hdrs,
-    get_json, get_ok_json, post_json, post_json_raw, send, test_engine, write_zarr_v3_array_raw,
+    Grid4326, ZarrV3ArraySpec, get_json, get_ok_json, post_json, post_json_raw, send, test_engine,
+    write_zarr_v3_array_raw,
     write_zarr_v3_coord_f64, write_zarr_v3_f32_4326, write_zarr_v3_group,
 };
 use hyper::StatusCode;
@@ -99,11 +100,11 @@ async fn assert_png_parity(cpu: &Arc<TileEngine>, gpu: &Arc<TileEngine>, uri: &s
 }
 
 fn write_v3_array_f64(dir: &Path, name: &str, shape: &[usize], dims: &[&str], attrs: Value, vals: &[f64]) {
-    write_zarr_v3_array_raw(dir, name, shape, "float64", dims, json!("NaN"), Some(attrs), &f64_le(vals));
+    write_zarr_v3_array_raw(dir, &ZarrV3ArraySpec { name, shape, dtype: "float64", dims, fill: json!("NaN"), extra_attrs: Some(attrs) }, &f64_le(vals));
 }
 
 fn write_v3_array_f32(dir: &Path, name: &str, shape: &[usize], dims: &[&str], attrs: Value, vals: &[f32]) {
-    write_zarr_v3_array_raw(dir, name, shape, "float32", dims, json!("NaN"), Some(attrs), &f32_le(vals));
+    write_zarr_v3_array_raw(dir, &ZarrV3ArraySpec { name, shape, dtype: "float32", dims, fill: json!("NaN"), extra_attrs: Some(attrs) }, &f32_le(vals));
 }
 
 fn write_v2_zarr(dir: &Path, metadata: Value, chunks: &[(&str, Vec<u8>)]) {
@@ -121,10 +122,7 @@ fn v2_arr(shape: &[usize], chunks: &[usize], dtype: &str, fill: Value) -> Value 
     json!({"zarr_format": 2, "shape": shape, "chunks": chunks, "dtype": dtype, "compressor": null, "filters": null, "fill_value": fill})
 }
 
-/// Write a 3D `[time, y, x]` Zarr v3 store (optionally inline-consolidated and/or chunk-populated).
-#[allow(clippy::too_many_arguments)]
-fn write_v3_temporal_cube(
-    root: &Path,
+struct V3TemporalCubeSpec {
     w: usize,
     h: usize,
     n_steps: usize,
@@ -134,8 +132,25 @@ fn write_v3_temporal_cube(
     day_step: f64,
     consolidated: bool,
     write_chunks: bool,
+}
+
+/// Write a 3D `[time, y, x]` Zarr v3 store (optionally inline-consolidated and/or chunk-populated).
+fn write_v3_temporal_cube(
+    root: &Path,
+    spec: &V3TemporalCubeSpec,
     val_at: impl Fn(usize, usize, usize) -> f64,
 ) {
+    let V3TemporalCubeSpec {
+        w,
+        h,
+        n_steps,
+        chunk_t,
+        chunk_y,
+        chunk_x,
+        day_step,
+        consolidated,
+        write_chunks,
+    } = *spec;
     std::fs::create_dir_all(root).unwrap();
     let xs: Vec<f64> = (0..w).map(|c| c as f64 + 0.5).collect();
     let ys: Vec<f64> = (0..h).map(|r| (h - 1 - r) as f64 + 0.5).collect();
@@ -202,21 +217,36 @@ fn write_v3_temporal_cube(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_v3_raster_store(
-    root: &Path,
-    var: &str,
-    dtype_str: &str,
+struct V3RasterStoreSpec<'a> {
+    var: &'a str,
+    dtype_str: &'a str,
     fill_json: Value,
     w: usize,
     h: usize,
     cw: usize,
     ch: usize,
-    xs: &[f64],
-    ys: &[f64],
-    mut var_attrs: Value,
+    xs: &'a [f64],
+    ys: &'a [f64],
+    var_attrs: Value,
+}
+
+fn write_v3_raster_store(
+    root: &Path,
+    spec: V3RasterStoreSpec<'_>,
     chunk_bytes_fn: impl Fn(usize, usize, usize, usize) -> Vec<u8>,
 ) {
+    let V3RasterStoreSpec {
+        var,
+        dtype_str,
+        fill_json,
+        w,
+        h,
+        cw,
+        ch,
+        xs,
+        ys,
+        mut var_attrs,
+    } = spec;
     let _ = std::fs::remove_dir_all(root);
     write_zarr_v3_group(root, json!({"Conventions": "CF-1.8"}));
     write_v3_array_f64(root, "x", &[xs.len()], &["x"], json!({"axis": "X"}), xs);
@@ -468,12 +498,14 @@ async fn zarr_raster_routes_and_geotiff_twin_http_tile_parity() {
         write_zarr_v3_coord_f64(&zdir, "y", "y", &ys, Some("m"));
         write_zarr_v3_array_raw(
             &zdir,
-            "data",
-            &[h as usize, w as usize],
-            "float32",
-            &["y", "x"],
-            json!("NaN"),
-            Some(json!({"grid_mapping": "spatial_ref"})),
+            &ZarrV3ArraySpec {
+                name: "data",
+                shape: &[h as usize, w as usize],
+                dtype: "float32",
+                dims: &["y", "x"],
+                fill: json!("NaN"),
+                extra_attrs: Some(json!({"grid_mapping": "spatial_ref"})),
+            },
             &f32_le(&tif_vals),
         );
     }
@@ -492,12 +524,14 @@ async fn zarr_raster_routes_and_geotiff_twin_http_tile_parity() {
         let vals: Vec<f32> = (0..dim).flat_map(|r| (0..dim).map(move |c| 100.0 + (r + c) as f32 * 4.0)).collect();
         write_zarr_v3_array_raw(
             &g,
-            "temp",
-            &[dim as usize, dim as usize],
-            "float32",
-            &["y", "x"],
-            json!("NaN"),
-            Some(json!({"crs": "EPSG:4326", "transform": [scale, 0.0, lon0, 0.0, -scale, lat1]})),
+            &ZarrV3ArraySpec {
+                name: "temp",
+                shape: &[dim as usize, dim as usize],
+                dtype: "float32",
+                dims: &["y", "x"],
+                fill: json!("NaN"),
+                extra_attrs: Some(json!({"crs": "EPSG:4326", "transform": [scale, 0.0, lon0, 0.0, -scale, lat1]})),
+            },
             &f32_le(&vals),
         );
         let xs: Vec<f64> = (0..dim).map(|i| lon0 + (i as f64 + 0.5) * scale).collect();
@@ -635,7 +669,7 @@ async fn zarr_raster_routes_and_geotiff_twin_http_tile_parity() {
 async fn zarr_tile_cache_coalesces_concurrent_requests() {
     let tmp = TempDir::new("zarr_coalesce");
     let zarr_dir = tmp.join("geotiff_twin.zarr");
-    write_zarr_v3_f32_4326(&zarr_dir, "temp", 128, 128, 64, 64, -122.5, 38.0, 0.5 / 128.0, 0.5 / 128.0, |gx, gy| {
+    write_zarr_v3_f32_4326(&zarr_dir, "temp", Grid4326 { width: 128, height: 128, origin_lon: -122.5, origin_lat: 38.0, px_w: 0.5 / 128.0, px_h: 0.5 / 128.0 }, (64, 64), |gx, gy| {
         100.0 + (gy as f32) * 3.0 + (gx as f32) * 3.0
     });
     let engine = Arc::new(
@@ -687,7 +721,7 @@ async fn zarr_tile_cache_coalesces_concurrent_requests() {
 async fn issue_729_zarr_temporal_welford_trend_anomaly_and_caps() {
     let tmp = TempDir::new("729");
     let cube_dir = tmp.join("cube36.zarr");
-    write_v3_temporal_cube(&cube_dir, 16, 16, 36, 12, 16, 16, 30.0, false, true, |m, _r, c| {
+    write_v3_temporal_cube(&cube_dir, &V3TemporalCubeSpec { w: 16, h: 16, n_steps: 36, chunk_t: 12, chunk_y: 16, chunk_x: 16, day_step: 30.0, consolidated: false, write_chunks: true }, |m, _r, c| {
         let t_yr = (m as f64) / 12.0;
         if c < 4 {
             if matches!(m % 12, 0 | 1 | 11) { f64::NAN } else { 10.0 + 0.25 * t_yr }
@@ -698,7 +732,7 @@ async fn issue_729_zarr_temporal_welford_trend_anomaly_and_caps() {
         }
     });
     let cap_dir = tmp.join("cap300.zarr");
-    write_v3_temporal_cube(&cap_dir, 16, 16, 300, 1, 16, 16, 30.0, false, false, |_, _, _| 0.0);
+    write_v3_temporal_cube(&cap_dir, &V3TemporalCubeSpec { w: 16, h: 16, n_steps: 300, chunk_t: 1, chunk_y: 16, chunk_x: 16, day_step: 30.0, consolidated: false, write_chunks: false }, |_, _, _| 0.0);
     let (url, cap_url) = (cube_dir.to_string_lossy().to_string(), cap_dir.to_string_lossy().to_string());
 
     let engine = test_engine();
@@ -860,7 +894,7 @@ async fn issue_805_zarr_gpu_cpu_parity_across_routes_expr_dem_jpeg_and_stats() {
     let xs: Vec<f64> = (0..w).map(|c| -10.0 + (c as f64 + 0.5) * step).collect();
     let ys: Vec<f64> = (0..h).map(|r| 10.0 - (r as f64 + 0.5) * step).collect();
     let dem_dir = tmp.join("dem_1024.zarr");
-    write_v3_raster_store(&dem_dir, "elev", "float32", json!("NaN"), w, h, 256, 256, &xs, &ys, json!({}), |cy, cx, ch, cw| {
+    write_v3_raster_store(&dem_dir, V3RasterStoreSpec { var: "elev", dtype_str: "float32", fill_json: json!("NaN"), w, h, cw: 256, ch: 256, xs: &xs, ys: &ys, var_attrs: json!({}) }, |cy, cx, ch, cw| {
         (0..ch).flat_map(|lr| (0..cw).flat_map(move |lc| {
             let (r, c) = (cy * ch + lr, cx * cw + lc);
             (500.0 + 200.0 * ((c as f32) * 0.025).sin() + 150.0 * ((r as f32) * 0.03).cos()).to_le_bytes()
@@ -872,7 +906,7 @@ async fn issue_805_zarr_gpu_cpu_parity_across_routes_expr_dem_jpeg_and_stats() {
     let exs: Vec<f64> = (0..ew).map(|c| -3.0 + (c as f64 + 0.5) * (6.0 / ew as f64)).collect();
     let eys: Vec<f64> = (0..ew).map(|r| 3.0 - (r as f64 + 0.5) * (6.0 / ew as f64)).collect();
     let edge_dir = tmp.join("edge_300.zarr");
-    write_v3_raster_store(&edge_dir, "val", "float32", json!("NaN"), ew, ew, 128, 128, &exs, &eys, json!({}), |cy, cx, ch, cw| {
+    write_v3_raster_store(&edge_dir, V3RasterStoreSpec { var: "val", dtype_str: "float32", fill_json: json!("NaN"), w: ew, h: ew, cw: 128, ch: 128, xs: &exs, ys: &eys, var_attrs: json!({}) }, |cy, cx, ch, cw| {
         (0..ch).flat_map(|lr| (0..cw).flat_map(move |lc| {
             let (r, c) = (cy * ch + lr, cx * cw + lc);
             (if r < ew && c < ew { (r * 300 + c) as f32 } else { f32::NAN }).to_le_bytes()
@@ -884,7 +918,7 @@ async fn issue_805_zarr_gpu_cpu_parity_across_routes_expr_dem_jpeg_and_stats() {
     let wxs: Vec<f64> = (0..ww).map(|c| (c as f64 + 0.5) * (360.0 / ww as f64)).collect();
     let wys: Vec<f64> = (0..wh).map(|r| 64.0 - (r as f64 + 0.5) * (128.0 / wh as f64)).collect();
     let wrap_dir = tmp.join("wrap360_scaled.zarr");
-    write_v3_raster_store(&wrap_dir, "sst", "int16", json!(-9999), ww, wh, 64, 64, &wxs, &wys, json!({"scale_factor": 0.01, "add_offset": 273.15}), |cy, cx, ch, cw| {
+    write_v3_raster_store(&wrap_dir, V3RasterStoreSpec { var: "sst", dtype_str: "int16", fill_json: json!(-9999), w: ww, h: wh, cw: 64, ch: 64, xs: &wxs, ys: &wys, var_attrs: json!({"scale_factor": 0.01, "add_offset": 273.15}) }, |cy, cx, ch, cw| {
         (0..ch).flat_map(|lr| (0..cw).flat_map(move |lc| ((((cy * ch + lr) * 10 + (cx * cw + lc)) % 500) as i16).to_le_bytes())).collect()
     });
     let wrap_url = wrap_dir.to_string_lossy().to_string();
@@ -892,7 +926,7 @@ async fn issue_805_zarr_gpu_cpu_parity_across_routes_expr_dem_jpeg_and_stats() {
     let f16_xs: Vec<f64> = (0..64).map(|c| (c as f64 + 0.5) * 0.1).collect();
     let f16_ys: Vec<f64> = (0..64).map(|r| 6.4 - (r as f64 + 0.5) * 0.1).collect();
     let f16_dir = tmp.join("f16_nd.zarr");
-    write_v3_raster_store(&f16_dir, "f16v", "float16", json!("NaN"), 64, 64, 64, 64, &f16_xs, &f16_ys, json!({}), |_, _, ch, cw| {
+    write_v3_raster_store(&f16_dir, V3RasterStoreSpec { var: "f16v", dtype_str: "float16", fill_json: json!("NaN"), w: 64, h: 64, cw: 64, ch: 64, xs: &f16_xs, ys: &f16_ys, var_attrs: json!({}) }, |_, _, ch, cw| {
         // IEEE 754 binary16: -10000.0 = 0xF0E2, 42.0 = 0x5140
         (0..ch).flat_map(|r| (0..cw).flat_map(move |c| (if (r + c) % 2 == 0 { 0xF0E2u16 } else { 0x5140u16 }).to_le_bytes())).collect()
     });
@@ -1005,7 +1039,7 @@ async fn issue_805_zarr_vram_invalidation_on_mutation_and_admin_clear_cache() {
     let n = 256usize;
     let xs: Vec<f64> = (0..n).map(|c| (c as f64 + 0.5) * (10.0 / n as f64)).collect();
     let ys: Vec<f64> = (0..n).map(|r| 10.0 - (r as f64 + 0.5) * (10.0 / n as f64)).collect();
-    write_v3_raster_store(&mut_dir, "v", "float32", json!("NaN"), n, n, n, n, &xs, &ys, json!({"rev": "v1"}), |_, _, ch, cw| {
+    write_v3_raster_store(&mut_dir, V3RasterStoreSpec { var: "v", dtype_str: "float32", fill_json: json!("NaN"), w: n, h: n, cw: n, ch: n, xs: &xs, ys: &ys, var_attrs: json!({"rev": "v1"}) }, |_, _, ch, cw| {
         f32_le(&vec![10.0f32; ch * cw])
     });
     let url = mut_dir.to_string_lossy().to_string();
@@ -1031,12 +1065,12 @@ async fn issue_805_zarr_wide_f64_exact_precision_preserved() {
     let ys: Vec<f64> = (0..n).map(|r| 16.0 - (r as f64 + 0.5)).collect();
 
     let i64_dir = tmp.join("i64.zarr");
-    write_v3_raster_store(&i64_dir, "id", "int64", json!(-1), n, n, n, n, &xs, &ys, json!({}), |_, _, ch, cw| {
+    write_v3_raster_store(&i64_dir, V3RasterStoreSpec { var: "id", dtype_str: "int64", fill_json: json!(-1), w: n, h: n, cw: n, ch: n, xs: &xs, ys: &ys, var_attrs: json!({}) }, |_, _, ch, cw| {
         (0..ch * cw).flat_map(|i| (100_000_000i64 + i as i64).to_le_bytes()).collect()
     });
     let f64_dir = tmp.join("f64.zarr");
     let exact_val: f64 = 123_456.789_012_345_6;
-    write_v3_raster_store(&f64_dir, "precise", "float64", json!("NaN"), n, n, n, n, &xs, &ys, json!({}), |_, _, ch, cw| {
+    write_v3_raster_store(&f64_dir, V3RasterStoreSpec { var: "precise", dtype_str: "float64", fill_json: json!("NaN"), w: n, h: n, cw: n, ch: n, xs: &xs, ys: &ys, var_attrs: json!({}) }, |_, _, ch, cw| {
         f64_le(&vec![exact_val; ch * cw])
     });
     let (i64_url, f64_url) = (i64_dir.to_string_lossy().to_string(), f64_dir.to_string_lossy().to_string());
@@ -1161,7 +1195,7 @@ async fn zarr_scientific_codecs_http_v2_v3_sharded_and_errors() {
 async fn issue_797_zarr_timeseries_chunk_amortized_parity_and_ndjson() {
     let tmp = TempDir::new("797_ts");
     let cube_dir = tmp.join("cube360.zarr");
-    write_v3_temporal_cube(&cube_dir, 16, 16, 360, 120, 8, 8, 1.0, true, true, |t, gy, gx| {
+    write_v3_temporal_cube(&cube_dir, &V3TemporalCubeSpec { w: 16, h: 16, n_steps: 360, chunk_t: 120, chunk_y: 8, chunk_x: 8, day_step: 1.0, consolidated: true, write_chunks: true }, |t, gy, gx| {
         10.0 + 0.05 * (t as f64) + 0.3 * (gx as f64) + 0.2 * (gy as f64)
             + 2.0 * (2.0 * std::f64::consts::PI * (t as f64) / 360.0).sin()
     });
@@ -1237,7 +1271,7 @@ async fn issue_797_zarr_timeseries_chunk_amortized_parity_and_ndjson() {
 async fn issue_797_zarr_harmonics_theil_sen_and_thresholds() {
     let tmp = TempDir::new("797_ops");
     let cube_dir = tmp.join("ops.zarr");
-    write_v3_temporal_cube(&cube_dir, 8, 8, 36, 12, 8, 8, 30.0, false, true, |m, _r, c| {
+    write_v3_temporal_cube(&cube_dir, &V3TemporalCubeSpec { w: 8, h: 8, n_steps: 36, chunk_t: 12, chunk_y: 8, chunk_x: 8, day_step: 30.0, consolidated: false, write_chunks: true }, |m, _r, c| {
         let t_yr = (m as f64) / 12.0;
         let wt = 2.0 * std::f64::consts::PI * t_yr;
         if c < 2 {
@@ -1271,7 +1305,7 @@ async fn issue_797_zarr_harmonics_theil_sen_and_thresholds() {
     assert!((get_ok_point(&engine, &format!("/zarr/point/5.5,4.5?url={url}&variable=tas&{sel}&temporal_op=trend_slope")).await - 0.5).abs() > 1.0);
 
     let cap_dir = tmp.join("ts_cap.zarr");
-    write_v3_temporal_cube(&cap_dir, 16, 16, 260, 1, 16, 16, 30.0, false, false, |_, _, _| 0.0);
+    write_v3_temporal_cube(&cap_dir, &V3TemporalCubeSpec { w: 16, h: 16, n_steps: 260, chunk_t: 1, chunk_y: 16, chunk_x: 16, day_step: 30.0, consolidated: false, write_chunks: false }, |_, _, _| 0.0);
     for bad in [
         format!("/zarr/point/1.5,4.5?url={url}&variable=tas&decode_times=false&temporal_op=harmonic_amp"),
         format!("/zarr/point/12.5,8.5?url={}&variable=tas&temporal_op=theil_sen", cap_dir.to_string_lossy()),
@@ -2356,34 +2390,40 @@ async fn zarr_v3_fill_value_not_nodata_1276() {
     // 1) Zarr v3 uint8 with storage fill_value=0 and NO _FillValue attribute.
     write_zarr_v3_array_raw(
         &v3_dir,
-        "cls_no_cf",
-        &[h, w],
-        "uint8",
-        &["y", "x"],
-        json!(0),
-        Some(json!({})),
+        &ZarrV3ArraySpec {
+            name: "cls_no_cf",
+            shape: &[h, w],
+            dtype: "uint8",
+            dims: &["y", "x"],
+            fill: json!(0),
+            extra_attrs: Some(json!({})),
+        },
         &classes,
     );
     // 2) Zarr v3 uint8 with storage fill_value=0 AND CF _FillValue=0.
     write_zarr_v3_array_raw(
         &v3_dir,
-        "cls_cf_fill",
-        &[h, w],
-        "uint8",
-        &["y", "x"],
-        json!(0),
-        Some(json!({"_FillValue": 0})),
+        &ZarrV3ArraySpec {
+            name: "cls_cf_fill",
+            shape: &[h, w],
+            dtype: "uint8",
+            dims: &["y", "x"],
+            fill: json!(0),
+            extra_attrs: Some(json!({"_FillValue": 0})),
+        },
         &classes,
     );
     // 3) Zarr v3 uint8 with storage fill_value=0 AND CF missing_value=255.
     write_zarr_v3_array_raw(
         &v3_dir,
-        "cls_cf_miss",
-        &[h, w],
-        "uint8",
-        &["y", "x"],
-        json!(0),
-        Some(json!({"missing_value": 255})),
+        &ZarrV3ArraySpec {
+            name: "cls_cf_miss",
+            shape: &[h, w],
+            dtype: "uint8",
+            dims: &["y", "x"],
+            fill: json!(0),
+            extra_attrs: Some(json!({"missing_value": 255})),
+        },
         &classes_with_255,
     );
 

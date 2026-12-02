@@ -17,20 +17,30 @@ use hyper::StatusCode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// Write a minimal valid uncompressed tiled BigTIFF/Classic GeoTIFF with optional 2x overview IFD,
-/// WGS84 EPSG:4326 tags covering `[0, 0, 1, 1]`, optional `GDAL_NODATA` / `GDAL_METADATA` scale.
-#[allow(clippy::too_many_arguments)]
-fn write_tiled_geotiff_u16(
-    path: &Path,
+struct TiledU16Spec<'a> {
     width: u32,
     height: u32,
     tile_w: u32,
     tile_h: u32,
     spp: u16,
-    base_tiles: &[Vec<u8>],
-    ovr_tiles: Option<(u32, u32, u32, u32, &[Vec<u8>])>,
-    nodata_str: Option<&str>,
-) {
+    base_tiles: &'a [Vec<u8>],
+    ovr_tiles: Option<(u32, u32, u32, u32, &'a [Vec<u8>])>,
+    nodata_str: Option<&'a str>,
+}
+
+/// Write a minimal valid uncompressed tiled BigTIFF/Classic GeoTIFF with optional 2x overview IFD,
+/// WGS84 EPSG:4326 tags covering `[0, 0, 1, 1]`, optional `GDAL_NODATA` / `GDAL_METADATA` scale.
+fn write_tiled_geotiff_u16(path: &Path, spec: &TiledU16Spec<'_>) {
+    let TiledU16Spec {
+        width,
+        height,
+        tile_w,
+        tile_h,
+        spp,
+        base_tiles,
+        ovr_tiles,
+        nodata_str,
+    } = *spec;
     // Write a standard Little-Endian classic TIFF ("II", 42) with IFD0 (+ optional IFD1 overview).
     let mut buf = Vec::<u8>::new();
     buf.extend_from_slice(b"II");
@@ -214,7 +224,7 @@ async fn rescale_auto_per_band_rgb_matches_explicit_percentiles_and_inverts() {
     let band_val = |t: u16, b: u16| match b { 0 => 100 + t, 1 => 1000 + t * 10, _ => 10_000 + t * 100 };
     let ovr_tile = u16_tile_bytes(32, 32, 3, |x, _y, b| band_val((x as u16) * 3, b));
     let base_tile = u16_tile_bytes(64, 64, 3, |x, _y, b| band_val(((x / 2) as u16) * 3, b));
-    write_tiled_geotiff_u16(&tif, 64, 64, 64, 64, 3, &[base_tile], Some((32, 32, 32, 32, &[ovr_tile])), None);
+    write_tiled_geotiff_u16(&tif, &TiledU16Spec { width: 64, height: 64, tile_w: 64, tile_h: 64, spp: 3, base_tiles: &[base_tile], ovr_tiles: Some((32, 32, 32, 32, &[ovr_tile])), nodata_str: None });
 
     let engine = test_engine();
     let u = tif.to_string_lossy();
@@ -251,7 +261,7 @@ async fn rescale_auto_all_nodata_and_unscale_and_error_guards() {
 
     // 1. All-nodata raster falls back gracefully (200 transparent PNG, never 400/500).
     let tif_nd = dir.join("all_nodata.tif");
-    write_tiled_geotiff_u16(&tif_nd, 16, 16, 16, 16, 1, &[u16_tile_bytes(16, 16, 1, |_, _, _| 65535)], None, Some("65535"));
+    write_tiled_geotiff_u16(&tif_nd, &TiledU16Spec { width: 16, height: 16, tile_w: 16, tile_h: 16, spp: 1, base_tiles: &[u16_tile_bytes(16, 16, 1, |_, _, _| 65535)], ovr_tiles: None, nodata_str: Some("65535") });
 
     let engine = test_engine();
     let r = get(&engine, &format!("/cog/preview/16x16.png?url={}&rescale=auto", tif_nd.display())).await;
@@ -264,7 +274,7 @@ async fn rescale_auto_all_nodata_and_unscale_and_error_guards() {
     let tiles64: Vec<Vec<u8>> = (0..8u32)
         .flat_map(|ty| (0..8u32).map(move |tx| u16_tile_bytes(16, 16, 1, |x, _, _| ((ty * 8 + tx) * 100) as u16 + x as u16 * 5)))
         .collect();
-    write_tiled_geotiff_u16(&tif_no_ovr, 128, 128, 16, 16, 1, &tiles64, None, None);
+    write_tiled_geotiff_u16(&tif_no_ovr, &TiledU16Spec { width: 128, height: 128, tile_w: 16, tile_h: 16, spp: 1, base_tiles: &tiles64, ovr_tiles: None, nodata_str: None });
     let opened = engine.store.open_uri(&tif_no_ovr.to_string_lossy()).await.unwrap();
     let sample = engine.store.sample_coarse_blocks(&opened, &[1], 16, true).await.unwrap();
     assert!(sample.tile_coords.len() <= 16, "sampled {} blocks (> 16)", sample.tile_coords.len());
@@ -290,7 +300,7 @@ async fn singleflight_warm_cache_zero_rtt_and_etag_invalidation_on_remote_http()
     let tif = dir.join("remote_ovr.tif");
     let ovr = u16_tile_bytes(32, 32, 1, |x, _, _| (x as u16) * 200);
     let base = u16_tile_bytes(64, 64, 1, |x, _, _| ((x / 2) as u16) * 200);
-    write_tiled_geotiff_u16(&tif, 64, 64, 64, 64, 1, &[base], Some((32, 32, 32, 32, &[ovr])), None);
+    write_tiled_geotiff_u16(&tif, &TiledU16Spec { width: 64, height: 64, tile_w: 64, tile_h: 64, spp: 1, base_tiles: &[base], ovr_tiles: Some((32, 32, 32, 32, &[ovr])), nodata_str: None });
     let payload_v1 = Arc::new(std::sync::RwLock::new(std::fs::read(&tif).unwrap()));
     let etag_v = Arc::new(std::sync::RwLock::new("\"v1\"".to_string()));
     let range_gets = Arc::new(AtomicUsize::new(0));
@@ -384,7 +394,7 @@ async fn singleflight_warm_cache_zero_rtt_and_etag_invalidation_on_remote_http()
     let ovr2 = u16_tile_bytes(32, 32, 1, |x, _, _| (x as u16) * 500 + 1000);
     let base2 = u16_tile_bytes(64, 64, 1, |x, _, _| ((x / 2) as u16) * 500 + 1000);
     let tif2 = dir.join("remote_ovr_v2.tif");
-    write_tiled_geotiff_u16(&tif2, 64, 64, 64, 64, 1, &[base2], Some((32, 32, 32, 32, &[ovr2])), None);
+    write_tiled_geotiff_u16(&tif2, &TiledU16Spec { width: 64, height: 64, tile_w: 64, tile_h: 64, spp: 1, base_tiles: &[base2], ovr_tiles: Some((32, 32, 32, 32, &[ovr2])), nodata_str: None });
     *payload_v1.write().unwrap() = std::fs::read(&tif2).unwrap();
     *etag_v.write().unwrap() = "\"v2\"".to_string();
     let _ = send(&engine, "POST", "/admin/clear-cache", &[], None).await;
@@ -435,7 +445,7 @@ async fn rescale_auto_landsat_stac_and_zarr_end_to_end() {
     let tiles256: Vec<Vec<u8>> = (0..16u32)
         .flat_map(|ty| (0..16u32).map(move |tx| u16_tile_bytes(16, 16, 1, |x, _, _| ((ty * 16 + tx) * 40 + x * 5) as u16)))
         .collect();
-    write_tiled_geotiff_u16(&no_ovr, 256, 256, 16, 16, 1, &tiles256, None, None);
+    write_tiled_geotiff_u16(&no_ovr, &TiledU16Spec { width: 256, height: 256, tile_w: 16, tile_h: 16, spp: 1, base_tiles: &tiles256, ovr_tiles: None, nodata_str: None });
     let u = no_ovr.to_string_lossy().to_string();
     assert_png_ok(get(&engine, &format!("/cog/preview/64x64.png?url={u}&rescale=auto")).await);
 

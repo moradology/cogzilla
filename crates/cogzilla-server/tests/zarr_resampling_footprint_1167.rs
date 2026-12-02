@@ -14,10 +14,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-fn write_v3_2d_array(
-    dir: &Path,
-    var_name: &str,
-    dtype: &str,
+struct V3ArraySpec<'a> {
+    var_name: &'a str,
+    dtype: &'a str,
     fill_json: serde_json::Value,
     width: usize,
     height: usize,
@@ -26,8 +25,21 @@ fn write_v3_2d_array(
     lon_bounds: [f64; 2],
     lat_bounds: [f64; 2],
     elem_bytes: usize,
-    raw_row_major: &[u8],
-) {
+}
+
+fn write_v3_2d_array(dir: &Path, spec: &V3ArraySpec<'_>, raw_row_major: &[u8]) {
+    let V3ArraySpec {
+        var_name,
+        dtype,
+        ref fill_json,
+        width,
+        height,
+        chunk_w,
+        chunk_h,
+        lon_bounds,
+        lat_bounds,
+        elem_bytes,
+    } = *spec;
     assert_eq!(raw_row_major.len(), width * height * elem_bytes);
     write_zarr_v3_group(dir, json!({}));
 
@@ -230,16 +242,18 @@ async fn issue_1167_zarr_bbox_float32_4x4_footprint_modes_and_checkerboard() {
     let zdir = tmp.path().join("blocks_f32.zarr");
     write_v3_2d_array(
         &zdir,
-        "v",
-        "float32",
-        json!("NaN"),
-        src_w,
-        src_h,
-        16,
-        16,
-        [-180.0, 180.0],
-        [-90.0, 90.0],
-        4,
+        &V3ArraySpec {
+            var_name: "v",
+            dtype: "float32",
+            fill_json: json!("NaN"),
+            width: src_w,
+            height: src_h,
+            chunk_w: 16,
+            chunk_h: 16,
+            lon_bounds: [-180.0, 180.0],
+            lat_bounds: [-90.0, 90.0],
+            elem_bytes: 4,
+        },
         &raw,
     );
     let zurl = zdir.to_string_lossy();
@@ -304,16 +318,18 @@ async fn issue_1167_zarr_bbox_float32_4x4_footprint_modes_and_checkerboard() {
     let cdir = tmp.path().join("checker_f32.zarr");
     write_v3_2d_array(
         &cdir,
-        "v",
-        "float32",
-        json!("NaN"),
-        src_w,
-        src_h,
-        16,
-        16,
-        [-180.0, 180.0],
-        [-90.0, 90.0],
-        4,
+        &V3ArraySpec {
+            var_name: "v",
+            dtype: "float32",
+            fill_json: json!("NaN"),
+            width: src_w,
+            height: src_h,
+            chunk_w: 16,
+            chunk_h: 16,
+            lon_bounds: [-180.0, 180.0],
+            lat_bounds: [-90.0, 90.0],
+            elem_bytes: 4,
+        },
         &checker_raw,
     );
     let curl = cdir.to_string_lossy();
@@ -380,16 +396,18 @@ async fn issue_1167_zarr_bbox_float32_4x4_footprint_modes_and_checkerboard() {
     let idir = tmp.path().join("impulse_f32.zarr");
     write_v3_2d_array(
         &idir,
-        "v",
-        "float32",
-        json!("NaN"),
-        src_w,
-        src_h,
-        16,
-        16,
-        [-180.0, 180.0],
-        [-90.0, 90.0],
-        4,
+        &V3ArraySpec {
+            var_name: "v",
+            dtype: "float32",
+            fill_json: json!("NaN"),
+            width: src_w,
+            height: src_h,
+            chunk_w: 16,
+            chunk_h: 16,
+            lon_bounds: [-180.0, 180.0],
+            lat_bounds: [-90.0, 90.0],
+            elem_bytes: 4,
+        },
         &imp_raw,
     );
     let iurl = idir.to_string_lossy();
@@ -434,16 +452,18 @@ async fn issue_1167_zarr_2x_tile_average_uses_true_footprint() {
     let zdir = tmp.path().join("checker_2048x1024.zarr");
     write_v3_2d_array(
         &zdir,
-        "v",
-        "float32",
-        json!("NaN"),
-        src_w,
-        src_h,
-        256,
-        256,
-        [-180.0, 180.0],
-        [-90.0, 90.0],
-        4,
+        &V3ArraySpec {
+            var_name: "v",
+            dtype: "float32",
+            fill_json: json!("NaN"),
+            width: src_w,
+            height: src_h,
+            chunk_w: 256,
+            chunk_h: 256,
+            lon_bounds: [-180.0, 180.0],
+            lat_bounds: [-90.0, 90.0],
+            elem_bytes: 4,
+        },
         &raw,
     );
     let zurl = zdir.to_string_lossy();
@@ -538,16 +558,18 @@ async fn issue_1167_zarr_int32_and_float64_wide_dtype_mode_min_max_average() {
     let idir = tmp.path().join("classes_i32.zarr");
     write_v3_2d_array(
         &idir,
-        "cls",
-        "int32",
-        json!(-9999),
-        src_w,
-        src_h,
-        16,
-        16,
-        [-180.0, 180.0],
-        [-90.0, 90.0],
-        4,
+        &V3ArraySpec {
+            var_name: "cls",
+            dtype: "int32",
+            fill_json: json!(-9999),
+            width: src_w,
+            height: src_h,
+            chunk_w: 16,
+            chunk_h: 16,
+            lon_bounds: [-180.0, 180.0],
+            lat_bounds: [-90.0, 90.0],
+            elem_bytes: 4,
+        },
         &raw_i32,
     );
     let iurl = idir.to_string_lossy();
@@ -659,16 +681,18 @@ async fn issue_1167_zarr_int32_and_float64_wide_dtype_mode_min_max_average() {
     let fdir = tmp.path().join("wide_f64.zarr");
     write_v3_2d_array(
         &fdir,
-        "v",
-        "float64",
-        json!("NaN"),
-        src_w,
-        src_h,
-        16,
-        16,
-        [-180.0, 180.0],
-        [-90.0, 90.0],
-        8,
+        &V3ArraySpec {
+            var_name: "v",
+            dtype: "float64",
+            fill_json: json!("NaN"),
+            width: src_w,
+            height: src_h,
+            chunk_w: 16,
+            chunk_h: 16,
+            lon_bounds: [-180.0, 180.0],
+            lat_bounds: [-90.0, 90.0],
+            elem_bytes: 8,
+        },
         &raw_f64,
     );
     let furl = fdir.to_string_lossy();

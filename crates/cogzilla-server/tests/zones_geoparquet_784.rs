@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use common::{
     TempDir, get_json, get_ok_json, post_json, spawn_range_server, test_engine,
-    write_stripped_f32_geotiff, write_zarr_v3_f32_4326,
+    Grid4326, write_stripped_f32_geotiff, write_zarr_v3_f32_4326,
 };
 use cogzilla_zonal::zones::{ColumnType, ZoneGeometry, ZoneValue, test_fgb_builder::build_polygon_fgb};
 use cogzilla_zonal::zones_parquet::test_parquet_builder::{
@@ -188,7 +188,7 @@ async fn geoparquet_bit_exact_parity_zero_byte_rowgroup_pruning_and_all_routes()
     assert_eq!(mjson["features"][0]["properties"]["statistics"], pq_feats[0]["properties"]["statistics"]);
 
     let zarr_dir = tmp.join("zarr_784.zarr");
-    write_zarr_v3_f32_4326(&zarr_dir, "temp", 32, 32, 16, 16, -122.6, 47.4, 0.4 / 32.0, 0.4 / 32.0, |gx, gy| 10.0 + (gy as f32) * 2.0 + (gx as f32));
+    write_zarr_v3_f32_4326(&zarr_dir, "temp", Grid4326 { width: 32, height: 32, origin_lon: -122.6, origin_lat: 47.4, px_w: 0.4 / 32.0, px_h: 0.4 / 32.0 }, (16, 16), |gx, gy| 10.0 + (gy as f32) * 2.0 + (gx as f32));
     let zurl = zarr_dir.to_string_lossy().to_string();
     let zbjson = get_ok_json(&engine, &format!("/zarr/bounds?url={zurl}&variable=temp")).await;
     let zb = zbjson["bounds"].as_array().unwrap();

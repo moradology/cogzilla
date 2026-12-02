@@ -7,7 +7,7 @@ mod common;
 use std::path::Path;
 
 use common::{
-    TempDir, get, get_hdrs, post_json_raw, test_engine, write_stripped_geotiff,
+    StrippedGeoTiffSpec, TempDir, get, get_hdrs, post_json_raw, test_engine, write_stripped_geotiff,
 };
 
 use cogzilla_raster::SampleType;
@@ -108,8 +108,9 @@ async fn cog_stac_mosaicjson_preserve_default_and_support_compressed_tiled_overv
         (0..h).flat_map(|y| (0..w).flat_map(move |x| (((x + y * 2) as i16) - offset).to_le_bytes())).collect()
     };
     let (cog_i16, cog_i16_b) = (tmp.join("ramp_i16.tif"), tmp.join("ramp_i16_b.tif"));
-    write_stripped_geotiff(&cog_i16, w, h, bbox, 4326, 16, 2, &ramp(100));
-    write_stripped_geotiff(&cog_i16_b, w, h, bbox, 4326, 16, 2, &ramp(90));
+    let i16_spec = StrippedGeoTiffSpec { width: w, height: h, bbox, epsg: 4326, bits_per_sample: 16, sample_format: 2 };
+    write_stripped_geotiff(&cog_i16, &i16_spec, &ramp(100));
+    write_stripped_geotiff(&cog_i16_b, &i16_spec, &ramp(90));
 
     let stac_path = tmp.join("item.json");
     std::fs::write(&stac_path, json!({

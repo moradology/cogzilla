@@ -7,7 +7,7 @@ mod common;
 
 use common::{
     GeoTiffBuilder, TempDir, get, get_ok_json, post_json, test_engine, write_stac_item_json,
-    write_tiled_f32_cog, write_zarr_v3_f32_4326,
+    Grid4326, write_tiled_f32_cog, write_zarr_v3_f32_4326,
 };
 
 use cogzilla_kernel::ResampleMode;
@@ -215,8 +215,8 @@ async fn stac_mosaicjson_zarr_and_coord_crs_work_end_to_end() {
 
     // 1. Self-contained synthetic overlapping GeoTIFFs for MosaicJSON pixel_selection tests
     let (tif_a, tif_b) = (tmp.join("scene_a.tif"), tmp.join("scene_b.tif"));
-    write_tiled_f32_cog(&tif_a, 64, 64, 16, 16, -122.5, 38.0, 0.005, 0.005, |x, y| 10.0 + (x as f32) * 0.1 + (y as f32) * 0.01, None);
-    write_tiled_f32_cog(&tif_b, 64, 64, 16, 16, -122.4, 38.0, 0.005, 0.005, |_, _| 30.0, None);
+    write_tiled_f32_cog(&tif_a, Grid4326 { width: 64, height: 64, origin_lon: -122.5, origin_lat: 38.0, px_w: 0.005, px_h: 0.005 }, (16, 16), |x, y| 10.0 + (x as f32) * 0.1 + (y as f32) * 0.01, None);
+    write_tiled_f32_cog(&tif_b, Grid4326 { width: 64, height: 64, origin_lon: -122.4, origin_lat: 38.0, px_w: 0.005, px_h: 0.005 }, (16, 16), |_, _| 30.0, None);
 
     let mosaic_path = tmp.join("mosaic.json");
     let tx_min = ((-122.5_f64 + 180.0) / 360.0 * 256.0).floor() as u32;
@@ -260,7 +260,7 @@ async fn stac_mosaicjson_zarr_and_coord_crs_work_end_to_end() {
 
     // 2. Self-contained synthetic Zarr v3 store + coord_crs=EPSG:3857 + GeoJSON "crs" member
     let zarr_dir = tmp.join("synth_zarr");
-    write_zarr_v3_f32_4326(&zarr_dir, "temp", 64, 64, 16, 16, -122.5, 38.0, 0.005, 0.005, |gx, gy| (gy as f32) * 100.0 + (gx as f32));
+    write_zarr_v3_f32_4326(&zarr_dir, "temp", Grid4326 { width: 64, height: 64, origin_lon: -122.5, origin_lat: 38.0, px_w: 0.005, px_h: 0.005 }, (16, 16), |gx, gy| (gy as f32) * 100.0 + (gx as f32));
     let z_url = zarr_dir.to_string_lossy().to_string();
 
     let (st_z, r_z) = post_json(&engine, &format!("/zarr/points?url={z_url}&variable=temp&resampling=nearest"), &json!({ "coordinates": [[-122.45, 37.95], [10.0, 10.0]] })).await;
@@ -290,8 +290,9 @@ async fn stac_mosaicjson_zarr_and_coord_crs_work_end_to_end() {
     // 3. STAC multi-asset NDVI batch points
     let stac_green = tmp.join("stac_green.tif");
     let stac_red = tmp.join("stac_red.tif");
-    write_tiled_f32_cog(&stac_green, 64, 64, 16, 16, -122.5, 38.0, 0.005, 0.005, |x, y| 12_000.0 + (x + y) as f32 * 10.0, None);
-    write_tiled_f32_cog(&stac_red, 64, 64, 16, 16, -122.5, 38.0, 0.005, 0.005, |x, y| 8_000.0 + (x + y) as f32 * 5.0, None);
+    let stac_grid = Grid4326 { width: 64, height: 64, origin_lon: -122.5, origin_lat: 38.0, px_w: 0.005, px_h: 0.005 };
+    write_tiled_f32_cog(&stac_green, stac_grid, (16, 16), |x, y| 12_000.0 + (x + y) as f32 * 10.0, None);
+    write_tiled_f32_cog(&stac_red, stac_grid, (16, 16), |x, y| 8_000.0 + (x + y) as f32 * 5.0, None);
     let stac_path = tmp.join("synth_stac.json");
     write_stac_item_json(&stac_path, "synth-stac", [-122.5, 37.68, -122.18, 38.0], &[("green", &stac_green), ("red", &stac_red)]);
     let s_url = stac_path.to_string_lossy().to_string();
@@ -317,7 +318,7 @@ async fn batch_points_enforces_error_contracts_400_caps_and_405() {
 
     // 24x24 = 576 tiles (16x16 each) -> exceeds default COGZILLA_MAX_BATCH_BLOCKS (512)
     let big_cog = tmp.join("many_tiles.tif");
-    write_tiled_f32_cog(&big_cog, 384, 384, 16, 16, -122.5, 38.0, 0.001, 0.001, |x, y| (x + y) as f32, None);
+    write_tiled_f32_cog(&big_cog, Grid4326 { width: 384, height: 384, origin_lon: -122.5, origin_lat: 38.0, px_w: 0.001, px_h: 0.001 }, (16, 16), |x, y| (x + y) as f32, None);
     let big_url = big_cog.to_string_lossy().to_string();
 
     // 1. §1.7 Fail-fast 400 when projected coordinates are passed without coord_crs

@@ -20,18 +20,26 @@ fn f64_le(vals: &[f64]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_v3_array_chunks(
-    root: &Path,
-    name: &str,
-    dtype: &str,
-    shape: &[u64],
-    chunk_shape: &[u64],
-    dims: &[&str],
+struct V3ChunkedArraySpec<'a> {
+    name: &'a str,
+    dtype: &'a str,
+    shape: &'a [u64],
+    chunk_shape: &'a [u64],
+    dims: &'a [&'a str],
     fill_value: Value,
     attrs: Value,
-    chunks: &[(&str, Vec<u8>)],
-) {
+}
+
+fn write_v3_array_chunks(root: &Path, spec: &V3ChunkedArraySpec<'_>, chunks: &[(&str, Vec<u8>)]) {
+    let V3ChunkedArraySpec {
+        name,
+        dtype,
+        shape,
+        chunk_shape,
+        dims,
+        ref fill_value,
+        ref attrs,
+    } = *spec;
     let arr_dir = root.join(name);
     std::fs::create_dir_all(&arr_dir).unwrap();
     let meta = json!({
@@ -218,13 +226,15 @@ async fn issue_1249_vector_missing_value_masks_all_entries_and_preserves_v3_fill
     write_zarr_v3_coord_f64(&v3_path, "y", "y", &[1.5, 0.5], Some("degrees_north"));
     write_v3_array_chunks(
         &v3_path,
-        "v",
-        "int16",
-        &[2, 3],
-        &[2, 3],
-        &["y", "x"],
-        json!(-12345),
-        json!({"missing_value": [-9999, -32768]}),
+        &V3ChunkedArraySpec {
+            name: "v",
+            dtype: "int16",
+            shape: &[2, 3],
+            chunk_shape: &[2, 3],
+            dims: &["y", "x"],
+            fill_value: json!(-12345),
+            attrs: json!({"missing_value": [-9999, -32768]}),
+        },
         &[(
             "0/0",
             i16_le(&[-9999, -32768, -12345, 20, 30, 40]),
@@ -254,13 +264,15 @@ async fn issue_1250_nodata_override_replaces_sentinel_consistently_across_all_ro
     write_zarr_v3_coord_f64(&store_path, "y", "y", &[1.5, 0.5], Some("degrees_north"));
     write_v3_array_chunks(
         &store_path,
-        "v",
-        "int16",
-        &[2, 2, 3],
-        &[1, 2, 3],
-        &["time", "y", "x"],
-        json!(-9999),
-        json!({"_FillValue": -9999}),
+        &V3ChunkedArraySpec {
+            name: "v",
+            dtype: "int16",
+            shape: &[2, 2, 3],
+            chunk_shape: &[1, 2, 3],
+            dims: &["time", "y", "x"],
+            fill_value: json!(-9999),
+            attrs: json!({"_FillValue": -9999}),
+        },
         &[
             ("0/0/0", i16_le(&[-9999, -7, 10, 20, 30, 40])),
             ("1/0/0", i16_le(&[-9999, -7, 11, 21, 31, 41])),

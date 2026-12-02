@@ -292,18 +292,27 @@ fn epsg_geokeys(epsg: u16) -> [u16; 16] {
     }
 }
 
+/// Parameters for [`write_stripped_geotiff`].
+#[derive(Debug, Clone, Copy)]
+pub struct StrippedGeoTiffSpec {
+    pub width: u32,
+    pub height: u32,
+    pub bbox: [f64; 4],
+    pub epsg: u16,
+    pub bits_per_sample: u16,
+    pub sample_format: u16,
+}
+
 /// Write an uncompressed single-strip Classic GeoTIFF (1 band, any EPSG, arbitrary dtype bytes).
-#[allow(clippy::too_many_arguments)]
-pub fn write_stripped_geotiff(
-    path: &Path,
-    width: u32,
-    height: u32,
-    bbox: [f64; 4],
-    epsg: u16,
-    bits_per_sample: u16,
-    sample_format: u16,
-    pixels: &[u8],
-) {
+pub fn write_stripped_geotiff(path: &Path, spec: &StrippedGeoTiffSpec, pixels: &[u8]) {
+    let StrippedGeoTiffSpec {
+        width,
+        height,
+        bbox,
+        epsg,
+        bits_per_sample,
+        sample_format,
+    } = *spec;
     GeoTiffBuilder::new(width, height)
         .bps(bits_per_sample)
         .sample_format(sample_format)
@@ -328,39 +337,61 @@ pub fn write_stripped_f32_geotiff(
         .write(path);
 }
 
+/// Grid geometry for [`write_f32_projected_geotiff`].
+#[derive(Debug, Clone, Copy)]
+pub struct ProjectedGrid {
+    pub width: u32,
+    pub height: u32,
+    pub epsg: u16,
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub pixel_size: f64,
+}
+
 /// Write an uncompressed single-strip Float32 projected GeoTIFF with origin and square pixel size.
-#[allow(clippy::too_many_arguments)]
-pub fn write_f32_projected_geotiff(
-    path: &Path,
-    width: u32,
-    height: u32,
-    epsg: u16,
-    origin_x: f64,
-    origin_y: f64,
-    pixel_size: f64,
-    pixels: &[f32],
-) {
+pub fn write_f32_projected_geotiff(path: &Path, grid: &ProjectedGrid, pixels: &[f32]) {
+    let ProjectedGrid {
+        width,
+        height,
+        epsg,
+        origin_x,
+        origin_y,
+        pixel_size,
+    } = *grid;
     GeoTiffBuilder::new(width, height)
         .geo_projected(epsg, origin_x, origin_y, pixel_size)
         .pixels_f32(pixels)
         .write(path);
 }
 
+/// Geographic EPSG:4326 raster grid geometry shared by COG and Zarr test writers.
+#[derive(Debug, Clone, Copy)]
+pub struct Grid4326 {
+    pub width: u32,
+    pub height: u32,
+    pub origin_lon: f64,
+    pub origin_lat: f64,
+    pub px_w: f64,
+    pub px_h: f64,
+}
+
 /// Write an uncompressed tiled Float32 EPSG:4326 GeoTIFF with optional constant-value overview IFD.
-#[allow(clippy::too_many_arguments)]
 pub fn write_tiled_f32_cog(
     path: &Path,
-    width: u32,
-    height: u32,
-    tile_w: u32,
-    tile_h: u32,
-    origin_lon: f64,
-    origin_lat: f64,
-    px_w: f64,
-    px_h: f64,
+    grid: Grid4326,
+    tile_size: (u32, u32),
     val_at: impl Fn(u32, u32) -> f32,
     ovr: Option<(u32, u32, f32)>,
 ) {
+    let Grid4326 {
+        width,
+        height,
+        origin_lon,
+        origin_lat,
+        px_w,
+        px_h,
+    } = grid;
+    let (tile_w, tile_h) = tile_size;
     let mut out = Vec::new();
     out.extend_from_slice(b"II");
     out.extend_from_slice(&42u16.to_le_bytes());
@@ -483,31 +514,19 @@ pub fn write_tiled_f32_cog(
 }
 
 /// Write a tiled Float32 EPSG:4326 GeoTIFF sampled at pixel centers `(lon, lat)`.
-#[allow(clippy::too_many_arguments)]
 pub fn write_f32_cog_4326(
     path: &Path,
-    width: u32,
-    height: u32,
-    origin_lon: f64,
-    origin_lat: f64,
-    px_w: f64,
-    px_h: f64,
+    grid: Grid4326,
     val_at_center: impl Fn(f64, f64) -> f32,
 ) {
     write_tiled_f32_cog(
         path,
-        width,
-        height,
-        64.min(width),
-        64.min(height),
-        origin_lon,
-        origin_lat,
-        px_w,
-        px_h,
+        grid,
+        (64.min(grid.width), 64.min(grid.height)),
         |gx, gy| {
             val_at_center(
-                origin_lon + (gx as f64 + 0.5) * px_w,
-                origin_lat - (gy as f64 + 0.5) * px_h,
+                grid.origin_lon + (gx as f64 + 0.5) * grid.px_w,
+                grid.origin_lat - (gy as f64 + 0.5) * grid.px_h,
             )
         },
         None,

@@ -45,19 +45,26 @@ async fn get_json(
     serde_json::from_slice(&r.body).expect("valid JSON response")
 }
 
-/// Build a 64×64 Zarr v2 store with `col` and `row` float32 variables where pixel `(31, 31)` is
-/// centered at `(cx, cy)` in the CRS's native coordinate units with pixel spacing `(dx, -dy)`.
-#[allow(clippy::too_many_arguments)]
-fn write_xy_index_store(
-    dir: &Path,
+struct XyIndexGrid<'a> {
     cx: f64,
     cy: f64,
     dx: f64,
     dy: f64,
-    x_units: Option<&str>,
-    y_units: Option<&str>,
-    gm_attrs: Value,
-) {
+    x_units: Option<&'a str>,
+    y_units: Option<&'a str>,
+}
+
+/// Build a 64×64 Zarr v2 store with `col` and `row` float32 variables where pixel `(31, 31)` is
+/// centered at `(cx, cy)` in the CRS's native coordinate units with pixel spacing `(dx, -dy)`.
+fn write_xy_index_store(dir: &Path, grid: &XyIndexGrid<'_>, gm_attrs: Value) {
+    let XyIndexGrid {
+        cx,
+        cy,
+        dx,
+        dy,
+        x_units,
+        y_units,
+    } = *grid;
     const N: usize = 64;
     const TARGET: usize = 31;
 
@@ -174,12 +181,7 @@ async fn issue_1165_rioxarray_datum_shifts_linear_units_and_2m_gate() {
     let bng_dir = tmp.path().join("epsg27700.zarr");
     write_xy_index_store(
         &bng_dir,
-        cx_bng,
-        cy_bng,
-        2.0,
-        2.0,
-        None,
-        None,
+        &XyIndexGrid { cx: cx_bng, cy: cy_bng, dx: 2.0, dy: 2.0, x_units: None, y_units: None },
         json!({
             "grid_mapping_name": "transverse_mercator",
             "latitude_of_projection_origin": 49.0,
@@ -202,12 +204,7 @@ async fn issue_1165_rioxarray_datum_shifts_linear_units_and_2m_gate() {
     let nad27_dir = tmp.path().join("epsg4267.zarr");
     write_xy_index_store(
         &nad27_dir,
-        cx_nad27,
-        cy_nad27,
-        0.000_02,
-        0.000_02,
-        None,
-        None,
+        &XyIndexGrid { cx: cx_nad27, cy: cy_nad27, dx: 0.000_02, dy: 0.000_02, x_units: None, y_units: None },
         json!({
             "grid_mapping_name": "latitude_longitude",
             "semi_major_axis": 6_378_206.4,
@@ -224,12 +221,7 @@ async fn issue_1165_rioxarray_datum_shifts_linear_units_and_2m_gate() {
     let ca_dir = tmp.path().join("epsg2227.zarr");
     write_xy_index_store(
         &ca_dir,
-        cx_2227,
-        cy_2227,
-        10.0,
-        10.0,
-        None,
-        None,
+        &XyIndexGrid { cx: cx_2227, cy: cy_2227, dx: 10.0, dy: 10.0, x_units: None, y_units: None },
         json!({
             "grid_mapping_name": "lambert_conformal_conic",
             "standard_parallel": [37.066_666_666_666_67, 38.433_333_333_333_33],
@@ -252,12 +244,7 @@ async fn issue_1165_rioxarray_datum_shifts_linear_units_and_2m_gate() {
     let km_dir = tmp.path().join("cf_tm_km.zarr");
     write_xy_index_store(
         &km_dir,
-        xm / 1000.0,
-        ym / 1000.0,
-        1.0,
-        1.0,
-        Some("km"),
-        Some("km"),
+        &XyIndexGrid { cx: xm / 1000.0, cy: ym / 1000.0, dx: 1.0, dy: 1.0, x_units: Some("km"), y_units: Some("km") },
         json!({
             "grid_mapping_name": "transverse_mercator",
             "latitude_of_projection_origin": 0.0,
@@ -273,12 +260,7 @@ async fn issue_1165_rioxarray_datum_shifts_linear_units_and_2m_gate() {
     let airy_dir = tmp.path().join("cf_airy_no_epsg.zarr");
     write_xy_index_store(
         &airy_dir,
-        cx_bng,
-        cy_bng,
-        10.0,
-        10.0,
-        None,
-        None,
+        &XyIndexGrid { cx: cx_bng, cy: cy_bng, dx: 10.0, dy: 10.0, x_units: None, y_units: None },
         json!({
             "grid_mapping_name": "transverse_mercator",
             "latitude_of_projection_origin": 49.0,
@@ -322,12 +304,7 @@ async fn issue_1166_cf_polar_stereographic_variant_a_b_poles_and_central_meridia
     let ups_n_dir = tmp.path().join("epsg32661.zarr");
     write_xy_index_store(
         &ups_n_dir,
-        cx_32661,
-        cy_32661,
-        1000.0,
-        1000.0,
-        None,
-        None,
+        &XyIndexGrid { cx: cx_32661, cy: cy_32661, dx: 1000.0, dy: 1000.0, x_units: None, y_units: None },
         json!({
             "grid_mapping_name": "polar_stereographic",
             "latitude_of_projection_origin": 90.0,
@@ -380,12 +357,7 @@ async fn issue_1166_cf_polar_stereographic_variant_a_b_poles_and_central_meridia
     let cf_a_n_dir = tmp.path().join("cf_ps_a_north_m45.zarr");
     write_xy_index_store(
         &cf_a_n_dir,
-        cx_an,
-        cy_an,
-        1000.0,
-        1000.0,
-        None,
-        None,
+        &XyIndexGrid { cx: cx_an, cy: cy_an, dx: 1000.0, dy: 1000.0, x_units: None, y_units: None },
         json!({
             "grid_mapping_name": "polar_stereographic",
             "latitude_of_projection_origin": 90.0,
@@ -421,12 +393,7 @@ async fn issue_1166_cf_polar_stereographic_variant_a_b_poles_and_central_meridia
     let cf_a_s_dir = tmp.path().join("cf_ps_a_south.zarr");
     write_xy_index_store(
         &cf_a_s_dir,
-        cx_as,
-        cy_as,
-        1000.0,
-        1000.0,
-        None,
-        None,
+        &XyIndexGrid { cx: cx_as, cy: cy_as, dx: 1000.0, dy: 1000.0, x_units: None, y_units: None },
         json!({
             "grid_mapping_name": "polar_stereographic",
             "latitude_of_projection_origin": -90.0,
@@ -452,12 +419,7 @@ async fn issue_1166_cf_polar_stereographic_variant_a_b_poles_and_central_meridia
     let cf_b_n_dir = tmp.path().join("cf_ps_b_north.zarr");
     write_xy_index_store(
         &cf_b_n_dir,
-        cx_3413,
-        cy_3413,
-        1000.0,
-        1000.0,
-        None,
-        None,
+        &XyIndexGrid { cx: cx_3413, cy: cy_3413, dx: 1000.0, dy: 1000.0, x_units: None, y_units: None },
         json!({
             "grid_mapping_name": "polar_stereographic",
             "standard_parallel": 70.0,
@@ -481,12 +443,7 @@ async fn issue_1166_cf_polar_stereographic_variant_a_b_poles_and_central_meridia
     let cf_b_s_dir = tmp.path().join("cf_ps_b_south.zarr");
     write_xy_index_store(
         &cf_b_s_dir,
-        cx_3031,
-        cy_3031,
-        1000.0,
-        1000.0,
-        None,
-        None,
+        &XyIndexGrid { cx: cx_3031, cy: cy_3031, dx: 1000.0, dy: 1000.0, x_units: None, y_units: None },
         json!({
             "grid_mapping_name": "polar_stereographic",
             "standard_parallel": -71.0,
