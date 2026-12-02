@@ -2,37 +2,37 @@
 
 ## Supported Versions
 
-Security fixes are released on the latest `0.x` minor line and published as new patch or minor releases (GitHub release binaries, container images, and crates.io releases):
+Security fixes are backported to the latest minor release line of `cogzilla` (Docker images, prebuilt binaries, and crates.io releases). Earlier minor versions are not supported.
 
 | Version | Supported |
-| :--- | :--- |
-| Latest `0.14.x` (current release) | Yes |
-| Older `0.x` releases | No — please upgrade to the latest release |
+| --- | --- |
+| Latest minor release (`0.14.x` / `main`) | Yes |
+| Older minor releases | No |
 
 ## Reporting a Vulnerability
 
-**Please do not report security vulnerabilities through public GitHub issues, pull requests, or discussions.**
+**Please do not report security vulnerabilities through public GitHub issues or pull requests.**
 
-To report a security issue privately:
+Report vulnerabilities privately through GitHub's private vulnerability reporting on this repository:
 
-1. Use GitHub's private vulnerability reporting form at:
-   `https://github.com/moradology/cogzilla/security/advisories/new`
-2. Include as much detail as possible to help reproduce and scope the issue:
-   - Affected component (`cogzilla-server`, `cogzilla-lambda`, `cogzilla-wasm`, or specific library crate) and version / commit SHA
-   - Configuration flags or environment variables (for example `COGZILLA_ALLOWED_URL_PREFIXES`, `COGZILLA_ADMIN_TOKEN`, `--disable-html-ui`)
-   - Minimal reproduction input (malformed TIFF/Parquet/Zarr/PMTiles payload, HTTP request, or query string) and observed impact (crash, OOM, SSRF/path traversal, auth bypass, etc.)
+- Go to the [Security Advisories](https://github.com/moradology/cogzilla/security/advisories/new) page and click **Report a vulnerability**.
 
-### What to Expect
+Include as much of the following as you can:
 
-- **Acknowledgement:** within 3 business days.
-- **Triage & status update:** within 7 business days, including severity assessment and target fix timeline.
-- **Coordinated disclosure:** once a fix is ready, we will publish a patched release and a GitHub Security Advisory (with CVE assignment where applicable) so operators of the container image, release binaries, and library crates can identify and upgrade affected versions.
+- Affected component (`cogzilla-server`, `cogzilla-api`, `cogzilla-io`, `cogzilla-wasm`, `cogzilla-ml`, container image, etc.) and version or commit SHA.
+- Steps to reproduce, minimal request or input file, and observed impact (e.g., SSRF / allowlist bypass, local file read, unauthenticated control-plane access, remote panic/abort, or memory exhaustion).
+- Any suggested mitigation or patch, if you have one.
+
+## Response & Disclosure Process
+
+- **Acknowledgment:** We aim to acknowledge new reports within **3 business days**.
+- **Triage & fix:** Confirmed vulnerabilities are developed and verified in a private security advisory fork before public disclosure.
+- **Advisories:** Once a fix is released, we publish a GitHub Security Advisory (and request a CVE where appropriate) so operators of Docker images, binaries, and library crates know when to upgrade.
 
 ## Deployment Hardening Notes
 
-When exposing `cogzilla-server` on an untrusted network:
+When exposing `cogzilla-server` to untrusted traffic:
 
-- Set `COGZILLA_ALLOWED_URL_PREFIXES` to restrict which origins or prefixes `url=` may access (by default, `cogzilla-server` opens any `url=` it is given, including local file paths).
-- Set `COGZILLA_ADMIN_TOKEN` to protect administrative endpoints (`POST /admin/*`).
-- Pass `--disable-html-ui` (or `COGZILLA_DISABLE_HTML_UI=true`) if you only need programmatic tile/raster endpoints and do not want Swagger UI or HTML map viewers served.
-- See [docs/configuration.md](docs/configuration.md) for full hardening and resource-limit options.
+- Restrict upstream URLs with `--allow-host` / `--allow-prefix` (and keep private-IP SSRF blocking enabled).
+- Protect administrative or cache-control routes behind authentication or bind them to an internal interface.
+- Keep container images and binaries updated to the latest patch release.
