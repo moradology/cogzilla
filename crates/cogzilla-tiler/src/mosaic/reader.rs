@@ -1120,6 +1120,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 (nb, vec![f32::NAN; nb * n_px])
             });
             return match &plan.format {
+                #[cfg(target_arch = "wasm32")]
+                TilerOutputFormat::GeoTiff(_) => Err(TilerError::NotImplemented(
+                    "GeoTIFF output encoding is not enabled on wasm32".into(),
+                )),
+                #[cfg(not(target_arch = "wasm32"))]
                 TilerOutputFormat::GeoTiff(gt_opts) => {
                     let epsg = geobox_geotiff_epsg(target_geobox)?;
                     let mut raw = Vec::with_capacity(vals.len() * 4);
@@ -1259,6 +1264,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
             } else {
                 geobox.clone()
             };
+            #[cfg(target_arch = "wasm32")]
+            if matches!(plan.style, RenderStyle::Vector { .. }) {
+                return Err(TilerError::NotImplemented(
+                    "vector tile extraction is not enabled on wasm32".into(),
+                ));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             if let RenderStyle::Vector {
                 band_1based,
                 ref math,
@@ -1964,6 +1976,13 @@ fn encode_mosaic_composited_buffer(
     };
 
     match &plan.format {
+        #[cfg(target_arch = "wasm32")]
+        TilerOutputFormat::GeoTiff(_) => {
+            return Err(TilerError::NotImplemented(
+                "GeoTIFF output encoding is not enabled on wasm32".into(),
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         TilerOutputFormat::GeoTiff(gt_opts) => {
             let epsg = geobox_geotiff_epsg(&buf.geobox)?;
             let nodata = buf.band_meta.first().and_then(|m| m.nodata);

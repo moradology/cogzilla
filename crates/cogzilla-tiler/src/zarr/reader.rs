@@ -543,6 +543,13 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         let out_h = target_geobox.height;
 
         // Vector extraction fast path (MVT 2.1 / GeoJSON contours, isobands, polygonize; #813).
+        #[cfg(target_arch = "wasm32")]
+        if matches!(plan.style, RenderStyle::Vector { .. }) {
+            return Err(TilerError::NotImplemented(
+                "vector tile extraction is not enabled on wasm32".into(),
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if let RenderStyle::Vector {
             math,
             mode,

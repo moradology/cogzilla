@@ -299,6 +299,13 @@ pub fn encode_zarr_raw_tif(
     opts: &ZarrRenderOpts,
     kind: SampleType,
 ) -> Bytes {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (out_w, out_h, raw_f32_le, dst_bounds, dst_epsg, opts, kind);
+        return Bytes::new();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     if kind == SampleType::Float32 && !opts.return_mask {
         return encode_geotiff_f32_with_options(
             out_w,
@@ -333,6 +340,7 @@ pub fn encode_zarr_raw_tif(
             options: opts.tiff_options,
         },
     )
+    }
 }
 
 /// Convert pixel `(dx, dy)` in `dst_epsg` units to physical ground meters when requested.

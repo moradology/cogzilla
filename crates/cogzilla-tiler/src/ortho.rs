@@ -359,6 +359,20 @@ impl ElevationSampler for PrefetchedDem {
 /// Prefetch all DEM COG blocks intersecting `wgs_bounds` (`[min_lon, min_lat, max_lon, max_lat]`)
 /// in a single coalesced `CogStore::get_blocks` call, enforcing SSRF `check_uri_allowed` via
 /// `engine.open_cog(dem_url)`.
+#[cfg(target_arch = "wasm32")]
+pub async fn prefetch_dem_for_wgs84_bounds<S: CogBlockStore>(
+    _engine: &TilerContext<S>,
+    _dem_url: &str,
+    _wgs_bounds: [f64; 4],
+    _target_deg_res: (f64, f64),
+    _height_offset: f64,
+) -> Result<PrefetchedDem, TilerError> {
+    Err(TilerError::NotImplemented(
+        "orthorectification DEM prefetch is not enabled on wasm32".into(),
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn prefetch_dem_for_wgs84_bounds<S: CogBlockStore>(
     engine: &TilerContext<S>,
     dem_url: &str,

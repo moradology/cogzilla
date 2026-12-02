@@ -1159,6 +1159,13 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 .iter()
                 .map(|c| ctx.store.with_nodata(c, plan.nodata_override))
                 .collect();
+            #[cfg(target_arch = "wasm32")]
+            if matches!(plan.style, crate::plan::RenderStyle::Vector { .. }) {
+                return Err(TilerError::NotImplemented(
+                    "vector tile extraction is not enabled on wasm32".into(),
+                ));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             if let crate::plan::RenderStyle::Vector {
                 band_1based,
                 math,
@@ -1267,6 +1274,13 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 });
             }
 
+            #[cfg(target_arch = "wasm32")]
+            if matches!(plan.format, crate::plan::TilerOutputFormat::GeoTiff(_)) {
+                return Err(TilerError::NotImplemented(
+                    "GeoTIFF output encoding is not enabled on wasm32".into(),
+                ));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             if let crate::plan::TilerOutputFormat::GeoTiff(ref gt_opts) = plan.format {
                 let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
                 let (raw, path) = crate::bbox::render_crs_bbox_style_with_ortho_and_path(
