@@ -42,6 +42,9 @@ impl PansharpenMethod {
         }
     }
 
+    /// All [`PansharpenMethod`] variants in declaration order.
+    pub const ALL: [Self; 4] = [Self::Brovey, Self::Ihs, Self::Weighted, Self::Hpm];
+
     /// GPU wire-mode opcode in `expr.wgsl` (`0 = Brovey/Weighted` multiplicative, `1 = Ihs` additive,
     /// `None` for CPU-only `Hpm` which requires a spatial low-pass PAN halo).
     #[inline(always)]

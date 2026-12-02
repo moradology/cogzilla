@@ -657,13 +657,14 @@ fn eval_pansharpen_pixel(px: u32, py: u32) -> vec3<f32> {
         }
         let gain = pan / pseudo_pan;
         return vec3<f32>(r * gain, g * gain, b * gain);
-    } else {
+    } else if (pan_params.method == 1u) {
         let delta = pan - pseudo_pan;
         if (r >= 0.0 && g >= 0.0 && b >= 0.0 && pan >= 0.0) {
             return vec3<f32>(max(r + delta, 0.0), max(g + delta, 0.0), max(b + delta, 0.0));
         }
         return vec3<f32>(r + delta, g + delta, b + delta);
     }
+    return vec3<f32>(nan_f32(), nan_f32(), nan_f32());
 }
 
 /// Dual-CoordPlan fused pansharpening -> per-channel rescale -> ColorFormula -> RGBA8.

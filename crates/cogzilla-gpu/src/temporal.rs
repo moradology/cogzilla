@@ -677,6 +677,9 @@ impl GpuTemporalReducer {
         tw: u32,
         total_out_elems: usize,
     ) -> Result<Vec<f32>, GpuError> {
+        let op_mode = op.gpu_mode().ok_or_else(|| {
+            GpuError::Unsupported(format!("unsupported GPU temporal op '{}'", op.as_str()))
+        })?;
         let bg = self.create_bg_for(state_buf, out_buf);
         let mut encoder = self
             .device
@@ -698,7 +701,7 @@ impl GpuTemporalReducer {
             state_base: 0,
             num_slices: 0,
             merge_mode: 0,
-            op: op.gpu_mode(),
+            op: op_mode,
             num_groups: 1,
             group_state_stride: 0,
             _pad0: 0,
@@ -786,6 +789,9 @@ impl GpuTemporalReducer {
         height: u32,
     ) -> Result<Vec<f32>, GpuError> {
         self.health.check()?;
+        let op_mode = op.gpu_mode().ok_or_else(|| {
+            GpuError::Unsupported(format!("unsupported GPU temporal op '{}'", op.as_str()))
+        })?;
         let w = width as usize;
         let h = height as usize;
         let npix = w
@@ -838,7 +844,7 @@ impl GpuTemporalReducer {
                 state_base: 0,
                 num_slices: t_total as u32,
                 merge_mode: 0,
-                op: op.gpu_mode(),
+                op: op_mode,
                 num_groups,
                 group_state_stride: npix as u32,
                 _pad0: 0,

@@ -83,33 +83,49 @@ impl TemporalOp {
         self.is_harmonic()
     }
 
+    /// All [`TemporalOp`] variants in declaration order.
+    pub const ALL: [Self; 14] = [
+        Self::Mean,
+        Self::Std,
+        Self::Min,
+        Self::Max,
+        Self::TrendSlope,
+        Self::Anomaly,
+        Self::Zscore,
+        Self::HarmonicAmp,
+        Self::HarmonicPhase,
+        Self::DeseasonalizedAnomaly,
+        Self::TheilSen,
+        Self::CountAbove,
+        Self::CountBelow,
+        Self::DegreeDays,
+    ];
+
     /// True when this temporal reduction is supported by `temporal_welford.wgsl`.
     #[inline(always)]
     pub const fn supports_gpu(self) -> bool {
-        matches!(
-            self,
-            Self::Mean
-                | Self::Std
-                | Self::Min
-                | Self::Max
-                | Self::TrendSlope
-                | Self::Anomaly
-                | Self::Zscore
-        )
+        self.gpu_mode().is_some()
     }
 
-    /// WGSL wire-mode integer for `temporal_welford.wgsl` (`0..=6`).
+    /// WGSL wire-mode integer for `temporal_welford.wgsl` (`0..=6`), or `None` for
+    /// CPU-only reductions.
     #[inline(always)]
-    pub const fn gpu_mode(self) -> u32 {
+    pub const fn gpu_mode(self) -> Option<u32> {
         match self {
-            Self::Mean => 0,
-            Self::Std => 1,
-            Self::Min => 2,
-            Self::Max => 3,
-            Self::TrendSlope => 4,
-            Self::Anomaly => 5,
-            Self::Zscore => 6,
-            _ => 0,
+            Self::Mean => Some(0),
+            Self::Std => Some(1),
+            Self::Min => Some(2),
+            Self::Max => Some(3),
+            Self::TrendSlope => Some(4),
+            Self::Anomaly => Some(5),
+            Self::Zscore => Some(6),
+            Self::HarmonicAmp
+            | Self::HarmonicPhase
+            | Self::DeseasonalizedAnomaly
+            | Self::TheilSen
+            | Self::CountAbove
+            | Self::CountBelow
+            | Self::DegreeDays => None,
         }
     }
 }
@@ -129,5 +145,26 @@ impl std::str::FromStr for TemporalOp {
                 "unknown temporal op '{s}' (expected one of: mean, std, min, max, trend_slope, anomaly, zscore, harmonic_amp, harmonic_phase, deseasonalized_anomaly, theil_sen, count_above, count_below, degree_days)"
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supports_gpu_agrees_with_gpu_mode_for_all_variants() {
+        let mut gpu_count = 0usize;
+        let mut cpu_only_count = 0usize;
+        for op in TemporalOp::ALL {
+            assert_eq!(op.supports_gpu(), op.gpu_mode().is_some(), "op={op:?}");
+            if op.gpu_mode().is_some() {
+                gpu_count += 1;
+            } else {
+                cpu_only_count += 1;
+            }
+        }
+        assert_eq!(gpu_count, 7);
+        assert_eq!(cpu_only_count, 7);
     }
 }
