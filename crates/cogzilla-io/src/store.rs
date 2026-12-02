@@ -38,7 +38,7 @@ fn decode_tile_rows_for_mode<const APPLY_MASK: bool>(
         decode_tile_rows_unmasked(compressed, &ifd.layout, nodata_f64, actual_rows)
     }
 }
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_tiff::parse_cog;
 use cogzilla_tiff::{CogIndex, IfdMeta, PlanarConfig, TiffError, parse_cog_sparse};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -295,7 +295,7 @@ fn apply_local_sidecar_to_tile(
     alpha_plane: Option<usize>,
 ) -> Result<(), IoError> {
     let mut sparse_transparent = false;
-    let mut mask: Option<&[u8]> = None;
+    let mut mask_buf: Option<Vec<u8>> = None;
     if let Some(mask_ifd) = ifd.mask_ifd.as_deref()
         && mask_ifd.tile_width == ifd.tile_width
         && mask_ifd.tile_height == ifd.tile_height
@@ -304,13 +304,13 @@ fn apply_local_sidecar_to_tile(
         let mask_idx = (tile_idx as usize) % per_plane;
         match mask_tile_range(mask_ifd, mask_idx) {
             SidecarTileRange::Present(moff, mlen) => {
-                let Some(mslice) = cog_src.local_slice(moff, mlen) else {
+                let Some(mbytes) = cog_src.read_local_exact(moff, mlen)? else {
                     return Err(IoError::Tiff(TiffError::NeedMoreBytes {
                         required: moff.saturating_add(mlen as u64),
                         available: 0,
                     }));
                 };
-                mask = Some(mslice);
+                mask_buf = Some(mbytes);
             }
             SidecarTileRange::SparseTransparent => {
                 sparse_transparent = true;
@@ -318,19 +318,19 @@ fn apply_local_sidecar_to_tile(
             SidecarTileRange::NotApplicable => {}
         }
     }
-    let mut alpha: Option<&[u8]> = None;
+    let mut alpha_buf: Option<Vec<u8>> = None;
     if !sparse_transparent
         && let Some(ap) = alpha_plane
     {
         match planar_alpha_tile_range(ifd, tile_idx, ap) {
             SidecarTileRange::Present(aoff, alen) => {
-                let Some(aslice) = cog_src.local_slice(aoff, alen) else {
+                let Some(abytes) = cog_src.read_local_exact(aoff, alen)? else {
                     return Err(IoError::Tiff(TiffError::NeedMoreBytes {
                         required: aoff.saturating_add(alen as u64),
                         available: 0,
                     }));
                 };
-                alpha = Some(aslice);
+                alpha_buf = Some(abytes);
             }
             SidecarTileRange::SparseTransparent => {
                 sparse_transparent = true;
@@ -346,8 +346,8 @@ fn apply_local_sidecar_to_tile(
         rows,
         SidecarBytes {
             sparse_transparent,
-            mask,
-            alpha,
+            mask: mask_buf.as_deref(),
+            alpha: alpha_buf.as_deref(),
         },
     )
 }
@@ -824,6 +824,79 @@ pub(crate) fn sparse_tile_for_cog(
     });
     cache.complete(key, tile.clone());
     Some(tile)
+}
+
+/// Incrementally parse a local COG header via `pread`, without memory-mapping the file
+/// (eliminating `SIGBUS` if the file is truncated in place) and without reading the entire file
+/// into RAM.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn parse_local_cog(source: &CogSource) -> Result<CogIndex, IoError> {
+    const MIN_SEEK_WINDOW: u64 = 32 * 1024;
+
+    let first_chunk = source
+        .read_local_up_to(0, INITIAL_HEADER_FETCH_BYTES)?
+        .ok_or_else(|| IoError::Tiff(TiffError::Corrupt("expected local COG source")))?;
+    let mut total_fetched = first_chunk.len() as u64;
+    let mut chunks: Vec<(u64, Vec<u8>)> = vec![(0, first_chunk)];
+    let mut header_fetches = 0u32;
+
+    loop {
+        match parse_cog_sparse(&chunks) {
+            Ok(idx) => return Ok(idx),
+            Err(TiffError::NeedRange { offset, end }) => {
+                let needed_len = end.saturating_sub(offset);
+                if needed_len > MAX_HEADER_DISCOVERY_BYTES {
+                    return Err(IoError::Tiff(TiffError::Corrupt(
+                        "TIFF header/IFD exceeds 32 MiB limit",
+                    )));
+                }
+                header_fetches += 1;
+                if header_fetches > MAX_HEADER_DISCOVERY_ITERS {
+                    return Err(IoError::Tiff(TiffError::Corrupt(
+                        "TIFF header required too many incremental range fetches",
+                    )));
+                }
+                let extend_idx = chunks.iter().position(|(base, data)| {
+                    let cend = base.saturating_add(data.len() as u64);
+                    *base <= offset && offset <= cend && end > cend
+                });
+                let seek_window =
+                    (MIN_SEEK_WINDOW << header_fetches.min(5)).min(1024 * 1024);
+                let (fetch_start, fetch_end) = if let Some(idx) = extend_idx {
+                    let cend = chunks[idx]
+                        .0
+                        .saturating_add(chunks[idx].1.len() as u64);
+                    let want_end = end.max(cend.saturating_add(seek_window));
+                    (cend, want_end)
+                } else {
+                    let want_end = end.max(offset.saturating_add(seek_window));
+                    (offset, want_end)
+                };
+                let fetch_len = fetch_end.saturating_sub(fetch_start);
+                if total_fetched.saturating_add(fetch_len) > MAX_HEADER_DISCOVERY_BYTES {
+                    return Err(IoError::Tiff(TiffError::Corrupt(
+                        "TIFF header/IFD exceeds 32 MiB limit",
+                    )));
+                }
+                let more = source
+                    .read_local_up_to(fetch_start, fetch_len)?
+                    .unwrap_or_default();
+                if more.is_empty() || fetch_start.saturating_add(more.len() as u64) < end {
+                    return Err(IoError::Tiff(TiffError::NeedMoreBytes {
+                        required: end,
+                        available: fetch_start.saturating_add(more.len() as u64),
+                    }));
+                }
+                total_fetched = total_fetched.saturating_add(more.len() as u64);
+                if let Some(idx) = extend_idx {
+                    chunks[idx].1.extend_from_slice(&more);
+                } else {
+                    chunks.push((fetch_start, more));
+                }
+            }
+            Err(e) => return Err(IoError::Tiff(e)),
+        }
+    }
 }
 
 /// Incrementally parse a COG header from an initial chunk at offset 0, fetching additional
@@ -2112,36 +2185,38 @@ impl CogStore {
         self.inner.datasets_by_uri.len()
     }
 
-    pub fn register_local(
-        &self,
-        name: impl Into<String>,
-        path: impl AsRef<Path>,
-    ) -> Result<Arc<OpenedCog>, IoError> {
-        let uri = path.as_ref().to_string_lossy().to_string();
-        let meta = std::fs::metadata(&path)?;
-        let source = CogSource::open_local(&path)?;
-        let index = match &source {
-            CogSource::LocalMmap { mmap } => parse_cog(mmap)?,
-            _ => unreachable!(),
-        };
+    fn open_local_cog_for_path(&self, path: &Path) -> Result<Arc<OpenedCog>, IoError> {
+        let uri = path.to_string_lossy().to_string();
+        let meta = std::fs::metadata(path)?;
+        let source = CogSource::open_local(path)?;
+        let index = parse_local_cog(&source)?;
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let sparse_fill = default_sparse_fill(&index);
-        let cog = Arc::new(OpenedCog {
+        Ok(Arc::new(OpenedCog {
             id,
             source_id: id,
             sparse_fill,
-            uri: uri.clone(),
+            uri,
             index,
             validator: None,
             wgs84_bounds: std::sync::OnceLock::new(),
             source: Some(source),
             freshness: Some(SourceFreshness::Local {
-                path: path.as_ref().to_path_buf(),
+                path: path.to_path_buf(),
                 len: meta.len(),
                 mtime: meta.modified().ok(),
                 inode: file_inode(&meta),
             }),
-        });
+        }))
+    }
+
+    pub fn register_local(
+        &self,
+        name: impl Into<String>,
+        path: impl AsRef<Path>,
+    ) -> Result<Arc<OpenedCog>, IoError> {
+        let cog = self.open_local_cog_for_path(path.as_ref())?;
+        let uri = cog.uri.clone();
         self.inner.datasets_by_name.insert(name.into(), cog.clone());
         self.inner.datasets_by_uri.insert(
             uri,
@@ -2254,6 +2329,74 @@ impl CogStore {
 
     pub fn get_registered(&self, name: &str) -> Option<Arc<OpenedCog>> {
         self.inner.datasets_by_name.get(name).map(|v| v.clone())
+    }
+
+    /// Look up a dataset registered via [`Self::register_local`] and validate its backing file's
+    /// `stat(len, mtime, inode)` freshness — identical to `?url=` local COGs.
+    ///
+    /// When the backing file has changed on disk, this evicts stale URI/view entries, advances
+    /// `invalidation_epoch` (so downstream tile caches flush stale tiles), reopens the COG with a
+    /// fresh `OpenedCog::id` (so old and new decoded blocks are never mixed), and updates the
+    /// registration in place. If the file was truncated to an invalid TIFF or deleted, this still
+    /// advances `invalidation_epoch` and returns `Err(...)` while keeping the registration name so
+    /// subsequent requests notice if the file is later restored.
+    pub fn get_registered_fresh(&self, name: &str) -> Result<Option<Arc<OpenedCog>>, IoError> {
+        let Some(cog) = self.inner.datasets_by_name.get(name).map(|v| v.clone()) else {
+            return Ok(None);
+        };
+        let Some(SourceFreshness::Local {
+            path,
+            len,
+            mtime,
+            inode,
+        }) = cog.freshness.as_ref()
+        else {
+            return Ok(Some(cog));
+        };
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) => {
+                self.invalidate_registered_cog(&cog);
+                return Err(IoError::Fs(e));
+            }
+        };
+        let same = meta.len() == *len
+            && meta.modified().ok() == *mtime
+            && file_inode(&meta) == *inode;
+        if same {
+            return Ok(Some(cog));
+        }
+
+        // File changed on disk: invalidate old views/URI cache and unconditionally advance
+        // `invalidation_epoch` before attempting reopen so TileCache never serves stale tiles
+        // even if the new file fails TIFF header parsing (e.g. truncated in place).
+        self.invalidate_registered_cog(&cog);
+        let reopened = self.open_local_cog_for_path(path)?;
+        let uri = reopened.uri.clone();
+        self.inner
+            .datasets_by_name
+            .insert(name.to_string(), reopened.clone());
+        self.inner.datasets_by_uri.insert(
+            uri,
+            OpenSlot::Ready {
+                cog: reopened.clone(),
+                last_used: AtomicU64::new(self.uri_tick()),
+            },
+        );
+        Ok(Some(reopened))
+    }
+
+    fn invalidate_registered_cog(&self, cog: &OpenedCog) {
+        let _ = self.inner.datasets_by_uri.remove_if(&cog.uri, |_, slot| {
+            matches!(slot, OpenSlot::Ready { cog: c, .. } if c.id == cog.id)
+        });
+        self.inner
+            .nodata_views
+            .retain(|_, v| v.source_id != cog.source_id);
+        self.inner
+            .rpc_views
+            .retain(|_, v| v.source_id != cog.source_id);
+        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Evict a cached URI (optionally only if its `OpenedCog::id` matches `expected_id`) and
@@ -2537,10 +2680,10 @@ impl CogStore {
                 let source = self.open_source_unchecked(uri)?;
 
                 let (index, freshness) = match &source {
-                    CogSource::LocalMmap { mmap } => {
+                    CogSource::LocalFile { .. } => {
                         let local_path = crate::backend::resolve_local_or_reject_scheme(uri)?;
                         let meta = std::fs::metadata(local_path)?;
-                        let idx = parse_cog(mmap)?;
+                        let idx = parse_local_cog(&source)?;
                         let fresh = SourceFreshness::Local {
                             path: std::path::PathBuf::from(local_path),
                             len: meta.len(),
@@ -2670,7 +2813,7 @@ impl CogStore {
         }
     }
 
-    /// Synchronous zero-allocation fast path for fully cached blocks or a single local `mmap` miss.
+    /// Synchronous fast path for fully cached blocks or a single local `pread` miss.
     /// Returns `Ok(Some(blocks))` if satisfied immediately without awaiting; `Ok(None)` if async I/O
     /// or multi-block parallel decoding is needed.
     pub fn try_get_blocks_sync(
@@ -2681,7 +2824,7 @@ impl CogStore {
     ) -> Result<Option<Vec<Option<Arc<DecodedTile>>>>, IoError> {
         let ifd = &cog.index.ifds[ifd_idx];
         let mut out = Vec::with_capacity(tile_indices.len());
-        let mut single_local_miss: Option<(usize, u32, BlockKey, &[u8])> = None;
+        let mut single_local_miss: Option<(usize, u32, BlockKey, u64, u32)> = None;
 
         for (slot, &opt_idx) in tile_indices.iter().enumerate() {
             let Some(tile_idx) = opt_idx else {
@@ -2715,19 +2858,19 @@ impl CogStore {
             let Some(cog_src) = cog.source.as_ref() else {
                 return Ok(None);
             };
-            if let Some(slice) = cog_src.local_slice(offset, count) {
+            if cog_src.is_local() {
                 // If >= 2 local blocks missed, hand off to `get_blocks` so they decode in parallel!
                 if single_local_miss.is_some() {
                     return Ok(None);
                 }
-                single_local_miss = Some((slot, tile_idx, key, slice));
+                single_local_miss = Some((slot, tile_idx, key, offset, count));
                 out.push(None);
             } else {
                 return Ok(None);
             }
         }
 
-        if let Some((slot, tile_idx, key, slice)) = single_local_miss {
+        if let Some((slot, tile_idx, key, offset, count)) = single_local_miss {
             let Some(cog_src) = cog.source.as_ref() else {
                 return Ok(None);
             };
@@ -2737,8 +2880,14 @@ impl CogStore {
                     let guard = self.cache.guard(key);
                     let rows = ifd.block_height(tile_idx);
                     let decode_res: Result<DecodedTile, IoError> = (|| {
+                        let Some(bytes) = cog_src.read_local_exact(offset, count)? else {
+                            return Err(IoError::Tiff(TiffError::NeedMoreBytes {
+                                required: offset.saturating_add(count as u64),
+                                available: 0,
+                            }));
+                        };
                         let mut decoded = decode_tile_rows(
-                            slice,
+                            &bytes,
                             &ifd.layout,
                             cog.index.nodata_f64,
                             rows,
@@ -2895,7 +3044,7 @@ impl CogStore {
                 ifd_idx,
                 tile_indices,
             );
-            if matches!(cog_source, CogSource::LocalMmap { .. }) {
+            if cog_source.is_local() {
                 self.fetch_local_owned_blocks::<APPLY_MASK>(&ctx, &mut owned, &mut results)
                     .await?;
             } else {
@@ -3048,14 +3197,14 @@ impl CogStore {
                     })?;
                     tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        let Some(slice) = src.local_slice(item.offset, item.count) else {
+                        let Some(bytes) = src.read_local_exact(item.offset, item.count)? else {
                             return Err(IoError::Tiff(TiffError::NeedMoreBytes {
                                 required: item.offset.saturating_add(item.count as u64),
                                 available: 0,
                             }));
                         };
                         Ok::<_, IoError>(decode_tile_rows_for_mode::<APPLY_MASK>(
-                            slice, &meta, byte_order, nodata, rows,
+                            &bytes, &meta, byte_order, nodata, rows,
                         )?)
                     })
                     .await
@@ -3133,14 +3282,14 @@ impl CogStore {
             let meta = decode_meta.clone();
             decode_set.spawn(async move {
                 let res: Result<DecodedTile, IoError> = (|| {
-                    let Some(slice) = src.local_slice(item.offset, item.count) else {
+                    let Some(bytes) = src.read_local_exact(item.offset, item.count)? else {
                         return Err(IoError::Tiff(TiffError::NeedMoreBytes {
                             required: item.offset.saturating_add(item.count as u64),
                             available: 0,
                         }));
                     };
                     Ok(decode_tile_rows_for_mode::<APPLY_MASK>(
-                        slice, &meta, byte_order, nodata, rows,
+                        &bytes, &meta, byte_order, nodata, rows,
                     )?)
                 })();
                 match res {
@@ -3193,7 +3342,7 @@ impl CogStore {
         let nodata = ctx.cog.index.nodata_f64;
         for item in owned.drain(..) {
             let decode_res: Result<DecodedTile, IoError> = (|| {
-                let Some(slice) = ctx.cog_source.local_slice(item.offset, item.count) else {
+                let Some(bytes) = ctx.cog_source.read_local_exact(item.offset, item.count)? else {
                     return Err(IoError::Tiff(TiffError::NeedMoreBytes {
                         required: item.offset.saturating_add(item.count as u64),
                         available: 0,
@@ -3201,7 +3350,7 @@ impl CogStore {
                 };
                 let rows = ctx.block_rows(item.slot);
                 let mut decoded = decode_tile_rows_for_mode::<APPLY_MASK>(
-                    slice, ctx.ifd, byte_order, nodata, rows,
+                    &bytes, ctx.ifd, byte_order, nodata, rows,
                 )?;
                 if APPLY_MASK && let Some(Some(tidx)) = ctx.tile_indices.get(item.slot) {
                     apply_local_sidecar_to_tile(
@@ -6271,5 +6420,121 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
 
         server.abort();
         let _ = std::fs::remove_dir_all(&disk_dir);
+    }
+
+    #[tokio::test]
+    async fn local_cog_truncated_after_open_returns_error_without_sigbus() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "cogzilla-truncate-1226-{}-{nanos}.tif",
+            std::process::id()
+        ));
+        // Two 64x64 u8 tiles (4096 bytes each) so tile 1 starts well past byte 4096.
+        let tiff_bytes = build_two_tile_u8_tiff(64, 42);
+        assert!(tiff_bytes.len() > 8192);
+        std::fs::write(&path, &tiff_bytes).unwrap();
+
+        let src = CogSource::open_local(&path).unwrap();
+        let store = CogStore::new(1024 * 1024);
+        let cog = store.register_local("trunc", &path).unwrap();
+
+        // Warm tile 0 before truncating.
+        let b0 = store.get_blocks(&cog, 0, &[Some(0)]).await.unwrap();
+        let cogzilla_codec::BandData::U8 { data: ref px0, .. } =
+            b0[0].as_ref().unwrap().bands[0].data
+        else {
+            panic!("expected u8 band");
+        };
+        assert!(px0.iter().all(|&p| p == 42));
+
+        // Truncate the file in place to 4096 bytes while handles are still open.
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(4096).unwrap();
+        drop(f);
+
+        // 1. Direct CogSource::fetch_range past the new EOF returns Err cleanly (no SIGBUS).
+        let range_err = src.fetch_range(4096, 8192).await.unwrap_err();
+        assert!(
+            matches!(range_err, IoError::Fs(ref io) if io.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected UnexpectedEof from truncated local fetch_range, got {range_err:?}"
+        );
+
+        // 2. Reading an uncached tile from the already-opened OpenedCog (mid-request truncate)
+        //    returns Err cleanly instead of killing the process with SIGBUS.
+        let block_err = store.get_blocks(&cog, 0, &[Some(1)]).await.unwrap_err();
+        assert!(
+            matches!(block_err.root(), IoError::Tiff(TiffError::NeedMoreBytes { .. })),
+            "expected NeedMoreBytes from truncated local block read, got {block_err:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn registered_local_stat_freshness_reopens_on_inplace_rewrite() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "cogzilla-reg-rewrite-1226-{}-{nanos}.tif",
+            std::process::id()
+        ));
+        let v1 = build_two_tile_u8_tiff(16, 10);
+        let v2 = build_two_tile_u8_tiff(16, 200);
+        assert_eq!(v1.len(), v2.len(), "test requires same-size in-place rewrite");
+        std::fs::write(&path, &v1).unwrap();
+
+        let store = CogStore::new(1024 * 1024);
+        let cog1 = store.register_local("reg", &path).unwrap();
+
+        // Warm tile 0 of v1.
+        let b0 = store.get_blocks(&cog1, 0, &[Some(0)]).await.unwrap();
+        let cogzilla_codec::BandData::U8 { data: ref px0, .. } =
+            b0[0].as_ref().unwrap().bands[0].data
+        else {
+            panic!("expected u8 band");
+        };
+        assert!(px0.iter().all(|&p| p == 10));
+
+        // Unchanged file keeps the same OpenedCog id and epoch.
+        let ep_before = store.invalidation_epoch.load(Ordering::Acquire);
+        let same = store.get_registered_fresh("reg").unwrap().unwrap();
+        assert_eq!(same.id, cog1.id);
+        assert_eq!(store.invalidation_epoch.load(Ordering::Acquire), ep_before);
+
+        // Overwrite in place (no rename, same size) and advance mtime deterministically.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.write_all(&v2).unwrap();
+            f.sync_data().unwrap();
+            let future = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+            f.set_modified(future).unwrap();
+        }
+
+        // Freshness check must notice the rewrite, reopen with a new id, and bump invalidation_epoch.
+        let cog2 = store.get_registered_fresh("reg").unwrap().unwrap();
+        assert_ne!(cog2.id, cog1.id, "in-place rewrite must reopen registered dataset");
+        assert!(
+            store.invalidation_epoch.load(Ordering::Acquire) > ep_before,
+            "in-place rewrite must advance invalidation_epoch"
+        );
+
+        // Reading both previously-warmed tile 0 and unseen tile 1 must return v2 only (never mixed).
+        let both = store.get_blocks(&cog2, 0, &[Some(0), Some(1)]).await.unwrap();
+        for tile in &both {
+            let cogzilla_codec::BandData::U8 { data: ref px, .. } =
+                tile.as_ref().unwrap().bands[0].data
+            else {
+                panic!("expected u8 band");
+            };
+            assert!(px.iter().all(|&p| p == 200));
+        }
+
+        let _ = std::fs::remove_file(&path);
     }
 }

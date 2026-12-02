@@ -7,8 +7,6 @@ use std::sync::Arc;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use bytes::Bytes;
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use memmap2::Mmap;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::cloud::{
@@ -43,8 +41,9 @@ pub struct CloudAuthCaches {
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[derive(Clone)]
 pub enum CogSource {
-    LocalMmap {
-        mmap: Arc<Mmap>,
+    LocalFile {
+        file: Arc<File>,
+        initial_len: u64,
     },
     RemoteS3 {
         bucket: String,
@@ -85,9 +84,9 @@ pub enum CogSource {
 impl std::fmt::Debug for CogSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::LocalMmap { mmap } => f
-                .debug_struct("CogSource::LocalMmap")
-                .field("len", &mmap.len())
+            Self::LocalFile { file, .. } => f
+                .debug_struct("CogSource::LocalFile")
+                .field("len", &file.metadata().ok().map(|m| m.len()))
                 .finish_non_exhaustive(),
             Self::RemoteS3 { bucket, key, .. } => f
                 .debug_struct("CogSource::RemoteS3")
@@ -197,14 +196,46 @@ pub fn coalesce_ranges(
     spans
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32"), unix))]
+fn read_file_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buf, offset)
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32"), windows))]
+fn read_file_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}
+
+/// Positioned read (`pread` on Unix, `seek_read` on Windows) of up to `buf.len()` bytes starting
+/// at `offset`. Stops cleanly at EOF without risking `SIGBUS` if the file is truncated in place.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn pread_up_to(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    while !buf.is_empty() {
+        match read_file_at(file, buf, offset) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                offset = offset.saturating_add(n as u64);
+                buf = &mut buf[n..];
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl CogSource {
     pub fn open_local(path: impl AsRef<Path>) -> Result<Self, IoError> {
         let file = File::open(path)?;
-        // SAFETY: COG files are treated as immutable read-only datasets.
-        let mmap = unsafe { Mmap::map(&file)? };
-        Ok(Self::LocalMmap {
-            mmap: Arc::new(mmap),
+        let initial_len = file.metadata()?.len();
+        Ok(Self::LocalFile {
+            file: Arc::new(file),
+            initial_len,
         })
     }
 
@@ -333,14 +364,47 @@ impl CogSource {
             });
         }
         match self {
-            Self::LocalMmap { mmap } => {
-                let s = usize::try_from(start).unwrap_or(usize::MAX).min(mmap.len());
-                let e = usize::try_from(end).unwrap_or(usize::MAX).min(mmap.len());
+            Self::LocalFile { file, initial_len } => {
+                let total_size = file.metadata()?.len();
+                if total_size < *initial_len && end > total_size {
+                    return Err(IoError::Fs(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "local file truncated from {initial_len} to {total_size} bytes while reading [{start}, {end})"
+                        ),
+                    )));
+                }
+                if start >= total_size {
+                    return Ok(RangeResponse {
+                        bytes: Bytes::new(),
+                        etag: None,
+                        last_modified: None,
+                        total_size: Some(total_size),
+                    });
+                }
+                let clamped_end = end.min(total_size);
+                let len = usize::try_from(clamped_end - start).map_err(|_| {
+                    IoError::Fs(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "local range length exceeds addressable memory",
+                    ))
+                })?;
+                let mut buf = vec![0u8; len];
+                let got = pread_up_to(file, &mut buf, start)?;
+                if got < len {
+                    return Err(IoError::Fs(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "local file truncated mid-read at offset {} while reading [{start}, {end})",
+                            start.saturating_add(got as u64)
+                        ),
+                    )));
+                }
                 Ok(RangeResponse {
-                    bytes: Bytes::copy_from_slice(&mmap[s..e]),
+                    bytes: Bytes::from(buf),
                     etag: None,
                     last_modified: None,
-                    total_size: Some(mmap.len() as u64),
+                    total_size: Some(total_size),
                 })
             }
             Self::RemoteS3 {
@@ -464,10 +528,20 @@ impl CogSource {
             return Ok(None);
         }
         match self {
-            Self::LocalMmap { mmap } => {
-                let total = mmap.len() as u64;
-                let n = (suffix_bytes as usize).min(mmap.len());
-                Ok(Some((Bytes::copy_from_slice(&mmap[mmap.len() - n..]), total)))
+            Self::LocalFile { file, .. } => {
+                let total = file.metadata()?.len();
+                let n = suffix_bytes.min(total);
+                let start = total - n;
+                let len = usize::try_from(n).map_err(|_| {
+                    IoError::Fs(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "suffix length exceeds addressable memory",
+                    ))
+                })?;
+                let mut buf = vec![0u8; len];
+                let got = pread_up_to(file, &mut buf, start)?;
+                buf.truncate(got);
+                Ok(Some((Bytes::from(buf), total)))
             }
             Self::RemoteHttp {
                 url,
@@ -608,7 +682,7 @@ impl CogSource {
     /// `Range: bytes=0-0` GET on S3/GCS/Azure/HTTP when total size is needed.
     pub async fn fetch_size(&self) -> Result<Option<u64>, IoError> {
         match self {
-            Self::LocalMmap { mmap } => Ok(Some(mmap.len() as u64)),
+            Self::LocalFile { file, .. } => Ok(Some(file.metadata()?.len())),
             Self::RemoteHttp { .. } => {
                 let res = self.fetch_range_with_meta(0, 1, None).await;
                 match res {
@@ -694,7 +768,7 @@ impl CogSource {
     /// if the origin reports an error (e.g. `404` when deleted).
     pub async fn revalidate_remote(&self, validator: &RemoteValidator) -> Result<bool, IoError> {
         match self {
-            Self::LocalMmap { .. } => Ok(false),
+            Self::LocalFile { .. } => Ok(false),
             Self::RemoteHttp {
                 url,
                 client,
@@ -788,19 +862,60 @@ impl CogSource {
         }
     }
 
-    /// Zero-copy slice read when backed by local `mmap`.
+    /// Whether this source reads from a local file via positioned `pread` / `seek_read`.
     #[inline(always)]
-    pub fn local_slice(&self, offset: u64, len: u32) -> Option<&[u8]> {
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::LocalFile { .. })
+    }
+
+    /// Read exactly `len` bytes at `offset` from a local file via `pread` (`seek_read` on
+    /// Windows). Returns `Ok(None)` for remote sources and `Err(IoError::Tiff(NeedMoreBytes))`
+    /// if the file was truncated before `offset + len` (never raising `SIGBUS`).
+    pub fn read_local_exact(&self, offset: u64, len: u32) -> Result<Option<Vec<u8>>, IoError> {
         match self {
-            Self::LocalMmap { mmap } => {
-                let start = usize::try_from(offset).ok()?;
-                let end = start.checked_add(len as usize)?;
-                mmap.get(start..end)
+            Self::LocalFile { file, .. } => {
+                let mut buf = vec![0u8; len as usize];
+                let got = pread_up_to(file, &mut buf, offset)?;
+                if got < len as usize {
+                    return Err(IoError::Tiff(cogzilla_tiff::TiffError::NeedMoreBytes {
+                        required: offset.saturating_add(len as u64),
+                        available: offset.saturating_add(got as u64),
+                    }));
+                }
+                Ok(Some(buf))
             }
             Self::RemoteS3 { .. }
             | Self::RemoteHttp { .. }
             | Self::RemoteGcs { .. }
-            | Self::RemoteAzure { .. } => None,
+            | Self::RemoteAzure { .. } => Ok(None),
+        }
+    }
+
+    /// Read up to `max_len` bytes starting at `offset` from a local file via `pread`.
+    /// Returns `Ok(None)` for remote sources and an empty `Vec` if `offset` is at or past EOF.
+    pub fn read_local_up_to(&self, offset: u64, max_len: u64) -> Result<Option<Vec<u8>>, IoError> {
+        match self {
+            Self::LocalFile { file, .. } => {
+                let total = file.metadata()?.len();
+                if offset >= total || max_len == 0 {
+                    return Ok(Some(Vec::new()));
+                }
+                let to_read = max_len.min(total - offset);
+                let len = usize::try_from(to_read).map_err(|_| {
+                    IoError::Fs(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "local read length exceeds addressable memory",
+                    ))
+                })?;
+                let mut buf = vec![0u8; len];
+                let got = pread_up_to(file, &mut buf, offset)?;
+                buf.truncate(got);
+                Ok(Some(buf))
+            }
+            Self::RemoteS3 { .. }
+            | Self::RemoteHttp { .. }
+            | Self::RemoteGcs { .. }
+            | Self::RemoteAzure { .. } => Ok(None),
         }
     }
 }

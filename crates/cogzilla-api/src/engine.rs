@@ -1023,6 +1023,33 @@ impl TileEngine {
         self.scenes.get(name).map(|v| v.clone())
     }
 
+    /// Look up a registered multi-COG scene and validate each band's local `stat(len, mtime, inode)`
+    /// freshness. If any band changed on disk, reopens it, rebuilds its CRS model, and updates the
+    /// scene entry in place so stale or mixed blocks are never served.
+    pub fn get_scene_fresh(&self, name: &str) -> Result<Option<Vec<Arc<OpenedCog>>>, EngineError> {
+        let Some(existing) = self.scenes.get(name).map(|v| v.clone()) else {
+            return Ok(None);
+        };
+        let mut updated = Vec::with_capacity(existing.len());
+        let mut changed = false;
+        for (i, prev) in existing.iter().enumerate() {
+            let key = format!("{name}__band{i}");
+            let fresh = match self.store.get_registered_fresh(&key)? {
+                Some(cog) => cog,
+                None => return Ok(None),
+            };
+            if fresh.id != prev.id {
+                let _ = self.get_or_build_crs(&fresh)?;
+                changed = true;
+            }
+            updated.push(fresh);
+        }
+        if changed {
+            self.scenes.insert(name.to_string(), updated.clone());
+        }
+        Ok(Some(updated))
+    }
+
     pub fn get_or_build_crs(&self, cog: &OpenedCog) -> Result<CrsModel, EngineError> {
         self.tiler.get_or_build_crs(cog)
     }
