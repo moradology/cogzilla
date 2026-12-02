@@ -66,7 +66,7 @@ struct GpuSnapshot {
 
 struct MetricsSnapshot {
     core: [MetricEntry; 17],
-    aimd: [MetricEntry; 3],
+    aimd: [MetricEntry; 6],
     disk_cache: Option<DiskCacheSnapshot>,
     gpu: Option<GpuSnapshot>,
     #[cfg(feature = "pgstac")]
@@ -76,6 +76,7 @@ struct MetricsSnapshot {
 impl MetricsSnapshot {
     fn capture(engine: &TileEngine) -> Self {
         let aimd = engine.aimd.snapshot();
+        let heavy_aimd = engine.heavy_aimd.snapshot();
         let core = [
             MetricEntry::counter(
                 "tiles_served",
@@ -199,6 +200,24 @@ impl MetricsSnapshot {
                 "cogzilla_aimd_rejected_429_total",
                 "Total HTTP requests shed with 429 Too Many Requests by AIMD.",
                 aimd.rejected_429,
+            ),
+            MetricEntry::gauge(
+                "heavy_limit",
+                "cogzilla_aimd_heavy_limit",
+                "Current adaptive AIMD concurrency limit for heavy compute routes.",
+                heavy_aimd.limit as u64,
+            ),
+            MetricEntry::gauge(
+                "heavy_in_flight",
+                "cogzilla_aimd_heavy_in_flight",
+                "Current in-flight heavy compute HTTP requests admitted by AIMD.",
+                heavy_aimd.in_flight as u64,
+            ),
+            MetricEntry::counter(
+                "heavy_rejected_429",
+                "cogzilla_aimd_heavy_rejected_429_total",
+                "Total heavy compute HTTP requests shed with 429 Too Many Requests by AIMD.",
+                heavy_aimd.rejected_429,
             ),
         ];
 

@@ -180,6 +180,26 @@ fn log_request(req_id: &HeaderValue, method: &Method, path: &str, status: Status
     }
 }
 
+/// Classify routes whose intrinsic CPU/IO cost is orders of magnitude higher than interactive
+/// slippy-map tile serving (`POST /*/statistics`, arbitrary-size `/bbox/`/`/crop/`/`/feature`
+/// extractions, and multi-scene `/mosaic*`/`/searches/*` composites). Routing these through
+/// `engine.heavy_aimd` prevents intrinsically slow work from ratcheting down or starving the
+/// interactive tile admission lane (`engine.aimd`).
+pub(crate) fn is_heavy_compute_route(method: &Method, path: &str) -> bool {
+    if *method == Method::POST
+        && (path.ends_with("/statistics")
+            || path.ends_with("/feature")
+            || path.contains("/feature/"))
+    {
+        return true;
+    }
+    path.contains("/bbox/")
+        || path.contains("/crop/")
+        || path.contains("/part")
+        || path.starts_with("/mosaic")
+        || path.starts_with("/searches/")
+}
+
 pub async fn handle_request<B>(
     engine: Arc<TileEngine>,
     mut req: Request<B>,
@@ -200,15 +220,21 @@ where
     let mut aimd_permit = if is_control_plane || req_method == Method::OPTIONS {
         None
     } else {
-        match engine.aimd.try_acquire() {
+        let (lane, limiter) = if is_heavy_compute_route(&req_method, req_uri.path()) {
+            ("heavy", &engine.heavy_aimd)
+        } else {
+            ("interactive", &engine.aimd)
+        };
+        match limiter.try_acquire() {
             Some(permit) => Some(permit),
             None => {
                 let body = if is_head { Bytes::new() } else { Bytes::from_static(br#"{"detail":"server overloaded; retry shortly"}"#) };
                 let mut resp = plain_resp(StatusCode::TOO_MANY_REQUESTS, body, "application/json");
                 resp.headers_mut().insert(hyper::header::RETRY_AFTER, HeaderValue::from_static("1"));
-                if let Ok(hv) = HeaderValue::from_str(&engine.aimd.current_limit().to_string()) {
+                if let Ok(hv) = HeaderValue::from_str(&limiter.current_limit().to_string()) {
                     resp.headers_mut().insert(HeaderName::from_static("x-cogzilla-aimd-limit"), hv);
                 }
+                resp.headers_mut().insert(HeaderName::from_static("x-cogzilla-aimd-lane"), HeaderValue::from_static(lane));
                 log_request(&req_id, &req_method, req_uri.path(), StatusCode::TOO_MANY_REQUESTS, t0.elapsed().as_secs_f64() * 1000.0);
                 resp.headers_mut().insert(X_REQUEST_ID, req_id);
                 resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("X-Request-Id"));

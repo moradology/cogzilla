@@ -383,6 +383,7 @@ pub struct TileEngine {
     #[cfg(feature = "pgstac")]
     pgstac: std::sync::OnceLock<Arc<cogzilla_pgstac::PgStac>>,
     pub aimd: crate::aimd::AimdLimiter,
+    pub heavy_aimd: crate::aimd::AimdLimiter,
     pub gpu: Option<Arc<cogzilla_tiler::gpu::GpuBackend>>,
     trust_proxy_headers: bool,
     public_url: Option<String>,
@@ -411,6 +412,7 @@ impl std::fmt::Debug for TileEngine {
             .field("admin_token", &self.admin_token.as_ref().map(|_| "<redacted>"))
             .field("tile_cache", &self.tile_cache)
             .field("aimd", &self.aimd)
+            .field("heavy_aimd", &self.heavy_aimd)
             .field("gpu_enabled", &self.gpu.is_some())
             .field("trust_proxy_headers", &self.trust_proxy_headers)
             .field("public_url", &self.public_url)
@@ -475,6 +477,7 @@ impl TileEngine {
             #[cfg(feature = "pgstac")]
             pgstac: std::sync::OnceLock::new(),
             aimd: crate::aimd::AimdLimiter::from_env(has_gpu),
+            heavy_aimd: crate::aimd::AimdLimiter::from_env_heavy(has_gpu),
             gpu,
             trust_proxy_headers: false,
             public_url: None,
@@ -692,6 +695,12 @@ impl TileEngine {
     /// Replace the engine's AIMD concurrency limiter.
     pub fn with_aimd(mut self, aimd: crate::aimd::AimdLimiter) -> Self {
         self.aimd = aimd;
+        self
+    }
+
+    /// Override the heavy-compute lane AIMD limiter (used for zonal, bbox/crop, and mosaic routes).
+    pub fn with_heavy_aimd(mut self, heavy_aimd: crate::aimd::AimdLimiter) -> Self {
+        self.heavy_aimd = heavy_aimd;
         self
     }
 

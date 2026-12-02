@@ -184,6 +184,31 @@ impl AimdLimiter {
         )
     }
 
+    /// Construct a heavy-compute lane `AimdLimiter` for expensive routes (zonal `POST /statistics`,
+    /// `/bbox` crops, `/feature` extractions, multi-scene mosaics) so intrinsically slow work
+    /// self-throttles without ratcheting down or starving interactive tile admission (`engine.aimd`).
+    pub fn from_env_heavy(has_gpu: bool) -> Self {
+        let cfg = crate::config::Config::global();
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let pinned_cap = cfg.aimd_min_limit.filter(|&m| m == cfg.aimd_max_limit);
+        let (default_init, default_min, default_max) = if let Some(cap) = pinned_cap {
+            (cap, cap, cap)
+        } else if has_gpu {
+            (cores.clamp(16, 64), (cores / 2).clamp(8, 32), 256)
+        } else {
+            let init = cores.clamp(8, 64);
+            let min = (cores / 2).clamp(4, 24);
+            let max = cores.saturating_mul(2).clamp(32, 128);
+            (init, min, max)
+        };
+        let min_limit = cfg.aimd_min_limit.unwrap_or(default_min).min(default_max).max(1);
+        let max_limit = cfg.aimd_max_limit.min(default_max).max(min_limit);
+        let target_ms = cfg.aimd_target_ms.saturating_mul(2).max(250);
+        Self::new(cfg.aimd_enabled, default_init, min_limit, max_limit, target_ms)
+    }
+
     pub fn new(
         enabled: bool,
         initial_limit: usize,
