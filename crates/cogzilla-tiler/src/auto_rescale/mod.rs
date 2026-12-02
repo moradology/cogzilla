@@ -274,6 +274,42 @@ pub fn apply_unscale_val(raw: f64, unscale: bool, scale: f64, offset: f64) -> f6
     if unscale { raw * scale + offset } else { raw }
 }
 
+/// Encode `Option<f64>` nodata into an unambiguous cache-key fragment so `None` and `Some(0.0)`
+/// never collide.
+#[inline]
+pub(crate) fn nodata_key_fragment(nodata: Option<f64>) -> String {
+    match nodata {
+        None => "none".to_string(),
+        Some(v) => format!("some:{:016x}", v.to_bits()),
+    }
+}
+
+#[cfg(feature = "zarr")]
+#[allow(clippy::too_many_arguments)]
+fn zarr_rescale_cache_key(
+    validator: &str,
+    sample_group: Option<&str>,
+    var_name: &str,
+    band_idx: Option<u64>,
+    unscale: bool,
+    nodata: Option<f64>,
+    expression: Option<&str>,
+    algorithm: Option<&str>,
+    threshold: f32,
+) -> String {
+    let alg_key = algorithm.unwrap_or("");
+    format!(
+        "zarr:{validator}:{}:{}:b{}:u{}:nd{}:ex{}:alg{alg_key}:th{:08x}",
+        sample_group.unwrap_or(""),
+        var_name,
+        band_idx.unwrap_or(0),
+        u8::from(unscale),
+        nodata_key_fragment(nodata),
+        expression.unwrap_or(""),
+        threshold.to_bits(),
+    )
+}
+
 /// Compute a safe, non-degenerate `(lo, hi)` f32 rescale range from a sorted quantile sketch,
 /// falling back to `fallback` when the sketch has zero finite samples.
 pub fn range_from_sketch(
@@ -372,16 +408,16 @@ pub async fn resolve_zarr_rescale(
     )
     .unwrap_or_else(|_| sel_var.clone());
 
-    let alg_key = algorithm.unwrap_or("");
-    let key = format!(
-        "zarr:{validator}:{}:{}:b{}:u{}:nd{:016x}:ex{}:alg{alg_key}:th{:08x}",
-        sample_group.as_deref().unwrap_or(""),
-        target_var.name,
-        band_idx.unwrap_or(0),
-        u8::from(unscale),
-        nodata.map_or(0u64, f64::to_bits),
-        expression.unwrap_or(""),
-        threshold.to_bits(),
+    let key = zarr_rescale_cache_key(
+        validator,
+        sample_group.as_deref(),
+        &target_var.name,
+        band_idx,
+        unscale,
+        nodata,
+        expression,
+        algorithm,
+        threshold,
     );
 
     let caps = ZarrCaps::from_env();
@@ -526,6 +562,50 @@ pub use self::cog::{
 pub use self::resolve::{
     AutoChannelQuery, RescaleInput, build_auto_channels, resolve_cog_rescale_core,
 };
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn nodata_key_fragment_separates_none_and_some_zero() {
+        let none_frag = nodata_key_fragment(None);
+        let zero_frag = nodata_key_fragment(Some(0.0));
+        let neg_zero_frag = nodata_key_fragment(Some(-0.0));
+        let one_frag = nodata_key_fragment(Some(1.0));
+        assert_ne!(none_frag, zero_frag);
+        assert_ne!(none_frag, neg_zero_frag);
+        assert_ne!(zero_frag, one_frag);
+    }
+
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn zarr_cache_key_separates_none_and_some_zero_nodata() {
+        let k_none = zarr_rescale_cache_key(
+            "etag-1",
+            Some("0"),
+            "temp",
+            Some(0),
+            false,
+            None,
+            None,
+            None,
+            0.0,
+        );
+        let k_zero = zarr_rescale_cache_key(
+            "etag-1",
+            Some("0"),
+            "temp",
+            Some(0),
+            false,
+            Some(0.0),
+            None,
+            None,
+            0.0,
+        );
+        assert_ne!(k_none, k_zero);
+    }
+}
 
 #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
 mod tests {

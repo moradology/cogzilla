@@ -92,7 +92,7 @@ impl AutoChannel {
     }
 
     pub fn cache_key(&self, stack_sig: &str, unscale: bool, nodata: Option<f64>) -> String {
-        let nd_bits = nodata.map_or(0u64, f64::to_bits);
+        let nd_key = super::nodata_key_fragment(nodata);
         let desc = match self {
             Self::Band { cache_tag, .. } => cache_tag.clone(),
             Self::Spectral1 { expr, band_1based, .. } => format!("sp1:{expr:?}:b{band_1based}"),
@@ -105,7 +105,7 @@ impl AutoChannel {
             }
             Self::Expr { raw, .. } => format!("expr:{raw}"),
         };
-        format!("cog:{stack_sig}:{desc}:u{}:nd{nd_bits:08x}", u8::from(unscale))
+        format!("cog:{stack_sig}:{desc}:u{}:nd{nd_key}", u8::from(unscale))
     }
 }
 
@@ -116,6 +116,9 @@ pub fn resolve_stack_slot(
     cogs: &[Arc<OpenedCog>],
     slot_bands: Option<&[u16]>,
 ) -> Result<(usize, u16), TilerError> {
+    if cogs.is_empty() {
+        return Err(TilerError::BadRequest("no dataset URL provided".into()));
+    }
     if cogs.len() > 1 {
         let slot = usize::from(stack_band_1based.saturating_sub(1));
         if stack_band_1based == 0 || slot >= cogs.len() {
@@ -312,26 +315,72 @@ pub fn sample_channel_from_preloaded(
 ) -> Result<Vec<f64>, TilerError> {
     if let AutoChannel::Band { stack_band_1based, .. } = ch {
         let (slot, actual_band) = resolve_stack_slot(*stack_band_1based, cogs, slot_bands)?;
+        let Some(sample) = preloaded.get(slot) else {
+            return Err(TilerError::BadRequest(format!(
+                "preloaded sample slot {slot} out of range (have {} preloaded samples)",
+                preloaded.len()
+            )));
+        };
+        if sample.ifd_idx >= cogs[slot].index.ifds.len() {
+            return Err(TilerError::BadRequest(format!(
+                "preloaded sample IFD index {} out of range (COG has {} IFDs)",
+                sample.ifd_idx,
+                cogs[slot].index.ifds.len()
+            )));
+        }
         return Ok(sample_single_cog_band_values(
             &cogs[slot],
-            &preloaded[slot],
+            sample,
             actual_band,
             unscale,
         ));
+    }
+
+    if cogs.is_empty() {
+        return Err(TilerError::BadRequest("no dataset URL provided".into()));
     }
 
     let needed = ch.needed_stack_bands();
     let mut band_map: Vec<(u16, usize, u16)> = Vec::with_capacity(needed.len());
     for b in needed {
         let (slot, actual_b) = resolve_stack_slot(b, cogs, slot_bands)?;
+        let Some(sample) = preloaded.get(slot) else {
+            return Err(TilerError::BadRequest(format!(
+                "preloaded sample slot {slot} out of range (have {} preloaded samples)",
+                preloaded.len()
+            )));
+        };
+        if sample.ifd_idx >= cogs[slot].index.ifds.len() {
+            return Err(TilerError::BadRequest(format!(
+                "preloaded sample IFD index {} out of range (COG has {} IFDs)",
+                sample.ifd_idx,
+                cogs[slot].index.ifds.len()
+            )));
+        }
         band_map.push((b, slot, actual_b));
     }
 
     // Use the first referenced COG's coarsest sample as the driving pixel grid.
     let ref_slot = band_map.first().map_or(0, |&(_, s, _)| s);
-    let ref_cog = &cogs[ref_slot];
-    let ref_sample = &preloaded[ref_slot];
-    let ref_ifd = &ref_cog.index.ifds[ref_sample.ifd_idx];
+    let Some(ref_cog) = cogs.get(ref_slot) else {
+        return Err(TilerError::BadRequest(format!(
+            "COG slot {ref_slot} out of range (have {} COGs)",
+            cogs.len()
+        )));
+    };
+    let Some(ref_sample) = preloaded.get(ref_slot) else {
+        return Err(TilerError::BadRequest(format!(
+            "preloaded sample slot {ref_slot} out of range (have {} preloaded samples)",
+            preloaded.len()
+        )));
+    };
+    let Some(ref_ifd) = ref_cog.index.ifds.get(ref_sample.ifd_idx) else {
+        return Err(TilerError::BadRequest(format!(
+            "preloaded sample IFD index {} out of range (COG has {} IFDs)",
+            ref_sample.ifd_idx,
+            ref_cog.index.ifds.len()
+        )));
+    };
     let ref_tile_w = ref_ifd.tile_width as usize;
 
     let mut total_px = 0usize;
@@ -514,6 +563,7 @@ pub fn sample_channel_from_preloaded(
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    use super::{CoarseBlockSample, ExprProgram, OpenedCog, SpectralExpr};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
@@ -530,6 +580,189 @@ mod tests {
     fn quantile_empty_sketch_uses_fallback() {
         let (lo, hi) = range_from_sketch(&[], 2.0, 98.0, (0.0, 65535.0));
         assert_eq!((lo, hi), (0.0, 65535.0));
+    }
+
+    fn synthetic_cog(id: u64, samples_per_pixel: u16) -> Arc<OpenedCog> {
+        use cogzilla_raster::SampleType;
+        use cogzilla_tiff::{
+            Affine2D, BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta,
+            PlanarConfig, Predictor,
+        };
+
+        let pixel_to_crs = Affine2D::from_gdal([0.0, 1.0, 0.0, 16.0, 0.0, -1.0]);
+        let ifd = IfdMeta {
+            width: 16,
+            height: 16,
+            tile_width: 16,
+            tile_height: 16,
+            tiles_across: 1,
+            tiles_down: 1,
+            samples_per_pixel,
+            sample_type: SampleType::Uint8,
+            planar_config: PlanarConfig::Chunky,
+            compression: Compression::None,
+            predictor: Predictor::None,
+            photometric: 1,
+            extra_samples: vec![],
+            is_stripped: false,
+            layout: BlockLayout {
+                tile_width: 16,
+                tile_height: 16,
+                sample_type: SampleType::Uint8,
+                samples_per_pixel,
+                planar_config: PlanarConfig::Chunky,
+                compression: Compression::None,
+                predictor: Predictor::None,
+                byte_order: ByteOrder::Little,
+                photometric: 1,
+                extra_samples: vec![],
+                jpeg_tables: None,
+                is_stripped: false,
+            },
+            tile_offsets: vec![256].into_boxed_slice(),
+            tile_byte_counts: vec![256].into_boxed_slice(),
+            jpeg_tables: None,
+            pixel_to_crs,
+            crs_to_pixel: pixel_to_crs.invert().unwrap(),
+            gcp_poly: None,
+            mask_ifd: None,
+        };
+        let index = CogIndex {
+            byte_order: ByteOrder::Little,
+            is_bigtiff: false,
+            main_ifd_offset: 8,
+            ifd_offsets: vec![8],
+            geo_keys: GeoKeys::default(),
+            nodata: None,
+            nodata_f64: None,
+            nodata_i64: None,
+            nodata_u64: None,
+            nodata_raw: None,
+            color_map: None,
+            scales: vec![1.0; usize::from(samples_per_pixel)],
+            offsets: vec![0.0; usize::from(samples_per_pixel)],
+            scales_f64: vec![1.0; usize::from(samples_per_pixel)],
+            offsets_f64: vec![0.0; usize::from(samples_per_pixel)],
+            band_descriptions: vec![],
+            band_metadata: vec![],
+            is_georeferenced: true,
+            has_geo_transform: true,
+            has_rpc: false,
+            rpc: None,
+            gcp_residual_px: None,
+            ifds: vec![ifd].into(),
+        };
+        Arc::new(OpenedCog::from_index(id, "mem://auto_rescale_test.tif", index))
+    }
+
+    fn empty_preloaded(ifd_idx: usize) -> CoarseBlockSample {
+        CoarseBlockSample {
+            ifd_idx,
+            tile_coords: Vec::new(),
+            planar: false,
+            planes: Vec::new(),
+            tiles: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn auto_channel_cache_key_separates_none_and_some_zero_nodata() {
+        let ch = AutoChannel::Band {
+            stack_band_1based: 1,
+            fallback: (0.0, 255.0),
+            cache_tag: "b1".into(),
+        };
+        let k_none = ch.cache_key("sig", false, None);
+        let k_zero = ch.cache_key("sig", false, Some(0.0));
+        assert_ne!(k_none, k_zero);
+
+        let sp = AutoChannel::Spectral2 {
+            expr: SpectralExpr::NormalizedDiff,
+            bands: [1, 2],
+            fallback: (-1.0, 1.0),
+        };
+        assert_ne!(
+            sp.cache_key("sig", true, None),
+            sp.cache_key("sig", true, Some(0.0))
+        );
+    }
+
+    #[test]
+    fn resolve_stack_slot_empty_cogs_returns_err() {
+        let err = resolve_stack_slot(1, &[], None).expect_err("empty cogs must return Err");
+        assert!(matches!(err, TilerError::BadRequest(_)));
+    }
+
+    #[test]
+    fn sample_channel_from_preloaded_empty_cogs_and_oob_preloaded_return_err() {
+        let band_ch = AutoChannel::Band {
+            stack_band_1based: 1,
+            fallback: (0.0, 255.0),
+            cache_tag: "b1".into(),
+        };
+        // Empty cogs
+        assert!(matches!(
+            sample_channel_from_preloaded(&band_ch, &[], None, &[], false),
+            Err(TilerError::BadRequest(_))
+        ));
+
+        // 1 COG, empty preloaded
+        let c1 = synthetic_cog(1, 1);
+        assert!(matches!(
+            sample_channel_from_preloaded(&band_ch, &[Arc::clone(&c1)], None, &[], false),
+            Err(TilerError::BadRequest(_))
+        ));
+
+        // 2 COGs, slot 1 out of bounds in preloaded (len 1)
+        let c2 = synthetic_cog(2, 1);
+        let band2_ch = AutoChannel::Band {
+            stack_band_1based: 2,
+            fallback: (0.0, 255.0),
+            cache_tag: "b2".into(),
+        };
+        assert!(matches!(
+            sample_channel_from_preloaded(
+                &band2_ch,
+                &[Arc::clone(&c1), Arc::clone(&c2)],
+                None,
+                &[empty_preloaded(0)],
+                false,
+            ),
+            Err(TilerError::BadRequest(_))
+        ));
+
+        // Multi-band spectral channel with OOB preloaded
+        let sp_ch = AutoChannel::Spectral2 {
+            expr: SpectralExpr::NormalizedDiff,
+            bands: [1, 2],
+            fallback: (-1.0, 1.0),
+        };
+        assert!(matches!(
+            sample_channel_from_preloaded(
+                &sp_ch,
+                &[Arc::clone(&c1), Arc::clone(&c2)],
+                None,
+                &[empty_preloaded(0)],
+                false,
+            ),
+            Err(TilerError::BadRequest(_))
+        ));
+
+        // Constant expression (empty used_bands) with empty cogs and with empty preloaded
+        let const_prog = ExprProgram::compile("42").unwrap();
+        let const_ch = AutoChannel::Expr {
+            raw: "42".into(),
+            prog: const_prog,
+            fallback: (0.0, 100.0),
+        };
+        assert!(matches!(
+            sample_channel_from_preloaded(&const_ch, &[], None, &[], false),
+            Err(TilerError::BadRequest(_))
+        ));
+        assert!(matches!(
+            sample_channel_from_preloaded(&const_ch, &[Arc::clone(&c1)], None, &[], false),
+            Err(TilerError::BadRequest(_))
+        ));
     }
 
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
