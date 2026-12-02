@@ -7,10 +7,15 @@
 //! `@2x`/`@4x` or Lanczos bursts, this leaves hundreds of MiB of freed segments permanently
 //! committed in `VmRSS` when traffic returns to `256×256` tiles or idles.
 //!
-//! Setting both defaults to `0` via `mi_option_set_default` (which respects explicit user
-//! `MIMALLOC_PURGE_DELAY` / `MIMALLOC_ARENA_EAGER_COMMIT` environment overrides) before `mimalloc`
-//! reserves its initial arena cuts steady-state `256×256` RSS by ~50%, peak burst RSS by ~45%,
-//! and post-burst idle RSS by ~66% with zero throughput or tail-latency regression.
+//! Setting `mi_option_arena_eager_commit` to `0` via `mi_option_set_default` (which respects an
+//! explicit `MIMALLOC_ARENA_EAGER_COMMIT` environment override) before `mimalloc` reserves its
+//! initial arena is what removes most of that retention.
+//!
+//! `mi_option_purge_delay` is pinned at 10 ms rather than `0`. Purging on every free cost 13–19%
+//! of cold-cache throughput on x86-64 (STAC mosaics and `u8` PNG tiles at concurrency 8), and any
+//! non-zero delay recovers most of it. At 10 ms, steady `256×256` RSS is ~8% above a `0` delay,
+//! and steady, peak burst and post-burst idle RSS all stay well under half of what they were with
+//! both options at mimalloc's defaults. `MIMALLOC_PURGE_DELAY=0` restores the smallest footprint.
 
 use std::ffi::{c_int, c_long};
 
@@ -18,6 +23,8 @@ use std::ffi::{c_int, c_long};
 const MI_OPTION_ARENA_EAGER_COMMIT: c_int = 4;
 /// `mi_option_purge_delay` in mimalloc v2 & v3 (`include/mimalloc.h`).
 const MI_OPTION_PURGE_DELAY: c_int = 15;
+/// Purge delay in milliseconds (see the module docs for why it is not `0`).
+const PURGE_DELAY_MS: c_long = 10;
 
 // SAFETY: `cogzilla-server` links `mimalloc` (via `libmimalloc-sys`), which exports
 // `mi_option_set_default` and `mi_option_get` with C ABI.
@@ -36,7 +43,7 @@ pub fn configure_mimalloc_defaults() {
     // `mi_option_t` enum discriminants.
     unsafe {
         mi_option_set_default(MI_OPTION_ARENA_EAGER_COMMIT, 0);
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 0);
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, PURGE_DELAY_MS);
     }
 }
 
@@ -70,7 +77,7 @@ mod tests {
     fn pre_main_constructor_sets_expected_options() {
         if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
             // SAFETY: `mi_option_get` is safe to call for valid option discriminants.
-            assert_eq!(unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) }, 0);
+            assert_eq!(unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) }, PURGE_DELAY_MS);
         }
         if std::env::var_os("MIMALLOC_ARENA_EAGER_COMMIT").is_none() {
             assert_eq!(unsafe { mi_option_get(MI_OPTION_ARENA_EAGER_COMMIT) }, 0);
@@ -82,7 +89,7 @@ mod tests {
         configure_mimalloc_defaults();
         if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
             // SAFETY: `mi_option_get` is safe to call for valid option discriminants.
-            assert_eq!(unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) }, 0);
+            assert_eq!(unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) }, PURGE_DELAY_MS);
         }
         if std::env::var_os("MIMALLOC_ARENA_EAGER_COMMIT").is_none() {
             assert_eq!(unsafe { mi_option_get(MI_OPTION_ARENA_EAGER_COMMIT) }, 0);
@@ -95,7 +102,7 @@ mod tests {
         configure_mimalloc_defaults();
         if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
             // SAFETY: `mi_option_get` is safe to call for valid option discriminants.
-            assert_eq!(unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) }, 0);
+            assert_eq!(unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) }, PURGE_DELAY_MS);
         }
         if std::env::var_os("MIMALLOC_ARENA_EAGER_COMMIT").is_none() {
             assert_eq!(unsafe { mi_option_get(MI_OPTION_ARENA_EAGER_COMMIT) }, 0);
