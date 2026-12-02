@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use cogzilla_io::cloud::{AzureConfig, AzureTarget, GcsConfig, list_azure_prefix, list_gcs_prefix};
+use cogzilla_io::cloud::{
+    AzureConfig, AzureTarget, GcsConfig, GcsRequestContext, list_azure_prefix, list_gcs_prefix,
+};
 use cogzilla_io::s3::{S3Config, fetch_web_identity_credentials_from, list_s3_prefix};
 use cogzilla_io::{AimdLimiter, GcsTokenCache, IoError, IoMetrics};
 use http_body_util::Full;
@@ -106,14 +108,16 @@ async fn list_with(
                 ..GcsConfig::default()
             };
             list_gcs_prefix(
-                &client,
+                &GcsRequestContext {
+                    client: &client,
+                    cfg: &config,
+                    token_cache: &GcsTokenCache::default(),
+                    metrics: &metrics,
+                    limiter: &limiter,
+                },
                 "bucket",
                 prefix,
-                &config,
-                &GcsTokenCache::default(),
                 max_keys,
-                &metrics,
-                &limiter,
             )
             .await
         }

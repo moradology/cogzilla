@@ -4641,14 +4641,16 @@ impl CogStore {
             let origin_key = upstream_origin_key(uri, None, Some(&cfg.endpoint), None);
             let limiter = self.upstream_limiter.for_origin(&origin_key);
             return crate::cloud::fetch_gcs_object_capped(
-                &self.cloud_client,
+                &crate::cloud::GcsRequestContext {
+                    client: &self.cloud_client,
+                    cfg: &cfg,
+                    token_cache: &self.inner.gcs_token_cache,
+                    metrics: &self.metrics,
+                    limiter: &limiter,
+                },
                 bucket,
                 key,
-                &cfg,
-                &self.inner.gcs_token_cache,
                 max_bytes,
-                &self.metrics,
-                &limiter,
             )
             .await;
         }
@@ -5263,14 +5265,16 @@ impl CogStore {
             let origin_key = upstream_origin_key(&probe, None, Some(&cfg.endpoint), None);
             let limiter = self.upstream_limiter.for_origin(&origin_key);
             let keys = crate::cloud::list_gcs_prefix(
-                &self.cloud_client,
+                &crate::cloud::GcsRequestContext {
+                    client: &self.cloud_client,
+                    cfg: &cfg,
+                    token_cache: &self.inner.gcs_token_cache,
+                    metrics: &self.metrics,
+                    limiter: &limiter,
+                },
                 bucket,
                 &prefix,
-                &cfg,
-                &self.inner.gcs_token_cache,
                 backend_keys,
-                &self.metrics,
-                &limiter,
             )
             .await?;
             return Ok(normalize_relative(keys, &prefix));
