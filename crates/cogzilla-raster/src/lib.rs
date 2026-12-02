@@ -1235,4 +1235,227 @@ mod tests {
         }
         assert!("bogus".parse::<TemporalOp>().unwrap_err().to_string().contains("mean"));
     }
+
+    #[test]
+    fn mask_validity_retype_and_exact_int_conversions() {
+        // is_valid_mask_sample
+        assert!(is_valid_mask_sample(255.0));
+        assert!(is_valid_mask_sample(f64::MIN_POSITIVE));
+        assert!(!is_valid_mask_sample(0.0));
+        assert!(!is_valid_mask_sample(-0.0));
+        assert!(!is_valid_mask_sample(-1.0));
+        assert!(!is_valid_mask_sample(f64::from(f32::MIN)));
+        assert!(!is_valid_mask_sample(f64::NAN));
+        assert!(!is_valid_mask_sample(f64::INFINITY));
+        assert!(!is_valid_mask_sample(f64::NEG_INFINITY));
+
+        // retype_value_with_mask
+        assert_eq!(retype_value_with_mask(f64::NAN, Some(255.0), Some(-9999.0)), -9999.0);
+        assert_eq!(retype_value_with_mask(f64::NAN, Some(1.0), None), 0.0);
+        assert!(retype_value_with_mask(f64::NAN, Some(0.0), Some(-9999.0)).is_nan());
+        assert!(retype_value_with_mask(f64::NAN, Some(-1.0), Some(-9999.0)).is_nan());
+        assert!(retype_value_with_mask(f64::NAN, Some(f64::NAN), Some(-9999.0)).is_nan());
+        assert!(retype_value_with_mask(f64::NAN, None, Some(-9999.0)).is_nan());
+        assert_eq!(retype_value_with_mask(42.5, Some(255.0), Some(-9999.0)), 42.5);
+        assert_eq!(retype_value_with_mask(f64::INFINITY, Some(255.0), Some(-9999.0)), f64::INFINITY);
+
+        // exact_i64_from_f64
+        assert_eq!(exact_i64_from_f64(0.0), Some(0));
+        assert_eq!(exact_i64_from_f64(-0.0), Some(0));
+        assert_eq!(exact_i64_from_f64(-42.0), Some(-42));
+        assert_eq!(exact_i64_from_f64(i64::MIN as f64), Some(i64::MIN));
+        assert_eq!(exact_i64_from_f64(9_223_372_036_854_774_784.0), Some(9_223_372_036_854_774_784));
+        // 2^63 (i64::MAX as f64) is out of range for i64
+        assert_eq!(exact_i64_from_f64(i64::MAX as f64), None);
+        assert_eq!(exact_i64_from_f64(-9_223_372_036_854_777_856.0), None);
+        assert_eq!(exact_i64_from_f64(1.5), None);
+        assert_eq!(exact_i64_from_f64(f64::NAN), None);
+        assert_eq!(exact_i64_from_f64(f64::INFINITY), None);
+
+        // exact_u64_from_f64
+        assert_eq!(exact_u64_from_f64(0.0), Some(0));
+        assert_eq!(exact_u64_from_f64(-0.0), Some(0));
+        assert_eq!(exact_u64_from_f64(18_446_744_073_709_549_568.0), Some(18_446_744_073_709_549_568));
+        // 2^64 (u64::MAX as f64) is out of range for u64
+        assert_eq!(exact_u64_from_f64(u64::MAX as f64), None);
+        assert_eq!(exact_u64_from_f64(-1.0), None);
+        assert_eq!(exact_u64_from_f64(0.25), None);
+        assert_eq!(exact_u64_from_f64(f64::NAN), None);
+        assert_eq!(exact_u64_from_f64(f64::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn f32_npy_shape_valid_and_malformed_headers() {
+        let make_npy = |header: &str| {
+            let hb = header.as_bytes();
+            let mut out = Vec::with_capacity(10 + hb.len());
+            out.extend_from_slice(b"\x93NUMPY\x01\x00");
+            out.extend_from_slice(&(hb.len() as u16).to_le_bytes());
+            out.extend_from_slice(hb);
+            out
+        };
+
+        let npy_1d = make_npy("{'descr': '<f4', 'fortran_order': False, 'shape': (12,), }\n");
+        assert_eq!(f32_npy_shape(&npy_1d), Some((vec![12], npy_1d.len())));
+
+        let npy_3d = make_npy("{'descr': '<f4', 'fortran_order': False, 'shape': (3, 256, 256), }\n");
+        assert_eq!(f32_npy_shape(&npy_3d), Some((vec![3, 256, 256], npy_3d.len())));
+
+        let npy_scalar = make_npy("{'descr': '<f4', 'fortran_order': False, 'shape': (), }\n");
+        assert_eq!(f32_npy_shape(&npy_scalar), Some((vec![], npy_scalar.len())));
+
+        // Malformed / rejected headers
+        assert_eq!(f32_npy_shape(b"short"), None);
+        assert_eq!(f32_npy_shape(b"\x93NUMPY\x02\x00\x00\x00"), None);
+        // Header length exceeds buffer
+        assert_eq!(f32_npy_shape(b"\x93NUMPY\x01\x00\xff\x00abc"), None);
+        // Wrong descr / fortran_order / missing shape / non-numeric dim
+        assert_eq!(
+            f32_npy_shape(&make_npy("{'descr': '<f8', 'fortran_order': False, 'shape': (4,)}")),
+            None
+        );
+        assert_eq!(
+            f32_npy_shape(&make_npy("{'descr': '<f4', 'fortran_order': True, 'shape': (4,)}")),
+            None
+        );
+        assert_eq!(
+            f32_npy_shape(&make_npy("{'descr': '<f4', 'fortran_order': False, 'shape': (abc,)}")),
+            None
+        );
+        assert_eq!(
+            f32_npy_shape(&make_npy("{'descr': '<f4', 'fortran_order': False}")),
+            None
+        );
+        // Invalid UTF-8 in header
+        let mut bad_utf8 = b"\x93NUMPY\x01\x00\x02\x00".to_vec();
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+        assert_eq!(f32_npy_shape(&bad_utf8), None);
+    }
+
+    #[test]
+    fn bboxes_intersect_and_sample_type_complex_and_complex_mode() {
+        // bboxes_intersect
+        let a = [0.0, 0.0, 10.0, 10.0];
+        assert!(bboxes_intersect(a, [5.0, 5.0, 15.0, 15.0]));
+        assert!(bboxes_intersect(a, [10.0, 10.0, 20.0, 20.0])); // touching corner
+        assert!(!bboxes_intersect(a, [10.1, 0.0, 20.0, 10.0]));
+        assert!(!bboxes_intersect(a, [0.0, -5.0, 10.0, -0.1]));
+        assert!(!bboxes_intersect(a, [f64::NAN, 0.0, 5.0, 5.0]));
+
+        // SampleType is_complex & component_bytes invariant
+        let all = [
+            SampleType::Bool,
+            SampleType::Uint1,
+            SampleType::Uint4,
+            SampleType::Uint8,
+            SampleType::Int8,
+            SampleType::Uint12,
+            SampleType::Uint16,
+            SampleType::Int16,
+            SampleType::Uint32,
+            SampleType::Int32,
+            SampleType::Uint64,
+            SampleType::Int64,
+            SampleType::Float16,
+            SampleType::Float32,
+            SampleType::Float64,
+            SampleType::CInt16,
+            SampleType::CInt32,
+            SampleType::CFloat32,
+            SampleType::CFloat64,
+        ];
+        for st in all {
+            if st.is_complex() {
+                assert_eq!(st.component_bytes() * 2, st.bytes_per_sample(), "st={st:?}");
+                assert_eq!(st.reported_range(), None);
+                assert_eq!(st.storable_range(), None);
+            } else {
+                assert_eq!(st.component_bytes(), st.bytes_per_sample(), "st={st:?}");
+            }
+        }
+        assert_eq!(SampleType::from_numpy_name("CInt16"), Some(SampleType::CInt16));
+        assert_eq!(SampleType::from_numpy_name("CInt32"), Some(SampleType::CInt32));
+        assert_eq!(SampleType::from_numpy_name("CFloat32"), Some(SampleType::CFloat32));
+        assert_eq!(SampleType::from_numpy_name("CFloat64"), Some(SampleType::CFloat64));
+        assert_eq!(SampleType::Uint12.row_bytes(usize::MAX / 3 + 1, 1), None);
+        assert_eq!(SampleType::CFloat64.row_bytes(4, 2), Some(128));
+
+        // ComplexMode aliases, default, is_coherence, default_rescale
+        assert_eq!(ComplexMode::default(), ComplexMode::Amplitude);
+        assert_eq!(ComplexMode::from_str_opt("amp"), Some(ComplexMode::Amplitude));
+        assert_eq!(ComplexMode::from_str_opt("MAG"), Some(ComplexMode::Amplitude));
+        assert_eq!(ComplexMode::from_str_opt("magnitude"), Some(ComplexMode::Amplitude));
+        assert_eq!(ComplexMode::from_str_opt("power"), Some(ComplexMode::Intensity));
+        assert_eq!(ComplexMode::from_str_opt("pwr"), Some(ComplexMode::Intensity));
+        assert_eq!(ComplexMode::from_str_opt("angle"), Some(ComplexMode::Phase));
+        assert_eq!(ComplexMode::from_str_opt("re"), Some(ComplexMode::Real));
+        assert_eq!(ComplexMode::from_str_opt("im"), Some(ComplexMode::Imag));
+        assert_eq!(ComplexMode::from_str_opt("coh"), Some(ComplexMode::Coherence));
+        assert_eq!(ComplexMode::from_str_opt("this_is_over_sixteen_chars"), None);
+
+        assert!(ComplexMode::Coherence.is_coherence());
+        assert!(!ComplexMode::Amplitude.is_coherence());
+        assert_eq!(ComplexMode::Db.default_rescale(), (-25.0, 0.0));
+        assert_eq!(
+            ComplexMode::Phase.default_rescale(),
+            (-std::f32::consts::PI, std::f32::consts::PI)
+        );
+        assert_eq!(ComplexMode::Coherence.default_rescale(), (0.0, 1.0));
+        assert_eq!(ComplexMode::Intensity.default_rescale(), (0.0, 1.0));
+    }
+
+    #[test]
+    fn affine2d_same_basis_pixel_offset_and_matches_grid() {
+        let base = Affine2D::from_gdal([500_000.0, 10.0, 0.0, 4_500_000.0, 0.0, -10.0]);
+        let shifted = Affine2D::from_gdal([500_025.0, 10.0, 0.0, 4_499_960.0, 0.0, -10.0]);
+        assert!(base.same_basis(&shifted, 0.0));
+        let (dcol, drow) = base.pixel_offset_of(&shifted).unwrap();
+        assert!((dcol - 2.5).abs() < 1e-12);
+        assert!((drow - 4.0).abs() < 1e-12);
+        assert!(!base.matches_grid(&shifted, DEFAULT_SUBPIXEL_TOLERANCE));
+
+        // Subpixel jitter within tolerance matches
+        let jittered = Affine2D::from_gdal([500_000.0 + 5e-6, 10.0, 0.0, 4_500_000.0 - 5e-6, 0.0, -10.0]);
+        assert!(base.matches_grid(&jittered, DEFAULT_SUBPIXEL_TOLERANCE));
+        assert!(!base.matches_grid(&jittered, 1e-7));
+
+        // Rotated / sheared grid preserves precision at large CRS coordinates
+        let rot = Affine2D {
+            a: 3.0,
+            b: 4.0,
+            c: 10_000_000.0,
+            d: -4.0,
+            e: 3.0,
+            f: 20_000_000.0,
+        };
+        let (ox, oy) = rot.forward(0.25, -0.5);
+        let rot2 = Affine2D { c: ox, f: oy, ..rot };
+        assert!(rot.same_basis(&rot2, 1e-12));
+        let (rc, rr) = rot.pixel_offset_of(&rot2).unwrap();
+        assert!((rc - 0.25).abs() < 1e-9);
+        assert!((rr - (-0.5)).abs() < 1e-9);
+
+        // Invalid tol, non-finite basis/origin, or singular self
+        assert!(!base.same_basis(&base, -1e-6));
+        assert!(!base.same_basis(&base, f64::NAN));
+        assert!(!base.same_basis(&Affine2D { a: f64::NAN, ..base }, 1e-3));
+        assert!(base.pixel_offset_of(&Affine2D { c: f64::INFINITY, ..base }).is_none());
+        let singular = Affine2D { a: 1.0, b: 2.0, c: 0.0, d: 2.0, e: 4.0, f: 0.0 };
+        assert!(!singular.same_basis(&base, 1.0));
+        assert!(singular.pixel_offset_of(&base).is_none());
+        assert!(!singular.matches_grid(&singular, 1.0));
+    }
+
+    #[test]
+    fn gpu_pixel_selection_quantiles() {
+        assert_eq!(GpuPixelSelection::Percentile(0).quantile(), 0.0);
+        assert_eq!(GpuPixelSelection::Percentile(25).quantile(), 0.25);
+        assert_eq!(GpuPixelSelection::Percentile(100).quantile(), 1.0);
+        assert_eq!(GpuPixelSelection::Percentile(90).as_u32(), 7);
+        assert_eq!(GpuPixelSelection::Median.quantile(), 0.5);
+        assert_eq!(GpuPixelSelection::First.quantile(), 0.0);
+        assert_eq!(GpuPixelSelection::Mean.quantile(), 0.0);
+        assert_eq!(GpuPixelSelection::Iqr.quantile(), 0.0);
+        assert_eq!(GpuPixelSelection::Medoid.quantile(), 0.0);
+    }
 }

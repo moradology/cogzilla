@@ -965,4 +965,63 @@ mod tests {
             assert!(PixelWindow::new(0..2, 6..2).is_none());
         }
     }
+
+    #[test]
+    fn crs_from_str_extended_formats_and_error_cases() {
+        // WKT2 and parenthesized WKT1, case-insensitive keywords
+        let wkt2 = r#"GEOGCRS["WGS 84",DATUM["World Geodetic System 1984"]]"#;
+        assert_eq!(Crs::from_str(wkt2).unwrap(), Crs::Wkt(wkt2.to_string()));
+        let wkt_paren = r#"projcs("Custom")"#;
+        assert_eq!(Crs::from_str(wkt_paren).unwrap(), Crs::Wkt(wkt_paren.to_string()));
+
+        // PROJ4 variants (including +init=epsg:4326 staying Proj4 and bare proj=/init=)
+        assert_eq!(
+            Crs::from_str("+init=epsg:4326").unwrap(),
+            Crs::Proj4("+init=epsg:4326".to_string())
+        );
+        assert_eq!(
+            Crs::from_str("proj=longlat +datum=WGS84").unwrap(),
+            Crs::Proj4("proj=longlat +datum=WGS84".to_string())
+        );
+        assert_eq!(
+            Crs::from_str("init=epsg:3857").unwrap(),
+            Crs::Proj4("init=epsg:3857".to_string())
+        );
+
+        // Legacy Esri alias, HTTPS URI, and whitespace around EPSG code
+        assert_eq!(Crs::from_str("ESRI:102113").unwrap(), Crs::WEB_MERCATOR);
+        assert_eq!(
+            Crs::from_str("https://www.opengis.net/def/crs/EPSG/0/4326").unwrap(),
+            Crs::WGS84
+        );
+        assert_eq!(Crs::from_str("  EPSG: 4326  ").unwrap(), Crs::WGS84);
+
+        // Malformed WKT / PROJ4 / EPSG rejected
+        assert!(Crs::from_str("PROJCS[\"unclosed\"").is_err());
+        assert!(Crs::from_str("UNKNOWN[1]").is_err());
+        assert!(Crs::from_str("+datum=WGS84").is_err());
+        assert!(Crs::from_str("EPSG:").is_err());
+        assert!(Crs::from_str("EPSG:-4326").is_err());
+        assert!(Crs::from_str("EPSG:99999999999999999").is_err());
+    }
+
+    #[test]
+    fn bounds_wgs84_inverted_lat_multi_turn_and_negative_expand() {
+        // Inverted latitude in either box still checks overlapping vertical span
+        let inv_lat = Bounds::new(10.0, 20.0, 30.0, 10.0);
+        assert!(inv_lat.intersects_wgs84(Bounds::new(15.0, 12.0, 25.0, 18.0)));
+        assert!(!inv_lat.intersects_wgs84(Bounds::new(15.0, 25.0, 25.0, 30.0)));
+
+        // Non-finite `other` returns false
+        assert!(!Bounds::new(-10.0, -10.0, 10.0, 10.0).intersects_wgs84(Bounds::new(0.0, 0.0, f64::INFINITY, 10.0)));
+
+        // Multi-turn antimeridian crossing (530° -> -170° wraps to [170°, 190°])
+        let multi = Bounds::new(530.0, -5.0, -170.0, 5.0);
+        assert!(multi.intersects_wgs84(Bounds::new(175.0, 0.0, 180.0, 2.0)));
+        assert!(!multi.intersects_wgs84(Bounds::new(0.0, 0.0, 10.0, 2.0)));
+
+        // Negative expand shrinks the box
+        let b = Bounds::new(0.0, 0.0, 10.0, 20.0);
+        assert_eq!(b.expand(-1.0, -2.0), Bounds::new(1.0, 2.0, 9.0, 18.0));
+    }
 }
