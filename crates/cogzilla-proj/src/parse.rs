@@ -1109,4 +1109,115 @@ mod tests {
             assert_eq!(extract_epsg_from_wkt(wkt), Some(expected_code));
         }
     }
+
+    #[test]
+    fn from_user_str_accepts_canonical_aliases_urns_urls_and_brackets() {
+        let cases: &[(&str, CrsModel, u16)] = &[
+            ("OGC:CRS84", CrsModel::Geographic, 4326),
+            ("CRS84", CrsModel::Geographic, 4326),
+            ("  crs:84  ", CrsModel::Geographic, 4326),
+            (
+                "http://www.opengis.net/def/crs/OGC/1.3/CRS84",
+                CrsModel::Geographic,
+                4326,
+            ),
+            (
+                "urn:ogc:def:crs:OGC:1.3:CRS84",
+                CrsModel::Geographic,
+                4326,
+            ),
+            ("[EPSG:4326]", CrsModel::Geographic, 4326),
+            ("  [ EPSG:3857 ]  ", CrsModel::Epsg3857, 3857),
+            ("ESRI:102100", CrsModel::Epsg3857, 3857),
+            ("esri:102113", CrsModel::Epsg3857, 3857),
+            ("EPSG:4979", CrsModel::Geographic, 4979),
+            ("urn:ogc:def:crs:EPSG:6.3:3857", CrsModel::Epsg3857, 3857),
+            (
+                "https://www.opengis.net/def/crs/EPSG/0/4326",
+                CrsModel::Geographic,
+                4326,
+            ),
+            ("+init=epsg:900913", CrsModel::Epsg3857, 3857),
+            ("+init=epsg:4326", CrsModel::Geographic, 4326),
+            ("+proj=latlong", CrsModel::Geographic, 4326),
+        ];
+        for (input, expected_model, expected_code) in cases {
+            let (model, code) = CrsModel::from_user_str(input)
+                .unwrap_or_else(|e| panic!("expected {input:?} to parse, got {e}"));
+            assert_eq!(code, *expected_code, "code mismatch for {input:?}");
+            assert_eq!(model, *expected_model, "model mismatch for {input:?}");
+        }
+
+        // UTM zone boundary + metre unit spellings
+        assert_eq!(
+            CrsModel::from_user_str("+proj=utm +zone=1 +units=metre")
+                .unwrap()
+                .1,
+            32601
+        );
+        assert_eq!(
+            CrsModel::from_user_str("+proj=utm +zone=60 +south +units=meter")
+                .unwrap()
+                .1,
+            32760
+        );
+        assert_eq!(
+            parse_coord_crs_with_epsg("OGC:CRS84").unwrap(),
+            (CrsModel::Geographic, 4326)
+        );
+        assert!(parse_coord_crs_with_epsg("bogus-crs").is_err());
+    }
+
+    #[test]
+    fn from_user_str_and_from_wkt_reject_invalid_and_unsupported_inputs() {
+        let invalid_user_strs = [
+            "",
+            "   ",
+            "EPSG:",
+            "EPSG:abc",
+            "EPSG:0",
+            "EPSG:99999",
+            "+proj=utm",
+            "+proj=utm +zone=0",
+            "+proj=utm +zone=61",
+            "+proj=utm +zone=abc",
+            "+proj=utm +zone=10 +datum=WGS84 +datum=NAD83",
+            "+proj=utm +zone=10 +ellps=WGS84 +ellps=clrk66",
+            "+proj=utm +zone=10 +nadgrids=@a +nadgrids=@b",
+            "+proj=merc +a=notanumber",
+            "+proj=merc +b=nan",
+            "+proj=merc +R=inf",
+            "+proj=merc +lon_0=nan",
+            "+proj=merc +lat_ts=inf",
+            "+proj=merc +x_0=abc",
+            "+proj=merc +y_0=nan",
+            "+proj=merc +k=abc",
+            "+proj=merc +k_0=1.5",
+            "+proj=merc +x_0=100",
+            "+proj=merc +y_0=100",
+            "+proj=lcc +lat_1=33 +lat_2=45",
+            "+init=esri:102100",
+            "+init=epsg:notanumber",
+        ];
+        for s in invalid_user_strs {
+            assert!(
+                matches!(
+                    CrsModel::from_user_str(s),
+                    Err(ProjError::InvalidCrsString { .. })
+                ),
+                "expected InvalidCrsString for {s:?}"
+            );
+        }
+
+        // CrsModel::from_wkt rejections
+        assert!(matches!(
+            CrsModel::from_wkt(""),
+            Err(ProjError::InvalidCrsString { .. })
+        ));
+        assert!(matches!(
+            CrsModel::from_wkt(r#"PROJCS["No Authority",UNIT["metre",1]]"#),
+            Err(ProjError::InvalidCrsString { .. })
+        ));
+        assert!(CrsModel::from_wkt(r#"PROJCS["Unknown",AUTHORITY["EPSG","65534"]]"#).is_err());
+    }
 }

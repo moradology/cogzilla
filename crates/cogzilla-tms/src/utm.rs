@@ -139,4 +139,39 @@ mod tests {
             Err(TmsError::InvalidCoord { .. })
         ));
     }
+
+    #[test]
+    fn all_60_zones_and_exact_norway_svalbard_boundaries() {
+        // Every standard UTM zone 1..=60 in both hemispheres
+        for zone in 1u16..=60 {
+            let lon = (zone as f64) * 6.0 - 183.0;
+            assert_eq!(auto_utm_epsg(lon, 10.0).unwrap(), 32600 + zone);
+            assert_eq!(auto_utm_epsg(lon, -10.0).unwrap(), 32700 + zone);
+        }
+
+        // Exact Southern Norway boundaries: lat in [56, 64), lon in [3, 12) -> 32632
+        assert_eq!(auto_utm_epsg(3.0, 56.0).unwrap(), 32632);
+        assert_eq!(auto_utm_epsg(11.999, 63.999).unwrap(), 32632);
+        assert_eq!(auto_utm_epsg(3.0, 55.999).unwrap(), 32631); // south of Norway band
+        assert_eq!(auto_utm_epsg(3.0, 64.0).unwrap(), 32631); // north of Norway band (exclusive)
+        assert_eq!(auto_utm_epsg(12.0, 60.0).unwrap(), 32633); // east of Norway band (exclusive)
+
+        // Exact Svalbard boundaries: lat in [72, 84], widened zones 31X, 33X, 35X, 37X
+        assert_eq!(auto_utm_epsg(7.0, 71.999).unwrap(), 32632); // south of Svalbard band
+        assert_eq!(auto_utm_epsg(0.0, 72.0).unwrap(), 32631);
+        assert_eq!(auto_utm_epsg(8.999, 72.0).unwrap(), 32631);
+        assert_eq!(auto_utm_epsg(9.0, 72.0).unwrap(), 32633);
+        assert_eq!(auto_utm_epsg(20.999, 80.0).unwrap(), 32633);
+        assert_eq!(auto_utm_epsg(21.0, 80.0).unwrap(), 32635);
+        assert_eq!(auto_utm_epsg(32.999, 80.0).unwrap(), 32635);
+        assert_eq!(auto_utm_epsg(33.0, 80.0).unwrap(), 32637);
+        assert_eq!(auto_utm_epsg(41.999, 84.0).unwrap(), 32637);
+        assert_eq!(auto_utm_epsg(42.0, 78.0).unwrap(), 32638); // east of Svalbard exceptions
+        assert_eq!(auto_utm_epsg(-0.001, 78.0).unwrap(), 32630); // west of Svalbard exceptions
+
+        // Multi-turn wrapped longitudes up to ±720°
+        assert_eq!(auto_utm_epsg(720.0, 10.0).unwrap(), 32631);
+        assert_eq!(auto_utm_epsg(-720.0, -10.0).unwrap(), 32731);
+        assert_eq!(auto_utm_epsg(540.0, 10.0).unwrap(), 32660);
+    }
 }
