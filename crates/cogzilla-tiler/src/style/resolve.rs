@@ -1034,10 +1034,10 @@ pub fn build_render_style(
     }
 }
 
-/// Legacy compatibility conversion from [`RenderStyle`] to [`crate::cog::BandRequest`].
+/// Legacy compatibility conversion from [`RenderStyle`] to [`crate::BandRequest`].
 pub fn render_style_to_band_request(
     style: &RenderStyle,
-) -> Result<crate::cog::BandRequest, TilerError> {
+) -> Result<crate::BandRequest, TilerError> {
     crate::cog_reader::render_style_to_band_request(style)
 }
 

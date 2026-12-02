@@ -11,26 +11,28 @@
 //! Available [`DatasetReader`] implementations:
 //! - [`CogReader`] — single Cloud Optimized GeoTIFF
 //! - [`MultiCogReader`] — co-registered multi-asset COGs (`[B4, B3, B2]`, `[VV, VH]`)
-//! - [`ZarrReader`] — Zarr v2/v3 multidimensional arrays and spatiotemporal cubes
-//! - [`StacReader`] & [`StacMultiEpochReader`] — STAC items with mixed COG/Zarr assets & band math
-//! - [`MosaicReader`] & [`MosaicDiffReader`] — catalog-backed streaming scene mosaics
+//! - `ZarrReader` *(requires `zarr`)* — Zarr v2/v3 multidimensional arrays and spatiotemporal cubes
+//! - `StacReader` & `StacMultiEpochReader` *(requires `stac`)* — STAC items with mixed COG/Zarr assets & band math
+//! - `MosaicReader` & `MosaicDiffReader` *(requires `mosaic`)* — catalog-backed streaming scene mosaics
 //!
 //! # Where to Find Common Operations
 //!
 //! | Operation | Where to find it |
 //! |---|---|
 //! | Open and read a single COG | [`CogReader`], [`DatasetReader::read`], [`ReadOpts`], [`RasterBuffer`] |
-//! | Render a styled PNG/WebP/JPEG/NPY tile | [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
+//! | Render a styled PNG/WebP/JPEG/NPY tile | [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`style`], [`EncodedOutput`] |
 //! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`] |
 //! | Read a multi-asset COG stack (RGB / SAR) | [`MultiCogReader`], [`BandSelection`] |
-//! | Read a Zarr v2/v3 spatiotemporal cube | [`ZarrReader`], [`ZarrOpenOpts`], [`ZarrBandSelection`] |
-//! | Read a STAC item or multi-epoch stack | [`StacReader`], [`StacMultiEpochReader`], [`StacItem`] |
-//! | Stream and composite a scene mosaic | [`MosaicReader`], [`MosaicDiffReader`], [`MosaicQuery`], [`Selection`] |
+//! | Read a Zarr v2/v3 spatiotemporal cube | `ZarrReader`, `ZarrOpenOpts`, `ZarrBandSelection` *(requires `zarr`)* |
+//! | Read a STAC item or multi-epoch stack | `StacReader`, `StacMultiEpochReader`, `StacItem` *(requires `stac`)* |
+//! | Stream and composite a scene mosaic | `MosaicReader`, `MosaicDiffReader`, `MosaicQuery` *(requires `mosaic`)*, [`Selection`] |
 //! | Compute dataset & polygon zonal statistics | [`compute_dataset_zone_stats`], [`compute_dataset_polygon_stats`], [`burn_zones_to_geobox`] |
-//! | Configure stores, caches, and runtime context | [`TilerContext`], [`CogStore`], [`ByteStore`], [`GpuBackend`] |
-//! | Open and render raster/terrain PMTiles archives | [`pmtiles`] (requires `pmtiles` feature) |
-//! | Query supported raster/DEM algorithms & params | [`algorithms`], [`ALGORITHMS`], [`AlgorithmId`] |
-//! | Orthorectify RPC scenes & extract vectors | [`OrthoOptions`], [`vector`], [`contours`], [`ContourExtractSpec`], [`march_isobands`], [`polygonize_grid`] |
+//! | Configure stores, caches, and runtime context | [`TilerContext`], `CogStore` *(requires `native-io`)*, [`ByteStore`], [`GpuBackend`] |
+//! | Open and render raster/terrain PMTiles archives | `pmtiles` *(requires `pmtiles`)* |
+//! | Query supported raster/DEM algorithms & params | [`algorithms`], [`ALGORITHMS`], [`AlgorithmId`], [`array_type`] |
+//! | Auto-rescale & overview quantile estimation | [`auto_rescale`], [`AutoRescaleCache`] |
+//! | CRS/bbox reprojection & tile intersection | [`geo`] |
+//! | Orthorectify RPC scenes & extract vectors | [`ortho`], [`OrthoOptions`], [`vector`], [`contours`], [`ContourExtractSpec`], [`march_isobands`], [`polygonize_grid`] |
 //!
 //! # Feature Flags
 //!
@@ -152,9 +154,14 @@ pub(crate) mod zonal_native;
 
 // Public domain modules.
 pub mod algorithms;
+pub mod array_type;
+pub mod auto_rescale;
 pub mod contours;
+pub mod geo;
+pub mod ortho;
 #[cfg(feature = "pmtiles")]
 pub mod pmtiles;
+pub mod style;
 pub mod vector;
 
 // Server-compatibility bridge modules: hidden from public docs and only `pub` when
@@ -162,18 +169,14 @@ pub mod vector;
 server_compat_mod!(
     algorithm_math,
     analytics,
-    array_type,
-    auto_rescale,
     band_stats,
     bbox,
     cog,
     encode,
-    geo,
     metadata,
     #[cfg(feature = "mosaic")]
     mosaic,
     multi_cog,
-    ortho,
     output,
     #[cfg(feature = "mosaic")]
     pgstac_ops,
@@ -183,7 +186,6 @@ server_compat_mod!(
     #[cfg(feature = "stac")]
     stac,
     statistics,
-    style,
     #[cfg(feature = "zarr")]
     #[allow(rustdoc::private_intra_doc_links)]
     zarr,
