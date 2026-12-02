@@ -576,7 +576,20 @@ async fn handle_cog_point(engine: &Arc<TileEngine>, pq: &ParsedQuery, coord: &st
     let Some((x, y)) = parse_point_coord(coord) else {
         return Err(EngineError::BadRequest("expected /cog/point/{lon},{lat}".into()));
     };
-    let (lon, lat) = coord_to_lonlat(x, y, pq.coord_crs.as_ref())?;
+    let json = cog_point_json(engine, pq, cogs, (x, y), pq.coord_crs.as_ref()).await?;
+    Ok((Bytes::from(json.to_string()), "application/json"))
+}
+
+/// The body of `/cog/point` for the point `(x, y)` of `coord_crs` (longitude and latitude when
+/// `None`) in the datasets of the query. WMS `GetFeatureInfo` answers from it too.
+pub(super) async fn cog_point_json(
+    engine: &Arc<TileEngine>,
+    pq: &ParsedQuery,
+    cogs: Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>>,
+    (x, y): (f64, f64),
+    coord_crs: Option<&cogzilla_tiler::deps::proj::CrsModel>,
+) -> Result<serde_json::Value, EngineError> {
+    let (lon, lat) = coord_to_lonlat(x, y, coord_crs)?;
     let opts = PointOpts { unscale: pq.unscale, nodata_override: effective_nodata_override(&cogs, pq.nodata), ortho: pq.ortho_options() };
     let pt = if cogs.len() == 1 {
         cog_reader(engine, &cogs[0]).point(lon, lat, &opts).await?
@@ -584,13 +597,13 @@ async fn handle_cog_point(engine: &Arc<TileEngine>, pq: &ParsedQuery, coord: &st
         MultiCogReader::new(Arc::clone(&engine.tiler), cogs).point(lon, lat, &opts).await?
     };
     let mut json = serde_json::json!({
-        "coordinates": if pq.coord_crs.is_some() { [x, y] } else { pt.coordinates },
+        "coordinates": if coord_crs.is_some() { [x, y] } else { pt.coordinates },
         "values": pt.values,
         "band_names": pt.band_names,
         "band_descriptions": pt.band_names,
     });
     apply_point_filters(&mut json, pq.expr_raw.as_deref(), &pq.bidx)?;
-    Ok((Bytes::from(json.to_string()), "application/json"))
+    Ok(json)
 }
 
 async fn handle_cog_preview(

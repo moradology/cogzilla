@@ -13,6 +13,7 @@ pub fn wms_online_resource(host: &str, raw_query: &str) -> String {
     const WMS_STRIP: &[&str] = &[
         "service", "request", "version", "wmtver", "layers", "styles", "crs", "srs", "bbox",
         "width", "height", "format", "transparent", "bgcolor", "exceptions", "time", "elevation",
+        "query_layers", "info_format", "feature_count", "i", "j", "x", "y",
         "updatesequence", "minzoom", "maxzoom", "tile_format", "tile_scale", "use_epsg", "zooms",
     ];
     let base_url = format!("{}/cog/wms", host.trim_end_matches('/'));
@@ -107,6 +108,8 @@ pub fn build_wms_capabilities(
     let [w, s, e, n] = bounds;
     let [mw, ms, me, mn] = cogzilla_tiler::deps::catalog::catalog::wgs84_bbox_to_3857(bounds);
     let native = native.filter(|c| c.epsg != 4326 && c.epsg != 3857);
+    let info_formats: String =
+        WMS_INFO_FORMATS.iter().map(|format| format!("        <Format>{format}</Format>\n")).collect();
     let element = if version == WmsVersion::V1_1_1 { "SRS" } else { "CRS" };
     let crs_lines: String = wms_layer_crs(native, version)
         .iter()
@@ -142,11 +145,14 @@ pub fn build_wms_capabilities(
         <Format>image/tiff</Format>
         <DCPType><HTTP><Get><OnlineResource xmlns:xlink="http://www.w3.org/1999/xlink" xlink:type="simple" xlink:href="{href_esc}"/></Get></HTTP></DCPType>
       </GetMap>
+      <GetFeatureInfo>
+{info_formats}        <DCPType><HTTP><Get><OnlineResource xmlns:xlink="http://www.w3.org/1999/xlink" xlink:type="simple" xlink:href="{href_esc}"/></Get></HTTP></DCPType>
+      </GetFeatureInfo>
     </Request>
     <Exception>
       <Format>application/vnd.ogc.se_xml</Format>
     </Exception>
-    <Layer queryable="0">
+    <Layer queryable="1">
       <Name>{WMS_COG_LAYER}</Name>
       <Title>Cloud Optimized GeoTIFF</Title>
 {crs_lines}      <LatLonBoundingBox minx="{w}" miny="{s}" maxx="{e}" maxy="{n}"/>
@@ -189,11 +195,14 @@ pub fn build_wms_capabilities(
         <Format>image/tiff</Format>
         <DCPType><HTTP><Get><OnlineResource xlink:type="simple" xlink:href="{href_esc}"/></Get></HTTP></DCPType>
       </GetMap>
+      <GetFeatureInfo>
+{info_formats}        <DCPType><HTTP><Get><OnlineResource xlink:type="simple" xlink:href="{href_esc}"/></Get></HTTP></DCPType>
+      </GetFeatureInfo>
     </Request>
     <Exception>
       <Format>XML</Format>
     </Exception>
-    <Layer queryable="0">
+    <Layer queryable="1">
       <Name>{WMS_COG_LAYER}</Name>
       <Title>Cloud Optimized GeoTIFF</Title>
 {crs_lines}      <EX_GeographicBoundingBox>
@@ -210,6 +219,10 @@ pub fn build_wms_capabilities(
 </WMS_Capabilities>"#
     )
 }
+
+/// The formats `GetFeatureInfo` answers in, as `<GetFeatureInfo><Format>` lists them: the one
+/// TiTiler's WMS advertises.
+pub const WMS_INFO_FORMATS: &[&str] = &["text/html"];
 
 /// The single layer name advertised by `GET /cog/wms` `GetCapabilities`.
 pub const WMS_COG_LAYER: &str = "cog";

@@ -186,8 +186,7 @@ async fn capabilities_1_1_1_declares_its_document_type() {
 // the returned XML shall be \"text/xml\"". §7.3.3.5: "If a request contains a CRS not offered
 // by a particular server, the server shall throw a service exception (code = \"InvalidCRS\")."
 // §7.3.3.7: "If the request specifies a format not supported by the server, the server shall
-// issue a service exception (code = \"InvalidFormat\")." Table E.1, OperationNotSupported:
-// "Request is for an optional operation that is not supported by the server."
+// issue a service exception (code = \"InvalidFormat\")."
 // WMS 1.1.1 §6.7: "Service Exception Reports shall be valid according to the Service Exception
 // DTD in Annex A.3 ... Errors shall be reported using Service Exception XML, whose MIME type is
 // \"application/vnd.ogc.se_xml\"". Its codes (Annex A.3) include InvalidSRS and InvalidFormat.
@@ -210,8 +209,6 @@ async fn invalid_requests_are_service_exception_reports() {
         ("no REQUEST, 1.1.1", "SERVICE=WMS&VERSION=1.1.1".into(), "1.1.1", None),
         ("unknown REQUEST", "SERVICE=WMS&VERSION=1.3.0&REQUEST=Frobnicate".into(), "1.3.0", None),
         ("unknown REQUEST, 1.1.1", "SERVICE=WMS&VERSION=1.1.1&REQUEST=Frobnicate".into(), "1.1.1", None),
-        ("GetFeatureInfo", "SERVICE=WMS&VERSION=1.3.0&REQUEST=GetFeatureInfo".into(), "1.3.0", Some("OperationNotSupported")),
-        ("GetFeatureInfo, 1.1.1", "SERVICE=WMS&VERSION=1.1.1&REQUEST=GetFeatureInfo".into(), "1.1.1", None),
         ("GetCapabilities VERSION", "SERVICE=WMS&REQUEST=GetCapabilities&VERSION=abc".into(), "1.3.0", None),
         ("CRS", with(&map_130, "CRS", "EPSG:99999"), "1.3.0", Some("InvalidCRS")),
         ("SRS", with(&map_111, "SRS", "EPSG:99999"), "1.1.1", Some("InvalidSRS")),
@@ -704,5 +701,145 @@ async fn getmap_serves_the_listed_reference_systems_and_no_other() {
             let message = assert_exception(&map(crs, LON_LAT).await, version, Some(code));
             assert!(message.contains(crs), "{version} {crs}: {message}");
         }
+    }
+}
+
+// WMS 1.3.0 §7.4 (WMS 1.1.1 §7.3). §7.4.1: "It is only supported for those Layers for which the
+// attribute queryable=\"1\" (true) has been defined or inherited." Table 9: VERSION, REQUEST,
+// the map request part, QUERY_LAYERS, INFO_FORMAT, I and J are "M" (in WMS 1.1.1 INFO_FORMAT
+// is "O", and the point is X and Y). §7.4.3.5: "Supported values for a GetFeatureInfo request
+// on a WMS server are listed as MIME types in one or more <Request><FeatureInfo><Format>
+// elements of its service metadata. ... the MIME type shall be set on the returned object
+// using the Content-type entity header." §7.4.3.7: "The point (I,J) represents the centre of
+// the indicated pixel." §7.4.4: "The nature of the response is at the discretion of the service
+// provider, but it shall pertain to the feature(s) nearest to (I,J)."
+#[tokio::test]
+async fn getfeatureinfo_answers_with_the_values_of_the_point_route() {
+    let (_temp, url) = fixture();
+    let engine = test_engine();
+    for version in ["1.3.0", "1.1.1"] {
+        let document = text(&wms(&engine, &url, &format!("SERVICE=WMS&REQUEST=GetCapabilities&VERSION={version}")).await);
+        let listed = document.split("<GetFeatureInfo>").nth(1).expect("advertised").split("</GetFeatureInfo>").next().unwrap();
+        let formats: Vec<&str> = listed.split("<Format>").skip(1).map(|f| f.split("</Format>").next().unwrap()).collect();
+        assert_eq!(formats, ["text/html"], "{version}");
+        assert!(listed.contains("<Get>"), "{version}");
+        assert_eq!(attribute(&document, "Layer", "queryable").as_deref(), Some("1"), "{version}");
+    }
+
+    // The values `/cog/point` gives for a point, as GetFeatureInfo writes them.
+    let point = |coordinates: String, more: &'static str| {
+        let (engine, url) = (Arc::clone(&engine), url.clone());
+        async move {
+            let response = get(&engine, &format!("/cog/point/{coordinates}?url={url}{more}")).await;
+            assert_eq!(response.status, StatusCode::OK, "{coordinates}: {}", text(&response));
+            let values: Vec<f32> = response.json()["values"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
+            assert_eq!(values.len(), 3);
+            values
+        }
+    };
+    // The answer's numbers; the fixture is float32, and each is the shortest text of one.
+    let numbers = |body: &str| -> Vec<f32> {
+        body.split(',').map(|v| { assert!(v.contains('.'), "{body}"); v.parse().expect("a number") }).collect()
+    };
+    let info = |query: String| {
+        let (engine, url) = (Arc::clone(&engine), url.clone());
+        async move { get(&engine, &format!("/cog/wms?url={url}&REQUEST=GetFeatureInfo&LAYERS=cog&STYLES=&QUERY_LAYERS=cog&{query}")).await }
+    };
+    let (west, south, east, north) = (-122.98, 37.93, -122.86, 38.03);
+    let mut answers = std::collections::HashSet::new();
+    for (column, row) in [(0u32, 0u32), (40, 10), (63, 47), (17, 30)] {
+        let lon = west + (f64::from(column) + 0.5) * (east - west) / 64.0;
+        let lat = north - (f64::from(row) + 0.5) * (north - south) / 48.0;
+        let expected = point(format!("{lon},{lat}"), "").await;
+        for query in [
+            format!("VERSION=1.3.0&CRS=CRS:84&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png&INFO_FORMAT=text/html&I={column}&J={row}"),
+            format!("VERSION=1.3.0&CRS=EPSG:4326&BBOX={LAT_LON}&WIDTH=64&HEIGHT=48&FORMAT=image/png&INFO_FORMAT=text/html&I={column}&J={row}&FEATURE_COUNT=many"),
+            format!("VERSION=1.1.1&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png&INFO_FORMAT=text/html&X={column}&Y={row}"),
+            // INFO_FORMAT is optional in WMS 1.1.1.
+            format!("VERSION=1.1.1&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png&X={column}&Y={row}&FEATURE_COUNT=5"),
+        ] {
+            let response = info(query.clone()).await;
+            assert_eq!(response.status, StatusCode::OK, "{query}: {}", text(&response));
+            assert_eq!(response.content_type(), Some("text/html"), "{query}");
+            assert_eq!(numbers(&text(&response)), expected, "{query}");
+        }
+        answers.insert(format!("{expected:?}"));
+    }
+    assert!(answers.len() > 1, "the points differ: {answers:?}");
+
+    // In the dataset's own projected CRS, against `/cog/point` with `coord_crs`.
+    let (x0, y0, x1, y1) = (503_000.0, 4_200_000.0, 509_000.0, 4_206_000.0);
+    let (x, y) = (x0 + 20.5 * (x1 - x0) / 60.0, y1 - 7.5 * (y1 - y0) / 60.0);
+    let expected = point(format!("{x},{y}"), "&coord_crs=EPSG:32610").await;
+    let projected = info(format!(
+        "VERSION=1.3.0&CRS=EPSG:32610&BBOX={x0},{y0},{x1},{y1}&WIDTH=60&HEIGHT=60&FORMAT=image/png&INFO_FORMAT=text/html&I=20&J=7"
+    )).await;
+    assert_eq!((projected.status, numbers(&text(&projected))), (StatusCode::OK, expected));
+
+    // A pixel of the map where the layer has nothing: every band reads nan.
+    let nothing = info(format!(
+        "VERSION=1.3.0&CRS=CRS:84&BBOX={HALF_OUTSIDE}&WIDTH=64&HEIGHT=32&FORMAT=image/png&INFO_FORMAT=text/html&I=2&J=16"
+    )).await;
+    assert_eq!((nothing.status, nothing.content_type(), text(&nothing).as_str()), (StatusCode::OK, Some("text/html"), "nan,nan,nan"));
+}
+
+// WMS 1.3.0 §7.4.3.4: "If any layer in the QUERY_LAYERS parameter is not defined in the service
+// metadata of the WMS, the server shall issue a service exception (code = LayerNotDefined)."
+// §7.4.3.5: "If the request specifies a format not supported by the server, the server shall
+// issue a service exception (code = InvalidFormat)." §7.4.3.7: "the value of I shall be between
+// 0 and the maximum value of the i axis; the value of J shall be between 0 and the maximum
+// value of the j axis ... If the value of I or of J is invalid, the server shall issue a
+// service exception (code = InvalidPoint)." §7.4.4: "The server shall return a response
+// according to the requested INFO_FORMAT if the request is valid, or issue a service exception
+// otherwise." WMS 1.1.1 Annex A.3 has LayerNotDefined and InvalidFormat and no InvalidPoint.
+#[tokio::test]
+async fn an_invalid_getfeatureinfo_is_a_service_exception() {
+    let (_temp, url) = fixture();
+    let engine = test_engine();
+    let info_130 = format!("REQUEST=GetFeatureInfo&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png&QUERY_LAYERS=cog&INFO_FORMAT=text/html&I=5&J=6");
+    let info_111 = format!("REQUEST=GetFeatureInfo&VERSION=1.1.1&LAYERS=cog&STYLES=&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png&QUERY_LAYERS=cog&INFO_FORMAT=text/html&X=5&Y=6");
+    for valid in [&info_130, &info_111] {
+        let response = wms(&engine, &url, valid).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", text(&response));
+    }
+    let without = |query: &str, name: &str| {
+        query.split('&').filter(|pair| !pair.starts_with(&format!("{name}="))).collect::<Vec<_>>().join("&")
+    };
+    let with = |query: &str, name: &str, value: &str| format!("{}&{name}={value}", without(query, name));
+    // (query, version of the report, code, a word the message has)
+    let cases: Vec<(String, &str, Option<&str>, &str)> = vec![
+        (without(&info_130, "VERSION"), "1.3.0", None, "VERSION"),
+        (without(&info_130, "QUERY_LAYERS"), "1.3.0", None, "QUERY_LAYERS"),
+        (with(&info_130, "QUERY_LAYERS", ""), "1.3.0", None, "QUERY_LAYERS"),
+        (with(&info_130, "QUERY_LAYERS", "roads"), "1.3.0", Some("LayerNotDefined"), "roads"),
+        (with(&info_130, "QUERY_LAYERS", "cog,roads"), "1.3.0", Some("LayerNotDefined"), "roads"),
+        (with(&info_111, "QUERY_LAYERS", "roads"), "1.1.1", Some("LayerNotDefined"), "roads"),
+        (without(&info_130, "INFO_FORMAT"), "1.3.0", None, "INFO_FORMAT"),
+        (with(&info_130, "INFO_FORMAT", "application/json"), "1.3.0", Some("InvalidFormat"), "application/json"),
+        (with(&info_111, "INFO_FORMAT", "application/vnd.ogc.gml"), "1.1.1", Some("InvalidFormat"), "gml"),
+        (without(&info_130, "I"), "1.3.0", None, "I"),
+        (without(&info_130, "J"), "1.3.0", None, "J"),
+        // WMS 1.3.0 names the point I and J; X and Y do not stand in, nor I and J in 1.1.1.
+        (format!("{}&X=5&Y=6", without(&without(&info_130, "I"), "J")), "1.3.0", None, "I"),
+        (format!("{}&I=5&J=6", without(&without(&info_111, "X"), "Y")), "1.1.1", None, "X"),
+        (with(&info_130, "I", "64"), "1.3.0", Some("InvalidPoint"), "I"),
+        (with(&info_130, "J", "48"), "1.3.0", Some("InvalidPoint"), "J"),
+        (with(&info_130, "I", "-1"), "1.3.0", Some("InvalidPoint"), "I"),
+        (with(&info_130, "J", "2.5"), "1.3.0", Some("InvalidPoint"), "J"),
+        (with(&info_130, "I", "left"), "1.3.0", Some("InvalidPoint"), "I"),
+        (with(&info_111, "X", "64"), "1.1.1", None, "X"),
+        (with(&info_111, "Y", "-3"), "1.1.1", None, "Y"),
+        // The map request part is checked as GetMap checks it.
+        (without(&info_130, "LAYERS"), "1.3.0", Some("LayerNotDefined"), "LAYERS"),
+        (without(&info_130, "BBOX"), "1.3.0", None, "BBOX"),
+        (without(&info_130, "WIDTH"), "1.3.0", None, "WIDTH"),
+        (without(&info_130, "CRS"), "1.3.0", None, "CRS"),
+        (with(&info_130, "CRS", "EPSG:32611"), "1.3.0", Some("InvalidCRS"), "EPSG:32611"),
+        (with(&info_111, "SRS", "EPSG:32611"), "1.1.1", Some("InvalidSRS"), "EPSG:32611"),
+        (with(&info_130, "STYLES", "fancy"), "1.3.0", Some("StyleNotDefined"), "fancy"),
+    ];
+    for (query, version, code, word) in cases {
+        let message = assert_exception(&wms(&engine, &url, &query).await, version, code);
+        assert!(message.contains(word), "{query}: {message}");
     }
 }
