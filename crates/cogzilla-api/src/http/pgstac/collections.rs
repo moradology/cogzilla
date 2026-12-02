@@ -63,7 +63,7 @@ pub(super) async fn collection_mosaic(
         Err(e) => return Err(db_error(&e)),
     };
     let (search, metadata) = collection_search(id, &collection, pairs)?;
-    pg.register_search_cached(&key, &search, &metadata)
+    pg.compile_search_cached(&key, &search, &metadata)
         .await
         .map_err(|e| db_error(&e))
 }

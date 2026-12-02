@@ -54,7 +54,7 @@ use super::{
 struct WindowPlan {
     range: DatetimeRange,
     selection: Selection,
-    search_hash: String,
+    search: Arc<SearchRecord>,
 }
 
 struct ResolvedWindows {
@@ -93,15 +93,15 @@ async fn resolve_pg_windows(
         crate::stac::inspect_temporal_window_expr(expr_raw, windows.len()).map_err(|e| engine_error(&e))?;
     let asset_names: Vec<String> = query.assets.iter().map(|a| a.name.clone()).collect();
     let dts: Vec<&str> = windows.iter().map(|w| w.datetime.as_str()).collect();
-    let hashes = register_temporal_windows(pg, rec, &dts).await.map_err(|e| db_error(&e))?;
+    let records = register_temporal_windows(pg, rec, &dts).await.map_err(|e| db_error(&e))?;
     let plans = windows
         .into_iter()
-        .zip(hashes)
-        .map(|(w, search_hash)| {
+        .zip(records)
+        .map(|(w, search)| {
             Ok(WindowPlan {
                 range: DatetimeRange::parse(&w.datetime).map_err(|e| bad_request(e.to_string()))?,
                 selection: w.pixel_selection.unwrap_or(pq.pixel_selection),
-                search_hash,
+                search,
             })
         })
         .collect::<Result<Vec<_>, Resp>>()?;
@@ -116,8 +116,8 @@ async fn query_window_items(
     grid: Option<SampleGrid>,
     lookup: Lookup,
 ) -> Result<Vec<Arc<Vec<MosaicItem>>>, Resp> {
-    let win_specs: Vec<(String, bool)> =
-        rw.plans.iter().map(|p| (p.search_hash.clone(), p.selection == Selection::First)).collect();
+    let win_specs: Vec<(Arc<SearchRecord>, bool)> =
+        rw.plans.iter().map(|p| (Arc::clone(&p.search), p.selection == Selection::First)).collect();
     let is_inter = rw.mode == crate::stac::EpochFootprintMode::Intersection;
     query_temporal_window_items(
         pg,

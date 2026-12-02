@@ -4,7 +4,7 @@ use crate::pgstac_http::item_meta::asset_math_asked;
 use crate::pgstac_http::query_params::{entry_selections, own_error, query_value};
 use cogzilla_tiler::pgstac_ops::{AssetSpec, apply_point_asset_math, sample_mosaic_points};
 use crate::http::Resp;
-use crate::http::pgstac::{Ctx, MAX_SCENES_PER_POINT, db_error, engine_error, invalid_param, json_resp, missing_query_param, no_content};
+use crate::http::pgstac::{Ctx, MAX_SCENES_PER_POINT, MosaicSource, PixelItemsQuery, db_error, engine_error, invalid_param, json_resp, missing_query_param, no_content, pixel_items};
 use crate::http::pgstac::search::collect_named_scenes;
 use crate::http::pgstac::validation::{in_degrees, parse_assets, parse_error, parse_limits, parse_lookup, parse_resample, point_coords, point_query_error, query_pairs};
 use crate::http::query::{ParsedQuery, parse_bool};
@@ -52,12 +52,12 @@ pub(super) fn collect_point_jobs(
 pub(super) async fn point_values(
     ctx: &Ctx<'_>,
     pg: &PgStac,
-    hash: &str,
+    source: MosaicSource<'_>,
     coord: &str,
     pq: &ParsedQuery,
     pairs: &[(String, String)],
 ) -> Resp {
-    match point_values_inner(ctx, pg, hash, coord, pq, pairs).await {
+    match point_values_inner(ctx, pg, source, coord, pq, pairs).await {
         Ok(r) | Err(r) => r,
     }
 }
@@ -65,7 +65,7 @@ pub(super) async fn point_values(
 async fn point_values_inner(
     ctx: &Ctx<'_>,
     pg: &PgStac,
-    hash: &str,
+    source: MosaicSource<'_>,
     coord: &str,
     pq: &ParsedQuery,
     pairs: &[(String, String)],
@@ -99,10 +99,13 @@ async fn point_values_inner(
     let point = json!({ "type": "Point", "coordinates": [lon, lat] });
     let lookup = parse_lookup(pairs)?;
     let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
-    let items = pg
-        .items_for_pixels(&point, hash, limits, &names, None, lookup)
-        .await
-        .map_err(|e| db_error(&e))?;
+    let items = pixel_items(
+        ctx,
+        pg,
+        &PixelItemsQuery { geometry: &point, source, limits, names: &names, grid: None, lookup },
+    )
+    .await
+    .map_err(|e| db_error(&e))?;
     if items.is_empty() {
         return Ok(no_content());
     }

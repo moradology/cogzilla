@@ -310,19 +310,18 @@ pub fn resolve_asset_hrefs<'a>(
         .collect()
 }
 
-/// Register a derived temporal-window search in pgSTAC (cached by `twin|{hash}|{datetime}`).
+/// Compile a derived temporal-window search read-only in pgSTAC (cached in memory by
+/// `twin|{hash}|{datetime}`), without persisting a row to `pgstac.searches`.
 pub async fn register_temporal_window_search(
     pg: &PgStac,
     rec: &SearchRecord,
     datetime: &str,
-) -> Result<String, PgStacError> {
+) -> Result<std::sync::Arc<SearchRecord>, PgStacError> {
     let mut s_obj = rec.search.as_object().cloned().unwrap_or_default();
     s_obj.insert("datetime".into(), Value::String(datetime.to_string()));
     let key = format!("twin|{}|{datetime}", rec.hash);
-    let win_rec = pg
-        .register_search_cached(&key, &Value::Object(s_obj), &rec.metadata)
-        .await?;
-    Ok(win_rec.hash.clone())
+    pg.compile_search_cached(&key, &Value::Object(s_obj), &rec.metadata)
+        .await
 }
 
 /// Validated raw mosaic query fields (independent of `cogzilla-kernel` / `cogzilla-catalog`).
@@ -418,7 +417,7 @@ pub fn validate_mosaic_query_raw(
 /// Parameters for [`query_temporal_window_items`].
 #[derive(Debug, Clone, Copy)]
 pub struct TemporalWindowQuery<'a> {
-    pub windows: &'a [(String, bool)],
+    pub windows: &'a [(std::sync::Arc<SearchRecord>, bool)],
     pub geometry: &'a Value,
     pub base_limits: cogzilla_pgstac::SearchLimits,
     pub asset_names: &'a [String],
@@ -445,7 +444,7 @@ pub async fn query_temporal_window_items(
         referenced_epochs,
     } = *query;
     let mut per_win = Vec::with_capacity(windows.len());
-    for (search_hash, is_first) in windows {
+    for (search_rec, is_first) in windows {
         let mut lim = base_limits;
         let win_grid = if *is_first {
             grid
@@ -455,7 +454,7 @@ pub async fn query_temporal_window_items(
             None
         };
         let items = pg
-            .items_for_pixels(geometry, search_hash, lim, asset_names, win_grid, lookup)
+            .items_for_search_pixels(geometry, search_rec, lim, asset_names, win_grid, lookup)
             .await?;
         per_win.push(items);
     }
@@ -518,17 +517,17 @@ pub fn collect_window_hrefs(
         .collect()
 }
 
-/// Register derived pgSTAC searches for every temporal window datetime.
+/// Compile derived read-only pgSTAC searches for every temporal window datetime.
 pub async fn register_temporal_windows(
     pg: &PgStac,
     rec: &SearchRecord,
     datetimes: &[&str],
-) -> Result<Vec<String>, PgStacError> {
-    let mut hashes = Vec::with_capacity(datetimes.len());
+) -> Result<Vec<std::sync::Arc<SearchRecord>>, PgStacError> {
+    let mut records = Vec::with_capacity(datetimes.len());
     for dt in datetimes {
-        hashes.push(register_temporal_window_search(pg, rec, dt).await?);
+        records.push(register_temporal_window_search(pg, rec, dt).await?);
     }
-    Ok(hashes)
+    Ok(records)
 }
 
 /// Pure path/format/size/query error check for `/collections/{c}/items/{i}/...` before DB lookup.

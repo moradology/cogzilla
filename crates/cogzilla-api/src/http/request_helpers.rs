@@ -277,7 +277,11 @@ where
     Ok(extras)
 }
 
-pub(super) async fn read_limited_body_with_timeout<B>(body: B, timeout_secs: u64) -> Result<Bytes, EngineError>
+async fn read_limited_body_with_limit_and_timeout<B>(
+    body: B,
+    max_bytes: usize,
+    timeout_secs: u64,
+) -> Result<Bytes, EngineError>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
@@ -289,11 +293,15 @@ where
         while let Some(frame_res) = body.frame().await {
             let frame = frame_res.map_err(|e| EngineError::BadRequest(format!("body read error: {e}")))?;
             if let Ok(mut data) = frame.into_data() {
-                if out.len().saturating_add(data.remaining()) > MAX_POST_BODY_BYTES {
-                    return Err(EngineError::PayloadTooLarge(format!(
-                        "request body exceeds {} MiB limit",
-                        MAX_POST_BODY_BYTES / (1024 * 1024)
-                    )));
+                if out.len().saturating_add(data.remaining()) > max_bytes {
+                    let msg = if max_bytes >= 1024 * 1024 && max_bytes.is_multiple_of(1024 * 1024) {
+                        format!("request body exceeds {} MiB limit", max_bytes / (1024 * 1024))
+                    } else if max_bytes >= 1024 && max_bytes.is_multiple_of(1024) {
+                        format!("request body exceeds {} KiB limit", max_bytes / 1024)
+                    } else {
+                        format!("request body exceeds {max_bytes} byte limit")
+                    };
+                    return Err(EngineError::PayloadTooLarge(msg));
                 }
                 while data.has_remaining() {
                     let chunk = data.chunk();
@@ -314,12 +322,30 @@ where
     }
 }
 
+pub(super) async fn read_limited_body_with_timeout<B>(body: B, timeout_secs: u64) -> Result<Bytes, EngineError>
+where
+    B: hyper::body::Body,
+    B::Error: std::fmt::Display,
+{
+    read_limited_body_with_limit_and_timeout(body, MAX_POST_BODY_BYTES, timeout_secs).await
+}
+
 pub(super) async fn read_limited_body<B>(body: B) -> Result<Bytes, EngineError>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
     read_limited_body_with_timeout(body, body_timeout_secs()).await
+}
+
+#[cfg(feature = "pgstac")]
+pub(super) async fn read_limited_body_max<B>(body: B, max_bytes: usize) -> Result<Bytes, EngineError>
+where
+    B: hyper::body::Body,
+    B::Error: std::fmt::Display,
+{
+    let cap = max_bytes.min(MAX_POST_BODY_BYTES);
+    read_limited_body_with_limit_and_timeout(body, cap, body_timeout_secs()).await
 }
 
 pub(super) async fn open_first_mosaic_cog(

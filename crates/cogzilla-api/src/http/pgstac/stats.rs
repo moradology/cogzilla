@@ -8,7 +8,7 @@ use cogzilla_tiler::pgstac_ops::{BandAlgorithm, PartSize, StatsPlanesParams, bur
 use cogzilla_tiler::zonal_grid::{Bins, StatsOptions, band_statistics};
 use crate::engine::EngineError;
 use crate::http::Resp;
-use crate::http::pgstac::{Ctx, MAX_SCENES_PER_TILE, PixelItemsQuery, db_error, detail, engine_error, invalid_param, json_resp, param_error, pixel_items};
+use crate::http::pgstac::{Ctx, MAX_SCENES_PER_TILE, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, invalid_param, json_resp, param_error, pixel_items};
 use crate::http::pgstac::search::collect_named_scenes;
 use crate::http::pgstac::validation::{MosaicQuery, check_coord_crs, check_mosaic_query, drawn_in_mercator, part_grid, part_size_from_query};
 use crate::http::query::ParsedQuery;
@@ -51,7 +51,7 @@ struct StatsRequest<'a> {
 }
 
 async fn feature_statistics(
-    ctx: &Ctx<'_>, pg: &PgStac, hash: &str, feature: &Value, req: &StatsRequest<'_>,
+    ctx: &Ctx<'_>, pg: &PgStac, source: MosaicSource<'_>, feature: &Value, req: &StatsRequest<'_>,
 ) -> Result<Option<(Value, Vec<String>)>, Resp> {
     let (mask, bbox) = PolygonMask::from_geojson(&polygons_of_collection(feature)).map_err(|e| engine_error(&e.into()))?;
     let names: Vec<String> = req.query.assets.iter().map(|a| a.name.clone()).collect();
@@ -64,7 +64,7 @@ async fn feature_statistics(
     if bbox.iter().any(|c| !c.is_finite()) {
         return Err(detail(StatusCode::BAD_REQUEST, "the feature reaches past the edge of Web Mercator, 85.05 degrees north or south"));
     }
-    let items = pixel_items(ctx, pg, &PixelItemsQuery { geometry: &search_box, hash, limits: req.query.limits, names: &names, grid: sampled, lookup }).await.map_err(|e| db_error(&e))?;
+    let items = pixel_items(ctx, pg, &PixelItemsQuery { geometry: &search_box, source, limits: req.query.limits, names: &names, grid: sampled, lookup }).await.map_err(|e| db_error(&e))?;
     if items.is_empty() { return Ok(None); }
     let scenes = collect_named_scenes(&items, &names, MAX_SCENES_PER_TILE)?;
     let engine = ctx.engine;
@@ -90,7 +90,7 @@ async fn feature_statistics(
 }
 
 pub(super) async fn mosaic_statistics(
-    ctx: &Ctx<'_>, pg: &PgStac, hash: &str, body: Option<&Bytes>,
+    ctx: &Ctx<'_>, pg: &PgStac, source: MosaicSource<'_>, body: Option<&Bytes>,
     as_posted: Option<&Bytes>, mut pq: ParsedQuery, pairs: &[(String, String)],
 ) -> Resp {
     let res: Result<Resp, Resp> = async {
@@ -128,7 +128,7 @@ pub(super) async fn mosaic_statistics(
         let posted = extract_posted_geometries(as_posted.map(Bytes::as_ref));
         let mut results: Vec<Option<(Value, Vec<String>)>> = Vec::with_capacity(features.len());
         for feature in &features {
-            results.push(feature_statistics(ctx, pg, hash, feature, &req).await?);
+            results.push(feature_statistics(ctx, pg, source, feature, &req).await?);
         }
         let empty_bands: Option<Vec<(String, String)>> = if results.iter().any(Option::is_none) {
             if let Some(bands) = results.iter().find_map(|res| {
@@ -164,7 +164,7 @@ pub(super) async fn mosaic_statistics(
                     pg,
                     &PixelItemsQuery {
                         geometry: &world_box,
-                        hash,
+                        source,
                         limits: probe_limits,
                         names: &names,
                         grid: None,

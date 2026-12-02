@@ -61,26 +61,217 @@ pub(crate) enum Outcome {
     Aside(Aside),
 }
 
+/// Resolve a search's `(where_clause, orderby)` without writing to `pgstac.searches`.
+/// Uses the fields already populated on `search` when available, otherwise evaluates
+/// `search_query` inside a transaction with `pgstac.readonly = true`.
+pub(crate) async fn resolve_where_orderby(
+    client: &mut tokio_postgres::Client,
+    search: &SearchRecord,
+) -> Result<(String, String), PgStacError> {
+    let shape = |e: tokio_postgres::Error| PgStacError::Shape(e.to_string());
+    let (where_opt, orderby_opt) = match (&search.where_clause, &search.orderby) {
+        (Some(w), Some(o)) if !o.trim().is_empty() => (Some(w.clone()), Some(o.clone())),
+        _ => {
+            let tx = client.transaction().await?;
+            tx.execute("SELECT set_config('pgstac.readonly', 'true', true)", &[]).await?;
+            let row = tx
+                .query_one(
+                    "SELECT s._where, s.orderby FROM search_query($1::jsonb, false, $2::jsonb) s",
+                    &[&search.search, &search.metadata],
+                )
+                .await?;
+            tx.commit().await?;
+            (row.try_get(0).map_err(shape)?, row.try_get(1).map_err(shape)?)
+        }
+    };
+    let where_clause = where_opt
+        .filter(|w| !w.trim().is_empty())
+        .unwrap_or_else(|| " TRUE ".into());
+    let orderby = orderby_opt
+        .filter(|o| !o.trim().is_empty())
+        .ok_or_else(|| PgStacError::Shape("search_query returned no ORDER BY".into()))?;
+    Ok((where_clause, orderby))
+}
+
+/// Evaluate an unregistered search with the exact PostGIS coverage semantics of pgSTAC's
+/// `geojsonsearch`/`geometrysearch` (`st_intersection`, `st_union`, `st_area`, `content_hydrate`),
+/// without inserting or updating any row in `pgstac.searches`.
+pub(crate) async fn reference_items_for_search(
+    client: &mut tokio_postgres::Client,
+    search: &SearchRecord,
+    geometry: &Value,
+    limits: SearchLimits,
+) -> Result<Vec<MosaicItem>, PgStacError> {
+    if limits.items_limit <= 0 || limits.scan_limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let shape = |e: tokio_postgres::Error| PgStacError::Shape(e.to_string());
+    let (where_clause, orderby) = resolve_where_orderby(client, search).await?;
+    let geometry_text = geometry.to_string();
+    let fields = serde_json::json!({ "include": ["assets", "id", "bbox", "collection"] });
+
+    let meta_row = client
+        .query_one(
+            "SELECT ST_GeometryType(g) ~* 'polygon', COALESCE(st_area(g), 0.0) \
+             FROM (SELECT st_setsrid(st_geomfromgeojson($1::text), 4326) AS g) t",
+            &[&geometry_text],
+        )
+        .await?;
+    let is_polygon: bool = meta_row.try_get(0).map_err(shape)?;
+    let tile_area: f64 = meta_row.try_get(1).map_err(shape)?;
+
+    let skip_covered = limits.skipcovered && is_polygon;
+    let exit_when_full = (limits.exitwhenfull || skip_covered) && is_polygon;
+    let needs_geom = exit_when_full || skip_covered;
+
+    let lead = orderby.trim_start().to_ascii_lowercase();
+    let direction = match () {
+        _ if lead.starts_with("datetime d") => Some("DESC"),
+        _ if lead.starts_with("datetime a") => Some("ASC"),
+        _ => None,
+    };
+
+    let chunks: Option<Vec<(Bound, Bound)>> = match direction {
+        Some(dir) => {
+            let rows = client
+                .query(
+                    &format!("SELECT c.s, c.e FROM chunker($1::text) c ORDER BY 1 {dir}"),
+                    &[&where_clause],
+                )
+                .await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                out.push((row.try_get(0).map_err(shape)?, row.try_get(1).map_err(shape)?));
+            }
+            Some(out)
+        }
+        None => None,
+    };
+
+    let started = Instant::now();
+    let time_limit = Duration::from_secs(limits.time_limit_secs.max(0) as u64);
+    let mut counter: i32 = 1;
+    let mut scancounter: i32 = 1;
+    let mut remaining_limit: i32 = limits.scan_limit;
+    let mut union_wkb: Option<Vec<u8>> = None;
+    let mut prev_area: f64 = 0.0;
+    let mut out_items = Vec::new();
+    let mut exit_flag = false;
+
+    let tx = client.transaction().await?;
+    let union_stmt = if needs_geom {
+        Some(
+            tx.prepare(
+                "SELECT st_asbinary(u), COALESCE(st_area(u), 0.0) FROM (\
+                    SELECT CASE \
+                        WHEN $1::bytea IS NULL THEN st_intersection(st_setsrid(st_geomfromgeojson($2::text), 4326), st_geomfromwkb($3::bytea, 4326)) \
+                        ELSE st_union(st_geomfromwkb($1::bytea, 4326), st_intersection(st_setsrid(st_geomfromgeojson($2::text), 4326), st_geomfromwkb($3::bytea, 4326))) \
+                    END AS u\
+                 ) t",
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    let geom_col = if needs_geom { ", st_asbinary(i.geometry)" } else { "" };
+    let bounds_iter: Vec<Option<(Bound, Bound)>> = match chunks {
+        Some(cs) => cs.into_iter().map(Some).collect(),
+        None => vec![None],
+    };
+
+    let fetch_size: i32 = if needs_geom { 64 } else { 256 };
+    for chunk in bounds_iter {
+        if exit_flag || remaining_limit <= 0 {
+            break;
+        }
+        let chunk_limit = i64::from(remaining_limit);
+        let portal = match &chunk {
+            Some((start, end)) => {
+                let sql = format!(
+                    "SELECT content_hydrate(i, $2::jsonb){geom_col} \
+                     FROM items i \
+                     WHERE datetime >= $3 AND datetime < $4 \
+                       AND ({where_clause} AND st_intersects(geometry, st_setsrid(st_geomfromgeojson($1::text), 4326))) \
+                     ORDER BY {orderby} LIMIT $5"
+                );
+                tx.bind(
+                    sql.as_str(),
+                    &[&geometry_text, &fields, start, end, &chunk_limit],
+                )
+                .await?
+            }
+            None => {
+                let sql = format!(
+                    "SELECT content_hydrate(i, $2::jsonb){geom_col} \
+                     FROM items i \
+                     WHERE ({where_clause} AND st_intersects(geometry, st_setsrid(st_geomfromgeojson($1::text), 4326))) \
+                     ORDER BY {orderby} LIMIT $3"
+                );
+                tx.bind(sql.as_str(), &[&geometry_text, &fields, &chunk_limit])
+                    .await?
+            }
+        };
+
+        loop {
+            let rows = tx.query_portal(&portal, fetch_size).await?;
+            let page_len = rows.len() as i32;
+            for row in rows {
+                let mut union_area = prev_area;
+                if let Some(ref ustmt) = union_stmt {
+                    let item_wkb: Option<Vec<u8>> = row.try_get(1).map_err(shape)?;
+                    if let Some(wkb) = item_wkb {
+                        let urow = tx.query_one(ustmt, &[&union_wkb, &geometry_text, &wkb]).await?;
+                        union_wkb = urow.try_get(0).map_err(shape)?;
+                        union_area = urow.try_get(1).map_err(shape)?;
+                    }
+                    if skip_covered && prev_area == union_area {
+                        scancounter += 1;
+                        continue;
+                    }
+                    prev_area = union_area;
+                }
+                let feature: Option<Value> = row.try_get(0).map_err(shape)?;
+                if let Some(feat) = feature
+                    && let Some(item) = MosaicItem::from_feature(&feat)
+                {
+                    out_items.push(item);
+                }
+                if counter >= limits.items_limit
+                    || scancounter > limits.scan_limit
+                    || started.elapsed() > time_limit
+                    || (exit_when_full && union_area >= tile_area)
+                {
+                    exit_flag = true;
+                    break;
+                }
+                counter += 1;
+                scancounter += 1;
+            }
+            if exit_flag || page_len < fetch_size {
+                break;
+            }
+            if started.elapsed() > time_limit {
+                exit_flag = true;
+                break;
+            }
+        }
+        remaining_limit = limits.scan_limit - scancounter;
+    }
+
+    tx.commit().await?;
+    Ok(out_items)
+}
+
 impl Plan {
-    /// Compile `search` with pgSTAC's own functions. `search_query` is what
-    /// `geometrysearch` calls on every tile; it also notes the search as used.
+    /// Compile `search` with pgSTAC's own functions, without writing to `pgstac.searches`.
     pub(crate) async fn build(
-        client: &tokio_postgres::Client,
+        client: &mut tokio_postgres::Client,
         search: &SearchRecord,
     ) -> Result<Self, PgStacError> {
-        let row = client
-            .query_one(
-                "SELECT s._where, s.orderby FROM search_query($1::jsonb, false, $2::jsonb) s",
-                &[&search.search, &search.metadata],
-            )
-            .await?;
         let shape = |e: tokio_postgres::Error| PgStacError::Shape(e.to_string());
-        let where_clause: Option<String> = row.try_get(0).map_err(shape)?;
-        let orderby: Option<String> = row.try_get(1).map_err(shape)?;
-        let where_clause = where_clause.filter(|w| !w.trim().is_empty()).unwrap_or_else(|| " TRUE ".into());
-        let orderby = orderby
-            .filter(|o| !o.trim().is_empty())
-            .ok_or_else(|| PgStacError::Shape("search_query returned no ORDER BY".into()))?;
+        let (where_clause, orderby) = resolve_where_orderby(client, search).await?;
         // `partition_queries` chooses by the same prefix test.
         let lead = orderby.trim_start().to_ascii_lowercase();
         let direction = match () {

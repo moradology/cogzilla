@@ -673,3 +673,162 @@ async fn lean_lookup_lists_the_items_a_picture_samples() {
         db.execute("SELECT pgstac.delete_collection($1)", &[&id]).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn issue_1269_search_register_auth_size_limit_and_readonly_collections() {
+    let Ok(url) = std::env::var("COGZILLA_TEST_DATABASE_URL") else {
+        eprintln!("COGZILLA_TEST_DATABASE_URL not set; skipping issue #1269 pgSTAC test");
+        return;
+    };
+    let cid = "cogzilla-test-1269-readonly";
+    let db = writer(&url).await;
+    db.execute("SELECT pgstac.delete_collection($1)", &[&cid]).await.ok();
+    upsert(&db, "upsert_collection", &collection_doc(cid, [5.0, 43.5, 12.0, 48.0], None)).await;
+    upsert(
+        &db,
+        "upsert_item",
+        &item_doc(
+            cid,
+            "item-1269",
+            "2024-06-05",
+            [6.0, 44.0, 8.0, 46.0],
+            json!({}),
+            json!({ "visual": { "href": "https://example.invalid/1269/v.tif" } }),
+        ),
+    )
+    .await;
+
+    async fn search_count(db: &tokio_postgres::Client) -> i64 {
+        db.query_one("SELECT count(*) FROM pgstac.searches", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    }
+
+    // 1. Admin token protection + body size cap on POST /searches/register.
+    let engine = Arc::new(
+        TileEngine::new(8 * 1024 * 1024).with_admin_token(Some("pgstac-secret-1269".into())),
+    );
+    let config = PgStacConfig::from_connection_string(&url).unwrap();
+    assert!(engine.set_pgstac(Arc::new(PgStac::new(config).unwrap())));
+    let http = PgHttp::start(engine).await;
+
+    let before_auth = search_count(&db).await;
+    let unique_body = json!({ "collections": [cid], "metadata": { "tag": "issue-1269-auth" } });
+
+    // Without token -> 401 and no row added.
+    let resp = http.post_json("/searches/register", &unique_body).await;
+    assert_eq!(resp.status().as_u16(), 401);
+    assert_eq!(search_count(&db).await, before_auth);
+
+    // Wrong token -> 401 and no row added.
+    let resp = http
+        .client
+        .post(http.url("/searches/register"))
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer wrong-token")
+        .body(unique_body.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 401);
+    assert_eq!(search_count(&db).await, before_auth);
+
+    // Oversized body (> 1 MiB) even with valid token -> 413 and no row added.
+    let huge = json!({
+        "collections": [cid],
+        "metadata": { "blob": "x".repeat(2 * 1024 * 1024) }
+    });
+    let resp = http
+        .client
+        .post(http.url("/searches/register"))
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer pgstac-secret-1269")
+        .body(huge.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 413);
+    assert_eq!(search_count(&db).await, before_auth);
+
+    // Valid Bearer token -> 200 and search is registered.
+    let resp = http
+        .client
+        .post(http.url("/searches/register"))
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer pgstac-secret-1269")
+        .body(unique_body.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let reg = body_json(resp).await;
+    assert_eq!(reg["id"].as_str().unwrap().len(), 32);
+
+    // 2. Explicit opt-out allows public POST /searches/register even with admin token set.
+    let opt_out_engine = Arc::new(
+        TileEngine::new(8 * 1024 * 1024)
+            .with_admin_token(Some("pgstac-secret-1269".into()))
+            .with_allow_public_search_register(true),
+    );
+    let config = PgStacConfig::from_connection_string(&url).unwrap();
+    assert!(opt_out_engine.set_pgstac(Arc::new(PgStac::new(config).unwrap())));
+    let opt_out_http = PgHttp::start(opt_out_engine).await;
+    assert_eq!(
+        opt_out_http.post_json("/searches/register", &unique_body).await.status().as_u16(),
+        200
+    );
+
+    // 3. Collection GET routes with 50 distinct datetime/filter queries add 0 rows to pgstac.searches.
+    let before_gets = search_count(&db).await;
+    for day in 1..=25u32 {
+        let dt = format!("2024-06-{day:02}T00:00:00Z/2024-06-{day:02}T23:59:59Z");
+        let resp = http
+            .get(&format!("/collections/{cid}/tiles/WebMercatorQuad/8/0/0.png?assets=visual&datetime={dt}"))
+            .await;
+        assert_eq!(resp.status().as_u16(), 204, "tile day={day}: {}", resp.status());
+
+        let assets = http
+            .get_json(&format!("/collections/{cid}/bbox/6,44,8,46/assets?datetime={dt}"))
+            .await;
+        if day == 5 {
+            assert_eq!(assets.as_array().unwrap().len(), 1);
+            assert_eq!(assets[0]["id"], "item-1269");
+        } else {
+            assert_eq!(assets, json!([]));
+        }
+    }
+    // Also exercise info, tilejson, lean lookup, and point assets with distinct filters.
+    for i in 1..=10u32 {
+        let dt = format!("2023-01-{i:02}T00:00:00Z/2025-01-{i:02}T00:00:00Z");
+        assert_eq!(
+            http.get(&format!("/collections/{cid}/info?datetime={dt}")).await.status().as_u16(),
+            200
+        );
+        assert_eq!(
+            http.get(&format!("/collections/{cid}/WebMercatorQuad/tilejson.json?assets=visual&datetime={dt}"))
+                .await
+                .status()
+                .as_u16(),
+            200
+        );
+        let lean_assets = http
+            .get_json(&format!(
+                "/collections/{cid}/bbox/6,44,8,46/assets?item_lookup=lean&width=10&height=10&assets=visual&datetime={dt}"
+            ))
+            .await;
+        assert_eq!(lean_assets.as_array().unwrap().len(), 1);
+        let pt_assets = http
+            .get_json(&format!("/collections/{cid}/point/7,45/assets?datetime={dt}"))
+            .await;
+        assert_eq!(pt_assets.as_array().unwrap().len(), 1);
+    }
+
+    let after_gets = search_count(&db).await;
+    assert_eq!(
+        after_gets, before_gets,
+        "read-only collection GET requests must not insert rows into pgstac.searches"
+    );
+
+    db.execute("SELECT pgstac.delete_collection($1)", &[&cid]).await.unwrap();
+}
