@@ -58,7 +58,7 @@ pub async fn open_pmtiles<S: CogBlockStore>(
     let url = raw_url.trim();
     if url.is_empty() {
         return Err(TilerError::BadRequest(
-            "missing required query parameter 'url'".into(),
+            "missing required 'url' parameter".into(),
         ));
     }
     let store_id = io.store_id();
@@ -668,13 +668,13 @@ pub async fn sample_pmtiles_point_elevation<S: CogBlockStore>(
     let archive = open_pmtiles(io, pmtiles, url).await?;
     if archive.header.tile_type == TileType::Mvt {
         return Err(TilerError::BadRequest(
-            "PMTiles archive contains MVT vector tiles; /pmtiles/point is only supported on raster and terrain archives".into(),
+            "PMTiles archive contains MVT vector tiles; point sampling is only supported on raster and terrain archives".into(),
         ));
     }
     let meta = archive.metadata(pmtiles).await?;
     let encoding = encoding_override.or(meta.terrain_encoding).ok_or_else(|| {
         TilerError::BadRequest(
-            "PMTiles archive has no terrain encoding (metadata 'encoding' or ?terrain_encoding=terrarium|terrainrgb required for /pmtiles/point)".into(),
+            "PMTiles archive has no terrain encoding (metadata 'encoding' or terrain_encoding='terrarium'|'terrainrgb' required for point sampling)".into(),
         )
     })?;
     if !archive.header.point_within_bounds(norm_lon, lat) {

@@ -495,7 +495,7 @@ pub fn parse_pixel_selection_with_quality(
         && method.requires_quality_expr()
     {
         return Err(PixelSelectionParamError::IncompatibleQualityExpr(format!(
-            "pixel_selection={} requires ?quality_expr=...",
+            "pixel_selection={} requires 'quality_expr'",
             method.name()
         )));
     }

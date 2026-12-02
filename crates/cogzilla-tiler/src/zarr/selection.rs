@@ -123,7 +123,7 @@ impl ZarrAlg {
             AlgorithmId::Isobands => Ok(Self::Vector("isobands")),
             AlgorithmId::Polygonize => Ok(Self::Vector("polygonize")),
             _ => Err(ZarrError::InvalidSelection {
-                detail: format!("algorithm '{raw_name}' is not supported on single-band /zarr/*"),
+                detail: format!("algorithm '{raw_name}' is not supported on single-band Zarr variables"),
             }),
         }
     }
@@ -362,7 +362,7 @@ pub async fn resolve_non_spatial_slices_parts<Z: ZarrStore>(
     for spec in &specs {
         if spec.values.iter().any(|v| v.contains("..")) {
             return Err(ZarrError::InvalidSel {
-                detail: "sel range syntax '..' requires ?temporal_op=...".into(),
+                detail: "sel range syntax '..' requires 'temporal_op'".into(),
             });
         }
     }
@@ -416,7 +416,7 @@ pub async fn resolve_non_spatial_slices_parts<Z: ZarrStore>(
             if idxs.len() > 1 {
                 return Err(ZarrError::InvalidSelection {
                     detail: format!(
-                        "dimension {dim:?} matched {} slices via sel=; single-band raster route requires a single pinned value",
+                        "dimension {dim:?} matched {} slices via 'sel'; single-band raster operation requires a single pinned value",
                         idxs.len()
                     ),
                 });
@@ -443,7 +443,7 @@ pub async fn resolve_non_spatial_slices_parts<Z: ZarrStore>(
         }
         return Err(ZarrError::InvalidSelection {
             detail: format!(
-                "{}D variable {:?} requires ?sel= pinning for all non-spatial dimensions; missing: {}",
+                "{}D variable {:?} requires 'sel' pinning for all non-spatial dimensions; missing: {}",
                 rank,
                 var_name,
                 parts.join(", ")
@@ -634,7 +634,7 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
         }
         return Err(ZarrError::InvalidSelection {
             detail: format!(
-                "{}D variable {:?} requires ?sel= pinning for all non-temporal dimensions; missing: {}",
+                "{}D variable {:?} requires 'sel' pinning for all non-temporal dimensions; missing: {}",
                 sel_var.meta.rank(),
                 sel_var.name,
                 parts.join(", ")
@@ -844,7 +844,7 @@ pub async fn resolve_zarr_selection<Z: ZarrStore>(
     let Some(op) = parsed_op else {
         if parsed_unit.is_some() {
             return Err(ZarrError::InvalidSelection {
-                detail: "parameter 'trend_unit' requires ?temporal_op=...".into(),
+                detail: "parameter 'trend_unit' requires 'temporal_op'".into(),
             });
         }
         let pinned = resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {

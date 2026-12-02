@@ -439,11 +439,11 @@ pub async fn load_stac_urls_cached<S: ByteStore>(
     urls: &[String],
 ) -> Result<Vec<Arc<crate::stac::StacItem>>, TilerError> {
     if urls.is_empty() {
-        return Err(TilerError::BadRequest("missing ?url=".into()));
+        return Err(TilerError::BadRequest("missing required 'url' parameter".into()));
     }
     if urls.len() > crate::stac::MAX_STAC_EPOCHS {
         return Err(TilerError::BadRequest(format!(
-            "too many STAC ?url= items ({}; max {})",
+            "too many STAC items ({}; max {})",
             urls.len(),
             crate::stac::MAX_STAC_EPOCHS
         )));
@@ -476,7 +476,7 @@ pub fn parse_temporal_windows_native(
     }
     if !has_expr {
         return Err(TilerError::BadRequest(
-            "dual-window mosaic differencing requires ?expression= (e.g. t2_b1-t1_b1)".into(),
+            "dual-window mosaic differencing requires 'expression' (e.g. t2_b1-t1_b1)".into(),
         ));
     }
     windows

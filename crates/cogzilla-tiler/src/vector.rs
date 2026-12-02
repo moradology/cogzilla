@@ -758,7 +758,7 @@ pub async fn sample_cog_scalar_grid_with_ortho<S: CogBlockStore>(
         | BandRequest::CustomExpr { .. } => {}
         other => {
             return Err(TilerError::BadRequest(format!(
-                "contour extraction requires a single elevation band or scalar expression (got {other:?}; pass ?bidx=1 or ?expression=)"
+                "contour extraction requires a single elevation band or scalar expression (got {other:?}; specify a single band or 'expression')"
             )));
         }
     }

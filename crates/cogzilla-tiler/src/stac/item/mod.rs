@@ -536,7 +536,7 @@ pub async fn load_stac_epochs<S: CogBlockStore>(
     }
     if urls.len() > MAX_STAC_EPOCHS {
         return Err(TilerError::BadRequest(format!(
-            "too many STAC ?url= items ({}; max {MAX_STAC_EPOCHS})",
+            "too many STAC items ({}; max {MAX_STAC_EPOCHS})",
             urls.len()
         )));
     }

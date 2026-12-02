@@ -258,7 +258,7 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
     }
     if cogs.len() > 1 && validate_multi_cog_grid(cogs, ifd_idx).is_err() {
         return Err(TilerError::BadRequest(
-            "multi-COG assets have heterogeneous grids; mixed-grid compositing requires cogzilla-server multi_asset".into(),
+            "multi-COG assets have heterogeneous grids; mixed-grid compositing requires multi-asset rendering".into(),
         ));
     }
     let geom = build_bbox_grid_geom(

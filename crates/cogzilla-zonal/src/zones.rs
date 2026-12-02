@@ -857,14 +857,14 @@ impl<S: ByteStore> ZoneSource<S> {
         let initial_end = INITIAL_PREFIX_LEN.min(cap);
         if initial_end < 12 {
             return Err(IoError::InvalidZone(format!(
-                "COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes}) too small to sniff zone header"
+                "max_zones_bytes ({max_zones_bytes}) too small to sniff zone header"
             )));
         }
         let rr = store.get_range(uri, 0, initial_end).await?;
         let bytes_read = rr.bytes.len() as u64;
         if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
             return Err(IoError::InvalidZone(format!(
-                "zone file read ({bytes_read} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)"
+                "zone file read ({bytes_read} B) exceeds max_zones_bytes ({max_zones_bytes} B)"
             )));
         }
         let validator = (rr.etag.is_some() || rr.last_modified.is_some()).then(|| RemoteValidator {
@@ -1068,14 +1068,14 @@ impl<S: ByteStore> FgbZoneSource<S> {
         let initial_end = INITIAL_PREFIX_LEN.min(cap);
         if initial_end < 12 {
             return Err(IoError::InvalidZone(format!(
-                "COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes}) too small to read FlatGeobuf header"
+                "max_zones_bytes ({max_zones_bytes}) too small to read FlatGeobuf header"
             )));
         }
         let rr = store.get_range(uri, 0, initial_end).await?;
         bytes_read = bytes_read.saturating_add(rr.bytes.len() as u64);
         if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
             return Err(IoError::InvalidZone(format!(
-                "zone file read ({bytes_read} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)"
+                "zone file read ({bytes_read} B) exceeds max_zones_bytes ({max_zones_bytes} B)"
             )));
         }
 
@@ -1129,7 +1129,7 @@ impl<S: ByteStore> FgbZoneSource<S> {
         let index_offset = 12u64 + header_size;
         if max_zones_bytes > 0 && index_offset > max_zones_bytes {
             return Err(IoError::InvalidZone(format!(
-                "FlatGeobuf header ({index_offset} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)"
+                "FlatGeobuf header ({index_offset} B) exceeds max_zones_bytes ({max_zones_bytes} B)"
             )));
         }
         let mut range_requests = 1usize;
@@ -1143,7 +1143,7 @@ impl<S: ByteStore> FgbZoneSource<S> {
             range_requests += 1;
             if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
                 return Err(IoError::InvalidZone(format!(
-                    "zone read ({bytes_read} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)"
+                    "zone read ({bytes_read} B) exceeds max_zones_bytes ({max_zones_bytes} B)"
                 )));
             }
             let mut combined = Vec::with_capacity(prefix.len() + extra.bytes.len());
@@ -1193,7 +1193,7 @@ impl<S: ByteStore> FgbZoneSource<S> {
             && self.metrics.bytes_read.saturating_add(need) > self.max_zones_bytes
         {
             return Err(IoError::InvalidZone(format!(
-                "zone source read exceeds COGZILLA_MAX_ZONES_BYTES ({} B)",
+                "zone source read exceeds max_zones_bytes ({} B)",
                 self.max_zones_bytes
             )));
         }
@@ -1205,7 +1205,7 @@ impl<S: ByteStore> FgbZoneSource<S> {
         self.metrics.range_requests += 1;
         if self.max_zones_bytes > 0 && self.metrics.bytes_read > self.max_zones_bytes {
             return Err(IoError::InvalidZone(format!(
-                "zone source read ({} B) exceeds COGZILLA_MAX_ZONES_BYTES ({} B)",
+                "zone source read ({} B) exceeds max_zones_bytes ({} B)",
                 self.metrics.bytes_read, self.max_zones_bytes
             )));
         }
@@ -1376,7 +1376,7 @@ impl<S: ByteStore> FgbZoneSource<S> {
                     }
                     if max_features > 0 && feat_spans.len() > max_features {
                         return Err(IoError::InvalidZone(format!(
-                            "matching zones ({}) exceed COGZILLA_MAX_STATISTICS_FEATURES ({max_features})",
+                            "matching zones ({}) exceed max_features limit ({max_features})",
                             feat_spans.len()
                         )));
                     }
@@ -1681,7 +1681,7 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                                     *yielded += 1;
                                     if *max_features > 0 && *yielded > *max_features {
                                         return Err(IoError::InvalidZone(format!(
-                                            "matching zones exceed COGZILLA_MAX_STATISTICS_FEATURES ({max_features})"
+                                            "matching zones exceed max_features limit ({max_features})"
                                         )));
                                     }
                                     batch.push(feat);
@@ -1707,7 +1707,7 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                             *yielded += 1;
                             if *max_features > 0 && *yielded > *max_features {
                                 return Err(IoError::InvalidZone(format!(
-                                    "matching zones exceed COGZILLA_MAX_STATISTICS_FEATURES ({max_features})"
+                                    "matching zones exceed max_features limit ({max_features})"
                                 )));
                             }
                             batch.push(feat);

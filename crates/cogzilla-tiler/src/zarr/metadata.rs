@@ -130,7 +130,7 @@ pub async fn build_zarr_info_json<Z: ZarrStore>(
         for spec in &specs {
             if spec.values.iter().any(|v| v.contains("..")) {
                 return Err(ZarrError::InvalidSel {
-                    detail: "sel range syntax '..' requires ?temporal_op=...".into(),
+                    detail: "sel range syntax '..' requires 'temporal_op'".into(),
                 });
             }
         }
