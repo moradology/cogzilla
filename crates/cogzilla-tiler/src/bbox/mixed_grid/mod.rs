@@ -541,6 +541,117 @@ pub(crate) fn evaluate_and_encode_mixed_planes<S: CogBlockStore>(
     )
 }
 
+/// Exact `f64` data path for unstyled `.npy` / `.tif` requests (`NpyF64` / `RawF64`) over
+/// multi-COG or per-slot band-remapped stacks (`slot_bands` / `asset_bands`), bypassing `f32`
+/// quantization while honoring each slot's actual 1-based band index (#1273).
+pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    req: &BboxRenderRequest<'_>,
+    asset_bands: Option<&[u16]>,
+) -> Result<Option<Bytes>, TilerError> {
+    if cogs.is_empty()
+        || req.unscale
+        || req.color_formula.is_some()
+        || !matches!(req.resample, ResampleMode::Nearest | ResampleMode::Bilinear)
+        || !matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
+    {
+        return Ok(None);
+    }
+    let bands_1based: Vec<u16> = match req.style {
+        RenderStyle::SingleBand { band_1based, .. } => vec![*band_1based],
+        RenderStyle::Rgb { bands_1based, .. } => bands_1based.to_vec(),
+        RenderStyle::MultiBand { bands_1based } => bands_1based.clone(),
+        _ => return Ok(None),
+    };
+    for &b1 in &bands_1based {
+        if b1 == 0 || (b1 as usize) > cogs.len() {
+            return Err(TilerError::BadRequest(format!(
+                "band {b1} out of range (dataset has {} assets)",
+                cogs.len()
+            )));
+        }
+    }
+
+    let w_u32 = req.width.clamp(1, 4096);
+    let h_u32 = req.height.clamp(1, 4096);
+    let w_us = w_u32 as usize;
+    let h_us = h_u32 as usize;
+    let n_px = w_us * h_us;
+
+    let grid_idx = target_grid_asset_index(cogs.len(), req.style);
+    let native_crs_owned;
+    let (eff_bbox, eff_crs) = if req.native_preview {
+        let (crs, native_bbox) = cog_native_crs_and_bbox(&cogs[grid_idx])?;
+        native_crs_owned = crs;
+        (native_bbox, &native_crs_owned)
+    } else {
+        (req.bbox, req.dst_crs)
+    };
+    let use_native = req.native_preview
+        && (cogs.len() == 1 || crate::bbox::grid::cogs_share_base_grid(cogs));
+
+    let mut vals = Vec::with_capacity(bands_1based.len() * n_px);
+    let mut kind = cogzilla_raster::SampleType::Float64;
+    let mut first_kind = true;
+    for &band_1 in &bands_1based {
+        let slot = (band_1 - 1) as usize;
+        let cog = &cogs[slot];
+        let src_band = slot_band_at(asset_bands, band_1);
+        let st = cog.index.full_res().sample_type;
+        if first_kind {
+            kind = st;
+            first_kind = false;
+        } else {
+            kind = crate::array_type::wider_type(kind, st);
+        }
+        let plane_bytes = Box::pin(crate::exact_f64::render_exact_f64_array_with_ortho(
+            ctx,
+            cog,
+            eff_bbox,
+            eff_crs,
+            use_native,
+            w_u32,
+            h_u32,
+            req.poly_mask,
+            &[src_band],
+            req.resample,
+            req.nodata_override,
+            false,
+            st,
+            req.return_mask,
+            true,
+            cogs.len() > 1,
+            req.ortho,
+        ))
+        .await?;
+        if plane_bytes.len() == n_px * 8 {
+            for &chunk in plane_bytes.as_chunks::<8>().0 {
+                vals.push(f64::from_le_bytes(chunk));
+            }
+        } else {
+            vals.resize(vals.len() + n_px, f64::NAN);
+        }
+    }
+
+    if req.format == OutputFormat::RawF64 {
+        let mut out = bytes::BytesMut::with_capacity(vals.len() * 8);
+        for v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        return Ok(Some(out.freeze()));
+    }
+    Ok(Some(cogzilla_kernel::encode_npy_typed_f64(
+        &vals,
+        bands_1based.len(),
+        h_us,
+        w_us,
+        kind,
+        None,
+        req.return_mask,
+    )))
+}
+
 /// Render a multi-COG bbox request when input COGs do not share the same native grid.
 pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
     ctx: &TilerContext<S>,
@@ -596,6 +707,10 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
     )
     .await?
     {
+        return Ok(bytes);
+    }
+
+    if let Some(bytes) = try_render_exact_f64_multi_cog_bbox(ctx, cogs, req, asset_bands).await? {
         return Ok(bytes);
     }
 

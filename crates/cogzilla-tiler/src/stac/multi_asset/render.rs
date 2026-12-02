@@ -13,6 +13,7 @@ use crate::bbox::mixed_grid::pansharpen::{PansharpenStripParams, render_pansharp
 use crate::bbox::mixed_grid::{
     MixedPlanesEncodeParams, cog_native_crs_and_bbox, evaluate_and_encode_mixed_planes,
     render_mixed_grid_bbox_with_ortho, target_grid_asset_index,
+    try_render_exact_f64_multi_cog_bbox,
 };
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
@@ -99,6 +100,9 @@ pub async fn render_mixed_raster_bbox_with_ortho<
         )
         .await?
         {
+            return Ok(bytes);
+        }
+        if let Some(bytes) = try_render_exact_f64_multi_cog_bbox(ctx, &cogs, req, asset_bands).await? {
             return Ok(bytes);
         }
     }
