@@ -13,7 +13,7 @@ use cogzilla_zonal::{
     WeightedStatsParams, ZonalGeomKind, compute_weighted_band_stats_with_params,
     compute_weighted_f64_band_stats_with_params, densify_ring_lonlat_to_pixel,
     densify_ring_lonlat_with, lonlat_to_dataset_crs, polygon_total_area_px,
-    polygon_union_area_px, rasterize_exact_coverage, ring_lon_shifts, wgs84_geographic_cell_area_m2,
+    polygon_union_area_px, rasterize_exact_coverage, PlanarParts, ring_lon_shifts, wgs84_geographic_cell_area_m2,
     wgs84_radii_and_cos,
 };
 use serde_json::Value;
@@ -91,20 +91,24 @@ impl PreparedZarrZone {
                 win_max_r = win_max_r.max(if pad_cell { r.floor() + 1.0 } else { r });
             }
         };
+        let mut planar = PlanarParts::new(mask.polygons.len());
+        let mut parts_area_px = 0.0_f64;
+        let project = |poly: &Vec<Vec<(f64, f64)>>, shift: f64| -> Vec<Vec<(f64, f64)>> {
+            poly.iter()
+                .map(|ring| densify_ring_lonlat_to_pixel_for_zarr(ring, geo, shift, ring.len()))
+                .collect()
+        };
         for poly in &mask.polygons {
             let shifts = zarr_ring_lon_shifts(poly.first().map(Vec::as_slice).unwrap_or(&[]), geo);
-            for &shift in &shifts {
-                let mut rings = Vec::with_capacity(poly.len());
-                for ring in poly {
-                    let densified =
-                        densify_ring_lonlat_to_pixel_for_zarr(ring, geo, shift, ring.len());
-                    for &(c, r) in &densified {
-                        include_pt(c, r, false);
-                    }
-                    rings.push(densified);
-                }
-                px_polys.push(rings);
+            let copies: Vec<_> = shifts.iter().map(|&shift| project(poly, shift)).collect();
+            for &(c, r) in copies.iter().flatten().flatten() {
+                include_pt(c, r, false);
             }
+            if let Some(first) = copies.first() {
+                parts_area_px += polygon_total_area_px(std::slice::from_ref(first));
+            }
+            planar.add(&shifts, &copies, |shift| project(poly, shift));
+            px_polys.extend(copies);
         }
         for line in &mask.lines {
             let shifts = zarr_ring_lon_shifts(line, geo);
@@ -157,10 +161,11 @@ impl PreparedZarrZone {
         };
         let area_model = build_zarr_pixel_area_model(geo, c0, r0, win_w, win_h);
         let total_poly_area_px = (geom_kind == ZonalGeomKind::Polygon).then(|| {
-            let polygons_only = px_lines.is_empty() && px_points.is_empty();
+            let polygons_only =
+                px_lines.is_empty() && px_points.is_empty() && planar.coverage_matches();
             polygon_union_area_px(
-                &px_polys,
-                polygon_total_area_px(&px_polys),
+                &planar.polys_px,
+                parts_area_px,
                 polygons_only.then_some(&cov[..]),
                 c0,
                 r0,

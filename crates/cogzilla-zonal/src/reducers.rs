@@ -10,7 +10,7 @@ use crate::band_stats::{
 pub use crate::band_stats::sort_f32_radix;
 use crate::coverage::{
     COV_EPS, PIXEL_SET_EPS, PixelAreaModel, RingToPixelOpts, ZonalGeomKind,
-    densify_ring_lonlat_to_pixel, polygon_total_area_px, polygon_union_area_px,
+    densify_ring_lonlat_to_pixel, polygon_total_area_px, polygon_union_area_px, PlanarParts,
     rasterize_exact_coverage,
     rasterize_line_geodesic_lengths_m, ring_lon_shifts, snap_near_int,
 };
@@ -1116,15 +1116,11 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
 
     let mut polys_px: Vec<Vec<Vec<(f64, f64)>>> = Vec::with_capacity(pm.polygons.len());
     let mut total_poly_area_px_val = 0.0_f64;
-    for poly in &pm.polygons {
-        let shifts = poly
-            .first()
-            .map(|outer| grid_shifts(outer))
-            .unwrap_or_else(|| vec![0.0]);
-        for (si, shift) in shifts.into_iter().enumerate() {
-            let mut rings_px = Vec::with_capacity(poly.len());
-            for ring in poly {
-                rings_px.push(densify_ring_lonlat_to_pixel(
+    let mut planar = PlanarParts::new(pm.polygons.len());
+    let project = |poly: &Vec<Vec<(f64, f64)>>, shift: f64| -> Vec<Vec<(f64, f64)>> {
+        poly.iter()
+            .map(|ring| {
+                densify_ring_lonlat_to_pixel(
                     ring,
                     &RingToPixelOpts {
                         crs: grid_crs,
@@ -1135,13 +1131,21 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
                         lon_shift_deg: shift,
                         total_vertices_hint: total_verts,
                     },
-                ));
-            }
-            if si == 0 {
-                total_poly_area_px_val += polygon_total_area_px(std::slice::from_ref(&rings_px));
-            }
-            polys_px.push(rings_px);
+                )
+            })
+            .collect()
+    };
+    for poly in &pm.polygons {
+        let shifts = poly
+            .first()
+            .map(|outer| grid_shifts(outer))
+            .unwrap_or_else(|| vec![0.0]);
+        let copies: Vec<_> = shifts.iter().map(|&shift| project(poly, shift)).collect();
+        if let Some(first) = copies.first() {
+            total_poly_area_px_val += polygon_total_area_px(std::slice::from_ref(first));
         }
+        planar.add(&shifts, &copies, |shift| project(poly, shift));
+        polys_px.extend(copies);
     }
     let mut lines_px: Vec<Vec<(f64, f64)>> = Vec::with_capacity(pm.lines.len());
     for line in &pm.lines {
@@ -1197,9 +1201,10 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
         PixelAreaModel::Constant(1.0)
     };
     let total_poly_area_px = (geom_kind == ZonalGeomKind::Polygon).then(|| {
-        let polygons_only = lines_px.is_empty() && pts_px.is_empty();
+        let polygons_only =
+            lines_px.is_empty() && pts_px.is_empty() && planar.coverage_matches();
         polygon_union_area_px(
-            &polys_px,
+            &planar.polys_px,
             total_poly_area_px_val,
             polygons_only.then_some(&cov[..]),
             0,

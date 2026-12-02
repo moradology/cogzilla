@@ -1011,18 +1011,20 @@ pub fn ring_area_px(ring: &[(f64, f64)]) -> f64 {
 /// extents are measured on a proportionally coarser grid.
 const UNION_AREA_MAX_CELLS: f64 = 4_194_304.0;
 
-/// Area (in squared native pixels) of the union of `polys_px`, including any part outside the
-/// raster, with overlapping parts counted once.
+/// Area (in squared native pixels) of the union of a geometry's polygon parts, including any part
+/// outside the raster, with overlapping parts counted once.
 ///
-/// `parts_area_px` is the exact sum of the parts' own areas ([`polygon_total_area_px`] over the
-/// primary copies) and is returned as is for a single part; it also bounds the result, since
-/// antimeridian handling can add shifted copies of a part to `polys_px`. For several parts the
-/// union is measured from clamped coverage: from `window_cov` when it was rasterized from exactly
-/// these polygons over `[c0, c0 + win_w) × [r0, r0 + win_h)` and every vertex lies in that window
-/// (no extra work), otherwise by rasterizing the polygons again over their own extent. Overlaps
-/// that only partly cover a pixel are measured at that clamped-coverage precision.
+/// `planar_polys_px` holds one copy of each part, all projected without an antimeridian shift (see
+/// [`PlanarParts`]), so the union is that of the geometry as given; it is empty for a single part.
+/// `parts_area_px` is the exact sum of the parts' own areas ([`polygon_total_area_px`] over one copy
+/// each); it is returned as is for a single part and bounds the result. For several parts the union
+/// is measured from clamped coverage: from `window_cov` when the caller rasterized it from exactly
+/// these polygons (no shifted copies) over `[c0, c0 + win_w) × [r0, r0 + win_h)` and every vertex
+/// lies in that window (no extra work), otherwise by rasterizing the parts again over their own
+/// extent, on a grid of at most [`UNION_AREA_MAX_CELLS`] cells. Overlaps that only partly cover a
+/// pixel are measured at that clamped-coverage precision.
 pub fn polygon_union_area_px(
-    polys_px: &[Vec<Vec<(f64, f64)>>],
+    planar_polys_px: &[Vec<Vec<(f64, f64)>>],
     parts_area_px: f64,
     window_cov: Option<&[f64]>,
     c0: usize,
@@ -1030,12 +1032,12 @@ pub fn polygon_union_area_px(
     win_w: usize,
     win_h: usize,
 ) -> f64 {
-    if polys_px.len() <= 1 {
+    if planar_polys_px.len() <= 1 {
         return parts_area_px;
     }
     let (mut x0, mut y0, mut x1, mut y1) =
         (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for &(x, y) in polys_px.iter().filter_map(|poly| poly.first()).flatten() {
+    for &(x, y) in planar_polys_px.iter().filter_map(|poly| poly.first()).flatten() {
         if x.is_finite() && y.is_finite() {
             x0 = x0.min(x);
             y0 = y0.min(y);
@@ -1055,8 +1057,12 @@ pub fn polygon_union_area_px(
         _ => {
             let (ox, oy) = (x0.floor(), y0.floor());
             let (w, h) = ((x1 - ox).ceil().max(1.0), (y1 - oy).ceil().max(1.0));
-            let k = ((w * h) / UNION_AREA_MAX_CELLS).sqrt().ceil().max(1.0);
-            let scaled: Vec<Vec<Vec<(f64, f64)>>> = polys_px
+            // Coarsen by k until the rounded grid fits, also for extreme aspect ratios.
+            let mut k = ((w * h) / UNION_AREA_MAX_CELLS).sqrt().ceil().max(1.0);
+            while (w / k).ceil() * (h / k).ceil() > UNION_AREA_MAX_CELLS {
+                k *= 2.0;
+            }
+            let scaled: Vec<Vec<Vec<(f64, f64)>>> = planar_polys_px
                 .iter()
                 .map(|poly| {
                     poly.iter()
@@ -1092,9 +1098,52 @@ pub fn polygon_total_area_px(polys_px: &[Vec<Vec<(f64, f64)>>]) -> f64 {
 }
 
 
+/// One unshifted copy of each polygon part, collected while a projection loop pushes every
+/// antimeridian-shifted copy of each part into its own list. Only multi-part geometries need it
+/// ([`polygon_union_area_px`] returns the parts' area for one part), so it stays empty otherwise.
+#[derive(Debug, Default)]
+pub struct PlanarParts {
+    multi: bool,
+    shifted: bool,
+    pub polys_px: Vec<Vec<Vec<(f64, f64)>>>,
+}
+
+impl PlanarParts {
+    pub fn new(parts: usize) -> Self {
+        Self { multi: parts > 1, shifted: false, polys_px: Vec::new() }
+    }
+
+    /// Record one part, given its shifts and its projected copies in the same order; `project`
+    /// projects the part with a given shift, and runs only when no copy is unshifted.
+    pub fn add(
+        &mut self,
+        shifts: &[f64],
+        copies: &[Vec<Vec<(f64, f64)>>],
+        project: impl FnOnce(f64) -> Vec<Vec<(f64, f64)>>,
+    ) {
+        self.shifted |= copies.len() > 1;
+        if !self.multi {
+            return;
+        }
+        match shifts.iter().position(|&s| s == 0.0) {
+            Some(i) => self.polys_px.push(copies[i].clone()),
+            None => self.polys_px.push(project(0.0)),
+        }
+    }
+
+    /// Whether coverage rasterized from all copies can stand in for the union: no part had more
+    /// than one copy. (A part whose only copy is shifted puts its unshifted copy outside the
+    /// window, which [`polygon_union_area_px`] already checks.)
+    pub fn coverage_matches(&self) -> bool {
+        !self.shifted
+    }
+}
+
 #[derive(Debug)]
 pub struct ProjectedMaskWindow {
     pub polys_px: Vec<Vec<Vec<(f64, f64)>>>,
+    /// One unshifted copy per polygon part, for [`polygon_union_area_px`].
+    pub planar: PlanarParts,
     pub poly_area_px: f64,
     pub lines_px: Vec<Vec<(f64, f64)>>,
     pub pts_px: Vec<(f64, f64)>,
@@ -1168,15 +1217,11 @@ pub fn project_mask_to_ifd(
 
     let mut polys_px = Vec::with_capacity(pm.polygons.len());
     let mut poly_area_px = 0.0_f64;
-    for poly in &pm.polygons {
-        let shifts = poly
-            .first()
-            .map(|outer| geo_ring_lon_shifts(outer, ifd, is_geo))
-            .unwrap_or_else(|| vec![0.0]);
-        for (si, shift) in shifts.into_iter().enumerate() {
-            let mut rings_px = Vec::with_capacity(poly.len());
-            for ring in poly {
-                let rp = densify_ring_lonlat_to_pixel(
+    let mut planar = PlanarParts::new(pm.polygons.len());
+    let project = |poly: &Vec<Vec<(f64, f64)>>, shift: f64| -> Vec<Vec<(f64, f64)>> {
+        poly.iter()
+            .map(|ring| {
+                densify_ring_lonlat_to_pixel(
                     ring,
                     &RingToPixelOpts {
                         crs,
@@ -1187,22 +1232,29 @@ pub fn project_mask_to_ifd(
                         lon_shift_deg: shift,
                         total_vertices_hint: total_verts,
                     },
-                );
-                for &(c, r) in &rp {
-                    if c.is_finite() && r.is_finite() {
-                        min_c = min_c.min(c);
-                        max_c = max_c.max(c);
-                        min_r = min_r.min(r);
-                        max_r = max_r.max(r);
-                    }
-                }
-                rings_px.push(rp);
+                )
+            })
+            .collect()
+    };
+    for poly in &pm.polygons {
+        let shifts = poly
+            .first()
+            .map(|outer| geo_ring_lon_shifts(outer, ifd, is_geo))
+            .unwrap_or_else(|| vec![0.0]);
+        let copies: Vec<_> = shifts.iter().map(|&shift| project(poly, shift)).collect();
+        for &(c, r) in copies.iter().flatten().flatten() {
+            if c.is_finite() && r.is_finite() {
+                min_c = min_c.min(c);
+                max_c = max_c.max(c);
+                min_r = min_r.min(r);
+                max_r = max_r.max(r);
             }
-            if si == 0 {
-                poly_area_px += polygon_total_area_px(std::slice::from_ref(&rings_px));
-            }
-            polys_px.push(rings_px);
         }
+        if let Some(first) = copies.first() {
+            poly_area_px += polygon_total_area_px(std::slice::from_ref(first));
+        }
+        planar.add(&shifts, &copies, |shift| project(poly, shift));
+        polys_px.extend(copies);
     }
 
     let mut lines_px = Vec::with_capacity(pm.lines.len());
@@ -1251,6 +1303,7 @@ pub fn project_mask_to_ifd(
     if !min_c.is_finite() || !min_r.is_finite() {
         return Ok(ProjectedMaskWindow {
             polys_px,
+            planar,
             poly_area_px,
             lines_px,
             pts_px,
@@ -1271,6 +1324,7 @@ pub fn project_mask_to_ifd(
     let r1 = max_r.ceil().clamp(r0 as f64, ifd.height as f64) as usize;
     Ok(ProjectedMaskWindow {
         polys_px,
+        planar,
         poly_area_px,
         lines_px,
         pts_px,
@@ -1645,12 +1699,46 @@ mod tests {
     }
 
     #[test]
-    fn union_area_single_part_and_shifted_copies_use_the_parts_area() {
+    fn union_area_single_part_uses_the_parts_area() {
         let one = vec![sq(0.0, 0.0, 30.0, 10.0)];
         assert_eq!(polygon_union_area_px(&one, 300.0, None, 0, 0, 10, 10), 300.0);
-        // An antimeridian-shifted copy is disjoint and not counted in the parts area.
-        let copies = vec![sq(0.0, 0.0, 30.0, 10.0), sq(1000.0, 0.0, 1030.0, 10.0)];
-        assert_eq!(polygon_union_area_px(&copies, 300.0, None, 0, 0, 10, 10), 300.0);
+        assert_eq!(polygon_union_area_px(&[], 300.0, None, 0, 0, 10, 10), 300.0);
+    }
+
+    #[test]
+    fn union_area_grid_stays_bounded_for_extreme_aspect_ratios() {
+        // A 1e9 x 1 extent: the square-root scale alone would leave a 62.5M-cell grid. The strip is
+        // thinner than one coarse cell, so the overlap is below clamped-coverage precision and the
+        // result only has to stay within one part's area and the parts' sum.
+        let polys = vec![sq(0.0, 0.0, 1e9, 1.0), sq(0.0, 0.5, 1e9, 1.0)];
+        let union = polygon_union_area_px(&polys, 1.5e9, None, 0, 0, 10, 10);
+        assert!((1e9 - 1.0..=1.5e9 + 1.0).contains(&union), "{union}");
+    }
+
+    #[test]
+    fn planar_parts_keep_one_unshifted_copy_per_part() {
+        let a = sq(-10.0, 0.0, 10.0, 10.0);
+        let a360 = sq(350.0, 0.0, 370.0, 10.0);
+        let w360 = sq(340.0, 0.0, 350.0, 10.0);
+        let mut planar = PlanarParts::new(3);
+        // Straddling part: shifts [0, 360]; the unshifted copy is reused.
+        planar.add(&[0.0, 360.0], &[a.clone(), a360.clone()], |_| unreachable!());
+        // Same part again: an identical copy, so the union counts it once.
+        planar.add(&[0.0, 360.0], &[a.clone(), a360], |_| unreachable!());
+        // Part only reachable shifted: projected again without the shift.
+        planar.add(&[360.0], &[w360], |s| {
+            assert_eq!(s, 0.0);
+            sq(-20.0, 0.0, -10.0, 10.0)
+        });
+        assert_eq!(planar.polys_px.len(), 3);
+        assert!(!planar.coverage_matches());
+        let union = polygon_union_area_px(&planar.polys_px, 500.0, None, 0, 0, 10, 10);
+        assert!((union - 300.0).abs() < 1e-9, "{union}");
+
+        let mut single = PlanarParts::new(1);
+        single.add(&[0.0], &[a], |_| unreachable!());
+        assert!(single.polys_px.is_empty());
+        assert!(single.coverage_matches());
     }
 
     fn test_ifd(width: u32, height: u32, p2c: Affine2D) -> IfdMeta {

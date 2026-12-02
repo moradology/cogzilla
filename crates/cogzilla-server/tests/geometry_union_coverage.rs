@@ -108,3 +108,60 @@ async fn overlapping_parts_count_once_inside_and_outside_the_raster() {
         assert_close(&s["masked_pixels"], 30.0, "masked_pixels", route);
     }
 }
+
+/// Two identical parts crossing the prime meridian on a 0–360° raster: each part is rasterized at
+/// both 0° and 360°, but the geometry's area is that of one part, 20 x 10 = 200 px, all valid.
+#[tokio::test]
+async fn overlapping_parts_crossing_the_seam_of_a_0_360_raster_count_once() {
+    let tmp = TempDir::new("geometry_union_coverage_0_360");
+    let (w, h) = (360u32, 30u32);
+    let cog_path = tmp.join("ones_0_360.tif");
+    let raw: Vec<u8> = (0..w * h).flat_map(|_| 1.0f32.to_le_bytes()).collect();
+    let bytes = write_geotiff(
+        &GeoTiffSpec {
+            width: w,
+            height: h,
+            bands: 1,
+            sample: GeoTiffSample::F32,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            nodata: None,
+            bbox: [0.0, 0.0, f64::from(w), f64::from(h)],
+            epsg: 4326,
+        },
+        |buf| buf.extend_from_slice(&raw),
+    );
+    fs::write(&cog_path, bytes).unwrap();
+    let zarr_dir = tmp.join("ones_0_360.zarr");
+    write_zarr_v3_f32_4326(
+        &zarr_dir,
+        "v",
+        Grid4326 {
+            width: w,
+            height: h,
+            origin_lon: 0.0,
+            origin_lat: f64::from(h),
+            px_w: 1.0,
+            px_h: 1.0,
+        },
+        (w, h),
+        |_, _| 1.0,
+    );
+
+    let engine = test_engine();
+    let part = square(-10.0, 10.0, 10.0, 20.0)["coordinates"].clone();
+    let twice = feature(json!({"type": "MultiPolygon", "coordinates": [part.clone(), part]}));
+    for route in [
+        format!("/cog/statistics?url={}", cog_path.display()),
+        format!("/zarr/statistics?url={}&variable=v", zarr_dir.display()),
+    ] {
+        let (st, resp) = post_json(&engine, &route, &twice).await;
+        assert_eq!(st, StatusCode::OK, "{route}: {resp}");
+        let s = b1(&resp);
+        assert_close(&s["count"], 200.0, "count", &route);
+        assert_close(&s["valid_percent"], 100.0, "valid_percent", &route);
+        assert_close(&s["masked_pixels"], 0.0, "masked_pixels", &route);
+    }
+}

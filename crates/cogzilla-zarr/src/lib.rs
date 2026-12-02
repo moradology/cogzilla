@@ -541,7 +541,15 @@ impl CodecSpec {
                     name: id.as_str().map_or_else(|| id.to_string(), str::to_string),
                     configuration,
                 },
-                UnreadableArray::unsupported_codec(field, id.to_string()),
+                match id.as_str() {
+                    // A string id names a codec this build lacks (501); any other type is
+                    // malformed metadata (400).
+                    Some(_) => UnreadableArray::unsupported_codec(field, id.to_string()),
+                    None => UnreadableArray::bad_field(
+                        field,
+                        format!("codec id must be a string, got {id}"),
+                    ),
+                },
             ))),
         }
     }

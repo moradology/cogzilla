@@ -55,6 +55,23 @@ except ImportError:
 
 
 class OracleLibTests(unittest.TestCase):
+
+    def test_validity_band_is_positive_for_int8_internal_mask(self):
+        import numpy as np
+        import rasterio
+        from rasterio.io import MemoryFile
+
+        data = np.array([[[-5, 3], [7, -1]]], dtype=np.int8)
+        with MemoryFile() as mem:
+            with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True):
+                with mem.open(driver="GTiff", width=2, height=2, count=1, dtype="int8") as ds:
+                    ds.write(data)
+                    ds.write_mask(np.array([[255, 0], [255, 255]], dtype=np.uint8))
+            with mem.open() as ds:
+                out = olib.read_with_validity_band(ds)
+        self.assertEqual(out.shape, (2, 2, 2))
+        np.testing.assert_array_equal(out[0], data[0])
+        np.testing.assert_array_equal(out[1] > 0, [[True, False], [True, True]])
     def test_compare_json_normalizes_base_and_volatile(self):
         a = {"url": "http://127.0.0.1:18823/searches/abc", "lastused": "2026-01-01", "v": 1.0000000001}
         b = {"url": "http://127.0.0.1:18821/searches/abc", "usecount": 42, "v": 1.0}

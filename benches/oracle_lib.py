@@ -616,8 +616,9 @@ def read_with_validity_band(ds: Any) -> Any:
 
     A trailing `alpha` band is returned as is (TiTiler, and cogzilla's uint8/uint16 outputs).
     A per-dataset GDAL mask without an alpha band (cogzilla's internal mask IFD on signed,
-    wide and float outputs, #1404) is appended as a band of 255 (valid) / 0 in the data type,
-    so checks that read validity from the last band see both servers the same way.
+    wide and float outputs, #1404) is appended as a band of 0 (invalid) and a positive value in
+    the data type (255, or 127 for int8), so checks that read validity from the last band as
+    `> 0` see both servers the same way.
     """
     import numpy as np
 
@@ -628,7 +629,8 @@ def read_with_validity_band(ds: Any) -> Any:
     if "per_dataset" not in flags or "alpha" in flags:
         return data
     valid = ds.dataset_mask() > 0
-    return np.concatenate([data, np.where(valid, 255, 0).astype(data.dtype)[None]])
+    on = min(255, int(np.iinfo(data.dtype).max)) if np.issubdtype(data.dtype, np.integer) else 255
+    return np.concatenate([data, np.where(valid, on, 0).astype(data.dtype)[None]])
 
 
 def compare_geotiffs(

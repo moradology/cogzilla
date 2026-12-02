@@ -469,7 +469,8 @@ async fn unsupported_maps_to_400_or_501_per_contract() {
         "unsupported TIFF compression must return 501 Not Implemented, body={body}"
     );
 
-    // Unknown Zarr v2 compressor id in `.zarray` metadata -> 400 Bad Request (`BadField`).
+    // Unknown Zarr v2 compressor id in `.zarray` metadata -> 501 Not Implemented
+    // (`UnsupportedCodecId`): the store is well formed, this build lacks the codec.
     let (status, _headers, body) = send_json_error(
         &api,
         Method::GET,
@@ -479,8 +480,8 @@ async fn unsupported_maps_to_400_or_501_per_contract() {
     .await;
     assert_eq!(
         status,
-        StatusCode::BAD_REQUEST,
-        "unknown Zarr v2 compressor id must return 400 Bad Request, body={body}"
+        StatusCode::NOT_IMPLEMENTED,
+        "unknown Zarr v2 compressor id must return 501 Not Implemented, body={body}"
     );
 }
 

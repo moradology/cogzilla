@@ -402,9 +402,11 @@ impl ExactGeomContext {
             &proj.polys_px, &proj.lines_px, &proj.pts_px, proj.c0, proj.r0, win_w, win_h,
         );
         let total_poly_area_px = (geom_kind == ZonalGeomKind::Polygon).then(|| {
-            let polygons_only = proj.lines_px.is_empty() && proj.pts_px.is_empty();
+            let polygons_only = proj.lines_px.is_empty()
+                && proj.pts_px.is_empty()
+                && proj.planar.coverage_matches();
             polygon_union_area_px(
-                &proj.polys_px,
+                &proj.planar.polys_px,
                 proj.poly_area_px,
                 polygons_only.then_some(&cov[..]),
                 proj.c0,

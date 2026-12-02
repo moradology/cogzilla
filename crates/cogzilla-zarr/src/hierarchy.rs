@@ -1512,6 +1512,13 @@ mod tests {
         assert_eq!(err.to_string(), strict);
     }
 
+    #[test]
+    fn v2_non_string_codec_id_is_malformed_not_unsupported() {
+        let zarray = r#"{"zarr_format":2,"shape":[4],"chunks":[4],"dtype":"<f4","compressor":{"id":42},"fill_value":0.0,"order":"C","filters":null}"#;
+        let err = ArrayMeta::from_v2(zarray.as_bytes(), None).unwrap_err();
+        assert!(matches!(err, ZarrError::BadField { field: "compressor.id", .. }), "{err:?}");
+    }
+
     fn v2_store_with_one_bz2_array(consolidated: bool) -> MemoryStore {
         let mut store = MemoryStore::new();
         store.insert(".zgroup", r#"{"zarr_format":2}"#);
