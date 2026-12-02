@@ -95,6 +95,7 @@ async fn handle_cog_wms_inner(
     let mut wms_height_raw: Option<String> = None;
     let mut wms_format_raw: Option<String> = None;
     let mut wms_transparent_raw: Option<String> = None;
+    let mut wms_bgcolor_raw: Option<String> = None;
     for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         match query_key(k).to_ascii_lowercase().as_str() {
@@ -111,6 +112,7 @@ async fn handle_cog_wms_inner(
             "height" => wms_height_raw = Some(percent_decode(v)),
             "format" | "f" => wms_format_raw = Some(percent_decode(v)),
             "transparent" => wms_transparent_raw = Some(percent_decode(v)),
+            "bgcolor" => wms_bgcolor_raw = Some(percent_decode(v)),
             _ => {}
         }
     }
@@ -195,13 +197,14 @@ async fn handle_cog_wms_inner(
                 height: wms_height_raw.as_deref(),
                 format: wms_format_raw.as_deref(),
                 transparent: wms_transparent_raw.as_deref(),
+                bgcolor: wms_bgcolor_raw.as_deref(),
                 webp_quality: pq.webp_quality,
                 jpeg_quality: pq.jpeg_quality,
             }) {
                 Ok(request) => request,
                 Err(fault) => return Ok(fault.report(wms_ver)),
             };
-            let GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent: wms_transparent } = request;
+            let GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent: wms_transparent, bgcolor } = request;
             let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
             let full = cogs[0].index.full_res();
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
@@ -259,7 +262,7 @@ async fn handle_cog_wms_inner(
                 if rgba.len() != out_w as usize * out_h as usize * 4 {
                     return Err(EngineError::NotImplemented("an opaque WMS map of this style (not an RGBA picture of the requested size)".into()));
                 }
-                lay_on_background(&mut rgba, WMS_DEFAULT_BGCOLOR);
+                lay_on_background(&mut rgba, bgcolor);
                 match fmt {
                     OutputFormat::RawRgba => (Bytes::from(rgba), fmt),
                     _ => (encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, false), fmt),
@@ -310,6 +313,17 @@ async fn handle_cog_wms_inner(
 /// 1.3.0 §7.3.3.10, WMS 1.1.1 §7.2.3.10)
 const WMS_DEFAULT_BGCOLOR: [u8; 3] = [0xFF, 0xFF, 0xFF];
 
+/// "The format is 0xRRGGBB; either upper or lower case characters are allowed for RR, GG, and
+/// BB values. The "0x" prefix shall have a lower case "x"." (WMS 1.3.0 §7.3.3.10)
+fn parse_bgcolor(raw: &str) -> Option<[u8; 3]> {
+    let digits = raw.strip_prefix("0x")?;
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(digits, 16).ok()?;
+    Some([(value >> 16) as u8, (value >> 8) as u8, value as u8])
+}
+
 /// Make an RGBA picture opaque on a background of `colour`: a clear pixel becomes the colour,
 /// a half-clear one is blended over it.
 fn lay_on_background(rgba: &mut [u8], colour: [u8; 3]) {
@@ -345,6 +359,7 @@ struct GetMapParams<'a> {
     height: Option<&'a str>,
     format: Option<&'a str>,
     transparent: Option<&'a str>,
+    bgcolor: Option<&'a str>,
     webp_quality: Option<f32>,
     jpeg_quality: u8,
 }
@@ -361,6 +376,8 @@ struct GetMapRequest {
     fmt: cogzilla_tiler::deps::kernel::OutputFormat,
     ct: &'static str,
     transparent: Option<bool>,
+    /// The background of an opaque map.
+    bgcolor: [u8; 3],
 }
 
 /// Check a GetMap request against WMS 1.3.0 §7.3.3 / WMS 1.1.1 §7.2.3. An `Err` is a request
@@ -435,5 +452,11 @@ fn parse_getmap_request(p: &GetMapParams<'_>) -> Result<GetMapRequest, WmsFault>
             WmsFault::uncoded(format!("invalid WMS TRANSPARENT '{raw}' (expected TRUE or FALSE)"))
         })?),
     };
-    Ok(GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent })
+    let bgcolor = match p.bgcolor {
+        None => WMS_DEFAULT_BGCOLOR,
+        Some(raw) => parse_bgcolor(raw).ok_or_else(|| {
+            WmsFault::uncoded(format!("invalid WMS BGCOLOR '{raw}' (expected 0xRRGGBB)"))
+        })?,
+    };
+    Ok(GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent, bgcolor })
 }

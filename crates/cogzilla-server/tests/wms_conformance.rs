@@ -478,3 +478,117 @@ async fn transparent_true_is_the_map_of_the_bbox_route() {
         }
     }
 }
+
+/// Samples per pixel, bits per sample, sample format and the pixel bytes of an uncompressed,
+/// single-strip, pixel-interleaved TIFF.
+fn tiff_pixels(tiff: &[u8]) -> (usize, usize, usize, &[u8]) {
+    assert_eq!(&tiff[..4], b"II*\0");
+    let u16_at = |at: usize| u16::from_le_bytes([tiff[at], tiff[at + 1]]) as usize;
+    let u32_at = |at: usize| u32::from_le_bytes(tiff[at..at + 4].try_into().unwrap()) as usize;
+    let ifd = u32_at(4);
+    let mut tags = std::collections::HashMap::new();
+    for entry in 0..u16_at(ifd) {
+        let at = ifd + 2 + entry * 12;
+        let (kind, count) = (u16_at(at + 2), u32_at(at + 4));
+        // The first value: inline when the values fit in four bytes, else at the offset.
+        let first = match (kind, count) {
+            (3, 1 | 2) => u16_at(at + 8),
+            (3, _) => u16_at(u32_at(at + 8)),
+            _ => u32_at(at + 8),
+        };
+        tags.insert(u16_at(at), (count, first));
+    }
+    assert_eq!(tags[&259].1, 1, "uncompressed");
+    assert_eq!(tags[&273].0, 1, "one strip");
+    let samples = tags.get(&277).map_or(1, |tag| tag.1);
+    assert!(samples == 1 || tags.get(&284).is_none_or(|tag| tag.1 == 1), "pixel-interleaved");
+    let (offset, bytes) = (tags[&273].1, tags[&279].1);
+    (samples, tags[&258].1, tags.get(&339).map_or(1, |tag| tag.1), &tiff[offset..offset + bytes])
+}
+
+// WMS 1.3.0 §7.3.3.10 (WMS 1.1.1 §7.2.3.10): "The general format of BGCOLOR is a hexadecimal
+// encoding of an RGB value where two hexadecimal characters are used for each of red, green,
+// and blue colour values. ... The format is 0xRRGGBB; either upper or lower case characters are
+// allowed for RR, GG, and BB values. The \"0x\" prefix shall have a lower case \"x\". The
+// default value is 0xFFFFFF ... When FORMAT is a picture format, a WMS shall set the background
+// pixels to the colour specified by BGCOLOR." §6.11 makes a request that breaks the format
+// invalid, and a service exception report the answer.
+#[tokio::test]
+async fn bgcolor_is_the_background_of_an_opaque_map() {
+    let (_temp, url) = fixture();
+    let engine = test_engine();
+    for (version, crs) in [("1.3.0", "CRS=CRS:84"), ("1.1.1", "SRS=EPSG:4326")] {
+        let request = |format: &str, more: &str| {
+            let query = format!(
+                "REQUEST=GetMap&VERSION={version}&LAYERS=cog&STYLES=&{crs}&BBOX={HALF_OUTSIDE}&WIDTH=64&HEIGHT=32&FORMAT={format}{more}"
+            );
+            let (engine, url) = (Arc::clone(&engine), url.clone());
+            async move { get(&engine, &format!("/cog/wms?url={url}&rescale=0,1&{query}")).await }
+        };
+        let map = |format: &'static str, more: &'static str| {
+            let response = request(format, more);
+            async move {
+                let response = response.await;
+                assert_eq!(response.status, StatusCode::OK, "{format}{more}: {}", text(&response));
+                response.body
+            }
+        };
+
+        let (_, _, data) = decode_png_rgba(&map("image/png", "&TRANSPARENT=TRUE").await);
+        for (value, colour) in [("0xFF8000", [0xFF, 0x80, 0x00]), ("0x1a2B3c", [0x1A, 0x2B, 0x3C]), ("0x000000", [0, 0, 0])] {
+            let more: &'static str = format!("&BGCOLOR={value}").leak();
+            // PNG, and the same with TRANSPARENT=FALSE spelled out.
+            let png = map("image/png", more).await;
+            assert_eq!(png, map("image/png", format!("{more}&TRANSPARENT=FALSE").leak()).await);
+            let (_, _, png) = decode_png_rgba(&png);
+            assert_eq!(pixel(&png, 64, 4, 16), [colour[0], colour[1], colour[2], 255], "{version} {value}");
+            assert_eq!(pixel(&png, 64, 60, 16), pixel(&data, 64, 60, 16), "{version} {value}: data pixel");
+            // JPEG, within what its compression does to a flat colour.
+            let jpeg = decode_jpeg_rgb(&map("image/jpeg", more).await);
+            let at = (16 * 64 + 4) * 3;
+            for (got, want) in jpeg[at..at + 3].iter().zip(colour) {
+                assert!(got.abs_diff(want) <= 6, "{version} {value}: {:?}", &jpeg[at..at + 3]);
+            }
+            // The 8-bit GeoTIFF of a styled request: three samples, no alpha, the colour.
+            let tiff = map("image/tiff", more).await;
+            let (samples, bits, format, pixels) = tiff_pixels(&tiff);
+            assert_eq!((samples, bits, format, pixels.len()), (3, 8, 1, 64 * 32 * 3), "{version} {value}");
+            assert_eq!(pixels[at..at + 3], colour, "{version} {value}");
+        }
+        // WebP: the colour changes the file, and only where there is no data.
+        assert_ne!(map("image/webp", "&BGCOLOR=0xFF0000").await, map("image/webp", "&BGCOLOR=0x00FF00").await);
+        // A transparent map has no background to colour.
+        assert_eq!(map("image/png", "&TRANSPARENT=TRUE&BGCOLOR=0xFF0000").await, map("image/png", "&TRANSPARENT=TRUE").await);
+
+        for value in ["red", "FF0000", "%23FF0000", "0XFF0000", "0xFFF", "0xFF00000", "0xGG0000", "", "0x+F0000"] {
+            let response = request("image/png", &format!("&BGCOLOR={value}")).await;
+            assert!(assert_exception(&response, version, None).contains("BGCOLOR"), "{version} {value}");
+        }
+    }
+}
+
+// A GeoTIFF of sample values is not a picture with colours (§6.6: picture formats "constitute
+// a rectangular pixel array"; §7.3.3.10: BGCOLOR is "a hexadecimal encoding of an RGB value").
+// It keeps its nodata whatever TRANSPARENT and BGCOLOR say.
+#[tokio::test]
+async fn a_geotiff_of_sample_values_keeps_its_nodata() {
+    let (_temp, url) = fixture();
+    let engine = test_engine();
+    let map = |more: &'static str| {
+        let (engine, url) = (Arc::clone(&engine), url.clone());
+        async move {
+            let response = get(&engine, &format!(
+                "/cog/wms?url={url}&bidx=1&REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX={HALF_OUTSIDE}&WIDTH=64&HEIGHT=32&FORMAT=image/tiff{more}"
+            )).await;
+            assert_eq!(response.status, StatusCode::OK, "{more}: {}", text(&response));
+            response.body
+        }
+    };
+    let default = map("").await;
+    let (samples, bits, format, pixels) = tiff_pixels(&default);
+    assert_eq!((bits, format), (32, 3), "float32");
+    let value = |x: usize| f32::from_le_bytes(pixels[(16 * 64 + x) * 4 * samples..][..4].try_into().unwrap());
+    assert!(value(4).is_nan() && value(60) > 0.0, "{} {}", value(4), value(60));
+    assert_eq!(default, map("&TRANSPARENT=TRUE").await);
+    assert_eq!(default, map("&BGCOLOR=0xFF0000").await);
+}
