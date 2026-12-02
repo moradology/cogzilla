@@ -135,3 +135,55 @@ test('CogzillaWorkerPool routes, aggregates stats, and supports AbortSignal', as
   pool.terminate();
   assert.ok(clients.every((c) => c.terminated));
 });
+
+test('CogzillaWorkerPool: Worker 0 failure fails over cleanly and _reconcileWorker replays latest local source', async () => {
+  const opsByWorker = [[], []];
+  const mkClient = (idx) => ({
+    ready: true,
+    draining: false,
+    syncedEpoch: -1,
+    terminated: false,
+    call: async (msg) => {
+      opsByWorker[idx].push(msg);
+      if (msg.op === 'open_cog') return { openedBy: idx };
+      if (msg.op === 'compile_options') return idx + 10;
+      return null;
+    },
+    callWithId: (msg) => ({
+      id: 1,
+      promise: Promise.resolve(new Uint8Array([idx, msg.handle]).buffer),
+    }),
+    cancelRender: () => {},
+    terminate() {
+      this.terminated = true;
+    },
+  });
+
+  const c0 = mkClient(0);
+  const c1 = mkClient(1);
+  const pool = new CogzillaWorkerPool({ clients: [c0, c1] });
+  const handle = await pool.compileOptions('cog', '{}');
+
+  // Simulate Worker 0 crashing
+  c0.ready = false;
+  const info = await pool.openCog('https://example.test/a.tif');
+  assert.equal(info.openedBy, 1);
+
+  const rendered = new Uint8Array(await pool.renderTile('https://example.test/a.tif', 0, 0, 0, handle));
+  assert.equal(rendered[0], 1);
+
+  // Register bytes then override with File at the same vurl -> reconcile must replay ONLY File
+  await pool.registerLocalCog('local://x.tif', new Uint8Array([1, 2, 3]));
+  const fakeFile = { name: 'override.tif', size: 4 };
+  await pool.registerLocalFile('local://x.tif', fakeFile);
+
+  const fresh = mkClient(0);
+  opsByWorker[0].length = 0;
+  handle.handles[0] = null;
+  await pool._reconcileWorker(fresh, 0);
+  const localOps = opsByWorker[0].filter((m) => m.op.startsWith('register_local_'));
+  assert.equal(localOps.length, 1);
+  assert.equal(localOps[0].op, 'register_local_file');
+  assert.equal(localOps[0].file, fakeFile);
+  assert.equal(handle.handles[0], 10);
+});

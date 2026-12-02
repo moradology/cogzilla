@@ -68,6 +68,8 @@ class WorkerClient {
     this.worker = worker;
     this.fetchPool = fetchPool;
     this.ready = false;
+    this.draining = false;
+    this.syncedEpoch = -1;
     this.nextId = 1;
     this.pending = new Map();
     this.fetchControllers = new Map();
@@ -190,8 +192,10 @@ export class CogzillaWorkerPool {
     this._blockCacheBytes = blockCacheBytes;
     this._fetchPool = fetchPool;
     this._persistentCache = persistentCache;
-    this._localCogs = new Map(); // vurl -> Uint8Array
+    this._localSources = new Map(); // vurl -> { kind: 'bytes' | 'file', bytes?, file?, rev }
+    this._localRev = 0;
     this._compiledOptions = new Set(); // active poolHandle objects
+    this._stateEpoch = 0;
     this._readyPromise = Promise.resolve();
   }
 
@@ -200,12 +204,26 @@ export class CogzillaWorkerPool {
   }
 
   get readyCount() {
-    return this.clients.filter((c) => c.ready).length;
+    return this.clients.filter((c) => c.ready && !c.draining).length;
   }
 
   /** Resolves once all background workers have finished initializing. */
   whenAllReady() {
     return this._readyPromise;
+  }
+
+  _pickReadyIndex(preferredIdx = 0, poolHandle = null) {
+    const isUsable = (idx) => {
+      const c = this.clients[idx];
+      if (!c || !c.ready || c.draining) return false;
+      if (poolHandle && poolHandle.handles[idx] == null) return false;
+      return true;
+    };
+    if (isUsable(preferredIdx)) return preferredIdx;
+    for (let i = 0; i < this.clients.length; i++) {
+      if (isUsable(i)) return i;
+    }
+    return -1;
   }
 
   static async create({
@@ -270,6 +288,7 @@ export class CogzillaWorkerPool {
     try {
       // Wait for worker 0 first so the first viewport can start immediately (#1409)
       await clients[0].call(initMsg);
+      clients[0].syncedEpoch = pool._stateEpoch;
       clients[0].ready = true;
     } catch (err) {
       for (const c of clients) c.terminate();
@@ -279,7 +298,7 @@ export class CogzillaWorkerPool {
     const restPromises = clients.slice(1).map(async (c, offset) => {
       const idx = offset + 1;
       await c.call(initMsg);
-      await pool._syncWorkerState(c, idx);
+      await pool._reconcileWorker(c, idx);
       c.ready = true;
     });
     pool._readyPromise = Promise.all(restPromises).then(() => undefined);
@@ -290,35 +309,59 @@ export class CogzillaWorkerPool {
     return pool;
   }
 
-  async _syncWorkerState(client, idx) {
-    for (const [vurl, u8] of this._localCogs.entries()) {
-      const copy = u8.slice();
-      await client.call({ op: 'register_local_cog', vurl, bytes: copy }, [copy.buffer]);
-    }
-    for (const poolHandle of this._compiledOptions) {
-      const h = await client.call({
-        op: 'compile_options',
-        kind: poolHandle.kind,
-        optsJson: poolHandle.optsJson,
-      });
-      poolHandle.handles[idx] = h;
+  async _reconcileWorker(client, idx) {
+    const appliedRevs = new Map();
+    while (client.syncedEpoch !== this._stateEpoch) {
+      const targetEpoch = this._stateEpoch;
+      // Replay latest local source (bytes or File/Blob) for each registered vurl
+      for (const [vurl, src] of Array.from(this._localSources.entries())) {
+        if (appliedRevs.get(vurl) === src.rev) continue;
+        if (src.kind === 'bytes') {
+          const copy = src.bytes.slice();
+          await client.call({ op: 'register_local_cog', vurl, bytes: copy }, [copy.buffer]);
+        } else {
+          await client.call({ op: 'register_local_file', vurl, file: src.file });
+        }
+        appliedRevs.set(vurl, src.rev);
+      }
+      // Compile any active option handles missing on this worker slot
+      for (const poolHandle of Array.from(this._compiledOptions)) {
+        if (poolHandle.handles[idx] != null) continue;
+        const h = await client.call({
+          op: 'compile_options',
+          kind: poolHandle.kind,
+          optsJson: poolHandle.optsJson,
+        });
+        if (this._compiledOptions.has(poolHandle)) {
+          poolHandle.handles[idx] = h;
+        } else {
+          client.call({ op: 'drop_options', kind: poolHandle.kind, handle: h }).catch(() => {});
+        }
+      }
+      client.syncedEpoch = targetEpoch;
     }
   }
 
   async openCog(url) {
-    return this.clients[0].call({ op: 'open_cog', url });
+    const idx = this._pickReadyIndex(0);
+    if (idx < 0) throw new Error('No ready workers available');
+    return this.clients[idx].call({ op: 'open_cog', url });
   }
 
   async openZarr(url, variable = '', selJson = '[]') {
-    return this.clients[0].call({ op: 'open_zarr', url, variable, selJson });
+    const idx = this._pickReadyIndex(0);
+    if (idx < 0) throw new Error('No ready workers available');
+    return this.clients[idx].call({ op: 'open_zarr', url, variable, selJson });
   }
 
   async registerLocalCog(vurl, bytes) {
     const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    this._localCogs.set(vurl, u8);
+    const rev = ++this._localRev;
+    this._localSources.set(vurl, { kind: 'bytes', bytes: u8, rev });
+    this._stateEpoch += 1;
     await Promise.all(
       this.clients
-        .filter((c) => c.ready)
+        .filter((c) => c.ready && !c.draining)
         .map((c) => {
           const copy = u8.slice();
           return c.call({ op: 'register_local_cog', vurl, bytes: copy }, [copy.buffer]);
@@ -331,32 +374,41 @@ export class CogzillaWorkerPool {
    * worker reads only the requested COG byte ranges via `Blob.slice()`.
    */
   async registerLocalFile(vurl, file) {
+    const rev = ++this._localRev;
+    this._localSources.set(vurl, { kind: 'file', file, rev });
+    this._stateEpoch += 1;
     await Promise.all(
-      this.clients.map((c) => c.call({ op: 'register_local_file', vurl, file })),
+      this.clients
+        .filter((c) => c.ready && !c.draining)
+        .map((c) => c.call({ op: 'register_local_file', vurl, file })),
     );
   }
 
   async compileOptions(kind, optsJson) {
     const handles = new Array(this.clients.length).fill(null);
+    const poolHandle = { kind, optsJson, handles };
+    this._compiledOptions.add(poolHandle);
+    this._stateEpoch += 1;
     await Promise.all(
       this.clients.map(async (c, idx) => {
-        if (!c.ready) return;
+        if (!c.ready || c.draining) return;
         handles[idx] = await c.call({ op: 'compile_options', kind, optsJson });
       }),
     );
-    const poolHandle = { kind, optsJson, handles };
-    this._compiledOptions.add(poolHandle);
     return poolHandle;
   }
 
   async dropOptions(poolHandle) {
     if (!poolHandle || !poolHandle.handles) return;
     this._compiledOptions.delete(poolHandle);
+    this._stateEpoch += 1;
     await Promise.all(
       this.clients.map((c, idx) => {
         if (!c.ready || poolHandle.handles[idx] == null) return Promise.resolve();
+        const h = poolHandle.handles[idx];
+        poolHandle.handles[idx] = null;
         return c
-          .call({ op: 'drop_options', kind: poolHandle.kind, handle: poolHandle.handles[idx] })
+          .call({ op: 'drop_options', kind: poolHandle.kind, handle: h })
           .catch(() => {});
       }),
     );
@@ -367,11 +419,13 @@ export class CogzillaWorkerPool {
       throw new DOMException('Aborted', 'AbortError');
     }
     const targetIdx = pickWorkerIndex(url, z, x, y, this.clients.length);
-    // Fall back to worker 0 if target worker is still instantiating in the background (#1409)
-    const idx =
-      this.clients[targetIdx]?.ready && poolHandle.handles[targetIdx] != null ? targetIdx : 0;
+    const idx = this._pickReadyIndex(targetIdx, poolHandle);
+    if (idx < 0) {
+      throw new Error('No ready workers available for tile render');
+    }
     const handle = poolHandle.handles[idx];
-    const { id: reqId, promise: p } = this.clients[idx].callWithId({
+    const client = this.clients[idx];
+    const { id: reqId, promise: p } = client.callWithId({
       op,
       kind: poolHandle.kind,
       url,
@@ -383,7 +437,7 @@ export class CogzillaWorkerPool {
     if (!signal) return p;
     return await new Promise((resolve, reject) => {
       const onAbort = () => {
-        this.clients[idx].cancelRender(reqId);
+        client.cancelRender(reqId);
         reject(new DOMException('Aborted', 'AbortError'));
       };
       signal.addEventListener('abort', onAbort, { once: true });
@@ -427,13 +481,22 @@ export class CogzillaWorkerPool {
    */
   async recycleIdleHighWaterWorkers(maxWorkerBytes = 48 * 1024 * 1024) {
     let recycled = 0;
-    for (let i = 1; i < this.clients.length; i++) {
+    for (let i = 0; i < this.clients.length; i++) {
       const c = this.clients[i];
-      if (!c.ready || c.inFlightCount > 0) continue;
+      if (!c.ready || c.draining || c.inFlightCount > 0) continue;
+      // Keep at least one ready worker online during recycling when poolSize > 1
+      if (this.clients.length > 1 && this.readyCount <= 1) break;
+      c.draining = true;
       const st = await c.call({ op: 'cache_stats' }).catch(() => null);
-      if (!st || (st.memory_bytes || 0) <= maxWorkerBytes) continue;
+      if (!st || (st.memory_bytes || 0) <= maxWorkerBytes || c.inFlightCount > 0) {
+        c.draining = false;
+        continue;
+      }
       c.ready = false;
       c.terminate();
+      for (const poolHandle of this._compiledOptions) {
+        poolHandle.handles[i] = null;
+      }
       const fresh = new WorkerClient(
         new Worker(this._workerUrl, { type: 'module' }),
         this._fetchPool,
@@ -446,7 +509,7 @@ export class CogzillaWorkerPool {
         blockCacheBytes: this._blockCacheBytes,
         useSharedFetch: !!this._fetchPool,
       });
-      await this._syncWorkerState(fresh, i);
+      await this._reconcileWorker(fresh, i);
       fresh.ready = true;
       recycled += 1;
     }
@@ -454,7 +517,7 @@ export class CogzillaWorkerPool {
   }
 
   async cacheStats() {
-    const readyClients = this.clients.filter((c) => c.ready);
+    const readyClients = this.clients.filter((c) => c.ready && !c.draining);
     const all = await Promise.all(readyClients.map((c) => c.call({ op: 'cache_stats' })));
     return all.reduce(
       (acc, s) => {
@@ -476,8 +539,9 @@ export class CogzillaWorkerPool {
   }
 
   async clearCaches() {
-    this._localCogs.clear();
+    this._localSources.clear();
     this._compiledOptions.clear();
+    this._stateEpoch += 1;
     this._fetchPool?.clearCache();
     await this._fetchPool?.flushPersistentWrites();
     await this._persistentCache?.clear();
