@@ -256,6 +256,10 @@ impl<S: ZarrStore> VirtualChunkResolver for KerchunkStore<S> {
 }
 
 impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
+    fn has_decoded_chunk_cache(&self) -> bool {
+        self.inner.has_decoded_chunk_cache()
+    }
+
     fn get_decoded_chunk(&self, key: &str) -> Option<Arc<[u8]>> {
         self.inner.get_decoded_chunk(key)
     }

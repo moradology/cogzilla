@@ -647,6 +647,7 @@ impl ZarrShardIndexCache {
 /// decompression when distinct `?sel=` slices or overlapping tiles read from the same N-D chunk.
 pub struct ZarrDecodedChunkCache {
     inner: SingleflightLruCache<Arc<[u8]>>,
+    enabled: bool,
 }
 
 impl std::fmt::Debug for ZarrDecodedChunkCache {
@@ -662,7 +663,12 @@ impl ZarrDecodedChunkCache {
     pub fn new(max_bytes: u64) -> Self {
         Self {
             inner: SingleflightLruCache::with_max_entry_bytes(max_bytes, 16 * 1024 * 1024),
+            enabled: max_bytes > 0,
         }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
     }
 
     pub fn get(&self, key: &str) -> Option<Arc<[u8]>> {
@@ -717,13 +723,15 @@ impl ZarrCaches {
     }
 
     pub fn with_budgets(remote_chunk_bytes: u64, shard_index_bytes: u64) -> Self {
+        // Carve the decoded-chunk budget out of `remote_chunk_bytes` so total default Zarr chunk
+        // cache memory remains bounded by `remote_chunk_bytes` instead of doubling.
+        let decoded_chunk_bytes = (remote_chunk_bytes / 2).min(MAX_ZARR_DECODED_CHUNK_CACHE_BYTES);
+        let raw_chunk_bytes = remote_chunk_bytes.saturating_sub(decoded_chunk_bytes);
         Self {
             refs: ZarrRefCache::new(),
             hierarchies: ZarrHierarchyCache::new(),
-            remote_chunks: ZarrRemoteChunkCache::new(remote_chunk_bytes),
-            decoded_chunks: ZarrDecodedChunkCache::new(
-                remote_chunk_bytes.min(MAX_ZARR_DECODED_CHUNK_CACHE_BYTES),
-            ),
+            remote_chunks: ZarrRemoteChunkCache::new(raw_chunk_bytes),
+            decoded_chunks: ZarrDecodedChunkCache::new(decoded_chunk_bytes),
             shard_indexes: ZarrShardIndexCache::new(shard_index_bytes),
             metrics: ZarrMetrics::default(),
         }

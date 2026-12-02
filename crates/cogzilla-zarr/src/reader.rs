@@ -1468,31 +1468,36 @@ where
     let decoded_chunk_bytes = chunk_elems.saturating_mul(dtype.bytes_per_sample());
 
     if let Some(ref scfg) = sharding {
+        let cache_decoded = store.has_decoded_chunk_cache();
         let mut misses: Vec<(usize, u32, u32, String, Vec<u64>)> = Vec::with_capacity(jobs.len());
         for (slot, tx, ty) in jobs {
             let mut chunk_coords = base_chunk_coords.clone();
             chunk_coords[dims.y_axis] = ty as u64;
             chunk_coords[dims.x_axis] = tx as u64;
-            let rel_key = meta.chunk_key(&chunk_coords);
-            let cache_key = if prefix.is_empty() {
-                format!("#sharded/{rel_key}")
-            } else {
-                format!("{prefix}/#sharded/{rel_key}")
-            };
-            if let Some(decoded_bytes) = store.get_decoded_chunk(&cache_key) {
-                let plane_bytes = extract_2d_plane_nd(
-                    effective_chunk_shape,
-                    dtype,
-                    dims.y_axis,
-                    dims.x_axis,
-                    &local_non_spatial,
-                    &decoded_bytes,
-                )?;
-                let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
-                let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
-                blocks[slot] = Some(decode_plane(plane_bytes.as_ref(), valid_w, valid_h));
-            } else {
+            if cache_decoded {
+                let rel_key = meta.chunk_key(&chunk_coords);
+                let cache_key = if prefix.is_empty() {
+                    format!("#sharded/{rel_key}")
+                } else {
+                    format!("{prefix}/#sharded/{rel_key}")
+                };
+                if let Some(decoded_bytes) = store.get_decoded_chunk(&cache_key) {
+                    let plane_bytes = extract_2d_plane_nd(
+                        effective_chunk_shape,
+                        dtype,
+                        dims.y_axis,
+                        dims.x_axis,
+                        &local_non_spatial,
+                        &decoded_bytes,
+                    )?;
+                    let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
+                    let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
+                    blocks[slot] = Some(decode_plane(plane_bytes.as_ref(), valid_w, valid_h));
+                    continue;
+                }
                 misses.push((slot, tx, ty, cache_key, chunk_coords));
+            } else {
+                misses.push((slot, tx, ty, String::new(), chunk_coords));
             }
         }
         if !misses.is_empty() {
@@ -1523,29 +1528,32 @@ where
             let fetched: Vec<_> = fetched.into_iter().collect::<Result<Vec<_>, _>>()?;
             let work = DecodeWork::new(&scfg.inner_codecs, fetched.len(), decoded_chunk_bytes);
             let results = decode_parallel(fetched, work, |(slot, tx, ty, cache_key, key, raw)| {
-                let decoded_bytes: Arc<[u8]> =
-                    Arc::from(decode_sharded_inner_chunk(meta, scfg, &raw, &key)?);
+                let decoded_vec = decode_sharded_inner_chunk(meta, scfg, &raw, &key)?;
                 let plane_bytes = extract_2d_plane_nd(
                     effective_chunk_shape,
                     dtype,
                     dims.y_axis,
                     dims.x_axis,
                     &local_non_spatial,
-                    &decoded_bytes,
+                    &decoded_vec,
                 )?;
                 let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
                 let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
                 let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
-                Ok::<_, ZarrError>((slot, cache_key, decoded_bytes, band))
+                let cached = cache_decoded.then(|| Arc::<[u8]>::from(decoded_vec));
+                Ok::<_, ZarrError>((slot, cache_key, cached, band))
             });
 
             for result in results {
-                let (slot, cache_key, decoded_bytes, band) = result?;
-                store.put_decoded_chunk(&cache_key, decoded_bytes);
+                let (slot, cache_key, cached, band) = result?;
+                if let Some(decoded_bytes) = cached {
+                    store.put_decoded_chunk(&cache_key, decoded_bytes);
+                }
                 blocks[slot] = Some(band);
             }
         }
     } else {
+        let cache_decoded = store.has_decoded_chunk_cache();
         let mut miss_jobs: Vec<(usize, u32, u32)> = Vec::with_capacity(jobs.len());
         let mut miss_keys: Vec<String> = Vec::with_capacity(jobs.len());
         for (slot, tx, ty) in jobs {
@@ -1558,7 +1566,9 @@ where
             } else {
                 format!("{prefix}/{rel_key}")
             };
-            if let Some(decoded_bytes) = store.get_decoded_chunk(&key) {
+            if cache_decoded
+                && let Some(decoded_bytes) = store.get_decoded_chunk(&key)
+            {
                 let plane_bytes = extract_2d_plane_nd(
                     effective_chunk_shape,
                     dtype,
@@ -1591,23 +1601,26 @@ where
                 .collect();
             let work = DecodeWork::new(&meta.codecs, fetched.len(), decoded_chunk_bytes);
             let results = decode_parallel(fetched, work, |(slot, tx, ty, key, raw)| {
-                let decoded_bytes: Arc<[u8]> = Arc::from(decode_chunk_bytes(meta, &raw, &key)?);
+                let decoded_vec = decode_chunk_bytes(meta, &raw, &key)?;
                 let plane_bytes = extract_2d_plane_nd(
                     effective_chunk_shape,
                     dtype,
                     dims.y_axis,
                     dims.x_axis,
                     &local_non_spatial,
-                    &decoded_bytes,
+                    &decoded_vec,
                 )?;
                 let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
                 let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
                 let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
-                Ok::<_, ZarrError>((slot, key, decoded_bytes, band))
+                let cached = cache_decoded.then(|| Arc::<[u8]>::from(decoded_vec));
+                Ok::<_, ZarrError>((slot, key, cached, band))
             });
             for result in results {
-                let (slot, key, decoded_bytes, band) = result?;
-                store.put_decoded_chunk(&key, decoded_bytes);
+                let (slot, key, cached, band) = result?;
+                if let Some(decoded_bytes) = cached {
+                    store.put_decoded_chunk(&key, decoded_bytes);
+                }
                 blocks[slot] = Some(band);
             }
         }
@@ -5300,6 +5313,10 @@ mod tests {
             ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
                 self.gets.fetch_add(1, Ordering::SeqCst);
                 self.inner.get(key)
+            }
+
+            fn has_decoded_chunk_cache(&self) -> bool {
+                true
             }
 
             fn get_decoded_chunk(&self, key: &str) -> Option<Arc<[u8]>> {
