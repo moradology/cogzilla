@@ -130,6 +130,16 @@ pub(crate) fn local_path_from_uri(uri: &str) -> Result<&str, ZarrError> {
     }
 }
 
+/// Suffix slice returned by [`ZarrStore::get_shard_index_tail`], covering `[start..total_size)`
+/// where the last `index_bytes` hold the encoded shard index and any leading bytes are
+/// speculatively fetched shard payload bytes.
+#[derive(Debug, Clone)]
+pub struct ShardIndexTail {
+    pub raw: Vec<u8>,
+    pub start: u64,
+    pub total_size: u64,
+}
+
 /// Minimal async key-value store abstraction for Zarr metadata and chunk reads.
 ///
 /// `cogzilla-zarr` does not own HTTP/S3/GCS/Azure transport; callers can pass an implementation
@@ -189,6 +199,31 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         })
     }
 
+    /// Fetch the trailing shard index (`index_bytes`) and optionally a bounded speculative tail of
+    /// payload bytes in a single round-trip when `demanded_chunks` / `total_inner_chunks` /
+    /// `uncompressed_shard_bytes` warrants it. Default delegates to [`Self::get_suffix_with_size`]
+    /// for the exact `index_bytes`.
+    fn get_shard_index_tail<'a>(
+        &'a self,
+        key: &'a str,
+        index_bytes: u64,
+        _demanded_chunks: usize,
+        _total_inner_chunks: usize,
+        _uncompressed_shard_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<ShardIndexTail>, ZarrError>> {
+        Box::pin(async move {
+            let Some((raw, total_size)) = self.get_suffix_with_size(key, index_bytes).await? else {
+                return Ok(None);
+            };
+            let start = total_size.saturating_sub(raw.len() as u64);
+            Ok(Some(ShardIndexTail {
+                raw,
+                start,
+                total_size,
+            }))
+        })
+    }
+
     /// Fetch multiple `(offset, length)` byte ranges from a single store `key` in caller order.
     /// Remote backends override this to coalesce adjacent column/chunk reads into fewer HTTP GETs.
     fn get_ranges_for_key<'a>(
@@ -197,13 +232,23 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         ranges: &'a [(u64, u64)],
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
         Box::pin(async move {
-            let mut out = Vec::with_capacity(ranges.len());
+            use futures_util::stream::{self, StreamExt};
+
+            const DEFAULT_RANGE_CONCURRENCY: usize = 4;
+            let mut spans = Vec::with_capacity(ranges.len());
             for &(offset, len) in ranges {
                 let end = offset.checked_add(len).ok_or_else(|| ZarrError::Io {
                     key: key.to_string(),
                     message: format!("range {offset}+{len} overflows u64"),
                 })?;
-                out.push(self.get_range(key, offset, end).await?);
+                spans.push((offset, end));
+            }
+            let mut results = stream::iter(spans)
+                .map(|(offset, end)| self.get_range(key, offset, end))
+                .buffered(DEFAULT_RANGE_CONCURRENCY);
+            let mut out = Vec::with_capacity(ranges.len());
+            while let Some(res) = results.next().await {
+                out.push(res?);
             }
             Ok(out)
         })

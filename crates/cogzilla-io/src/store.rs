@@ -5515,7 +5515,7 @@ impl CogStore {
         uri: &str,
         ranges: &[(u64, u64)],
     ) -> Result<Vec<bytes::Bytes>, IoError> {
-        self.fetch_uri_ranges_with(uri, ranges, |&r| r).await
+        self.fetch_uri_ranges_with(uri, ranges, None, |&r| r).await
     }
 
     /// Fetch multiple typed [`crate::ByteRange`]s from `uri` in caller order, coalescing
@@ -5528,7 +5528,7 @@ impl CogStore {
         uri: &str,
         ranges: &[crate::ByteRange],
     ) -> Result<Vec<bytes::Bytes>, IoError> {
-        self.fetch_uri_ranges_with(uri, ranges, |r| r.to_offset_len())
+        self.fetch_uri_ranges_with(uri, ranges, None, |r| r.to_offset_len())
             .await
     }
 
@@ -5536,6 +5536,7 @@ impl CogStore {
         &self,
         uri: &str,
         ranges: &[T],
+        gap_threshold_override: Option<u64>,
         to_offset_len: fn(&T) -> (u64, u64),
     ) -> Result<Vec<bytes::Bytes>, IoError> {
         use crate::backend::{TileByteReq, coalesce_ranges};
@@ -5596,9 +5597,10 @@ impl CogStore {
             }
         }
 
+        let gap = gap_threshold_override.unwrap_or_else(|| self.range_coalescer.gap_threshold());
         let spans = coalesce_ranges(
             reqs,
-            self.range_coalescer.gap_threshold(),
+            gap,
             self.range_coalescer.max_span_bytes(),
         );
         let mut out = vec![bytes::Bytes::new(); ranges.len()];
