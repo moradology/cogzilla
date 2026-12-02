@@ -863,7 +863,7 @@ pub async fn resolve_snapshot_id(
                     if matches!(ref_spec, IcechunkRef::Branch(_)) {
                         return Err(ZarrError::UnsupportedOperation {
                             detail: format!(
-                                "cannot list Icechunk branch '{branch}' over plain HTTP(S) without prefix listing or v2 repo index; pass ?snapshot= or ?tag=, or use s3:// / gs:// / az://"
+                                "cannot list Icechunk branch '{branch}' over plain HTTP(S) without prefix listing or v2 repo index; specify an explicit snapshot or tag, or use s3:// / gs:// / az://"
                             ),
                         });
                     }

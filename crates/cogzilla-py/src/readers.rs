@@ -1991,4 +1991,330 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn parse_resample_accepts_all_modes_and_rejects_unknown() {
+        Python::initialize();
+        Python::attach(|py| {
+            let valid = [
+                ("nearest", ResampleMode::Nearest),
+                ("bilinear", ResampleMode::Bilinear),
+                ("cubic", ResampleMode::Cubic),
+                ("cubic_spline", ResampleMode::CubicSpline),
+                ("lanczos", ResampleMode::Lanczos),
+                ("average", ResampleMode::Average),
+                ("mode", ResampleMode::Mode),
+                ("gauss", ResampleMode::Gauss),
+                ("rms", ResampleMode::Rms),
+                ("min", ResampleMode::Min),
+                ("max", ResampleMode::Max),
+                ("med", ResampleMode::Med),
+                ("q1", ResampleMode::Q1),
+                ("q3", ResampleMode::Q3),
+                ("sum", ResampleMode::Sum),
+                ("BILINEAR", ResampleMode::Bilinear),
+            ];
+            for (name, expected) in valid {
+                assert_eq!(
+                    parse_resample(name).unwrap_or_else(|e| panic!("'{name}' failed: {e}")),
+                    expected
+                );
+            }
+
+            for bad in ["", "bicubic_invalid", "spline99", "not_a_mode"] {
+                let err = parse_resample(bad).expect_err("invalid resample must fail");
+                assert!(
+                    err.is_instance_of::<PyValueError>(py),
+                    "expected ValueError for '{bad}', got {err}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn build_read_opts_validates_bands_expression_nodata_resample_and_ortho() {
+        use cogzilla_tiler::BandSelection;
+
+        Python::initialize();
+        Python::attach(|py| {
+            // Default all-bands read
+            let def = build_read_opts(None, None, "bilinear", false, None, None).unwrap();
+            assert!(matches!(def.bands, BandSelection::All));
+            assert_eq!(def.resample, ResampleMode::Bilinear);
+            assert!(!def.unscale);
+            assert_eq!(def.nodata_override, None);
+            assert_eq!(def.ortho.dem_url, None);
+
+            // Explicit 1-based band selection + nodata + unscale + ortho_dem
+            let with_bands = build_read_opts(
+                Some(vec![3, 2, 1]),
+                None,
+                "nearest",
+                true,
+                Some(-9999.0),
+                Some("https://example.com/dem.tif".to_string()),
+            )
+            .unwrap();
+            assert!(matches!(with_bands.bands, BandSelection::Indices(ref v) if v == &[3, 2, 1]));
+            assert_eq!(with_bands.resample, ResampleMode::Nearest);
+            assert!(with_bands.unscale);
+            assert_eq!(with_bands.nodata_override, Some(-9999.0));
+            assert_eq!(
+                with_bands.ortho.dem_url.as_deref(),
+                Some("https://example.com/dem.tif")
+            );
+
+            // Empty band list falls back to BandSelection::All
+            let empty_bands = build_read_opts(Some(vec![]), None, "cubic", false, None, None).unwrap();
+            assert!(matches!(empty_bands.bands, BandSelection::All));
+
+            // Single and multi-band expressions
+            let single_expr =
+                build_read_opts(None, Some("(b2 - b1) / (b2 + b1)"), "bilinear", false, None, None)
+                    .unwrap();
+            assert!(matches!(single_expr.bands, BandSelection::Expr(_)));
+
+            let multi_expr =
+                build_read_opts(None, Some("b1 * 2; b2 + 1"), "bilinear", false, None, None)
+                    .unwrap();
+            assert!(matches!(multi_expr.bands, BandSelection::ExprMulti(ref p) if p.len() == 2));
+
+            // Empty / whitespace-only expression -> ValueError
+            let err_empty = build_read_opts(None, Some("   ;  "), "bilinear", false, None, None)
+                .expect_err("empty expression must fail");
+            assert!(err_empty.is_instance_of::<PyValueError>(py));
+
+            // Syntax-invalid expression -> ValueError
+            let err_syntax = build_read_opts(None, Some("b1 + * )("), "bilinear", false, None, None)
+                .expect_err("malformed expression must fail");
+            assert!(err_syntax.is_instance_of::<PyValueError>(py));
+
+            // Invalid resample -> ValueError
+            let err_resample = build_read_opts(None, None, "bogus", false, None, None)
+                .expect_err("invalid resample must fail");
+            assert!(err_resample.is_instance_of::<PyValueError>(py));
+        });
+    }
+
+    #[test]
+    fn build_render_plan_validates_format_rescale_colormap_bands_and_nodata() {
+        use cogzilla_tiler::{OutputFormat, RenderStyle, TilerOutputFormat};
+
+        Python::initialize();
+        Python::attach(|py| {
+            // Supported output formats
+            type FormatCheck = fn(&TilerOutputFormat) -> bool;
+            let formats: [(&str, FormatCheck); 6] = [
+                ("png", |f| {
+                    matches!(f, TilerOutputFormat::Raster(OutputFormat::Png))
+                }),
+                ("jpeg", |f| {
+                    matches!(f, TilerOutputFormat::Raster(OutputFormat::Jpeg { .. }))
+                }),
+                ("jpg", |f| {
+                    matches!(f, TilerOutputFormat::Raster(OutputFormat::Jpeg { .. }))
+                }),
+                ("webp", |f| {
+                    matches!(f, TilerOutputFormat::Raster(OutputFormat::Webp { .. }))
+                }),
+                ("tif", |f| matches!(f, TilerOutputFormat::GeoTiff(_))),
+                ("npy", |f| {
+                    matches!(f, TilerOutputFormat::Raster(OutputFormat::Npy))
+                }),
+            ];
+            for (fmt, check) in formats {
+                let plan = build_render_plan(
+                    || 3,
+                    RenderGeoboxParams {
+                        format: fmt,
+                        bands: None,
+                        expression: None,
+                        resample: "bilinear",
+                        rescale: None,
+                        colormap: None,
+                        unscale: false,
+                        nodata: None,
+                        ortho_dem: None,
+                    },
+                )
+                .unwrap_or_else(|e| panic!("format '{fmt}' failed: {e}"));
+                assert!(check(&plan.format), "unexpected parsed format for '{fmt}'");
+            }
+
+            // Invalid output format -> BadRequestError
+            let bad_fmt = build_render_plan(
+                || 3,
+                RenderGeoboxParams {
+                    format: "bmp_unsupported",
+                    bands: None,
+                    expression: None,
+                    resample: "bilinear",
+                    rescale: None,
+                    colormap: None,
+                    unscale: false,
+                    nodata: None,
+                    ortho_dem: None,
+                },
+            )
+            .expect_err("unsupported format must fail");
+            assert!(bad_fmt.is_instance_of::<BadRequestError>(py));
+
+            // Single-band rescale + colormap + nodata propagation
+            let single = build_render_plan(
+                || 1,
+                RenderGeoboxParams {
+                    format: "png",
+                    bands: Some(vec![1]),
+                    expression: None,
+                    resample: "lanczos",
+                    rescale: Some((-10.0, 50.0)),
+                    colormap: Some("viridis"),
+                    unscale: true,
+                    nodata: Some(-999.0),
+                    ortho_dem: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(single.resample, ResampleMode::Lanczos);
+            assert!(single.unscale);
+            assert_eq!(single.nodata_override, Some(-999.0));
+            assert!(matches!(
+                single.style,
+                RenderStyle::SingleBand {
+                    band_1based: 1,
+                    rescale: (lo, hi),
+                    ..
+                } if (lo + 10.0).abs() < 1e-6 && (hi - 50.0).abs() < 1e-6
+            ));
+
+            // 3-band RGB with rescale
+            let rgb = build_render_plan(
+                || 4,
+                RenderGeoboxParams {
+                    format: "png",
+                    bands: Some(vec![4, 3, 2]),
+                    expression: None,
+                    resample: "nearest",
+                    rescale: Some((0.0, 3000.0)),
+                    colormap: None,
+                    unscale: false,
+                    nodata: None,
+                    ortho_dem: None,
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                rgb.style,
+                RenderStyle::Rgb {
+                    bands_1based: [4, 3, 2],
+                    rescale_min: [0.0, 0.0, 0.0],
+                    rescale_max: [3000.0, 3000.0, 3000.0],
+                }
+            ));
+
+            // Invalid colormap -> BadRequestError
+            let bad_cmap = build_render_plan(
+                || 1,
+                RenderGeoboxParams {
+                    format: "png",
+                    bands: Some(vec![1]),
+                    expression: None,
+                    resample: "bilinear",
+                    rescale: Some((0.0, 1.0)),
+                    colormap: Some("nonexistent_colormap_xyz"),
+                    unscale: false,
+                    nodata: None,
+                    ortho_dem: None,
+                },
+            )
+            .expect_err("unknown colormap must fail");
+            assert!(bad_cmap.is_instance_of::<BadRequestError>(py));
+
+            // Invalid resample -> BadRequestError
+            let bad_res = build_render_plan(
+                || 3,
+                RenderGeoboxParams {
+                    format: "png",
+                    bands: None,
+                    expression: None,
+                    resample: "invalid_mode",
+                    rescale: None,
+                    colormap: None,
+                    unscale: false,
+                    nodata: None,
+                    ortho_dem: None,
+                },
+            )
+            .expect_err("invalid resample in render plan must fail");
+            assert!(bad_res.is_instance_of::<BadRequestError>(py));
+        });
+    }
+
+    #[test]
+    fn tile_geobox_for_validates_tms_coords_and_tile_size() {
+        Python::initialize();
+        Python::attach(|py| {
+            let wm = tile_geobox_for("WebMercatorQuad", 2, 1, 2, Some(256)).unwrap();
+            assert_eq!(wm.width, 256);
+            assert_eq!(wm.height, 256);
+
+            let crs84 = tile_geobox_for("WorldCRS84Quad", 0, 0, 0, Some(512)).unwrap();
+            assert_eq!(crs84.width, 512);
+            assert_eq!(crs84.height, 512);
+
+            // Unknown TMS -> BadRequestError
+            let bad_tms =
+                tile_geobox_for("NoSuchTileMatrixSet", 0, 0, 0, Some(256)).expect_err("unknown TMS");
+            assert!(bad_tms.is_instance_of::<BadRequestError>(py));
+
+            // Out-of-range tile coord at z=0 -> BadRequestError
+            let bad_coord =
+                tile_geobox_for("WebMercatorQuad", 0, 1, 0, Some(256)).expect_err("bad tile coord");
+            assert!(bad_coord.is_instance_of::<BadRequestError>(py));
+
+            // Zero tile_size -> BadRequestError
+            let bad_size =
+                tile_geobox_for("WebMercatorQuad", 0, 0, 0, Some(0)).expect_err("zero tile_size");
+            assert!(bad_size.is_instance_of::<BadRequestError>(py));
+        });
+    }
+
+    #[test]
+    fn mosaic_reader_rejects_unknown_pixel_selection() {
+        Python::initialize();
+        let tmp = unique_temp_dir("bad_pixel_sel");
+        let empty_cat_path = tmp.join("empty.json");
+        std::fs::write(&empty_cat_path, "[]").unwrap();
+        let cat_path = tmp.join("cat.json");
+        let cat_json = serde_json::json!([
+            { "id": "s1", "href": "memory://scene.tif", "bbox": [0.0, 0.0, 1.0, 1.0] }
+        ]);
+        std::fs::write(&cat_path, cat_json.to_string()).unwrap();
+
+        Python::attach(|py| {
+            // Empty scene catalog is rejected with ValueError
+            let empty_err = open_catalog(py, empty_cat_path.to_string_lossy().into_owned(), None)
+                .err()
+                .expect("empty catalog must fail");
+            assert!(empty_err.is_instance_of::<PyValueError>(py));
+
+            let catalog = open_catalog(py, cat_path.to_string_lossy().into_owned(), None).unwrap();
+            let err = PyMosaicReader::new(
+                py,
+                &catalog,
+                None,
+                "not_a_real_selection_mode",
+                None,
+                None,
+                None,
+                16,
+                None,
+            )
+            .err()
+            .expect("unknown pixel_selection must fail");
+            assert!(err.is_instance_of::<BadRequestError>(py));
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

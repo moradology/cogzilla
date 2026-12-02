@@ -359,7 +359,11 @@ impl PgStacConfig {
                 None | Some("auto") => LeanMode::Auto,
                 Some("on" | "1" | "true" | "yes") => LeanMode::On,
                 Some("off" | "0" | "false" | "no") => LeanMode::Off,
-                Some(_) => return Err(PgStacError::Config("COGZILLA_PGSTAC_LEAN should be auto, on or off".into())),
+                Some(_) => {
+                    return Err(PgStacError::Config(
+                        "invalid 'lean' mode: expected 'auto', 'on', or 'off'".into(),
+                    ))
+                }
             },
             cache_disabled,
             cache_ttl_secs,
