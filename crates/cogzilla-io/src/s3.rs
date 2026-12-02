@@ -1262,6 +1262,7 @@ pub(crate) async fn revalidate_s3_object(
         limiter,
         metrics,
     } = *ctx;
+    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
     let region_key = bucket_region_cache_key(cfg, bucket);
     let mut region = bucket_region_cache()
         .get(&region_key)
@@ -1494,6 +1495,7 @@ async fn list_s3_page(
         limiter,
         metrics,
     } = *ctx;
+    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
     let region_key = bucket_region_cache_key(cfg, bucket);
     let mut region = bucket_region_cache()
         .get(&region_key)
@@ -1690,6 +1692,7 @@ async fn fetch_s3_inner(
         limiter,
         metrics,
     } = *ctx;
+    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
     let region_key = bucket_region_cache_key(cfg, bucket);
     let mut region = bucket_region_cache()
         .get(&region_key)

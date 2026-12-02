@@ -205,6 +205,7 @@ pub(crate) async fn execute_get_with_retry<F>(
 where
     F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
 {
+    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
     let eff_cap = spec.max_bytes.or_else(|| {
         spec.range
             .map(|(s, e)| e.saturating_sub(s).min(64 * 1024 * 1024) as usize)
@@ -422,6 +423,7 @@ pub(crate) async fn execute_conditional_get_with_retry<F>(
 where
     F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
 {
+    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
     let fetch_deadline = limiter.fetch_deadline();
     let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
 
@@ -569,6 +571,7 @@ where
     if validator.etag.is_none() && validator.last_modified.is_none() {
         return Ok(false);
     }
+    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
     let fetch_deadline = limiter.fetch_deadline();
     let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
     let mut attempt = 0u32;

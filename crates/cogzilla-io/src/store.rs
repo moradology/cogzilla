@@ -1296,6 +1296,9 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                         if !Arc::ptr_eq(&flight, &live_flight) {
                             Some(live_flight)
                         } else {
+                            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+                            let _upstream_wait = crate::allowlist::is_remote_uri(&cog.uri)
+                                .then(crate::upstream_wait::track_upstream_wait);
                             fut.await;
                             None
                         }
@@ -2662,7 +2665,11 @@ impl CogStore {
                         continue;
                     }
                 }
-                fut.await;
+                {
+                    let _upstream_wait = crate::allowlist::is_remote_uri(uri)
+                        .then(crate::upstream_wait::track_upstream_wait);
+                    fut.await;
+                }
                 if let Some(outcome) = flight.take_outcome() {
                     return outcome.map_err(IoError::Shared);
                 }
@@ -3635,16 +3642,18 @@ impl CogStore {
                 tile_byte_counts: Arc::from(&ctx.ifd.tile_byte_counts[..]),
             }
         });
-        let fetched = self
-            .range_coalescer
-            .fetch_ranges(
-                ctx.cog.id,
-                ctx.cog_source.clone(),
-                remote_val,
-                &ranges,
-                gap_stash,
-            )
-            .await;
+        let fetched = {
+            let _upstream_wait = crate::upstream_wait::track_upstream_wait();
+            self.range_coalescer
+                .fetch_ranges(
+                    ctx.cog.id,
+                    ctx.cog_source.clone(),
+                    remote_val,
+                    &ranges,
+                    gap_stash,
+                )
+                .await
+        };
 
         let byte_order = ctx.cog.index.byte_order;
         let nodata = ctx.cog.index.nodata_f64;
@@ -3799,7 +3808,11 @@ impl CogStore {
             let next_span = if let Some(pair) = single_span.take() {
                 Some(Ok(pair))
             } else {
-                match join_set.join_next().await {
+                let joined = {
+                    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
+                    join_set.join_next().await
+                };
+                match joined {
                     Some(Ok(r)) => Some(r),
                     Some(Err(e)) => {
                         fetch_err = Some(IoError::Fs(std::io::Error::other(format!(
@@ -4257,6 +4270,8 @@ impl CogStore {
                             if !Arc::ptr_eq(&flight, &live_flight) {
                                 Some(live_flight)
                             } else {
+                                let _upstream_wait = crate::allowlist::is_remote_uri(&cog.uri)
+                                    .then(crate::upstream_wait::track_upstream_wait);
                                 fut.await;
                                 None
                             }
@@ -4760,7 +4775,15 @@ impl CogStore {
                     Ok::<_, IoError>((span, bytes))
                 });
             }
-            while let Some(res) = join_set.join_next().await {
+            loop {
+                let next = {
+                    let _upstream_wait =
+                        (!source.is_local()).then(crate::upstream_wait::track_upstream_wait);
+                    join_set.join_next().await
+                };
+                let Some(res) = next else {
+                    break;
+                };
                 let item = res.map_err(|e| {
                     IoError::Fs(std::io::Error::other(format!("range task failed: {e}")))
                 })??;
@@ -4821,7 +4844,10 @@ impl CogStore {
         }
         let http_uri = uri.strip_prefix("/vsicurl/").unwrap_or(uri);
         if http_uri.starts_with("http://") || http_uri.starts_with("https://") {
-            let resp = self.client.head(http_uri).send().await.ok()?;
+            let resp = {
+                let _upstream_wait = crate::upstream_wait::track_upstream_wait();
+                self.client.head(http_uri).send().await.ok()?
+            };
             if !resp.status().is_success() {
                 return None;
             }
