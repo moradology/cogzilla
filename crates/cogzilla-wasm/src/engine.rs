@@ -823,6 +823,7 @@ impl WasmEngine {
             // For dynamic (`latest`) selectors, probe through a fresh temporary `ZarrCaches` so
             // updated consolidated metadata (`zarr.json`/`.zmetadata`) and coordinate chunks at
             // the same URL are never masked by stale entries in `self.ctx.zarr_caches` (#1150).
+            #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
             let probe_caches = if is_dynamic {
                 Some(Arc::new(ZarrCaches::with_budgets(4 * 1024 * 1024, 1024 * 1024)))
             } else {
