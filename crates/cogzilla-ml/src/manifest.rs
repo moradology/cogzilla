@@ -506,4 +506,151 @@ mod tests {
             "expected missing epsg error, got: {err}"
         );
     }
+
+    fn sample_patch(id: &str, ts: Option<&str>) -> ManifestPatch {
+        ManifestPatch {
+            patch_id: id.into(),
+            epsg: 32610,
+            affine: [10.0, 0.0, 500_000.0, 0.0, -10.0, 4_200_000.0],
+            width: 32,
+            height: 16,
+            bbox: [-122.5, 37.7, -122.4, 37.8],
+            scene_ids: vec!["scene-a".into(), "scene-b".into()],
+            timestamp: ts.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn manifest_patch_to_geobox_and_native_bounds() {
+        let p = sample_patch("p0", None);
+        let gb = p.to_geobox().unwrap();
+        assert_eq!(gb.width, 32);
+        assert_eq!(gb.height, 16);
+        assert_eq!(p.native_bounds(), [500_000.0, 4_199_840.0, 500_320.0, 4_200_000.0]);
+
+        // Rotated affine still produces valid min/max native bounds across all 4 corners.
+        let mut rot = p.clone();
+        rot.affine = [0.0, 10.0, 100.0, -10.0, 0.0, 200.0];
+        rot.width = 4;
+        rot.height = 2;
+        assert_eq!(rot.native_bounds(), [100.0, 160.0, 120.0, 200.0]);
+
+        // Unsupported EPSG fails to_geobox.
+        let mut bad = p;
+        bad.epsg = 0;
+        assert!(bad.to_geobox().is_err());
+    }
+
+    #[test]
+    fn geoparquet_and_jsonl_roundtrip_preserves_all_fields() {
+        let patches = vec![
+            sample_patch("patch_000000", Some("2024-06-01T00:00:00Z")),
+            sample_patch("patch_000001", None),
+        ];
+
+        // In-memory GeoParquet roundtrip (non-empty and empty).
+        let bytes = encode_manifest_geoparquet(&patches).unwrap();
+        let decoded = decode_manifest_geoparquet(&bytes).unwrap();
+        assert_eq!(decoded, patches);
+
+        let empty_bytes = encode_manifest_geoparquet(&[]).unwrap();
+        assert!(decode_manifest_geoparquet(&empty_bytes).unwrap().is_empty());
+
+        // File-based write_manifest + load_manifest for both .parquet and .jsonl.
+        let pid = std::process::id();
+        let pq_path = std::env::temp_dir().join(format!("cogzilla_ml_manifest_{pid}.parquet"));
+        let jl_path = std::env::temp_dir().join(format!("cogzilla_ml_manifest_{pid}.jsonl"));
+        write_manifest(&pq_path, &patches).unwrap();
+        write_manifest(&jl_path, &patches).unwrap();
+        assert_eq!(load_manifest(&pq_path).unwrap(), patches);
+        assert_eq!(load_manifest(&jl_path).unwrap(), patches);
+        let _ = std::fs::remove_file(&pq_path);
+        let _ = std::fs::remove_file(&jl_path);
+    }
+
+    #[test]
+    fn load_manifest_jsonl_and_validator_reject_invalid_rows() {
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("cogzilla_ml_bad_manifest_{pid}.jsonl"));
+
+        // Invalid UTF-8
+        std::fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
+        assert!(load_manifest(&path).is_err());
+
+        // Malformed JSON line
+        std::fs::write(&path, "{not json}\n").unwrap();
+        let err = load_manifest(&path).unwrap_err().to_string();
+        assert!(err.contains("line 1"), "got: {err}");
+
+        // Empty patch_id
+        let mut p = sample_patch("", None);
+        std::fs::write(&path, format!("{}\n", serde_json::to_string(&p).unwrap())).unwrap();
+        assert!(load_manifest(&path).unwrap_err().to_string().contains("patch_id"));
+
+        // Zero width
+        p = sample_patch("p0", None);
+        p.width = 0;
+        std::fs::write(&path, format!("{}\n", serde_json::to_string(&p).unwrap())).unwrap();
+        assert!(load_manifest(&path).unwrap_err().to_string().contains("width/height"));
+
+        let _ = std::fs::remove_file(&path);
+
+        // Non-finite affine and bbox directly via validate_manifest_patch.
+        let mut bad_aff = sample_patch("p1", None);
+        bad_aff.affine[0] = f64::NAN;
+        assert!(validate_manifest_patch(&bad_aff, 0).unwrap_err().to_string().contains("affine"));
+
+        let mut bad_bb = sample_patch("p2", None);
+        bad_bb.bbox[3] = f64::INFINITY;
+        assert!(validate_manifest_patch(&bad_bb, 0).unwrap_err().to_string().contains("bbox"));
+    }
+
+    #[test]
+    fn decode_manifest_geoparquet_rejects_bad_width_affine_and_missing_columns() {
+        let bb = [-122.5, 37.7, -122.4, 37.8];
+        let geo = GeoParquetV11Spec {
+            primary_column: "geometry".into(),
+            geometry_types: vec!["Polygon".into()],
+            bbox: Some(bb),
+            bbox_column: Some("bbox".into()),
+            crs: None,
+        };
+
+        // Missing 'affine' column
+        let missing_affine = vec![
+            WriteColumn::required("patch_id", WriteColumnData::Utf8(vec![Some("p0".into())])),
+            WriteColumn::required("epsg", WriteColumnData::Int32(vec![Some(32610)])),
+            WriteColumn::required("width", WriteColumnData::Int32(vec![Some(64)])),
+            WriteColumn::required("height", WriteColumnData::Int32(vec![Some(64)])),
+            WriteColumn::required("bbox", WriteColumnData::BboxStruct(vec![bb])),
+            WriteColumn::required(
+                "geometry",
+                WriteColumnData::Binary(vec![Some(encode_wkb_bbox_polygon(bb))]),
+            ),
+        ];
+        let bytes = write_geoparquet(&missing_affine, &geo, ParquetWriterOptions::default()).unwrap();
+        assert!(decode_manifest_geoparquet(&bytes).unwrap_err().to_string().contains("affine"));
+
+        // Zero height
+        let zero_h = vec![
+            WriteColumn::required("patch_id", WriteColumnData::Utf8(vec![Some("p0".into())])),
+            WriteColumn::required("epsg", WriteColumnData::Int32(vec![Some(32610)])),
+            WriteColumn::required(
+                "affine",
+                WriteColumnData::Utf8(vec![Some("[10,0,500000,0,-10,4200000]".into())]),
+            ),
+            WriteColumn::required("width", WriteColumnData::Int32(vec![Some(64)])),
+            WriteColumn::required("height", WriteColumnData::Int32(vec![Some(0)])),
+            WriteColumn::required("bbox", WriteColumnData::BboxStruct(vec![bb])),
+            WriteColumn::required(
+                "geometry",
+                WriteColumnData::Binary(vec![Some(encode_wkb_bbox_polygon(bb))]),
+            ),
+        ];
+        let bytes = write_geoparquet(&zero_h, &geo, ParquetWriterOptions::default()).unwrap();
+        assert!(decode_manifest_geoparquet(&bytes).unwrap_err().to_string().contains("height"));
+
+        // Corrupt non-parquet bytes
+        assert!(decode_manifest_geoparquet(b"not a parquet file").is_err());
+    }
 }

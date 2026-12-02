@@ -892,4 +892,215 @@ mod tests {
             "expected clear error for unknown property, got: {err}"
         );
     }
+
+    #[test]
+    fn resolve_target_epsg_handles_auto_utm_explicit_and_errors() {
+        assert_eq!(resolve_target_epsg("auto-utm", -122.4, 37.8).unwrap(), 32610);
+        assert_eq!(resolve_target_epsg("UTM", 151.2, -33.9).unwrap(), 32756);
+        assert_eq!(resolve_target_epsg("EPSG:32610", 0.0, 0.0).unwrap(), 32610);
+        assert_eq!(resolve_target_epsg("epsg:4326", 0.0, 0.0).unwrap(), 4326);
+        assert_eq!(resolve_target_epsg("3857", 0.0, 0.0).unwrap(), 3857);
+        assert!(resolve_target_epsg("not-a-crs", 0.0, 0.0).is_err());
+    }
+
+    #[tokio::test]
+    async fn sample_patches_rejects_invalid_config_parameters() {
+        let store = MemoryByteStore::new();
+        for bad in [
+            SampleConfig {
+                catalog: "mem://c.tif".into(),
+                patch_size: 0,
+                stride: 16,
+                resolution: 10.0,
+                ..Default::default()
+            },
+            SampleConfig {
+                catalog: "mem://c.tif".into(),
+                patch_size: 16,
+                stride: 0,
+                resolution: 10.0,
+                ..Default::default()
+            },
+            SampleConfig {
+                catalog: "mem://c.tif".into(),
+                patch_size: 16,
+                stride: 16,
+                resolution: 0.0,
+                ..Default::default()
+            },
+            SampleConfig {
+                catalog: "mem://c.tif".into(),
+                patch_size: 16,
+                stride: 16,
+                resolution: -5.0,
+                ..Default::default()
+            },
+            SampleConfig {
+                catalog: "mem://c.tif".into(),
+                patch_size: 16,
+                stride: 16,
+                resolution: f64::NAN,
+                ..Default::default()
+            },
+            SampleConfig {
+                catalog: "mem://c.tif".into(),
+                patch_size: 16,
+                stride: 16,
+                resolution: 10.0,
+                filter: Some("((( invalid cql2".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(sample_patches_with_store(store.clone(), &bad).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn sample_patches_generates_snapped_overlapping_morton_ordered_windows() {
+        use crate::tensor::f32_slice_to_le_bytes;
+        use cogzilla_tiler::SampleType;
+        use cogzilla_tiler::geotiff::{
+            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
+        };
+
+        // Tiny 32x32 1-band F32 GeoTIFF in EPSG:32610 @ 10m resolution (320m x 320m).
+        let vals = vec![1.0f32; 32 * 32];
+        let raw = f32_slice_to_le_bytes(&vals);
+        let cog_bytes = write_geotiff_typed_f32_chw_with_options(
+            &raw,
+            SampleType::Float32,
+            None,
+            None,
+            |v| v,
+            GeoTiffGridSpec {
+                width: 32,
+                height: 32,
+                bbox: [500_000.0, 4_199_680.0, 500_320.0, 4_200_000.0],
+                epsg: 32610,
+                return_mask: false,
+                options: GeoTiffWriteOptions {
+                    compression: cogzilla_tiler::Compression::Deflate,
+                    tile_size: Some(16),
+                    overviews: false,
+                    ..Default::default()
+                },
+            },
+        )
+        .to_vec();
+
+        let store = MemoryByteStore::new();
+        store.insert("mem://tiny.tif", cog_bytes);
+
+        // Stride 8 with patch_size 16 produces overlapping 16x16 windows snapped to 10m grid.
+        let cfg = SampleConfig {
+            catalog: "mem://tiny.tif".into(),
+            patch_size: 16,
+            resolution: 10.0,
+            stride: 8,
+            crs: "EPSG:32610".into(),
+            ..Default::default()
+        };
+        let patches = sample_patches_with_store(store.clone(), &cfg).await.unwrap();
+        assert!(patches.len() >= 4, "expected overlapping windows, got {}", patches.len());
+
+        // Verify snapping, dimensions, sequential patch IDs, and strictly non-decreasing Morton keys.
+        let mut prev_key = None;
+        for (i, p) in patches.iter().enumerate() {
+            assert_eq!(p.patch_id, format!("patch_{i:06}"));
+            assert_eq!(p.epsg, 32610);
+            assert_eq!((p.width, p.height), (16, 16));
+            assert_eq!(p.affine[0], 10.0);
+            assert_eq!(p.affine[4], -10.0);
+            assert_eq!((p.affine[2] % 10.0).abs(), 0.0);
+            assert_eq!((p.affine[5] % 10.0).abs(), 0.0);
+            let g_col = (p.affine[2] / 10.0).round() as i64;
+            let g_row = (p.affine[5] / 10.0).round() as i64;
+            let key = patch_morton_key(p.epsg, stable_scene_hash(&p.scene_ids[0]), g_col, g_row);
+            if let Some(pk) = prev_key {
+                assert!(key >= pk, "Morton key out of order at patch {i}");
+            }
+            prev_key = Some(key);
+        }
+
+        // Deterministic subsampling with max_patches + seed.
+        let sub_cfg = SampleConfig {
+            max_patches: Some(3),
+            seed: 99,
+            ..cfg.clone()
+        };
+        let sub_a = sample_patches_with_store(store.clone(), &sub_cfg).await.unwrap();
+        let sub_b = sample_patches_with_store(store.clone(), &sub_cfg).await.unwrap();
+        assert_eq!(sub_a.len(), 3);
+        assert_eq!(sub_a, sub_b);
+
+        // Direct COG CQL2 filter on unavailable property is rejected.
+        let bad_filter_cfg = SampleConfig {
+            filter: Some("cloud_cover < 10".into()),
+            ..cfg
+        };
+        assert!(sample_patches_with_store(store, &bad_filter_cfg).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sample_patches_aoi_and_positive_fraction_filtering() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://catalog.parquet", build_test_catalog_geoparquet());
+
+        // AOI covering only the clear scene (-122.50..-122.49, 37.70..37.71).
+        let aoi_geojson = r#"{
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": {},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [-122.50, 37.70], [-122.49, 37.70],
+                        [-122.49, 37.71], [-122.50, 37.71],
+                        [-122.50, 37.70]
+                    ]]
+                }
+            }]
+        }"#;
+        store.insert("mem://aoi.geojson", aoi_geojson.as_bytes().to_vec());
+
+        // Label polygon covering the same AOI so positive fraction > 0.1 passes,
+        // while requiring min_positive_fraction = 1.0 filters out edge patches.
+        let cfg = SampleConfig {
+            catalog: "mem://catalog.parquet".into(),
+            aoi: Some("mem://aoi.geojson".into()),
+            labels: Some("mem://aoi.geojson".into()),
+            min_positive_fraction: Some(0.1),
+            patch_size: 32,
+            resolution: 20.0,
+            stride: 32,
+            crs: "EPSG:32610".into(),
+            ..Default::default()
+        };
+        let patches = sample_patches_with_store(store.clone(), &cfg).await.unwrap();
+        assert!(!patches.is_empty());
+        for p in &patches {
+            assert!(p.scene_ids.iter().all(|s| s == "scene-clear"));
+        }
+
+        let strict_cfg = SampleConfig {
+            min_positive_fraction: Some(1.0),
+            ..cfg
+        };
+        let strict_patches = sample_patches_with_store(store.clone(), &strict_cfg)
+            .await
+            .unwrap();
+        assert!(
+            strict_patches.len() < patches.len(),
+            "min_positive_fraction=1.0 should filter out partial edge patches ({} vs {})",
+            strict_patches.len(),
+            patches.len()
+        );
+
+        // Degenerate point bbox projection helper handles zero-area bboxes without error.
+        let utm = CrsModel::from_epsg(32610).unwrap();
+        let pt_wgs = bbox_to_wgs84(&utm, [500_000.0, 4_200_000.0, 500_000.0, 4_200_000.0]).unwrap();
+        assert!((pt_wgs[0] - pt_wgs[2]).abs() < 1e-12);
+        assert!((pt_wgs[1] - pt_wgs[3]).abs() < 1e-12);
+    }
 }

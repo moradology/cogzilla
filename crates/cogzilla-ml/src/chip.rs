@@ -1416,4 +1416,251 @@ mod tests {
             );
         }
     }
+
+    fn dummy_patch(id: &str) -> ManifestPatch {
+        ManifestPatch {
+            patch_id: id.into(),
+            epsg: 32610,
+            affine: [10.0, 0.0, 500_000.0, 0.0, -10.0, 4_200_000.0],
+            width: 4,
+            height: 4,
+            bbox: [-122.5, 37.7, -122.4, 37.8],
+            scene_ids: vec!["scene-0".into()],
+            timestamp: Some("2024-06-01T00:00:00Z".into()),
+        }
+    }
+
+    fn dummy_modality(name: &str, channels: usize, w: usize, h: usize) -> EvaluatedModality {
+        let pixels = w * h;
+        let data_f32: Vec<f32> = (0..(channels * pixels)).map(|i| i as f32 * 0.5).collect();
+        let mut valid_mask = vec![1u8; pixels];
+        if !valid_mask.is_empty() {
+            valid_mask[0] = 0;
+        }
+        EvaluatedModality {
+            name: name.into(),
+            channels,
+            width: w,
+            height: h,
+            data_f32,
+            valid_mask,
+            band_names: (1..=channels).map(|c| format!("B{c}")).collect(),
+            nodata: Some(-9999.0),
+        }
+    }
+
+    #[test]
+    fn select_and_order_patches_shuffle_determinism_and_ddp_sharding() {
+        let patches: Vec<ManifestPatch> = (0..12).map(|i| dummy_patch(&format!("p_{i:02}"))).collect();
+
+        // Unshuffled preserves order.
+        let unshuffled = select_and_order_patches(&patches, 42, false, None).unwrap();
+        assert_eq!(unshuffled, patches);
+
+        // Shuffled is deterministic for same seed and differs from unshuffled.
+        let shuf_a = select_and_order_patches(&patches, 42, true, None).unwrap();
+        let shuf_b = select_and_order_patches(&patches, 42, true, None).unwrap();
+        assert_eq!(shuf_a, shuf_b);
+        assert_ne!(shuf_a, patches);
+
+        // DDP shards 0/3, 1/3, 2/3 partition all 12 patches disjointly.
+        let mut seen = HashSet::new();
+        for rank in 0..3 {
+            let shard =
+                select_and_order_patches(&patches, 42, true, Some(&format!("{rank}/3"))).unwrap();
+            assert_eq!(shard.len(), 4);
+            for p in shard {
+                assert!(seen.insert(p.patch_id));
+            }
+        }
+        assert_eq!(seen.len(), 12);
+
+        // Invalid shard spec returns InvalidArgument.
+        assert!(select_and_order_patches(&patches, 42, false, Some("3/3")).is_err());
+    }
+
+    #[test]
+    fn encode_modality_and_label_safetensors_roundtrip_all_variants() {
+        use crate::tensor::decode_safetensors;
+
+        let patch = dummy_patch("patch_000001");
+        let modality = dummy_modality("rgb", 2, 4, 4);
+
+        let st_bytes = encode_modality_safetensors(&patch, &modality).unwrap();
+        let hdr_len = u64::from_le_bytes(st_bytes[0..8].try_into().unwrap()) as usize;
+        assert_eq!((8 + hdr_len) % 64, 0);
+
+        let decoded = decode_safetensors(&st_bytes).unwrap();
+        assert_eq!(decoded.metadata["crs"], "EPSG:32610");
+        assert_eq!(decoded.metadata["nodata"], "-9999");
+        assert_eq!(decoded.tensors["data"].0, SafeTensorDtype::F32);
+        assert_eq!(decoded.tensors["data"].1, vec![2, 4, 4]);
+        assert_eq!(decoded.tensors["valid_mask"].0, SafeTensorDtype::U8);
+        assert_eq!(decoded.tensors["valid_mask"].1, vec![4, 4]);
+        assert_eq!(decoded.tensors["valid_mask"].2, modality.valid_mask.as_slice());
+
+        // I32, U32, and FractionalF32 label variants.
+        let lbl_i32 = BurnedLabels::I32 {
+            data: vec![0, 1, 2, 3],
+            width: 2,
+            height: 2,
+        };
+        let enc_i32 = encode_label_safetensors(&patch, &lbl_i32).unwrap();
+        let dec_i32 = decode_safetensors(&enc_i32).unwrap();
+        assert_eq!(dec_i32.tensors["label"].0, SafeTensorDtype::I32);
+        assert_eq!(dec_i32.tensors["label"].1, vec![2, 2]);
+
+        let lbl_u32 = BurnedLabels::U32 {
+            data: vec![10, 20, 30, 40],
+            width: 2,
+            height: 2,
+        };
+        let enc_u32 = encode_label_safetensors(&patch, &lbl_u32).unwrap();
+        let dec_u32 = decode_safetensors(&enc_u32).unwrap();
+        assert_eq!(dec_u32.tensors["label"].0, SafeTensorDtype::U32);
+        assert_eq!(dec_u32.tensors["label"].1, vec![2, 2]);
+
+        let lbl_frac = BurnedLabels::FractionalF32 {
+            data: vec![0.25; 3 * 2 * 2],
+            classes: 3,
+            width: 2,
+            height: 2,
+        };
+        let enc_frac = encode_label_safetensors(&patch, &lbl_frac).unwrap();
+        let dec_frac = decode_safetensors(&enc_frac).unwrap();
+        assert_eq!(dec_frac.tensors["label"].0, SafeTensorDtype::F32);
+        assert_eq!(dec_frac.tensors["label"].1, vec![3, 2, 2]);
+    }
+
+    #[test]
+    fn write_patch_to_tar_and_sidecar_json_roundtrip_and_safety() {
+        let ep = EvaluatedPatch {
+            patch: dummy_patch("patch_000007"),
+            modalities: vec![dummy_modality("image", 2, 4, 4), dummy_modality("dem", 1, 4, 4)],
+            label: Some(BurnedLabels::I32 {
+                data: vec![1; 16],
+                width: 4,
+                height: 4,
+            }),
+        };
+
+        let mut tar_buf = Vec::new();
+        {
+            let mut tw = TarWriter::new(&mut tar_buf);
+            write_patch_to_tar(&mut tw, &ep).unwrap();
+            tw.finish().unwrap();
+        }
+        let entries = parse_tar_entries(&tar_buf).unwrap();
+        let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "patch_000007.image.safetensors",
+                "patch_000007.dem.safetensors",
+                "patch_000007.mask.safetensors",
+                "patch_000007.json",
+            ]
+        );
+        let sidecar: serde_json::Value = serde_json::from_slice(&entries[3].1).unwrap();
+        assert_eq!(sidecar["patch_id"], "patch_000007");
+        assert_eq!(sidecar["epsg"], 32610);
+        assert_eq!(sidecar["has_label"], true);
+        assert_eq!(sidecar["modalities"].as_array().unwrap().len(), 2);
+
+        // Traversal modality name must be rejected.
+        let mut bad_ep = ep;
+        bad_ep.modalities[0].name = "../evil".into();
+        let mut sink = Vec::new();
+        let mut tw = TarWriter::new(&mut sink);
+        assert!(write_patch_to_tar(&mut tw, &bad_ep).is_err());
+    }
+
+    #[tokio::test]
+    async fn encode_modality_and_label_geotiff_produce_valid_readable_cogs() {
+        use cogzilla_tiler::MemoryByteStore;
+
+        let patch = dummy_patch("patch_tif");
+        let modality = dummy_modality("image", 2, 4, 4);
+        let mod_tif = encode_modality_geotiff(&patch, &modality).unwrap();
+
+        let store = MemoryByteStore::new();
+        store.insert("mem://mod.tif", mod_tif.to_vec());
+        let ctx = Arc::new(TilerContext::new(store.clone(), 4 * 1024 * 1024));
+        let reader = CogReader::open(ctx.clone(), "mem://mod.tif").await.unwrap();
+        let full = reader.cog.index.full_res();
+        assert_eq!((full.width, full.height), (4, 4));
+        assert_eq!(reader.cog.index.geo_keys.projected_cs_type, Some(32610));
+
+        // Verify all three BurnedLabels variants encode as valid readable GeoTIFFs.
+        let labels = [
+            (
+                "mem://lbl_i32.tif",
+                BurnedLabels::I32 {
+                    data: vec![0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3],
+                    width: 4,
+                    height: 4,
+                },
+                1u16,
+            ),
+            (
+                "mem://lbl_u32.tif",
+                BurnedLabels::U32 {
+                    data: vec![10; 16],
+                    width: 4,
+                    height: 4,
+                },
+                1u16,
+            ),
+            (
+                "mem://lbl_frac.tif",
+                BurnedLabels::FractionalF32 {
+                    data: vec![0.5; 3 * 16],
+                    classes: 3,
+                    width: 4,
+                    height: 4,
+                },
+                3u16,
+            ),
+        ];
+        for (uri, lbl, expected_bands) in labels {
+            let tif = encode_label_geotiff(&patch, &lbl).unwrap();
+            store.insert(uri, tif.to_vec());
+            let r = CogReader::open(ctx.clone(), uri).await.unwrap();
+            let f = r.cog.index.full_res();
+            assert_eq!((f.width, f.height, f.samples_per_pixel), (4, 4, expected_bands));
+        }
+    }
+
+    #[test]
+    fn resume_fingerprint_is_canonical_and_detects_mutations() {
+        let patches = vec![dummy_patch("p0"), dummy_patch("p1")];
+        let cfg = ChipConfig::default();
+        let fp_base = build_resume_fingerprint(&patches, &cfg).unwrap();
+        assert_eq!(fp_base, build_resume_fingerprint(&patches, &cfg).unwrap());
+
+        // Canonical JSON hashing is invariant to object key insertion order.
+        let v1 = json!({"b": 2, "a": [true, null, "hi"]});
+        let v2 = json!({"a": [true, null, "hi"], "b": 2});
+        let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+        let mut h2 = 0xcbf2_9ce4_8422_2325u64;
+        hash_canonical_json_value(&v1, &mut h1);
+        hash_canonical_json_value(&v2, &mut h2);
+        assert_eq!(h1, h2);
+
+        // Mutating format, shard_size, min_valid, seed, shuffle, shard, or manifest changes fingerprint.
+        let mut cfg_fmt = cfg.clone();
+        cfg_fmt.format = ChipFormat::SafeTensorsDir;
+        assert_ne!(build_resume_fingerprint(&patches, &cfg_fmt).unwrap(), fp_base);
+
+        let mut cfg_seed = cfg.clone();
+        cfg_seed.seed = 999;
+        assert_ne!(build_resume_fingerprint(&patches, &cfg_seed).unwrap(), fp_base);
+
+        let mut cfg_shard = cfg.clone();
+        cfg_shard.shard = Some("0/2".into());
+        assert_ne!(build_resume_fingerprint(&patches, &cfg_shard).unwrap(), fp_base);
+
+        let fp_shorter = build_resume_fingerprint(&patches[..1], &cfg).unwrap();
+        assert_ne!(fp_shorter.manifest_hash, fp_base.manifest_hash);
+    }
 }

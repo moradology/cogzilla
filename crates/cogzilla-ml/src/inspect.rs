@@ -460,4 +460,140 @@ mod tests {
             "expected JSON error from inspect_stac_item, got: {err:?}"
         );
     }
+
+    #[test]
+    fn is_zarr_uri_detects_all_zarr_conventions() {
+        for z in [
+            "s3://bucket/cube.zarr",
+            "s3://bucket/cube.zarr/",
+            "mem://cube/zarr.json",
+            "mem://cube/.zmetadata",
+            "mem://cube/.zgroup",
+            "mem://cube/.zarray",
+            "s3://bucket/cube.zarr/temperature",
+        ] {
+            assert!(is_zarr_uri(z), "expected zarr URI: {z}");
+        }
+        for non_z in [
+            "scene.tif",
+            "catalog.parquet",
+            "item.json",
+            "s3://bucket/notzarr/file.tif",
+        ] {
+            assert!(!is_zarr_uri(non_z), "unexpected zarr URI: {non_z}");
+        }
+    }
+
+    #[tokio::test]
+    async fn inspect_temp_geotiff_on_disk_reports_exact_metadata_and_cleans_up() {
+        use cogzilla_tiler::CogStore;
+        use cogzilla_tiler::geotiff::{
+            BigTiffMode, GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
+            GeoTiffWriteOptions, write_geotiff_tiled_with_options,
+        };
+
+        struct TempFileGuard(std::path::PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "cogzilla_ml_inspect_fixture_{}.tif",
+            std::process::id()
+        ));
+        let guard = TempFileGuard(path.clone());
+
+        // 2-band 16x16 tiled GeoTIFF in EPSG:32610 @ 10m with explicit nodata=-9999.0
+        let spec = GeoTiffSpec {
+            width: 16,
+            height: 16,
+            bands: 2,
+            sample: GeoTiffSample::F32,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Planar,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[0],
+            nodata: Some("-9999"),
+            bbox: [500_000.0, 4_199_840.0, 500_160.0, 4_200_000.0],
+            epsg: 32610,
+        };
+        let opts = GeoTiffWriteOptions {
+            compression: cogzilla_tiler::Compression::Deflate,
+            predictor: None,
+            tile_size: Some(16),
+            overviews: false,
+            zstd_level: 3,
+            bigtiff: BigTiffMode::Auto,
+        };
+        let tif_bytes = write_geotiff_tiled_with_options(&spec, opts, |_tx, _ty, band, dst| {
+            let val = if band == 0 { 12.5f32 } else { 42.0f32 }.to_le_bytes();
+            for chunk in dst.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&val);
+            }
+        });
+        std::fs::write(&guard.0, &tif_bytes).unwrap();
+
+        let uri = guard.0.to_string_lossy().to_string();
+        let store = CogStore::new(4 * 1024 * 1024);
+        let val = inspect_uri_with_store(store, &uri, &InspectOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(val["kind"], "cog");
+        assert_eq!(val["crs"]["epsg"], 32610);
+        assert_eq!(val["crs"]["code"], "EPSG:32610");
+        assert_eq!(val["width"], 16);
+        assert_eq!(val["height"], 16);
+        assert_eq!(val["bands"], 2);
+        assert_eq!(val["dtype"], "float32");
+        assert_eq!(val["nodata"], -9999.0);
+        assert_eq!(val["resolution"], json!([10.0, 10.0]));
+        assert_eq!(val["is_cog_tiled"], true);
+        assert_eq!(val["overview_count"], 0);
+
+        let human = format_inspect_human(&val);
+        assert!(human.contains("Kind:    cog"), "got:\n{human}");
+        assert!(human.contains("CRS:     EPSG:32610"), "got:\n{human}");
+        assert!(human.contains("Shape:   2 x 16 x 16 (float32)"), "got:\n{human}");
+    }
+
+    #[tokio::test]
+    async fn inspect_valid_and_non_stac_json_and_human_formatting() {
+        let store = MemoryByteStore::new();
+        let stac_item = json!({
+            "type": "Feature",
+            "stac_version": "1.0.0",
+            "id": "S2A_TILE_01",
+            "collection": "sentinel-2-l2a",
+            "bbox": [-122.5, 37.7, -122.4, 37.8],
+            "properties": { "datetime": "2024-06-01T18:00:00Z" },
+            "assets": {
+                "B04": { "href": "s3://bucket/B04.tif" },
+                "B08": { "href": "s3://bucket/B08.tif" }
+            }
+        });
+        store.insert("mem://item.json", serde_json::to_vec(&stac_item).unwrap());
+        let val = inspect_uri_with_store(store.clone(), "mem://item.json", &InspectOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(val["kind"], "stac_item");
+        assert_eq!(val["id"], "S2A_TILE_01");
+        assert_eq!(val["collection"], "sentinel-2-l2a");
+        assert_eq!(val["datetime"], "2024-06-01T18:00:00Z");
+        let keys = val["asset_keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 2);
+
+        let human = format_inspect_human(&val);
+        assert!(human.contains("Kind:    stac_item"));
+        assert!(human.contains("S2A_TILE_01"));
+
+        // Valid JSON that is not a STAC Item must return InvalidArgument.
+        store.insert("mem://plain.json", br#"{"hello":"world"}"#.to_vec());
+        let err = inspect_uri_with_store(store, "mem://plain.json", &InspectOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MlError::InvalidArgument(_)), "got: {err:?}");
+    }
 }
