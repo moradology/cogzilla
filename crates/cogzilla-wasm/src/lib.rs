@@ -27,19 +27,127 @@ pub use store::{StoreTelemetrySnapshot, WasmByteStore};
 #[cfg(target_arch = "wasm32")]
 mod browser_bindings {
     use std::cell::RefCell;
+    use std::future::Future;
+    use std::pin::Pin;
     use std::rc::Rc;
+    use std::task::{Context, Poll, Waker};
 
     use bytes::Bytes;
+    use futures_util::future::{Either, select};
+    use futures_util::pin_mut;
+    use rustc_hash::FxHashMap;
     use wasm_bindgen::prelude::*;
 
     use crate::{RenderOptions, WasmEngine, WasmError, ZarrRenderOptions};
 
+    struct CancelSlot {
+        cancelled: bool,
+        waker: Option<Waker>,
+    }
+
+    type CancelSlotRc = Rc<RefCell<CancelSlot>>;
+
+    struct CancelFuture {
+        slot: CancelSlotRc,
+    }
+
+    impl Future for CancelFuture {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            let mut st = self.slot.borrow_mut();
+            if st.cancelled {
+                Poll::Ready(())
+            } else {
+                st.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    struct CancelGuard {
+        request_id: u32,
+    }
+
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            ACTIVE_RENDERS.with(|cell| {
+                cell.borrow_mut().remove(&self.request_id);
+            });
+        }
+    }
+
     thread_local! {
         static ENGINE: RefCell<Rc<WasmEngine>> = RefCell::new(Rc::new(WasmEngine::default()));
+        static ACTIVE_RENDERS: RefCell<FxHashMap<u32, CancelSlotRc>> =
+            RefCell::new(FxHashMap::default());
     }
 
     fn engine() -> Rc<WasmEngine> {
         ENGINE.with(|cell| Rc::clone(&cell.borrow()))
+    }
+
+    fn to_abort_error() -> JsValue {
+        let js_err = js_sys::Error::new("Render aborted");
+        let _ = js_sys::Reflect::set(
+            js_err.as_ref(),
+            &JsValue::from_str("name"),
+            &JsValue::from_str("AbortError"),
+        );
+        let _ = js_sys::Reflect::set(
+            js_err.as_ref(),
+            &JsValue::from_str("code"),
+            &JsValue::from_str("ABORTED"),
+        );
+        js_err.into()
+    }
+
+    async fn run_cancelable<F>(request_id: u32, fut: F) -> Result<js_sys::Uint8Array, JsValue>
+    where
+        F: Future<Output = Result<Bytes, WasmError>>,
+    {
+        let slot: CancelSlotRc = Rc::new(RefCell::new(CancelSlot {
+            cancelled: false,
+            waker: None,
+        }));
+        ACTIVE_RENDERS.with(|cell| {
+            cell.borrow_mut().insert(request_id, Rc::clone(&slot));
+        });
+        let _guard = CancelGuard { request_id };
+        let cancel_fut = CancelFuture { slot };
+        pin_mut!(fut);
+        pin_mut!(cancel_fut);
+        match select(fut, cancel_fut).await {
+            Either::Left((res, _)) => {
+                let bytes = res.map_err(to_js_error)?;
+                Ok(js_sys::Uint8Array::from(bytes.as_ref()))
+            }
+            Either::Right(((), _dropped_render_fut)) => Err(to_abort_error()),
+        }
+    }
+
+    /// Cancel an in-flight cancelable tile render (`render_tile_with_handle_cancelable` /
+    /// `render_zarr_tile_with_handle_cancelable`) by `request_id` (`#1385`, `#1393`).
+    ///
+    /// Immediately drops the Rust render future at its next await point, pruning queued
+    /// coalescer ranges, decrementing shared `SpanFlight` refcounts (aborting the HTTP fetch
+    /// when the last consumer cancels), and skipping decode/encode CPU work for obsolete tiles.
+    #[wasm_bindgen]
+    pub fn cancel_render(request_id: u32) -> bool {
+        let slot = ACTIVE_RENDERS.with(|cell| cell.borrow().get(&request_id).cloned());
+        if let Some(slot) = slot {
+            let waker = {
+                let mut st = slot.borrow_mut();
+                st.cancelled = true;
+                st.waker.take()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn to_js_error(err: WasmError) -> JsValue {
@@ -242,6 +350,24 @@ mod browser_bindings {
         Ok(js_sys::Uint8Array::from(bytes.as_ref()))
     }
 
+    /// Cancelable variant of [`render_tile_with_handle`] keyed by `request_id` (`#1385`, `#1393`).
+    #[wasm_bindgen]
+    pub async fn render_tile_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let eng = engine();
+        run_cancelable(
+            request_id,
+            async move { eng.render_tile_with_handle(&url, z, x, y, handle).await },
+        )
+        .await
+    }
+
     /// Render a 256×256 uncompressed RGBA8 tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL upload.
     #[wasm_bindgen]
     pub async fn render_tile_rgba(
@@ -316,6 +442,23 @@ mod browser_bindings {
             .await
             .map_err(to_js_error)?;
         Ok(js_sys::Uint8Array::from(bytes.as_ref()))
+    }
+
+    /// Cancelable variant of [`render_zarr_tile_with_handle`] keyed by `request_id` (`#1385`, `#1393`).
+    #[wasm_bindgen]
+    pub async fn render_zarr_tile_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let eng = engine();
+        run_cancelable(request_id, async move {
+            eng.render_zarr_tile_with_handle(&url, z, x, y, handle).await
+        })
+        .await
     }
 
     /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL upload.
@@ -400,11 +543,12 @@ mod browser_bindings {
 
 #[cfg(target_arch = "wasm32")]
 pub use browser_bindings::{
-    WasmCacheStatsJs, cache_stats, clear_caches, compile_render_options, compile_zarr_options,
-    drop_render_options, drop_zarr_options, open_cog, open_zarr, register_local_cog,
-    register_local_file, render_tile,
-    render_tile_rgba, render_tile_rgba_with_handle, render_tile_with_handle, render_zarr_tile,
+    WasmCacheStatsJs, cache_stats, cancel_render, clear_caches, compile_render_options,
+    compile_zarr_options, drop_render_options, drop_zarr_options, open_cog, open_zarr,
+    register_local_cog, register_local_file, render_tile, render_tile_rgba,
+    render_tile_rgba_with_handle, render_tile_with_handle, render_tile_with_handle_cancelable,
+    render_zarr_tile,
     render_zarr_tile_rgba, render_zarr_tile_rgba_with_handle, render_zarr_tile_with_handle,
-    set_compressed_range_cache_bytes, set_range_coalescer_config, set_range_coalescer_streaming,
-    set_zarr_latest_ttl_ms,
+    render_zarr_tile_with_handle_cancelable, set_compressed_range_cache_bytes,
+    set_range_coalescer_config, set_range_coalescer_streaming, set_zarr_latest_ttl_ms,
 };

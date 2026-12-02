@@ -743,7 +743,7 @@ pub(crate) mod wasm_impl {
                 let range_cache_c = Rc::clone(&self.range_cache);
                 let span_start = span.start;
                 let span_len = span.end.saturating_sub(span.start);
-                let use_streaming = cfg.streaming && span_waiters.len() >= 2;
+                let use_streaming = cfg.streaming;
 
                 let (ac, sig) = match create_abort_controller() {
                     Some((a, s)) => (Some(a), Some(s)),

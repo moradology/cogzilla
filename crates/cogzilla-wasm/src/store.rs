@@ -339,25 +339,16 @@ mod imp {
                 if store.coalescer.config().enabled {
                     let coalescer = store.coalescer.clone();
                     let telemetry = Rc::clone(&store.telemetry);
-                    store
-                        .singleflight(
-                            |f| &mut f.ranges,
-                            key,
-                            "range",
-                            |_| 0,
-                            move || async move {
-                                coalescer
-                                    .fetch_range(
-                                        inner,
-                                        uri_owned,
-                                        offset,
-                                        len,
-                                        validator_owned,
-                                        move |n| {
-                                            telemetry.borrow_mut().remote_bytes_fetched += n;
-                                        },
-                                    )
-                                    .await
+                    telemetry.borrow_mut().cache_misses += 1;
+                    coalescer
+                        .fetch_range(
+                            inner,
+                            uri_owned,
+                            offset,
+                            len,
+                            validator_owned,
+                            move |n| {
+                                telemetry.borrow_mut().remote_bytes_fetched += n;
                             },
                         )
                         .await
