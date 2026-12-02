@@ -578,9 +578,9 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
     }
 
-    /// Run a potentially heavy synchronous CPU tile render (e.g. `expr_vm`, speckle, or custom
-    /// algorithm) unconditionally off Tokio async workers on native multi-threaded runtimes,
-    /// gated by `cpu_render_semaphore`.
+    /// Run a potentially heavy synchronous CPU tile render (such as `expr_vm` tile evaluation)
+    /// unconditionally off Tokio async workers on native multi-threaded runtimes, gated by
+    /// `cpu_render_semaphore`.
     #[inline]
     pub async fn run_heavy_cpu_render<R>(&self, f: impl FnOnce() -> R) -> R {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -850,10 +850,10 @@ mod runtime_tests {
 
         // `run_heavy_cpu_render` unconditionally acquires a permit from `cpu_render_semaphore`
         // so heavy `256x256` renders (such as `expr_vm`) cannot bypass gating or starve Tokio workers.
-        let saw_zero_available = ctx_b
+        let available_during_heavy = ctx_b
             .run_heavy_cpu_render(|| ctx_b.cpu_render_semaphore().available_permits())
             .await;
-        assert_eq!(saw_zero_available, 2);
+        assert_eq!(available_during_heavy, 2);
         assert_eq!(ctx_b.cpu_render_semaphore().available_permits(), 3);
 
         // PMTiles state is also independent per TilerContext.
