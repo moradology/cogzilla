@@ -10,8 +10,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use cogzilla_ml::chip::{
-    ChipConfig, ChipFormat, RESUME_FINGERPRINT_FILE, evaluate_patch, parse_speckle_algo,
-    run_chip_with_store, run_pipe_with_store,
+    ChipConfig, ChipFormat, INCOMPLETE_SHARD_SUFFIX, RESUME_FINGERPRINT_FILE, evaluate_patch,
+    parse_speckle_algo, run_chip_with_store, run_pipe_with_store,
 };
 use cogzilla_ml::inspect::{InspectOptions, inspect_uri_with_store};
 use cogzilla_ml::manifest::{ManifestPatch, load_manifest};
@@ -464,6 +464,7 @@ async fn end_to_end_sample_chip_pipe_stats_stitch_and_resume() {
         data: (0..256)
             .map(|i| if (i % 16) >= 4 && (i % 16) < 12 && (i / 16) >= 4 && (i / 16) < 12 { 1.0 } else { 0.0 })
             .collect(),
+        exact_i64: None,
         valid_mask: None,
     }];
 
@@ -1030,4 +1031,247 @@ async fn geotiff_dir_writes_all_modalities_and_labels_and_rejects_traversal_patc
     );
 
     let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test]
+async fn tar_resume_retries_failed_patch_in_partial_shard_and_distinguishes_min_valid_skips() {
+    let bounds = [-10.0, 40.0, -9.0, 41.0];
+    let store = MemoryByteStore::new();
+    store.insert("mem://s2/a.tif", build_const_geo_cog(bounds, 16, 16, 1.0));
+    store.insert("mem://s2/b.tif", build_const_geo_cog(bounds, 16, 16, 2.0));
+
+    let item_a = serde_json::json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": "item-a",
+        "bbox": bounds,
+        "properties": { "datetime": "2025-05-10T00:00:00Z" },
+        "assets": {
+            "B04": { "href": "mem://s2/a.tif", "type": "image/tiff; application=geotiff" }
+        }
+    });
+    let item_b = serde_json::json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": "item-b",
+        "bbox": bounds,
+        "properties": { "datetime": "2025-05-11T00:00:00Z" },
+        "assets": {
+            "B04": { "href": "mem://s2/b.tif", "type": "image/tiff; application=geotiff" }
+        }
+    });
+    // Initially only item-a is available; item-b is transiently unavailable.
+    store.insert("mem://s2/item_a.json", item_a.to_string().into_bytes());
+
+    let patches = vec![
+        ManifestPatch {
+            patch_id: "patch_a".into(),
+            epsg: 4326,
+            affine: [1.0 / 8.0, 0.0, -10.0, 0.0, -1.0 / 8.0, 41.0],
+            width: 8,
+            height: 8,
+            bbox: bounds,
+            scene_ids: vec!["mem://s2/item_a.json".into()],
+            timestamp: None,
+        },
+        ManifestPatch {
+            patch_id: "patch_b".into(),
+            epsg: 4326,
+            affine: [1.0 / 8.0, 0.0, -10.0, 0.0, -1.0 / 8.0, 41.0],
+            width: 8,
+            height: 8,
+            bbox: bounds,
+            scene_ids: vec!["mem://s2/item_b.json".into()],
+            timestamp: None,
+        },
+    ];
+
+    let stac_recipe = DatasetRecipe {
+        version: Some(1),
+        modalities: vec![ModalitySpec {
+            name: "image".into(),
+            kind: ModalityKind::Stac,
+            uri: String::new(),
+            bands: vec![],
+            assets: vec!["B04".into()],
+            variable: None,
+            expression: None,
+            sar_filter: None,
+            resample: "nearest".into(),
+            nodata: None,
+            unscale: false,
+        }],
+        labels: None,
+    };
+
+    let work = temp_dir("tar_resume_partial_shard");
+    let shard_path = work.join("shard-00000.tar");
+    let incomplete_path = work.join(format!("shard-00000.tar{INCOMPLETE_SHARD_SUFFIX}"));
+
+    // Run 1: item-a succeeds, item-b fails transiently under --continue-on-error.
+    let cfg_run1 = ChipConfig {
+        recipe: stac_recipe.clone(),
+        format: ChipFormat::WebDatasetTar,
+        out_dir: work.clone(),
+        shard_size: 2,
+        min_valid: 0.0,
+        resume: false,
+        continue_on_error: true,
+        concurrency: 2,
+        ..Default::default()
+    };
+    let s1 = run_chip_with_store(store.clone(), &patches, &cfg_run1)
+        .await
+        .unwrap();
+    assert_eq!(s1.patches_processed, 2);
+    assert_eq!(s1.patches_emitted, 1);
+    assert_eq!(s1.patches_failed, 1);
+    assert_eq!(s1.patches_skipped_valid, 0);
+    assert_eq!(s1.shards_written, 1);
+    assert!(shard_path.exists(), "partial tar shard should exist");
+    assert!(
+        incomplete_path.exists(),
+        "partial tar shard must be marked incomplete for --resume"
+    );
+    let entries1 = parse_tar_entries(&std::fs::read(&shard_path).unwrap()).unwrap();
+    let names1: Vec<&str> = entries1.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(names1.contains(&"patch_a.image.safetensors"));
+    assert!(names1.contains(&"patch_a.json"));
+    assert!(!names1.contains(&"patch_b.json"));
+
+    // Restore item-b at the same URI and re-run with --resume.
+    store.insert("mem://s2/item_b.json", item_b.to_string().into_bytes());
+    let cfg_resume = ChipConfig {
+        resume: true,
+        ..cfg_run1.clone()
+    };
+    let s2 = run_chip_with_store(store.clone(), &patches, &cfg_resume)
+        .await
+        .unwrap();
+    assert_eq!(s2.patches_skipped_resume, 1);
+    assert_eq!(s2.patches_processed, 1);
+    assert_eq!(s2.patches_emitted, 1);
+    assert_eq!(s2.patches_failed, 0);
+    assert_eq!(s2.shards_written, 1);
+    assert!(
+        !incomplete_path.exists(),
+        "incomplete marker must be removed once shard completes"
+    );
+
+    // Completed archive must contain each successful record exactly once.
+    let entries2 = parse_tar_entries(&std::fs::read(&shard_path).unwrap()).unwrap();
+    let names2: Vec<&str> = entries2.iter().map(|(n, _)| n.as_str()).collect();
+    let unique_names2: HashSet<&str> = names2.iter().copied().collect();
+    assert_eq!(
+        names2.len(),
+        unique_names2.len(),
+        "duplicate entries in tar: {names2:?}"
+    );
+    assert_eq!(
+        names2.len(),
+        4,
+        "expected 2 patches * 2 entries, got: {names2:?}"
+    );
+    assert!(unique_names2.contains("patch_a.image.safetensors"));
+    assert!(unique_names2.contains("patch_a.json"));
+    assert!(unique_names2.contains("patch_b.image.safetensors"));
+    assert!(unique_names2.contains("patch_b.json"));
+
+    // Subsequent --resume must skip both patches cleanly with no writes.
+    let s3 = run_chip_with_store(store.clone(), &patches, &cfg_resume)
+        .await
+        .unwrap();
+    assert_eq!(s3.patches_skipped_resume, 2);
+    assert_eq!(s3.patches_processed, 0);
+    assert_eq!(s3.patches_emitted, 0);
+    assert_eq!(s3.patches_failed, 0);
+    assert_eq!(s3.shards_written, 0);
+
+    // Control: intentional min_valid skip (no failures) must mark shard complete and NOT retry on --resume.
+    store.insert(
+        "mem://s2/nan.tif",
+        build_const_geo_cog(bounds, 16, 16, f32::NAN),
+    );
+    let item_nan = serde_json::json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": "item-nan",
+        "bbox": bounds,
+        "properties": { "datetime": "2025-05-12T00:00:00Z" },
+        "assets": {
+            "B04": { "href": "mem://s2/nan.tif", "type": "image/tiff; application=geotiff" }
+        }
+    });
+    store.insert("mem://s2/item_nan.json", item_nan.to_string().into_bytes());
+
+    let work_mv = temp_dir("tar_resume_min_valid_control");
+    let shard_mv = work_mv.join("shard-00000.tar");
+    let incomplete_mv = work_mv.join(format!("shard-00000.tar{INCOMPLETE_SHARD_SUFFIX}"));
+    let mv_patches = vec![
+        ManifestPatch {
+            patch_id: "valid_patch".into(),
+            epsg: 4326,
+            affine: [1.0 / 8.0, 0.0, -10.0, 0.0, -1.0 / 8.0, 41.0],
+            width: 8,
+            height: 8,
+            bbox: bounds,
+            scene_ids: vec!["mem://s2/item_a.json".into()],
+            timestamp: None,
+        },
+        // All-NaN raster -> 0% valid pixels -> intentionally skipped by min_valid.
+        ManifestPatch {
+            patch_id: "empty_patch".into(),
+            epsg: 4326,
+            affine: [1.0 / 8.0, 0.0, -10.0, 0.0, -1.0 / 8.0, 41.0],
+            width: 8,
+            height: 8,
+            bbox: bounds,
+            scene_ids: vec!["mem://s2/item_nan.json".into()],
+            timestamp: None,
+        },
+    ];
+    let cfg_mv = ChipConfig {
+        recipe: stac_recipe,
+        format: ChipFormat::WebDatasetTar,
+        out_dir: work_mv.clone(),
+        shard_size: 2,
+        min_valid: 0.5,
+        resume: false,
+        continue_on_error: true,
+        concurrency: 2,
+        ..Default::default()
+    };
+    let mv1 = run_chip_with_store(store.clone(), &mv_patches, &cfg_mv)
+        .await
+        .unwrap();
+    assert_eq!(mv1.patches_processed, 2);
+    assert_eq!(mv1.patches_emitted, 1);
+    assert_eq!(mv1.patches_skipped_valid, 1);
+    assert_eq!(mv1.patches_failed, 0);
+    assert_eq!(mv1.shards_written, 1);
+    assert!(shard_mv.exists());
+    assert!(
+        !incomplete_mv.exists(),
+        "intentional min_valid skip must not mark shard incomplete"
+    );
+
+    let mv2 = run_chip_with_store(
+        store,
+        &mv_patches,
+        &ChipConfig {
+            resume: true,
+            ..cfg_mv
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(mv2.patches_skipped_resume, 2);
+    assert_eq!(mv2.patches_processed, 0);
+    assert_eq!(mv2.patches_emitted, 0);
+    assert_eq!(mv2.patches_skipped_valid, 0);
+    assert_eq!(mv2.patches_failed, 0);
+    assert_eq!(mv2.shards_written, 0);
+
+    let _ = std::fs::remove_dir_all(&work);
+    let _ = std::fs::remove_dir_all(&work_mv);
 }

@@ -78,6 +78,14 @@ impl Default for StitchConfig {
     }
 }
 
+/// Maximum allowed subpixel origin residual (in pixels) between stitch patches.
+/// Matches `cogzilla_raster::DEFAULT_SUBPIXEL_TOLERANCE`.
+const GRID_SUBPIXEL_TOLERANCE: f64 = 1e-6;
+
+/// Largest integer magnitude (`2^53`) representable without rounding in `f64`
+/// (used by `ContourGrid` / `polygonize_grid`).
+const MAX_EXACT_F64_INT: i64 = 1i64 << 53;
+
 /// In-memory prediction patch with georeferencing metadata.
 #[derive(Debug, Clone)]
 pub struct StitchPatch {
@@ -89,6 +97,10 @@ pub struct StitchPatch {
     pub channels: usize,
     /// Planar `(C, H, W)` `f32` values.
     pub data: Vec<f32>,
+    /// Optional planar `(C, H, W)` exact `i64` values preserved when decoded from integer
+    /// SafeTensors dtypes so `center-crop` vectorization avoids `f32` rounding of large
+    /// discrete class IDs.
+    pub exact_i64: Option<Vec<i64>>,
     /// Optional `(H, W)` validity mask (`0` = nodata, non-zero = valid).
     pub valid_mask: Option<Vec<u8>>,
 }
@@ -281,6 +293,7 @@ fn decode_patch_safetensors(
     };
 
     let data = decode_bytes_to_f32(*dtype, bytes)?;
+    let exact_i64 = decode_bytes_to_i64(*dtype, bytes, patch_id)?;
     let valid_mask = if let Some((mdtype, mshape, mb)) = dec.tensors.get("valid_mask") {
         if !matches!(mdtype, SafeTensorDtype::U8 | SafeTensorDtype::Bool) {
             return Err(MlError::InvalidArgument(format!(
@@ -340,6 +353,7 @@ fn decode_patch_safetensors(
         height,
         channels,
         data,
+        exact_i64,
         valid_mask,
     };
     validate_stitch_patch(&patch)?;
@@ -416,6 +430,75 @@ fn decode_bytes_to_f32(dtype: SafeTensorDtype, bytes: &[u8]) -> Result<Vec<f32>,
     Ok(out)
 }
 
+fn decode_bytes_to_i64(
+    dtype: SafeTensorDtype,
+    bytes: &[u8],
+    patch_id: &str,
+) -> Result<Option<Vec<i64>>, MlError> {
+    let w = dtype.byte_width();
+    if w == 0 || !bytes.len().is_multiple_of(w) {
+        return Err(MlError::InvalidArgument(format!(
+            "tensor byte length {} is not a multiple of element width {w} for {dtype:?}",
+            bytes.len()
+        )));
+    }
+    let n = bytes.len() / w;
+    let out = match dtype {
+        SafeTensorDtype::F32 | SafeTensorDtype::F64 | SafeTensorDtype::F16 => return Ok(None),
+        SafeTensorDtype::U8 | SafeTensorDtype::Bool => bytes.iter().map(|&b| i64::from(b)).collect(),
+        SafeTensorDtype::I8 => bytes.iter().map(|&b| i64::from(b as i8)).collect(),
+        SafeTensorDtype::U16 => {
+            let mut v = Vec::with_capacity(n);
+            for c in bytes.chunks_exact(2) {
+                v.push(i64::from(u16::from_le_bytes(c.try_into().unwrap())));
+            }
+            v
+        }
+        SafeTensorDtype::I16 => {
+            let mut v = Vec::with_capacity(n);
+            for c in bytes.chunks_exact(2) {
+                v.push(i64::from(i16::from_le_bytes(c.try_into().unwrap())));
+            }
+            v
+        }
+        SafeTensorDtype::U32 => {
+            let mut v = Vec::with_capacity(n);
+            for c in bytes.chunks_exact(4) {
+                v.push(i64::from(u32::from_le_bytes(c.try_into().unwrap())));
+            }
+            v
+        }
+        SafeTensorDtype::I32 => {
+            let mut v = Vec::with_capacity(n);
+            for c in bytes.chunks_exact(4) {
+                v.push(i64::from(i32::from_le_bytes(c.try_into().unwrap())));
+            }
+            v
+        }
+        SafeTensorDtype::I64 => {
+            let mut v = Vec::with_capacity(n);
+            for c in bytes.chunks_exact(8) {
+                v.push(i64::from_le_bytes(c.try_into().unwrap()));
+            }
+            v
+        }
+        SafeTensorDtype::U64 => {
+            let mut v = Vec::with_capacity(n);
+            for c in bytes.chunks_exact(8) {
+                let raw = u64::from_le_bytes(c.try_into().unwrap());
+                let val = i64::try_from(raw).map_err(|_| {
+                    MlError::InvalidArgument(format!(
+                        "patch {patch_id:?} contains U64 value {raw} exceeding i64::MAX"
+                    ))
+                })?;
+                v.push(val);
+            }
+            v
+        }
+    };
+    Ok(Some(out))
+}
+
 struct MosaicLayout {
     epsg: u16,
     channels: usize,
@@ -485,6 +568,18 @@ fn validate_stitch_patch(p: &StitchPatch) -> Result<(), MlError> {
             p.width
         )));
     }
+    if let Some(ref ints) = p.exact_i64
+        && ints.len() != expected_data
+    {
+        return Err(MlError::InvalidArgument(format!(
+            "patch {:?} exact_i64 length {} does not match channels*height*width ({}*{}*{} = {expected_data})",
+            p.patch_id,
+            ints.len(),
+            p.channels,
+            p.height,
+            p.width
+        )));
+    }
     if let Some(ref mask) = p.valid_mask
         && mask.len() != pixels
     {
@@ -510,6 +605,8 @@ fn compute_mosaic_layout(patches: &[StitchPatch]) -> Result<MosaicLayout, MlErro
     let channels = patches[0].channels;
     let res_x = patches[0].affine[0];
     let res_y = -patches[0].affine[4];
+    let ref_x = patches[0].affine[2];
+    let ref_y = patches[0].affine[5];
 
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
@@ -538,6 +635,20 @@ fn compute_mosaic_layout(patches: &[StitchPatch]) -> Result<MosaicLayout, MlErro
             return Err(MlError::InvalidArgument(format!(
                 "mixed pixel resolution in stitch inputs: patch {:?} has ({p_res_x}, {p_res_y}) vs ({res_x}, {res_y})",
                 p.patch_id
+            )));
+        }
+        let dx_px = (p.affine[2] - ref_x) / res_x;
+        let dy_px = (ref_y - p.affine[5]) / res_y;
+        let dx_residual = (dx_px - dx_px.round()).abs();
+        let dy_residual = (dy_px - dy_px.round()).abs();
+        if !dx_px.is_finite()
+            || !dy_px.is_finite()
+            || dx_residual > GRID_SUBPIXEL_TOLERANCE
+            || dy_residual > GRID_SUBPIXEL_TOLERANCE
+        {
+            return Err(MlError::InvalidArgument(format!(
+                "patch {:?} has subpixel grid offset ({dx_px:.6}, {dy_px:.6}) px relative to reference patch {:?} (residual ({dx_residual:.6}, {dy_residual:.6}) px > tolerance {GRID_SUBPIXEL_TOLERANCE}); all stitch patches must share an aligned pixel grid",
+                p.patch_id, patches[0].patch_id
             )));
         }
         let x0 = p.affine[2];
@@ -723,6 +834,90 @@ fn blend_strip(
     out
 }
 
+#[derive(Clone, Copy)]
+enum SelectedBand0 {
+    Int(i64),
+    Float(f64),
+}
+
+/// Center-crop band 0 directly into `f64` for discrete vector polygonization, preserving exact
+/// integer class IDs from `exact_i64` without passing through lossy `f32`.
+fn blend_center_crop_band0_f64(
+    patches: &[StitchPatch],
+    layout: &MosaicLayout,
+) -> Result<Vec<f64>, MlError> {
+    let out_w = layout.width as usize;
+    let out_h = layout.height as usize;
+    let pixels = out_w * out_h;
+    let mut best_dist = vec![f64::INFINITY; pixels];
+    let mut selected: Vec<Option<(usize, SelectedBand0)>> = vec![None; pixels];
+
+    for (p_idx, patch) in patches.iter().enumerate() {
+        let (ox, oy) = layout.offsets[p_idx];
+        let pw = patch.width as usize;
+        let ph = patch.height as usize;
+        let cx = 0.5 * ((pw as f64) - 1.0);
+        let cy = 0.5 * ((ph as f64) - 1.0);
+
+        for py in 0..ph {
+            let gy = oy + py;
+            if gy >= out_h {
+                continue;
+            }
+            let dy = ((py as f64) - cy).abs();
+            let mask_row = patch
+                .valid_mask
+                .as_deref()
+                .map(|m| &m[py * pw..(py + 1) * pw]);
+
+            for px in 0..pw {
+                let gx = ox + px;
+                if gx >= out_w {
+                    continue;
+                }
+                if let Some(mr) = mask_row
+                    && mr[px] == 0
+                {
+                    continue;
+                }
+                let dist = dy.max(((px as f64) - cx).abs());
+                let dst_pix = gy * out_w + gx;
+                let src_pix = py * pw + px;
+                if let Some(ref ints) = patch.exact_i64 {
+                    if dist < best_dist[dst_pix] {
+                        best_dist[dst_pix] = dist;
+                        selected[dst_pix] = Some((p_idx, SelectedBand0::Int(ints[src_pix])));
+                    }
+                } else {
+                    let val = patch.data[src_pix];
+                    if val.is_finite() && dist < best_dist[dst_pix] {
+                        best_dist[dst_pix] = dist;
+                        selected[dst_pix] = Some((p_idx, SelectedBand0::Float(f64::from(val))));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(pixels);
+    for entry in selected {
+        match entry {
+            None => out.push(f64::NAN),
+            Some((_, SelectedBand0::Float(v))) => out.push(v),
+            Some((p_idx, SelectedBand0::Int(id))) => {
+                if !(-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&id) {
+                    return Err(MlError::InvalidArgument(format!(
+                        "patch {:?} class ID {id} exceeds exact 53-bit integer range (+/-{MAX_EXACT_F64_INT}) supported for vector polygonization",
+                        patches[p_idx].patch_id
+                    )));
+                }
+                out.push(id as f64);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Stitch `patches` in memory into a flat `(C, H, W)` `f32` buffer (useful for unit tests and
 /// vectorization).
 pub fn stitch_to_f32_grid(
@@ -849,16 +1044,20 @@ pub fn stitch_patches(
         StitchOutputFormat::GeoParquet
         | StitchOutputFormat::GeoJsonSeq
         | StitchOutputFormat::GeoJson => {
-            let blended = blend_strip(
-                patches,
-                &layout,
-                0,
-                layout.height as usize,
-                cfg.blend,
-                f32::NAN,
-            );
-            let pixels = (layout.width as usize) * (layout.height as usize);
-            let band0 = &blended[..pixels];
+            let values = if cfg.blend == BlendMode::CenterCrop && cfg.isoband_increment.is_none() {
+                blend_center_crop_band0_f64(patches, &layout)?
+            } else {
+                let blended = blend_strip(
+                    patches,
+                    &layout,
+                    0,
+                    layout.height as usize,
+                    cfg.blend,
+                    f32::NAN,
+                );
+                let pixels = (layout.width as usize) * (layout.height as usize);
+                blended[..pixels].iter().map(|&v| f64::from(v)).collect()
+            };
             let grid = ContourGrid {
                 width: layout.width as usize,
                 height: layout.height as usize,
@@ -866,7 +1065,7 @@ pub fn stitch_patches(
                 origin_y: layout.origin_y - 0.5 * layout.res_y,
                 step_x: layout.res_x,
                 step_y: -layout.res_y,
-                values: band0.iter().map(|&v| f64::from(v)).collect(),
+                values,
             };
 
             let src_crs = CrsModel::from_epsg(layout.epsg)?;
@@ -1129,6 +1328,7 @@ mod tests {
                     height: 32,
                     channels: 1,
                     data,
+                    exact_i64: None,
                     valid_mask: Some(mask),
                 });
             }
@@ -1169,6 +1369,7 @@ mod tests {
                 height: 32,
                 channels: 1,
                 data,
+                exact_i64: None,
                 valid_mask: None,
             });
         }
@@ -1189,6 +1390,7 @@ mod tests {
             height: 4,
             channels: 1,
             data: vec![1.0; 16],
+            exact_i64: None,
             valid_mask: Some(vec![1; 16]),
         };
 
@@ -1217,5 +1419,153 @@ mod tests {
         different_res.patch_id = "res20".into();
         different_res.affine = [20.0, 0.0, 500_040.0, 0.0, -20.0, 4_200_000.0];
         assert!(stitch_to_f32_grid(&[valid, different_res], BlendMode::Hann, f32::NAN).is_err());
+    }
+
+    #[test]
+    fn stitch_rejects_subpixel_grid_offsets_and_accepts_aligned_control() {
+        let base = StitchPatch {
+            patch_id: "p0".into(),
+            epsg: 3857,
+            affine: [1.0, 0.0, 0.0, 0.0, -1.0, 2.0],
+            width: 2,
+            height: 2,
+            channels: 1,
+            data: vec![10.0; 4],
+            exact_i64: None,
+            valid_mask: None,
+        };
+
+        // Aligned control: second patch starts at exact integer pixel offset x = 2.0.
+        let aligned = StitchPatch {
+            patch_id: "p_aligned".into(),
+            epsg: 3857,
+            affine: [1.0, 0.0, 2.0, 0.0, -1.0, 2.0],
+            width: 2,
+            height: 2,
+            channels: 1,
+            data: vec![20.0; 4],
+            exact_i64: None,
+            valid_mask: None,
+        };
+        let (grid, w, h, c, _, _) =
+            stitch_to_f32_grid(&[base.clone(), aligned], BlendMode::CenterCrop, f32::NAN).unwrap();
+        assert_eq!((w, h, c), (4, 2, 1));
+        assert_eq!(grid, vec![10.0, 10.0, 20.0, 20.0, 10.0, 10.0, 20.0, 20.0]);
+
+        // Fractional X offset (2.49 px -> 0.49 px residual) must be rejected naming the patch ID.
+        let shifted_x = StitchPatch {
+            patch_id: "patch_shifted_x".into(),
+            epsg: 3857,
+            affine: [1.0, 0.0, 2.49, 0.0, -1.0, 2.0],
+            width: 2,
+            height: 2,
+            channels: 1,
+            data: vec![20.0; 4],
+            exact_i64: None,
+            valid_mask: None,
+        };
+        let err_x = stitch_to_f32_grid(&[base.clone(), shifted_x], BlendMode::CenterCrop, f32::NAN)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_x.contains("patch_shifted_x"),
+            "expected offending patch ID in error, got: {err_x}"
+        );
+
+        // Fractional Y offset (0.49 px residual) must also be rejected naming the patch ID.
+        let shifted_y = StitchPatch {
+            patch_id: "patch_shifted_y".into(),
+            epsg: 3857,
+            affine: [1.0, 0.0, 0.0, 0.0, -1.0, 2.49],
+            width: 2,
+            height: 2,
+            channels: 1,
+            data: vec![30.0; 4],
+            exact_i64: None,
+            valid_mask: None,
+        };
+        let err_y = stitch_to_f32_grid(&[base, shifted_y], BlendMode::CenterCrop, f32::NAN)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_y.contains("patch_shifted_y"),
+            "expected offending patch ID in error, got: {err_y}"
+        );
+    }
+
+    #[test]
+    fn center_crop_vector_preserves_large_i32_class_ids_across_f32_boundary() {
+        use crate::tensor::{TensorEntry, encode_safetensors, i32_slice_to_le_bytes};
+
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla_ml_test_stitch_large_i32_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let raw_i32 = i32_slice_to_le_bytes(&[16_777_216, 16_777_217, 16_777_216, 16_777_217]);
+        let mut meta = BTreeMap::new();
+        meta.insert("crs".into(), "EPSG:3857".into());
+        meta.insert("affine".into(), "[1.0,0.0,0.0,0.0,-1.0,2.0]".into());
+        let st_bytes = encode_safetensors(
+            &[TensorEntry {
+                name: "pred",
+                dtype: SafeTensorDtype::I32,
+                shape: &[1, 2, 2],
+                data: &raw_i32,
+            }],
+            &meta,
+        )
+        .unwrap();
+        std::fs::write(dir.join("p0.safetensors"), st_bytes).unwrap();
+
+        let patches = load_stitch_patches(&dir, None, None).unwrap();
+        assert_eq!(patches.len(), 1);
+
+        let out_geojson = dir.join("classes.geojson");
+        let summary = stitch_patches(
+            &patches,
+            &StitchConfig {
+                blend: BlendMode::CenterCrop,
+                format: StitchOutputFormat::GeoJson,
+                out: out_geojson.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.features_emitted, 2);
+
+        let fc: Value = serde_json::from_slice(&std::fs::read(&out_geojson).unwrap()).unwrap();
+        let feats = fc["features"].as_array().unwrap();
+        assert_eq!(feats.len(), 2);
+        let mut class_ids: Vec<i64> = feats
+            .iter()
+            .map(|f| f["properties"]["class_id"].as_i64().unwrap())
+            .collect();
+        class_ids.sort();
+        assert_eq!(class_ids, vec![16_777_216, 16_777_217]);
+
+        // Also verify out-of-precision I64 class ID (> 2^53) is rejected rather than silently merged.
+        let mut overflow_patch = patches[0].clone();
+        overflow_patch.patch_id = "p_i64_overflow".into();
+        overflow_patch.exact_i64 = Some(vec![(1i64 << 53) + 1; 4]);
+        let err = stitch_patches(
+            &[overflow_patch],
+            &StitchConfig {
+                blend: BlendMode::CenterCrop,
+                format: StitchOutputFormat::GeoJson,
+                out: dir.join("overflow.geojson"),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("p_i64_overflow"),
+            "expected overflow error naming patch ID, got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
