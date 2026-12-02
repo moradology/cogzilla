@@ -267,7 +267,7 @@ pub(in crate::http) async fn item_route(
         let ctx = Ctx { only: Some(&only), ..*ctx };
         let query = filter_item_search_query(ctx.raw_query, *method == Method::POST, rest, |k| crate::http::query_key(k).into_owned());
         let (own, pairs) = (crate::http::query::parse_searches_request(&query).common, query_pairs(&query));
-        return Done(Box::pin(mosaic_route(&ctx, pg, &MosaicRouteReq { base: &base, rec: &rec, rest, body: body.as_ref() }, own, &pairs)).await);
+        return Done(Box::pin(mosaic_route(&ctx, pg, &MosaicRouteReq { base: &base, source: crate::http::pgstac::MosaicSource::Ephemeral(&rec), rest, body: body.as_ref() }, own, &pairs)).await);
     }
     ItemRoute::Stac(item, extent)
 }

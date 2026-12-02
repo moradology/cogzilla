@@ -1,13 +1,13 @@
 use bytes::Bytes;
-use cogzilla_pgstac::{PgStac, SearchRecord};
-use crate::pgstac_http::item_meta::{applies_algorithm, item_applies_algorithm, item_route_methods};
+use cogzilla_pgstac::PgStac;
+use crate::pgstac_http::item_meta::{applies_algorithm, item_applies_algorithm, item_route_methods, openapi_paths_json};
 use crate::pgstac_http::query_params::{is_known_format, py_whole, query_value};
 use crate::pgstac_http::search_meta::{bbox_polygon, layer_queries};
 use cogzilla_tiler::deps::proj::mercator_to_lonlat_deg;
 use cogzilla_tiler::pgstac_ops::{PartSize, posted_geojson_3857_to_4326};
 use crate::http::Resp;
 use crate::http::parsing::{parse_bbox4, parse_y_scale_ext};
-use crate::http::pgstac::{Ctx, bitemporal, detail, engine_error, invalid_param, json_resp, method_not_allowed, missing_query_param, no_content, param_error};
+use crate::http::pgstac::{Ctx, MosaicSource, bitemporal, detail, engine_error, invalid_param, json_resp, method_not_allowed, missing_query_param, no_content, param_error};
 use crate::http::pgstac::collections::{WmtsSource, collection_mosaic, mosaic_extent, tilejson, tileset, tilesets, wmts};
 use crate::http::pgstac::part::{PartImageSpec, feature_image, part_image};
 use crate::http::pgstac::point::point_values;
@@ -63,6 +63,11 @@ where
                 Ok(rec) => rec,
                 Err(r) => return r,
             };
+            let source = if *family == "searches" {
+                MosaicSource::Registered(&rec)
+            } else {
+                MosaicSource::Ephemeral(&rec)
+            };
             let body = if get { None } else {
                 match read_limited_body(req.into_body()).await {
                     Ok(bytes) => Some(bytes),
@@ -70,7 +75,7 @@ where
                 }
             };
             let base = format!("/{family}/{id}");
-            Box::pin(mosaic_route(&ctx, pg, &MosaicRouteReq { base: &base, rec: &rec, rest, body: body.as_ref() }, pq, &pairs)).await
+            Box::pin(mosaic_route(&ctx, pg, &MosaicRouteReq { base: &base, source, rest, body: body.as_ref() }, pq, &pairs)).await
         }
         _ => not_found(),
     }
@@ -138,7 +143,7 @@ fn posted_in_degrees(body: &Bytes) -> Option<Bytes> {
 
 pub(super) struct MosaicRouteReq<'a> {
     pub(super) base: &'a str,
-    pub(super) rec: &'a SearchRecord,
+    pub(super) source: MosaicSource<'a>,
     pub(super) rest: &'a [&'a str],
     pub(super) body: Option<&'a Bytes>,
 }
@@ -150,7 +155,8 @@ pub(super) async fn mosaic_route(
     mut pq: ParsedQuery,
     pairs: &[(String, String)],
 ) -> Resp {
-    let MosaicRouteReq { base, rec, rest, body } = *req;
+    let MosaicRouteReq { base, source, rest, body } = *req;
+    let rec = source.record();
     let not_found = || detail(StatusCode::NOT_FOUND, "Not Found");
     if body.is_some() != (route_method(rest) == Some(Method::POST)) {
         return if body.is_some() && route_method(rest).is_none() { not_found() } else { method_not_allowed(route_method(rest)) };
@@ -215,13 +221,13 @@ pub(super) async fn mosaic_route(
                 match parse_zxy(zs, xs, y) {
                     Err(r) => r,
                     Ok(None) => json_resp(StatusCode::OK, &json!([])),
-                    Ok(Some(t)) => tile_assets_geom(pg, &rec.hash, &tile_polygon(t), true, pairs).await,
+                    Ok(Some(t)) => tile_assets_geom(pg, source, &tile_polygon(t), true, pairs).await,
                 }
             } else {
                 match parse_tms_addr(tms_def, zs, xs, y) {
                     Err(r) => r,
                     Ok(Some(addr)) => match tms_tile_polygon(tms_def, addr) {
-                        Some(geom) => tile_assets_geom(pg, &rec.hash, &geom, false, pairs).await,
+                        Some(geom) => tile_assets_geom(pg, source, &geom, false, pairs).await,
                         None => json_resp(StatusCode::OK, &json!([])),
                     },
                     Ok(None) => json_resp(StatusCode::OK, &json!([])),
@@ -239,7 +245,7 @@ pub(super) async fn mosaic_route(
                     Ok(_) if format_error(Some(ext)).is_some() => format_error(Some(ext)).unwrap_or_else(not_found),
                     Ok(None) if pq.assets.is_empty() => missing_query_param("assets"),
                     Ok(None) => no_content(),
-                    Ok(Some(coord)) => tile(ctx, pg, coord, &PgTileReq { id: &rec.hash, scale, ext }, pq, pairs).await,
+                    Ok(Some(coord)) => tile(ctx, pg, coord, &PgTileReq { source, scale, ext }, pq, pairs).await,
                 }
             } else {
                 match parse_tms_addr(tms_def, zs, xs, y) {
@@ -247,11 +253,11 @@ pub(super) async fn mosaic_route(
                     Ok(_) if format_error(Some(ext)).is_some() => format_error(Some(ext)).unwrap_or_else(not_found),
                     Ok(None) if pq.assets.is_empty() => missing_query_param("assets"),
                     Ok(None) => no_content(),
-                    Ok(Some(addr)) => render_non_mercator_tms_tile(ctx, pg, tms_def, addr, &PgTileReq { id: &rec.hash, scale, ext }, pq, pairs).await,
+                    Ok(Some(addr)) => render_non_mercator_tms_tile(ctx, pg, tms_def, addr, &PgTileReq { source, scale, ext }, pq, pairs).await,
                 }
             }
         }
-        [first, ..] if *first == "feature" || first.starts_with("feature.") => feature_image(ctx, pg, &rec.hash, rest, body, pq, pairs).await,
+        [first, ..] if *first == "feature" || first.starts_with("feature.") => feature_image(ctx, pg, source, rest, body, pq, pairs).await,
         ["bbox", seg] => {
             let Some((bbox, ext)) = parse_bbox4(seg) else {
                 return match seg.rsplit_once('.') {
@@ -262,7 +268,7 @@ pub(super) async fn mosaic_route(
             let Some(ext) = ext else { return invalid_param("path", "format", "Input should be 'png', 'npy', 'tif', 'tiff', 'jpeg', 'jpg', 'jp2', 'webp' or 'pngraw'"); };
             let size = match part_size_from_query(pairs) { Ok(s) => s, Err(r) => return r };
             let geom = bbox_polygon(bbox);
-            part_image(ctx, pg, &PartImageSpec { hash: &rec.hash, geometry: &geom, searched: None, bbox, mask: None, size, ext: Some(ext) }, pq, pairs).await
+            part_image(ctx, pg, &PartImageSpec { source, geometry: &geom, searched: None, bbox, mask: None, size, ext: Some(ext) }, pq, pairs).await
         }
         ["bbox", bbox, "assets"] => {
             let Some(([w, s, e, n], None)) = parse_bbox4(bbox) else { return not_found(); };
@@ -285,21 +291,21 @@ pub(super) async fn mosaic_route(
                 Ok(PartSize::Query { max_size: None, width: None, height: None }) | Err(_) => PartSize::Query { max_size: Some(1024), width: None, height: None },
                 Ok(size) => size,
             };
-            geometry_assets(pg, &rec.hash, bbox_polygon(box4), limits, pairs, part_grid(size, box4)).await
+            geometry_assets(pg, source, bbox_polygon(box4), limits, pairs, part_grid(size, box4)).await
         }
         ["bbox", seg, dims] => {
             let Some((bbox, None)) = parse_bbox4(seg) else { return not_found(); };
             let (size, ext) = match path_size(dims, pairs) { Ok(p) => p, Err(r) => return r };
             let geom = bbox_polygon(bbox);
-            part_image(ctx, pg, &PartImageSpec { hash: &rec.hash, geometry: &geom, searched: None, bbox, mask: None, size, ext }, pq, pairs).await
+            part_image(ctx, pg, &PartImageSpec { source, geometry: &geom, searched: None, bbox, mask: None, size, ext }, pq, pairs).await
         }
-        ["statistics"] => mosaic_statistics(ctx, pg, &rec.hash, body, as_posted, pq, pairs).await,
-        ["point", lonlat] => point_values(ctx, pg, &rec.hash, lonlat, &pq, pairs).await,
+        ["statistics"] => mosaic_statistics(ctx, pg, source, body, as_posted, pq, pairs).await,
+        ["point", lonlat] => point_values(ctx, pg, source, lonlat, &pq, pairs).await,
         ["point", lonlat, "assets"] => {
             let (lon, lat) = match point_coords(lonlat) { Ok(at) => at, Err(r) => return r };
             let ((lon, lat), mut limits) = match (in_degrees(&pq, pairs, lon, lat), parse_limits(pairs)) { (Err(r), _) | (_, Err(r)) => return r, (Ok(at), Ok(l)) => (at, l) };
             (limits.exitwhenfull, limits.skipcovered) = (false, false);
-            geometry_assets(pg, &rec.hash, json!({ "type": "Point", "coordinates": [lon, lat] }), limits, pairs, None).await
+            geometry_assets(pg, source, json!({ "type": "Point", "coordinates": [lon, lat] }), limits, pairs, None).await
         }
         _ => not_found(),
     }

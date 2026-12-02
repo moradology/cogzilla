@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::pgstac_http::query_params::{ParamError, query_value};
 use crate::pgstac_http::search_meta::{bbox_polygon, item_name};
-use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, PgStacError, SampleGrid, SearchLimits};
+use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, PgStacError, SampleGrid, SearchLimits, SearchRecord};
 use cogzilla_tiler::deps::raster::SampleType;
 use cogzilla_tiler::pgstac_ops::{BandAlgorithm, PlanesTile, python_float};
 use hyper::header::HeaderValue;
@@ -92,10 +92,26 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// Whether a mosaic route's [`SearchRecord`] is persisted in `pgstac.searches` (`/searches/{id}`)
+/// or compiled read-only in memory (`/collections/{id}`).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum MosaicSource<'a> {
+    Registered(&'a SearchRecord),
+    Ephemeral(&'a SearchRecord),
+}
+
+impl<'a> MosaicSource<'a> {
+    pub(super) fn record(self) -> &'a SearchRecord {
+        match self {
+            Self::Registered(rec) | Self::Ephemeral(rec) => rec,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PixelItemsQuery<'a> {
     pub(super) geometry: &'a Value,
-    pub(super) hash: &'a str,
+    pub(super) source: MosaicSource<'a>,
     pub(super) limits: SearchLimits,
     pub(super) names: &'a [String],
     pub(super) grid: Option<SampleGrid>,
@@ -110,7 +126,26 @@ async fn pixel_items(
     if let Some(only) = ctx.only {
         return Ok(Arc::clone(only));
     }
-    pg.items_for_pixels(q.geometry, q.hash, q.limits, q.names, q.grid, q.lookup).await
+    match q.source {
+        MosaicSource::Registered(rec) => {
+            pg.items_for_pixels(q.geometry, &rec.hash, q.limits, q.names, q.grid, q.lookup).await
+        }
+        MosaicSource::Ephemeral(rec) => {
+            pg.items_for_search_pixels(q.geometry, rec, q.limits, q.names, q.grid, q.lookup).await
+        }
+    }
+}
+
+pub(super) async fn geometry_items(
+    pg: &PgStac,
+    source: MosaicSource<'_>,
+    geometry: &Value,
+    limits: SearchLimits,
+) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
+    match source {
+        MosaicSource::Registered(rec) => pg.items_for_geometry(geometry, &rec.hash, limits).await,
+        MosaicSource::Ephemeral(rec) => pg.items_for_search_geometry(geometry, rec, limits).await,
+    }
 }
 
 fn json_resp(status: StatusCode, body: &Value) -> Resp {

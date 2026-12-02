@@ -526,9 +526,50 @@ impl PgStac {
         search_from_row(&row)
     }
 
+    /// Compile a STAC search using pgSTAC's own SQL functions (`search_query`) inside a
+    /// transaction with `pgstac.readonly = true`, so no row is inserted into or updated in
+    /// `pgstac.searches`. Used for ephemeral searches derived from read-only `GET` requests
+    /// (such as `/collections/{id}` mosaics and temporal window queries).
+    pub async fn compile_search(
+        &self,
+        search: &Value,
+        metadata: &Value,
+    ) -> Result<SearchRecord, PgStacError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        tx.execute("SELECT set_config('pgstac.readonly', 'true', true)", &[]).await?;
+        let sql = format!(
+            "SELECT {SEARCH_COLUMNS} FROM search_query($1::jsonb, false, $2::jsonb)"
+        );
+        let stmt = tx.prepare_cached(&sql).await?;
+        let row = tx.query_one(&stmt, &[search, metadata]).await?;
+        tx.commit().await?;
+        search_from_row(&row)
+    }
+
+    /// [`Self::compile_search`] behind the bounded time-limited in-memory cache, for searches
+    /// derived from read-only requests (e.g. a collection's mosaic or temporal window) without
+    /// persisting rows to `pgstac.searches`. `key` must unambiguously identify the search and
+    /// metadata.
+    pub async fn compile_search_cached(
+        &self,
+        key: &str,
+        search: &Value,
+        metadata: &Value,
+    ) -> Result<Arc<SearchRecord>, PgStacError> {
+        let key = format!("compile|{key}");
+        if let Some(hit) = self.searches.as_ref().and_then(|c| c.get(&key)) {
+            return Ok(hit);
+        }
+        let rec = Arc::new(self.compile_search(search, metadata).await?);
+        if let Some(cache) = &self.searches {
+            cache.put(key, rec.clone());
+        }
+        Ok(rec)
+    }
+
     /// [`Self::register_search`] behind the time-limited cache, for searches that are
-    /// derived from the request on every call (a collection's mosaic). `key` must
-    /// identify the search and metadata.
+    /// derived from the request on every call. `key` must identify the search and metadata.
     pub async fn register_search_cached(
         &self,
         key: &str,
@@ -743,6 +784,107 @@ impl PgStac {
         Ok(items)
     }
 
+    /// Evaluate an unregistered (compiled) search against `geometry` with the same PostGIS
+    /// coverage semantics as [`Self::items_for_geometry`] (`geojsonsearch`), without requiring
+    /// or writing a row in `pgstac.searches`.
+    pub async fn items_for_search_geometry(
+        &self,
+        geometry: &Value,
+        search: &SearchRecord,
+        limits: SearchLimits,
+    ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
+        let key = self.items.as_ref().map(|_| {
+            format!(
+                "ref|{}|{}|{}|{}|{}|{}|{geometry}",
+                search.hash,
+                limits.scan_limit,
+                limits.items_limit,
+                limits.time_limit_secs,
+                limits.exitwhenfull,
+                limits.skipcovered
+            )
+        });
+        if let (Some(cache), Some(key)) = (&self.items, &key)
+            && let Some(hit) = cache.get(key)
+        {
+            return Ok(hit);
+        }
+        let mut client = self.client().await?;
+        let items = Arc::new(
+            lean::reference_items_for_search(&mut client, search, geometry, limits).await?,
+        );
+        if let (Some(cache), Some(key)) = (&self.items, key) {
+            cache.put(key, items.clone());
+        }
+        Ok(items)
+    }
+
+    /// Evaluate an unregistered (compiled) search for pixel rendering, using the lean lookup
+    /// when enabled and falling back to [`Self::items_for_search_geometry`] — never writing
+    /// to `pgstac.searches`.
+    pub async fn items_for_search_pixels(
+        &self,
+        geometry: &Value,
+        search: &SearchRecord,
+        limits: SearchLimits,
+        assets: &[String],
+        grid: Option<SampleGrid>,
+        lookup: Lookup,
+    ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
+        let lean = match lookup {
+            Lookup::Lean => true,
+            Lookup::Reference => false,
+            Lookup::Configured => match self.lean_mode {
+                LeanMode::On => true,
+                LeanMode::Off => false,
+                LeanMode::Auto => self.lean_checked().await,
+            },
+        };
+        if !lean {
+            return self.items_for_search_geometry(geometry, search, limits).await;
+        }
+        let key = self.items.as_ref().map(|_| {
+            format!(
+                "lean|{}|{}|{}|{}|{}|{}|{grid:?}|{assets:?}|{geometry}",
+                search.hash,
+                limits.scan_limit,
+                limits.items_limit,
+                limits.time_limit_secs,
+                limits.exitwhenfull,
+                limits.skipcovered
+            )
+        });
+        if let (Some(cache), Some(key)) = (&self.items, &key)
+            && let Some(hit) = cache.get(key)
+        {
+            return Ok(hit);
+        }
+        let items = match self
+            .lean_items_for_record(geometry, search, limits, assets, grid)
+            .await
+        {
+            Ok(Some(items)) => Arc::new(items),
+            Ok(None) => self.items_for_search_geometry(geometry, search, limits).await?,
+            Err(e @ PgStacError::Unavailable(_)) => return Err(e),
+            Err(e) => {
+                use std::sync::atomic::Ordering;
+                if self.lean_warned.swap(true, Ordering::Relaxed) {
+                    tracing::debug!(error = %e, "lean pgSTAC lookup failed; answering with read-only reference lookup");
+                } else {
+                    tracing::warn!(
+                        error = %e,
+                        "lean pgSTAC lookup failed; answering with read-only reference lookup (later failures are logged at debug)"
+                    );
+                }
+                self.items_for_search_geometry(geometry, search, limits).await?
+            }
+        };
+        if let (Some(cache), Some(key)) = (&self.items, key) {
+            cache.put(key, items.clone());
+        }
+        Ok(items)
+    }
+
     /// The items a picture of `geometry` is made from: an id and, for each of `assets`,
     /// an href. `grid` is where the picture samples the geometry; an item is listed when
     /// its footprint holds a sample no earlier item's did. That leaves out the items
@@ -845,13 +987,24 @@ impl PgStac {
         let Some(search) = self.get_search_cached(search_hash).await? else {
             return Ok(None);
         };
+        self.lean_items_for_record(geometry, &search, limits, assets, grid).await
+    }
+
+    async fn lean_items_for_record(
+        &self,
+        geometry: &Value,
+        search: &SearchRecord,
+        limits: SearchLimits,
+        assets: &[String],
+        grid: Option<SampleGrid>,
+    ) -> Result<Option<Vec<MosaicItem>>, PgStacError> {
         let mut client = self.client().await?;
-        let plan = match self.plans.as_ref().and_then(|c| c.get(search_hash)) {
+        let plan = match self.plans.as_ref().and_then(|c| c.get(&search.hash)) {
             Some(plan) => plan,
             None => {
-                let plan = Arc::new(lean::Plan::build(&client, &search).await?);
+                let plan = Arc::new(lean::Plan::build(&mut client, search).await?);
                 if let Some(cache) = &self.plans {
-                    cache.put(search_hash.to_string(), plan.clone());
+                    cache.put(search.hash.clone(), plan.clone());
                 }
                 plan
             }

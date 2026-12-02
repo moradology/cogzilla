@@ -51,8 +51,14 @@ pub const DEFAULT_MAX_REGISTERED_MOSAIC_CATALOGS: usize = 256;
 /// Default cumulative byte budget for dynamically registered mosaic catalogs (64 MiB).
 pub const DEFAULT_MAX_REGISTERED_MOSAIC_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Default maximum request body size for `POST /searches/register` (1 MiB, well under the
+/// global 16 MiB POST request cap).
+pub const DEFAULT_MAX_SEARCH_REGISTER_BYTES: usize = 1024 * 1024;
+
 const ALLOW_OVERWRITE_STARTUP_MOSAICS_ENV: &str = "COGZILLA_ALLOW_OVERWRITE_STARTUP_MOSAICS";
 const MAX_REGISTERED_MOSAIC_BYTES_ENV: &str = "COGZILLA_MAX_REGISTERED_MOSAIC_BYTES";
+const ALLOW_PUBLIC_SEARCH_REGISTER_ENV: &str = "COGZILLA_ALLOW_PUBLIC_SEARCH_REGISTER";
+const MAX_SEARCH_REGISTER_BYTES_ENV: &str = "COGZILLA_MAX_SEARCH_REGISTER_BYTES";
 
 fn env_flag_enabled(var: &str) -> bool {
     std::env::var(var).ok().is_some_and(|raw| {
@@ -360,6 +366,8 @@ pub struct TileEngine {
     max_registered_mosaic_bytes: u64,
     catalog_registry_lock: std::sync::Mutex<()>,
     allow_overwrite_startup_mosaics: bool,
+    allow_public_search_register: bool,
+    max_search_register_bytes: usize,
     admin_token: Option<String>,
     pub stac_cache: cogzilla_tiler::stac::BoundedStacCache,
     pub mosaicjson_cache: Arc<BoundedDocCache<MosaicJsonCacheEntry>>,
@@ -393,6 +401,8 @@ impl std::fmt::Debug for TileEngine {
             .field("registered_mosaic_bytes", &self.registered_mosaic_bytes())
             .field("max_registered_mosaic_bytes", &self.max_registered_mosaic_bytes)
             .field("allow_overwrite_startup_mosaics", &self.allow_overwrite_startup_mosaics)
+            .field("allow_public_search_register", &self.allow_public_search_register)
+            .field("max_search_register_bytes", &self.max_search_register_bytes)
             .field("admin_token", &self.admin_token.as_ref().map(|_| "<redacted>"))
             .field("tile_cache", &self.tile_cache)
             .field("aimd", &self.aimd)
@@ -441,6 +451,12 @@ impl TileEngine {
             ),
             catalog_registry_lock: std::sync::Mutex::new(()),
             allow_overwrite_startup_mosaics: env_flag_enabled(ALLOW_OVERWRITE_STARTUP_MOSAICS_ENV),
+            allow_public_search_register: env_flag_enabled(ALLOW_PUBLIC_SEARCH_REGISTER_ENV),
+            max_search_register_bytes: usize::try_from(env_u64_positive(
+                MAX_SEARCH_REGISTER_BYTES_ENV,
+                DEFAULT_MAX_SEARCH_REGISTER_BYTES as u64,
+            ))
+            .unwrap_or(DEFAULT_MAX_SEARCH_REGISTER_BYTES),
             admin_token: None,
             stac_cache: cogzilla_tiler::stac::BoundedStacCache::default(),
             mosaicjson_cache,
@@ -480,8 +496,23 @@ impl TileEngine {
         self
     }
 
+    /// Configure whether `POST /searches/register` bypasses `COGZILLA_ADMIN_TOKEN` enforcement
+    /// (default `false`; mirrors `COGZILLA_ALLOW_PUBLIC_SEARCH_REGISTER`).
+    pub fn with_allow_public_search_register(mut self, allow: bool) -> Self {
+        self.allow_public_search_register = allow;
+        self
+    }
+
+    /// Configure the maximum request body size in bytes for `POST /searches/register`
+    /// (default [`DEFAULT_MAX_SEARCH_REGISTER_BYTES`], 1 MiB).
+    pub fn with_max_search_register_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_search_register_bytes = max_bytes.max(1);
+        self
+    }
+
     /// Effective admin token protecting mutating control-plane routes (`POST /admin/clear-cache`,
-    /// `POST /mosaic/register`, `DELETE /mosaic/{name}`), checking this engine's explicit override
+    /// `POST /mosaic/register`, `DELETE /mosaic/{name}`, and `POST /searches/register` unless
+    /// `COGZILLA_ALLOW_PUBLIC_SEARCH_REGISTER=true`), checking this engine's explicit override
     /// first and falling back to [`crate::config::Config::global()`].
     #[inline]
     pub fn admin_token(&self) -> Option<&str> {
@@ -494,6 +525,19 @@ impl TileEngine {
     #[inline]
     pub fn allow_overwrite_startup_mosaics(&self) -> bool {
         self.allow_overwrite_startup_mosaics
+    }
+
+    /// Whether `POST /searches/register` is allowed without the admin token even when
+    /// `COGZILLA_ADMIN_TOKEN` is configured.
+    #[inline]
+    pub fn allow_public_search_register(&self) -> bool {
+        self.allow_public_search_register
+    }
+
+    /// Maximum request body size in bytes accepted by `POST /searches/register`.
+    #[inline]
+    pub fn max_search_register_bytes(&self) -> usize {
+        self.max_search_register_bytes
     }
 
     /// Whether `name` was registered as a protected startup mosaic catalog.

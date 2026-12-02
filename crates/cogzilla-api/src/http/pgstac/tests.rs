@@ -1474,3 +1474,121 @@ async fn issue_1286_pgstac_asset_bidx_and_bidx_e2e_pixels_and_oob() {
 
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[tokio::test]
+async fn issue_1269_search_register_requires_admin_token_and_respects_public_opt_out() {
+    use http_body_util::Full;
+    use hyper::Request;
+
+    let dummy_pg = || {
+        let cfg = cogzilla_pgstac::PgStacConfig::from_connection_string("postgresql://127.0.0.1:1/dummy")
+            .unwrap();
+        Arc::new(PgStac::new(cfg).unwrap())
+    };
+    let send = |engine: Arc<TileEngine>, auth: Option<(&'static str, &'static str)>, body: Vec<u8>| async move {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/searches/register")
+            .header("content-type", "application/json");
+        if let Some((k, v)) = auth {
+            builder = builder.header(k, v);
+        }
+        let req = builder.body(Full::new(bytes::Bytes::from(body))).unwrap();
+        crate::http::handle_request(engine, req).await.unwrap()
+    };
+
+    let protected = Arc::new(
+        TileEngine::new(1024 * 1024).with_admin_token(Some("s3cr3t-pgstac".into())),
+    );
+    assert!(protected.set_pgstac(dummy_pg()));
+
+    // Missing token -> 401 with WWW-Authenticate: Bearer.
+    let resp = send(protected.clone(), None, b"{}".to_vec()).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        resp.headers()
+            .get(hyper::header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer"),
+    );
+
+    // Wrong Bearer or X-Admin-Token -> 401.
+    for (k, v) in [
+        ("authorization", "Bearer wrong"),
+        ("x-admin-token", "wrong"),
+    ] {
+        let resp = send(protected.clone(), Some((k, v)), b"{}".to_vec()).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{k}: {v}");
+    }
+
+    // Valid Bearer or X-Admin-Token passes auth and reaches JSON validation (422 on invalid JSON).
+    for (k, v) in [
+        ("authorization", "Bearer s3cr3t-pgstac"),
+        ("x-admin-token", "s3cr3t-pgstac"),
+    ] {
+        let resp = send(protected.clone(), Some((k, v)), b"not json".to_vec()).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{k}: {v}");
+    }
+
+    // Explicit opt-out allows unauthenticated POST /searches/register even when admin token is set.
+    let public_opt_out = Arc::new(
+        TileEngine::new(1024 * 1024)
+            .with_admin_token(Some("s3cr3t-pgstac".into()))
+            .with_allow_public_search_register(true),
+    );
+    assert!(public_opt_out.set_pgstac(dummy_pg()));
+    let resp = send(public_opt_out, None, b"not json".to_vec()).await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn issue_1269_search_register_enforces_body_size_cap() {
+    use http_body_util::Full;
+    use hyper::Request;
+
+    let dummy_pg = || {
+        let cfg = cogzilla_pgstac::PgStacConfig::from_connection_string("postgresql://127.0.0.1:1/dummy")
+            .unwrap();
+        Arc::new(PgStac::new(cfg).unwrap())
+    };
+    let send = |engine: Arc<TileEngine>, body: Vec<u8>| async move {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/searches/register")
+            .header("content-type", "application/json")
+            .body(Full::new(bytes::Bytes::from(body)))
+            .unwrap();
+        crate::http::handle_request(engine, req).await.unwrap()
+    };
+
+    // Default cap is 1 MiB (well under the global 16 MiB POST body cap).
+    let engine = Arc::new(TileEngine::new(1024 * 1024));
+    assert_eq!(
+        engine.max_search_register_bytes(),
+        crate::engine::DEFAULT_MAX_SEARCH_REGISTER_BYTES
+    );
+    assert!(engine.set_pgstac(dummy_pg()));
+
+    let over_default = vec![b' '; crate::engine::DEFAULT_MAX_SEARCH_REGISTER_BYTES + 1];
+    let resp = send(engine.clone(), over_default).await;
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let four_mib_metadata = format!(
+        r#"{{"collections":["c"],"metadata":{{"blob":"{}"}}}}"#,
+        "x".repeat(4 * 1024 * 1024)
+    );
+    let resp = send(engine, four_mib_metadata.into_bytes()).await;
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Custom cap is also enforced.
+    let small_cap = Arc::new(TileEngine::new(1024 * 1024).with_max_search_register_bytes(1024));
+    assert!(small_cap.set_pgstac(dummy_pg()));
+    assert_eq!(
+        send(small_cap.clone(), vec![b'a'; 1025]).await.status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(
+        send(small_cap, vec![b'a'; 1024]).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
