@@ -925,3 +925,353 @@ fn gpu_indexed_png_with_nodata_matches_cpu() {
     }
 }
 
+#[test]
+fn gpu_expr_vm_integer_exact_ops_match_cpu_1284() {
+    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+        eprintln!("skipping GPU expr integer-exact parity test (no adapter)");
+        return;
+    };
+
+    // 1. Exhaustive int16 sweep (-32768..=32767) in a 256x256 slab: covers b1 = -2989 and b1 = 32767.
+    let w = 256u32;
+    let h = 256u32;
+    let n = (w * h) as usize;
+    let i16_vals: Vec<f32> = (0..n).map(|i| (i as i32 - 32768) as f32).collect();
+    let slab_i16 = Arc::new(
+        cogzilla_gpu::GpuMultiBandSlab::upload_bands(
+            &gpu.ctx.device,
+            &[i16_vals.as_slice()],
+            w,
+            h,
+            w,
+        )
+        .unwrap(),
+    );
+    let u256: Vec<f32> = (0..w).map(|x| x as f32).collect();
+    let v256: Vec<f32> = (0..h).map(|y| y as f32).collect();
+
+    for expr in [
+        "floor(b1/7)",
+        "ceil(b1/7)",
+        "trunc(b1/7)",
+        "b1%7",
+        "b1%-7",
+        "b1**2",
+        "b1**3",
+        "b1**0",
+        "b1**1",
+    ] {
+        let prog = ExprProgram::compile(expr).unwrap();
+        let instrs = GpuBackend::compile_expr_to_gpu(&prog).unwrap();
+        let gpu_bytes = gpu
+            .coalescer
+            .submit(CoalescedJob::Expr {
+                slab: Arc::clone(&slab_i16),
+                plan: OwnedCoordPlan::Separable1D {
+                    u: u256.clone(),
+                    v: v256.clone(),
+                },
+                mode: map_resample(ResampleMode::Nearest).unwrap(),
+                instrs,
+                rescale_min: 0.0,
+                rescale_max: 1.0,
+                lut_u32: [0u32; 256],
+                output: CoalescedOutput::RawF32,
+            })
+            .unwrap_or_else(|e| panic!("GPU failed to render {expr}: {e}"));
+        let gpu_f32: Vec<f32> = gpu_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for i in 0..n {
+            let cpu_v = prog.eval(&[i16_vals[i]]);
+            let gpu_v = gpu_f32[i];
+            if cpu_v.is_nan() {
+                assert!(gpu_v.is_nan(), "{expr} b1={}: cpu=NaN gpu={gpu_v}", i16_vals[i]);
+            } else {
+                assert_eq!(
+                    gpu_v, cpu_v,
+                    "{expr} b1={}: gpu={gpu_v} != cpu={cpu_v}",
+                    i16_vals[i]
+                );
+            }
+        }
+        // Spot-check the specific issue #1284 values explicitly.
+        if expr == "floor(b1/7)" {
+            let idx = (-2989i32 + 32768) as usize;
+            assert_eq!(gpu_f32[idx], -427.0);
+        } else if expr == "b1**2" {
+            let idx = (32767i32 + 32768) as usize;
+            assert_eq!(gpu_f32[idx], (32767.0f32).powf(2.0));
+        }
+    }
+
+    // 2. Negative operands & values near the f32 exact integer limit and i32::MIN / u32::MAX.
+    let edge_cases: &[f32] = &[
+        -2_147_483_648.0, // i32::MIN (exact in f32)
+        4_294_967_296.0,  // u32::MAX rounded to f32
+        4_294_967_040.0,  // largest f32 < u32::MAX
+        2_147_483_520.0,  // largest f32 < i32::MAX
+        16_777_216.0,     // 2^24 (f32 integer limit)
+        16_777_215.0,     // 2^24 - 1
+        -16_777_216.0,
+        -16_777_215.0,
+        -2989.0,
+        2989.0,
+        32767.0,
+        -32768.0,
+        -7.0,
+        -1.0,
+        0.0,
+        1.0,
+        7.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    let ew = 32u32;
+    let eh = 32u32;
+    let en = (ew * eh) as usize;
+    let edge_vals: Vec<f32> = (0..en).map(|i| edge_cases[i % edge_cases.len()]).collect();
+    let slab_edge = Arc::new(
+        cogzilla_gpu::GpuMultiBandSlab::upload_bands(
+            &gpu.ctx.device,
+            &[edge_vals.as_slice()],
+            ew,
+            eh,
+            ew,
+        )
+        .unwrap(),
+    );
+    let u32_c: Vec<f32> = (0..ew).map(|x| x as f32).collect();
+    let v32_c: Vec<f32> = (0..eh).map(|y| y as f32).collect();
+
+    for expr in ["b1%7", "b1%-7", "b1%3", "b1%256", "floor(b1/7)", "b1**2"] {
+        let prog = ExprProgram::compile(expr).unwrap();
+        let instrs = GpuBackend::compile_expr_to_gpu(&prog).unwrap();
+        let gpu_bytes = gpu
+            .coalescer
+            .submit(CoalescedJob::Expr {
+                slab: Arc::clone(&slab_edge),
+                plan: OwnedCoordPlan::Separable1D {
+                    u: u32_c.clone(),
+                    v: v32_c.clone(),
+                },
+                mode: map_resample(ResampleMode::Nearest).unwrap(),
+                instrs,
+                rescale_min: 0.0,
+                rescale_max: 1.0,
+                lut_u32: [0u32; 256],
+                output: CoalescedOutput::RawF32,
+            })
+            .unwrap_or_else(|e| panic!("GPU failed to render {expr}: {e}"));
+        let gpu_f32: Vec<f32> = gpu_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for (i, &x) in edge_cases.iter().enumerate() {
+            let cpu_v = prog.eval(&[x]);
+            let gpu_v = gpu_f32[i];
+            if cpu_v.is_nan() {
+                assert!(gpu_v.is_nan(), "{expr} x={x}: cpu=NaN gpu={gpu_v}");
+            } else {
+                assert_eq!(gpu_v, cpu_v, "{expr} x={x}: gpu={gpu_v} != cpu={cpu_v}");
+            }
+        }
+        if expr == "b1%7" {
+            assert_eq!(gpu_f32[0], 5.0, "-2147483648 % 7 must be 5");
+            assert_eq!(gpu_f32[1], 4.0, "4294967296 % 7 must be 4");
+        }
+    }
+}
+
+#[tokio::test]
+async fn zarr_tif_gpu_and_cpu_have_identical_dtype_and_mask_1284() {
+    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+        eprintln!("skipping Zarr .tif GPU-vs-CPU parity test (no adapter)");
+        return;
+    };
+
+    let build_2x2_v3 = |dtype: &str, fill: &str, raw: Vec<u8>| {
+        let mut store = cogzilla_zarr::MemoryStore::new();
+        store.insert(
+            "zarr.json",
+            br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#.to_vec(),
+        );
+        let data_json = format!(
+            r#"{{
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [2, 2],
+                "data_type": "{dtype}",
+                "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": [2, 2]}}}},
+                "chunk_key_encoding": {{"name": "default"}},
+                "fill_value": {fill},
+                "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}],
+                "dimension_names": ["y", "x"],
+                "attributes": {{}}
+            }}"#
+        );
+        store.insert("data/zarr.json", data_json.into_bytes());
+        store.insert("data/c/0/0", raw);
+        let y_json = r#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+            "chunk_key_encoding": {"name": "default"},
+            "fill_value": "NaN",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y"],
+            "attributes": {"standard_name": "latitude", "units": "degrees_north"}
+        }"#;
+        store.insert("y/zarr.json", y_json.as_bytes().to_vec());
+        store.insert(
+            "y/c/0",
+            [1.5f64, 0.5f64]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let x_json = r#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+            "chunk_key_encoding": {"name": "default"},
+            "fill_value": "NaN",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["x"],
+            "attributes": {"standard_name": "longitude", "units": "degrees_east"}
+        }"#;
+        store.insert("x/zarr.json", x_json.as_bytes().to_vec());
+        store.insert(
+            "x/c/0",
+            [0.5f64, 1.5f64]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        store
+    };
+
+    let cases: [(&str, &str, Vec<u8>, cogzilla_raster::SampleType); 3] = [
+        ("uint8", "0", vec![0u8, 42, 128, 255], cogzilla_raster::SampleType::Uint8),
+        (
+            "int16",
+            "-32768",
+            [-32768i16, -2989, 0, 32767]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            cogzilla_raster::SampleType::Int16,
+        ),
+        (
+            "uint16",
+            "0",
+            [0u16, 100, 10000, 65535]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            cogzilla_raster::SampleType::Uint16,
+        ),
+    ];
+
+    let dst_crs = cogzilla_proj::CrsModel::from_epsg(4326).unwrap();
+    let dst_bounds = [0.0, 0.0, 2.0, 2.0];
+    let selection = crate::zarr::ZarrBandSelection::Single(vec![]);
+    let spec = crate::zarr::ZarrRenderSpec::default();
+
+    for (dtype, fill, raw, expected_st) in cases {
+        let store = build_2x2_v3(dtype, fill, raw);
+        let hier = cogzilla_zarr::ZarrHierarchy::open(&store).await.unwrap();
+        let group = hier.group(None).unwrap();
+        let sel_var = cogzilla_zarr::select_variable(&hier, None, Some("data")).unwrap();
+        let geo = cogzilla_zarr::resolve_geo(&store, &group, sel_var.meta)
+            .await
+            .unwrap();
+        let caches = crate::zarr::ZarrCaches::new();
+
+        for return_mask in [true, false] {
+            let opts = crate::zarr::ZarrRenderOpts {
+                resample: ResampleMode::Nearest,
+                return_mask,
+                ..crate::zarr::ZarrRenderOpts::default()
+            };
+            let (cpu_tif, cpu_path) =
+                crate::zarr::render::render_zarr_coords_to_bytes_with_path(
+                    &crate::zarr::ZarrCoordsRenderParams {
+                        gpu: None,
+                        stats: None,
+                        caches: &caches,
+                        store_url: &format!("mem://{dtype}"),
+                        validator: "v1",
+                        store: &store,
+                        sel_var: &sel_var,
+                        geo: &geo,
+                        selection: &selection,
+                        dst_crs: &dst_crs,
+                        dst_bounds,
+                        dst_epsg: 4326,
+                        out_w: 2,
+                        out_h: 2,
+                        poly_mask: None,
+                        opts: &opts,
+                        spec: &spec,
+                        fmt: OutputFormat::RawF32,
+                    },
+                )
+                .await
+                .unwrap();
+            let (gpu_tif, gpu_path) =
+                crate::zarr::render::render_zarr_coords_to_bytes_with_path(
+                    &crate::zarr::ZarrCoordsRenderParams {
+                        gpu: Some(&gpu),
+                        stats: None,
+                        caches: &caches,
+                        store_url: &format!("mem://{dtype}"),
+                        validator: "v1",
+                        store: &store,
+                        sel_var: &sel_var,
+                        geo: &geo,
+                        selection: &selection,
+                        dst_crs: &dst_crs,
+                        dst_bounds,
+                        dst_epsg: 4326,
+                        out_w: 2,
+                        out_h: 2,
+                        poly_mask: None,
+                        opts: &opts,
+                        spec: &spec,
+                        fmt: OutputFormat::RawF32,
+                    },
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(cpu_path, crate::plan::RenderPath::FusedCpu);
+            assert_eq!(gpu_path, crate::plan::RenderPath::Gpu);
+
+            let cpu_cog = cogzilla_tiff::parse_cog(&cpu_tif).unwrap();
+            let gpu_cog = cogzilla_tiff::parse_cog(&gpu_tif).unwrap();
+            let c_ifd = &cpu_cog.ifds[0];
+            let g_ifd = &gpu_cog.ifds[0];
+            let expected_spp = if return_mask { 2 } else { 1 };
+            assert_eq!(c_ifd.sample_type, expected_st, "{dtype} cpu sample_type");
+            assert_eq!(g_ifd.sample_type, expected_st, "{dtype} gpu sample_type");
+            assert_eq!(c_ifd.samples_per_pixel, expected_spp, "{dtype} cpu spp");
+            assert_eq!(g_ifd.samples_per_pixel, expected_spp, "{dtype} gpu spp");
+            assert_eq!(
+                g_ifd.extra_samples, c_ifd.extra_samples,
+                "{dtype} return_mask={return_mask} extra_samples mismatch"
+            );
+            assert_eq!(
+                gpu_tif, cpu_tif,
+                "{dtype} return_mask={return_mask}: GPU and CPU Zarr .tif bytes differ"
+            );
+        }
+    }
+}
+
