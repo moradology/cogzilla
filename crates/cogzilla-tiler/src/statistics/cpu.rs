@@ -2,7 +2,7 @@
 
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{BandSource, ResampleMode};
-use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
+use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions, TileStrideWindow, TileTransformParams};
 
 use crate::band_stats::{BandStatsAcc, BandStatsFinalize, gpu_band_stats_to_json};
 
@@ -269,17 +269,18 @@ pub(super) fn compute_statistics_cpu(
                         if tile.bands[b].stats.all_nodata {
                             continue;
                         }
-                        let scale = cog.index.scales.get(b).copied().unwrap_or(1.0);
-                        let offset = cog.index.offsets.get(b).copied().unwrap_or(0.0);
+                        let transform = TileTransformParams {
+                            unscale,
+                            scale: cog.index.scales.get(b).copied().unwrap_or(1.0),
+                            offset: cog.index.offsets.get(b).copied().unwrap_or(0.0),
+                            nodata_override,
+                        };
                         let _ = per_band[b].push_tile_coords(
                             &tile.bands[b].data,
                             tw,
                             xs,
                             ys,
-                            unscale,
-                            scale,
-                            offset,
-                            nodata_override,
+                            transform,
                         );
                     }
                 } else if step > 1 {
@@ -297,25 +298,29 @@ pub(super) fn compute_statistics_cpu(
                         },
                         None => None,
                     };
+                    let window = TileStrideWindow {
+                        tile_width: tw,
+                        x_max,
+                        y_max,
+                        lx0,
+                        ly0,
+                        step,
+                    };
                     for b in 0..count.min(tile.bands.len()) {
                         if tile.bands[b].stats.all_nodata {
                             continue;
                         }
-                        let scale = cog.index.scales.get(b).copied().unwrap_or(1.0);
-                        let offset = cog.index.offsets.get(b).copied().unwrap_or(0.0);
-                        let _ = per_band[b].push_tile_strided(
-                            &tile.bands[b].data,
-                            tw,
-                            x_max,
-                            y_max,
-                            lx0,
-                            ly0,
-                            step,
-                            mask_bits,
+                        let transform = TileTransformParams {
                             unscale,
-                            scale,
-                            offset,
+                            scale: cog.index.scales.get(b).copied().unwrap_or(1.0),
+                            offset: cog.index.offsets.get(b).copied().unwrap_or(0.0),
                             nodata_override,
+                        };
+                        let _ = per_band[b].push_tile_strided_with(
+                            &tile.bands[b].data,
+                            window,
+                            mask_bits,
+                            transform,
                         );
                     }
                 } else if let Some(ref masks) = tile_masks {
@@ -326,18 +331,19 @@ pub(super) fn compute_statistics_cpu(
                         if tile.bands[b].stats.all_nodata {
                             continue;
                         }
-                        let scale = cog.index.scales.get(b).copied().unwrap_or(1.0);
-                        let offset = cog.index.offsets.get(b).copied().unwrap_or(0.0);
+                        let transform = TileTransformParams {
+                            unscale,
+                            scale: cog.index.scales.get(b).copied().unwrap_or(1.0),
+                            offset: cog.index.offsets.get(b).copied().unwrap_or(0.0),
+                            nodata_override,
+                        };
                         let _ = per_band[b].push_tile_masked(
                             &tile.bands[b].data,
                             tw,
                             x_max,
                             y_max,
                             mask_bits,
-                            unscale,
-                            scale,
-                            offset,
-                            nodata_override,
+                            transform,
                         );
                     }
                 } else {
@@ -345,17 +351,18 @@ pub(super) fn compute_statistics_cpu(
                         if tile.bands[b].stats.all_nodata {
                             continue;
                         }
-                        let scale = cog.index.scales.get(b).copied().unwrap_or(1.0);
-                        let offset = cog.index.offsets.get(b).copied().unwrap_or(0.0);
+                        let transform = TileTransformParams {
+                            unscale,
+                            scale: cog.index.scales.get(b).copied().unwrap_or(1.0),
+                            offset: cog.index.offsets.get(b).copied().unwrap_or(0.0),
+                            nodata_override,
+                        };
                         let _ = per_band[b].push_tile_unmasked(
                             &tile.bands[b].data,
                             tw,
                             x_max,
                             y_max,
-                            unscale,
-                            scale,
-                            offset,
-                            nodata_override,
+                            transform,
                         );
                     }
                 }
@@ -367,8 +374,12 @@ pub(super) fn compute_statistics_cpu(
             ..
         } => {
             for (b, tiles) in band_tiles.iter().enumerate() {
-                let scale = cog.index.scales.get(b).copied().unwrap_or(1.0);
-                let offset = cog.index.offsets.get(b).copied().unwrap_or(0.0);
+                let transform = TileTransformParams {
+                    unscale,
+                    scale: cog.index.scales.get(b).copied().unwrap_or(1.0),
+                    offset: cog.index.offsets.get(b).copied().unwrap_or(0.0),
+                    nodata_override,
+                };
                 for (ti, tile_opt) in tiles.iter().enumerate() {
                     let Some(tile) = tile_opt else { continue };
                     let band = &tile.bands[0];
@@ -386,16 +397,7 @@ pub(super) fn compute_statistics_cpu(
                         if xs.is_empty() || ys.is_empty() {
                             continue;
                         }
-                        let _ = per_band[b].push_tile_coords(
-                            &band.data,
-                            tw,
-                            xs,
-                            ys,
-                            unscale,
-                            scale,
-                            offset,
-                            nodata_override,
-                        );
+                        let _ = per_band[b].push_tile_coords(&band.data, tw, xs, ys, transform);
                     } else if step > 1 {
                         let x0_tile = (tx * ifd.tile_width) as usize;
                         let y0_tile = (ty * ifd.tile_height) as usize;
@@ -411,19 +413,18 @@ pub(super) fn compute_statistics_cpu(
                             },
                             None => None,
                         };
-                        let _ = per_band[b].push_tile_strided(
+                        let _ = per_band[b].push_tile_strided_with(
                             &band.data,
-                            tw,
-                            x_max,
-                            y_max,
-                            lx0,
-                            ly0,
-                            step,
+                            TileStrideWindow {
+                                tile_width: tw,
+                                x_max,
+                                y_max,
+                                lx0,
+                                ly0,
+                                step,
+                            },
                             mask_bits,
-                            unscale,
-                            scale,
-                            offset,
-                            nodata_override,
+                            transform,
                         );
                     } else if let Some(ref masks) = tile_masks {
                         if let Some(ref mask_bits) = masks[ti] {
@@ -433,10 +434,7 @@ pub(super) fn compute_statistics_cpu(
                                 x_max,
                                 y_max,
                                 mask_bits,
-                                unscale,
-                                scale,
-                                offset,
-                                nodata_override,
+                                transform,
                             );
                         }
                     } else {
@@ -445,10 +443,7 @@ pub(super) fn compute_statistics_cpu(
                             tw,
                             x_max,
                             y_max,
-                            unscale,
-                            scale,
-                            offset,
-                            nodata_override,
+                            transform,
                         );
                     }
                 }

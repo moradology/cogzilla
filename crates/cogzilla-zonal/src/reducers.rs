@@ -9,9 +9,9 @@ use crate::band_stats::{
 };
 pub use crate::band_stats::sort_f32_radix;
 use crate::coverage::{
-    COV_EPS, PIXEL_SET_EPS, PixelAreaModel, ZonalGeomKind, densify_ring_lonlat_to_pixel,
-    polygon_total_area_px, rasterize_exact_coverage, rasterize_line_geodesic_lengths_m,
-    ring_lon_shifts, snap_near_int,
+    COV_EPS, PIXEL_SET_EPS, PixelAreaModel, RingToPixelOpts, ZonalGeomKind,
+    densify_ring_lonlat_to_pixel, polygon_total_area_px, rasterize_exact_coverage,
+    rasterize_line_geodesic_lengths_m, ring_lon_shifts, snap_near_int,
 };
 use crate::histogram::{HistDtype, sorted_bin_ranges};
 use crate::polygon::PolygonMask;
@@ -45,44 +45,6 @@ impl Ord for OrderedF64 {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.0.total_cmp(&other.0)
     }
-}
-
-
-///
-/// Semantics:
-/// - `count`: sum of pixel coverage fractions (equals true area in pixels).
-/// - `sum`: coverage-weighted sum of valid pixel values (`sum(cov_i * v_i)`).
-/// - `area`: ellipsoidal ground area (m²) covered by valid data (`sum(cov_i * area_px_i)`).
-/// - `mean`, `std`, `median`, `percentiles`, `histogram`: weighted by `w_i = cov_i * area_px_i`
-///   when `area_weighted == true` (short-circuited to `cov_i` when `area_model.is_constant()`),
-///   or `w_i = cov_i` when `area_weighted == false`.
-/// - `min`, `max`, `unique`, `majority`, `minority`: over valid pixels with `cov > 0`.
-/// - `valid_pixels`, `masked_pixels`, `valid_percent`: counts of pixels with `cov > 0`.
-pub fn compute_weighted_band_stats(
-    pixels: &[f32],
-    cov: &[f64],
-    win_w: usize,
-    win_h: usize,
-    area_model: &PixelAreaModel,
-    area_weighted: bool,
-    description: &str,
-    opts: &StatsOptions,
-) -> serde_json::Value {
-    compute_weighted_band_stats_with_params(
-        pixels,
-        &WeightedStatsParams {
-            cov,
-            win_w,
-            win_h,
-            area_model,
-            area_weighted,
-            geom_kind: ZonalGeomKind::Polygon,
-            line_len_m: None,
-            total_geom_area_px: None,
-            description,
-            opts,
-        },
-    )
 }
 
 
@@ -194,6 +156,16 @@ pub struct WeightedStatsParams<'a> {
 }
 
 /// Compute weighted zonal statistics for `f32` pixels using a [`WeightedStatsParams`] bundle.
+///
+/// Semantics:
+/// - `count`: sum of pixel coverage fractions (equals true area in pixels).
+/// - `sum`: coverage-weighted sum of valid pixel values (`sum(cov_i * v_i)`).
+/// - `area`: ellipsoidal ground area (m²) covered by valid data (`sum(cov_i * area_px_i)`).
+/// - `mean`, `std`, `median`, `percentiles`, `histogram`: weighted by `w_i = cov_i * area_px_i`
+///   when `area_weighted == true` (short-circuited to `cov_i` when `area_model.is_constant()`),
+///   or `w_i = cov_i` when `area_weighted == false`.
+/// - `min`, `max`, `unique`, `majority`, `minority`: over valid pixels with `cov > 0`.
+/// - `valid_pixels`, `masked_pixels`, `valid_percent`: counts of pixels with `cov > 0`.
 pub fn compute_weighted_band_stats_with_params(
     pixels: &[f32],
     params: &WeightedStatsParams<'_>,
@@ -208,68 +180,6 @@ pub fn compute_weighted_f64_band_stats_with_params(
     params: &WeightedStatsParams<'_>,
 ) -> serde_json::Value {
     compute_weighted_band_stats_inner(pixels, params)
-}
-
-pub fn compute_weighted_band_stats_with_geom(
-    pixels: &[f32],
-    cov: &[f64],
-    win_w: usize,
-    win_h: usize,
-    area_model: &PixelAreaModel,
-    area_weighted: bool,
-    geom_kind: ZonalGeomKind,
-    line_len_m: Option<&[f64]>,
-    total_geom_area_px: Option<f64>,
-    description: &str,
-    opts: &StatsOptions,
-) -> serde_json::Value {
-    compute_weighted_band_stats_inner(
-        pixels,
-        &WeightedStatsParams {
-            cov,
-            win_w,
-            win_h,
-            area_model,
-            area_weighted,
-            geom_kind,
-            line_len_m,
-            total_geom_area_px,
-            description,
-            opts,
-        },
-    )
-}
-
-/// Exact 64-bit `f64` variant of [`compute_weighted_band_stats_with_geom`] preserving full
-/// precision for `Int32`/`Uint32`/`Int64`/`Uint64`/`Float64` rasters.
-pub fn compute_weighted_f64_band_stats_with_geom(
-    pixels: &[f64],
-    cov: &[f64],
-    win_w: usize,
-    win_h: usize,
-    area_model: &PixelAreaModel,
-    area_weighted: bool,
-    geom_kind: ZonalGeomKind,
-    line_len_m: Option<&[f64]>,
-    total_geom_area_px: Option<f64>,
-    description: &str,
-    opts: &StatsOptions,
-) -> serde_json::Value {
-    compute_weighted_band_stats_inner(
-        pixels,
-        &WeightedStatsParams {
-            cov,
-            win_w,
-            win_h,
-            area_model,
-            area_weighted,
-            geom_kind,
-            line_len_m,
-            total_geom_area_px,
-            description,
-            opts,
-        },
-    )
 }
 
 fn compute_weighted_band_stats_inner<T: ZonalSample>(
@@ -1100,6 +1010,13 @@ pub fn compute_exact_grid_polygon_stats_f64(
     )
 }
 
+struct ExactGridSpec<'a> {
+    bbox: [f64; 4],
+    crs: &'a CrsModel,
+    win_w: usize,
+    win_h: usize,
+}
+
 /// [`compute_exact_grid_polygon_stats`] in an arbitrary evaluation CRS (`grid_crs` and `grid_bbox`),
 /// preserving metric pixels for cross-UTM / shifted-origin STAC statistics without degree distortion.
 pub fn compute_exact_grid_polygon_stats_in_crs(
@@ -1113,10 +1030,12 @@ pub fn compute_exact_grid_polygon_stats_in_crs(
 ) -> serde_json::Value {
     exact_grid_polygon_stats_in_crs_with(
         planes,
-        grid_bbox,
-        grid_crs,
-        win_w,
-        win_h,
+        ExactGridSpec {
+            bbox: grid_bbox,
+            crs: grid_crs,
+            win_w,
+            win_h,
+        },
         pm,
         opts,
         compute_weighted_band_stats_with_params,
@@ -1135,27 +1054,31 @@ pub fn compute_exact_grid_polygon_stats_in_crs_f64(
 ) -> serde_json::Value {
     exact_grid_polygon_stats_in_crs_with(
         planes,
-        grid_bbox,
-        grid_crs,
-        win_w,
-        win_h,
+        ExactGridSpec {
+            bbox: grid_bbox,
+            crs: grid_crs,
+            win_w,
+            win_h,
+        },
         pm,
         opts,
         compute_weighted_f64_band_stats_with_params,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn exact_grid_polygon_stats_in_crs_with<T>(
     planes: &[(&str, &str, &[T])],
-    grid_bbox: [f64; 4],
-    grid_crs: &CrsModel,
-    win_w: usize,
-    win_h: usize,
+    grid: ExactGridSpec<'_>,
     pm: &PolygonMask,
     opts: &StatsOptions,
     eval_plane: impl Fn(&[T], &WeightedStatsParams<'_>) -> serde_json::Value,
 ) -> serde_json::Value {
+    let ExactGridSpec {
+        bbox: grid_bbox,
+        crs: grid_crs,
+        win_w,
+        win_h,
+    } = grid;
     let geom_kind = if !pm.polygons.is_empty() {
         ZonalGeomKind::Polygon
     } else if !pm.lines.is_empty() {
@@ -1202,13 +1125,15 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
             for ring in poly {
                 rings_px.push(densify_ring_lonlat_to_pixel(
                     ring,
-                    grid_crs,
-                    &c2p,
-                    None,
-                    true,
-                    false,
-                    shift,
-                    total_verts,
+                    &RingToPixelOpts {
+                        crs: grid_crs,
+                        crs_to_pixel: &c2p,
+                        gcp_poly: None,
+                        is_geo_dataset: true,
+                        densify_lonlat: false,
+                        lon_shift_deg: shift,
+                        total_vertices_hint: total_verts,
+                    },
                 ));
             }
             if si == 0 {
@@ -1222,13 +1147,15 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
         for shift in grid_shifts(line) {
             lines_px.push(densify_ring_lonlat_to_pixel(
                 line,
-                grid_crs,
-                &c2p,
-                None,
-                true,
-                false,
-                shift,
-                total_verts,
+                &RingToPixelOpts {
+                    crs: grid_crs,
+                    crs_to_pixel: &c2p,
+                    gcp_poly: None,
+                    is_geo_dataset: true,
+                    densify_lonlat: false,
+                    lon_shift_deg: shift,
+                    total_vertices_hint: total_verts,
+                },
             ));
         }
     }
@@ -1372,15 +1299,20 @@ mod tests {
         let tiny = vec![vec![vec![(4.2, 4.3), (4.4, 4.3), (4.4, 4.6), (4.2, 4.6), (4.2, 4.3)]]];
         let ct = rasterize_exact_coverage(&tiny, &[], &[], 4, 4, 1, 1);
         assert!((ct[0] - 0.06).abs() < 1e-12);
-        let st = compute_weighted_band_stats(
+        let st = compute_weighted_band_stats_with_params(
             &[42.5_f32],
-            &ct,
-            1,
-            1,
-            &PixelAreaModel::Constant(900.0),
-            true,
-            "b1",
-            &StatsOptions::default(),
+            &WeightedStatsParams {
+                cov: &ct,
+                win_w: 1,
+                win_h: 1,
+                area_model: &PixelAreaModel::Constant(900.0),
+                area_weighted: true,
+                geom_kind: ZonalGeomKind::Polygon,
+                line_len_m: None,
+                total_geom_area_px: None,
+                description: "b1",
+                opts: &StatsOptions::default(),
+            },
         );
         assert!((st["count"].as_f64().unwrap() - 0.06).abs() < 1e-12);
         assert!((st["mean"].as_f64().unwrap() - 42.5).abs() < 1e-6);
@@ -1425,25 +1357,36 @@ mod tests {
         }
         let cov = vec![1.0_f64; win_w * win_h];
         let area_model = PixelAreaModel::build(&CrsModel::Geographic, &p2c, 0, 0, win_w, win_h);
-        let st_weighted = compute_weighted_band_stats(
+        let default_opts = StatsOptions::default();
+        let st_weighted = compute_weighted_band_stats_with_params(
             &pixels,
-            &cov,
-            win_w,
-            win_h,
-            &area_model,
-            true,
-            "lat",
-            &StatsOptions::default(),
+            &WeightedStatsParams {
+                cov: &cov,
+                win_w,
+                win_h,
+                area_model: &area_model,
+                area_weighted: true,
+                geom_kind: ZonalGeomKind::Polygon,
+                line_len_m: None,
+                total_geom_area_px: None,
+                description: "lat",
+                opts: &default_opts,
+            },
         );
-        let st_unweighted = compute_weighted_band_stats(
+        let st_unweighted = compute_weighted_band_stats_with_params(
             &pixels,
-            &cov,
-            win_w,
-            win_h,
-            &area_model,
-            false,
-            "lat",
-            &StatsOptions::default(),
+            &WeightedStatsParams {
+                cov: &cov,
+                win_w,
+                win_h,
+                area_model: &area_model,
+                area_weighted: false,
+                geom_kind: ZonalGeomKind::Polygon,
+                line_len_m: None,
+                total_geom_area_px: None,
+                description: "lat",
+                opts: &default_opts,
+            },
         );
 
         // Exact analytic WGS84 ellipsoidal mean latitude over 40..60N:
@@ -1509,15 +1452,20 @@ mod tests {
         ];
         let cov = rasterize_exact_coverage(&[vec![ring]], &[], &[], 0, 0, win, win);
         let opts = StatsOptions::default();
-        let st = compute_weighted_band_stats(
+        let st = compute_weighted_band_stats_with_params(
             &pixels,
-            &cov,
-            win,
-            win,
-            &PixelAreaModel::Constant(900.0),
-            true,
-            "b1",
-            &opts,
+            &WeightedStatsParams {
+                cov: &cov,
+                win_w: win,
+                win_h: win,
+                area_model: &PixelAreaModel::Constant(900.0),
+                area_weighted: true,
+                geom_kind: ZonalGeomKind::Polygon,
+                line_len_m: None,
+                total_geom_area_px: None,
+                description: "b1",
+                opts: &opts,
+            },
         );
         assert_eq!(st["valid_pixels"].as_f64().unwrap(), 9.0);
         assert_eq!(st["count"].as_f64().unwrap(), 9.0);
@@ -1531,15 +1479,20 @@ mod tests {
             categorical: true,
             ..Default::default()
         };
-        let st_cat = compute_weighted_band_stats(
+        let st_cat = compute_weighted_band_stats_with_params(
             &cat_px,
-            &cat_cov,
-            40,
-            40,
-            &PixelAreaModel::Constant(900.0),
-            true,
-            "b1",
-            &cat_opts,
+            &WeightedStatsParams {
+                cov: &cat_cov,
+                win_w: 40,
+                win_h: 40,
+                area_model: &PixelAreaModel::Constant(900.0),
+                area_weighted: true,
+                geom_kind: ZonalGeomKind::Polygon,
+                line_len_m: None,
+                total_geom_area_px: None,
+                description: "b1",
+                opts: &cat_opts,
+            },
         );
         assert_eq!(st_cat["histogram"], serde_json::json!([[1600.0], [1.0]]));
         assert_eq!(st_cat["categories"]["1"], serde_json::json!(1600.0));
@@ -1549,15 +1502,20 @@ mod tests {
             categories: Some(vec![1.0, 2.0]),
             ..Default::default()
         };
-        let st_cat2 = compute_weighted_band_stats(
+        let st_cat2 = compute_weighted_band_stats_with_params(
             &cat_px,
-            &cat_cov,
-            40,
-            40,
-            &PixelAreaModel::Constant(900.0),
-            true,
-            "b1",
-            &cat_opts2,
+            &WeightedStatsParams {
+                cov: &cat_cov,
+                win_w: 40,
+                win_h: 40,
+                area_model: &PixelAreaModel::Constant(900.0),
+                area_weighted: true,
+                geom_kind: ZonalGeomKind::Polygon,
+                line_len_m: None,
+                total_geom_area_px: None,
+                description: "b1",
+                opts: &cat_opts2,
+            },
         );
         assert_eq!(st_cat2["histogram"], serde_json::json!([[1600.0, 0.0], [1.0, 2.0]]));
 
@@ -1572,18 +1530,20 @@ mod tests {
             f: 4_200_000.0,
         };
         let pt_cov = rasterize_exact_coverage(&[], &[], &[(2.5, 2.5)], 0, 0, 5, 5);
-        let st_pt = compute_weighted_band_stats_with_geom(
+        let st_pt = compute_weighted_band_stats_with_params(
             &[42.0f32; 25],
-            &pt_cov,
-            5,
-            5,
-            &PixelAreaModel::Constant(0.0),
-            true,
-            ZonalGeomKind::Point,
-            None,
-            None,
-            "b1",
-            &opts,
+            &WeightedStatsParams {
+                cov: &pt_cov,
+                win_w: 5,
+                win_h: 5,
+                area_model: &PixelAreaModel::Constant(0.0),
+                area_weighted: true,
+                geom_kind: ZonalGeomKind::Point,
+                line_len_m: None,
+                total_geom_area_px: None,
+                description: "b1",
+                opts: &opts,
+            },
         );
         assert_eq!(st_pt["count"].as_f64().unwrap(), 1.0);
         assert!(st_pt["area"].is_null(), "Point must have area=null, got {:?}", st_pt["area"]);
@@ -1592,18 +1552,20 @@ mod tests {
         let line_cov =
             rasterize_exact_coverage(&[], std::slice::from_ref(&diag), &[], 0, 0, 100, 100);
         let line_len_m = rasterize_line_geodesic_lengths_m(&[diag], &utm, &p2c, 0, 0, 100, 100);
-        let st_line = compute_weighted_band_stats_with_geom(
+        let st_line = compute_weighted_band_stats_with_params(
             &vec![5.0f32; 10_000],
-            &line_cov,
-            100,
-            100,
-            &PixelAreaModel::Constant(0.0),
-            true,
-            ZonalGeomKind::Line,
-            Some(&line_len_m),
-            None,
-            "b1",
-            &opts,
+            &WeightedStatsParams {
+                cov: &line_cov,
+                win_w: 100,
+                win_h: 100,
+                area_model: &PixelAreaModel::Constant(0.0),
+                area_weighted: true,
+                geom_kind: ZonalGeomKind::Line,
+                line_len_m: Some(&line_len_m),
+                total_geom_area_px: None,
+                description: "b1",
+                opts: &opts,
+            },
         );
         let expected_px = 100.0 * std::f64::consts::SQRT_2;
         assert!(
@@ -1647,25 +1609,35 @@ mod tests {
         let opts = StatsOptions::default();
         // Unit-weight fast path (all c == 1.0, Constant area) vs general variable-area path
         // (same constant value per row via RowArea -> exercises Path 3).
-        let st_unit = compute_weighted_band_stats(
+        let st_unit = compute_weighted_band_stats_with_params(
             &pixels,
-            &cov_unit,
-            50,
-            50,
-            &PixelAreaModel::Constant(900.0),
-            true,
-            "b1",
-            &opts,
+            &WeightedStatsParams {
+                cov: &cov_unit,
+                win_w: 50,
+                win_h: 50,
+                area_model: &PixelAreaModel::Constant(900.0),
+                area_weighted: true,
+                geom_kind: ZonalGeomKind::Polygon,
+                line_len_m: None,
+                total_geom_area_px: None,
+                description: "b1",
+                opts: &opts,
+            },
         );
-        let st_general = compute_weighted_band_stats(
+        let st_general = compute_weighted_band_stats_with_params(
             &pixels,
-            &cov_unit,
-            50,
-            50,
-            &PixelAreaModel::PerRow(vec![900.0; 50]),
-            true,
-            "b1",
-            &opts,
+            &WeightedStatsParams {
+                cov: &cov_unit,
+                win_w: 50,
+                win_h: 50,
+                area_model: &PixelAreaModel::PerRow(vec![900.0; 50]),
+                area_weighted: true,
+                geom_kind: ZonalGeomKind::Polygon,
+                line_len_m: None,
+                total_geom_area_px: None,
+                description: "b1",
+                opts: &opts,
+            },
         );
         for k in [
             "min",
@@ -1689,25 +1661,35 @@ mod tests {
         assert_eq!(st_unit["histogram"], st_general["histogram"]);
 
         // Fractional-coverage Path 2 vs Path 3
-        let st_cov = compute_weighted_band_stats(
+        let st_cov = compute_weighted_band_stats_with_params(
             &pixels,
-            &cov_frac,
-            50,
-            50,
-            &PixelAreaModel::Constant(900.0),
-            true,
-            "b1",
-            &opts,
+            &WeightedStatsParams {
+                cov: &cov_frac,
+                win_w: 50,
+                win_h: 50,
+                area_model: &PixelAreaModel::Constant(900.0),
+                area_weighted: true,
+                geom_kind: ZonalGeomKind::Polygon,
+                line_len_m: None,
+                total_geom_area_px: None,
+                description: "b1",
+                opts: &opts,
+            },
         );
-        let st_cov_gen = compute_weighted_band_stats(
+        let st_cov_gen = compute_weighted_band_stats_with_params(
             &pixels,
-            &cov_frac,
-            50,
-            50,
-            &PixelAreaModel::PerRow(vec![900.0; 50]),
-            true,
-            "b1",
-            &opts,
+            &WeightedStatsParams {
+                cov: &cov_frac,
+                win_w: 50,
+                win_h: 50,
+                area_model: &PixelAreaModel::PerRow(vec![900.0; 50]),
+                area_weighted: true,
+                geom_kind: ZonalGeomKind::Polygon,
+                line_len_m: None,
+                total_geom_area_px: None,
+                description: "b1",
+                opts: &opts,
+            },
         );
         for k in ["mean", "std", "median", "percentile_2", "percentile_98", "unique"] {
             let a = st_cov[k].as_f64().unwrap();
@@ -1722,15 +1704,20 @@ mod tests {
             histogram_range: Some((0.3, 1.0)),
             ..StatsOptions::default()
         };
-        let st_h1 = compute_weighted_band_stats(
+        let st_h1 = compute_weighted_band_stats_with_params(
             &[0.3f32, 0.5, 1.0, 1.0],
-            &[1.0; 4],
-            4,
-            1,
-            &PixelAreaModel::Constant(1.0),
-            false,
-            "b1",
-            &opts_h,
+            &WeightedStatsParams {
+                cov: &[1.0; 4],
+                win_w: 4,
+                win_h: 1,
+                area_model: &PixelAreaModel::Constant(1.0),
+                area_weighted: false,
+                geom_kind: ZonalGeomKind::Polygon,
+                line_len_m: None,
+                total_geom_area_px: None,
+                description: "b1",
+                opts: &opts_h,
+            },
         );
         let h1_sum: f64 = st_h1["histogram"][0]
             .as_array()
@@ -1740,15 +1727,20 @@ mod tests {
             .sum();
         assert_eq!(h1_sum, 4.0, "max_v=1.0 dropped from histogram: {:?}", st_h1["histogram"]);
 
-        let st_h2 = compute_weighted_band_stats(
+        let st_h2 = compute_weighted_band_stats_with_params(
             &[-4.440528e-8_f32, 27.136889_f32],
-            &[1.0; 2],
-            2,
-            1,
-            &PixelAreaModel::Constant(1.0),
-            false,
-            "b1",
-            &StatsOptions::default(),
+            &WeightedStatsParams {
+                cov: &[1.0; 2],
+                win_w: 2,
+                win_h: 1,
+                area_model: &PixelAreaModel::Constant(1.0),
+                area_weighted: false,
+                geom_kind: ZonalGeomKind::Polygon,
+                line_len_m: None,
+                total_geom_area_px: None,
+                description: "b1",
+                opts: &opts,
+            },
         );
         let h2_sum: f64 = st_h2["histogram"][0]
             .as_array()

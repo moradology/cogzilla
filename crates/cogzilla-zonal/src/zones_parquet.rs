@@ -375,6 +375,19 @@ impl GeoparquetZoneSource<CogSource> {
     }
 }
 
+struct FooterTail {
+    file_size: u64,
+    tail: Bytes,
+    tail_start: u64,
+}
+
+#[derive(Clone, Copy)]
+struct OpenReadBudget {
+    max_zones_bytes: u64,
+    bytes_read: u64,
+    range_requests: usize,
+}
+
 impl<S: ByteStore> GeoparquetZoneSource<S> {
     /// Open and validate a GeoParquet zone source from any [`ByteStore`] via a 1-RTT speculative
     /// suffix read (falling back to `get_size` + `get_range_validated` when suffix ranges are unavailable).
@@ -464,13 +477,17 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         Self::finish_open(
             store,
             uri.to_string(),
-            file_size,
-            tail,
-            tail_start,
+            FooterTail {
+                file_size,
+                tail,
+                tail_start,
+            },
             validator,
-            max_zones_bytes,
-            bytes_read,
-            range_requests,
+            OpenReadBudget {
+                max_zones_bytes,
+                bytes_read,
+                range_requests,
+            },
         )
         .await
     }
@@ -488,13 +505,17 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         Self::finish_open(
             store,
             uri,
-            file_size,
-            file_bytes,
-            0,
+            FooterTail {
+                file_size,
+                tail: file_bytes,
+                tail_start: 0,
+            },
             validator,
-            max_zones_bytes,
-            bytes_read,
-            range_requests,
+            OpenReadBudget {
+                max_zones_bytes,
+                bytes_read,
+                range_requests,
+            },
         )
         .await
     }
@@ -502,14 +523,20 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
     async fn finish_open(
         store: S,
         uri: String,
-        file_size: u64,
-        tail: Bytes,
-        tail_start: u64,
+        footer: FooterTail,
         validator: Option<RemoteValidator>,
-        max_zones_bytes: u64,
-        mut bytes_read: u64,
-        mut range_requests: usize,
+        budget: OpenReadBudget,
     ) -> Result<Self, IoError> {
+        let FooterTail {
+            file_size,
+            tail,
+            tail_start,
+        } = footer;
+        let OpenReadBudget {
+            max_zones_bytes,
+            mut bytes_read,
+            mut range_requests,
+        } = budget;
         if tail.len() >= 4 && &tail[tail.len() - 4..] != PARQUET_MAGIC {
             return Err(IoError::InvalidZone(
                 "GeoParquet zone file missing trailing PAR1 magic bytes".into(),

@@ -496,20 +496,35 @@ pub fn densify_ring_lonlat_with(
     out
 }
 
+/// Projection and densification options for [`densify_ring_lonlat_to_pixel`].
+#[derive(Debug, Clone, Copy)]
+pub struct RingToPixelOpts<'a> {
+    pub crs: &'a CrsModel,
+    pub crs_to_pixel: &'a Affine2D,
+    pub gcp_poly: Option<&'a cogzilla_tiff::GcpPoly>,
+    pub is_geo_dataset: bool,
+    pub densify_lonlat: bool,
+    pub lon_shift_deg: f64,
+    pub total_vertices_hint: usize,
+}
+
 /// Densify a ring in WGS84 `(lon, lat)` degrees before transforming into a non-geographic dataset CRS,
 /// so straight GeoJSON edges do not introduce boundary projection error.
 /// Tolerance: `0.01°` (~1.1 km) for normal polygons (`<= 2048` vertices), relaxed to `0.1°` for
 /// high-vertex polygons (`> 2048` vertices), capped at 64 subdivisions per edge.
 pub fn densify_ring_lonlat_to_pixel(
     ring: &[(f64, f64)],
-    crs: &CrsModel,
-    crs_to_pixel: &Affine2D,
-    gcp_poly: Option<&cogzilla_tiff::GcpPoly>,
-    is_geo_dataset: bool,
-    densify_lonlat: bool,
-    lon_shift_deg: f64,
-    total_vertices_hint: usize,
+    opts: &RingToPixelOpts<'_>,
 ) -> Vec<(f64, f64)> {
+    let &RingToPixelOpts {
+        crs,
+        crs_to_pixel,
+        gcp_poly,
+        is_geo_dataset,
+        densify_lonlat,
+        lon_shift_deg,
+        total_vertices_hint,
+    } = opts;
     let is_wgs84_geo = crs.is_wgs84_degrees();
     densify_ring_lonlat_with(ring, densify_lonlat, total_vertices_hint, |lon, lat| {
         let (sx, sy) =
@@ -537,21 +552,33 @@ fn ring_signed_area(ring: &[(f64, f64)]) -> f64 {
     0.5 * sum
 }
 
-/// Traverse one directed edge `(x0, y0) -> (x1, y1)` across the pixel grid `[c0..c1) × [r0..r1)`
-/// and accumulate exact Green's-theorem per-cell area and scanline run deltas.
-fn accumulate_edge_exact(
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
+#[derive(Clone, Copy)]
+struct EdgeGridWindow {
     c0: i64,
     r0: i64,
     win_w: usize,
     win_h: usize,
-    area: &mut [f64],
-    run_delta: &mut [f64],
-    t_breaks: &mut Vec<f64>,
+}
+
+/// Traverse one directed edge `(x0, y0) -> (x1, y1)` across the pixel grid `[c0..c1) × [r0..r1)`
+/// and accumulate exact Green's-theorem per-cell area and scanline run deltas.
+fn accumulate_edge_exact(
+    (x0, y0): (f64, f64),
+    (x1, y1): (f64, f64),
+    window: EdgeGridWindow,
+    scratch: &mut ZonalScratch,
 ) {
+    let EdgeGridWindow {
+        c0,
+        r0,
+        win_w,
+        win_h,
+    } = window;
+    let ZonalScratch {
+        area,
+        run_delta,
+        t_breaks,
+    } = scratch;
     let dy_total = y1 - y0;
     if dy_total == 0.0 || !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
         return;
@@ -718,26 +745,19 @@ pub fn rasterize_exact_coverage(
                 // Holes (ring_idx > 0) must be negatively oriented (CW: sa < 0) so they subtract.
                 let need_reverse = if ring_idx == 0 { sa < 0.0 } else { sa > 0.0 };
                 let n = eff_ring.len();
-                let ZonalScratch {
-                    area,
-                    run_delta,
-                    t_breaks,
-                } = &mut *st;
+                let window = EdgeGridWindow {
+                    c0: c0_i,
+                    r0: r0_i,
+                    win_w,
+                    win_h,
+                };
                 if need_reverse {
                     for i in 0..n {
-                        let (x0, y0) = eff_ring[(i + 1) % n];
-                        let (x1, y1) = eff_ring[i];
-                        accumulate_edge_exact(
-                            x0, y0, x1, y1, c0_i, r0_i, win_w, win_h, area, run_delta, t_breaks,
-                        );
+                        accumulate_edge_exact(eff_ring[(i + 1) % n], eff_ring[i], window, &mut st);
                     }
                 } else {
                     for i in 0..n {
-                        let (x0, y0) = eff_ring[i];
-                        let (x1, y1) = eff_ring[(i + 1) % n];
-                        accumulate_edge_exact(
-                            x0, y0, x1, y1, c0_i, r0_i, win_w, win_h, area, run_delta, t_breaks,
-                        );
+                        accumulate_edge_exact(eff_ring[i], eff_ring[(i + 1) % n], window, &mut st);
                     }
                 }
             }
@@ -1090,13 +1110,15 @@ pub fn project_mask_to_ifd(
             for ring in poly {
                 let rp = densify_ring_lonlat_to_pixel(
                     ring,
-                    crs,
-                    &c2p,
-                    ifd.gcp_poly.as_deref(),
-                    is_geo,
-                    densify_lonlat,
-                    shift,
-                    total_verts,
+                    &RingToPixelOpts {
+                        crs,
+                        crs_to_pixel: &c2p,
+                        gcp_poly: ifd.gcp_poly.as_deref(),
+                        is_geo_dataset: is_geo,
+                        densify_lonlat,
+                        lon_shift_deg: shift,
+                        total_vertices_hint: total_verts,
+                    },
                 );
                 for &(c, r) in &rp {
                     if c.is_finite() && r.is_finite() {
@@ -1120,13 +1142,15 @@ pub fn project_mask_to_ifd(
         for shift in geo_ring_lon_shifts(line, ifd, is_geo) {
             let lp = densify_ring_lonlat_to_pixel(
                 line,
-                crs,
-                &c2p,
-                ifd.gcp_poly.as_deref(),
-                is_geo,
-                densify_lonlat,
-                shift,
-                total_verts,
+                &RingToPixelOpts {
+                    crs,
+                    crs_to_pixel: &c2p,
+                    gcp_poly: ifd.gcp_poly.as_deref(),
+                    is_geo_dataset: is_geo,
+                    densify_lonlat,
+                    lon_shift_deg: shift,
+                    total_vertices_hint: total_verts,
+                },
             );
             for &(c, r) in &lp {
                 if c.is_finite() && r.is_finite() {
@@ -1605,13 +1629,15 @@ mod tests {
         let ring_merc = [(0.5, 45.0), (1.0, 45.0), (1.0, 45.5), (0.5, 45.5), (0.5, 45.0)];
         let cog_pts = densify_ring_lonlat_to_pixel(
             &ring_merc,
-            &CrsModel::Epsg3857,
-            &c2p_merc,
-            None,
-            false,
-            true,
-            0.0,
-            ring_merc.len(),
+            &RingToPixelOpts {
+                crs: &CrsModel::Epsg3857,
+                crs_to_pixel: &c2p_merc,
+                gcp_poly: None,
+                is_geo_dataset: false,
+                densify_lonlat: true,
+                lon_shift_deg: 0.0,
+                total_vertices_hint: ring_merc.len(),
+            },
         );
         let closure_pts = densify_ring_lonlat_with(&ring_merc, true, ring_merc.len(), |lon, lat| {
             let (sx, sy) = CrsModel::Epsg3857.from_lonlat_deg(lon, lat);
