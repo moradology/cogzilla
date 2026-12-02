@@ -2080,3 +2080,114 @@ async fn wms_getmap_rejects_unknown_layers_with_layer_not_defined() {
 
     let _ = std::fs::remove_file(&p);
 }
+
+#[tokio::test]
+async fn html_sri_csp_and_disable_html_ui_1218() {
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+
+    let assert_html_headers = |hdrs: &hyper::HeaderMap, label: &str| {
+        assert_eq!(
+            hdrs.get("x-content-type-options").and_then(|v| v.to_str().ok()),
+            Some("nosniff"),
+            "{label}: missing X-Content-Type-Options: nosniff"
+        );
+        assert_eq!(
+            hdrs.get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("SAMEORIGIN"),
+            "{label}: missing X-Frame-Options: SAMEORIGIN"
+        );
+        let csp = hdrs
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_else(|| panic!("{label}: missing Content-Security-Policy"));
+        assert!(csp.contains("default-src 'self'"), "{label}: bad CSP {csp}");
+        assert!(!csp.contains("script-src *"), "{label}: wildcard script-src in CSP {csp}");
+        assert!(csp.contains("frame-ancestors 'self'"), "{label}: missing frame-ancestors in CSP {csp}");
+    };
+
+    // 1. /docs and /api.html: pinned swagger-ui-dist@5.36.0 with SHA-384 SRI + crossorigin + CSP.
+    for path in ["/docs", "/api.html"] {
+        let (st, hdrs, body) = send_req(&engine, Method::GET, path, &[("host", "example.com")], Bytes::new()).await;
+        assert_eq!(st, StatusCode::OK, "{path}");
+        assert_html_headers(&hdrs, path);
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(!html.contains("swagger-ui-dist@5/"), "{path}: floating @5 tag must not appear");
+        assert!(html.contains("swagger-ui-dist@5.36.0/swagger-ui.css"), "{path}");
+        assert!(html.contains("swagger-ui-dist@5.36.0/swagger-ui-bundle.js"), "{path}");
+        assert_eq!(html.matches("integrity=\"sha384-").count(), 2, "{path}: expected 2 SRI hashes");
+        assert_eq!(html.matches("crossorigin=\"anonymous\"").count(), 2, "{path}: expected 2 crossorigin attrs");
+    }
+
+    // 2. /, /cog/viewer, and /cog/WebMercatorQuad/map.html: pinned maplibre-gl@4.7.1 with SRI + CSP.
+    for path in [
+        "/",
+        "/cog/viewer?url=https://example.com/a.tif",
+        "/cog/WebMercatorQuad/map.html?url=https://example.com/a.tif",
+    ] {
+        let (st, hdrs, body) = send_req(
+            &engine,
+            Method::GET,
+            path,
+            &[("host", "example.com"), ("accept", "text/html,*/*;q=0.8")],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{path}");
+        assert_html_headers(&hdrs, path);
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains("maplibre-gl@4.7.1/dist/maplibre-gl.css"), "{path}");
+        assert!(html.contains("maplibre-gl@4.7.1/dist/maplibre-gl.js"), "{path}");
+        assert_eq!(html.matches("integrity=\"sha384-").count(), 2, "{path}: expected 2 SRI hashes");
+        assert_eq!(html.matches("crossorigin=\"anonymous\"").count(), 2, "{path}: expected 2 crossorigin attrs");
+    }
+
+    // 3. OGC HTML page (/conformance?f=html): SRI on bootstrap + CSP + nosniff.
+    let (st, hdrs, body) = send_req(&engine, Method::GET, "/conformance?f=html", &[("host", "example.com")], Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_html_headers(&hdrs, "/conformance?f=html");
+    let html = std::str::from_utf8(&body).unwrap();
+    assert!(html.contains("integrity=\"sha384-"), "/conformance?f=html missing SRI");
+    assert!(html.contains("crossorigin=\"anonymous\""), "/conformance?f=html missing crossorigin");
+
+    // 4. disable_html_ui = true: HTML UI routes return 404 while API routes remain 200.
+    let api_only = Arc::new(TileEngine::new(4 * 1024 * 1024).with_disable_html_ui(true));
+    for disabled in [
+        "/",
+        "/index.html",
+        "/docs",
+        "/api.html",
+        "/cog/viewer?url=https://example.com/a.tif",
+        "/cog/WebMercatorQuad/map.html?url=https://example.com/a.tif",
+        "/cog/map.html?url=https://example.com/a.tif",
+        "/stac/viewer?url=https://example.com/item.json",
+        "/zarr/WebMercatorQuad/map.html?url=https://example.com/z.zarr",
+        "/conformance?f=html",
+    ] {
+        let (st, _, _) = send_req(
+            &api_only,
+            Method::GET,
+            disabled,
+            &[("host", "example.com"), ("accept", "text/html,*/*;q=0.8")],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "expected 404 for {disabled} when disable_html_ui=true");
+    }
+
+    // JSON/API/health routes stay 200.
+    for kept in ["/healthz", "/openapi.json", "/?f=json", "/conformance"] {
+        let (st, hdrs, _) = send_req(
+            &api_only,
+            Method::GET,
+            kept,
+            &[("host", "example.com"), ("accept", "text/html,application/json;q=0.9")],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "expected 200 for {kept} when disable_html_ui=true");
+        if kept == "/conformance" {
+            let ct = hdrs.get(hyper::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+            assert!(ct.starts_with("application/json"), "expected JSON for {kept}, got {ct}");
+        }
+    }
+}

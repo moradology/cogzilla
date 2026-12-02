@@ -228,9 +228,19 @@ const CONFORMANCE_JSON: &str = concat!(
     r#""http://www.opengis.net/spec/tms/2.0/conf/tilematrixsetlimits"]}"#
 );
 
-fn render_landing_response(path: &str, raw_query: &str, host: &str, forwarded_prefix: &str, accept: Option<&str>) -> Resp {
+fn render_landing_response(
+    path: &str,
+    raw_query: &str,
+    host: &str,
+    forwarded_prefix: &str,
+    accept: Option<&str>,
+    disable_html_ui: bool,
+) -> Resp {
     let wants_json = raw_query.split('&').any(|kv| kv == "f=json")
         || (path == "/" && accept.is_some_and(|a| a.contains("application/json") && !a.contains("text/html")));
+    if !wants_json && disable_html_ui {
+        return html::html_ui_disabled_resp();
+    }
     let mut resp = if wants_json {
         let landing = serde_json::json!({
             "title": "cogzilla",
@@ -404,6 +414,12 @@ async fn handle_control_plane(
     }
 
     if *method == Method::GET {
+        if engine.disable_html_ui()
+            && (html::is_dedicated_html_ui_path(path)
+                || (html::offers_html(path) && html::explicit_format(raw_query).as_deref() == Some("html")))
+        {
+            return Some(html::html_ui_disabled_resp());
+        }
         match path {
             "/healthz" => return Some(plain_resp(StatusCode::OK, Bytes::from_static(b"ok"), "text/plain")),
             "/readyz" => {
@@ -427,6 +443,9 @@ async fn handle_control_plane(
                 return Some(plain_resp(StatusCode::OK, Bytes::from_static(CONFORMANCE_JSON.as_bytes()), "application/json"));
             }
             "/" | "/index.html" => {
+                if path == "/index.html" && engine.disable_html_ui() {
+                    return Some(html::html_ui_disabled_resp());
+                }
                 let (host, forwarded_prefix) = extract_host_and_prefix(
                     uri,
                     headers,
@@ -434,7 +453,14 @@ async fn handle_control_plane(
                     engine.public_url(),
                 );
                 let accept = headers.get("accept").and_then(|v| v.to_str().ok());
-                let mut resp = render_landing_response(path, raw_query, &host, &forwarded_prefix, accept);
+                let mut resp = render_landing_response(
+                    path,
+                    raw_query,
+                    &host,
+                    &forwarded_prefix,
+                    accept,
+                    engine.disable_html_ui(),
+                );
                 append_host_vary(resp.headers_mut(), engine);
                 return Some(resp);
             }
@@ -452,6 +478,9 @@ async fn handle_control_plane(
                 return Some(plain_resp(StatusCode::OK, body, ct));
             }
             "/docs" | "/api.html" => {
+                if engine.disable_html_ui() {
+                    return Some(html::html_ui_disabled_resp());
+                }
                 let (_, forwarded_prefix) = extract_host_and_prefix(
                     uri,
                     headers,
@@ -461,13 +490,14 @@ async fn handle_control_plane(
                 let spec_url_js = js_str_literal(&format!("{forwarded_prefix}/openapi.json"));
                 let html = format!(
                     "<!DOCTYPE html>\n<html><head><title>cogzilla API Docs</title>\n\
-                     <link rel=\"stylesheet\" href=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui.css\"/>\n\
+                     <link rel=\"stylesheet\" href=\"https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css\" integrity=\"sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc\" crossorigin=\"anonymous\"/>\n\
                      </head><body><div id=\"swagger-ui\"></div>\n\
-                     <script src=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js\"></script>\n\
+                     <script src=\"https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js\" integrity=\"sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+\" crossorigin=\"anonymous\"></script>\n\
                      <script>SwaggerUIBundle({{url:{spec_url_js},dom_id:'#swagger-ui'}});</script>\n\
                      </body></html>"
                 );
                 let mut resp = plain_resp(StatusCode::OK, Bytes::from(html), "text/html; charset=utf-8");
+                html::apply_security_headers(resp.headers_mut(), html::SWAGGER_UI_CSP);
                 append_host_vary(resp.headers_mut(), engine);
                 return Some(resp);
             }

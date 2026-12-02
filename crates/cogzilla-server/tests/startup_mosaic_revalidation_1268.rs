@@ -75,6 +75,7 @@ fn boot_cfg_64mb() -> cogzilla_api::EngineBootConfig {
         disk_cache_dir: None,
         trust_proxy_headers: false,
         public_url: None,
+        disable_html_ui: false,
     }
 }
 
