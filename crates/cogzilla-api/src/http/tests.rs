@@ -17,7 +17,10 @@ use crate::http::request_helpers::{MAX_POST_BODY_BYTES, check_feature_collection
 use crate::http::responses::{classify_io_error, error_to_http_response};
 use crate::http::router::{PreferredEncoding, X_REQUEST_ID, handle_request, negotiate_encoding};
 use crate::http::stac_helpers::resolve_bbox_dst_crs;
-use crate::http::wms::{WmsNativeCrs, WmsVersion, build_wms_capabilities, negotiate_wms_version, parse_wms_format};
+use crate::http::wms::{
+    WmsNativeCrs, WmsVersion, build_wms_capabilities, build_wms_service_exception,
+    negotiate_wms_version, parse_wms_format, validate_wms_layers,
+};
 use crate::stac::get_colormap_image;
 use crate::stats::{PolygonMask, WmtsParams, build_wmts_capabilities, encode_rgba_output, get_algorithm_json, list_algorithms_json};
 use http_body_util::Full;
@@ -1909,6 +1912,169 @@ async fn cog_native_profile_dedupes_collinear_vertex_inside_cell_1242() {
     assert_eq!(st4, StatusCode::OK, "multi body={}", String::from_utf8_lossy(&b4));
     let j4: serde_json::Value = serde_json::from_slice(&b4).unwrap();
     assert_eq!(j4["values"], serde_json::json!([[10.0], [10.0], [20.0]]));
+
+    let _ = std::fs::remove_file(&p);
+}
+
+#[test]
+fn wms_layers_validation_and_service_exception() {
+    assert!(validate_wms_layers(Some("cog")).is_ok());
+    assert!(validate_wms_layers(Some(" cog ")).is_ok());
+    assert!(validate_wms_layers(Some("cog,cog")).is_ok());
+    for bad in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("nosuch"),
+        Some("COG"),
+        Some("cog,nosuch"),
+        Some("nosuch,cog"),
+        Some("cog,"),
+        Some(",cog"),
+    ] {
+        assert!(validate_wms_layers(bad).is_err(), "expected err for {bad:?}");
+    }
+
+    let (xml130, ct130) = build_wms_service_exception(
+        "LayerNotDefined",
+        "unknown WMS layer '<bad>&'",
+        WmsVersion::V1_3_0,
+    );
+    assert_eq!(ct130, "application/xml");
+    assert!(xml130.contains(r#"<ServiceExceptionReport version="1.3.0" xmlns="http://www.opengis.net/ogc">"#));
+    assert!(
+        xml130.contains(r#"<ServiceException code="LayerNotDefined">unknown WMS layer &apos;&lt;bad&gt;&amp;&apos;</ServiceException>"#),
+        "{xml130}"
+    );
+
+    let (xml111, ct111) = build_wms_service_exception(
+        "LayerNotDefined",
+        "unknown WMS layer 'nosuch'",
+        WmsVersion::V1_1_1,
+    );
+    assert_eq!(ct111, "application/vnd.ogc.se_xml");
+    assert!(xml111.contains(r#"<ServiceExceptionReport version="1.1.1">"#));
+    assert!(
+        xml111.contains(r#"<ServiceException code="LayerNotDefined">unknown WMS layer &apos;nosuch&apos;</ServiceException>"#),
+        "{xml111}"
+    );
+}
+
+#[tokio::test]
+async fn wms_getmap_rejects_unknown_layers_with_layer_not_defined() {
+    // 4 x 1 EPSG:4326 raster covering [0, 0, 4, 1] with pixel values [10, 20, 30, 40].
+    let pixels: [u8; 4] = [10, 20, 30, 40];
+    let w = 4u32;
+    let h = 1u32;
+    let num_entries: u16 = 15;
+    let ifd_end: usize = 8 + 2 + (num_entries as usize) * 12 + 4;
+
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+
+    let mut extra = Vec::new();
+    let scale_off = (ifd_end + extra.len()) as u32;
+    for v in [1.0f64, 1.0, 0.0] {
+        extra.extend_from_slice(&v.to_le_bytes());
+    }
+    let tie_off = (ifd_end + extra.len()) as u32;
+    for v in [0.0f64, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        extra.extend_from_slice(&v.to_le_bytes());
+    }
+    let gkd_off = (ifd_end + extra.len()) as u32;
+    for v in [1u16, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326] {
+        extra.extend_from_slice(&v.to_le_bytes());
+    }
+    let tile_off = (ifd_end + extra.len()) as u32;
+    extra.extend_from_slice(&pixels);
+
+    let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+        (256, 4, 1, w),
+        (257, 4, 1, h),
+        (258, 3, 1, 8),
+        (259, 3, 1, 1),
+        (262, 3, 1, 1),
+        (277, 3, 1, 1),
+        (284, 3, 1, 1),
+        (322, 4, 1, w),
+        (323, 4, 1, h),
+        (324, 4, 1, tile_off),
+        (325, 4, 1, pixels.len() as u32),
+        (339, 3, 1, 1),
+        (33550, 12, 3, scale_off),
+        (33922, 12, 6, tie_off),
+        (34735, 3, 16, gkd_off),
+    ];
+    entries.sort_by_key(|e| e.0);
+
+    tiff.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (tag, ty, cnt, val) in entries {
+        tiff.extend_from_slice(&tag.to_le_bytes());
+        tiff.extend_from_slice(&ty.to_le_bytes());
+        tiff.extend_from_slice(&cnt.to_le_bytes());
+        tiff.extend_from_slice(&val.to_le_bytes());
+    }
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    tiff.extend_from_slice(&extra);
+
+    let pid = std::process::id();
+    let p = std::env::temp_dir().join(format!("cogzilla_1243_wms_layers_{pid}.tif"));
+    std::fs::write(&p, tiff).unwrap();
+    let url = p.display().to_string();
+
+    let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    let base = format!(
+        "/cog/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&CRS=CRS:84&BBOX=0,0,4,1&WIDTH=4&HEIGHT=1&FORMAT=image/png&STYLES=&bidx=1&rescale=0,255&url={url}"
+    );
+
+    // Valid raster control: advertised layer `cog` renders PNG.
+    let (st_ok, hdrs_ok, body_ok) =
+        send_req(&engine, Method::GET, &format!("{base}&LAYERS=cog"), &[], Bytes::new()).await;
+    assert_eq!(st_ok, StatusCode::OK, "body={}", String::from_utf8_lossy(&body_ok));
+    assert_eq!(
+        hdrs_ok.get(hyper::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert!(body_ok.starts_with(b"\x89PNG\r\n\x1a\n"), "expected PNG signature");
+
+    // Unknown, mixed, empty, and missing LAYERS all return HTTP 400 LayerNotDefined XML.
+    for (label, suffix) in [
+        ("unknown", "&LAYERS=unlisted-layer"),
+        ("mixed-valid-invalid", "&LAYERS=cog,unlisted-layer"),
+        ("mixed-invalid-valid", "&LAYERS=unlisted-layer,cog"),
+        ("empty", "&LAYERS="),
+        ("missing", ""),
+    ] {
+        let (st, hdrs, body) =
+            send_req(&engine, Method::GET, &format!("{base}{suffix}"), &[], Bytes::new()).await;
+        let xml = String::from_utf8_lossy(&body);
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{label}: {xml}");
+        assert_eq!(
+            hdrs.get(hyper::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/xml"),
+            "{label}: {xml}"
+        );
+        assert!(xml.contains("<ServiceExceptionReport"), "{label}: {xml}");
+        assert!(xml.contains(r#"code="LayerNotDefined""#), "{label}: {xml}");
+    }
+
+    // WMS 1.1.1 returns ServiceExceptionReport with application/vnd.ogc.se_xml.
+    let uri_111 = format!(
+        "/cog/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&SRS=EPSG:4326&BBOX=0,0,4,1&WIDTH=4&HEIGHT=1&FORMAT=image/png&LAYERS=unlisted-layer&url={url}"
+    );
+    let (st111, hdrs111, body111) =
+        send_req(&engine, Method::GET, &uri_111, &[], Bytes::new()).await;
+    let xml111 = String::from_utf8_lossy(&body111);
+    assert_eq!(st111, StatusCode::BAD_REQUEST, "{xml111}");
+    assert_eq!(
+        hdrs111.get(hyper::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/vnd.ogc.se_xml"),
+        "{xml111}"
+    );
+    assert!(xml111.contains(r#"<ServiceExceptionReport version="1.1.1">"#), "{xml111}");
+    assert!(xml111.contains(r#"code="LayerNotDefined""#), "{xml111}");
 
     let _ = std::fs::remove_file(&p);
 }

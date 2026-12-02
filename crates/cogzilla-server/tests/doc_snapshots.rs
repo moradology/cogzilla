@@ -869,7 +869,7 @@ async fn wms_layer_has_a_bounding_box_for_every_crs_it_lists_and_serves_each() {
                 ["minx", "miny", "maxx", "maxy"].map(|name| xml_attribute(tag, name)).join(","),
             );
             let uri = format!(
-                "/cog/wms?SERVICE=WMS&REQUEST=GetMap&VERSION={version}&{crs_attribute}={crs}&BBOX={bbox}&WIDTH=64&HEIGHT=64&FORMAT=image/tiff&url={url}&bidx=1"
+                "/cog/wms?SERVICE=WMS&REQUEST=GetMap&VERSION={version}&LAYERS=cog&{crs_attribute}={crs}&BBOX={bbox}&WIDTH=64&HEIGHT=64&FORMAT=image/tiff&url={url}&bidx=1"
             );
             let response = get_hdrs(&engine, &uri, &[]).await;
             assert_eq!(response.status, StatusCode::OK, "{version} {crs}: {}", String::from_utf8_lossy(&response.body));
@@ -916,7 +916,7 @@ async fn wms_getmap_reads_epsg_4326_bbox_in_the_axis_order_of_its_version() {
         let (engine, url) = (Arc::clone(&engine), url.clone());
         async move {
             let uri = format!(
-                "/cog/wms?SERVICE=WMS&REQUEST=GetMap&VERSION={version}&{crs}&BBOX={bbox}&WIDTH=64&HEIGHT=32&FORMAT=image/tiff&url={url}&bidx=1"
+                "/cog/wms?SERVICE=WMS&REQUEST=GetMap&VERSION={version}&LAYERS=cog&{crs}&BBOX={bbox}&WIDTH=64&HEIGHT=32&FORMAT=image/tiff&url={url}&bidx=1"
             );
             get_hdrs(&engine, &uri, &[]).await
         }
