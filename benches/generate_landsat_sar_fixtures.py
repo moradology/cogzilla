@@ -3,13 +3,14 @@
 and NASA/ASF OPERA RTC-S1 SAR (float32 linear power, separate VV & VH COGs) fixtures."""
 
 import json
+import sys
 from pathlib import Path
 import numpy as np
-import rasterio
-import rasterio.shutil as rio_shutil
 from rasterio.crs import CRS
-from rasterio.enums import Resampling
 from rasterio.transform import from_bounds
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from oracle_lib import write_cog
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -38,41 +39,20 @@ def write_single_band_cog(
     nodata,
     overviews: list[int],
 ):
-    h, w = arr.shape
-    tmp = path.with_suffix(".tmp.tif")
-    profile = {
-        "driver": "GTiff",
-        "height": h,
-        "width": w,
-        "count": 1,
-        "dtype": dtype,
-        "crs": crs,
-        "transform": transform,
-        "tiled": True,
-        "blockxsize": 512,
-        "blockysize": 512,
-        "compress": compress,
-        "predictor": predictor,
-        "nodata": nodata,
-    }
-    with rasterio.open(tmp, "w", **profile) as dst:
-        dst.write(arr, 1)
-        dst.build_overviews(overviews, Resampling.average)
-
-    if path.exists():
-        path.unlink()
-    rio_shutil.copy(
-        tmp,
+    write_cog(
         path,
-        driver="GTiff",
-        tiled=True,
-        blockxsize=512,
-        blockysize=512,
+        arr,
+        crs,
+        transform=transform,
+        dtype=dtype,
         compress=compress,
         predictor=predictor,
-        copy_src_overviews=True,
+        blocksize=512,
+        nodata=nodata,
+        overviews=overviews,
+        overwrite=True,
+        always_copy=True,
     )
-    tmp.unlink()
     print(f"wrote {path.name} ({path.stat().st_size / 1e6:.2f} MB) [{dtype} {compress} pred={predictor}]")
 
 

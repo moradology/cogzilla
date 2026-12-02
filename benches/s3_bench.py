@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import io
 import json
 import os
 import platform
@@ -51,6 +50,9 @@ from pathlib import Path
 import httpx
 import mercantile
 import psutil
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from oracle_lib import measure_images, wait_ready
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "benches" / "results" / "s3"
@@ -211,15 +213,7 @@ class Server:
         )
         url = f"http://127.0.0.1:{PORTS[self.name]}/healthz"
         t0 = time.time()
-        while time.time() - t0 < 60:
-            try:
-                if httpx.get(url, timeout=1.0).status_code == 200:
-                    break
-            except Exception:
-                pass
-            time.sleep(0.2)
-        else:
-            raise RuntimeError(f"{self.name} did not become ready")
+        wait_ready(url, timeout_s=60.0, poll_s=0.2, req_timeout_s=1.0)
         if self.name == "titiler":
             # every worker must be up before we call the fleet "ready"
             while len(self.procs()) < self.titiler_workers + 1 and time.time() - t0 < 60:
@@ -568,9 +562,6 @@ def run_hot(args, run_dir: Path, tiles: dict) -> tuple[list[dict], list[dict]]:
 
 def run_parity(args, run_dir: Path, tiles: dict) -> list[dict]:
     """Sanity check that both servers render the same picture for the same request."""
-    import numpy as np
-    from PIL import Image
-
     rows = []
     servers = {n: Server(n, run_dir, 2, args.cache_mb) for n in PORTS}
     for s in servers.values():
@@ -585,13 +576,13 @@ def run_parity(args, run_dir: Path, tiles: dict) -> list[dict]:
                 for sname in servers:
                     r = httpx.get(urls_for(sname, wl, [t])[0], timeout=120)
                     r.raise_for_status()
-                    imgs[sname] = np.asarray(Image.open(io.BytesIO(r.content)).convert("RGBA"), dtype=np.float64)
-                a, b = imgs["cogzilla"], imgs["titiler"]
-                valid = (a[..., 3] > 0) & (b[..., 3] > 0)
-                mask_agree.append(float(((a[..., 3] > 0) == (b[..., 3] > 0)).mean()))
-                if valid.any():
-                    mse = ((a[..., :3] - b[..., :3])[valid] ** 2).mean()
-                    psnrs.append(99.0 if mse == 0 else float(10 * np.log10(255**2 / mse)))
+                    imgs[sname] = r.content
+                m, err = measure_images(imgs["cogzilla"], imgs["titiler"])
+                if err is not None or m is None:
+                    raise RuntimeError(f"parity decode/shape mismatch on {wname} tile {t}: {err}")
+                mask_agree.append(m.mask_pct / 100.0)
+                if m.has_overlap:
+                    psnrs.append(m.psnr)
             row = {"workload": wname, "tiles": len(sample),
                    "psnr_db_min": round(min(psnrs), 1) if psnrs else None,
                    "psnr_db_median": round(sorted(psnrs)[len(psnrs) // 2], 1) if psnrs else None,

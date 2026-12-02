@@ -5,27 +5,27 @@ and compare against /cog/* on the GeoTIFF twin (plus optional titiler.xarray URL
 from __future__ import annotations
 
 import argparse
+import json
 import statistics
+import sys
 import time
 import urllib.parse
-import urllib.request
 from pathlib import Path
-import json
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from oracle_lib import http_request
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "zarr"
 
 
 def http_get(url: str) -> tuple[int, bytes]:
-    with urllib.request.urlopen(url, timeout=30) as resp:
-        return resp.status, resp.read()
+    status, body, _ = http_request(url, raise_for_status=True)
+    return status, body
 
 
 def http_post(url: str, payload: bytes) -> tuple[int, bytes]:
-    req = urllib.request.Request(
-        url, data=payload, method="POST", headers={"Content-Type": "application/json"}
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return resp.status, resp.read()
+    status, body, _ = http_request(url, method="POST", body=payload, raise_for_status=True)
+    return status, body
 
 
 def bench_case(name: str, fn, iters: int = 30, warmup: int = 5) -> dict:
@@ -74,9 +74,7 @@ def main() -> None:
     print("-" * 100)
 
     def clear_cache():
-        req = urllib.request.Request(f"{base}/admin/clear-cache", method="POST", data=b"")
-        with urllib.request.urlopen(req, timeout=10):
-            pass
+        http_request(f"{base}/admin/clear-cache", method="POST", body=b"", timeout=10.0, raise_for_status=True)
 
     z_tile = f"{base}/zarr/tiles/WebMercatorQuad/10/163/395.png?url={zarr_twin}&rescale=100,900&colormap_name=viridis&resampling=bilinear"
     c_tile = f"{base}/cog/tiles/WebMercatorQuad/10/163/395.png?url={tif_twin}&rescale=100,900&colormap_name=viridis&resampling=bilinear"

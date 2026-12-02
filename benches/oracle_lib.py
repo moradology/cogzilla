@@ -14,9 +14,12 @@ import json
 import math
 import os
 import time
+import urllib.error
+import urllib.request
 import warnings
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import quote
 
@@ -50,6 +53,64 @@ def parse_zooms(spec: str) -> list[int]:
         elif part:
             out.append(int(part))
     return out
+
+
+def lonlat_to_tile(lon: float, lat: float, z: int) -> tuple[int, int]:
+    """Convert WGS84 `(lon, lat)` to WebMercatorQuad `(x, y)` tile indices at zoom `z`."""
+    if z < 0:
+        raise ValueError(f"zoom must be non-negative, got {z}")
+    lat_rad = math.radians(max(-85.0511, min(85.0511, lat)))
+    n = 1 << z
+    x = int((lon + 180.0) / 360.0 * n)
+    y = int((1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * n)
+    return max(0, min(n - 1, x)), max(0, min(n - 1, y))
+
+
+def sample_tiles(
+    bbox: Sequence[float],
+    z: int,
+    n: int,
+    rng: Any,
+    *,
+    inset: float = 0.15,
+) -> list[Any]:
+    """Sample up to `n` WebMercator tiles at zoom `z` inside `bbox` (shrunk by `inset` on each side)."""
+    if len(bbox) != 4:
+        raise ValueError(f"bbox must have 4 coordinates [w, s, e, n], got {len(bbox)}")
+    if not (0.0 <= inset < 0.5):
+        raise ValueError(f"inset must be in [0.0, 0.5), got {inset}")
+    if n < 0:
+        raise ValueError(f"n must be non-negative, got {n}")
+    import mercantile
+
+    w, s, e, nn = bbox
+    dx, dy = (e - w) * inset, (nn - s) * inset
+    tiles = list(mercantile.tiles(w + dx, s + dy, e - dx, nn - dy, [z]))
+    rng.shuffle(tiles)
+    return tiles[:n]
+
+
+def http_request(
+    url: str,
+    method: str = "GET",
+    body: bytes | None = None,
+    *,
+    timeout: float = 30.0,
+    headers: Mapping[str, str] | None = None,
+    raise_for_status: bool = False,
+) -> tuple[int, bytes, dict[str, str]]:
+    """Send an HTTP request via stdlib `urllib.request`; return `(status, body_bytes, headers)`."""
+    req_headers: dict[str, str] = dict(headers) if headers is not None else {}
+    if body is not None and not any(k.lower() == "content-type" for k in req_headers):
+        req_headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, method=method, headers=req_headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read(), dict(resp.headers.items())
+    except urllib.error.HTTPError as e:
+        if raise_for_status:
+            raise
+        return e.code, e.read(), dict(e.headers.items())
 
 
 def wait_ready(
@@ -95,14 +156,22 @@ def time_request(client: Any, method: str, url: str, json_body: Any = None, iter
     return last, samples[len(samples) // 2]
 
 
-def compare_images(
-    a: bytes,
-    b: bytes,
-    *,
-    min_mask_pct: float = 99.0,
-    min_psnr: float = 25.0,
-) -> Diff:
-    """Compare two encoded raster images (PNG/JPEG/WebP) by shape, alpha mask agreement, MAE, and PSNR."""
+class ImageMetrics(NamedTuple):
+    """Structured RGBA comparison metrics between two decoded raster images."""
+
+    shape: tuple[int, ...]
+    mask_pct: float
+    valid_pct_a: float
+    valid_pct_b: float
+    has_overlap: bool
+    mae: float
+    psnr: float
+    amae: float
+    apsnr: float
+
+
+def measure_images(a: bytes, b: bytes) -> tuple[ImageMetrics | None, str | None]:
+    """Decode two encoded raster images (PNG/JPEG/WebP) as RGBA and compute mask, MAE, and PSNR metrics."""
     import numpy as np
     from PIL import Image
 
@@ -110,14 +179,17 @@ def compare_images(
         im_a = np.array(Image.open(io.BytesIO(a)).convert("RGBA"), dtype=np.float32)
         im_b = np.array(Image.open(io.BytesIO(b)).convert("RGBA"), dtype=np.float32)
     except Exception as e:  # noqa: BLE001 - an undecodable image is a failed check
-        return False, f"undecodable image: {e}"
+        return None, f"undecodable image: {e}"
     if im_a.shape != im_b.shape:
-        return False, f"SHAPE DIFF cw={im_a.shape} vs tt={im_b.shape}"
+        return None, f"SHAPE DIFF cw={im_a.shape} vs tt={im_b.shape}"
     ma = im_a[:, :, 3] > 0
     mb = im_b[:, :, 3] > 0
     mask_pct = float(np.mean(ma == mb)) * 100.0
+    valid_pct_a = float(np.mean(ma)) * 100.0
+    valid_pct_b = float(np.mean(mb)) * 100.0
     both = ma & mb
-    if np.any(both):
+    has_overlap = bool(np.any(both))
+    if has_overlap:
         diff = im_a[:, :, :3][both] - im_b[:, :, :3][both]
         mae = float(np.mean(np.abs(diff)))
         mse = float(np.mean(diff * diff))
@@ -128,9 +200,152 @@ def compare_images(
         apsnr = 99.0 if amse < 1e-9 else 20.0 * math.log10(255.0 / math.sqrt(amse))
     else:
         mae, psnr, amae, apsnr = 0.0, 99.0, 0.0, 99.0
-    ok = bool(mask_pct >= min_mask_pct and psnr >= min_psnr and apsnr >= min_psnr)
-    alpha_note = f" aMAE={amae:.2f} aPSNR={apsnr:.1f}dB" if amae > 0.0 else ""
-    return ok, f"shape={im_a.shape[:2]} mask={mask_pct:.2f}% MAE={mae:.2f} PSNR={psnr:.1f}dB{alpha_note}"
+    return (
+        ImageMetrics(
+            shape=tuple(int(d) for d in im_a.shape),
+            mask_pct=mask_pct,
+            valid_pct_a=valid_pct_a,
+            valid_pct_b=valid_pct_b,
+            has_overlap=has_overlap,
+            mae=mae,
+            psnr=psnr,
+            amae=amae,
+            apsnr=apsnr,
+        ),
+        None,
+    )
+
+
+def compare_images(
+    a: bytes,
+    b: bytes,
+    *,
+    min_mask_pct: float = 99.0,
+    min_psnr: float = 25.0,
+) -> Diff:
+    """Compare two encoded raster images (PNG/JPEG/WebP) by shape, alpha mask agreement, MAE, and PSNR."""
+    m, err = measure_images(a, b)
+    if err is not None or m is None:
+        return False, err or "undecodable image"
+    ok = bool(m.mask_pct >= min_mask_pct and m.psnr >= min_psnr and m.apsnr >= min_psnr)
+    alpha_note = f" aMAE={m.amae:.2f} aPSNR={m.apsnr:.1f}dB" if m.amae > 0.0 else ""
+    return ok, f"shape={m.shape[:2]} mask={m.mask_pct:.2f}% MAE={m.mae:.2f} PSNR={m.psnr:.1f}dB{alpha_note}"
+
+
+def write_cog(
+    path: Path | str,
+    data: Any,
+    crs: Any,
+    *,
+    transform: Any = None,
+    bounds: tuple[float, float, float, float] | None = None,
+    dtype: str | None = None,
+    compress: str | None = "DEFLATE",
+    predictor: int | None = None,
+    blocksize: int = 256,
+    interleave: str = "PIXEL",
+    nodata: Any = None,
+    overviews: Sequence[int] | None = None,
+    bigtiff: bool | str | None = None,
+    sparse_ok: bool = False,
+    scales: tuple[float, ...] | None = None,
+    offsets: tuple[float, ...] | None = None,
+    photometric: str | None = None,
+    overwrite: bool = True,
+    always_copy: bool = False,
+    tag_overviews: bool = False,
+) -> Path:
+    """Write a tiled GeoTIFF / COG fixture via rasterio with optional overviews and IFD layout copy."""
+    if (transform is None) == (bounds is None):
+        raise ValueError("Provide exactly one of `transform` or `bounds`")
+    if data.ndim == 2:
+        data = data[None, :, :]
+    elif data.ndim != 3:
+        raise ValueError(f"Expected 2D or 3D array, got shape {data.shape}")
+
+    out_path = Path(path)
+    if not overwrite and out_path.exists():
+        return out_path
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    import rasterio
+    import rasterio.shutil as rio_shutil
+    from rasterio.enums import Resampling as RioResampling
+    from rasterio.transform import from_bounds
+
+    count, height, width = data.shape
+    if transform is None and bounds is not None:
+        transform = from_bounds(*bounds, width, height)
+
+    comp = compress.upper() if compress else "NONE"
+    profile: dict[str, Any] = {
+        "driver": "GTiff",
+        "height": height,
+        "width": width,
+        "count": count,
+        "dtype": dtype or str(data.dtype),
+        "crs": crs,
+        "transform": transform,
+        "tiled": True,
+        "blockxsize": blocksize,
+        "blockysize": blocksize,
+        "interleave": interleave,
+    }
+    if nodata is not None:
+        profile["nodata"] = nodata
+    if comp != "NONE":
+        profile["compress"] = comp
+        if predictor is not None and predictor > 1:
+            profile["predictor"] = predictor
+    if photometric:
+        profile["photometric"] = photometric
+    if bigtiff is True:
+        profile["BIGTIFF"] = "YES"
+    elif isinstance(bigtiff, str):
+        profile["BIGTIFF"] = bigtiff
+    if sparse_ok:
+        profile["SPARSE_OK"] = "TRUE"
+
+    tmp_path = out_path.with_suffix(".tmp.tif")
+    with rasterio.open(tmp_path, "w", **profile) as dst:
+        dst.write(data)
+        if scales is not None:
+            dst.scales = scales
+        if offsets is not None:
+            dst.offsets = offsets
+        if overviews:
+            dst.build_overviews(list(overviews), RioResampling.average)
+            if tag_overviews:
+                dst.update_tags(ns="rio_overview", resampling="average")
+
+    if overviews or always_copy:
+        copy_opts: dict[str, Any] = {
+            "driver": "GTiff",
+            "tiled": True,
+            "blockxsize": blocksize,
+            "blockysize": blocksize,
+            "interleave": interleave,
+            "copy_src_overviews": True,
+        }
+        if comp != "NONE":
+            copy_opts["compress"] = comp
+            if predictor is not None and predictor > 1:
+                copy_opts["predictor"] = predictor
+        if photometric:
+            copy_opts["photometric"] = photometric
+        if bigtiff is True:
+            copy_opts["BIGTIFF"] = "YES"
+        elif isinstance(bigtiff, str):
+            copy_opts["BIGTIFF"] = bigtiff
+        if sparse_ok:
+            copy_opts["SPARSE_OK"] = "TRUE"
+        if out_path.exists():
+            out_path.unlink()
+        rio_shutil.copy(tmp_path, out_path, **copy_opts)
+        tmp_path.unlink()
+    else:
+        tmp_path.replace(out_path)
+    return out_path
 
 
 def _compare_data_bands(

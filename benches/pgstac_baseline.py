@@ -47,7 +47,6 @@ credentials are used.
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import math
 import os
@@ -67,7 +66,7 @@ import shapely
 from shapely.geometry import box
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oracle_lib import dsn_from_env, parse_zooms, wait_ready
+from oracle_lib import dsn_from_env, measure_images, parse_zooms, sample_tiles, wait_ready
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "benches" / "results" / "pgstac"
@@ -103,15 +102,6 @@ def tile_polygon(t: mercantile.Tile) -> dict:
             [b.west, b.south], [b.west, b.north], [b.east, b.north], [b.east, b.south], [b.west, b.south],
         ]],
     }
-
-
-def sample_tiles(bbox: list[float], z: int, n: int, rng: random.Random) -> list[mercantile.Tile]:
-    # Shrink the bbox so sampled tiles sit inside the loaded data at high zooms.
-    w, s, e, nn = bbox
-    dx, dy = (e - w) * 0.15, (nn - s) * 0.15
-    tiles = list(mercantile.tiles(w + dx, s + dy, e - dx, nn - dy, [z]))
-    rng.shuffle(tiles)
-    return tiles[:n]
 
 
 # ----------------------------------------------------------------------------
@@ -212,28 +202,17 @@ def timed_get(client: httpx.Client, url: str) -> tuple[float, int, bytes]:
 
 
 def compare_pngs(a: bytes, b: bytes) -> dict:
-    import numpy as np
-    from PIL import Image
-
-    try:
-        ia = np.array(Image.open(io.BytesIO(a)).convert("RGBA"), dtype=np.float32)
-        ib = np.array(Image.open(io.BytesIO(b)).convert("RGBA"), dtype=np.float32)
-    except Exception as e:  # noqa: BLE001 - a broken image is a result, not a crash
-        return {"error": str(e)}
-    if ia.shape != ib.shape:
-        return {"error": f"shape {ia.shape} vs {ib.shape}"}
-    ma, mb = ia[:, :, 3] > 0, ib[:, :, 3] > 0
-    both = ma & mb
+    m, err = measure_images(a, b)
+    if err is not None or m is None:
+        return {"error": err or "undecodable image"}
     out = {
-        "mask_agree_pct": round(float((ma == mb).mean()) * 100, 2),
-        "valid_pct_cogzilla": round(float(ma.mean()) * 100, 2),
-        "valid_pct_titiler": round(float(mb.mean()) * 100, 2),
+        "mask_agree_pct": round(m.mask_pct, 2),
+        "valid_pct_cogzilla": round(m.valid_pct_a, 2),
+        "valid_pct_titiler": round(m.valid_pct_b, 2),
     }
-    if both.any():
-        d = ia[:, :, :3][both] - ib[:, :, :3][both]
-        mse = float((d * d).mean())
-        out["mae"] = round(float(abs(d).mean()), 2)
-        out["psnr_db"] = 99.0 if mse < 1e-6 else round(20 * math.log10(255 / math.sqrt(mse)), 1)
+    if m.has_overlap:
+        out["mae"] = round(m.mae, 2)
+        out["psnr_db"] = round(m.psnr, 1)
     return out
 
 
