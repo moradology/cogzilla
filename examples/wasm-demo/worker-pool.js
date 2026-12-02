@@ -172,15 +172,16 @@ class WorkerClient {
 }
 
 export class CogzillaWorkerPool {
-  constructor({
-    clients,
-    workerUrl,
-    jsUrl,
-    compiled,
-    blockCacheBytes,
-    fetchPool,
-    persistentCache,
-  }) {
+  constructor(optsOrClients = {}) {
+    const {
+      clients = [],
+      workerUrl,
+      jsUrl,
+      compiled,
+      blockCacheBytes,
+      fetchPool,
+      persistentCache,
+    } = Array.isArray(optsOrClients) ? { clients: optsOrClients } : optsOrClients;
     this.clients = clients;
     this._workerUrl = workerUrl;
     this._jsUrl = jsUrl;

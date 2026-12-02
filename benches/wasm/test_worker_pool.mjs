@@ -48,12 +48,19 @@ test('defaultPoolSize is bounded in [1, 4]', () => {
 test('CogzillaWorkerPool routes, aggregates stats, and supports AbortSignal', async () => {
   const calls = [];
   let nextHandle = 1;
+  let nextReqId = 1;
 
   class MockClient {
     constructor(idx) {
       this.idx = idx;
+      this.ready = true;
       this.terminated = false;
     }
+    callWithId(payload) {
+      const id = nextReqId++;
+      return { id, promise: this.call(payload) };
+    }
+    cancelRender(_id) {}
     async call(payload) {
       calls.push({ idx: this.idx, op: payload.op, payload });
       switch (payload.op) {
@@ -91,7 +98,11 @@ test('CogzillaWorkerPool routes, aggregates stats, and supports AbortSignal', as
   assert.equal(meta.maxzoom, 12);
 
   const handle = await pool.compileOptions('cog', '{"algorithm":"hillshade"}');
-  assert.deepEqual(handle, { kind: 'cog', handles: [1, 2, 3, 4] });
+  assert.deepEqual(handle, {
+    kind: 'cog',
+    optsJson: '{"algorithm":"hillshade"}',
+    handles: [1, 2, 3, 4],
+  });
 
   const url = 'https://example.com/a.tif';
   const expectedIdx = pickWorkerIndex(url, 11, 10, 20, 4);
@@ -114,6 +125,7 @@ test('CogzillaWorkerPool routes, aggregates stats, and supports AbortSignal', as
     cache_hits: 20,
     cache_misses: 8,
     remote_bytes_fetched: 4000,
+    memory_bytes: 0,
   });
 
   await pool.registerLocalCog('local://drop.tif', new Uint8Array([1, 2, 3, 4]));
