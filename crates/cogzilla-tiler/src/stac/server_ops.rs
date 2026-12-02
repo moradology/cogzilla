@@ -21,7 +21,7 @@ use crate::plan::RenderStyle;
 use crate::error::TilerError;
 use crate::geo::tile_box_intersects_cog;
 use crate::ortho::{OrthoOptions, resolve_cog_rpc, tile_box_intersects_rpc};
-use crate::point_batch::sample_cog_points_at_ifd_with_ortho;
+use crate::point_batch::{CogPointSampleOptions, sample_cog_points_at_ifd_with_ortho};
 use crate::stac::item::EpochFootprintMode;
 use crate::stac::multi_asset::{le_bytes_to_f32_vec, render_mixed_raster_bbox_with_ortho};
 use crate::stac::native_assets::NativeStacAsset;
@@ -77,8 +77,18 @@ pub async fn query_cog_point_json<S: CogBlockStore>(
         )));
     };
     let sampled = sample_cog_points_at_ifd_with_ortho(
-        ctx, cog, 0, &[(norm_lon, lat)], None, ResampleMode::Nearest, unscale, nodata_override, 0,
-        ortho,
+        ctx,
+        cog,
+        &[(norm_lon, lat)],
+        &CogPointSampleOptions {
+            ifd_idx: 0,
+            selected_bands_1based: None,
+            resample: ResampleMode::Nearest,
+            unscale,
+            nodata_override,
+            max_blocks: 0,
+            ortho,
+        },
     )
     .await?;
     if sampled.blocks_fetched == 0 {

@@ -243,11 +243,13 @@ impl<S: CogBlockStore> TilerContext<S> {
                 Box::pin(self.read_terrain_blocks(
                     cog,
                     ifd_idx,
-                    tile_range,
-                    elev.band_1based,
-                    Some(prog),
-                    req.unscale,
-                    self.gpu.is_some(),
+                    super::context::TerrainBlockRead {
+                        tile_range,
+                        band_1based: elev.band_1based,
+                        math: Some(prog),
+                        unscale: req.unscale,
+                        defer_math: self.gpu.is_some(),
+                    },
                 ))
                 .await?,
             ),

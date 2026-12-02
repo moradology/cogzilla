@@ -27,7 +27,7 @@ use crate::plan::{
     PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat,
     VectorExtractMode,
 };
-use crate::point_batch::sample_cog_points_at_ifd_with_ortho;
+use crate::point_batch::{CogPointSampleOptions, sample_cog_points_at_ifd_with_ortho};
 use crate::reader::{DatasetReader, json_to_band_stats};
 use crate::statistics::compute_statistics_with_options_and_ortho;
 use crate::vector::{
@@ -1302,14 +1302,16 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
             let sampled = sample_cog_points_at_ifd_with_ortho(
                 &ctx,
                 &cog,
-                0,
                 &[(norm_lon, lat)],
-                None,
-                ResampleMode::Nearest,
-                opts.unscale,
-                normalize_nodata_override(&cog, opts.nodata_override),
-                0,
-                &opts.ortho,
+                &CogPointSampleOptions {
+                    ifd_idx: 0,
+                    selected_bands_1based: None,
+                    resample: ResampleMode::Nearest,
+                    unscale: opts.unscale,
+                    nodata_override: normalize_nodata_override(&cog, opts.nodata_override),
+                    max_blocks: 0,
+                    ortho: &opts.ortho,
+                },
             )
             .await?;
             if sampled.in_bounds_points == 0 {

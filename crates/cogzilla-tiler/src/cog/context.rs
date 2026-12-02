@@ -82,20 +82,28 @@ pub(super) fn band_scale_offset(cog: &OpenedCog, b_1based: u16) -> (f32, f32) {
     (cog.index.scales.get(b).copied().unwrap_or(1.0), cog.index.offsets.get(b).copied().unwrap_or(0.0))
 }
 
+/// Parameters for reading terrain or band-math blocks for a tile range.
+pub(super) struct TerrainBlockRead<'a> {
+    pub(super) tile_range: (u32, u32, u32, u32),
+    pub(super) band_1based: u16,
+    pub(super) math: Option<&'a ExprProgram>,
+    pub(super) unscale: bool,
+    pub(super) defer_math: bool,
+}
+
 impl<S: CogBlockStore> TilerContext<S> {
     pub(super) async fn read_terrain_blocks(
         &self,
         cog: &OpenedCog,
         ifd_idx: usize,
-        (tx0, tx1, ty0, ty1): (u32, u32, u32, u32),
-        band_1based: u16,
-        math: Option<&ExprProgram>,
-        unscale: bool,
-        defer_math: bool,
+        req: TerrainBlockRead<'_>,
     ) -> Result<TerrainBlocks, TilerError> {
+        let (tx0, tx1, ty0, ty1) = req.tile_range;
         let ifd = &cog.index.ifds[ifd_idx];
         // The bands read: the one asked for, or those of the band math over them.
-        let wanted: Vec<u16> = math.map_or_else(|| vec![band_1based], |prog| prog.used_bands.clone());
+        let wanted: Vec<u16> = req
+            .math
+            .map_or_else(|| vec![req.band_1based], |prog| prog.used_bands.clone());
         for &b in &wanted {
             if b == 0 || b > ifd.samples_per_pixel {
                 return Err(TilerError::BadRequest(format!(
@@ -118,10 +126,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
         let tiles = self.get_blocks(cog, ifd_idx, &indices).await?;
         let mut read = TerrainBlocks { tiles, planar, planes, per_plane, math: None };
-        if let Some(prog) = math
-            && !defer_math
+        if let Some(prog) = req.math
+            && !req.defer_math
         {
-            read.compute_math(cog, prog, unscale);
+            read.compute_math(cog, prog, req.unscale);
         }
         Ok(read)
     }

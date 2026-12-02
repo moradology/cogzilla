@@ -166,7 +166,6 @@ pub struct PmTilesRenderedTile {
     pub bbox_3857: [f64; 4],
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn render_pmtiles_decoded<F>(
     pmtiles: &PmTilesState,
     gpu: Option<&GpuBackend>,

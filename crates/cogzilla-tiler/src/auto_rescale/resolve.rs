@@ -291,7 +291,6 @@ pub fn build_auto_channels(
 /// Resolve any `RescaleInput::Percentile` entries via `tiler.auto_rescale_cache` and overview
 /// block sampling, returning `Ok(Some((resolved_numeric_bounds, etag_salt)))` when percentiles
 /// were resolved or `Ok(None)` when none were requested.
-#[allow(clippy::too_many_arguments)]
 pub async fn resolve_cog_rescale_core<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     rescale: &[RescaleInput],

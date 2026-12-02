@@ -26,7 +26,9 @@ use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
 #[cfg(feature = "zarr")]
 use crate::point_batch::{normalize_batch_coords, sample_zarr_points_bands};
-use crate::point_batch::{SampledPointMatrix, sample_cog_points_at_ifd_with_ortho};
+use crate::point_batch::{
+    CogPointSampleOptions, SampledPointMatrix, sample_cog_points_at_ifd_with_ortho,
+};
 #[cfg(feature = "zarr")]
 use crate::profile::DiscretizedProfile;
 use crate::profile::select_cog_profile_ifd;
@@ -66,14 +68,16 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
         let mut mat = sample_cog_points_at_ifd_with_ortho(
             tiler,
             &cogs[0],
-            ifd_idx,
             lonlat_pts,
-            band_sel,
-            resample,
-            unscale,
-            nodata,
-            max_batch_blocks,
-            ortho,
+            &CogPointSampleOptions {
+                ifd_idx,
+                selected_bands_1based: band_sel,
+                resample,
+                unscale,
+                nodata_override: nodata,
+                max_blocks: max_batch_blocks,
+                ortho,
+            },
         )
         .await?;
         if expr_raw.is_some() {
@@ -93,14 +97,16 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
             sample_cog_points_at_ifd_with_ortho(
                 tiler,
                 &cog,
-                ifd_idx,
                 lonlat_pts,
-                None,
-                resample,
-                unscale,
-                nodata,
-                max_batch_blocks,
-                ortho,
+                &CogPointSampleOptions {
+                    ifd_idx,
+                    selected_bands_1based: None,
+                    resample,
+                    unscale,
+                    nodata_override: nodata,
+                    max_blocks: max_batch_blocks,
+                    ortho,
+                },
             )
             .await
         });
@@ -199,14 +205,16 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
             sample_cog_points_at_ifd_with_ortho(
                 tiler,
                 &cog,
-                ifd_idx,
                 lonlat_pts,
-                sel.as_deref(),
-                resample,
-                unscale,
-                nodata,
-                max_blocks,
-                ortho_ref,
+                &CogPointSampleOptions {
+                    ifd_idx,
+                    selected_bands_1based: sel.as_deref(),
+                    resample,
+                    unscale,
+                    nodata_override: nodata,
+                    max_blocks,
+                    ortho: ortho_ref,
+                },
             )
             .await
         }
@@ -464,14 +472,16 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
             let mat = sample_cog_points_at_ifd_with_ortho(
                 tiler,
                 &cog,
-                ifd_idx,
                 &sub_pts,
-                band_sel,
-                resample,
-                unscale,
-                None,
-                max_blocks,
-                ortho_ref,
+                &CogPointSampleOptions {
+                    ifd_idx,
+                    selected_bands_1based: band_sel,
+                    resample,
+                    unscale,
+                    nodata_override: None,
+                    max_blocks,
+                    ortho: ortho_ref,
+                },
             )
             .await?;
             Ok((asset_url, Ok(mat)))
@@ -612,44 +622,50 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
     Ok(matrix)
 }
 
+/// Request parameters for [`sample_zarr_points_json`].
+#[cfg(feature = "zarr")]
+#[derive(Clone, Copy, Debug)]
+pub struct ZarrPointsJsonRequest<'a> {
+    pub array_prefix: &'a str,
+    pub meta: &'a ArrayMeta,
+    pub x_axis: usize,
+    pub y_axis: usize,
+    pub geo: &'a ZarrGeo,
+    pub band_idx: Option<u64>,
+    pub coord_crs: Option<&'a CrsModel>,
+    pub resample: ResampleMode,
+    pub unscale: bool,
+    pub nodata: Option<f64>,
+    pub expression: Option<&'a str>,
+    pub body_bytes: &'a [u8],
+    pub max_batch_points: usize,
+    pub max_batch_blocks: usize,
+}
+
 /// Sample Zarr batch points and build the JSON response object.
 #[cfg(feature = "zarr")]
-#[allow(clippy::too_many_arguments)]
 pub async fn sample_zarr_points_json(
     store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    x_axis: usize,
-    y_axis: usize,
-    geo: &ZarrGeo,
-    band_idx: Option<u64>,
-    coord_crs: Option<&CrsModel>,
-    resample: ResampleMode,
-    unscale: bool,
-    nodata: Option<f64>,
-    expression: Option<&str>,
-    body_bytes: &[u8],
-    max_batch_points: usize,
-    max_batch_blocks: usize,
+    req: &ZarrPointsJsonRequest<'_>,
     map_zarr_err: impl FnOnce(cogzilla_zarr::ZarrError) -> TilerError,
 ) -> Result<serde_json::Value, TilerError> {
-    let single = [("b1".to_string(), band_idx)];
+    let single = [("b1".to_string(), req.band_idx)];
     sample_zarr_points_bands_json(
         store,
-        array_prefix,
-        meta,
-        x_axis,
-        y_axis,
-        geo,
+        req.array_prefix,
+        req.meta,
+        req.x_axis,
+        req.y_axis,
+        req.geo,
         &single,
-        coord_crs,
-        resample,
-        unscale,
-        nodata,
-        expression,
-        body_bytes,
-        max_batch_points,
-        max_batch_blocks,
+        req.coord_crs,
+        req.resample,
+        req.unscale,
+        req.nodata,
+        req.expression,
+        req.body_bytes,
+        req.max_batch_points,
+        req.max_batch_blocks,
         map_zarr_err,
     )
     .await
@@ -699,40 +715,46 @@ pub async fn sample_zarr_points_bands_json(
     Ok(build_points_response_json(&raw_coords, &mat))
 }
 
+/// Request parameters for [`finish_zarr_profile_json`].
+#[cfg(feature = "zarr")]
+#[derive(Clone, Copy, Debug)]
+pub struct ZarrProfileJsonRequest<'a> {
+    pub array_prefix: &'a str,
+    pub meta: &'a ArrayMeta,
+    pub x_axis: usize,
+    pub y_axis: usize,
+    pub geo: &'a ZarrGeo,
+    pub band_idx: Option<u64>,
+    pub prof: &'a DiscretizedProfile,
+    pub resample: ResampleMode,
+    pub unscale: bool,
+    pub nodata: Option<f64>,
+    pub expression: Option<&'a str>,
+    pub max_batch_blocks: usize,
+}
+
 /// Complete Zarr profile sampling and build the JSON response object.
 #[cfg(feature = "zarr")]
-#[allow(clippy::too_many_arguments)]
 pub async fn finish_zarr_profile_json(
     store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    x_axis: usize,
-    y_axis: usize,
-    geo: &ZarrGeo,
-    band_idx: Option<u64>,
-    prof: &DiscretizedProfile,
-    resample: ResampleMode,
-    unscale: bool,
-    nodata: Option<f64>,
-    expression: Option<&str>,
-    max_batch_blocks: usize,
+    req: &ZarrProfileJsonRequest<'_>,
     map_zarr_err: impl FnOnce(cogzilla_zarr::ZarrError) -> TilerError,
 ) -> Result<serde_json::Value, TilerError> {
-    let single = [("b1".to_string(), band_idx)];
+    let single = [("b1".to_string(), req.band_idx)];
     finish_zarr_profile_bands_json(
         store,
-        array_prefix,
-        meta,
-        x_axis,
-        y_axis,
-        geo,
+        req.array_prefix,
+        req.meta,
+        req.x_axis,
+        req.y_axis,
+        req.geo,
         &single,
-        prof,
-        resample,
-        unscale,
-        nodata,
-        expression,
-        max_batch_blocks,
+        req.prof,
+        req.resample,
+        req.unscale,
+        req.nodata,
+        req.expression,
+        req.max_batch_blocks,
         map_zarr_err,
     )
     .await

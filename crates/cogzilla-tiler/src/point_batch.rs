@@ -177,21 +177,29 @@ fn cubic_weights_f64(t: f64) -> [f64; 4] {
     ]
 }
 
+/// IFD dimensions and tile grid geometry for [`collect_stencil_tiles`].
+#[derive(Clone, Copy)]
+pub(crate) struct StencilTileGrid {
+    pub(crate) ifd_w: i64,
+    pub(crate) ifd_h: i64,
+    pub(crate) tile_w: u32,
+    pub(crate) tile_h: u32,
+}
+
 pub(crate) fn collect_stencil_tiles(
     col_f: f64,
     row_f: f64,
-    ifd_w: i64,
-    ifd_h: i64,
-    tile_w: u32,
-    tile_h: u32,
+    grid: StencilTileGrid,
     mode: PointResample,
     tile_set: &mut HashSet<(u32, u32)>,
 ) -> bool {
     if !col_f.is_finite() || !row_f.is_finite() {
         return false;
     }
-    let tw = tile_w as i64;
-    let th = tile_h as i64;
+    let ifd_w = grid.ifd_w;
+    let ifd_h = grid.ifd_h;
+    let tw = grid.tile_w as i64;
+    let th = grid.tile_h as i64;
     match mode {
         PointResample::Nearest => {
             let col = col_f.floor() as i64;
@@ -381,35 +389,50 @@ pub async fn sample_cog_points_at_ifd<S: CogBlockStore>(
     nodata_override: Option<f64>,
     max_blocks: usize,
 ) -> Result<SampledPointMatrix, TilerError> {
+    let ortho = crate::ortho::OrthoOptions::default();
     sample_cog_points_at_ifd_with_ortho(
         engine,
         cog,
-        ifd_idx,
         lonlat_pts,
-        selected_bands_1based,
-        resample,
-        unscale,
-        nodata_override,
-        max_blocks,
-        &crate::ortho::OrthoOptions::default(),
+        &CogPointSampleOptions {
+            ifd_idx,
+            selected_bands_1based,
+            resample,
+            unscale,
+            nodata_override,
+            max_blocks,
+            ortho: &ortho,
+        },
     )
     .await
 }
 
+/// Options for [`sample_cog_points_at_ifd_with_ortho`].
+#[derive(Clone, Copy, Debug)]
+pub struct CogPointSampleOptions<'a> {
+    pub ifd_idx: usize,
+    pub selected_bands_1based: Option<&'a [u16]>,
+    pub resample: ResampleMode,
+    pub unscale: bool,
+    pub nodata_override: Option<f64>,
+    pub max_blocks: usize,
+    pub ortho: &'a crate::ortho::OrthoOptions,
+}
+
 /// [`sample_cog_points_at_ifd`] with explicit RPC00B height / DEM orthorectification options.
-#[allow(clippy::too_many_arguments)]
 pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
-    ifd_idx: usize,
     lonlat_pts: &[(f64, f64)],
-    selected_bands_1based: Option<&[u16]>,
-    resample: ResampleMode,
-    unscale: bool,
-    nodata_override: Option<f64>,
-    max_blocks: usize,
-    ortho: &crate::ortho::OrthoOptions,
+    opts: &CogPointSampleOptions<'_>,
 ) -> Result<SampledPointMatrix, TilerError> {
+    let ifd_idx = opts.ifd_idx;
+    let selected_bands_1based = opts.selected_bands_1based;
+    let resample = opts.resample;
+    let unscale = opts.unscale;
+    let nodata_override = opts.nodata_override;
+    let max_blocks = opts.max_blocks;
+    let ortho = opts.ortho;
     let mode = PointResample::from_mode(resample)?;
     let crs = engine.get_or_build_crs(cog)?;
     let rpc_ctx = crate::ortho::resolve_cog_rpc(cog, ortho)?;
@@ -486,10 +509,12 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
         if collect_stencil_tiles(
             col_f,
             row_f,
-            ifd_w,
-            ifd_h,
-            ifd.tile_width,
-            ifd.tile_height,
+            StencilTileGrid {
+                ifd_w,
+                ifd_h,
+                tile_w: ifd.tile_width,
+                tile_h: ifd.tile_height,
+            },
             mode,
             &mut touched_tiles,
         ) {
@@ -696,10 +721,12 @@ impl ZarrPointProjection {
         collect_stencil_tiles(
             col_f,
             row_f,
-            self.ifd_w,
-            self.ifd_h,
-            self.tile_w,
-            self.tile_h,
+            StencilTileGrid {
+                ifd_w: self.ifd_w,
+                ifd_h: self.ifd_h,
+                tile_w: self.tile_w,
+                tile_h: self.tile_h,
+            },
             mode,
             tile_set,
         )

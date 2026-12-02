@@ -1210,7 +1210,6 @@ fn build_empty_mosaic_stats_json(
 /// Build empty per-band statistics for a mosaic polygon/mask that intersects no scenes,
 /// matching the band keys, descriptions, histogram dtype, and geometry fields of an
 /// intersecting feature on the same mosaic.
-#[allow(clippy::too_many_arguments)]
 pub async fn compute_mosaic_empty_polygon_stats<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     mosaic: &crate::mosaic::catalog_ops::ResolvedMosaic,

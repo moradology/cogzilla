@@ -522,7 +522,6 @@ pub async fn fetch_passthrough_tile(
 }
 
 /// Fetch a zero-decode pass-through tile payload, retrying once if the remote archive changed.
-#[allow(clippy::too_many_arguments)]
 pub async fn fetch_passthrough_tile_with_retry<S: CogBlockStore>(
     io: &S,
     pmtiles: &PmTilesState,

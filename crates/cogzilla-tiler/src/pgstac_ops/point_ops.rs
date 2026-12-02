@@ -100,7 +100,7 @@ pub async fn sample_mosaic_points<S: crate::block_store::CogBlockStore>(
     use cogzilla_kernel::ResampleMode;
     use crate::error::TilerError;
     use crate::ortho::OrthoOptions;
-    use crate::point_batch::sample_cog_points_at_ifd_with_ortho;
+    use crate::point_batch::{CogPointSampleOptions, sample_cog_points_at_ifd_with_ortho};
 
     let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
         return Ok(Vec::new());
@@ -120,7 +120,18 @@ pub async fn sample_mosaic_points<S: crate::block_store::CogBlockStore>(
             for (spec, href) in &hrefs {
                 let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?;
                 let sampled = match sample_cog_points_at_ifd_with_ortho(
-                    &tiler, &cog, 0, &[(norm_lon, lat)], None, ResampleMode::Nearest, unscale, None, 0, &ortho,
+                    &tiler,
+                    &cog,
+                    &[(norm_lon, lat)],
+                    &CogPointSampleOptions {
+                        ifd_idx: 0,
+                        selected_bands_1based: None,
+                        resample: ResampleMode::Nearest,
+                        unscale,
+                        nodata_override: None,
+                        max_blocks: 0,
+                        ortho: &ortho,
+                    },
                 )
                 .await
                 {

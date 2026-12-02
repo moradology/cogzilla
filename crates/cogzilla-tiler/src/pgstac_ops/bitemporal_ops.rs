@@ -17,7 +17,7 @@ use crate::block_store::CogBlockStore;
 use crate::cog::{BandRequest, TilerContext};
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
-use crate::point_batch::sample_cog_points_at_ifd_with_ortho;
+use crate::point_batch::{CogPointSampleOptions, sample_cog_points_at_ifd_with_ortho};
 use crate::stac::{EpochFootprintMode, rewrite_temporal_window_expr};
 
 use super::warp_math::{AssetSpec, MAX_HELD_BYTES, MAX_WORKING_BYTES, asset_bands};
@@ -298,7 +298,18 @@ pub async fn composite_windows_point<S: CogBlockStore>(
                     }
                 };
                 let sampled = match sample_cog_points_at_ifd_with_ortho(
-                    tiler, &cog, 0, &[(norm_lon, lat)], None, ResampleMode::Nearest, unscale, nodata, 0, &ortho,
+                    tiler,
+                    &cog,
+                    &[(norm_lon, lat)],
+                    &CogPointSampleOptions {
+                        ifd_idx: 0,
+                        selected_bands_1based: None,
+                        resample: ResampleMode::Nearest,
+                        unscale,
+                        nodata_override: nodata,
+                        max_blocks: 0,
+                        ortho: &ortho,
+                    },
                 )
                 .await
                 {
