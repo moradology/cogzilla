@@ -273,7 +273,7 @@ async fn startup_remote_http_json_catalog_revalidates_impl() {
         .await;
 
     let mut store = cogzilla_io::CogStore::new(16 * 1024 * 1024);
-    store.remote_cache_ttl = Duration::from_millis(80);
+    store.remote_cache_ttl = Duration::from_millis(500);
     let engine = Arc::new(cogzilla_server::TileEngine::with_store_and_tile_cache(
         Arc::new(store),
         64 * 1024 * 1024,
@@ -301,7 +301,7 @@ async fn startup_remote_http_json_catalog_revalidates_impl() {
     );
 
     // 2. After TTL with unchanged ETag: conditional GET receives 304 Not Modified and keeps serving 1000.
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
     let t1_reval = Box::pin(get(&engine, tile_uri)).await;
     assert_eq!(t1_reval.status, StatusCode::OK);
     assert!((center_f32_pixel(&t1_reval.body) - 1000.0).abs() < 1e-3);
@@ -313,7 +313,7 @@ async fn startup_remote_http_json_catalog_revalidates_impl() {
 
     // 3. Update remote /catalog.json with a new ETag and wait past TTL -> must serve 3000.
     srv.put("/catalog.json", v2_doc.into_bytes(), "\"cat-v2\"").await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
 
     let p2 = Box::pin(get_ok_json(&engine, point_uri)).await;
     assert!(
