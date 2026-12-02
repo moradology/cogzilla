@@ -1,4 +1,6 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+mod alloc_tune;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -113,6 +115,7 @@ fn format_print_config(
 const WORKER_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 fn main() {
+    alloc_tune::configure_mimalloc_defaults();
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);

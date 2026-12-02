@@ -1457,6 +1457,15 @@ pub(super) fn widened_plane_separable_into_with_tables(
                 }
             }
         }
+        if sc.hs.capacity() > 64 * 1024 {
+            sc.hs = Vec::new();
+        }
+        if sc.hw.capacity() > 64 * 1024 {
+            sc.hw = Vec::new();
+        }
+        if sc.seg.capacity() > 16 * 1024 {
+            sc.seg = Vec::new();
+        }
     });
     // Cubic / lanczos pixels with under half the kernel on valid data take the widened tent, as in
     // `sample_kernel_widened`: one tent pass over just the rows that need it (nodata-heavy images
@@ -1633,6 +1642,15 @@ pub(super) fn widened_rgb_separable_stream_clean<const N: usize, F>(
                 }
             }
             emit_row(py, &row_r, &row_g, &row_b);
+        }
+        if sc.hs.capacity() > 64 * 1024 {
+            sc.hs = Vec::new();
+        }
+        if sc.hw.capacity() > 64 * 1024 {
+            sc.hw = Vec::new();
+        }
+        if sc.seg.capacity() > 16 * 1024 {
+            sc.seg = Vec::new();
         }
     });
 }

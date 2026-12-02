@@ -377,12 +377,29 @@ struct KernelScratch {
     diag_nw_cnt: Vec<u32>,
 }
 
+/// Maximum retained byte capacity for thread-local tile image buffers (`512×512` RGBA PNG
+/// filtered = `1,049,088 B`). Keeps `256×256` and `512×512` tiles 100% zero-allocation while
+/// immediately releasing oversized `@4x` (`1024×1024`, 4 MiB) buffers so worker threads do not
+/// retain multi-megabyte high-watermark RSS indefinitely.
+pub(super) const MAX_TLS_IMG_BYTES: usize = 512 * (1 + 512 * 4);
+
+/// Maximum retained `f32` element capacity for thread-local single-plane scratch (`512×512` = 1 MiB).
+pub(super) const MAX_TLS_F32_ELEMS: usize = 512 * 512;
+
+/// Release oversized thread-local `Vec` backing storage when its capacity exceeds `max_elems`.
+#[inline]
+pub(super) fn trim_tls_vec<T>(v: &mut Vec<T>, max_elems: usize) {
+    if v.capacity() > max_elems {
+        *v = Vec::new();
+    }
+}
+
 impl KernelScratch {
     fn new() -> Self {
         Self {
-            img_buf: Vec::with_capacity(512 * (1 + 512 * 4)),
-            row_buf: vec![0u8; 512 * 4],
-            f32_row: vec![0.0f32; 512],
+            img_buf: Vec::new(),
+            row_buf: Vec::new(),
+            f32_row: Vec::new(),
             dem_elev: Vec::new(),
             expr_halo_planes: Vec::new(),
             expr_out_plane: Vec::new(),
@@ -397,10 +414,67 @@ impl KernelScratch {
             diag_nw_cnt: Vec::new(),
         }
     }
+
+    #[inline]
+    fn trim_oversized(&mut self) {
+        trim_tls_vec(&mut self.img_buf, MAX_TLS_IMG_BYTES);
+        trim_tls_vec(&mut self.row_buf, 512 * 4);
+        trim_tls_vec(&mut self.f32_row, 512);
+        trim_tls_vec(&mut self.dem_elev, MAX_TLS_F32_ELEMS);
+        trim_tls_vec(&mut self.expr_halo_planes, MAX_TLS_F32_ELEMS);
+        trim_tls_vec(&mut self.expr_out_plane, MAX_TLS_F32_ELEMS);
+        trim_tls_vec(&mut self.sat_sum, MAX_TLS_F32_ELEMS / 2);
+        trim_tls_vec(&mut self.sat_sq, MAX_TLS_F32_ELEMS / 2);
+        trim_tls_vec(&mut self.sat_cnt, MAX_TLS_F32_ELEMS);
+        trim_tls_vec(&mut self.diag_sw_sum, MAX_TLS_F32_ELEMS / 2);
+        trim_tls_vec(&mut self.diag_sw_sq, MAX_TLS_F32_ELEMS / 2);
+        trim_tls_vec(&mut self.diag_sw_cnt, MAX_TLS_F32_ELEMS);
+        trim_tls_vec(&mut self.diag_nw_sum, MAX_TLS_F32_ELEMS / 2);
+        trim_tls_vec(&mut self.diag_nw_sq, MAX_TLS_F32_ELEMS / 2);
+        trim_tls_vec(&mut self.diag_nw_cnt, MAX_TLS_F32_ELEMS);
+    }
+}
+
+struct KernelScratchCell(RefCell<KernelScratch>);
+
+struct KernelScratchGuard<'a>(std::cell::RefMut<'a, KernelScratch>);
+
+impl std::ops::Deref for KernelScratchGuard<'_> {
+    type Target = KernelScratch;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for KernelScratchGuard<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for KernelScratchGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.trim_oversized();
+    }
+}
+
+impl KernelScratchCell {
+    #[inline]
+    fn borrow_mut(&self) -> KernelScratchGuard<'_> {
+        KernelScratchGuard(self.0.borrow_mut())
+    }
+
+    #[inline]
+    fn try_borrow_mut(&self) -> Result<KernelScratchGuard<'_>, std::cell::BorrowMutError> {
+        self.0.try_borrow_mut().map(KernelScratchGuard)
+    }
 }
 
 thread_local! {
-    static SCRATCH: RefCell<KernelScratch> = RefCell::new(KernelScratch::new());
+    static SCRATCH: KernelScratchCell = KernelScratchCell(RefCell::new(KernelScratch::new()));
 }
 
 // ============================================================================
