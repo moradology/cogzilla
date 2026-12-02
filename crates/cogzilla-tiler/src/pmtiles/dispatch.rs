@@ -12,7 +12,7 @@ use cogzilla_kernel::{
 };
 
 use super::build_pmtiles_coord_plan;
-use crate::cog::{BandRequest, run_cpu_render_with_semaphore};
+use crate::cog::{BandRequest, run_cpu_render_with_semaphore, run_heavy_cpu_render_with_semaphore};
 use crate::engine_stats::EngineStats;
 use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
@@ -157,7 +157,7 @@ pub async fn dispatch_terrain_n<const N: usize>(
                 format,
             };
             let ifd_dims = (grid_w * tile_px, grid_h * tile_px);
-            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
+            Ok(run_heavy_cpu_render_with_semaphore(cpu_render_sem, || {
                 render_expr_vm::<N>(&plan, std::slice::from_ref(src), prog, &style, ifd_dims)
             })
             .await)
@@ -350,7 +350,7 @@ pub async fn dispatch_raster_n<const N: usize>(
                 format,
             };
             let ifd_dims = (grid_w * tile_px, grid_h * tile_px);
-            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
+            Ok(run_heavy_cpu_render_with_semaphore(cpu_render_sem, || {
                 render_expr_vm::<N>(&plan, &srcs, prog, &style, ifd_dims)
             })
             .await)
@@ -372,38 +372,41 @@ pub async fn dispatch_raster_n<const N: usize>(
             }
             let srcs: Vec<_> = ref_vecs.iter().map(|r| band_src!(r)).collect();
             let ifd_dims = (grid_w * tile_px, grid_h * tile_px);
-            let mut raw = Vec::with_capacity(N * N * 12);
-            for ch in 0..3 {
-                let st = SingleBandStyle {
-                    rescale_min: rescale_min[ch],
-                    rescale_max: rescale_max[ch],
-                    colormap: ColormapName::Grayscale,
-                    resample,
-                    format: OutputFormat::RawF32,
-                };
-                let b_bytes = render_expr_vm::<N>(&plan, &srcs, &progs[ch], &st, ifd_dims);
-                raw.extend_from_slice(&b_bytes);
-            }
-            let mut rgba = vec![0u8; N * N * 4];
-            let n_px = N * N;
-            let raw_chunks = raw.as_chunks::<4>().0;
-            for i in 0..n_px {
-                let mut valid = true;
+            Ok(run_heavy_cpu_render_with_semaphore(cpu_render_sem, || {
+                let mut raw = Vec::with_capacity(N * N * 12);
                 for ch in 0..3 {
-                    let v = f32::from_le_bytes(raw_chunks[ch * n_px + i]);
-                    if v.is_nan() {
-                        valid = false;
-                        break;
-                    }
-                    let denom =
-                        cogzilla_kernel::safe_rescale_denom(rescale_min[ch], rescale_max[ch]);
-                    rgba[i * 4 + ch] = (((v - rescale_min[ch]) / denom) * 255.0)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
+                    let st = SingleBandStyle {
+                        rescale_min: rescale_min[ch],
+                        rescale_max: rescale_max[ch],
+                        colormap: ColormapName::Grayscale,
+                        resample,
+                        format: OutputFormat::RawF32,
+                    };
+                    let b_bytes = render_expr_vm::<N>(&plan, &srcs, &progs[ch], &st, ifd_dims);
+                    raw.extend_from_slice(&b_bytes);
                 }
-                rgba[i * 4 + 3] = if valid { 255 } else { 0 };
-            }
-            Ok(encode_rgba_output(N, N, &rgba, format, true))
+                let mut rgba = vec![0u8; N * N * 4];
+                let n_px = N * N;
+                let raw_chunks = raw.as_chunks::<4>().0;
+                for i in 0..n_px {
+                    let mut valid = true;
+                    for ch in 0..3 {
+                        let v = f32::from_le_bytes(raw_chunks[ch * n_px + i]);
+                        if v.is_nan() {
+                            valid = false;
+                            break;
+                        }
+                        let denom =
+                            cogzilla_kernel::safe_rescale_denom(rescale_min[ch], rescale_max[ch]);
+                        rgba[i * 4 + ch] = (((v - rescale_min[ch]) / denom) * 255.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                    }
+                    rgba[i * 4 + 3] = if valid { 255 } else { 0 };
+                }
+                encode_rgba_output(N, N, &rgba, format, true)
+            })
+            .await)
         }
         _ => Err(TilerError::BadRequest(
             "unsupported band request on PMTiles tile".into(),

@@ -795,7 +795,10 @@ impl<S: CogBlockStore> TilerContext<S> {
                 };
                 if prog.used_bands.is_empty() {
                     return Ok((
-                        render_expr_vm::<N>(&plan, &[], prog, &style, (ifd.width, ifd.height)),
+                        self.run_heavy_cpu_render(|| {
+                            render_expr_vm::<N>(&plan, &[], prog, &style, (ifd.width, ifd.height))
+                        })
+                        .await,
                         RenderPath::FusedCpu,
                     ));
                 }
@@ -814,7 +817,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     return Ok((bytes, RenderPath::Gpu));
                 }
                 Ok((
-                    self.run_cpu_render(N, style.resample, || {
+                    self.run_heavy_cpu_render(|| {
                         render_expr_vm::<N>(&plan, &srcs, prog, &style, (ifd.width, ifd.height))
                     })
                     .await,

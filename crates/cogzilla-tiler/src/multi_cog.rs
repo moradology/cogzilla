@@ -692,7 +692,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         return Ok((bytes, RenderPath::Gpu));
                     }
                 }
-                Ok((self.run_cpu_render(N, style.resample, || {
+                Ok((self.run_heavy_cpu_render(|| {
                     render_expr_vm::<N>(&plan, &ordered, prog, &style, (ifd.width, ifd.height))
                 }).await, RenderPath::FusedCpu))
             }

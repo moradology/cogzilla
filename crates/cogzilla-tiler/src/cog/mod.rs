@@ -319,6 +319,18 @@ pub async fn run_cpu_render_with_semaphore<R>(
     if !heavy {
         return f();
     }
+    run_heavy_cpu_render_with_semaphore(sem, f).await
+}
+
+/// Unconditionally gate and offload a potentially heavy synchronous CPU render (such as
+/// `expr_vm`, speckle filtering, or custom algorithms) off Tokio async worker threads so
+/// unbounded per-pixel work at `256x256` cannot starve `/healthz` or fast warm tiles.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[inline]
+pub async fn run_heavy_cpu_render_with_semaphore<R>(
+    sem: &tokio::sync::Semaphore,
+    f: impl FnOnce() -> R,
+) -> R {
     let _permit = sem.acquire().await.ok();
     block_in_place_if_multithread(true, f)
 }
