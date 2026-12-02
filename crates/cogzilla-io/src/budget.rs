@@ -133,10 +133,17 @@ impl ByteBudget {
         };
         let track_atomic = target.current_usage().is_none();
 
+        let mut exhausted_passes = 0u8;
+
         loop {
             if usage() <= limit {
                 return;
             }
+            // Dekker fence pair (writer side): ensure our prior insert / `add()` is globally
+            // visible before we observe `evicting` in the CAS below, matching the post-release
+            // fence after `Reset::drop` so a racing writer and exiting evictor cannot both miss
+            // each other.
+            std::sync::atomic::fence(Ordering::SeqCst);
             // Non-blocking guard: at most 1 worker evicts while all other workers stay lock-free.
             if self
                 .evicting
@@ -146,7 +153,7 @@ impl ByteBudget {
                 return;
             }
 
-            let mut removed_any = false;
+            let mut exhausted = false;
             {
                 struct Reset<'a>(&'a AtomicBool);
                 impl Drop for Reset<'_> {
@@ -168,6 +175,7 @@ impl ByteBudget {
 
                     let mut candidates = target.candidates();
                     if candidates.is_empty() {
+                        exhausted = true;
                         break;
                     }
                     // Advance clock before sweeping so any concurrent hit during eviction stamps
@@ -193,7 +201,6 @@ impl ByteBudget {
                         }
                         if let Some(freed) = target.remove_if_cold(&key, stamp) {
                             dropped = dropped.saturating_add(freed);
-                            removed_any = true;
                             if track_atomic {
                                 self.sub(freed);
                             }
@@ -212,7 +219,6 @@ impl ByteBudget {
                             }
                             if let Some(freed) = target.remove_now(&key) {
                                 dropped = dropped.saturating_add(freed);
-                                removed_any = true;
                                 if track_atomic {
                                     self.sub(freed);
                                 }
@@ -221,15 +227,29 @@ impl ByteBudget {
                     }
 
                     if dropped == 0 {
+                        exhausted = true;
                         break;
                     }
                 }
             }
 
-            // Re-check after releasing `evicting` to close the lost-wakeup race where another
-            // thread inserted while we were exiting `evict_to_limit`.
-            if !removed_any || usage() <= limit {
+            // Dekker fence pair (evictor side): ensure `evicting = false` is globally visible
+            // before re-reading `usage()` to close the lost-wakeup race where another thread
+            // inserted while we were exiting `evict_to_limit`.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if usage() <= limit {
                 return;
+            }
+            if exhausted {
+                // Allow one retry in case a concurrent writer had reserved bytes via `add()`
+                // before finishing its map insert and bounced off `evicting == true`; stop on
+                // the second consecutive exhausted pass so pinned/unremovable caches never spin.
+                if exhausted_passes >= 1 {
+                    return;
+                }
+                exhausted_passes += 1;
+            } else {
+                exhausted_passes = 0;
             }
         }
     }
@@ -483,5 +503,402 @@ impl<V> EvictTarget for SingleflightLruCache<V> {
 
     fn remove_now(&self, key: &Arc<str>) -> Option<u64> {
         self.map.remove(key).map(|(_, v)| v.bytes)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::{Barrier, Condvar, Mutex};
+    use std::thread;
+
+    struct TestEntry {
+        bytes: u64,
+        last_used: AtomicU64,
+    }
+
+    struct InstrumentedTarget {
+        map: SyncMap<u64, TestEntry>,
+        budget: ByteBudget,
+        use_live_count: bool,
+        active_evictors: AtomicUsize,
+        max_concurrent_evictors: AtomicUsize,
+        /// Optional hook invoked inside `candidates()` (after the evictor has entered the guard
+        /// and observed `cur > limit`).
+        on_candidates: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+        /// Optional hook invoked inside `current_usage()` when `use_live_count` is true, or
+        /// after `remove_if_cold` returns, to deterministically widen the evictor-exit race.
+        on_after_remove: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+        pinned: AtomicBool,
+    }
+
+    impl InstrumentedTarget {
+        fn new(max_bytes: u64) -> Self {
+            Self {
+                map: SyncMap::new(),
+                budget: ByteBudget::new(max_bytes),
+                use_live_count: false,
+                active_evictors: AtomicUsize::new(0),
+                max_concurrent_evictors: AtomicUsize::new(0),
+                on_candidates: Mutex::new(None),
+                on_after_remove: Mutex::new(None),
+                pinned: AtomicBool::new(false),
+            }
+        }
+
+        fn new_count_bounded(max_entries: u64) -> Self {
+            let mut t = Self::new(max_entries);
+            t.use_live_count = true;
+            t
+        }
+
+        fn insert(&self, key: u64, bytes: u64) {
+            let stamp = self.budget.touch();
+            if self.use_live_count {
+                self.map.insert(
+                    key,
+                    TestEntry {
+                        bytes: 1,
+                        last_used: AtomicU64::new(stamp),
+                    },
+                );
+                if (self.map.len() as u64) > self.budget.max_bytes() {
+                    self.budget.evict_to_budget(self);
+                }
+            } else {
+                let mut now = self.budget.add(bytes);
+                if let Some(old) = self.map.insert(
+                    key,
+                    TestEntry {
+                        bytes,
+                        last_used: AtomicU64::new(stamp),
+                    },
+                ) {
+                    now = self.budget.sub(old.bytes);
+                }
+                if now > self.budget.max_bytes() {
+                    self.budget.evict_to_budget(self);
+                }
+            }
+        }
+
+        fn touch_key(&self, key: u64) {
+            self.map.with_value(&key, |entry| {
+                self.budget.touch_hit(&entry.last_used);
+            });
+        }
+
+        fn actual_bytes(&self) -> u64 {
+            let mut total = 0u64;
+            let entries = self.map.collect_candidates(|_, v| v.bytes);
+            for b in entries {
+                total += b;
+            }
+            total
+        }
+
+        fn record_evictor_enter(&self) {
+            let cur = self.active_evictors.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent_evictors.fetch_max(cur, Ordering::SeqCst);
+        }
+
+        fn record_evictor_exit(&self) {
+            self.active_evictors.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl EvictTarget for InstrumentedTarget {
+        type Key = u64;
+
+        fn current_usage(&self) -> Option<u64> {
+            self.use_live_count.then(|| self.map.len() as u64)
+        }
+
+        fn candidates(&self) -> Vec<(u64, u64)> {
+            self.record_evictor_enter();
+            let hook = self.on_candidates.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+            let out = self
+                .map
+                .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), *k));
+            self.record_evictor_exit();
+            out
+        }
+
+        fn remove_if_cold(&self, key: &u64, expected_stamp: u64) -> Option<u64> {
+            self.record_evictor_enter();
+            let removed = if self.pinned.load(Ordering::Acquire) {
+                None
+            } else {
+                self.map
+                    .remove_if(key, |_, v| {
+                        v.last_used.load(Ordering::Relaxed) == expected_stamp
+                    })
+                    .map(|(_, v)| v.bytes)
+            };
+            self.record_evictor_exit();
+            if removed.is_some() {
+                let hook = self.on_after_remove.lock().unwrap().take();
+                if let Some(f) = hook {
+                    f();
+                }
+            }
+            removed
+        }
+
+        fn remove_now(&self, key: &u64) -> Option<u64> {
+            self.record_evictor_enter();
+            let removed = if self.pinned.load(Ordering::Acquire) {
+                None
+            } else {
+                self.map.remove(key).map(|(_, v)| v.bytes)
+            };
+            self.record_evictor_exit();
+            removed
+        }
+    }
+
+    #[test]
+    fn byte_budget_handoff_when_writer_races_evictor_exit() {
+        // Deterministically force the exact race from #1022:
+        // 1. Writer 1 trips budget (limit=40) and becomes the sole evictor.
+        // 2. Right after Writer 1 removes an entry and brings usage <= limit (still holding
+        //    `evicting == true`), it pauses and wakes Writer 2.
+        // 3. Writer 2 inserts entries pushing usage > limit and calls `evict_to_budget`, which
+        //    bounces off `evicting == true` and returns immediately.
+        // 4. Writer 1 resumes, releases `evicting`, and MUST re-check and evict Writer 2's excess
+        //    so the settled cache respects the budget and accounting matches remaining entries.
+        let target = Arc::new(InstrumentedTarget::new(40));
+        target.insert(1, 20);
+        target.insert(2, 20);
+        assert_eq!(target.budget.current_bytes(), 40);
+
+        let gate = Arc::new((Mutex::new(0u8), Condvar::new()));
+        let gate_evictor = Arc::clone(&gate);
+        *target.on_after_remove.lock().unwrap() = Some(Box::new(move || {
+            let (lock, cv) = &*gate_evictor;
+            let mut state = lock.lock().unwrap();
+            *state = 1; // tell Writer 2: evictor has dropped usage <= limit, still holds guard
+            cv.notify_all();
+            while *state < 2 {
+                state = cv.wait(state).unwrap();
+            }
+        }));
+
+        let t1 = Arc::clone(&target);
+        let h1 = thread::spawn(move || {
+            t1.insert(3, 20); // trips 60 > 40, enters evictor
+        });
+
+        // Wait until Writer 1 is paused inside eviction while holding `evicting == true`.
+        {
+            let (lock, cv) = &*gate;
+            let mut state = lock.lock().unwrap();
+            while *state < 1 {
+                state = cv.wait(state).unwrap();
+            }
+        }
+
+        // Writer 2 inserts 40 bytes while `evicting == true`; its `evict_to_budget` sees the
+        // guard held and returns without evicting.
+        target.insert(4, 20);
+        target.insert(5, 20);
+        assert!(
+            target.budget.current_bytes() > target.budget.max_bytes(),
+            "writer 2 should have pushed usage above budget while writer 1 held evicting"
+        );
+
+        // Release Writer 1 so it exits the inner loop, drops `evicting`, and performs the
+        // post-release Dekker re-check.
+        {
+            let (lock, cv) = &*gate;
+            let mut state = lock.lock().unwrap();
+            *state = 2;
+            cv.notify_all();
+        }
+
+        h1.join().unwrap();
+
+        assert_eq!(
+            target.max_concurrent_evictors.load(Ordering::SeqCst),
+            1,
+            "at most one worker may own eviction at any time"
+        );
+        assert!(
+            target.budget.current_bytes() <= target.budget.max_bytes(),
+            "settled usage {} must be <= budget {}",
+            target.budget.current_bytes(),
+            target.budget.max_bytes()
+        );
+        assert_eq!(
+            target.budget.current_bytes(),
+            target.actual_bytes(),
+            "atomic accounting must exactly match remaining entries"
+        );
+    }
+
+    #[test]
+    fn byte_budget_handoff_when_writer_races_empty_candidates_evictor_exit() {
+        // Simulates a writer reserving bytes via `budget.add()` before inserting into the map,
+        // while another evictor observes `candidates().is_empty()` and then exits after the
+        // writer finishes `map.insert()` and bounces off `evicting == true`.
+        let target = Arc::new(InstrumentedTarget::new(20));
+
+        // Pre-reserve 30 bytes with no map entry yet so Thread 1 enters `evict_to_budget` and
+        // hits `candidates()`.
+        target.budget.add(30);
+
+        let gate = Arc::new((Mutex::new(0u8), Condvar::new()));
+        let gate_evictor = Arc::clone(&gate);
+        *target.on_candidates.lock().unwrap() = Some(Box::new(move || {
+            let (lock, cv) = &*gate_evictor;
+            let mut state = lock.lock().unwrap();
+            *state = 1;
+            cv.notify_all();
+            while *state < 2 {
+                state = cv.wait(state).unwrap();
+            }
+        }));
+
+        let t1 = Arc::clone(&target);
+        let h1 = thread::spawn(move || {
+            t1.budget.evict_to_budget(&*t1);
+        });
+
+        // Wait until Thread 1 is inside `candidates()` (about to observe an empty map).
+        {
+            let (lock, cv) = &*gate;
+            let mut state = lock.lock().unwrap();
+            while *state < 1 {
+                state = cv.wait(state).unwrap();
+            }
+        }
+
+        // Release Thread 1 to finish `candidates()` (returning empty), then immediately insert
+        // the map entry matching the pre-reserved 30 bytes and call `evict_to_budget`.
+        // Even if Thread 2 bounces off `evicting == true`, Thread 1's single exhausted retry
+        // must pick up the entry and bring usage <= 20.
+        let stamp = target.budget.touch();
+        target.map.insert(
+            99,
+            TestEntry {
+                bytes: 30,
+                last_used: AtomicU64::new(stamp),
+            },
+        );
+        {
+            let (lock, cv) = &*gate;
+            let mut state = lock.lock().unwrap();
+            *state = 2;
+            cv.notify_all();
+        }
+        target.budget.evict_to_budget(&*target);
+        h1.join().unwrap();
+
+        assert_eq!(target.max_concurrent_evictors.load(Ordering::SeqCst), 1);
+        assert!(
+            target.budget.current_bytes() <= target.budget.max_bytes(),
+            "settled usage {} must be <= budget {}",
+            target.budget.current_bytes(),
+            target.budget.max_bytes()
+        );
+        assert_eq!(target.budget.current_bytes(), target.actual_bytes());
+    }
+
+    #[test]
+    fn byte_budget_pinned_entries_terminate_without_spinning() {
+        let target = InstrumentedTarget::new(20);
+        target.pinned.store(true, Ordering::Release);
+        target.insert(1, 15);
+        target.insert(2, 15); // over budget, but all entries are pinned/unremovable
+        assert_eq!(target.budget.current_bytes(), 30);
+        assert_eq!(target.actual_bytes(), 30);
+        assert_eq!(target.max_concurrent_evictors.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn byte_budget_concurrent_writers_and_readers_invariants() {
+        // Multi-threaded stress test with concurrent writers and readers (triggering both Pass 1
+        // and Pass 2 eviction) verifying:
+        // - at most one evictor active at any instant,
+        // - exact atomic accounting == sum of remaining entry bytes, and
+        // - budget respected once all workers settle.
+        for use_count in [false, true] {
+            let target = Arc::new(if use_count {
+                InstrumentedTarget::new_count_bounded(32)
+            } else {
+                InstrumentedTarget::new(320)
+            });
+            let n_writers = 4;
+            let n_readers = 2;
+            let barrier = Arc::new(Barrier::new(n_writers + n_readers));
+            let done = Arc::new(AtomicBool::new(false));
+            let mut handles = Vec::new();
+
+            for w in 0..n_writers {
+                let t = Arc::clone(&target);
+                let b = Arc::clone(&barrier);
+                handles.push(thread::spawn(move || {
+                    b.wait();
+                    for i in 0..400u64 {
+                        let key = (w as u64) * 10_000 + (i % 128);
+                        let sz = if use_count { 1 } else { ((i % 4) + 1) * 10 };
+                        t.insert(key, sz);
+                    }
+                }));
+            }
+
+            for r in 0..n_readers {
+                let t = Arc::clone(&target);
+                let b = Arc::clone(&barrier);
+                let d = Arc::clone(&done);
+                handles.push(thread::spawn(move || {
+                    b.wait();
+                    let mut i = r as u64;
+                    while !d.load(Ordering::Relaxed) {
+                        t.touch_key((i % 4) * 10_000 + ((i * 7) % 128));
+                        i = i.wrapping_add(1);
+                    }
+                }));
+            }
+
+            // Join writers first, then stop readers.
+            for h in handles.drain(..n_writers) {
+                h.join().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+            for h in handles {
+                h.join().unwrap();
+            }
+
+            assert_eq!(
+                target.max_concurrent_evictors.load(Ordering::SeqCst),
+                1,
+                "use_count={use_count}: at most one evictor may be active"
+            );
+            if use_count {
+                assert!(
+                    (target.map.len() as u64) <= target.budget.max_bytes(),
+                    "count-bounded settled len {} must be <= cap {}",
+                    target.map.len(),
+                    target.budget.max_bytes()
+                );
+            } else {
+                assert!(
+                    target.budget.current_bytes() <= target.budget.max_bytes(),
+                    "settled bytes {} must be <= budget {}",
+                    target.budget.current_bytes(),
+                    target.budget.max_bytes()
+                );
+                assert_eq!(
+                    target.budget.current_bytes(),
+                    target.actual_bytes(),
+                    "atomic accounting must exactly match remaining entries"
+                );
+            }
+        }
     }
 }

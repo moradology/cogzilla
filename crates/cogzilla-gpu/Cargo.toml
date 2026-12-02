@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Optional wgpu (Metal/Vulkan) GPU compute backend for cogzilla"
 readme = "README.md"
 keywords = ["wgpu", "gpu", "gis", "raster", "compute"]

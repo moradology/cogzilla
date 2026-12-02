@@ -2194,4 +2194,222 @@ mod tests {
         let multi_bad_crs = crate::MultiCogReader::new(ctx, vec![bad_crs_cog]);
         assert!(matches!(multi_bad_crs.try_info(), Err(TilerError::Proj(_))));
     }
+
+    fn make_2band_wgs84_cog_bytes(w: u32, h: u32, nodata: Option<&str>) -> Vec<u8> {
+        let mut raw = Vec::with_capacity((w * h * 2 * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                // Pixel (0, 0) carries -9999.0 when nodata is configured; otherwise deterministic ramp.
+                let (v1, v2) = if nodata.is_some() && x == 0 && y == 0 {
+                    (-9999.0f32, -9999.0f32)
+                } else {
+                    ((y * 10 + x) as f32, 100.0 + (y * 10 + x) as f32)
+                };
+                raw.extend_from_slice(&v1.to_le_bytes());
+                raw.extend_from_slice(&v2.to_le_bytes());
+            }
+        }
+        let spec = GeoTiffSpec {
+            width: w,
+            height: h,
+            bands: 2,
+            sample: GeoTiffSample::F32,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            nodata,
+            bbox: [0.0, 0.0, w as f64, h as f64],
+            epsg: 4326,
+        };
+        write_geotiff(&spec, |buf| buf.extend_from_slice(&raw)).to_vec()
+    }
+
+    #[tokio::test]
+    async fn cog_reader_open_valid_invalid_truncated_and_missing() {
+        let valid_bytes = make_2band_wgs84_cog_bytes(8, 8, None);
+        let truncated = valid_bytes[..valid_bytes.len().min(32)].to_vec();
+
+        let store = MemoryByteStore::new();
+        store.insert("mem://valid.tif", valid_bytes);
+        store.insert("mem://garbage.tif", b"not a valid geotiff header".to_vec());
+        store.insert("mem://truncated.tif", truncated);
+        let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+
+        // Valid GeoTIFF opens cleanly
+        let reader = CogReader::open(ctx.clone(), "mem://valid.tif").await.unwrap();
+        assert_eq!(reader.info().width, 8);
+
+        // Missing object fails
+        assert!(CogReader::open(ctx.clone(), "mem://does_not_exist.tif").await.is_err());
+
+        // Invalid/garbage bytes fail
+        assert!(CogReader::open(ctx.clone(), "mem://garbage.tif").await.is_err());
+
+        // Truncated bytes fail
+        assert!(CogReader::open(ctx, "mem://truncated.tif").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cog_reader_info_reports_dimensions_bounds_nodata_and_zoom_range() {
+        let store = MemoryByteStore::new();
+        store.insert(
+            "mem://info.tif",
+            make_2band_wgs84_cog_bytes(8, 8, Some("-9999")),
+        );
+        let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+        let reader = CogReader::open(ctx, "mem://info.tif").await.unwrap();
+
+        let info = reader.info();
+        assert_eq!(info.width, 8);
+        assert_eq!(info.height, 8);
+        assert_eq!(info.band_count, 2);
+        assert_eq!(info.sample_type, SampleType::Float32);
+        assert_eq!(info.nodata, Some(-9999.0));
+        assert_eq!(info.crs, Some(CrsModel::Geographic));
+        assert!(info.minzoom <= info.maxzoom);
+        assert!((info.bounds_wgs84[0] - 0.0).abs() < 1e-6);
+        assert!((info.bounds_wgs84[1] - 0.0).abs() < 1e-6);
+        assert!((info.bounds_wgs84[2] - 8.0).abs() < 1e-6);
+        assert!((info.bounds_wgs84[3] - 8.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn cog_reader_read_windowing_and_band_subsetting() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://win.tif", make_2band_wgs84_cog_bytes(8, 8, None));
+        let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+        let reader = CogReader::open(ctx, "mem://win.tif").await.unwrap();
+
+        // Full-extent 8x8 read
+        let full_box = GeoBox::from_bbox([0.0, 0.0, 8.0, 8.0], CrsModel::Geographic, 8, 8).unwrap();
+        let full = reader.read(&full_box, &ReadOpts::default()).await.unwrap();
+        assert_eq!((full.bands(), full.height(), full.width()), (2, 8, 8));
+        let b0 = full.band_f32_slice(0).expect("f32 band 0");
+        let b1 = full.band_f32_slice(1).expect("f32 band 1");
+        assert!((b0[0] - 0.0).abs() < 1e-5);
+        assert!((b1[0] - 100.0).abs() < 1e-5);
+        assert!((b0[7 * 8 + 7] - 77.0).abs() < 1e-5);
+        assert!((b1[7 * 8 + 7] - 177.0).abs() < 1e-5);
+
+        // Sub-window [2, 2, 6, 6] at 4x4 with band 2 only
+        let sub_box = GeoBox::from_bbox([2.0, 2.0, 6.0, 6.0], CrsModel::Geographic, 4, 4).unwrap();
+        let opts = ReadOpts {
+            bands: BandSelection::Indices(vec![2]),
+            ..ReadOpts::default()
+        };
+        let sub = reader.read(&sub_box, &opts).await.unwrap();
+        assert_eq!((sub.bands(), sub.height(), sub.width()), (1, 4, 4));
+        let sub_b0 = sub.band_f32_slice(0).expect("f32 sub band 0");
+        // Top-left of [2, 2, 6, 6] is lon=2.5, lat=5.5 => col=2, row=2 => band 2 = 122.0
+        assert!((sub_b0[0] - 122.0).abs() < 1e-5, "got {}", sub_b0[0]);
+        // Bottom-right of [2, 2, 6, 6] is lon=5.5, lat=2.5 => col=5, row=5 => band 2 = 155.0
+        assert!((sub_b0[15] - 155.0).abs() < 1e-5, "got {}", sub_b0[15]);
+    }
+
+    #[tokio::test]
+    async fn cog_reader_point_in_bounds_out_of_bounds_and_nodata() {
+        let store = MemoryByteStore::new();
+        store.insert(
+            "mem://pt.tif",
+            make_2band_wgs84_cog_bytes(8, 8, Some("-9999")),
+        );
+        let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+        let reader = CogReader::open(ctx, "mem://pt.tif").await.unwrap();
+
+        // In-bounds pixel (col=3, row=2) -> lon=3.5, lat=5.5 -> band1=23.0, band2=123.0
+        let pt = reader.point(3.5, 5.5, &PointOpts::default()).await.unwrap();
+        assert_eq!(pt.values.len(), 2);
+        assert!((pt.values[0].unwrap() - 23.0).abs() < 1e-5);
+        assert!((pt.values[1].unwrap() - 123.0).abs() < 1e-5);
+
+        // Nodata pixel (col=0, row=0) -> lon=0.5, lat=7.5 -> masked as None
+        let nd_pt = reader.point(0.5, 7.5, &PointOpts::default()).await.unwrap();
+        assert_eq!(nd_pt.values, vec![None, None]);
+
+        // Out-of-bounds point returns NotFound
+        let oob = reader.point(50.0, 50.0, &PointOpts::default()).await;
+        assert!(matches!(oob, Err(TilerError::NotFound(_))), "got {oob:?}");
+
+        // Non-finite longitude returns NotFound
+        let bad_lon = reader.point(f64::NAN, 4.0, &PointOpts::default()).await;
+        assert!(matches!(bad_lon, Err(TilerError::NotFound(_))), "got {bad_lon:?}");
+    }
+
+    #[tokio::test]
+    async fn cog_reader_scale_offset_unscale_and_nodata_override() {
+        let store = MemoryByteStore::new();
+        store.insert(
+            "mem://scale.tif",
+            make_2band_wgs84_cog_bytes(8, 8, Some("-9999")),
+        );
+        let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+        let opened = ctx.open_cog("mem://scale.tif").await.unwrap();
+
+        // Attach scale=0.5, offset=10.0 to band 1 and scale=2.0, offset=-5.0 to band 2
+        let mut idx = opened.index.clone();
+        idx.scales = vec![0.5, 2.0];
+        idx.offsets = vec![10.0, -5.0];
+        idx.scales_f64 = vec![0.5, 2.0];
+        idx.offsets_f64 = vec![10.0, -5.0];
+        let scaled_cog = Arc::new(OpenedCog::from_index(opened.id, opened.uri.clone(), idx));
+        let reader = CogReader::from_opened(ctx, scaled_cog);
+
+        // normalize_nodata_override collapses matching file nodata (-9999.0) to None,
+        // while keeping distinct overrides
+        assert_eq!(normalize_nodata_override(&reader.cog, Some(-9999.0)), None);
+        assert_eq!(normalize_nodata_override(&reader.cog, Some(23.0)), Some(23.0));
+
+        // Raw point at (col=3, row=2) -> (23.0, 123.0)
+        let raw_pt = reader.point(3.5, 5.5, &PointOpts::default()).await.unwrap();
+        assert!((raw_pt.values[0].unwrap() - 23.0).abs() < 1e-5);
+        assert!((raw_pt.values[1].unwrap() - 123.0).abs() < 1e-5);
+
+        // Unscaled point -> (23.0 * 0.5 + 10.0 = 21.5, 123.0 * 2.0 - 5.0 = 241.0)
+        let unscaled_pt = reader
+            .point(
+                3.5,
+                5.5,
+                &PointOpts {
+                    unscale: true,
+                    ..PointOpts::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!((unscaled_pt.values[0].unwrap() - 21.5).abs() < 1e-5);
+        assert!((unscaled_pt.values[1].unwrap() - 241.0).abs() < 1e-5);
+
+        // Unscaled read() applies the same scale/offset
+        let sub_box = GeoBox::from_bbox([3.0, 5.0, 4.0, 6.0], CrsModel::Geographic, 1, 1).unwrap();
+        let unscaled_buf = reader
+            .read(
+                &sub_box,
+                &ReadOpts {
+                    unscale: true,
+                    ..ReadOpts::default()
+                },
+            )
+            .await
+            .unwrap();
+        let u_b0 = unscaled_buf.band_f32_slice(0).expect("f32 unscaled band 0");
+        let u_b1 = unscaled_buf.band_f32_slice(1).expect("f32 unscaled band 1");
+        assert!((u_b0[0] - 21.5).abs() < 1e-4, "got {}", u_b0[0]);
+        assert!((u_b1[0] - 241.0).abs() < 1e-4, "got {}", u_b1[0]);
+
+        // nodata_override = Some(23.0) masks band 1 at (3.5, 5.5) while leaving band 2 valid
+        let nd_ov = reader
+            .point(
+                3.5,
+                5.5,
+                &PointOpts {
+                    nodata_override: Some(23.0),
+                    ..PointOpts::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(nd_ov.values[0], None);
+        assert!((nd_ov.values[1].unwrap() - 123.0).abs() < 1e-5);
+    }
 }

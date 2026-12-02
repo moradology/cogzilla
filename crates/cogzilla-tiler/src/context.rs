@@ -390,6 +390,8 @@ const MAX_COG_CACHE_ENTRIES: usize = 4096;
 const MAX_CRS_CACHE_ENTRIES: usize = 8192;
 #[cfg(feature = "stac")]
 const MAX_RPB_CACHE_ENTRIES: usize = 256;
+#[cfg(feature = "mosaic")]
+const MAX_MOSAICJSON_CACHE_ENTRIES: usize = 256;
 
 /// Shared catalog & STAC metadata caches held on [`TilerContext<S>`] (#856).
 #[cfg(any(feature = "stac", feature = "mosaic"))]
@@ -399,7 +401,8 @@ pub struct CatalogCaches {
     #[cfg(feature = "stac")]
     pub rpb_cache: BoundedValidatedCache<cogzilla_tiff::RpcCoeffs, MAX_RPB_CACHE_ENTRIES>,
     #[cfg(feature = "mosaic")]
-    pub mosaicjson_cache: SyncMap<String, Arc<cogzilla_catalog::MosaicJsonCatalog>>,
+    pub mosaicjson_cache:
+        BoundedValidatedCache<cogzilla_catalog::MosaicJsonCatalog, MAX_MOSAICJSON_CACHE_ENTRIES>,
     #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
     pub geoparquet_cache: crate::mosaic::catalog_ops::BoundedGeoparquetCache,
 }
@@ -436,7 +439,7 @@ impl CatalogCaches {
             #[cfg(feature = "stac")]
             rpb_cache: BoundedValidatedCache::default(),
             #[cfg(feature = "mosaic")]
-            mosaicjson_cache: SyncMap::new(),
+            mosaicjson_cache: BoundedValidatedCache::default(),
             #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
             geoparquet_cache: crate::mosaic::catalog_ops::BoundedGeoparquetCache::default(),
         }
@@ -844,5 +847,37 @@ mod runtime_tests {
                 0
             );
         }
+    }
+
+    #[cfg(feature = "mosaic")]
+    #[test]
+    fn catalog_caches_mosaicjson_cache_evicts_lru_without_clear_all() {
+        let caches = CatalogCaches::new();
+        let mj = Arc::new(
+            cogzilla_catalog::MosaicJsonCatalog::from_json_str(
+                r#"{"mosaicjson":"0.0.2","minzoom":0,"maxzoom":1,"bounds":[-180,-85,180,85],"quadkey_zoom":1,"tiles":{"0":["https://example.com/a.tif"]}}"#,
+            )
+            .expect("valid minimal mosaicjson"),
+        );
+
+        for i in 0..MAX_MOSAICJSON_CACHE_ENTRIES {
+            caches
+                .mosaicjson_cache
+                .insert(format!("mosaic-{i}"), Arc::clone(&mj));
+        }
+        assert_eq!(caches.mosaicjson_cache.len(), MAX_MOSAICJSON_CACHE_ENTRIES);
+
+        // Touch mosaic-0 so mosaic-1 becomes the coldest entry.
+        assert!(caches.mosaicjson_cache.get("mosaic-0").is_some());
+
+        // Inserting the (N+1)th distinct entry must evict only mosaic-1 (coldest), keeping
+        // mosaic-0 and all other warm entries intact.
+        let extra = format!("mosaic-{MAX_MOSAICJSON_CACHE_ENTRIES}");
+        caches.mosaicjson_cache.insert(extra.clone(), Arc::clone(&mj));
+        assert_eq!(caches.mosaicjson_cache.len(), MAX_MOSAICJSON_CACHE_ENTRIES);
+        assert!(caches.mosaicjson_cache.contains_key("mosaic-0"));
+        assert!(!caches.mosaicjson_cache.contains_key("mosaic-1"));
+        assert!(caches.mosaicjson_cache.contains_key("mosaic-2"));
+        assert!(caches.mosaicjson_cache.contains_key(&extra));
     }
 }

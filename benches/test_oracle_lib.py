@@ -331,6 +331,153 @@ class OracleLibTests(unittest.TestCase):
         ok_bad_meta, _ = olib.compare_geotiffs(tif, tif_bad, compare_pixels=False)
         self.assertTrue(ok_bad_meta)
 
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_compare_arrays_native_int64_and_uint64_above_2_pow_53(self):
+        # Issue #950 (Oracle priority 1 of 8): integer arrays must be compared natively
+        # without casting to float64, where 2**53 and 2**53 + 1 are indistinguishable.
+        def to_npy(arr):
+            buf = io.BytesIO()
+            np.save(buf, arr)
+            return buf.getvalue()
+
+        # Negative control: 1 valid uint64 sample = 2**53 vs 2**53 + 1 (masked=True).
+        u_a = np.zeros((2, 2, 2), dtype=np.uint64)
+        u_a[0, 0, 0] = np.uint64(2**53)
+        u_a[1, 0, 0] = np.uint64(np.iinfo(np.uint64).max)
+        u_b = u_a.copy()
+        u_b[0, 0, 0] = np.uint64(2**53 + 1)
+
+        raw_ua, raw_ub = to_npy(u_a), to_npy(u_b)
+        ok_same, _ = olib.compare_arrays(raw_ub, raw_ub)
+        self.assertTrue(ok_same)
+        ok_diff, note_diff = olib.compare_arrays(raw_ua, raw_ub)
+        self.assertFalse(ok_diff, f"expected uint64 2**53 vs 2**53+1 mismatch, got pass: {note_diff}")
+        self.assertIs(type(ok_diff), bool)
+        ok_npy_diff, _ = olib.compare_npy(raw_ua, raw_ub)
+        self.assertFalse(ok_npy_diff)
+        ok_resp_diff, _ = olib.compare_response("application/x-binary", raw_ua, raw_ub)
+        self.assertFalse(ok_resp_diff)
+
+        # Unmasked (return_mask=false) uint64 array with 2**53 vs 2**53 + 1.
+        u_unmasked_a = np.zeros((1, 2, 2), dtype=np.uint64)
+        u_unmasked_a[0, 0, 0] = np.uint64(2**53)
+        u_unmasked_b = np.zeros((1, 2, 2), dtype=np.uint64)
+        u_unmasked_b[0, 0, 0] = np.uint64(2**53 + 1)
+        ok_unmasked_same, _ = olib.compare_arrays(to_npy(u_unmasked_b), to_npy(u_unmasked_b), masked=False)
+        self.assertTrue(ok_unmasked_same)
+        ok_unmasked_diff, _ = olib.compare_arrays(to_npy(u_unmasked_a), to_npy(u_unmasked_b), masked=False)
+        self.assertFalse(ok_unmasked_diff)
+
+        # Signed int64 negative controls: +2**53 vs +2**53+1 and -2**53 vs -2**53-1.
+        i_min = np.iinfo(np.int64).min
+        i_max = np.iinfo(np.int64).max
+        for va, vb in [(2**53, 2**53 + 1), (-(2**53), -(2**53) - 1)]:
+            ia = np.full((2, 2, 2), i_min, dtype=np.int64)
+            ia[0, 0, 0] = np.int64(va)
+            ia[1, 0, 0] = np.int64(i_max)
+            ib = ia.copy()
+            ib[0, 0, 0] = np.int64(vb)
+            ok_i, _ = olib.compare_arrays(to_npy(ia), to_npy(ib))
+            self.assertFalse(ok_i, f"expected int64 {va} vs {vb} mismatch")
+
+        # Smooth mode with extreme int64 / uint64 values must not overflow or underflow.
+        ext_a = np.full((2, 2, 2), i_min, dtype=np.int64)
+        ext_a[0, 0, 0] = np.int64(i_min)
+        ext_a[1, 0, 0] = np.int64(i_max)
+        ext_b = ext_a.copy()
+        ext_b[0, 0, 0] = np.int64(i_max)
+        ok_ext, _ = olib.compare_arrays(to_npy(ext_a), to_npy(ext_b), smooth=True)
+        self.assertFalse(ok_ext)
+
+    @unittest.skipIf(np is None or rasterio is None, "numpy or rasterio not installed")
+    def test_compare_geotiffs_catches_internal_mask_mismatch_and_native_uint64(self):
+        # Issue #950 (Oracle priority 1 of 8): two 2x2 GeoTIFFs whose data bands match
+        # identically but whose internal masks differ at one pixel must fail comparison.
+        from rasterio.enums import ColorInterp
+
+        def make_internal_mask_tif(data: np.ndarray, mask: np.ndarray) -> bytes:
+            with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True):
+                with MemoryFile() as mem:
+                    with mem.open(
+                        driver="GTiff",
+                        height=data.shape[1],
+                        width=data.shape[2],
+                        count=data.shape[0],
+                        dtype=str(data.dtype),
+                        crs=CRS.from_epsg(3857),
+                        transform=from_bounds(0, 0, 2, 2, 2, 2),
+                    ) as dst:
+                        dst.write(data)
+                        dst.write_mask(mask)
+                    return mem.read()
+
+        data_1b = np.array([[[10, 20], [30, 40]]], dtype=np.uint8)
+        mask_all_valid = np.array([[255, 255], [255, 255]], dtype=np.uint8)
+        mask_one_masked = np.array([[255, 255], [255, 0]], dtype=np.uint8)
+
+        tif_a = make_internal_mask_tif(data_1b, mask_all_valid)
+        tif_b = make_internal_mask_tif(data_1b, mask_one_masked)
+
+        ok_same, _ = olib.compare_geotiffs(tif_b, tif_b)
+        self.assertTrue(ok_same)
+
+        # Negative control: identical 1-band data, 1 pixel differs in internal mask.
+        ok_diff, note_diff = olib.compare_geotiffs(tif_a, tif_b)
+        self.assertFalse(ok_diff, f"expected internal mask mismatch to fail, got pass: {note_diff}")
+        self.assertIn("mask", note_diff.lower())
+        ok_diff_unmasked, _ = olib.compare_geotiffs(tif_a, tif_b, masked=False)
+        self.assertFalse(ok_diff_unmasked)
+        ok_diff_resp, _ = olib.compare_response("image/tiff; application=geotiff", tif_a, tif_b)
+        self.assertFalse(ok_diff_resp)
+
+        # Positive control: matching internal mask ignores raw pixel difference at the masked pixel.
+        data_1b_masked_diff = data_1b.copy()
+        data_1b_masked_diff[0, 1, 1] = 250
+        tif_b_masked_diff = make_internal_mask_tif(data_1b_masked_diff, mask_one_masked)
+        ok_ignored, _ = olib.compare_geotiffs(tif_b, tif_b_masked_diff)
+        self.assertTrue(ok_ignored)
+
+        # 3-band RGB 2x2 GeoTIFF with identical data bands but differing internal mask must fail.
+        data_3b = np.stack([data_1b[0], data_1b[0] + 1, data_1b[0] + 2], axis=0)
+        tif_rgb_a = make_internal_mask_tif(data_3b, mask_all_valid)
+        tif_rgb_b = make_internal_mask_tif(data_3b, mask_one_masked)
+        ok_rgb_same, _ = olib.compare_geotiffs(tif_rgb_b, tif_rgb_b)
+        self.assertTrue(ok_rgb_same)
+        ok_rgb_diff, _ = olib.compare_geotiffs(tif_rgb_a, tif_rgb_b)
+        self.assertFalse(ok_rgb_diff)
+
+        # Float32 GeoTIFF with trailing alpha band (TiTiler format): alpha mismatch must fail.
+        def make_f32_alpha_tif(alpha_band: np.ndarray) -> bytes:
+            with MemoryFile() as mem:
+                with mem.open(
+                    driver="GTiff",
+                    height=2,
+                    width=2,
+                    count=2,
+                    dtype="float32",
+                    crs=CRS.from_epsg(3857),
+                    transform=from_bounds(0, 0, 2, 2, 2, 2),
+                ) as dst:
+                    dst.colorinterp = (ColorInterp.gray, ColorInterp.alpha)
+                    dst.write(np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32), 1)
+                    dst.write(alpha_band, 2)
+                return mem.read()
+
+        f32_a = make_f32_alpha_tif(np.array([[255.0, 255.0], [255.0, 255.0]], dtype=np.float32))
+        f32_b = make_f32_alpha_tif(
+            np.array([[255.0, 255.0], [255.0, np.finfo(np.float32).min]], dtype=np.float32)
+        )
+        self.assertTrue(olib.compare_geotiffs(f32_a, f32_a)[0])
+        self.assertFalse(olib.compare_geotiffs(f32_a, f32_b)[0])
+
+        # Native uint64 GeoTIFF: 2**53 vs 2**53 + 1 must fail.
+        u64_a = np.full((1, 2, 2), np.uint64(2**53), dtype=np.uint64)
+        u64_b = np.full((1, 2, 2), np.uint64(2**53 + 1), dtype=np.uint64)
+        tif_u64_a = make_internal_mask_tif(u64_a, mask_all_valid)
+        tif_u64_b = make_internal_mask_tif(u64_b, mask_all_valid)
+        self.assertTrue(olib.compare_geotiffs(tif_u64_a, tif_u64_a)[0])
+        self.assertFalse(olib.compare_geotiffs(tif_u64_a, tif_u64_b)[0])
+
     def test_compare_response_json_dispatch(self):
         a = json.dumps({"x": 1, "lastused": "t1"}).encode()
         b = json.dumps({"x": 1, "lastused": "t2"}).encode()

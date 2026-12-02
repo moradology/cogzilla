@@ -530,3 +530,43 @@ fn infer_stitch_format(path: &std::path::Path) -> StitchOutputFormat {
         _ => StitchOutputFormat::Cog,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn version_flag_reports_package_version() {
+        let err = Cli::try_parse_from(["cogzilla-ml", "--version"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DisplayVersion);
+        let msg = err.to_string();
+        assert!(
+            msg.contains(env!("CARGO_PKG_VERSION")),
+            "expected version {} in '{msg}'",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+
+    #[test]
+    fn help_lists_all_advertised_subcommands() {
+        let err = Cli::try_parse_from(["cogzilla-ml", "--help"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DisplayHelp);
+        let help = err.to_string();
+        for sub in ["inspect", "sample", "chip", "pipe", "stats", "stitch"] {
+            assert!(help.contains(sub), "expected subcommand '{sub}' in:\n{help}");
+        }
+    }
+
+    #[test]
+    fn inspect_subcommand_parses_json_flag() {
+        let cli = Cli::try_parse_from(["cogzilla-ml", "inspect", "scene.tif", "--json"]).unwrap();
+        match cli.command {
+            Commands::Inspect { uri, json, .. } => {
+                assert_eq!(uri, "scene.tif");
+                assert!(json);
+            }
+            other => panic!("expected Inspect command, got {other:?}"),
+        }
+    }
+}
