@@ -1936,7 +1936,7 @@ fn wms_layers_validation_and_service_exception() {
     }
 
     let (xml130, ct130) = build_wms_service_exception(
-        "LayerNotDefined",
+        Some("LayerNotDefined"),
         "unknown WMS layer '<bad>&'",
         WmsVersion::V1_3_0,
     );
@@ -1948,7 +1948,7 @@ fn wms_layers_validation_and_service_exception() {
     );
 
     let (xml111, ct111) = build_wms_service_exception(
-        "LayerNotDefined",
+        Some("LayerNotDefined"),
         "unknown WMS layer 'nosuch'",
         WmsVersion::V1_1_1,
     );

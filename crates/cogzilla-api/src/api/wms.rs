@@ -226,18 +226,18 @@ pub fn validate_wms_layers(raw: Option<&str>) -> Result<(), String> {
 
 /// Build an OGC WMS `ServiceExceptionReport` XML document and its MIME content type.
 pub fn build_wms_service_exception(
-    code: &str,
+    code: Option<&str>,
     message: &str,
     version: WmsVersion,
 ) -> (String, &'static str) {
-    let code_esc = cogzilla_tiler::metadata::xml_escape(code);
+    let code_attr = code.map_or(String::new(), |c| format!(" code=\"{}\"", cogzilla_tiler::metadata::xml_escape(c)));
     let msg_esc = cogzilla_tiler::metadata::xml_escape(message);
     match version {
         WmsVersion::V1_1_1 => (
             format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
 <ServiceExceptionReport version="1.1.1">
-  <ServiceException code="{code_esc}">{msg_esc}</ServiceException>
+  <ServiceException{code_attr}>{msg_esc}</ServiceException>
 </ServiceExceptionReport>"#
             ),
             "application/vnd.ogc.se_xml",
@@ -246,7 +246,7 @@ pub fn build_wms_service_exception(
             format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
 <ServiceExceptionReport version="1.3.0" xmlns="http://www.opengis.net/ogc">
-  <ServiceException code="{code_esc}">{msg_esc}</ServiceException>
+  <ServiceException{code_attr}>{msg_esc}</ServiceException>
 </ServiceExceptionReport>"#
             ),
             "application/xml",

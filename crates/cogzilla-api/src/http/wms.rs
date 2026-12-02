@@ -27,6 +27,25 @@ enum WmsOutcome {
     ServiceException(String, &'static str),
 }
 
+/// A request that is invalid by the WMS standard, which the server answers with a service
+/// exception report (WMS 1.3.0 §6.11, WMS 1.1.1 §6.7). `code` is one of the codes those
+/// standards define, or `None` where they define none.
+struct WmsFault {
+    code: Option<&'static str>,
+    message: String,
+}
+
+impl WmsFault {
+    fn uncoded(message: impl Into<String>) -> Self {
+        Self { code: None, message: message.into() }
+    }
+
+    fn report(&self, version: WmsVersion) -> WmsOutcome {
+        let (xml, ct) = build_wms_service_exception(self.code, &self.message, version);
+        WmsOutcome::ServiceException(xml, ct)
+    }
+}
+
 /// Handle OGC WMS 1.1.1 / 1.3.0 (`GET /cog/wms`) `GetCapabilities` and `GetMap` requests.
 pub(super) async fn handle_cog_wms(
     engine: &TileEngine,
@@ -59,6 +78,7 @@ async fn handle_cog_wms_inner(
 ) -> Result<WmsOutcome, EngineError> {
     let mut wms_request: Option<String> = None;
     let mut wms_version: Option<String> = None;
+    let mut wms_wmtver: Option<String> = None;
     let mut wms_layers_raw: Option<String> = None;
     let mut wms_srs: Option<String> = None;
     let mut wms_crs_raw: Option<String> = None;
@@ -72,6 +92,7 @@ async fn handle_cog_wms_inner(
         match query_key(k).to_ascii_lowercase().as_str() {
             "request" => wms_request = Some(percent_decode(v).trim().to_ascii_lowercase()),
             "version" => wms_version = Some(percent_decode(v).trim().to_string()),
+            "wmtver" => wms_wmtver = Some(percent_decode(v).trim().to_string()),
             "layers" => wms_layers_raw = Some(percent_decode(v)),
             "srs" => wms_srs = Some(percent_decode(v)),
             "crs" => wms_crs_raw = Some(percent_decode(v)),
@@ -94,6 +115,9 @@ async fn handle_cog_wms_inner(
         }
     }
 
+    // WMS 1.1.1 §7.1.3.1: WMS 1.0.0 named the parameter WMTVER, a later server accepts either
+    // form, and VERSION takes precedence when both are given.
+    let wms_version = wms_version.or(wms_wmtver);
     match wms_request.as_deref() {
         Some("getcapabilities") => {
             let version = negotiate_wms_version(wms_version.as_deref())?;
@@ -125,15 +149,20 @@ async fn handle_cog_wms_inner(
             Ok(WmsOutcome::Payload(Bytes::from(xml), content_type))
         }
         Some("getmap") => {
-            // Default to WMS 1.3.0 unless VERSION explicitly says 1.1.x or client sent WMS 1.1.1 SRS= without CRS=.
-            let is_wms_130 = match wms_version.as_deref() {
-                Some(v) => v.starts_with("1.3"),
-                None => !(wms_crs_raw.is_none() && wms_srs.is_some()),
+            // VERSION is mandatory in GetMap (WMS 1.3.0 §6.2.4 and Table 8, WMS 1.1.1 Table 8).
+            // Without it the report is written for 1.3.0, or for 1.1.1 when the request names
+            // its reference system the 1.1.1 way (SRS and no CRS).
+            let Some(version) = wms_version.as_deref().filter(|v| !v.is_empty()) else {
+                let report_as = if wms_crs_raw.is_none() && wms_srs.is_some() { WmsVersion::V1_1_1 } else { WmsVersion::V1_3_0 };
+                return Ok(WmsFault::uncoded("WMS GetMap requires VERSION (1.3.0 or 1.1.1)").report(report_as));
             };
-            let wms_ver = if is_wms_130 { WmsVersion::V1_3_0 } else { WmsVersion::V1_1_1 };
+            let wms_ver = match negotiate_wms_version(Some(version)) {
+                Ok(v) => v,
+                Err(e) => return Ok(WmsFault::uncoded(e.to_string()).report(WmsVersion::V1_3_0)),
+            };
+            let is_wms_130 = wms_ver == WmsVersion::V1_3_0;
             if let Err(msg) = validate_wms_layers(wms_layers_raw.as_deref()) {
-                let (xml, ct) = build_wms_service_exception("LayerNotDefined", &msg, wms_ver);
-                return Ok(WmsOutcome::ServiceException(xml, ct));
+                return Ok(WmsFault { code: Some("LayerNotDefined"), message: msg }.report(wms_ver));
             }
             let bbox_str = wms_bbox_raw
                 .as_deref()
