@@ -2936,4 +2936,202 @@ mod tests {
         let (ekx, eky) = epsg_km.model.from_lonlat_deg(-1.5, 52.0);
         assert!((ekx * 1000.0 - xm).abs() < 1e-4 && (eky * 1000.0 - ym).abs() < 1e-4);
     }
+
+    #[test]
+    fn info_label_formats_epsg_uri_or_falls_back_to_description() {
+        let with_epsg = ZarrCrs {
+            model: CrsModel::Epsg3857,
+            epsg: Some(3857),
+            description: "EPSG:3857".into(),
+        };
+        assert_eq!(
+            with_epsg.info_label(),
+            "http://www.opengis.net/def/crs/EPSG/0/3857"
+        );
+
+        let custom = ZarrCrs {
+            model: CrsModel::Geographic,
+            epsg: None,
+            description: "CF:albers_conical_equal_area".into(),
+        };
+        assert_eq!(custom.info_label(), "CF:albers_conical_equal_area");
+    }
+
+    #[test]
+    fn pure_unit_epsg_datum_and_projjson_helpers_handle_edge_cases() {
+        // parse_linear_unit_metres
+        assert_eq!(parse_linear_unit_metres("m"), Some(1.0));
+        assert_eq!(parse_linear_unit_metres("Metres"), Some(1.0));
+        assert_eq!(parse_linear_unit_metres("km"), Some(1000.0));
+        assert_eq!(parse_linear_unit_metres("cm"), Some(0.01));
+        assert_eq!(parse_linear_unit_metres("mm"), Some(0.001));
+        assert_eq!(parse_linear_unit_metres("dm"), Some(0.1));
+        assert_eq!(parse_linear_unit_metres("international_foot"), Some(0.3048));
+        assert_eq!(parse_linear_unit_metres("us-survey-foot"), Some(1200.0 / 3937.0));
+        assert_eq!(parse_linear_unit_metres("mi"), Some(1609.344));
+        assert_eq!(parse_linear_unit_metres("yd"), Some(0.9144));
+        assert_eq!(parse_linear_unit_metres("degrees"), None);
+        assert_eq!(parse_linear_unit_metres(""), None);
+
+        // parse_epsg_str
+        assert_eq!(parse_epsg_str("EPSG:4326"), Some(4326));
+        assert_eq!(parse_epsg_str("  epsg: 32610 "), Some(32610));
+        assert_eq!(parse_epsg_str("EPSG:0"), None);
+        assert_eq!(parse_epsg_str("EPSG:99999"), None);
+        assert_eq!(parse_epsg_str("OGC:CRS84"), None);
+        assert_eq!(parse_epsg_str("4326"), None);
+        assert_eq!(parse_epsg_str("épsg:4326"), None);
+
+        // is_wgs84_like_datum_name & is_wgs84_like_ellipsoid_name
+        assert!(is_wgs84_like_datum_name(""));
+        assert!(is_wgs84_like_datum_name("WGS_1984"));
+        assert!(is_wgs84_like_datum_name("North American Datum 1983"));
+        assert!(is_wgs84_like_datum_name("ETRS89"));
+        assert!(is_wgs84_like_datum_name("GDA2020"));
+        assert!(!is_wgs84_like_datum_name("North American Datum 1927"));
+        assert!(!is_wgs84_like_datum_name("OSGB_1936"));
+        assert!(!is_wgs84_like_datum_name("European Datum 1950"));
+        assert!(!is_wgs84_like_datum_name("Unknown Historical Datum"));
+
+        assert!(is_wgs84_like_ellipsoid_name(""));
+        assert!(is_wgs84_like_ellipsoid_name("GRS 1980"));
+        assert!(is_wgs84_like_ellipsoid_name("Sphere"));
+        assert!(!is_wgs84_like_ellipsoid_name("Clarke 1866"));
+        assert!(!is_wgs84_like_ellipsoid_name("Airy 1830"));
+
+        // projjson_unit_to_metres & projjson_unit_to_degrees
+        assert_eq!(projjson_unit_to_metres(Some(&serde_json::json!("km"))), Some(1000.0));
+        assert_eq!(
+            projjson_unit_to_metres(Some(&serde_json::json!({"conversion_factor": 0.3048}))),
+            Some(0.3048)
+        );
+        assert_eq!(
+            projjson_unit_to_metres(Some(&serde_json::json!({"conversion_factor": -1.0}))),
+            None
+        );
+        assert!((projjson_unit_to_degrees(Some(&serde_json::json!("grad"))) - 0.9).abs() < 1e-12);
+        assert!(
+            (projjson_unit_to_degrees(Some(&serde_json::json!("radian")))
+                - (180.0 / std::f64::consts::PI))
+            .abs()
+                < 1e-12
+        );
+        assert_eq!(projjson_unit_to_degrees(None), 1.0);
+
+        // extract_epsg_from_projjson
+        assert_eq!(
+            extract_epsg_from_projjson(&serde_json::json!({"id": {"authority": "EPSG", "code": 0}})),
+            None
+        );
+        assert_eq!(
+            extract_epsg_from_projjson(&serde_json::json!({
+                "ids": [
+                    {"authority": "OGC", "code": "CRS84"},
+                    {"authority": "EPSG", "code": "3857"}
+                ]
+            })),
+            Some(3857)
+        );
+    }
+
+    #[tokio::test]
+    async fn resolves_extended_cf_grid_mapping_geoproj_and_additional_cf_projections() {
+        // 1. GeoZarr `geo-proj` object with epsg and code
+        let gp_epsg = resolve_with_attrs(
+            serde_json::json!({"geo-proj": {"epsg": 3857}}),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gp_epsg.epsg, Some(3857));
+        assert_eq!(gp_epsg.model, CrsModel::Epsg3857);
+
+        let gp_code = resolve_with_attrs(
+            serde_json::json!({"geo-proj": {"code": "EPSG:4326"}}),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gp_code.epsg, Some(4326));
+
+        // 2. Missing referenced `grid_mapping` variable refuses instead of defaulting to 4326
+        let missing_gm = resolve_with_attrs(
+            serde_json::json!({}),
+            serde_json::json!({"grid_mapping": "nonexistent_gm: x y"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(missing_gm, ZarrError::UnsupportedCrs { ref crs, .. } if crs == "nonexistent_gm"));
+
+        // 3. CF Albers (2 parallels & 1 parallel), Sinusoidal, Cylindrical Equal Area, Equal Earth
+        let alb = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "albers_conical_equal_area",
+            "standard_parallel": [29.5, 45.5],
+            "latitude_of_projection_origin": 23.0,
+            "longitude_of_central_meridian": -96.0
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(alb.model, CrsModel::Albers(_)));
+
+        let alb_missing = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "albers_conical_equal_area",
+            "longitude_of_central_meridian": -96.0
+        }))
+        .await
+        .unwrap_err();
+        assert!(matches!(alb_missing, ZarrError::UnsupportedCrs { .. }));
+
+        let sinu = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "sinusoidal",
+            "longitude_of_central_meridian": 0.0
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(sinu.model, CrsModel::Sinusoidal(_)));
+
+        let cea = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "lambert_cylindrical_equal_area",
+            "standard_parallel": 30.0,
+            "longitude_of_central_meridian": 0.0
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(cea.model, CrsModel::CylindricalEqualArea(_)));
+
+        let ee = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "equal_earth",
+            "longitude_of_central_meridian": 0.0
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(ee.model, CrsModel::EqualEarth(_)));
+
+        // 4. Non-Greenwich prime meridian and malformed towgs84 are rejected
+        let paris_pm = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "latitude_longitude",
+            "longitude_of_prime_meridian": 2.3372291667
+        }))
+        .await
+        .unwrap_err();
+        assert!(matches!(paris_pm, ZarrError::UnsupportedCrs { .. }));
+
+        let bad_towgs = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "latitude_longitude",
+            "towgs84": [1.0, 2.0, 3.0, 4.0, 5.0]
+        }))
+        .await
+        .unwrap_err();
+        assert!(matches!(bad_towgs, ZarrError::UnsupportedCrs { .. }));
+
+        // 5. 3-param zero towgs84 on WGS84 keeps plain Geographic (not DatumShifted)
+        let zero_towgs = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "latitude_longitude",
+            "towgs84": [0.0, 0.0, 0.0]
+        }))
+        .await
+        .unwrap();
+        assert_eq!(zero_towgs.epsg, Some(4326));
+        assert!(matches!(zero_towgs.model, CrsModel::Geographic));
+    }
 }
