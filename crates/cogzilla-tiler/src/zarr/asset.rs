@@ -400,7 +400,7 @@ pub async fn sample_zarr_plane<S: ZarrByteStore>(
 ) -> Result<Vec<f32>, TilerError> {
     let n_px = (out_w as usize) * (out_h as usize);
     let use_native_swath = native_preview && matches!(z.geo.grid, ZarrGrid::Curvilinear2D(_));
-    let Some(plan) = plan_zarr_rect_uv(&ZarrRectUvParams {
+    let Some(mut plan) = plan_zarr_rect_uv(&ZarrRectUvParams {
         geo: &z.geo,
         dst_crs,
         dst_bounds,
@@ -413,6 +413,13 @@ pub async fn sample_zarr_plane<S: ZarrByteStore>(
     }) else {
         return Ok(vec![f32::NAN; n_px]);
     };
+    plan.expand_window_for_resample(
+        resample,
+        out_w as usize,
+        out_h as usize,
+        z.geo.width,
+        z.geo.height,
+    );
     let (wx0, wy0, wx1, wy1) = plan.window_bounds();
 
     let eff_nodata = effective_zarr_nodata(z.dtype, nodata_override.map(f64::from));
@@ -587,6 +594,7 @@ pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
                 out_h: oh,
                 halo: 0,
                 poly_mask: None,
+                resample: cogzilla_kernel::ResampleMode::Nearest,
             })
             .map_err(zarr_err_to_tiler_err)?
             else {

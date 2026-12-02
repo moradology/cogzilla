@@ -458,6 +458,7 @@ pub async fn render_zarr_rect_scalar_plane<Z: ZarrStore>(
     } = params;
     let step_x = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
 
+    let mode = mode_override.unwrap_or(opts.resample);
     let expr_halo = spec.expr.as_ref().map_or(0, ExprProgram::halo_pixels);
     let alg_halo = alg_halo_pixels(spec.alg.as_ref(), step_x);
     let halo = expr_halo + alg_halo;
@@ -469,6 +470,7 @@ pub async fn render_zarr_rect_scalar_plane<Z: ZarrStore>(
         out_h,
         halo,
         poly_mask: None,
+        resample: mode,
     })?
     else {
         return Err(ZarrError::NotFound {
@@ -503,15 +505,12 @@ pub async fn render_zarr_rect_scalar_plane<Z: ZarrStore>(
         selection,
     );
 
-    let mode = mode_override.unwrap_or(opts.resample);
     let effective_cm = if matches!(spec.alg, Some(ZarrAlg::Speckle(_))) {
         Some(ComplexMode::Intensity)
     } else {
         opts.complex_mode
     };
-    let plane = built
-        .coords
-        .sample_plane_cpu(&src, built.grid_w, built.grid_h, mode, effective_cm);
+    let plane = built.sample_plane_cpu(&src, mode, effective_cm);
 
     if expr_halo > 0
         && let Some(prog) = spec.expr.take()
@@ -597,6 +596,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
         out_h,
         halo: 0,
         poly_mask,
+        resample: opts.resample,
     })?
     else {
         return Err(ZarrError::OutOfBounds {
@@ -679,10 +679,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
     if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
         && let Some(out_dtype) = zarr_wide_f64_dtype(sel_var.meta, opts, selection)
     {
-        let vals =
-            built
-                .coords
-                .sample_plane_cpu_f64(&src, built.grid_w, built.grid_h, opts.resample);
+        let vals = built.sample_plane_cpu_f64(&src, opts.resample);
         return Ok((
             encode_zarr_f64_plane(&ZarrF64EncodeParams {
                 vals: &vals,
@@ -745,6 +742,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
             out_h,
             halo,
             poly_mask: None,
+            resample: mode,
         })?
     {
         let plane = if halo_built.wx0 >= built.wx0
@@ -752,13 +750,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
             && halo_built.wx1 <= built.wx1
             && halo_built.wy1 <= built.wy1
         {
-            halo_built.coords.sample_plane_cpu(
-                &src,
-                halo_built.grid_w,
-                halo_built.grid_h,
-                mode,
-                effective_cm,
-            )
+            halo_built.sample_plane_cpu(&src, mode, effective_cm)
         } else {
             let wb_h = read_zarr_window(&ZarrWindowReadParams {
                 store,
@@ -785,13 +777,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
                 opts.nodata,
                 selection,
             );
-            halo_built.coords.sample_plane_cpu(
-                &src_h,
-                halo_built.grid_w,
-                halo_built.grid_h,
-                mode,
-                effective_cm,
-            )
+            halo_built.sample_plane_cpu(&src_h, mode, effective_cm)
         };
         return Ok((
             encode_zarr_plane_with_halo_typed(
@@ -811,9 +797,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
         ));
     }
 
-    let plane = built
-        .coords
-        .sample_plane_cpu(&src, built.grid_w, built.grid_h, mode, effective_cm);
+    let plane = built.sample_plane_cpu(&src, mode, effective_cm);
     Ok((
         encode_zarr_plane_typed(
             &plane,

@@ -222,11 +222,12 @@ async fn render_zarr_tile_fast_256_with_path<Z: ZarrStore>(
         });
     };
     let (c0, c1, r0, r1) = plan.src_pixel_bounds();
-    let pad = 2u32;
-    let wx0 = (c0.max(0) as u32).saturating_sub(pad);
-    let wy0 = (r0.max(0) as u32).saturating_sub(pad);
-    let wx1 = ((c1.max(0) as u32) + 1 + pad).min(ifd_w);
-    let wy1 = ((r1.max(0) as u32) + 1 + pad).min(ifd_h);
+    let (sx, sy) = cogzilla_kernel::coord_plan_scale(&plan);
+    let (pad_x, pad_y) = crate::zarr::grid_coords::zarr_resample_pad(opts.resample, sx, sy);
+    let wx0 = (c0.max(0) as u32).saturating_sub(pad_x);
+    let wy0 = (r0.max(0) as u32).saturating_sub(pad_y);
+    let wx1 = ((c1.max(0) as u32) + 1 + pad_x).min(ifd_w);
+    let wy1 = ((r1.max(0) as u32) + 1 + pad_y).min(ifd_h);
 
     let caps = ZarrCaps::from_env();
     let temporal_gpu = gpu.and_then(|g| g.temporal_cube_gpu());
