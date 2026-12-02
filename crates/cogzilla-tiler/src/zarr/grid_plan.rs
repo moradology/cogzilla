@@ -102,9 +102,13 @@ fn try_build_grid2d_plan<const N: usize>(
         }
     }
 
-    // Verify bilinear error at cell centers across a 4x4 sub-sample of the 16x16 grid cells.
+    // Reject Grid2D if any cell crosses a seam/branch cut or has excessive curvature,
+    // and verify bilinear error at cell centers across a 4x4 sub-sample of the 16x16 grid cells.
     let fw = ifd_w as f32;
     let fh = ifd_h as f32;
+    if cogzilla_proj::grid2d_has_seam_or_curvature(&grid_u, &grid_v, fw, fh) {
+        return None;
+    }
     for gy in (0..GRID_DIM - 1).step_by(4) {
         for gx in (0..GRID_DIM - 1).step_by(4) {
             let i00 = gy * GRID_DIM + gx;
