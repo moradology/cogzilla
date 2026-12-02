@@ -11,6 +11,11 @@ readme = "README.md"
 keywords = ["gis", "raster", "resampling", "colormap", "dem"]
 categories = ["science::geo", "multimedia::images", "algorithms"]
 
+[package.metadata.docs.rs]
+no-default-features = true
+features = ["full-codecs"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["c-codecs", "mozjpeg", "full-codecs", "jpeg-encode", "webp-encode"]
 c-codecs = ["cogzilla-codec/c-codecs", "dep:libdeflater", "dep:libwebp-sys"]

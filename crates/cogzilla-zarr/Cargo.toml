@@ -11,6 +11,12 @@ readme = "README.md"
 keywords = ["zarr", "kerchunk", "icechunk", "gis", "nd-array"]
 categories = ["science", "science::geo", "encoding"]
 
+[package.metadata.docs.rs]
+no-default-features = true
+features = ["native-io", "brotli", "pcodec"]
+targets = ["x86_64-unknown-linux-gnu"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["c-codecs", "native-io", "brotli", "pcodec"]
 c-codecs = ["cogzilla-codec/c-codecs"]

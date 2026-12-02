@@ -228,6 +228,55 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps --locked
+      - name: Rehearse docs.rs builds for publishable crates
+        run: python3 scripts/check_docs_rs.py
+
+  msrv:
+    name: MSRV (Rust 1.88)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.88
+      - name: Check publishable crates on Rust 1.88 (default features)
+        run: |
+          cargo check --locked \
+            -p cogzilla-lz4 \
+            -p cogzilla-raster \
+            -p cogzilla-codec \
+            -p cogzilla-proj \
+            -p cogzilla-kernel \
+            -p cogzilla-parquet \
+            -p cogzilla-pmtiles \
+            -p cogzilla-tiff \
+            -p cogzilla-tms \
+            -p cogzilla-gpu \
+            -p cogzilla-io \
+            -p cogzilla-zarr \
+            -p cogzilla-catalog \
+            -p cogzilla-zonal \
+            -p cogzilla-pgstac \
+            -p cogzilla-tiler \
+            -p cogzilla-api \
+            -p cogzilla-ml \
+            -p cogzilla-server
+      - name: Check minimal / pure-Rust and optional feature sets on Rust 1.88
+        run: |
+          cargo check --locked -p cogzilla-codec --no-default-features
+          cargo check --locked -p cogzilla-kernel --no-default-features
+          cargo check --locked -p cogzilla-tiff --no-default-features
+          cargo check --locked -p cogzilla-io --no-default-features
+          cargo check --locked -p cogzilla-zarr --no-default-features
+          cargo check --locked -p cogzilla-catalog --no-default-features
+          cargo check --locked -p cogzilla-zonal --no-default-features
+          cargo check --locked -p cogzilla-tiler --no-default-features
+          cargo check --locked -p cogzilla-tiler --features gpu
+          cargo check --locked -p cogzilla-api --all-features
+          cargo check --locked -p cogzilla-ml --no-default-features
+          cargo check --locked -p cogzilla-server --no-default-features
 
   wasm32:
     name: WASM32 Build Check

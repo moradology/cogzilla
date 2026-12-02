@@ -11,6 +11,10 @@ readme = "README.md"
 keywords = ["pmtiles", "tiles", "gis", "hilbert", "mvt"]
 categories = ["science::geo", "parsing", "encoding"]
 
+[package.metadata.docs.rs]
+no-default-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["c-codecs"]
 c-codecs = ["cogzilla-codec/c-codecs"]

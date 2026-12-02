@@ -11,6 +11,11 @@ readme = "README.md"
 keywords = ["geotiff", "cog", "tiff", "bigtiff", "gis"]
 categories = ["science::geo", "parsing", "encoding", "multimedia::images"]
 
+[package.metadata.docs.rs]
+no-default-features = true
+features = ["full-codecs"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["c-codecs", "full-codecs"]
 c-codecs = ["cogzilla-codec/c-codecs"]
