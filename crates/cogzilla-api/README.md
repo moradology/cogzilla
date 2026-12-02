@@ -11,19 +11,36 @@ Shared by `cogzilla-server` (standalone HTTP/1.1 + HTTP/2 server), `cogzilla-lam
 - `Config` & `CliOverrides` — environment-variable and CLI configuration resolution.
 - `handle_request`, `handle_bytes_request`, `TileCache`, `AimdLimiter`, `openapi`.
 
-## Installation
+## Installation & Feature Configurations
 
-```sh
-cargo add cogzilla-api
+### Default (GPU + pgSTAC)
+
+```toml
+[dependencies]
+cogzilla-api = "0.14"
 ```
 
-To embed inside an `axum` or `tower` service without GPU or pgSTAC dependencies:
+Enables `default = ["gpu", "pgstac"]` (pulls in `cogzilla-tiler/gpu` and `cogzilla-pgstac`).
 
-```sh
-cargo add cogzilla-api --no-default-features --features tower
+### Slim downstream configurations
+
+- **Slim HTTP API** (no GPU / `wgpu`, no `pgstac` / Postgres):
+
+```toml
+[dependencies]
+cogzilla-api = { version = "0.14", default-features = false }
+```
+
+- **Slim `axum` / `tower` embedder** (no GPU, no `pgstac`, enables `tower_service::Service` on `Api`):
+
+```toml
+[dependencies]
+cogzilla-api = { version = "0.14", default-features = false, features = ["tower"] }
 ```
 
 Requires Rust **1.88+** and a Tokio runtime (`rt-multi-thread`, `time`, `io`).
+
+Multiple `Api` / `TileEngine` instances can be embedded in the same process with independent per-engine request and administration policies (`TileEngine::with_admin_token`, `with_disable_html_ui`, `with_trust_proxy_headers`, `with_public_url`).
 
 ## Usage
 
