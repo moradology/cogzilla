@@ -317,11 +317,17 @@ def _geometry_coverage_truth(path: str, feature: dict | None, stats: dict, label
     kinds = {g.get("type") for g in (geom.get("geometries") or [geom])}
     if not kinds <= {"Polygon", "MultiPolygon"}:
         return None
-    query = parse_qs(urlparse(path).query)
+    parsed = urlparse(path)
+    query = parse_qs(parsed.query)
     url = (query.get("url") or [None])[0]
-    if not url or "://" in url:
+    # Only a single local raster has a file to check against (not STAC items or mosaics).
+    if not parsed.path.startswith("/cog/") or not url or "://" in url:
         return None
-    with rasterio.open(url) as ds:
+    try:
+        ds = rasterio.open(url)
+    except rasterio.errors.RasterioIOError:
+        return None
+    with ds:
         coord_crs = (query.get("coord_crs") or ["EPSG:4326"])[0]
         xs, ys = [], []
 
