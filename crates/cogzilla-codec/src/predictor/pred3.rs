@@ -25,7 +25,11 @@ use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
 /// # Safety
 /// Must be called on an `aarch64` target (NEON is mandatory). Caller must ensure `dst_f32`
 /// points to at least 16 writable `f32` elements.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 #[derive(Debug)]
 struct BandF32Stats<'a> {
     any_valid: &'a mut bool,
@@ -57,6 +61,159 @@ struct NeonStatsAcc<'a> {
     v_max: &'a mut std::arch::aarch64::float32x4_t,
     v_any_valid: &'a mut std::arch::aarch64::uint32x4_t,
     v_any_nodata: &'a mut std::arch::aarch64::uint32x4_t,
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use super::{prefix_sum_stride1_wasm, prefix_sum_stride3_wasm};
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn transpose_and_store_16_f32_wasm(
+    bytes: [core::arch::wasm32::v128; 4], // [LSB (p3), byte 1 (p2), byte 2 (p1), MSB (p0)]
+    dst_f32: *mut f32,
+    has_finite_nd: bool,
+    v_nd: core::arch::wasm32::v128,
+    v_nan: core::arch::wasm32::v128,
+    v_min: &mut core::arch::wasm32::v128,
+    v_max: &mut core::arch::wasm32::v128,
+    v_any_valid: &mut core::arch::wasm32::v128,
+    v_any_nodata: &mut core::arch::wasm32::v128,
+) {
+    use core::arch::wasm32::*;
+    let [b0, b1, b2, b3] = bytes;
+    // SAFETY: `simd128` enabled and caller guarantees 16 writable `f32`s at `dst_f32`.
+    unsafe {
+        let lo01 = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(b0, b1);
+        let hi01 = i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(b0, b1);
+        let lo23 = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(b2, b3);
+        let hi23 = i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(b2, b3);
+
+        let mut f0 = u16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(lo01, lo23);
+        let mut f1 = u16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(lo01, lo23);
+        let mut f2 = u16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(hi01, hi23);
+        let mut f3 = u16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(hi01, hi23);
+
+        macro_rules! proc_v {
+            ($fv:expr) => {{
+                let not_nan = f32x4_eq($fv, $fv);
+                let valid = if has_finite_nd {
+                    v128_andnot(not_nan, f32x4_eq($fv, v_nd))
+                } else {
+                    not_nan
+                };
+                *v_any_valid = v128_or(*v_any_valid, valid);
+                *v_any_nodata = v128_or(*v_any_nodata, v128_not(valid));
+                if has_finite_nd {
+                    $fv = v128_bitselect($fv, v_nan, valid);
+                }
+                *v_min = f32x4_pmin(*v_min, $fv);
+                *v_max = f32x4_pmax(*v_max, $fv);
+            }};
+        }
+
+        proc_v!(f0);
+        proc_v!(f1);
+        proc_v!(f2);
+        proc_v!(f3);
+
+        v128_store(dst_f32 as *mut v128, f0);
+        v128_store(dst_f32.add(4) as *mut v128, f1);
+        v128_store(dst_f32.add(8) as *mut v128, f2);
+        v128_store(dst_f32.add(12) as *mut v128, f3);
+    }
+}
+
+/// Hardware-accelerated 1-band Predictor-3 byte-unshuffle on WASM `simd128`.
+///
+/// # Safety
+/// Must be called on `wasm32` with `simd128` enabled; `p0..p3` each have length `>= dst.len()`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn unshuffle_row_stride1_wasm(
+    planes: [&[u8]; 4],
+    dst: &mut [f32],
+    finite_nodata: Option<f32>,
+    stats: BandF32Stats<'_>,
+) {
+    use core::arch::wasm32::*;
+    let [p0, p1, p2, p3] = planes;
+    let BandF32Stats {
+        any_valid,
+        any_nodata,
+        min_val,
+        max_val,
+    } = stats;
+    let n = dst.len();
+    let mut i = 0usize;
+
+    let mut v_min = f32x4_splat(f32::INFINITY);
+    let mut v_max = f32x4_splat(f32::NEG_INFINITY);
+    let mut v_any_valid = u32x4_splat(0);
+    let mut v_any_nodata = u32x4_splat(0);
+    let v_nan = f32x4_splat(f32::NAN);
+    let has_finite_nd = finite_nodata.is_some();
+    let v_nd = f32x4_splat(finite_nodata.unwrap_or(0.0));
+
+    while i + 16 <= n {
+        // SAFETY: `i + 16 <= n == dst.len()` and `p0..p3` each have `>= n` bytes.
+        unsafe {
+            let b0 = v128_load(p3.as_ptr().add(i) as *const v128);
+            let b1 = v128_load(p2.as_ptr().add(i) as *const v128);
+            let b2 = v128_load(p1.as_ptr().add(i) as *const v128);
+            let b3 = v128_load(p0.as_ptr().add(i) as *const v128);
+            transpose_and_store_16_f32_wasm(
+                [b0, b1, b2, b3],
+                dst.as_mut_ptr().add(i),
+                has_finite_nd,
+                v_nd,
+                v_nan,
+                &mut v_min,
+                &mut v_max,
+                &mut v_any_valid,
+                &mut v_any_nodata,
+            );
+        }
+        i += 16;
+    }
+
+    if v128_any_true(v_any_valid) {
+        *any_valid = true;
+        let mn = f32x4_extract_lane::<0>(v_min)
+            .min(f32x4_extract_lane::<1>(v_min))
+            .min(f32x4_extract_lane::<2>(v_min))
+            .min(f32x4_extract_lane::<3>(v_min));
+        let mx = f32x4_extract_lane::<0>(v_max)
+            .max(f32x4_extract_lane::<1>(v_max))
+            .max(f32x4_extract_lane::<2>(v_max))
+            .max(f32x4_extract_lane::<3>(v_max));
+        if mn < *min_val {
+            *min_val = mn;
+        }
+        if mx > *max_val {
+            *max_val = mx;
+        }
+    }
+    if v128_any_true(v_any_nodata) {
+        *any_nodata = true;
+    }
+
+    while i < n {
+        let raw = f32::from_le_bytes([p3[i], p2[i], p1[i], p0[i]]);
+        let (v, is_nd) = check_val(raw, finite_nodata);
+        dst[i] = v;
+        if is_nd {
+            *any_nodata = true;
+        } else {
+            *any_valid = true;
+            if v < *min_val {
+                *min_val = v;
+            }
+            if v > *max_val {
+                *max_val = v;
+            }
+        }
+        i += 1;
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -748,7 +905,16 @@ pub fn reconstruct_predictor3(
                     prefix_sum_scalar(row, 1);
                 }
             }
-            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            // SAFETY: `simd128` enabled; `prefix_sum_stride1_wasm` bounds all accesses to `row.len()`.
+            unsafe {
+                prefix_sum_stride1_wasm(row);
+            }
+            #[cfg(not(any(
+                target_arch = "aarch64",
+                target_arch = "x86_64",
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )))]
             prefix_sum_scalar(row, 1);
 
             let p0 = &row[0..w];
@@ -808,7 +974,26 @@ pub fn reconstruct_predictor3(
                     }
                 }
             }
-            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            // SAFETY: `simd128` enabled; `p0..p3` and `dst_row` all have length `w`.
+            unsafe {
+                unshuffle_row_stride1_wasm(
+                    [p0, p1, p2, p3],
+                    dst_row,
+                    finite_nodata,
+                    BandF32Stats {
+                        any_valid: &mut any_valid,
+                        any_nodata: &mut any_nodata,
+                        min_val: &mut min_val,
+                        max_val: &mut max_val,
+                    },
+                );
+            }
+            #[cfg(not(any(
+                target_arch = "aarch64",
+                target_arch = "x86_64",
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )))]
             {
                 for x in 0..w {
                     let v_raw = f32::from_le_bytes([p3[x], p2[x], p1[x], p0[x]]);
@@ -864,7 +1049,16 @@ pub fn reconstruct_predictor3(
                     prefix_sum_scalar(row, 3);
                 }
             }
-            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            // SAFETY: `simd128` enabled; `prefix_sum_stride3_wasm` bounds all accesses to `row.len()`.
+            unsafe {
+                prefix_sum_stride3_wasm(row);
+            }
+            #[cfg(not(any(
+                target_arch = "aarch64",
+                target_arch = "x86_64",
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )))]
             prefix_sum_scalar(row, 3);
 
             let p0 = &row[0..samples_per_row];
