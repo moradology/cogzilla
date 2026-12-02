@@ -67,7 +67,7 @@ fn encode_png_direct(
     {
         // Browser/WASM tiles stay local in memory and never cross a network, so emit an RFC 1950 /
         // RFC 1951 stored-block zlib stream directly into `out` without allocating a 32 KiB+
-        // `flate2`/`miniz_oxide` compressor state per tile.
+        // `flate2`/`zlib-rs` compressor state per tile.
         let blocks = filtered.len().div_ceil(65_535).max(1);
         let zlib_len = 2 + blocks * 5 + filtered.len() + 4;
         let mut out = Vec::with_capacity(header_len + 8 + zlib_len + 4 + PNG_IEND.len());
