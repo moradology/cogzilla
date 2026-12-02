@@ -2715,4 +2715,181 @@ mod tests {
             assert_eq!(idx.full_res().predictor.tiff_code(), pred);
         }
     }
+
+    #[test]
+    fn parse_cog_rejects_truncated_header_invalid_magic_and_unsupported_compression() {
+        // Truncated headers -> NeedMoreBytes
+        for truncated in [
+            &[][..],
+            b"II",
+            b"II\x2a\x00",
+            b"II\x2a\x00\x08\x00\x00",
+            b"II\x2b\x00\x08\x00\x00\x00\x10\x00", // truncated BigTIFF (10 < 16 bytes)
+        ] {
+            let err = parse_cog(truncated).unwrap_err();
+            assert!(
+                matches!(err, TiffError::NeedMoreBytes { .. }),
+                "expected NeedMoreBytes for len={}, got {err:?}",
+                truncated.len()
+            );
+        }
+
+        // Invalid byte order, magic, or BigTIFF header fields -> InvalidHeader
+        let bad_headers: &[&[u8]] = &[
+            b"XX\x2a\x00\x08\x00\x00\x00",                                       // bad byte order
+            b"II\x63\x00\x08\x00\x00\x00",                                       // bad LE magic (99)
+            b"MM\x00\x2c\x00\x00\x00\x08",                                       // bad BE magic (44)
+            b"II\x2b\x00\x04\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00",       // BigTIFF offset_size != 8
+            b"II\x2b\x00\x08\x00\x01\x00\x10\x00\x00\x00\x00\x00\x00\x00",       // BigTIFF reserved != 0
+        ];
+        for hdr in bad_headers {
+            let err = parse_cog(hdr).unwrap_err();
+            assert!(
+                matches!(err, TiffError::InvalidHeader),
+                "expected InvalidHeader for {hdr:?}, got {err:?}"
+            );
+        }
+
+        // Unsupported compression codes -> UnsupportedCompression(code)
+        for bad_comp in [6u16, 32771, 999] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"II");
+            buf.extend_from_slice(&42u16.to_le_bytes());
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            let entries: &[(u16, u16, u32, u32)] = &[
+                (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 4),
+                (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 4),
+                (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 8),
+                (TAG_COMPRESSION, TYPE_SHORT, 1, u32::from(bad_comp)),
+                (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
+                (TAG_STRIP_OFFSETS, TYPE_LONG, 1, 200),
+                (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
+                (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 4),
+                (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, 16),
+            ];
+            buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for &(tag, typ, cnt, val) in entries {
+                buf.extend_from_slice(&tag.to_le_bytes());
+                buf.extend_from_slice(&typ.to_le_bytes());
+                buf.extend_from_slice(&cnt.to_le_bytes());
+                buf.extend_from_slice(&val.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            let err = parse_cog(&buf).unwrap_err();
+            assert!(
+                matches!(err, TiffError::UnsupportedCompression(c) if c == bad_comp),
+                "expected UnsupportedCompression({bad_comp}), got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_cog_big_endian_classic_and_bigtiff_decode_blocks() {
+        use cogzilla_raster::{BandIndex, SampleValue};
+
+        // 1. Classic Big-Endian ("MM") 4x2 Uint16 stripped TIFF with GDAL_NODATA = "0"
+        let u16_pixels: [u16; 8] = [100, 0, 300, 400, 500, 600, 700, 0];
+        let mut be_classic = Vec::new();
+        be_classic.extend_from_slice(b"MM");
+        be_classic.extend_from_slice(&42u16.to_be_bytes());
+        be_classic.extend_from_slice(&8u32.to_be_bytes());
+        let num_entries: u16 = 11;
+        let pixel_off = (8 + 2 + usize::from(num_entries) * 12 + 4) as u32;
+        let nodata_inline = u32::from_be_bytes([b'0', 0, 0, 0]);
+        let entries: &[(u16, u16, u32, u32)] = &[
+            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 4),
+            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 2),
+            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 16 << 16),
+            (TAG_COMPRESSION, TYPE_SHORT, 1, 1 << 16),
+            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1 << 16),
+            (TAG_STRIP_OFFSETS, TYPE_LONG, 1, pixel_off),
+            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1 << 16),
+            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 2),
+            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, (u16_pixels.len() * 2) as u32),
+            (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 1 << 16),
+            (TAG_GDAL_NODATA, TYPE_ASCII, 2, nodata_inline),
+        ];
+        be_classic.extend_from_slice(&num_entries.to_be_bytes());
+        for &(tag, typ, cnt, val) in entries {
+            be_classic.extend_from_slice(&tag.to_be_bytes());
+            be_classic.extend_from_slice(&typ.to_be_bytes());
+            be_classic.extend_from_slice(&cnt.to_be_bytes());
+            be_classic.extend_from_slice(&val.to_be_bytes());
+        }
+        be_classic.extend_from_slice(&0u32.to_be_bytes()); // next IFD = 0
+        for px in u16_pixels {
+            be_classic.extend_from_slice(&px.to_be_bytes());
+        }
+
+        let idx = parse_cog(&be_classic).expect("parse BE classic TIFF");
+        assert_eq!(idx.byte_order, ByteOrder::Big);
+        assert!(!idx.is_bigtiff);
+        assert_eq!(idx.typed_nodata(SampleType::Uint16), Some(SampleValue::U16(0)));
+        let blk = idx
+            .block(0, (0, 0), BandIndex::new(1).unwrap())
+            .unwrap()
+            .expect("populated strip");
+        let band = blk.decode_from_slice(&be_classic).unwrap();
+        assert_eq!(band.len(), 8);
+        for (i, &want) in u16_pixels.iter().enumerate() {
+            let s = band.sample(i).unwrap();
+            assert_eq!(s.value, SampleValue::U16(want));
+            assert_eq!(s.valid, want != 0);
+        }
+
+        // 2. Big-Endian ("MM") BigTIFF (magic=43) 4x2 Float32 stripped TIFF with GDAL_NODATA = "-9999"
+        let f32_pixels: [f32; 8] = [1.5, -9999.0, 2.25, -0.5, 42.0, 0.0, -9999.0, 100.75];
+        let mut be_big = Vec::new();
+        be_big.extend_from_slice(b"MM");
+        be_big.extend_from_slice(&43u16.to_be_bytes());
+        be_big.extend_from_slice(&8u16.to_be_bytes()); // offset byte size
+        be_big.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        be_big.extend_from_slice(&16u64.to_be_bytes()); // first IFD offset
+        let big_entries_count: u64 = 11;
+        let big_pixel_off = 16 + 8 + big_entries_count * 20 + 8;
+        let nodata_big = u64::from_be_bytes([b'-', b'9', b'9', b'9', b'9', 0, 0, 0]);
+        let big_entries: &[(u16, u16, u64, u64)] = &[
+            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 4u64 << 32),
+            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 2u64 << 32),
+            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 32u64 << 48),
+            (TAG_COMPRESSION, TYPE_SHORT, 1, 1u64 << 48),
+            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1u64 << 48),
+            (TAG_STRIP_OFFSETS, TYPE_LONG8, 1, big_pixel_off),
+            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1u64 << 48),
+            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 2u64 << 32),
+            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG8, 1, (f32_pixels.len() * 4) as u64),
+            (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 3u64 << 48),
+            (TAG_GDAL_NODATA, TYPE_ASCII, 6, nodata_big),
+        ];
+        be_big.extend_from_slice(&big_entries_count.to_be_bytes());
+        for &(tag, typ, cnt, val) in big_entries {
+            be_big.extend_from_slice(&tag.to_be_bytes());
+            be_big.extend_from_slice(&typ.to_be_bytes());
+            be_big.extend_from_slice(&cnt.to_be_bytes());
+            be_big.extend_from_slice(&val.to_be_bytes());
+        }
+        be_big.extend_from_slice(&0u64.to_be_bytes()); // next IFD = 0
+        for px in f32_pixels {
+            be_big.extend_from_slice(&px.to_be_bytes());
+        }
+
+        let big_idx = parse_cog(&be_big).expect("parse BE BigTIFF");
+        assert_eq!(big_idx.byte_order, ByteOrder::Big);
+        assert!(big_idx.is_bigtiff);
+        assert_eq!(
+            big_idx.typed_nodata(SampleType::Float32),
+            Some(SampleValue::F32(-9999.0))
+        );
+        let big_blk = big_idx
+            .block(0, (0, 0), BandIndex::new(1).unwrap())
+            .unwrap()
+            .expect("populated BigTIFF strip");
+        let big_band = big_blk.decode_from_slice(&be_big).unwrap();
+        assert_eq!(big_band.sample_type(), SampleType::Float32);
+        for (i, &want) in f32_pixels.iter().enumerate() {
+            let s = big_band.sample(i).unwrap();
+            assert_eq!(s.value, SampleValue::F32(want));
+            assert_eq!(s.valid, want != -9999.0);
+        }
+    }
 }

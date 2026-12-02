@@ -4431,4 +4431,116 @@ mod tests {
             assert_eq!(err.kind(), *expected, "unexpected kind for {err:?}");
         }
     }
+
+    #[test]
+    fn packbits_decodes_literals_repeats_noop_and_rejects_truncated_runs() {
+        // Mixed PackBits stream:
+        //   0x02 (literal 3 bytes): 10, 20, 30
+        //   0x80 (-128 = no-op, skipped)
+        //   0xFD (-3 => repeat 1 - (-3) = 4 times): 0xAA
+        //   0x00 (literal 1 byte): 99
+        let stream = [0x02u8, 10, 20, 30, 0x80, 0xFD, 0xAA, 0x00, 99];
+        let mut dst = [0u8; 8];
+        let n = decode_packbits(&stream, &mut dst).unwrap();
+        assert_eq!(n, 8);
+        assert_eq!(dst, [10, 20, 30, 0xAA, 0xAA, 0xAA, 0xAA, 99]);
+
+        // Repeat run longer than remaining dst clamps safely without OOB.
+        let overflow_repeat = [0xF0u8, 0x55]; // repeat 17 times into 4-byte dst
+        let mut small = [0u8; 4];
+        assert_eq!(decode_packbits(&overflow_repeat, &mut small).unwrap(), 4);
+        assert_eq!(small, [0x55; 4]);
+
+        // Truncated literal run (header claims 5 bytes, only 2 present) -> Err(CodecError::Deflate)
+        let trunc_lit = [0x04u8, 1, 2];
+        assert!(matches!(
+            decode_packbits(&trunc_lit, &mut dst),
+            Err(CodecError::Deflate(_))
+        ));
+
+        // Truncated repeat run (missing value byte after -2 header) -> Err(CodecError::Deflate)
+        let trunc_rep = [0xFEu8];
+        assert!(matches!(
+            decode_packbits(&trunc_rep, &mut dst),
+            Err(CodecError::Deflate(_))
+        ));
+    }
+
+    #[test]
+    fn decompress_output_limit_and_corrupt_streams_across_codecs() {
+        let payload = b"cogzilla deterministic codec limit & corruption test payload ".repeat(16);
+
+        #[cfg(feature = "deflate")]
+        {
+            // Gzip exact boundary vs off-by-one OutputLimitExceeded
+            let gz = compress_gzip(&payload).unwrap();
+            assert_eq!(
+                decompress_gzip_limited(&gz, payload.len()).unwrap(),
+                payload
+            );
+            assert!(matches!(
+                decompress_gzip_limited(&gz, payload.len() - 1),
+                Err(CodecError::OutputLimitExceeded { limit }) if limit == payload.len() - 1
+            ));
+            // Truncated gzip & corrupted CRC32 trailer
+            assert!(matches!(
+                decompress_gzip_limited(&gz[..gz.len() / 2], payload.len()),
+                Err(CodecError::Deflate(_))
+            ));
+            let mut corrupt_gz = gz.clone();
+            let crc_idx = corrupt_gz.len() - 6;
+            corrupt_gz[crc_idx] ^= 0xFF;
+            assert!(matches!(
+                decompress_gzip_limited(&corrupt_gz, payload.len()),
+                Err(CodecError::Deflate(_))
+            ));
+
+            // Zlib truncated & corrupted Adler-32 trailer
+            let zl = compress_zlib(&payload).unwrap();
+            assert!(matches!(
+                CompressionCodec::Deflate.decompress(&zl[..zl.len() / 2], payload.len()),
+                Err(CodecError::Deflate(_))
+            ));
+            let mut corrupt_zl = zl.clone();
+            let adler_idx = corrupt_zl.len() - 1;
+            corrupt_zl[adler_idx] ^= 0xFF;
+            assert!(matches!(
+                CompressionCodec::Deflate.decompress(&corrupt_zl, payload.len()),
+                Err(CodecError::Deflate(_))
+            ));
+        }
+
+        #[cfg(feature = "brotli")]
+        {
+            let br = compress_brotli(&payload).unwrap();
+            assert_eq!(brotli_to_vec(&br, payload.len()).unwrap(), payload);
+            assert!(matches!(
+                brotli_to_vec(&br, payload.len() - 1),
+                Err(CodecError::OutputLimitExceeded { limit }) if limit == payload.len() - 1
+            ));
+            assert!(matches!(
+                decompress_brotli_limited(&br, payload.len() - 1),
+                Err(CodecError::OutputLimitExceeded { limit }) if limit == payload.len() - 1
+            ));
+            // Truncated brotli stream
+            assert!(matches!(
+                brotli_to_vec(&br[..br.len() / 2], payload.len()),
+                Err(CodecError::Brotli(_))
+            ));
+        }
+
+        #[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
+        {
+            let zs = compress_zstd(&payload, 3).unwrap();
+            assert!(decompress_zstd_limited(&zs, payload.len() - 1).is_err());
+            assert!(decompress_zstd_limited(&zs[..zs.len() / 2], payload.len()).is_err());
+            let mut corrupt_zs = zs.clone();
+            let last = corrupt_zs.len() - 1;
+            corrupt_zs[last] ^= 0xFF;
+            assert!(decompress_zstd_limited(&corrupt_zs, payload.len()).is_err());
+        }
+
+        // Suppress unused variable warning when compiled with --no-default-features.
+        let _ = &payload;
+    }
 }
