@@ -967,13 +967,19 @@ async fn issue_805_zarr_gpu_cpu_parity_across_routes_expr_dem_jpeg_and_stats() {
     assert!((edge_g[299 * 300 + 299] - (299.0 * 300.0 + 299.0)).abs() < 1e-2);
 
     // G. 0..360 longitude wrapping + scale_factor/add_offset parity.
-    for unscale in ["true", "false"] {
-        let wrap_uri = format!("/zarr/bbox/-10,-20,10,20/64x64.npy?url={wrap_url}&unscale={unscale}&resampling=nearest&return_mask=false");
-        let (wc, wg) = (get_ok_npy_f32(&cpu, &wrap_uri).await, get_ok_npy_f32(&gpu, &wrap_uri).await);
-        assert_eq!(wc, wg, "0..360 unscale={unscale}");
-        assert!(wg.iter().all(|v| v.is_finite()));
-        if unscale == "true" { assert!(wg[0] >= 273.0); } else { assert!(wg[0] >= 0.0); }
-    }
+    let wrap_unscaled_uri = format!("/zarr/bbox/-10,-20,10,20/64x64.npy?url={wrap_url}&unscale=true&resampling=nearest&return_mask=false");
+    let (rc_u, rg_u) = (get(&cpu, &wrap_unscaled_uri).await, get(&gpu, &wrap_unscaled_uri).await);
+    assert_eq!((rc_u.status, rg_u.status), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(rc_u.body, rg_u.body, "0..360 unscale=true");
+    let hdr_end = rg_u.body.iter().position(|&b| b == b'\n').unwrap() + 1;
+    assert!(std::str::from_utf8(&rg_u.body[10..hdr_end]).unwrap().contains("'<f8'"));
+    let wg_u: Vec<f64> = rg_u.body[hdr_end..].chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
+    assert!(wg_u.iter().all(|v| v.is_finite()) && wg_u[0] >= 273.0);
+
+    let wrap_raw_uri = format!("/zarr/bbox/-10,-20,10,20/64x64.npy?url={wrap_url}&unscale=false&resampling=nearest&return_mask=false");
+    let (wc, wg) = (get_ok_npy_f32(&cpu, &wrap_raw_uri).await, get_ok_npy_f32(&gpu, &wrap_raw_uri).await);
+    assert_eq!(wc, wg, "0..360 unscale=false");
+    assert!(wg.iter().all(|v| v.is_finite()) && wg[0] >= 0.0);
 
     // H. Float16 quantized nodata (`?nodata=-9999` masks out Float16 `-10000.0`).
     let f16_uri = format!("/zarr/statistics?url={f16_url}&nodata=-9999");

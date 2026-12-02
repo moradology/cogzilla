@@ -513,7 +513,9 @@ pub async fn query_zarr_point_value<S: ZarrByteStore>(
         src = src.with_nodata_override(Some(nd));
     }
 
-    let val = if z.meta.dtype.needs_f64() {
+    let val = if z.meta.dtype.needs_f64()
+        || (unscale && !z.meta.dtype.is_complex() && z.meta.scale_offset_f64().is_some())
+    {
         let v = src.sample_f64_checked(col, row);
         v.is_finite().then_some(v)
     } else {
@@ -583,7 +585,9 @@ pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
         }
         src
     }
-    if z.dtype.needs_f64() {
+    if z.dtype.needs_f64()
+        || (unscale && !z.dtype.is_complex() && z.meta.scale_offset_f64().is_some())
+    {
         let pixels = if downsample {
             let scale = (max_size as f64) / (ifd_w.max(ifd_h) as f64);
             let ow = ((ifd_w as f64 * scale).round() as u32).clamp(1, 4096);

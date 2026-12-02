@@ -38,7 +38,7 @@ pub fn zarr_exact_int64_dtype(
         || opts.colormap_explicit
         || opts.has_colormap_override
         || opts.has_color_formula
-        || (opts.unscale && meta.scale_offset().is_some())
+        || (opts.unscale && meta.scale_offset_f64().is_some())
     {
         return None;
     }
@@ -127,7 +127,9 @@ pub fn zarr_wide_f64_dtype(
     opts: &ZarrRenderOpts,
     selection: &ZarrBandSelection,
 ) -> Option<SampleType> {
-    if !meta.dtype.needs_f64()
+    let has_cf_unscale =
+        opts.unscale && !meta.dtype.is_complex() && meta.scale_offset_f64().is_some();
+    if (!meta.dtype.needs_f64() && !has_cf_unscale)
         || selection.is_temporal()
         || opts.has_expression
         || opts.has_algorithm
@@ -138,7 +140,7 @@ pub fn zarr_wide_f64_dtype(
     {
         return None;
     }
-    if opts.unscale && meta.scale_offset().is_some() {
+    if has_cf_unscale {
         Some(SampleType::Float64)
     } else {
         Some(meta.dtype)
@@ -215,7 +217,7 @@ pub fn window_blocks_as_band_source<'a>(
         block_refs,
     );
     if let Some((scale, offset)) = wb.scale_offset {
-        src = src.with_scale_offset(scale, offset);
+        src = src.with_scale_offset_f64(scale, offset);
     }
     src
 }

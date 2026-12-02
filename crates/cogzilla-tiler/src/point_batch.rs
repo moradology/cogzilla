@@ -865,7 +865,7 @@ pub async fn sample_zarr_points_bands(
                 && !v.is_nan()
                 && let Some((sc, off)) = scale_offset
             {
-                v = v * (sc as f64) + (off as f64);
+                v = v * sc + off;
             }
             v
         };

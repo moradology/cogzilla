@@ -427,7 +427,10 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
         let refs = wb.block_refs();
         let src = configure_band_source(&wb, &refs, var_meta.dtype, unscale, nodata, selection);
 
-        let band_stat = if var_meta.dtype.needs_f64() && !selection.is_temporal() {
+        let band_stat = if (var_meta.dtype.needs_f64()
+            || (unscale && !var_meta.dtype.is_complex() && var_meta.scale_offset_f64().is_some()))
+            && !selection.is_temporal()
+        {
             let mut pixels = Vec::with_capacity(win_len);
             for r in zone.r0..zone.r0 + zone.win_h {
                 for c in zone.c0..zone.c0 + zone.win_w {

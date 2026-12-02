@@ -479,7 +479,10 @@ pub async fn query_zarr_point_bands_result<Z: ZarrStore>(
             let (re, im) = src.sample_complex_checked(col, row);
             let v = cogzilla_kernel::project_complex(re, im, cm);
             v.is_finite().then_some(f64::from(v))
-        } else if sel_var.meta.dtype.needs_f64() || selection.is_temporal() {
+        } else if sel_var.meta.dtype.needs_f64()
+            || selection.is_temporal()
+            || (unscale && sel_var.meta.scale_offset_f64().is_some())
+        {
             let v = src.sample_f64_checked(col, row);
             (!v.is_nan()).then_some(v)
         } else {
@@ -736,7 +739,11 @@ pub async fn compute_zarr_whole_stats_bands_json<Z: ZarrStore>(
         let refs = wb.block_refs();
         let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
 
-        let is_wide_f64 = sel_var.meta.dtype.needs_f64() && !selection.is_temporal();
+        let is_wide_f64 = (sel_var.meta.dtype.needs_f64()
+            || (unscale
+                && !sel_var.meta.dtype.is_complex()
+                && sel_var.meta.scale_offset_f64().is_some()))
+            && !selection.is_temporal();
         let band_stat = if is_wide_f64 {
             let mut pixels = Vec::with_capacity(n_pix);
             for r in 0..ifd_h as i32 {
