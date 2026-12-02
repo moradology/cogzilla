@@ -1349,6 +1349,59 @@ struct Downsample2xParams {
     planar: bool,
 }
 
+/// Exact 4-sample `u64` mean in `u128`, rounding halves away from zero (matching `f64::round`).
+#[inline]
+fn mean_u64_4(vals: [u64; 4]) -> u64 {
+    let sum: u128 = vals.into_iter().map(u128::from).sum();
+    ((sum + 2) / 4) as u64
+}
+
+/// Exact 4-sample `i64` mean in `i128`, rounding halves away from zero (matching `f64::round`).
+#[inline]
+fn mean_i64_4(vals: [i64; 4]) -> i64 {
+    let sum: i128 = vals.into_iter().map(i128::from).sum();
+    let rounded = if sum >= 0 { (sum + 2) / 4 } else { (sum - 2) / 4 };
+    rounded as i64
+}
+
+/// NaN-skipping 4-sample `f64` mean that avoids intermediate overflow when the mean is finite.
+#[inline]
+fn mean_f64_4(vals: [f64; 4]) -> f64 {
+    let mut valid = [0.0f64; 4];
+    let mut cnt = 0usize;
+    for v in vals {
+        if !v.is_nan() {
+            valid[cnt] = v;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        return f64::NAN;
+    }
+    if cnt == 1 {
+        return valid[0];
+    }
+    let slice = &valid[..cnt];
+    // Fast path: direct sum when it stays finite (preserves subnormals and avoids extra scaling).
+    let mut sum = 0.0f64;
+    for &v in slice {
+        sum += v;
+    }
+    if sum.is_finite() {
+        return sum / (cnt as f64);
+    }
+    // Preserve any constant value (including large finite values like 1e308 or f64::MAX) exactly.
+    if slice.iter().all(|&v| v == slice[0]) {
+        return slice[0];
+    }
+    // Overflow-safe scaled fallback: 0.25 is an exact power-of-two shift and 4 * (f64::MAX * 0.25) == f64::MAX.
+    let mut scaled_sum = 0.0f64;
+    for &v in slice {
+        scaled_sum += v * 0.25;
+    }
+    scaled_sum / ((cnt as f64) * 0.25)
+}
+
 /// 2x box downsample of a raw pixel buffer (`src_w × src_h` -> `dst_w × dst_h`).
 fn downsample_2x_raw(src: &[u8], p: Downsample2xParams) -> Vec<u8> {
     let Downsample2xParams {
@@ -1412,22 +1465,47 @@ fn downsample_2x_raw(src: &[u8], p: Downsample2xParams) -> Vec<u8> {
                         (y * src_w + x) * bands + b
                     }
                 };
-                let mut sum = 0.0f64;
-                let mut cnt = 0usize;
-                for &(sx, sy) in &[(sx0, sy0), (sx1, sy0), (sx0, sy1), (sx1, sy1)] {
-                    let v = read_f64(idx_at(sx, sy));
-                    if !v.is_nan() {
-                        sum += v;
-                        cnt += 1;
-                    }
-                }
-                let out_val = if cnt > 0 { sum / (cnt as f64) } else { f64::NAN };
                 let dst_idx = if planar {
                     b * dst_plane_px + dy * dst_w + dx
                 } else {
                     (dy * dst_w + dx) * bands + b
                 };
-                write_f64(&mut dst, dst_idx, out_val);
+                let idxs = [
+                    idx_at(sx0, sy0),
+                    idx_at(sx1, sy0),
+                    idx_at(sx0, sy1),
+                    idx_at(sx1, sy1),
+                ];
+                match sample {
+                    GeoTiffSample::U64 => {
+                        let vals = idxs.map(|i| u64::from_le_bytes(src_c8[i]));
+                        let off = dst_idx * 8;
+                        dst[off..off + 8].copy_from_slice(&mean_u64_4(vals).to_le_bytes());
+                    }
+                    GeoTiffSample::I64 => {
+                        let vals = idxs.map(|i| i64::from_le_bytes(src_c8[i]));
+                        let off = dst_idx * 8;
+                        dst[off..off + 8].copy_from_slice(&mean_i64_4(vals).to_le_bytes());
+                    }
+                    GeoTiffSample::F64 => {
+                        let vals = idxs.map(|i| f64::from_le_bytes(src_c8[i]));
+                        let off = dst_idx * 8;
+                        dst[off..off + 8].copy_from_slice(&mean_f64_4(vals).to_le_bytes());
+                    }
+                    _ => {
+                        let mut sum = 0.0f64;
+                        let mut cnt = 0usize;
+                        for i in idxs {
+                            let v = read_f64(i);
+                            if !v.is_nan() {
+                                sum += v;
+                                cnt += 1;
+                            }
+                        }
+                        let out_val = if cnt > 0 { sum / (cnt as f64) } else { f64::NAN };
+                        write_f64(&mut dst, dst_idx, out_val);
+                    }
+                }
             }
         }
     }
@@ -4259,5 +4337,286 @@ mod cog_compressed_tests {
         assert!(!ifd_tiled_default.is_stripped);
         assert_eq!(ifd_tiled_default.tile_width, 256);
         assert_eq!(ifd_tiled_default.tile_height, 256);
+    }
+
+    /// Read raw 8-byte little-endian samples from every pixel of an uncompressed tiled IFD.
+    fn read_uncompressed_ifd_8byte_pixels(file: &[u8], ifd: &crate::IfdMeta) -> Vec<[u8; 8]> {
+        assert!(!ifd.is_stripped);
+        assert_eq!(ifd.samples_per_pixel, 1);
+        let w = ifd.width as usize;
+        let h = ifd.height as usize;
+        let tw = ifd.tile_width as usize;
+        let th = ifd.tile_height as usize;
+        let mut out = vec![[0u8; 8]; w * h];
+        for ty in 0..ifd.tiles_down {
+            for tx in 0..ifd.tiles_across {
+                let (off, cnt) = ifd.tile_byte_range(tx, ty, 0).expect("tile byte range");
+                let tile = &file[off as usize..off as usize + cnt as usize];
+                let (chunks, rem) = tile.as_chunks::<8>();
+                assert!(rem.is_empty());
+                assert_eq!(chunks.len(), tw * th);
+                let x0 = (tx as usize) * tw;
+                let y0 = (ty as usize) * th;
+                let vw = w.saturating_sub(x0).min(tw);
+                let vh = h.saturating_sub(y0).min(th);
+                for ry in 0..vh {
+                    for rx in 0..vw {
+                        out[(y0 + ry) * w + (x0 + rx)] = chunks[ry * tw + rx];
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn overviews_preserve_constant_u64_i64_and_large_f64_across_all_ifds() {
+        let affine = [1.0, 0.0, 0.0, 0.0, -1.0, 64.0];
+        let opts = GeoTiffWriteOptions {
+            compression: Compression::None,
+            predictor: None,
+            tile_size: Some(16),
+            overviews: true,
+            zstd_level: 3,
+            bigtiff: BigTiffMode::Auto,
+        };
+        let make_spec = |sample: GeoTiffSample| GeoTiffSpec {
+            width: 64,
+            height: 64,
+            bands: 1,
+            sample,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            nodata: None,
+            bbox: [0.0, 0.0, 64.0, 64.0],
+            epsg: 3857,
+        };
+
+        // Constant uint64: 2^53 + 1 and u64::MAX must remain exact in 64x64, 32x32, and 16x16 IFDs.
+        for expected in [9_007_199_254_740_993u64, u64::MAX] {
+            let file = try_write_geotiff_affine_with_options(
+                &make_spec(GeoTiffSample::U64),
+                affine,
+                opts,
+                |buf| {
+                    for _ in 0..64 * 64 {
+                        buf.put_u64_le(expected);
+                    }
+                },
+            )
+            .expect("write constant u64 geotiff with overviews");
+            let index = parse_cog(&file).expect("parse u64 geotiff");
+            assert_eq!(index.ifds.len(), 3);
+            assert_eq!((index.ifds[0].width, index.ifds[0].height), (64, 64));
+            assert_eq!((index.ifds[1].width, index.ifds[1].height), (32, 32));
+            assert_eq!((index.ifds[2].width, index.ifds[2].height), (16, 16));
+            for (level, ifd) in index.ifds.iter().enumerate() {
+                let pixels = read_uncompressed_ifd_8byte_pixels(&file, ifd);
+                assert!(
+                    pixels.iter().all(|&b| u64::from_le_bytes(b) == expected),
+                    "u64 constant {expected} drifted in IFD level {level}"
+                );
+            }
+        }
+
+        // Constant int64: -(2^53 + 1) and i64::MIN must remain exact in 64x64, 32x32, and 16x16 IFDs.
+        for expected in [-9_007_199_254_740_993i64, i64::MIN] {
+            let file = try_write_geotiff_affine_with_options(
+                &make_spec(GeoTiffSample::I64),
+                affine,
+                opts,
+                |buf| {
+                    for _ in 0..64 * 64 {
+                        buf.put_i64_le(expected);
+                    }
+                },
+            )
+            .expect("write constant i64 geotiff with overviews");
+            let index = parse_cog(&file).expect("parse i64 geotiff");
+            assert_eq!(index.ifds.len(), 3);
+            assert_eq!((index.ifds[1].width, index.ifds[1].height), (32, 32));
+            assert_eq!((index.ifds[2].width, index.ifds[2].height), (16, 16));
+            for (level, ifd) in index.ifds.iter().enumerate() {
+                let pixels = read_uncompressed_ifd_8byte_pixels(&file, ifd);
+                assert!(
+                    pixels.iter().all(|&b| i64::from_le_bytes(b) == expected),
+                    "i64 constant {expected} drifted in IFD level {level}"
+                );
+            }
+        }
+
+        // Constant float64: 1e308, -1e308, and f64::MAX must remain finite and exact in all IFDs.
+        for expected in [1e308_f64, -1e308_f64, f64::MAX] {
+            let file = try_write_geotiff_affine_with_options(
+                &make_spec(GeoTiffSample::F64),
+                affine,
+                opts,
+                |buf| {
+                    for _ in 0..64 * 64 {
+                        buf.put_f64_le(expected);
+                    }
+                },
+            )
+            .expect("write constant f64 geotiff with overviews");
+            let index = parse_cog(&file).expect("parse f64 geotiff");
+            assert_eq!(index.ifds.len(), 3);
+            assert_eq!((index.ifds[1].width, index.ifds[1].height), (32, 32));
+            assert_eq!((index.ifds[2].width, index.ifds[2].height), (16, 16));
+            for (level, ifd) in index.ifds.iter().enumerate() {
+                let pixels = read_uncompressed_ifd_8byte_pixels(&file, ifd);
+                assert!(
+                    pixels.iter().all(|&b| {
+                        let v = f64::from_le_bytes(b);
+                        v.is_finite() && v == expected
+                    }),
+                    "f64 constant {expected} overflowed or drifted in IFD level {level}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overviews_mixed_values_u64_i64_and_f64_with_nodata() {
+        let affine = [1.0, 0.0, 0.0, 0.0, -1.0, 64.0];
+        let opts = GeoTiffWriteOptions {
+            compression: Compression::None,
+            predictor: None,
+            tile_size: Some(16),
+            overviews: true,
+            zstd_level: 3,
+            bigtiff: BigTiffMode::Auto,
+        };
+        let make_spec = |sample: GeoTiffSample, nodata: Option<&'static str>| GeoTiffSpec {
+            width: 64,
+            height: 64,
+            bands: 1,
+            sample,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            nodata,
+            bbox: [0.0, 0.0, 64.0, 64.0],
+            epsg: 3857,
+        };
+
+        // Mixed uint64: 2x2 blocks of [2^53+1, 2^53+1, 2^53+2, 2^53+2] -> exact mean 2^53+1.5 -> rounds half away from zero to 2^53+2.
+        let base_u = 9_007_199_254_740_993u64;
+        let file_u64 = try_write_geotiff_affine_with_options(
+            &make_spec(GeoTiffSample::U64, None),
+            affine,
+            opts,
+            |buf| {
+                for y in 0..64 {
+                    for _x in 0..64 {
+                        let v = if y % 2 == 0 { base_u } else { base_u + 1 };
+                        buf.put_u64_le(v);
+                    }
+                }
+            },
+        )
+        .expect("write mixed u64 geotiff");
+        let idx_u64 = parse_cog(&file_u64).expect("parse mixed u64");
+        assert_eq!(idx_u64.ifds.len(), 3);
+        for level in [1usize, 2] {
+            let pixels = read_uncompressed_ifd_8byte_pixels(&file_u64, &idx_u64.ifds[level]);
+            assert!(pixels.iter().all(|&b| u64::from_le_bytes(b) == base_u + 1));
+        }
+
+        // Mixed int64: 2x2 blocks of [-(2^53+1), -(2^53+1), -(2^53+2), -(2^53+2)] -> -((2^53)+1.5) -> rounds half away from zero to -(2^53+2).
+        let base_i = -9_007_199_254_740_993i64;
+        let file_i64 = try_write_geotiff_affine_with_options(
+            &make_spec(GeoTiffSample::I64, None),
+            affine,
+            opts,
+            |buf| {
+                for y in 0..64 {
+                    for _x in 0..64 {
+                        let v = if y % 2 == 0 { base_i } else { base_i - 1 };
+                        buf.put_i64_le(v);
+                    }
+                }
+            },
+        )
+        .expect("write mixed i64 geotiff");
+        let idx_i64 = parse_cog(&file_i64).expect("parse mixed i64");
+        assert_eq!(idx_i64.ifds.len(), 3);
+        for level in [1usize, 2] {
+            let pixels = read_uncompressed_ifd_8byte_pixels(&file_i64, &idx_i64.ifds[level]);
+            assert!(pixels.iter().all(|&b| i64::from_le_bytes(b) == base_i - 1));
+        }
+
+        // Mixed float64 with count=3 (one NaN nodata per 2x2 block):
+        // top-half 2x2 blocks: [1e308, 1e308, 1e308, NaN] -> exact 1e308 in 32x32 and 16x16.
+        // bottom-half 2x2 blocks: [1e308, 1e308, 0.0, NaN] -> finite 2/3 * 1e308 in 32x32 and 16x16.
+        let file_f64 = try_write_geotiff_affine_with_options(
+            &make_spec(GeoTiffSample::F64, Some("nan")),
+            affine,
+            opts,
+            |buf| {
+                for y in 0..64 {
+                    for x in 0..64 {
+                        let v = match (y % 2, x % 2) {
+                            (1, 1) => f64::NAN,
+                            (1, 0) if y >= 32 => 0.0,
+                            _ => 1e308_f64,
+                        };
+                        buf.put_f64_le(v);
+                    }
+                }
+            },
+        )
+        .expect("write mixed f64 geotiff with nodata");
+        let idx_f64 = parse_cog(&file_f64).expect("parse mixed f64");
+        assert_eq!(idx_f64.ifds.len(), 3);
+        let expected_two_thirds = (2.0 * (1e308_f64 * 0.25)) / 0.75;
+        for level in [1usize, 2] {
+            let ifd = &idx_f64.ifds[level];
+            let w = ifd.width as usize;
+            let h = ifd.height as usize;
+            let pixels = read_uncompressed_ifd_8byte_pixels(&file_f64, ifd);
+            for y in 0..h {
+                for x in 0..w {
+                    let got = f64::from_le_bytes(pixels[y * w + x]);
+                    assert!(got.is_finite(), "expected finite pixel at level {level} ({x},{y}), got {got}");
+                    if y < h / 2 {
+                        assert_eq!(got, 1e308_f64);
+                    } else {
+                        assert_eq!(got, expected_two_thirds);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mean_helpers_edge_cases() {
+        // u64 rounding half away from zero and u64::MAX without overflow
+        assert_eq!(mean_u64_4([u64::MAX; 4]), u64::MAX);
+        assert_eq!(mean_u64_4([u64::MAX, u64::MAX, u64::MAX - 1, u64::MAX - 1]), u64::MAX);
+        assert_eq!(mean_u64_4([u64::MAX, u64::MAX - 1, u64::MAX - 1, u64::MAX - 1]), u64::MAX - 1);
+
+        // i64 rounding half away from zero (positive and negative) and extremes without overflow
+        assert_eq!(mean_i64_4([i64::MIN; 4]), i64::MIN);
+        assert_eq!(mean_i64_4([i64::MAX; 4]), i64::MAX);
+        assert_eq!(mean_i64_4([0, 0, 1, 1]), 1);
+        assert_eq!(mean_i64_4([0, 0, -1, -1]), -1);
+        assert_eq!(mean_i64_4([0, 0, 0, -1]), 0);
+        assert_eq!(mean_i64_4([i64::MIN, i64::MIN, i64::MAX, i64::MAX]), -1);
+
+        // f64 across count 0..=4, extremes, cancellation, and subnormals
+        assert!(mean_f64_4([f64::NAN; 4]).is_nan());
+        for v in [1e308_f64, -1e308_f64, f64::MAX, -f64::MAX, 1.7e308_f64] {
+            assert_eq!(mean_f64_4([v, f64::NAN, f64::NAN, f64::NAN]), v);
+            assert_eq!(mean_f64_4([v, v, f64::NAN, f64::NAN]), v);
+            assert_eq!(mean_f64_4([v, v, v, f64::NAN]), v);
+            assert_eq!(mean_f64_4([v, v, v, v]), v);
+        }
+        assert_eq!(mean_f64_4([1e308, 1e308, -1e308, -1e308]), 0.0);
+        assert_eq!(mean_f64_4([f64::MIN_POSITIVE; 4]), f64::MIN_POSITIVE);
+        assert_eq!(mean_f64_4([f64::INFINITY, 1.0, 1.0, 1.0]), f64::INFINITY);
+        assert!(mean_f64_4([f64::INFINITY, f64::NEG_INFINITY, 1.0, 1.0]).is_nan());
     }
 }
