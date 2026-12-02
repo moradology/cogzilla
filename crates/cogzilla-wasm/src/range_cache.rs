@@ -142,8 +142,8 @@ impl CompressedRangeCache {
             return None;
         }
         let end = offset.checked_add(len)?;
-        let spans = self.by_uri.get(uri)?;
-        let found = spans.iter().find(|s| {
+        let spans = self.by_uri.get_mut(uri)?;
+        let found = spans.iter_mut().find(|s| {
             s.start <= offset && end <= s.end && s.matches_validator(validator)
         })?;
 
@@ -158,11 +158,15 @@ impl CompressedRangeCache {
             last_modified: found.last_modified.clone(),
             total_size: found.total_size,
         };
-        let hit_id = found.id;
+        // Advance `found.id` so earlier queue markers for this span become stale and are
+        // skipped by `evict_to_fit`, giving true LRU ordering.
+        let hit_id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        found.id = hit_id;
         let hit_uri = found.uri.clone();
         self.hits += 1;
-        // Refresh LRU position lazily by pushing a newer marker (stale markers are skipped on evict)
         self.lru.push_back((hit_id, hit_uri));
+        self.maybe_compact_lru();
         Some(resp)
     }
 
@@ -241,6 +245,24 @@ impl CompressedRangeCache {
             }
         }
     }
+
+    /// Prune stale queue markers when repeated `get()` hits cause `self.lru` to outgrow the live
+    /// span set, keeping queue memory O(live spans).
+    fn maybe_compact_lru(&mut self) {
+        if self.lru.len() <= 256 {
+            return;
+        }
+        let live: usize = self.by_uri.values().map(Vec::len).sum();
+        if self.lru.len() <= live.saturating_mul(4).max(256) {
+            return;
+        }
+        let by_uri = &self.by_uri;
+        self.lru.retain(|(id, uri)| {
+            by_uri
+                .get(uri)
+                .is_some_and(|spans| spans.iter().any(|s| s.id == *id))
+        });
+    }
 }
 
 #[cfg(test)]
@@ -254,6 +276,30 @@ mod tests {
             last_modified: None,
             total_size: Some(10_000),
         }
+    }
+
+    fn mk_resp_full(
+        data: &[u8],
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+        total_size: Option<u64>,
+    ) -> RangeResponse {
+        RangeResponse {
+            bytes: Bytes::copy_from_slice(data),
+            etag: etag.map(str::to_string),
+            last_modified: last_modified.map(str::to_string),
+            total_size,
+        }
+    }
+
+    #[test]
+    fn default_cache_starts_empty_with_16mib_budget() {
+        let cache = CompressedRangeCache::default();
+        assert_eq!(cache.max_bytes(), DEFAULT_COMPRESSED_RANGE_CACHE_BYTES);
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(cache.hits(), 0);
+        assert_eq!(cache.evictions(), 0);
+        assert_eq!(cache.invalidations(), 0);
     }
 
     #[test]
@@ -274,7 +320,68 @@ mod tests {
             )
             .expect("subrange hit");
         assert_eq!(&sub.bytes[..], &span[20..30]);
+        assert_eq!(sub.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(sub.total_size, Some(10_000));
         assert_eq!(cache.hits(), 1);
+    }
+
+    #[test]
+    fn exact_prefix_suffix_and_out_of_bounds_subrange_semantics() {
+        let mut cache = CompressedRangeCache::new(1024);
+        let data: Vec<u8> = (10..60u8).collect(); // len 50 at [100, 150)
+        cache.insert("u", 100, &mk_resp(&data, None));
+
+        // Exact full range
+        let full = cache.get("u", 100, 50, None).unwrap();
+        assert_eq!(&full.bytes[..], &data[..]);
+
+        // Prefix, suffix, single-byte interior
+        assert_eq!(&cache.get("u", 100, 1, None).unwrap().bytes[..], &[10]);
+        assert_eq!(&cache.get("u", 149, 1, None).unwrap().bytes[..], &[59]);
+        assert_eq!(&cache.get("u", 125, 5, None).unwrap().bytes[..], &data[25..30]);
+        assert_eq!(cache.hits(), 4);
+
+        // Misses: 1 byte before start, 1 byte past end, unknown URI, zero len, overflow
+        assert!(cache.get("u", 99, 10, None).is_none());
+        assert!(cache.get("u", 145, 6, None).is_none());
+        assert!(cache.get("u", 100, 51, None).is_none());
+        assert!(cache.get("other", 100, 10, None).is_none());
+        assert!(cache.get("u", 100, 0, None).is_none());
+        assert!(cache.get("u", u64::MAX, 1, None).is_none());
+        assert_eq!(cache.hits(), 4);
+    }
+
+    #[test]
+    fn zero_capacity_empty_oversized_and_overflow_inserts_are_noops() {
+        let mut zero = CompressedRangeCache::new(0);
+        zero.insert("u", 0, &mk_resp(&[1, 2, 3, 4], None));
+        assert_eq!(zero.used_bytes(), 0);
+        assert!(zero.get("u", 0, 4, None).is_none());
+
+        let mut cache = CompressedRangeCache::new(16);
+        cache.insert("u", 0, &mk_resp(&[7; 8], None));
+        assert_eq!(cache.used_bytes(), 8);
+
+        // Empty insert ignored
+        cache.insert("u", 8, &mk_resp(&[], None));
+        assert_eq!(cache.used_bytes(), 8);
+
+        // Oversized insert (> max_bytes) rejected without evicting existing entry
+        cache.insert("u", 100, &mk_resp(&[9; 17], None));
+        assert_eq!(cache.used_bytes(), 8);
+        assert_eq!(cache.evictions(), 0);
+        assert!(cache.get("u", 0, 8, None).is_some());
+
+        // Start + len overflow ignored
+        cache.insert("u", u64::MAX - 2, &mk_resp(&[5; 4], None));
+        assert_eq!(cache.used_bytes(), 8);
+
+        // Exact max_bytes insert succeeds and evicts prior entry
+        cache.insert("u", 200, &mk_resp(&[3; 16], None));
+        assert_eq!(cache.used_bytes(), 16);
+        assert_eq!(cache.evictions(), 1);
+        assert!(cache.get("u", 0, 8, None).is_none());
+        assert_eq!(&cache.get("u", 200, 16, None).unwrap().bytes[..], &[3; 16]);
     }
 
     #[test]
@@ -297,6 +404,63 @@ mod tests {
     }
 
     #[test]
+    fn last_modified_and_validator_matching_semantics() {
+        let mut cache = CompressedRangeCache::new(1024);
+        cache.insert(
+            "u",
+            0,
+            &mk_resp_full(&[1, 2, 3, 4], Some("\"e1\""), Some("Mon, 01 Jan 2026 00:00:00 GMT"), Some(500)),
+        );
+        cache.insert(
+            "u",
+            10,
+            &mk_resp_full(&[5, 6, 7, 8], Some("\"e1\""), Some("Mon, 01 Jan 2026 00:00:00 GMT"), Some(500)),
+        );
+
+        // Both etag and last_modified match
+        let both_ok = RemoteValidator {
+            etag: Some("\"e1\"".into()),
+            last_modified: Some("Mon, 01 Jan 2026 00:00:00 GMT".into()),
+        };
+        let hit = cache.get("u", 0, 4, Some(&both_ok)).unwrap();
+        assert_eq!(hit.last_modified.as_deref(), Some("Mon, 01 Jan 2026 00:00:00 GMT"));
+
+        // Mismatched etag or mismatched last_modified misses
+        let bad_etag = RemoteValidator {
+            etag: Some("\"e2\"".into()),
+            last_modified: Some("Mon, 01 Jan 2026 00:00:00 GMT".into()),
+        };
+        assert!(cache.get("u", 0, 4, Some(&bad_etag)).is_none());
+
+        let bad_lm = RemoteValidator {
+            etag: Some("\"e1\"".into()),
+            last_modified: Some("Tue, 02 Jan 2026 00:00:00 GMT".into()),
+        };
+        assert!(cache.get("u", 0, 4, Some(&bad_lm)).is_none());
+
+        // Changing last_modified on insert invalidates both prior spans for "u"
+        cache.insert(
+            "u",
+            20,
+            &mk_resp_full(&[9, 9, 9, 9], Some("\"e1\""), Some("Tue, 02 Jan 2026 00:00:00 GMT"), Some(500)),
+        );
+        assert_eq!(cache.invalidations(), 2);
+        assert_eq!(cache.used_bytes(), 4);
+        assert!(cache.get("u", 0, 4, None).is_none());
+        assert!(cache.get("u", 10, 4, None).is_none());
+        assert!(cache.get("u", 20, 4, None).is_some());
+
+        // Cached span without etag does not match request requiring an etag
+        cache.insert("no_val", 0, &mk_resp(&[1, 2], None));
+        let want_etag = RemoteValidator {
+            etag: Some("\"e1\"".into()),
+            last_modified: None,
+        };
+        assert!(cache.get("no_val", 0, 2, Some(&want_etag)).is_none());
+        assert!(cache.get("no_val", 0, 2, None).is_some());
+    }
+
+    #[test]
     fn lru_eviction_bounds_memory_usage() {
         let mut cache = CompressedRangeCache::new(100);
         cache.insert("u", 0, &mk_resp(&[1u8; 40], None));
@@ -308,5 +472,106 @@ mod tests {
         assert!(cache.get("u", 0, 40, None).is_none());
         assert!(cache.get("u", 40, 40, None).is_some());
         assert!(cache.get("u", 80, 40, None).is_some());
+    }
+
+    #[test]
+    fn lru_eviction_respects_recency_and_multi_entry_eviction() {
+        let mut cache = CompressedRangeCache::new(100);
+        cache.insert("a", 0, &mk_resp(&[1u8; 30], None));
+        cache.insert("b", 0, &mk_resp(&[2u8; 30], None));
+        cache.insert("c", 0, &mk_resp(&[3u8; 30], None));
+        assert_eq!(cache.used_bytes(), 90);
+
+        // Touch "a" so order from LRU -> MRU becomes: b, c, a.
+        assert!(cache.get("a", 0, 30, None).is_some());
+
+        // Inserting 30 bytes requires evicting 1 entry; true LRU must evict "b" (not "a").
+        cache.insert("d", 0, &mk_resp(&[4u8; 30], None));
+        assert_eq!(cache.used_bytes(), 90);
+        assert_eq!(cache.evictions(), 1);
+        assert!(cache.get("b", 0, 30, None).is_none());
+        assert!(cache.get("c", 0, 30, None).is_some());
+        assert!(cache.get("a", 0, 30, None).is_some());
+        assert!(cache.get("d", 0, 30, None).is_some());
+
+        // Order from LRU -> MRU is now: c, a, d. Inserting 70 bytes must evict "c" and "a",
+        // leaving only "d" (30 B) + "e" (70 B) = 100 B.
+        cache.insert("e", 0, &mk_resp(&[5u8; 70], None));
+        assert_eq!(cache.used_bytes(), 100);
+        assert_eq!(cache.evictions(), 3);
+        assert!(cache.get("c", 0, 30, None).is_none());
+        assert!(cache.get("a", 0, 30, None).is_none());
+        assert!(cache.get("d", 0, 30, None).is_some());
+        assert!(cache.get("e", 0, 70, None).is_some());
+
+        // Repeated hot reads must compact stale markers so the LRU queue stays bounded.
+        for _ in 0..500 {
+            assert!(cache.get("e", 0, 70, None).is_some());
+        }
+        assert!(cache.lru.len() <= 256, "stale LRU markers were not compacted: {}", cache.lru.len());
+    }
+
+    #[test]
+    fn duplicate_span_insert_is_ignored_without_double_counting_bytes() {
+        let mut cache = CompressedRangeCache::new(100);
+        cache.insert("u", 10, &mk_resp(&[1, 2, 3, 4], None));
+        assert_eq!(cache.used_bytes(), 4);
+
+        // Same (uri, start, end) is deduplicated; original bytes remain
+        cache.insert("u", 10, &mk_resp(&[9, 9, 9, 9], None));
+        assert_eq!(cache.used_bytes(), 4);
+        assert_eq!(&cache.get("u", 10, 4, None).unwrap().bytes[..], &[1, 2, 3, 4]);
+
+        // Different span on the same URI is stored alongside
+        cache.insert("u", 10, &mk_resp(&[5, 6, 7, 8, 9, 10], None));
+        assert_eq!(cache.used_bytes(), 10);
+        assert_eq!(&cache.get("u", 10, 6, None).unwrap().bytes[..], &[5, 6, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn set_max_bytes_clear_and_invalidate_uri_maintain_accounting() {
+        let mut cache = CompressedRangeCache::new(120);
+        cache.insert("u1", 0, &mk_resp(&[1; 40], Some("\"v1\"")));
+        cache.insert("u1", 40, &mk_resp(&[2; 40], Some("\"v1\"")));
+        cache.insert("u2", 0, &mk_resp(&[3; 40], Some("\"v2\"")));
+        assert_eq!(cache.used_bytes(), 120);
+
+        // Shrink budget to 80 -> evicts 1 span (40 bytes)
+        cache.set_max_bytes(80);
+        assert_eq!(cache.max_bytes(), 80);
+        assert_eq!(cache.used_bytes(), 80);
+        assert_eq!(cache.evictions(), 1);
+
+        // Explicit invalidate_uri on u1
+        cache.invalidate_uri("u1");
+        assert_eq!(cache.used_bytes(), 40);
+        assert_eq!(cache.invalidations(), 1);
+        assert!(cache.get("u1", 40, 40, None).is_none());
+        assert!(cache.get("u2", 0, 40, None).is_some());
+
+        // Invalidating unknown URI is a no-op
+        cache.invalidate_uri("nonexistent");
+        assert_eq!(cache.invalidations(), 1);
+        assert_eq!(cache.used_bytes(), 40);
+
+        // Grow budget retains existing spans
+        cache.set_max_bytes(200);
+        assert_eq!(cache.max_bytes(), 200);
+        assert_eq!(cache.used_bytes(), 40);
+        assert!(cache.get("u2", 0, 40, None).is_some());
+
+        // set_max_bytes(0) clears everything
+        cache.set_max_bytes(0);
+        assert_eq!(cache.max_bytes(), 0);
+        assert_eq!(cache.used_bytes(), 0);
+        assert!(cache.get("u2", 0, 40, None).is_none());
+
+        // Re-enable and verify clear()
+        cache.set_max_bytes(100);
+        cache.insert("u3", 0, &mk_resp(&[7; 20], None));
+        assert_eq!(cache.used_bytes(), 20);
+        cache.clear();
+        assert_eq!(cache.used_bytes(), 0);
+        assert!(cache.get("u3", 0, 20, None).is_none());
     }
 }
