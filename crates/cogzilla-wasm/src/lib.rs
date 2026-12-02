@@ -462,6 +462,63 @@ mod browser_bindings {
         .await
     }
 
+    /// Render a 256×256 raw little-endian `f32` tile plane (`262,144` bytes per band) for WebGL2
+    /// `R32F` textures or instant client-side re-styling via [`colorize_f32_tile_rgba`].
+    #[wasm_bindgen]
+    pub async fn render_tile_f32_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let eng = engine();
+        run_cancelable(request_id, async move {
+            eng.render_tile_f32_with_handle(&url, z, x, y, handle).await
+        })
+        .await
+    }
+
+    /// Re-style a cached single-band `f32` tile plane into uncompressed RGBA8 (`plane.len() * 4`
+    /// bytes) without re-resampling or re-decoding the COG.
+    #[wasm_bindgen]
+    pub fn colorize_f32_tile_rgba(
+        plane: &[f32],
+        rescale_min: f32,
+        rescale_max: f32,
+        colormap_name: String,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let cmap = (!colormap_name.trim().is_empty()).then_some(colormap_name.as_str());
+        let rgba = WasmEngine::colorize_f32_plane_rgba(plane, rescale_min, rescale_max, cmap)
+            .map_err(to_js_error)?;
+        Ok(js_sys::Uint8Array::from(rgba.as_slice()))
+    }
+
+    /// Re-style a cached single-band `f32` tile plane into a compact 8-bit indexed/grayscale PNG
+    /// without re-resampling.
+    #[wasm_bindgen]
+    pub fn colorize_f32_tile_png(
+        plane: &[f32],
+        width: u32,
+        height: u32,
+        rescale_min: f32,
+        rescale_max: f32,
+        colormap_name: String,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let cmap = (!colormap_name.trim().is_empty()).then_some(colormap_name.as_str());
+        let png = WasmEngine::colorize_f32_plane_png(
+            plane,
+            width,
+            height,
+            rescale_min,
+            rescale_max,
+            cmap,
+        )
+        .map_err(to_js_error)?;
+        Ok(js_sys::Uint8Array::from(png.as_ref()))
+    }
+
     /// Pre-parse and validate `ZarrRenderOptions` JSON once per layer, returning an integer handle
     /// for use with [`render_zarr_tile_with_handle`].
     #[wasm_bindgen]
@@ -616,8 +673,9 @@ mod browser_bindings {
 #[cfg(target_arch = "wasm32")]
 pub use browser_bindings::{
     WasmCacheStatsJs, block_cache_bytes, cache_stats, cancel_render, clear_caches,
-    compile_render_options, compile_zarr_options, drop_render_options, drop_zarr_options, open_cog,
-    open_zarr, register_local_cog, register_local_file, render_tile, render_tile_rgba,
+    colorize_f32_tile_png, colorize_f32_tile_rgba, compile_render_options, compile_zarr_options,
+    drop_render_options, drop_zarr_options, open_cog, open_zarr, register_local_cog,
+    register_local_file, render_tile, render_tile_f32_with_handle_cancelable, render_tile_rgba,
     render_tile_rgba_with_handle, render_tile_rgba_with_handle_cancelable,
     render_tile_with_handle, render_tile_with_handle_cancelable, render_zarr_tile,
     render_zarr_tile_rgba, render_zarr_tile_rgba_with_handle,

@@ -725,6 +725,51 @@ impl WasmEngine {
             .await
     }
 
+    /// Render a 256×256 raw little-endian `f32` tile plane (`262,144` bytes per band, CHW order)
+    /// for WebGL2 `R32F` shader upload or instant client-side re-styling via
+    /// [`Self::colorize_f32_plane_rgba`] / [`Self::colorize_f32_plane_png`].
+    pub async fn render_tile_f32(
+        &self,
+        url: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        opts: &RenderOptions,
+    ) -> Result<Bytes, WasmError> {
+        self.render_tile_with_format(url, z, x, y, opts, OutputFormat::RawF32)
+            .await
+    }
+
+    /// Colorize a cached single-band `f32` tile plane (`NaN` = transparent) into uncompressed RGBA8
+    /// (`plane.len() * 4` bytes) without re-decoding or re-resampling the COG.
+    pub fn colorize_f32_plane_rgba(
+        plane: &[f32],
+        rescale_min: f32,
+        rescale_max: f32,
+        colormap_name: Option<&str>,
+    ) -> Result<Vec<u8>, WasmError> {
+        let cmap = parse_colormap(colormap_name, ColormapName::Viridis)
+            .map_err(WasmError::bad_request)?;
+        cogzilla_tiler::encode_f32_plane_rgba(plane, rescale_min, rescale_max, cmap)
+            .map_err(WasmError::bad_request)
+    }
+
+    /// Colorize a cached single-band `f32` tile plane (`NaN` = transparent) into a compact 8-bit
+    /// indexed/grayscale PNG for instant MapLibre `addProtocol` re-styling without re-resampling.
+    pub fn colorize_f32_plane_png(
+        plane: &[f32],
+        width: u32,
+        height: u32,
+        rescale_min: f32,
+        rescale_max: f32,
+        colormap_name: Option<&str>,
+    ) -> Result<Bytes, WasmError> {
+        let cmap = parse_colormap(colormap_name, ColormapName::Viridis)
+            .map_err(WasmError::bad_request)?;
+        cogzilla_tiler::encode_f32_plane_png(plane, width, height, rescale_min, rescale_max, cmap)
+            .map_err(WasmError::bad_request)
+    }
+
     async fn render_tile_with_format(
         &self,
         url: &str,
@@ -1242,6 +1287,20 @@ impl WasmEngine {
         self.render_tile_rgba(url, z, x, y, &opts).await
     }
 
+    pub async fn render_tile_f32_with_handle(
+        &self,
+        url: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<Bytes, WasmError> {
+        let opts = self
+            .with_tables(|t| t.compiled_render_opts.get(&handle).cloned())
+            .ok_or_else(|| WasmError::bad_request(format!("unknown render options handle {handle}")))?;
+        self.render_tile_f32(url, z, x, y, &opts).await
+    }
+
     /// Pre-validate and store [`ZarrRenderOptions`] under an integer handle so repeated Zarr tile
     /// renders skip per-tile JSON parsing.
     pub fn compile_zarr_options(&self, opts: ZarrRenderOptions) -> Result<u32, WasmError> {
@@ -1517,5 +1576,89 @@ mod tests {
             resolve_latest_ord_index("time", &[base_u64 + 1, base_u64]).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn colorize_f32_plane_rgba_and_png_special_values_and_rescale_modes() {
+        let plane = [
+            f32::NAN,
+            f32::NEG_INFINITY,
+            0.0,
+            50.0,
+            100.0,
+            f32::INFINITY,
+        ];
+        let lut = ColormapName::Viridis.lut();
+
+        // Standard rescale [0, 100]: NaN -> transparent, -inf -> 0, +inf -> 255.
+        let rgba = WasmEngine::colorize_f32_plane_rgba(&plane, 0.0, 100.0, Some("viridis"))
+            .expect("viridis rgba");
+        assert_eq!(rgba.len(), plane.len() * 4);
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 0], "NaN must be transparent");
+        assert_eq!(
+            &rgba[4..8],
+            &[lut.rgb[0][0], lut.rgb[0][1], lut.rgb[0][2], 255],
+            "-inf must clamp to LUT index 0"
+        );
+        assert_eq!(
+            &rgba[8..12],
+            &[lut.rgb[0][0], lut.rgb[0][1], lut.rgb[0][2], 255]
+        );
+        assert_eq!(
+            &rgba[16..20],
+            &[lut.rgb[255][0], lut.rgb[255][1], lut.rgb[255][2], 255]
+        );
+        assert_eq!(
+            &rgba[20..24],
+            &[lut.rgb[255][0], lut.rgb[255][1], lut.rgb[255][2], 255],
+            "+inf must clamp to LUT index 255"
+        );
+
+        // Zero-width rescale [50, 50]: delegates to render_f32_array's safe_rescale_denom (1e-12),
+        // so values < 50 clamp to 0, == 50 map to 0, > 50 clamp to 255, NaN stays transparent.
+        let zero_w = WasmEngine::colorize_f32_plane_rgba(&plane, 50.0, 50.0, Some("viridis"))
+            .expect("zero-width rescale");
+        assert_eq!(&zero_w[0..4], &[0, 0, 0, 0]);
+        assert_eq!(
+            &zero_w[8..12],
+            &[lut.rgb[0][0], lut.rgb[0][1], lut.rgb[0][2], 255]
+        );
+        assert_eq!(
+            &zero_w[12..16],
+            &[lut.rgb[0][0], lut.rgb[0][1], lut.rgb[0][2], 255]
+        );
+        assert_eq!(
+            &zero_w[16..20],
+            &[lut.rgb[255][0], lut.rgb[255][1], lut.rgb[255][2], 255]
+        );
+
+        // Inverted rescale [100, 0]: 0.0 -> 255, 100.0 -> 0, -inf -> 255, +inf -> 0.
+        let inv = WasmEngine::colorize_f32_plane_rgba(&plane, 100.0, 0.0, Some("viridis"))
+            .expect("inverted rescale");
+        assert_eq!(&inv[0..4], &[0, 0, 0, 0]);
+        assert_eq!(
+            &inv[4..8],
+            &[lut.rgb[255][0], lut.rgb[255][1], lut.rgb[255][2], 255]
+        );
+        assert_eq!(
+            &inv[8..12],
+            &[lut.rgb[255][0], lut.rgb[255][1], lut.rgb[255][2], 255]
+        );
+        assert_eq!(
+            &inv[16..20],
+            &[lut.rgb[0][0], lut.rgb[0][1], lut.rgb[0][2], 255]
+        );
+        assert_eq!(
+            &inv[20..24],
+            &[lut.rgb[0][0], lut.rgb[0][1], lut.rgb[0][2], 255]
+        );
+
+        // PNG encoding succeeds with valid PNG signature and rejects dimension mismatch / bad cmap.
+        let png = WasmEngine::colorize_f32_plane_png(&plane, 3, 2, 0.0, 100.0, Some("viridis"))
+            .expect("viridis png");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(WasmEngine::colorize_f32_plane_png(&plane, 2, 2, 0.0, 100.0, None).is_err());
+        assert!(WasmEngine::colorize_f32_plane_rgba(&plane, 0.0, 100.0, Some("nope")).is_err());
+        assert!(WasmEngine::colorize_f32_plane_rgba(&[], 0.0, 100.0, None).unwrap().is_empty());
     }
 }
