@@ -4,6 +4,7 @@ expression: digest
 ---
 {
   "distinct_parameters": [
+    "{\"description\":\"Accepted (0..=64) for TiTiler compatibility (no-op; ignored)\",\"in\":\"query\",\"name\":\"padding\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Accepted for TiTiler compatibility (no-op; exact analytical coverage needs no supersampling)\",\"in\":\"query\",\"name\":\"cover_scale\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Apply dataset internal scale/offset\",\"in\":\"query\",\"name\":\"unscale\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
     "{\"description\":\"Band math expression (e.g. (b1-b2)/(b1+b2))\",\"in\":\"query\",\"name\":\"expression\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
@@ -60,7 +61,6 @@ expression: digest
     "{\"description\":\"STAC item ID\",\"in\":\"path\",\"name\":\"item_id\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Skip items fully covered by earlier ones (default true)\",\"in\":\"query\",\"name\":\"skipcovered\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
     "{\"description\":\"Sort fields, each with an optional + or - prefix\",\"in\":\"query\",\"name\":\"sortby\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
-    "{\"description\":\"Source read padding in pixels\",\"in\":\"query\",\"name\":\"padding\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Stop scanning once the geometry is fully covered (default true)\",\"in\":\"query\",\"name\":\"exitwhenfull\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
     "{\"description\":\"Target CRS for statistics resampling\",\"in\":\"query\",\"name\":\"dst_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Tile buffer in pixels\",\"in\":\"query\",\"name\":\"buffer\",\"required\":false,\"schema\":{\"type\":\"number\"}}",
