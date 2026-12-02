@@ -1,8 +1,6 @@
 //! Encoding, colormap, and band-painting helpers for pgSTAC mosaics.
 
-use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::Selected;
-use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap};
 use serde_json::Value;
 
@@ -10,9 +8,11 @@ use crate::cog::BandRequest;
 use crate::error::TilerError;
 use crate::style::paint::Paint;
 
-pub use crate::encode::{encode_picture, grey_png, npy_array, png_of_16_bits, rgba_to_npy_u8};
+pub use crate::encode::{
+    GEOTIFF_CONTENT_TYPE, as_geotiff, encode_picture, grey_png, npy_array, npy_as_geotiff,
+    png_of_16_bits, rgba_to_npy_u8,
+};
 pub use crate::style::paint::{formula_levels, rescale_byte};
-pub use crate::encode::GEOTIFF_CONTENT_TYPE;
 
 /// The most intervals a colour map may have: each pixel is tried against them all.
 pub const MAX_COLORMAP_INTERVALS: usize = 256;
@@ -190,32 +190,3 @@ pub fn paint_bands(
 }
 
 pub use cogzilla_raster::text::python_float;
-
-/// Turn a planar NumPy array into a GeoTIFF with `bounds`, `epsg`, and `options`.
-pub fn npy_as_geotiff(
-    npy: &[u8],
-    bounds: [f64; 4],
-    epsg: u16,
-    mask: bool,
-    options: GeoTiffWriteOptions,
-) -> Option<Bytes> {
-    cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_options(npy, bounds, epsg, mask, options)
-}
-
-/// [`npy_as_geotiff`] of a route's answer when a GeoTIFF was asked for.
-pub fn as_geotiff(
-    made: (Bytes, &'static str),
-    tiff: bool,
-    bounds: [f64; 4],
-    epsg: u16,
-    mask: bool,
-    options: GeoTiffWriteOptions,
-) -> (Bytes, &'static str) {
-    if tiff
-        && made.1 != GEOTIFF_CONTENT_TYPE
-        && let Some(body) = npy_as_geotiff(&made.0, bounds, epsg, mask, options)
-    {
-        return (body, GEOTIFF_CONTENT_TYPE);
-    }
-    made
-}

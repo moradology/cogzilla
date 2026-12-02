@@ -9,12 +9,13 @@ use crate::algorithms::{
     DEFAULT_BITONAL_THRESHOLD, DEFAULT_BLEND_INTENSITY, DEFAULT_CAST_SHADOWS,
     DEFAULT_CONTOUR_INCREMENT, DEFAULT_CONTOUR_MAXZ, DEFAULT_CONTOUR_MINZ,
     DEFAULT_CONTOUR_THICKNESS, DEFAULT_DEM_BUFFER, DEFAULT_DEM_NORMALIZE, DEFAULT_DIRECTIONS,
-    DEFAULT_HORIZON_RADIUS, DEFAULT_MULTI_HILLSHADE_ALTITUDE_DEG, DEFAULT_MULTIDIRECTIONAL,
-    DEFAULT_PENUMBRA_DEG, DEFAULT_SHADED_RELIEF_MAXZ, DEFAULT_SHADED_RELIEF_MINZ,
-    DEFAULT_SHADOW_RADIUS, DEFAULT_SHADOWS_ALTITUDE_DEG, DEFAULT_SPECKLE_LOOKS,
-    DEFAULT_SPECKLE_TO_DB, DEFAULT_SPECKLE_WINDOW, DEFAULT_TERRAINRGB_BASEVAL,
-    DEFAULT_TERRAINRGB_INTERVAL, DEFAULT_TITILER_AZIMUTH_DEG, DEFAULT_TPI_RADIUS, DEFAULT_Z_FACTOR,
-    lookup_algorithm,
+    DEFAULT_HORIZON_RADIUS, DEFAULT_LUPTON_Q, DEFAULT_LUPTON_STRETCH,
+    DEFAULT_MULTI_HILLSHADE_ALTITUDE_DEG, DEFAULT_MULTIDIRECTIONAL, DEFAULT_PENUMBRA_DEG,
+    DEFAULT_SHADED_RELIEF_MAXZ, DEFAULT_SHADED_RELIEF_MINZ, DEFAULT_SHADOW_RADIUS,
+    DEFAULT_SHADOWS_ALTITUDE_DEG, DEFAULT_SPECKLE_LOOKS, DEFAULT_SPECKLE_TO_DB,
+    DEFAULT_SPECKLE_WINDOW, DEFAULT_TERRAINRGB_BASEVAL, DEFAULT_TERRAINRGB_INTERVAL,
+    DEFAULT_TITILER_AZIMUTH_DEG, DEFAULT_TPI_RADIUS, DEFAULT_Z_FACTOR, lookup_algorithm,
+    params as alg_params,
 };
 use crate::error::TilerError;
 
@@ -71,57 +72,6 @@ pub enum BandAlgorithm {
     Pansharpen { method: PansharpenMethod, weights: Option<Vec<f32>>, hpm_ratio: Option<f32> },
 }
 
-fn value_f64(v: &Value) -> Option<f64> {
-    match v {
-        Value::Bool(b) => Some(f64::from(u8::from(*b))),
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse::<f64>().ok(),
-        _ => None,
-    }
-}
-
-fn lax_number(params: &serde_json::Map<String, Value>, key: &str) -> Option<f64> {
-    params.get(key).and_then(value_f64)
-}
-
-fn lax_bool(params: &serde_json::Map<String, Value>, key: &str) -> Option<bool> {
-    match params.get(key)? {
-        Value::Bool(b) => Some(*b),
-        Value::Number(n) => n.as_i64().map(|i| i != 0).or_else(|| n.as_f64().map(|f| f != 0.0)),
-        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" | "t" | "y" | "yes" | "on" => Some(true),
-            "false" | "0" | "f" | "n" | "no" | "off" => Some(false),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn lax_string<'a>(params: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
-    params.get(key).and_then(Value::as_str).map(str::trim)
-}
-
-fn lax_float_list(params: &serde_json::Map<String, Value>, key: &str) -> Option<Vec<f32>> {
-    match params.get(key)? {
-        Value::Array(arr) => arr.iter().map(|v| value_f64(v).map(|f| f as f32)).collect(),
-        Value::String(s) => s.split(',').map(|p| p.trim().parse::<f32>().ok()).collect(),
-        _ => None,
-    }
-}
-
-fn lax_float3(params: &serde_json::Map<String, Value>, key: &str) -> Option<[f32; 3]> {
-    if let Some(n) = params.get(key).and_then(Value::as_f64) {
-        let v = n as f32;
-        return Some([v, v, v]);
-    }
-    let list = lax_float_list(params, key)?;
-    match list.as_slice() {
-        [v] => Some([*v, *v, *v]),
-        [a, b, c] => Some([*a, *b, *c]),
-        _ => None,
-    }
-}
-
 impl BandAlgorithm {
     /// Parse an algorithm name and JSON params string, using `check_params` to validate
     /// against TiTiler's pydantic bounds before extracting lax values.
@@ -145,7 +95,7 @@ impl BandAlgorithm {
         def: &'static AlgorithmDef,
         params: &serde_json::Map<String, Value>,
     ) -> Result<Option<Self>, TilerError> {
-        let num = |key: &str, default: f64| lax_number(params, key).unwrap_or(default);
+        let num = |key: &str, default: f64| alg_params::number(params, key).unwrap_or(default);
         let buf = || num("buffer", f64::from(DEFAULT_DEM_BUFFER)) as usize;
         let z = || num("z_exaggeration", DEFAULT_Z_FACTOR);
         Ok(Some(match def.id {
@@ -190,11 +140,12 @@ impl BandAlgorithm {
                 buffer: buf(),
                 z: z(),
                 blend_intensity: num("blend_intensity", DEFAULT_BLEND_INTENSITY).clamp(0.0, 1.0),
-                multidirectional: lax_bool(params, "multidirectional")
+                multidirectional: alg_params::boolean(params, "multidirectional")
                     .unwrap_or(DEFAULT_MULTIDIRECTIONAL),
                 minz: num("minz", DEFAULT_SHADED_RELIEF_MINZ),
                 maxz: num("maxz", DEFAULT_SHADED_RELIEF_MAXZ),
-                cast_shadows: lax_bool(params, "cast_shadows").unwrap_or(DEFAULT_CAST_SHADOWS),
+                cast_shadows: alg_params::boolean(params, "cast_shadows")
+                    .unwrap_or(DEFAULT_CAST_SHADOWS),
                 ambient_svf: num("ambient_svf", DEFAULT_AMBIENT_SVF).clamp(0.0, 1.0),
                 shadow_radius: (num("shadow_radius", f64::from(DEFAULT_SHADOW_RADIUS)) as usize)
                     .clamp(8, 64),
@@ -203,20 +154,20 @@ impl BandAlgorithm {
             AlgorithmId::Slope => Self::Slope { buffer: buf(), z: z() },
             AlgorithmId::Aspect => Self::Aspect { buffer: buf(), z: z() },
             AlgorithmId::Curvature => {
-                let kind_str = lax_string(params, "kind").unwrap_or("mean");
+                let kind_str = alg_params::string(params, "kind").unwrap_or("mean");
                 let kind = CurvatureKind::from_str_opt(kind_str)
                     .ok_or_else(|| TilerError::BadRequest(format!("unknown curvature kind '{kind_str}'")))?;
                 Self::Curvature { kind, buffer: buf(), z: z() }
             }
             AlgorithmId::Tri => {
-                if lax_bool(params, "normalize").unwrap_or(DEFAULT_DEM_NORMALIZE) {
+                if alg_params::boolean(params, "normalize").unwrap_or(DEFAULT_DEM_NORMALIZE) {
                     Self::TriNormalized
                 } else {
                     Self::Tri
                 }
             }
             AlgorithmId::Roughness => {
-                if lax_bool(params, "normalize").unwrap_or(DEFAULT_DEM_NORMALIZE) {
+                if alg_params::boolean(params, "normalize").unwrap_or(DEFAULT_DEM_NORMALIZE) {
                     Self::RoughnessNormalized
                 } else {
                     Self::Roughness
@@ -224,10 +175,11 @@ impl BandAlgorithm {
             }
             AlgorithmId::Tpi => {
                 let radius = (num("radius", f64::from(DEFAULT_TPI_RADIUS)) as usize).clamp(1, 32);
-                let radius_m = lax_number(params, "radius_m")
+                let radius_m = alg_params::number(params, "radius_m")
                     .filter(|rm| rm.is_finite() && (1.0..=100_000.0).contains(rm))
                     .map(|rm| rm as f32);
-                let normalize = lax_bool(params, "normalize").unwrap_or(DEFAULT_DEM_NORMALIZE);
+                let normalize =
+                    alg_params::boolean(params, "normalize").unwrap_or(DEFAULT_DEM_NORMALIZE);
                 if normalize || radius_m.is_some() {
                     Self::TpiScaled { radius, radius_m, normalize }
                 } else {
@@ -241,7 +193,7 @@ impl BandAlgorithm {
                 z: z(),
             },
             AlgorithmId::Openness => {
-                let kind_str = lax_string(params, "kind").unwrap_or("positive");
+                let kind_str = alg_params::string(params, "kind").unwrap_or("positive");
                 let kind = OpennessKind::from_str_opt(kind_str)
                     .ok_or_else(|| TilerError::BadRequest(format!("unknown openness kind '{kind_str}'")))?;
                 Self::Openness {
@@ -255,8 +207,8 @@ impl BandAlgorithm {
             }
             AlgorithmId::Shadows => Self::Shadows {
                 azimuth: num("azimuth", DEFAULT_AZIMUTH_DEG),
-                altitude: lax_number(params, "altitude")
-                    .or_else(|| lax_number(params, "angle_altitude"))
+                altitude: alg_params::number(params, "altitude")
+                    .or_else(|| alg_params::number(params, "angle_altitude"))
                     .unwrap_or(DEFAULT_SHADOWS_ALTITUDE_DEG)
                     .clamp(0.0, 90.0),
                 radius: (num("radius", f64::from(DEFAULT_HORIZON_RADIUS)) as usize).clamp(8, 64),
@@ -286,21 +238,23 @@ impl BandAlgorithm {
                 Self::Contours { increment, thickness, minz, maxz }
             }
             AlgorithmId::LuptonRgb => Self::LuptonRgb {
-                q: lax_number(params, "q").or_else(|| lax_number(params, "Q")).unwrap_or(8.0) as f32,
-                stretch: num("stretch", 0.5) as f32,
-                minimum: lax_float3(params, "minimum").or_else(|| lax_float3(params, "min")).unwrap_or([0.0; 3]),
+                q: alg_params::number(params, "q")
+                    .or_else(|| alg_params::number(params, "Q"))
+                    .unwrap_or(DEFAULT_LUPTON_Q) as f32,
+                stretch: num("stretch", DEFAULT_LUPTON_STRETCH) as f32,
+                minimum: alg_params::float3(params, "minimum")
+                    .or_else(|| alg_params::float3(params, "min"))
+                    .unwrap_or([0.0; 3]),
             },
             AlgorithmId::Pansharpen => {
-                let method_str = lax_string(params, "method").unwrap_or("brovey");
+                let method_str = alg_params::string(params, "method").unwrap_or("brovey");
                 let method = PansharpenMethod::from_str_opt(method_str).ok_or_else(|| {
                     TilerError::BadRequest(format!("unknown pansharpen method '{method_str}'"))
                 })?;
-                let weights = lax_float_list(params, "weights");
-                let hpm_ratio = lax_number(params, "ratio").map(|r| r as f32).or_else(|| {
-                    lax_number(params, "sigma").map(|s| {
-                        let box_r = (1.732_050_8 * (s as f32) - 0.5).round().clamp(1.0, 16.0);
-                        (box_r * 2.0).clamp(1.0, 32.0)
-                    })
+                let weights = alg_params::float_list(params, "weights");
+                let hpm_ratio = alg_params::number(params, "ratio").map(|r| r as f32).or_else(|| {
+                    alg_params::number(params, "sigma")
+                        .map(|s| PansharpenParams::default().with_hpm_sigma(s as f32).hpm_ratio)
                 });
                 Self::Pansharpen { method, weights, hpm_ratio }
             }
@@ -308,7 +262,7 @@ impl BandAlgorithm {
             AlgorithmId::Lee | AlgorithmId::GammaMap | AlgorithmId::RefinedLee => {
                 let window = num("window", f64::from(DEFAULT_SPECKLE_WINDOW)).clamp(3.0, 15.0) as u8;
                 let looks = num("looks", DEFAULT_SPECKLE_LOOKS).max(0.25) as f32;
-                let to_db = lax_bool(params, "to_db").unwrap_or(DEFAULT_SPECKLE_TO_DB);
+                let to_db = alg_params::boolean(params, "to_db").unwrap_or(DEFAULT_SPECKLE_TO_DB);
                 let alg = def.id.to_speckle_algorithm(window, looks, to_db).ok_or_else(|| {
                     TilerError::BadRequest(format!("invalid speckle algorithm '{}'", def.name))
                 })?;
@@ -379,5 +333,82 @@ impl BandAlgorithm {
                 | Self::Tpi { .. } | Self::TpiScaled { .. }
                 | Self::Svf { .. } | Self::Openness { .. } | Self::Shadows { .. } | Self::Speckle(_)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse(name: &str, v: Value) -> BandAlgorithm {
+        let def = lookup_algorithm(name).unwrap();
+        BandAlgorithm::from_checked_params(def, v.as_object().unwrap())
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn from_checked_params_matches_canonical_params_and_pansharpen_sigma() {
+        // LuptonRgb defaults and aliases (Q / min scalar / minimum array / lax string numbers)
+        assert_eq!(
+            parse("lupton_rgb", json!({})),
+            BandAlgorithm::LuptonRgb {
+                q: DEFAULT_LUPTON_Q as f32,
+                stretch: DEFAULT_LUPTON_STRETCH as f32,
+                minimum: [0.0; 3],
+            }
+        );
+        assert_eq!(
+            parse("lupton_rgb", json!({"Q": "12.5", "stretch": 0.25, "min": 2.0})),
+            BandAlgorithm::LuptonRgb { q: 12.5, stretch: 0.25, minimum: [2.0; 3] }
+        );
+        assert_eq!(
+            parse("lupton_rgb", json!({"q": 4.0, "minimum": ["1", 2.5, 3]})),
+            BandAlgorithm::LuptonRgb { q: 4.0, stretch: 0.5, minimum: [1.0, 2.5, 3.0] }
+        );
+
+        // Pansharpen: method trimming, float_list weights, and sigma delegated to PansharpenParams::with_hpm_sigma
+        let expected_ratio = PansharpenParams::default().with_hpm_sigma(1.5).hpm_ratio;
+        assert_eq!(
+            parse("pansharpen", json!({"method": " hpm ", "weights": [0.3, "0.4", 0.3], "sigma": 1.5})),
+            BandAlgorithm::Pansharpen {
+                method: PansharpenMethod::Hpm,
+                weights: Some(vec![0.3, 0.4, 0.3]),
+                hpm_ratio: Some(expected_ratio),
+            }
+        );
+        assert_eq!(
+            parse("pansharpen", json!({"method": "brovey", "ratio": "4.0", "sigma": 1.5})),
+            BandAlgorithm::Pansharpen {
+                method: PansharpenMethod::Brovey,
+                weights: None,
+                hpm_ratio: Some(4.0),
+            }
+        );
+
+        // Lax booleans and trimmed string enums
+        assert_eq!(
+            parse("lee", json!({"window": "9", "looks": "4.5", "to_db": "yes"})),
+            BandAlgorithm::Speckle(SpeckleAlgorithm::Lee { window: 9, looks: 4.5, to_db: true })
+        );
+        assert_eq!(
+            parse("curvature", json!({"kind": " profile ", "buffer": true})),
+            BandAlgorithm::Curvature { kind: CurvatureKind::Profile, buffer: 1, z: 1.0 }
+        );
+        assert_eq!(
+            parse("openness", json!({"kind": " negative ", "radius": 16, "directions": 12})),
+            BandAlgorithm::Openness { kind: OpennessKind::Negative, radius: 16, directions: 12, z: 1.0 }
+        );
+        assert_eq!(
+            parse("shadows", json!({"angle_altitude": "35.5"})),
+            BandAlgorithm::Shadows {
+                azimuth: DEFAULT_AZIMUTH_DEG,
+                altitude: 35.5,
+                radius: usize::from(DEFAULT_HORIZON_RADIUS),
+                z: DEFAULT_Z_FACTOR,
+                penumbra_deg: DEFAULT_PENUMBRA_DEG,
+            }
+        );
     }
 }
