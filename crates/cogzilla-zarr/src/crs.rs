@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use cogzilla_proj::{
     AlbersEqualArea, CrsModel, CylindricalEqualArea, DeclaredCrsParams, Ellipsoid, EqualEarth,
     Geostationary, HotineObliqueMercator, Krovak, LambertAzimuthalEqualArea,
-    LambertConformalConic, PolarStereographic, RotatedPole, Sinusoidal, SweepAxis,
+    LambertConformalConic, Mercator, PolarStereographic, RotatedPole, Sinusoidal, SweepAxis,
     TransverseMercator, validate_crs_params_against_epsg,
 };
 use serde_json::Value;
@@ -286,13 +286,57 @@ fn crs_from_cf_grid_mapping(
             CrsModel::EqualEarth(EqualEarth::new(ellip, lon0, fe, fn_))
         }
         "mercator" => {
-            if explicit_epsg == Some(3857)
-                || (attr_f64(attrs, "semi_major_axis") == Some(6_378_137.0)
-                    && attr_f64(attrs, "semi_minor_axis") == Some(6_378_137.0))
+            let lon0 = attr_f64(attrs, "longitude_of_projection_origin")
+                .or_else(|| attr_f64(attrs, "longitude_of_central_meridian"))
+                .unwrap_or(0.0);
+            if !lon0.is_finite() {
+                return Err(ZarrError::UnsupportedCrs {
+                    crs: name.to_string(),
+                    detail: format!("invalid mercator longitude_of_projection_origin {lon0}"),
+                });
+            }
+            let std_parallel = attr_f64_list(attrs, "standard_parallel").first().copied();
+            let k0_attr = attr_f64(attrs, "scale_factor_at_projection_origin");
+            let use_2sp =
+                matches!(std_parallel, Some(lat_ts) if lat_ts.abs() > 1e-9 || k0_attr.is_none());
+            let (merc, unit_scale) = if use_2sp {
+                let lat_ts = std_parallel.unwrap_or(0.0);
+                if !lat_ts.is_finite() || lat_ts.abs() >= 90.0 {
+                    return Err(ZarrError::UnsupportedCrs {
+                        crs: name.to_string(),
+                        detail: format!("invalid mercator standard_parallel {lat_ts}"),
+                    });
+                }
+                (
+                    Mercator::new_2sp(ellip, lat_ts, lon0, fe, fn_),
+                    lat_ts.abs() < 1e-9,
+                )
+            } else {
+                let k0 = k0_attr.unwrap_or(1.0);
+                if !k0.is_finite() || k0 <= 0.0 {
+                    return Err(ZarrError::UnsupportedCrs {
+                        crs: name.to_string(),
+                        detail: format!("invalid mercator scale_factor_at_projection_origin {k0}"),
+                    });
+                }
+                (
+                    Mercator::new_1sp(ellip, lon0, k0, fe, fn_),
+                    (k0 - 1.0).abs() < 1e-9,
+                )
+            };
+            let canonical_origin =
+                lon0.abs() < 1e-9 && unit_scale && fe.abs() < 1e-6 && fn_.abs() < 1e-6;
+            let is_wgs84_a = (ellip.a - Ellipsoid::WGS84.a).abs() < 1e-3;
+            let is_wgs84_ellip = is_wgs84_a && (ellip.f - Ellipsoid::WGS84.f).abs() < 1e-9;
+            let is_3857_sphere = is_wgs84_a && ellip.f == 0.0;
+            if canonical_origin
+                && (is_3857_sphere || (explicit_epsg == Some(3857) && is_wgs84_ellip))
             {
                 CrsModel::Epsg3857
-            } else {
+            } else if canonical_origin && is_wgs84_ellip {
                 CrsModel::WorldMercator
+            } else {
+                CrsModel::Mercator(merc)
             }
         }
         "geostationary" => {
@@ -937,9 +981,9 @@ fn parse_epsg_str(s: &str) -> Option<u16> {
 pub use cogzilla_proj::extract_epsg_from_wkt;
 
 fn parse_cf_ellipsoid(attrs: &BTreeMap<String, Value>) -> Ellipsoid {
-    let a = attr_f64(attrs, "semi_major_axis")
-        .or_else(|| attr_f64(attrs, "earth_radius"))
-        .unwrap_or(6_378_137.0);
+    let semi_major = attr_f64(attrs, "semi_major_axis");
+    let earth_radius = attr_f64(attrs, "earth_radius");
+    let a = semi_major.or(earth_radius).unwrap_or(6_378_137.0);
     if let Some(inv_f) = attr_f64(attrs, "inverse_flattening") {
         return Ellipsoid::new(a, inv_f);
     }
@@ -949,6 +993,9 @@ fn parse_cf_ellipsoid(attrs: &BTreeMap<String, Value>) -> Ellipsoid {
         }
         let inv_f = a / (a - b);
         return Ellipsoid::new(a, inv_f);
+    }
+    if semi_major.is_none() && earth_radius.is_some() {
+        return Ellipsoid::new(a, 0.0);
     }
     Ellipsoid::new(a, 298.257_223_563)
 }
@@ -1657,5 +1704,331 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(c2.epsg, Some(26711));
+    }
+
+    async fn resolve_cf_grid_mapping(gm_attrs: Value) -> Result<ZarrCrs, ZarrError> {
+        let mut s = MemoryStore::new();
+        let root = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {},
+            "consolidated_metadata": {
+                "kind": "inline",
+                "metadata": {
+                    "spatial_ref": {
+                        "zarr_format": 3, "node_type": "array", "shape": [],
+                        "data_type": "int32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
+                        "codecs": ["bytes"], "fill_value": 0,
+                        "attributes": gm_attrs
+                    },
+                    "band": {
+                        "zarr_format": 3, "node_type": "array", "shape": [20, 36],
+                        "data_type": "float32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [20, 36]}},
+                        "codecs": ["bytes"], "fill_value": "NaN",
+                        "attributes": {"grid_mapping": "spatial_ref"}
+                    }
+                }
+            }
+        });
+        s.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let h = ZarrHierarchy::open(&s).await.unwrap();
+        let g = h.group(None).unwrap();
+        resolve_crs(&g, g.array("band").unwrap())
+    }
+
+    #[tokio::test]
+    async fn cf_mercator_uses_projection_parameters_issue_1255() {
+        // 1. rioxarray EPSG:3832 (PDC Mercator: lon_0=150, k=1, x_0=0, y_0=0, WGS84)
+        let crs_3832 = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "mercator",
+            "longitude_of_projection_origin": 150.0,
+            "scale_factor_at_projection_origin": 1.0,
+            "false_easting": 0.0,
+            "false_northing": 0.0,
+            "semi_major_axis": 6_378_137.0,
+            "inverse_flattening": 298.257_223_563,
+            "crs_wkt": r#"PROJCRS["WGS 84 / PDC Mercator",ID["EPSG",3832]]"#
+        }))
+        .await
+        .unwrap();
+        assert_eq!(crs_3832.epsg, Some(3832));
+        assert!(matches!(crs_3832.model, CrsModel::Mercator(_)));
+        let ref_3832 = CrsModel::from_epsg(3832).unwrap();
+        assert_eq!(crs_3832.model, ref_3832);
+        // A point at (160.0°E, 10.0°N) must round-trip near 160°E (NOT 10°E!)
+        let (x0, y0) = ref_3832.from_lonlat_deg(160.0, 10.0);
+        let (lon_left, _) = crs_3832.model.to_lonlat_deg(x0 - 300.0, y0);
+        let (lon_right, _) = crs_3832.model.to_lonlat_deg(x0 + 780.0, y0);
+        assert!(
+            (lon_left - 159.997_3).abs() < 1e-3 && (lon_right - 160.007_0).abs() < 1e-3,
+            "EPSG:3832 lon range should be ~159.997..160.007, got {lon_left}..{lon_right}"
+        );
+
+        // 2. rioxarray EPSG:3994 (Mercator 41: standard_parallel=-41, lon_0=100, WGS84)
+        let crs_3994 = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "mercator",
+            "standard_parallel": -41.0,
+            "longitude_of_projection_origin": 100.0,
+            "false_easting": 0.0,
+            "false_northing": 0.0,
+            "semi_major_axis": 6_378_137.0,
+            "inverse_flattening": 298.257_223_563,
+            "crs_wkt": r#"PROJCRS["WGS 84 / Mercator 41",ID["EPSG",3994]]"#
+        }))
+        .await
+        .unwrap();
+        assert_eq!(crs_3994.epsg, Some(3994));
+        assert!(matches!(crs_3994.model, CrsModel::Mercator(_)));
+        let ref_3994 = CrsModel::from_epsg(3994).unwrap();
+        assert_eq!(crs_3994.model, ref_3994);
+        let (mx, my) = ref_3994.from_lonlat_deg(170.0, -45.0);
+        let (rlon, rlat) = crs_3994.model.to_lonlat_deg(mx, my);
+        assert!(
+            (rlon - 170.0).abs() < 1e-9 && (rlat - (-45.0)).abs() < 1e-9,
+            "EPSG:3994 point mismatch: ({rlon}, {rlat})"
+        );
+
+        // 3. CF-only 1SP (+proj=merc +lon_0=110 +k=0.997 +x_0=3900000 +y_0=900000)
+        let crs_1sp = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "mercator",
+            "longitude_of_projection_origin": 110.0,
+            "scale_factor_at_projection_origin": 0.997,
+            "false_easting": 3_900_000.0,
+            "false_northing": 900_000.0,
+            "semi_major_axis": 6_378_137.0,
+            "inverse_flattening": 298.257_223_563
+        }))
+        .await
+        .unwrap();
+        assert_eq!(crs_1sp.epsg, None);
+        let expected_1sp = CrsModel::Mercator(Mercator::new_1sp(
+            Ellipsoid::WGS84,
+            110.0,
+            0.997,
+            3_900_000.0,
+            900_000.0,
+        ));
+        assert_eq!(crs_1sp.model, expected_1sp);
+        // At origin (110°E, 0°N), easting/northing must equal false_easting/false_northing
+        let (ox, oy) = crs_1sp.model.from_lonlat_deg(110.0, 0.0);
+        assert!((ox - 3_900_000.0).abs() < 1e-6 && (oy - 900_000.0).abs() < 1e-6);
+        // At (115°E, 5°N), verify inverse round-trip
+        let (px, py) = crs_1sp.model.from_lonlat_deg(115.0, 5.0);
+        let (lon, lat) = crs_1sp.model.to_lonlat_deg(px, py);
+        assert!((lon - 115.0).abs() < 1e-9 && (lat - 5.0).abs() < 1e-9);
+
+        // 4. CF-only 2SP (+lat_ts=-41 +lon_0=100)
+        let crs_2sp = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "mercator",
+            "standard_parallel": -41.0,
+            "longitude_of_projection_origin": 100.0,
+            "semi_major_axis": 6_378_137.0,
+            "inverse_flattening": 298.257_223_563
+        }))
+        .await
+        .unwrap();
+        assert_eq!(crs_2sp.epsg, None);
+        assert_eq!(crs_2sp.model, ref_3994);
+
+        // 5. Controls: EPSG:3857 and EPSG:3395 reduce ONLY when all parameters match
+        let crs_3857_sphere = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "mercator",
+            "longitude_of_projection_origin": 0.0,
+            "false_easting": 0.0,
+            "false_northing": 0.0,
+            "semi_major_axis": 6_378_137.0,
+            "semi_minor_axis": 6_378_137.0
+        }))
+        .await
+        .unwrap();
+        assert_eq!(crs_3857_sphere.model, CrsModel::Epsg3857);
+
+        let crs_3857_tagged = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "mercator",
+            "longitude_of_projection_origin": 0.0,
+            "scale_factor_at_projection_origin": 1.0,
+            "false_easting": 0.0,
+            "false_northing": 0.0,
+            "semi_major_axis": 6_378_137.0,
+            "inverse_flattening": 298.257_223_563,
+            "crs_wkt": r#"PROJCRS["WGS 84 / Pseudo-Mercator",ID["EPSG",3857]]"#
+        }))
+        .await
+        .unwrap();
+        assert_eq!(crs_3857_tagged.model, CrsModel::Epsg3857);
+
+        let crs_3395 = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "mercator",
+            "longitude_of_projection_origin": 0.0,
+            "scale_factor_at_projection_origin": 1.0,
+            "false_easting": 0.0,
+            "false_northing": 0.0,
+            "semi_major_axis": 6_378_137.0,
+            "inverse_flattening": 298.257_223_563
+        }))
+        .await
+        .unwrap();
+        assert_eq!(crs_3395.model, CrsModel::WorldMercator);
+
+        // Non-canonical lon_0 with equal 6378137 axes must NOT collapse to EPSG:3857
+        let crs_shifted_sphere = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "mercator",
+            "longitude_of_projection_origin": 150.0,
+            "semi_major_axis": 6_378_137.0,
+            "semi_minor_axis": 6_378_137.0
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(crs_shifted_sphere.model, CrsModel::Mercator(_)));
+
+        // Custom earth_radius must NOT collapse to EPSG:3857
+        let crs_custom_r = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "mercator",
+            "earth_radius": 6_371_229.0
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            crs_custom_r.model,
+            CrsModel::Mercator(Mercator::new_1sp(
+                Ellipsoid::sphere(6_371_229.0),
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn cf_earth_radius_builds_spherical_ellipsoid_issue_1256() {
+        // Direct unit check on parse_cf_ellipsoid
+        let mut earth_only = BTreeMap::new();
+        earth_only.insert("earth_radius".into(), serde_json::json!(6_371_229.0));
+        let e_sphere = parse_cf_ellipsoid(&earth_only);
+        assert_eq!(e_sphere.a, 6_371_229.0);
+        assert_eq!(e_sphere.f, 0.0);
+        assert_eq!(e_sphere.e, 0.0);
+
+        // Control: semi_major_axis == semi_minor_axis also builds a sphere
+        let mut equal_axes = BTreeMap::new();
+        equal_axes.insert("semi_major_axis".into(), serde_json::json!(6_371_229.0));
+        equal_axes.insert("semi_minor_axis".into(), serde_json::json!(6_371_229.0));
+        assert_eq!(parse_cf_ellipsoid(&equal_axes), Ellipsoid::sphere(6_371_229.0));
+
+        // Control: semi_major_axis alone (no earth_radius, no semi_minor_axis/inverse_flattening)
+        // preserves WGS84 flattening
+        let mut semi_major_only = BTreeMap::new();
+        semi_major_only.insert("semi_major_axis".into(), serde_json::json!(6_378_137.0));
+        assert_eq!(parse_cf_ellipsoid(&semi_major_only), Ellipsoid::WGS84);
+
+        // 1. HRRR/WRF Lambert conformal conic (standard_parallel=38.5, lon_0=262.5, earth_radius=6371229)
+        let lcc = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "lambert_conformal_conic",
+            "standard_parallel": 38.5,
+            "latitude_of_projection_origin": 38.5,
+            "longitude_of_central_meridian": 262.5,
+            "earth_radius": 6_371_229.0
+        }))
+        .await
+        .unwrap();
+        let expected_lcc = CrsModel::LambertConformalConic(LambertConformalConic::new_1sp(
+            Ellipsoid::sphere(6_371_229.0),
+            38.5,
+            262.5,
+            1.0,
+            0.0,
+            0.0,
+        ));
+        assert_eq!(lcc.model, expected_lcc);
+        // Verify spherical vs buggy WGS84-flattened offset at a CONUS point (~1.7 km difference)
+        let buggy_lcc = CrsModel::LambertConformalConic(LambertConformalConic::new_1sp(
+            Ellipsoid::new(6_371_229.0, 298.257_223_563),
+            38.5,
+            262.5,
+            1.0,
+            0.0,
+            0.0,
+        ));
+        let (sx, sy) = lcc.model.from_lonlat_deg(-105.0, 45.0);
+        let (bx, by) = buggy_lcc.from_lonlat_deg(-105.0, 45.0);
+        let lcc_diff = (sx - bx).hypot(sy - by);
+        assert!(
+            lcc_diff > 1_000.0,
+            "spherical LCC should differ substantially from WGS84-flattened, diff={lcc_diff} m"
+        );
+        let (rlon, rlat) = lcc.model.to_lonlat_deg(sx, sy);
+        let dlon = (rlon - (-105.0)).rem_euclid(360.0);
+        let dlon_err = dlon.min(360.0 - dlon);
+        assert!(
+            dlon_err < 1e-8 && (rlat - 45.0).abs() < 1e-8,
+            "spherical LCC round-trip mismatch: ({rlon}, {rlat})"
+        );
+
+        // 2. Polar stereographic with earth_radius=6371229
+        let pstere = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "polar_stereographic",
+            "standard_parallel": 60.0,
+            "straight_vertical_longitude_from_pole": -105.0,
+            "earth_radius": 6_371_229.0
+        }))
+        .await
+        .unwrap();
+        let expected_pstere = CrsModel::PolarStereographic(PolarStereographic::new(
+            Ellipsoid::sphere(6_371_229.0),
+            60.0,
+            -105.0,
+            0.0,
+            0.0,
+        ));
+        assert_eq!(pstere.model, expected_pstere);
+        let buggy_pstere = CrsModel::PolarStereographic(PolarStereographic::new(
+            Ellipsoid::new(6_371_229.0, 298.257_223_563),
+            60.0,
+            -105.0,
+            0.0,
+            0.0,
+        ));
+        let (px, py) = pstere.model.from_lonlat_deg(-105.0, 45.0);
+        let (bpx, bpy) = buggy_pstere.from_lonlat_deg(-105.0, 45.0);
+        let pstere_diff = (px - bpx).hypot(py - bpy);
+        assert!(
+            pstere_diff > 5_000.0,
+            "spherical polar stereographic should differ by km from WGS84-flattened, diff={pstere_diff} m"
+        );
+
+        // 3. Lambert azimuthal equal area with earth_radius=6370997
+        let laea = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "lambert_azimuthal_equal_area",
+            "latitude_of_projection_origin": 45.0,
+            "longitude_of_projection_origin": -100.0,
+            "earth_radius": 6_370_997.0
+        }))
+        .await
+        .unwrap();
+        let expected_laea = CrsModel::Laea(LambertAzimuthalEqualArea::new(
+            Ellipsoid::sphere(6_370_997.0),
+            45.0,
+            -100.0,
+            0.0,
+            0.0,
+        ));
+        assert_eq!(laea.model, expected_laea);
+        let buggy_laea = CrsModel::Laea(LambertAzimuthalEqualArea::new(
+            Ellipsoid::new(6_370_997.0, 298.257_223_563),
+            45.0,
+            -100.0,
+            0.0,
+            0.0,
+        ));
+        let (lx, ly) = laea.model.from_lonlat_deg(-95.0, 50.0);
+        let (blx, bly) = buggy_laea.from_lonlat_deg(-95.0, 50.0);
+        let laea_diff = (lx - blx).hypot(ly - bly);
+        assert!(
+            laea_diff > 1_000.0,
+            "spherical LAEA should differ substantially from WGS84-flattened, diff={laea_diff} m"
+        );
     }
 }
