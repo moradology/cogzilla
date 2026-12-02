@@ -9,11 +9,12 @@ use cogzilla_zarr::{
     ZarrGrid, ZarrStore,
 };
 use cogzilla_zonal::{
-    COV_EPS, HistDtype, PIXEL_SET_EPS, PixelAreaModel, PolygonMask, StatsOptions, ZonalGeomKind,
-    compute_weighted_band_stats_with_geom, compute_weighted_f64_band_stats_with_geom,
-    densify_ring_lonlat_to_pixel, densify_ring_lonlat_with, lonlat_to_dataset_crs,
-    polygon_total_area_px, rasterize_exact_coverage, ring_lon_shifts,
-    wgs84_geographic_cell_area_m2, wgs84_radii_and_cos,
+    COV_EPS, HistDtype, PIXEL_SET_EPS, PixelAreaModel, PolygonMask, RingToPixelOpts, StatsOptions,
+    WeightedStatsParams, ZonalGeomKind, compute_weighted_band_stats_with_params,
+    compute_weighted_f64_band_stats_with_params, densify_ring_lonlat_to_pixel,
+    densify_ring_lonlat_with, lonlat_to_dataset_crs, polygon_total_area_px,
+    rasterize_exact_coverage, ring_lon_shifts, wgs84_geographic_cell_area_m2,
+    wgs84_radii_and_cos,
 };
 use serde_json::Value;
 
@@ -371,33 +372,37 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
                     }
                     vals.remove(0)
                 } else {
-                    compute_weighted_band_stats_with_geom(
+                    compute_weighted_band_stats_with_params(
                         &eval_pixels,
-                        &zone.cov,
-                        zone.win_w,
-                        zone.win_h,
-                        &zone.area_model,
-                        area_weighted,
-                        zone.geom_kind,
-                        None,
-                        zone.total_poly_area_px,
-                        expr_name,
-                        &expr_opts,
+                        &WeightedStatsParams {
+                            cov: &zone.cov,
+                            win_w: zone.win_w,
+                            win_h: zone.win_h,
+                            area_model: &zone.area_model,
+                            area_weighted,
+                            geom_kind: zone.geom_kind,
+                            line_len_m: None,
+                            total_geom_area_px: zone.total_poly_area_px,
+                            description: expr_name,
+                            opts: &expr_opts,
+                        },
                     )
                 }
             } else {
-                compute_weighted_band_stats_with_geom(
+                compute_weighted_band_stats_with_params(
                     &eval_pixels,
-                    &zone.cov,
-                    zone.win_w,
-                    zone.win_h,
-                    &zone.area_model,
-                    area_weighted,
-                    zone.geom_kind,
-                    None,
-                    zone.total_poly_area_px,
-                    expr_name,
-                    &expr_opts,
+                    &WeightedStatsParams {
+                        cov: &zone.cov,
+                        win_w: zone.win_w,
+                        win_h: zone.win_h,
+                        area_model: &zone.area_model,
+                        area_weighted,
+                        geom_kind: zone.geom_kind,
+                        line_len_m: None,
+                        total_geom_area_px: zone.total_poly_area_px,
+                        description: expr_name,
+                        opts: &expr_opts,
+                    },
                 )
             };
             out.insert(format!("b{}", i + 1), stat);
@@ -437,18 +442,20 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
                     pixels.push(src.sample_f64_checked(c as i32, r as i32));
                 }
             }
-            compute_weighted_f64_band_stats_with_geom(
+            compute_weighted_f64_band_stats_with_params(
                 &pixels,
-                &zone.cov,
-                zone.win_w,
-                zone.win_h,
-                &zone.area_model,
-                area_weighted,
-                zone.geom_kind,
-                None,
-                zone.total_poly_area_px,
-                var_name,
-                opts,
+                &WeightedStatsParams {
+                    cov: &zone.cov,
+                    win_w: zone.win_w,
+                    win_h: zone.win_h,
+                    area_model: &zone.area_model,
+                    area_weighted,
+                    geom_kind: zone.geom_kind,
+                    line_len_m: None,
+                    total_geom_area_px: zone.total_poly_area_px,
+                    description: var_name,
+                    opts,
+                },
             )
         } else {
             let mut pixels = Vec::with_capacity(win_len);
@@ -488,33 +495,37 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
                     }
                     vals.remove(0)
                 } else {
-                    compute_weighted_band_stats_with_geom(
+                    compute_weighted_band_stats_with_params(
                         &pixels,
-                        &zone.cov,
-                        zone.win_w,
-                        zone.win_h,
-                        &zone.area_model,
-                        area_weighted,
-                        zone.geom_kind,
-                        None,
-                        zone.total_poly_area_px,
-                        var_name,
-                        opts,
+                        &WeightedStatsParams {
+                            cov: &zone.cov,
+                            win_w: zone.win_w,
+                            win_h: zone.win_h,
+                            area_model: &zone.area_model,
+                            area_weighted,
+                            geom_kind: zone.geom_kind,
+                            line_len_m: None,
+                            total_geom_area_px: zone.total_poly_area_px,
+                            description: var_name,
+                            opts,
+                        },
                     )
                 }
             } else {
-                compute_weighted_band_stats_with_geom(
+                compute_weighted_band_stats_with_params(
                     &pixels,
-                    &zone.cov,
-                    zone.win_w,
-                    zone.win_h,
-                    &zone.area_model,
-                    area_weighted,
-                    zone.geom_kind,
-                    None,
-                    zone.total_poly_area_px,
-                    var_name,
-                    opts,
+                    &WeightedStatsParams {
+                        cov: &zone.cov,
+                        win_w: zone.win_w,
+                        win_h: zone.win_h,
+                        area_model: &zone.area_model,
+                        area_weighted,
+                        geom_kind: zone.geom_kind,
+                        line_len_m: None,
+                        total_geom_area_px: zone.total_poly_area_px,
+                        description: var_name,
+                        opts,
+                    },
                 )
             }
         };
@@ -749,13 +760,15 @@ pub fn densify_ring_lonlat_to_pixel_for_zarr(
     {
         return densify_ring_lonlat_to_pixel(
             ring,
-            &geo.crs.model,
-            &c2p,
-            None,
-            is_geo_dataset,
-            !is_geo_dataset,
-            lon_shift_deg,
-            total_vertices_hint,
+            &RingToPixelOpts {
+                crs: &geo.crs.model,
+                crs_to_pixel: &c2p,
+                gcp_poly: None,
+                is_geo_dataset,
+                densify_lonlat: !is_geo_dataset,
+                lon_shift_deg,
+                total_vertices_hint,
+            },
         );
     }
     let is_wgs84_geo = geo.crs.model.is_wgs84_degrees();
@@ -865,13 +878,15 @@ mod tests {
         );
         let cog_pts = densify_ring_lonlat_to_pixel(
             &ring_merc,
-            &CrsModel::Epsg3857,
-            &c2p_merc,
-            None,
-            false,
-            true,
-            0.0,
-            ring_merc.len(),
+            &RingToPixelOpts {
+                crs: &CrsModel::Epsg3857,
+                crs_to_pixel: &c2p_merc,
+                gcp_poly: None,
+                is_geo_dataset: false,
+                densify_lonlat: true,
+                lon_shift_deg: 0.0,
+                total_vertices_hint: ring_merc.len(),
+            },
         );
         let zarr_reg_pts = densify_ring_lonlat_to_pixel_for_zarr(&ring_merc, &zarr_reg_merc, 0.0, ring_merc.len());
         assert_eq!(cog_pts, zarr_reg_pts);
@@ -901,13 +916,15 @@ mod tests {
         let geo_ring = [(-118.0, 48.0), (-115.0, 48.0), (-115.0, 44.0), (-118.0, 44.0), (-118.0, 48.0)];
         let cog_geo_pts = densify_ring_lonlat_to_pixel(
             &geo_ring,
-            &CrsModel::Geographic,
-            &c2p_geo,
-            None,
-            true,
-            true,
-            360.0,
-            geo_ring.len(),
+            &RingToPixelOpts {
+                crs: &CrsModel::Geographic,
+                crs_to_pixel: &c2p_geo,
+                gcp_poly: None,
+                is_geo_dataset: true,
+                densify_lonlat: true,
+                lon_shift_deg: 360.0,
+                total_vertices_hint: geo_ring.len(),
+            },
         );
         let zarr_rect_pts = densify_ring_lonlat_to_pixel_for_zarr(&geo_ring, &zarr_rect, 360.0, geo_ring.len());
         assert_eq!(cog_geo_pts.len(), zarr_rect_pts.len());

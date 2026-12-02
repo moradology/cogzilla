@@ -10,9 +10,10 @@ use cogzilla_raster::Affine2D;
 use cogzilla_tiff::{IfdMeta, PlanarConfig};
 use cogzilla_zonal::{
     COV_EPS, HistDtype, PixelAreaModel, PolygonMask, ProjectedMaskWindow, StatsOptions,
-    ZonalGeomKind, compute_f32_band_stats, compute_weighted_band_stats_with_geom,
-    compute_weighted_f64_band_stats_with_geom, geom_kind_for_mask, insert_empty_geom_fields,
-    project_mask_to_ifd, rasterize_exact_coverage, rasterize_line_geodesic_lengths_m,
+    WeightedStatsParams, ZonalGeomKind, compute_f32_band_stats,
+    compute_weighted_band_stats_with_params, compute_weighted_f64_band_stats_with_params,
+    geom_kind_for_mask, insert_empty_geom_fields, project_mask_to_ifd, rasterize_exact_coverage,
+    rasterize_line_geodesic_lengths_m,
 };
 
 use crate::block_store::CogBlockStore;
@@ -420,18 +421,27 @@ impl ExactGeomContext {
         }
     }
 
+    fn weighted_params<'a>(&'a self, desc: &'a str, opts: &'a StatsOptions) -> WeightedStatsParams<'a> {
+        WeightedStatsParams {
+            cov: &self.cov,
+            win_w: self.win_w,
+            win_h: self.win_h,
+            area_model: &self.area_model,
+            area_weighted: opts.area_weighted,
+            geom_kind: self.geom_kind,
+            line_len_m: self.line_len_m.as_deref(),
+            total_geom_area_px: self.total_poly_area_px,
+            description: desc,
+            opts,
+        }
+    }
+
     pub(crate) fn stats_for_plane(&self, pixels: &[f32], desc: &str, opts: &StatsOptions) -> serde_json::Value {
-        compute_weighted_band_stats_with_geom(
-            pixels, &self.cov, self.win_w, self.win_h, &self.area_model, opts.area_weighted,
-            self.geom_kind, self.line_len_m.as_deref(), self.total_poly_area_px, desc, opts,
-        )
+        compute_weighted_band_stats_with_params(pixels, &self.weighted_params(desc, opts))
     }
 
     pub(crate) fn stats_for_plane_f64(&self, pixels: &[f64], desc: &str, opts: &StatsOptions) -> serde_json::Value {
-        compute_weighted_f64_band_stats_with_geom(
-            pixels, &self.cov, self.win_w, self.win_h, &self.area_model, opts.area_weighted,
-            self.geom_kind, self.line_len_m.as_deref(), self.total_poly_area_px, desc, opts,
-        )
+        compute_weighted_f64_band_stats_with_params(pixels, &self.weighted_params(desc, opts))
     }
 
     pub(crate) fn try_gpu_bands(

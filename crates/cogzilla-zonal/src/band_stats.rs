@@ -183,12 +183,15 @@ impl BandStatsAcc {
         tw: usize,
         x_max: usize,
         y_max: usize,
-        unscale: bool,
-        scale: f32,
-        offset: f32,
-        nodata_override: Option<f64>,
+        transform: TileTransformParams,
     ) -> Result<(), ZonalError> {
         use cogzilla_raster::BandData;
+        let TileTransformParams {
+            unscale,
+            scale,
+            offset,
+            nodata_override,
+        } = transform;
         if x_max == 0 || y_max == 0 {
             return Ok(());
         }
@@ -351,12 +354,15 @@ impl BandStatsAcc {
         x_max: usize,
         y_max: usize,
         mask_bits: &[u8],
-        unscale: bool,
-        scale: f32,
-        offset: f32,
-        nodata_override: Option<f64>,
+        transform: TileTransformParams,
     ) -> Result<(), ZonalError> {
         use cogzilla_raster::BandData;
+        let TileTransformParams {
+            unscale,
+            scale,
+            offset,
+            nodata_override,
+        } = transform;
         if x_max == 0 || y_max == 0 {
             return Ok(());
         }
@@ -584,55 +590,20 @@ impl BandStatsAcc {
         Ok(())
     }
 
-    /// Accumulate strided pixels (`lx0, lx0+step, ...` × `ly0, ly0+step, ...`) when an overview-less
-    /// IFD exceeds `max_size`. `mask_bits`, when present, is compact (`nx * ny` bytes matching the
-    /// strided grid).
-    pub fn push_tile_strided(
-        &mut self,
-        data: &cogzilla_raster::BandData,
-        tw: usize,
-        x_max: usize,
-        y_max: usize,
-        lx0: usize,
-        ly0: usize,
-        step: usize,
-        mask_bits: Option<&[u8]>,
-        unscale: bool,
-        scale: f32,
-        offset: f32,
-        nodata_override: Option<f64>,
-    ) -> Result<(), ZonalError> {
-        self.push_tile_strided_with(
-            data,
-            TileStrideWindow {
-                tile_width: tw,
-                x_max,
-                y_max,
-                lx0,
-                ly0,
-                step,
-            },
-            mask_bits,
-            TileTransformParams {
-                unscale,
-                scale,
-                offset,
-                nodata_override,
-            },
-        )
-    }
-
     pub fn push_tile_coords(
         &mut self,
         data: &cogzilla_raster::BandData,
         tw: usize,
         xs: &[usize],
         ys: &[usize],
-        unscale: bool,
-        scale: f32,
-        offset: f32,
-        nodata_override: Option<f64>,
+        transform: TileTransformParams,
     ) -> Result<(), ZonalError> {
+        let TileTransformParams {
+            unscale,
+            scale,
+            offset,
+            nodata_override,
+        } = transform;
         if xs.is_empty() || ys.is_empty() {
             return Ok(());
         }
@@ -1782,36 +1753,59 @@ mod quantile_rank_tests {
             nodata: None,
         };
 
+        let identity = super::TileTransformParams {
+            unscale: false,
+            scale: 1.0,
+            offset: 0.0,
+            nodata_override: None,
+        };
+
         // push_tile_masked: short BandData, short mask_bits, short HistU16, bad RGB channel
         let mut acc_u8 = BandStatsAcc::HistU8([0; 256]);
-        assert!(acc_u8.push_tile_masked(&short_u8, 2, 2, 2, &[1, 1, 1, 1], false, 1.0, 0.0, None).is_err());
-        assert!(acc_u8.push_tile_masked(&valid_u8, 2, 2, 2, &[1, 1], false, 1.0, 0.0, None).is_err());
-        assert!(acc_u8.push_tile_masked(&bad_rgb, 2, 2, 2, &[1, 1, 1, 1], false, 1.0, 0.0, None).is_err());
+        assert!(acc_u8.push_tile_masked(&short_u8, 2, 2, 2, &[1, 1, 1, 1], identity).is_err());
+        assert!(acc_u8.push_tile_masked(&valid_u8, 2, 2, 2, &[1, 1], identity).is_err());
+        assert!(acc_u8.push_tile_masked(&bad_rgb, 2, 2, 2, &[1, 1, 1, 1], identity).is_err());
         let mut short_hist16 = BandStatsAcc::HistU16(vec![0; 16]);
-        assert!(short_hist16.push_tile_masked(&valid_u8, 2, 2, 2, &[1, 1, 1, 1], false, 1.0, 0.0, None).is_err());
+        assert!(short_hist16.push_tile_masked(&valid_u8, 2, 2, 2, &[1, 1, 1, 1], identity).is_err());
 
         // push_tile_coords: out-of-bounds coords, overflow, short HistU16
         let mut acc_f64 = BandStatsAcc::Floats64(Vec::new());
-        assert!(acc_f64.push_tile_coords(&valid_f64, 2, &[0, 5], &[0], false, 1.0, 0.0, None).is_err());
-        assert!(acc_f64.push_tile_coords(&valid_f64, usize::MAX, &[0], &[2], false, 1.0, 0.0, None).is_err());
-        assert!(short_hist16.push_tile_coords(&valid_f32, 2, &[0], &[0], false, 1.0, 0.0, None).is_err());
+        assert!(acc_f64.push_tile_coords(&valid_f64, 2, &[0, 5], &[0], identity).is_err());
+        assert!(acc_f64.push_tile_coords(&valid_f64, usize::MAX, &[0], &[2], identity).is_err());
+        assert!(short_hist16.push_tile_coords(&valid_f32, 2, &[0], &[0], identity).is_err());
 
-        // push_tile_strided: step == 0 returns Err instead of hanging
-        assert!(acc_f64.push_tile_strided(&valid_f64, 2, 2, 2, 0, 0, 0, None, false, 1.0, 0.0, None).is_err());
+        // push_tile_strided_with: step == 0 returns Err instead of hanging
+        assert!(
+            acc_f64
+                .push_tile_strided_with(
+                    &valid_f64,
+                    super::TileStrideWindow {
+                        tile_width: 2,
+                        x_max: 2,
+                        y_max: 2,
+                        lx0: 0,
+                        ly0: 0,
+                        step: 0,
+                    },
+                    None,
+                    identity,
+                )
+                .is_err()
+        );
 
         // push_tile_unmasked: short BandData returns Err
-        assert!(acc_u8.push_tile_unmasked(&short_u8, 2, 2, 2, false, 1.0, 0.0, None).is_err());
+        assert!(acc_u8.push_tile_unmasked(&short_u8, 2, 2, 2, identity).is_err());
 
         // Valid mismatched accumulator/band combinations succeed without panicking
         let mut f64_from_u8 = BandStatsAcc::Floats64(Vec::new());
         f64_from_u8
-            .push_tile_masked(&valid_u8, 2, 2, 2, &[1, 0, 1, 1], false, 1.0, 0.0, None)
+            .push_tile_masked(&valid_u8, 2, 2, 2, &[1, 0, 1, 1], identity)
             .expect("Floats64 + U8 masked");
         assert!(matches!(f64_from_u8, BandStatsAcc::Floats64(ref v) if v == &[10.0, 30.0, 40.0]));
 
         let mut u8_from_f32 = BandStatsAcc::HistU8([0; 256]);
         u8_from_f32
-            .push_tile_coords(&valid_f32, 2, &[0, 1], &[1], false, 1.0, 0.0, None)
+            .push_tile_coords(&valid_f32, 2, &[0, 1], &[1], identity)
             .expect("HistU8 + F32 coords");
         assert!(matches!(u8_from_f32, BandStatsAcc::HistU8(h) if h[15] == 1 && h[20] == 1));
     }

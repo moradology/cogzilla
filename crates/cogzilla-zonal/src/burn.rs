@@ -11,7 +11,7 @@ use cogzilla_raster::Affine2D;
 
 use crate::ZonalError;
 use crate::coverage::{
-    COV_EPS, densify_ring_lonlat_to_pixel, rasterize_exact_coverage, ring_area_px,
+    COV_EPS, RingToPixelOpts, densify_ring_lonlat_to_pixel, rasterize_exact_coverage, ring_area_px,
     traverse_segment_dda,
 };
 
@@ -564,7 +564,19 @@ impl<'a> BurnContext<'a> {
                     let idx = row * w + col;
                     write_discrete(data, occupied.as_mut(), idx, val, merge);
                 };
-                rasterize_discrete(&projected, c0, r0, win_w, win_h, w, h, all_touched, &mut emit);
+                rasterize_discrete(
+                    &projected,
+                    RasterWindow {
+                        c0,
+                        r0,
+                        win_w,
+                        win_h,
+                        width: w,
+                        height: h,
+                    },
+                    all_touched,
+                    &mut emit,
+                );
             }
             (
                 BurnTarget::U32 {
@@ -584,7 +596,19 @@ impl<'a> BurnContext<'a> {
                     let idx = row * w + col;
                     write_discrete(data, occupied.as_mut(), idx, instance_id, merge);
                 };
-                rasterize_discrete(&projected, c0, r0, win_w, win_h, w, h, all_touched, &mut emit);
+                rasterize_discrete(
+                    &projected,
+                    RasterWindow {
+                        c0,
+                        r0,
+                        win_w,
+                        win_h,
+                        width: w,
+                        height: h,
+                    },
+                    all_touched,
+                    &mut emit,
+                );
             }
             _ => unreachable!(),
         }
@@ -725,13 +749,15 @@ impl<'a> BurnContext<'a> {
             for (ring_idx, ll) in rings_ll.iter().enumerate() {
                 let raw_px = densify_ring_lonlat_to_pixel(
                     ll,
-                    self.target_crs,
-                    &self.c2p,
-                    None,
-                    self.is_target_geo,
-                    densify_lonlat,
-                    shift,
-                    total_verts,
+                    &RingToPixelOpts {
+                        crs: self.target_crs,
+                        crs_to_pixel: &self.c2p,
+                        gcp_poly: None,
+                        is_geo_dataset: self.is_target_geo,
+                        densify_lonlat,
+                        lon_shift_deg: shift,
+                        total_vertices_hint: total_verts,
+                    },
                 );
                 let rpx: Vec<(f64, f64)> = raw_px
                     .into_iter()
@@ -789,13 +815,15 @@ impl<'a> BurnContext<'a> {
         for shift in shifts {
             let lpx: Vec<(f64, f64)> = densify_ring_lonlat_to_pixel(
                 &ll,
-                self.target_crs,
-                &self.c2p,
-                None,
-                self.is_target_geo,
-                densify_lonlat,
-                shift,
-                total_verts,
+                &RingToPixelOpts {
+                    crs: self.target_crs,
+                    crs_to_pixel: &self.c2p,
+                    gcp_poly: None,
+                    is_geo_dataset: self.is_target_geo,
+                    densify_lonlat,
+                    lon_shift_deg: shift,
+                    total_vertices_hint: total_verts,
+                },
             )
             .into_iter()
             .filter(|&(px, py)| px.is_finite() && py.is_finite())
@@ -949,18 +977,31 @@ fn write_discrete<T: Copy + Ord>(
     }
 }
 
-/// Rasterize projected polygons, lines, and points in discrete (`Constant`/`ClassId`/`InstanceId`) mode.
-fn rasterize_discrete(
-    projected: &ProjectedFeature,
+#[derive(Clone, Copy)]
+struct RasterWindow {
     c0: usize,
     r0: usize,
     win_w: usize,
     win_h: usize,
     width: usize,
     height: usize,
+}
+
+/// Rasterize projected polygons, lines, and points in discrete (`Constant`/`ClassId`/`InstanceId`) mode.
+fn rasterize_discrete(
+    projected: &ProjectedFeature,
+    window: RasterWindow,
     all_touched: bool,
     emit: &mut impl FnMut(usize, usize),
 ) {
+    let RasterWindow {
+        c0,
+        r0,
+        win_w,
+        win_h,
+        width,
+        height,
+    } = window;
     if !projected.polys_px.is_empty() {
         if all_touched {
             // Exact sub-pixel coverage > 0 captures all interior + edge-touched cells with

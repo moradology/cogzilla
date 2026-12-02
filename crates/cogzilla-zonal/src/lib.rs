@@ -90,7 +90,7 @@ pub use self::burn::{
     burn_zones_to_grid,
 };
 pub use self::coverage::{
-    COV_EPS, PIXEL_SET_EPS, PixelAreaModel, ProjectedMaskWindow, ZonalGeomKind,
+    COV_EPS, PIXEL_SET_EPS, PixelAreaModel, ProjectedMaskWindow, RingToPixelOpts, ZonalGeomKind,
     densify_ring_lonlat_to_pixel, densify_ring_lonlat_with, geo_point_lon_shift,
     geo_ring_lon_shifts, geom_kind_for_mask, insert_empty_geom_fields, lonlat_to_dataset_crs,
     polygon_total_area_px, project_mask_to_ifd, rasterize_exact_coverage,
@@ -109,10 +109,9 @@ pub use self::polygon::{
 pub use self::reducers::{
     StreamingZonalAcc, WeightedStatsParams, compute_exact_grid_polygon_stats,
     compute_exact_grid_polygon_stats_f64, compute_exact_grid_polygon_stats_in_crs,
-    compute_exact_grid_polygon_stats_in_crs_f64, compute_weighted_band_stats,
-    compute_weighted_band_stats_with_geom, compute_weighted_band_stats_with_params,
-    compute_weighted_f64_band_stats_with_geom, compute_weighted_f64_band_stats_with_params,
-    sort_f32_radix, weighted_valid_percent_and_masked,
+    compute_exact_grid_polygon_stats_in_crs_f64, compute_weighted_band_stats_with_params,
+    compute_weighted_f64_band_stats_with_params, sort_f32_radix,
+    weighted_valid_percent_and_masked,
 };
 pub use self::zones::{
     ColumnType, DefaultZoneStore, FgbFeatureStream, FgbZoneSource, GeometryType, ZoneColumn,
