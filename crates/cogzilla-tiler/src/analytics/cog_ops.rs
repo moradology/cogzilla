@@ -9,7 +9,8 @@ use cogzilla_zonal::StatsOptions;
 
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::bbox::{
-    render_native_preview, render_native_preview_stats, render_wgs84_bbox_stats_with_ortho,
+    BboxStatsRequest, render_native_preview, render_native_preview_stats_style,
+    render_wgs84_bbox_stats_with_ortho,
 };
 use crate::block_store::CogBlockStore;
 use crate::cog::{BandRequest, TilerContext};
@@ -251,9 +252,24 @@ pub async fn compute_cog_whole_dem_stats<S: CogBlockStore>(
             )
             .await?
         } else {
-            render_native_preview_stats(
-                tiler, cogs, bbox, out_w, out_h, bands, resample, nodata, unscale, alg_name,
-                stats_opts,
+            let style = crate::RenderStyle::from(bands);
+            let default_ortho = OrthoOptions::default();
+            render_native_preview_stats_style(
+                tiler,
+                cogs,
+                &BboxStatsRequest {
+                    bbox,
+                    width: out_w,
+                    height: out_h,
+                    poly_mask: None,
+                    style: &style,
+                    resample,
+                    nodata_override: nodata,
+                    unscale,
+                    description: alg_name,
+                    stats_opts,
+                    ortho: &default_ortho,
+                },
             )
             .await?
         };

@@ -1415,14 +1415,16 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     crate::point_batch::sample_cog_points_at_ifd_with_ortho(
                         &ctx,
                         &cog,
-                        0,
                         &[(norm_lon, lat)],
-                        Some(&[1]),
-                        cogzilla_kernel::ResampleMode::Nearest,
-                        opts.unscale,
-                        None,
-                        0,
-                        &opts.ortho,
+                        &crate::point_batch::CogPointSampleOptions {
+                            ifd_idx: 0,
+                            selected_bands_1based: Some(&[1]),
+                            resample: cogzilla_kernel::ResampleMode::Nearest,
+                            unscale: opts.unscale,
+                            nodata_override: None,
+                            max_blocks: 0,
+                            ortho: &opts.ortho,
+                        },
                     )
                     .await
                 }

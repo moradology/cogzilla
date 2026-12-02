@@ -308,7 +308,6 @@ pub fn band_math_output_type(
 
 /// Compose a band-math `algorithm` over `expr` outputs, returning the rewritten expression,
 /// op budget, and default picture rescale range.
-#[allow(clippy::too_many_arguments)]
 pub fn compose_algorithm_over_expression(
     algorithm: Option<&str>,
     expr_raw: Option<&str>,

@@ -380,7 +380,6 @@ fn mosaic_selection_override_type(
 
 /// Apply mosaic array retyping, short-circuiting on selection-driven fixed dtypes before opening
 /// any scene COGs.
-#[allow(clippy::too_many_arguments)]
 pub async fn apply_mosaic_array_asked<Q, A, F, Fut>(
     asked: Option<ArrayAsked<Q>>,
     urls: &[String],

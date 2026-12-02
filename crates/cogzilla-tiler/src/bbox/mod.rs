@@ -402,43 +402,6 @@ pub async fn render_native_preview_stats_style<S: CogBlockStore>(
     .await
 }
 
-/// 1-pass fused GPU (with seamless CPU/2-pass fallback) native-preview band/expression statistics.
-#[allow(clippy::too_many_arguments)]
-pub async fn render_native_preview_stats<S: CogBlockStore>(
-    engine: &TilerContext<S>,
-    cogs: &[Arc<OpenedCog>],
-    bbox: [f64; 4],
-    width: u32,
-    height: u32,
-    bands: &BandRequest,
-    resample: ResampleMode,
-    nodata_override: Option<f64>,
-    unscale: bool,
-    description: &str,
-    stats_opts: &StatsOptions,
-) -> Result<serde_json::Value, TilerError> {
-    let style = RenderStyle::from(bands);
-    let ortho = crate::ortho::OrthoOptions::default();
-    render_native_preview_stats_style(
-        engine,
-        cogs,
-        &BboxStatsRequest {
-            bbox,
-            width,
-            height,
-            poly_mask: None,
-            style: &style,
-            resample,
-            nodata_override,
-            unscale,
-            description,
-            stats_opts,
-            ortho: &ortho,
-        },
-    )
-    .await
-}
-
 /// 1-pass fused GPU WGS84 bbox / polygon-masked statistics taking [`RenderStyle`] directly.
 pub async fn render_wgs84_bbox_stats_style_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
