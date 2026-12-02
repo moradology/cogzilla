@@ -10,6 +10,8 @@ description = "Async range-read storage backends (HTTP, S3, GCS, Azure, local), 
 readme = "README.md"
 keywords = ["cog", "s3", "gcs", "range-read", "cache"]
 categories = ["asynchronous", "caching", "science::geo"]
+# Repo-only integration tests reading generated `../../benches/fixtures` stay in workspace CI.
+exclude = ["tests/concurrency_stress.rs", "tests/nodata_view.rs"]
 
 [package.metadata.docs.rs]
 all-features = true

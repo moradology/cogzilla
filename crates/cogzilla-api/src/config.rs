@@ -1097,15 +1097,27 @@ mod tests {
     /// Guard against re-introducing duplicate `COGZILLA_*` environment readers across workspace crates.
     #[test]
     fn no_duplicate_cogzilla_env_var_readers_in_workspace() {
-        let workspace_crates = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("crates/ directory");
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace_crates = manifest_dir.parent().expect("parent directory");
+        let in_workspace = workspace_crates.file_name().and_then(|n| n.to_str()) == Some("crates")
+            && workspace_crates
+                .parent()
+                .is_some_and(|root| root.join("Cargo.toml").is_file());
+        let scan_root = if in_workspace {
+            workspace_crates
+        } else {
+            manifest_dir
+        };
         let mut files = Vec::new();
-        for entry in std::fs::read_dir(workspace_crates).unwrap().flatten() {
-            let src = entry.path().join("src");
-            if src.is_dir() {
-                collect_rs_files(&src, &mut files);
+        if in_workspace {
+            for entry in std::fs::read_dir(workspace_crates).unwrap().flatten() {
+                let src = entry.path().join("src");
+                if src.is_dir() {
+                    collect_rs_files(&src, &mut files);
+                }
             }
+        } else {
+            collect_rs_files(&manifest_dir.join("src"), &mut files);
         }
         assert!(!files.is_empty());
 
@@ -1127,7 +1139,7 @@ mod tests {
             // Stop before `#[cfg(test)]` modules so test fixtures don't count as production readers.
             let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
             let rel = file
-                .strip_prefix(workspace_crates)
+                .strip_prefix(scan_root)
                 .unwrap_or(&file)
                 .display()
                 .to_string();
