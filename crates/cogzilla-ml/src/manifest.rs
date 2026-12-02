@@ -48,7 +48,7 @@ impl ManifestPatch {
             f: self.affine[5],
         };
         GeoBox::new(crs, affine, self.width, self.height)
-            .map(|gb| gb.with_epsg(self.epsg))
+            .and_then(|gb| gb.try_with_epsg(self.epsg))
             .map_err(|e| MlError::InvalidArgument(format!("invalid patch GeoBox: {e}")))
     }
 

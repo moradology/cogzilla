@@ -100,7 +100,7 @@ impl PyGeoBox {
         };
         let mut inner = GeoBox::new(model, affine, width, height).map_err(tms_err)?;
         if let Some(code) = epsg {
-            inner = inner.with_epsg(code);
+            inner = inner.try_with_epsg(code).map_err(tms_err)?;
         }
         Ok(Self {
             inner,
@@ -116,7 +116,7 @@ impl PyGeoBox {
         let (model, epsg) = parse_crs_with_epsg(crs)?;
         let mut inner = GeoBox::from_bbox(bbox, model, width, height).map_err(tms_err)?;
         if let Some(code) = epsg {
-            inner = inner.with_epsg(code);
+            inner = inner.try_with_epsg(code).map_err(tms_err)?;
         }
         Ok(Self {
             inner,
@@ -150,7 +150,7 @@ impl PyGeoBox {
         let mut inner = GeoBox::from_bbox_resolution(bbox, model, res_x, res_y, snap_origin)
             .map_err(tms_err)?;
         if let Some(code) = epsg {
-            inner = inner.with_epsg(code);
+            inner = inner.try_with_epsg(code).map_err(tms_err)?;
         }
         Ok(Self {
             inner,

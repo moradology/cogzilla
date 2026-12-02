@@ -148,14 +148,17 @@ pub async fn render_via_read<R: DatasetReader + ?Sized>(
 
 /// Resolve the EPSG code to write into GeoTIFF GeoKeys for `geobox`.
 ///
-/// Returns the exact EPSG code when known (`3857`, `4326`, `3395`, WGS84 UTM `326xx`/`327xx`,
-/// or an explicit [`GeoBox::epsg`]). Returns [`TilerError::BadRequest`] when the CRS has no
-/// known EPSG code rather than silently tagging a projected CRS as `EPSG:4326`.
+/// Validates that any explicit [`GeoBox::epsg`] tag is consistent with [`GeoBox::crs`],
+/// returning [`TilerError::BadRequest`] on mismatch or when the CRS has no known EPSG code
+/// rather than silently tagging a projected CRS as `EPSG:4326`.
 pub(crate) fn geobox_geotiff_epsg(geobox: &GeoBox) -> Result<u16, TilerError> {
-    geobox.epsg().ok_or_else(|| {
+    let epsg = geobox
+        .validated_epsg()
+        .map_err(|e| TilerError::BadRequest(format!("cannot encode GeoTIFF: {e}")))?;
+    epsg.ok_or_else(|| {
         TilerError::BadRequest(format!(
             "cannot encode GeoTIFF: GeoBox CRS {:?} has no known EPSG code for GeoKeys; \
-             construct the GeoBox with an EPSG code (e.g. GeoBox::with_epsg or GeoBox::from_bbox_epsg)",
+             construct the GeoBox with an EPSG code (e.g. GeoBox::try_with_epsg or GeoBox::from_bbox_epsg)",
             geobox.crs
         ))
     })
@@ -835,10 +838,18 @@ mod tests {
         let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
         let reader = CogReader::open(ctx, "mem://sf.tif").await.unwrap();
 
-        // Construct an Albers GeoBox without attaching an EPSG code.
+        // Construct a custom Transverse Mercator GeoBox with no registered EPSG code.
+        let custom_tm = CrsModel::TransverseMercator(cogzilla_proj::TransverseMercator::new(
+            cogzilla_proj::Ellipsoid::WGS84,
+            12.345,
+            1.234,
+            0.9997,
+            123_456.0,
+            654_321.0,
+        ));
         let untagged = GeoBox::from_bbox(
             [-2_000_000.0, 1_500_000.0, -1_990_000.0, 1_510_000.0],
-            CrsModel::from_epsg(5070).unwrap(),
+            custom_tm,
             8,
             8,
         )
@@ -875,6 +886,64 @@ mod tests {
             matches!(encode_err, Err(TilerError::BadRequest(_))),
             "expected BadRequest for untaggable CRS, got {encode_err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn geotiff_roundtrip_preserves_coordinates_and_epsg_and_rejects_mismatch() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://sf.tif", make_sf_wgs84_cog_bytes());
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let reader = CogReader::open(ctx, "mem://sf.tif").await.unwrap();
+        let plan = geotiff_single_band_plan();
+
+        // 1. Valid projected UTM grid round-trips with matching EPSG tag and affine coordinates
+        let utm_geobox = GeoBox::centered_utm(-122.4194, 37.7749, 16, 16, 100.0).unwrap();
+        assert_eq!(utm_geobox.epsg(), Some(32610));
+        let rendered = reader.render(&utm_geobox, &plan).await.unwrap();
+        let parsed = cogzilla_tiff::parse_cog(&rendered.bytes).unwrap();
+        assert_eq!(parsed.epsg(), Some(32610));
+        assert_eq!(parsed.full_res().pixel_to_crs, utm_geobox.affine);
+        assert_eq!((parsed.full_res().width, parsed.full_res().height), (16, 16));
+
+        // 2. Conflicting tag rejected at tagging boundary AND at GeoTIFF encode boundary
+        assert!(matches!(
+            utm_geobox.clone().try_with_epsg(4326),
+            Err(cogzilla_tms::TmsError::CrsMismatch {
+                expected: Some(32610),
+                actual: 4326,
+            })
+        ));
+        let mut tampered = utm_geobox.clone();
+        tampered.epsg = Some(4326);
+        assert!(matches!(
+            reader.render(&tampered, &plan).await,
+            Err(TilerError::BadRequest(_))
+        ));
+
+        // 3. EPSG:3035 constructed from CrsModel::from_epsg(3035) preserves EPSG:3035 and affine
+        let laea_geobox = GeoBox::from_bbox(
+            [2_500_000.0, 1_500_000.0, 2_500_800.0, 1_500_800.0],
+            CrsModel::from_epsg(3035).unwrap(),
+            8,
+            8,
+        )
+        .unwrap();
+        assert_eq!(laea_geobox.epsg(), Some(3035));
+        let mut slab = AlignedF32Slab::new_uninit(64);
+        slab.as_mut_slice().fill(7.0);
+        let laea_buf = RasterBuffer {
+            geobox: laea_geobox.clone(),
+            storage: RasterStorage::ContiguousChw {
+                bands: 1,
+                data: RasterPlanes::F32(slab),
+            },
+            mask: RasterMask::AllValid,
+            band_meta: vec![BandMeta::default()],
+        };
+        let laea_out = encode_raster_buffer(&laea_buf, &plan).unwrap();
+        let parsed_laea = cogzilla_tiff::parse_cog(&laea_out.bytes).unwrap();
+        assert_eq!(parsed_laea.epsg(), Some(3035));
+        assert_eq!(parsed_laea.full_res().pixel_to_crs, laea_geobox.affine);
     }
 
     #[tokio::test]

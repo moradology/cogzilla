@@ -4,9 +4,9 @@
 
 use cogzilla_proj::CrsModel;
 use cogzilla_proj::crs::walk_edge_bounds;
-use cogzilla_raster::Affine2D;
+use cogzilla_raster::{Affine2D, TileCoord};
 
-use crate::TmsError;
+use crate::{GeoBox, TmsError};
 
 /// Definition of a single zoom level (tile matrix) within an OGC [`TmsDef`].
 ///
@@ -758,6 +758,23 @@ impl TmsDef {
         let col = (col_f.floor() as i64).clamp(0, (m.matrix_width - 1) as i64) as u64;
         let row = (row_f.floor() as i64).clamp(0, (m.matrix_height - 1) as i64) as u64;
         Some((u32::try_from(col).ok()?, u32::try_from(row).ok()?))
+    }
+
+    /// Map WGS84 `(lon, lat)` in degrees to the [`TileCoord`] containing it at zoom `z`.
+    ///
+    /// Returns `None` under the same domain conditions as [`Self::tile_at`].
+    #[inline]
+    pub fn tile_at_lonlat(&self, lon: f64, lat: f64, z: u8) -> Option<TileCoord> {
+        let (x, y) = self.tile_at(lon, lat, z)?;
+        Some(TileCoord { z, x, y })
+    }
+
+    /// Construct the native-resolution [`GeoBox`] for `tile` in this TileMatrixSet.
+    ///
+    /// Shorthand for `GeoBox::from_tms_tile(self, tile.z, tile.x, tile.y, None)`.
+    #[inline]
+    pub fn geobox(&self, tile: TileCoord) -> Result<GeoBox, TmsError> {
+        GeoBox::from_tms_tile(self, tile.z, tile.x, tile.y, None)
     }
 
     /// Return an iterator over all `(x, y)` tiles at zoom `z` covering `wgs84_bounds`
