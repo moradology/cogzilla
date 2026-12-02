@@ -95,7 +95,11 @@ impl WasmError {
             | ZarrError::UnsupportedCrs { .. }
             | ZarrError::UnsupportedCalendar { .. }
             | ZarrError::IrregularGrid { .. } => Self::UNSUPPORTED,
-            ZarrError::Io { .. } => Self::IO_ERROR,
+            ZarrError::Io { .. }
+            | ZarrError::Forbidden(_)
+            | ZarrError::UpstreamRefused { .. }
+            | ZarrError::UpstreamTimeout { .. }
+            | ZarrError::UpstreamError { .. } => Self::IO_ERROR,
             ZarrError::InvalidSelection { .. }
             | ZarrError::InvalidSel { .. }
             | ZarrError::SelOutOfRange { .. }

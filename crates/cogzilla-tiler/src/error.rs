@@ -5,7 +5,7 @@ use cogzilla_io::IoError;
 use cogzilla_proj::ProjError;
 use cogzilla_tms::TmsError;
 #[cfg(feature = "zarr")]
-use cogzilla_zarr::ZarrError;
+use cogzilla_zarr::{ZarrError, ZarrErrorKind};
 use thiserror::Error;
 
 /// Unified error type for `cogzilla-tiler` dataset reads, tile renders, and analytics.
@@ -98,34 +98,18 @@ fn classify_tms_error(err: &TmsError) -> ErrorKind {
 
 #[cfg(feature = "zarr")]
 fn classify_zarr_error(err: &ZarrError) -> ErrorKind {
-    match err {
-        ZarrError::NotFound { .. }
-        | ZarrError::GroupNotFound { .. }
-        | ZarrError::VariableNotFound { .. }
-        | ZarrError::MissingChunk { .. } => ErrorKind::NotFound,
-        ZarrError::OutOfBounds { .. } | ZarrError::SelOutOfRange { .. } => ErrorKind::OutOfBounds,
-        ZarrError::UpstreamRefused { .. } => ErrorKind::Forbidden,
-        ZarrError::UpstreamTimeout { .. } => ErrorKind::Timeout,
-        ZarrError::CapExceeded { .. } | ZarrError::ChunkTooLarge { .. } => ErrorKind::LimitExceeded,
-        ZarrError::UnsupportedVersion(_)
-        | ZarrError::UnsupportedSampleType(_)
-        | ZarrError::UnsupportedRank(_)
-        | ZarrError::UnsupportedCodec { .. }
-        | ZarrError::UnsupportedCrs { .. }
-        | ZarrError::IrregularGrid { .. }
-        | ZarrError::UnsupportedCalendar { .. }
-        | ZarrError::UnsupportedOperation { .. } => ErrorKind::Unsupported,
-        ZarrError::InvalidSelection { .. }
-        | ZarrError::InvalidSel { .. }
-        | ZarrError::AmbiguousVariable { .. }
-        | ZarrError::NotAZarrStore { .. } => ErrorKind::InvalidInput,
-        ZarrError::Json(_)
-        | ZarrError::MissingField { .. }
-        | ZarrError::BadField { .. }
-        | ZarrError::Codec { .. } => ErrorKind::Corrupt,
-        ZarrError::UpstreamError { .. } => ErrorKind::Upstream,
-        ZarrError::Io { .. } => ErrorKind::Io,
-        _ => ErrorKind::Internal,
+    match err.kind() {
+        ZarrErrorKind::InvalidInput => ErrorKind::InvalidInput,
+        ZarrErrorKind::NotFound => ErrorKind::NotFound,
+        ZarrErrorKind::OutOfBounds => ErrorKind::OutOfBounds,
+        ZarrErrorKind::Forbidden => ErrorKind::Forbidden,
+        ZarrErrorKind::Unsupported => ErrorKind::Unsupported,
+        ZarrErrorKind::LimitExceeded => ErrorKind::LimitExceeded,
+        ZarrErrorKind::Upstream => ErrorKind::Upstream,
+        ZarrErrorKind::Timeout => ErrorKind::Timeout,
+        ZarrErrorKind::Corrupt => ErrorKind::Corrupt,
+        ZarrErrorKind::Io => ErrorKind::Io,
+        ZarrErrorKind::Internal | _ => ErrorKind::Internal,
     }
 }
 
@@ -155,7 +139,7 @@ impl TilerError {
         match self {
             Self::Io(io) => io.is_fatal(),
             #[cfg(feature = "zarr")]
-            Self::Zarr(ZarrError::UpstreamRefused { .. }) => true,
+            Self::Zarr(ZarrError::Forbidden(_) | ZarrError::UpstreamRefused { .. }) => true,
             Self::Shared(inner) => inner.is_fatal(),
             _ => false,
         }
@@ -305,6 +289,11 @@ mod tests {
                 TilerError::Zarr(ZarrError::OutOfBounds { detail: "oob".into() }).kind(),
                 ErrorKind::OutOfBounds
             );
+            assert_eq!(
+                TilerError::Zarr(ZarrError::Forbidden("s3://blocked".into())).kind(),
+                ErrorKind::Forbidden
+            );
+            assert!(TilerError::Zarr(ZarrError::Forbidden("s3://blocked".into())).is_fatal());
             assert_eq!(
                 TilerError::Zarr(ZarrError::UpstreamRefused { key: "k".into(), status: 403 }).kind(),
                 ErrorKind::Forbidden

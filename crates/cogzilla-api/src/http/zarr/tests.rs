@@ -125,6 +125,7 @@ fn status_table_covers_every_row_of_issue_388() {
         (ZarrError::NotAZarrStore { searched: "zarr.json, .zmetadata, .zgroup, .zarray" }, StatusCode::BAD_REQUEST, "zarr.json"),
         (ZarrError::NotFound { key: "s3://bucket/missing.zarr".into() }, StatusCode::NOT_FOUND, "missing.zarr"),
         (ZarrError::OutOfBounds { detail: "GeoJSON feature does not intersect Zarr dataset bounds".into() }, StatusCode::NOT_FOUND, "does not intersect Zarr dataset bounds"),
+        (ZarrError::Forbidden("s3://blocked/store".into()), StatusCode::FORBIDDEN, "blocked/store"),
         (ZarrError::UpstreamRefused { key: "s3://private/store".into(), status: 403 }, StatusCode::FORBIDDEN, "403"),
         (ZarrError::UpstreamTimeout { key: "https://example.com/zarr.json".into(), detail: "timed out".into() }, StatusCode::GATEWAY_TIMEOUT, "zarr.json"),
         (ZarrError::UpstreamError { key: "https://example.com/c/0/0".into(), detail: "truncated".into() }, StatusCode::BAD_GATEWAY, "c/0/0"),
@@ -340,6 +341,7 @@ async fn zarr_error_to_response_redacts_signed_urls_and_credentials() {
     let expected_clean = "https://example.com/store.zarr";
 
     let cases = vec![
+        ZarrError::Forbidden(signed.into()),
         ZarrError::UpstreamRefused {
             key: signed.into(),
             status: 403,
@@ -597,6 +599,11 @@ fn issue_937_zarr_err_to_tiler_err_and_classify_zarr_error_agree() {
             },
             StatusCode::GATEWAY_TIMEOUT,
             "UpstreamTimeout",
+        ),
+        (
+            || ZarrError::Forbidden("s3://blocked/store".into()),
+            StatusCode::FORBIDDEN,
+            "Forbidden",
         ),
         (
             || ZarrError::UpstreamRefused {

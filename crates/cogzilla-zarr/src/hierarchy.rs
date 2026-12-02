@@ -763,17 +763,11 @@ impl FsStore {
                 && key.as_bytes()[0].is_ascii_alphabetic()
                 && key.as_bytes()[1] == b':')
         {
-            return Err(ZarrError::UpstreamRefused {
-                key: key.to_string(),
-                status: 403,
-            });
+            return Err(ZarrError::Forbidden(key.to_string()));
         }
         let trimmed = key.trim_end_matches('/');
         if trimmed.split('/').any(|seg| seg == "..") {
-            return Err(ZarrError::UpstreamRefused {
-                key: key.to_string(),
-                status: 403,
-            });
+            return Err(ZarrError::Forbidden(key.to_string()));
         }
         let mut rel = PathBuf::new();
         for comp in Path::new(trimmed).components() {
@@ -783,10 +777,7 @@ impl FsStore {
                 std::path::Component::ParentDir
                 | std::path::Component::RootDir
                 | std::path::Component::Prefix(_) => {
-                    return Err(ZarrError::UpstreamRefused {
-                        key: key.to_string(),
-                        status: 403,
-                    });
+                    return Err(ZarrError::Forbidden(key.to_string()));
                 }
             }
         }
@@ -1374,31 +1365,31 @@ mod tests {
             "ok\0.txt",
         ] {
             assert!(
-                matches!(store.get(bad).await, Err(ZarrError::UpstreamRefused { status: 403, .. })),
+                matches!(store.get(bad).await, Err(ZarrError::Forbidden(_))),
                 "FsStore::get should reject {bad:?}"
             );
             assert!(
                 matches!(
                     store.get_range(bad, 0, 4).await,
-                    Err(ZarrError::UpstreamRefused { status: 403, .. })
+                    Err(ZarrError::Forbidden(_))
                 ),
                 "FsStore::get_range should reject {bad:?}"
             );
             assert!(
-                matches!(store.size(bad).await, Err(ZarrError::UpstreamRefused { status: 403, .. })),
+                matches!(store.size(bad).await, Err(ZarrError::Forbidden(_))),
                 "FsStore::size should reject {bad:?}"
             );
             assert!(
                 matches!(
                     store.list_dir(bad).await,
-                    Err(ZarrError::UpstreamRefused { status: 403, .. })
+                    Err(ZarrError::Forbidden(_))
                 ),
                 "FsStore::list_dir should reject {bad:?}"
             );
             assert!(
                 matches!(
                     store.list_prefix_objects(bad, 10).await,
-                    Err(ZarrError::UpstreamRefused { status: 403, .. })
+                    Err(ZarrError::Forbidden(_))
                 ),
                 "FsStore::list_prefix_objects should reject {bad:?}"
             );

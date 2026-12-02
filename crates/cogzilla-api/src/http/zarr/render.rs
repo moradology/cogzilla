@@ -39,13 +39,15 @@ fn io_err_to_zarr_err(io_e: &cogzilla_tiler::deps::io::IoError) -> ZarrError {
     let msg = io_e.to_string();
     match crate::http::responses::classify_io_error(io_e) {
         crate::http::HttpErrorClass::NotFound => ZarrError::NotFound { key: msg },
-        crate::http::HttpErrorClass::Forbidden => {
-            let status = match io_e.root() {
-                cogzilla_tiler::deps::io::IoError::HttpStatus { status, .. } => *status,
-                _ => 403,
-            };
-            ZarrError::UpstreamRefused { key: msg, status }
-        }
+        crate::http::HttpErrorClass::Forbidden => match io_e.root() {
+            cogzilla_tiler::deps::io::IoError::HttpStatus { status, .. } => {
+                ZarrError::UpstreamRefused {
+                    key: msg,
+                    status: *status,
+                }
+            }
+            _ => ZarrError::Forbidden(msg),
+        },
         crate::http::HttpErrorClass::UpstreamTimeout => ZarrError::UpstreamTimeout {
             key: String::new(),
             detail: msg,
@@ -69,9 +71,12 @@ fn tiler_err_to_zarr_err_ref(err: &TilerError) -> ZarrError {
         TilerError::Shared(inner) => tiler_err_to_zarr_err_ref(inner),
         TilerError::Zarr(z) => match crate::http::zarr::classify_zarr_error(z) {
             crate::http::HttpErrorClass::NotFound => ZarrError::NotFound { key: z.to_string() },
-            crate::http::HttpErrorClass::Forbidden => ZarrError::UpstreamRefused {
-                key: z.to_string(),
-                status: 403,
+            crate::http::HttpErrorClass::Forbidden => match z {
+                ZarrError::UpstreamRefused { key, status } => ZarrError::UpstreamRefused {
+                    key: key.clone(),
+                    status: *status,
+                },
+                _ => ZarrError::Forbidden(z.to_string()),
             },
             crate::http::HttpErrorClass::UpstreamTimeout => ZarrError::UpstreamTimeout {
                 key: String::new(),

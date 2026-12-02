@@ -404,7 +404,7 @@ pub async fn resolve_zarr_rescale(
             .map_err(|e| match e {
                 ZarrError::NotFound { key } => TilerError::NotFound(key),
                 ZarrError::OutOfBounds { detail } => TilerError::NotFound(detail),
-                ZarrError::UpstreamRefused { .. } => {
+                ZarrError::Forbidden(_) | ZarrError::UpstreamRefused { .. } => {
                     TilerError::Io(cogzilla_io::IoError::Forbidden(e.to_string()))
                 }
                 ZarrError::UpstreamTimeout { .. } => TilerError::RequestTimeout(e.to_string()),
@@ -509,10 +509,7 @@ fn tiler_err_to_zarr(e: &TilerError) -> ZarrError {
             key: String::new(),
             detail: detail.clone(),
         },
-        TilerError::Io(cogzilla_io::IoError::Forbidden(_)) => ZarrError::UpstreamRefused {
-            key: String::new(),
-            status: 403,
-        },
+        TilerError::Io(cogzilla_io::IoError::Forbidden(msg)) => ZarrError::Forbidden(msg.clone()),
         other => ZarrError::InvalidSelection {
             detail: other.to_string(),
         },

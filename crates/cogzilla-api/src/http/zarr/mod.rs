@@ -123,7 +123,9 @@ pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
         | ZarrError::BadField { .. }
         | ZarrError::Json(_) => super::HttpErrorClass::ClientFault,
         ZarrError::NotFound { .. } | ZarrError::OutOfBounds { .. } => super::HttpErrorClass::NotFound,
-        ZarrError::UpstreamRefused { .. } => super::HttpErrorClass::Forbidden,
+        ZarrError::Forbidden(_) | ZarrError::UpstreamRefused { .. } => {
+            super::HttpErrorClass::Forbidden
+        }
         ZarrError::UpstreamTimeout { .. } => super::HttpErrorClass::UpstreamTimeout,
         ZarrError::UnsupportedCodec { .. } | ZarrError::UnsupportedOperation { .. } => {
             super::HttpErrorClass::NotImplemented
