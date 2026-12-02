@@ -6,8 +6,12 @@
 
 use std::collections::HashMap;
 
-use cogzilla_proj::{CrsModel, epsg::unit_metres, epsg_table::EPSG_TABLE, lookup_epsg};
-use cogzilla_proj::GeoKeys;
+use cogzilla_proj::{
+    CrsModel, GeoKeys,
+    epsg::unit_metres,
+    epsg_table::{EPSG_TABLE, WGS84_LIKE_GCS},
+    lookup_epsg,
+};
 
 const REFERENCE: &str = include_str!("data/epsg_reference.csv");
 
@@ -62,4 +66,89 @@ fn every_entry_matches_proj() {
         );
     }
     println!("largest forward error: {:.3e} m (EPSG:{})", worst.0, worst.1);
+}
+
+#[test]
+fn ballpark_only_non_wgs84_datums_are_refused() {
+    // Issue #1189: IG05 Intermediate Datum (EPSG:6984 Israeli Grid 05, EPSG:6983 IG05 Intermediate
+    // CRS) and UK Network Rail Intermediate Reference Frames (e.g. EPSG:9300 HS2 Survey Grid,
+    // EPSG:9299 HS2-IRF) only have ballpark transformations in PROJ and must not be accepted as
+    // WGS84-equivalent.
+    for code in [6984_u16, 9300, 9549, 9697] {
+        assert!(
+            lookup_epsg(code).is_none(),
+            "ballpark-only non-WGS84 projected EPSG:{code} must not be in EPSG_TABLE"
+        );
+        let keys = GeoKeys {
+            projected_cs_type: Some(code),
+            ..Default::default()
+        };
+        assert!(
+            CrsModel::from_geo_keys(&keys).is_err(),
+            "EPSG:{code} must be refused by CrsModel::from_geo_keys"
+        );
+    }
+
+    for code in [6983_u16, 9299, 9547, 9696, 4019, 4030] {
+        assert!(
+            WGS84_LIKE_GCS.binary_search(&code).is_err(),
+            "ballpark-only non-WGS84 geographic EPSG:{code} must not be in WGS84_LIKE_GCS"
+        );
+        assert!(
+            !cogzilla_raster::is_geographic_epsg(code),
+            "ballpark-only non-WGS84 geographic EPSG:{code} must not pass is_geographic_epsg"
+        );
+        let keys = GeoKeys {
+            model_type: Some(2),
+            geographic_type: Some(code),
+            ..Default::default()
+        };
+        assert!(
+            CrsModel::from_geo_keys(&keys).is_err(),
+            "geographic EPSG:{code} must be refused by CrsModel::from_geo_keys"
+        );
+    }
+}
+
+#[test]
+fn wgs84_equivalent_frames_remain_supported() {
+    // Modern geocentric frames (CGCS2000, NAD83 realizations, ETRS89, WGS84 UTM) and intentional
+    // authalic sphere equal-area projections remain supported even when PROJ lacks a direct
+    // non-ballpark transform to EPSG:4326.
+    for code in [4547_u16, 6307, 10285, 25832, 32632, 2163, 3408] {
+        assert!(
+            lookup_epsg(code).is_some(),
+            "WGS84-equivalent projected EPSG:{code} should remain in EPSG_TABLE"
+        );
+        let keys = GeoKeys {
+            projected_cs_type: Some(code),
+            ..Default::default()
+        };
+        assert!(
+            CrsModel::from_geo_keys(&keys).is_ok(),
+            "projected EPSG:{code} should resolve via CrsModel::from_geo_keys"
+        );
+    }
+
+    for code in [4326_u16, 4269, 4258, 4490, 6783, 10284] {
+        assert!(
+            WGS84_LIKE_GCS.binary_search(&code).is_ok(),
+            "WGS84-equivalent geographic EPSG:{code} should remain in WGS84_LIKE_GCS"
+        );
+        let keys = GeoKeys {
+            model_type: Some(2),
+            geographic_type: Some(code),
+            ..Default::default()
+        };
+        assert!(
+            CrsModel::from_geo_keys(&keys).is_ok(),
+            "geographic EPSG:{code} should resolve via CrsModel::from_geo_keys"
+        );
+    }
+
+    assert_eq!(
+        cogzilla_raster::WGS84_LIKE_GCS,
+        WGS84_LIKE_GCS,
+        "cogzilla-raster::WGS84_LIKE_GCS must stay in sync with cogzilla-proj::epsg_table::WGS84_LIKE_GCS"
+    );
 }
