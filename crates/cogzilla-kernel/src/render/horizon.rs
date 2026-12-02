@@ -12,8 +12,8 @@ use cogzilla_raster::dem::{DemAlgorithm, OpennessKind};
 
 
 use super::dem::{
-    dem_gradient, fast_cbrt_nonneg_f32, hillshade_dot_from_grad, linear_to_srgb_lut,
-    linear_to_srgb_with_lut, oklab_modulate_rgb, srgb_to_linear_lut,
+    dem_gradient, fast_cbrt_nonneg_f32, hillshade_dot_from_grad, linear_to_srgb_ch,
+    oklab_modulate_rgb, srgb_to_linear_lut,
 };
 use super::rescale_u8;
 
@@ -863,12 +863,13 @@ pub fn oklab_modulate_rgb_horizon(rgb: [u8; 3], p: HorizonModulateParams) -> [u8
 
     let g_gray = (l_new * l_new * l_new).clamp(0.0, 1.0);
     let mut t = 1.0f32;
-    for c in [or, og, ob] {
-        if c < 0.0 {
-            t = t.min(g_gray / (g_gray - c).max(1e-6));
-        } else if c > 1.0 {
-            t = t.min((1.0 - g_gray) / (c - g_gray).max(1e-6));
-        }
+    let c_min = or.min(og).min(ob);
+    if c_min < 0.0 {
+        t = t.min(g_gray / (g_gray - c_min).max(1e-6));
+    }
+    let c_max = or.max(og).max(ob);
+    if c_max > 1.0 {
+        t = t.min((1.0 - g_gray) / (c_max - g_gray).max(1e-6));
     }
     if t < 1.0 {
         let t = t.max(0.0);
@@ -877,12 +878,7 @@ pub fn oklab_modulate_rgb_horizon(rgb: [u8; 3], p: HorizonModulateParams) -> [u8
         ob = g_gray + t * (ob - g_gray);
     }
 
-    let l2s = linear_to_srgb_lut();
-    [
-        linear_to_srgb_with_lut(or, l2s),
-        linear_to_srgb_with_lut(og, l2s),
-        linear_to_srgb_with_lut(ob, l2s),
-    ]
+    [linear_to_srgb_ch(or), linear_to_srgb_ch(og), linear_to_srgb_ch(ob)]
 }
 
 /// Evaluate fused hypsometric `ShadedRelief` with optional horizon cast shadows and Sky-View Factor

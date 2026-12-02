@@ -577,33 +577,39 @@ pub(super) fn srgb_to_linear_lut() -> &'static [f32; 256] {
     })
 }
 
-/// 4096-entry linear `[0, 1]` -> sRGB `u8` lookup table indexed by `c.sqrt()` (4 KiB, lazily
-/// initialized once). Indexing by `sqrt(c)` concentrates resolution near 0 where the sRGB curve
-/// has steep slope, giving `<= 1` LSB max error with a single hardware `f32.sqrt` and zero `powf`.
-const LIN_TO_SRGB_LUT_LEN: usize = 4096;
-
+/// Exact gather-free linear `[0, 1]` -> sRGB `u8` encoder.
+///
+/// Uses the exact linear toe for `c <= 0.0031308`. Above the toe, evaluates a degree-5 Chebyshev
+/// polynomial in `t = c.sqrt().sqrt()` (`c^(1/4)`) approximating `255 * (1.055 * t^(5/3) - 0.055)`
+/// with max error `< 0.00235` byte across all 70.4M nonlinear `f32` inputs in `[0.0031308, 1.0]`.
+/// When `a = P(t) + 0.5` is more than `1/256` away from an integer boundary (~99.2% of floats),
+/// truncation is guaranteed 0-LSB identical to the exact `powf(1/2.4)` encoder; otherwise falls
+/// back to the exact `powf` formula.
 #[inline(always)]
-pub(super) fn linear_to_srgb_lut() -> &'static [u8; LIN_TO_SRGB_LUT_LEN] {
-    static LUT: OnceLock<[u8; LIN_TO_SRGB_LUT_LEN]> = OnceLock::new();
-    LUT.get_or_init(|| {
-        let mut t = [0u8; LIN_TO_SRGB_LUT_LEN];
-        let denom = (LIN_TO_SRGB_LUT_LEN - 1) as f64;
-        for (i, slot) in t.iter_mut().enumerate() {
-            let u = (i as f64) / denom;
-            let c = u * u;
-            let s = if c <= 0.0031308 {
-                c * 12.92
-            } else {
-                1.055 * c.powf(1.0 / 2.4) - 0.055
-            };
-            *slot = (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-        }
-        t
-    })
+#[allow(clippy::excessive_precision)]
+pub(super) fn linear_to_srgb_ch(c: f32) -> u8 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        return (c * (12.92 * 255.0) + 0.5).clamp(0.0, 255.0) as u8;
+    }
+    let t = c.sqrt().sqrt();
+    let p = ((((-16.134_857_177_7 * t + 69.987_907_409_7) * t - 142.735_229_492_2) * t
+        + 317.617_462_158_2)
+        * t
+        + 41.968_143_463_1)
+        * t
+        - 15.704_491_615_3;
+    let a = p + 0.5;
+    if (a - a.round()).abs() > (1.0 / 256.0) {
+        a.clamp(0.0, 255.0) as u8
+    } else {
+        let s = 1.055 * c.powf(1.0 / 2.4) - 0.055;
+        (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+    }
 }
 
-/// Fast cube root for non-negative `f32` using IEEE-754 bit-level initial guess + 2 Halley
-/// iterations (cubic convergence -> ~1.75 ULP max error across positive `f32`, zero `libm::powf`).
+/// Fast cube root for `x` in `[0, 1]` (OKLab LMS domain) using IEEE-754 bit-level initial guess +
+/// 2 Halley iterations (<= 4 ULPs vs `powf(1/3)` across all 256^3 sRGB triples, zero `libm::powf`).
 #[inline(always)]
 pub(super) fn fast_cbrt_nonneg_f32(x: f32) -> f32 {
     if x <= 0.0 {
@@ -614,12 +620,6 @@ pub(super) fn fast_cbrt_nonneg_f32(x: f32) -> f32 {
     y *= (y3 + 2.0 * x) / (2.0 * y3 + x);
     let y3 = y * y * y;
     y * ((y3 + 2.0 * x) / (2.0 * y3 + x))
-}
-
-#[inline(always)]
-pub(super) fn linear_to_srgb_with_lut(c: f32, lut: &[u8; LIN_TO_SRGB_LUT_LEN]) -> u8 {
-    let idx = (c.clamp(0.0, 1.0).sqrt() * ((LIN_TO_SRGB_LUT_LEN - 1) as f32) + 0.5) as usize;
-    lut[idx.min(LIN_TO_SRGB_LUT_LEN - 1)]
 }
 
 /// Perceptually modulate an sRGB triple's OKLab lightness `L` around flat-ground illumination
@@ -681,16 +681,16 @@ pub fn oklab_modulate_rgb(
     let mut ob = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
 
     // Radial linear-sRGB gamut clip toward neutral gray at the target lightness L'.
+    // Only min(r,g,b) can tighten the lower face (< 0) and only max(r,g,b) can tighten (> 1).
     let g_gray = (l_new * l_new * l_new).clamp(0.0, 1.0);
     let mut t = 1.0f32;
-    for c in [or, og, ob] {
-        if c < 0.0 {
-            let denom = (g_gray - c).max(1e-6);
-            t = t.min(g_gray / denom);
-        } else if c > 1.0 {
-            let denom = (c - g_gray).max(1e-6);
-            t = t.min((1.0 - g_gray) / denom);
-        }
+    let c_min = or.min(og).min(ob);
+    if c_min < 0.0 {
+        t = t.min(g_gray / (g_gray - c_min).max(1e-6));
+    }
+    let c_max = or.max(og).max(ob);
+    if c_max > 1.0 {
+        t = t.min((1.0 - g_gray) / (c_max - g_gray).max(1e-6));
     }
     if t < 1.0 {
         let t = t.max(0.0);
@@ -699,11 +699,10 @@ pub fn oklab_modulate_rgb(
         ob = g_gray + t * (ob - g_gray);
     }
 
-    let l2s = linear_to_srgb_lut();
     [
-        linear_to_srgb_with_lut(or, l2s),
-        linear_to_srgb_with_lut(og, l2s),
-        linear_to_srgb_with_lut(ob, l2s),
+        linear_to_srgb_ch(or),
+        linear_to_srgb_ch(og),
+        linear_to_srgb_ch(ob),
     ]
 }
 
@@ -1888,15 +1887,14 @@ mod oklab_lut_tests {
             assert_eq!(s2l[usize::from(u)].to_bits(), ref_srgb_to_linear(u).to_bits());
         }
 
-        let l2s = linear_to_srgb_lut();
         let mut max_lsb_err = 0u8;
-        for k in 0..=10_000u32 {
-            let c = (k as f32) / 10_000.0;
-            let got = linear_to_srgb_with_lut(c, l2s);
+        for k in 0..=100_000u32 {
+            let c = (k as f32) / 100_000.0;
+            let got = linear_to_srgb_ch(c);
             let exp = ref_linear_to_srgb(c);
             max_lsb_err = max_lsb_err.max(got.abs_diff(exp));
         }
-        assert!(max_lsb_err <= 1, "linear_to_srgb max LSB error {max_lsb_err} > 1");
+        assert_eq!(max_lsb_err, 0, "linear_to_srgb_ch must be 0-LSB exact");
 
         assert_eq!(fast_cbrt_nonneg_f32(0.0), 0.0);
         assert_eq!(fast_cbrt_nonneg_f32(-1.0), 0.0);
