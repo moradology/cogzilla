@@ -969,6 +969,18 @@ pub fn write_geotiff(
     write_geotiff_with_options(spec, GeoTiffWriteOptions::default(), write_pixels)
 }
 
+/// Fallible uncompressed Classic GeoTIFF writer described by `spec`, taking pixel bytes from
+/// `write_pixels` (in `spec.layout` order, exact length `spec.pixel_bytes()`).
+///
+/// Returns `Err(CodecError::SizeMismatch { expected, got })` if `write_pixels` writes fewer or
+/// more bytes than `spec.pixel_bytes()`.
+pub fn try_write_geotiff(
+    spec: &GeoTiffSpec<'_>,
+    write_pixels: impl FnOnce(&mut BytesMut),
+) -> Result<Bytes, cogzilla_codec::CodecError> {
+    try_write_geotiff_with_options(spec, GeoTiffWriteOptions::default(), write_pixels)
+}
+
 /// Validate that a TIFF tile dimension obeys TIFF 6.0 §15 (positive multiple of 16).
 fn validate_tile_size(tile_size: u32) -> Result<u32, cogzilla_codec::CodecError> {
     if tile_size == 0 || !tile_size.is_multiple_of(16) {
@@ -982,9 +994,10 @@ fn validate_tile_size(tile_size: u32) -> Result<u32, cogzilla_codec::CodecError>
 /// Fallible GeoTIFF writer described by `spec` and `options`, taking pixel bytes from
 /// `write_pixels` (in `spec.layout` order, exact length `spec.pixel_bytes()`).
 ///
-/// Returns `Err(CodecError::Unsupported(_))` when `Compression::Zstd` is requested
-/// without the `c-codecs` feature (or on `wasm32`), or when `options.tile_size` is
-/// `Some(ts)` with `ts == 0` or `ts % 16 != 0` (TIFF 6.0 §15).
+/// Returns `Err(CodecError::SizeMismatch { expected, got })` when `write_pixels` writes fewer or
+/// more bytes than `spec.pixel_bytes()`, and `Err(CodecError::Unsupported(_))` when
+/// `Compression::Zstd` is requested without the `c-codecs` feature (or on `wasm32`), or when
+/// `options.tile_size` is `Some(ts)` with `ts == 0` or `ts % 16 != 0` (TIFF 6.0 §15).
 pub fn try_write_geotiff_with_options(
     spec: &GeoTiffSpec<'_>,
     options: GeoTiffWriteOptions,
@@ -1075,6 +1088,15 @@ fn write_geotiff_placed_with_options(
     write_geotiff_placed_with_options_and_mask(spec, placement, options, None, None, write_pixels)
 }
 
+/// How internal GeoTIFF write helpers handle pixel callbacks whose byte count differs from
+/// `spec.pixel_bytes()`: fallible `try_write_*` entry points enforce exact length (`Strict`),
+/// while legacy infallible `write_*` / `encode_*` wrappers preserve zero-fill/truncation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PayloadLengthPolicy {
+    Strict,
+    PadOrTruncate,
+}
+
 /// Like [`write_geotiff_placed_with_options`], accepting an optional per-sample validity mask
 /// (`1` = valid, `0` = nodata/fill, in `spec.layout` sample order) for overview downsampling and
 /// an optional per-pixel validity mask (`w * h`, `0` = invalid, non-zero = valid) written as a
@@ -1089,12 +1111,13 @@ fn write_geotiff_placed_with_options_and_mask(
 ) -> Bytes {
     let effective = downgrade_unsupported_compression(options);
     #[allow(clippy::expect_used)] // documented panicking convenience wrapper; see try_write_geotiff_with_options
-    try_write_geotiff_placed_with_options_and_mask(
+    try_write_geotiff_placed_with_options_and_mask_inner(
         spec,
         placement,
         effective,
         overview_validity,
         internal_mask,
+        PayloadLengthPolicy::PadOrTruncate,
         write_pixels,
     )
     .expect("geotiff compression")
@@ -1141,6 +1164,26 @@ fn try_write_geotiff_placed_with_options_and_mask(
     internal_mask: Option<Vec<u8>>,
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Result<Bytes, cogzilla_codec::CodecError> {
+    try_write_geotiff_placed_with_options_and_mask_inner(
+        spec,
+        placement,
+        options,
+        overview_validity,
+        internal_mask,
+        PayloadLengthPolicy::Strict,
+        write_pixels,
+    )
+}
+
+fn try_write_geotiff_placed_with_options_and_mask_inner(
+    spec: &GeoTiffSpec<'_>,
+    placement: GeoTiffPlacement,
+    options: GeoTiffWriteOptions,
+    overview_validity: Option<Vec<u8>>,
+    internal_mask: Option<Vec<u8>>,
+    length_policy: PayloadLengthPolicy,
+    write_pixels: impl FnOnce(&mut BytesMut),
+) -> Result<Bytes, cogzilla_codec::CodecError> {
     #[cfg(not(all(feature = "c-codecs", not(target_arch = "wasm32"))))]
     if options.compression == Compression::Zstd {
         return Err(cogzilla_codec::CodecError::Unsupported(
@@ -1161,15 +1204,27 @@ fn try_write_geotiff_placed_with_options_and_mask(
 
     // Zero-scratch fast path for default uncompressed Classic single-strip TIFFs.
     if fast_uncompressed_strip {
-        return Ok(write_geotiff_placed(spec, placement, write_pixels));
+        return try_write_geotiff_placed(spec, placement, length_policy, write_pixels);
     }
 
     let mut raw_pixels = BytesMut::with_capacity(pixel_bytes);
     write_pixels(&mut raw_pixels);
-    if raw_pixels.len() < pixel_bytes {
-        raw_pixels.resize(pixel_bytes, 0);
-    } else if raw_pixels.len() > pixel_bytes {
-        raw_pixels.truncate(pixel_bytes);
+    match length_policy {
+        PayloadLengthPolicy::Strict => {
+            if raw_pixels.len() != pixel_bytes {
+                return Err(cogzilla_codec::CodecError::SizeMismatch {
+                    expected: pixel_bytes,
+                    got: raw_pixels.len(),
+                });
+            }
+        }
+        PayloadLengthPolicy::PadOrTruncate => {
+            if raw_pixels.len() < pixel_bytes {
+                raw_pixels.resize(pixel_bytes, 0);
+            } else if raw_pixels.len() > pixel_bytes {
+                raw_pixels.truncate(pixel_bytes);
+            }
+        }
     }
 
     if let Some(ts) = validated_tile_size {
@@ -2218,12 +2273,13 @@ pub fn is_geotiff_compressed(bytes: &[u8]) -> bool {
     false
 }
 
-/// [`write_geotiff`] with explicit [`GeoTiffPlacement`] georeferencing (`spec.bbox` is not read).
-fn write_geotiff_placed(
+/// [`try_write_geotiff`] with explicit [`GeoTiffPlacement`] georeferencing (`spec.bbox` is not read).
+fn try_write_geotiff_placed(
     spec: &GeoTiffSpec<'_>,
     placement: GeoTiffPlacement,
+    length_policy: PayloadLengthPolicy,
     write_pixels: impl FnOnce(&mut BytesMut),
-) -> Bytes {
+) -> Result<Bytes, cogzilla_codec::CodecError> {
     let bands = spec.bands as usize;
     let pixel_bytes = spec.pixel_bytes();
     let planar = spec.layout == GeoTiffLayout::Planar && bands > 1;
@@ -2262,10 +2318,24 @@ fn write_geotiff_placed(
         .expect("invariant: Classic TIFF strip offsets/bytecounts fit in u32");
     let _ = (n_extra, nodata_count);
 
+    let before_pixels = buf.len();
     write_pixels(&mut buf);
-    debug_assert!(buf.len() <= file_len, "pixel writer overran the strip data");
-    buf.resize(file_len, 0);
-    buf.freeze()
+    let written = buf.len().saturating_sub(before_pixels);
+    match length_policy {
+        PayloadLengthPolicy::Strict => {
+            if written != pixel_bytes {
+                return Err(cogzilla_codec::CodecError::SizeMismatch {
+                    expected: pixel_bytes,
+                    got: written,
+                });
+            }
+        }
+        PayloadLengthPolicy::PadOrTruncate => {
+            debug_assert!(buf.len() <= file_len, "pixel writer overran the strip data");
+            buf.resize(file_len, 0);
+        }
+    }
+    Ok(buf.freeze())
 }
 
 /// The sample type of a raw-array GeoTIFF of `kind`.
