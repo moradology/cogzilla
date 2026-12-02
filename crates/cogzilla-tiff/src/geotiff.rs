@@ -1425,7 +1425,7 @@ fn parse_overview_nodata(sample: GeoTiffSample, nodata: Option<&str>) -> Overvie
             return Some(v);
         }
         let f = crate::parse_gdal_nodata(trimmed)?;
-        if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f < 18_446_744_073_709_551_616.0 {
+        if f.is_finite() && f.fract() == 0.0 && (0.0..18_446_744_073_709_551_616.0).contains(&f) {
             Some(f as u64)
         } else {
             None
@@ -1438,8 +1438,7 @@ fn parse_overview_nodata(sample: GeoTiffSample, nodata: Option<&str>) -> Overvie
         let f = crate::parse_gdal_nodata(trimmed)?;
         if f.is_finite()
             && f.fract() == 0.0
-            && f >= (i64::MIN as f64)
-            && f < 9_223_372_036_854_775_808.0
+            && ((i64::MIN as f64)..9_223_372_036_854_775_808.0).contains(&f)
         {
             Some(f as i64)
         } else {
