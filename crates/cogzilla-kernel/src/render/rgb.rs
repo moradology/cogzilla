@@ -2218,7 +2218,11 @@ pub fn render_rgb_bands<const N: usize>(
                     widened_plane_separable_into_with_tables(
                         &u[..], &v[..], &srcs[2], tbl, &mut p2[..len],
                     );
-                    render_rgb_planes::<N>([&p0[..len], &p1[..len], &p2[..len]], style, clean, fill)
+                    let out = render_rgb_planes::<N>([&p0[..len], &p1[..len], &p2[..len]], style, clean, fill);
+                    for p in planes.iter_mut() {
+                        super::trim_tls_vec(p, super::MAX_TLS_F32_ELEMS / 2);
+                    }
+                    out
                 })
             } else {
                 let planes = [

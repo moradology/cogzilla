@@ -786,7 +786,7 @@ impl ThreadCodecState {
             #[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
             zstd_cctx: std::ptr::null_mut(),
             lzw: lzw::LzwDecoder::new(),
-            scratch: Vec::with_capacity(512 * 512 * 4),
+            scratch: Vec::new(),
             #[cfg(feature = "jpeg")]
             jpeg_merge: Vec::new(),
         }
@@ -813,7 +813,7 @@ impl Drop for ThreadCodecState {
 
 thread_local! {
     static CODEC_STATE: RefCell<ThreadCodecState> = RefCell::new(ThreadCodecState::new());
-    static EXTERNAL_SCRATCH: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(512 * 512 * 4));
+    static EXTERNAL_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Framing wrapper for deflate decompression via [`inflate_into`].

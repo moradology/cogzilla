@@ -1143,7 +1143,9 @@ pub fn render_single_band<const N: usize>(
                         },
                         &mut plane[..len],
                     );
-                    render_plane_single::<N>(&plane[..len], style)
+                    let out = render_plane_single::<N>(&plane[..len], style);
+                    super::trim_tls_vec(&mut plane, super::MAX_TLS_F32_ELEMS);
+                    out
                 })
             } else {
                 render_plane_single::<N>(&widened_plane(plan, src, mode, sx, sy), style)
