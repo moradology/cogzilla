@@ -1517,11 +1517,19 @@ mod tests {
             f: 3_000_000.0,
         };
         let laea_crs = CrsModel::from_epsg(3035).unwrap();
+        // 1024x1024 @ 100 m/px in EPSG:3035 (~102.4 km square):
+        // Verify a non-degenerate zoom range (`0 < min_z < max_z`) plus monotonicity across grids.
+        let wm_range = wm.zoom_range_for_cog(&laea_crs, &affine, 1024, 1024, 4.0);
+        assert!(wm_range.0 > 0 && wm_range.0 < wm_range.1, "wm_range={wm_range:?}");
         for tms_id in ["WebMercatorQuad", "WorldCRS84Quad", "EuropeanETRS89_LAEAQuad"] {
             let tms = TmsDef::by_id(tms_id).unwrap();
             let (min_z, max_z) = tms.zoom_range_for_cog(&laea_crs, &affine, 1024, 1024, 4.0);
             assert!(min_z <= max_z, "{tms_id}: min_z={min_z} > max_z={max_z}");
         }
+        // Halving pixel size (doubling resolution) must raise max_z by 1 on WebMercatorQuad.
+        let affine_2x = Affine2D { a: 50.0, e: -50.0, ..affine };
+        let wm_range_2x = wm.zoom_range_for_cog(&laea_crs, &affine_2x, 2048, 2048, 4.0);
+        assert_eq!(wm_range_2x.1, wm_range.1 + 1);
     }
 }
 

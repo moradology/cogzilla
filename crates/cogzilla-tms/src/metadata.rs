@@ -392,5 +392,17 @@ mod tests {
         assert!(xml.contains("<ows:Title>Default &lt;Style&gt;</ows:Title>"));
         assert!(xml.contains("<TileWidth>256</TileWidth>"));
         assert!(xml.contains("http://www.opengis.net/def/crs/EPSG/0/3035"));
+        // Verify inverted-axis TopLeftCorner emits (origin_y, origin_x) instead of (origin_x, origin_y).
+        let laea_m0 = TmsDef::by_id("EuropeanETRS89_LAEAQuad")
+            .unwrap()
+            .matrix(0)
+            .unwrap();
+        assert!(
+            xml.contains(&format!(
+                "<TopLeftCorner>{} {}</TopLeftCorner>",
+                laea_m0.origin_y, laea_m0.origin_x
+            )),
+            "inverted-axis TMS must emit (origin_y, origin_x) in TopLeftCorner"
+        );
     }
 }

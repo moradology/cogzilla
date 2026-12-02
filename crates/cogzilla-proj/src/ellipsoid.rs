@@ -1368,7 +1368,8 @@ impl Mercator {
     /// Inverse ellipsoidal Mercator projection: `(x, y)` in CRS linear units -> geodetic
     /// `(lon, lat)` in **radians**.
     ///
-    /// Returns `(f64::NAN, f64::NAN)` outside `|Δlon| <= π` or for non-finite inputs.
+    /// Returns `(f64::NAN, f64::NAN)` outside `|Δlon| <= π` or for non-finite `x`; infinite `y`
+    /// clamps latitude to `±π/2` via `inverse_isometric_lat`.
     #[inline(always)]
     pub fn inverse(&self, x: f64, y: f64) -> (f64, f64) {
         let dlon = (x - self.false_easting) * self.unit / self.ak;
