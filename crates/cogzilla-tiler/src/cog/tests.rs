@@ -513,28 +513,37 @@ fn make_synthetic_dem_cog(
     (store, cog)
 }
 
+fn make_gpu_forced_ctx(
+    store: cogzilla_io::MemoryByteStore,
+    cache_bytes: usize,
+) -> TilerContext<cogzilla_io::MemoryByteStore> {
+    let ctx = TilerContext::new(store, cache_bytes);
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    let ctx = {
+        let mut ctx = ctx;
+        if ctx.gpu.is_none() && cogzilla_gpu::gpu_required_by_env() {
+            panic!(
+                "COGZILLA_REQUIRE_GPU is set, but TilerContext::new initialized without a GPU adapter"
+            );
+        }
+        if let Some(gpu_arc) = ctx.gpu.take()
+            && let Ok(mut backend) = Arc::try_unwrap(gpu_arc)
+        {
+            backend.policy.override_mode = cogzilla_gpu::PolicyOverride::Always;
+            ctx.gpu = Some(Arc::new(backend));
+        }
+        ctx
+    };
+    ctx
+}
+
 #[tokio::test]
 async fn dem_with_expr_gpu_cpu_parity_at_high_latitude() {
     // ~60.5°N where Web Mercator metres differ from ground metres by ~2x.
     let tile = TileCoord { z: 8, x: 137, y: 73 };
     let (store, cog) = make_synthetic_dem_cog(tile);
 
-    #[cfg_attr(not(all(feature = "gpu", not(target_arch = "wasm32"))), allow(unused_mut))]
-    let mut gpu_ctx = TilerContext::new(store.clone(), 16 * 1024 * 1024);
-    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    {
-        if gpu_ctx.gpu.is_none() && cogzilla_gpu::gpu_required_by_env() {
-            panic!(
-                "COGZILLA_REQUIRE_GPU is set, but TilerContext::new initialized without a GPU adapter"
-            );
-        }
-        if let Some(gpu_arc) = gpu_ctx.gpu.take()
-            && let Ok(mut backend) = Arc::try_unwrap(gpu_arc)
-        {
-            backend.policy.override_mode = cogzilla_gpu::PolicyOverride::Always;
-            gpu_ctx.gpu = Some(Arc::new(backend));
-        }
-    }
+    let gpu_ctx = make_gpu_forced_ctx(store.clone(), 16 * 1024 * 1024);
     let mut cpu_ctx = TilerContext::new(store, 16 * 1024 * 1024);
     cpu_ctx.gpu = None;
 
@@ -819,22 +828,7 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
     }
 
     // 2. GPU vs CPU parity (when built with --features gpu and an adapter is present).
-    #[cfg_attr(not(all(feature = "gpu", not(target_arch = "wasm32"))), allow(unused_mut))]
-    let mut gpu_ctx = TilerContext::new(store, 8 * 1024 * 1024);
-    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    {
-        if gpu_ctx.gpu.is_none() && cogzilla_gpu::gpu_required_by_env() {
-            panic!(
-                "COGZILLA_REQUIRE_GPU is set, but TilerContext::new initialized without a GPU adapter"
-            );
-        }
-        if let Some(gpu_arc) = gpu_ctx.gpu.take()
-            && let Ok(mut backend) = Arc::try_unwrap(gpu_arc)
-        {
-            backend.policy.override_mode = cogzilla_gpu::PolicyOverride::Always;
-            gpu_ctx.gpu = Some(Arc::new(backend));
-        }
-    }
+    let gpu_ctx = make_gpu_forced_ctx(store, 8 * 1024 * 1024);
     if gpu_ctx.gpu.is_some() {
         let gpu_png = crate::bbox::render_crs_bbox_style_with_ortho(
             &gpu_ctx,

@@ -466,15 +466,16 @@ async fn handle_control_plane(
             }
             "/openapi.json" | "/api" => {
                 let ct = if path == "/api" { "application/vnd.oai.openapi+json;version=3.1" } else { "application/json" };
-                #[cfg_attr(not(feature = "pgstac"), allow(unused_mut))]
-                let mut body = crate::openapi::openapi_json_bytes();
+                let body = crate::openapi::openapi_json_bytes();
                 #[cfg(feature = "pgstac")]
-                if let Ok(mut spec) = serde_json::from_slice::<serde_json::Value>(&body)
+                let body = if let Ok(mut spec) = serde_json::from_slice::<serde_json::Value>(&body)
                     && let (Some(paths), serde_json::Value::Object(extra)) = (spec["paths"].as_object_mut(), pgstac::openapi_paths())
                 {
                     paths.extend(extra);
-                    body = Bytes::from(spec.to_string());
-                }
+                    Bytes::from(spec.to_string())
+                } else {
+                    body
+                };
                 return Some(plain_resp(StatusCode::OK, body, ct));
             }
             "/docs" | "/api.html" => {
@@ -848,44 +849,48 @@ where
         Some((h, p)) => (h.as_str(), p.as_str()),
         None => ("", ""),
     };
-    #[cfg_attr(not(feature = "pgstac"), allow(unused_mut))]
+    #[cfg(feature = "pgstac")]
     let query::FamilyRequestParams { common: mut pq, family: req_family } =
+        query::parse_family_request(segs.first().copied(), raw_query);
+    #[cfg(not(feature = "pgstac"))]
+    let query::FamilyRequestParams { common: pq, family: req_family } =
         query::parse_family_request(segs.first().copied(), raw_query);
     let req_ctx = RequestCtx {
         engine: &engine, path, raw_query, host,
         forwarded_prefix, if_none_match,
     };
 
-    #[cfg_attr(not(feature = "pgstac"), allow(unused_mut))]
-    let mut pgstac_item: Option<Arc<StacItem>> = None;
-    #[cfg(feature = "pgstac")]
-    let mut pgstac_item_extent: Option<pgstac::ItemExtent> = None;
-    #[cfg_attr(not(feature = "pgstac"), allow(unused_mut))]
-    let mut stac_prefix: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed("stac");
     #[cfg(feature = "pgstac")]
     let item_preview_holder: Option<String>;
     #[cfg(feature = "pgstac")]
-    let (req, segs) = match resolve_pgstac_item_route(req_ctx, &method, &segs, &mut pq, req).await {
-        PgStacItemOutcome::Done(mut resp) => {
-            if host_and_prefix.is_some() {
-                append_host_vary(resp.headers_mut(), &engine);
+    let (req, segs, pgstac_item, pgstac_item_extent, stac_prefix) =
+        match resolve_pgstac_item_route(req_ctx, &method, &segs, &mut pq, req).await {
+            PgStacItemOutcome::Done(mut resp) => {
+                if host_and_prefix.is_some() {
+                    append_host_vary(resp.headers_mut(), &engine);
+                }
+                return Ok(resp);
             }
-            return Ok(resp);
-        }
-        PgStacItemOutcome::Continue(req) => (req, segs),
-        PgStacItemOutcome::RewriteToStac { req, item, extent, stac_prefix: prefix, item_preview } => {
-            pgstac_item = Some(item);
-            pgstac_item_extent = extent;
-            stac_prefix = std::borrow::Cow::Owned(prefix);
-            item_preview_holder = item_preview;
-            let mut as_stac = vec!["stac"];
-            match &item_preview_holder {
-                Some(preview) => as_stac.push(preview.as_str()),
-                None => as_stac.extend_from_slice(&segs[4..]),
+            PgStacItemOutcome::Continue(req) => (
+                req,
+                segs,
+                None,
+                None,
+                std::borrow::Cow::Borrowed("stac"),
+            ),
+            PgStacItemOutcome::RewriteToStac { req, item, extent, stac_prefix: prefix, item_preview } => {
+                item_preview_holder = item_preview;
+                let mut as_stac = vec!["stac"];
+                match &item_preview_holder {
+                    Some(preview) => as_stac.push(preview.as_str()),
+                    None => as_stac.extend_from_slice(&segs[4..]),
+                }
+                (req, as_stac, Some(item), extent, std::borrow::Cow::Owned(prefix))
             }
-            (req, as_stac)
-        }
-    };
+        };
+    #[cfg(not(feature = "pgstac"))]
+    let (pgstac_item, stac_prefix): (Option<Arc<StacItem>>, std::borrow::Cow<'_, str>) =
+        (None, std::borrow::Cow::Borrowed("stac"));
 
     if let Some(resp) = validate_request_query(&segs, &pq, pgstac_item.is_some()) {
         return Ok(resp);

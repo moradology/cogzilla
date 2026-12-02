@@ -902,8 +902,7 @@ pub fn library_entries_with_sources_from_lookup(
 ) -> Vec<(&'static str, String, ConfigSource)> {
     let caps = cogzilla_tiler::deps::zarr::ZarrCaps::from_lookup(get);
     let range_gap_kb = cogzilla_tiler::deps::io::store::range_gap_threshold_bytes_from_lookup(get) / 1024;
-    #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
-    let mut entries = vec![
+    let entries = vec![
         (
             cogzilla_tiler::deps::zarr::ZARR_MAX_CHUNKS_PER_REQUEST_ENV,
             caps.max_chunks_per_request.to_string(),
@@ -931,14 +930,16 @@ pub fn library_entries_with_sources_from_lookup(
         ),
     ];
     #[cfg(feature = "gpu")]
-    {
+    let entries = {
+        let mut entries = entries;
         let policy = cogzilla_tiler::deps::gpu::PolicyOverride::from_lookup(get);
         entries.push((
             cogzilla_tiler::deps::gpu::GPU_POLICY_ENV,
             policy.as_str().to_string(),
             gpu_policy_env_source(get, cogzilla_tiler::deps::gpu::GPU_POLICY_ENV),
         ));
-    }
+        entries
+    };
     entries
 }
 

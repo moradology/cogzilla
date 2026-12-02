@@ -85,6 +85,7 @@ fn make_gradient_cog(w: u32, h: u32, bounds: [f64; 4], band_bases: &[f32]) -> Ve
 
 /// Build an in-memory single-band Float32 GeoTIFF filled with a constant value for exact
 /// cross-reader numerical agreement checks.
+#[cfg(all(feature = "zarr", feature = "stac", feature = "mosaic"))]
 fn make_constant_cog(w: u32, h: u32, bounds: [f64; 4], value: f32) -> Vec<u8> {
     let pixels = (w * h) as usize;
     let mut raw = Vec::with_capacity(pixels * 4);
