@@ -220,6 +220,16 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
         ..
     } = batch;
 
+    // Drop ranges whose caller already cancelled before the coalescing window flushed (#1393)
+    // so obsolete pan/zoom requests never trigger wasted upstream GETs.
+    let items: Vec<PendingItem> = items
+        .into_iter()
+        .filter(|item| !item.tx.is_closed())
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+
     let reqs: Vec<TileByteReq> = items
         .iter()
         .enumerate()
@@ -249,6 +259,9 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
                     let Some(tx) = senders[item.slot].take() else {
                         continue;
                     };
+                    if tx.is_closed() {
+                        continue;
+                    }
                     let rel_start = (item.offset - span.start) as usize;
                     let rel_end = rel_start + item.len as usize;
                     if rel_end <= data.len() {
@@ -433,6 +446,123 @@ mod tests {
         assert_eq!(r2[0].as_ref().unwrap().as_ref(), &payload[700..1100]);
         assert_eq!(gets.load(Ordering::SeqCst), 1, "two concurrent adjacent ranges must coalesce into 1 GET");
         assert_eq!(coalescer.pending_len(), 0, "idle dataset slot must be pruned after batch");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_callers_are_pruned_before_dispatch_1393() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload: Arc<Vec<u8>> = Arc::new((0..8192u32).map(|i| (i & 0xFF) as u8).collect());
+        let gets = Arc::new(AtomicUsize::new(0));
+        let last_range: Arc<std::sync::Mutex<Option<(usize, usize)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let p_srv = payload.clone();
+        let g_srv = gets.clone();
+        let r_srv = last_range.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let p = p_srv.clone();
+                let g = g_srv.clone();
+                let r = r_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut start = 0usize;
+                    let mut end = p.len() - 1;
+                    for line in req.lines() {
+                        if let Some(rng) = line
+                            .strip_prefix("range: bytes=")
+                            .or_else(|| line.strip_prefix("Range: bytes="))
+                        {
+                            let (s, e) = rng.trim().split_once('-').unwrap();
+                            start = s.parse().unwrap();
+                            end = e.parse::<usize>().unwrap().min(p.len() - 1);
+                        }
+                    }
+                    g.fetch_add(1, Ordering::SeqCst);
+                    *r.lock().unwrap() = Some((start, end));
+                    let body = &p[start..=end];
+                    let mut hdr = Vec::new();
+                    write!(
+                        hdr,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p.len(),
+                        body.len()
+                    )
+                    .unwrap();
+                    let _ = sock.write_all(&hdr).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let metrics = Arc::new(crate::backend::IoMetrics::default());
+        let src = CogSource::open_remote(
+            &format!("http://{addr}/test.tif"),
+            client,
+            None,
+            metrics,
+        )
+        .unwrap();
+
+        let coalescer = Arc::new(RemoteRangeCoalescer::new(
+            Duration::from_millis(25),
+            64 * 1024,
+            4 * 1024 * 1024,
+        ));
+
+        // 1. All callers cancel before the window flushes -> 0 upstream GETs.
+        {
+            let c1 = coalescer.clone();
+            let s1 = src.clone();
+            let h1 = tokio::spawn(async move {
+                c1.fetch_ranges(100, s1, None, &[(100, 200)], None).await
+            });
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            h1.abort();
+            let _ = h1.await;
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            assert_eq!(
+                gets.load(Ordering::SeqCst),
+                0,
+                "fully cancelled batch must issue 0 upstream GETs"
+            );
+        }
+
+        // 2. One of two callers cancels before flush -> only the live caller's range is fetched.
+        {
+            let c1 = coalescer.clone();
+            let s1 = src.clone();
+            let h_cancel = tokio::spawn(async move {
+                c1.fetch_ranges(101, s1, None, &[(100, 200)], None).await
+            });
+            let c2 = coalescer.clone();
+            let s2 = src.clone();
+            let h_live = tokio::spawn(async move {
+                c2.fetch_ranges(101, s2, None, &[(1000, 300)], None).await
+            });
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            h_cancel.abort();
+            let _ = h_cancel.await;
+            let res = h_live.await.unwrap();
+            assert_eq!(res[0].as_ref().unwrap().as_ref(), &payload[1000..1300]);
+            assert_eq!(gets.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                *last_range.lock().unwrap(),
+                Some((1000, 1299)),
+                "cancelled range (100..300) must be pruned before dispatch"
+            );
+        }
+
         srv.abort();
     }
 }
