@@ -167,3 +167,128 @@ pub(crate) fn to_auto_channel_query(pq: &ParsedQuery) -> cogzilla_tiler::auto_re
         band_math_type: pq.band_math_type,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::query::parse_query;
+    use cogzilla_tiler::deps::kernel::ColormapName;
+    use cogzilla_tiler::deps::raster::SampleType;
+
+    #[test]
+    fn to_style_inputs_maps_query_fields_and_explicit_resampling() {
+        let pq_default = parse_query(Some("bidx=1&colormap_name=viridis&rescale=0,100&unscale=true"));
+        let inputs = to_style_inputs(&pq_default);
+        assert_eq!(inputs.bidx, &[1]);
+        assert_eq!(inputs.colormap, ColormapName::Viridis);
+        assert!(inputs.colormap_explicit);
+        assert!(inputs.colormap_name_set);
+        assert!(inputs.unscale);
+        assert!(inputs.has_any_rescale);
+        assert!(!inputs.has_explicit_resampling);
+        assert_eq!(inputs.rescale_vals.unwrap().as_slice(), &[(0.0, 100.0)]);
+
+        let pq_resamp = parse_query(Some("resampling=bilinear&algorithm=hillshade&azimuth=270&altitude=30"));
+        let inputs_r = to_style_inputs(&pq_resamp);
+        assert!(inputs_r.has_explicit_resampling);
+        assert_eq!(inputs_r.resample, ResampleMode::Bilinear);
+        assert_eq!(inputs_r.algorithm, Some("hillshade"));
+        assert!((inputs_r.dem_params.azimuth - 270.0).abs() < 1e-6);
+        assert!((inputs_r.dem_params.altitude.unwrap() - 30.0).abs() < 1e-6);
+
+        let pq_reproj = parse_query(Some("reproject=cubic"));
+        assert!(to_style_inputs(&pq_reproj).has_explicit_resampling);
+    }
+
+    #[test]
+    fn build_render_style_and_band_request_cover_single_rgb_expr_and_errors() {
+        // Default 1-band -> SingleBand.
+        let pq_empty = parse_query(None);
+        let style1 = build_render_style(&pq_empty, 1, SampleType::Uint8).unwrap();
+        assert!(matches!(style1, RenderStyle::SingleBand { band_1based: 1, .. }));
+        let req1 = build_band_request_from_style(&style1).unwrap();
+        assert!(matches!(req1, BandRequest::Single { band_1based: 1, .. }));
+
+        // Default 3-band -> Rgb.
+        let style3 = build_render_style(&pq_empty, 3, SampleType::Uint8).unwrap();
+        assert!(matches!(style3, RenderStyle::Rgb { bands_1based: [1, 2, 3], .. }));
+        let req3 = build_band_request_from_style(&style3).unwrap();
+        assert!(matches!(req3, BandRequest::Rgb { bands_1based: [1, 2, 3], .. }));
+
+        // Explicit reversed RGB bidx.
+        let pq_rgb = parse_query(Some("bidx=3,2,1"));
+        let style_rgb = build_render_style(&pq_rgb, 4, SampleType::Uint16).unwrap();
+        assert!(matches!(style_rgb, RenderStyle::Rgb { bands_1based: [3, 2, 1], .. }));
+
+        // Band math expression.
+        let pq_expr = parse_query(Some("expression=(b4-b3)/(b4+b3)&rescale=-1,1&colormap_name=rdylgn"));
+        let style_expr = build_render_style(&pq_expr, 4, SampleType::Uint16).unwrap();
+        let req_expr = build_band_request_from_style(&style_expr).unwrap();
+        assert!(matches!(req_expr, BandRequest::CustomExpr { .. }));
+
+        // Hillshade DEM algorithm.
+        let pq_hillshade = parse_query(Some("algorithm=hillshade"));
+        let style_hs = build_render_style(&pq_hillshade, 1, SampleType::Float32).unwrap();
+        let req_hs = build_band_request_from_style(&style_hs).unwrap();
+        assert!(matches!(req_hs, BandRequest::Dem { .. }));
+
+        // Invalid expression (unbalanced parenthesis) -> BadRequest.
+        let pq_bad_expr = parse_query(Some("expression=(b1*b2"));
+        assert!(matches!(
+            build_render_style(&pq_bad_expr, 2, SampleType::Float32),
+            Err(EngineError::BadRequest(_))
+        ));
+
+        // Invalid complex_mode -> BadRequest.
+        let pq_bad_complex = parse_query(Some("complex_mode=invalid_mode"));
+        assert!(matches!(
+            build_render_style(&pq_bad_complex, 1, SampleType::CFloat32),
+            Err(EngineError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn algorithm_over_expression_returns_none_without_both_and_composes_when_applicable() {
+        let pq_expr_only = parse_query(Some("expression=b1+b2"));
+        assert!(algorithm_over_expression(&pq_expr_only, Some(SampleType::Float32)).unwrap().is_none());
+
+        let pq_algo_only = parse_query(Some("algorithm=hillshade"));
+        assert!(algorithm_over_expression(&pq_algo_only, Some(SampleType::Float32)).unwrap().is_none());
+
+        // Cast over expression composes into a single expression.
+        let pq_cast = parse_query(Some("expression=b1+b2&algorithm=cast&cast_dtype=uint8"));
+        if let Some(composed) = algorithm_over_expression(&pq_cast, Some(SampleType::Float32)).unwrap() {
+            assert!(composed.algorithm.is_none());
+            assert!(composed.expr_raw.is_some());
+        }
+    }
+
+    #[test]
+    fn resolve_resample_and_to_auto_channel_query_preserve_settings() {
+        let pq_bi = parse_query(Some("resampling=bilinear"));
+        assert_eq!(resolve_resample(None, &pq_bi, None, 3857), ResampleMode::Bilinear);
+
+        let pq_cubic = parse_query(Some("resampling=cubic"));
+        assert_eq!(resolve_resample(None, &pq_cubic, None, 4326), ResampleMode::Cubic);
+
+        let pq_full = parse_query(Some(
+            "algorithm=hillshade&algorithm_params=%7B%22threshold%22%3A0.5%7D&expression=b1*2&bidx=1,2&unscale=true&nodata=-9999",
+        ));
+        let auto_q = to_auto_channel_query(&pq_full);
+        assert_eq!(auto_q.algorithm.as_deref(), Some("hillshade"));
+        assert_eq!(auto_q.expr_raw.as_deref(), Some("b1*2"));
+        assert_eq!(auto_q.bidx, vec![1, 2]);
+        assert!(auto_q.unscale);
+        assert_eq!(auto_q.nodata, Some(-9999.0));
+        assert!((auto_q.threshold - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn default_rescale_for_dtype_covers_integer_and_float_types() {
+        assert_eq!(default_rescale_for_dtype(SampleType::Uint8, true), (0.0, 255.0));
+        assert_eq!(default_rescale_for_dtype(SampleType::Uint16, true), (0.0, 65535.0));
+        assert_eq!(default_rescale_for_dtype(SampleType::Int16, true), (-32768.0, 32767.0));
+        assert_eq!(default_rescale_for_dtype(SampleType::Float32, true), (0.0, 1000.0));
+        assert_eq!(default_rescale_for_dtype(SampleType::Float32, false), (0.0, 1.0));
+    }
+}

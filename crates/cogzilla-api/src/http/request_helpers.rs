@@ -483,4 +483,303 @@ mod tests {
         let hash2 = mosaicjson_source_hash(uri).expect("hash updated on reload");
         assert_ne!(hash1, hash2, "content hash must change when MosaicJSON changes");
     }
+
+    #[test]
+    fn web_mercator_buffered_3857_bbox_zero_and_positive_buffer() {
+        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(TileCoord { z: 3, x: 2, y: 5 });
+        let exact = web_mercator_buffered_3857_bbox(3, 2, 5, 0.0, 256);
+        assert_eq!(exact, [min_x, min_y, max_x, max_y]);
+
+        let buffered = web_mercator_buffered_3857_bbox(3, 2, 5, 16.0, 256);
+        let pad_x = (max_x - min_x) * (16.0 / 256.0);
+        let pad_y = (max_y - min_y) * (16.0 / 256.0);
+        assert!((buffered[0] - (min_x - pad_x)).abs() < 1e-6);
+        assert!((buffered[1] - (min_y - pad_y)).abs() < 1e-6);
+        assert!((buffered[2] - (max_x + pad_x)).abs() < 1e-6);
+        assert!((buffered[3] - (max_y + pad_y)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolve_custom_lut_opt_handles_none_valid_and_invalid_json() {
+        let pq_none = crate::http::query::parse_query(None);
+        let style = RenderStyle::SingleBand {
+            band_1based: 1,
+            colormap: cogzilla_tiler::deps::kernel::ColormapName::Grayscale,
+            rescale: (0.0, 255.0),
+        };
+        assert!(resolve_custom_lut_opt(&pq_none, None, &style).unwrap().is_none());
+
+        let pq_valid = crate::http::query::parse_query(Some(
+            "colormap=%7B%220%22%3A%5B0%2C0%2C0%2C255%5D%2C%221%22%3A%5B255%2C255%2C255%2C255%5D%7D",
+        ));
+        assert!(resolve_custom_lut_opt(&pq_valid, None, &style).unwrap().is_some());
+
+        let mut pq_invalid = crate::http::query::parse_query(None);
+        pq_invalid.custom_colormap_json = Some("{not-valid-json".into());
+        let err = resolve_custom_lut_opt(&pq_invalid, None, &style).unwrap_err();
+        assert!(matches!(err, EngineError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn plain_full_resp_and_plain_resp_set_status_headers_and_body() {
+        let resp = plain_full_resp(StatusCode::CREATED, "hello world", "text/plain; charset=utf-8");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(
+            resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            resp.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        let collected = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&collected[..], b"hello world");
+
+        let resp2 = plain_resp(StatusCode::ACCEPTED, b"ok".as_slice(), "application/json");
+        assert_eq!(resp2.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            resp2.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let collected2 = resp2.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&collected2[..], b"ok");
+    }
+
+    #[test]
+    fn fnv1a64_matches_standard_test_vectors() {
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+        assert_ne!(fnv1a64(b"foo"), fnv1a64(b"bar"));
+    }
+
+    #[test]
+    fn check_feature_collection_len_enforces_configured_cap() {
+        let cap = max_statistics_features();
+        assert!(check_feature_collection_len(0).is_ok());
+        assert!(check_feature_collection_len(cap).is_ok());
+        if cap > 0 {
+            let err = check_feature_collection_len(cap + 1).unwrap_err();
+            match err {
+                EngineError::BadRequest(msg) => {
+                    assert!(msg.contains(&cap.to_string()), "unexpected msg: {msg}");
+                    assert!(msg.contains(&(cap + 1).to_string()), "unexpected msg: {msg}");
+                }
+                other => panic!("expected BadRequest, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_feature_mask_or_null_handles_null_valid_and_invalid_geometries() {
+        let null_feat = serde_json::json!({
+            "type": "Feature",
+            "geometry": null,
+            "properties": {}
+        });
+        assert!(is_null_geometry_feature(&null_feat));
+        let (mask, bbox) = parse_feature_mask_or_null(&null_feat, None).unwrap();
+        assert_eq!(bbox, [0.0; 4]);
+        assert!(!mask.contains(0.0, 0.0));
+
+        let non_feat = serde_json::json!({ "type": "FeatureCollection", "features": [] });
+        assert!(!is_null_geometry_feature(&non_feat));
+
+        let poly_feat = serde_json::json!({
+            "type": "Feature",
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]]]
+            },
+            "properties": {}
+        });
+        assert!(!is_null_geometry_feature(&poly_feat));
+        let (poly_mask, poly_bbox) = parse_feature_mask_or_null(&poly_feat, None).unwrap();
+        assert_eq!(poly_bbox, [0.0, 0.0, 2.0, 2.0]);
+        assert!(poly_mask.contains(1.0, 1.0));
+
+        let bad_feat = serde_json::json!({ "type": "Feature", "properties": {} });
+        assert!(parse_feature_mask_or_null(&bad_feat, None).is_err());
+    }
+
+    #[test]
+    fn wrap_feature_error_formats_string_numeric_and_missing_ids() {
+        let feat_str = serde_json::json!({ "id": "parcel-7" });
+        let err = wrap_feature_error(2, &feat_str, EngineError::BadRequest("bad ring".into()));
+        assert!(matches!(err, EngineError::BadRequest(ref s) if s == "features[2] (id=\"parcel-7\"): bad ring"));
+
+        let feat_num = serde_json::json!({ "id": 42 });
+        let err = wrap_feature_error(0, &feat_num, EngineError::BadRequest("empty".into()));
+        assert!(matches!(err, EngineError::BadRequest(ref s) if s == "features[0] (id=42): empty"));
+
+        let feat_null = serde_json::json!({ "id": null });
+        let err = wrap_feature_error(1, &feat_null, EngineError::BadRequest("oops".into()));
+        assert!(matches!(err, EngineError::BadRequest(ref s) if s == "features[1]: oops"));
+
+        let feat_none = serde_json::json!({});
+        let passthrough = wrap_feature_error(3, &feat_none, EngineError::PayloadTooLarge("big".into()));
+        assert!(matches!(passthrough, EngineError::PayloadTooLarge(ref s) if s == "big"));
+    }
+
+    #[test]
+    fn insert_feature_stats_preserves_existing_properties_or_creates_object() {
+        let mut with_props = serde_json::json!({
+            "type": "Feature",
+            "properties": { "name": "zone-a" }
+        });
+        insert_feature_stats(&mut with_props, serde_json::json!({ "mean": 12.5 }));
+        assert_eq!(with_props["properties"]["name"], "zone-a");
+        assert_eq!(with_props["properties"]["statistics"]["mean"], 12.5);
+
+        let mut null_props = serde_json::json!({
+            "type": "Feature",
+            "properties": null
+        });
+        insert_feature_stats(&mut null_props, serde_json::json!({ "count": 3 }));
+        assert_eq!(null_props["properties"]["statistics"]["count"], 3);
+
+        let mut missing_props = serde_json::json!({ "type": "Feature" });
+        insert_feature_stats(&mut missing_props, serde_json::json!({ "count": 1 }));
+        assert_eq!(missing_props["properties"]["statistics"]["count"], 1);
+    }
+
+    #[test]
+    fn fc_worker_count_bounds_by_feature_count() {
+        assert_eq!(fc_worker_count(0), 0);
+        assert_eq!(fc_worker_count(1), 1);
+        assert_eq!(fc_worker_count(2), 2);
+        let many = fc_worker_count(1000);
+        assert!((2..=16).contains(&many));
+    }
+
+    fn unit_square_feature(id: serde_json::Value, x0: f64) -> serde_json::Value {
+        serde_json::json!({
+            "type": "Feature",
+            "id": id,
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[x0, 0.0], [x0 + 1.0, 0.0], [x0 + 1.0, 1.0], [x0, 1.0], [x0, 0.0]]]
+            },
+            "properties": { "tag": id }
+        })
+    }
+
+    #[tokio::test]
+    async fn run_feature_collection_stats_handles_single_multi_null_and_errors() {
+        let mut missing = serde_json::json!({ "type": "FeatureCollection" });
+        let err = run_feature_collection_stats(&mut missing, None, |_, _| async {
+            Ok((serde_json::json!({}), 0usize))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, EngineError::BadRequest(ref s) if s.contains("missing 'features'")));
+
+        // Single-feature sequential path.
+        let mut single = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [unit_square_feature(serde_json::json!("f0"), 0.0)]
+        });
+        let extras = run_feature_collection_stats(&mut single, None, |_mask, bbox| async move {
+            Ok((serde_json::json!({ "minx": bbox[0] }), bbox[0] as i32))
+        })
+        .await
+        .unwrap();
+        assert_eq!(extras, vec![0]);
+        assert_eq!(single["features"][0]["properties"]["statistics"]["minx"], 0.0);
+
+        // Multi-feature parallel path including a null-geometry feature.
+        let mut multi = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [
+                unit_square_feature(serde_json::json!(1), 1.0),
+                serde_json::json!({ "type": "Feature", "id": "null-geom", "geometry": null, "properties": null }),
+                unit_square_feature(serde_json::json!(3), 3.0),
+                unit_square_feature(serde_json::json!(4), 4.0)
+            ]
+        });
+        let mut extras = run_feature_collection_stats(&mut multi, None, |_mask, bbox| async move {
+            Ok((serde_json::json!({ "minx": bbox[0] }), bbox[0] as i32))
+        })
+        .await
+        .unwrap();
+        extras.sort_unstable();
+        assert_eq!(extras, vec![0, 1, 3, 4]);
+        assert_eq!(multi["features"][0]["properties"]["statistics"]["minx"], 1.0);
+        assert_eq!(multi["features"][1]["properties"]["statistics"]["minx"], 0.0);
+        assert_eq!(multi["features"][2]["properties"]["statistics"]["minx"], 3.0);
+        assert_eq!(multi["features"][3]["properties"]["statistics"]["minx"], 4.0);
+
+        // Compute error in multi-feature path wraps with feature index and id.
+        let mut failing = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [
+                unit_square_feature(serde_json::json!("ok"), 0.0),
+                unit_square_feature(serde_json::json!("boom"), 5.0)
+            ]
+        });
+        let err = run_feature_collection_stats(&mut failing, None, |_mask, bbox| async move {
+            if bbox[0] > 2.0 {
+                Err(EngineError::BadRequest("bad area".into()))
+            } else {
+                Ok((serde_json::json!({}), ()))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, EngineError::BadRequest(ref s) if s == "features[1] (id=\"boom\"): bad area"));
+    }
+
+    #[tokio::test]
+    async fn read_limited_body_enforces_exact_byte_kib_and_mib_limits() {
+        let ok_exact = read_limited_body_with_limit_and_timeout(
+            Full::new(Bytes::from_static(b"12345")),
+            5,
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(&ok_exact[..], b"12345");
+
+        let err_bytes = read_limited_body_with_limit_and_timeout(
+            Full::new(Bytes::from_static(b"123456")),
+            5,
+            0,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_bytes, EngineError::PayloadTooLarge(ref s) if s.contains("5 byte limit")));
+
+        let err_kib = read_limited_body_with_limit_and_timeout(
+            Full::new(Bytes::from(vec![0u8; 2049])),
+            2048,
+            0,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_kib, EngineError::PayloadTooLarge(ref s) if s.contains("2 KiB limit")));
+
+        let err_mib = read_limited_body_with_limit_and_timeout(
+            Full::new(Bytes::from(vec![0u8; 1024 * 1024 + 1])),
+            1024 * 1024,
+            0,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_mib, EngineError::PayloadTooLarge(ref s) if s.contains("1 MiB limit")));
+    }
+
+    #[tokio::test]
+    async fn open_query_urls_and_first_mosaic_validate_input_bounds() {
+        let engine = TileEngine::new(1024 * 1024);
+
+        let err_empty = open_query_urls(&engine, &[], None).await.unwrap_err();
+        assert!(matches!(err_empty, EngineError::BadRequest(ref s) if s.contains("missing ?url=")));
+
+        let too_many: Vec<String> = (0..17).map(|i| format!("file:///tmp/a{i}.tif")).collect();
+        let err_many = open_query_urls(&engine, &too_many, None).await.unwrap_err();
+        assert!(matches!(err_many, EngineError::BadRequest(ref s) if s.contains("too many ?url=")));
+
+        let err_mosaic = open_first_mosaic_cog(&engine, &[]).await.unwrap_err();
+        assert!(matches!(err_mosaic, EngineError::BadGateway(ref s) if s.contains("no readable scenes")));
+    }
 }
