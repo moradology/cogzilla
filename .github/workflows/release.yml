@@ -42,9 +42,12 @@ jobs:
             cross: true
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
+      - name: Verify pinned Rust toolchain
+        run: rustc --version | grep -q "^rustc 1\.100\.1 "
       - name: Install nasm (for mozjpeg SIMD)
         run: |
           if [[ "$RUNNER_OS" == "Linux" ]]; then

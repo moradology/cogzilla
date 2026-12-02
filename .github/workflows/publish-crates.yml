@@ -77,7 +77,9 @@ jobs:
           fetch-depth: 0
 
       - name: Install Rust stable (>= 1.93 for multi-package publish dry-run and cargo-semver-checks)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
 
       - name: Install pinned cargo-semver-checks
         uses: taiki-e/install-action@v2
@@ -145,7 +147,9 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
 
       - name: Install nasm (for mozjpeg SIMD)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nasm
