@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 publish = false
 description = "Python bindings for Cogzilla (PyO3 ABI3 py39+, GIL-free async, NumPy, DLPack, Arrow C Stream)"
 

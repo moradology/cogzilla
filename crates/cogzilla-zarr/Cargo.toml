@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Pure-Rust Zarr v2 and v3 array metadata, chunk addressing, and codec pipeline support for cogzilla"
 readme = "README.md"
 keywords = ["zarr", "kerchunk", "icechunk", "gis", "nd-array"]

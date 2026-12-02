@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "TiTiler-compatible HTTP API library for Cogzilla, shared by cogzilla-server, cogzilla-lambda, and embedders"
 readme = "README.md"
 keywords = ["titiler", "cog", "stac", "tiles", "http"]

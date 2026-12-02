@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Raster tile decompression and image encoding codecs (Deflate, LZW, Zstd, JPEG, WebP, JXL, LERC, PNG, predictors)"
 readme = "README.md"
 keywords = ["compression", "codec", "geotiff", "raster", "image"]

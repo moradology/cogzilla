@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Pure-Rust, IO-free PMTiles v3 parser, Hilbert curve mapper, directory decoder, and writer"
 readme = "README.md"
 keywords = ["pmtiles", "tiles", "gis", "hilbert", "mvt"]

@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Async range-read storage backends (HTTP, S3, GCS, Azure, local), request coalescing, and byte/disk caching"
 readme = "README.md"
 keywords = ["cog", "s3", "gcs", "range-read", "cache"]
