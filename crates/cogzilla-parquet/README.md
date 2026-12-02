@@ -6,9 +6,10 @@ Built for Kerchunk Parquet reference stores and STAC-GeoParquet catalogs without
 
 ## Main Public Entry Points
 
-- `ParquetFile::from_slice` & `ParquetFile::project_row_group` — high-level in-memory Parquet open and multi-column row-group projection.
+- `ParquetFile::from_slice`, `ParquetFile::project_row_group`, `RowGroupProjection`, `ProjectedColumn` — high-level in-memory Parquet open and multi-column row-group projection.
 - `parse_footer_from_tail`, `parse_footer_with_fetch`, `footer_tail_range`, `FileMetaData` — ranged footer parsing over arbitrary async or sync byte sources.
 - `plan_row_group_leaves`, `decode_column_chunk`, `decode_row_group_leaves`, `TypedValues` — column byte-range planning and decoding.
+- `parse_geo_metadata`, `GeoParquetMeta`, `find_bbox_cols`, `extract_rg_bbox_stat`, `aggregate_rg_bounds` — GeoParquet metadata and row-group bounding-box statistics pruning.
 - `writer::write_parquet`, `writer::WriteColumn`, `writer::WriteColumnData`, `writer::ParquetWriterOptions` — minimal Parquet writer for fixtures and manifests.
 
 ## Installation

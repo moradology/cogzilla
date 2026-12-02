@@ -298,8 +298,8 @@ pub struct CogIndex {
     /// Exact 64-bit unsigned integer `GDAL_NODATA` when the tag string parses cleanly as `u64`.
     pub nodata_u64: Option<u64>,
     /// Raw `GDAL_NODATA` tag string when present and non-empty but lacking any parseable numeric
-    /// prefix (e.g. `"none"`), preserved so `/cog/info` and `/cog/validate` can report it instead
-    /// of silently dropping it.
+    /// prefix (e.g. `"none"`), preserved so callers can inspect or report it instead of silently
+    /// dropping it.
     pub nodata_raw: Option<String>,
     /// Per-band scale factors parsed from `GDAL_METADATA` (defaults to `1.0` per band).
     pub scales: Vec<f32>,

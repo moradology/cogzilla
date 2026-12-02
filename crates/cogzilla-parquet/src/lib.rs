@@ -11,7 +11,17 @@
 //! - `PLAIN`, `RLE_DICTIONARY` / `PLAIN_DICTIONARY`, `RLE`, and `DELTA_*` encodings
 //! - Flat scalar columns, nested `STRUCT`s (`bbox.{xmin,ymin,xmax,ymax}`), and `MAP<K, V>` (`assets`)
 //!
-//! # Typical read workflow
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Open an in-memory file and project row-group columns | [`ParquetFile::from_slice`], [`ParquetFile::project_row_group`], [`RowGroupProjection`], [`ProjectedColumn`] |
+//! | Parse a footer from a speculative suffix or async range fetcher | [`footer_tail_range`], [`SPECULATIVE_FOOTER_BYTES`], [`parse_footer_from_tail`], [`parse_footer_with_fetch`], [`FileMetaData`] |
+//! | Plan and decode column chunk byte ranges | [`FileMetaData::column_byte_range`], [`plan_row_group_leaves`], [`decode_column_chunk`], [`decode_row_group_leaves`], [`TypedValues`] |
+//! | Inspect GeoParquet metadata and row-group bbox statistics | [`parse_geo_metadata`], [`GeoParquetMeta`], [`find_bbox_cols`], [`extract_rg_bbox_stat`], [`aggregate_rg_bounds`] |
+//! | Write minimal Parquet files and fixtures | [`writer::write_parquet`], [`writer::WriteColumn`], [`writer::WriteColumnData`], [`writer::ParquetWriterOptions`] |
+//!
+//! # Typical ranged read workflow
 //!
 //! 1. Fetch a suffix tail of the file (see [`footer_tail_range`] and [`SPECULATIVE_FOOTER_BYTES`])
 //!    and parse [`FileMetaData`] via [`parse_footer_from_tail`] (or [`parse_footer_with_fetch`]).

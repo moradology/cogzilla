@@ -6,10 +6,10 @@ Replaces external `libproj` / `GDAL` runtime dependencies with closed-form map p
 
 ## Main Public Entry Points
 
-- `CrsModel` (`from_epsg`, `transform_point`, `from_lonlat_deg`, `to_lonlat_deg`, `is_web_mercator`) — CRS representation and point transformation.
-- `parse_coord_crs_with_epsg`, `extract_epsg_from_wkt`, `lookup_epsg`, `EpsgDef` — EPSG and WKT CRS resolution.
-- `CoordPlan`, `fill_adaptive_grid`, `AdaptiveGridConfig` — tile and bounding-box reprojection coordinate plans.
-- `TransverseMercator`, `LambertConformalConic`, `AlbersEqualArea`, `PolarStereographic`, `Ellipsoid`, `HelmertTransform` — closed-form projections and datum transforms.
+- `CrsModel` (`from_epsg`, `from_user_str`, `transform_point`, `from_lonlat_deg`, `to_lonlat_deg`, `is_web_mercator`), `LonDomain` — CRS representation and point transformation.
+- `parse_coord_crs_with_epsg`, `extract_epsg_from_wkt`, `validate_wkt_against_epsg`, `lookup_epsg`, `EpsgDef` — EPSG and WKT CRS resolution and validation.
+- `CoordPlan`, `RpcPlanSpec`, `fill_adaptive_grid`, `AdaptiveGridConfig` — tile, bounding-box, and RPC reprojection coordinate plans.
+- `TransverseMercator`, `LambertConformalConic`, `AlbersEqualArea`, `PolarStereographic`, `HotineObliqueMercator`, `HotineObliqueMercatorParams`, `Krovak`, `KrovakParams`, `Ellipsoid`, `HelmertTransform` — closed-form projections and datum transforms.
 - `geodesic_inverse`, `geodesic_direct` — WGS84 ellipsoidal geodesics.
 - `RpcModel`, `ElevationSampler`, `fit_gcps`, `GcpPoly` — RPC orthorectification and Ground Control Point warps.
 
