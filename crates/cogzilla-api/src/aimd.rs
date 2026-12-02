@@ -184,15 +184,37 @@ impl AimdLimiter {
         )
     }
 
-    /// Construct a heavy-compute lane `AimdLimiter` for expensive routes (zonal `POST /statistics`,
-    /// `/bbox` crops, `/feature` extractions, multi-scene mosaics) so intrinsically slow work
-    /// self-throttles without ratcheting down or starving interactive tile admission (`engine.aimd`).
+    /// Construct a heavy-compute lane `AimdLimiter` for expensive routes (zonal `statistics`,
+    /// `/bbox` crops, `/feature` extractions, `/preview`, `/points`, `/profile`, `/contours`)
+    /// so intrinsically slow work self-throttles without ratcheting down or starving interactive
+    /// tile admission (`engine.aimd`).
+    ///
+    /// When `COGZILLA_AIMD_MIN_LIMIT == COGZILLA_AIMD_MAX_LIMIT`, the pinned cap is honored
+    /// verbatim for the heavy lane as well (useful for deterministic load testing and hard caps).
     pub fn from_env_heavy(has_gpu: bool) -> Self {
         let cfg = crate::config::Config::global();
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let pinned_cap = cfg.aimd_min_limit.filter(|&m| m == cfg.aimd_max_limit);
+        Self::from_config_heavy(
+            has_gpu,
+            cores,
+            cfg.aimd_enabled,
+            cfg.aimd_min_limit,
+            cfg.aimd_max_limit,
+            cfg.aimd_target_ms,
+        )
+    }
+
+    pub(crate) fn from_config_heavy(
+        has_gpu: bool,
+        cores: usize,
+        enabled: bool,
+        cfg_min_limit: Option<usize>,
+        cfg_max_limit: usize,
+        cfg_target_ms: u64,
+    ) -> Self {
+        let pinned_cap = cfg_min_limit.filter(|&m| m == cfg_max_limit);
         let (default_init, default_min, default_max) = if let Some(cap) = pinned_cap {
             (cap, cap, cap)
         } else if has_gpu {
@@ -203,10 +225,10 @@ impl AimdLimiter {
             let max = cores.saturating_mul(2).clamp(32, 128);
             (init, min, max)
         };
-        let min_limit = cfg.aimd_min_limit.unwrap_or(default_min).min(default_max).max(1);
-        let max_limit = cfg.aimd_max_limit.min(default_max).max(min_limit);
-        let target_ms = cfg.aimd_target_ms.saturating_mul(2).max(250);
-        Self::new(cfg.aimd_enabled, default_init, min_limit, max_limit, target_ms)
+        let min_limit = cfg_min_limit.unwrap_or(default_min).min(default_max).max(1);
+        let max_limit = cfg_max_limit.min(default_max).max(min_limit);
+        let target_ms = cfg_target_ms.saturating_mul(2).max(250);
+        Self::new(enabled, default_init, min_limit, max_limit, target_ms)
     }
 
     pub fn new(
@@ -662,5 +684,34 @@ mod tests {
         assert_eq!(AimdLimiter::default_limits(false, 8), (64, 32));
         assert_eq!(AimdLimiter::default_limits(false, 16), (128, 64));
         assert_eq!(AimdLimiter::default_limits(false, 64), (256, 64));
+    }
+
+    #[test]
+    fn aimd_heavy_limits_for_cpu_gpu_and_pinned_cap() {
+        // CPU 8 cores: init=8, min=4, max=32, target=max(150*2, 250)=300
+        let cpu = AimdLimiter::from_config_heavy(false, 8, true, None, 4096, 150);
+        assert_eq!(cpu.current_limit(), 8);
+        assert_eq!(cpu.min_limit, 4);
+        assert_eq!(cpu.max_limit, 32);
+        assert_eq!(cpu.target_us, 300_000);
+
+        // GPU 16 cores: init=16, min=8, max=256, target=max(100*2, 250)=250
+        let gpu = AimdLimiter::from_config_heavy(true, 16, true, None, 4096, 100);
+        assert_eq!(gpu.current_limit(), 16);
+        assert_eq!(gpu.min_limit, 8);
+        assert_eq!(gpu.max_limit, 256);
+        assert_eq!(gpu.target_us, 250_000);
+
+        // Pinned cap (min == max) is honored verbatim even above default_max.
+        let pinned = AimdLimiter::from_config_heavy(false, 4, true, Some(512), 512, 150);
+        assert_eq!(pinned.current_limit(), 512);
+        assert_eq!(pinned.min_limit, 512);
+        assert_eq!(pinned.max_limit, 512);
+
+        // Pinned cap of 0 clamps safely to 1.
+        let pinned_zero = AimdLimiter::from_config_heavy(false, 4, true, Some(0), 0, 150);
+        assert_eq!(pinned_zero.current_limit(), 1);
+        assert_eq!(pinned_zero.min_limit, 1);
+        assert_eq!(pinned_zero.max_limit, 1);
     }
 }

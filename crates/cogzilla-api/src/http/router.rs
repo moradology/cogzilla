@@ -181,23 +181,34 @@ fn log_request(req_id: &HeaderValue, method: &Method, path: &str, status: Status
 }
 
 /// Classify routes whose intrinsic CPU/IO cost is orders of magnitude higher than interactive
-/// slippy-map tile serving (`POST /*/statistics`, arbitrary-size `/bbox/`/`/crop/`/`/feature`
-/// extractions, and multi-scene `/mosaic*`/`/searches/*` composites). Routing these through
-/// `engine.heavy_aimd` prevents intrinsically slow work from ratcheting down or starving the
-/// interactive tile admission lane (`engine.aimd`).
-pub(crate) fn is_heavy_compute_route(method: &Method, path: &str) -> bool {
-    if *method == Method::POST
-        && (path.ends_with("/statistics")
-            || path.ends_with("/feature")
-            || path.contains("/feature/"))
-    {
-        return true;
-    }
-    path.contains("/bbox/")
-        || path.contains("/crop/")
-        || path.contains("/part")
-        || path.starts_with("/mosaic")
-        || path.starts_with("/searches/")
+/// slippy-map tile serving (`statistics`, `asset_statistics`, arbitrary-size `bbox`/`feature`
+/// crops, full-scene `preview`, batch `points`, `profile`, and `contours`).
+///
+/// Classification mirrors `http/dispatch.rs` segment parsing so interactive slippy-map tile
+/// routes — including `/mosaic/tiles/…`, `/mosaic/{name}/tiles/…`, `/mosaicjson/tiles/…`,
+/// `/searches/{id}/tiles/…`, and `/collections/{cid}/tiles/…` — always stay in the interactive
+/// lane (`engine.aimd`), while heavy compute routes self-throttle in `engine.heavy_aimd`.
+pub(crate) fn is_heavy_compute_route(_method: &Method, path: &str) -> bool {
+    let segs: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let norm = crate::http::parsing::normalize_mosaic_segs(&segs);
+    let action = match norm.as_ref() {
+        ["cog" | "stac" | "zarr" | "mosaicjson" | "mosaic", action, ..] => *action,
+        ["searches", id, action, ..] if *id != "list" && *id != "register" => *action,
+        ["collections", _, "items", _, action, ..] => *action,
+        ["collections", _, action, ..] => *action,
+        _ => return false,
+    };
+    matches!(
+        action,
+        "statistics" | "asset_statistics" | "bbox" | "points" | "profile" | "contours"
+    ) || action == "feature"
+        || action.starts_with("feature.")
+        || action == "preview"
+        || action.starts_with("preview.")
 }
 
 pub async fn handle_request<B>(
@@ -237,7 +248,10 @@ where
                 resp.headers_mut().insert(HeaderName::from_static("x-cogzilla-aimd-lane"), HeaderValue::from_static(lane));
                 log_request(&req_id, &req_method, req_uri.path(), StatusCode::TOO_MANY_REQUESTS, t0.elapsed().as_secs_f64() * 1000.0);
                 resp.headers_mut().insert(X_REQUEST_ID, req_id);
-                resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("X-Request-Id"));
+                resp.headers_mut().insert(
+                    hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    HeaderValue::from_static("X-Request-Id, X-Cogzilla-Aimd-Limit, X-Cogzilla-Aimd-Lane, Retry-After"),
+                );
                 return Ok(resp);
             }
         }
@@ -518,6 +532,66 @@ mod tests {
                 head_enc.headers().get(CONTENT_LENGTH).unwrap().to_str().unwrap(),
                 get_cl,
                 "HEAD Content-Length must match GET Content-Length for {expected_ce}"
+            );
+        }
+    }
+
+    #[test]
+    fn heavy_compute_route_classification_preserves_interactive_tiles_and_isolates_heavy_ops() {
+        // Interactive slippy-map tiles across every route family MUST stay in the interactive lane.
+        for path in [
+            "/cog/tiles/WebMercatorQuad/10/512/340.png",
+            "/stac/tiles/WebMercatorQuad/10/512/340.webp",
+            "/zarr/tiles/WebMercatorQuad/5/10/12.png",
+            "/mosaic/tiles/WebMercatorQuad/10/512/340.png",
+            "/mosaic/my-mosaic/tiles/WebMercatorQuad/10/512/340.png",
+            "/mosaicjson/tiles/WebMercatorQuad/10/512/340.png",
+            "/searches/abc123/tiles/WebMercatorQuad/10/512/340.png",
+            "/collections/partners/tiles/WebMercatorQuad/10/512/340.png",
+            "/collections/partners/items/item-1/tiles/WebMercatorQuad/10/512/340.png",
+            "/tiles/my-dataset/10/512/340.png",
+            "/cog/point/10,20",
+            "/cog/info",
+            "/mosaic/register",
+            "/searches/abc123/WebMercatorQuad/tilejson.json",
+            "/collections/partners/WebMercatorQuad/tilejson.json",
+        ] {
+            assert!(
+                !is_heavy_compute_route(&Method::GET, path),
+                "expected interactive lane for GET {path}"
+            );
+        }
+
+        // Heavy compute routes across all families MUST route to the heavy lane.
+        for (method, path) in [
+            (Method::GET, "/cog/statistics"),
+            (Method::POST, "/cog/statistics"),
+            (Method::POST, "/stac/statistics"),
+            (Method::GET, "/stac/asset_statistics"),
+            (Method::POST, "/zarr/statistics"),
+            (Method::GET, "/mosaic/my-mosaic/statistics"),
+            (Method::POST, "/mosaicjson/statistics"),
+            (Method::POST, "/searches/abc123/statistics"),
+            (Method::POST, "/collections/partners/statistics"),
+            (Method::POST, "/collections/partners/items/item-1/statistics"),
+            (Method::POST, "/cog/feature"),
+            (Method::POST, "/cog/feature.png"),
+            (Method::POST, "/cog/feature/512x512.tif"),
+            (Method::POST, "/searches/abc123/feature.png"),
+            (Method::POST, "/collections/partners/items/item-1/feature.tif"),
+            (Method::GET, "/cog/bbox/-10,-10,10,10.png"),
+            (Method::GET, "/mosaic/my-mosaic/bbox/-10,-10,10,10/512x512.png"),
+            (Method::GET, "/searches/abc123/bbox/-10,-10,10,10.png"),
+            (Method::GET, "/cog/preview"),
+            (Method::GET, "/cog/preview.png"),
+            (Method::GET, "/collections/partners/items/item-1/preview.jpg"),
+            (Method::POST, "/cog/points"),
+            (Method::POST, "/cog/profile"),
+            (Method::GET, "/cog/contours/10/512/340"),
+        ] {
+            assert!(
+                is_heavy_compute_route(&method, path),
+                "expected heavy lane for {method} {path}"
             );
         }
     }
