@@ -1217,3 +1217,42 @@ async fn zarr_v3_latest_discovers_appended_slice_at_same_url_while_caching_immut
         .unwrap();
     assert_eq!(png_v2, png_t2_explicit);
 }
+
+#[tokio::test]
+async fn compiled_render_options_handle_lifecycle_and_parity() {
+    let store = WasmByteStore::new();
+    let engine = WasmEngine::new(store);
+    engine.register_local_cog("local://handle.tif".into(), make_synthetic_geotiff(32, 32, 1, 100.0));
+
+    let opts = RenderOptions {
+        algorithm: Some("hillshade".into()),
+        reproject: Some("bilinear".into()),
+        ..Default::default()
+    };
+    let handle = engine.compile_render_options(opts.clone()).unwrap();
+    let direct = engine
+        .render_tile("local://handle.tif", 0, 0, 0, &opts)
+        .await
+        .unwrap();
+    let via_handle = engine
+        .render_tile_with_handle("local://handle.tif", 0, 0, 0, handle)
+        .await
+        .unwrap();
+    assert_eq!(direct, via_handle);
+
+    engine.drop_render_options(handle);
+    let err = engine
+        .render_tile_with_handle("local://handle.tif", 0, 0, 0, handle)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, WasmError::BAD_REQUEST);
+
+    // Invalid option strings are rejected upfront at compile time.
+    let bad = engine
+        .compile_render_options(RenderOptions {
+            reproject: Some("not_a_resampler".into()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(bad.code, WasmError::BAD_REQUEST);
+}

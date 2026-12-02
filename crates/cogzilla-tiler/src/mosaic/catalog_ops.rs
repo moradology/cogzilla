@@ -114,13 +114,15 @@ pub struct CatalogFilterParams {
     pub filter_lang: Option<String>,
     pub scan_limit: Option<usize>,
     pub sort_by_datetime: Option<bool>,
+    /// Whether spatial coverage pruning / early exit is permitted (only safe for `Selection::First`).
+    pub allow_coverage_pruning: bool,
 }
 
 impl CatalogFilterParams {
     pub fn to_catalog_query(&self, bbox_3857: [f64; 4], grid: Option<SampleGrid>) -> CatalogQuery {
         CatalogQuery {
             bbox_3857,
-            grid,
+            grid: self.allow_coverage_pruning.then_some(grid).flatten(),
             assets: self.assets.clone(),
             datetime: self.datetime.clone(),
             collections: self.collections.clone(),
@@ -128,6 +130,7 @@ impl CatalogFilterParams {
             filter_lang: self.filter_lang.clone(),
             scan_limit: self.scan_limit,
             sort_by_datetime: self.sort_by_datetime,
+            allow_coverage_pruning: self.allow_coverage_pruning,
         }
     }
 }
@@ -492,7 +495,9 @@ pub async fn query_mosaic_point_native<S: CogBlockStore>(
         unscale,
         nodata,
     } = *p;
-    let (scenes, grouped) = query_scenes_3857(mosaic, [mx, my, mx, my], params, None).await?;
+    let mut point_params = params.clone();
+    point_params.allow_coverage_pruning = false;
+    let (scenes, grouped) = query_scenes_3857(mosaic, [mx, my, mx, my], &point_params, None).await?;
     let mut assets_out = Vec::new();
     let mut opened_any = false;
     let mut last_open_err: Option<TilerError> = None;
@@ -747,6 +752,8 @@ pub async fn query_mosaic_tile_assets(
             "invalid zoom level z={z} (expected 0..=30)"
         )));
     }
+    let mut list_params = params.clone();
+    list_params.allow_coverage_pruning = false;
     let (_, grouped) = if tms == "WebMercatorQuad" {
         let max_xy = 1u64 << (z as u32);
         if (x as u64) >= max_xy || (y as u64) >= max_xy {
@@ -755,7 +762,7 @@ pub async fn query_mosaic_tile_assets(
             )));
         }
         let b = crate::geo::web_mercator_buffered_3857_bbox(z, x, y, buffer, tile_size);
-        query_scenes_3857(mosaic, b, params, None).await?
+        query_scenes_3857(mosaic, b, &list_params, None).await?
     } else {
         let tms_def = cogzilla_tms::lookup_tms(tms)
             .ok_or_else(|| TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
@@ -765,7 +772,7 @@ pub async fn query_mosaic_tile_assets(
             ))
         })?;
         let wgs = crate::geo::bbox_to_wgs84(tb, Some(&tms_def.crs_model()?))?;
-        query_scenes_wgs84(mosaic, wgs, params, None).await?
+        query_scenes_wgs84(mosaic, wgs, &list_params, None).await?
     };
     Ok(flatten_grouped_hrefs(&grouped))
 }
@@ -827,8 +834,10 @@ pub async fn query_mosaic_point_assets(
     params: &CatalogFilterParams,
 ) -> Result<Vec<String>, TilerError> {
     let (mx, my) = cogzilla_proj::CrsModel::Epsg3857.from_lonlat_deg(lon, lat);
+    let mut list_params = params.clone();
+    list_params.allow_coverage_pruning = false;
     let (_, grouped) =
-        query_scenes_3857(mosaic, [mx - 1e-6, my - 1e-6, mx + 1e-6, my + 1e-6], params, None)
+        query_scenes_3857(mosaic, [mx - 1e-6, my - 1e-6, mx + 1e-6, my + 1e-6], &list_params, None)
             .await?;
     Ok(flatten_grouped_hrefs(&grouped))
 }

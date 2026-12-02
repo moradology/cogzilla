@@ -698,11 +698,14 @@ async fn issue_1269_search_register_auth_size_limit_and_readonly_collections() {
     )
     .await;
 
-    async fn search_count(db: &tokio_postgres::Client) -> i64 {
-        db.query_one("SELECT count(*) FROM pgstac.searches", &[])
-            .await
-            .unwrap()
-            .get::<_, i64>(0)
+    async fn search_count(db: &tokio_postgres::Client, cid: &str) -> i64 {
+        db.query_one(
+            "SELECT count(*) FROM pgstac.searches WHERE search->'collections' @> jsonb_build_array($1::text)",
+            &[&cid],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
     }
 
     // 1. Admin token protection + body size cap on POST /searches/register.
@@ -713,13 +716,13 @@ async fn issue_1269_search_register_auth_size_limit_and_readonly_collections() {
     assert!(engine.set_pgstac(Arc::new(PgStac::new(config).unwrap())));
     let http = PgHttp::start(engine).await;
 
-    let before_auth = search_count(&db).await;
+    let before_auth = search_count(&db, cid).await;
     let unique_body = json!({ "collections": [cid], "metadata": { "tag": "issue-1269-auth" } });
 
     // Without token -> 401 and no row added.
     let resp = http.post_json("/searches/register", &unique_body).await;
     assert_eq!(resp.status().as_u16(), 401);
-    assert_eq!(search_count(&db).await, before_auth);
+    assert_eq!(search_count(&db, cid).await, before_auth);
 
     // Wrong token -> 401 and no row added.
     let resp = http
@@ -732,7 +735,7 @@ async fn issue_1269_search_register_auth_size_limit_and_readonly_collections() {
         .await
         .unwrap();
     assert_eq!(resp.status().as_u16(), 401);
-    assert_eq!(search_count(&db).await, before_auth);
+    assert_eq!(search_count(&db, cid).await, before_auth);
 
     // Oversized body (> 1 MiB) even with valid token -> 413 and no row added.
     let huge = json!({
@@ -749,7 +752,7 @@ async fn issue_1269_search_register_auth_size_limit_and_readonly_collections() {
         .await
         .unwrap();
     assert_eq!(resp.status().as_u16(), 413);
-    assert_eq!(search_count(&db).await, before_auth);
+    assert_eq!(search_count(&db, cid).await, before_auth);
 
     // Valid Bearer token -> 200 and search is registered.
     let resp = http
@@ -780,7 +783,7 @@ async fn issue_1269_search_register_auth_size_limit_and_readonly_collections() {
     );
 
     // 3. Collection GET routes with 50 distinct datetime/filter queries add 0 rows to pgstac.searches.
-    let before_gets = search_count(&db).await;
+    let before_gets = search_count(&db, cid).await;
     for day in 1..=25u32 {
         let dt = format!("2024-06-{day:02}T00:00:00Z/2024-06-{day:02}T23:59:59Z");
         let resp = http
@@ -824,7 +827,7 @@ async fn issue_1269_search_register_auth_size_limit_and_readonly_collections() {
         assert_eq!(pt_assets.as_array().unwrap().len(), 1);
     }
 
-    let after_gets = search_count(&db).await;
+    let after_gets = search_count(&db, cid).await;
     assert_eq!(
         after_gets, before_gets,
         "read-only collection GET requests must not insert rows into pgstac.searches"
