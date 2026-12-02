@@ -119,9 +119,100 @@ pub fn validate_multi_cog_grid(
 
 #[cfg(test)]
 mod tests {
-    use cogzilla_raster::Affine2D;
+    use std::sync::Arc;
 
-    use super::affines_match;
+    use cogzilla_io::{MemoryByteStore, OpenedCog};
+    use cogzilla_raster::{Affine2D, SampleType};
+    use cogzilla_tiff::GeoKeys;
+    use cogzilla_tiff::geotiff::{GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+
+    use crate::cog::TilerContext;
+
+    use super::{affines_match, cogs_share_base_grid, geo_keys_match, validate_multi_cog_grid};
+
+    async fn open_mem_cog(uri: &str, w: u32, h: u32, bbox: [f64; 4], epsg: u16) -> Arc<OpenedCog> {
+        let raw = vec![0u8; (w * h * 4) as usize];
+        let bytes = write_geotiff_typed_f32_chw_with_options(
+            &raw,
+            SampleType::Float32,
+            None,
+            None,
+            |v| v,
+            GeoTiffGridSpec {
+                width: w,
+                height: h,
+                bbox,
+                epsg,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        )
+        .to_vec();
+        let store = MemoryByteStore::new();
+        store.insert(uri, bytes);
+        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+        ctx.open_cog(uri).await.unwrap()
+    }
+
+    #[test]
+    fn geo_keys_match_handles_standard_and_user_defined_codes() {
+        let epsg4326 = GeoKeys {
+            model_type: Some(2),
+            geographic_type: Some(4326),
+            ..GeoKeys::default()
+        };
+        let epsg3857 = GeoKeys {
+            model_type: Some(1),
+            projected_cs_type: Some(3857),
+            ..GeoKeys::default()
+        };
+        assert!(geo_keys_match(&epsg4326, &epsg4326));
+        assert!(geo_keys_match(&epsg3857, &epsg3857));
+        assert!(!geo_keys_match(&epsg4326, &epsg3857));
+
+        // User-defined projected CS (32767) requires full equality
+        let mut custom_a = GeoKeys {
+            model_type: Some(1),
+            projected_cs_type: Some(32767),
+            ..GeoKeys::default()
+        };
+        let mut custom_b = custom_a.clone();
+        assert!(geo_keys_match(&custom_a, &custom_b));
+        custom_a.nat_origin_long = Some(10.0);
+        custom_b.nat_origin_long = Some(11.0);
+        assert!(!geo_keys_match(&custom_a, &custom_b));
+    }
+
+    #[tokio::test]
+    async fn cogs_share_base_grid_and_validate_multi_cog_grid_detect_mismatches() {
+        let a = open_mem_cog("mem://a.tif", 16, 16, [0.0, 0.0, 1.0, 1.0], 4326).await;
+        let b = open_mem_cog("mem://b.tif", 16, 16, [0.0, 0.0, 1.0, 1.0], 4326).await;
+        let diff_size = open_mem_cog("mem://c.tif", 8, 8, [0.0, 0.0, 1.0, 1.0], 4326).await;
+        let diff_crs = open_mem_cog(
+            "mem://d.tif",
+            16,
+            16,
+            [0.0, 0.0, 1000.0, 1000.0],
+            3857,
+        )
+        .await;
+
+        // Single COG always shares grid with itself
+        assert!(cogs_share_base_grid(std::slice::from_ref(&a)));
+        assert!(validate_multi_cog_grid(std::slice::from_ref(&a), 0).is_ok());
+
+        // Identical grid matches
+        assert!(cogs_share_base_grid(&[a.clone(), b.clone()]));
+        assert!(validate_multi_cog_grid(&[a.clone(), b], 0).is_ok());
+
+        // Different dimensions rejected
+        assert!(!cogs_share_base_grid(&[a.clone(), diff_size.clone()]));
+        assert!(validate_multi_cog_grid(&[a.clone(), diff_size], 0).is_err());
+
+        // Different CRS rejected
+        assert!(!cogs_share_base_grid(&[a.clone(), diff_crs.clone()]));
+        assert!(validate_multi_cog_grid(&[a, diff_crs], 0).is_err());
+    }
 
     #[test]
     fn affines_match_uses_pixel_coordinates_on_large_origins_and_rotated_grids() {
