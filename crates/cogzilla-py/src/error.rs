@@ -128,6 +128,7 @@ fn zarr_err_ref(err: &ZarrError) -> PyErr {
         | ZarrError::UnsupportedSampleType(_)
         | ZarrError::UnsupportedRank(_)
         | ZarrError::UnsupportedCodec { .. }
+        | ZarrError::UnsupportedCodecId { .. }
         | ZarrError::UnsupportedCrs { .. }
         | ZarrError::UnsupportedCalendar { .. }
         | ZarrError::UnsupportedOperation { .. } => UnsupportedError::new_err(err.to_string()),

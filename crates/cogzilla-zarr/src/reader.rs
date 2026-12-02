@@ -774,9 +774,9 @@ pub struct ChunkWindowRequest<'a> {
     pub caps: ZarrCaps,
     /// Optional request-level nodata override applied at the chunk decode boundary.
     ///
-    /// When `Some(nd)`, `nd` **replaces** all declared CF metadata nodata sentinels
-    /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for written samples,
-    /// matching COG and Zarr time-series behavior. Unwritten/absent chunks remain masked.
+    /// When `Some(nd)`, `nd` is masked **in addition to** the declared CF metadata nodata sentinels
+    /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for written samples, as
+    /// TiTiler does for Zarr. Unwritten/absent chunks remain masked.
     pub nodata_override: Option<f64>,
 }
 
@@ -836,10 +836,9 @@ impl<'a> ChunkWindowRequest<'a> {
 
     /// Override the array's declared nodata sentinel(s) at the chunk decode boundary.
     ///
-    /// When `Some(nd)`, `nd` **replaces** all metadata nodata sentinels (`_FillValue`,
-    /// `missing_value`, and Zarr v2 storage `fill_value`) for physically written samples;
-    /// previously masked metadata sentinels become valid data and `nd` is masked instead.
-    /// Unwritten/absent chunks remain masked regardless of this override.
+    /// When `Some(nd)`, `nd` is masked **in addition to** the metadata nodata sentinels
+    /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for physically written
+    /// samples. Unwritten/absent chunks remain masked regardless of this override.
     pub fn with_nodata_override(mut self, nodata_override: Option<f64>) -> Self {
         self.nodata_override = nodata_override;
         self
@@ -907,8 +906,9 @@ impl<'a> ChunkWindowRequest<'a> {
     /// samples through `f64`, preserving exact 64-bit integers beyond `±2^53` and exact nodata
     /// comparisons.
     ///
-    /// When `nodata_override` (or [`Self::nodata_override`]) is `Some(nd)`, it **replaces** all
-    /// declared metadata nodata sentinels at the decode boundary (unwritten chunks remain absent).
+    /// When `nodata_override` (or [`Self::nodata_override`]) is `Some(nd)`, it is masked in
+    /// addition to the declared metadata nodata sentinels at the decode boundary (unwritten chunks
+    /// remain absent).
     pub async fn read_chunk_window_exact_int64(
         &self,
         store: &dyn ZarrStore,
@@ -1156,9 +1156,9 @@ pub struct SparseChunksRequest<'a> {
     pub caps: ZarrCaps,
     /// Optional request-level nodata override applied at the chunk decode boundary.
     ///
-    /// When `Some(nd)`, `nd` **replaces** all declared CF metadata nodata sentinels
-    /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for written samples,
-    /// matching COG and Zarr time-series behavior. Unwritten/absent chunks remain masked.
+    /// When `Some(nd)`, `nd` is masked **in addition to** the declared CF metadata nodata sentinels
+    /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for written samples, as
+    /// TiTiler does for Zarr. Unwritten/absent chunks remain masked.
     pub nodata_override: Option<f64>,
 }
 

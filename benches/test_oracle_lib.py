@@ -55,6 +55,20 @@ except ImportError:
 
 
 class OracleLibTests(unittest.TestCase):
+
+    @unittest.skipIf(np is None or rasterio is None, "numpy or rasterio not installed")
+    def test_validity_band_is_positive_for_int8_internal_mask(self):
+        data = np.array([[[-5, 3], [7, -1]]], dtype=np.int8)
+        with MemoryFile() as mem:
+            with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True):
+                with mem.open(driver="GTiff", width=2, height=2, count=1, dtype="int8") as ds:
+                    ds.write(data)
+                    ds.write_mask(np.array([[255, 0], [255, 255]], dtype=np.uint8))
+            with mem.open() as ds:
+                out = olib.read_with_validity_band(ds)
+        self.assertEqual(out.shape, (2, 2, 2))
+        np.testing.assert_array_equal(out[0], data[0])
+        np.testing.assert_array_equal(out[1] > 0, [[True, False], [True, True]])
     def test_compare_json_normalizes_base_and_volatile(self):
         a = {"url": "http://127.0.0.1:18823/searches/abc", "lastused": "2026-01-01", "v": 1.0000000001}
         b = {"url": "http://127.0.0.1:18821/searches/abc", "usecount": 42, "v": 1.0}
@@ -817,18 +831,32 @@ class OracleLibTests(unittest.TestCase):
             ok, detail = toracle.evaluate_response("json_stats", "/cog/statistics", make_resp(bad), make_resp(ref_stats))
             self.assertFalse(ok, f"expected json_stats to fail on {field}={bad_val!r}, got pass: {detail}")
 
-        # Same for json_post_stats (Feature with properties.statistics).
+        # json_post_stats: count, valid_pixels and valid_percent are geometry-relative on both
+        # servers and still compared; masked_pixels is window-relative in TiTiler and is not.
         ref_feat = {"type": "Feature", "properties": {"statistics": ref_stats}}
-        bad_feat = json.loads(json.dumps(ref_feat))
-        bad_feat["properties"]["statistics"]["b1"]["valid_percent"] = 100.0
         self.assertTrue(
             toracle.evaluate_response("json_post_stats", "/cog/statistics", make_resp(ref_feat), make_resp(ref_feat))[0]
         )
-        ok_post, detail_post = toracle.evaluate_response(
-            "json_post_stats", "/cog/statistics", make_resp(bad_feat), make_resp(ref_feat)
+        for field, bad_val in (("valid_percent", 100.0), ("count", 400), ("valid_pixels", 400)):
+            bad_feat = json.loads(json.dumps(ref_feat))
+            bad_feat["properties"]["statistics"]["b1"][field] = bad_val
+            ok_post, detail_post = toracle.evaluate_response(
+                "json_post_stats", "/cog/statistics", make_resp(bad_feat), make_resp(ref_feat)
+            )
+            self.assertFalse(ok_post, f"{field}={bad_val} passed: {detail_post}")
+            self.assertIn(field, detail_post)
+        window_relative = json.loads(json.dumps(ref_feat))
+        window_relative["properties"]["statistics"]["b1"]["masked_pixels"] = 0
+        self.assertTrue(
+            toracle.evaluate_response(
+                "json_post_stats", "/cog/statistics", make_resp(window_relative), make_resp(ref_feat)
+            )[0]
         )
-        self.assertFalse(ok_post)
-        self.assertIn("valid_percent", detail_post)
+        negative = json.loads(json.dumps(ref_feat))
+        negative["properties"]["statistics"]["b1"]["masked_pixels"] = -1
+        self.assertFalse(
+            toracle.evaluate_response("json_post_stats", "/cog/statistics", make_resp(negative), make_resp(ref_feat))[0]
+        )
 
         # json_point and geo_headers must reject NaN.
         pt_ref = {"values": [1.0, 2.0], "band_names": ["b1", "b2"]}
@@ -1133,6 +1161,140 @@ class OracleLibTests(unittest.TestCase):
             src = (benches_dir / filename).read_text()
             for sym in symbols:
                 self.assertIn(sym, src, f"Expected {filename} to reuse oracle_lib.{sym}")
+    @unittest.skipIf(np is None or rasterio is None, "numpy or rasterio not installed")
+    def test_geometry_coverage_truth_flags_masked_pixels_inside_an_all_valid_raster(self):
+        # An overlapping GeometryCollection once reported its overlap as masked (84.6% valid)
+        # on a raster with no nodata under the polygons. The file, not TiTiler, settles it.
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "valid.tif")
+            with rasterio.open(path, "w", driver="GTiff", height=100, width=100, count=1, dtype="float32",
+                               nodata=float("nan"), crs=CRS.from_epsg(3857),
+                               transform=from_bounds(0, 0, 100, 100, 100, 100)) as dst:
+                dst.write(np.ones((1, 100, 100), dtype=np.float32))
+            req = f"/cog/statistics?url={path}&coord_crs=EPSG:3857"
+            gc = {"type": "Feature", "geometry": {"type": "GeometryCollection", "geometries": [
+                {"type": "Polygon", "coordinates": [[[10, 10], [60, 10], [60, 60], [10, 60], [10, 10]]]},
+                {"type": "Polygon", "coordinates": [[[40, 40], [90, 40], [90, 90], [40, 90], [40, 40]]]},
+            ]}}
+            good = {"b1": {"count": 4600.0, "valid_pixels": 4600.0, "masked_pixels": 0.0, "valid_percent": 100.0}}
+            bad = {"b1": {"count": 4600.0, "valid_pixels": 4600.0, "masked_pixels": 400.0, "valid_percent": 92.0}}
+            self.assertIsNone(olib.geometry_coverage_truth(req, gc, good, ""))
+            self.assertIsNotNone(olib.geometry_coverage_truth(req, gc, bad, ""))
+            # Out-of-range fields fail whatever the geometry.
+            self.assertIsNotNone(olib.geometry_coverage_truth(req, None, {"b1": {"valid_percent": 140.0}}, ""))
+            # A polygon reaching outside the raster has no exact expectation.
+            out = {"type": "Polygon", "coordinates": [[[50, 50], [150, 50], [150, 150], [50, 150], [50, 50]]]}
+            self.assertIsNone(olib.geometry_coverage_truth(req, out, bad, ""))
+
+    @unittest.skipIf(np is None or rasterio is None, "numpy or rasterio not installed")
+    def test_compare_geotiffs_float_alpha_band_against_internal_mask(self):
+        # TiTiler writes validity as a float32 `alpha` band, which GDAL does not honour as a
+        # mask; cogzilla writes an internal mask IFD (#1404). Same pixels and validity pass,
+        # a different mask or different values still fail.
+        data = np.arange(64, dtype=np.float32).reshape(1, 8, 8) + 1.0
+        valid = np.ones((8, 8), dtype=bool)
+        valid[:, :3] = False
+
+        def internal_mask_tif(d: np.ndarray, v: np.ndarray) -> bytes:
+            with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True), MemoryFile() as mem:
+                with mem.open(driver="GTiff", height=8, width=8, count=1, dtype="float32",
+                              crs=CRS.from_epsg(3857), transform=from_bounds(0, 0, 8, 8, 8, 8)) as dst:
+                    dst.write(d)
+                    dst.write_mask(np.where(v, 255, 0).astype(np.uint8))
+                return mem.read()
+
+        def alpha_band_tif(d: np.ndarray, v: np.ndarray) -> bytes:
+            top, low = np.finfo(np.float32).max, np.finfo(np.float32).min
+            stacked = np.concatenate([d, np.where(v, top, low).astype(np.float32)[None]])
+            with MemoryFile() as mem:
+                with mem.open(driver="GTiff", height=8, width=8, count=2, dtype="float32", ALPHA="YES",
+                              crs=CRS.from_epsg(3857), transform=from_bounds(0, 0, 8, 8, 8, 8)) as dst:
+                    dst.write(stacked)
+                return mem.read()
+
+        ours = internal_mask_tif(data, valid)
+        ok, note = olib.compare_geotiffs(ours, alpha_band_tif(data, valid))
+        self.assertTrue(ok, note)
+        other_valid = valid.copy()
+        other_valid[:, 3:5] = False
+        ok_mask, _ = olib.compare_geotiffs(ours, alpha_band_tif(data, other_valid))
+        self.assertFalse(ok_mask)
+        ok_vals, _ = olib.compare_geotiffs(ours, alpha_band_tif(data * 3.0, valid))
+        self.assertFalse(ok_vals)
+
+        # Per-band masks are compared too: band 2 of the GDAL side has its own nodata hole,
+        # which dataset_mask() hides because band 1 is valid there.
+        two = np.stack([data[0], data[0]])
+        top, low = np.finfo(np.float32).max, np.finfo(np.float32).min
+        alpha = np.where(valid, top, low).astype(np.float32)
+        full = np.where(valid, 255, 0).astype(np.uint8)
+        holed = np.stack([full, full.copy()])
+        holed[1, 5:8, 5:8] = 0
+        where = "epsg 3857 [0.0, 0.0, 8.0, 8.0]"
+        gdal_side = olib.DecodedGeoTiff(two, full, holed, ("gray", "undefined"), f"float32 x2 {where}")
+        alpha_side = olib.DecodedGeoTiff(
+            np.concatenate([two, alpha[None]]),
+            np.full((8, 8), 255, np.uint8),
+            np.full((3, 8, 8), 255, np.uint8),
+            ("gray", "undefined", "alpha"),
+            f"float32 x3 {where}",
+        )
+        same_side = gdal_side._replace(band_masks=np.stack([full, full]))
+        with mock.patch.object(olib, "decode_geotiff", side_effect=[same_side, alpha_side]):
+            ok_same, note_same = olib.compare_geotiffs(b"a", b"b")
+        self.assertTrue(ok_same, note_same)
+        with mock.patch.object(olib, "decode_geotiff", side_effect=[gdal_side, alpha_side]):
+            ok_band, note_band = olib.compare_geotiffs(b"a", b"b")
+        self.assertFalse(ok_band, note_band)
+        self.assertIn("band 1 validity mask mismatch", note_band)
+
+    def test_geometry_stats_coverage_compares_what_both_servers_mean_the_same_way(self):
+        ours = {"count": 100.0, "valid_pixels": 100.0, "masked_pixels": 0.0, "valid_percent": 100.0}
+        ref = {"count": 100.0, "valid_pixels": 100.0, "masked_pixels": 900.0, "valid_percent": 100.0}
+        poly = {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]}
+        line = {"type": "LineString", "coordinates": [[0, 0], [1, 1]]}
+        path = "/cog/statistics?url=x.tif"
+        # masked_pixels is window-relative in TiTiler: not compared.
+        self.assertIsNone(olib.geometry_stats_coverage(path, poly, ours, ref, "b1"))
+        # count is compared for polygons, not for lines (clipped length).
+        self.assertIsNotNone(olib.geometry_stats_coverage(path, poly, {**ours, "count": 141.4}, ref, "b1"))
+        self.assertIsNone(olib.geometry_stats_coverage(path, line, {**ours, "count": 141.4}, ref, "b1"))
+        # A projected coord_crs counts on different grids: only valid_percent is compared.
+        proj = path + "&coord_crs=EPSG:3857"
+        self.assertIsNone(olib.geometry_stats_coverage(proj, poly, {**ours, "count": 64000.0}, ref, "b1"))
+        self.assertIsNotNone(olib.geometry_stats_coverage(proj, poly, {**ours, "valid_percent": 80.0}, ref, "b1"))
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_compare_arrays_unmasked_nan_fill_against_zero_fill(self):
+        # return_mask=false: cogzilla fills outside the footprint with NaN, TiTiler with 0.
+        def npy(arr: np.ndarray) -> bytes:
+            buf = io.BytesIO()
+            np.save(buf, arr)
+            return buf.getvalue()
+
+        ref = np.full((1, 16, 16), 600.0, dtype=np.float64)
+        ref[:, :, :4] = 0.0
+        ours = ref.copy()
+        ours[:, :, :4] = np.nan
+        ok, note = olib.compare_arrays(npy(ours), npy(ref), masked=False)
+        self.assertTrue(ok, note)
+        # NaN over real data (a quarter of the tile) is a validity mismatch.
+        wide = ours.copy()
+        wide[:, :, 4:8] = np.nan
+        ok_wide, _ = olib.compare_arrays(npy(wide), npy(ref), masked=False)
+        self.assertFalse(ok_wide)
+        # NaN over a few interior pixels (under 1%) is not an edge difference and fails.
+        scattered = ours.copy()
+        scattered[:, 8, 8] = np.nan
+        ok_scattered, note_scattered = olib.compare_arrays(npy(scattered), npy(ref), masked=False)
+        self.assertFalse(ok_scattered, note_scattered)
+        # Wrong values inside the footprint still fail.
+        off = ours.copy()
+        off[:, :, 4:] = 900.0
+        ok_off, _ = olib.compare_arrays(npy(off), npy(ref), masked=False)
+        self.assertFalse(ok_off)
 
 
 if __name__ == "__main__":

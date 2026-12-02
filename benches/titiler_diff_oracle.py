@@ -41,6 +41,7 @@ from oracle_lib import (
     compare_images,
     compare_npy,
     compare_wmts_xml,
+    geometry_stats_checks,
     require_nonzero_cases,
     time_request,
     wait_ready,
@@ -291,14 +292,24 @@ def _finite_err(a: object, b: object) -> float | None:
     return abs(fa - fb)
 
 
+def _request_feature(response: object) -> dict | None:
+    """The GeoJSON body a POST case sent, read back from the httpx response."""
+    try:
+        body = response.request.content
+        return json.loads(body) if body else None
+    except Exception:  # noqa: BLE001 - no body means no geometry to check
+        return None
+
+
 def _compare_band_stats(
     j_cw: dict,
     j_tt: dict,
     *,
     rel_tol: float,
     prefix: str = "",
+    coverage_vs_reference: bool = True,
 ) -> tuple[bool, str]:
-    """Compare b1 mean/std and coverage fields (`valid_percent`, `count`, `valid_pixels`, `masked_pixels`)."""
+    """Compare b1 mean/std and, unless disabled, the coverage fields against the reference."""
     b1_cw, b1_tt = j_cw["b1"], j_tt["b1"]
     m_err = _finite_err(b1_cw.get("mean"), b1_tt.get("mean"))
     s_err = _finite_err(b1_cw.get("std"), b1_tt.get("std"))
@@ -307,6 +318,8 @@ def _compare_band_stats(
     scale = max(1.0, abs(float(b1_tt["mean"])))
     ok = (m_err / scale) < rel_tol and (s_err / scale) < rel_tol
     parity = f"{prefix}b1.mean_err={m_err:.5f} b1.std_err={s_err:.5f}"
+    if not coverage_vs_reference:
+        return ok, parity
     for band in sorted(set(j_cw) & set(j_tt)):
         if isinstance(j_cw[band], dict) and isinstance(j_tt[band], dict):
             cov_diff = check_stats_coverage(j_cw[band], j_tt[band], f"{prefix}{band}")
@@ -323,6 +336,18 @@ def evaluate_response(kind: str, path: str, r_cw: object, r_tt: object) -> tuple
         return compare_images(r_cw.content, r_tt.content, min_mask_pct=99.0, min_psnr=0.0)
     if kind == "png_loose":
         return compare_images(r_cw.content, r_tt.content, min_mask_pct=98.0, min_psnr=15.0)
+    if kind == "geotiff_warped":
+        # Reprojected reads: cogzilla reads the finest overview at or above the output
+        # resolution, GDAL's warper the next coarser one (titiler-divergences.md, overview
+        # choice), so nearest-neighbour samples come from different source pixels.
+        return compare_geotiffs(
+            r_cw.content,
+            r_tt.content,
+            compare_pixels=True,
+            smooth=True,
+            smooth_max_pct=1.0,  # observed 0.3%
+            masked="return_mask=false" not in path.lower(),
+        )
     if kind == "geotiff":
         return compare_geotiffs(
             r_cw.content,
@@ -428,7 +453,9 @@ def evaluate_response(kind: str, path: str, r_cw: object, r_tt: object) -> tuple
     if kind == "json_post_stats":
         j_cw = r_cw.json()["properties"]["statistics"]
         j_tt = r_tt.json()["properties"]["statistics"]
-        return _compare_band_stats(j_cw, j_tt, rel_tol=2e-2, prefix="poly ")
+        ok, note = _compare_band_stats(j_cw, j_tt, rel_tol=2e-2, prefix="poly ", coverage_vs_reference=False)
+        truth = geometry_stats_checks(path, _request_feature(r_cw), j_cw, j_tt, "poly ")
+        return (False, f"{note} ({truth})") if truth else (ok, note)
     if kind == "json_post_stats_fc":
         f_cw = r_cw.json()["features"]
         f_tt = r_tt.json()["features"]
@@ -442,9 +469,13 @@ def evaluate_response(kind: str, path: str, r_cw: object, r_tt: object) -> tuple
             if e is None:
                 return False, f"feature[{idx}] non-finite mean"
             errs.append(e)
-            cov_diff = check_stats_coverage(sc["b1"], st["b1"], f"features[{idx}].b1")
-            if cov_diff is not None:
-                return False, f"features={len(f_cw)} ({cov_diff})"
+            sent = _request_feature(r_cw)
+            feats = sent.get("features") if isinstance(sent, dict) else None
+            truth = geometry_stats_checks(
+                path, feats[idx] if feats and idx < len(feats) else None, sc, st, f"features[{idx}]."
+            )
+            if truth is not None:
+                return False, f"features={len(f_cw)} ({truth})"
         m_err = max(errs)
         return m_err < 0.02, f"features={len(f_cw)} max_mean_err={m_err:.5f}"
     if kind == "json_algs":
@@ -845,7 +876,7 @@ def main(argv: list[str] | None = None):
             ("GET /cog/preview (extension-less auto format)", "GET", f"/cog/preview?url={u8_path}", None, "auto_ct"),
             ("GET /cog/preview.png?dst_crs=EPSG:4326 (aspect)", "GET", f"/cog/preview.png?url={sat}&bidx=1&bidx=2&bidx=3&rescale=0,0.35&dst_crs=EPSG:4326&max_size=256", None, "png"),
             ("GET /cog/bbox/.../256x256.png", "GET", f"/cog/bbox/-122.8,37.6,-122.5,37.9/256x256.png?url={sat}&bidx=1&bidx=2&bidx=3&rescale=0,0.35", None, "png"),
-            ("GET /cog/bbox/.../256x256.tif", "GET", f"/cog/bbox/-122.8,37.6,-122.5,37.9/256x256.tif?url={sat}&bidx=1&bidx=2&bidx=3&rescale=0,0.35", None, "geotiff"),
+            ("GET /cog/bbox/.../256x256.tif", "GET", f"/cog/bbox/-122.8,37.6,-122.5,37.9/256x256.tif?url={sat}&bidx=1&bidx=2&bidx=3&rescale=0,0.35", None, "geotiff_warped"),
             ("GET /cog/bbox (coord_crs+dst_crs=EPSG:3857)", "GET", f"/cog/bbox/-13670000,4525000,-13635000,4565000/256x256.png?url={sat}&coord_crs=EPSG:3857&dst_crs=EPSG:3857&bidx=1&bidx=2&bidx=3&rescale=0,0.35", None, "png"),
             ("POST /cog/feature/256x256.png (Polygon)", "POST", f"/cog/feature/256x256.png?url={sat}&bidx=1&bidx=2&bidx=3&rescale=0,0.35", poly_feature, "png"),
             ("POST /cog/feature/256x256.png (Triangle)", "POST", f"/cog/feature/256x256.png?url={sat}&bidx=1&bidx=2&bidx=3&rescale=0,0.35", tri_feature, "png"),
