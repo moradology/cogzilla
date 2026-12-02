@@ -122,6 +122,7 @@ jobs:
       - name: Run GPU-vs-CPU parity tests (Lavapipe)
         env:
           WGPU_BACKEND: vulkan
+          LP_NUM_THREADS: "1"
           MESA_SHADER_CACHE_DISABLE: "true"
           COGZILLA_ALLOW_SOFTWARE_GPU: "1"
           COGZILLA_REQUIRE_GPU: "1"
@@ -153,7 +154,7 @@ jobs:
             rm -f "$log"
           }
           run_nonzero_test cargo test -p cogzilla-gpu --locked -- --test-threads=1
-          run_nonzero_test cargo test -p cogzilla-tiler --features gpu --lib gpu_impl --locked -- --test-threads=1 --skip destroyed_gpu_device_falls_back_to_cpu_without_aborting_1183
+          run_nonzero_test cargo test -p cogzilla-tiler --features gpu --lib gpu_impl --locked -- --test-threads=1 --nocapture --skip destroyed_gpu_device_falls_back_to_cpu_without_aborting_1183
           run_nonzero_test cargo test -p cogzilla-tiler --features gpu --lib destroyed_gpu_device_falls_back_to_cpu_without_aborting_1183 --locked -- --exact
           run_nonzero_test cargo test -p cogzilla-tiler --features gpu --lib dem_with_expr_gpu_cpu_parity_at_high_latitude --locked -- --test-threads=1
 
