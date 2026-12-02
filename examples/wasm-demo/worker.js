@@ -51,7 +51,13 @@ function installSharedFetchProxy() {
   };
 }
 
-async function ensureInit(jsUrl, module, blockCacheBytes, useSharedFetch) {
+async function ensureInit(
+  jsUrl,
+  module,
+  blockCacheBytes,
+  useSharedFetch,
+  compressedRangeCacheBytes,
+) {
   if (useSharedFetch) {
     installSharedFetchProxy();
   }
@@ -65,6 +71,13 @@ async function ensureInit(jsUrl, module, blockCacheBytes, useSharedFetch) {
     wasmMemory = exports?.memory || null;
     if (blockCacheBytes > 0 && typeof mod.set_block_cache_bytes === 'function') {
       mod.set_block_cache_bytes(blockCacheBytes);
+    }
+    if (
+      typeof compressedRangeCacheBytes === 'number' &&
+      compressedRangeCacheBytes >= 0 &&
+      typeof mod.set_compressed_range_cache_bytes === 'function'
+    ) {
+      mod.set_compressed_range_cache_bytes(compressedRangeCacheBytes);
     }
     initialized = true;
   }
@@ -100,12 +113,18 @@ self.onmessage = async (event) => {
   }
   try {
     if (op === 'init') {
-      await ensureInit(msg.jsUrl, msg.module, msg.blockCacheBytes || 0, !!msg.useSharedFetch);
+      await ensureInit(
+        msg.jsUrl,
+        msg.module,
+        msg.blockCacheBytes || 0,
+        !!msg.useSharedFetch,
+        msg.compressedRangeCacheBytes,
+      );
       self.postMessage({ id, ok: true, result: null });
       return;
     }
 
-    await ensureInit(msg.jsUrl, null, 0, false);
+    await ensureInit(msg.jsUrl, null, 0, false, undefined);
 
     switch (op) {
       case 'open_cog': {
