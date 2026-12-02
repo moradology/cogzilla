@@ -575,13 +575,17 @@ mod tests {
 
         // stash_gap_blocks populates only unrequested, non-empty intermediate blocks inside span.
         let raw_cache = Arc::new(RawBlockCache::new(64 * 1024));
-        let gs = GapStashTarget {
-            raw_cache: Arc::clone(&raw_cache),
+        let tile_offsets = [100u64, 200, 300, 400, 500];
+        let tile_byte_counts = [50u32, 0, 50, 50, 50];
+        let phys_index = PhysicalBlockIndex::build(&tile_offsets, &tile_byte_counts);
+        let gs = GapStashContext {
+            raw_cache: &raw_cache,
             dataset_id: 7,
             ifd_idx: 0,
             decoded_block_bytes: 256,
-            tile_offsets: Arc::from([100u64, 200, 300, 400, 500]),
-            tile_byte_counts: Arc::from([50u32, 0, 50, 50, 50]),
+            tile_offsets: &tile_offsets,
+            tile_byte_counts: &tile_byte_counts,
+            phys_index: &phys_index,
         };
         let span = crate::backend::CoalescedSpan {
             start: 100,
@@ -592,10 +596,11 @@ mod tests {
             ],
         };
         let data = Bytes::from((0..350u32).map(|i| (i & 0xff) as u8).collect::<Vec<u8>>());
-        stash_gap_blocks(&gs, &span, &data);
+        stash_gap_blocks_indexed(&gs, &span, &data);
 
         // Tile 0 & 3 were requested -> not stashed; tile 1 has len=0 -> skipped;
         // tile 4 is outside span -> skipped; ONLY tile 2 (offset 300, len 50) is stashed!
+        use crate::BlockKey;
         assert!(raw_cache.get(&BlockKey { dataset_id: 7, ifd_idx: 0, tile_idx: 0 }).is_none());
         assert!(raw_cache.get(&BlockKey { dataset_id: 7, ifd_idx: 0, tile_idx: 1 }).is_none());
         assert!(raw_cache.get(&BlockKey { dataset_id: 7, ifd_idx: 0, tile_idx: 3 }).is_none());

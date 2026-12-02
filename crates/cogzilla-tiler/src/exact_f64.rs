@@ -649,7 +649,7 @@ mod tests {
         assert_eq!(decoded_nd[2], base);
 
         // 3. Unscale applies scale and offset from cog.index.
-        let mut scaled_index = cog.index.clone();
+        let mut scaled_index = (*cog.index).clone();
         scaled_index.scales = vec![2.0];
         scaled_index.offsets = vec![10.0];
         let scaled_cog = OpenedCog::from_index(501, cog.uri.clone(), scaled_index);
@@ -894,7 +894,7 @@ mod tests {
         assert!(bilin_vals[0].is_finite());
 
         // 5. Native preview works on a non-georeferenced COG.
-        let mut ungeo_index = cog.index.clone();
+        let mut ungeo_index = (*cog.index).clone();
         ungeo_index.is_georeferenced = false;
         let ungeo_cog = OpenedCog::from_index(502, cog.uri.clone(), ungeo_index);
         let native_req = ExactF64RenderRequest {

@@ -1220,10 +1220,13 @@ where
     const WAVE_COALESCE_GAP: u64 = 64 * 1024;
     const WAVE_MAX_SPAN: u64 = 2 * 1024 * 1024;
     const WAVE_CONCURRENCY: usize = 8;
+    const MAX_HEADER_DISCOVERY_SPANS_PER_WAVE: usize = 64;
+    const MAX_HEADER_DISCOVERY_TOTAL_SPANS: usize = 256;
 
     let mut total_fetched = first_chunk.len() as u64;
     let mut chunks: Vec<(u64, Vec<u8>)> = vec![(0, first_chunk)];
     let mut header_waves = 0u32;
+    let mut total_header_spans = 0usize;
 
     loop {
         match parse_cog_sparse_batch(&chunks) {
@@ -1307,6 +1310,25 @@ where
                         });
                     }
                 }
+
+                // Cap total GETs per wave and across all waves so hostile files with scattered
+                // out-of-line tags cannot amplify header discovery into thousands of HTTP requests.
+                if spans.len() > MAX_HEADER_DISCOVERY_SPANS_PER_WAVE {
+                    return Err(IoError::LimitExceeded {
+                        what: "TIFF header/IFD ranges per wave",
+                        limit: MAX_HEADER_DISCOVERY_SPANS_PER_WAVE as u64,
+                        actual: spans.len() as u64,
+                    });
+                }
+                let next_total_spans = total_header_spans.saturating_add(spans.len());
+                if next_total_spans > MAX_HEADER_DISCOVERY_TOTAL_SPANS {
+                    return Err(IoError::LimitExceeded {
+                        what: "TIFF header/IFD total range fetches",
+                        limit: MAX_HEADER_DISCOVERY_TOTAL_SPANS as u64,
+                        actual: next_total_spans as u64,
+                    });
+                }
+                total_header_spans = next_total_spans;
 
                 // Fetch all spans in this wave concurrently (direct await for 1 span).
                 if spans.len() == 1 {

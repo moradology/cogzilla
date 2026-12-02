@@ -1004,7 +1004,7 @@ mod tests {
         );
 
         // 3. RPC-only COG (has_geo_transform = false).
-        let mut rpc_only_index = dual.index.clone();
+        let mut rpc_only_index = (*dual.index).clone();
         rpc_only_index.has_geo_transform = false;
         let rpc_only = OpenedCog::from_index(9001, "mem://rpc_only.tif", rpc_only_index);
         let auto_rpc = resolve_cog_rpc(&rpc_only, &OrthoOptions::default())
@@ -1027,7 +1027,7 @@ mod tests {
         let mut bad_rpc = sample_rpc();
         bad_rpc.line_num_coeff = [0.0; 20];
         bad_rpc.samp_num_coeff = [0.0; 20];
-        let mut bad_index = geo_only.index.clone();
+        let mut bad_index = (*geo_only.index).clone();
         bad_index.rpc = Some(Box::new(bad_rpc));
         let bad_cog = OpenedCog::from_index(9002, "mem://bad_rpc.tif", bad_index);
         assert!(matches!(
