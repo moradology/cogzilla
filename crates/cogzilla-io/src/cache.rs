@@ -476,6 +476,10 @@ impl SingleflightBlockCache {
         self.budget.current_bytes_acquire() as usize
     }
 
+    pub fn max_bytes(&self) -> usize {
+        self.budget.max_bytes() as usize
+    }
+
     /// Recompute actual Ready bytes in the map (for diagnostics and invariant tests).
     pub fn exact_ready_bytes(&self) -> usize {
         let mut total = 0usize;
@@ -684,6 +688,10 @@ impl RawBlockCache {
 
     pub fn current_bytes(&self) -> usize {
         self.budget.current_bytes_acquire() as usize
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.budget.max_bytes() as usize
     }
 }
 

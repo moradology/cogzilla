@@ -15,9 +15,10 @@ pub mod range_cache;
 pub mod store;
 
 pub use coalescer::CoalescerConfig;
+pub use cogzilla_tiler::CacheBudgets;
 pub use engine::{
     DEFAULT_WASM_BLOCK_CACHE_BYTES, DEFAULT_ZARR_LATEST_TTL, WasmEngine, WasmError,
-    normalize_block_cache_bytes,
+    normalize_block_cache_bytes, partition_wasm_cache_budgets,
 };
 pub use range_cache::{CompressedRangeCache, DEFAULT_COMPRESSED_RANGE_CACHE_BYTES};
 pub use options::{
@@ -188,18 +189,18 @@ mod browser_bindings {
     }
 
     /// Clear all registered `local://` COGs, opened dataset handles, and decoded block/chunk
-    /// caches held by the WASM engine, preserving the configured decoded-block cache budget.
+    /// caches held by the WASM engine, preserving the configured 4-cache budget split.
     #[wasm_bindgen]
     pub fn clear_caches() {
         ENGINE.with(|cell| {
             let cfg = cell.borrow().ctx.store.coalescer_config();
             let rc_bytes = cell.borrow().ctx.store.compressed_range_cache_bytes();
-            let budget = cell.borrow().block_cache_bytes();
+            let budgets = cell.borrow().cache_budgets();
             cell.borrow().clear_caches();
             let store = crate::WasmByteStore::new();
             store.set_coalescer_config(cfg);
             store.set_compressed_range_cache_bytes(rc_bytes);
-            *cell.borrow_mut() = Rc::new(WasmEngine::with_block_cache_bytes(store, budget));
+            *cell.borrow_mut() = Rc::new(WasmEngine::with_cache_budgets(store, budgets));
         });
     }
 
@@ -243,11 +244,14 @@ mod browser_bindings {
         engine().ctx.store.set_coalescer_config(cfg);
     }
 
-    /// Configure the decoded-block cache budget (in bytes) for this WASM instance (`#1409`).
+    /// Configure the aggregate per-worker cache budget (in bytes) for this WASM instance (`#1409`),
+    /// partitioned across decoded COG blocks, raw compressed COG blocks, Zarr remote chunks, and
+    /// Zarr v3 shard indexes.
     ///
     /// Intended to be called once during worker initialization so a multi-worker pool can split
-    /// an aggregate budget across workers (e.g. `64 MiB / N`). Passing `0` restores the default
-    /// 64 MiB budget; small non-zero values clamp to at least 1 MiB. Returns the effective budget.
+    /// an aggregate budget `B` across `N` workers (e.g. `64 MiB / N`) while keeping all four
+    /// caches strictly bounded to `<= B`. Passing `0` restores the default 64 MiB budget; small
+    /// non-zero values clamp to at least 1 MiB. Returns the effective per-worker budget.
     #[wasm_bindgen]
     pub fn set_block_cache_bytes(bytes: u32) -> u32 {
         let budget = crate::normalize_block_cache_bytes(bytes as usize);

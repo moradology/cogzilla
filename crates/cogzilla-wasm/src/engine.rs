@@ -12,10 +12,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use bytes::Bytes;
 use cogzilla_tiler::{
-    CfTimeUnits, CogReader, ColormapName, CoordValues, DatasetReader, InMemoryCatalog, IoError,
-    MosaicQuery, MosaicReader, MultiCogReader, OpenedCog, OutputFormat, RenderPlan, RenderStyle,
-    SceneEntry, TilerContext, TilerError, TilerOutputFormat, ZarrCaches, ZarrError, ZarrOpenOpts,
-    ZarrReader, read_coord_1d_values, wgs84_bbox_to_3857,
+    CacheBudgets, CfTimeUnits, CogReader, ColormapName, CoordValues, DatasetReader,
+    InMemoryCatalog, IoError, MosaicQuery, MosaicReader, MultiCogReader, OpenedCog, OutputFormat,
+    RenderPlan, RenderStyle, SceneEntry, TilerContext, TilerError, TilerOutputFormat, ZarrCaches,
+    ZarrError, ZarrOpenOpts, ZarrReader, read_coord_1d_values, wgs84_bbox_to_3857,
 };
 use futures_util::future::try_join_all;
 
@@ -156,12 +156,13 @@ impl From<ZarrError> for WasmError {
     }
 }
 
-/// Default decoded-block cache budget for browser sessions (64 MiB).
+/// Default aggregate per-engine cache budget for browser sessions (64 MiB), partitioned across
+/// decoded COG blocks, raw compressed COG blocks, Zarr remote chunks, and Zarr v3 shard indexes.
 pub const DEFAULT_WASM_BLOCK_CACHE_BYTES: usize = 64 * 1024 * 1024;
-/// Minimum decoded-block cache budget (1 MiB) when a non-zero custom budget is configured.
+/// Minimum aggregate cache budget (1 MiB) when a non-zero custom budget is configured.
 const MIN_WASM_BLOCK_CACHE_BYTES: usize = 1024 * 1024;
 
-/// Normalize a requested decoded-block cache budget (`0` restores [`DEFAULT_WASM_BLOCK_CACHE_BYTES`],
+/// Normalize a requested per-engine cache budget (`0` restores [`DEFAULT_WASM_BLOCK_CACHE_BYTES`],
 /// otherwise clamps to at least 1 MiB).
 #[inline]
 pub fn normalize_block_cache_bytes(bytes: usize) -> usize {
@@ -170,6 +171,14 @@ pub fn normalize_block_cache_bytes(bytes: usize) -> usize {
     } else {
         bytes.max(MIN_WASM_BLOCK_CACHE_BYTES)
     }
+}
+
+/// Partition an aggregate WASM per-worker cache budget across all four [`TilerContext`] caches
+/// (decoded COG blocks, raw compressed COG blocks, Zarr remote chunks, and Zarr v3 shard indexes)
+/// so that their ceilings sum to `<= total_bytes` (and `0` disables all four caches).
+#[inline]
+pub const fn partition_wasm_cache_budgets(total_bytes: usize) -> CacheBudgets {
+    CacheBudgets::partition_total(total_bytes)
 }
 
 /// Default freshness TTL for cached dynamic Zarr selectors (e.g. `init_time=latest`).
@@ -521,7 +530,7 @@ impl Default for EngineTables {
 /// host unit/parity tests.
 pub struct WasmEngine {
     pub ctx: Arc<TilerContext<WasmByteStore>>,
-    block_cache_bytes: usize,
+    cache_budgets: CacheBudgets,
     tables: EngineLock<EngineTables>,
     tiles_rendered: AtomicU64,
 }
@@ -537,30 +546,44 @@ impl WasmEngine {
         Self::with_block_cache_bytes(store, DEFAULT_WASM_BLOCK_CACHE_BYTES)
     }
 
-    /// Construct a [`WasmEngine`] with an explicit decoded-block cache budget (in bytes).
+    /// Construct a [`WasmEngine`] with an explicit aggregate per-worker cache budget (in bytes),
+    /// partitioned across all four [`TilerContext`] caches (decoded COG blocks, raw compressed
+    /// COG blocks, Zarr remote chunks, and Zarr v3 shard indexes).
     ///
-    /// Useful for multi-worker pools (`#1409`) to divide an aggregate memory budget across `N`
-    /// workers (e.g. `64 MiB / 4 = 16 MiB` per worker) instead of multiplying the default 64 MiB
-    /// budget by the pool size. Passing `0` restores [`DEFAULT_WASM_BLOCK_CACHE_BYTES`].
+    /// Useful for multi-worker pools (`#1409`) to divide an aggregate memory ceiling `B` across
+    /// `N` workers (e.g. `64 MiB / 4 = 16 MiB` per worker) so that aggregate retained bytes across
+    /// both COG and Zarr workloads stay bounded to `<= B` instead of multiplying unpartitioned
+    /// default caches by `N`. Passing `0` restores [`DEFAULT_WASM_BLOCK_CACHE_BYTES`].
     pub fn with_block_cache_bytes(store: WasmByteStore, block_cache_bytes: usize) -> Self {
         let budget = normalize_block_cache_bytes(block_cache_bytes);
+        Self::with_cache_budgets(store, partition_wasm_cache_budgets(budget))
+    }
+
+    /// Construct a [`WasmEngine`] with explicit per-cache ceilings for all four [`TilerContext`]
+    /// caches (allowing `0` on any or all caches to disable retention).
+    pub fn with_cache_budgets(store: WasmByteStore, cache_budgets: CacheBudgets) -> Self {
         #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-        let ctx = Arc::new(TilerContext::new(store, budget));
+        let ctx = Arc::new(TilerContext::with_cache_budgets(store, cache_budgets));
         #[cfg(target_arch = "wasm32")]
         let tables = std::cell::RefCell::new(EngineTables::default());
         #[cfg(not(target_arch = "wasm32"))]
         let tables = std::sync::RwLock::new(EngineTables::default());
         Self {
             ctx,
-            block_cache_bytes: budget,
+            cache_budgets,
             tables,
             tiles_rendered: AtomicU64::new(0),
         }
     }
 
-    /// Return the configured decoded-block cache budget in bytes.
+    /// Return the configured aggregate per-engine cache budget in bytes.
     pub fn block_cache_bytes(&self) -> usize {
-        self.block_cache_bytes
+        usize::try_from(self.cache_budgets.total_bytes()).unwrap_or(usize::MAX)
+    }
+
+    /// Return the configured per-cache byte ceilings across all four [`TilerContext`] caches.
+    pub fn cache_budgets(&self) -> CacheBudgets {
+        self.cache_budgets
     }
 
     /// Builder-style helper to configure the freshness TTL for dynamic Zarr selectors such as
@@ -1467,8 +1490,234 @@ mod tests {
 
         let e_default = WasmEngine::default();
         assert_eq!(e_default.block_cache_bytes(), DEFAULT_WASM_BLOCK_CACHE_BYTES);
+        let b_default = e_default.cache_budgets();
+        assert_eq!(b_default.total_bytes(), DEFAULT_WASM_BLOCK_CACHE_BYTES as u64);
+        assert_eq!(e_default.ctx.block_cache.max_bytes(), b_default.block_cache_bytes);
+        assert_eq!(
+            e_default.ctx.raw_block_cache.max_bytes(),
+            b_default.raw_block_cache_bytes
+        );
+        assert_eq!(
+            e_default.ctx.zarr_caches.remote_chunks.max_bytes(),
+            b_default.zarr_chunk_cache_bytes
+        );
+        assert_eq!(
+            e_default.ctx.zarr_caches.shard_indexes.max_bytes(),
+            b_default.zarr_shard_cache_bytes
+        );
 
         let e_split = WasmEngine::with_block_cache_bytes(WasmByteStore::new(), 16 * 1024 * 1024);
         assert_eq!(e_split.block_cache_bytes(), 16 * 1024 * 1024);
+        let b_split = e_split.cache_budgets();
+        assert_eq!(b_split.block_cache_bytes, 8 * 1024 * 1024);
+        assert_eq!(b_split.raw_block_cache_bytes, 2 * 1024 * 1024);
+        assert_eq!(b_split.zarr_chunk_cache_bytes, 5 * 1024 * 1024);
+        assert_eq!(b_split.zarr_shard_cache_bytes, 1024 * 1024);
+        assert_eq!(b_split.total_bytes(), 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn four_worker_wasm_pool_bounds_aggregate_retained_bytes_across_all_four_caches() {
+        use cogzilla_tiler::{AlignedF32Slab, BlockKey, BlockStats, DecodedBand, DecodedTile};
+
+        fn make_tile(floats: usize) -> Arc<DecodedTile> {
+            Arc::new(DecodedTile {
+                bands: vec![DecodedBand {
+                    data: AlignedF32Slab::filled(floats, 1.0).into(),
+                    width: 64,
+                    height: (floats / 64).max(1) as u32,
+                    stats: BlockStats {
+                        all_nodata: false,
+                        no_nodata: true,
+                        min: 1.0,
+                        max: 1.0,
+                    },
+                }],
+            })
+        }
+
+        fn retained_bytes(ctx: &TilerContext<WasmByteStore>) -> u64 {
+            ctx.block_cache.current_bytes() as u64
+                + ctx.raw_block_cache.current_bytes() as u64
+                + ctx.zarr_caches.remote_chunks.current_bytes()
+                + ctx.zarr_caches.shard_indexes.current_bytes()
+        }
+
+        fn ceiling_bytes(ctx: &TilerContext<WasmByteStore>) -> u64 {
+            ctx.block_cache.max_bytes() as u64
+                + ctx.raw_block_cache.max_bytes() as u64
+                + ctx.zarr_caches.remote_chunks.max_bytes()
+                + ctx.zarr_caches.shard_indexes.max_bytes()
+        }
+
+        const WORKERS: usize = 4;
+
+        // 1. Verify default 64 MiB pool ceiling: before = 4 × (16 + 32 + 128 + 16) = 768 MiB
+        //    (704 MiB unpartitioned raw+Zarr alone); after = 4 × 16 = 64 MiB.
+        const POOL_64_MIB: usize = 64 * 1024 * 1024;
+        let unpartitioned_64_ceilings: u64 = (0..WORKERS)
+            .map(|_| ceiling_bytes(&TilerContext::new(WasmByteStore::new(), POOL_64_MIB / WORKERS)))
+            .sum();
+        assert_eq!(
+            unpartitioned_64_ceilings,
+            4 * (16 + 32 + 128 + 16) * 1024 * 1024
+        );
+        let partitioned_64_ceilings: u64 = (0..WORKERS)
+            .map(|_| {
+                let eng =
+                    WasmEngine::with_block_cache_bytes(WasmByteStore::new(), POOL_64_MIB / WORKERS);
+                ceiling_bytes(&eng.ctx)
+            })
+            .sum();
+        assert_eq!(partitioned_64_ceilings, POOL_64_MIB as u64);
+
+        // 2. Drive mixed COG + Zarr cache pressure across N = 4 workers with total = 8 MiB
+        //    (2 MiB per worker) and prove aggregate retained bytes stay strictly <= 8 MiB.
+        const TOTAL_BUDGET: usize = 8 * 1024 * 1024;
+        const PER_WORKER_BUDGET: usize = TOTAL_BUDGET / WORKERS; // 2 MiB
+
+        let engines: Vec<WasmEngine> = (0..WORKERS)
+            .map(|_| WasmEngine::with_block_cache_bytes(WasmByteStore::new(), PER_WORKER_BUDGET))
+            .collect();
+        let legacy_ctxs: Vec<TilerContext<WasmByteStore>> = (0..WORKERS)
+            .map(|_| TilerContext::new(WasmByteStore::new(), PER_WORKER_BUDGET))
+            .collect();
+
+        // Each worker receives 4 MiB decoded COG blocks, 1 MiB raw COG blocks, 2 MiB Zarr chunks,
+        // and 512 KiB Zarr shard indexes (7.5 MiB/worker = 30 MiB aggregate offered).
+        let decoded_tile = make_tile(16 * 1024); // 64 KiB
+        let raw_block = Bytes::from(vec![0x11u8; 32 * 1024]); // 32 KiB (< 1/4 of 256 KiB raw cap)
+        let zarr_chunk = Bytes::from(vec![0x22u8; 64 * 1024]); // 64 KiB
+        let zarr_shard = Bytes::from(vec![0x33u8; 16 * 1024]); // 16 KiB
+
+        for w in 0..WORKERS {
+            for i in 0..64u32 {
+                let key = BlockKey {
+                    dataset_id: (w + 1) as u64,
+                    ifd_idx: 0,
+                    tile_idx: i,
+                };
+                engines[w]
+                    .ctx
+                    .block_cache
+                    .complete(key, Arc::clone(&decoded_tile));
+                legacy_ctxs[w]
+                    .block_cache
+                    .complete(key, Arc::clone(&decoded_tile));
+            }
+            for i in 0..32u32 {
+                let key = BlockKey {
+                    dataset_id: (w + 1) as u64,
+                    ifd_idx: 1,
+                    tile_idx: i,
+                };
+                engines[w]
+                    .ctx
+                    .raw_block_cache
+                    .put(key, raw_block.clone(), 256 * 1024);
+                legacy_ctxs[w]
+                    .raw_block_cache
+                    .put(key, raw_block.clone(), 256 * 1024);
+
+                let chunk_key: Arc<str> = Arc::from(format!("zarr://w{w}/chunk/{i}"));
+                engines[w]
+                    .ctx
+                    .zarr_caches
+                    .remote_chunks
+                    .put(Arc::clone(&chunk_key), zarr_chunk.clone());
+                legacy_ctxs[w]
+                    .zarr_caches
+                    .remote_chunks
+                    .put(chunk_key, zarr_chunk.clone());
+
+                let shard_key: Arc<str> = Arc::from(format!("zarr://w{w}/shard/{i}"));
+                engines[w].ctx.zarr_caches.shard_indexes.put(
+                    Arc::clone(&shard_key),
+                    zarr_shard.clone(),
+                    64 * 1024,
+                );
+                legacy_ctxs[w].zarr_caches.shard_indexes.put(
+                    shard_key,
+                    zarr_shard.clone(),
+                    64 * 1024,
+                );
+            }
+        }
+
+        let mut partitioned_total = 0u64;
+        for (w, eng) in engines.iter().enumerate() {
+            let b = eng.cache_budgets();
+            assert!(eng.ctx.block_cache.current_bytes() > 0);
+            assert!(eng.ctx.block_cache.current_bytes() <= b.block_cache_bytes);
+            assert!(eng.ctx.raw_block_cache.current_bytes() > 0);
+            assert!(eng.ctx.raw_block_cache.current_bytes() <= b.raw_block_cache_bytes);
+            assert!(eng.ctx.zarr_caches.remote_chunks.current_bytes() > 0);
+            assert!(eng.ctx.zarr_caches.remote_chunks.current_bytes() <= b.zarr_chunk_cache_bytes);
+            assert!(eng.ctx.zarr_caches.shard_indexes.current_bytes() > 0);
+            assert!(eng.ctx.zarr_caches.shard_indexes.current_bytes() <= b.zarr_shard_cache_bytes);
+
+            let worker_retained = retained_bytes(&eng.ctx);
+            assert!(
+                worker_retained <= PER_WORKER_BUDGET as u64,
+                "worker {w} retained {worker_retained} bytes > per-worker budget {PER_WORKER_BUDGET}"
+            );
+            partitioned_total += worker_retained;
+        }
+        assert!(
+            partitioned_total <= TOTAL_BUDGET as u64,
+            "aggregate partitioned retained bytes {partitioned_total} exceeded total budget {TOTAL_BUDGET}"
+        );
+
+        let legacy_total: u64 = legacy_ctxs.iter().map(retained_bytes).sum();
+        assert!(
+            legacy_total > TOTAL_BUDGET as u64 * 2,
+            "expected unpartitioned legacy contexts to blow past total budget (got {legacy_total})"
+        );
+    }
+
+    #[test]
+    fn wasm_engine_zero_cache_budgets_retains_zero_bytes() {
+        use cogzilla_tiler::{AlignedF32Slab, BlockKey, BlockStats, DecodedBand, DecodedTile};
+
+        let eng = WasmEngine::with_cache_budgets(WasmByteStore::new(), CacheBudgets::ZERO);
+        assert_eq!(eng.block_cache_bytes(), 0);
+        assert_eq!(eng.cache_budgets(), CacheBudgets::ZERO);
+
+        let key = BlockKey {
+            dataset_id: 1,
+            ifd_idx: 0,
+            tile_idx: 0,
+        };
+        let tile = Arc::new(DecodedTile {
+            bands: vec![DecodedBand {
+                data: AlignedF32Slab::filled(1024, 1.0).into(),
+                width: 32,
+                height: 32,
+                stats: BlockStats {
+                    all_nodata: false,
+                    no_nodata: true,
+                    min: 1.0,
+                    max: 1.0,
+                },
+            }],
+        });
+        eng.ctx.block_cache.complete(key, tile);
+        eng.ctx
+            .raw_block_cache
+            .put(key, Bytes::from(vec![1u8; 256]), 4096);
+        eng.ctx
+            .zarr_caches
+            .remote_chunks
+            .put(Arc::from("zarr://s/c/0"), Bytes::from(vec![2u8; 1024]));
+        eng.ctx.zarr_caches.shard_indexes.put(
+            Arc::from("zarr://s/sh/0"),
+            Bytes::from(vec![3u8; 256]),
+            1024,
+        );
+
+        assert_eq!(eng.ctx.block_cache.current_bytes(), 0);
+        assert_eq!(eng.ctx.raw_block_cache.current_bytes(), 0);
+        assert_eq!(eng.ctx.zarr_caches.remote_chunks.current_bytes(), 0);
+        assert_eq!(eng.ctx.zarr_caches.shard_indexes.current_bytes(), 0);
     }
 }

@@ -565,6 +565,9 @@ impl ZarrRemoteChunkCache {
     pub fn current_bytes(&self) -> u64 {
         self.inner.current_bytes()
     }
+    pub fn max_bytes(&self) -> u64 {
+        self.inner.max_bytes()
+    }
     pub fn len(&self) -> usize {
         self.inner.len()
     }
@@ -628,6 +631,9 @@ impl ZarrShardIndexCache {
     }
     pub fn current_bytes(&self) -> u64 {
         self.inner.current_bytes()
+    }
+    pub fn max_bytes(&self) -> u64 {
+        self.inner.max_bytes()
     }
     pub fn len(&self) -> usize {
         self.inner.len()

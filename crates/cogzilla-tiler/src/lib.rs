@@ -249,8 +249,8 @@ pub use cogzilla_io::{CogStore, DiskBlockCache};
 #[cfg(target_arch = "wasm32")]
 pub use cogzilla_io::FetchByteStore;
 pub use cogzilla_io::{
-    ByteStore, CoarseBlockSample, CoalescedSpan, IoError, MaybeSend, MemoryByteStore, OpenedCog,
-    RangeResponse, RawBlockCache, RemoteValidator, SingleflightBlockCache, TileByteReq,
+    BlockKey, ByteStore, CoarseBlockSample, CoalescedSpan, IoError, MaybeSend, MemoryByteStore,
+    OpenedCog, RangeResponse, RawBlockCache, RemoteValidator, SingleflightBlockCache, TileByteReq,
     coalesce_ranges,
 };
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
@@ -261,8 +261,8 @@ pub use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat,
 pub use cogzilla_parquet as parquet;
 pub use cogzilla_proj::{CrsModel, ProjError, WEB_MERCATOR_MAX_LAT};
 pub use cogzilla_raster::{
-    Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodedTile, OpennessKind,
-    PansharpenMethod, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
+    Affine2D, AlignedF32Slab, BlockStats, ComplexMode, CurvatureKind, DecodedBand, DecodedTile,
+    OpennessKind, PansharpenMethod, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
 };
 pub use cogzilla_tiff::{Compression, Predictor, geotiff};
 pub use cogzilla_tms::{
@@ -293,7 +293,7 @@ pub use crate::cog::{BandRequest, TileRequest};
 pub use crate::cog_reader::CogReader;
 #[cfg(any(feature = "stac", feature = "mosaic"))]
 pub use crate::context::{BoundedValidatedCache, CatalogCaches};
-pub use crate::context::TilerContext;
+pub use crate::context::{CacheBudgets, DEFAULT_RAW_BLOCK_CACHE_BYTES, TilerContext};
 pub use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
 pub use crate::engine_stats::EngineStats;
 pub use crate::error::{ErrorKind, TilerError, asset_fetch_error, tolerate_asset_failure};

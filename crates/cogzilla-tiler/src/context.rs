@@ -458,6 +458,76 @@ impl CatalogCaches {
     }
 }
 
+/// Default raw compressed COG block cache ceiling used by [`TilerContext::new`] (32 MiB).
+pub const DEFAULT_RAW_BLOCK_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Explicit byte ceilings for all four data caches owned by [`TilerContext`]:
+/// decoded COG blocks, raw compressed COG blocks, Zarr remote chunks, and Zarr v3 shard indexes.
+///
+/// Setting any field to `0` disables retention for that cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheBudgets {
+    /// Ceiling in bytes for [`SingleflightBlockCache`] (decoded COG blocks).
+    pub block_cache_bytes: usize,
+    /// Ceiling in bytes for [`RawBlockCache`] (raw compressed COG blocks).
+    pub raw_block_cache_bytes: usize,
+    /// Ceiling in bytes for Zarr remote chunk cache (`ZarrCaches::remote_chunks`).
+    pub zarr_chunk_cache_bytes: u64,
+    /// Ceiling in bytes for Zarr v3 shard-index cache (`ZarrCaches::shard_indexes`).
+    pub zarr_shard_cache_bytes: u64,
+}
+
+impl CacheBudgets {
+    /// Zero ceiling for every cache (disables retention across all four caches).
+    pub const ZERO: Self = Self {
+        block_cache_bytes: 0,
+        raw_block_cache_bytes: 0,
+        zarr_chunk_cache_bytes: 0,
+        zarr_shard_cache_bytes: 0,
+    };
+
+    /// Partition a single aggregate byte ceiling `total_bytes` across all four caches so that
+    /// `block_cache_bytes + raw_block_cache_bytes + zarr_chunk_cache_bytes + zarr_shard_cache_bytes
+    /// == total_bytes`.
+    ///
+    /// Split proportions (exact integer 16ths):
+    /// - `block_cache_bytes`: 50% (8/16, plus any integer-division remainder)
+    /// - `zarr_chunk_cache_bytes`: 31.25% (5/16)
+    /// - `raw_block_cache_bytes`: 12.5% (2/16)
+    /// - `zarr_shard_cache_bytes`: 6.25% (1/16)
+    ///
+    /// Passing `0` returns [`Self::ZERO`].
+    #[inline]
+    pub const fn partition_total(total_bytes: usize) -> Self {
+        if total_bytes == 0 {
+            return Self::ZERO;
+        }
+        let raw_block_cache_bytes = total_bytes / 8;
+        let sixteenth = total_bytes / 16;
+        let zarr_chunk_usize = sixteenth * 5;
+        let zarr_shard_usize = sixteenth;
+        let block_cache_bytes = total_bytes
+            - raw_block_cache_bytes
+            - zarr_chunk_usize
+            - zarr_shard_usize;
+        Self {
+            block_cache_bytes,
+            raw_block_cache_bytes,
+            zarr_chunk_cache_bytes: zarr_chunk_usize as u64,
+            zarr_shard_cache_bytes: zarr_shard_usize as u64,
+        }
+    }
+
+    /// Return the aggregate byte ceiling across all four caches.
+    #[inline]
+    pub const fn total_bytes(&self) -> u64 {
+        (self.block_cache_bytes as u64)
+            .saturating_add(self.raw_block_cache_bytes as u64)
+            .saturating_add(self.zarr_chunk_cache_bytes)
+            .saturating_add(self.zarr_shard_cache_bytes)
+    }
+}
+
 /// Shared execution context for `cogzilla-tiler` readers (`CogReader<S>`, `MultiCogReader<S>`,
 /// `ZarrReader<S>`, `StacReader<S>`, and `MosaicReader<S, C>`).
 pub struct TilerContext<S: CogBlockStore> {
@@ -507,8 +577,26 @@ impl<S: CogBlockStore> TilerContext<S> {
     #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
     pub fn new(store: S, cache_max_bytes: usize) -> Self {
         let block_cache = Arc::new(SingleflightBlockCache::new(cache_max_bytes));
-        let raw_block_cache = Arc::new(RawBlockCache::new(32 * 1024 * 1024));
+        let raw_block_cache = Arc::new(RawBlockCache::new(DEFAULT_RAW_BLOCK_CACHE_BYTES));
         Self::with_caches(store, block_cache, raw_block_cache)
+    }
+
+    /// Create a new `TilerContext<S>` with explicit byte ceilings for all four data caches
+    /// (decoded COG blocks, raw compressed COG blocks, Zarr remote chunks, and Zarr v3 shard
+    /// indexes).
+    ///
+    /// Used by multi-worker browser/WASM pools to partition a fixed aggregate memory ceiling `B`
+    /// across `N` workers so that both COG and Zarr caches remain strictly bounded to `<= B`.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+    pub fn with_cache_budgets(store: S, budgets: CacheBudgets) -> Self {
+        let block_cache = Arc::new(SingleflightBlockCache::new(budgets.block_cache_bytes));
+        let raw_block_cache = Arc::new(RawBlockCache::new(budgets.raw_block_cache_bytes));
+        Self::with_caches_inner(
+            store,
+            block_cache,
+            raw_block_cache,
+            Some((budgets.zarr_chunk_cache_bytes, budgets.zarr_shard_cache_bytes)),
+        )
     }
 
     /// Create a `TilerContext<S>` reusing caller-supplied block caches.
@@ -518,6 +606,18 @@ impl<S: CogBlockStore> TilerContext<S> {
         block_cache: Arc<SingleflightBlockCache>,
         raw_block_cache: Arc<RawBlockCache>,
     ) -> Self {
+        Self::with_caches_inner(store, block_cache, raw_block_cache, None)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+    fn with_caches_inner(
+        store: S,
+        block_cache: Arc<SingleflightBlockCache>,
+        raw_block_cache: Arc<RawBlockCache>,
+        zarr_budgets: Option<(u64, u64)>,
+    ) -> Self {
+        #[cfg(not(feature = "zarr"))]
+        let _ = zarr_budgets;
         let gpu = crate::gpu::GpuBackend::try_init(256 * 1024 * 1024);
         Self {
             store,
@@ -529,7 +629,12 @@ impl<S: CogBlockStore> TilerContext<S> {
             auto_rescale_cache: Arc::new(crate::auto_rescale::AutoRescaleCache::new()),
             #[cfg(feature = "zarr")]
             #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-            zarr_caches: Arc::new(crate::zarr::ZarrCaches::new()),
+            zarr_caches: Arc::new(match zarr_budgets {
+                Some((chunk_bytes, shard_bytes)) => {
+                    crate::zarr::ZarrCaches::with_budgets(chunk_bytes, shard_bytes)
+                }
+                None => crate::zarr::ZarrCaches::new(),
+            }),
             #[cfg(feature = "pmtiles")]
             pmtiles: Arc::new(crate::pmtiles::PmTilesState::new()),
             stats: Arc::new(EngineStats::default()),
@@ -881,5 +986,192 @@ mod runtime_tests {
         assert!(!caches.mosaicjson_cache.contains_key("mosaic-1"));
         assert!(caches.mosaicjson_cache.contains_key("mosaic-2"));
         assert!(caches.mosaicjson_cache.contains_key(&extra));
+    }
+}
+
+#[cfg(test)]
+mod cache_budget_tests {
+    use super::*;
+    use cogzilla_io::{BlockKey, MemoryByteStore};
+    use cogzilla_raster::{AlignedF32Slab, BlockStats, DecodedBand};
+
+    fn make_decoded_tile(floats: usize) -> Arc<DecodedTile> {
+        Arc::new(DecodedTile {
+            bands: vec![DecodedBand {
+                data: AlignedF32Slab::filled(floats, 1.0).into(),
+                width: 32,
+                height: (floats / 32).max(1) as u32,
+                stats: BlockStats {
+                    all_nodata: false,
+                    no_nodata: true,
+                    min: 1.0,
+                    max: 1.0,
+                },
+            }],
+        })
+    }
+
+    #[test]
+    fn cache_budgets_partition_total_exact_and_zero_safe() {
+        assert_eq!(CacheBudgets::partition_total(0), CacheBudgets::ZERO);
+        assert_eq!(CacheBudgets::ZERO.total_bytes(), 0);
+
+        for total in [
+            1usize,
+            7,
+            8,
+            15,
+            16,
+            1024,
+            1024 * 1024,
+            16 * 1024 * 1024,
+            64 * 1024 * 1024,
+        ] {
+            let b = CacheBudgets::partition_total(total);
+            assert_eq!(
+                b.total_bytes(),
+                total as u64,
+                "partition_total({total}) must sum exactly to total"
+            );
+        }
+
+        let b64 = CacheBudgets::partition_total(64 * 1024 * 1024);
+        assert_eq!(b64.block_cache_bytes, 32 * 1024 * 1024);
+        assert_eq!(b64.raw_block_cache_bytes, 8 * 1024 * 1024);
+        assert_eq!(b64.zarr_chunk_cache_bytes, 20 * 1024 * 1024);
+        assert_eq!(b64.zarr_shard_cache_bytes, 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn with_cache_budgets_sets_exact_limits_and_enforces_under_load() {
+        let budgets = CacheBudgets {
+            block_cache_bytes: 32 * 1024,      // 32 KiB (8 tiles of 4 KiB)
+            raw_block_cache_bytes: 8 * 1024,   // 8 KiB
+            zarr_chunk_cache_bytes: 20 * 1024, // 20 KiB
+            zarr_shard_cache_bytes: 4 * 1024,  // 4 KiB
+        };
+        let ctx = TilerContext::with_cache_budgets(MemoryByteStore::new(), budgets);
+
+        assert_eq!(ctx.block_cache.max_bytes(), budgets.block_cache_bytes);
+        assert_eq!(ctx.raw_block_cache.max_bytes(), budgets.raw_block_cache_bytes);
+        #[cfg(feature = "zarr")]
+        {
+            assert_eq!(
+                ctx.zarr_caches.remote_chunks.max_bytes(),
+                budgets.zarr_chunk_cache_bytes
+            );
+            assert_eq!(
+                ctx.zarr_caches.shard_indexes.max_bytes(),
+                budgets.zarr_shard_cache_bytes
+            );
+        }
+
+        // Load decoded COG block cache well past its 32 KiB ceiling (32 × 4 KiB = 128 KiB).
+        let tile = make_decoded_tile(1024); // 4096 bytes
+        for i in 0..32u32 {
+            let key = BlockKey {
+                dataset_id: 1,
+                ifd_idx: 0,
+                tile_idx: i,
+            };
+            ctx.block_cache.complete(key, Arc::clone(&tile));
+        }
+        assert!(
+            ctx.block_cache.current_bytes() > 0
+                && ctx.block_cache.current_bytes() <= budgets.block_cache_bytes,
+            "decoded block cache bytes {} exceeded ceiling {}",
+            ctx.block_cache.current_bytes(),
+            budgets.block_cache_bytes
+        );
+
+        // Load raw compressed COG block cache past its 8 KiB ceiling (32 × 1 KiB = 32 KiB).
+        let raw_payload = Bytes::from(vec![0xABu8; 1024]);
+        for i in 0..32u32 {
+            let key = BlockKey {
+                dataset_id: 1,
+                ifd_idx: 0,
+                tile_idx: i,
+            };
+            ctx.raw_block_cache
+                .put(key, raw_payload.clone(), 8 * 1024);
+        }
+        assert!(
+            ctx.raw_block_cache.current_bytes() > 0
+                && ctx.raw_block_cache.current_bytes() <= budgets.raw_block_cache_bytes,
+            "raw block cache bytes {} exceeded ceiling {}",
+            ctx.raw_block_cache.current_bytes(),
+            budgets.raw_block_cache_bytes
+        );
+
+        // Load Zarr remote chunk and shard index caches well past their ceilings.
+        #[cfg(feature = "zarr")]
+        {
+            let chunk_payload = Bytes::from(vec![0xCDu8; 2 * 1024]);
+            for i in 0..32u32 {
+                ctx.zarr_caches
+                    .remote_chunks
+                    .put(Arc::from(format!("zarr://store/c/{i}")), chunk_payload.clone());
+            }
+            assert!(
+                ctx.zarr_caches.remote_chunks.current_bytes() > 0
+                    && ctx.zarr_caches.remote_chunks.current_bytes()
+                        <= budgets.zarr_chunk_cache_bytes,
+                "zarr chunk cache bytes {} exceeded ceiling {}",
+                ctx.zarr_caches.remote_chunks.current_bytes(),
+                budgets.zarr_chunk_cache_bytes
+            );
+
+            let shard_payload = Bytes::from(vec![0xEFu8; 512]);
+            for i in 0..32u32 {
+                ctx.zarr_caches.shard_indexes.put(
+                    Arc::from(format!("zarr://store/s/{i}")),
+                    shard_payload.clone(),
+                    4096,
+                );
+            }
+            assert!(
+                ctx.zarr_caches.shard_indexes.current_bytes() > 0
+                    && ctx.zarr_caches.shard_indexes.current_bytes()
+                        <= budgets.zarr_shard_cache_bytes,
+                "zarr shard index cache bytes {} exceeded ceiling {}",
+                ctx.zarr_caches.shard_indexes.current_bytes(),
+                budgets.zarr_shard_cache_bytes
+            );
+        }
+    }
+
+    #[test]
+    fn with_cache_budgets_zero_retains_zero_bytes_across_all_four_caches() {
+        let ctx = TilerContext::with_cache_budgets(MemoryByteStore::new(), CacheBudgets::ZERO);
+        assert_eq!(ctx.block_cache.max_bytes(), 0);
+        assert_eq!(ctx.raw_block_cache.max_bytes(), 0);
+
+        let key = BlockKey {
+            dataset_id: 1,
+            ifd_idx: 0,
+            tile_idx: 0,
+        };
+        ctx.block_cache.complete(key, make_decoded_tile(1024));
+        ctx.raw_block_cache
+            .put(key, Bytes::from(vec![1u8; 256]), 4096);
+        assert_eq!(ctx.block_cache.current_bytes(), 0);
+        assert_eq!(ctx.block_cache.exact_ready_bytes(), 0);
+        assert_eq!(ctx.raw_block_cache.current_bytes(), 0);
+
+        #[cfg(feature = "zarr")]
+        {
+            assert_eq!(ctx.zarr_caches.remote_chunks.max_bytes(), 0);
+            assert_eq!(ctx.zarr_caches.shard_indexes.max_bytes(), 0);
+            ctx.zarr_caches
+                .remote_chunks
+                .put(Arc::from("zarr://s/c/0"), Bytes::from(vec![2u8; 1024]));
+            ctx.zarr_caches.shard_indexes.put(
+                Arc::from("zarr://s/sh/0"),
+                Bytes::from(vec![3u8; 256]),
+                1024,
+            );
+            assert_eq!(ctx.zarr_caches.remote_chunks.current_bytes(), 0);
+            assert_eq!(ctx.zarr_caches.shard_indexes.current_bytes(), 0);
+        }
     }
 }
