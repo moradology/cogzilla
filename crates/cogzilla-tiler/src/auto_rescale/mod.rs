@@ -413,7 +413,7 @@ pub async fn resolve_zarr_rescale(
 
             let tile_w = sampled.tile_w as usize;
             let (sc, off) = sampled.scale_offset.unwrap_or((1.0, 0.0));
-            let nd_f64 = nodata.and_then(|v| if v.is_nan() { None } else { Some(v) });
+            let nd_f64 = nodata.filter(|v| !v.is_nan());
             let mut total_px = 0usize;
             for b in sampled.blocks.iter().flatten() {
                 total_px += (b.width as usize) * (b.height as usize);
