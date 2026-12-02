@@ -224,20 +224,42 @@ impl<S: ByteStore> OpenedZarrAsset<S> {
     }
 }
 
+/// Options for [`open_zarr_asset`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ZarrAssetOpenOpts<'a> {
+    /// Optional data-variable name hint within the selected group.
+    pub variable_hint: Option<&'a str>,
+    /// Optional group path hint within the Zarr hierarchy.
+    pub group_hint: Option<&'a str>,
+    /// Non-spatial dimension selectors in `"dim=value"` syntax.
+    pub sel: &'a [String],
+    /// Optional 0-based index along the first unpinned non-spatial dimension.
+    pub bidx_0based: Option<u64>,
+    /// When `true`, decode CF-convention time coordinates so ISO-8601 strings can be used in `sel`.
+    pub decode_times: bool,
+    /// Optional candidate data-variable names (e.g. from STAC `cube:variables`) used to
+    /// disambiguate when no explicit `variable_hint` is given.
+    pub cube_vars_hint: Option<&'a [String]>,
+    /// When `true`, resolve and pin all non-spatial dimensions at open time.
+    pub require_pinned: bool,
+}
+
 /// Open a Zarr asset via [`ZarrCaches`] (caching hierarchy, virtual manifest, and `ZarrGeo` BVH).
-#[allow(clippy::too_many_arguments)]
 pub async fn open_zarr_asset<S: ZarrByteStore>(
     store: &S,
     caches: &Arc<ZarrCaches>,
     href: &str,
-    variable_hint: Option<&str>,
-    group_hint: Option<&str>,
-    sel: &[String],
-    bidx_0based: Option<u64>,
-    decode_times: bool,
-    cube_vars_hint: Option<&[String]>,
-    require_pinned: bool,
+    opts: &ZarrAssetOpenOpts<'_>,
 ) -> Result<Arc<OpenedZarrAsset<S>>, TilerError> {
+    let ZarrAssetOpenOpts {
+        variable_hint,
+        group_hint,
+        sel,
+        bidx_0based,
+        decode_times,
+        cube_vars_hint,
+        require_pinned,
+    } = *opts;
     let (adapter, hierarchy, validator) = open_store_and_hierarchy_url(store, caches, href)
         .await
         .map_err(zarr_err_to_tiler_err)?;

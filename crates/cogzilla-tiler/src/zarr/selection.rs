@@ -13,8 +13,7 @@ use cogzilla_zarr::{
     SelectedVariable, TemporalCubeGpu, TemporalOp, TemporalParams, TemporalSlice, TrendUnit,
     ZarrCaps, ZarrError, ZarrHierarchy, ZarrStore, ZarrWindowBlocks, harmonic_angular_freq,
     normalize_temporal_slices, parse_sel_params, parse_temporal_op,
-    read_coord_1d_values,
-    read_temporal_window_nd_with_caps_and_gpu, resolve_sel_indices, resolve_sel_indices_values,
+    read_coord_1d_values, resolve_sel_indices, resolve_sel_indices_values,
     resolve_sel_range_indices, resolve_trend_unit,
 };
 use serde_json::{Value, json};
@@ -960,26 +959,25 @@ pub async fn read_zarr_window<Z: ZarrStore>(
             .await?
         }
         ZarrBandSelection::Temporal(plan) => {
-            read_temporal_window_nd_with_caps_and_gpu(
-                store,
+            cogzilla_zarr::TemporalWindowRequest::new(
                 &sel_var.store_prefix,
                 sel_var.meta,
                 &sel_var.dims,
-                plan.time_axis,
-                &plan.pinned,
                 plan.op,
-                &plan.params,
                 &plan.slices,
                 x0,
                 y0,
                 x1,
                 y1,
-                max_concurrency,
-                caps,
-                effective_zarr_nodata(sel_var.meta.dtype, nodata),
-                unscale,
-                gpu,
             )
+            .with_time_axis(plan.time_axis)
+            .with_pinned(&plan.pinned)
+            .with_params(plan.params)
+            .with_concurrency(max_concurrency)
+            .with_caps(*caps)
+            .with_nodata_override(effective_zarr_nodata(sel_var.meta.dtype, nodata))
+            .with_unscale(unscale)
+            .read_temporal_window_with_gpu(store, gpu)
             .await?
         }
     };

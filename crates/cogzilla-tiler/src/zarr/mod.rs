@@ -29,10 +29,10 @@ use crate::context::TilerContext;
 use crate::error::TilerError;
 
 pub use self::asset::{
-    OpenedZarrAsset, TemporalRasterCube, ZarrOpenOpts, build_zarr_asset_info_value,
-    compute_zarr_asset_stats_json, compute_zarr_asset_stats_typed, compute_zarr_polygon_stats,
-    open_zarr_asset, query_zarr_point_value, sample_zarr_footprint, sample_zarr_plane,
-    zarr_asset_covers_bbox, zarr_zoom_range,
+    OpenedZarrAsset, TemporalRasterCube, ZarrAssetOpenOpts, ZarrOpenOpts,
+    build_zarr_asset_info_value, compute_zarr_asset_stats_json, compute_zarr_asset_stats_typed,
+    compute_zarr_polygon_stats, open_zarr_asset, query_zarr_point_value, sample_zarr_footprint,
+    sample_zarr_plane, zarr_asset_covers_bbox, zarr_zoom_range,
 };
 pub use self::reader::ZarrReader;
 pub use self::cache::{
