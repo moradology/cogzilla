@@ -218,11 +218,7 @@ async fn handle_map_html(
 ) -> Result<super::super::Resp, TilerError> {
     require_pmtiles_tms(tms_id)?;
     let _archive = open_pmtiles(io, pmtiles, url).await?;
-    let origin = if host.starts_with("http://") || host.starts_with("https://") {
-        host.to_string()
-    } else {
-        format!("http://{host}")
-    };
+    let origin = crate::api::normalize_http_origin(host);
     let qs = if raw_query.is_empty() { String::new() } else { format!("?{raw_query}") };
     let html = build_map_html(&format!("{origin}/pmtiles/{tms_id}/tilejson.json{qs}"));
     Ok(plain_resp(StatusCode::OK, Bytes::from(html), "text/html; charset=utf-8"))

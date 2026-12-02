@@ -262,12 +262,7 @@ pub fn build_renders_collection_json(
     encoded_url: &str,
     renders_map: serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Value {
-    let suffix = if !forwarded_prefix.is_empty() && !host.ends_with(forwarded_prefix) {
-        forwarded_prefix
-    } else {
-        ""
-    };
-    let origin = format!("{}{suffix}", super::normalize_http_origin(host));
+    let origin = super::normalize_http_origin_with_prefix(host, forwarded_prefix);
     serde_json::json!({
         "renders": serde_json::Value::Object(renders_map),
         "links": [{
