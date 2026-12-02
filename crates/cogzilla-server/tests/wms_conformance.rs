@@ -49,7 +49,7 @@ fn text(response: &TestResp) -> String {
 
 /// The value of `name="..."` in the first start tag `<element ...>` of `xml`.
 fn attribute(xml: &str, element: &str, name: &str) -> Option<String> {
-    let tag = xml.split(&format!("<{element}")).nth(1)?;
+    let tag = xml.split(&format!("<{element}")).skip(1).find(|rest| rest.starts_with([' ', '>', '\n']))?;
     let tag = &tag[..tag.find('>')?];
     let start = tag.find(&format!("{name}=\""))? + name.len() + 2;
     Some(tag[start..start + tag[start..].find('"')?].to_string())
@@ -179,4 +179,79 @@ async fn capabilities_1_1_1_declares_its_document_type() {
     // The 1.3.0 document is described by a schema and has no document type declaration.
     let v130 = text(&wms(&test_engine(), &url, "SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0").await);
     assert!(!v130.contains("<!DOCTYPE"));
+}
+
+// WMS 1.3.0 §6.11: "Upon receiving a request that is invalid according to this International
+// Standard, the server shall issue a service exception report." Annex E.2: "the MIME type of
+// the returned XML shall be \"text/xml\"". §7.3.3.5: "If a request contains a CRS not offered
+// by a particular server, the server shall throw a service exception (code = \"InvalidCRS\")."
+// §7.3.3.7: "If the request specifies a format not supported by the server, the server shall
+// issue a service exception (code = \"InvalidFormat\")." Table E.1, OperationNotSupported:
+// "Request is for an optional operation that is not supported by the server."
+// WMS 1.1.1 §6.7: "Service Exception Reports shall be valid according to the Service Exception
+// DTD in Annex A.3 ... Errors shall be reported using Service Exception XML, whose MIME type is
+// \"application/vnd.ogc.se_xml\"". Its codes (Annex A.3) include InvalidSRS and InvalidFormat.
+#[tokio::test]
+async fn invalid_requests_are_service_exception_reports() {
+    let (_temp, url) = fixture();
+    let engine = test_engine();
+    let map_130 = format!("REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png");
+    let map_111 = format!("REQUEST=GetMap&VERSION=1.1.1&LAYERS=cog&STYLES=&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png");
+    assert!(is_png(&wms(&engine, &url, &map_130).await));
+    assert!(is_png(&wms(&engine, &url, &map_111).await));
+
+    // (label, query, version of the report, code)
+    let without = |query: &str, name: &str| {
+        query.split('&').filter(|pair| !pair.starts_with(&format!("{name}="))).collect::<Vec<_>>().join("&")
+    };
+    let with = |query: &str, name: &str, value: &str| format!("{}&{name}={value}", without(query, name));
+    let cases: Vec<(&str, String, &str, Option<&str>)> = vec![
+        ("no REQUEST", "SERVICE=WMS".into(), "1.3.0", None),
+        ("no REQUEST, 1.1.1", "SERVICE=WMS&VERSION=1.1.1".into(), "1.1.1", None),
+        ("unknown REQUEST", "SERVICE=WMS&VERSION=1.3.0&REQUEST=Frobnicate".into(), "1.3.0", None),
+        ("unknown REQUEST, 1.1.1", "SERVICE=WMS&VERSION=1.1.1&REQUEST=Frobnicate".into(), "1.1.1", None),
+        ("GetFeatureInfo", "SERVICE=WMS&VERSION=1.3.0&REQUEST=GetFeatureInfo".into(), "1.3.0", Some("OperationNotSupported")),
+        ("GetFeatureInfo, 1.1.1", "SERVICE=WMS&VERSION=1.1.1&REQUEST=GetFeatureInfo".into(), "1.1.1", None),
+        ("GetCapabilities VERSION", "SERVICE=WMS&REQUEST=GetCapabilities&VERSION=abc".into(), "1.3.0", None),
+        ("CRS", with(&map_130, "CRS", "EPSG:99999"), "1.3.0", Some("InvalidCRS")),
+        ("SRS", with(&map_111, "SRS", "EPSG:99999"), "1.1.1", Some("InvalidSRS")),
+        ("FORMAT", with(&map_130, "FORMAT", "image/gif"), "1.3.0", Some("InvalidFormat")),
+        ("FORMAT, 1.1.1", with(&map_111, "FORMAT", "image/gif"), "1.1.1", Some("InvalidFormat")),
+        ("no BBOX", without(&map_130, "BBOX"), "1.3.0", None),
+        ("no BBOX, 1.1.1", without(&map_111, "BBOX"), "1.1.1", None),
+        ("BBOX of three", with(&map_130, "BBOX", "-122.98,37.93,-122.86"), "1.3.0", None),
+        ("BBOX not numbers", with(&map_130, "BBOX", "a,b,c,d"), "1.3.0", None),
+        ("no WIDTH", without(&map_130, "WIDTH"), "1.3.0", None),
+        ("no HEIGHT", without(&map_111, "HEIGHT"), "1.1.1", None),
+        ("WIDTH=0", with(&map_130, "WIDTH", "0"), "1.3.0", None),
+        ("WIDTH over the limit", with(&map_130, "WIDTH", "5000"), "1.3.0", None),
+        ("HEIGHT not a number", with(&map_130, "HEIGHT", "tall"), "1.3.0", None),
+        ("TRANSPARENT", with(&map_130, "TRANSPARENT", "maybe"), "1.3.0", None),
+        ("TRANSPARENT, 1.1.1", with(&map_111, "TRANSPARENT", "maybe"), "1.1.1", None),
+        ("LAYERS", with(&map_130, "LAYERS", "nope"), "1.3.0", Some("LayerNotDefined")),
+        ("LAYERS, 1.1.1", with(&map_111, "LAYERS", "nope"), "1.1.1", Some("LayerNotDefined")),
+    ];
+    for (label, query, version, code) in cases {
+        let response = wms(&engine, &url, &query).await;
+        let xml = text(&response);
+        assert!(xml.starts_with("<?xml"), "{label}: {xml}");
+        let message = assert_exception(&response, version, code);
+        assert!(!message.trim().is_empty(), "{label}: {xml}");
+        let content_type = response.content_type();
+        if version == "1.3.0" {
+            assert_eq!(content_type, Some("text/xml"), "{label}");
+            assert_eq!(attribute(&xml, "ServiceExceptionReport", "xmlns").as_deref(), Some("http://www.opengis.net/ogc"), "{label}");
+            assert_eq!(
+                attribute(&xml, "ServiceExceptionReport", "xsi:schemaLocation").as_deref(),
+                Some("http://www.opengis.net/ogc http://schemas.opengis.net/wms/1.3.0/exceptions_1_3_0.xsd"),
+                "{label}"
+            );
+        } else {
+            assert_eq!(content_type, Some("application/vnd.ogc.se_xml"), "{label}");
+            assert!(
+                xml.contains(r#"<!DOCTYPE ServiceExceptionReport SYSTEM "http://schemas.opengis.net/wms/1.1.1/exception_1_1_1.dtd">"#),
+                "{label}: {xml}"
+            );
+        }
+    }
 }

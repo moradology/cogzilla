@@ -1940,8 +1940,8 @@ fn wms_layers_validation_and_service_exception() {
         "unknown WMS layer '<bad>&'",
         WmsVersion::V1_3_0,
     );
-    assert_eq!(ct130, "application/xml");
-    assert!(xml130.contains(r#"<ServiceExceptionReport version="1.3.0" xmlns="http://www.opengis.net/ogc">"#));
+    assert_eq!(ct130, "text/xml");
+    assert!(xml130.contains(r#"<ServiceExceptionReport version="1.3.0" xmlns="http://www.opengis.net/ogc" "#));
     assert!(
         xml130.contains(r#"<ServiceException code="LayerNotDefined">unknown WMS layer &apos;&lt;bad&gt;&amp;&apos;</ServiceException>"#),
         "{xml130}"
@@ -2053,7 +2053,7 @@ async fn wms_getmap_rejects_unknown_layers_with_layer_not_defined() {
         assert_eq!(st, StatusCode::BAD_REQUEST, "{label}: {xml}");
         assert_eq!(
             hdrs.get(hyper::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
-            Some("application/xml"),
+            Some("text/xml"),
             "{label}: {xml}"
         );
         assert!(xml.contains("<ServiceExceptionReport"), "{label}: {xml}");

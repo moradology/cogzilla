@@ -237,6 +237,7 @@ pub fn build_wms_service_exception(
         WmsVersion::V1_1_1 => (
             format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE ServiceExceptionReport SYSTEM "http://schemas.opengis.net/wms/1.1.1/exception_1_1_1.dtd">
 <ServiceExceptionReport version="1.1.1">
   <ServiceException{code_attr}>{msg_esc}</ServiceException>
 </ServiceExceptionReport>"#
@@ -246,11 +247,11 @@ pub fn build_wms_service_exception(
         WmsVersion::V1_3_0 => (
             format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
-<ServiceExceptionReport version="1.3.0" xmlns="http://www.opengis.net/ogc">
+<ServiceExceptionReport version="1.3.0" xmlns="http://www.opengis.net/ogc" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.opengis.net/ogc http://schemas.opengis.net/wms/1.3.0/exceptions_1_3_0.xsd">
   <ServiceException{code_attr}>{msg_esc}</ServiceException>
 </ServiceExceptionReport>"#
             ),
-            "application/xml",
+            "text/xml",
         ),
     }
 }
