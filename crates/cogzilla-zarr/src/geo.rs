@@ -1054,7 +1054,33 @@ pub async fn read_coord_1d_values_with_caps(
         let decoded = decode_chunk_bytes(meta, &raw, &full_key)?;
         append_native_as_f64(&decoded, meta.dtype, valid_elems, &mut out);
     }
+    apply_coord_cf_decode(meta, &mut out);
     Ok(CoordValues::Numeric(out))
+}
+
+/// Apply CF nodata masking and `scale_factor` / `add_offset` unpacking (in `f64`) to decoded
+/// raw numeric coordinate samples.
+///
+/// Nodata sentinels (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) and
+/// non-finite values (`NaN`) become `f64::NAN` and are never scaled into finite coordinates.
+fn apply_coord_cf_decode(meta: &ArrayMeta, values: &mut [f64]) {
+    let nodata_values = meta.nodata_values();
+    let scale_offset = meta.scale_offset_f64();
+    if nodata_values.is_empty() && scale_offset.is_none() {
+        return;
+    }
+    for v in values.iter_mut() {
+        if v.is_nan() {
+            continue;
+        }
+        if nodata_values.iter().any(|nd| !nd.is_nan() && *v == *nd) {
+            *v = f64::NAN;
+            continue;
+        }
+        if let Some((scale, offset)) = scale_offset {
+            *v = *v * scale + offset;
+        }
+    }
 }
 
 /// Read all chunks of a numeric 1-D Zarr coordinate array into `Vec<f64>` using default caps.
@@ -1124,7 +1150,7 @@ async fn read_coord_2d_with_dims(
         max_curvilinear_coord_bytes: usize::MAX,
         ..ZarrCaps::default()
     };
-    let wb = read_chunk_window_with_slices_and_caps(
+    let mut wb = read_chunk_window_with_slices_and_caps(
         store,
         array_prefix,
         meta,
@@ -1138,10 +1164,21 @@ async fn read_coord_2d_with_dims(
         &coord_caps,
     )
     .await?;
+    // Apply CF scale_factor / add_offset in full f64 precision rather than WindowBlocks' f32.
+    wb.scale_offset = None;
+    let scale_offset = meta.scale_offset_f64();
     let mut out = Vec::with_capacity((w as usize) * (h as usize));
     for r in 0..h {
         for c in 0..w {
-            out.push(wb.sample_f64_checked(c, r));
+            let v = wb.sample_f64_checked(c, r);
+            let v = if let Some((scale, offset)) = scale_offset
+                && !v.is_nan()
+            {
+                v * scale + offset
+            } else {
+                v
+            };
+            out.push(v);
         }
     }
     Ok(out)
@@ -1889,5 +1926,131 @@ mod tests {
             "expected CapExceeded for huge 1D string shape, got {err:?}"
         );
         assert_eq!(store.get_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn coord_1d_and_2d_apply_cf_scale_factor_and_add_offset_issue_1248() {
+        let mut store = crate::MemoryStore::new();
+        let i16_bytes = |vals: &[i16]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let f64_bytes = |vals: &[f64]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+
+        // 1. Scale-only int16 [0, 2, 4] with scale_factor=0.4 (Zarr v3 with storage fill_value=0).
+        // Storage fill_value=0 in Zarr v3 must NOT mask coordinate value 0.
+        let scale_only_meta = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [3],
+            "data_type": "int16",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": 0,
+            "attributes": {"scale_factor": 0.4}
+        }))
+        .unwrap();
+        store.insert("lon_scale/c/0", i16_bytes(&[0, 2, 4]));
+        let got = read_coord_1d(&store, "lon_scale", &scale_only_meta)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 3);
+        assert!((got[0] - 0.0).abs() < 1e-12);
+        assert!((got[1] - 0.8).abs() < 1e-12);
+        assert!((got[2] - 1.6).abs() < 1e-12);
+
+        // 2. Offset-only int16 [0, 1, 2] with add_offset=10.0 (no scale_factor).
+        let offset_only_meta = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [3],
+            "data_type": "int16",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": 0,
+            "attributes": {"add_offset": 10.0}
+        }))
+        .unwrap();
+        store.insert("lon_off/c/0", i16_bytes(&[0, 1, 2]));
+        let got = read_coord_1d(&store, "lon_off", &offset_only_meta)
+            .await
+            .unwrap();
+        assert_eq!(got, vec![10.0, 11.0, 12.0]);
+
+        // 3. Combined scale_factor + add_offset with CF _FillValue sentinel and NaN handling.
+        let combined_meta = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [4],
+            "data_type": "int16",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": -9999,
+            "attributes": {
+                "scale_factor": 0.5,
+                "add_offset": 100.0,
+                "_FillValue": -9999
+            }
+        }))
+        .unwrap();
+        store.insert("combined/c/0", i16_bytes(&[0, 2, 4, -9999]));
+        let got = read_coord_1d(&store, "combined", &combined_meta)
+            .await
+            .unwrap();
+        assert_eq!(got[0], 100.0);
+        assert_eq!(got[1], 101.0);
+        assert_eq!(got[2], 102.0);
+        assert!(got[3].is_nan(), "fill value must remain NaN, got {}", got[3]);
+
+        // 4. Float64 NaN stays NaN even with non-zero add_offset / scale_factor.
+        let nan_meta = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [3],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": "NaN",
+            "attributes": {"scale_factor": 0.5, "add_offset": 10.0}
+        }))
+        .unwrap();
+        store.insert("nan_coord/c/0", f64_bytes(&[2.0, f64::NAN, 6.0]));
+        let got = read_coord_1d(&store, "nan_coord", &nan_meta).await.unwrap();
+        assert_eq!(got[0], 11.0);
+        assert!(got[1].is_nan(), "NaN must stay NaN, got {}", got[1]);
+        assert_eq!(got[2], 13.0);
+
+        // 5. 2D curvilinear packed int16 coordinates decode in full f64 precision (not f32).
+        let coord_2d_meta = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2],
+            "data_type": "int16",
+            "dimension_names": ["y", "x"],
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": -9999,
+            "attributes": {
+                "scale_factor": 0.4,
+                "add_offset": 1000.0,
+                "_FillValue": -9999
+            }
+        }))
+        .unwrap();
+        store.insert("lon2d_packed/c/0/0", i16_bytes(&[0, 2, 4, -9999]));
+        let (w, h, vals) = read_coord_2d(&store, "lon2d_packed", &coord_2d_meta, &ZarrCaps::default())
+            .await
+            .unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(vals[0], 1000.0);
+        assert!((vals[1] - 1000.8).abs() < 1e-12, "expected f64 1000.8, got {}", vals[1]);
+        assert!((vals[2] - 1001.6).abs() < 1e-12, "expected f64 1001.6, got {}", vals[2]);
+        assert!(vals[3].is_nan(), "2D fill value must remain NaN, got {}", vals[3]);
     }
 }
