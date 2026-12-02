@@ -941,7 +941,19 @@ impl ArrayMeta {
         }
     }
 
-    /// Primary effective nodata value: CF `_FillValue`, then `missing_value`, then Zarr `fill_value`.
+    /// Primary effective nodata value for written samples.
+    ///
+    /// Resolution order depends on the Zarr format version:
+    /// - **Zarr v2**: CF `_FillValue` attribute, then the first CF `missing_value` attribute,
+    ///   then `.zarray`'s storage `fill_value` (in v2, xarray stores CF `_FillValue` in
+    ///   `.zarray`'s `fill_value`).
+    /// - **Zarr v3**: CF `_FillValue` attribute, then the first CF `missing_value` attribute.
+    ///   The mandatory `zarr.json` storage `fill_value` (which `zarr-python` defaults to `0` for
+    ///   integers) is **not** treated as nodata for written samples unless declared via a CF
+    ///   attribute; it is only used to materialize unwritten/absent chunks (as fill values for
+    ///   1-D coordinates, or as absent/masked blocks during 2-D raster window reads). Non-finite
+    ///   float samples (`NaN`) are still naturally masked as invalid during rendering, statistics,
+    ///   and point sampling regardless of this return value.
     ///
     /// When CF `_Unsigned = "true"` reinterpreted a signed integer dtype as unsigned, negative
     /// sentinel values are bit-reinterpreted to the unsigned type of the same width.
@@ -953,6 +965,10 @@ impl ArrayMeta {
                 v
             }
         };
+        let storage_fallback = match self.version {
+            ZarrVersion::V2 => self.fill_value,
+            ZarrVersion::V3 => None,
+        };
         fill_value(self.attributes.get("_FillValue"))
             .map(reinterpret)
             .or_else(|| {
@@ -961,13 +977,19 @@ impl ArrayMeta {
                     .next()
                     .map(reinterpret)
             })
-            .or(self.fill_value)
+            .or(storage_fallback)
     }
 
-    /// All nodata sentinel values that mask pixels in this array: CF `_FillValue` (or Zarr
-    /// `fill_value` when `_FillValue` is absent) **plus** every value declared in CF
-    /// `missing_value` (scalar or JSON array), deduplicated and bit-reinterpreted under
-    /// `_Unsigned = "true"` when applicable.
+    /// All nodata sentinel values that mask written pixels in this array.
+    ///
+    /// - **Zarr v2**: CF `_FillValue` (or `.zarray`'s storage `fill_value` when `_FillValue` is
+    ///   absent) **plus** every value declared in CF `missing_value` (scalar or JSON array).
+    /// - **Zarr v3**: CF `_FillValue` (when present) **plus** every value declared in CF
+    ///   `missing_value` (scalar or JSON array). `zarr.json`'s storage `fill_value` is **not**
+    ///   included because in Zarr v3 it is mandatory and only defines unwritten/absent chunk
+    ///   materialization (see [`Self::effective_nodata`]).
+    ///
+    /// Values are deduplicated and bit-reinterpreted under `_Unsigned = "true"` when applicable.
     pub fn nodata_values(&self) -> Vec<f64> {
         let reinterpret = |v: f64| {
             if self.cf_unsigned {
@@ -976,10 +998,14 @@ impl ArrayMeta {
                 v
             }
         };
+        let storage_fallback = match self.version {
+            ZarrVersion::V2 => self.fill_value,
+            ZarrVersion::V3 => None,
+        };
         let mut out = Vec::new();
         let primary = fill_value(self.attributes.get("_FillValue"))
             .map(reinterpret)
-            .or(self.fill_value);
+            .or(storage_fallback);
         if let Some(v) = primary {
             push_unique_f64(&mut out, v);
         }
@@ -1716,5 +1742,69 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m2.nodata_values(), vec![-9999.0, -999.0, -888.0]);
+    }
+
+    #[test]
+    fn zarr_v3_storage_fill_value_is_not_nodata_without_cf_attribute() {
+        let make_v3 = |dtype: &str, fill: serde_json::Value, attrs: serde_json::Value| {
+            ArrayMeta::from_v3_value(&serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [4, 4],
+                "data_type": dtype,
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
+                "fill_value": fill,
+                "codecs": ["bytes"],
+                "attributes": attrs,
+            }))
+            .unwrap()
+        };
+
+        // 1) Zarr v3 uint8 with storage fill_value = 0 and no CF attributes -> NOT nodata (#1276)
+        let v3_no_cf = make_v3("uint8", serde_json::json!(0), serde_json::json!({}));
+        assert_eq!(v3_no_cf.fill_value, Some(0.0));
+        assert_eq!(v3_no_cf.effective_nodata(), None);
+        assert!(v3_no_cf.nodata_values().is_empty());
+
+        // 2) Zarr v3 uint8 with storage fill_value = 0 AND CF _FillValue = 0 -> 0 IS nodata
+        let v3_cf_fill = make_v3(
+            "uint8",
+            serde_json::json!(0),
+            serde_json::json!({"_FillValue": 0}),
+        );
+        assert_eq!(v3_cf_fill.effective_nodata(), Some(0.0));
+        assert_eq!(v3_cf_fill.nodata_values(), vec![0.0]);
+
+        // 3) Zarr v3 uint8 with storage fill_value = 0 AND CF missing_value = 255 -> 255 only, not 0
+        let v3_cf_miss = make_v3(
+            "uint8",
+            serde_json::json!(0),
+            serde_json::json!({"missing_value": 255}),
+        );
+        assert_eq!(v3_cf_miss.effective_nodata(), Some(255.0));
+        assert_eq!(v3_cf_miss.nodata_values(), vec![255.0]);
+
+        // 4) Zarr v3 float32 with storage fill_value = "NaN" and no CF attributes
+        let v3_f32_nan = make_v3("float32", serde_json::json!("NaN"), serde_json::json!({}));
+        assert!(v3_f32_nan.fill_value.unwrap().is_nan());
+        assert_eq!(v3_f32_nan.effective_nodata(), None);
+        assert!(v3_f32_nan.nodata_values().is_empty());
+
+        // 5) Zarr v2 control: .zarray fill_value = 0 IS nodata; fill_value = null is None
+        let v2_zero = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[4,4],"chunks":[4,4],"dtype":"|u1","fill_value":0}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(v2_zero.effective_nodata(), Some(0.0));
+        assert_eq!(v2_zero.nodata_values(), vec![0.0]);
+
+        let v2_null = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[4,4],"chunks":[4,4],"dtype":"|u1","fill_value":null}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(v2_null.effective_nodata(), None);
+        assert!(v2_null.nodata_values().is_empty());
     }
 }

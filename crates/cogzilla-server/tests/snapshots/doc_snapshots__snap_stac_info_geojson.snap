@@ -1,6 +1,6 @@
 ---
 source: crates/cogzilla-server/tests/doc_snapshots.rs
-expression: "json_document(&format!(\"/stac/info.geojson?url={url}&assets=temp_zarr\")).await"
+expression: "json_document(Some(&temp),\n&format!(\"/stac/info.geojson?url={url}&assets=temp_zarr\")).await"
 ---
 {
   "geometry": {
@@ -74,8 +74,8 @@ expression: "json_document(&format!(\"/stac/info.geojson?url={url}&assets=temp_z
       "dtype": "float32",
       "group": "",
       "height": 8,
-      "nodata_type": "Nodata",
-      "nodata_value": "nan",
+      "nodata_type": "None",
+      "nodata_value": null,
       "non_spatial_dimensions": [],
       "variable": "temp",
       "wgs84_bounds": [

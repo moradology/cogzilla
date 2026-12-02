@@ -835,7 +835,7 @@ mod tests {
                 "fill_value": {fill_json},
                 "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}],
                 "dimension_names": ["y", "x"],
-                "attributes": {{}}
+                "attributes": {{"_FillValue": {fill_json}}}
             }}"#
         );
         store.insert("data/zarr.json", var_json.into_bytes());

@@ -450,20 +450,23 @@ async fn resolve_exact_int64_nodata(
         .and_then(|v| exact_int64_from_json(v, meta.dtype, meta.cf_unsigned));
     if let Some(exact) = cf_fill {
         out.push(exact);
-    } else if let Some(fv) = meta.fill_value {
+    } else if meta.version == ZarrVersion::V2
+        && let Some(fv) = meta.fill_value
+    {
+        // In Zarr v2, `.zarray`'s `fill_value` is where xarray stores CF `_FillValue`.
+        // In Zarr v3, `zarr.json`'s `fill_value` is mandatory and only describes unwritten chunks,
+        // so it must not be treated as nodata for written samples unless CF `_FillValue` or
+        // `missing_value` declares it (#1276).
+        //
         // For values with |fv| >= 2^53, `ArrayMeta::fill_value: Option<f64>` may have rounded the
-        // JSON integer; re-read the raw metadata JSON from `store` when available so exact 64-bit
+        // JSON integer; re-read the raw `.zarray` JSON from `store` when available so exact 64-bit
         // fill values like `9007199254740993` or `u64::MAX` are preserved.
         let mut resolved = None;
         if fv.is_finite() && fv.abs() >= 9_007_199_254_740_992.0 {
-            let meta_file = match meta.version {
-                ZarrVersion::V3 => "zarr.json",
-                ZarrVersion::V2 => ".zarray",
-            };
             let meta_key = if prefix.is_empty() {
-                meta_file.to_string()
+                ".zarray".to_string()
             } else {
-                format!("{prefix}/{meta_file}")
+                format!("{prefix}/.zarray")
             };
             if let Ok(Some(raw)) = store.get(&meta_key).await
                 && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw)
@@ -3423,7 +3426,9 @@ mod tests {
 
     #[tokio::test]
     async fn wide_dtype_int32_stays_exact_in_f64_band_data() {
-        let meta = make_2d_meta(4, 4, 4, 4, SampleType::Int32, Some(-9999.0));
+        let mut meta = make_2d_meta(4, 4, 4, 4, SampleType::Int32, Some(-9999.0));
+        meta.attributes
+            .insert("_FillValue".into(), serde_json::json!(-9999.0));
         let mut store = MemoryStore::new();
         // Value > 2^24 that would lose precision if cast through f32!
         let exact_val: i32 = 16_777_217;
@@ -3469,8 +3474,10 @@ mod tests {
 
     #[tokio::test]
     async fn float16_fill_value_quantizes_to_binary16() {
-        // fill_value = -9999.0 quantizes to -10000.0 (0xF0E2) in IEEE-754 binary16.
-        let meta = make_2d_meta(4, 4, 4, 4, SampleType::Float16, Some(-9999.0));
+        // CF _FillValue = -9999.0 quantizes to -10000.0 (0xF0E2) in IEEE-754 binary16.
+        let mut meta = make_2d_meta(4, 4, 4, 4, SampleType::Float16, Some(-9999.0));
+        meta.attributes
+            .insert("_FillValue".into(), serde_json::json!(-9999.0));
         let mut store = MemoryStore::new();
         let mut bits = [0x4900u16; 16]; // 10.0 in binary16
         bits[0] = 0xF0E2; // -10000.0 in binary16 (nearest f16 to -9999.0)
@@ -4287,7 +4294,8 @@ mod tests {
             "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
             "fill_value": 9007199254740992,
             "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["y", "x"]
+            "dimension_names": ["y", "x"],
+            "attributes": {"_FillValue": 9007199254740992}
         }"#;
         let meta = ArrayMeta::from_v3(zarr_json).unwrap();
         let samples: [u64; 4] = [
@@ -4301,7 +4309,7 @@ mod tests {
         store.insert("u64var/zarr.json", zarr_json.to_vec());
         store.insert("u64var/c/0/0", raw);
 
-        // 1. Exact 64-bit integer window preserves all values bit-exact and masks only fill_value.
+        // 1. Exact 64-bit integer window preserves all values bit-exact and masks only _FillValue.
         let win = ChunkWindowRequest::new("u64var", &meta, 0, 0, 2, 2)
             .read_chunk_window_exact_int64(&store, None)
             .await
@@ -4320,7 +4328,8 @@ mod tests {
         assert!(!wb.sample_f64_checked(0, 1).is_nan());
         assert!(!wb.sample_f64_checked(1, 1).is_nan());
 
-        // 3. Odd fill_value above 2^53 (not representable in f64) is resolved from zarr.json!
+        // 3. Odd _FillValue above 2^53 (not representable in f64) is preserved in v3 attributes,
+        //    and v2 `.zarray` storage fill_value above 2^53 is re-read from `.zarray`!
         let odd_fill_json = br#"{
             "zarr_format": 3,
             "node_type": "array",
@@ -4328,9 +4337,10 @@ mod tests {
             "data_type": "uint64",
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
             "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-            "fill_value": 9007199254740993,
+            "fill_value": 0,
             "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["y", "x"]
+            "dimension_names": ["y", "x"],
+            "attributes": {"_FillValue": 9007199254740993}
         }"#;
         let odd_meta = ArrayMeta::from_v3(odd_fill_json).unwrap();
         let mut odd_store = MemoryStore::new();
@@ -4347,6 +4357,33 @@ mod tests {
         assert_eq!(odd_win.sample_u64_checked(1, 0), None);
         assert_eq!(odd_win.sample_u64_checked(0, 1), Some(9_007_199_254_740_995));
         assert_eq!(odd_win.sample_u64_checked(1, 1), Some(u64::MAX));
+
+        // V2 `.zarray` odd storage fill_value fallback
+        let v2_odd_zarray = br#"{
+            "zarr_format": 2,
+            "shape": [2, 2],
+            "chunks": [2, 2],
+            "dtype": "<u8",
+            "fill_value": 9007199254740993,
+            "order": "C",
+            "compressor": null,
+            "filters": null
+        }"#;
+        let v2_odd_meta = ArrayMeta::from_v2(v2_odd_zarray, None).unwrap();
+        let mut v2_odd_store = MemoryStore::new();
+        v2_odd_store.insert("u64v2/.zarray", v2_odd_zarray.to_vec());
+        v2_odd_store.insert(
+            "u64v2/0.0",
+            samples.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        );
+        let v2_odd_win = ChunkWindowRequest::new("u64v2", &v2_odd_meta, 0, 0, 2, 2)
+            .read_chunk_window_exact_int64(&v2_odd_store, None)
+            .await
+            .unwrap();
+        assert_eq!(v2_odd_win.sample_u64_checked(0, 0), Some(9_007_199_254_740_992));
+        assert_eq!(v2_odd_win.sample_u64_checked(1, 0), None);
+        assert_eq!(v2_odd_win.sample_u64_checked(0, 1), Some(9_007_199_254_740_995));
+        assert_eq!(v2_odd_win.sample_u64_checked(1, 1), Some(u64::MAX));
     }
 
     #[tokio::test]
@@ -4360,7 +4397,8 @@ mod tests {
             "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
             "fill_value": -9007199254740992,
             "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["y", "x"]
+            "dimension_names": ["y", "x"],
+            "attributes": {"_FillValue": -9007199254740992}
         }"#;
         let meta = ArrayMeta::from_v3(zarr_json).unwrap();
         let samples: [i64; 4] = [
@@ -4589,5 +4627,69 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(wb_t.sample_f64_checked(0, 0), 25.0);
+    }
+
+    #[tokio::test]
+    async fn zarr_v3_storage_fill_value_does_not_mask_written_zeros() {
+        let make_v3 = |dtype: &str, attrs: serde_json::Value| {
+            ArrayMeta::from_v3_value(&serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [2, 4],
+                "data_type": dtype,
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": 0,
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": ["y", "x"],
+                "attributes": attrs,
+            }))
+            .unwrap()
+        };
+
+        let mut store = MemoryStore::new();
+        // Chunk (0, 0) written with [0, 1, 2, 255]; chunk (0, 1) left unwritten.
+        store.insert("cls/c/0/0", vec![0u8, 1, 2, 255]);
+
+        // 1) No CF attributes: written 0 is valid, unwritten chunk (0, 1) is allowed (None block).
+        let meta_no_cf = make_v3("uint8", serde_json::json!({}));
+        let wb = read_chunk_window(&store, "cls", &meta_no_cf, 0, 0, 4, 2)
+            .await
+            .unwrap();
+        assert_eq!(wb.sample_f64_checked(0, 0), 0.0);
+        assert_eq!(wb.sample_f64_checked(1, 0), 1.0);
+        assert_eq!(wb.sample_f64_checked(0, 1), 2.0);
+        assert_eq!(wb.sample_f64_checked(1, 1), 255.0);
+        assert!(wb.blocks[1].is_none(), "unwritten chunk remains absent/masked");
+
+        // 2) CF _FillValue = 0: written 0 IS masked.
+        let meta_cf_fill = make_v3("uint8", serde_json::json!({"_FillValue": 0}));
+        let wb_fill = read_chunk_window(&store, "cls", &meta_cf_fill, 0, 0, 2, 2)
+            .await
+            .unwrap();
+        assert!(wb_fill.sample_f64_checked(0, 0).is_nan());
+        assert_eq!(wb_fill.sample_f64_checked(1, 0), 1.0);
+
+        // 3) CF missing_value = 255: 255 IS masked, 0 remains valid.
+        let meta_cf_miss = make_v3("uint8", serde_json::json!({"missing_value": 255}));
+        let wb_miss = read_chunk_window(&store, "cls", &meta_cf_miss, 0, 0, 2, 2)
+            .await
+            .unwrap();
+        assert_eq!(wb_miss.sample_f64_checked(0, 0), 0.0);
+        assert!(wb_miss.sample_f64_checked(1, 1).is_nan());
+
+        // 4) Exact int64/uint64 path on Zarr v3 with fill_value = 0 and no CF attributes keeps 0 valid.
+        let meta_u64 = make_v3("uint64", serde_json::json!({}));
+        let u64_raw: Vec<u8> = [0u64, 1, 2, 3]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        store.insert("u64_zero/c/0/0", u64_raw);
+        let win_u64 = ChunkWindowRequest::new("u64_zero", &meta_u64, 0, 0, 2, 2)
+            .read_chunk_window_exact_int64(&store, None)
+            .await
+            .unwrap();
+        assert_eq!(win_u64.sample_u64_checked(0, 0), Some(0));
+        assert_eq!(win_u64.sample_u64_checked(1, 0), Some(1));
     }
 }
