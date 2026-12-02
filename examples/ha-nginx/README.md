@@ -1,15 +1,33 @@
 # High-Availability `cogzilla` with NGINX Consistent Hashing
 
-A minimal two-node `cogzilla` cluster behind NGINX using **Ketama consistent hashing (`hash $cogzilla_hash_key consistent;`)** on the `url` query parameter.
+A minimal two-node `cogzilla` cluster behind NGINX using **Ketama consistent hashing (`hash $cogzilla_hash_key consistent;`)** on the `url` query parameter and named mosaic/dataset paths.
 
 ## Why consistent hashing?
 
-Behind a round-robin load balancer, `N` replicas cache duplicate copies of the same COG/Zarr blocks and split a browser's 16-tile viewport across multiple nodes. Consistent hashing on `?url=` gives you:
+Behind a round-robin load balancer, `N` replicas cache duplicate copies of the same COG/Zarr blocks and split a browser's 16-tile viewport across multiple nodes. Consistent hashing gives you:
 
 - **`N×` aggregate L1/L2 block cache** (two `512 MiB` nodes act as a `1 GiB` distributed cache).
 - **Cluster-wide singleflight deduplication** (no duplicate cold header/block/chunk fetches across replicas).
 - **Safe `COGZILLA_RANGE_COALESCE_MS=1`** (concurrent viewport tiles for the same dataset land on the same replica, merging adjacent blobstore range GETs `2×–8×`).
 - **Automatic failover**: if a node becomes unreachable or times out, NGINX retries immediately on the surviving node (`proxy_next_upstream error timeout`) and only remaps that node's keys. HTTP `502`/`503`/`504` responses produced by `cogzilla` itself (e.g. upstream dataset origin errors) are **not** retried and never mark healthy replicas down.
+
+### How requests are routed
+
+`nginx.conf` derives `$cogzilla_hash_key` in the following order:
+
+1. **`?url=...` (`$arg_url`)** — for `/cog/*`, `/stac/*`, `/mosaicjson/*`, `/mosaic/tiles/*`, `/zarr/*`, and `/pmtiles/*` routes, every request carrying the same `url=` hashes to the same replica.
+2. **Named mosaics (`/mosaic/{name}` and `/mosaic/{name}/*`)** — hashed on `mosaic:<name>` (excluding `/mosaic/register` and `/mosaic/tiles/*`), so all tiles, TileJSON, and metadata requests for a mosaic share one replica's cache instead of scattering across the pool.
+3. **Pre-registered datasets/scenes (`/tiles/{name}/*`)** — hashed on `tiles:<name>` so tiles for a startup `--dataset` or `--scene` share one replica's cache.
+4. **Fallback (`$request_uri`)** — all other routes without `?url=` (such as pgSTAC `/searches/{id}/*`, `/collections/{id}/*`, `/mosaic/register`, `/admin/clear-cache`, and health probes) hash on `$request_uri` to distribute across replicas.
+
+## Per-replica state (`POST /mosaic/register` and `POST /admin/clear-cache`)
+
+`cogzilla` keeps its dynamic mosaic registry and tile/block caches **in process memory** on each replica:
+
+- **Dynamic mosaic registration (`POST /mosaic/register`, `DELETE /mosaic/{name}`):** Sending `POST /mosaic/register` through NGINX only registers the catalog on the single replica that receives that request. Other replicas will not have the catalog (and any `/mosaic/{name}/*` request that hashes to another replica — or fails over to one — will return `404`). In a multi-replica deployment, either:
+  - Supply mosaics to **every replica at startup** using `--mosaic name=path` or the `COGZILLA_MOSAIC` environment variable in `docker-compose.yml` (recommended — every replica loads the same catalog, `/mosaic/{name}/*` still consolidates onto one replica's cache, and failover works without `404`s), or
+  - Use a **shared catalog backend** such as **pgSTAC** (`/searches/*`, `/collections/*`).
+- **Cache clearing (`POST /admin/clear-cache`):** Sending `POST /admin/clear-cache` through NGINX only flushes caches on the single replica its URI hashes to. To clear caches across the whole cluster, send `POST /admin/clear-cache` directly to each replica individually (e.g. `http://cogzilla-1:8080/admin/clear-cache` and `http://cogzilla-2:8080/admin/clear-cache` on the internal network).
 
 ## Quick start
 
