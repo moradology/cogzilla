@@ -138,18 +138,7 @@
 </div>
 
 <script type="module">
-import init, {
-  open_cog,
-  open_zarr,
-  compile_render_options,
-  drop_render_options,
-  render_tile_with_handle,
-  compile_zarr_options,
-  drop_zarr_options,
-  render_zarr_tile_with_handle,
-  cache_stats,
-  register_local_cog,
-} from './pkg/cogzilla_wasm.js';
+import { createCogzillaEngine } from './worker-pool.js';
 
 const DEM_RAINIER = 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n47w122/USGS_13_n47w122.tif';
 const DEM_CANYON  = 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n37w113/USGS_13_n37w113.tif';
@@ -407,21 +396,23 @@ const fmtBytes = (n) => {
 const activeConfigs = new Map();
 let cfgCounter = 0;
 
-await init();
+const engine = await createCogzillaEngine();
 status('');
 
-maplibregl.addProtocol('cogzilla', async (params) => {
+maplibregl.addProtocol('cogzilla', async (params, abortController) => {
   // cogzilla://{cfgId}/{z}/{x}/{y}
   const parts = params.url.replace('cogzilla://', '').split('/');
   const cfg = activeConfigs.get(parts[0]);
   if (!cfg) throw new Error('unknown config');
   const z = Number(parts[1]), x = Number(parts[2]), y = Number(parts[3]);
-  const u8 = cfg.kind === 'zarr'
-    ? await render_zarr_tile_with_handle(cfg.url, z, x, y, cfg.handle)
-    : await render_tile_with_handle(cfg.url, z, x, y, cfg.handle);
-  const data = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
-    ? u8.buffer
-    : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+  const data = await engine.renderTile(
+    cfg.url,
+    z,
+    x,
+    y,
+    cfg.handle,
+    abortController && abortController.signal,
+  );
   return { data };
 });
 
@@ -471,9 +462,9 @@ function applySplit(pct) {
 
 async function openLayerSpec(spec) {
   if (spec.kind === 'zarr') {
-    return await open_zarr(spec.url, spec.variable || '', JSON.stringify(spec.sel || []));
+    return await engine.openZarr(spec.url, spec.variable || '', JSON.stringify(spec.sel || []));
   }
-  return await open_cog(spec.url);
+  return await engine.openCog(spec.url);
 }
 
 const mapLayerCfgIds = new WeakMap();
@@ -484,20 +475,17 @@ function releaseConfig(cfgId) {
   const prev = activeConfigs.get(cfgId);
   if (!prev) return;
   activeConfigs.delete(cfgId);
-  if (prev.kind === 'zarr') drop_zarr_options(prev.handle);
-  else drop_render_options(prev.handle);
+  void engine.dropOptions(prev.handle);
 }
 
-function attachRasterLayer(targetMap, spec, meta) {
+async function attachRasterLayer(targetMap, spec, meta) {
   if (targetMap.getLayer('cog')) targetMap.removeLayer('cog');
   if (targetMap.getSource('cog')) targetMap.removeSource('cog');
   releaseConfig(mapLayerCfgIds.get(targetMap));
   const id = 'c' + (++cfgCounter);
   const kind = spec.kind || 'cog';
   const optsJson = JSON.stringify(spec.opts || {});
-  const handle = kind === 'zarr'
-    ? compile_zarr_options(optsJson)
-    : compile_render_options(optsJson);
+  const handle = await engine.compileOptions(kind, optsJson);
   activeConfigs.set(id, { kind, url: spec.url, handle });
   mapLayerCfgIds.set(targetMap, id);
   targetMap.addSource('cog', {
@@ -535,7 +523,7 @@ async function setCompare(on) {
     bearing: map.getBearing(), pitch: map.getPitch(),
   });
   const baseMeta = await openLayerSpec(base);
-  const attach = () => attachRasterLayer(cm, base, baseMeta);
+  const attach = () => { void attachRasterLayer(cm, base, baseMeta); };
   if (cm.isStyleLoaded()) attach();
   else cm.once('load', attach);
 }
@@ -576,14 +564,14 @@ async function showDemo(d) {
       map.fitBounds([[meta.bounds[0], meta.bounds[1]], [meta.bounds[2], meta.bounds[3]]], { padding: 40, pitch: 0, bearing: 0, animate: false });
     }
 
-    attachRasterLayer(map, d, meta);
+    await attachRasterLayer(map, d, meta);
 
     if (d.terrain) {
       releaseConfig(activeDemCfgId);
       const demId = 'd' + (++cfgCounter);
       // `nodata_height` writes the pixels the DEM does not cover as 0 m. MapLibre decodes the
       // colour alone, so left masked they would read as the encoding's floor, -32,768 m.
-      const demHandle = compile_render_options(JSON.stringify({ algorithm: 'terrarium', nodata_height: 0 }));
+      const demHandle = await engine.compileOptions('cog', JSON.stringify({ algorithm: 'terrarium', nodata_height: 0 }));
       activeConfigs.set(demId, { kind: 'cog', url: d.url, handle: demHandle });
       activeDemCfgId = demId;
       map.addSource('dem', {
@@ -656,19 +644,24 @@ dz.addEventListener('drop', async (e) => {
   status(`Reading ${file.name}…`);
   const buf = new Uint8Array(await file.arrayBuffer());
   const vurl = 'local://' + file.name;
-  register_local_cog(vurl, buf);
+  await engine.registerLocalCog(vurl, buf);
   await showDemo({ id: vurl, name: file.name, url: vurl, opts: { reproject: 'bilinear' } });
 });
 
-setInterval(() => {
-  const s = cache_stats();
+let statsBusy = false;
+setInterval(async () => {
+  if (statsBusy) return;
+  statsBusy = true;
   try {
+    const s = await engine.cacheStats();
     $('s-tiles').textContent = s.tiles_rendered.toLocaleString();
     const total = s.cache_hits + s.cache_misses;
     $('s-hit').textContent = total ? Math.round((100 * s.cache_hits) / total) + '%' : '–';
     $('s-bytes').textContent = fmtBytes(s.remote_bytes_fetched);
+  } catch {
+    // ignore transient polling errors
   } finally {
-    if (typeof s.free === 'function') s.free();
+    statsBusy = false;
   }
 }, 500);
 
