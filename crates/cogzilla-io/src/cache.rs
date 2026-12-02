@@ -4,7 +4,11 @@
 use std::future::Future;
 #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+use std::cell::RefCell;
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+use std::sync::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
 use std::task::{Context, Poll};
@@ -21,7 +25,12 @@ use crate::sync_map::SyncMap;
 pub struct SingleflightNotify {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     inner: tokio::sync::Notify,
-    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    state: RefCell<(u64, Vec<std::task::Waker>)>,
+    #[cfg(all(
+        not(all(feature = "native-io", not(target_arch = "wasm32"))),
+        not(all(target_arch = "wasm32", not(target_feature = "atomics")))
+    ))]
     state: Mutex<(u64, Vec<std::task::Waker>)>,
 }
 
@@ -36,7 +45,12 @@ impl SingleflightNotify {
         Self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             inner: tokio::sync::Notify::new(),
-            #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+            state: RefCell::new((0, Vec::new())),
+            #[cfg(all(
+                not(all(feature = "native-io", not(target_arch = "wasm32"))),
+                not(all(target_arch = "wasm32", not(target_feature = "atomics")))
+            ))]
             state: Mutex::new((0, Vec::new())),
         }
     }
@@ -46,7 +60,21 @@ impl SingleflightNotify {
         {
             self.inner.notify_waiters();
         }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            let wakers = {
+                let mut guard = self.state.borrow_mut();
+                guard.0 = guard.0.wrapping_add(1);
+                std::mem::take(&mut guard.1)
+            };
+            for w in wakers {
+                w.wake();
+            }
+        }
+        #[cfg(all(
+            not(all(feature = "native-io", not(target_arch = "wasm32"))),
+            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
+        ))]
         {
             let wakers = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -64,7 +92,18 @@ impl SingleflightNotify {
         {
             self.inner.notified()
         }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            let start_gen = self.state.borrow().0;
+            SingleflightNotified {
+                notify: self,
+                start_gen,
+            }
+        }
+        #[cfg(all(
+            not(all(feature = "native-io", not(target_arch = "wasm32"))),
+            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
+        ))]
         {
             let start_gen = self.state.lock().unwrap_or_else(|e| e.into_inner()).0;
             SingleflightNotified {
@@ -110,6 +149,9 @@ impl Future for SingleflightNotified<'_> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        let mut guard = self.notify.state.borrow_mut();
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
         let mut guard = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.0 != self.start_gen {
             Poll::Ready(())
@@ -136,6 +178,9 @@ pub struct BlockKey {
 /// - `None`: leader was cancelled/dropped before completing (waiters retry and elect a new leader).
 pub struct InFlightBlock {
     pub notify: SingleflightNotify,
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    outcome: RefCell<Option<Result<Arc<DecodedTile>, Arc<IoError>>>>,
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     outcome: Mutex<Option<Result<Arc<DecodedTile>, Arc<IoError>>>>,
 }
 
@@ -149,6 +194,9 @@ impl InFlightBlock {
     fn new() -> Self {
         Self {
             notify: SingleflightNotify::new(),
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+            outcome: RefCell::new(None),
+            #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
             outcome: Mutex::new(None),
         }
     }
@@ -158,14 +206,28 @@ impl InFlightBlock {
     }
 
     pub fn take_outcome(&self) -> Option<Result<Arc<DecodedTile>, Arc<IoError>>> {
-        self.outcome
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            self.outcome.borrow().clone()
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+        {
+            self.outcome
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
     }
 
     fn set_outcome(&self, res: Result<Arc<DecodedTile>, Arc<IoError>>) {
-        *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            *self.outcome.borrow_mut() = Some(res);
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+        {
+            *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+        }
     }
 }
 

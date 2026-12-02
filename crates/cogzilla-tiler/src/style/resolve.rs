@@ -94,8 +94,42 @@ impl<K: Eq + Hash + Clone> BoundedExprCache<K> {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 static EXPR_DEFAULT_CACHE: OnceLock<BoundedExprCache<String>> = OnceLock::new();
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 static EXPR_BUDGET_CACHE: OnceLock<BoundedExprCache<(usize, String)>> = OnceLock::new();
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+thread_local! {
+    static EXPR_DEFAULT_CACHE: BoundedExprCache<String> = BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES);
+    static EXPR_BUDGET_CACHE: BoundedExprCache<(usize, String)> = BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES);
+}
+
+#[inline]
+fn with_default_expr_cache<R>(f: impl FnOnce(&BoundedExprCache<String>) -> R) -> R {
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    {
+        EXPR_DEFAULT_CACHE.with(f)
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    {
+        let cache = EXPR_DEFAULT_CACHE.get_or_init(|| BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES));
+        f(cache)
+    }
+}
+
+#[inline]
+fn with_budget_expr_cache<R>(f: impl FnOnce(&BoundedExprCache<(usize, String)>) -> R) -> R {
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    {
+        EXPR_BUDGET_CACHE.with(f)
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    {
+        let cache = EXPR_BUDGET_CACHE.get_or_init(|| BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES));
+        f(cache)
+    }
+}
 
 /// Match a trivial single-band reference expression: whitespace-trimmed `b<N>` where `<N>` is a
 /// positive 1-based integer (`>= 1`) with no leading zeros, operators, internal whitespace, or
@@ -136,23 +170,25 @@ fn split_expression_outputs(raw: &str, max_outputs: usize) -> Result<Vec<&str>, 
 fn compile_expr_cached(expr: &str, max_ops: usize) -> Result<ExprProgram, TilerError> {
     let effective_max_ops = max_ops.max(ExprProgram::MAX_OPS);
     if effective_max_ops == ExprProgram::MAX_OPS {
-        let cache = EXPR_DEFAULT_CACHE.get_or_init(|| BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES));
-        if let Some(prog) = cache.get(expr) {
+        return with_default_expr_cache(|cache| {
+            if let Some(prog) = cache.get(expr) {
+                return Ok(prog);
+            }
+            let prog = ExprProgram::compile(expr).map_err(TilerError::BadRequest)?;
+            cache.insert(expr.to_owned(), prog.clone());
+            Ok(prog)
+        });
+    }
+    with_budget_expr_cache(|cache| {
+        let key = (effective_max_ops, expr.to_owned());
+        if let Some(prog) = cache.get(&key) {
             return Ok(prog);
         }
-        let prog = ExprProgram::compile(expr).map_err(TilerError::BadRequest)?;
-        cache.insert(expr.to_owned(), prog.clone());
-        return Ok(prog);
-    }
-    let cache = EXPR_BUDGET_CACHE.get_or_init(|| BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES));
-    let key = (effective_max_ops, expr.to_owned());
-    if let Some(prog) = cache.get(&key) {
-        return Ok(prog);
-    }
-    let prog = ExprProgram::compile_with_limit(expr, effective_max_ops)
-        .map_err(TilerError::BadRequest)?;
-    cache.insert(key, prog.clone());
-    Ok(prog)
+        let prog = ExprProgram::compile_with_limit(expr, effective_max_ops)
+            .map_err(TilerError::BadRequest)?;
+        cache.insert(key, prog.clone());
+        Ok(prog)
+    })
 }
 
 /// Stack-buffered rescale range list (up to 4 pairs inline, spilling to `Vec` only for >4).

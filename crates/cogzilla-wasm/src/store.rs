@@ -6,7 +6,7 @@
 //! - On native host targets (unit/parity tests): wraps [`cogzilla_tiler::MemoryByteStore`] with the
 //!   same `local://` overlay and telemetry surface.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::future::Future;
 
 use bytes::Bytes;
@@ -116,10 +116,10 @@ mod imp {
 
     #[derive(Default)]
     struct InFlight {
-        ranges: HashMap<(String, u64, u64), FlightSlot<RangeResponse>>,
-        suffixes: HashMap<(String, u64), FlightSlot<Option<RangeResponse>>>,
-        capped: HashMap<(String, usize), FlightSlot<Bytes>>,
-        sizes: HashMap<String, FlightSlot<Option<u64>>>,
+        ranges: FxHashMap<(String, u64, u64), FlightSlot<RangeResponse>>,
+        suffixes: FxHashMap<(String, u64), FlightSlot<Option<RangeResponse>>>,
+        capped: FxHashMap<(String, usize), FlightSlot<Bytes>>,
+        sizes: FxHashMap<String, FlightSlot<Option<u64>>>,
     }
 
     #[derive(Default)]
@@ -134,7 +134,7 @@ mod imp {
     #[derive(Clone, Default)]
     pub struct WasmByteStore {
         inner: FetchByteStore,
-        local: Rc<RefCell<HashMap<String, Bytes>>>,
+        local: Rc<RefCell<FxHashMap<String, Bytes>>>,
         in_flight: Rc<RefCell<InFlight>>,
         telemetry: Rc<RefCell<Telemetry>>,
     }
@@ -171,7 +171,7 @@ mod imp {
 
         async fn singleflight<K, T, F, Fut, B>(
             &self,
-            map_of: fn(&mut InFlight) -> &mut HashMap<K, FlightSlot<T>>,
+            map_of: fn(&mut InFlight) -> &mut FxHashMap<K, FlightSlot<T>>,
             key: K,
             label: &'static str,
             remote_bytes: B,
@@ -372,7 +372,7 @@ mod imp {
     #[derive(Clone, Default)]
     pub struct WasmByteStore {
         inner: MemoryByteStore,
-        local: Arc<RwLock<HashMap<String, Bytes>>>,
+        local: Arc<RwLock<FxHashMap<String, Bytes>>>,
         telemetry: Arc<AtomicTelemetry>,
     }
 
@@ -380,7 +380,7 @@ mod imp {
         pub fn new() -> Self {
             Self {
                 inner: MemoryByteStore::new(),
-                local: Arc::new(RwLock::new(HashMap::new())),
+                local: Arc::new(RwLock::new(FxHashMap::default())),
                 telemetry: Arc::new(AtomicTelemetry::default()),
             }
         }

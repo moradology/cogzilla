@@ -3,11 +3,12 @@
 //! Routes all COG, multi-COG, mosaic, and Zarr rendering through [`TilerContext`],
 //! [`CogReader`], [`MultiCogReader`], [`MosaicReader`], and [`ZarrReader`].
 
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use bytes::Bytes;
 use cogzilla_tiler::{
@@ -463,27 +464,27 @@ struct CachedZarr {
 struct EngineTables {
     /// Generation-versioned aliases for `local://` drag-and-drop COGs so re-dropping a file
     /// with the same name cleanly invalidates `TilerContext`'s internal `cog_cache` & block cache.
-    local_aliases: HashMap<String, String>,
-    local_generations: HashMap<String, u64>,
-    opened_cogs: HashSet<String>,
-    opened_zarr: HashMap<(String, String, String), Arc<CachedZarr>>,
+    local_aliases: FxHashMap<String, String>,
+    local_generations: FxHashMap<String, u64>,
+    opened_cogs: FxHashSet<String>,
+    opened_zarr: FxHashMap<(String, String, String), Arc<CachedZarr>>,
     zarr_latest_ttl: Duration,
     next_handle: u32,
-    compiled_render_opts: HashMap<u32, Arc<RenderOptions>>,
-    compiled_zarr_opts: HashMap<u32, Arc<ZarrRenderOptions>>,
+    compiled_render_opts: FxHashMap<u32, Arc<RenderOptions>>,
+    compiled_zarr_opts: FxHashMap<u32, Arc<ZarrRenderOptions>>,
 }
 
 impl Default for EngineTables {
     fn default() -> Self {
         Self {
-            local_aliases: HashMap::new(),
-            local_generations: HashMap::new(),
-            opened_cogs: HashSet::new(),
-            opened_zarr: HashMap::new(),
+            local_aliases: FxHashMap::default(),
+            local_generations: FxHashMap::default(),
+            opened_cogs: FxHashSet::default(),
+            opened_zarr: FxHashMap::default(),
             zarr_latest_ttl: DEFAULT_ZARR_LATEST_TTL,
             next_handle: 1,
-            compiled_render_opts: HashMap::new(),
-            compiled_zarr_opts: HashMap::new(),
+            compiled_render_opts: FxHashMap::default(),
+            compiled_zarr_opts: FxHashMap::default(),
         }
     }
 }

@@ -261,8 +261,13 @@ pub struct MemoryByteStore {
     store_id: u64,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     objects: Arc<dashmap::DashMap<String, Bytes, ahash::RandomState>>,
-    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-    objects: Arc<std::sync::RwLock<std::collections::HashMap<String, Bytes>>>,
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    objects: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, Bytes>>>,
+    #[cfg(all(
+        not(all(feature = "native-io", not(target_arch = "wasm32"))),
+        not(all(target_arch = "wasm32", not(target_feature = "atomics")))
+    ))]
+    objects: Arc<std::sync::RwLock<rustc_hash::FxHashMap<String, Bytes>>>,
     requests: Arc<AtomicU64>,
     bytes_read: Arc<AtomicU64>,
 }
@@ -277,7 +282,12 @@ impl std::fmt::Debug for MemoryByteStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         let objects = self.objects.len();
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        let objects = self.objects.try_borrow().map(|g| g.len()).unwrap_or(0);
+        #[cfg(all(
+            not(all(feature = "native-io", not(target_arch = "wasm32"))),
+            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
+        ))]
         let objects = self.objects.read().map(|g| g.len()).unwrap_or(0);
         f.debug_struct("MemoryByteStore")
             .field("store_id", &self.store_id)
@@ -294,8 +304,13 @@ impl MemoryByteStore {
             store_id: NEXT_MEM_STORE_ID.fetch_add(1, Ordering::Relaxed),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             objects: Arc::new(dashmap::DashMap::with_hasher(ahash::RandomState::new())),
-            #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-            objects: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+            objects: std::rc::Rc::new(std::cell::RefCell::new(rustc_hash::FxHashMap::default())),
+            #[cfg(all(
+                not(all(feature = "native-io", not(target_arch = "wasm32"))),
+                not(all(target_arch = "wasm32", not(target_feature = "atomics")))
+            ))]
+            objects: Arc::new(std::sync::RwLock::new(rustc_hash::FxHashMap::default())),
             requests: Arc::new(AtomicU64::new(0)),
             bytes_read: Arc::new(AtomicU64::new(0)),
         }
@@ -310,7 +325,14 @@ impl MemoryByteStore {
         {
             self.objects.insert(uri.into(), bytes.into());
         }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            self.objects.borrow_mut().insert(uri.into(), bytes.into());
+        }
+        #[cfg(all(
+            not(all(feature = "native-io", not(target_arch = "wasm32"))),
+            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
+        ))]
         {
             self.objects
                 .write()
@@ -324,7 +346,14 @@ impl MemoryByteStore {
         {
             self.objects.remove(uri).map(|(_, v)| v)
         }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            self.objects.borrow_mut().remove(uri)
+        }
+        #[cfg(all(
+            not(all(feature = "native-io", not(target_arch = "wasm32"))),
+            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
+        ))]
         {
             self.objects
                 .write()
@@ -338,7 +367,14 @@ impl MemoryByteStore {
         {
             self.objects.get(uri).map(|v| v.value().clone())
         }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            self.objects.borrow().get(uri).cloned()
+        }
+        #[cfg(all(
+            not(all(feature = "native-io", not(target_arch = "wasm32"))),
+            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
+        ))]
         {
             self.objects
                 .read()
@@ -495,7 +531,22 @@ impl ByteStore for MemoryByteStore {
                     }
                 }
             }
-            #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+            {
+                let g = store.objects.borrow();
+                for k in g.keys() {
+                    if let Some(rest) = k.strip_prefix(&prefix) {
+                        let rel = rest.trim_start_matches('/');
+                        if !rel.is_empty() {
+                            out.push(rel.to_string());
+                        }
+                    }
+                }
+            }
+            #[cfg(all(
+                not(all(feature = "native-io", not(target_arch = "wasm32"))),
+                not(all(target_arch = "wasm32", not(target_feature = "atomics")))
+            ))]
             {
                 if let Ok(g) = store.objects.read() {
                     for k in g.keys() {
@@ -603,7 +654,7 @@ impl ByteStore for crate::backend::CogSource {
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone, Default)]
 pub struct FetchByteStore {
-    local: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Bytes>>>,
+    local: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, Bytes>>>,
     telemetry: std::rc::Rc<std::cell::RefCell<FetchTelemetry>>,
 }
 
