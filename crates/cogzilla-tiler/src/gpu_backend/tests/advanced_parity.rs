@@ -747,7 +747,7 @@ async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
 
 #[tokio::test]
 async fn horizon_dem_cpu_gpu_parity() {
-    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
         eprintln!("skipping GPU horizon test (no adapter)");
         return;
     };
