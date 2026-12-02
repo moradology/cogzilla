@@ -412,6 +412,7 @@ pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<ZarrRectPlan> 
     let mut max_v = f32::NEG_INFINITY;
     let mut any_in = false;
 
+    let mut cursor = cogzilla_zarr::CurvilinearCursor::new();
     for py_g in 0..grid_h {
         let py_s = py_g as isize - halo as isize;
         let dy = max_y - (py_s as f64 + 0.5) * step_y;
@@ -435,7 +436,7 @@ pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<ZarrRectPlan> 
                 }
                 geo.crs.model.from_lonlat_deg(lon, lat)
             };
-            if let Some((col, row)) = geo.crs_to_pixel(sx, sy) {
+            if let Some((col, row)) = geo.crs_to_pixel_with_cursor(sx, sy, &mut cursor) {
                 let uu = (col - 0.5) as f32;
                 let vv = (row - 0.5) as f32;
                 u_coords[row_off + px_g] = uu;
@@ -495,6 +496,7 @@ pub(super) fn fill_adaptive_uv_grid(
     let mut u = vec![f32::NAN; n_px];
     let mut v = vec![f32::NAN; n_px];
 
+    let cursor = std::cell::Cell::new(cogzilla_zarr::CurvilinearCursor::new());
     let project_px = |px_g: usize, py_g: usize| -> (f32, f32) {
         let px_s = px_g as isize - halo as isize;
         let py_s = py_g as isize - halo as isize;
@@ -509,7 +511,10 @@ pub(super) fn fill_adaptive_uv_grid(
             }
             geo.crs.model.from_lonlat_deg(lon, lat)
         };
-        let Some((col, row)) = geo.crs_to_pixel(sx, sy) else {
+        let mut c = cursor.get();
+        let pixel = geo.crs_to_pixel_with_cursor(sx, sy, &mut c);
+        cursor.set(c);
+        let Some((col, row)) = pixel else {
             return (f32::NAN, f32::NAN);
         };
         ((col - 0.5) as f32, (row - 0.5) as f32)

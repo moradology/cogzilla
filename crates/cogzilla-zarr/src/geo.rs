@@ -306,6 +306,26 @@ impl ZarrGeo {
         self.crs_to_pixel_unwrapped(sx, sy)
     }
 
+    /// Map native CRS `(sx, sy)` to fractional pixel coordinate `(col, row)` using a coherent
+    /// [`crate::CurvilinearCursor`] for 2-D curvilinear swaths (falling back to regular/rectilinear
+    /// mapping for non-curvilinear grids).
+    #[inline]
+    pub fn crs_to_pixel_with_cursor(
+        &self,
+        sx: f64,
+        sy: f64,
+        cursor: &mut crate::CurvilinearCursor,
+    ) -> Option<(f64, f64)> {
+        if !sx.is_finite() || !sy.is_finite() {
+            return None;
+        }
+        let sx = self.lon_domain().wrap_lon_into_domain(sx);
+        match &self.grid {
+            ZarrGrid::Curvilinear2D(curv) => curv.crs_to_pixel_with_cursor(sx, sy, cursor),
+            _ => self.crs_to_pixel_unwrapped(sx, sy),
+        }
+    }
+
     /// Map native CRS `(sx, sy)` to fractional pixel coordinate `(col, row)` WITHOUT applying
     /// per-point `±360°` wrapping (used when polygon rings have already been uniformly shifted).
     #[inline]

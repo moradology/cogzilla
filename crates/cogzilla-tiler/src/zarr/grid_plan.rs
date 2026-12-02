@@ -68,7 +68,8 @@ fn try_build_grid2d_plan<const N: usize>(
         matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
     let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
 
-    let eval_px = |px_f: f64, py_f: f64| -> (f32, f32) {
+    let mut cursor = cogzilla_zarr::CurvilinearCursor::new();
+    let mut eval_px = |px_f: f64, py_f: f64| -> (f32, f32) {
         let dx = min_x + (px_f + 0.5) * step_x;
         let dy = max_y - (py_f + 0.5) * step_y;
         let (sx, sy) = if same_3857 || same_geo {
@@ -80,7 +81,7 @@ fn try_build_grid2d_plan<const N: usize>(
             }
             geo.crs.model.from_lonlat_deg(lon, lat)
         };
-        let Some((col, row)) = geo.crs_to_pixel(sx, sy) else {
+        let Some((col, row)) = geo.crs_to_pixel_with_cursor(sx, sy, &mut cursor) else {
             return (f32::NAN, f32::NAN);
         };
         ((col - 0.5) as f32, (row - 0.5) as f32)
@@ -502,6 +503,7 @@ pub fn sample_zarr_footprint_grid(
         matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
     let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
 
+    let mut cursor = cogzilla_zarr::CurvilinearCursor::new();
     for py in 0..out_h as usize {
         let dy = max_y - (py as f64 + 0.5) * step_y;
         let row_off = py * (out_w as usize);
@@ -522,7 +524,7 @@ pub fn sample_zarr_footprint_grid(
                 }
                 geo.crs.model.from_lonlat_deg(lon, lat)
             };
-            if let Some((col, row)) = geo.crs_to_pixel(sx, sy)
+            if let Some((col, row)) = geo.crs_to_pixel_with_cursor(sx, sy, &mut cursor)
                 && col >= 0.0
                 && col < ifd_w
                 && row >= 0.0
