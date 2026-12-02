@@ -2062,7 +2062,7 @@ async fn wms_getmap_rejects_unknown_layers_with_layer_not_defined() {
 
     // WMS 1.1.1 returns ServiceExceptionReport with application/vnd.ogc.se_xml.
     let uri_111 = format!(
-        "/cog/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&SRS=EPSG:4326&BBOX=0,0,4,1&WIDTH=4&HEIGHT=1&FORMAT=image/png&LAYERS=unlisted-layer&url={url}"
+        "/cog/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&SRS=EPSG:4326&BBOX=0,0,4,1&WIDTH=4&HEIGHT=1&FORMAT=image/png&LAYERS=unlisted-layer&STYLES=&url={url}"
     );
     let (st111, hdrs111, body111) =
         send_req(&engine, Method::GET, &uri_111, &[], Bytes::new()).await;

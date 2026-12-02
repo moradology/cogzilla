@@ -83,7 +83,9 @@ async fn handle_cog_wms_inner(
     let mut wms_request: Option<String> = None;
     let mut wms_version: Option<String> = None;
     let mut wms_wmtver: Option<String> = None;
+    let mut wms_service: Option<String> = None;
     let mut wms_layers_raw: Option<String> = None;
+    let mut wms_styles_raw: Option<String> = None;
     let mut wms_srs: Option<String> = None;
     let mut wms_crs_raw: Option<String> = None;
     let mut wms_bbox_raw: Option<String> = None;
@@ -97,7 +99,9 @@ async fn handle_cog_wms_inner(
             "request" => wms_request = Some(percent_decode(v).trim().to_ascii_lowercase()),
             "version" => wms_version = Some(percent_decode(v).trim().to_string()),
             "wmtver" => wms_wmtver = Some(percent_decode(v).trim().to_string()),
+            "service" => wms_service = Some(percent_decode(v)),
             "layers" => wms_layers_raw = Some(percent_decode(v)),
+            "styles" => wms_styles_raw = Some(percent_decode(v)),
             "srs" => wms_srs = Some(percent_decode(v)),
             "crs" => wms_crs_raw = Some(percent_decode(v)),
             "bbox" => wms_bbox_raw = Some(percent_decode(v)),
@@ -122,6 +126,10 @@ async fn handle_cog_wms_inner(
     };
     match wms_request.as_deref() {
         Some("getcapabilities") => {
+            // SERVICE=WMS is mandatory in GetCapabilities (WMS 1.3.0 Table 3, WMS 1.1.1 Table 4).
+            if wms_service.as_deref().map(str::trim) != Some("WMS") {
+                return Ok(WmsFault::uncoded("WMS GetCapabilities requires SERVICE=WMS").report(report_as));
+            }
             let version = match negotiate_wms_version(wms_version.as_deref()) {
                 Ok(version) => version,
                 Err(e) => return Ok(WmsFault::uncoded(fault_text(&e)).report(report_as)),
@@ -172,7 +180,9 @@ async fn handle_cog_wms_inner(
             let request = match parse_getmap_request(&GetMapParams {
                 is_wms_130,
                 layers: wms_layers_raw.as_deref(),
-                crs: wms_crs_raw.as_deref().or(wms_srs.as_deref()),
+                styles: wms_styles_raw.as_deref(),
+                // The reference system is CRS in 1.3.0 (Table 8) and SRS in 1.1.1 (Table 8).
+                crs: if is_wms_130 { wms_crs_raw.as_deref() } else { wms_srs.as_deref() },
                 bbox: wms_bbox_raw.as_deref(),
                 width: wms_width_raw.as_deref(),
                 height: wms_height_raw.as_deref(),
@@ -269,6 +279,7 @@ fn fault_text(error: &impl std::fmt::Display) -> String {
 struct GetMapParams<'a> {
     is_wms_130: bool,
     layers: Option<&'a str>,
+    styles: Option<&'a str>,
     crs: Option<&'a str>,
     bbox: Option<&'a str>,
     width: Option<&'a str>,
@@ -297,7 +308,23 @@ struct GetMapRequest {
 /// the standard calls invalid, with the exception code the standard gives that case, if any.
 fn parse_getmap_request(p: &GetMapParams<'_>) -> Result<GetMapRequest, WmsFault> {
     validate_wms_layers(p.layers).map_err(|msg| WmsFault::coded("LayerNotDefined", msg))?;
-    let crs_str = p.crs.unwrap_or("EPSG:3857");
+    // "A server shall throw a service exception (code = StyleNotDefined) if an unadvertised
+    // Style is requested. A client may request the default Style using a null value (as in
+    // "STYLES=")." (1.3.0 §7.3.3.4) The layer advertises no named style.
+    let styles = p.styles.ok_or_else(|| {
+        WmsFault::uncoded("WMS GetMap requires STYLES (STYLES= asks for the default style)")
+    })?;
+    if let Some(named) = styles.split(',').map(str::trim).find(|style| !style.is_empty()) {
+        return Err(WmsFault::coded(
+            "StyleNotDefined",
+            format!("unknown WMS style '{named}' (the layer has only its default style: STYLES=)"),
+        ));
+    }
+    let crs_name = if p.is_wms_130 { "CRS" } else { "SRS" };
+    let crs_str = p
+        .crs
+        .filter(|crs| !crs.trim().is_empty())
+        .ok_or_else(|| WmsFault::uncoded(format!("WMS GetMap requires {crs_name}")))?;
     // "If a request contains a CRS not offered by a particular server, the server shall throw
     // a service exception (code = "InvalidCRS")" (1.3.0 §7.3.3.5); InvalidSRS in 1.1.1 §6.5.5.
     let (dst_crs, dst_epsg) = parse_coord_crs_with_epsg(crs_str)
@@ -311,6 +338,14 @@ fn parse_getmap_request(p: &GetMapParams<'_>) -> Result<GetMapRequest, WmsFault>
     let Some((mut bbox, None)) = parse_bbox4(bbox_str) else {
         return Err(WmsFault::uncoded(format!("invalid WMS BBOX '{bbox_str}'")));
     };
+    // "If a request contains an invalid BBOX (e.g. one whose minimum X is greater than or equal
+    // to the maximum X, or whose minimum Y is greater than or equal to the maximum Y) the
+    // server shall throw a service exception." (1.3.0 §7.3.3.6)
+    if !bbox.iter().all(|v| v.is_finite()) || bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
+        return Err(WmsFault::uncoded(format!(
+            "invalid WMS BBOX '{bbox_str}' (each minimum must be less than its maximum)"
+        )));
+    }
     // OGC WMS 1.3.0 specifies (lat, lon) axis order for geographic EPSG CRSes (unlike CRS:84 and WMS 1.1.1).
     if p.is_wms_130 && dst_crs.is_geographic() && !is_crs84 {
         bbox = [bbox[1], bbox[0], bbox[3], bbox[2]];
@@ -327,7 +362,13 @@ fn parse_getmap_request(p: &GetMapParams<'_>) -> Result<GetMapRequest, WmsFault>
     let (out_w, out_h) = (dim(p.width, "WIDTH")?, dim(p.height, "HEIGHT")?);
     // "If the request specifies a format not supported by the server, the server shall issue a
     // service exception (code = InvalidFormat)." (1.3.0 §7.3.3.7)
-    let (fmt, ct) = parse_wms_format(p.format, p.webp_quality, p.jpeg_quality)
+    // "The mandatory FORMAT parameter states the desired format of the map. ... There is no
+    // default format." (1.3.0 §7.3.3.7)
+    let format = p
+        .format
+        .filter(|format| !format.trim().is_empty())
+        .ok_or_else(|| WmsFault::uncoded("WMS GetMap requires FORMAT"))?;
+    let (fmt, ct) = parse_wms_format(Some(format), p.webp_quality, p.jpeg_quality)
         .map_err(|e| WmsFault::coded("InvalidFormat", fault_text(&e)))?;
     let transparent = match p.transparent {
         None => None,

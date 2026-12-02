@@ -338,12 +338,17 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
     if prefix == "/cog" {
         get(paths, "/cog/wms", tag, "COG OGC WMS 1.1.1 / 1.3.0 (GetCapabilities & GetMap)", concat(&[&extra_render, &ps(&[
             P::ReqStr("REQUEST", "WMS request type (GetCapabilities or GetMap)"),
-            P::Str("VERSION", "WMS version (1.3.0 or 1.1.1)"),
-            P::Str("CRS", "CRS for GetMap (e.g. EPSG:3857, CRS:84, EPSG:4326)"),
-            P::Str("BBOX", "Bounding box minx,miny,maxx,maxy"),
-            P::Int("WIDTH", "Output image width (1..4096)"),
-            P::Int("HEIGHT", "Output image height (1..4096)"),
-            P::Str("FORMAT", "Output format (image/png, image/jpeg, image/webp, image/tiff)"),
+            P::Str("SERVICE", "WMS; required by GetCapabilities"),
+            P::Str("VERSION", "WMS version (1.3.0 or 1.1.1); required by GetMap"),
+            P::Str("LAYERS", "Layers for GetMap (required): cog"),
+            P::Str("STYLES", "Styles for GetMap (required); empty for the default style, the only one"),
+            P::Str("CRS", "CRS for a 1.3.0 GetMap (required; e.g. EPSG:3857, CRS:84, EPSG:4326)"),
+            P::Str("SRS", "SRS for a 1.1.1 GetMap (required; e.g. EPSG:3857, EPSG:4326)"),
+            P::Str("BBOX", "Bounding box for GetMap (required): minx,miny,maxx,maxy in the axis order of the CRS"),
+            P::Int("WIDTH", "Output image width for GetMap (required; 1..4096)"),
+            P::Int("HEIGHT", "Output image height for GetMap (required; 1..4096)"),
+            P::Str("FORMAT", "Output format for GetMap (required: image/png, image/jpeg, image/webp, image/tiff); for a 1.3.0 GetCapabilities, text/xml or application/xml"),
+            P::Str("TRANSPARENT", "TRUE or FALSE"),
         ])]), "image/png");
     }
 

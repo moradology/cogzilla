@@ -255,3 +255,72 @@ async fn invalid_requests_are_service_exception_reports() {
         }
     }
 }
+
+// WMS 1.3.0 Table 8 marks LAYERS, STYLES, CRS, BBOX, WIDTH, HEIGHT and FORMAT "M"; WMS 1.1.1
+// Table 8 marks LAYERS, STYLES, SRS, BBOX, WIDTH, HEIGHT and FORMAT "R". Table 3 (1.3.0) and
+// Table 4 (1.1.1) do the same for SERVICE=WMS in GetCapabilities.
+// §7.3.3.4: "A server shall throw a service exception (code = StyleNotDefined) if an
+// unadvertised Style is requested. A client may request the default Style using a null value
+// (as in \"STYLES=\")."
+// §7.3.3.7: "The mandatory FORMAT parameter states the desired format of the map. ... There is
+// no default format."
+// §7.3.3.6: "If a request contains an invalid BBOX (e.g. one whose minimum X is greater than
+// or equal to the maximum X, or whose minimum Y is greater than or equal to the maximum Y) the
+// server shall throw a service exception."
+#[tokio::test]
+async fn mandatory_parameters_are_mandatory() {
+    let (_temp, url) = fixture();
+    let engine = test_engine();
+    let map_130 = format!("REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png");
+    let map_111 = format!("REQUEST=GetMap&VERSION=1.1.1&LAYERS=cog&STYLES=&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png");
+    assert!(is_png(&wms(&engine, &url, &map_130).await));
+    assert!(is_png(&wms(&engine, &url, &map_111).await));
+
+    let without = |query: &str, name: &str| {
+        query.split('&').filter(|pair| !pair.starts_with(&format!("{name}="))).collect::<Vec<_>>().join("&")
+    };
+    let with = |query: &str, name: &str, value: &str| format!("{}&{name}={value}", without(query, name));
+    // (query, version of the report, code, a word the message has)
+    let cases: Vec<(String, &str, Option<&str>, &str)> = vec![
+        (without(&map_130, "STYLES"), "1.3.0", None, "STYLES"),
+        (without(&map_111, "STYLES"), "1.1.1", None, "STYLES"),
+        (with(&map_130, "STYLES", "fancy"), "1.3.0", Some("StyleNotDefined"), "fancy"),
+        (with(&map_111, "STYLES", "fancy"), "1.1.1", Some("StyleNotDefined"), "fancy"),
+        (without(&map_130, "CRS"), "1.3.0", None, "CRS"),
+        (without(&map_111, "SRS"), "1.1.1", None, "SRS"),
+        // Each version has its own name for the parameter; the other's does not stand in.
+        (with(&without(&map_130, "CRS"), "SRS", "EPSG:4326"), "1.3.0", None, "CRS"),
+        (with(&without(&map_111, "SRS"), "CRS", "CRS:84"), "1.1.1", None, "SRS"),
+        (without(&map_130, "FORMAT"), "1.3.0", None, "FORMAT"),
+        (without(&map_111, "FORMAT"), "1.1.1", None, "FORMAT"),
+        (with(&map_130, "FORMAT", ""), "1.3.0", None, "FORMAT"),
+        (without(&map_130, "LAYERS"), "1.3.0", Some("LayerNotDefined"), "LAYERS"),
+        (without(&map_130, "BBOX"), "1.3.0", None, "BBOX"),
+        (without(&map_130, "WIDTH"), "1.3.0", None, "WIDTH"),
+        (without(&map_130, "HEIGHT"), "1.3.0", None, "HEIGHT"),
+        (with(&map_130, "BBOX", "-122.86,37.93,-122.98,38.03"), "1.3.0", None, "BBOX"),
+        (with(&map_130, "BBOX", "-122.98,38.03,-122.86,37.93"), "1.3.0", None, "BBOX"),
+        (with(&map_130, "BBOX", "-122.98,37.93,-122.98,38.03"), "1.3.0", None, "BBOX"),
+        (with(&map_111, "BBOX", "-122.86,37.93,-122.98,38.03"), "1.1.1", None, "BBOX"),
+        ("REQUEST=GetCapabilities".to_string(), "1.3.0", None, "SERVICE"),
+        ("REQUEST=GetCapabilities&VERSION=1.1.1".to_string(), "1.1.1", None, "SERVICE"),
+        ("REQUEST=GetCapabilities&SERVICE=WFS".to_string(), "1.3.0", None, "SERVICE"),
+    ];
+    for (query, version, code, word) in cases {
+        let message = assert_exception(&wms(&engine, &url, &query).await, version, code);
+        assert!(message.contains(word), "{query}: {message}");
+    }
+
+    // The default style may be spelled with the commas of a list, and parameter names are not
+    // case sensitive (§6.8.1: "Parameter names shall not be case sensitive").
+    let listed = wms(&engine, &url, &with(&map_130, "STYLES", ",")).await;
+    assert!(is_png(&listed), "{}", text(&listed));
+    let lower = map_130.replace("REQUEST", "request").replace("VERSION", "version").replace("LAYERS", "layers")
+        .replace("STYLES", "styles").replace("CRS=", "crs=").replace("BBOX", "bbox").replace("WIDTH", "width")
+        .replace("HEIGHT", "height").replace("FORMAT", "format");
+    let lower = wms(&engine, &url, &lower).await;
+    assert!(is_png(&lower), "{}", text(&lower));
+    assert_eq!(lower.body, wms(&engine, &url, &map_130).await.body);
+    let capabilities = wms(&engine, &url, "service=WMS&request=GetCapabilities").await;
+    assert_eq!(capabilities.status, StatusCode::OK, "{}", text(&capabilities));
+}
