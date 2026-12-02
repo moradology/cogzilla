@@ -122,6 +122,8 @@ jobs:
       - name: Run GPU-vs-CPU parity tests (Lavapipe)
         env:
           WGPU_BACKEND: vulkan
+          LP_NUM_THREADS: "1"
+          MESA_SHADER_CACHE_DISABLE: "true"
           COGZILLA_ALLOW_SOFTWARE_GPU: "1"
           COGZILLA_REQUIRE_GPU: "1"
           RUST_MIN_STACK: "16777216"
