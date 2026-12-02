@@ -75,7 +75,41 @@ Request tiles from any COG over HTTP, S3, GCS or Azure Blob:
 GET http://localhost:8080/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url=s3://your-bucket/your.tif
 ```
 
-Prebuilt binaries for Linux and macOS (x86_64 and arm64) and native **AWS Lambda** `bootstrap` zips (`provided.al2023`, arm64 & x86_64 — see the [AWS Lambda deploy guide](deploy/lambda/README.md)) are on the [releases page](https://github.com/moradology/cogzilla/releases/latest). To build from source: `cargo build --release -p cogzilla-server` (or `-p cogzilla-lambda`, `-p cogzilla-ml`). Building from source requires **Rust 1.88+** and a C compiler (for `mimalloc`, `ring`, and the default `c-codecs` / `mozjpeg` features; installing `nasm` on x86/x86_64 enables MozJPEG SIMD assembly and falls back to scalar C when absent). Library crates such as `cogzilla-codec`, `cogzilla-kernel`, `cogzilla-tiff`, `cogzilla-zarr`, and `cogzilla-tiler` also support pure-Rust builds with `--no-default-features` (no C compiler or `nasm` required). Note that [`.cargo/config.toml`](.cargo/config.toml) sets `-C target-cpu=native` for local builds, so binaries built this way are tuned to the build host and are **not portable** to older CPUs; for portable binaries, override `RUSTFLAGS=""` (or set an explicit `-C target-cpu=...`) or build via the `Dockerfile`.
+Prebuilt binaries for Linux and macOS (x86_64 and arm64) and native **AWS Lambda** `bootstrap` zips (`provided.al2023`, arm64 & x86_64 — see the [AWS Lambda deploy guide](deploy/lambda/README.md)) are on the [releases page](https://github.com/moradology/cogzilla/releases/latest).
+
+### Install with Cargo
+
+Both CLI packages are published to crates.io (requires **Rust 1.88+** and a C compiler):
+
+```bash
+# HTTP tile server (installs binary `cogzilla-server`; default features: gpu, pgstac)
+cargo install --locked cogzilla-server
+
+# Slim server build without GPU or pgSTAC
+cargo install --locked --no-default-features cogzilla-server
+
+# Standalone GeoAI ML CLI (installs binary `cogzilla-ml`; default features: c-codecs, mozjpeg)
+cargo install --locked cogzilla-ml
+
+# Pure-Rust codec build of `cogzilla-ml` (drops C codecs/MozJPEG; still needs a C compiler for `ring` TLS)
+cargo install --locked --no-default-features cogzilla-ml
+```
+
+Quick smoke checks after installation:
+
+```bash
+cogzilla-server --version
+cogzilla-server --help
+cogzilla-server --print-config
+
+cogzilla-ml --version
+cogzilla-ml --help
+cogzilla-ml inspect /path/to/local-or-remote.tif --json
+```
+
+**Native build prerequisites:** Default builds of `cogzilla-server` and `cogzilla-ml` compile `ring` TLS and the C-accelerated codecs (`c-codecs` / `mozjpeg`, plus `mimalloc` for `cogzilla-server`), which require a C compiler (Linux, macOS, or Windows). Installing `nasm` on x86/x86_64 enables MozJPEG SIMD assembly and falls back to scalar C when absent. Library crates such as `cogzilla-codec`, `cogzilla-kernel`, `cogzilla-tiff`, `cogzilla-zarr`, and `cogzilla-tiler` also support pure-Rust builds with `--no-default-features` (no C compiler or `nasm` required). See [`crates/cogzilla-server/README.md`](crates/cogzilla-server/README.md) and [`crates/cogzilla-ml/README.md`](crates/cogzilla-ml/README.md) for full feature matrices.
+
+**Building from a source checkout:** Run `cargo build --release -p cogzilla-server` (or `-p cogzilla-lambda`, `-p cogzilla-ml`). Note that [`.cargo/config.toml`](.cargo/config.toml) sets `-C target-cpu=native` for local workspace builds, so binaries built from a checkout are tuned to the build host and are **not portable** to older CPUs; for portable binaries, override `RUSTFLAGS=""` (or set an explicit `-C target-cpu=...`) or build via the `Dockerfile`.
 
 ## What it does
 

@@ -21,16 +21,22 @@ Extracts aligned multi-modal raster chips directly from remote COGs, Zarr stores
 
 ## Installation
 
-Install the CLI binary:
+Install the `cogzilla-ml` binary with its locked dependency graph:
 
 ```sh
 cargo install --locked cogzilla-ml
 ```
 
-For a pure-Rust CLI build without C codecs or MozJPEG (still requires a C compiler for `ring` TLS):
+Slim build with pure-Rust codecs (drops `c-codecs` and `mozjpeg`/`nasm`; still requires a C compiler for `ring` TLS):
 
 ```sh
 cargo install --locked --no-default-features cogzilla-ml
+```
+
+With opt-in `wgpu` GPU acceleration:
+
+```sh
+cargo install --locked --features gpu cogzilla-ml
 ```
 
 Or add as a library dependency:
@@ -39,11 +45,15 @@ Or add as a library dependency:
 cargo add cogzilla-ml
 ```
 
-Requires Rust **1.88+**.
+Requires **Rust 1.88+** on Linux, macOS, or Windows with a C compiler (see [Features & Toolchain Requirements](#features--toolchain-requirements)).
 
 ## Usage
 
+Verify the installed binary and inspect a local or remote raster:
+
 ```sh
+cogzilla-ml --version
+cogzilla-ml --help
 cogzilla-ml inspect https://example.com/scene.tif --json
 ```
 
@@ -76,10 +86,13 @@ assert_eq!(decoded.tensors["image"].1, vec![1, 2, 2]);
 
 ## Features & Toolchain Requirements
 
+- **MSRV**: Rust **1.88+** (`--locked` uses the published `Cargo.lock`).
+- **Installed binary**: `cogzilla-ml`
 - `default` = `["c-codecs", "mozjpeg"]`
 - `c-codecs` — enables C-accelerated Deflate/Zstd/WebP via `cogzilla-tiler/c-codecs` (**requires a C compiler**).
-- `mozjpeg` — enables MozJPEG SIMD encoding via `cogzilla-tiler/mozjpeg` (**requires a C compiler and `nasm`** on x86/x86_64).
+- `mozjpeg` — enables MozJPEG SIMD encoding via `cogzilla-tiler/mozjpeg` (**requires a C compiler**; installing `nasm` on x86/x86_64 enables SIMD assembly and falls back to scalar C when absent).
 - `gpu` *(opt-in)* — enables `cogzilla-tiler/gpu` (`wgpu` Metal/Vulkan/DX12 acceleration).
+- `--no-default-features` — uses pure-Rust Deflate/Zstd/WebP/JPEG codecs (`cogzilla-tiler/full-codecs`) and requires no `nasm` or C codec libraries, though `ring` TLS still requires a C compiler.
 
 ## Pre-1.0 Compatibility
 

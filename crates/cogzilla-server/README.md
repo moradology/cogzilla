@@ -11,13 +11,13 @@ Ships a ready-to-run TiTiler-compatible server binary using `mimalloc` and `hype
 
 ## Installation
 
-Install the server binary:
+Install the `cogzilla-server` binary with its locked dependency graph:
 
 ```sh
 cargo install --locked cogzilla-server
 ```
 
-Without GPU or pgSTAC support:
+Slim build without GPU (`wgpu`) or pgSTAC support (retains all COG/Zarr/STAC/PMTiles routes and C codecs):
 
 ```sh
 cargo install --locked --no-default-features cogzilla-server
@@ -29,20 +29,24 @@ Or add as a library dependency:
 cargo add cogzilla-server
 ```
 
-Requires Rust **1.88+**.
+Requires **Rust 1.88+** on Linux, macOS, or Windows with a C compiler (see [Features & Toolchain Requirements](#features--toolchain-requirements)).
 
 ## Usage
 
-Start the tile server locally:
+Verify the installed binary and inspect effective configuration without binding a port:
+
+```sh
+cogzilla-server --version
+cogzilla-server --help
+cogzilla-server --print-config
+```
+
+Start the tile server locally and check `/healthz`:
 
 ```sh
 cogzilla-server --bind 127.0.0.1:8080 --cache-mb 256
-```
-
-Inspect effective configuration without starting the listener:
-
-```sh
-cogzilla-server --print-config
+# In another terminal:
+curl http://127.0.0.1:8080/healthz
 ```
 
 Library example (binding an ephemeral port with graceful shutdown):
@@ -63,10 +67,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Features & Toolchain Requirements
 
+- **MSRV**: Rust **1.88+** (`--locked` uses the published `Cargo.lock`).
+- **Installed binary**: `cogzilla-server`
 - `default` = `["gpu", "pgstac"]`
 - `gpu` — enables `cogzilla-api/gpu` (`wgpu` Metal/Vulkan/DX12 acceleration).
 - `pgstac` — enables `cogzilla-api/pgstac` dynamic pgSTAC mosaic endpoints.
-- Builds `mimalloc`, `c-codecs`, `mozjpeg`, and `ring`, which **require a C compiler** (and `nasm` on x86/x86_64 for MozJPEG).
+- **Native build tools**: Always builds `mimalloc`, `c-codecs` (`libdeflate`, `zstd`, `libwebp`), `mozjpeg`, and `ring` TLS (even with `--no-default-features`), which **require a C compiler**. Installing `nasm` on x86/x86_64 enables MozJPEG SIMD assembly and falls back to scalar C when absent.
 
 ## Pre-1.0 Compatibility
 
