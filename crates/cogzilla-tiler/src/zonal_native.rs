@@ -693,7 +693,10 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         t.bands.iter().any(|b| {
             matches!(
                 b.data,
-                cogzilla_codec::BandData::F64(_) | cogzilla_codec::BandData::ComplexF64 { .. }
+                cogzilla_codec::BandData::F64(_)
+                    | cogzilla_codec::BandData::I64 { .. }
+                    | cogzilla_codec::BandData::U64 { .. }
+                    | cogzilla_codec::BandData::ComplexF64 { .. }
             )
         })
     });

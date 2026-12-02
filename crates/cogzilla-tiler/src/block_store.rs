@@ -255,8 +255,14 @@ pub trait CogBlockStore: ByteStore {
         let Some(nd) = nodata else {
             return Arc::clone(cog);
         };
+        let nd_i64 = cogzilla_raster::exact_i64_from_f64(nd);
+        let nd_u64 = cogzilla_raster::exact_u64_from_f64(nd);
         let same = match cog.index.nodata_f64.or(cog.index.nodata.map(f64::from)) {
-            Some(own) => own == nd || (own.is_nan() && nd.is_nan()),
+            Some(own) => {
+                (own == nd || (own.is_nan() && nd.is_nan()))
+                    && cog.index.nodata_i64 == nd_i64
+                    && cog.index.nodata_u64 == nd_u64
+            }
             None => nd.is_nan(),
         };
         if same {
@@ -279,6 +285,8 @@ pub trait CogBlockStore: ByteStore {
         let mut index = cog.index.clone();
         index.nodata = Some(nd as f32);
         index.nodata_f64 = Some(nd);
+        index.nodata_i64 = nd_i64;
+        index.nodata_u64 = nd_u64;
         let mut view = OpenedCog::from_index(next_block_store_cog_id(), cog.uri.clone(), index)
             .with_validator(cog.validator.clone());
         view.source_id = cog.source_id;

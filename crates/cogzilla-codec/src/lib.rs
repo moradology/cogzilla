@@ -1730,6 +1730,31 @@ pub fn decode_tile_rows(
     )
 }
 
+/// Nodata values carried into tile decoding, preserving exact 64-bit integer sentinels
+/// beyond IEEE-754 `f64`'s ±2^53 exact-integer boundary alongside the `f64` representation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TileNodata {
+    /// Full-precision `f64` nodata (used by float and <=32-bit integer decoders).
+    pub f64: Option<f64>,
+    /// Exact `i64` nodata for `SampleType::Int64` tiles.
+    pub i64: Option<i64>,
+    /// Exact `u64` nodata for `SampleType::Uint64` tiles.
+    pub u64: Option<u64>,
+}
+
+impl TileNodata {
+    /// Construct from an `Option<f64>`, deriving exact `i64`/`u64` sentinels when integral
+    /// and in-range.
+    #[inline]
+    pub fn from_f64(nd: Option<f64>) -> Self {
+        Self {
+            f64: nd,
+            i64: nd.and_then(cogzilla_raster::exact_i64_from_f64),
+            u64: nd.and_then(cogzilla_raster::exact_u64_from_f64),
+        }
+    }
+}
+
 /// Like [`decode_tile_rows`], accepting full-precision `Option<f64>` nodata for wide sample types
 /// (`Uint32`, `Int32`, `Uint64`, `Int64`, `Float64`).
 pub fn decode_tile_rows_exact(
@@ -1738,7 +1763,23 @@ pub fn decode_tile_rows_exact(
     nodata_f64: Option<f64>,
     actual_rows: u32,
 ) -> Result<DecodedTile, CodecError> {
-    decode_tile_rows_exact_impl(compressed, layout, nodata_f64, actual_rows, true)
+    decode_tile_rows_exact_impl(
+        compressed,
+        layout,
+        TileNodata::from_f64(nodata_f64),
+        actual_rows,
+        true,
+    )
+}
+
+/// Like [`decode_tile_rows_exact`], accepting exact `i64`/`u64` nodata sentinels alongside `f64`.
+pub fn decode_tile_rows_with_nodata(
+    compressed: &[u8],
+    layout: &BlockLayout,
+    nodata: TileNodata,
+    actual_rows: u32,
+) -> Result<DecodedTile, CodecError> {
+    decode_tile_rows_exact_impl(compressed, layout, nodata, actual_rows, true)
 }
 
 /// Like [`decode_tile_rows_exact`], but preserves underlying color samples behind `alpha == 0`
@@ -1749,17 +1790,34 @@ pub fn decode_tile_rows_exact_unmasked(
     nodata_f64: Option<f64>,
     actual_rows: u32,
 ) -> Result<DecodedTile, CodecError> {
-    decode_tile_rows_exact_impl(compressed, layout, nodata_f64, actual_rows, false)
+    decode_tile_rows_exact_impl(
+        compressed,
+        layout,
+        TileNodata::from_f64(nodata_f64),
+        actual_rows,
+        false,
+    )
+}
+
+/// Like [`decode_tile_rows_exact_unmasked`], accepting exact `i64`/`u64` nodata sentinels.
+pub fn decode_tile_rows_unmasked_with_nodata(
+    compressed: &[u8],
+    layout: &BlockLayout,
+    nodata: TileNodata,
+    actual_rows: u32,
+) -> Result<DecodedTile, CodecError> {
+    decode_tile_rows_exact_impl(compressed, layout, nodata, actual_rows, false)
 }
 
 fn decode_tile_rows_exact_impl(
     compressed: &[u8],
     ifd: &BlockLayout,
-    nodata_f64: Option<f64>,
+    tile_nodata: TileNodata,
     actual_rows: u32,
     apply_mask: bool,
 ) -> Result<DecodedTile, CodecError> {
     let byte_order = ifd.byte_order;
+    let nodata_f64 = tile_nodata.f64;
     let nodata: Option<f32> = nodata_f64.map(|v| v as f32);
     let tile_h = actual_rows.min(ifd.tile_height).max(1);
     let bands_in_tile = match ifd.planar_config {
@@ -1799,10 +1857,16 @@ fn decode_tile_rows_exact_impl(
         && nodata.is_some()
         && !matches!(
             ifd.sample_type,
-            SampleType::Uint8 | SampleType::Uint12 | SampleType::Uint16
+            SampleType::Uint8
+                | SampleType::Uint12
+                | SampleType::Uint16
+                | SampleType::Int64
+                | SampleType::Uint64
         );
     let recon_nodata = if defer_color_nodata { None } else { nodata };
     let recon_nodata_f64 = if defer_color_nodata { None } else { nodata_f64 };
+    let recon_nodata_i64 = if defer_color_nodata { None } else { tile_nodata.i64 };
+    let recon_nodata_u64 = if defer_color_nodata { None } else { tile_nodata.u64 };
     let deferred_nodata = if defer_color_nodata { nodata_f64 } else { None };
 
     if ifd.compression == Compression::Jxl {
@@ -1847,6 +1911,8 @@ fn decode_tile_rows_exact_impl(
                 pred: Predictor::None,
                 recon_nodata,
                 recon_nodata_f64,
+                recon_nodata_i64,
+                recon_nodata_u64,
             },
         )?;
         apply_rgba_alpha_if_present(&mut bands, ifd, deferred_nodata, apply_mask);
@@ -2298,6 +2364,8 @@ fn decode_tile_rows_exact_impl(
                 pred: eff_predictor,
                 recon_nodata,
                 recon_nodata_f64,
+                recon_nodata_i64,
+                recon_nodata_u64,
             },
         )?;
 
@@ -2434,6 +2502,36 @@ fn apply_rgba_alpha_if_present(
                 max: if n == 0 { f32::NAN } else { mx as f32 },
             };
         }
+        BandData::I64 { data, nodata, .. } if nodata.is_some() => {
+            *nodata = None;
+            let mut mn = i64::MAX;
+            let mut mx = i64::MIN;
+            for &v in data.iter() {
+                mn = mn.min(v);
+                mx = mx.max(v);
+            }
+            bands[alpha_idx].stats = BlockStats {
+                all_nodata: data.is_empty(),
+                no_nodata: true,
+                min: if data.is_empty() { f32::NAN } else { (mn as f32).clamp(f32::MIN, f32::MAX) },
+                max: if data.is_empty() { f32::NAN } else { (mx as f32).clamp(f32::MIN, f32::MAX) },
+            };
+        }
+        BandData::U64 { data, nodata, .. } if nodata.is_some() => {
+            *nodata = None;
+            let mut mn = u64::MAX;
+            let mut mx = u64::MIN;
+            for &v in data.iter() {
+                mn = mn.min(v);
+                mx = mx.max(v);
+            }
+            bands[alpha_idx].stats = BlockStats {
+                all_nodata: data.is_empty(),
+                no_nodata: true,
+                min: if data.is_empty() { f32::NAN } else { (mn as f32).clamp(f32::MIN, f32::MAX) },
+                max: if data.is_empty() { f32::NAN } else { (mx as f32).clamp(f32::MIN, f32::MAX) },
+            };
+        }
         _ => {}
     }
 
@@ -2495,6 +2593,8 @@ struct ReconstructBandsParams {
     pred: Predictor,
     recon_nodata: Option<f32>,
     recon_nodata_f64: Option<f64>,
+    recon_nodata_i64: Option<i64>,
+    recon_nodata_u64: Option<u64>,
 }
 
 fn validate_predictor_for_sample_type(
@@ -2525,6 +2625,8 @@ fn reconstruct_bands(
         pred,
         recon_nodata,
         recon_nodata_f64,
+        recon_nodata_i64,
+        recon_nodata_u64,
     } = params;
     validate_predictor_for_sample_type(pred, ifd.sample_type)?;
     let tile = predictor::ReconstructTileSpec {
@@ -2620,12 +2722,22 @@ fn reconstruct_bands(
             bands_in_tile,
             recon_nodata,
         ),
-        (SampleType::Uint64, _, r) => {
-            predictor::reconstruct_int64(r.as_slice(), tile, false, horiz, recon_nodata_f64)
-        }
-        (SampleType::Int64, _, r) => {
-            predictor::reconstruct_int64(r.as_slice(), tile, true, horiz, recon_nodata_f64)
-        }
+        (SampleType::Uint64, _, r) => predictor::reconstruct_int64_exact(
+            r.as_slice(),
+            tile,
+            false,
+            horiz,
+            None,
+            recon_nodata_u64,
+        ),
+        (SampleType::Int64, _, r) => predictor::reconstruct_int64_exact(
+            r.as_slice(),
+            tile,
+            true,
+            horiz,
+            recon_nodata_i64,
+            None,
+        ),
         (SampleType::Float16, Predictor::None, r) => predictor::reconstruct_f16_uncompressed(
             r.as_slice(),
             ifd.tile_width,
@@ -2769,6 +2881,60 @@ fn mask_band_where(b: &mut DecodedBand, limit: usize, mut is_masked: impl FnMut(
                 all_nd = false;
                 if amp < mn { mn = amp; }
                 if amp > mx { mx = amp; }
+            }
+        }
+        b.stats = BlockStats {
+            all_nodata: all_nd,
+            no_nodata: no_nd,
+            min: if all_nd { f32::NAN } else { (mn as f32).clamp(f32::MIN, f32::MAX) },
+            max: if all_nd { f32::NAN } else { (mx as f32).clamp(f32::MIN, f32::MAX) },
+        };
+        return;
+    }
+    if let BandData::I64 { ref data, nodata, ref mut valid } = b.data {
+        let len = data.len();
+        let n = len.min(limit);
+        let mask_buf = valid.get_or_insert_with(|| vec![1u8; len].into_boxed_slice());
+        let mut all_nd = true;
+        let mut no_nd = true;
+        let mut mn = i64::MAX;
+        let mut mx = i64::MIN;
+        for i in 0..n {
+            let v = data[i];
+            if mask_buf[i] == 0 || nodata == Some(v) || is_masked(i, v as f64) {
+                mask_buf[i] = 0;
+                no_nd = false;
+            } else {
+                all_nd = false;
+                if v < mn { mn = v; }
+                if v > mx { mx = v; }
+            }
+        }
+        b.stats = BlockStats {
+            all_nodata: all_nd,
+            no_nodata: no_nd,
+            min: if all_nd { f32::NAN } else { (mn as f32).clamp(f32::MIN, f32::MAX) },
+            max: if all_nd { f32::NAN } else { (mx as f32).clamp(f32::MIN, f32::MAX) },
+        };
+        return;
+    }
+    if let BandData::U64 { ref data, nodata, ref mut valid } = b.data {
+        let len = data.len();
+        let n = len.min(limit);
+        let mask_buf = valid.get_or_insert_with(|| vec![1u8; len].into_boxed_slice());
+        let mut all_nd = true;
+        let mut no_nd = true;
+        let mut mn = u64::MAX;
+        let mut mx = u64::MIN;
+        for i in 0..n {
+            let v = data[i];
+            if mask_buf[i] == 0 || nodata == Some(v) || is_masked(i, v as f64) {
+                mask_buf[i] = 0;
+                no_nd = false;
+            } else {
+                all_nd = false;
+                if v < mn { mn = v; }
+                if v > mx { mx = v; }
             }
         }
         b.stats = BlockStats {

@@ -310,7 +310,7 @@ async fn open_one_asset<S: CogBlockStore + ZarrByteStore>(
     }
 }
 
-/// Options for [`open_stac_assets`].
+/// Options for `open_stac_assets`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OpenStacAssetsOpts<'a> {
     /// Per-slot Zarr variable/group/selection options.

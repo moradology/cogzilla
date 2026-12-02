@@ -1275,6 +1275,14 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                         *s.get_unchecked(p01 + 1) as f32,
                     )
                 },
+                cogzilla_codec::BandData::I64 { .. } | cogzilla_codec::BandData::U64 { .. } => unsafe {
+                    (
+                        blk.data.get_f32_unchecked(p00),
+                        blk.data.get_f32_unchecked(p00 + 1),
+                        blk.data.get_f32_unchecked(p01),
+                        blk.data.get_f32_unchecked(p01 + 1),
+                    )
+                },
                 cogzilla_codec::BandData::U16 { data, .. } => unsafe {
                     (
                         *data.get_unchecked(p00) as f32,

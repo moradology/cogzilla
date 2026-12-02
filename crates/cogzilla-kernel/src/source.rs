@@ -184,6 +184,12 @@ impl<'a> BandSource<'a> {
                     let actual = match &b.data {
                         cogzilla_codec::BandData::F32(s) => s.len(),
                         cogzilla_codec::BandData::F64(s) => s.len(),
+                        cogzilla_codec::BandData::I64 { data, valid, .. } => {
+                            valid.as_ref().map_or(data.len(), |v| data.len().min(v.len()))
+                        }
+                        cogzilla_codec::BandData::U64 { data, valid, .. } => {
+                            valid.as_ref().map_or(data.len(), |v| data.len().min(v.len()))
+                        }
                         cogzilla_codec::BandData::U16 { data, .. } => data.len(),
                         cogzilla_codec::BandData::U8 { data, .. } => data.len(),
                         cogzilla_codec::BandData::RgbU8Channel { rgb, channel, .. } => {
@@ -645,6 +651,86 @@ impl<'a> BandSource<'a> {
         v
     }
 
+    /// Exact `i64` bounds-checked pixel read for `BandData::I64` (`None` if out of bounds,
+    /// masked, nodata, or not `BandData::I64`).
+    #[inline]
+    pub fn sample_i64_checked(&self, col: i32, row: i32) -> Option<i64> {
+        if col < 0 || row < 0 || col >= self.ifd_w || row >= self.ifd_h {
+            return None;
+        }
+        let col = col as u32;
+        let row = row as u32;
+        let (tx, lx) = match self.shift_x {
+            Some(s) => (col >> s, col & self.mask_x),
+            None => (col / self.tile_w, col % self.tile_w),
+        };
+        let (ty, ly) = match self.shift_y {
+            Some(s) => (row >> s, row & self.mask_y),
+            None => (row / self.tile_h, row % self.tile_h),
+        };
+        let gx = tx.wrapping_sub(self.tx0);
+        let gy = ty.wrapping_sub(self.ty0);
+        if gx >= self.grid_w || gy >= self.grid_h {
+            return None;
+        }
+        let bidx = (gy * self.grid_w + gx) as usize;
+        // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` and
+        // `pidx < blk.data.len()` whenever `ly < blk.height && lx < blk.width`.
+        let v = match unsafe { *self.blocks.get_unchecked(bidx) } {
+            Some(blk) if ly < blk.height && lx < blk.width => {
+                let pidx = (ly as usize) * (self.tile_w as usize) + (lx as usize);
+                unsafe { blk.data.get_i64_unchecked(pidx) }
+            }
+            _ => None,
+        }?;
+        if let Some(nd) = self.nodata_override
+            && cogzilla_raster::exact_i64_from_f64(f64::from(nd)) == Some(v)
+        {
+            return None;
+        }
+        Some(v)
+    }
+
+    /// Exact `u64` bounds-checked pixel read for `BandData::U64` (`None` if out of bounds,
+    /// masked, nodata, or not `BandData::U64`).
+    #[inline]
+    pub fn sample_u64_checked(&self, col: i32, row: i32) -> Option<u64> {
+        if col < 0 || row < 0 || col >= self.ifd_w || row >= self.ifd_h {
+            return None;
+        }
+        let col = col as u32;
+        let row = row as u32;
+        let (tx, lx) = match self.shift_x {
+            Some(s) => (col >> s, col & self.mask_x),
+            None => (col / self.tile_w, col % self.tile_w),
+        };
+        let (ty, ly) = match self.shift_y {
+            Some(s) => (row >> s, row & self.mask_y),
+            None => (row / self.tile_h, row % self.tile_h),
+        };
+        let gx = tx.wrapping_sub(self.tx0);
+        let gy = ty.wrapping_sub(self.ty0);
+        if gx >= self.grid_w || gy >= self.grid_h {
+            return None;
+        }
+        let bidx = (gy * self.grid_w + gx) as usize;
+        // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` and
+        // `pidx < blk.data.len()` whenever `ly < blk.height && lx < blk.width`.
+        let v = match unsafe { *self.blocks.get_unchecked(bidx) } {
+            Some(blk) if ly < blk.height && lx < blk.width => {
+                let pidx = (ly as usize) * (self.tile_w as usize) + (lx as usize);
+                unsafe { blk.data.get_u64_unchecked(pidx) }
+            }
+            _ => None,
+        }?;
+        if let Some(nd) = self.nodata_override
+            && cogzilla_raster::exact_u64_from_f64(f64::from(nd)) == Some(v)
+        {
+            return None;
+        }
+        Some(v)
+    }
+
     /// Fast 2×2 bilinear quad fetch when all 4 taps `(ux0..=ux0+1, uy0..=uy0+1)` are in-bounds.
     /// For the 99.6% interior case where all 4 taps lie in the same internal COG block, performs
     /// only 1 block lookup and 1 `BandData` dispatch instead of 4!
@@ -703,6 +789,15 @@ impl<'a> BandSource<'a> {
                                     *s.get_unchecked(p00 + 1) as f32,
                                     *s.get_unchecked(p01) as f32,
                                     *s.get_unchecked(p01 + 1) as f32,
+                                )
+                            },
+                            cogzilla_codec::BandData::I64 { .. }
+                            | cogzilla_codec::BandData::U64 { .. } => unsafe {
+                                (
+                                    blk.data.get_f32_unchecked(p00),
+                                    blk.data.get_f32_unchecked(p00 + 1),
+                                    blk.data.get_f32_unchecked(p01),
+                                    blk.data.get_f32_unchecked(p01 + 1),
                                 )
                             },
                             // SAFETY: `p00..=p01 + 1 < required <= data.len()` by `BandSource::try_new`.
@@ -1285,6 +1380,12 @@ pub fn copy_band_data_rect_to_f32(
     let src_ok = match data {
         BandData::F32(slab) => src_end <= slab.len(),
         BandData::F64(sdata) => src_end <= sdata.len(),
+        BandData::I64 { data: sdata, valid, .. } => {
+            src_end <= valid.as_ref().map_or(sdata.len(), |v| sdata.len().min(v.len()))
+        }
+        BandData::U64 { data: sdata, valid, .. } => {
+            src_end <= valid.as_ref().map_or(sdata.len(), |v| sdata.len().min(v.len()))
+        }
         BandData::U16 { data: sdata, .. } => src_end <= sdata.len(),
         BandData::U8 { data: sdata, .. } => src_end <= sdata.len(),
         BandData::RgbU8Channel { rgb, channel, .. } => {
@@ -1345,6 +1446,36 @@ pub fn copy_band_data_rect_to_f32(
                         continue;
                     }
                     if let Some(nd) = nd_ovr
+                        && v64 == nd
+                    {
+                        *d = f32::NAN;
+                        continue;
+                    }
+                    let v = v64 as f32;
+                    if reject_non_finite && !v.is_finite() {
+                        *d = f32::NAN;
+                        continue;
+                    }
+                    *d = match scale_offset {
+                        Some((sc, off)) if !v.is_nan() => v * sc + off,
+                        _ => v,
+                    };
+                }
+            }
+        }
+        BandData::I64 { .. } | BandData::U64 { .. } => {
+            let nd_ovr_f64 = nd_ovr.map(f64::from);
+            for dy in 0..copy_h {
+                let s0 = (ly0 + dy) * src_stride + lx0;
+                let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
+                let drow = &mut dst[d0..d0 + copy_w];
+                for (dx, d) in drow.iter_mut().enumerate() {
+                    let v64 = data.get_f64(s0 + dx);
+                    if reject_non_finite && !v64.is_finite() {
+                        *d = f32::NAN;
+                        continue;
+                    }
+                    if let Some(nd) = nd_ovr_f64
                         && v64 == nd
                     {
                         *d = f32::NAN;
@@ -1559,6 +1690,12 @@ pub fn copy_band_data_rect_to_f64(
     let src_ok = match data {
         BandData::F32(slab) => src_end <= slab.len(),
         BandData::F64(sdata) => src_end <= sdata.len(),
+        BandData::I64 { data: sdata, valid, .. } => {
+            src_end <= valid.as_ref().map_or(sdata.len(), |v| sdata.len().min(v.len()))
+        }
+        BandData::U64 { data: sdata, valid, .. } => {
+            src_end <= valid.as_ref().map_or(sdata.len(), |v| sdata.len().min(v.len()))
+        }
         BandData::U16 { data: sdata, .. } => src_end <= sdata.len(),
         BandData::U8 { data: sdata, .. } => src_end <= sdata.len(),
         BandData::RgbU8Channel { rgb, channel, .. } => {
@@ -1603,6 +1740,30 @@ pub fn copy_band_data_rect_to_f64(
                             _ => v,
                         };
                     }
+                }
+            }
+        }
+        BandData::I64 { .. } | BandData::U64 { .. } => {
+            for dy in 0..copy_h {
+                let s0 = (ly0 + dy) * src_stride + lx0;
+                let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
+                let drow = &mut dst[d0..d0 + copy_w];
+                for (dx, d) in drow.iter_mut().enumerate() {
+                    let v = data.get_f64(s0 + dx);
+                    if reject_non_finite && !v.is_finite() {
+                        *d = f64::NAN;
+                        continue;
+                    }
+                    if let Some(nd) = nd_ovr
+                        && v == nd
+                    {
+                        *d = f64::NAN;
+                        continue;
+                    }
+                    *d = match scale_offset {
+                        Some((sc, off)) if !v.is_nan() => v * sc + off,
+                        _ => v,
+                    };
                 }
             }
         }

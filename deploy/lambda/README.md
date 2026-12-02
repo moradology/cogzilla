@@ -94,7 +94,7 @@ When `enable_cloudfront = true`, the distribution attaches:
 
 ## Production Tips
 
-- **Put CloudFront in front of the Function URL:** `cogzilla` emits strong `ETag`, `Cache-Control`, and honors `If-None-Match` (`304 Not Modified`), so CloudFront absorbs repeat map pans for pennies.
+- **Put CloudFront in front of the Function URL:** `cogzilla` emits weak `ETag` (`W/"..."`) and `Cache-Control` headers and honors conditional `GET` with `If-None-Match` (`304 Not Modified`), so CloudFront absorbs repeat map pans for pennies (note: weak ETags do not support `If-Match`, `If-Range`, or byte-range resumption through a CDN).
 - **Deploy in the same AWS region as your S3 bucket:** keeps uncached S3 range GETs at ~2–5 ms instead of cross-region latency, and avoids cross-region data transfer fees.
 - **Memory sizing:** Lambda allocates CPU linearly with RAM (`1,769 MiB` = 1 full vCPU, `3,008 MiB` = ~2 vCPUs). `1,769 MiB` with `COGZILLA_CACHE_MB=256` is the sweet spot for cost and tile latency.
 - **Building locally for Lambda:** `RUSTFLAGS="-C target-cpu=neoverse-n1" cargo lambda build --release --arm64 --output-format zip -p cogzilla-lambda` (via [`cargo-lambda`](https://www.cargo-lambda.info/)). Prebuilt release zips already compile with `neoverse-n1` (Graviton2+ baseline: ARMv8.1 LSE atomics, CRC32, DotProd, AES) on `arm64` and `x86-64-v3` (AVX2/FMA) on `x86_64`.
