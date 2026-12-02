@@ -286,6 +286,14 @@ async fn nodata_f64_replace_semantics_across_all_http_routes() {
 
     for (label, is_mosaic, make_uri) in &routes {
         for (nd_param, expected) in cases {
+            // A COG override replaces the file's nodata (as rio-tiler does). A Zarr override is
+            // masked in addition to the CF `_FillValue` (as TiTiler's xarray path does), so the
+            // `_FillValue` pixel stays masked whatever `nodata=` says (#1250).
+            let mut expected = *expected;
+            if *label == "/zarr/point" {
+                expected[1] = None;
+            }
+            let expected = &expected;
             let mut actual = [None; 3];
             for (i, &(lon, lat)) in coords.iter().enumerate() {
                 let uri = make_uri(lon, lat, nd_param);

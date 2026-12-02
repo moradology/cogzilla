@@ -951,11 +951,9 @@ impl<'a> ChunkWindowRequest<'a> {
         }
         let effective_override = nodata_override.or(self.nodata_override);
         let prefix = self.array_prefix.trim_matches('/');
-        let exact_nodata = if effective_override.is_some() {
-            None
-        } else {
-            resolve_exact_int64_nodata(store, prefix, self.meta).await
-        };
+        // The override is masked in addition to the declared sentinels (see
+        // `nodata_values_with_override`).
+        let exact_nodata = resolve_exact_int64_nodata(store, prefix, self.meta).await;
         let blocks = read_chunk_coords_with_slices_and_caps_map(
             store,
             &ChunkCoordsReadRequest {
@@ -1297,6 +1295,15 @@ async fn read_chunk_coords_for_band_with_caps(
     read_chunk_coords_with_slices_and_caps(store, req, &dims, &pinned).await
 }
 
+/// The array's declared nodata sentinels plus a request override, if any (masked together).
+fn nodata_values_with_override(meta: &ArrayMeta, nodata_override: Option<f64>) -> Vec<f64> {
+    let mut values = meta.nodata_values();
+    if let Some(nd) = nodata_override {
+        crate::push_unique_f64(&mut values, nd);
+    }
+    values
+}
+
 async fn read_chunk_coords_with_slices_and_caps(
     store: &dyn ZarrStore,
     req: &ChunkCoordsReadRequest<'_>,
@@ -1304,20 +1311,33 @@ async fn read_chunk_coords_with_slices_and_caps(
     pinned: &[(usize, u64)],
 ) -> Result<Vec<Option<DecodedBand>>, ZarrError> {
     let dtype = req.meta.numeric_dtype()?;
-    // Consistent nodata override policy at the decode boundary (#1250):
-    // when a request supplies `nodata_override`, it replaces the array's declared CF metadata
-    // nodata sentinel(s) (`_FillValue`, `missing_value`, and v2 storage `fill_value`) for written
-    // samples, matching COG and Zarr time-series behavior. Absent/unwritten chunks remain `None`.
-    let nodata_values: Vec<f64> = match req.nodata_override {
-        Some(nd) => vec![nd],
-        None => req.meta.nodata_values(),
-    };
+    // One nodata override policy at the decode boundary for every route (#1250): a request's
+    // `nodata_override` is masked in addition to the array's declared sentinels (`_FillValue`,
+    // `missing_value`, v2 storage `fill_value`), as TiTiler does for Zarr (xarray decodes the CF
+    // sentinels, then rio-tiler adds the override). Replacing them would hand back a CF fill
+    // value as data. Absent/unwritten chunks remain `None`.
+    let nodata_values = nodata_values_with_override(req.meta, req.nodata_override);
     let prefix = req.array_prefix.trim_matches('/');
-    let exact_int64_nodata = if req.nodata_override.is_some() {
-        None
-    } else {
-        resolve_exact_int64_nodata(store, prefix, req.meta).await
-    };
+    let mut exact_int64_nodata = resolve_exact_int64_nodata(store, prefix, req.meta).await;
+    if let Some(nd) = req.nodata_override {
+        match dtype {
+            SampleType::Int64 => {
+                if let Some(v) = exact_i64_from_f64(nd) {
+                    exact_int64_nodata
+                        .get_or_insert_with(|| ExactInt64NodataList::I64(Vec::new()))
+                        .push(ExactInt64Nodata::I64(v));
+                }
+            }
+            SampleType::Uint64 => {
+                if let Some(v) = exact_u64_from_f64(nd) {
+                    exact_int64_nodata
+                        .get_or_insert_with(|| ExactInt64NodataList::U64(Vec::new()))
+                        .push(ExactInt64Nodata::U64(v));
+                }
+            }
+            _ => {}
+        }
+    }
     let tile_w = req.grid.tile_w;
     let tile_h = req.grid.tile_h;
     read_chunk_coords_with_slices_and_caps_map(
@@ -1922,10 +1942,7 @@ impl TemporalChunkPlan {
             base_elem = base_elem.saturating_add(coord * strides_elems[ax]);
         }
 
-        let nodata_values: Vec<f64> = match nodata_override {
-            Some(nd) => vec![nd],
-            None => meta.nodata_values(),
-        };
+        let nodata_values = nodata_values_with_override(meta, nodata_override);
         let nodata = nodata_values.first().copied();
         let nd_f16_values: Vec<f32> = if dtype == SampleType::Float16 {
             nodata_values
@@ -2727,16 +2744,11 @@ fn bytes_to_exact_int64_block(
             for &c in bytes[..total * 8].as_chunks::<8>().0 {
                 vals.push(i64::from_ne_bytes(c));
             }
-            let (nodata, nodata_override) = match nodata_override {
-                Some(nd) => (Vec::new(), exact_i64_from_f64(nd)),
-                None => (
-                    match exact_nodata {
-                        Some(ExactInt64NodataList::I64(list)) => list.clone(),
-                        _ => Vec::new(),
-                    },
-                    None,
-                ),
+            let nodata = match exact_nodata {
+                Some(ExactInt64NodataList::I64(list)) => list.clone(),
+                _ => Vec::new(),
             };
+            let nodata_override = nodata_override.and_then(exact_i64_from_f64);
             ExactInt64BlockData::I64 {
                 data: vals.into_boxed_slice(),
                 nodata,
@@ -2748,16 +2760,11 @@ fn bytes_to_exact_int64_block(
             for &c in bytes[..total * 8].as_chunks::<8>().0 {
                 vals.push(u64::from_ne_bytes(c));
             }
-            let (nodata, nodata_override) = match nodata_override {
-                Some(nd) => (Vec::new(), exact_u64_from_f64(nd)),
-                None => (
-                    match exact_nodata {
-                        Some(ExactInt64NodataList::U64(list)) => list.clone(),
-                        _ => Vec::new(),
-                    },
-                    None,
-                ),
+            let nodata = match exact_nodata {
+                Some(ExactInt64NodataList::U64(list)) => list.clone(),
+                _ => Vec::new(),
             };
+            let nodata_override = nodata_override.and_then(exact_u64_from_f64);
             ExactInt64BlockData::U64 {
                 data: vals.into_boxed_slice(),
                 nodata,
@@ -5192,7 +5199,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nodata_override_replaces_metadata_sentinel_at_decode_boundary_across_paths() {
+    async fn nodata_override_adds_to_metadata_sentinels_at_decode_boundary_across_paths() {
         // Issue #1250: Zarr v3 int16 (time=2, y=2, x=4) with chunk_shape [1, 2, 3] so
         // chunk (t, 0, 0) has written [-9999, -7, 10] in row 0 and chunk (t, 0, 1) is unwritten.
         let meta = ArrayMeta::from_v3_value(&serde_json::json!({
@@ -5232,20 +5239,20 @@ mod tests {
         assert_eq!(wb_default.sample_f64_checked(2, 0), 10.0);
         assert!(wb_default.sample_f64_checked(3, 0).is_nan());
 
-        // 2) ChunkWindowRequest with nodata_override = Some(-7.0):
-        //    old sentinel -9999 becomes valid, -7 is masked, unwritten chunk stays masked.
+        // 2) ChunkWindowRequest with nodata_override = Some(-7.0): -7 is masked in addition to
+        //    the CF sentinel -9999 (TiTiler's Zarr behaviour); the unwritten chunk stays masked.
         let wb_override = ChunkWindowRequest::new("v", &meta, 0, 0, 4, 2)
             .with_band(Some(0))
             .with_nodata_override(Some(-7.0))
             .read_chunk_window(&store)
             .await
             .unwrap();
-        assert_eq!(wb_override.sample_f64_checked(0, 0), -9999.0);
+        assert!(wb_override.sample_f64_checked(0, 0).is_nan());
         assert!(wb_override.sample_f64_checked(1, 0).is_nan());
         assert_eq!(wb_override.sample_f64_checked(2, 0), 10.0);
         assert!(wb_override.sample_f64_checked(3, 0).is_nan());
 
-        // 3) SparseChunksRequest with nodata_override = Some(-7.0): exact same replacement policy.
+        // 3) SparseChunksRequest with nodata_override = Some(-7.0): the same additive policy.
         let sparse = SparseChunksRequest::new("v", &meta, &[(0, 0), (1, 0)])
             .with_band(Some(0))
             .with_nodata_override(Some(-7.0))
@@ -5253,7 +5260,7 @@ mod tests {
             .await
             .unwrap();
         let blk0 = sparse.chunks.get(&(0, 0)).unwrap().as_ref().unwrap();
-        assert_eq!(blk0.data.get_f64(0), -9999.0);
+        assert!(blk0.data.get_f64(0).is_nan());
         assert!(blk0.data.get_f64(1).is_nan());
         assert_eq!(blk0.data.get_f64(2), 10.0);
         assert!(sparse.chunks.get(&(1, 0)).unwrap().is_none());
@@ -5281,17 +5288,82 @@ mod tests {
             .read_chunk_window_exact_int64(&store, Some(-7.0))
             .await
             .unwrap();
-        assert_eq!(exact_override.sample_i64_checked(0, 0), Some(-9999));
+        assert_eq!(exact_override.sample_i64_checked(0, 0), None);
         assert_eq!(exact_override.sample_i64_checked(1, 0), None);
-        assert_eq!(exact_override.sample_i64_checked(2, 0), Some(-32768));
+        assert_eq!(exact_override.sample_i64_checked(2, 0), None);
 
         let exact_frac = ChunkWindowRequest::new("i64v", &meta_i64, 0, 0, 3, 1)
             .read_chunk_window_exact_int64(&store, Some(0.5))
             .await
             .unwrap();
-        assert_eq!(exact_frac.sample_i64_checked(0, 0), Some(-9999));
+        // A non-integer override cannot match an int64 sample; the CF sentinels stay masked.
+        assert_eq!(exact_frac.sample_i64_checked(0, 0), None);
         assert_eq!(exact_frac.sample_i64_checked(1, 0), Some(-7));
-        assert_eq!(exact_frac.sample_i64_checked(2, 0), Some(-32768));
+        assert_eq!(exact_frac.sample_i64_checked(2, 0), None);
+
+        // 5) Ordinary window & sparse reads on Int64 and Uint64 with CF sentinels + nodata_override:
+        let i64_bytes2: Vec<u8> = [-9999i64, -7, 10]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        store.insert("i64w/c/0/0", i64_bytes2);
+        let i64_win = ChunkWindowRequest::new("i64w", &meta_i64, 0, 0, 3, 1)
+            .with_nodata_override(Some(-7.0))
+            .read_chunk_window(&store)
+            .await
+            .unwrap();
+        let i64_blk = i64_win.blocks[0].as_ref().unwrap();
+        assert!(i64_blk.data.get_f64(0).is_nan(), "CF _FillValue -9999 must be masked");
+        assert!(i64_blk.data.get_f64(1).is_nan(), "override -7 must be masked on ordinary Int64 window");
+        assert_eq!(i64_blk.data.get_f64(2), 10.0);
+
+        let i64_sparse = SparseChunksRequest::new("i64w", &meta_i64, &[(0, 0)])
+            .with_nodata_override(Some(-7.0))
+            .read_sparse_chunks(&store)
+            .await
+            .unwrap();
+        let i64_sblk = i64_sparse.chunks.get(&(0, 0)).unwrap().as_ref().unwrap();
+        assert!(i64_sblk.data.get_f64(0).is_nan());
+        assert!(i64_sblk.data.get_f64(1).is_nan());
+        assert_eq!(i64_sblk.data.get_f64(2), 10.0);
+
+        let meta_u64 = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [1, 3],
+            "data_type": "uint64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 3]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": 9999,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y", "x"],
+            "attributes": {"_FillValue": 9999},
+        }))
+        .unwrap();
+        let u64_bytes: Vec<u8> = [9999u64, 7, 10]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        store.insert("u64w/c/0/0", u64_bytes);
+        let u64_win = ChunkWindowRequest::new("u64w", &meta_u64, 0, 0, 3, 1)
+            .with_nodata_override(Some(7.0))
+            .read_chunk_window(&store)
+            .await
+            .unwrap();
+        let u64_blk = u64_win.blocks[0].as_ref().unwrap();
+        assert!(u64_blk.data.get_f64(0).is_nan(), "CF _FillValue 9999 must be masked");
+        assert!(u64_blk.data.get_f64(1).is_nan(), "override 7 must be masked on ordinary Uint64 window");
+        assert_eq!(u64_blk.data.get_f64(2), 10.0);
+
+        let u64_sparse = SparseChunksRequest::new("u64w", &meta_u64, &[(0, 0)])
+            .with_nodata_override(Some(7.0))
+            .read_sparse_chunks(&store)
+            .await
+            .unwrap();
+        let u64_sblk = u64_sparse.chunks.get(&(0, 0)).unwrap().as_ref().unwrap();
+        assert!(u64_sblk.data.get_f64(0).is_nan());
+        assert!(u64_sblk.data.get_f64(1).is_nan());
+        assert_eq!(u64_sblk.data.get_f64(2), 10.0);
     }
 
     #[tokio::test]
