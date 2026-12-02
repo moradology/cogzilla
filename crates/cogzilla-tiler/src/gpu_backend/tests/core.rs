@@ -232,9 +232,16 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
                 max_err = max_err.max((cpu_v - gpu_v).abs());
             }
         }
+        // Mesa Lavapipe's SPIR-V GLSL.std.450 Asin/Acos polynomial approximation has
+        // max error ~2.2e-4 near |x| = 0.8; keep 1e-4 for all other scalar opcodes.
+        let tol = if expr.starts_with("arcsin") || expr.starts_with("arccos") {
+            5e-4
+        } else {
+            1e-4
+        };
         assert!(
-            max_err < 1e-4,
-            "{expr}: CPU vs GPU max_err={max_err} exceeded 1e-4"
+            max_err < tol,
+            "{expr}: CPU vs GPU max_err={max_err} exceeded {tol}"
         );
     }
 }
