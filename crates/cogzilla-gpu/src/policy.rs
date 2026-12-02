@@ -487,4 +487,178 @@ mod tests {
         assert_eq!(PolicyOverride::Always.as_str(), "always");
         assert_eq!(PolicyOverride::Never.as_str(), "never");
     }
+
+    #[test]
+    fn policy_override_always_and_never_bypass_cost_model_and_backpressure() {
+        let profile = GpuProfile::synthetic(1500.0, 12.0, 8.0, true);
+        let tiny_busy_req = DispatchRequest {
+            op: GpuOp::ResampleBilinear,
+            dst_pixels: 1,
+            upload_bytes: 0,
+            readback_bytes: 4,
+            batch_size: 1,
+            in_flight: 100,
+        };
+        let huge_dem_req = DispatchRequest {
+            op: GpuOp::DemHornLanczos3,
+            dst_pixels: 2048 * 2048,
+            upload_bytes: 0,
+            readback_bytes: 2048 * 2048,
+            batch_size: 1,
+            in_flight: 0,
+        };
+
+        let mut always = DispatchPolicy::new(profile);
+        always.override_mode = PolicyOverride::Always;
+        let d_always = always.decide(&tiny_busy_req);
+        assert!(d_always.use_gpu);
+        assert_eq!(d_always.reason, DispatchReason::PolicyForcedGpu);
+
+        let mut never = DispatchPolicy::new(profile);
+        never.override_mode = PolicyOverride::Never;
+        let d_never = never.decide(&huge_dem_req);
+        assert!(!d_never.use_gpu);
+        assert_eq!(d_never.reason, DispatchReason::PolicyForcedCpu);
+    }
+
+    #[test]
+    fn policy_decide_handles_zero_pixels_and_zero_batch_size() {
+        let mut policy = DispatchPolicy::new(GpuProfile::synthetic(1000.0, 10.0, 10.0, false));
+        policy.override_mode = PolicyOverride::Auto;
+
+        let decision = policy.decide(&DispatchRequest {
+            op: GpuOp::ResampleCubic,
+            dst_pixels: 0,
+            upload_bytes: 0,
+            readback_bytes: 0,
+            batch_size: 0,
+            in_flight: 0,
+        });
+        assert!(!decision.use_gpu);
+        assert_eq!(decision.reason, DispatchReason::CpuFasterOrBelowMargin);
+        assert_eq!(decision.est_cpu_us, 0.0);
+        assert!(decision.est_gpu_us.is_finite());
+        assert!((decision.est_gpu_us - 1000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn policy_batch_amortizes_dispatch_floor_and_flips_decision() {
+        let mut policy = DispatchPolicy::new(GpuProfile::synthetic(1600.0, 12.0, 8.0, true));
+        policy.override_mode = PolicyOverride::Auto;
+
+        let single = policy.decide(&DispatchRequest {
+            op: GpuOp::FusedColormapLanczos3,
+            dst_pixels: 512 * 512,
+            upload_bytes: 0,
+            readback_bytes: 512 * 512,
+            batch_size: 1,
+            in_flight: 0,
+        });
+        assert!(!single.use_gpu);
+        assert_eq!(single.reason, DispatchReason::CpuFasterOrBelowMargin);
+
+        let batched = policy.decide(&DispatchRequest {
+            op: GpuOp::FusedColormapLanczos3,
+            dst_pixels: 512 * 512,
+            upload_bytes: 0,
+            readback_bytes: 512 * 512,
+            batch_size: 16,
+            in_flight: 0,
+        });
+        assert!(batched.use_gpu);
+        assert_eq!(batched.reason, DispatchReason::GpuFasterByMargin);
+        assert!(batched.est_gpu_us < single.est_gpu_us);
+    }
+
+    #[test]
+    fn policy_backpressure_and_safety_margin_boundaries() {
+        let mut policy = DispatchPolicy::new(GpuProfile::synthetic(100.0, 10.0, 10.0, true));
+        policy.override_mode = PolicyOverride::Auto;
+        policy.max_in_flight = 3;
+
+        let base_req = DispatchRequest {
+            op: GpuOp::DemHornLanczos3,
+            dst_pixels: 256 * 256,
+            upload_bytes: 0,
+            readback_bytes: 256 * 256,
+            batch_size: 1,
+            in_flight: 2,
+        };
+        let below_cap = policy.decide(&base_req);
+        assert!(below_cap.use_gpu);
+        assert_eq!(below_cap.reason, DispatchReason::GpuFasterByMargin);
+
+        let at_cap = policy.decide(&DispatchRequest {
+            in_flight: 3,
+            ..base_req
+        });
+        assert!(!at_cap.use_gpu);
+        assert_eq!(at_cap.reason, DispatchReason::QueueBackpressure);
+
+        // Exact safety_margin boundary uses strict `<`, so equality stays on CPU.
+        policy.safety_margin = below_cap.est_cpu_us / below_cap.est_gpu_us;
+        let at_margin = policy.decide(&base_req);
+        assert!(!at_margin.use_gpu);
+        assert_eq!(at_margin.reason, DispatchReason::CpuFasterOrBelowMargin);
+
+        policy.safety_margin *= 0.99;
+        let under_margin = policy.decide(&base_req);
+        assert!(under_margin.use_gpu);
+        assert_eq!(under_margin.reason, DispatchReason::GpuFasterByMargin);
+    }
+
+    #[test]
+    fn policy_covers_all_gpu_ops_and_transfer_costs() {
+        let mut policy = DispatchPolicy::new(GpuProfile::synthetic(500.0, 10.0, 5.0, false));
+        policy.override_mode = PolicyOverride::Auto;
+
+        let all_ops = [
+            GpuOp::ResampleBilinear,
+            GpuOp::ResampleCubic,
+            GpuOp::ResampleLanczos3,
+            GpuOp::FusedColormapBilinear,
+            GpuOp::FusedColormapCubic,
+            GpuOp::FusedColormapLanczos3,
+            GpuOp::DemHornCubic,
+            GpuOp::DemHornLanczos3,
+            GpuOp::DemTerrainRgbCubic,
+            GpuOp::TpiWindowed,
+            GpuOp::SpeckleWindowed,
+            GpuOp::Pansharpen,
+            GpuOp::TemporalWelford,
+        ];
+
+        for op in all_ops {
+            let warm = policy.decide(&DispatchRequest {
+                op,
+                dst_pixels: 512 * 512,
+                upload_bytes: 0,
+                readback_bytes: 0,
+                batch_size: 1,
+                in_flight: 0,
+            });
+            let with_transfer = policy.decide(&DispatchRequest {
+                op,
+                dst_pixels: 512 * 512,
+                upload_bytes: 1_000_000,
+                readback_bytes: 500_000,
+                batch_size: 1,
+                in_flight: 0,
+            });
+            assert!(warm.est_cpu_us.is_finite() && warm.est_cpu_us > 0.0);
+            assert!(warm.est_gpu_us.is_finite() && warm.est_gpu_us > 0.0);
+            // 1 MB / 10 GB/s = 100 us upload; 0.5 MB / 5 GB/s = 100 us readback -> +200 us.
+            assert!(
+                ((with_transfer.est_gpu_us - warm.est_gpu_us) - 200.0).abs() < 1e-6,
+                "unexpected transfer delta for {op:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duration_us_converts_subsecond_and_multi_second_durations() {
+        assert_eq!(duration_us(Duration::ZERO), 0.0);
+        assert!((duration_us(Duration::from_micros(250)) - 250.0).abs() < 1e-9);
+        assert!((duration_us(Duration::from_millis(1500)) - 1_500_000.0).abs() < 1e-6);
+    }
 }

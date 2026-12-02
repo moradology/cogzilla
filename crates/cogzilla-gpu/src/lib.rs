@@ -114,3 +114,107 @@ pub use cogzilla_raster::{
 };
 pub use temporal::{GpuTemporalGrid, GpuTemporalReducer, TemporalSlotBatch};
 pub use weighted_stats::{GpuWeightedBandStats, GpuWeightedStatsReducer, WeightedStatsRequest};
+
+/// High-level cause classification for [`GpuError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Malformed or invalid caller input (e.g. zero, mismatched, or overflowing dimensions).
+    InvalidInput,
+    /// Requested GPU adapter or resource was not found.
+    NotFound,
+    /// Coordinate or index falls outside the valid range.
+    OutOfBounds,
+    /// Access refused by policy or authorization.
+    Forbidden,
+    /// GPU mode, shader operation, or algorithm is not supported.
+    Unsupported,
+    /// Request or allocation exceeded a configured limit.
+    LimitExceeded,
+    /// Remote origin or upstream service failed.
+    Upstream,
+    /// Request or operation timed out.
+    Timeout,
+    /// Input data is structurally corrupt or truncated.
+    Corrupt,
+    /// Underlying I/O failure.
+    Io,
+    /// Unexpected internal GPU device, driver, or readback failure.
+    Internal,
+}
+
+impl GpuError {
+    /// Classify this error into a high-level [`ErrorKind`] cause.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::NoAdapter { .. } => ErrorKind::NotFound,
+            Self::InvalidDimensions(_) => ErrorKind::InvalidInput,
+            Self::Unsupported(_) => ErrorKind::Unsupported,
+            Self::RequestDevice(_)
+            | Self::BufferMap(_)
+            | Self::DeviceLost(_)
+            | Self::DeviceError(_) => ErrorKind::Internal,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn gpu_error_kind_classifies_every_variant() {
+        assert_eq!(
+            GpuError::NoAdapter {
+                requested_index: None,
+            }
+            .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            GpuError::NoAdapter {
+                requested_index: Some(2),
+            }
+            .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            GpuError::InvalidDimensions("zero dst dims".into()).kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            GpuError::Unsupported("unsupported DEM algorithm".into()).kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            GpuError::BufferMap("channel dropped".into()).kind(),
+            ErrorKind::Internal
+        );
+        assert_eq!(
+            GpuError::DeviceLost("device destroyed".into()).kind(),
+            ErrorKind::Internal
+        );
+        assert_eq!(
+            GpuError::DeviceError("validation error".into()).kind(),
+            ErrorKind::Internal
+        );
+
+        // Verify all 11 uniform workspace ErrorKind variants exist and are distinct.
+        let all_kinds = HashSet::from([
+            ErrorKind::InvalidInput,
+            ErrorKind::NotFound,
+            ErrorKind::OutOfBounds,
+            ErrorKind::Forbidden,
+            ErrorKind::Unsupported,
+            ErrorKind::LimitExceeded,
+            ErrorKind::Upstream,
+            ErrorKind::Timeout,
+            ErrorKind::Corrupt,
+            ErrorKind::Io,
+            ErrorKind::Internal,
+        ]);
+        assert_eq!(all_kinds.len(), 11);
+    }
+}
