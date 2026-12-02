@@ -108,7 +108,8 @@ pub use self::polygon::{
 };
 pub use self::reducers::{
     StreamingZonalAcc, WeightedStatsParams, compute_exact_grid_polygon_stats,
-    compute_exact_grid_polygon_stats_in_crs, compute_weighted_band_stats,
+    compute_exact_grid_polygon_stats_f64, compute_exact_grid_polygon_stats_in_crs,
+    compute_exact_grid_polygon_stats_in_crs_f64, compute_weighted_band_stats,
     compute_weighted_band_stats_with_geom, compute_weighted_band_stats_with_params,
     compute_weighted_f64_band_stats_with_geom, compute_weighted_f64_band_stats_with_params,
     sort_f32_radix, weighted_valid_percent_and_masked,
