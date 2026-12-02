@@ -462,7 +462,115 @@ fn checked_dir_range(offset: u64, len: u64, label: &str) -> Result<ByteRange, Pm
     })
 }
 
+enum ResolvedStep {
+    Missing,
+    Tile(TileDescriptor),
+    NextLeaf(ByteRange),
+}
+
 impl PmTilesHeader {
+    fn decode_directory_step(
+        &self,
+        dir_range: ByteRange,
+        expected_len: usize,
+        raw: &[u8],
+        tile_id: u64,
+        depth: usize,
+    ) -> Result<ResolvedStep, PmTilesError> {
+        if raw.len() < expected_len {
+            return Err(PmTilesError::InvalidDirectory(format!(
+                "PMTiles directory read for {dir_range} truncated: expected {expected_len} bytes, got {}",
+                raw.len()
+            )));
+        }
+        let entries = parse_directory(&raw[..expected_len], self.internal_compression)?;
+        match lookup_tile_step(self, &entries, tile_id)? {
+            TileLookupStep::Missing => Ok(ResolvedStep::Missing),
+            TileLookupStep::Tile { start, end } => {
+                let range = ByteRange::from_start_end(start, end).ok_or_else(|| {
+                    PmTilesError::InvalidDirectory(format!(
+                        "invalid tile byte range {start}..{end}"
+                    ))
+                })?;
+                Ok(ResolvedStep::Tile(TileDescriptor {
+                    range,
+                    compression: self.tile_compression,
+                    tile_type: self.tile_type,
+                }))
+            }
+            TileLookupStep::Leaf { start, end } => {
+                if depth == MAX_LEAF_DEPTH {
+                    return Err(PmTilesError::InvalidDirectory(format!(
+                        "PMTiles leaf directory depth exceeded maximum allowed nesting ({MAX_LEAF_DEPTH})"
+                    )));
+                }
+                let len = end.checked_sub(start).ok_or_else(|| {
+                    PmTilesError::InvalidDirectory(format!(
+                        "invalid leaf directory byte range {start}..{end}"
+                    ))
+                })?;
+                Ok(ResolvedStep::NextLeaf(checked_dir_range(
+                    start,
+                    len,
+                    "leaf directory",
+                )?))
+            }
+        }
+    }
+
+    /// Resolve an XYZ [`TileCoord`] against this archive header using a caller-supplied
+    /// synchronous range reader.
+    ///
+    /// This method is transport-neutral: it asks `fetch` for exact, overflow-checked archive
+    /// [`ByteRange`] slices starting from the root directory and following at most
+    /// [`MAX_LEAF_DEPTH`] leaf directories.
+    ///
+    /// - Returns `Ok(Some(tile))` with a [`TileDescriptor`] carrying the stored payload's
+    ///   absolute [`ByteRange`], [`Compression`], and [`TileType`] when the tile exists.
+    /// - Returns `Ok(None)` when `coord` is a valid XYZ coordinate that is absent from the
+    ///   archive.
+    /// - Returns `Err(PmTilesError::InvalidTileCoord(_))` for out-of-range XYZ coordinates
+    ///   without invoking `fetch`.
+    /// - Returns `Err(_)` for malformed or truncated directories, decompression failures,
+    ///   size-cap violations, excessive leaf directory nesting, or errors returned by `fetch`.
+    pub fn find_tile<F, B>(
+        &self,
+        coord: TileCoord,
+        mut fetch: F,
+    ) -> Result<Option<TileDescriptor>, PmTilesError>
+    where
+        F: FnMut(ByteRange) -> Result<B, PmTilesError>,
+        B: AsRef<[u8]>,
+    {
+        let tile_id = zxy_to_tile_id(coord.z, coord.x, coord.y)?;
+        let mut dir_range =
+            checked_dir_range(self.root_dir_offset, self.root_dir_bytes, "root directory")?;
+
+        for depth in 0..=MAX_LEAF_DEPTH {
+            let expected_len = usize::try_from(dir_range.len()).map_err(|_| {
+                PmTilesError::InvalidDirectory(format!(
+                    "PMTiles directory range {dir_range} length exceeds usize"
+                ))
+            })?;
+            let fetched = fetch(dir_range)?;
+            match self.decode_directory_step(
+                dir_range,
+                expected_len,
+                fetched.as_ref(),
+                tile_id,
+                depth,
+            )? {
+                ResolvedStep::Missing => return Ok(None),
+                ResolvedStep::Tile(tile) => return Ok(Some(tile)),
+                ResolvedStep::NextLeaf(next_range) => dir_range = next_range,
+            }
+        }
+
+        Err(PmTilesError::InvalidDirectory(format!(
+            "PMTiles leaf directory depth exceeded maximum allowed nesting ({MAX_LEAF_DEPTH})"
+        )))
+    }
+
     /// Resolve an XYZ [`TileCoord`] against this archive header using a caller-supplied async
     /// range reader.
     ///
@@ -506,45 +614,16 @@ impl PmTilesHeader {
                     range: dir_range,
                     source,
                 })?;
-            let raw = fetched.as_ref();
-            if raw.len() < expected_len {
-                return Err(LookupError::PmTiles(PmTilesError::InvalidDirectory(
-                    format!(
-                        "PMTiles directory read for {dir_range} truncated: expected {expected_len} bytes, got {}",
-                        raw.len()
-                    ),
-                )));
-            }
-            let entries = parse_directory(&raw[..expected_len], self.internal_compression)?;
-            match lookup_tile_step(self, &entries, tile_id)? {
-                TileLookupStep::Missing => return Ok(None),
-                TileLookupStep::Tile { start, end } => {
-                    let range = ByteRange::from_start_end(start, end).ok_or_else(|| {
-                        PmTilesError::InvalidDirectory(format!(
-                            "invalid tile byte range {start}..{end}"
-                        ))
-                    })?;
-                    return Ok(Some(TileDescriptor {
-                        range,
-                        compression: self.tile_compression,
-                        tile_type: self.tile_type,
-                    }));
-                }
-                TileLookupStep::Leaf { start, end } => {
-                    if depth == MAX_LEAF_DEPTH {
-                        return Err(LookupError::PmTiles(PmTilesError::InvalidDirectory(
-                            format!(
-                                "PMTiles leaf directory depth exceeded maximum allowed nesting ({MAX_LEAF_DEPTH})"
-                            ),
-                        )));
-                    }
-                    let len = end.checked_sub(start).ok_or_else(|| {
-                        PmTilesError::InvalidDirectory(format!(
-                            "invalid leaf directory byte range {start}..{end}"
-                        ))
-                    })?;
-                    dir_range = checked_dir_range(start, len, "leaf directory")?;
-                }
+            match self.decode_directory_step(
+                dir_range,
+                expected_len,
+                fetched.as_ref(),
+                tile_id,
+                depth,
+            )? {
+                ResolvedStep::Missing => return Ok(None),
+                ResolvedStep::Tile(tile) => return Ok(Some(tile)),
+                ResolvedStep::NextLeaf(next_range) => dir_range = next_range,
             }
         }
 
