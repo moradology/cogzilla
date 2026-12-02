@@ -38,7 +38,9 @@ mod single_band;
 mod speckle;
 mod widened;
 
-pub use self::array::{render_f32_array, render_f32_array_to_size};
+pub use self::array::{
+    ArrayEncoding, encode_f32_array, render_f32_array, render_f32_array_to_size,
+};
 
 pub use self::complex::{
     ComplexMode, eval_coherence_plane, project_complex, project_complex_f64,

@@ -7,9 +7,11 @@
 //!
 //! Most callers interact with `cogzilla-kernel` through five groups of top-level exports:
 //!
-//! - **In-memory array rendering**: [`render_f32_array`] and [`render_f32_array_to_size`]
-//!   render arbitrary non-square `f32` grids directly to PNG, WebP, JPEG, or raw bytes with
-//!   zero georeferencing or tile-grid boilerplate.
+//! - **In-memory array rendering & numeric encoding**: [`render_f32_array`] and
+//!   [`render_f32_array_to_size`] render arbitrary non-square `f32` grids directly to visual
+//!   formats (PNG, WebP, JPEG, `RawRgba`) with zero georeferencing or tile-grid boilerplate;
+//!   [`encode_f32_array`] encodes dense 2D `f32` arrays to numeric formats ([`ArrayEncoding`]:
+//!   `RawF32`, `RawF64`, `NpyF32`, `NpyF64`).
 //! - **Band input & coordinate types**: [`BandSource`] wraps decoded tile/strip blocks, nodata
 //!   handling, and scale/offset metadata for zero-copy sampling. Foundation types
 //!   ([`CoordPlan`], [`TileCoord`], [`CrsModel`], [`Affine2D`], [`DecodedBand`], [`BandData`],
@@ -41,7 +43,7 @@
 //!
 //! | Operation | Where to find it |
 //! |---|---|
-//! | Render an in-memory `f32` grid to PNG/WebP/JPEG | [`render_f32_array`], [`render_f32_array_to_size`], [`SingleBandStyle`] |
+//! | Render an in-memory `f32` grid to PNG/WebP/JPEG or encode numeric arrays | [`render_f32_array`], [`render_f32_array_to_size`], [`encode_f32_array`], [`ArrayEncoding`], [`SingleBandStyle`] |
 //! | Render single-band or multi-band RGB tiles | [`render_single_band`], [`render_rgb_bands`], [`RgbStyle`] |
 //! | Compile & evaluate band-math expressions | [`ExprProgram`], [`render_expr_vm`], [`point_expr`] |
 //! | Compute built-in spectral indices (NDVI, EVI, …) | [`SpectralExpr`], [`render_bandmath`], [`bandmath`] |
@@ -115,11 +117,11 @@ pub use jpeg_fast::{
     try_encode_jpeg_gray, try_encode_jpeg_rgb, try_encode_jpeg_rgba, try_encode_jpeg_rgba_as,
 };
 pub use render::{
-    ComplexMode, CurvatureKind, DemAlgorithm, DemStencil3x3, LuptonParams, OpennessKind,
-    OutputFormat, PansharpenMethod, PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle,
-    SpeckleAlgorithm, apply_speckle_post_planes, coord_plan_scale, eval_coherence_plane,
-    exact_coord_scale, grid_coord_scale, project_complex, project_complex_f64,
-    render_complex_coherence_tile, render_complex_tile, render_f32_array,
+    ArrayEncoding, ComplexMode, CurvatureKind, DemAlgorithm, DemStencil3x3, LuptonParams,
+    OpennessKind, OutputFormat, PansharpenMethod, PansharpenParams, ResampleMode, RgbStyle,
+    SingleBandStyle, SpeckleAlgorithm, apply_speckle_post_planes, coord_plan_scale,
+    encode_f32_array, eval_coherence_plane, exact_coord_scale, grid_coord_scale, project_complex,
+    project_complex_f64, render_complex_coherence_tile, render_complex_tile, render_f32_array,
     render_f32_array_to_size, sample_complex_f64_general_scaled, sample_complex_general_scaled,
     sample_complex_pair_scaled, separable_coord_scale, empty_tile_bytes, encode_npy_f32_header,
     encode_npy_exact_i64, encode_npy_exact_u64, encode_npy_header, encode_npy_typed,
