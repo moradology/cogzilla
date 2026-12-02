@@ -74,18 +74,42 @@ pub struct WmsNativeCrs {
 }
 
 /// The reference systems the layer offers in `version`, as `build_wms_capabilities` lists
-/// them in `<CRS>` (1.3.0) or `<SRS>` (1.1.1) and as `GetMap` accepts them: `CRS:84` (1.3.0
-/// only; WMS 1.1.1 has no such name), `EPSG:4326`, `EPSG:3857` and the dataset's own.
+/// them in `<CRS>` (1.3.0) or `<SRS>` (1.1.1) and as `GetMap` and `GetFeatureInfo` accept
+/// them, in this order: `CRS:84` (1.3.0 only; WMS 1.1.1 has no such name), `EPSG:4326`,
+/// `EPSG:3857`, the dataset's own, and the reference system of each TileMatrixSet the server
+/// ships, each once. Every one is named `EPSG:<code>`, the form WMS uses (1.3.0 §6.7.3.3),
+/// whatever URI or URN the TileMatrixSet definition stores.
+///
+/// A TileMatrixSet's reference system need not contain the layer: a UTM zone or a polar
+/// stereographic grid is listed for a dataset far from it. The standard foresees a request
+/// outside a reference system's range and has it answered with empty content (1.3.0
+/// §7.3.3.6: "If the Bounding Box values are not defined for the given CRS ... the server
+/// should return empty content for areas outside the valid range of the CRS"), which is
+/// what `GetMap` returns there.
 pub fn wms_layer_crs(native: Option<WmsNativeCrs>, version: WmsVersion) -> Vec<String> {
-    let mut offered = Vec::with_capacity(4);
+    let mut codes: Vec<u16> = vec![4326, 3857];
+    codes.extend(native.map(|c| c.epsg));
+    codes.extend(cogzilla_tiler::deps::tms::ALL_TMS.iter().map(|tms| tms.epsg));
+    let mut offered = Vec::with_capacity(codes.len() + 1);
     if version == WmsVersion::V1_3_0 {
         offered.push("CRS:84".to_string());
     }
-    offered.extend(["EPSG:4326".to_string(), "EPSG:3857".to_string()]);
-    if let Some(native) = native.filter(|c| c.epsg != 4326 && c.epsg != 3857) {
-        offered.push(format!("EPSG:{}", native.epsg));
+    for (at, code) in codes.iter().enumerate() {
+        if !codes[..at].contains(code) {
+            offered.push(format!("EPSG:{code}"));
+        }
     }
     offered
+}
+
+/// Whether WMS 1.3.0 takes the coordinates of projected `EPSG:<epsg>` northing first. "The
+/// order in which ordinates in each pair are listed shall be as defined by the Layer CRS; x
+/// corresponds to the first axis in the Layer CRS and y to the second." (WMS 1.3.0 §6.7.4)
+/// Known for the TileMatrixSet reference systems, whose definitions state their axis order
+/// (ETRS89-LAEA, NZTM2000 and the Ross Sea grid are northing, easting); any other projected
+/// reference system is taken easting first.
+pub fn wms_projected_crs_is_northing_first(epsg: u16) -> bool {
+    epsg != 4326 && cogzilla_tiler::deps::tms::ALL_TMS.iter().any(|tms| tms.epsg == epsg && tms.invert_axis)
 }
 
 /// Build the OGC WMS `GetCapabilities` document for a COG dataset: `WMS_Capabilities` for

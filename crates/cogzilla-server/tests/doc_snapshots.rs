@@ -833,10 +833,13 @@ fn xml_attribute<'a>(tag: &'a str, name: &str) -> &'a str {
 }
 
 // WMS 1.3.0 §7.2.4.6.8: "The server should provide BoundingBox information for at least the
-// native CRS of the Layer", with x the first axis of that CRS (§6.7.4). Every CRS the layer
-// lists has one here, and GetMap over each stated box returns the dataset's pixels.
+// native CRS of the Layer", with x the first axis of that CRS (§6.7.4), "A Layer shall not
+// provide a BoundingBox for a CRS it does not support" and "a Layer may support CRSs for which
+// it does not provide a BoundingBox". The boxes are those of the first CRSs the layer lists
+// (CRS:84, EPSG:4326, EPSG:3857 and the dataset's own; the TileMatrixSet ones that follow
+// have none), and GetMap over each stated box returns the dataset's pixels.
 #[tokio::test]
-async fn wms_layer_has_a_bounding_box_for_every_crs_it_lists_and_serves_each() {
+async fn wms_layer_bounding_boxes_are_of_crs_it_lists_and_serve_the_dataset() {
     let (_temp, url) = cog_fixture();
     let engine = test_engine();
     for (version, crs_element, crs_attribute) in [("1.3.0", "CRS", "CRS"), ("1.1.1", "SRS", "SRS")] {
@@ -854,11 +857,9 @@ async fn wms_layer_has_a_bounding_box_for_every_crs_it_lists_and_serves_each() {
             .map(|rest| &rest[..rest.find("/>").unwrap()])
             .collect();
         assert!(listed.contains(&"EPSG:32610"), "{version}: {listed:?}");
-        assert_eq!(
-            listed,
-            boxes.iter().map(|tag| xml_attribute(tag, crs_attribute)).collect::<Vec<_>>(),
-            "{version}"
-        );
+        let boxed: Vec<&str> = boxes.iter().map(|tag| xml_attribute(tag, crs_attribute)).collect();
+        assert_eq!(boxed.len(), if version == "1.3.0" { 4 } else { 3 }, "{version}: {boxed:?}");
+        assert_eq!(listed[..boxed.len()], boxed, "{version}");
         // The fixture is 2048 x 2048 pixels of 30 m from (500000, 4211440) in EPSG:32610,
         // whose first axis is the easting; rasterio reports the same bounds.
         let native = boxes.iter().find(|tag| xml_attribute(tag, crs_attribute) == "EPSG:32610").unwrap();
