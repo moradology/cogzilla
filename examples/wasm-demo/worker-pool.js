@@ -357,7 +357,7 @@ export class CogzillaWorkerPool {
     );
   }
 
-  async renderTile(url, z, x, y, poolHandle, signal) {
+  async _dispatchRender(op, url, z, x, y, poolHandle, signal) {
     if (signal && signal.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
@@ -367,7 +367,7 @@ export class CogzillaWorkerPool {
       this.clients[targetIdx]?.ready && poolHandle.handles[targetIdx] != null ? targetIdx : 0;
     const handle = poolHandle.handles[idx];
     const { id: reqId, promise: p } = this.clients[idx].callWithId({
-      op: 'render_tile',
+      op,
       kind: poolHandle.kind,
       url,
       z,
@@ -393,6 +393,27 @@ export class CogzillaWorkerPool {
         },
       );
     });
+  }
+
+  /** Render a tile to an encoded PNG `ArrayBuffer` (transferred zero-copy). */
+  async renderTile(url, z, x, y, poolHandle, signal) {
+    return this._dispatchRender('render_tile', url, z, x, y, poolHandle, signal);
+  }
+
+  /**
+   * Render a tile directly to a transferable `ImageBitmap` via raw RGBA8 in the worker,
+   * bypassing both WASM PNG encoding (zlib/CRC32/Adler32) and browser PNG decoding.
+   */
+  async renderTileBitmap(url, z, x, y, poolHandle, signal) {
+    return this._dispatchRender('render_tile_bitmap', url, z, x, y, poolHandle, signal);
+  }
+
+  /**
+   * Render a tile directly to raw premultiplied-free RGBA8 `{ buffer, width, height }`
+   * (transferred zero-copy), bypassing PNG encoding.
+   */
+  async renderTileRgba(url, z, x, y, poolHandle, signal) {
+    return this._dispatchRender('render_tile_rgba', url, z, x, y, poolHandle, signal);
   }
 
   /**

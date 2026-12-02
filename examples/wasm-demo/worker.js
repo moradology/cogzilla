@@ -156,6 +156,29 @@ self.onmessage = async (event) => {
         self.postMessage({ id, ok: true, result: buf }, [buf]);
         return;
       }
+      case 'render_tile_rgba':
+      case 'render_tile_bitmap': {
+        const u8 = msg.kind === 'zarr'
+          ? await mod.render_zarr_tile_rgba_with_handle(msg.url, msg.z, msg.x, msg.y, msg.handle)
+          : await mod.render_tile_rgba_with_handle(msg.url, msg.z, msg.x, msg.y, msg.handle);
+        const dim = Math.round(Math.sqrt(u8.byteLength / 4));
+        if (
+          op === 'render_tile_bitmap' &&
+          typeof createImageBitmap === 'function' &&
+          typeof ImageData === 'function' &&
+          dim * dim * 4 === u8.byteLength
+        ) {
+          const clamped = new Uint8ClampedArray(u8.buffer, u8.byteOffset, u8.byteLength);
+          const bitmap = await createImageBitmap(new ImageData(clamped, dim, dim));
+          self.postMessage({ id, ok: true, result: bitmap }, [bitmap]);
+          return;
+        }
+        const buf = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+          ? u8.buffer
+          : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+        self.postMessage({ id, ok: true, result: { buffer: buf, width: dim, height: dim } }, [buf]);
+        return;
+      }
       case 'cache_stats': {
         const s = mod.cache_stats();
         try {
