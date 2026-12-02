@@ -207,6 +207,9 @@ impl EvictTarget for ZarrGeoCache {
 pub struct CachedZarrStore {
     pub hierarchy: Arc<ZarrHierarchy>,
     pub virtual_store: Option<Arc<dyn ZarrStore>>,
+    pub(crate) parquet_revalidator:
+        Option<Arc<dyn super::kerchunk_parquet::ParquetRefsRevalidator>>,
+    pub(crate) base_validator: String,
     pub validator: String,
     pub geo_cache: Arc<ZarrGeoCache>,
     pub fetched_at: Timestamp,
@@ -870,6 +873,8 @@ mod tests {
         let mk = |stamp: u64| CachedZarrStore {
             hierarchy: Arc::clone(&dummy),
             virtual_store: None,
+            parquet_revalidator: None,
+            base_validator: "v1".into(),
             validator: "v1".into(),
             geo_cache: Arc::new(ZarrGeoCache::default()),
             fetched_at: Timestamp::now(),

@@ -4630,37 +4630,52 @@ impl CogStore {
         source.fetch_suffix_with_size(suffix_bytes).await
     }
 
-    /// Cheaply probe an HTTP(S) URI via `HEAD` using the shared pooled client to extract a
+    /// Cheaply probe an HTTP(S) or cloud (`s3://`, `gs://`, `az://`/`abfs://`) URI to extract a
     /// freshness validator (`ETag` / `Last-Modified` / `Content-Length`). Returns `None` for
-    /// non-HTTP schemes or if the origin does not support `HEAD`.
+    /// local paths, if the origin does not support the probe, or if no validator headers are
+    /// returned.
     pub async fn head_uri_validator(&self, uri: &str) -> Option<String> {
-        let http_uri = uri.strip_prefix("/vsicurl/").unwrap_or(uri);
-        if !http_uri.starts_with("http://") && !http_uri.starts_with("https://") {
-            return None;
-        }
         if self.allowlist.check_url(uri).is_err() {
             return None;
         }
-        let resp = self.client.head(http_uri).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
+        let http_uri = uri.strip_prefix("/vsicurl/").unwrap_or(uri);
+        if http_uri.starts_with("http://") || http_uri.starts_with("https://") {
+            let resp = self.client.head(http_uri).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let et = resp
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let lm = resp
+                .headers()
+                .get(reqwest::header::LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let cl = resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if et.is_empty() && lm.is_empty() && cl.is_empty() {
+                return None;
+            }
+            return Some(format!("http:{et}:{lm}:{cl}"));
         }
-        let et = resp
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let lm = resp
-            .headers()
-            .get(reqwest::header::LAST_MODIFIED)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let cl = resp
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        Some(format!("http:{et}:{lm}:{cl}"))
+        if is_cloud_scheme(uri) {
+            let source = self.open_source_unchecked(uri).ok()?;
+            let rr = source.fetch_range_with_meta(0, 1, None).await.ok()?;
+            let et = rr.etag.as_deref().unwrap_or("");
+            let lm = rr.last_modified.as_deref().unwrap_or("");
+            let cl = rr.total_size.map(|n| n.to_string()).unwrap_or_default();
+            if et.is_empty() && lm.is_empty() && cl.is_empty() {
+                return None;
+            }
+            return Some(format!("cloud:{et}:{lm}:{cl}"));
+        }
+        None
     }
 
     /// Return the total byte size of a URI using the shared pooled client (`HEAD` for HTTP(S),

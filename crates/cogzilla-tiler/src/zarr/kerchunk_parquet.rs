@@ -8,7 +8,8 @@
 //!   fetches ONLY the projected `(path, offset, size, raw)` column ranges for that RowGroup via
 //!   [`ZarrStore::get_ranges_for_key`], and caches decoded RowGroup locations for nearby tile chunks.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cogzilla_parquet::{
@@ -18,7 +19,7 @@ use cogzilla_parquet::{
 use serde_json::Value;
 
 use cogzilla_zarr::codecs::MAX_DECODED_CHUNK_BYTES;
-use cogzilla_zarr::hierarchy::{BoxFuture, ZarrHierarchy, ZarrNode, ZarrStore};
+use cogzilla_zarr::hierarchy::{BoxFuture, MaybeSend, MaybeSync, ZarrHierarchy, ZarrNode, ZarrStore};
 use cogzilla_zarr::kerchunk::resolve_target_uri;
 use cogzilla_zarr::virtual_store::{ChunkLocation, VirtualChunkResolver};
 use cogzilla_zarr::{ChunkKeyEncoding, ZarrError};
@@ -26,6 +27,21 @@ use cogzilla_zarr::{ChunkKeyEncoding, ZarrError};
 pub const DEFAULT_PARQUET_RECORD_SIZE: u64 = 100_000;
 const MAX_CACHED_FOOTERS: usize = 256;
 const MAX_CACHED_ROW_GROUPS: usize = 32;
+
+/// Async freshness probe for individual Kerchunk Parquet partition keys (`refs.<N>.parq`).
+///
+/// Implementations return `Some(validator)` when the partition exists with a comparable freshness
+/// token (e.g. local `(mtime_ns, len, ino)` stamp or remote `ETag`/`Last-Modified`/`Content-Length`
+/// tuple), or `None` when the partition does not exist or cannot be validated.
+pub trait ParquetKeyValidator: MaybeSend + MaybeSync {
+    fn probe_key<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Option<String>>;
+}
+
+/// Internal revalidation hook stored alongside a cached [`ParquetRefStore`] in `ZarrHierarchyCache`.
+pub(crate) trait ParquetRefsRevalidator: MaybeSend + MaybeSync {
+    fn revalidate_refs<'a>(&'a self) -> BoxFuture<'a, bool>;
+    fn refs_generation(&self) -> u64;
+}
 
 #[derive(Debug, Clone)]
 struct VarGrid {
@@ -39,6 +55,12 @@ struct CachedFooter {
     file_size: u64,
     meta: Arc<cogzilla_parquet::FileMetaData>,
     rg_row_starts: Vec<u64>,
+}
+
+#[derive(Clone)]
+struct CachedFooterEntry {
+    validator: Option<String>,
+    footer: Option<Arc<CachedFooter>>,
 }
 
 struct BoundedCache<K, V> {
@@ -73,6 +95,18 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
         self.order.push_back(key.clone());
         self.map.insert(key, val);
     }
+
+    fn retain_keys(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.map.retain(|k, _| keep(k));
+        self.order.retain(|k| self.map.contains_key(k));
+    }
+
+    fn entries_snapshot(&self) -> Vec<(K, V)> {
+        self.map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
 }
 
 /// Virtual Zarr v2 store backed by Kerchunk Parquet partition files (`refs.<N>.parq`).
@@ -84,8 +118,10 @@ pub struct ParquetRefStore<S> {
     hierarchy: ZarrHierarchy,
     /// Sorted descending by variable prefix length so nested paths match longest prefix first.
     vars: Vec<(String, VarGrid)>,
-    footers: Mutex<BoundedCache<String, Option<Arc<CachedFooter>>>>,
+    footers: Mutex<BoundedCache<String, CachedFooterEntry>>,
     row_groups: Mutex<BoundedCache<(String, usize), Arc<Vec<Option<ChunkLocation>>>>>,
+    key_validator: Option<Arc<dyn ParquetKeyValidator>>,
+    generation: AtomicU64,
 }
 
 impl<S> std::fmt::Debug for ParquetRefStore<S> {
@@ -157,7 +193,69 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             vars,
             footers: Mutex::new(BoundedCache::new(MAX_CACHED_FOOTERS)),
             row_groups: Mutex::new(BoundedCache::new(MAX_CACHED_ROW_GROUPS)),
+            key_validator: None,
+            generation: AtomicU64::new(0),
         })
+    }
+
+    /// Attach a per-partition freshness validator probe so [`Self::revalidate_refs`] can detect
+    /// replaced `refs.<N>.parq` files without requiring `.zmetadata` to change.
+    pub fn with_key_validator(mut self, validator: Arc<dyn ParquetKeyValidator>) -> Self {
+        self.key_validator = Some(validator);
+        self
+    }
+
+    /// Monotonic generation bumped whenever [`Self::revalidate_refs`] invalidates one or more
+    /// cached `refs.<N>.parq` partition files.
+    pub fn refs_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Revalidate every cached `refs.<N>.parq` partition against the backing store.
+    ///
+    /// For any partition whose validator changed (or whose validator could not be verified),
+    /// drops its cached footer and decoded row groups and increments [`Self::refs_generation`].
+    /// Returns `true` if any cached partition was invalidated.
+    pub async fn revalidate_refs(&self) -> bool {
+        let Some(kv) = &self.key_validator else {
+            return false;
+        };
+        let snapshot = self
+            .footers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries_snapshot();
+        if snapshot.is_empty() {
+            return false;
+        }
+
+        let mut stale: HashSet<String> = HashSet::new();
+        for (parq_key, entry) in snapshot {
+            let cur = kv.probe_key(&parq_key).await;
+            let unchanged = if entry.footer.is_some() {
+                entry.validator.is_some() && cur == entry.validator
+            } else {
+                cur.is_none()
+            };
+            if !unchanged {
+                stale.insert(parq_key);
+            }
+        }
+
+        if stale.is_empty() {
+            return false;
+        }
+
+        self.footers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain_keys(|k| !stale.contains(k));
+        self.row_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain_keys(|(k, _)| !stale.contains(k));
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        true
     }
 
     pub fn hierarchy(&self) -> &ZarrHierarchy {
@@ -198,14 +296,22 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             let guard = self.footers.lock().unwrap_or_else(|e| e.into_inner());
             for cand in candidates {
                 match guard.get(cand) {
-                    Some(Some(cached)) => return Ok(Some(cached)),
-                    Some(None) => {}
+                    Some(CachedFooterEntry {
+                        footer: Some(cached),
+                        ..
+                    }) => return Ok(Some(cached)),
+                    Some(CachedFooterEntry { footer: None, .. }) => {}
                     None => misses.push(cand.clone()),
                 }
             }
         }
 
         for cand in misses {
+            let pre_validator = if let Some(kv) = &self.key_validator {
+                kv.probe_key(&cand).await
+            } else {
+                None
+            };
             let Some((tail, file_size)) = self
                 .inner
                 .get_suffix_with_size(&cand, SPECULATIVE_FOOTER_BYTES)
@@ -214,7 +320,13 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                 self.footers
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(cand, None);
+                    .insert(
+                        cand,
+                        CachedFooterEntry {
+                            validator: pre_validator,
+                            footer: None,
+                        },
+                    );
                 continue;
             };
             let meta = parse_footer_with_fetch(
@@ -253,7 +365,13 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             self.footers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(cand, Some(Arc::clone(&entry)));
+                .insert(
+                    cand,
+                    CachedFooterEntry {
+                        validator: pre_validator,
+                        footer: Some(Arc::clone(&entry)),
+                    },
+                );
             return Ok(Some(entry));
         }
 
@@ -590,6 +708,16 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
     }
 }
 
+impl<S: ZarrStore> ParquetRefsRevalidator for ParquetRefStore<S> {
+    fn revalidate_refs<'a>(&'a self) -> BoxFuture<'a, bool> {
+        Box::pin(ParquetRefStore::revalidate_refs(self))
+    }
+
+    fn refs_generation(&self) -> u64 {
+        ParquetRefStore::refs_generation(self)
+    }
+}
+
 /// Returns `true` when `.zmetadata` (either `"record_size"` key or `.parq`/`.parquet` store path)
 /// represents a Kerchunk Parquet store rather than a plain object-per-chunk Zarr v2 store.
 pub fn is_kerchunk_parquet_store(store_uri: &str, zmetadata_bytes: &[u8]) -> bool {
@@ -867,5 +995,221 @@ mod tests {
             .err()
             .unwrap();
         assert!(matches!(err, ZarrError::UpstreamRefused { status: 403, .. }), "{err}");
+    }
+
+    struct MutableCountingStore {
+        objects: Mutex<HashMap<String, Vec<u8>>>,
+        validators: Mutex<HashMap<String, String>>,
+        suffix_calls: AtomicUsize,
+        range_calls: AtomicUsize,
+    }
+
+    impl MutableCountingStore {
+        fn new() -> Self {
+            Self {
+                objects: Mutex::new(HashMap::new()),
+                validators: Mutex::new(HashMap::new()),
+                suffix_calls: AtomicUsize::new(0),
+                range_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn put(&self, key: &str, bytes: Vec<u8>, validator: Option<&str>) {
+            self.objects
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), bytes);
+            let mut vals = self.validators.lock().unwrap();
+            match validator {
+                Some(v) => {
+                    vals.insert(key.to_string(), v.to_string());
+                }
+                None => {
+                    vals.remove(key);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct SharedMutableStore(Arc<MutableCountingStore>);
+
+    impl ParquetKeyValidator for MutableCountingStore {
+        fn probe_key<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Option<String>> {
+            let trimmed = key.trim_start_matches('/').to_string();
+            Box::pin(async move { self.validators.lock().unwrap().get(&trimmed).cloned() })
+        }
+    }
+
+    impl ZarrStore for SharedMutableStore {
+        fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+            let k = key.trim_start_matches('/').to_string();
+            Box::pin(async move { Ok(self.0.objects.lock().unwrap().get(&k).cloned()) })
+        }
+
+        fn get_range<'a>(
+            &'a self,
+            key: &'a str,
+            start: u64,
+            end: u64,
+        ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+            let k = key.trim_start_matches('/').to_string();
+            Box::pin(async move {
+                self.0.range_calls.fetch_add(1, Ordering::Relaxed);
+                let guard = self.0.objects.lock().unwrap();
+                let Some(data) = guard.get(&k) else {
+                    return Ok(None);
+                };
+                Ok(Some(data[start as usize..end as usize].to_vec()))
+            })
+        }
+
+        fn get_suffix_with_size<'a>(
+            &'a self,
+            key: &'a str,
+            suffix_bytes: u64,
+        ) -> BoxFuture<'a, Result<Option<(Vec<u8>, u64)>, ZarrError>> {
+            let k = key.trim_start_matches('/').to_string();
+            Box::pin(async move {
+                self.0.suffix_calls.fetch_add(1, Ordering::Relaxed);
+                let guard = self.0.objects.lock().unwrap();
+                let Some(data) = guard.get(&k) else {
+                    return Ok(None);
+                };
+                let total = data.len() as u64;
+                let start = total.saturating_sub(suffix_bytes) as usize;
+                Ok(Some((data[start..].to_vec(), total)))
+            })
+        }
+
+        fn get_ranges_for_key<'a>(
+            &'a self,
+            key: &'a str,
+            ranges: &'a [(u64, u64)],
+        ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+            let k = key.trim_start_matches('/').to_string();
+            let ranges_owned = ranges.to_vec();
+            Box::pin(async move {
+                self.0.range_calls.fetch_add(1, Ordering::Relaxed);
+                let guard = self.0.objects.lock().unwrap();
+                let Some(data) = guard.get(&k) else {
+                    return Ok(vec![None; ranges_owned.len()]);
+                };
+                Ok(ranges_owned
+                    .into_iter()
+                    .map(|(off, len)| Some(data[off as usize..(off + len) as usize].to_vec()))
+                    .collect())
+            })
+        }
+
+        fn is_remote_store(&self) -> bool {
+            true
+        }
+
+        fn get_external_ranges<'a>(
+            &'a self,
+            uri: &'a str,
+            ranges: &'a [(u64, u64)],
+        ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+            let u = uri.to_string();
+            let ranges_owned = ranges.to_vec();
+            Box::pin(async move {
+                let guard = self.0.objects.lock().unwrap();
+                let Some(data) = guard.get(&u) else {
+                    return Ok(vec![None; ranges_owned.len()]);
+                };
+                Ok(ranges_owned
+                    .into_iter()
+                    .map(|(off, len)| Some(data[off as usize..(off + len) as usize].to_vec()))
+                    .collect())
+            })
+        }
+    }
+
+    #[test]
+    fn parquet_ref_store_revalidates_changed_refs_and_drops_footer_and_row_groups() {
+        let mk_chunk = |val: f32| -> Vec<u8> {
+            [val; 4].iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let chunk_10 = mk_chunk(10.0);
+        let chunk_200 = mk_chunk(200.0);
+
+        let parq_v1 = build_two_rg_parquet(&[
+            ("https://cdn.example/data_10.bin", 0, chunk_10.len() as i64, None),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+        ]);
+        let parq_v2 = build_two_rg_parquet(&[
+            ("https://cdn.example/data_200.bin", 0, chunk_200.len() as i64, None),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+        ]);
+
+        let zmeta = serde_json::json!({
+            "zarr_consolidated_format": 1,
+            "record_size": 4,
+            "metadata": {
+                ".zgroup": { "zarr_format": 2 },
+                "v/.zarray": {
+                    "zarr_format": 2,
+                    "shape": [4, 4],
+                    "chunks": [2, 2],
+                    "dtype": "<f4",
+                    "fill_value": "NaN",
+                    "order": "C",
+                    "dimension_separator": ".",
+                    "filters": null,
+                    "compressor": null
+                }
+            }
+        });
+        let zmeta_bytes = serde_json::to_vec(&zmeta).unwrap();
+
+        let backing = Arc::new(MutableCountingStore::new());
+        backing.put(".zmetadata", zmeta_bytes.clone(), Some("meta-v1"));
+        backing.put("v/refs.0.parq", parq_v1, Some("refs-v1"));
+        backing.put("https://cdn.example/data_10.bin", chunk_10, Some("d10"));
+        backing.put("https://cdn.example/data_200.bin", chunk_200, Some("d200"));
+
+        let kv: Arc<dyn ParquetKeyValidator> = Arc::clone(&backing) as Arc<dyn ParquetKeyValidator>;
+        let pstore = ParquetRefStore::from_zmetadata_bytes(
+            SharedMutableStore(Arc::clone(&backing)),
+            "https://cdn.example/store.parq",
+            &zmeta_bytes,
+        )
+        .unwrap()
+        .with_key_validator(kv);
+
+        let meta = pstore.hierarchy().array("v").unwrap();
+        let wb1 = run_async(read_chunk_window(&pstore, "v", meta, 0, 0, 2, 2)).unwrap();
+        assert_eq!(wb1.blocks[0].as_ref().unwrap().data.get_f32(0), 10.0);
+        assert_eq!(backing.suffix_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(backing.range_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(pstore.refs_generation(), 0);
+
+        // Unchanged validator keeps cached footer and row groups with zero extra reads.
+        assert!(!run_async(pstore.revalidate_refs()));
+        assert_eq!(pstore.refs_generation(), 0);
+        let wb1_cached = run_async(read_chunk_window(&pstore, "v", meta, 0, 0, 2, 2)).unwrap();
+        assert_eq!(wb1_cached.blocks[0].as_ref().unwrap().data.get_f32(0), 10.0);
+        assert_eq!(backing.suffix_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(backing.range_calls.load(Ordering::Relaxed), 1);
+
+        // Replace v/refs.0.parq in place without touching .zmetadata.
+        backing.put("v/refs.0.parq", parq_v2.clone(), Some("refs-v2"));
+        assert!(run_async(pstore.revalidate_refs()));
+        assert_eq!(pstore.refs_generation(), 1);
+
+        let wb2 = run_async(read_chunk_window(&pstore, "v", meta, 0, 0, 2, 2)).unwrap();
+        assert_eq!(wb2.blocks[0].as_ref().unwrap().data.get_f32(0), 200.0);
+        assert_eq!(backing.suffix_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(backing.range_calls.load(Ordering::Relaxed), 2);
+
+        // Missing validator on a loaded partition conservatively invalidates it on revalidate.
+        backing.put("v/refs.0.parq", parq_v2, None);
+        assert!(run_async(pstore.revalidate_refs()));
+        assert_eq!(pstore.refs_generation(), 2);
     }
 }
