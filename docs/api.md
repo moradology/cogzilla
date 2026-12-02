@@ -178,7 +178,7 @@ A source file is served only if `cogzilla` can place it correctly. Anything else
 - **Additional projections & CF Zarr grid mappings**: Equirectangular (`EPSG:32662`/`32663`/`4087`, `CT_Equirectangular`), generalized Mercator 1SP/2SP (`EPSG:3832`/`3994`, `CT_Mercator`), Oblique Stereographic (`CT_ObliqueStereographic`, Dutch RD New `EPSG:28992`), Swiss Oblique Mercator (`EPSG:2056` LV95 / `EPSG:21781` LV03), Krovak (`EPSG:5514` East North / `5513` / `2065` / `5221`, CF `krovak`), Geostationary Satellite View (`sweep="x"` GOES-R ABI in `rad` or `m`, `sweep="y"` Himawari/Meteosat, CF `geostationary`), Hotine Oblique Mercator (CF `oblique_mercator`), and Rotated Latitude/Longitude (CF `rotated_latitude_longitude`, including `0..360` `rlon`).
 - **Not supported**: Polyconic, and non-Greenwich prime meridians outside supported national grids (Ferro `EPSG:2065`/`5221`, Paris `EPSG:29702`).
 
-The EPSG table is generated from PROJ's database by `benches/gen_epsg_table.py`, and every entry is checked against PROJ to one millimetre at five points in its area of use (`crates/cogzilla-proj/tests/epsg_table.rs`). A further 496 reference points cover wide-area and user-defined cases (`tests/proj_reference.rs`), and `benches/projection_oracle.py` checks 64 coordinate systems end to end through real GeoTIFFs.
+The EPSG table is generated from PROJ's database by `benches/gen_epsg_table.py`, and every entry is checked against PROJ to one millimetre at five points in its area of use (`crates/cogzilla-proj/tests/epsg_table.rs`). A further 496 reference points cover wide-area and user-defined cases (`crates/cogzilla-proj/tests/proj_reference.rs`), and `benches/projection_oracle.py` checks 64 coordinate systems end to end through real GeoTIFFs.
 
 ## Example requests
 

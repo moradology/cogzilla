@@ -70,12 +70,19 @@ mod browser_bindings {
 
     struct CancelGuard {
         request_id: u32,
+        slot: CancelSlotRc,
     }
 
     impl Drop for CancelGuard {
         fn drop(&mut self) {
             ACTIVE_RENDERS.with(|cell| {
-                cell.borrow_mut().remove(&self.request_id);
+                let mut map = cell.borrow_mut();
+                if map
+                    .get(&self.request_id)
+                    .is_some_and(|existing| Rc::ptr_eq(existing, &self.slot))
+                {
+                    map.remove(&self.request_id);
+                }
             });
         }
     }
@@ -116,7 +123,10 @@ mod browser_bindings {
         ACTIVE_RENDERS.with(|cell| {
             cell.borrow_mut().insert(request_id, Rc::clone(&slot));
         });
-        let _guard = CancelGuard { request_id };
+        let _guard = CancelGuard {
+            request_id,
+            slot: Rc::clone(&slot),
+        };
         let cancel_fut = CancelFuture { slot };
         pin_mut!(fut);
         pin_mut!(cancel_fut);

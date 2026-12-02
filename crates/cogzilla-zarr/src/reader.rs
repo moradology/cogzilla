@@ -774,9 +774,9 @@ pub struct ChunkWindowRequest<'a> {
     pub caps: ZarrCaps,
     /// Optional request-level nodata override applied at the chunk decode boundary.
     ///
-    /// When `Some(nd)`, `nd` **replaces** all declared CF metadata nodata sentinels
-    /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for written samples,
-    /// matching COG and Zarr time-series behavior. Unwritten/absent chunks remain masked.
+    /// When `Some(nd)`, `nd` is masked **in addition to** the declared CF metadata nodata sentinels
+    /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for written samples, as
+    /// TiTiler does for Zarr. Unwritten/absent chunks remain masked.
     pub nodata_override: Option<f64>,
 }
 
@@ -836,10 +836,9 @@ impl<'a> ChunkWindowRequest<'a> {
 
     /// Override the array's declared nodata sentinel(s) at the chunk decode boundary.
     ///
-    /// When `Some(nd)`, `nd` **replaces** all metadata nodata sentinels (`_FillValue`,
-    /// `missing_value`, and Zarr v2 storage `fill_value`) for physically written samples;
-    /// previously masked metadata sentinels become valid data and `nd` is masked instead.
-    /// Unwritten/absent chunks remain masked regardless of this override.
+    /// When `Some(nd)`, `nd` is masked **in addition to** the metadata nodata sentinels
+    /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for physically written
+    /// samples. Unwritten/absent chunks remain masked regardless of this override.
     pub fn with_nodata_override(mut self, nodata_override: Option<f64>) -> Self {
         self.nodata_override = nodata_override;
         self
@@ -907,8 +906,9 @@ impl<'a> ChunkWindowRequest<'a> {
     /// samples through `f64`, preserving exact 64-bit integers beyond `±2^53` and exact nodata
     /// comparisons.
     ///
-    /// When `nodata_override` (or [`Self::nodata_override`]) is `Some(nd)`, it **replaces** all
-    /// declared metadata nodata sentinels at the decode boundary (unwritten chunks remain absent).
+    /// When `nodata_override` (or [`Self::nodata_override`]) is `Some(nd)`, it is masked in
+    /// addition to the declared metadata nodata sentinels at the decode boundary (unwritten chunks
+    /// remain absent).
     pub async fn read_chunk_window_exact_int64(
         &self,
         store: &dyn ZarrStore,
@@ -951,11 +951,9 @@ impl<'a> ChunkWindowRequest<'a> {
         }
         let effective_override = nodata_override.or(self.nodata_override);
         let prefix = self.array_prefix.trim_matches('/');
-        let exact_nodata = if effective_override.is_some() {
-            None
-        } else {
-            resolve_exact_int64_nodata(store, prefix, self.meta).await
-        };
+        // The override is masked in addition to the declared sentinels (see
+        // `nodata_values_with_override`).
+        let exact_nodata = resolve_exact_int64_nodata(store, prefix, self.meta).await;
         let blocks = read_chunk_coords_with_slices_and_caps_map(
             store,
             &ChunkCoordsReadRequest {
@@ -1158,9 +1156,9 @@ pub struct SparseChunksRequest<'a> {
     pub caps: ZarrCaps,
     /// Optional request-level nodata override applied at the chunk decode boundary.
     ///
-    /// When `Some(nd)`, `nd` **replaces** all declared CF metadata nodata sentinels
-    /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for written samples,
-    /// matching COG and Zarr time-series behavior. Unwritten/absent chunks remain masked.
+    /// When `Some(nd)`, `nd` is masked **in addition to** the declared CF metadata nodata sentinels
+    /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for written samples, as
+    /// TiTiler does for Zarr. Unwritten/absent chunks remain masked.
     pub nodata_override: Option<f64>,
 }
 
@@ -1297,6 +1295,15 @@ async fn read_chunk_coords_for_band_with_caps(
     read_chunk_coords_with_slices_and_caps(store, req, &dims, &pinned).await
 }
 
+/// The array's declared nodata sentinels plus a request override, if any (masked together).
+fn nodata_values_with_override(meta: &ArrayMeta, nodata_override: Option<f64>) -> Vec<f64> {
+    let mut values = meta.nodata_values();
+    if let Some(nd) = nodata_override {
+        crate::push_unique_f64(&mut values, nd);
+    }
+    values
+}
+
 async fn read_chunk_coords_with_slices_and_caps(
     store: &dyn ZarrStore,
     req: &ChunkCoordsReadRequest<'_>,
@@ -1304,20 +1311,33 @@ async fn read_chunk_coords_with_slices_and_caps(
     pinned: &[(usize, u64)],
 ) -> Result<Vec<Option<DecodedBand>>, ZarrError> {
     let dtype = req.meta.numeric_dtype()?;
-    // Consistent nodata override policy at the decode boundary (#1250):
-    // when a request supplies `nodata_override`, it replaces the array's declared CF metadata
-    // nodata sentinel(s) (`_FillValue`, `missing_value`, and v2 storage `fill_value`) for written
-    // samples, matching COG and Zarr time-series behavior. Absent/unwritten chunks remain `None`.
-    let nodata_values: Vec<f64> = match req.nodata_override {
-        Some(nd) => vec![nd],
-        None => req.meta.nodata_values(),
-    };
+    // One nodata override policy at the decode boundary for every route (#1250): a request's
+    // `nodata_override` is masked in addition to the array's declared sentinels (`_FillValue`,
+    // `missing_value`, v2 storage `fill_value`), as TiTiler does for Zarr (xarray decodes the CF
+    // sentinels, then rio-tiler adds the override). Replacing them would hand back a CF fill
+    // value as data. Absent/unwritten chunks remain `None`.
+    let nodata_values = nodata_values_with_override(req.meta, req.nodata_override);
     let prefix = req.array_prefix.trim_matches('/');
-    let exact_int64_nodata = if req.nodata_override.is_some() {
-        None
-    } else {
-        resolve_exact_int64_nodata(store, prefix, req.meta).await
-    };
+    let mut exact_int64_nodata = resolve_exact_int64_nodata(store, prefix, req.meta).await;
+    if let Some(nd) = req.nodata_override {
+        match dtype {
+            SampleType::Int64 => {
+                if let Some(v) = exact_i64_from_f64(nd) {
+                    exact_int64_nodata
+                        .get_or_insert_with(|| ExactInt64NodataList::I64(Vec::new()))
+                        .push(ExactInt64Nodata::I64(v));
+                }
+            }
+            SampleType::Uint64 => {
+                if let Some(v) = exact_u64_from_f64(nd) {
+                    exact_int64_nodata
+                        .get_or_insert_with(|| ExactInt64NodataList::U64(Vec::new()))
+                        .push(ExactInt64Nodata::U64(v));
+                }
+            }
+            _ => {}
+        }
+    }
     let tile_w = req.grid.tile_w;
     let tile_h = req.grid.tile_h;
     read_chunk_coords_with_slices_and_caps_map(
@@ -1468,98 +1488,161 @@ where
     let decoded_chunk_bytes = chunk_elems.saturating_mul(dtype.bytes_per_sample());
 
     if let Some(ref scfg) = sharding {
-        let base_coords_ref = &base_chunk_coords;
-        let fetched: Vec<_> = stream::iter(jobs)
-            .map(|(slot, tx, ty)| {
-                let scfg = Arc::clone(scfg);
-                let index_cache = Arc::clone(&index_cache);
-                let mut chunk_coords = base_coords_ref.to_vec();
-                chunk_coords[dims.y_axis] = ty as u64;
-                chunk_coords[dims.x_axis] = tx as u64;
-                async move {
-                    fetch_sharded_inner_chunk_raw(
-                        store,
-                        prefix,
-                        meta,
-                        &scfg,
-                        &index_cache,
-                        &chunk_coords,
-                    )
-                    .await
-                    .transpose()
-                    .map(|result| result.map(|(raw, key)| (slot, tx, ty, key, raw)))
+        let cache_decoded = store.has_decoded_chunk_cache();
+        let mut misses: Vec<(usize, u32, u32, String, Vec<u64>)> = Vec::with_capacity(jobs.len());
+        for (slot, tx, ty) in jobs {
+            let mut chunk_coords = base_chunk_coords.clone();
+            chunk_coords[dims.y_axis] = ty as u64;
+            chunk_coords[dims.x_axis] = tx as u64;
+            if cache_decoded {
+                let rel_key = meta.chunk_key(&chunk_coords);
+                let cache_key = if prefix.is_empty() {
+                    format!("#sharded/{rel_key}")
+                } else {
+                    format!("{prefix}/#sharded/{rel_key}")
+                };
+                if let Some(decoded_bytes) = store.get_decoded_chunk(&cache_key) {
+                    let plane_bytes = extract_2d_plane_nd(
+                        effective_chunk_shape,
+                        dtype,
+                        dims.y_axis,
+                        dims.x_axis,
+                        &local_non_spatial,
+                        &decoded_bytes,
+                    )?;
+                    let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
+                    let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
+                    blocks[slot] = Some(decode_plane(plane_bytes.as_ref(), valid_w, valid_h));
+                    continue;
                 }
-            })
-            .buffer_unordered(concurrency)
-            .filter_map(std::future::ready)
-            .collect()
-            .await;
+                misses.push((slot, tx, ty, cache_key, chunk_coords));
+            } else {
+                misses.push((slot, tx, ty, String::new(), chunk_coords));
+            }
+        }
+        if !misses.is_empty() {
+            let fetched: Vec<_> = stream::iter(misses)
+                .map(|(slot, tx, ty, cache_key, chunk_coords)| {
+                    let scfg = Arc::clone(scfg);
+                    let index_cache = Arc::clone(&index_cache);
+                    async move {
+                        fetch_sharded_inner_chunk_raw(
+                            store,
+                            prefix,
+                            meta,
+                            &scfg,
+                            &index_cache,
+                            &chunk_coords,
+                        )
+                        .await
+                        .transpose()
+                        .map(|result| result.map(|(raw, key)| (slot, tx, ty, cache_key, key, raw)))
+                    }
+                })
+                .buffer_unordered(concurrency)
+                .filter_map(std::future::ready)
+                .collect()
+                .await;
 
-        // Short-circuit on any fetch error before spending CPU decoding the rest of the window.
-        let fetched: Vec<_> = fetched.into_iter().collect::<Result<Vec<_>, _>>()?;
-        let work = DecodeWork::new(&scfg.inner_codecs, fetched.len(), decoded_chunk_bytes);
-        let results = decode_parallel(fetched, work, |(slot, tx, ty, key, raw)| {
-            let decoded_bytes = decode_sharded_inner_chunk(meta, scfg, &raw, &key)?;
-            let plane_bytes = extract_2d_plane_nd(
-                effective_chunk_shape,
-                dtype,
-                dims.y_axis,
-                dims.x_axis,
-                &local_non_spatial,
-                &decoded_bytes,
-            )?;
-            let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
-            let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
-            let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
-            Ok::<_, ZarrError>((slot, band))
-        });
+            // Short-circuit on any fetch error before spending CPU decoding the rest of the window.
+            let fetched: Vec<_> = fetched.into_iter().collect::<Result<Vec<_>, _>>()?;
+            let work = DecodeWork::new(&scfg.inner_codecs, fetched.len(), decoded_chunk_bytes);
+            let results = decode_parallel(fetched, work, |(slot, tx, ty, cache_key, key, raw)| {
+                let decoded_vec = decode_sharded_inner_chunk(meta, scfg, &raw, &key)?;
+                let plane_bytes = extract_2d_plane_nd(
+                    effective_chunk_shape,
+                    dtype,
+                    dims.y_axis,
+                    dims.x_axis,
+                    &local_non_spatial,
+                    &decoded_vec,
+                )?;
+                let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
+                let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
+                let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
+                let cached = cache_decoded.then(|| Arc::<[u8]>::from(decoded_vec));
+                Ok::<_, ZarrError>((slot, cache_key, cached, band))
+            });
 
-        for result in results {
-            let (slot, band) = result?;
-            blocks[slot] = Some(band);
+            for result in results {
+                let (slot, cache_key, cached, band) = result?;
+                if let Some(decoded_bytes) = cached {
+                    store.put_decoded_chunk(&cache_key, decoded_bytes);
+                }
+                blocks[slot] = Some(band);
+            }
         }
     } else {
-        let keys: Vec<String> = jobs
-            .iter()
-            .map(|&(_, tx, ty)| {
-                let mut chunk_coords = base_chunk_coords.clone();
-                chunk_coords[dims.y_axis] = ty as u64;
-                chunk_coords[dims.x_axis] = tx as u64;
-                let rel_key = meta.chunk_key(&chunk_coords);
-                if prefix.is_empty() {
-                    rel_key
-                } else {
-                    format!("{prefix}/{rel_key}")
+        let cache_decoded = store.has_decoded_chunk_cache();
+        let mut miss_jobs: Vec<(usize, u32, u32)> = Vec::with_capacity(jobs.len());
+        let mut miss_keys: Vec<String> = Vec::with_capacity(jobs.len());
+        for (slot, tx, ty) in jobs {
+            let mut chunk_coords = base_chunk_coords.clone();
+            chunk_coords[dims.y_axis] = ty as u64;
+            chunk_coords[dims.x_axis] = tx as u64;
+            let rel_key = meta.chunk_key(&chunk_coords);
+            let key = if prefix.is_empty() {
+                rel_key
+            } else {
+                format!("{prefix}/{rel_key}")
+            };
+            if cache_decoded
+                && let Some(decoded_bytes) = store.get_decoded_chunk(&key)
+            {
+                let plane_bytes = extract_2d_plane_nd(
+                    effective_chunk_shape,
+                    dtype,
+                    dims.y_axis,
+                    dims.x_axis,
+                    &local_non_spatial,
+                    &decoded_bytes,
+                )?;
+                let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
+                let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
+                blocks[slot] = Some(decode_plane(plane_bytes.as_ref(), valid_w, valid_h));
+            } else {
+                miss_jobs.push((slot, tx, ty));
+                miss_keys.push(key);
+            }
+        }
+        if !miss_jobs.is_empty() {
+            let payloads = crate::virtual_store::fetch_chunk_payloads(
+                store,
+                &miss_keys,
+                has_fill,
+                concurrency,
+            )
+            .await?;
+            let fetched: Vec<_> = miss_jobs
+                .into_iter()
+                .zip(miss_keys)
+                .zip(payloads)
+                .filter_map(|(((slot, tx, ty), key), raw)| raw.map(|raw| (slot, tx, ty, key, raw)))
+                .collect();
+            let work = DecodeWork::new(&meta.codecs, fetched.len(), decoded_chunk_bytes);
+            let results = decode_parallel(fetched, work, |(slot, tx, ty, key, raw)| {
+                let decoded_vec = decode_chunk_bytes(meta, &raw, &key)?;
+                let plane_bytes = extract_2d_plane_nd(
+                    effective_chunk_shape,
+                    dtype,
+                    dims.y_axis,
+                    dims.x_axis,
+                    &local_non_spatial,
+                    &decoded_vec,
+                )?;
+                let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
+                let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
+                let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
+                let cached = cache_decoded.then(|| Arc::<[u8]>::from(decoded_vec));
+                Ok::<_, ZarrError>((slot, key, cached, band))
+            });
+            for result in results {
+                let (slot, key, cached, band) = result?;
+                if let Some(decoded_bytes) = cached {
+                    store.put_decoded_chunk(&key, decoded_bytes);
                 }
-            })
-            .collect();
-        let payloads =
-            crate::virtual_store::fetch_chunk_payloads(store, &keys, has_fill, concurrency).await?;
-        let fetched: Vec<_> = jobs
-            .into_iter()
-            .zip(keys)
-            .zip(payloads)
-            .filter_map(|(((slot, tx, ty), key), raw)| raw.map(|raw| (slot, tx, ty, key, raw)))
-            .collect();
-        let work = DecodeWork::new(&meta.codecs, fetched.len(), decoded_chunk_bytes);
-        let results = decode_parallel(fetched, work, |(slot, tx, ty, key, raw)| {
-            let decoded_bytes = decode_chunk_bytes(meta, &raw, &key)?;
-            let plane_bytes = extract_2d_plane_nd(
-                effective_chunk_shape,
-                dtype,
-                dims.y_axis,
-                dims.x_axis,
-                &local_non_spatial,
-                &decoded_bytes,
-            )?;
-            let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
-            let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
-            let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
-            Ok::<_, ZarrError>((slot, band))
-        });
-        for result in results {
-            let (slot, band) = result?;
-            blocks[slot] = Some(band);
+                blocks[slot] = Some(band);
+            }
         }
     }
 
@@ -1859,10 +1942,7 @@ impl TemporalChunkPlan {
             base_elem = base_elem.saturating_add(coord * strides_elems[ax]);
         }
 
-        let nodata_values: Vec<f64> = match nodata_override {
-            Some(nd) => vec![nd],
-            None => meta.nodata_values(),
-        };
+        let nodata_values = nodata_values_with_override(meta, nodata_override);
         let nodata = nodata_values.first().copied();
         let nd_f16_values: Vec<f32> = if dtype == SampleType::Float16 {
             nodata_values
@@ -2664,16 +2744,11 @@ fn bytes_to_exact_int64_block(
             for &c in bytes[..total * 8].as_chunks::<8>().0 {
                 vals.push(i64::from_ne_bytes(c));
             }
-            let (nodata, nodata_override) = match nodata_override {
-                Some(nd) => (Vec::new(), exact_i64_from_f64(nd)),
-                None => (
-                    match exact_nodata {
-                        Some(ExactInt64NodataList::I64(list)) => list.clone(),
-                        _ => Vec::new(),
-                    },
-                    None,
-                ),
+            let nodata = match exact_nodata {
+                Some(ExactInt64NodataList::I64(list)) => list.clone(),
+                _ => Vec::new(),
             };
+            let nodata_override = nodata_override.and_then(exact_i64_from_f64);
             ExactInt64BlockData::I64 {
                 data: vals.into_boxed_slice(),
                 nodata,
@@ -2685,16 +2760,11 @@ fn bytes_to_exact_int64_block(
             for &c in bytes[..total * 8].as_chunks::<8>().0 {
                 vals.push(u64::from_ne_bytes(c));
             }
-            let (nodata, nodata_override) = match nodata_override {
-                Some(nd) => (Vec::new(), exact_u64_from_f64(nd)),
-                None => (
-                    match exact_nodata {
-                        Some(ExactInt64NodataList::U64(list)) => list.clone(),
-                        _ => Vec::new(),
-                    },
-                    None,
-                ),
+            let nodata = match exact_nodata {
+                Some(ExactInt64NodataList::U64(list)) => list.clone(),
+                _ => Vec::new(),
             };
+            let nodata_override = nodata_override.and_then(exact_u64_from_f64);
             ExactInt64BlockData::U64 {
                 data: vals.into_boxed_slice(),
                 nodata,
@@ -5129,7 +5199,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nodata_override_replaces_metadata_sentinel_at_decode_boundary_across_paths() {
+    async fn nodata_override_adds_to_metadata_sentinels_at_decode_boundary_across_paths() {
         // Issue #1250: Zarr v3 int16 (time=2, y=2, x=4) with chunk_shape [1, 2, 3] so
         // chunk (t, 0, 0) has written [-9999, -7, 10] in row 0 and chunk (t, 0, 1) is unwritten.
         let meta = ArrayMeta::from_v3_value(&serde_json::json!({
@@ -5169,20 +5239,20 @@ mod tests {
         assert_eq!(wb_default.sample_f64_checked(2, 0), 10.0);
         assert!(wb_default.sample_f64_checked(3, 0).is_nan());
 
-        // 2) ChunkWindowRequest with nodata_override = Some(-7.0):
-        //    old sentinel -9999 becomes valid, -7 is masked, unwritten chunk stays masked.
+        // 2) ChunkWindowRequest with nodata_override = Some(-7.0): -7 is masked in addition to
+        //    the CF sentinel -9999 (TiTiler's Zarr behaviour); the unwritten chunk stays masked.
         let wb_override = ChunkWindowRequest::new("v", &meta, 0, 0, 4, 2)
             .with_band(Some(0))
             .with_nodata_override(Some(-7.0))
             .read_chunk_window(&store)
             .await
             .unwrap();
-        assert_eq!(wb_override.sample_f64_checked(0, 0), -9999.0);
+        assert!(wb_override.sample_f64_checked(0, 0).is_nan());
         assert!(wb_override.sample_f64_checked(1, 0).is_nan());
         assert_eq!(wb_override.sample_f64_checked(2, 0), 10.0);
         assert!(wb_override.sample_f64_checked(3, 0).is_nan());
 
-        // 3) SparseChunksRequest with nodata_override = Some(-7.0): exact same replacement policy.
+        // 3) SparseChunksRequest with nodata_override = Some(-7.0): the same additive policy.
         let sparse = SparseChunksRequest::new("v", &meta, &[(0, 0), (1, 0)])
             .with_band(Some(0))
             .with_nodata_override(Some(-7.0))
@@ -5190,7 +5260,7 @@ mod tests {
             .await
             .unwrap();
         let blk0 = sparse.chunks.get(&(0, 0)).unwrap().as_ref().unwrap();
-        assert_eq!(blk0.data.get_f64(0), -9999.0);
+        assert!(blk0.data.get_f64(0).is_nan());
         assert!(blk0.data.get_f64(1).is_nan());
         assert_eq!(blk0.data.get_f64(2), 10.0);
         assert!(sparse.chunks.get(&(1, 0)).unwrap().is_none());
@@ -5218,16 +5288,175 @@ mod tests {
             .read_chunk_window_exact_int64(&store, Some(-7.0))
             .await
             .unwrap();
-        assert_eq!(exact_override.sample_i64_checked(0, 0), Some(-9999));
+        assert_eq!(exact_override.sample_i64_checked(0, 0), None);
         assert_eq!(exact_override.sample_i64_checked(1, 0), None);
-        assert_eq!(exact_override.sample_i64_checked(2, 0), Some(-32768));
+        assert_eq!(exact_override.sample_i64_checked(2, 0), None);
 
         let exact_frac = ChunkWindowRequest::new("i64v", &meta_i64, 0, 0, 3, 1)
             .read_chunk_window_exact_int64(&store, Some(0.5))
             .await
             .unwrap();
-        assert_eq!(exact_frac.sample_i64_checked(0, 0), Some(-9999));
+        // A non-integer override cannot match an int64 sample; the CF sentinels stay masked.
+        assert_eq!(exact_frac.sample_i64_checked(0, 0), None);
         assert_eq!(exact_frac.sample_i64_checked(1, 0), Some(-7));
-        assert_eq!(exact_frac.sample_i64_checked(2, 0), Some(-32768));
+        assert_eq!(exact_frac.sample_i64_checked(2, 0), None);
+
+        // 5) Ordinary window & sparse reads on Int64 and Uint64 with CF sentinels + nodata_override:
+        let i64_bytes2: Vec<u8> = [-9999i64, -7, 10]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        store.insert("i64w/c/0/0", i64_bytes2);
+        let i64_win = ChunkWindowRequest::new("i64w", &meta_i64, 0, 0, 3, 1)
+            .with_nodata_override(Some(-7.0))
+            .read_chunk_window(&store)
+            .await
+            .unwrap();
+        let i64_blk = i64_win.blocks[0].as_ref().unwrap();
+        assert!(i64_blk.data.get_f64(0).is_nan(), "CF _FillValue -9999 must be masked");
+        assert!(i64_blk.data.get_f64(1).is_nan(), "override -7 must be masked on ordinary Int64 window");
+        assert_eq!(i64_blk.data.get_f64(2), 10.0);
+
+        let i64_sparse = SparseChunksRequest::new("i64w", &meta_i64, &[(0, 0)])
+            .with_nodata_override(Some(-7.0))
+            .read_sparse_chunks(&store)
+            .await
+            .unwrap();
+        let i64_sblk = i64_sparse.chunks.get(&(0, 0)).unwrap().as_ref().unwrap();
+        assert!(i64_sblk.data.get_f64(0).is_nan());
+        assert!(i64_sblk.data.get_f64(1).is_nan());
+        assert_eq!(i64_sblk.data.get_f64(2), 10.0);
+
+        let meta_u64 = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [1, 3],
+            "data_type": "uint64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 3]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": 9999,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y", "x"],
+            "attributes": {"_FillValue": 9999},
+        }))
+        .unwrap();
+        let u64_bytes: Vec<u8> = [9999u64, 7, 10]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        store.insert("u64w/c/0/0", u64_bytes);
+        let u64_win = ChunkWindowRequest::new("u64w", &meta_u64, 0, 0, 3, 1)
+            .with_nodata_override(Some(7.0))
+            .read_chunk_window(&store)
+            .await
+            .unwrap();
+        let u64_blk = u64_win.blocks[0].as_ref().unwrap();
+        assert!(u64_blk.data.get_f64(0).is_nan(), "CF _FillValue 9999 must be masked");
+        assert!(u64_blk.data.get_f64(1).is_nan(), "override 7 must be masked on ordinary Uint64 window");
+        assert_eq!(u64_blk.data.get_f64(2), 10.0);
+
+        let u64_sparse = SparseChunksRequest::new("u64w", &meta_u64, &[(0, 0)])
+            .with_nodata_override(Some(7.0))
+            .read_sparse_chunks(&store)
+            .await
+            .unwrap();
+        let u64_sblk = u64_sparse.chunks.get(&(0, 0)).unwrap().as_ref().unwrap();
+        assert!(u64_sblk.data.get_f64(0).is_nan());
+        assert!(u64_sblk.data.get_f64(1).is_nan());
+        assert_eq!(u64_sblk.data.get_f64(2), 10.0);
+    }
+
+    #[tokio::test]
+    async fn decoded_chunk_cache_reuses_decoded_5d_chunk_across_distinct_slices() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CachingCountingStore {
+            inner: MemoryStore,
+            gets: AtomicUsize,
+            decoded: Mutex<HashMap<String, Arc<[u8]>>>,
+        }
+
+        impl ZarrStore for CachingCountingStore {
+            fn get<'a>(
+                &'a self,
+                key: &'a str,
+            ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                self.inner.get(key)
+            }
+
+            fn has_decoded_chunk_cache(&self) -> bool {
+                true
+            }
+
+            fn get_decoded_chunk(&self, key: &str) -> Option<Arc<[u8]>> {
+                self.decoded.lock().unwrap().get(key).cloned()
+            }
+
+            fn put_decoded_chunk(&self, key: &str, bytes: Arc<[u8]>) {
+                self.decoded.lock().unwrap().insert(key.to_string(), bytes);
+            }
+        }
+
+        // 5D cube: (ensemble=2, time=3, level=2, y=4, x=4) in a single chunk [2, 3, 2, 4, 4]
+        let meta = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 3, 2, 4, 4],
+            "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 3, 2, 4, 4]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": "NaN",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["ensemble", "time", "level", "y", "x"],
+            "attributes": {},
+        }))
+        .unwrap();
+
+        let mut raw = Vec::with_capacity(2 * 3 * 2 * 4 * 4 * 4);
+        for ens in 0..2u32 {
+            for t in 0..3u32 {
+                for lv in 0..2u32 {
+                    for y in 0..4u32 {
+                        for x in 0..4u32 {
+                            let val = (ens * 1000 + t * 100 + lv * 10 + y * 4 + x) as f32;
+                            raw.extend_from_slice(&val.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut inner = MemoryStore::new();
+        inner.insert("cube5d/c/0/0/0/0/0", raw);
+        let store = CachingCountingStore {
+            inner,
+            gets: AtomicUsize::new(0),
+            decoded: Mutex::new(HashMap::new()),
+        };
+
+        let dims = crate::select::arrange_dims(&meta).unwrap();
+
+        // Read 6 distinct (ensemble, time, level) slices from the SAME 5D chunk.
+        for (ens, t, lv) in [(0, 0, 0), (0, 1, 0), (0, 2, 1), (1, 0, 1), (1, 1, 0), (1, 2, 1)] {
+            let pinned = [(0usize, ens as u64), (1usize, t as u64), (2usize, lv as u64)];
+            let wb = ChunkWindowRequest::new("cube5d", &meta, 0, 0, 4, 4)
+                .with_slices(&dims, &pinned)
+                .read_chunk_window(&store)
+                .await
+                .unwrap();
+            let blk = wb.blocks[0].as_ref().expect("5D slice block present");
+            let expected = (ens * 1000 + t * 100 + lv * 10 + 2 * 4 + 3) as f64;
+            assert_eq!(blk.data.get_f64(2 * 4 + 3), expected);
+        }
+
+        // Underlying store `get()` must have been called ONLY ONCE across all 6 distinct 5D slices!
+        assert_eq!(
+            store.gets.load(Ordering::SeqCst),
+            1,
+            "all 6 distinct 5D slices in the same chunk must share 1 decoded-chunk entry"
+        );
     }
 }

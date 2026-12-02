@@ -668,4 +668,148 @@ mod tests {
         );
         assert_eq!(extract_json_datetime_interval(&open_start), Some((s0, s0)));
     }
+
+    #[test]
+    fn datetime_range_open_ended_inverted_and_boundary_intersections() {
+        // Open-ended intervals with `..` and empty side.
+        let open_lo_dots = DatetimeRange::parse("../2024-06-30").unwrap();
+        let open_lo_empty = DatetimeRange::parse("/2024-06-30").unwrap();
+        assert_eq!(open_lo_dots, open_lo_empty);
+        assert!(open_lo_dots.start_ns.is_none());
+        assert!(open_lo_dots.end_ns.is_some());
+        assert!(open_lo_dots.normalized_key().starts_with("../"));
+
+        let open_hi_dots = DatetimeRange::parse("2024-06-01/..").unwrap();
+        let open_hi_empty = DatetimeRange::parse("2024-06-01/").unwrap();
+        assert_eq!(open_hi_dots, open_hi_empty);
+        assert!(open_hi_dots.start_ns.is_some());
+        assert!(open_hi_dots.end_ns.is_none());
+        assert!(open_hi_dots.normalized_key().ends_with("/.."));
+
+        // Exact boundary intersections and containment.
+        let jun = DatetimeRange::parse("2024-06-01/2024-06-30").unwrap();
+        let s = jun.start_ns.unwrap();
+        let e = jun.end_ns.unwrap();
+        assert!(jun.contains_instant(s));
+        assert!(jun.contains_instant(e));
+        assert!(!jun.contains_instant(s - 1));
+        assert!(!jun.contains_instant(e + 1));
+        assert!(jun.intersects((s - 100, s)));
+        assert!(jun.intersects((e, e + 100)));
+        assert!(!jun.intersects((s - 100, s - 1)));
+        assert!(!jun.intersects((e + 1, e + 100)));
+        assert!(open_lo_dots.contains_instant(i128::MIN / 2));
+        assert!(!open_lo_dots.contains_instant(e + 1));
+        assert!(open_hi_dots.contains_instant(i128::MAX / 2));
+        assert!(!open_hi_dots.contains_instant(s - 1));
+
+        // Rejected malformed, unbounded, multi-slash, and inverted intervals.
+        for bad in [
+            "",
+            "   ",
+            "..",
+            "../..",
+            "/",
+            "../",
+            "/..",
+            "2024-01-01/2024-06-01/2024-12-01",
+            "2024-06-30/2024-06-01",
+            // 12:00-02:00 is 14:00Z, which is after 13:00Z!
+            "2024-06-01T12:00:00-02:00/2024-06-01T13:00:00Z",
+            "2024-06-01/not-a-date",
+        ] {
+            assert!(
+                matches!(DatetimeRange::parse(bad), Err(crate::CatalogError::BadRequest(_))),
+                "expected BadRequest for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn epoch_int_to_ns_scales_all_units_and_negative_epochs() {
+        assert_eq!(epoch_int_to_ns(0), 0);
+        // Seconds (< 1e11)
+        assert_eq!(epoch_int_to_ns(1_700_000_000), 1_700_000_000_000_000_000);
+        assert_eq!(epoch_int_to_ns(-86_400), -86_400_000_000_000);
+        // Milliseconds (1e11..1e14)
+        assert_eq!(epoch_int_to_ns(1_700_000_000_000), 1_700_000_000_000_000_000);
+        assert_eq!(epoch_int_to_ns(-1_700_000_000_000), -1_700_000_000_000_000_000);
+        // Microseconds (1e14..1e17)
+        assert_eq!(epoch_int_to_ns(1_700_000_000_000_000), 1_700_000_000_000_000_000);
+        assert_eq!(epoch_int_to_ns(-1_700_000_000_000_000), -1_700_000_000_000_000_000);
+        // Nanoseconds (>= 1e17)
+        assert_eq!(epoch_int_to_ns(1_700_000_000_000_000_123), 1_700_000_000_000_000_123);
+        assert_eq!(epoch_int_to_ns(-1_700_000_000_000_000_123), -1_700_000_000_000_000_123);
+    }
+
+    #[test]
+    fn rfc3339_offsets_subsecond_truncation_and_json_extraction_variants() {
+        // Offsets crossing year boundaries (both positive and negative) and compact ±HHMM.
+        let (pos_yr, _) = parse_rfc3339_to_utc_ns("2024-01-01T00:30:00+02:00").unwrap();
+        assert_eq!(format_utc_ns_rfc3339(pos_yr).as_deref(), Some("2023-12-31T22:30:00Z"));
+
+        let (neg_yr, _) = parse_rfc3339_to_utc_ns("2023-12-31T23:30:00-0200").unwrap();
+        assert_eq!(format_utc_ns_rfc3339(neg_yr).as_deref(), Some("2024-01-01T01:30:00Z"));
+
+        // >9 fractional digits truncate cleanly to nanosecond precision.
+        let (sub, _) = parse_rfc3339_to_utc_ns("2024-06-15T12:00:00.123456789999Z").unwrap();
+        assert_eq!(format_utc_ns_rfc3339(sub).as_deref(), Some("2024-06-15T12:00:00.123456789Z"));
+
+        // Pre-1970 subsecond negative nanoseconds format properly; negative year returns None.
+        assert_eq!(format_utc_ns_rfc3339(-1), Some("1969-12-31T23:59:59.999999999Z".into()));
+        let neg_year_ns = i128::from(days_from_civil(-1, 12, 31)) * NS_PER_DAY;
+        assert_eq!(format_utc_ns_rfc3339(neg_year_ns), None);
+
+        // Malformed offsets and time components rejected.
+        for bad in [
+            "2024-06-15T12:00:00+01",
+            "2024-06-15T12:00:00-24:00",
+            "2024-06-15T12:00:00+00:60",
+            "2024-06-15T1200:00Z",
+            "2024-06-15T12:00:00.",
+        ] {
+            assert_eq!(parse_rfc3339_to_utc_ns(bad), None, "{bad}");
+        }
+
+        // JSON extraction variants: start/end, datetime_min/datetime_max, end-only, inverted clamping, missing.
+        let start_end_obj = serde_json::json!({
+            "datetime": { "start": "2024-01-01", "end": "2024-01-31" }
+        });
+        assert_eq!(
+            extract_json_datetime_range(start_end_obj.as_object().unwrap()),
+            Some(DatetimeRange::parse("2024-01-01/2024-01-31").unwrap())
+        );
+
+        let min_max_obj = serde_json::json!({
+            "datetime_min": "2024-02-01T00:00:00Z",
+            "datetime_max": "2024-02-29T23:59:59Z"
+        });
+        assert_eq!(
+            extract_json_datetime_range(min_max_obj.as_object().unwrap()),
+            Some(DatetimeRange::parse("2024-02-01T00:00:00Z/2024-02-29T23:59:59Z").unwrap())
+        );
+
+        let end_only = serde_json::json!({ "end_datetime": "2024-03-15T12:00:00Z" });
+        let (e0, _) = parse_rfc3339_to_utc_ns("2024-03-15T12:00:00Z").unwrap();
+        assert_eq!(extract_json_datetime_interval(&end_only), Some((e0, e0)));
+        assert_eq!(
+            extract_json_datetime_bounds(end_only.as_object().unwrap()),
+            Some((i128::MIN, e0))
+        );
+
+        // Inverted start_datetime > end_datetime clamps end to start in extract_json_datetime_interval.
+        let inverted = serde_json::json!({
+            "start_datetime": "2024-08-01T00:00:00Z",
+            "end_datetime": "2024-07-01T00:00:00Z"
+        });
+        let (aug, _) = parse_rfc3339_to_utc_ns("2024-08-01T00:00:00Z").unwrap();
+        assert_eq!(extract_json_datetime_interval(&inverted), Some((aug, aug)));
+
+        // Missing or unparseable fields return None.
+        assert_eq!(extract_json_datetime_interval(&serde_json::json!({})), None);
+        assert_eq!(
+            extract_json_datetime_interval(&serde_json::json!({ "datetime": "not-a-date" })),
+            None
+        );
+    }
 }

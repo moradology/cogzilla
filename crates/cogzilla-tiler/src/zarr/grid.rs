@@ -412,6 +412,7 @@ pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<ZarrRectPlan> 
     let mut max_v = f32::NEG_INFINITY;
     let mut any_in = false;
 
+    let mut cursor = cogzilla_zarr::CurvilinearCursor::new();
     for py_g in 0..grid_h {
         let py_s = py_g as isize - halo as isize;
         let dy = max_y - (py_s as f64 + 0.5) * step_y;
@@ -435,7 +436,7 @@ pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<ZarrRectPlan> 
                 }
                 geo.crs.model.from_lonlat_deg(lon, lat)
             };
-            if let Some((col, row)) = geo.crs_to_pixel(sx, sy) {
+            if let Some((col, row)) = geo.crs_to_pixel_with_cursor(sx, sy, &mut cursor) {
                 let uu = (col - 0.5) as f32;
                 let vv = (row - 0.5) as f32;
                 u_coords[row_off + px_g] = uu;

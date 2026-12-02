@@ -118,7 +118,7 @@ cogzilla-ml inspect /path/to/local-or-remote.tif --json
 - **Rendering per request**: rescaling, all 211 `rio-tiler` colormaps, all 15 GDAL resampling methods, band math (`expression=` or presets such as `ndvi`), multi-file composites and mosaics, plus automatic `wgpu` GPU acceleration (Metal/Vulkan) with silent CPU fallback.
 - **Terrain**: hillshade, multidirectional hillshade, shaded relief, slope, aspect, curvature, TRI/roughness/TPI, sky-view factor, openness, cast shadows, and vector contours/isobands/polygonize, plus Terrarium and Terrain-RGB tiles for 3D maps.
 - **Cloud storage**: S3, GCS, Azure Blob and plain HTTP, configured with the same environment variables as GDAL.
-- **Operations & runtimes**: a 21-crate modular Rust workspace (`cogzilla-tiler` core facade powering the embeddable `cogzilla-api` HTTP library, `cogzilla-server`, `cogzilla-lambda`, `cogzilla-wasm` browser/WASM renderer, `cogzilla-ml` GeoAI CLI, and `cogzilla-py` Python bindings with NumPy/DLPack/Arrow C Stream) with no GDAL or Python required at runtime, multi-tier RAM/disk caching, lock-free AIMD admission control, `ETag` and `Cache-Control` headers, and Prometheus metrics.
+- **Operations & runtimes**: a 22-crate modular Rust workspace (`cogzilla-tiler` core facade powering the embeddable `cogzilla-api` HTTP library, `cogzilla-server`, `cogzilla-lambda`, `cogzilla-wasm` browser/WASM renderer, `cogzilla-ml` GeoAI CLI, and `cogzilla-py` Python bindings with NumPy/DLPack/Arrow C Stream) with no GDAL or Python required at runtime, multi-tier RAM/disk caching, lock-free AIMD admission control, `ETag` and `Cache-Control` headers, and Prometheus metrics.
 
 ## Coming from TiTiler
 
@@ -139,7 +139,7 @@ Change the base URL. The `/cog`, `/stac`, `/mosaicjson`, `/zarr`, `/algorithms`,
 | [AWS Lambda](deploy/lambda/README.md) | One-command deploy script, SAM template, and Terraform snippet |
 | [Benchmarks](docs/benchmarks.md) | Where each number comes from and what it does not show |
 | [GPU benchmarks](docs/gpu-benchmarks.md) | Metal/Vulkan GPU continuous batching and sustained map-server soak benchmarks |
-| [How it works](docs/architecture.md) | Why there is no GDAL, the 21-crate workspace graph, `DatasetReader`, CI boundary checks, and pipeline stages |
+| [How it works](docs/architecture.md) | Why there is no GDAL, the 22-crate workspace graph, `DatasetReader`, CI boundary checks, and pipeline stages |
 | [Cache architecture](docs/cache-tiers.md) | Tier 0–2 block/tile caches, Zarr/PMTiles/catalog/GPU caches, freshness, and invalidation |
 | [Zarr integration](docs/zarr-integration.md) | Zarr v2/v3, sharding, Icechunk, Kerchunk JSON/Parquet, curvilinear grids, and safety caps |
 | [Releasing](docs/releasing.md) | Version bumps, tagging, crates.io Trusted Publishing, dry-runs, and partial-release recovery |

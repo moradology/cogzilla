@@ -346,4 +346,51 @@ mod tests {
         assert_eq!(tj["name"], "layer");
         assert_eq!(tj["center"], json!([20.0, 30.0, 2]));
     }
+
+    #[test]
+    fn media_type_all_variants_and_metadata_edge_cases() {
+        assert_eq!(wmts_media_type("tiff"), "image/tiff; application=geotiff");
+        assert_eq!(wmts_media_type("npy"), "application/x-binary");
+        assert_eq!(wmts_media_type("f32"), "application/octet-stream");
+        assert_eq!(wmts_media_type("bin"), "application/octet-stream");
+        assert_eq!(wmts_media_type("raw"), "application/octet-stream");
+        assert_eq!(wmts_media_type("unknown"), "image/png");
+
+        // TileJSON omits "name" when None
+        let tj_anon = build_tilejson_3(&TileJsonSpec {
+            name: None,
+            version: "2.0.0",
+            tiles: vec!["http://host/{z}/{x}/{y}.png".into()],
+            minzoom: 0,
+            maxzoom: 5,
+            bounds: [-180.0, -85.0, 180.0, 85.0],
+        });
+        assert!(tj_anon.get("name").is_none());
+        assert_eq!(tj_anon["scheme"], "xyz");
+
+        // WMTS with use_epsg=false, style_title=Some, clamped tile_scale=0 -> 1, and inverted-axis TMS
+        let laea_layer = WmtsLayerSpec {
+            title: "Europe",
+            identifier: "eu",
+            style_id: "default",
+            style_title: Some("Default <Style>"),
+            bounds: [-10.0, 35.0, 30.0, 65.0],
+            tms_id: "EuropeanETRS89_LAEAQuad",
+            minzoom: 0,
+            maxzoom: 1,
+            media_type: wmts_media_type("png"),
+            tile_template: "http://host/tiles/eu/{TileMatrix}/{TileCol}/{TileRow}.png".into(),
+        };
+        let xml = build_wmts_capabilities_xml(&WmtsCapabilitiesSpec {
+            service_title: "EU Service",
+            capabilities_url: "http://host/wmts",
+            tile_base_url: "http://host/tiles",
+            tile_scale: 0, // clamped to 1
+            use_epsg: false,
+            layers: &[laea_layer],
+        });
+        assert!(xml.contains("<ows:Title>Default &lt;Style&gt;</ows:Title>"));
+        assert!(xml.contains("<TileWidth>256</TileWidth>"));
+        assert!(xml.contains("http://www.opengis.net/def/crs/EPSG/0/3035"));
+    }
 }

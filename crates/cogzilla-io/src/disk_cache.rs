@@ -585,4 +585,120 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn key_generation_oversized_skip_overwrite_and_invalidate() {
+        let k1 = DiskBlockCache::key_bytes("s3://b/a.tif", 0, 1);
+        let k2 = DiskBlockCache::key_bytes("s3://b/a.tif", 1, 1);
+        let k3 = DiskBlockCache::key_bytes("s3://b/a.tif", 0, 2);
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+        let hex = DiskBlockCache::key_hex("s3://b/a.tif", 0, 1);
+        assert_eq!(hex.len(), 32);
+        assert_eq!(hex, hex::encode(k1));
+
+        let dir = temp_dir("oversized_invalidate");
+        let c = DiskBlockCache::open(&dir, 64).unwrap();
+
+        // Payload + 8-byte header > 64 is silently ignored by both put_sync and put_async.
+        let big = vec![9u8; 60];
+        c.put_sync("s3://b/a.tif", 0, 1, &big);
+        c.put_async("s3://b/a.tif", 0, 2, Bytes::from(big));
+        c.flush();
+        assert_eq!(c.entry_count(), 0);
+        assert_eq!(c.stats().bytes_used, 0);
+
+        // Overwriting an existing key updates bytes_used accurately.
+        c.put_sync("s3://b/a.tif", 0, 1, b"short");
+        assert_eq!(c.stats().bytes_used, (HEADER_LEN + 5) as u64);
+        c.put_sync("s3://b/a.tif", 0, 1, b"much-longer-payload");
+        assert_eq!(c.stats().bytes_used, (HEADER_LEN + 19) as u64);
+        assert_eq!(
+            c.get_sync("s3://b/a.tif", 0, 1).unwrap().as_ref(),
+            b"much-longer-payload"
+        );
+
+        // invalidate() removes index + file and decrements bytes_used.
+        let path = c.entry_path(k1);
+        assert!(path.exists());
+        c.invalidate(k1);
+        assert!(!path.exists());
+        assert_eq!(c.entry_count(), 0);
+        assert_eq!(c.stats().bytes_used, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_headers_external_deletion_and_scan_existing_cleanup() {
+        let dir = temp_dir("corrupt_scan");
+        let c = DiskBlockCache::open(&dir, 64 * 1024).unwrap();
+
+        // 1. Truncated file (< HEADER_LEN) fails open, increments read_errors, and deletes file.
+        c.put_sync("s3://b/c.tif", 0, 1, b"payload-1");
+        let k1 = DiskBlockCache::key_bytes("s3://b/c.tif", 0, 1);
+        let p1 = c.entry_path(k1);
+        fs::write(&p1, b"CGZ").unwrap();
+        assert!(c.get_sync("s3://b/c.tif", 0, 1).is_none());
+        assert_eq!(c.stats().read_errors, 1);
+        assert!(!p1.exists());
+        assert_eq!(c.stats().bytes_used, 0);
+
+        // 2. Bad magic bytes fails open, increments read_errors, and deletes file.
+        c.put_sync("s3://b/c.tif", 0, 2, b"payload-2");
+        let k2 = DiskBlockCache::key_bytes("s3://b/c.tif", 0, 2);
+        let p2 = c.entry_path(k2);
+        fs::write(&p2, b"XXXX1234payload-2").unwrap();
+        assert!(c.get_sync("s3://b/c.tif", 0, 2).is_none());
+        assert_eq!(c.stats().read_errors, 2);
+        assert!(!p2.exists());
+        assert_eq!(c.stats().bytes_used, 0);
+
+        // 3. Externally deleted file prunes ghost key without incrementing read_errors.
+        c.put_sync("s3://b/c.tif", 0, 3, b"payload-3");
+        let k3 = DiskBlockCache::key_bytes("s3://b/c.tif", 0, 3);
+        let p3 = c.entry_path(k3);
+        fs::remove_file(&p3).unwrap();
+        assert!(c.get_sync("s3://b/c.tif", 0, 3).is_none());
+        assert_eq!(c.stats().read_errors, 2, "NotFound must not increment read_errors");
+        assert_eq!(c.entry_count(), 0);
+        assert_eq!(c.stats().bytes_used, 0);
+
+        // 4. scan_existing removes leftover .tmp.* files, ignores junk files, and enforces smaller cap.
+        c.put_sync("s3://b/c.tif", 0, 10, &[1u8; 40]);
+        c.put_sync("s3://b/c.tif", 0, 11, &[2u8; 40]);
+        let sub = dir.join("00");
+        fs::create_dir_all(&sub).unwrap();
+        let tmp_file = sub.join("deadbeef.cgz.tmp.123.0");
+        let junk_file = sub.join("not_a_key.cgz");
+        let non_hex = sub.join("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.cgz");
+        fs::write(&tmp_file, b"partial").unwrap();
+        fs::write(&junk_file, b"junk").unwrap();
+        fs::write(&non_hex, b"junk").unwrap();
+        drop(c);
+
+        // Reopen with cap=60 bytes (each entry is 48 bytes -> must evict at least 1).
+        let c2 = DiskBlockCache::open(&dir, 60).unwrap();
+        assert!(!tmp_file.exists(), "stale .tmp.* file must be cleaned on open");
+        assert!(junk_file.exists(), "unrelated files must not be deleted");
+        assert_eq!(c2.entry_count(), 1);
+        assert!(c2.stats().bytes_used <= 60);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn async_get_hits_and_misses_cleanly() {
+        let dir = temp_dir("async_get");
+        let c = DiskBlockCache::open(&dir, 64 * 1024).unwrap();
+        assert!(c.get("s3://b/a.tif", 0, 0).await.is_none());
+        assert_eq!(c.stats().misses, 1);
+
+        c.put_sync("s3://b/a.tif", 0, 0, b"async-tile-bytes");
+        let got = c.get("s3://b/a.tif", 0, 0).await.unwrap();
+        assert_eq!(got.as_ref(), b"async-tile-bytes");
+        assert_eq!(c.stats().hits, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

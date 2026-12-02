@@ -1374,4 +1374,222 @@ mod tests {
         assert_eq!(c64_band.validity().is_valid(1), Some(false));
         assert_eq!(c64_band.validity().is_valid(2), None);
     }
+
+    #[test]
+    fn aligned_slab_empty_filled_alignment_and_debug() {
+        let mut empty = AlignedF32Slab::new_uninit(0);
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.as_slice(), &[]);
+        assert_eq!(empty.as_mut_slice(), &mut []);
+        assert_eq!(&*empty, &[]);
+        assert_eq!(&mut *empty, &mut []);
+
+        let empty_filled = AlignedF32Slab::filled(0, 7.0);
+        assert!(empty_filled.is_empty());
+
+        let mut s = AlignedF32Slab::filled(17, 3.25);
+        assert_eq!(s.len(), 17);
+        assert!(!s.is_empty());
+        assert_eq!((s.as_slice().as_ptr() as usize) % 64, 0);
+        assert!(s.iter().all(|&v| v == 3.25));
+        s[0] = -1.5;
+        assert_eq!(s[0], -1.5);
+        assert!(format!("{s:?}").contains("len: 17"));
+
+        // BlockStats::ALL_NODATA
+        const {
+            assert!(BlockStats::ALL_NODATA.all_nodata);
+            assert!(!BlockStats::ALL_NODATA.no_nodata);
+        }
+        assert!(BlockStats::ALL_NODATA.min.is_nan());
+        assert!(BlockStats::ALL_NODATA.max.is_nan());
+
+        // From<AlignedF32Slab> for BandData
+        let b: BandData = s.into();
+        assert_eq!(b.len(), 17);
+        assert_eq!(b.byte_len(), 17 * 4);
+        assert_eq!(b.as_f32_slice().unwrap()[0], -1.5);
+    }
+
+    #[test]
+    fn band_data_metadata_accessors_and_get_f32_f64_i64_u64_agree() {
+        // Empty band
+        let empty = BandData::U8 { data: Box::new([]), nodata: None };
+        assert!(empty.is_empty());
+        assert!(empty.validity().is_empty());
+        assert_eq!(empty.byte_len(), 0);
+
+        // RgbU8Channel with invalid channel >= 3 returns None from sample()
+        let rgb: Arc<[u8]> = Arc::from([10u8, 20, 30, 40, 50, 60]);
+        let bad_ch = BandData::RgbU8Channel { rgb: rgb.clone(), channel: 3, nodata: None };
+        assert_eq!(bad_ch.sample(0), None);
+
+        // Build all 9 variants with 2 pixels: pixel 0 valid, pixel 1 nodata/masked/non-finite
+        let mut f32_slab = AlignedF32Slab::new_uninit(2);
+        f32_slab.copy_from_slice(&[12.5, f32::NAN]);
+        let mut re32 = AlignedF32Slab::new_uninit(2);
+        let mut im32 = AlignedF32Slab::new_uninit(2);
+        re32.copy_from_slice(&[3.0, f32::NAN]);
+        im32.copy_from_slice(&[4.0, 1.0]);
+
+        let bands: Vec<(BandData, f64, usize, bool)> = vec![
+            (BandData::F32(f32_slab), 12.5, 8, false),
+            (BandData::F64(Box::new([12.5, f64::NAN])), 12.5, 16, false),
+            (BandData::U16 { data: Box::new([500, 0]), nodata: Some(0) }, 500.0, 4, false),
+            (BandData::U8 { data: Box::new([77, 255]), nodata: Some(255) }, 77.0, 2, false),
+            (
+                BandData::I64 {
+                    data: Box::new([-99, 10]),
+                    nodata: None,
+                    valid: Some(Box::new([1, 0])),
+                },
+                -99.0,
+                18,
+                false,
+            ),
+            (
+                BandData::U64 {
+                    data: Box::new([123, 999]),
+                    nodata: Some(999),
+                    valid: None,
+                },
+                123.0,
+                16,
+                false,
+            ),
+            (
+                BandData::RgbU8Channel {
+                    rgb,
+                    channel: 2,
+                    nodata: Some(60),
+                },
+                30.0,
+                2,
+                false,
+            ),
+            (BandData::ComplexF32 { re: re32, im: im32 }, 5.0, 16, true),
+            (
+                BandData::ComplexF64 {
+                    re: Box::new([3.0, 1.0]),
+                    im: Box::new([4.0, f64::INFINITY]),
+                },
+                5.0,
+                32,
+                true,
+            ),
+        ];
+
+        for (band, expected0, expected_bytes, expected_complex) in &bands {
+            assert_eq!(band.len(), 2);
+            assert!(!band.is_empty());
+            assert_eq!(band.byte_len(), *expected_bytes);
+            assert_eq!(band.is_complex(), *expected_complex);
+
+            // Checked and unchecked f32/f64 getters agree
+            assert!((band.get_f32(0) - *expected0 as f32).abs() < 1e-5);
+            assert!((band.get_f64(0) - *expected0).abs() < 1e-9);
+            assert!(band.get_f32(1).is_nan());
+            assert!(band.get_f64(1).is_nan());
+            // SAFETY: idx 0 and 1 are < band.len() == 2.
+            unsafe {
+                assert!((band.get_f32_unchecked(0) - *expected0 as f32).abs() < 1e-5);
+                assert!((band.get_f64_unchecked(0) - *expected0).abs() < 1e-9);
+                assert!(band.get_f32_unchecked(1).is_nan());
+                assert!(band.get_f64_unchecked(1).is_nan());
+            }
+
+            // Complex getters on scalar vs complex bands
+            let (cr32, ci32) = band.get_complex_f32(0);
+            let (cr64, ci64) = band.get_complex_f64(0);
+            if *expected_complex {
+                assert_eq!((cr32, ci32), (3.0, 4.0));
+                assert_eq!((cr64, ci64), (3.0, 4.0));
+            } else {
+                assert_eq!((cr32, ci32), (*expected0 as f32, 0.0));
+                assert_eq!((cr64, ci64), (*expected0, 0.0));
+                let (nr32, ni32) = band.get_complex_f32(1);
+                let (nr64, ni64) = band.get_complex_f64(1);
+                assert!(nr32.is_nan() && ni32.is_nan());
+                assert!(nr64.is_nan() && ni64.is_nan());
+            }
+        }
+
+        // Exact i64/u64 getters preserve >2^53 integers and return None on mismatch/nodata/masked
+        let big_i64 = (1i64 << 53) + 7;
+        let i64_band = BandData::I64 {
+            data: Box::new([big_i64, -1, 42]),
+            nodata: Some(-1),
+            valid: Some(Box::new([1, 1, 0])),
+        };
+        assert_eq!(i64_band.get_i64(0), Some(big_i64));
+        assert_eq!(i64_band.get_i64(1), None);
+        assert_eq!(i64_band.get_i64(2), None);
+        assert_eq!(i64_band.get_u64(0), None);
+        // SAFETY: indices 0..3 are < len == 3.
+        unsafe {
+            assert_eq!(i64_band.get_i64_unchecked(0), Some(big_i64));
+            assert_eq!(i64_band.get_i64_unchecked(1), None);
+            assert_eq!(i64_band.get_i64_unchecked(2), None);
+            assert_eq!(i64_band.get_u64_unchecked(0), None);
+        }
+
+        let big_u64 = (1u64 << 53) + 9;
+        let u64_band = BandData::U64 {
+            data: Box::new([big_u64, 0, 5]),
+            nodata: Some(0),
+            valid: Some(Box::new([1, 1, 0])),
+        };
+        assert_eq!(u64_band.get_u64(0), Some(big_u64));
+        assert_eq!(u64_band.get_u64(1), None);
+        assert_eq!(u64_band.get_u64(2), None);
+        assert_eq!(u64_band.get_i64(0), None);
+        // SAFETY: indices 0..3 are < len == 3.
+        unsafe {
+            assert_eq!(u64_band.get_u64_unchecked(0), Some(big_u64));
+            assert_eq!(u64_band.get_u64_unchecked(1), None);
+            assert_eq!(u64_band.get_u64_unchecked(2), None);
+            assert_eq!(u64_band.get_i64_unchecked(0), None);
+        }
+
+        // Typed slice accessors on complex and f64 bands
+        assert!(bands[1].0.as_f64_slice().is_some());
+        assert!(bands[0].0.as_f64_slice().is_none());
+        assert!(bands[7].0.as_complex_f32().is_some());
+        assert!(bands[7].0.as_complex_f64().is_none());
+        assert!(bands[8].0.as_complex_f64().is_some());
+        assert!(bands[8].0.as_complex_f32().is_none());
+    }
+
+    #[test]
+    fn make_f32_mut_promotes_and_normalizes_nodata_to_nan() {
+        // U16 promotion
+        let mut u16_band = BandData::U16 {
+            data: Box::new([10, 65535, 20]),
+            nodata: Some(65535),
+        };
+        let slice = u16_band.make_f32_mut();
+        assert_eq!(slice[0], 10.0);
+        assert!(slice[1].is_nan());
+        assert_eq!(slice[2], 20.0);
+        slice[2] = 99.0;
+        assert_eq!(u16_band.as_f32_slice().unwrap()[2], 99.0);
+
+        // ComplexF64 promotion computes amplitude and normalizes non-finite to NaN
+        let mut c64 = BandData::ComplexF64 {
+            re: Box::new([6.0, f64::NAN]),
+            im: Box::new([8.0, 2.0]),
+        };
+        let cs = c64.make_f32_mut();
+        assert!((cs[0] - 10.0).abs() < 1e-6);
+        assert!(cs[1].is_nan());
+
+        // Already F32 stays in-place (same pointer)
+        let mut f32_band = BandData::F32(AlignedF32Slab::filled(4, 1.0));
+        let ptr_before = f32_band.as_f32_slice().unwrap().as_ptr();
+        let fs = f32_band.make_f32_mut();
+        assert_eq!(fs.as_ptr(), ptr_before);
+        fs[1] = 2.0;
+        assert_eq!(f32_band.as_f32_slice().unwrap()[1], 2.0);
+    }
 }

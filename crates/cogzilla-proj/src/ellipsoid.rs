@@ -2605,4 +2605,285 @@ mod tests {
             assert!((lat2 - lat).abs() < 1e-7, "lat {lat} -> {lat2}");
         }
     }
+
+    #[test]
+    fn hotine_oblique_mercator_variant_a_b_equatorial_and_domain_boundaries() {
+        // Variant B (no_uoff = false): Alaska Zone 1-style oblique Mercator
+        let hom_b = HotineObliqueMercator::new(HotineObliqueMercatorParams {
+            ellip: Ellipsoid::WGS84,
+            lat0_deg: 57.0,
+            lonc_deg: -133.666_666_666_7,
+            alpha_deg: -36.869_897_645_8,
+            gamma_deg: -36.869_897_645_8,
+            k0: 0.9999,
+            false_easting: 5_000_000.0,
+            false_northing: -5_000_000.0,
+            no_uoff: false,
+        });
+        assert!(hom_b.u_c.abs() > 1.0, "Variant B must have non-zero u_c");
+
+        // Variant A (no_uoff = true): Kertau RSO Malaya (EPSG:3168-style)
+        let hom_a = HotineObliqueMercator::new(HotineObliqueMercatorParams {
+            ellip: Ellipsoid::EVEREST_1830_RSO,
+            lat0_deg: 4.0,
+            lonc_deg: 102.25,
+            alpha_deg: 323.025_796_466_666_65,
+            gamma_deg: 323.130_102_361_111_1,
+            k0: 0.999_84,
+            false_easting: 804_671.0,
+            false_northing: 0.0,
+            no_uoff: true,
+        });
+        assert_eq!(hom_a.u_c, 0.0, "Variant A must have u_c == 0.0");
+
+        // Equatorial origin branch (|lat0| < 1e-10)
+        let hom_eq = HotineObliqueMercator::new(HotineObliqueMercatorParams {
+            ellip: Ellipsoid::WGS84,
+            lat0_deg: 0.0,
+            lonc_deg: 15.0,
+            alpha_deg: 30.0,
+            gamma_deg: 30.0,
+            k0: 0.9996,
+            false_easting: 500_000.0,
+            false_northing: 0.0,
+            no_uoff: false,
+        });
+        assert_eq!(hom_eq.u_c, 0.0);
+
+        for (proj, lon_deg, lat_deg) in [
+            (&hom_b, -134.4197_f64, 58.3019_f64),
+            (&hom_b, -131.6461, 55.3422),
+            (&hom_a, 101.6869, 3.1390),
+            (&hom_a, 103.8198, 1.3521),
+            (&hom_eq, 16.5, 2.25),
+            (&hom_eq, 13.5, -3.5),
+        ] {
+            let (e, n) = proj.forward(lon_deg.to_radians(), lat_deg.to_radians());
+            assert!(e.is_finite() && n.is_finite(), "non-finite forward for ({lon_deg}, {lat_deg})");
+            let (lon2, lat2) = proj.inverse(e, n);
+            assert!(
+                (lon2.to_degrees() - lon_deg).abs() < 1e-8,
+                "HOM lon round-trip: {lon_deg} -> {}",
+                lon2.to_degrees()
+            );
+            assert!(
+                (lat2.to_degrees() - lat_deg).abs() < 1e-8,
+                "HOM lat round-trip: {lat_deg} -> {}",
+                lat2.to_degrees()
+            );
+        }
+
+        // Domain boundaries: poles and non-finite inputs return (NaN, NaN)
+        for &(lon, lat) in &[
+            (0.0, std::f64::consts::FRAC_PI_2),
+            (0.0, -std::f64::consts::FRAC_PI_2),
+            (f64::NAN, 0.5),
+            (0.5, f64::INFINITY),
+        ] {
+            let (x, y) = hom_b.forward(lon, lat);
+            assert!(x.is_nan() && y.is_nan(), "expected NaN for ({lon}, {lat}), got ({x}, {y})");
+        }
+        let (ilon, ilat) = hom_b.inverse(f64::NAN, 0.0);
+        assert!(ilon.is_nan() && ilat.is_nan());
+        let (ilon2, ilat2) = hom_b.inverse(1e12, 0.0);
+        assert!(ilon2.is_nan() && ilat2.is_nan());
+    }
+
+    #[test]
+    fn krovak_east_north_and_south_west_roundtrip_and_domain_boundaries() {
+        let k_en = Krovak::sjtsk(true);
+        let k_sw = Krovak::sjtsk(false);
+
+        for (lon_deg, lat_deg) in [(14.42076_f64, 50.08804_f64), (16.60684, 49.19506), (17.10775, 48.14859)]
+        {
+            let (x_en, y_en) = k_en.forward(lon_deg.to_radians(), lat_deg.to_radians());
+            let (x_sw, y_sw) = k_sw.forward(lon_deg.to_radians(), lat_deg.to_radians());
+            // East-North (EPSG:5514) is (-yw, -xs) of South-West (EPSG:5513) (xs, yw)
+            assert!((x_en + y_sw).abs() < 1e-9, "x_en={x_en} vs -y_sw={}", -y_sw);
+            assert!((y_en + x_sw).abs() < 1e-9, "y_en={y_en} vs -x_sw={}", -x_sw);
+
+            let (lon_en, lat_en) = k_en.inverse(x_en, y_en);
+            assert!((lon_en.to_degrees() - lon_deg).abs() < 1e-8);
+            assert!((lat_en.to_degrees() - lat_deg).abs() < 1e-8);
+
+            let (lon_sw, lat_sw) = k_sw.inverse(x_sw, y_sw);
+            assert!((lon_sw.to_degrees() - lon_deg).abs() < 1e-8);
+            assert!((lat_sw.to_degrees() - lat_deg).abs() < 1e-8);
+        }
+
+        // Domain boundaries: poles, non-finite inputs, and cone apex (rho == 0) return (NaN, NaN)
+        for &(lon, lat) in &[
+            (0.0, std::f64::consts::FRAC_PI_2),
+            (0.0, -std::f64::consts::FRAC_PI_2),
+            (f64::NAN, 0.8),
+            (0.2, f64::NEG_INFINITY),
+        ] {
+            let (x, y) = k_en.forward(lon, lat);
+            assert!(x.is_nan() && y.is_nan());
+        }
+        let (o_lon, o_lat) = k_en.inverse(0.0, 0.0);
+        assert!(o_lon.is_nan() && o_lat.is_nan());
+        let (n_lon, n_lat) = k_en.inverse(f64::NAN, -1_000_000.0);
+        assert!(n_lon.is_nan() && n_lat.is_nan());
+    }
+
+    #[test]
+    fn helmert_transform_identity_poles_and_non_finite() {
+        let identity =
+            HelmertTransform::position_vector(Ellipsoid::WGS84, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0);
+        for &(lon, lat) in &[
+            (0.0, 0.0),
+            (-122.4194, 37.7749),
+            (179.9, -45.0),
+            (0.0, 90.0),
+            (0.0, -90.0),
+        ] {
+            let (lon_w, lat_w) = identity.datum_to_wgs84_deg(lon, lat);
+            assert!((lat_w - lat).abs() < 1e-10, "identity lat {lat} -> {lat_w}");
+            if lat.abs() < 89.9 {
+                assert!((lon_w - lon).abs() < 1e-10, "identity lon {lon} -> {lon_w}");
+            }
+            let (lon_d, lat_d) = identity.wgs84_to_datum_deg(lon_w, lat_w);
+            assert!((lat_d - lat).abs() < 1e-10);
+            if lat.abs() < 89.9 {
+                assert!((lon_d - lon).abs() < 1e-10);
+            }
+        }
+
+        // Non-finite inputs return (NaN, NaN) in both directions
+        for &(lon, lat) in &[(f64::NAN, 10.0), (10.0, f64::INFINITY), (f64::NEG_INFINITY, 0.0)] {
+            let (a, b) = HelmertTransform::OSGB36_TO_WGS84.datum_to_wgs84_deg(lon, lat);
+            assert!(a.is_nan() && b.is_nan());
+            let (c, d) = HelmertTransform::OSGB36_TO_WGS84.wgs84_to_datum_deg(lon, lat);
+            assert!(c.is_nan() && d.is_nan());
+        }
+    }
+
+    #[test]
+    fn polar_stereographic_pole_scale_and_hemisphere_roundtrips() {
+        // UPS North (EPSG:32661) and UPS South (EPSG:32761)
+        let ups_n = PolarStereographic::new_pole_scale(
+            Ellipsoid::WGS84,
+            false,
+            0.994,
+            0.0,
+            2_000_000.0,
+            2_000_000.0,
+        );
+        let ups_s = PolarStereographic::new_pole_scale(
+            Ellipsoid::WGS84,
+            true,
+            0.994,
+            0.0,
+            2_000_000.0,
+            2_000_000.0,
+        );
+
+        // Exact poles map to (FE, FN) and invert back to ±90°
+        let (nx, ny) = ups_n.forward(0.0, std::f64::consts::FRAC_PI_2);
+        assert!((nx - 2_000_000.0).abs() < 1e-6 && (ny - 2_000_000.0).abs() < 1e-6);
+        let (_, nlat) = ups_n.inverse(2_000_000.0, 2_000_000.0);
+        assert!((nlat.to_degrees() - 90.0).abs() < 1e-9);
+
+        let (sx, sy) = ups_s.forward(0.0, -std::f64::consts::FRAC_PI_2);
+        assert!((sx - 2_000_000.0).abs() < 1e-6 && (sy - 2_000_000.0).abs() < 1e-6);
+        let (_, slat) = ups_s.inverse(2_000_000.0, 2_000_000.0);
+        assert!((slat.to_degrees() + 90.0).abs() < 1e-9);
+
+        // Opposite poles return NaN
+        let (ox, oy) = ups_n.forward(0.0, -std::f64::consts::FRAC_PI_2);
+        assert!(ox.is_nan() && oy.is_nan());
+        let (ox2, oy2) = ups_s.forward(0.0, std::f64::consts::FRAC_PI_2);
+        assert!(ox2.is_nan() && oy2.is_nan());
+
+        // High-latitude round-trips across all four quadrants
+        for &(lon_deg, lat_deg) in &[(-135.0_f64, 84.5_f64), (45.0, 72.0), (179.5, 88.0)] {
+            let (e, n) = ups_n.forward(lon_deg.to_radians(), lat_deg.to_radians());
+            let (lon2, lat2) = ups_n.inverse(e, n);
+            assert!((lon2.to_degrees() - lon_deg).abs() < 1e-8);
+            assert!((lat2.to_degrees() - lat_deg).abs() < 1e-8);
+        }
+        for &(lon_deg, lat_deg) in &[(-60.0_f64, -82.0_f64), (120.0, -75.5), (-179.5, -88.0)] {
+            let (e, n) = ups_s.forward(lon_deg.to_radians(), lat_deg.to_radians());
+            let (lon2, lat2) = ups_s.inverse(e, n);
+            assert!((lon2.to_degrees() - lon_deg).abs() < 1e-8);
+            assert!((lat2.to_degrees() - lat_deg).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn utm_zones_north_south_antimeridian_and_domain_boundaries() {
+        for (zone, south, lon_deg, lat_deg) in [
+            (1u8, false, -177.0_f64, 0.0_f64),
+            (1, true, -177.0, 0.0),
+            (10, false, -122.4194, 37.7749),
+            (31, false, 3.0, 48.8566),
+            (56, true, 151.2093, -33.8688),
+            (60, false, 177.0, 20.0),
+            (60, true, 177.0, -20.0),
+        ] {
+            let utm = TransverseMercator::utm(Ellipsoid::WGS84, zone, south);
+            let (e, n) = utm.forward(lon_deg.to_radians(), lat_deg.to_radians());
+            assert!(e.is_finite() && n.is_finite());
+            if (lon_deg - ((zone as f64) * 6.0 - 183.0)).abs() < 1e-12 && lat_deg == 0.0 {
+                assert!((e - 500_000.0).abs() < 1e-6);
+                let expected_n = if south { 10_000_000.0 } else { 0.0 };
+                assert!((n - expected_n).abs() < 1e-6);
+            }
+            let (lon2, lat2) = utm.inverse(e, n);
+            assert!((lon2.to_degrees() - lon_deg).abs() < 1e-8);
+            assert!((lat2.to_degrees() - lat_deg).abs() < 1e-8);
+        }
+
+        // Antimeridian wrap: UTM zone 60 (lon0 = +177°) projecting point at -179° (+4° east of lon0)
+        let utm60 = TransverseMercator::utm(Ellipsoid::WGS84, 60, false);
+        let (e_am, n_am) = utm60.forward((-179.0_f64).to_radians(), 10.0_f64.to_radians());
+        assert!(e_am > 500_000.0 && e_am < 1_000_000.0 && n_am.is_finite());
+
+        // Outside Transverse Mercator domain (|dlon| > 1.32 rad or |lat| > 1.56 rad) returns NaN
+        let utm31 = TransverseMercator::utm(Ellipsoid::WGS84, 31, false);
+        let (x_far, y_far) = utm31.forward(100.0_f64.to_radians(), 0.0);
+        assert!(x_far.is_nan() && y_far.is_nan());
+        let (x_pole, y_pole) = utm31.forward(3.0_f64.to_radians(), 89.8_f64.to_radians());
+        assert!(x_pole.is_nan() && y_pole.is_nan());
+    }
+
+    #[test]
+    fn mercator_latitude_clamping_domain_boundaries_and_rotated_pole() {
+        let m1 = Mercator::new_1sp(Ellipsoid::WGS84, 150.0, 1.0, 500_000.0, 100_000.0);
+        let (x, y) = m1.forward(165.0_f64.to_radians(), (-33.8_f64).to_radians());
+        let (lon, lat) = m1.inverse(x, y);
+        assert!((lon.to_degrees() - 165.0).abs() < 1e-10);
+        assert!((lat.to_degrees() + 33.8).abs() < 1e-10);
+
+        // Poles return NaN for forward_y
+        assert!(m1.forward_y(std::f64::consts::FRAC_PI_2).is_nan());
+        assert!(m1.forward_y(-std::f64::consts::FRAC_PI_2).is_nan());
+        assert!(m1.forward_y(std::f64::consts::FRAC_PI_2 - 1e-10).is_nan());
+
+        // Inverse beyond |dlon| > pi returns (NaN, NaN)
+        let (oob_lon, oob_lat) = m1.inverse(500_000.0 + m1.ak * 3.5, 100_000.0);
+        assert!(oob_lon.is_nan() && oob_lat.is_nan());
+
+        // Extreme |psi| > 35 and ±INFINITY clamp cleanly to ±pi/2; NaN stays NaN
+        let (_, lat_hi) = m1.inverse(500_000.0, 100_000.0 + m1.ak * 40.0);
+        assert!((lat_hi - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        let (_, lat_lo) = m1.inverse(500_000.0, 100_000.0 - m1.ak * 40.0);
+        assert!((lat_lo + std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        let (_, lat_inf) = m1.inverse(500_000.0, f64::INFINITY);
+        assert!((lat_inf - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        let (_, lat_nan) = m1.inverse(500_000.0, f64::NAN);
+        assert!(lat_nan.is_nan());
+
+        // RotatedPole round-trip and non-finite rejection
+        let rp = RotatedPole::new(39.25, -162.0, 0.0);
+        let (rlon, rlat) = rp.forward(10.0_f64.to_radians(), 50.0_f64.to_radians());
+        let (glon, glat) = rp.inverse(rlon, rlat);
+        assert!((glon.to_degrees() - 10.0).abs() < 1e-9);
+        assert!((glat.to_degrees() - 50.0).abs() < 1e-9);
+        let (nx, ny) = rp.forward(f64::NAN, 0.5);
+        assert!(nx.is_nan() && ny.is_nan());
+        let (ix, iy) = rp.inverse(0.0, f64::INFINITY);
+        assert!(ix.is_nan() && iy.is_nan());
+    }
 }

@@ -1174,4 +1174,81 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn geodesic_zero_distance_coincident_and_non_finite_direct() {
+        // Coincident points across equator, antimeridian wrap (±180°, 360°), and both poles
+        for (lon1, lat1, lon2, lat2) in [
+            (0.0, 0.0, 0.0, 0.0),
+            (180.0, 25.0, -180.0, 25.0),
+            (360.0, -15.0, 0.0, -15.0),
+            (-45.0, 90.0, 135.0, 90.0),
+            (10.0, -90.0, -170.0, -90.0),
+        ] {
+            let inv = geodesic_inverse(lon1, lat1, lon2, lat2);
+            assert_eq!(inv.distance_m, 0.0, "expected 0 m for ({lon1},{lat1})->({lon2},{lat2})");
+        }
+
+        // Direct solver with zero, sub-epsilon, and non-finite distances returns start point
+        for dist in [0.0, 1e-13, -1e-13, f64::NAN, f64::INFINITY] {
+            let dir = geodesic_direct(370.0, 95.0, 42.0, dist);
+            assert!((dir.lon_deg - 10.0).abs() < 1e-12);
+            assert_eq!(dir.lat_deg, 90.0);
+            assert_eq!(dir.azi2_deg, 42.0);
+        }
+
+        // unwrap_lon_near keeps longitude within [-180, 180] of reference
+        assert!((unwrap_lon_near(-179.0, 179.0) - 181.0).abs() < 1e-12);
+        assert!((unwrap_lon_near(179.0, -179.0) - (-181.0)).abs() < 1e-12);
+        assert!((unwrap_lon_near(370.0, 5.0) - 10.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn geodesic_equatorial_meridional_and_antipodal_symmetry() {
+        // Strictly equatorial east and west arcs match WGS84_A * dlon exactly
+        for dlon in [10.0_f64, 90.0, 170.0] {
+            let east = geodesic_inverse(0.0, 0.0, dlon, 0.0);
+            let west = geodesic_inverse(0.0, 0.0, -dlon, 0.0);
+            let expected = WGS84_A * dlon.to_radians();
+            assert!((east.distance_m - expected).abs() < DIST_TOL_M);
+            assert!((west.distance_m - expected).abs() < DIST_TOL_M);
+            assert!(azi_diff_deg(east.azi1_deg, 90.0) < AZI_TOL_DEG);
+            assert!(azi_diff_deg(west.azi1_deg, -90.0) < AZI_TOL_DEG);
+
+            let dir = geodesic_direct(0.0, 0.0, 90.0, expected);
+            assert!(dir.lat_deg.abs() < 1e-12);
+            assert!((dir.lon_deg - dlon).abs() < 1e-9);
+        }
+
+        // Meridional arcs: north, south, and over-the-pole (lon12 == 180°)
+        let north = geodesic_inverse(15.0, -30.0, 15.0, 45.0);
+        let south = geodesic_inverse(15.0, 45.0, 15.0, -30.0);
+        assert!((north.distance_m - south.distance_m).abs() < DIST_TOL_M);
+        assert!(azi_diff_deg(north.azi1_deg, 0.0) < AZI_TOL_DEG);
+        assert!(azi_diff_deg(south.azi1_deg, 180.0) < AZI_TOL_DEG);
+
+        let over_pole = geodesic_inverse(10.0, 60.0, -170.0, 60.0);
+        let to_pole = geodesic_inverse(10.0, 60.0, 10.0, 90.0);
+        assert!((over_pole.distance_m - 2.0 * to_pole.distance_m).abs() < DIST_TOL_M);
+
+        // Exact antipodes across varied latitudes share the half-meridian distance
+        let half_meridian = 20_003_931.458_625;
+        for (lon, lat) in [(0.0, 0.0), (25.0, 40.0), (-73.5, -52.25)] {
+            let anti_lon = if lon > 0.0 { lon - 180.0 } else { lon + 180.0 };
+            let inv = geodesic_inverse(lon, lat, anti_lon, -lat);
+            assert!(
+                (inv.distance_m - half_meridian).abs() < DIST_TOL_M,
+                "antipode ({lon},{lat}) dist={}",
+                inv.distance_m
+            );
+            let dir = geodesic_direct(lon, lat, inv.azi1_deg, inv.distance_m);
+            let err = geodesic_inverse(dir.lon_deg, dir.lat_deg, anti_lon, -lat).distance_m;
+            assert!(err < ROUNDTRIP_TOL_M, "antipode roundtrip err={err}");
+        }
+
+        // Inverse distance symmetry across hemispheres
+        let fwd = geodesic_inverse(-74.006, 40.7128, 139.6917, 35.6895);
+        let rev = geodesic_inverse(139.6917, 35.6895, -74.006, 40.7128);
+        assert!((fwd.distance_m - rev.distance_m).abs() < DIST_TOL_M);
+    }
 }

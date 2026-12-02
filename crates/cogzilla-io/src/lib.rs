@@ -143,7 +143,9 @@ pub use backend::{
     coalesce_ranges, parse_content_range_total_str, redact_http_url,
     resolve_local_or_reject_scheme, validate_content_range_headers,
 };
-pub use budget::{ByteBudget, EvictTarget, FlightLock, SingleflightLruCache, new_flight_lock};
+pub use budget::{
+    ByteBudget, EvictTarget, FlightLock, SampledCandidates, SingleflightLruCache, new_flight_lock,
+};
 #[cfg(target_arch = "wasm32")]
 pub use byte_store::FetchByteStore;
 pub use byte_store::{ByteStore, MaybeSend, MaybeSync, MemoryByteStore};

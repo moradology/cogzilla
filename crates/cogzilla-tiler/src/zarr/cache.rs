@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 pub(crate) use cogzilla_io::FlightLock;
-use cogzilla_io::{ByteBudget, EvictTarget, SingleflightLruCache, SyncMap, new_flight_lock};
+use cogzilla_io::{
+    ByteBudget, EvictTarget, SampledCandidates, SingleflightLruCache, SyncMap, new_flight_lock,
+};
 use cogzilla_zarr::{
     ArrayMeta, GroupView, MultiscalePyramid, TimeseriesTzSlab, ZarrError, ZarrGeo, ZarrHierarchy,
     ZarrStore, ZarrWindowBlocks, resolve_geo,
@@ -45,6 +47,7 @@ impl Timestamp {
 }
 
 pub const MAX_ZARR_REMOTE_CHUNK_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_ZARR_DECODED_CHUNK_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_ZARR_SHARD_INDEX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_ZARR_GEO_CACHE_ENTRIES: usize = 256;
 pub const MAX_ZARR_REF_CACHE_ENTRIES: usize = 1024;
@@ -100,6 +103,7 @@ pub struct ZarrCacheStats {
     pub geo_cache_misses: u64,
     pub hierarchy_cache_entries: usize,
     pub remote_chunk_cache_bytes: u64,
+    pub decoded_chunk_cache_bytes: u64,
     pub shard_index_cache_bytes: u64,
 }
 
@@ -192,6 +196,22 @@ impl EvictTarget for ZarrGeoCache {
     fn candidates(&self) -> Vec<(u64, Self::Key)> {
         self.map
             .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), k.clone()))
+    }
+
+    fn sample_candidates(
+        &self,
+        start_shard: usize,
+        shard_count: usize,
+    ) -> Option<SampledCandidates<Self::Key>> {
+        if self.map.shard_count() <= 1 {
+            return None;
+        }
+        Some(
+            self.map
+                .collect_candidates_in_shards(start_shard, shard_count, |k, v| {
+                    (v.last_used.load(Ordering::Relaxed), k.clone())
+                }),
+        )
     }
 
     fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
@@ -340,6 +360,22 @@ impl EvictTarget for ZarrRefCache {
             .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), k.clone()))
     }
 
+    fn sample_candidates(
+        &self,
+        start_shard: usize,
+        shard_count: usize,
+    ) -> Option<SampledCandidates<Self::Key>> {
+        if self.map.shard_count() <= 1 {
+            return None;
+        }
+        Some(
+            self.map
+                .collect_candidates_in_shards(start_shard, shard_count, |k, v| {
+                    (v.last_used.load(Ordering::Relaxed), k.clone())
+                }),
+        )
+    }
+
     fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
         self.map
             .remove_if(key, |_, v| {
@@ -477,6 +513,22 @@ impl EvictTarget for ZarrHierarchyCache {
     fn candidates(&self) -> Vec<(u64, Self::Key)> {
         self.map
             .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), k.clone()))
+    }
+
+    fn sample_candidates(
+        &self,
+        start_shard: usize,
+        shard_count: usize,
+    ) -> Option<SampledCandidates<Self::Key>> {
+        if self.map.shard_count() <= 1 {
+            return None;
+        }
+        Some(
+            self.map
+                .collect_candidates_in_shards(start_shard, shard_count, |k, v| {
+                    (v.last_used.load(Ordering::Relaxed), k.clone())
+                }),
+        )
     }
 
     fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
@@ -640,12 +692,68 @@ impl ZarrShardIndexCache {
     }
 }
 
-/// All 5 Zarr caches + observability metrics scoped to a single [`crate::TilerContext`].
+/// Dedicated bounded LRU cache for already-decoded native-endian N-D Zarr chunks (2D/3D/4D/5D/N-D,
+/// both sharded inner chunks and unsharded chunks). Prevents repeated gzip/zstd/blosc
+/// decompression when distinct `?sel=` slices or overlapping tiles read from the same N-D chunk.
+pub struct ZarrDecodedChunkCache {
+    inner: SingleflightLruCache<Arc<[u8]>>,
+    enabled: bool,
+}
+
+impl std::fmt::Debug for ZarrDecodedChunkCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrDecodedChunkCache")
+            .field("len", &self.inner.len())
+            .field("current_bytes", &self.inner.current_bytes())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ZarrDecodedChunkCache {
+    pub fn new(max_bytes: u64) -> Self {
+        Self {
+            inner: SingleflightLruCache::with_max_entry_bytes(max_bytes, 16 * 1024 * 1024),
+            enabled: max_bytes > 0,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn get(&self, key: &str) -> Option<Arc<[u8]>> {
+        self.inner.get(key)
+    }
+
+    pub fn put(&self, key: Arc<str>, bytes: Arc<[u8]>) {
+        let len = bytes.len() as u64;
+        self.inner.put(key, bytes, len);
+    }
+
+    pub fn clear(&self) {
+        self.inner.clear();
+    }
+
+    pub fn current_bytes(&self) -> u64 {
+        self.inner.current_bytes()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+}
+
+/// All Zarr caches + observability metrics scoped to a single [`crate::TilerContext`].
 #[derive(Debug)]
 pub struct ZarrCaches {
     pub refs: ZarrRefCache,
     pub hierarchies: ZarrHierarchyCache,
     pub remote_chunks: ZarrRemoteChunkCache,
+    pub decoded_chunks: ZarrDecodedChunkCache,
     pub shard_indexes: ZarrShardIndexCache,
     pub metrics: ZarrMetrics,
 }
@@ -665,21 +773,27 @@ impl ZarrCaches {
     }
 
     pub fn with_budgets(remote_chunk_bytes: u64, shard_index_bytes: u64) -> Self {
+        // Carve the decoded-chunk budget out of `remote_chunk_bytes` so total default Zarr chunk
+        // cache memory remains bounded by `remote_chunk_bytes` instead of doubling.
+        let decoded_chunk_bytes = (remote_chunk_bytes / 2).min(MAX_ZARR_DECODED_CHUNK_CACHE_BYTES);
+        let raw_chunk_bytes = remote_chunk_bytes.saturating_sub(decoded_chunk_bytes);
         Self {
             refs: ZarrRefCache::new(),
             hierarchies: ZarrHierarchyCache::new(),
-            remote_chunks: ZarrRemoteChunkCache::new(remote_chunk_bytes),
+            remote_chunks: ZarrRemoteChunkCache::new(raw_chunk_bytes),
+            decoded_chunks: ZarrDecodedChunkCache::new(decoded_chunk_bytes),
             shard_indexes: ZarrShardIndexCache::new(shard_index_bytes),
             metrics: ZarrMetrics::default(),
         }
     }
 
     /// Flush all cached Zarr refs, hierarchies (and their per-store `ZarrGeoCache`s),
-    /// remote chunks, and shard indexes.
+    /// remote chunks, decoded chunks, and shard indexes.
     pub fn clear(&self) {
         self.refs.clear();
         self.hierarchies.clear();
         self.remote_chunks.clear();
+        self.decoded_chunks.clear();
         self.shard_indexes.clear();
     }
 
@@ -696,6 +810,7 @@ impl ZarrCaches {
             geo_cache_misses: m.geo_cache_misses,
             hierarchy_cache_entries: self.hierarchies.len(),
             remote_chunk_cache_bytes: self.remote_chunks.current_bytes(),
+            decoded_chunk_cache_bytes: self.decoded_chunks.current_bytes(),
             shard_index_cache_bytes: self.shard_indexes.current_bytes(),
         }
     }
@@ -1079,6 +1194,29 @@ mod tests {
         assert!(cache.get("s_b").is_none());
         assert!(cache.get("s_a").is_some());
         assert!(cache.get("s_e").is_some());
+
+        cache.clear();
+        assert_eq!(cache.current_bytes(), 0);
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn decoded_chunk_cache_evicts_cold_entries_and_clear_resets_accounting() {
+        let cache = ZarrDecodedChunkCache::new(256);
+        for name in ["c_a", "c_b", "c_c", "c_d"] {
+            cache.put(Arc::from(name), Arc::from(vec![3u8; 64]));
+        }
+        assert_eq!(cache.current_bytes(), 256);
+        assert_eq!(cache.len(), 4);
+
+        // Touch c_a so c_b is evicted when c_e is inserted.
+        assert!(cache.get("c_a").is_some());
+        cache.put(Arc::from("c_e"), Arc::from(vec![4u8; 64]));
+        assert!(cache.current_bytes() <= 256);
+        assert!(cache.get("c_b").is_none());
+        assert!(cache.get("c_a").is_some());
+        assert!(cache.get("c_e").is_some());
 
         cache.clear();
         assert_eq!(cache.current_bytes(), 0);

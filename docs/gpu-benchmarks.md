@@ -107,7 +107,7 @@ Each ratio compares a single GPU request against the same single request on **1 
 | `4096²` `/cog/bbox` RGB Lanczos3 JPEG (`Separable`) | **32.26 ms** (**405.3×** vs 1-core CPU) | **56.53 ms** (**85.7×** vs 1-core CPU) |
 | `2048²` 4-band F32 `/cog/statistics` (coalesced 1-submit) | **1.37 ms** (**424.5×** vs 1-core CPU) | **5.28 ms** (**47.7×** vs 1-core CPU) |
 | `4096²` polygon-masked single stats (1-bit `SeparableMasked`) | **4.36 ms** (**85.5×** vs 1-core CPU) | **7.64 ms** (**23.6×** vs 1-core CPU) |
-| `2048²` exact ellipsoidal area-weighted 4-band zonal stats (`zonal.rs`) | **36.29 ms** (**9.4×** vs 1-core CPU) | **17.66 ms** (**5.8×** vs 1-core CPU) |
+| `2048²` exact ellipsoidal area-weighted 4-band zonal stats (`cogzilla-zonal`) | **36.29 ms** (**9.4×** vs 1-core CPU) | **17.66 ms** (**5.8×** vs 1-core CPU) |
 | `2048²` exact weighted 3× expr (`NDVI;NDWI;EVI`) zonal stats (1-pass GPU VM) | **37.98 ms** (**7.8×** vs 1-core CPU) | **21.19 ms** (**4.6×** vs 1-core CPU) |
 | `2048² × 12` styled Median mosaic → JPEG (1-pass fused GPU JPEG) | **31.12 ms** (**7.7×** vs 1-core CPU) | **33.12 ms** (**4.4×** vs 1-core CPU) |
 | `2048² × 8 × RGB` Median mosaic → JPEG (1-pass fused RGB → GPU JPEG) | **103.84 ms** (**3.6×** vs 1-core CPU) | **125.71 ms** (**5.4×** vs 1-core CPU) |

@@ -38,7 +38,7 @@ Beyond the four COG block/tile tiers above, `cogzilla` maintains dedicated bound
 | **PMTiles (×3)** | `PmTilesArchiveCache`, `PmTilesLeafDirCache`, `PmTilesDecodedTileCache` | Archive header/root dir cache; `16 MiB` leaf-directory LRU + singleflight; `64 MiB` decoded-tile LRU + singleflight | Stores header/root dir, decompressed leaf directories, and decoded raster/terrain tiles with validator-folded ETags. |
 | **GPU VRAM slabs** | `GpuSlabCache` & `GpuMultiBandCache` (`cogzilla-tiler/src/gpu_backend`) | `256 MiB` default per cache (when `gpu` feature & hardware adapter active) | Keeps decoded single-band and multi-band `f32` slabs resident in GPU VRAM across tile requests to avoid repeated CPU→GPU uploads. |
 | **pgSTAC** | `cogzilla-pgstac` search & item-list TTL caches | `TITILER_PGSTAC_CACHE_TTL` (default `300 s`), `TITILER_PGSTAC_CACHE_MAXSIZE` (default `512`), `TITILER_PGSTAC_CACHE_DISABLE` | Caches compiled search queries and tile item lists per process. |
-| **Compiled expressions** | `band_request.rs` expression cache | `512` compiled bytecode programs | Avoids re-parsing/re-compiling repeated `expression=` query strings. |
+| **Compiled expressions** | `cogzilla-tiler/src/style/resolve.rs` expression cache | `512` compiled bytecode programs | Avoids re-parsing/re-compiling repeated `expression=` query strings. |
 
 ## Freshness, ETags & HTTP `Cache-Control`
 

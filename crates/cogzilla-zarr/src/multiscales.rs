@@ -229,4 +229,186 @@ mod tests {
         assert_eq!(pyr.select_for_downsample(4.5).group_path, "2");
         assert_eq!(pyr.max_downsample_factor(), 4.0);
     }
+
+    #[test]
+    fn extract_dataset_paths_supports_ome_ngff_and_geozarr_forms() {
+        // OME-Zarr / NGFF array of objects with datasets[].path
+        let ome = serde_json::json!([
+            {
+                "name": "image",
+                "datasets": [
+                    {"path": "/0/"},
+                    {"path": "1"},
+                    {"path": ""},
+                    {"path": "/"},
+                    {"asset": "2"}
+                ]
+            }
+        ]);
+        assert_eq!(extract_dataset_paths(&ome), vec!["0", "1", "2"]);
+
+        // GeoZarr object with layout[].asset and fallback layout[].path
+        let geozarr = serde_json::json!({
+            "layout": [
+                {"asset": "level_0"},
+                {"path": "/level_1/"},
+                {"other": "ignored"}
+            ]
+        });
+        assert_eq!(
+            extract_dataset_paths(&geozarr),
+            vec!["level_0", "level_1"]
+        );
+
+        // GeoZarr object with datasets directly
+        let obj_ds = serde_json::json!({
+            "datasets": [{"path": "a"}, {"path": "b"}]
+        });
+        assert_eq!(extract_dataset_paths(&obj_ds), vec!["a", "b"]);
+
+        // Empty / invalid inputs
+        assert!(extract_dataset_paths(&serde_json::json!([])).is_empty());
+        assert!(extract_dataset_paths(&serde_json::json!({})).is_empty());
+        assert!(extract_dataset_paths(&serde_json::json!("invalid")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn discovers_ome_zarr_sorts_finest_first_and_honors_requested_variable() {
+        let mut store = MemoryStore::new();
+        let make_arr = |h: u64, w: u64| {
+            serde_json::json!({
+                "zarr_format": 3, "node_type": "array", "shape": [h, w],
+                "data_type": "float32",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [h, w]}},
+                "codecs": ["bytes"], "fill_value": "NaN"
+            })
+        };
+        // Intentionally list coarsest level first, and include a missing level + multi-variable groups
+        let root = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {},
+            "consolidated_metadata": {
+                "kind": "inline",
+                "metadata": {
+                    "pyr": {
+                        "zarr_format": 3,
+                        "node_type": "group",
+                        "attributes": {
+                            "multiscales": [{
+                                "datasets": [
+                                    {"path": "coarse"},
+                                    {"path": "missing_level"},
+                                    {"path": "fine"}
+                                ]
+                            }]
+                        }
+                    },
+                    "pyr/coarse": {"zarr_format": 3, "node_type": "group", "attributes": {}},
+                    "pyr/coarse/red": make_arr(100, 50),
+                    "pyr/coarse/nir": make_arr(100, 50),
+                    "pyr/fine": {"zarr_format": 3, "node_type": "group", "attributes": {}},
+                    "pyr/fine/red": make_arr(200, 200),
+                    "pyr/fine/nir": make_arr(200, 200),
+                }
+            }
+        });
+        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let h = ZarrHierarchy::open(&store).await.unwrap();
+        let g = h.group(Some("pyr")).unwrap();
+
+        // Without requested_variable, multi-variable levels are ambiguous -> None
+        assert!(MultiscalePyramid::discover(&h, &g, None).unwrap().is_none());
+
+        // With requested_variable, discovers both levels, sorts finest first, uses max(fx, fy)
+        let pyr = MultiscalePyramid::discover(&h, &g, Some("nir"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pyr.levels.len(), 2);
+        assert_eq!(pyr.levels[0].group_path, "pyr/fine");
+        assert_eq!(pyr.levels[0].variable, "nir");
+        assert_eq!(pyr.levels[0].store_prefix, "pyr/fine/nir");
+        assert_eq!((pyr.levels[0].width, pyr.levels[0].height), (200, 200));
+        assert_eq!(pyr.levels[0].downsample_factor, 1.0);
+
+        assert_eq!(pyr.levels[1].group_path, "pyr/coarse");
+        assert_eq!(pyr.levels[1].store_prefix, "pyr/coarse/nir");
+        assert_eq!((pyr.levels[1].width, pyr.levels[1].height), (50, 100));
+        // fx = 200/50 = 4.0, fy = 200/100 = 2.0 -> max = 4.0
+        assert_eq!(pyr.levels[1].downsample_factor, 4.0);
+        assert_eq!(pyr.max_downsample_factor(), 4.0);
+    }
+
+    #[tokio::test]
+    async fn discover_returns_none_when_no_multiscales_or_fewer_than_two_levels() {
+        let mut store = MemoryStore::new();
+        let root = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {},
+            "consolidated_metadata": {
+                "kind": "inline",
+                "metadata": {
+                    "plain": {"zarr_format": 3, "node_type": "group", "attributes": {}},
+                    "single": {
+                        "zarr_format": 3,
+                        "node_type": "group",
+                        "attributes": {
+                            "multiscales": {"layout": [{"asset": "0"}]}
+                        }
+                    },
+                    "single/0": {"zarr_format": 3, "node_type": "group", "attributes": {}},
+                    "single/0/b": {
+                        "zarr_format": 3, "node_type": "array", "shape": [64, 64],
+                        "data_type": "float32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64, 64]}},
+                        "codecs": ["bytes"], "fill_value": "NaN"
+                    }
+                }
+            }
+        });
+        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let h = ZarrHierarchy::open(&store).await.unwrap();
+
+        assert!(
+            MultiscalePyramid::discover(&h, &h.group(Some("plain")).unwrap(), None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            MultiscalePyramid::discover(&h, &h.group(Some("single")).unwrap(), None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn select_for_downsample_handles_tolerance_and_non_finite_inputs() {
+        let mk = |path: &str, f: f64| MultiscaleLevel {
+            group_path: path.into(),
+            variable: "b".into(),
+            store_prefix: format!("{path}/b"),
+            width: (512.0 / f) as u32,
+            height: (512.0 / f) as u32,
+            downsample_factor: f,
+        };
+        let pyr = MultiscalePyramid {
+            levels: vec![mk("0", 1.0), mk("1", 2.0), mk("2", 4.0)],
+        };
+
+        // Non-finite or <= 1.0 always picks finest level 0
+        for req in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -2.0, 0.0, 1.0] {
+            assert_eq!(pyr.select_for_downsample(req).group_path, "0", "req={req}");
+        }
+
+        // 5% tolerance around 2.0: 1.90 * 1.05 = 1.995 < 2.0 -> "0"; 1.91 * 1.05 = 2.0055 >= 2.0 -> "1"
+        assert_eq!(pyr.select_for_downsample(1.90).group_path, "0");
+        assert_eq!(pyr.select_for_downsample(1.91).group_path, "1");
+        assert_eq!(pyr.select_for_downsample(3.80).group_path, "1");
+        assert_eq!(pyr.select_for_downsample(3.81).group_path, "2");
+        assert_eq!(pyr.select_for_downsample(100.0).group_path, "2");
+
+        let empty = MultiscalePyramid { levels: Vec::new() };
+        assert_eq!(empty.max_downsample_factor(), 1.0);
+    }
 }

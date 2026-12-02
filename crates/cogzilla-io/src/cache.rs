@@ -17,7 +17,7 @@ use bytes::Bytes;
 use cogzilla_codec::DecodedTile;
 
 use crate::backend::IoError;
-use crate::budget::{ByteBudget, EvictTarget};
+use crate::budget::{ByteBudget, EvictTarget, SampledCandidates};
 use crate::sync_map::SyncMap;
 
 /// Target-agnostic singleflight notifier: delegates to `tokio::sync::Notify` under `native-io`
@@ -512,6 +512,25 @@ impl EvictTarget for SingleflightBlockCache {
         out
     }
 
+    fn sample_candidates(
+        &self,
+        start_shard: usize,
+        shard_count: usize,
+    ) -> Option<SampledCandidates<BlockKey>> {
+        let total = self.map.shard_count();
+        if total <= 1 {
+            return None;
+        }
+        let mut out = Vec::new();
+        self.map
+            .for_each_in_shards(start_shard, shard_count, |k, val| {
+                if let CacheEntry::Ready { last_used, .. } = val {
+                    out.push((last_used.load(Ordering::Relaxed), *k));
+                }
+            });
+        Some((out, total))
+    }
+
     fn remove_if_cold(&self, key: &BlockKey, expected_stamp: u64) -> Option<u64> {
         let removed = self.map.remove_if(key, |_, v| {
             matches!(v, CacheEntry::Ready { last_used, .. }
@@ -696,6 +715,23 @@ impl EvictTarget for RawBlockCache {
             out.push((v.last_used.load(Ordering::Relaxed), *k));
         });
         out
+    }
+
+    fn sample_candidates(
+        &self,
+        start_shard: usize,
+        shard_count: usize,
+    ) -> Option<SampledCandidates<BlockKey>> {
+        let total = self.map.shard_count();
+        if total <= 1 {
+            return None;
+        }
+        let mut out = Vec::new();
+        self.map
+            .for_each_in_shards(start_shard, shard_count, |k, v| {
+                out.push((v.last_used.load(Ordering::Relaxed), *k));
+            });
+        Some((out, total))
     }
 
     fn remove_if_cold(&self, key: &BlockKey, expected_stamp: u64) -> Option<u64> {

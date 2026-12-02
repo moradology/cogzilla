@@ -15,6 +15,63 @@
  */
 
 export const DEFAULT_MAX_CACHE_BYTES = 32 * 1024 * 1024; // 32 MiB
+export const MAX_RANGE_FALLBACK_200_BYTES = 4 * 1024 * 1024; // Mirror WasmByteStore #1383 cap on 200 OK fallback
+
+/**
+ * Read a `200 OK` response body received for a `Range:` request with a hard `maxBytes` cap,
+ * canceling the `ReadableStream` immediately if the server ignores `Range` on a large file.
+ */
+async function readBounded200ForRange(resp, maxBytes) {
+  const clHeader = resp.headers.get('content-length');
+  const cl = clHeader !== null ? Number(clHeader) : NaN;
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    try {
+      await resp.body?.cancel();
+    } catch {
+      // ignore cancel errors
+    }
+    return { bytes: new Uint8Array(0), capped: true, contentLength: cl };
+  }
+  if (!resp.body || typeof resp.body.getReader !== 'function') {
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      return { bytes: new Uint8Array(0), capped: true, contentLength: buf.byteLength };
+    }
+    return { bytes: buf, capped: false, contentLength: buf.byteLength };
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return {
+          bytes: new Uint8Array(0),
+          capped: true,
+          contentLength: Number.isFinite(cl) ? cl : total,
+        };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return { bytes: out, capped: false, contentLength: total };
+}
 
 function makeAbortError() {
   const err = new Error('The operation was aborted.');
@@ -221,13 +278,16 @@ export class SharedFetchPool {
 
   _buildResponse(rec) {
     const headers = new Headers();
-    if (rec.start !== null && rec.end !== null) {
+    if (rec.status === 206 && rec.start !== null && rec.end !== null) {
       headers.set('content-range', `bytes ${rec.start}-${rec.end}/${rec.total ?? '*'}`);
     }
     if (rec.etag) headers.set('etag', rec.etag);
     if (rec.lastModified) headers.set('last-modified', rec.lastModified);
     if (rec.contentType) headers.set('content-type', rec.contentType);
-    headers.set('content-length', String(rec.bytes.byteLength));
+    headers.set(
+      'content-length',
+      String(rec.capped200 && rec.total != null ? rec.total : rec.bytes.byteLength),
+    );
     // Copy slice into an independent Uint8Array view so callers cannot alias cache storage
     return new Response(new Uint8Array(rec.bytes), {
       status: rec.status,
@@ -302,7 +362,17 @@ export class SharedFetchPool {
             headers: forwardHeaders,
             signal: controller.signal,
           });
-          const buf = new Uint8Array(await resp.arrayBuffer());
+          let buf;
+          let capped200 = false;
+          let cappedContentLength = null;
+          if (explicitRange && resp.status === 200) {
+            const bounded = await readBounded200ForRange(resp, MAX_RANGE_FALLBACK_200_BYTES);
+            buf = bounded.bytes;
+            capped200 = bounded.capped;
+            cappedContentLength = bounded.contentLength;
+          } else {
+            buf = new Uint8Array(await resp.arrayBuffer());
+          }
           const cr = parseContentRange(resp.headers.get('content-range'));
           const record = {
             url,
@@ -314,15 +384,20 @@ export class SharedFetchPool {
                 : buf.byteLength > 0
                   ? buf.byteLength - 1
                   : 0,
-            total: cr ? cr.total : resp.status === 200 ? buf.byteLength : null,
+            total: cr
+              ? cr.total
+              : resp.status === 200
+                ? (cappedContentLength ?? buf.byteLength)
+                : null,
             bytes: buf,
             status: resp.status,
             etag: resp.headers.get('etag'),
             lastModified: resp.headers.get('last-modified'),
             validator: getValidator(resp.headers),
             contentType: resp.headers.get('content-type'),
+            capped200,
           };
-          if ((resp.status === 200 || resp.status === 206) && !isNoStore(resp.headers)) {
+          if (!capped200 && (resp.status === 200 || resp.status === 206) && !isNoStore(resp.headers)) {
             this._storeCache(url, rangeHeader, record);
           }
           return record;

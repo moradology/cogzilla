@@ -21,6 +21,28 @@ const MAX_NEWTON_ITERS: usize = 16;
 
 type QuadCorners = ((f64, f64), (f64, f64), (f64, f64), (f64, f64));
 
+/// Coherent warm-start cursor for raster-scan queries (`CurvilinearGrid2D::crs_to_pixel_with_cursor`).
+///
+/// Tracks the last matched quad `(ix, iy)` so adjacent pixels in a tile scan resolve in O(1)
+/// (1–2 bilinear quad evaluations) instead of traversing the full BVH and scanning 256-quad
+/// patches, while automatically falling back to exact BVH traversal in bowtie/overlapping patches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CurvilinearCursor {
+    last_quad: Option<(u32, u32)>,
+}
+
+impl CurvilinearCursor {
+    #[inline]
+    pub const fn new() -> Self {
+        Self { last_quad: None }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.last_quad = None;
+    }
+}
+
 /// A 2-D curvilinear grid `(xs[row * w + col], ys[row * w + col])` representing cell centers.
 #[derive(Debug, Clone)]
 pub struct CurvilinearGrid2D {
@@ -32,6 +54,9 @@ pub struct CurvilinearGrid2D {
     /// `1` when all 4 corners of quad `(ix, iy)` (`ix < width - 1`, `iy < height - 1`) are valid.
     valid_quads: Vec<u8>,
     patches: Vec<PatchLeaf>,
+    patch_grid_w: usize,
+    /// Maps `(iy / PATCH_DIM) * patch_grid_w + (ix / PATCH_DIM)` -> index in `patches` (or `u32::MAX`).
+    patch_cell_to_leaf: Vec<u32>,
     bvh: Vec<BvhNode>,
     pub bounds: [f64; 4],
     pub wgs84_bounds_cached: [f64; 4],
@@ -48,10 +73,17 @@ struct PatchLeaf {
     py1: u32,
     ref_lon: f64,
     use_tangent: bool,
+    /// `true` if this patch has a local fold/Jacobian sign flip, invalid/NaN quads, or its AABB
+    /// overlaps another patch (e.g. MODIS/VIIRS bowtie overlap or NaN-torn seam). When `false`,
+    /// an interior `in_unit` quad hit is guaranteed unique and coherent warm-start returns in O(1).
+    may_overlap: bool,
     /// `[min_x, min_y, max_x, max_y]` in local unwrapped coords (padded for boundary half-cell).
     aabb_2d: [f64; 4],
     /// `[min_sx, min_sy, min_sz, max_sx, max_sy, max_sz]` on unit sphere (when `is_geographic`).
     aabb_3d: [f64; 6],
+    /// Unpadded tight AABB in 2D / 3D for exact inter-patch overlap certification.
+    tight_2d: [f64; 4],
+    tight_3d: [f64; 6],
     centroid_3d: [f64; 3],
     centroid_2d: [f64; 2],
 }
@@ -198,6 +230,9 @@ impl CurvilinearGrid2D {
         };
 
         // Build coarse 16x16 patches over valid finite quads.
+        let patch_grid_w = qw.div_ceil(PATCH_DIM);
+        let patch_grid_h = qh.div_ceil(PATCH_DIM);
+        let mut patch_cell_to_leaf = vec![u32::MAX; patch_grid_w * patch_grid_h];
         let mut patches = Vec::new();
         let mut py0 = 0usize;
         while py0 < qh {
@@ -206,6 +241,9 @@ impl CurvilinearGrid2D {
             while px0 < qw {
                 let px1 = (px0 + PATCH_DIM).min(qw);
                 if let Some(leaf) = build_patch_leaf(&grid, px0, py0, px1, py1) {
+                    let leaf_idx = patches.len() as u32;
+                    patch_cell_to_leaf[(py0 / PATCH_DIM) * patch_grid_w + (px0 / PATCH_DIM)] =
+                        leaf_idx;
                     patches.push(leaf);
                 }
                 px0 += PATCH_DIM;
@@ -216,6 +254,20 @@ impl CurvilinearGrid2D {
         let mut leaf_indices: Vec<usize> = (0..patches.len()).collect();
         let mut bvh = Vec::with_capacity(patches.len() * 2);
         build_bvh_recursive(&patches, &mut leaf_indices, is_geographic, &mut bvh);
+
+        // Certify per-patch injectivity (`may_overlap = false`) by checking:
+        // (1) all quads in the patch are valid with uniform nonzero Jacobian orientation,
+        // (2) 8-connected neighbor patches are present and share the same orientation, and
+        // (3) zero BVH tight-AABB overlap with any non-adjacent patch or any patch containing
+        //     invalid/NaN quads.
+        mark_overlapping_patches(
+            &grid,
+            patch_grid_w,
+            patch_grid_h,
+            &patch_cell_to_leaf,
+            &bvh,
+            &mut patches,
+        );
 
         // Compute outer bounds with 0.5-cell extrapolation around valid boundary centers.
         let (bounds, crosses_antimeridian) = compute_outer_bounds(&grid, lon_0_360);
@@ -228,6 +280,8 @@ impl CurvilinearGrid2D {
             is_geographic,
             valid_quads,
             patches,
+            patch_grid_w,
+            patch_cell_to_leaf,
             bvh,
             bounds,
             wgs84_bounds_cached: bounds,
@@ -329,6 +383,125 @@ impl CurvilinearGrid2D {
     /// Invert native CRS `(sx, sy)` -> fractional pixel `(col, row)` via BVH traversal +
     /// Jacobian-guarded Levenberg-Marquardt / Newton-Raphson bilinear quad inversion.
     pub fn crs_to_pixel(&self, sx: f64, sy: f64) -> Option<(f64, f64)> {
+        self.crs_to_pixel_bvh(sx, sy)
+            .map(|h| (h.ix as f64 + 0.5 + h.s, h.iy as f64 + 0.5 + h.t))
+    }
+
+    /// Coherent warm-start variant of [`Self::crs_to_pixel`] for tile raster scans.
+    ///
+    /// Probes the cursor's last matched quad `(ix, iy)` and takes up to 4 Newton-guided neighbor
+    /// hops. When an interior `in_unit` hit is found inside a certified non-overlapping patch
+    /// (`!leaf.may_overlap`), returns immediately in O(1) without BVH traversal; otherwise falls
+    /// back seamlessly to exact BVH traversal (preserving exact bowtie/antimeridian tie-breaking).
+    pub fn crs_to_pixel_with_cursor(
+        &self,
+        sx: f64,
+        sy: f64,
+        cursor: &mut CurvilinearCursor,
+    ) -> Option<(f64, f64)> {
+        if !sx.is_finite() || !sy.is_finite() || self.bvh.is_empty() {
+            return None;
+        }
+        if self.is_geographic && sy.abs() > 90.0 + 1.0 {
+            return None;
+        }
+        let qw = (self.width - 1) as usize;
+        let qh = (self.height - 1) as usize;
+
+        if let Some((mut ix, mut iy)) = cursor.last_quad {
+            let mut q_sph_opt: Option<[f64; 3]> = None;
+            let mut q_basis_opt: Option<([f64; 3], [f64; 3])> = None;
+
+            for _step in 0..4 {
+                let ix_u = ix as usize;
+                let iy_u = iy as usize;
+                if ix_u >= qw || iy_u >= qh || self.valid_quads[iy_u * qw + ix_u] == 0 {
+                    break;
+                }
+                let cell_idx = (iy_u / PATCH_DIM) * self.patch_grid_w + (ix_u / PATCH_DIM);
+                let leaf_idx = self.patch_cell_to_leaf[cell_idx];
+                if leaf_idx == u32::MAX {
+                    break;
+                }
+                let leaf = &self.patches[leaf_idx as usize];
+                if leaf.may_overlap {
+                    break;
+                }
+
+                let (c00, c10, c01, c11, qx, qy) = if leaf.use_tangent {
+                    let q_sph = *q_sph_opt.get_or_insert_with(|| lonlat_to_unit(sx, sy));
+                    let (e1, e2) =
+                        *q_basis_opt.get_or_insert_with(|| tangent_basis_at_point(&q_sph));
+                    let (p00, p10, p01, p11) = self.quad_corners(ix_u, iy_u);
+                    let u00 = lonlat_to_unit(p00.0, p00.1);
+                    let u10 = lonlat_to_unit(p10.0, p10.1);
+                    let u01 = lonlat_to_unit(p01.0, p01.1);
+                    let u11 = lonlat_to_unit(p11.0, p11.1);
+                    if dot3(&u00, &q_sph)
+                        + dot3(&u10, &q_sph)
+                        + dot3(&u01, &q_sph)
+                        + dot3(&u11, &q_sph)
+                        <= 0.0
+                    {
+                        break;
+                    }
+                    let proj = |u: [f64; 3]| (dot3(&u, &e1), dot3(&u, &e2));
+                    (proj(u00), proj(u10), proj(u01), proj(u11), 0.0, 0.0)
+                } else {
+                    let (p00, p10, p01, p11) = self.quad_corners(ix_u, iy_u);
+                    let (x00, y00) = p00;
+                    if self.is_geographic {
+                        let x10 = unwrap_lon_near(p10.0, x00);
+                        let x01 = unwrap_lon_near(p01.0, x00);
+                        let x11 = unwrap_lon_near(p11.0, x00);
+                        let qx = unwrap_lon_near(sx, x00);
+                        ((x00, y00), (x10, p10.1), (x01, p01.1), (x11, p11.1), qx, sy)
+                    } else {
+                        (p00, p10, p01, p11, sx, sy)
+                    }
+                };
+
+                let Some((s, t, res_sq, scale)) = solve_bilinear_quad(c00, c10, c01, c11, qx, qy)
+                else {
+                    break;
+                };
+                let tol_sq = (1e-4_f64 * 1e-4_f64) * scale;
+                // Require strictly inside `[0.0, 1.0]^2` (not the `±1e-4` shared-edge fringe) so
+                // no adjacent quad can compete for the same point.
+                if res_sq <= tol_sq && (0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t) {
+                    cursor.last_quad = Some((ix, iy));
+                    return Some((ix as f64 + 0.5 + s, iy as f64 + 0.5 + t));
+                }
+                // Greedy Newton-guided hop to the predicted neighbor quad.
+                if s.is_finite() && t.is_finite() && s.abs() <= 6.0 && t.abs() <= 6.0 {
+                    let ds = s.floor() as isize;
+                    let dt = t.floor() as isize;
+                    let nx = (ix as isize + ds).clamp(0, (qw - 1) as isize) as u32;
+                    let ny = (iy as isize + dt).clamp(0, (qh - 1) as isize) as u32;
+                    if (nx, ny) == (ix, iy) {
+                        break;
+                    }
+                    ix = nx;
+                    iy = ny;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let hit = self.crs_to_pixel_bvh(sx, sy);
+        if let Some(h) = hit {
+            cursor.last_quad = Some((h.ix, h.iy));
+            Some((h.ix as f64 + 0.5 + h.s, h.iy as f64 + 0.5 + h.t))
+        } else {
+            // Clear stale cursor on miss so sparse-coverage tiles don't pay 16 wasted warm
+            // Newton iterations on every subsequent out-of-swath pixel.
+            cursor.last_quad = None;
+            None
+        }
+    }
+
+    fn crs_to_pixel_bvh(&self, sx: f64, sy: f64) -> Option<QuadHit> {
         if !sx.is_finite() || !sy.is_finite() || self.bvh.is_empty() {
             return None;
         }
@@ -375,11 +548,22 @@ impl CurvilinearGrid2D {
                         }
                     }
                     self.search_patch_leaf(leaf, sx, sy, &q_sph, &mut best);
+                    if !leaf.may_overlap
+                        && best.as_ref().is_some_and(|b| {
+                            b.in_unit
+                                && b.ix >= leaf.px0
+                                && b.ix < leaf.px1
+                                && b.iy >= leaf.py0
+                                && b.iy < leaf.py1
+                        })
+                    {
+                        return best;
+                    }
                 }
             }
         }
 
-        best.map(|h| (h.ix as f64 + 0.5 + h.s, h.iy as f64 + 0.5 + h.t))
+        best
     }
 
     fn search_patch_leaf(
@@ -520,6 +704,9 @@ impl CurvilinearGrid2D {
                 };
                 if best.as_ref().is_none_or(|b| hit.is_better_than(b)) {
                     *best = Some(hit);
+                    if hit.in_unit && !leaf.may_overlap {
+                        return;
+                    }
                 }
             }
         }
@@ -1044,6 +1231,13 @@ fn build_patch_leaf(
         [0.0; 3]
     };
 
+    let tight_2d = [min_x, min_y, max_x, max_y];
+    let tight_3d = if is_geographic {
+        [min_s[0], min_s[1], min_s[2], max_s[0], max_s[1], max_s[2]]
+    } else {
+        [0.0; 6]
+    };
+
     Some(PatchLeaf {
         px0: px0 as u32,
         py0: py0 as u32,
@@ -1051,11 +1245,236 @@ fn build_patch_leaf(
         py1: py1 as u32,
         ref_lon,
         use_tangent,
+        may_overlap: false,
         aabb_2d,
         aabb_3d,
+        tight_2d,
+        tight_3d,
         centroid_3d,
         centroid_2d,
     })
+}
+
+/// Certify per-patch injectivity (`may_overlap = false`) so coherent warm-start hits are
+/// mathematically guaranteed unique, while bowtie / self-folding / NaN-seam / overlapping patches
+/// keep `may_overlap = true` and fall back to exact deterministic BVH traversal.
+fn mark_overlapping_patches(
+    grid: &CurvilinearGridView<'_>,
+    patch_grid_w: usize,
+    patch_grid_h: usize,
+    patch_cell_to_leaf: &[u32],
+    bvh: &[BvhNode],
+    patches: &mut [PatchLeaf],
+) {
+    if bvh.is_empty() || patches.is_empty() {
+        return;
+    }
+    let CurvilinearGridView {
+        w,
+        qw,
+        xs,
+        ys,
+        valid_quads,
+        is_geographic,
+        ..
+    } = *grid;
+
+    // 1. Compute per-patch Jacobian orientation sign (`1` = all positive, `-1` = all negative,
+    //    `0` = mixed/degenerate/folded) and detect any invalid/NaN quads inside the patch.
+    //    For geographic tangent-plane patches we use the coordinate-free 3D sphere triple product
+    //    `(e_s × e_t) · u` so neighbor patches across the pole never flip sign due to local
+    //    tangent-basis choice.
+    let mut orient = vec![0i8; patches.len()];
+    let mut has_invalid = vec![false; patches.len()];
+    for (p_idx, leaf) in patches.iter_mut().enumerate() {
+        let mut sign = 0i8;
+        let mut mixed = false;
+        let mut any_invalid = false;
+        'outer: for iy in leaf.py0 as usize..leaf.py1 as usize {
+            for ix in leaf.px0 as usize..leaf.px1 as usize {
+                if valid_quads[iy * qw + ix] == 0 {
+                    any_invalid = true;
+                    continue;
+                }
+                let i00 = iy * w + ix;
+                let i10 = i00 + 1;
+                let i01 = i00 + w;
+                let i11 = i01 + 1;
+                let dets = if leaf.use_tangent {
+                    let u00 = lonlat_to_unit(xs[i00], ys[i00]);
+                    let u10 = lonlat_to_unit(xs[i10], ys[i10]);
+                    let u01 = lonlat_to_unit(xs[i01], ys[i01]);
+                    let u11 = lonlat_to_unit(xs[i11], ys[i11]);
+                    let sub3 = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+                    let cross3 = |a: &[f64; 3], b: &[f64; 3]| [
+                        a[1] * b[2] - a[2] * b[1],
+                        a[2] * b[0] - a[0] * b[2],
+                        a[0] * b[1] - a[1] * b[0],
+                    ];
+                    let e01 = sub3(u10, u00);
+                    let e02 = sub3(u01, u00);
+                    let e13 = sub3(u11, u10);
+                    let e23 = sub3(u11, u01);
+                    [
+                        dot3(&cross3(&e01, &e02), &u00),
+                        dot3(&cross3(&e01, &e13), &u10),
+                        dot3(&cross3(&e23, &e02), &u01),
+                        dot3(&cross3(&e23, &e13), &u11),
+                    ]
+                } else {
+                    let (c00, c10, c01, c11) = if is_geographic {
+                        let x00 = xs[i00];
+                        (
+                            (x00, ys[i00]),
+                            (unwrap_lon_near(xs[i10], x00), ys[i10]),
+                            (unwrap_lon_near(xs[i01], x00), ys[i01]),
+                            (unwrap_lon_near(xs[i11], x00), ys[i11]),
+                        )
+                    } else {
+                        (
+                            (xs[i00], ys[i00]),
+                            (xs[i10], ys[i10]),
+                            (xs[i01], ys[i01]),
+                            (xs[i11], ys[i11]),
+                        )
+                    };
+                    let e01x = c10.0 - c00.0;
+                    let e01y = c10.1 - c00.1;
+                    let e02x = c01.0 - c00.0;
+                    let e02y = c01.1 - c00.1;
+                    let e13x = c11.0 - c10.0;
+                    let e13y = c11.1 - c10.1;
+                    let e23x = c11.0 - c01.0;
+                    let e23y = c11.1 - c01.1;
+                    [
+                        e01x * e02y - e01y * e02x,
+                        e01x * e13y - e01y * e13x,
+                        e23x * e02y - e23y * e02x,
+                        e23x * e13y - e23y * e13x,
+                    ]
+                };
+                for d in dets {
+                    if !d.is_finite() || d == 0.0 {
+                        mixed = true;
+                        break 'outer;
+                    }
+                    let s: i8 = if d > 0.0 { 1 } else { -1 };
+                    if sign == 0 {
+                        sign = s;
+                    } else if sign != s {
+                        mixed = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        has_invalid[p_idx] = any_invalid;
+        if mixed || sign == 0 || any_invalid {
+            leaf.may_overlap = true;
+            orient[p_idx] = if mixed || sign == 0 { 0 } else { sign };
+        } else {
+            orient[p_idx] = sign;
+        }
+    }
+
+    // 2. Check orientation consistency with 8-connected neighbor patches (catches folds right
+    //    along a patch boundary, e.g. 16-row MODIS/VIIRS bowtie scan boundaries, as well as
+    //    missing all-NaN neighbor patches).
+    for py in 0..patch_grid_h {
+        for px in 0..patch_grid_w {
+            let a_idx = patch_cell_to_leaf[py * patch_grid_w + px];
+            if a_idx == u32::MAX || patches[a_idx as usize].may_overlap {
+                continue;
+            }
+            let oa = orient[a_idx as usize];
+            for dy in -1isize..=1 {
+                for dx in -1isize..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = px as isize + dx;
+                    let ny = py as isize + dy;
+                    if nx < 0
+                        || ny < 0
+                        || nx >= patch_grid_w as isize
+                        || ny >= patch_grid_h as isize
+                    {
+                        continue;
+                    }
+                    let b_idx = patch_cell_to_leaf[(ny as usize) * patch_grid_w + (nx as usize)];
+                    if b_idx == u32::MAX || orient[b_idx as usize] != oa {
+                        patches[a_idx as usize].may_overlap = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Check BVH tight-AABB overlap against all non-adjacent patches
+    //    (|gx_a - gx_b| > 1 || |gy_a - gy_b| > 1) AND any adjacent patch containing invalid/NaN
+    //    quads (closing the NaN-seam tear hole where an adjacent patch jumps across a NaN seam
+    //    to overlap a 100%-valid neighbor with the same orientation).
+    let root = (bvh.len() - 1) as u32;
+    let mut stack = [0u32; 64];
+    for p_idx in 0..patches.len() {
+        if patches[p_idx].may_overlap {
+            continue;
+        }
+        let gx_a = (patches[p_idx].px0 as usize) / PATCH_DIM;
+        let gy_a = (patches[p_idx].py0 as usize) / PATCH_DIM;
+        let a2 = patches[p_idx].tight_2d;
+        let a3 = patches[p_idx].tight_3d;
+        let mut sp = 0usize;
+        stack[sp] = root;
+        sp += 1;
+        while sp > 0 {
+            sp -= 1;
+            let node = &bvh[stack[sp] as usize];
+            let hits_node = if is_geographic {
+                aabb3_intersects(&a3, &node.aabb_3d)
+            } else {
+                aabb2_intersects(a2[0], a2[1], a2[2], a2[3], &node.aabb_2d)
+            };
+            if !hits_node {
+                continue;
+            }
+            match node.kind {
+                BvhKind::Internal { left, right } => {
+                    if sp + 2 <= stack.len() {
+                        stack[sp] = left;
+                        stack[sp + 1] = right;
+                        sp += 2;
+                    }
+                }
+                BvhKind::Leaf(q_idx) => {
+                    let q = q_idx as usize;
+                    if q == p_idx {
+                        continue;
+                    }
+                    let gx_b = (patches[q].px0 as usize) / PATCH_DIM;
+                    let gy_b = (patches[q].py0 as usize) / PATCH_DIM;
+                    // Adjacent patches sharing a seam normally have overlapping AABBs at the shared
+                    // edge; skip them UNLESS either patch spans > 180° (wrapping > 360° in <= 2 patches).
+                    let wraps_globe = is_geographic
+                        && !patches[p_idx].use_tangent
+                        && !patches[q].use_tangent
+                        && ((patches[p_idx].tight_2d[2] - patches[p_idx].tight_2d[0]) > 180.0
+                            || (patches[q].tight_2d[2] - patches[q].tight_2d[0]) > 180.0);
+                    if wraps_globe || gx_a.abs_diff(gx_b) > 1 || gy_a.abs_diff(gy_b) > 1 || has_invalid[q] {
+                        let tight_hit = if is_geographic {
+                            aabb3_intersects(&a3, &patches[q].tight_3d)
+                        } else {
+                            aabb2_intersects(a2[0], a2[1], a2[2], a2[3], &patches[q].tight_2d)
+                        };
+                        if tight_hit {
+                            patches[p_idx].may_overlap = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn build_bvh_recursive(
@@ -1528,5 +1947,172 @@ mod tests {
         let (ic, ir) = r1.unwrap();
         assert!(ic.is_finite() && ir.is_finite());
         assert!((ic - 0.75).hypot(ir - 0.75) < 1e-4);
+    }
+
+    #[test]
+    fn cursor_matches_bvh_on_rotated_and_polar_swaths() {
+        // 1. Smooth rotated geographic swath: all patches should be certified non-overlapping.
+        let g = make_rotated_swath(40, 36, -124.0, 34.0, 32.0);
+        assert!(
+            g.patches.iter().all(|p| !p.may_overlap),
+            "smooth rotated swath should certify all patches non-overlapping"
+        );
+        let mut cursor = CurvilinearCursor::new();
+        for iy in 0..30 {
+            for ix in 0..34 {
+                let col = 1.2 + ix as f64 * 1.1;
+                let row = 1.2 + iy as f64 * 1.1;
+                let (lon, lat) = g.pixel_to_crs(col, row);
+                let ref_px = g.crs_to_pixel(lon, lat);
+                let cur_px = g.crs_to_pixel_with_cursor(lon, lat, &mut cursor);
+                match (ref_px, cur_px) {
+                    (Some((rc, rr)), Some((cc, cr))) => {
+                        let diff = (rc - cc).hypot(rr - cr);
+                        assert!(
+                            diff < 1e-6,
+                            "cursor/BVH mismatch {diff:.2e} px at ({col}, {row}): ref=({rc},{rr}) cur=({cc},{cr})"
+                        );
+                    }
+                    (None, None) => {}
+                    _ => panic!("presence mismatch at ({col}, {row}): ref={ref_px:?} cur={cur_px:?}"),
+                }
+            }
+        }
+
+        // 2. Polar tangent-plane swath spanning multiple 16x16 patches (use_tangent = true).
+        let w = 40u32;
+        let h = 40u32;
+        let mut xs = Vec::with_capacity((w * h) as usize);
+        let mut ys = Vec::with_capacity((w * h) as usize);
+        for r in 0..h {
+            for c in 0..w {
+                let x = (c as f64 - 19.5) * 0.22 + 0.03 * (r as f64 * 0.15).sin();
+                let y = (r as f64 - 19.5) * 0.22 + 0.03 * (c as f64 * 0.15).cos();
+                let radius_deg = x.hypot(y).max(0.05);
+                let lat = 90.0 - radius_deg;
+                let lon = y.atan2(x).to_degrees();
+                xs.push(lon);
+                ys.push(lat);
+            }
+        }
+        let polar = CurvilinearGrid2D::new("lon", "lat", w, h, xs, ys, true).unwrap();
+        assert!(polar.patches.iter().all(|p| p.use_tangent));
+        assert!(
+            polar.patches.iter().any(|p| !p.may_overlap),
+            "polar tangent-plane swath should certify non-overlapping patches via 3D triple product"
+        );
+        cursor.reset();
+        for iy in 2..36 {
+            for ix in 2..36 {
+                let (lon, lat) = polar.pixel_to_crs(ix as f64 + 0.37, iy as f64 + 0.63);
+                let ref_px = polar.crs_to_pixel(lon, lat);
+                let cur_px = polar.crs_to_pixel_with_cursor(lon, lat, &mut cursor);
+                match (ref_px, cur_px) {
+                    (Some((rc, rr)), Some((cc, cr))) => {
+                        let diff = (rc - cc).hypot(rr - cr);
+                        assert!(
+                            diff < 1e-6,
+                            "polar cursor/BVH mismatch {diff:.2e} px at ({ix},{iy})"
+                        );
+                    }
+                    (None, None) => {}
+                    _ => panic!("polar presence mismatch at ({ix},{iy}): ref={ref_px:?} cur={cur_px:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_matches_bvh_on_nan_seam_adjacent_patch_overlap() {
+        // Adjacent patches separated by a NaN seam where patch row 1 (iy = 16..32) jumps
+        // backwards to overlap patch row 0 (iy = 0..16) with the exact SAME Jacobian orientation.
+        // Patch row 0 has 100% valid quads; patch row 1 has NaN quads at iy = 16, 17.
+        let w = 20u32;
+        let h = 35u32;
+        let mut xs = Vec::with_capacity((w * h) as usize);
+        let mut ys = Vec::with_capacity((w * h) as usize);
+        for r in 0..h {
+            for c in 0..w {
+                if r == 17 {
+                    xs.push(f64::NAN);
+                    ys.push(f64::NAN);
+                } else if r <= 16 {
+                    xs.push(c as f64);
+                    ys.push(r as f64);
+                } else {
+                    // Jump backwards to overlap y in [4.25, 20.25] with identical positive orientation
+                    xs.push(c as f64 + 0.15);
+                    ys.push((r - 18) as f64 + 4.25);
+                }
+            }
+        }
+        let g = CurvilinearGrid2D::new("x", "y", w, h, xs, ys, false).unwrap();
+
+        // Both patch row 0 (100% valid quads) and patch row 1 (NaN seam) must be marked may_overlap.
+        for leaf in &g.patches {
+            if leaf.py0 < 32 {
+                assert!(
+                    leaf.may_overlap,
+                    "patch ({}..{}, {}..{}) must be marked may_overlap across NaN seam",
+                    leaf.px0, leaf.px1, leaf.py0, leaf.py1
+                );
+            }
+        }
+
+        // Coherent scan starting in non-overlapping patch 0 (y = 1.0) and walking into the overlap
+        // zone (y = 4.0..16.0) must match crs_to_pixel exactly at every point.
+        let mut cursor = CurvilinearCursor::new();
+        for sy_step in 2..36 {
+            let sy = sy_step as f64 * 0.5;
+            for sx_step in 2..34 {
+                let sx = sx_step as f64 * 0.5;
+                let ref_px = g.crs_to_pixel(sx, sy);
+                let cur_px = g.crs_to_pixel_with_cursor(sx, sy, &mut cursor);
+                assert_eq!(
+                    cur_px, ref_px,
+                    "NaN-seam overlap mismatch at ({sx}, {sy}): cur={cur_px:?} vs ref={ref_px:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_matches_bvh_on_bowtie_scan_boundary_overlap() {
+        // 20x33 grid simulating a 16-row MODIS/VIIRS bowtie scan overlap at row 16:
+        // rows 0..=16 advance in +y, then row 17 steps backwards by 3 rows and continues in +y.
+        let w = 20u32;
+        let h = 33u32;
+        let mut xs = Vec::with_capacity((w * h) as usize);
+        let mut ys = Vec::with_capacity((w * h) as usize);
+        for r in 0..h {
+            for c in 0..w {
+                let x = c as f64;
+                let y = if r <= 16 {
+                    r as f64
+                } else {
+                    (r as f64) - 3.5
+                };
+                xs.push(x);
+                ys.push(y);
+            }
+        }
+        let g = CurvilinearGrid2D::new("x", "y", w, h, xs, ys, false).unwrap();
+        assert!(
+            g.patches.iter().any(|p| p.may_overlap),
+            "bowtie scan overlap must mark affected patches may_overlap"
+        );
+        let mut cursor = CurvilinearCursor::new();
+        for sy_step in 0..56 {
+            let sy = sy_step as f64 * 0.5;
+            for sx_step in 0..38 {
+                let sx = sx_step as f64 * 0.5;
+                let ref_px = g.crs_to_pixel(sx, sy);
+                let cur_px = g.crs_to_pixel_with_cursor(sx, sy, &mut cursor);
+                assert_eq!(
+                    cur_px, ref_px,
+                    "bowtie overlap mismatch at ({sx}, {sy}): cur={cur_px:?} vs ref={ref_px:?}"
+                );
+            }
+        }
     }
 }

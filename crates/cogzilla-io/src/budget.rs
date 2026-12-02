@@ -3,12 +3,15 @@
 //! `DiskBlockCache`, `CogStore`'s URI cache, and downstream byte- or entry-bounded caches.
 //!
 //! All caches share:
-//! - atomic usage accounting (`add` / saturating `sub`) or live target-reported count
+//! - atomic usage accounting (`add` / batched saturating `sub`) or live target-reported count
 //!   (`EvictTarget::current_usage`),
-//! - a shared logical recency clock (`touch`),
-//! - a single-evictor CAS guard with an RAII reset so concurrent writers stay lock-free,
-//! - 25% hysteresis (`excess.max(limit / 4).max(1)`) so an insert that trips the cap does not
-//!   re-trigger eviction on every subsequent insert, and
+//! - a shared logical recency clock (`touch` / zero-write `touch_hit`),
+//! - a single-evictor CAS guard with an RAII reset and Dekker `SeqCst` handoff fences so
+//!   concurrent writers stay lock-free,
+//! - O(1) rotating shard-sampled candidate collection (`EvictTarget::sample_candidates`) with
+//!   1.56% hysteresis (`excess.max(limit / 64).max(1)`) on large sharded caches and automatic
+//!   full-sweep fallback (25% hysteresis) when a sample is sparse (< 64 entries) or yields zero
+//!   evictions, and
 //! - a two-pass eviction loop: Pass 1 drops cold entries whose recency stamp has not advanced;
 //!   Pass 2 drops the oldest skipped entries unconditionally if concurrent reads touched every
 //!   candidate and the cache is still over budget (keeping memory/count strictly bounded under
@@ -16,9 +19,12 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync_map::SyncMap;
+
+/// `(candidates, total_shards)` returned by [`EvictTarget::sample_candidates`].
+pub type SampledCandidates<K> = (Vec<(u64, K)>, usize);
 
 /// Operations a cache exposes to [`ByteBudget::evict_to_budget`].
 pub trait EvictTarget {
@@ -32,6 +38,19 @@ pub trait EvictTarget {
 
     /// Snapshot `(last_used_stamp, key)` for every currently evictable entry.
     fn candidates(&self) -> Vec<(u64, Self::Key)>;
+
+    /// Optional O(1) shard-sampled candidate snapshot for sharded maps (`SyncMap`).
+    ///
+    /// Visits `shard_count` consecutive shards starting at `start_shard` and returns
+    /// `Some((candidates, total_shards))`. Returning `None` (default) falls back to
+    /// [`Self::candidates`].
+    fn sample_candidates(
+        &self,
+        _start_shard: usize,
+        _shard_count: usize,
+    ) -> Option<SampledCandidates<Self::Key>> {
+        None
+    }
 
     /// Pass 1: remove `key` only if its recency stamp is still `expected_stamp`,
     /// returning the freed units (bytes or entries) if removed.
@@ -50,6 +69,7 @@ pub struct ByteBudget {
     max: u64,
     evicting: AtomicBool,
     clock: AtomicU64,
+    shard_cursor: AtomicUsize,
 }
 
 impl ByteBudget {
@@ -59,6 +79,7 @@ impl ByteBudget {
             max: max_bytes,
             evicting: AtomicBool::new(false),
             clock: AtomicU64::new(1),
+            shard_cursor: AtomicUsize::new(0),
         }
     }
 
@@ -163,72 +184,118 @@ impl ByteBudget {
                 }
                 let _reset = Reset(&self.evicting);
 
-                // Drain until within cap (aiming to free excess + 25% of limit so we don't
-                // re-trigger on every subsequent insert).
+                // Drain until within cap: prefer O(1) 4-shard rotating samples with 1.56%
+                // (`limit / 64`) hysteresis on large sharded caches, automatically falling back
+                // to a full sweep (25% hysteresis) when a sample is sparse (< 64 entries) or
+                // yields zero evictions.
+                let mut sample_shards = 4usize;
+                let mut force_full_sweep = false;
                 loop {
                     let cur = usage();
                     if cur <= limit {
                         break;
                     }
                     let excess = cur - limit;
-                    let target_drop = excess.max(limit / 4).max(1);
 
-                    let mut candidates = target.candidates();
+                    let (mut candidates, used_full_sweep) = if force_full_sweep {
+                        (target.candidates(), true)
+                    } else {
+                        let start_shard = self
+                            .shard_cursor
+                            .fetch_add(sample_shards, Ordering::Relaxed);
+                        match target.sample_candidates(start_shard, sample_shards) {
+                            Some((cands, total_shards)) => {
+                                let full = sample_shards >= total_shards;
+                                if !full && cands.len() < 64 {
+                                    (target.candidates(), true)
+                                } else {
+                                    (cands, full)
+                                }
+                            }
+                            None => (target.candidates(), true),
+                        }
+                    };
+
+                    let hysteresis = if used_full_sweep {
+                        limit / 4
+                    } else {
+                        limit / 64
+                    };
+                    let target_drop = excess.max(hysteresis).max(1);
+
                     if candidates.is_empty() {
                         exhausted = true;
                         break;
                     }
-                    // Advance clock before sweeping so any concurrent hit during eviction stamps
-                    // a strictly newer value than the snapshot and survives Pass 1.
-                    self.clock.fetch_add(1, Ordering::Relaxed);
-                    // For large caches (>256 entries), partition the oldest quarter in O(N)
-                    // instead of sorting the entire map in O(N log N).
-                    if candidates.len() > 256 {
-                        let k = (candidates.len() / 4).max(64).min(candidates.len() - 1);
-                        candidates.select_nth_unstable_by_key(k, |(stamp, _)| *stamp);
-                        candidates[..=k].sort_unstable_by_key(|(stamp, _)| *stamp);
-                    } else {
-                        candidates.sort_unstable_by_key(|(stamp, _)| *stamp);
-                    }
+                    // Advance clock before sweeping so any concurrent hit or the just-inserted
+                    // entry that triggered eviction has `stamp >= evict_clock` and survives Pass 1.
+                    let evict_clock = self.clock.fetch_add(1, Ordering::Relaxed);
+                    // Sort the full candidate sample so eviction recency is strictly oldest-first
+                    // even when `target_drop` exceeds the oldest quarter.
+                    candidates.sort_unstable_by_key(|(stamp, _)| *stamp);
 
                     let mut dropped = 0u64;
                     let mut skipped: Vec<T::Key> = Vec::new();
 
-                    // Pass 1: drop genuinely cold entries whose recency stamp hasn't advanced.
+                    // Pass 1: drop genuinely cold entries whose recency stamp hasn't advanced
+                    // and that were not just inserted (`stamp < evict_clock`).
                     for (stamp, key) in candidates {
                         if dropped >= target_drop {
                             break;
                         }
+                        if stamp >= evict_clock {
+                            skipped.push(key);
+                            continue;
+                        }
                         if let Some(freed) = target.remove_if_cold(&key, stamp) {
                             dropped = dropped.saturating_add(freed);
-                            if track_atomic {
-                                self.sub(freed);
-                            }
                         } else {
                             skipped.push(key);
                         }
                     }
 
-                    // Pass 2: if concurrent reads touched every candidate and we are still over cap,
-                    // evict the oldest entries from the snapshot regardless of recent hits so
-                    // memory/disk/URI count stays strictly bounded under thundering herds.
-                    if dropped < target_drop && usage() > limit {
+                    // Batch atomic subtraction once after Pass 1 (1 CAS instead of N CAS loops).
+                    if track_atomic && dropped > 0 {
+                        self.sub(dropped);
+                    }
+
+                    // Pass 2: only on a full sweep — if concurrent reads touched every candidate
+                    // and we are still over cap, evict the oldest entries regardless of recent hits
+                    // so memory stays strictly bounded. On a partial shard sample, skip Pass 2 and
+                    // widen/escalate the sample instead so a just-inserted large entry is never
+                    // self-evicted while cold entries exist in other shards.
+                    let mut pass2_dropped = 0u64;
+                    if used_full_sweep && dropped < target_drop && usage() > limit {
                         for key in skipped {
-                            if usage() <= limit {
+                            let est = if track_atomic {
+                                usage().saturating_sub(pass2_dropped)
+                            } else {
+                                usage()
+                            };
+                            if est <= limit {
                                 break;
                             }
                             if let Some(freed) = target.remove_now(&key) {
-                                dropped = dropped.saturating_add(freed);
-                                if track_atomic {
-                                    self.sub(freed);
-                                }
+                                pass2_dropped = pass2_dropped.saturating_add(freed);
                             }
+                        }
+                        if track_atomic && pass2_dropped > 0 {
+                            self.sub(pass2_dropped);
                         }
                     }
 
-                    if dropped == 0 {
-                        exhausted = true;
-                        break;
+                    let total_dropped = dropped.saturating_add(pass2_dropped);
+                    if total_dropped == 0 {
+                        if used_full_sweep {
+                            exhausted = true;
+                            break;
+                        }
+                        // Partial shard sample yielded 0 evictions (e.g. pinned entries in sampled
+                        // shards); escalate directly to an exact full sweep before giving up.
+                        force_full_sweep = true;
+                    } else if total_dropped < target_drop && !used_full_sweep {
+                        // Gently widen sample if one shard window wasn't enough to satisfy `target_drop`.
+                        sample_shards = (sample_shards * 2).min(64);
                     }
                 }
             }
@@ -491,6 +558,22 @@ impl<V> EvictTarget for SingleflightLruCache<V> {
     fn candidates(&self) -> Vec<(u64, Arc<str>)> {
         self.map
             .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), Arc::clone(k)))
+    }
+
+    fn sample_candidates(
+        &self,
+        start_shard: usize,
+        shard_count: usize,
+    ) -> Option<SampledCandidates<Arc<str>>> {
+        if self.map.shard_count() <= 1 {
+            return None;
+        }
+        Some(
+            self.map
+                .collect_candidates_in_shards(start_shard, shard_count, |k, v| {
+                    (v.last_used.load(Ordering::Relaxed), Arc::clone(k))
+                }),
+        )
     }
 
     fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
@@ -900,5 +983,275 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn byte_budget_accounting_clock_and_large_partition_eviction() {
+        let budget = ByteBudget::new(100);
+        assert_eq!(budget.max_bytes(), 100);
+        assert_eq!(budget.current_bytes(), 0);
+        assert_eq!(budget.current_bytes_acquire(), 0);
+
+        assert_eq!(budget.add(40), 40);
+        assert_eq!(budget.add(35), 75);
+        assert_eq!(budget.sub(25), 50);
+        // Saturating subtract never underflows below 0.
+        assert_eq!(budget.sub(999), 0);
+        assert_eq!(budget.current_bytes(), 0);
+
+        // touch() is monotonic; touch_hit() updates stamp to current clock without advancing clock.
+        let t1 = budget.touch();
+        let t2 = budget.touch();
+        assert!(t2 > t1);
+        let stamp = AtomicU64::new(t1);
+        budget.touch_hit(&stamp);
+        assert_eq!(stamp.load(Ordering::Relaxed), t2 + 1);
+
+        // Exercise >256 candidates partition path (`select_nth_unstable_by_key`) in evict_to_limit.
+        let target = InstrumentedTarget::new(200);
+        for k in 0..300u64 {
+            target.insert(k, 1);
+        }
+        assert!(target.budget.current_bytes() <= 200);
+        assert_eq!(target.budget.current_bytes(), target.actual_bytes());
+        // Most recent entries survived; oldest entries were evicted.
+        assert!(target.map.contains_key(&299));
+        assert!(!target.map.contains_key(&0));
+    }
+
+    #[test]
+    fn singleflight_lru_cache_put_overwrite_lru_and_clear() {
+        let cache: SingleflightLruCache<u32> = SingleflightLruCache::with_max_entry_bytes(100, 60);
+        assert!(cache.is_empty());
+        assert_eq!(cache.max_bytes(), 100);
+
+        // Ignored sizes: 0, > max_entry_bytes, > max_bytes.
+        cache.put(Arc::from("zero"), 1, 0);
+        cache.put(Arc::from("too-big-entry"), 2, 61);
+        cache.put(Arc::from("too-big-budget"), 3, 200);
+        assert!(cache.is_empty());
+        assert_eq!(cache.current_bytes(), 0);
+
+        // Insert two 40-byte entries, touch "a" so "b" is colder, then insert "c" (40 bytes)
+        // which exceeds 100 -> evicts cold "b" while keeping hot "a".
+        cache.put(Arc::from("a"), 10, 40);
+        cache.put(Arc::from("b"), 20, 40);
+        assert_eq!(cache.current_bytes(), 80);
+        assert_eq!(cache.get("a"), Some(10));
+        cache.put(Arc::from("c"), 30, 40);
+        assert!(cache.current_bytes() <= 100);
+        assert_eq!(cache.get("a"), Some(10));
+        assert_eq!(cache.get("c"), Some(30));
+        assert_eq!(cache.get("b"), None);
+
+        // Overwriting an existing key adjusts current_bytes accurately (shrink & grow).
+        let before = cache.current_bytes();
+        cache.put(Arc::from("a"), 11, 15);
+        assert_eq!(cache.current_bytes(), before - 40 + 15);
+        assert_eq!(cache.get("a"), Some(11));
+
+        cache.put(Arc::from("a"), 12, 50);
+        assert_eq!(cache.current_bytes(), before - 40 + 50);
+        assert_eq!(cache.get("a"), Some(12));
+
+        let dbg = format!("{cache:?}");
+        assert!(dbg.contains("SingleflightLruCache"));
+
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.current_bytes(), 0);
+    }
+
+    #[cfg(feature = "native-io")]
+    #[tokio::test]
+    async fn singleflight_lru_cache_fetch_and_fetch_opt_error_and_none_handling() {
+        let cache: SingleflightLruCache<String> = SingleflightLruCache::new(1024);
+        let calls = AtomicUsize::new(0);
+
+        // Err is not cached and cleans up inflight lock.
+        let err: Result<String, &str> = cache
+            .get_or_try_fetch(
+                "k1",
+                |_, v| v.len() as u64,
+                || async {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Err("boom")
+                },
+            )
+            .await;
+        assert_eq!(err, Err("boom"));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.inflight_len(), 0);
+
+        // Ok is cached; second call hits cache without invoking fetch.
+        let ok1: Result<String, &str> = cache
+            .get_or_try_fetch(
+                "k1",
+                |_, v| v.len() as u64,
+                || async {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok("hello".to_string())
+                },
+            )
+            .await;
+        assert_eq!(ok1.as_deref(), Ok("hello"));
+        let ok2: Result<String, &str> = cache
+            .get_or_try_fetch(
+                "k1",
+                |_, v| v.len() as u64,
+                || async {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok("should-not-run".to_string())
+                },
+            )
+            .await;
+        assert_eq!(ok2.as_deref(), Ok("hello"));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(cache.current_bytes(), 5);
+        assert_eq!(cache.inflight_len(), 0);
+
+        // get_or_try_fetch_opt: Ok(None) is NOT cached; Ok(Some) IS cached.
+        let opt_none: Result<Option<String>, &str> = cache
+            .get_or_try_fetch_opt("k2", |_, v| v.len() as u64, || async { Ok(None) })
+            .await;
+        assert_eq!(opt_none, Ok(None));
+        assert_eq!(cache.get("k2"), None);
+        assert_eq!(cache.inflight_len(), 0);
+
+        let opt_some: Result<Option<String>, &str> = cache
+            .get_or_try_fetch_opt("k2", |_, v| v.len() as u64, || async {
+                Ok(Some("world".to_string()))
+            })
+            .await;
+        assert_eq!(opt_some, Ok(Some("world".to_string())));
+        assert_eq!(cache.get("k2").as_deref(), Some("world"));
+        assert_eq!(cache.inflight_len(), 0);
+    }
+
+    #[test]
+    fn shard_sampled_eviction_keeps_lru_cache_strictly_bounded() {
+        // 2048-entry cap (128 KiB / 64 B) exercises the 4-shard O(1) sampled path (>= 64 entries
+        // per 4-shard window) and verifies the 1.56% hysteresis avoids a 25% cliff.
+        let cache: SingleflightLruCache<Vec<u8>> = SingleflightLruCache::new(2048 * 64);
+        for i in 0..4000u32 {
+            let key: Arc<str> = Arc::from(format!("tile/{i}"));
+            cache.put(key, vec![0u8; 64], 64);
+        }
+        assert!(
+            cache.current_bytes() <= cache.max_bytes(),
+            "cache exceeded budget: {} > {}",
+            cache.current_bytes(),
+            cache.max_bytes()
+        );
+        // Should retain ~95-100% of budget (1.56% hysteresis, not a 25% cliff).
+        assert!(
+            cache.current_bytes() >= (cache.max_bytes() * 95) / 100,
+            "excessive eviction cliff: {} vs max {}",
+            cache.current_bytes(),
+            cache.max_bytes()
+        );
+    }
+
+    #[test]
+    fn shard_sampled_eviction_falls_back_to_full_sweep_when_sample_pinned() {
+        // Construct a sharded target where the first 4 shards' entries are all unremovable
+        // (returning None from remove_if_cold / remove_now), while other shards have evictable
+        // entries. A 4-shard sample yields 0 dropped entries and MUST escalate to a full sweep
+        // instead of giving up early.
+        struct PartiallyPinnedTarget {
+            map: SyncMap<u64, TestEntry>,
+            budget: ByteBudget,
+            pinned_keys: std::collections::HashSet<u64>,
+            full_sweeps: AtomicUsize,
+        }
+
+        impl EvictTarget for PartiallyPinnedTarget {
+            type Key = u64;
+
+            fn candidates(&self) -> Vec<(u64, u64)> {
+                self.full_sweeps.fetch_add(1, Ordering::Relaxed);
+                self.map
+                    .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), *k))
+            }
+
+            fn sample_candidates(
+                &self,
+                start_shard: usize,
+                shard_count: usize,
+            ) -> Option<SampledCandidates<u64>> {
+                if self.map.shard_count() <= 1 {
+                    return None;
+                }
+                Some(
+                    self.map
+                        .collect_candidates_in_shards(start_shard, shard_count, |k, v| {
+                            (v.last_used.load(Ordering::Relaxed), *k)
+                        }),
+                )
+            }
+
+            fn remove_if_cold(&self, key: &u64, expected_stamp: u64) -> Option<u64> {
+                if self.pinned_keys.contains(key) {
+                    return None;
+                }
+                self.map
+                    .remove_if(key, |_, v| {
+                        v.last_used.load(Ordering::Relaxed) == expected_stamp
+                    })
+                    .map(|(_, v)| v.bytes)
+            }
+
+            fn remove_now(&self, key: &u64) -> Option<u64> {
+                if self.pinned_keys.contains(key) {
+                    return None;
+                }
+                self.map.remove(key).map(|(_, v)| v.bytes)
+            }
+        }
+
+        let map = SyncMap::new();
+        let budget = ByteBudget::new(1024 * 64);
+        // Insert 2048 entries (~32 per shard, ~128 across 4 shards >= 64 threshold).
+        for k in 0..2048u64 {
+            let stamp = budget.touch();
+            budget.add(64);
+            map.insert(
+                k,
+                TestEntry {
+                    bytes: 64,
+                    last_used: AtomicU64::new(stamp),
+                },
+            );
+        }
+        // Pin every key in shards 0..4 (the exact first window `shard_cursor = 0` will sample).
+        let mut pinned_keys = std::collections::HashSet::new();
+        map.for_each_in_shards(0, 4, |k, _| {
+            pinned_keys.insert(*k);
+        });
+        assert!(
+            pinned_keys.len() >= 64,
+            "expected >= 64 keys in first 4 shards, got {}",
+            pinned_keys.len()
+        );
+
+        let target = PartiallyPinnedTarget {
+            map,
+            budget,
+            pinned_keys,
+            full_sweeps: AtomicUsize::new(0),
+        };
+        target.budget.evict_to_budget(&target);
+
+        assert!(
+            target.full_sweeps.load(Ordering::Relaxed) >= 1,
+            "expected escalation to full sweep after pinned 4-shard sample yielded 0 drops"
+        );
+        assert!(
+            target.budget.current_bytes() <= target.budget.max_bytes(),
+            "settled usage {} must be <= budget {}",
+            target.budget.current_bytes(),
+            target.budget.max_bytes()
+        );
     }
 }

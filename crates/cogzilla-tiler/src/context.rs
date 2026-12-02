@@ -16,7 +16,9 @@ use cogzilla_proj::CrsModel;
 use crate::block_store::CogBlockStore;
 use crate::cog::block_in_place_if_multithread;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use crate::cog::{default_cpu_render_permits, run_cpu_render_with_semaphore};
+use crate::cog::{
+    default_cpu_render_permits, run_cpu_render_with_semaphore, run_heavy_cpu_render_with_semaphore,
+};
 use crate::engine_stats::EngineStats;
 use crate::error::TilerError;
 
@@ -576,6 +578,21 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
     }
 
+    /// Run a potentially heavy synchronous CPU tile render (such as `expr_vm` tile evaluation)
+    /// unconditionally off Tokio async workers on native multi-threaded runtimes, gated by
+    /// `cpu_render_semaphore`.
+    #[inline]
+    pub async fn run_heavy_cpu_render<R>(&self, f: impl FnOnce() -> R) -> R {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            run_heavy_cpu_render_with_semaphore(&self.cpu_render_sem, f).await
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            f()
+        }
+    }
+
     /// Open a COG from `uri` via [`CogBlockStore`], hitting `CogStore::open_uri` directly
     /// when the store manages its own freshness-aware open cache, and caching parsed
     /// [`OpenedCog`] metadata in `cog_cache` for generic stores (`MemoryByteStore`,
@@ -829,6 +846,14 @@ mod runtime_tests {
         assert_eq!(ctx_a.cpu_render_semaphore().available_permits(), 0);
         let val = ctx_b.run_cpu_render(512, ResampleMode::Cubic, || 77u32).await;
         assert_eq!(val, 77);
+        assert_eq!(ctx_b.cpu_render_semaphore().available_permits(), 3);
+
+        // `run_heavy_cpu_render` unconditionally acquires a permit from `cpu_render_semaphore`
+        // so heavy `256x256` renders (such as `expr_vm`) cannot bypass gating or starve Tokio workers.
+        let available_during_heavy = ctx_b
+            .run_heavy_cpu_render(|| ctx_b.cpu_render_semaphore().available_permits())
+            .await;
+        assert_eq!(available_during_heavy, 2);
         assert_eq!(ctx_b.cpu_render_semaphore().available_permits(), 3);
 
         // PMTiles state is also independent per TilerContext.

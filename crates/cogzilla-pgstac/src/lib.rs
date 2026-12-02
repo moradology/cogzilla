@@ -466,20 +466,99 @@ pub struct SearchOrder {
     pub descending: bool,
 }
 
-/// A bounded, time-limited memo, standing in for titiler-pgstac's `TTLCache` so repeated
-/// requests for a tile do not go back to Postgres.
-struct TtlCache<V> {
-    ttl: Duration,
-    max_entries: usize,
-    entries: Mutex<std::collections::HashMap<String, (Instant, V)>>,
+trait ShareableError: Send + Sync + 'static {
+    fn share_for_waiter(&self) -> Self;
 }
 
-impl<V: Clone> TtlCache<V> {
+impl ShareableError for PgStacError {
+    fn share_for_waiter(&self) -> Self {
+        match self {
+            Self::Config(s) => Self::Config(s.clone()),
+            Self::Unavailable(s) => Self::Unavailable(s.clone()),
+            Self::Db(e) => Self::Unavailable(format!("coalesced query failed: {e}")),
+            Self::ReadOnly => Self::ReadOnly,
+            Self::Shape(s) => Self::Shape(s.clone()),
+            Self::ForbiddenLocalAsset(s) => Self::ForbiddenLocalAsset(s.clone()),
+        }
+    }
+}
+
+#[cfg(test)]
+impl ShareableError for () {
+    fn share_for_waiter(&self) -> Self {}
+}
+
+#[cfg(test)]
+impl ShareableError for String {
+    fn share_for_waiter(&self) -> Self {
+        self.clone()
+    }
+}
+
+struct TtlEntry<V> {
+    inserted_at: Instant,
+    last_used_seq: u64,
+    value: V,
+}
+
+struct InFlightSlot<V, E> {
+    notify: Arc<tokio::sync::Notify>,
+    /// Populated by the leader before removing the slot and waking waiters.
+    /// `None` means the leader was cancelled/dropped without completing, so a
+    /// waiting follower should promote to leader and retry.
+    outcome: Mutex<Option<Result<Option<V>, E>>>,
+}
+
+struct TtlCacheState<V, E> {
+    entries: std::collections::HashMap<String, TtlEntry<V>>,
+    in_flight: std::collections::HashMap<String, Arc<InFlightSlot<V, E>>>,
+    access_seq: u64,
+}
+
+impl<V, E> Default for TtlCacheState<V, E> {
+    fn default() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            in_flight: std::collections::HashMap::new(),
+            access_seq: 0,
+        }
+    }
+}
+
+/// Drop guard that removes a singleflight key and wakes waiting followers even if the
+/// leader future is cancelled or returns an error.
+struct InFlightGuard<'a, V, E> {
+    state: &'a Mutex<TtlCacheState<V, E>>,
+    key: String,
+    slot: Arc<InFlightSlot<V, E>>,
+}
+
+impl<V, E> Drop for InFlightGuard<'_, V, E> {
+    fn drop(&mut self) {
+        let mut st = self.state.lock();
+        if st.in_flight.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
+            st.in_flight.remove(&self.key);
+        }
+        drop(st);
+        self.slot.notify.notify_waiters();
+    }
+}
+
+/// A bounded, time-limited LRU memo with per-key async singleflight, standing in for
+/// titiler-pgstac's `TTLCache` so repeated or concurrent requests for a tile do not
+/// stampede Postgres.
+struct TtlCache<V, E = PgStacError> {
+    ttl: Duration,
+    max_entries: usize,
+    state: Mutex<TtlCacheState<V, E>>,
+}
+
+impl<V: Clone, E: ShareableError> TtlCache<V, E> {
     fn new(ttl: Duration, max_entries: usize) -> Option<Self> {
         (!ttl.is_zero() && max_entries > 0).then(|| Self {
             ttl,
             max_entries,
-            entries: Mutex::new(Default::default()),
+            state: Mutex::new(TtlCacheState::default()),
         })
     }
 
@@ -491,35 +570,157 @@ impl<V: Clone> TtlCache<V> {
     }
 
     fn get(&self, key: &str) -> Option<V> {
-        let mut map = self.entries.lock();
-        match map.get(key) {
-            Some((at, value)) if at.elapsed() < self.ttl => Some(value.clone()),
+        let mut st = self.state.lock();
+        let next_seq = st.access_seq.wrapping_add(1);
+        match st.entries.get_mut(key) {
+            Some(entry) if entry.inserted_at.elapsed() < self.ttl => {
+                entry.last_used_seq = next_seq;
+                let value = entry.value.clone();
+                st.access_seq = next_seq;
+                Some(value)
+            }
             Some(_) => {
-                map.remove(key);
+                st.entries.remove(key);
                 None
             }
             None => None,
         }
     }
 
-    fn put(&self, key: String, value: V) {
-        let mut map = self.entries.lock();
-        if map.len() >= self.max_entries {
+    fn put_locked(&self, st: &mut TtlCacheState<V, E>, key: String, value: V) {
+        let now = Instant::now();
+        st.access_seq = st.access_seq.wrapping_add(1);
+        let seq = st.access_seq;
+        if let Some(entry) = st.entries.get_mut(&key) {
+            entry.inserted_at = now;
+            entry.last_used_seq = seq;
+            entry.value = value;
+            return;
+        }
+        if st.entries.len() >= self.max_entries {
             let ttl = self.ttl;
-            map.retain(|_, (at, _)| at.elapsed() < ttl);
-            if map.len() >= self.max_entries {
-                map.clear();
+            st.entries.retain(|_, entry| entry.inserted_at.elapsed() < ttl);
+            while st.entries.len() >= self.max_entries {
+                let Some(lru_key) = st
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used_seq)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                st.entries.remove(&lru_key);
             }
         }
-        map.insert(key, (Instant::now(), value));
+        st.entries.insert(key, TtlEntry { inserted_at: now, last_used_seq: seq, value });
+    }
+
+    fn put(&self, key: String, value: V) {
+        let mut st = self.state.lock();
+        self.put_locked(&mut st, key, value);
+    }
+
+    /// Look up `key`, coalescing concurrent misses on the same key into one `load` call.
+    async fn get_or_try_init<F, Fut>(&self, key: String, mut load: F) -> Result<V, E>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<V, E>>,
+    {
+        match self
+            .get_or_try_init_opt(key, || {
+                let fut = load();
+                async move { fut.await.map(Some) }
+            })
+            .await
+        {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => load().await,
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Look up `key`, coalescing concurrent misses into one `load` call and caching only `Some(V)`.
+    ///
+    /// Both `Ok(None)` misses and `Err(e)` failures are shared with already-queued waiters for the
+    /// same flight (without caching them) so bursts do not serialize N sequential backend queries
+    /// or N sequential timeouts. If the leader future is cancelled before completing, a waiter
+    /// promotes to leader and retries.
+    async fn get_or_try_init_opt<F, Fut>(&self, key: String, mut load: F) -> Result<Option<V>, E>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<Option<V>, E>>,
+    {
+        loop {
+            let wait_or_lead = {
+                let mut st = self.state.lock();
+                let next_seq = st.access_seq.wrapping_add(1);
+                if let Some(entry) = st.entries.get_mut(&key) {
+                    if entry.inserted_at.elapsed() < self.ttl {
+                        entry.last_used_seq = next_seq;
+                        let value = entry.value.clone();
+                        st.access_seq = next_seq;
+                        return Ok(Some(value));
+                    }
+                    st.entries.remove(&key);
+                }
+                if let Some(existing) = st.in_flight.get(&key) {
+                    let slot = Arc::clone(existing);
+                    let notified = Arc::clone(&slot.notify).notified_owned();
+                    Err((slot, notified))
+                } else {
+                    let slot = Arc::new(InFlightSlot {
+                        notify: Arc::new(tokio::sync::Notify::new()),
+                        outcome: Mutex::new(None),
+                    });
+                    st.in_flight.insert(key.clone(), Arc::clone(&slot));
+                    Ok(slot)
+                }
+            };
+            match wait_or_lead {
+                Ok(slot) => {
+                    let _guard = InFlightGuard {
+                        state: &self.state,
+                        key: key.clone(),
+                        slot: Arc::clone(&slot),
+                    };
+                    match load().await {
+                        Ok(Some(value)) => {
+                            let mut st = self.state.lock();
+                            self.put_locked(&mut st, key, value.clone());
+                            *slot.outcome.lock() = Some(Ok(Some(value.clone())));
+                            return Ok(Some(value));
+                        }
+                        Ok(None) => {
+                            *slot.outcome.lock() = Some(Ok(None));
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            *slot.outcome.lock() = Some(Err(err.share_for_waiter()));
+                            return Err(err);
+                        }
+                    }
+                }
+                Err((slot, notified)) => {
+                    notified.await;
+                    let shared = slot.outcome.lock();
+                    if let Some(res) = shared.as_ref() {
+                        return match res {
+                            Ok(opt) => Ok(opt.clone()),
+                            Err(err) => Err(err.share_for_waiter()),
+                        };
+                    }
+                    // Leader was cancelled before setting an outcome; loop to promote and retry.
+                }
+            }
+        }
     }
 
     fn clear(&self) {
-        self.entries.lock().clear();
+        self.state.lock().entries.clear();
     }
 
     fn len(&self) -> usize {
-        self.entries.lock().len()
+        self.state.lock().entries.len()
     }
 }
 
@@ -736,17 +937,11 @@ impl PgStac {
     /// [`Self::get_collection`] behind the time-limited cache. Only collections that exist
     /// are remembered.
     pub async fn get_collection_cached(&self, id: &str) -> Result<Option<Arc<Value>>, PgStacError> {
-        if let Some(hit) = self.collections.as_ref().and_then(|c| c.get(id)) {
-            return Ok(Some(hit));
+        let load = || async { Ok(self.get_collection(id).await?.map(Arc::new)) };
+        match &self.collections {
+            Some(cache) => cache.get_or_try_init_opt(id.to_string(), load).await,
+            None => load().await,
         }
-        let Some(found) = self.get_collection(id).await? else {
-            return Ok(None);
-        };
-        let found = Arc::new(found);
-        if let Some(cache) = &self.collections {
-            cache.put(id.to_string(), found.clone());
-        }
-        Ok(Some(found))
     }
 
     /// One item's full JSON, as pgSTAC's `get_item` returns it, or `None` when the collection
@@ -765,19 +960,15 @@ impl PgStac {
         collection: &str,
         id: &str,
     ) -> Result<Option<Arc<Value>>, PgStacError> {
-        // A NUL cannot occur in either id, so the key is unambiguous.
-        let key = format!("{collection}\0{id}");
-        if let Some(hit) = self.item_docs.as_ref().and_then(|c| c.get(&key)) {
-            return Ok(Some(hit));
+        let load = || async { Ok(self.get_item(collection, id).await?.map(Arc::new)) };
+        match &self.item_docs {
+            Some(cache) => {
+                // A NUL cannot occur in either id, so the key is unambiguous.
+                let key = format!("{collection}\0{id}");
+                cache.get_or_try_init_opt(key, load).await
+            }
+            None => load().await,
         }
-        let Some(found) = self.get_item(collection, id).await? else {
-            return Ok(None);
-        };
-        let found = Arc::new(found);
-        if let Some(cache) = &self.item_docs {
-            cache.put(key, found.clone());
-        }
-        Ok(Some(found))
     }
 
     /// A collection's JSON, or `None` when pgSTAC has no collection with that id.
@@ -878,56 +1069,54 @@ impl PgStac {
         search_hash: &str,
         limits: SearchLimits,
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
-        let key = self.items.as_ref().map(|_| {
-            format!(
-                "{search_hash}|{}|{}|{}|{}|{}|{geometry}",
-                limits.scan_limit,
-                limits.items_limit,
-                limits.time_limit_secs,
-                limits.exitwhenfull,
-                limits.skipcovered
-            )
-        });
-        if let (Some(cache), Some(key)) = (&self.items, &key)
-            && let Some(hit) = cache.get(key)
-        {
-            return Ok(hit);
+        let load = || async {
+            let client = self.client().await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT geojsonsearch($1::jsonb, $2::text, $3::jsonb, $4::int, $5::int, \
+                     $6::text::interval, $7::bool, $8::bool)",
+                )
+                .await?;
+            let fields = serde_json::json!({ "include": ["assets", "id", "bbox", "collection"] });
+            let time_limit = format!("{} seconds", limits.time_limit_secs);
+            let row = client
+                .query_one(
+                    &stmt,
+                    &[
+                        geometry,
+                        &search_hash,
+                        &fields,
+                        &limits.scan_limit,
+                        &limits.items_limit,
+                        &time_limit,
+                        &limits.exitwhenfull,
+                        &limits.skipcovered,
+                    ],
+                )
+                .await?;
+            let collection: Value =
+                row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
+            let items: Vec<MosaicItem> = collection
+                .get("features")
+                .and_then(Value::as_array)
+                .map(|fs| fs.iter().filter_map(MosaicItem::from_feature).collect())
+                .unwrap_or_default();
+            Ok(Arc::new(items))
+        };
+        match &self.items {
+            Some(cache) => {
+                let key = format!(
+                    "{search_hash}|{}|{}|{}|{}|{}|{geometry}",
+                    limits.scan_limit,
+                    limits.items_limit,
+                    limits.time_limit_secs,
+                    limits.exitwhenfull,
+                    limits.skipcovered
+                );
+                cache.get_or_try_init(key, load).await
+            }
+            None => load().await,
         }
-        let client = self.client().await?;
-        let stmt = client
-            .prepare_cached(
-                "SELECT geojsonsearch($1::jsonb, $2::text, $3::jsonb, $4::int, $5::int, \
-                 $6::text::interval, $7::bool, $8::bool)",
-            )
-            .await?;
-        let fields = serde_json::json!({ "include": ["assets", "id", "bbox", "collection"] });
-        let time_limit = format!("{} seconds", limits.time_limit_secs);
-        let row = client
-            .query_one(
-                &stmt,
-                &[
-                    geometry,
-                    &search_hash,
-                    &fields,
-                    &limits.scan_limit,
-                    &limits.items_limit,
-                    &time_limit,
-                    &limits.exitwhenfull,
-                    &limits.skipcovered,
-                ],
-            )
-            .await?;
-        let collection: Value = row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
-        let items: Vec<MosaicItem> = collection
-            .get("features")
-            .and_then(Value::as_array)
-            .map(|fs| fs.iter().filter_map(MosaicItem::from_feature).collect())
-            .unwrap_or_default();
-        let items = Arc::new(items);
-        if let (Some(cache), Some(key)) = (&self.items, key) {
-            cache.put(key, items.clone());
-        }
-        Ok(items)
     }
 
     /// Evaluate an unregistered (compiled) search against `geometry` with the same PostGIS
@@ -939,30 +1128,27 @@ impl PgStac {
         search: &SearchRecord,
         limits: SearchLimits,
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
-        let key = self.items.as_ref().map(|_| {
-            format!(
-                "ref|{}|{}|{}|{}|{}|{}|{geometry}",
-                search.hash,
-                limits.scan_limit,
-                limits.items_limit,
-                limits.time_limit_secs,
-                limits.exitwhenfull,
-                limits.skipcovered
-            )
-        });
-        if let (Some(cache), Some(key)) = (&self.items, &key)
-            && let Some(hit) = cache.get(key)
-        {
-            return Ok(hit);
+        let load = || async {
+            let mut client = self.client().await?;
+            Ok(Arc::new(
+                lean::reference_items_for_search(&mut client, search, geometry, limits).await?,
+            ))
+        };
+        match &self.items {
+            Some(cache) => {
+                let key = format!(
+                    "ref|{}|{}|{}|{}|{}|{}|{geometry}",
+                    search.hash,
+                    limits.scan_limit,
+                    limits.items_limit,
+                    limits.time_limit_secs,
+                    limits.exitwhenfull,
+                    limits.skipcovered
+                );
+                cache.get_or_try_init(key, load).await
+            }
+            None => load().await,
         }
-        let mut client = self.client().await?;
-        let items = Arc::new(
-            lean::reference_items_for_search(&mut client, search, geometry, limits).await?,
-        );
-        if let (Some(cache), Some(key)) = (&self.items, key) {
-            cache.put(key, items.clone());
-        }
-        Ok(items)
     }
 
     /// Evaluate an unregistered (compiled) search for pixel rendering, using the lean lookup
@@ -989,46 +1175,43 @@ impl PgStac {
         if !lean {
             return self.items_for_search_geometry(geometry, search, limits).await;
         }
-        let key = self.items.as_ref().map(|_| {
-            format!(
-                "lean|{}|{}|{}|{}|{}|{}|{grid:?}|{assets:?}|{geometry}",
-                search.hash,
-                limits.scan_limit,
-                limits.items_limit,
-                limits.time_limit_secs,
-                limits.exitwhenfull,
-                limits.skipcovered
-            )
-        });
-        if let (Some(cache), Some(key)) = (&self.items, &key)
-            && let Some(hit) = cache.get(key)
-        {
-            return Ok(hit);
-        }
-        let items = match self
-            .lean_items_for_record(geometry, search, limits, assets, grid)
-            .await
-        {
-            Ok(Some(items)) => Arc::new(items),
-            Ok(None) => self.items_for_search_geometry(geometry, search, limits).await?,
-            Err(e @ PgStacError::Unavailable(_)) => return Err(e),
-            Err(e) => {
-                use std::sync::atomic::Ordering;
-                if self.lean_warned.swap(true, Ordering::Relaxed) {
-                    tracing::debug!(error = %e, "lean pgSTAC lookup failed; answering with read-only reference lookup");
-                } else {
-                    tracing::warn!(
-                        error = %e,
-                        "lean pgSTAC lookup failed; answering with read-only reference lookup (later failures are logged at debug)"
-                    );
+        let load = || async {
+            match self
+                .lean_items_for_record(geometry, search, limits, assets, grid)
+                .await
+            {
+                Ok(Some(items)) => Ok(Arc::new(items)),
+                Ok(None) => self.items_for_search_geometry(geometry, search, limits).await,
+                Err(e @ PgStacError::Unavailable(_)) => Err(e),
+                Err(e) => {
+                    use std::sync::atomic::Ordering;
+                    if self.lean_warned.swap(true, Ordering::Relaxed) {
+                        tracing::debug!(error = %e, "lean pgSTAC lookup failed; answering with read-only reference lookup");
+                    } else {
+                        tracing::warn!(
+                            error = %e,
+                            "lean pgSTAC lookup failed; answering with read-only reference lookup (later failures are logged at debug)"
+                        );
+                    }
+                    self.items_for_search_geometry(geometry, search, limits).await
                 }
-                self.items_for_search_geometry(geometry, search, limits).await?
             }
         };
-        if let (Some(cache), Some(key)) = (&self.items, key) {
-            cache.put(key, items.clone());
+        match &self.items {
+            Some(cache) => {
+                let key = format!(
+                    "lean|{}|{}|{}|{}|{}|{}|{grid:?}|{assets:?}|{geometry}",
+                    search.hash,
+                    limits.scan_limit,
+                    limits.items_limit,
+                    limits.time_limit_secs,
+                    limits.exitwhenfull,
+                    limits.skipcovered
+                );
+                cache.get_or_try_init(key, load).await
+            }
+            None => load().await,
         }
-        Ok(items)
     }
 
     /// The items a picture of `geometry` is made from: an id and, for each of `assets`,
@@ -1059,45 +1242,42 @@ impl PgStac {
         if !lean {
             return self.items_for_geometry(geometry, search_hash, limits).await;
         }
-        let key = self.items.as_ref().map(|_| {
-            format!(
-                "lean|{search_hash}|{}|{}|{}|{}|{}|{grid:?}|{assets:?}|{geometry}",
-                limits.scan_limit,
-                limits.items_limit,
-                limits.time_limit_secs,
-                limits.exitwhenfull,
-                limits.skipcovered
-            )
-        });
-        if let (Some(cache), Some(key)) = (&self.items, &key)
-            && let Some(hit) = cache.get(key)
-        {
-            return Ok(hit);
-        }
-        let items = match self.lean_items(geometry, search_hash, limits, assets, grid).await {
-            Ok(Some(items)) => Arc::new(items),
-            Ok(None) => self.items_for_geometry(geometry, search_hash, limits).await?,
-            // No connection to be had: the reference path would only wait for one again.
-            Err(e @ PgStacError::Unavailable(_)) => return Err(e),
-            Err(e) => {
-                use std::sync::atomic::Ordering;
-                if self.lean_warned.swap(true, Ordering::Relaxed) {
-                    tracing::debug!(error = %e, "lean pgSTAC lookup failed; answering with geojsonsearch");
-                } else {
-                    tracing::warn!(
-                        error = %e,
-                        "lean pgSTAC lookup failed; answering with geojsonsearch (later failures are logged at debug)"
-                    );
+        let load = || async {
+            match self.lean_items(geometry, search_hash, limits, assets, grid).await {
+                Ok(Some(items)) => Ok(Arc::new(items)),
+                Ok(None) => self.items_for_geometry(geometry, search_hash, limits).await,
+                // No connection to be had: the reference path would only wait for one again.
+                Err(e @ PgStacError::Unavailable(_)) => Err(e),
+                Err(e) => {
+                    use std::sync::atomic::Ordering;
+                    if self.lean_warned.swap(true, Ordering::Relaxed) {
+                        tracing::debug!(error = %e, "lean pgSTAC lookup failed; answering with geojsonsearch");
+                    } else {
+                        tracing::warn!(
+                            error = %e,
+                            "lean pgSTAC lookup failed; answering with geojsonsearch (later failures are logged at debug)"
+                        );
+                    }
+                    self.items_for_geometry(geometry, search_hash, limits).await
                 }
-                self.items_for_geometry(geometry, search_hash, limits).await?
             }
         };
         // Whichever path answered, the answer is kept under this request's key, so one the
         // lean lookup cannot answer does not walk again on every repeat.
-        if let (Some(cache), Some(key)) = (&self.items, key) {
-            cache.put(key, items.clone());
+        match &self.items {
+            Some(cache) => {
+                let key = format!(
+                    "lean|{search_hash}|{}|{}|{}|{}|{}|{grid:?}|{assets:?}|{geometry}",
+                    limits.scan_limit,
+                    limits.items_limit,
+                    limits.time_limit_secs,
+                    limits.exitwhenfull,
+                    limits.skipcovered
+                );
+                cache.get_or_try_init(key, load).await
+            }
+            None => load().await,
         }
-        Ok(items)
     }
 
     /// Whether the installed pgSTAC is a version the lean lookup was checked against. A
@@ -1216,17 +1396,17 @@ mod tests {
 
     #[test]
     fn item_cache_expires_and_stays_bounded() {
-        let cache = TtlCache {
-            ttl: Duration::from_millis(30),
-            max_entries: 2,
-            entries: Mutex::new(Default::default()),
-        };
+        let cache = TtlCache::<_, ()>::new(Duration::from_millis(30), 2).unwrap();
         let v: Arc<Vec<MosaicItem>> = Arc::new(Vec::new());
         cache.put("a".into(), v.clone());
         cache.put("b".into(), v.clone());
+        // Touch "a" so "b" becomes the least-recently-used entry.
         assert!(cache.get("a").is_some());
         cache.put("c".into(), v.clone());
-        assert!(cache.entries.lock().len() <= 2);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("a").is_some(), "hot entry must survive LRU eviction");
+        assert!(cache.get("b").is_none(), "LRU entry must be evicted");
+        assert!(cache.get("c").is_some());
         std::thread::sleep(Duration::from_millis(40));
         assert!(cache.get("c").is_none());
     }
@@ -1259,11 +1439,7 @@ mod tests {
 
     #[test]
     fn ttl_cache_clear_and_len() {
-        let cache = TtlCache {
-            ttl: Duration::from_secs(60),
-            max_entries: 8,
-            entries: Mutex::new(Default::default()),
-        };
+        let cache = TtlCache::<_, ()>::new(Duration::from_secs(60), 8).unwrap();
         assert_eq!(cache.len(), 0);
         cache.put("k1".into(), 1usize);
         cache.put("k2".into(), 2usize);
@@ -1271,6 +1447,150 @@ mod tests {
         cache.clear();
         assert_eq!(cache.len(), 0);
         assert!(cache.get("k1").is_none());
+    }
+
+    #[test]
+    fn ttl_cache_lru_preserves_hot_working_set_above_capacity() {
+        let cache = TtlCache::<_, ()>::new(Duration::from_secs(60), 512).unwrap();
+        for i in 0..512 {
+            cache.put(format!("tile-{i}"), i);
+        }
+        // Touch tile-0 so tile-1 is the LRU entry.
+        assert_eq!(cache.get("tile-0"), Some(0));
+        // Inserting the 513th live entry must evict only 1 entry (tile-1), not wipe all 512!
+        cache.put("tile-512".into(), 512);
+        assert_eq!(cache.len(), 512);
+        assert_eq!(cache.get("tile-0"), Some(0));
+        assert_eq!(cache.get("tile-1"), None);
+        let survived = (2..512).filter(|i| cache.get(&format!("tile-{i}")).is_some()).count();
+        assert_eq!(survived, 510, "all 510 other live entries must remain cached");
+    }
+
+    #[tokio::test]
+    async fn ttl_cache_singleflight_coalesces_concurrent_misses_and_handles_leader_cancel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Arc::new(TtlCache::<usize, ()>::new(Duration::from_secs(60), 64).unwrap());
+        let loads = Arc::new(AtomicUsize::new(0));
+
+        // 1. 64 concurrent misses on the same key must execute only 1 loader call.
+        let mut handles = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let c = Arc::clone(&cache);
+            let l = Arc::clone(&loads);
+            handles.push(tokio::spawn(async move {
+                c.get_or_try_init("hot-key".into(), || {
+                    let l = Arc::clone(&l);
+                    async move {
+                        l.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        Ok(42)
+                    }
+                })
+                .await
+                .unwrap()
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.await.unwrap(), 42);
+        }
+        assert_eq!(loads.load(Ordering::SeqCst), 1, "64 concurrent misses must coalesce into 1 load");
+
+        // 2. Cancelling the leader mid-flight must wake the follower so it promotes and succeeds.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let c1 = Arc::clone(&cache);
+        let s1 = Arc::clone(&started);
+        let leader = tokio::spawn(async move {
+            c1.get_or_try_init("cancel-key".into(), || {
+                let s1 = Arc::clone(&s1);
+                async move {
+                    s1.notify_waiters();
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Ok(1)
+                }
+            })
+            .await
+        });
+        started.notified().await;
+        let c2 = Arc::clone(&cache);
+        let follower = tokio::spawn(async move {
+            c2.get_or_try_init("cancel-key".into(), || async { Ok(99) })
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        leader.abort();
+        let _ = leader.await;
+        assert_eq!(follower.await.unwrap(), 99);
+    }
+
+    #[tokio::test]
+    async fn ttl_cache_singleflight_shares_errors_and_none_without_caching() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Concurrent callers on a failing key share the leader's error in one round-trip
+        //    instead of serializing N sequential timeouts, and errors are not cached.
+        let err_cache = Arc::new(TtlCache::<usize, String>::new(Duration::from_secs(60), 16).unwrap());
+        let err_loads = Arc::new(AtomicUsize::new(0));
+        let mut err_handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let c = Arc::clone(&err_cache);
+            let l = Arc::clone(&err_loads);
+            err_handles.push(tokio::spawn(async move {
+                c.get_or_try_init("fail-key".into(), || {
+                    let l = Arc::clone(&l);
+                    async move {
+                        l.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Err("db timeout".to_string())
+                    }
+                })
+                .await
+            }));
+        }
+        for h in err_handles {
+            assert_eq!(h.await.unwrap(), Err("db timeout".to_string()));
+        }
+        assert_eq!(err_loads.load(Ordering::SeqCst), 1, "16 concurrent failures must share 1 load");
+        assert_eq!(err_cache.len(), 0, "errors must not be cached");
+
+        // 2. Concurrent callers on a None miss in get_or_try_init_opt share None without caching.
+        let opt_cache = Arc::new(TtlCache::<usize, String>::new(Duration::from_secs(60), 16).unwrap());
+        let opt_loads = Arc::new(AtomicUsize::new(0));
+        let mut opt_handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let c = Arc::clone(&opt_cache);
+            let l = Arc::clone(&opt_loads);
+            opt_handles.push(tokio::spawn(async move {
+                c.get_or_try_init_opt("missing-key".into(), || {
+                    let l = Arc::clone(&l);
+                    async move {
+                        l.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Ok(None)
+                    }
+                })
+                .await
+            }));
+        }
+        for h in opt_handles {
+            assert_eq!(h.await.unwrap(), Ok(None));
+        }
+        assert_eq!(opt_loads.load(Ordering::SeqCst), 1, "16 concurrent None misses must share 1 load");
+        assert_eq!(opt_cache.len(), 0, "None misses must not be cached");
+
+        // A subsequent request after the flight finishes must execute a fresh load.
+        let next = opt_cache
+            .get_or_try_init_opt("missing-key".into(), || {
+                let l = Arc::clone(&opt_loads);
+                async move {
+                    l.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(7))
+                }
+            })
+            .await;
+        assert_eq!(next, Ok(Some(7)));
+        assert_eq!(opt_loads.load(Ordering::SeqCst), 2);
     }
 
     #[test]

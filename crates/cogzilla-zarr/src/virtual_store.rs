@@ -291,6 +291,18 @@ impl<S, R> VirtualZarrStore<S, R> {
 }
 
 impl<S: ZarrStore, R: VirtualChunkResolver> ZarrStore for VirtualZarrStore<S, R> {
+    fn has_decoded_chunk_cache(&self) -> bool {
+        self.inner.has_decoded_chunk_cache()
+    }
+
+    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<[u8]>> {
+        self.inner.get_decoded_chunk(key)
+    }
+
+    fn put_decoded_chunk(&self, key: &str, bytes: Arc<[u8]>) {
+        self.inner.put_decoded_chunk(key, bytes);
+    }
+
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         self.inner.get(key)
     }

@@ -1,5 +1,6 @@
 //! Integration tests for GitHub issues #1249 (vector `missing_value` masking) and #1250
-//! (consistent replace-at-decode-boundary `nodata` override across all Zarr read paths).
+//! (one `nodata` override policy at the decode boundary across all Zarr read paths: the override
+//! is masked in addition to the array's declared sentinels).
 
 mod common;
 
@@ -255,7 +256,7 @@ async fn issue_1249_vector_missing_value_masks_all_entries_and_preserves_v3_fill
 }
 
 #[tokio::test]
-async fn issue_1250_nodata_override_replaces_sentinel_consistently_across_all_routes() {
+async fn issue_1250_nodata_override_adds_to_sentinel_consistently_across_all_routes() {
     let dir = TempDir::new("zarr_1250_nodata_override");
     let store_path = dir.path().join("v3_3d.zarr");
     write_zarr_v3_group(&store_path, json!({}));
@@ -298,12 +299,14 @@ async fn issue_1250_nodata_override_replaces_sentinel_consistently_across_all_ro
     assert_eq!(bv[1][0].as_f64(), Some(-7.0));
     assert_eq!(bv[2][0].as_f64(), Some(10.0));
 
-    // Override nodata=-7: must REPLACE -9999 so north row validity is [valid (-9999), invalid (null), valid (10)]
+    // Override nodata=-7 is masked in addition to the CF `_FillValue` -9999 (TiTiler's Zarr
+    // behaviour: xarray decodes the sentinel, rio-tiler adds the override), so the north row is
+    // [invalid (-9999), invalid (-7), valid (10)] on every route.
     // 1) Single-point GET /zarr/point
     let pt0 = get_ok_json(&eng, &format!("/zarr/point/0.5,1.5?url={url}&variable=v&nodata=-7")).await;
     let pt1 = get_ok_json(&eng, &format!("/zarr/point/1.5,1.5?url={url}&variable=v&nodata=-7")).await;
     let pt2 = get_ok_json(&eng, &format!("/zarr/point/2.5,1.5?url={url}&variable=v&nodata=-7")).await;
-    assert_eq!(pt0["values"][0].as_f64(), Some(-9999.0));
+    assert!(pt0["values"][0].is_null());
     assert!(pt1["values"][0].is_null());
     assert_eq!(pt2["values"][0].as_f64(), Some(10.0));
 
@@ -316,11 +319,11 @@ async fn issue_1250_nodata_override_replaces_sentinel_consistently_across_all_ro
     .await;
     assert_eq!(st, StatusCode::OK, "override points failed: {ov_pts}");
     let ov = ov_pts["values"].as_array().unwrap();
-    assert_eq!(ov[0][0].as_f64(), Some(-9999.0));
+    assert!(ov[0][0].is_null());
     assert!(ov[1][0].is_null());
     assert_eq!(ov[2][0].as_f64(), Some(10.0));
 
-    // 3) Preview GET /zarr/preview.npy with return_mask=true: exact validity [valid, invalid, valid]
+    // 3) Preview GET /zarr/preview.npy with return_mask=true: exact validity [invalid, invalid, valid]
     let prev_resp = get(
         &eng,
         &format!(
@@ -331,11 +334,10 @@ async fn issue_1250_nodata_override_replaces_sentinel_consistently_across_all_ro
     assert_eq!(prev_resp.status, StatusCode::OK);
     let prev = decode_npy_f32(&prev_resp.body);
     assert_eq!(prev.len(), 12);
-    assert_eq!(prev[0], -9999.0);
     assert_eq!(prev[2], 10.0);
-    assert_eq!(&prev[6..9], &[f32::MAX, f32::MIN, f32::MAX], "preview north-row mask");
+    assert_eq!(&prev[6..9], &[f32::MIN, f32::MIN, f32::MAX], "preview north-row mask");
 
-    // 4) Bbox GET /zarr/bbox/0,0,3,2/3x2.npy with return_mask=true: exact validity [valid, invalid, valid]
+    // 4) Bbox GET /zarr/bbox/0,0,3,2/3x2.npy with return_mask=true: exact validity [invalid, invalid, valid]
     let bbox_resp = get(
         &eng,
         &format!(
@@ -346,9 +348,8 @@ async fn issue_1250_nodata_override_replaces_sentinel_consistently_across_all_ro
     assert_eq!(bbox_resp.status, StatusCode::OK);
     let bbox = decode_npy_f32(&bbox_resp.body);
     assert_eq!(bbox.len(), 12);
-    assert_eq!(bbox[0], -9999.0);
     assert_eq!(bbox[2], 10.0);
-    assert_eq!(&bbox[6..9], &[f32::MAX, f32::MIN, f32::MAX], "bbox north-row mask");
+    assert_eq!(&bbox[6..9], &[f32::MIN, f32::MIN, f32::MAX], "bbox north-row mask");
 
     // 5) Statistics GET /zarr/statistics
     let stats = get_ok_json(
@@ -357,9 +358,9 @@ async fn issue_1250_nodata_override_replaces_sentinel_consistently_across_all_ro
     )
     .await;
     let b1 = &stats["b1"];
-    assert_eq!(b1["count"].as_u64(), Some(5), "stats={b1}");
-    assert_eq!(b1["masked_pixels"].as_u64(), Some(1), "stats={b1}");
-    assert_eq!(b1["min"].as_f64(), Some(-9999.0));
+    assert_eq!(b1["count"].as_u64(), Some(4), "stats={b1}");
+    assert_eq!(b1["masked_pixels"].as_u64(), Some(2), "stats={b1}");
+    assert_eq!(b1["min"].as_f64(), Some(10.0));
     assert_eq!(b1["max"].as_f64(), Some(40.0));
 
     // 6) Timeseries GET /zarr/timeseries
@@ -386,7 +387,7 @@ async fn issue_1250_nodata_override_replaces_sentinel_consistently_across_all_ro
             .map(|e| e["value"].as_f64())
             .collect()
     };
-    assert_eq!(ts_vals(&ts0), vec![Some(-9999.0), Some(-9999.0)]);
+    assert_eq!(ts_vals(&ts0), vec![None, None]);
     assert_eq!(ts_vals(&ts1), vec![None, None]);
     assert_eq!(ts_vals(&ts2), vec![Some(10.0), Some(11.0)]);
 
