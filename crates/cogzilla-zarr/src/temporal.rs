@@ -89,7 +89,7 @@ impl TemporalParams {
         if op.requires_threshold() && !self.threshold.is_some_and(f64::is_finite) {
             return Err(ZarrError::InvalidSelection {
                 detail: format!(
-                    "temporal_op={} requires an explicit finite ?threshold= query parameter",
+                    "temporal_op={} requires an explicit finite 'threshold' parameter",
                     op.as_str()
                 ),
             });
