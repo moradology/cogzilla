@@ -67,7 +67,11 @@ jobs:
         run: |
           name="cogzilla-server-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/cogzilla-server" README.md "dist/$name/"
+          cp "target/${{ matrix.target }}/release/cogzilla-server" README.md LICENSE NOTICE "dist/$name/"
+          python3 scripts/generate_third_party_licenses.py \
+            --package cogzilla-server \
+            --target "${{ matrix.target }}" \
+            --output "dist/$name/THIRD-PARTY-LICENSES.txt"
           if [ "${{ matrix.cross }}" != "true" ]; then
             "dist/$name/cogzilla-server" --help > /dev/null
           fi
@@ -79,8 +83,14 @@ jobs:
             lname="cogzilla-lambda-${GITHUB_REF_NAME}-${{ matrix.target }}"
             mkdir -p "lambda-pkg"
             cp "../target/${{ matrix.target }}/release/cogzilla-lambda" "lambda-pkg/bootstrap"
+            cp ../LICENSE ../NOTICE "lambda-pkg/"
+            python3 ../scripts/generate_third_party_licenses.py \
+              --manifest-path ../Cargo.toml \
+              --package cogzilla-lambda \
+              --target "${{ matrix.target }}" \
+              --output "lambda-pkg/THIRD-PARTY-LICENSES.txt"
             chmod +x "lambda-pkg/bootstrap"
-            (cd lambda-pkg && zip -q "../$lname.zip" bootstrap)
+            (cd lambda-pkg && zip -q "../$lname.zip" bootstrap LICENSE NOTICE THIRD-PARTY-LICENSES.txt)
             shasum -a 256 "$lname.zip" > "$lname.zip.sha256"
             rm -r "lambda-pkg"
           fi

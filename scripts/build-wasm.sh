@@ -65,6 +65,14 @@ build_one() {
     mv "${wasm_out}.opt" "$wasm_out"
   fi
 
+  cp LICENSE NOTICE "$out_dir/"
+  if [ -f "scripts/generate_third_party_licenses.py" ] && command -v python3 >/dev/null 2>&1; then
+    python3 scripts/generate_third_party_licenses.py \
+      --package cogzilla-wasm \
+      --target wasm32-unknown-unknown \
+      --output "$out_dir/THIRD-PARTY-LICENSES.txt"
+  fi
+
   if [ -f "benches/wasm/inspect_wasm.py" ] && command -v python3 >/dev/null 2>&1; then
     local inspect_json="${out_dir}/.inspect.json"
     python3 benches/wasm/inspect_wasm.py "$wasm_out" --json "$inspect_json"
