@@ -215,7 +215,46 @@ fn filter_sub_row<const BPP: usize, const SHIFT: i32>(src: &[u8], dst_filtered: 
         }
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let mut i = 0usize;
+        let mut prev = u8x16_splat(0);
+        while i + 16 <= len {
+            unsafe {
+                let cur = v128_load(src.as_ptr().add(i) as *const v128);
+                let left = match BPP {
+                    1 => i8x16_shuffle::<
+                        15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+                    >(prev, cur),
+                    2 => i8x16_shuffle::<
+                        14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+                    >(prev, cur),
+                    3 => i8x16_shuffle::<
+                        13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+                    >(prev, cur),
+                    4 => i8x16_shuffle::<
+                        12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+                    >(prev, cur),
+                    _ => unreachable!(),
+                };
+                let diff = i8x16_sub(cur, left);
+                v128_store(out.as_mut_ptr().add(i) as *mut v128, diff);
+                prev = cur;
+            }
+            i += 16;
+        }
+        while i < len {
+            let left = if i >= BPP { src[i - BPP] } else { 0 };
+            out[i] = src[i].wrapping_sub(left);
+            i += 1;
+        }
+    }
+
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     {
         let head = BPP.min(len);
         out[..head].copy_from_slice(&src[..head]);
