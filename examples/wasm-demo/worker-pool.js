@@ -1,3 +1,5 @@
+import { selectWasmPackage } from './wasm-features.js';
+
 /**
  * Persistent Web Worker pool for cogzilla-wasm (no COOP/COEP headers required).
  *
@@ -105,7 +107,12 @@ export class CogzillaWorkerPool {
     return this.clients.length;
   }
 
-  static async create({ size = defaultPoolSize(), wasmUrl = new URL('./pkg/cogzilla_wasm_bg.wasm', import.meta.url) } = {}) {
+  static async create({
+    size = defaultPoolSize(),
+    pkg = selectWasmPackage({ baseUrl: import.meta.url }),
+    wasmUrl = pkg.wasmUrl,
+    jsUrl = pkg.jsUrl,
+  } = {}) {
     const count = Math.max(1, size | 0);
     const compiled = await compileWasmOnce(wasmUrl);
     const workerUrl = new URL('./worker.js', import.meta.url);
@@ -115,7 +122,7 @@ export class CogzillaWorkerPool {
       clients.push(new WorkerClient(worker));
     }
     try {
-      await Promise.all(clients.map((c) => c.call({ op: 'init', module: compiled })));
+      await Promise.all(clients.map((c) => c.call({ op: 'init', jsUrl, module: compiled })));
     } catch (err) {
       for (const c of clients) c.terminate();
       throw err;
@@ -217,14 +224,15 @@ export class CogzillaWorkerPool {
  * transparently to main-thread WASM execution in restricted environments.
  */
 export async function createCogzillaEngine(opts = {}) {
+  const pkg = opts.pkg || selectWasmPackage({ baseUrl: import.meta.url });
   if (typeof Worker !== 'undefined') {
     try {
-      return await CogzillaWorkerPool.create(opts);
+      return await CogzillaWorkerPool.create({ ...opts, pkg });
     } catch (err) {
       console.warn('cogzilla-wasm: Web Worker pool unavailable, falling back to main thread:', err);
     }
   }
-  const mod = await import('./pkg/cogzilla_wasm.js');
+  const mod = await import(opts.jsUrl || pkg.jsUrl);
   await mod.default();
   return {
     size: 1,
