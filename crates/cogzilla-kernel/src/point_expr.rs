@@ -52,11 +52,20 @@ enum BitOp {
     Xor,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Predicate {
+    Finite,
+    Nan,
+    Inf,
+}
+
 #[derive(Debug, Clone)]
 enum More {
     Call2(fn(f64, f64) -> f64, Node, Node),
     /// A comparison, 1 where it holds and 0 where not.
     Cmp(CmpOp, Node, Node),
+    /// A float classification predicate (`isfinite`, `isnan`, `isinf`), 1 where it holds and 0 where not.
+    Predicate(Predicate, Node),
     /// `&`, `|`, or `xor`: logic over comparisons/predicates, bits over whole numbers.
     Bits(BitOp, Node, Node),
     /// `<<` (`true`) or `>>` (`false`): bit shifts over whole numbers.
@@ -164,6 +173,15 @@ impl More {
                 };
                 f64::from(u8::from(holds))
             }
+            More::Predicate(pred, a) => {
+                let v = a.eval(bands);
+                let holds = match pred {
+                    Predicate::Finite => v.is_finite(),
+                    Predicate::Nan => v.is_nan(),
+                    Predicate::Inf => v.is_infinite(),
+                };
+                f64::from(u8::from(holds))
+            }
             More::Bits(op, a, b) => match (whole(a.eval(bands)), whole(b.eval(bands))) {
                 (Some(a), Some(b)) => (match op {
                     BitOp::And => a & b,
@@ -224,7 +242,7 @@ impl More {
 
     fn reads(&self, into: &mut Vec<usize>) {
         match self {
-            More::Not(a) | More::BitNotInt(a) => a.reads(into),
+            More::Not(a) | More::BitNotInt(a) | More::Predicate(_, a) => a.reads(into),
             More::Call2(_, a, b)
             | More::Cmp(_, a, b)
             | More::Bits(_, a, b)
@@ -250,11 +268,14 @@ impl More {
 }
 
 /// Whether a tree is true or false rather than a number: what `~` turns over as logic.
+///
+/// Kept in sync with [`crate::expr_vm`]'s boolean-result tracking so `~` chooses logical NOT
+/// versus bitwise integer NOT identically on point and tile routes.
 fn is_logical(node: &Node) -> bool {
     match node {
         Node::More(more) => match more.as_ref() {
-            More::Cmp(..) | More::Bit(..) | More::In(..) => true,
-            More::Bits(_, a, b) => is_logical(a) && is_logical(b),
+            More::Cmp(..) | More::Bit(..) | More::In(..) | More::Predicate(..) => true,
+            More::Bits(_, a, b) | More::Where(_, a, b) => is_logical(a) && is_logical(b),
             More::Not(a) => is_logical(a),
             _ => false,
         },
@@ -604,6 +625,16 @@ impl Lowerer {
         }
         arity(1)?;
         let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
+        let predicate = match ident {
+            "isfinite" => Some(Predicate::Finite),
+            "isnan" => Some(Predicate::Nan),
+            "isinf" => Some(Predicate::Inf),
+            _ => None,
+        };
+        if let Some(pred) = predicate {
+            self.extended = true;
+            return Ok((Node::More(Box::new(More::Predicate(pred, arg))), Kind::Bool));
+        }
         let later: Option<fn(f64) -> f64> = match ident {
             "log1p" => Some(f64::ln_1p),
             "expm1" => Some(f64::exp_m1),
@@ -618,9 +649,6 @@ impl Lowerer {
             "real" => Some(|x| x),
             // One where the argument has a value; nowhere, as everything, where it has none.
             "ones_like" => Some(|x| if x.is_nan() { x } else { 1.0 }),
-            "isfinite" => Some(|x| if x.is_finite() { 1.0 } else { 0.0 }),
-            "isnan" => Some(|x| if x.is_nan() { 1.0 } else { 0.0 }),
-            "isinf" => Some(|x| if x.is_infinite() { 1.0 } else { 0.0 }),
             _ => None,
         };
         if let Some(function) = later {
@@ -877,6 +905,57 @@ mod tests {
                 vec![Some(expected)],
                 "point_expr round({input}) expected {expected}"
             );
+        }
+    }
+
+    #[test]
+    fn logical_not_over_predicates_and_boolean_where() {
+        // Issue #1184: `~` over isnan/isfinite/isinf and boolean where() must be logical NOT,
+        // matching the tile VM instead of returning bitwise integer NOT (!1 = -2, !0 = -1).
+        let valid = [Some(5.0), Some(2.0)];
+        let one_valid = |e: &str| run(e, &valid).unwrap().0[0];
+        assert_eq!(one_valid("where(~isfinite(b1),0,b1)"), Some(5.0));
+        assert_eq!(one_valid("~isnan(b1)"), Some(1.0));
+        assert_eq!(one_valid("~(b1>3)"), Some(0.0));
+        assert_eq!(one_valid("~isfinite(b1)"), Some(0.0));
+        assert_eq!(one_valid("~isinf(b1)"), Some(1.0));
+        assert_eq!(one_valid("~~isfinite(b1)"), Some(1.0));
+        assert_eq!(one_valid("~(isnan(b1)|isinf(b1))"), Some(1.0));
+        assert_eq!(one_valid("~(isfinite(b1)&(b1>3))"), Some(0.0));
+        assert_eq!(one_valid("~where(b1>3,isfinite(b2),isnan(b2))"), Some(0.0));
+        assert_eq!(one_valid("~where(b1>10,isfinite(b2),isnan(b2))"), Some(1.0));
+        // Numeric `where` remains bitwise NOT.
+        assert_eq!(one_valid("~where(b1>3,b1,b2)"), Some(-6.0));
+        assert_eq!(one_valid("~where(b1>3,isfinite(b2),0)"), Some(-2.0));
+
+        // NaN (missing) band: predicates still return finite 0/1 and `~` inverts logically.
+        let missing = [None, Some(2.0)];
+        let one_missing = |e: &str| run(e, &missing).unwrap().0[0];
+        assert_eq!(one_missing("where(~isfinite(b1),0,b1)"), Some(0.0));
+        assert_eq!(one_missing("~isnan(b1)"), Some(0.0));
+        assert_eq!(one_missing("~isfinite(b1)"), Some(1.0));
+        assert_eq!(one_missing("~isinf(b1)"), Some(1.0));
+
+        // Non-finite (+/-inf) band evaluated directly via Program::eval.
+        let prog = Program::parse("~isfinite(b1);~isnan(b1);~isinf(b1);where(~isfinite(b1),0,b1)", 1)
+            .unwrap();
+        assert_eq!(prog.eval(0, &[f64::INFINITY]), 1.0);
+        assert_eq!(prog.eval(1, &[f64::INFINITY]), 1.0);
+        assert_eq!(prog.eval(2, &[f64::INFINITY]), 0.0);
+        assert_eq!(prog.eval(3, &[f64::NEG_INFINITY]), 0.0);
+
+        // Predicates and boolean `where` have Kind::Bool.
+        for e in [
+            "isfinite(b1)",
+            "isnan(b1)",
+            "isinf(b1)",
+            "~isnan(b1)",
+            "~isfinite(b1)",
+            "~isinf(b1)",
+            "where(b1>0,isfinite(b1),isnan(b2))",
+            "~where(b1>0,isfinite(b1),isnan(b2))",
+        ] {
+            assert_eq!(Program::parse(e, 2).unwrap().kind(), Kind::Bool, "{e}");
         }
     }
 }
