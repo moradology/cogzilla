@@ -1117,6 +1117,23 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
         }
     }
 
+    fn try_info(&self) -> Result<DatasetInfo, TilerError> {
+        let Some(bounds_wgs84) = self.bounds_wgs84.or_else(|| self.catalog.bounds_wgs84()) else {
+            return Err(TilerError::BadRequest(
+                "mosaic catalog has no declared bounds; WGS84 bounds are unavailable".into(),
+            ));
+        };
+        if !bounds_wgs84.iter().all(|v| v.is_finite()) || bounds_wgs84[1] >= bounds_wgs84[3] {
+            return Err(TilerError::BadRequest(
+                "mosaic catalog has non-finite or empty WGS84 bounds".into(),
+            ));
+        }
+        Ok(DatasetInfo {
+            bounds_wgs84,
+            ..self.info()
+        })
+    }
+
     fn read(
         &self,
         geobox: &GeoBox,
@@ -1515,6 +1532,23 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
             band_descriptions: Vec::new(),
             crs: None,
         }
+    }
+
+    fn try_info(&self) -> Result<DatasetInfo, TilerError> {
+        let Some(bounds_wgs84) = self.bounds_wgs84.or_else(|| self.catalog.bounds_wgs84()) else {
+            return Err(TilerError::BadRequest(
+                "mosaic catalog has no declared bounds; WGS84 bounds are unavailable".into(),
+            ));
+        };
+        if !bounds_wgs84.iter().all(|v| v.is_finite()) || bounds_wgs84[1] >= bounds_wgs84[3] {
+            return Err(TilerError::BadRequest(
+                "mosaic catalog has non-finite or empty WGS84 bounds".into(),
+            ));
+        }
+        Ok(DatasetInfo {
+            bounds_wgs84,
+            ..self.info()
+        })
     }
 
     fn read(
@@ -2132,12 +2166,22 @@ mod tests {
         assert_eq!(mj_info.minzoom, 8);
         assert_eq!(mj_info.maxzoom, 14);
 
-        // 4. Empty catalog with no bounds falls back to WebMercator world bounds.
+        // 4. Empty catalog with no bounds falls back to WebMercator world bounds in `info()`,
+        //    but `try_info()` returns an explicit error instead of fabricating world bounds.
         let empty = Arc::new(InMemoryCatalog::new(vec![]));
         let empty_reader = MosaicReader::new(ctx, empty, MosaicQuery::default());
         let empty_info = empty_reader.info();
         assert_eq!(empty_info.bounds_wgs84[0], -180.0);
         assert_eq!(empty_info.bounds_wgs84[2], 180.0);
+        assert!(
+            matches!(empty_reader.try_info(), Err(TilerError::BadRequest(_))),
+            "expected BadRequest when mosaic catalog has no declared bounds"
+        );
+        let bounded_empty = empty_reader.with_bounds_wgs84([-10.0, 10.0, 10.0, 20.0]);
+        assert_eq!(
+            bounded_empty.try_info().expect("explicit bounds").bounds_wgs84,
+            [-10.0, 10.0, 10.0, 20.0]
+        );
     }
 
     fn make_nodata_wgs84_cog_bytes(

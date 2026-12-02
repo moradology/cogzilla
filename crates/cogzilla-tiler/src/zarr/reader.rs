@@ -1093,6 +1093,18 @@ impl<S: ZarrByteStore> DatasetReader for ZarrReader<S> {
         self.dataset_info()
     }
 
+    fn try_info(&self) -> Result<DatasetInfo, TilerError> {
+        let info = self.dataset_info();
+        if !info.bounds_wgs84.iter().all(|v| v.is_finite())
+            || info.bounds_wgs84[1] >= info.bounds_wgs84[3]
+        {
+            return Err(TilerError::BadRequest(
+                "Zarr dataset has non-finite or empty WGS84 bounds".into(),
+            ));
+        }
+        Ok(info)
+    }
+
     fn read(
         &self,
         geobox: &GeoBox,
@@ -1326,6 +1338,152 @@ mod tests {
         assert!(
             point_err.is_err(),
             "expected query_zarr_point_value to fail against custom max_decoded_window_bytes=1"
+        );
+    }
+
+    #[tokio::test]
+    async fn zarr_metadata_explicitly_rejects_unsupported_crs_and_missing_bounds() {
+        let mem = MemoryByteStore::new();
+        let caches = Arc::new(ZarrCaches::new());
+
+        // 1. Valid Zarr store -> try_info() returns Ok with exact Geographic CRS and bounds.
+        insert_3d_time_store(&mem, "mem://valid_meta.zarr");
+        let valid_reader = ZarrReader::open(
+            &mem,
+            &caches,
+            None,
+            None,
+            "mem://valid_meta.zarr",
+            Some("temp"),
+            None,
+            &ZarrOpenOpts {
+                sel: vec!["time=100".into()],
+                ..ZarrOpenOpts::default()
+            },
+        )
+        .await
+        .expect("valid zarr open");
+        let valid_info = valid_reader.try_info().expect("valid zarr try_info");
+        assert_eq!(valid_info.crs, Some(CrsModel::Geographic));
+        assert_eq!(valid_info.bounds_wgs84, [0.0, 0.0, 4.0, 4.0]);
+
+        // 2. Zarr store with unsupported CRS (unmodellable CF grid_mapping) -> explicit error
+        //    from ZarrReader::open and valid=false + geo_error from build_zarr_validate_json.
+        let unsupported_crs_meta = json!({
+            "zarr_consolidated_format": 1,
+            "metadata": {
+                ".zgroup": { "zarr_format": 2 },
+                ".zattrs": {},
+                "x/.zarray": {
+                    "zarr_format": 2, "shape": [4], "chunks": [4],
+                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                },
+                "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "projection_x_coordinate" },
+                "y/.zarray": {
+                    "zarr_format": 2, "shape": [4], "chunks": [4],
+                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                },
+                "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "projection_y_coordinate" },
+                "spatial_ref/.zarray": {
+                    "zarr_format": 2, "shape": [], "chunks": [],
+                    "dtype": "<i4", "compressor": null, "fill_value": 0, "order": "C", "filters": null
+                },
+                "spatial_ref/.zattrs": {
+                    "grid_mapping_name": "polyconic",
+                    "crs_wkt": "PROJCS[\"Unsupported_Polyconic\"]"
+                },
+                "var/.zarray": {
+                    "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
+                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+                },
+                "var/.zattrs": {
+                    "_ARRAY_DIMENSIONS": ["y", "x"],
+                    "grid_mapping": "spatial_ref"
+                }
+            }
+        });
+        mem.insert(
+            "mem://bad_crs.zarr/.zmetadata",
+            unsupported_crs_meta.to_string().into_bytes(),
+        );
+        mem.insert("mem://bad_crs.zarr/x/0", f64_le_bytes(&[1000.0, 2000.0, 3000.0, 4000.0]));
+        mem.insert("mem://bad_crs.zarr/y/0", f64_le_bytes(&[4000.0, 3000.0, 2000.0, 1000.0]));
+        let crs_err = ZarrReader::open(
+            &mem,
+            &caches,
+            None,
+            None,
+            "mem://bad_crs.zarr",
+            Some("var"),
+            None,
+            &ZarrOpenOpts::default(),
+        )
+        .await
+        .expect_err("unsupported Zarr CRS must fail rather than defaulting to EPSG:4326");
+        assert!(
+            matches!(crs_err, TilerError::BadRequest(ref msg) if msg.to_lowercase().contains("crs") || msg.to_lowercase().contains("polyconic")),
+            "expected explicit unsupported CRS BadRequest, got {crs_err:?}"
+        );
+
+        let (adapter, hierarchy, validator) = crate::zarr::open_store_and_hierarchy_url(
+                &mem,
+                &caches,
+                "mem://bad_crs.zarr",
+            )
+            .await
+            .expect("open hierarchy");
+        let group = hierarchy.group(None).expect("root group");
+        let sel_var = cogzilla_zarr::select_variable(&hierarchy, None, Some("var")).expect("var");
+        let val = super::super::metadata::build_zarr_validate_json(
+            &caches,
+            Some("mem://bad_crs.zarr"),
+            &validator,
+            &adapter,
+            &hierarchy,
+            None,
+            &sel_var,
+            &group,
+        )
+        .await
+        .expect("validate json");
+        assert_eq!(val["valid"], json!(false));
+        assert!(val["crs"].is_null());
+        assert!(val["bounds"].is_null());
+        assert!(val["geo_error"].is_string());
+
+        // 3. Zarr store with unavailable bounds (no spatial coordinate arrays) -> explicit error
+        //    instead of fabricating [-180, -90, 180, 90].
+        let no_bounds_meta = json!({
+            "zarr_consolidated_format": 1,
+            "metadata": {
+                ".zgroup": { "zarr_format": 2 },
+                ".zattrs": {},
+                "var/.zarray": {
+                    "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
+                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+                },
+                "var/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
+            }
+        });
+        mem.insert(
+            "mem://no_bounds.zarr/.zmetadata",
+            no_bounds_meta.to_string().into_bytes(),
+        );
+        let bounds_err = ZarrReader::open(
+            &mem,
+            &caches,
+            None,
+            None,
+            "mem://no_bounds.zarr",
+            Some("var"),
+            None,
+            &ZarrOpenOpts::default(),
+        )
+        .await
+        .expect_err("Zarr variable without coordinate arrays must fail rather than fabricating bounds");
+        assert!(
+            matches!(bounds_err, TilerError::BadRequest(_)),
+            "expected explicit BadRequest for unavailable Zarr bounds, got {bounds_err:?}"
         );
     }
 }
