@@ -8,16 +8,14 @@ import argparse
 import io
 import json
 import sys
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
 import numpy as np
 import zarr
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oracle_lib import compare_response, zonal_diff
+from oracle_lib import compare_response, http_request as req_raw, zonal_diff
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "zarr"
 
@@ -26,16 +24,6 @@ def require(cond: bool, msg: str) -> None:
     """Enforce a parity invariant regardless of Python `-O` optimization."""
     if not cond:
         raise RuntimeError(msg)
-
-
-def req_raw(url: str, method: str = "GET", body: bytes | None = None) -> tuple[int, bytes, dict]:
-    headers = {"Content-Type": "application/json"} if body is not None else {}
-    req = urllib.request.Request(url, data=body, method=method, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return resp.status, resp.read(), dict(resp.headers.items())
-    except urllib.error.HTTPError as e:
-        return e.code, e.read(), dict(e.headers.items())
 
 
 def main() -> int:

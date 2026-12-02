@@ -3,11 +3,13 @@
 
 from pathlib import Path
 import json
+import sys
 import numpy as np
-import rasterio
-from rasterio.enums import Resampling
 from rasterio.transform import from_bounds
 from rasterio.crs import CRS
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from oracle_lib import write_cog as _write_cog_shared
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -40,60 +42,23 @@ def write_cog(
     overviews: list[int] | None = None,
     sparse_ok: bool = False,
 ):
-    if data.ndim == 2:
-        data = data[None, :, :]
-    count, height, width = data.shape
-
-    profile = {
-        "driver": "GTiff",
-        "height": height,
-        "width": width,
-        "count": count,
-        "dtype": "float32",
-        "crs": crs,
-        "transform": transform,
-        "tiled": True,
-        "blockxsize": blocksize,
-        "blockysize": blocksize,
-        "interleave": interleave,
-        "BIGTIFF": "IF_SAFER",
-    }
-    if compress and compress.upper() != "NONE":
-        profile["compress"] = compress.upper()
-        if predictor in (1, 2, 3):
-            profile["predictor"] = predictor
-    if nodata is not None:
-        profile["nodata"] = nodata
-    if sparse_ok:
-        profile["SPARSE_OK"] = "TRUE"
-
-    tmp_path = path.with_suffix(".tmp.tif")
-    with rasterio.open(tmp_path, "w", **profile) as dst:
-        dst.write(data)
-        if overviews:
-            dst.build_overviews(overviews, Resampling.average)
-
-    # Re-write via GDAL CreateCopy with COPY_SRC_OVERVIEWS=YES to enforce COG IFD layout
-    import rasterio.shutil as rio_shutil
-    copy_opts = {
-        "driver": "GTiff",
-        "tiled": True,
-        "blockxsize": blocksize,
-        "blockysize": blocksize,
-        "interleave": interleave,
-        "copy_src_overviews": True,
-        "BIGTIFF": "IF_SAFER",
-    }
-    if compress and compress.upper() != "NONE":
-        copy_opts["compress"] = compress.upper()
-        if predictor in (1, 2, 3):
-            copy_opts["predictor"] = predictor
-    if sparse_ok:
-        copy_opts["SPARSE_OK"] = "TRUE"
-    if path.exists():
-        path.unlink()
-    rio_shutil.copy(tmp_path, path, **copy_opts)
-    tmp_path.unlink()
+    _write_cog_shared(
+        path,
+        data,
+        crs,
+        transform=transform,
+        dtype="float32",
+        compress=compress,
+        predictor=predictor,
+        blocksize=blocksize,
+        nodata=nodata,
+        interleave=interleave,
+        overviews=overviews,
+        bigtiff="IF_SAFER",
+        sparse_ok=sparse_ok,
+        overwrite=True,
+        always_copy=True,
+    )
     print(f"wrote {path.name} ({path.stat().st_size / 1e6:.2f} MB) [{compress} pred={predictor} {crs}]")
 
 

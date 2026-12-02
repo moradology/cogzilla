@@ -38,7 +38,7 @@ import shapely
 from shapely.geometry import box
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oracle_lib import dsn_from_env, parse_zooms, wait_ready
+from oracle_lib import dsn_from_env, parse_zooms, sample_tiles, wait_ready
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "benches" / "results" / "pgstac"
@@ -55,14 +55,6 @@ def searches(collection: str) -> dict[str, dict]:
         "clear": {"collections": [collection], "query": {"eo:cloud_cover": {"lt": 10}}},
         "oldest": {"collections": [collection], "sortby": [{"field": "datetime", "direction": "asc"}]},
     }
-
-
-def sample_tiles(bbox: list[float], z: int, n: int, rng: random.Random) -> list[mercantile.Tile]:
-    w, s, e, nn = bbox
-    dx, dy = (e - w) * 0.15, (nn - s) * 0.15
-    tiles = list(mercantile.tiles(w + dx, s + dy, e - dx, nn - dy, [z]))
-    rng.shuffle(tiles)
-    return tiles[:n]
 
 
 def timed_ids(client: httpx.Client, url: str, iters: int) -> tuple[float, list[str], int]:

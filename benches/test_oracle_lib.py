@@ -7,8 +7,11 @@ import ast
 import io
 import json
 import os
+import random
 import sys
+import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -902,6 +905,234 @@ class OracleLibTests(unittest.TestCase):
             raw = buf.getvalue()
             ok_z, _ = olib.compare_arrays(raw, raw, atol=0.0)
             self.assertTrue(ok_z)
+
+    def test_lonlat_to_tile_known_coords_clamping_and_errors(self):
+        self.assertEqual(olib.lonlat_to_tile(0.0, 0.0, 0), (0, 0))
+        self.assertEqual(olib.lonlat_to_tile(0.0, 0.0, 1), (1, 1))
+        # San Francisco at z=10
+        self.assertEqual(olib.lonlat_to_tile(-122.4194, 37.7749, 10), (163, 395))
+        # Extreme bounds clamp cleanly into [0, 2**z - 1]
+        self.assertEqual(olib.lonlat_to_tile(-180.0, 90.0, 4), (0, 0))
+        self.assertEqual(olib.lonlat_to_tile(180.0, -90.0, 4), (15, 15))
+        # Determinism
+        self.assertEqual(
+            olib.lonlat_to_tile(-122.4194, 37.7749, 12),
+            olib.lonlat_to_tile(-122.4194, 37.7749, 12),
+        )
+        with self.assertRaises(ValueError):
+            olib.lonlat_to_tile(0.0, 0.0, -1)
+
+    def test_sample_tiles_determinism_inset_and_validation(self):
+        with self.assertRaises(ValueError):
+            olib.sample_tiles([0.0, 1.0, 2.0], 5, 3, random.Random(0))
+        with self.assertRaises(ValueError):
+            olib.sample_tiles([0.0, 0.0, 10.0, 10.0], 5, 3, random.Random(0), inset=-0.1)
+        with self.assertRaises(ValueError):
+            olib.sample_tiles([0.0, 0.0, 10.0, 10.0], 5, 3, random.Random(0), inset=0.5)
+        with self.assertRaises(ValueError):
+            olib.sample_tiles([0.0, 0.0, 10.0, 10.0], 5, -1, random.Random(0))
+
+        seen_args: list[tuple] = []
+
+        class FakeMercantile:
+            @staticmethod
+            def tiles(w, s, e, n, zooms):
+                seen_args.append((w, s, e, n, zooms))
+                return [(z, x, 0) for z in zooms for x in range(10)]
+
+        with mock.patch.dict(sys.modules, {"mercantile": FakeMercantile}):
+            t1 = olib.sample_tiles([0.0, 10.0, 20.0, 30.0], 7, 4, random.Random(42))
+            t2 = olib.sample_tiles([0.0, 10.0, 20.0, 30.0], 7, 4, random.Random(42))
+            self.assertEqual(t1, t2)
+            self.assertEqual(len(t1), 4)
+            self.assertEqual(seen_args[0], (3.0, 13.0, 17.0, 27.0, [7]))
+            self.assertEqual(olib.sample_tiles([0.0, 10.0, 20.0, 30.0], 7, 0, random.Random(42)), [])
+
+    def test_http_request_get_post_headers_and_error_handling(self):
+        captured: list[tuple[str, str, bytes | None, dict[str, str], float]] = []
+
+        class FakeResp:
+            def __init__(self, status: int, body: bytes, headers: dict[str, str]):
+                self.status = status
+                self._body = body
+                self.headers = headers
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=30.0):
+            captured.append((req.full_url, req.get_method(), req.data, dict(req.header_items()), timeout))
+            if req.full_url.endswith("/err"):
+                raise urllib.error.HTTPError(
+                    req.full_url, 404, "Not Found", {"X-Err": "1"}, io.BytesIO(b"missing")
+                )
+            return FakeResp(200, b"ok-body", {"Content-Type": "text/plain"})
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            status, body, hdrs = olib.http_request("http://127.0.0.1:9/ping", timeout=5.0)
+            self.assertEqual((status, body, hdrs), (200, b"ok-body", {"Content-Type": "text/plain"}))
+            self.assertEqual(captured[-1][1], "GET")
+            self.assertNotIn("Content-type", captured[-1][3])
+            self.assertEqual(captured[-1][4], 5.0)
+
+            # POST with body sets default JSON Content-Type.
+            olib.http_request("http://127.0.0.1:9/post", method="POST", body=b"{}")
+            self.assertEqual(captured[-1][3].get("Content-type"), "application/json")
+
+            # Explicit Content-Type is preserved case-insensitively.
+            olib.http_request(
+                "http://127.0.0.1:9/post",
+                method="POST",
+                body=b"raw",
+                headers={"content-type": "application/octet-stream", "X-Test": "yes"},
+            )
+            self.assertEqual(captured[-1][3].get("Content-type"), "application/octet-stream")
+            self.assertEqual(captured[-1][3].get("X-test"), "yes")
+
+            # Error path: default returns (status, body, headers); raise_for_status=True re-raises.
+            es, eb, eh = olib.http_request("http://127.0.0.1:9/err")
+            self.assertEqual((es, eb, eh), (404, b"missing", {"X-Err": "1"}))
+            with self.assertRaises(urllib.error.HTTPError):
+                olib.http_request("http://127.0.0.1:9/err", raise_for_status=True)
+
+    def test_time_request_warmup_median_and_non_200(self):
+        class FakeClient:
+            def __init__(self, statuses):
+                self._statuses = list(statuses)
+                self.calls = 0
+
+            def request(self, method, url, json=None):
+                self.calls += 1
+                return SimpleNamespace(status_code=self._statuses.pop(0), tag=self.calls)
+
+        # Non-200 warm-up returns immediately with 0.0 ms.
+        c_fail = FakeClient([500, 200, 200])
+        resp_f, ms_f = olib.time_request(c_fail, "GET", "http://127.0.0.1/fail", iters=3)
+        self.assertEqual(resp_f.status_code, 500)
+        self.assertEqual(ms_f, 0.0)
+        self.assertEqual(c_fail.calls, 1)
+
+        # 200 warm-up runs `iters` timed calls and returns median latency in ms.
+        c_ok = FakeClient([200, 200, 200, 200])
+        # Samples: 30ms, 10ms, 20ms -> median 20ms.
+        ticks = iter([0.000, 0.030, 0.100, 0.110, 0.200, 0.220])
+        with mock.patch("oracle_lib.time.perf_counter", side_effect=lambda: next(ticks)):
+            resp_ok, ms_ok = olib.time_request(c_ok, "GET", "http://127.0.0.1/ok", iters=3)
+        self.assertEqual(resp_ok.tag, 4)
+        self.assertAlmostEqual(ms_ok, 20.0, places=6)
+
+    @unittest.skipIf(np is None or Image is None, "numpy or PIL not installed")
+    def test_measure_images_metrics_errors_and_no_overlap(self):
+        def to_png(arr):
+            buf = io.BytesIO()
+            Image.fromarray(arr, mode="RGBA").save(buf, format="PNG")
+            return buf.getvalue()
+
+        solid = to_png(np.full((8, 8, 4), [40, 80, 120, 255], dtype=np.uint8))
+        m, err = olib.measure_images(solid, solid)
+        self.assertIsNone(err)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.shape, (8, 8, 4))
+        self.assertEqual(m.mask_pct, 100.0)
+        self.assertEqual(m.valid_pct_a, 100.0)
+        self.assertEqual(m.valid_pct_b, 100.0)
+        self.assertTrue(m.has_overlap)
+        self.assertEqual(m.mae, 0.0)
+        self.assertEqual(m.psnr, 99.0)
+
+        # Undecodable input fails cleanly.
+        m_bad, err_bad = olib.measure_images(b"not-an-image", solid)
+        self.assertIsNone(m_bad)
+        self.assertIn("undecodable", err_bad)
+
+        # Shape mismatch fails cleanly.
+        small = to_png(np.full((4, 4, 4), [40, 80, 120, 255], dtype=np.uint8))
+        m_sh, err_sh = olib.measure_images(solid, small)
+        self.assertIsNone(m_sh)
+        self.assertIn("SHAPE DIFF", err_sh)
+
+        # Disjoint valid masks: has_overlap=False, valid_pct reported per side.
+        left = np.zeros((4, 4, 4), dtype=np.uint8)
+        left[:, :2, :] = [10, 20, 30, 255]
+        right = np.zeros((4, 4, 4), dtype=np.uint8)
+        right[:, 2:, :] = [200, 210, 220, 255]
+        m_disj, err_disj = olib.measure_images(to_png(left), to_png(right))
+        self.assertIsNone(err_disj)
+        self.assertFalse(m_disj.has_overlap)
+        self.assertEqual(m_disj.mask_pct, 0.0)
+        self.assertEqual(m_disj.valid_pct_a, 50.0)
+        self.assertEqual(m_disj.valid_pct_b, 50.0)
+
+    def test_write_cog_validation_and_overwrite_guard(self):
+        fake_2d = SimpleNamespace(ndim=2, shape=(8, 8), dtype="uint8")
+        fake_1d = SimpleNamespace(ndim=1, shape=(8,), dtype="uint8")
+        # Must provide exactly one of transform or bounds.
+        with self.assertRaises(ValueError):
+            olib.write_cog("/tmp/unused.tif", fake_2d, "EPSG:3857")
+        with self.assertRaises(ValueError):
+            olib.write_cog("/tmp/unused.tif", fake_2d, "EPSG:3857", transform="t", bounds=(0, 0, 1, 1))
+        with self.assertRaises(ValueError):
+            olib.write_cog("/tmp/unused.tif", fake_1d, "EPSG:3857", bounds=(0, 0, 1, 1))
+
+        # overwrite=False returns existing path without modifying it.
+        with tempfile.TemporaryDirectory() as td:
+            existing = Path(td) / "keep.tif"
+            existing.write_bytes(b"sentinel")
+            fake_3d = SimpleNamespace(ndim=3, shape=(1, 8, 8), dtype="uint8")
+            ret = olib.write_cog(existing, fake_3d, "EPSG:3857", bounds=(0, 0, 1, 1), overwrite=False)
+            self.assertEqual(ret, existing)
+            self.assertEqual(existing.read_bytes(), b"sentinel")
+
+    @unittest.skipIf(np is None or rasterio is None, "numpy or rasterio not installed")
+    def test_write_cog_roundtrip_with_rasterio(self):
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "single.tif"
+            arr2d = np.arange(64 * 64, dtype=np.uint16).reshape(64, 64)
+            olib.write_cog(
+                p1,
+                arr2d,
+                CRS.from_epsg(3857),
+                bounds=(0.0, 0.0, 64.0, 64.0),
+                compress="DEFLATE",
+                predictor=2,
+                blocksize=32,
+                overviews=[2],
+                tag_overviews=True,
+                scales=(0.5,),
+                offsets=(10.0,),
+            )
+            with rasterio.open(p1) as ds:
+                self.assertEqual(ds.count, 1)
+                self.assertEqual(ds.dtypes, ("uint16",))
+                self.assertEqual(ds.overviews(1), [2])
+                self.assertEqual(ds.scales, (0.5,))
+                self.assertEqual(ds.offsets, (10.0,))
+                self.assertTrue(np.array_equal(ds.read(1), arr2d))
+
+    def test_bench_scripts_reuse_shared_oracle_lib_helpers(self):
+        benches_dir = Path(__file__).resolve().parent
+        expectations = {
+            "parity_gauntlet.py": ("lonlat_to_tile", "measure_images", "time_request", "write_cog"),
+            "pgstac_baseline.py": ("measure_images", "sample_tiles"),
+            "pgstac_lean_check.py": ("sample_tiles",),
+            "s3_bench.py": ("measure_images", "wait_ready"),
+            "adversarial_diff_oracle.py": ("lonlat_to_tile",),
+            "zarr_parity_oracle.py": ("http_request",),
+            "zarr_bench.py": ("http_request",),
+            "generate_fixtures.py": ("write_cog",),
+            "generate_landsat_sar_fixtures.py": ("write_cog",),
+            "titiler_diff_oracle.py": ("write_cog",),
+        }
+        for filename, symbols in expectations.items():
+            src = (benches_dir / filename).read_text()
+            for sym in symbols:
+                self.assertIn(sym, src, f"Expected {filename} to reuse oracle_lib.{sym}")
 
 
 if __name__ == "__main__":

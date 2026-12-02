@@ -74,6 +74,7 @@ from oracle_lib import (
     compare_images,
     compare_npy,
     first_json_diff,
+    lonlat_to_tile,
     require_nonzero_cases,
     same_place,
     wait_ready,
@@ -103,11 +104,7 @@ def center_lonlat_and_tile(path: Path, z: int | None = None) -> tuple[float, flo
     if z is None:
         span = max(maxx - minx, maxy - miny, 1e-4)
         z = max(1, min(14, int(round(math.log2(360.0 / span))) + 1))
-    n = 1 << z
-    tx = int((lon + 180.0) / 360.0 * n) % n
-    lat_rad = math.radians(lat)
-    ty = int((1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * n)
-    ty = max(0, min(n - 1, ty))
+    tx, ty = lonlat_to_tile(lon, lat, z)
     return lon, lat, z, tx, ty, (minx, miny, maxx, maxy)
 
 

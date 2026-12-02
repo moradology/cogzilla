@@ -44,6 +44,7 @@ from oracle_lib import (
     require_nonzero_cases,
     time_request,
     wait_ready,
+    write_cog,
 )
 
 
@@ -212,24 +213,17 @@ def ensure_dtype_fixtures() -> dict[str, tuple[str, str]]:
     paths = {}
     for dtype_name, arr, pred, rescale in specs:
         p = out_dir / f"dtype_{dtype_name}.tif"
-        if not p.exists():
-            with rasterio.open(
-                p,
-                "w",
-                driver="GTiff",
-                height=1024,
-                width=1024,
-                count=1,
-                dtype=dtype_name,
-                crs=crs,
-                transform=transform,
-                tiled=True,
-                blockxsize=512,
-                blockysize=512,
-                compress="DEFLATE",
-                predictor=pred,
-            ) as dst:
-                dst.write(arr, 1)
+        write_cog(
+            p,
+            arr,
+            crs,
+            transform=transform,
+            dtype=dtype_name,
+            compress="DEFLATE",
+            predictor=pred,
+            blocksize=512,
+            overwrite=False,
+        )
         paths[dtype_name] = (str(p.resolve()), rescale)
     return paths
 

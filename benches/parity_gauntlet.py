@@ -21,28 +21,23 @@ Runs EVERY file live against BOTH `cogzilla-server` (--release) and `TiTiler` (u
 
 from __future__ import annotations
 
-import io
 import json
 import math
 import os
 import subprocess
 import sys
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
 import numpy as np
-from PIL import Image
 import rasterio
-import rasterio.shutil as rio_shutil
 from rasterio.crs import CRS
-from rasterio.enums import Resampling as RioResampling
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oracle_lib import wait_ready
 from rasterio.transform import from_bounds
 from rasterio.warp import transform_bounds
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from oracle_lib import lonlat_to_tile, measure_images, time_request, wait_ready, write_cog
 
 ROOT = Path(__file__).resolve().parent.parent
 CORPUS_DIR = ROOT / "benches" / "fixtures" / "parity_corpus"
@@ -80,78 +75,9 @@ def _write_cog(
     data: np.ndarray,
     crs: CRS,
     bounds: tuple[float, float, float, float],
-    *,
-    compress: str = "DEFLATE",
-    predictor: int = 1,
-    blocksize: int = 256,
-    interleave: str = "PIXEL",
-    bigtiff: bool = False,
-    overviews: list[int] | None = None,
-    nodata=None,
-    scales: tuple[float, ...] | None = None,
-    offsets: tuple[float, ...] | None = None,
-    photometric: str | None = None,
+    **kwargs,
 ):
-    if path.exists():
-        return
-    bands, h, w = data.shape
-    transform = from_bounds(*bounds, w, h)
-    tmp = path.with_suffix(".tmp.tif")
-
-    profile = dict(
-        driver="GTiff",
-        height=h,
-        width=w,
-        count=bands,
-        dtype=str(data.dtype),
-        crs=crs,
-        transform=transform,
-        tiled=True,
-        blockxsize=blocksize,
-        blockysize=blocksize,
-        interleave=interleave,
-        nodata=nodata,
-    )
-    if compress != "NONE":
-        profile["compress"] = compress
-        if predictor > 1:
-            profile["predictor"] = predictor
-    if photometric:
-        profile["photometric"] = photometric
-    if bigtiff:
-        profile["BIGTIFF"] = "YES"
-
-    with rasterio.open(tmp, "w", **profile) as dst:
-        dst.write(data)
-        if scales is not None:
-            dst.scales = scales
-        if offsets is not None:
-            dst.offsets = offsets
-        if overviews:
-            dst.build_overviews(overviews, RioResampling.average)
-            dst.update_tags(ns="rio_overview", resampling="average")
-
-    if overviews:
-        copy_kw = dict(
-            driver="GTiff",
-            tiled=True,
-            blockxsize=blocksize,
-            blockysize=blocksize,
-            interleave=interleave,
-            copy_src_overviews=True,
-        )
-        if compress != "NONE":
-            copy_kw["compress"] = compress
-            if predictor > 1:
-                copy_kw["predictor"] = predictor
-        if photometric:
-            copy_kw["photometric"] = photometric
-        if bigtiff:
-            copy_kw["BIGTIFF"] = "YES"
-        rio_shutil.copy(tmp, path, **copy_kw)
-        tmp.unlink()
-    else:
-        tmp.rename(path)
+    write_cog(path, data, crs, bounds=bounds, overwrite=False, tag_overviews=True, **kwargs)
 
 
 def build_corpus() -> list[CorpusCase]:
@@ -360,14 +286,6 @@ def build_corpus() -> list[CorpusCase]:
     return cases
 
 
-def lonlat_to_tile(lon: float, lat: float, z: int) -> tuple[int, int]:
-    lat_rad = math.radians(max(-85.0511, min(85.0511, lat)))
-    n = 1 << z
-    x = int((lon + 180.0) / 360.0 * n)
-    y = int((1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * n)
-    return max(0, min(n - 1, x)), max(0, min(n - 1, y))
-
-
 def pick_interior_tile_and_point(tif_path: Path) -> tuple[int, int, int, float, float]:
     """Pick a WebMercatorQuad tile and lon/lat point well inside the raster's valid footprint."""
     with rasterio.open(tif_path) as ds:
@@ -386,37 +304,11 @@ def pick_interior_tile_and_point(tif_path: Path) -> tuple[int, int, int, float, 
 
 
 def compare_pngs(cw_bytes: bytes, tt_bytes: bytes) -> tuple[bool, float, float, float]:
-    im_cw = np.array(Image.open(io.BytesIO(cw_bytes)).convert("RGBA"), dtype=np.float32)
-    im_tt = np.array(Image.open(io.BytesIO(tt_bytes)).convert("RGBA"), dtype=np.float32)
-    if im_cw.shape != im_tt.shape:
+    m, err = measure_images(cw_bytes, tt_bytes)
+    if err is not None or m is None:
         return False, 0.0, 999.0, 0.0
-    a_cw = im_cw[:, :, 3] > 0
-    a_tt = im_tt[:, :, 3] > 0
-    mask_pct = float(np.mean(a_cw == a_tt)) * 100.0
-    both = a_cw & a_tt
-    if np.any(both):
-        diff = im_cw[:, :, :3][both] - im_tt[:, :, :3][both]
-        mae = float(np.mean(np.abs(diff)))
-        mse = float(np.mean(diff * diff))
-        psnr = 99.0 if mse < 1e-6 else 20.0 * math.log10(255.0 / math.sqrt(mse))
-    else:
-        mae, psnr = 0.0, 99.0
-    ok = (mask_pct >= 98.5) and (psnr >= 35.0 or mae <= 2.5)
-    return ok, mask_pct, mae, psnr
-
-
-def time_get(client: httpx.Client, url: str, iters: int = 5):
-    r0 = client.get(url)
-    if r0.status_code != 200:
-        return r0, 0.0
-    times = []
-    last = r0
-    for _ in range(iters):
-        t0 = time.perf_counter()
-        last = client.get(url)
-        times.append((time.perf_counter() - t0) * 1e3)
-    times.sort()
-    return last, times[len(times) // 2]
+    ok = (m.mask_pct >= 98.5) and (m.psnr >= 35.0 or m.mae <= 2.5)
+    return ok, m.mask_pct, m.mae, m.psnr
 
 
 def main():
@@ -536,8 +428,8 @@ def main():
 
                 # 4. /cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png
                 tile_path = f"/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={url_str}&{c.tile_query}"
-                r_cw_t, ms_cw = time_get(client, cw_base + tile_path, iters=6)
-                r_tt_t, ms_tt = time_get(client, tt_base + tile_path, iters=6)
+                r_cw_t, ms_cw = time_request(client, "GET", cw_base + tile_path, iters=6)
+                r_tt_t, ms_tt = time_request(client, "GET", tt_base + tile_path, iters=6)
                 if r_cw_t.status_code != 200 or r_tt_t.status_code != 200:
                     tile_ok, mask_pct, mae, psnr = False, 0.0, 999.0, 0.0
                     status = f"FAIL(tile {r_cw_t.status_code}/{r_tt_t.status_code})"
