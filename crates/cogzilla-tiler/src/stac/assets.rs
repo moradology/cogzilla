@@ -502,7 +502,7 @@ pub fn finalize_multi_epoch_expr<S: ByteStore>(
     }
     if expr_raw.is_none() && total_slots > 15 {
         return Err(TilerError::BadRequest(format!(
-            "{total_slots} bands across STAC epochs exceed the 15 output bands allowed without ?expression="
+            "{total_slots} bands across STAC epochs exceed the 15 output bands allowed without 'expression'"
         )));
     }
 

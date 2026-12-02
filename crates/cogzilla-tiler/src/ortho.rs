@@ -52,18 +52,18 @@ pub fn resolve_cog_rpc(
 ) -> Result<Option<ResolvedCogRpc>, TilerError> {
     if opts.rpc_override == Some(true) && cog.index.rpc.is_none() {
         return Err(TilerError::BadRequest(
-            "dataset has no valid RPC coefficients (?rpc=true requested)".into(),
+            "dataset has no valid RPC coefficients (rpc=true requested)".into(),
         ));
     }
     if (opts.rpc_height.is_some() || opts.dem_url.is_some()) && cog.index.rpc.is_none() {
         return Err(TilerError::BadRequest(
-            "?rpc_height= and ?dem_url= require a dataset with valid RPC coefficients".into(),
+            "'rpc_height' and 'dem_url' require a dataset with valid RPC coefficients".into(),
         ));
     }
     if opts.rpc_override == Some(false) {
         if !cog.index.has_geo_transform {
             return Err(TilerError::BadRequest(
-                "dataset is RPC-only (missing GeoTransform/GCPs); cannot disable RPC with ?rpc=false"
+                "dataset is RPC-only (missing GeoTransform/GCPs); cannot disable RPC with rpc=false"
                     .into(),
             ));
         }

@@ -91,12 +91,12 @@ pub async fn open_scene_cogs<S: CogBlockStore>(
 ) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
     if scene.is_empty() {
         return Err(TilerError::BadRequest(
-            "missing ?url=... query parameter".to_string(),
+            "missing required 'url' parameter".to_string(),
         ));
     }
     if scene.len() > 16 {
         return Err(TilerError::BadRequest(format!(
-            "too many ?url= parameters ({}, maximum 16)",
+            "too many 'url' parameters ({}; max 16)",
             scene.len()
         )));
     }

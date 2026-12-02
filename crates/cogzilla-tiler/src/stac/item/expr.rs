@@ -220,7 +220,7 @@ pub fn select_stac_asset_names(
         }
         if names.is_empty() {
             return Err(TilerError::BadRequest(
-                "missing ?assets= (or asset names in ?expression=)".into(),
+                "missing 'assets' (or asset names in 'expression')".into(),
             ));
         }
     }
@@ -328,7 +328,7 @@ fn scan_epoch_expr(
                 if epoch == 0 || epoch > n_epochs {
                     return Err(TilerError::BadRequest(format!(
                         "expression references {epoch_range_label} t{epoch}, but only {n_epochs} {} were provided",
-                        if epoch_range_label == "epoch" { "STAC ?url= items" } else { "windows" }
+                        if epoch_range_label == "epoch" { "STAC items" } else { "windows" }
                     )));
                 }
                 if !referenced_epochs.contains(&epoch) {

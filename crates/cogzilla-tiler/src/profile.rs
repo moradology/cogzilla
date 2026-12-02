@@ -115,7 +115,7 @@ pub type ParsedProfileBody = (Vec<Vec<[f64; 2]>>, bool, Option<CrsModel>);
 pub fn parse_profile_body(body_bytes: &[u8]) -> Result<ParsedProfileBody, TilerError> {
     if body_bytes.is_empty() {
         return Err(TilerError::BadRequest(
-            "missing JSON request body: expected GeoJSON LineString, MultiLineString, or Feature"
+            "missing JSON payload: expected GeoJSON LineString, MultiLineString, or Feature"
                 .into(),
         ));
     }

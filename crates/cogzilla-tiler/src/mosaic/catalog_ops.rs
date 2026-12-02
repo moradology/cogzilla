@@ -398,7 +398,7 @@ pub async fn resolve_catalog_from_register_spec<S: CogBlockStore>(
         cat as Arc<dyn SceneCatalog>
     } else {
         return Err(TilerError::BadRequest(
-            "expected 'catalog', 'stac_api_url', or 'geoparquet_url' in /mosaic/register body"
+            "expected 'catalog', 'stac_api_url', or 'geoparquet_url' in mosaic registration spec"
                 .into(),
         ));
     };
@@ -859,12 +859,12 @@ pub fn validate_dynamic_mosaic_tile_urls(z: u8, urls: &[String]) -> Result<(), T
     }
     if urls.is_empty() {
         return Err(TilerError::BadRequest(
-            "missing required ?url= parameter(s) for /mosaic/tiles".into(),
+            "missing required 'url' parameter(s) for mosaic tiles".into(),
         ));
     }
     if urls.len() > 16 {
         return Err(TilerError::BadRequest(format!(
-            "too many ?url= parameters ({}; max 16)",
+            "too many 'url' parameters ({}; max 16)",
             urls.len()
         )));
     }

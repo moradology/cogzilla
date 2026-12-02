@@ -67,7 +67,7 @@ pub fn build_zarr_render_spec(p: ZarrRenderSpecParams<'_>) -> Result<ZarrRenderS
     if p.complex_mode == Some(ComplexMode::Coherence) {
         return Err(ZarrError::InvalidSelection {
             detail:
-                "complex_mode=coherence requires 2 bands (use a 2-band complex COG with ?bidx=1,2)"
+                "complex_mode=coherence requires 2 bands (use a 2-band complex COG with 'bidx')"
                     .into(),
         });
     }

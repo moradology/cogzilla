@@ -85,7 +85,7 @@ pub fn normalize_batch_coords(
 ) -> Result<Vec<(f64, f64)>, TilerError> {
     if max_points > 0 && raw_coords.len() > max_points {
         return Err(TilerError::BadRequest(format!(
-            "batch point count {} exceeds COGZILLA_MAX_BATCH_POINTS ({max_points})",
+            "batch point count {} exceeds maximum limit ({max_points})",
             raw_coords.len()
         )));
     }
@@ -105,7 +105,7 @@ pub fn normalize_batch_coords(
         if (is_wgs84 && lon.abs() > 360.0) || lat.abs() > 90.0 {
             return Err(TilerError::BadRequest(format!(
                 "coordinate[{idx}] [{x}, {y}] is outside WGS84 lon/lat bounds ([-360, 360] x [-90, 90]); \
-                 if coordinates are in a projected CRS, pass ?coord_crs=EPSG:<code>"
+                 if coordinates are in a projected CRS, specify coord_crs"
             )));
         }
         // Reject |lon| > 720 (symmetric ±2-turn rule -> caller maps to OOB or 404).
@@ -667,7 +667,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
         PlanarConfig::Chunky => {
             if max_blocks > 0 && morton_tiles.len() > max_blocks {
                 return Err(TilerError::BadRequest(format!(
-                    "batch point query touches {} blocks, exceeding COGZILLA_MAX_BATCH_BLOCKS ({max_blocks})",
+                    "batch point query touches {} blocks, exceeding maximum block limit ({max_blocks})",
                     morton_tiles.len()
                 )));
             }
@@ -718,7 +718,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
             let blocks_needed = morton_tiles.len().saturating_mul(uniq_bands.len());
             if max_blocks > 0 && blocks_needed > max_blocks {
                 return Err(TilerError::BadRequest(format!(
-                    "batch point query touches {blocks_needed} planar blocks, exceeding COGZILLA_MAX_BATCH_BLOCKS ({max_blocks})"
+                    "batch point query touches {blocks_needed} planar blocks, exceeding maximum block limit ({max_blocks})"
                 )));
             }
             let mut keys: Vec<(u32, u32, usize)> = Vec::with_capacity(blocks_needed);

@@ -78,7 +78,7 @@ pub enum IoError {
     Codec(#[from] cogzilla_codec::CodecError),
     #[error("invalid URI: {0}")]
     InvalidUri(String),
-    #[error("location is not in COGZILLA_ALLOWED_URL_PREFIXES: {0}")]
+    #[error("location is not permitted by URL allowlist: {0}")]
     Forbidden(String),
     #[error("unsupported: {0}")]
     Unsupported(String),
