@@ -182,7 +182,7 @@ def _compare_data_bands(
             # Halved first: FLT_MAX / DBL_MAX sentinel values overflow an unscaled sum.
             ha, hb = float((fa / 2.0).mean()), float((fb / 2.0).mean())
             band_close = bool(ha == hb or abs(ha - hb) <= rtol * abs(hb) + atol)
-            rel = abs(ha - hb) / max(abs(hb), atol)
+            rel = abs(ha - hb) / max(abs(hb), atol, 1e-12)
             if rel > worst_rel:
                 worst_rel = rel
                 worst_pair = (float(fa.mean()), float(fb.mean()))
@@ -625,12 +625,16 @@ def require_nonzero_cases(count: int, filter_desc: str = "") -> Diff:
 
 def check_stats_coverage(a: Mapping[str, Any], b: Mapping[str, Any], path: str = "$") -> str | None:
     """Compare `valid_percent`, `count`, `valid_pixels`, and `masked_pixels` when present."""
+    if ("valid_percent" in a) != ("valid_percent" in b):
+        return f"{path}.valid_percent: missing on one side"
     if "valid_percent" in a and "valid_percent" in b:
         va, vb = a["valid_percent"], b["valid_percent"]
         if not (va is None and vb is None):
             if not (_is_finite_number(va) and _is_finite_number(vb)) or abs(float(va) - float(vb)) > 1.0:
                 return f"{path}.valid_percent: {va} vs {vb}"
     for key in ("count", "valid_pixels", "masked_pixels"):
+        if (key in a) != (key in b):
+            return f"{path}.{key}: missing on one side"
         if key in a and key in b:
             va, vb = a[key], b[key]
             if va is None and vb is None:

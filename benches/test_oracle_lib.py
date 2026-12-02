@@ -888,6 +888,21 @@ class OracleLibTests(unittest.TestCase):
                 aoracle.compare_point_strict({"values": [float("nan")]}, {"values": [1.0]})[0]
             )
 
+        # One-sided missing coverage key must be flagged.
+        missing_cov = olib.check_stats_coverage({"valid_percent": 100.0}, {}, "$")
+        self.assertIsNotNone(missing_cov)
+        self.assertIn("valid_percent", missing_cov)
+
+        # Explicit atol=0.0 on all-zero float arrays must not divide by zero.
+        if np is not None:
+            zeros = np.zeros((2, 4, 4), dtype=np.float32)
+            zeros[1] = 1.0
+            buf = io.BytesIO()
+            np.save(buf, zeros)
+            raw = buf.getvalue()
+            ok_z, _ = olib.compare_arrays(raw, raw, atol=0.0)
+            self.assertTrue(ok_z)
+
 
 if __name__ == "__main__":
     unittest.main()
