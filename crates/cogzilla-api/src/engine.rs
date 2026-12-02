@@ -40,6 +40,9 @@ pub struct EngineBootConfig {
     pub trust_proxy_headers: bool,
     /// Optional fixed public base URL overriding request `Host` / `X-Forwarded-*` headers.
     pub public_url: Option<String>,
+    /// Whether to disable all HTML UI pages (`/`, `/docs`, `*/map.html`, `*/viewer`, etc.),
+    /// returning `404 Not Found` while keeping JSON/API/raster routes active (default `false`).
+    pub disable_html_ui: bool,
 }
 
 /// Default byte budget for the per-engine MosaicJSON document cache (32 MiB).
@@ -383,6 +386,7 @@ pub struct TileEngine {
     pub gpu: Option<Arc<cogzilla_tiler::gpu::GpuBackend>>,
     trust_proxy_headers: bool,
     public_url: Option<String>,
+    disable_html_ui: bool,
 }
 
 impl Drop for TileEngine {
@@ -410,6 +414,7 @@ impl std::fmt::Debug for TileEngine {
             .field("gpu_enabled", &self.gpu.is_some())
             .field("trust_proxy_headers", &self.trust_proxy_headers)
             .field("public_url", &self.public_url)
+            .field("disable_html_ui", &self.disable_html_ui)
             .finish_non_exhaustive()
     }
 }
@@ -473,6 +478,7 @@ impl TileEngine {
             gpu,
             trust_proxy_headers: false,
             public_url: None,
+            disable_html_ui: false,
         }
     }
 
@@ -586,6 +592,19 @@ impl TileEngine {
         self.public_url.as_deref()
     }
 
+    /// Configure whether HTML UI pages (`/`, `/docs`, `*/map.html`, `*/viewer`, etc.)
+    /// are disabled (default `false`).
+    pub fn with_disable_html_ui(mut self, disable: bool) -> Self {
+        self.disable_html_ui = disable;
+        self
+    }
+
+    /// Whether HTML UI pages are disabled (`404 Not Found`).
+    #[inline]
+    pub fn disable_html_ui(&self) -> bool {
+        self.disable_html_ui
+    }
+
     /// Returns the active GPU backend when the `gpu` feature is enabled and hardware initialized,
     /// or `None` on CPU-only builds / hosts without a usable GPU.
     #[inline]
@@ -637,7 +656,8 @@ impl TileEngine {
                 cfg.tile_cache_mb.saturating_mul(1024 * 1024),
             )
             .with_trust_proxy_headers(cfg.trust_proxy_headers)
-            .with_public_url(cfg.public_url),
+            .with_public_url(cfg.public_url)
+            .with_disable_html_ui(cfg.disable_html_ui),
         )
     }
 

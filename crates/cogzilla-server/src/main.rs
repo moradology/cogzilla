@@ -56,6 +56,10 @@ struct Args {
     #[arg(long)]
     public_url: Option<String>,
 
+    /// Disable HTML UI pages (/, /docs, */map.html, */viewer, etc.; overrides COGZILLA_DISABLE_HTML_UI, default false)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    disable_html_ui: Option<bool>,
+
     /// Print effective configuration (after applying CLI flags over env vars and defaults) and exit
     #[arg(long)]
     print_config: bool,
@@ -71,6 +75,7 @@ impl Args {
             mosaics: self.mosaics.clone(),
             trust_proxy_headers: self.trust_proxy_headers,
             public_url: self.public_url.clone(),
+            disable_html_ui: self.disable_html_ui,
         }
     }
 }

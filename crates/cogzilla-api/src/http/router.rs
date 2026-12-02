@@ -225,7 +225,7 @@ where
         req.headers().get_all(hyper::header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()),
     );
     engine.sync_tile_cache_epoch();
-    let offers_page = is_get_or_head && html::offers_html(req.uri().path());
+    let offers_page = !engine.disable_html_ui() && is_get_or_head && html::offers_html(req.uri().path());
     let as_page = if offers_page {
         let accept_hdr = req.headers().get(hyper::header::ACCEPT).and_then(|v| v.to_str().ok());
         let raw_q = req.uri().query().unwrap_or("");
@@ -305,6 +305,7 @@ where
                 parts.headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
                 parts.headers.remove(hyper::header::CONTENT_LENGTH);
                 parts.headers.remove(ETAG);
+                html::apply_security_headers(&mut parts.headers, html::OGC_PAGE_CSP);
                 Response::from_parts(parts, RespBody::Full(Full::new(Bytes::from(html::page(&path, &query, &doc)))))
             }
             Err(_) => Response::from_parts(parts, RespBody::Full(Full::new(raw))),
@@ -338,6 +339,21 @@ where
         && !resp.headers().contains_key(CACHE_CONTROL)
     {
         resp.headers_mut().insert(CACHE_CONTROL, cache_control_header().clone());
+    }
+
+    let is_html_resp = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("text/html")
+        });
+    if is_html_resp {
+        html::apply_security_headers(resp.headers_mut(), html::MAP_VIEWER_CSP);
     }
 
     let ct_str = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok());

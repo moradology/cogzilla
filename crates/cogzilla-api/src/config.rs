@@ -48,6 +48,10 @@ pub const TRUST_PROXY_HEADERS_ENV: &str = "COGZILLA_TRUST_PROXY_HEADERS";
 /// `https://tiles.example.com/prefix`) overriding `Host` and `X-Forwarded-*` headers
 /// in TileJSON, WMTS, WMS, OGC API, and HTML responses.
 pub const PUBLIC_URL_ENV: &str = "COGZILLA_PUBLIC_URL";
+/// Disable all HTML UI pages (`/`, `/index.html`, `/docs`, `/api.html`, `*/map.html`,
+/// `*/viewer`, and `f=html` representations), returning `404 Not Found` while keeping
+/// `/openapi.json`, `/healthz`, and all raster/API endpoints active (default `false`).
+pub const DISABLE_HTML_UI_ENV: &str = "COGZILLA_DISABLE_HTML_UI";
 
 /// Default decoded block cache size in MiB (tier 1, RAM).
 pub const DEFAULT_CACHE_MB: usize = 256;
@@ -57,6 +61,8 @@ pub const DEFAULT_TILE_CACHE_MB: usize = 0;
 pub const DEFAULT_DISK_CACHE_MB: u64 = 0;
 /// Default for [`TRUST_PROXY_HEADERS_ENV`] (`false` — safe by default).
 pub const DEFAULT_TRUST_PROXY_HEADERS: bool = false;
+/// Default for [`DISABLE_HTML_UI_ENV`] (`false`).
+pub const DEFAULT_DISABLE_HTML_UI: bool = false;
 
 /// Default `Cache-Control: public, max-age=<N>` seconds on raster & pgSTAC responses.
 pub const DEFAULT_CACHE_CONTROL_MAX_AGE_SECS: u64 = 3600;
@@ -132,6 +138,7 @@ pub struct CliOverrides {
     pub mosaics: Vec<String>,
     pub trust_proxy_headers: Option<bool>,
     pub public_url: Option<String>,
+    pub disable_html_ui: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +164,7 @@ struct ConfigSources {
     admin_token: ConfigSource,
     trust_proxy_headers: ConfigSource,
     public_url: ConfigSource,
+    disable_html_ui: ConfigSource,
 }
 
 /// Effective server configuration, parsed once at startup.
@@ -188,6 +196,9 @@ pub struct Config {
     /// Optional fixed public base URL overriding request `Host` / `X-Forwarded-*` headers
     /// (from `COGZILLA_PUBLIC_URL`).
     pub public_url: Option<String>,
+    /// Whether HTML UI pages (`/`, `/docs`, `*/map.html`, `*/viewer`, etc.) are disabled
+    /// (from `COGZILLA_DISABLE_HTML_UI`, default `false`).
+    pub disable_html_ui: bool,
     cache_control: HeaderValue,
     zarr_cache_control: HeaderValue,
     sources: ConfigSources,
@@ -217,6 +228,7 @@ impl fmt::Debug for Config {
             .field("admin_token", &self.admin_token.as_ref().map(|_| "<redacted>"))
             .field("trust_proxy_headers", &self.trust_proxy_headers)
             .field("public_url", &self.public_url)
+            .field("disable_html_ui", &self.disable_html_ui)
             .field("cache_control", &self.cache_control)
             .field("zarr_cache_control", &self.zarr_cache_control)
             .field("sources", &self.sources)
@@ -572,6 +584,12 @@ impl Config {
             },
             _ => (None, ConfigSource::Default),
         };
+        let (disable_html_ui, disable_html_ui_src) = parse_bool_enabled(
+            get,
+            DISABLE_HTML_UI_ENV,
+            DEFAULT_DISABLE_HTML_UI,
+            &mut warnings,
+        );
 
         let cfg = Self {
             cache_control_max_age_secs,
@@ -595,6 +613,7 @@ impl Config {
             admin_token,
             trust_proxy_headers,
             public_url,
+            disable_html_ui,
             cache_control: format_cache_control(cache_control_max_age_secs),
             zarr_cache_control: format_cache_control(zarr_cache_control_max_age_secs),
             sources: ConfigSources {
@@ -619,6 +638,7 @@ impl Config {
                 admin_token: admin_token_src,
                 trust_proxy_headers: trust_proxy_headers_src,
                 public_url: public_url_src,
+                disable_html_ui: disable_html_ui_src,
             },
         };
         (cfg, warnings)
@@ -657,6 +677,10 @@ impl Config {
         {
             cfg.public_url = Some(norm);
             cfg.sources.public_url = ConfigSource::Flag;
+        }
+        if let Some(disable) = overrides.disable_html_ui {
+            cfg.disable_html_ui = disable;
+            cfg.sources.disable_html_ui = ConfigSource::Flag;
         }
         cfg
     }
@@ -708,6 +732,7 @@ impl Config {
             disk_cache_dir: self.disk_cache_dir.clone(),
             trust_proxy_headers: self.trust_proxy_headers,
             public_url: self.public_url.clone(),
+            disable_html_ui: self.disable_html_ui,
         }
     }
 
@@ -835,6 +860,11 @@ impl Config {
                     .unwrap_or_else(|| "none".into()),
                 self.sources.public_url,
             ),
+            (
+                DISABLE_HTML_UI_ENV,
+                self.disable_html_ui.to_string(),
+                self.sources.disable_html_ui,
+            ),
         ]
     }
 }
@@ -957,7 +987,8 @@ mod tests {
         assert_eq!(cfg.admin_token, None);
         assert!(!cfg.trust_proxy_headers);
         assert_eq!(cfg.public_url, None);
-        assert_eq!(cfg.effective_entries().len(), 21);
+        assert!(!cfg.disable_html_ui);
+        assert_eq!(cfg.effective_entries().len(), 22);
     }
 
     #[test]
@@ -1216,6 +1247,7 @@ mod tests {
             mosaics: vec!["c=/c.json".into()],
             trust_proxy_headers: None,
             public_url: None,
+            disable_html_ui: None,
         });
         let eff_map: HashMap<&str, (String, ConfigSource)> = effective
             .effective_entries_with_sources()
@@ -1294,5 +1326,29 @@ mod tests {
                 "expected warning for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn disable_html_ui_parsing_and_override() {
+        let (def, w0) = lookup(&[]);
+        assert!(!def.disable_html_ui);
+        assert!(w0.is_empty());
+
+        let (env_cfg, w1) = lookup(&[(DISABLE_HTML_UI_ENV, "true")]);
+        assert!(w1.is_empty());
+        assert!(env_cfg.disable_html_ui);
+        assert!(env_cfg.engine_boot_config().disable_html_ui);
+
+        let cli_off = env_cfg.with_cli_overrides(&CliOverrides {
+            disable_html_ui: Some(false),
+            ..CliOverrides::default()
+        });
+        assert!(!cli_off.disable_html_ui);
+        let entry = cli_off
+            .effective_entries_with_sources()
+            .into_iter()
+            .find(|(k, _, _)| *k == DISABLE_HTML_UI_ENV)
+            .unwrap();
+        assert_eq!((entry.1.as_str(), entry.2), ("false", ConfigSource::Flag));
     }
 }
