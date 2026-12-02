@@ -318,7 +318,7 @@ fn validate_geoparquet_projjson(
     }
     cogzilla_proj::validate_crs_params_against_epsg(code, model, &params).map_err(|detail| {
         TilerError::BadRequest(format!(
-            "GeoParquet PROJJSON parameters contradict EPSG:{code}: {detail} (pass ?coord_crs=EPSG:<code>)"
+            "GeoParquet PROJJSON parameters contradict EPSG:{code}: {detail} (specify coord_crs)"
         ))
     })
 }
@@ -331,7 +331,7 @@ fn resolve_geoparquet_crs(
         cogzilla_parquet::GeoCrsState::DefaultCrs84 => return Ok(None),
         cogzilla_parquet::GeoCrsState::Unknown => {
             return Err(TilerError::BadRequest(
-                "GeoParquet geometry column declares an unknown CRS (\"crs\": null); pass ?coord_crs=EPSG:<code>"
+                "GeoParquet geometry column declares an unknown CRS (\"crs\": null); specify coord_crs"
                     .into(),
             ));
         }
@@ -357,7 +357,7 @@ fn resolve_geoparquet_crs(
         return match geo_crs.code.and_then(|c| u16::try_from(c).ok()) {
             Some(code) => non_wgs84_epsg(code, "GeoParquet CRS"),
             None => Err(TilerError::BadRequest(format!(
-                "unsupported GeoParquet CRS {:?}:{:?} (pass ?coord_crs=EPSG:<code>)",
+                "unsupported GeoParquet CRS {:?}:{:?} (specify coord_crs)",
                 geo_crs.authority, geo_crs.code
             ))),
         };
@@ -369,14 +369,14 @@ fn resolve_geoparquet_crs(
         if s.contains('[') || s.contains('(') {
             let (model, _) = CrsModel::from_wkt(s).map_err(|e| {
                 TilerError::BadRequest(format!(
-                    "invalid GeoParquet WKT CRS: {e} (pass ?coord_crs=EPSG:<code>)"
+                    "invalid GeoParquet WKT CRS: {e} (specify coord_crs)"
                 ))
             })?;
             return Ok((!model.is_wgs84_degrees()).then_some(model));
         }
     }
     Err(TilerError::BadRequest(
-        "GeoParquet contains CRS without a recognized EPSG code; pass ?coord_crs=EPSG:<code>"
+        "GeoParquet contains CRS without a recognized EPSG code; specify coord_crs"
             .into(),
     ))
 }
@@ -405,20 +405,20 @@ fn resolve_fgb_meta_crs(meta: &ZoneCrsMeta) -> Result<Option<CrsModel>, TilerErr
             Ok(code) => {
                 let model = CrsModel::from_epsg(code).map_err(|e| {
                     TilerError::BadRequest(format!(
-                        "unsupported FlatGeobuf CRS EPSG:{code}: {e} (pass ?coord_crs=EPSG:<code>)"
+                        "unsupported FlatGeobuf CRS EPSG:{code}: {e} (specify coord_crs)"
                     ))
                 })?;
                 if let Some(wkt) = trimmed_wkt {
                     cogzilla_proj::validate_wkt_against_epsg(wkt, code, &model).map_err(|detail| {
                         TilerError::BadRequest(format!(
-                            "FlatGeobuf WKT parameters contradict EPSG:{code}: {detail} (pass ?coord_crs=EPSG:<code>)"
+                            "FlatGeobuf WKT parameters contradict EPSG:{code}: {detail} (specify coord_crs)"
                         ))
                     })?;
                 }
                 Ok((!model.is_wgs84_degrees()).then_some(model))
             }
             Err(_) => Err(TilerError::BadRequest(format!(
-                "unsupported FlatGeobuf CRS code {} (pass ?coord_crs=EPSG:<code>)",
+                "unsupported FlatGeobuf CRS code {} (specify coord_crs)",
                 meta.code
             ))),
         };
@@ -435,7 +435,7 @@ fn resolve_fgb_meta_crs(meta: &ZoneCrsMeta) -> Result<Option<CrsModel>, TilerErr
     if let Some(wkt) = trimmed_wkt {
         let (model, _) = CrsModel::from_wkt(wkt).map_err(|e| {
             TilerError::BadRequest(format!(
-                "FlatGeobuf WKT CRS error: {e}; pass ?coord_crs=EPSG:<code>"
+                "FlatGeobuf WKT CRS error: {e}; specify coord_crs"
             ))
         })?;
         return Ok((!model.is_wgs84_degrees()).then_some(model));
@@ -468,7 +468,7 @@ where
             if let std::collections::hash_map::Entry::Vacant(e) = srid_cache.entry(srid) {
                 let code = u16::try_from(srid).map_err(|_| {
                     TilerError::BadRequest(format!(
-                        "unsupported zone EWKB SRID {srid} (pass ?coord_crs=EPSG:<code>)"
+                        "unsupported zone EWKB SRID {srid} (specify coord_crs)"
                     ))
                 })?;
                 e.insert(non_wgs84_epsg(code, "zone EWKB SRID")?);

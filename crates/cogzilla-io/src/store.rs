@@ -5231,7 +5231,7 @@ impl CogStore {
         let http_uri = uri_prefix.strip_prefix("/vsicurl/").unwrap_or(uri_prefix);
         if http_uri.starts_with("http://") || http_uri.starts_with("https://") {
             return Err(IoError::Unsupported(
-                "prefix listing is unavailable on plain HTTP(S) origins (use s3://, gs://, az://, local filesystem, or ?snapshot= / ?tag=)".into(),
+                "prefix listing is unavailable on plain HTTP(S) origins (use s3://, gs://, az://, local filesystem, or specify an explicit snapshot or tag)".into(),
             ));
         }
 

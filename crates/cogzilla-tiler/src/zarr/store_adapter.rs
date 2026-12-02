@@ -689,7 +689,7 @@ impl<S: ZarrByteStore> ByteStoreZarrAdapter<S> {
         let trimmed = raw_url.trim();
         if trimmed.is_empty() {
             return Err(ZarrError::InvalidSelection {
-                detail: "missing required query parameter 'url'".into(),
+                detail: "missing required 'url' parameter".into(),
             });
         }
         if cogzilla_io::check_uri_allowed(trimmed).is_err() {

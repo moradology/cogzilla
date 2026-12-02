@@ -73,7 +73,7 @@ pub fn plan_multi_epoch_stac(
     }
     if n_epochs > MAX_STAC_EPOCHS {
         return Err(TilerError::BadRequest(format!(
-            "too many STAC ?url= items ({n_epochs}; max {MAX_STAC_EPOCHS})"
+            "too many STAC items ({n_epochs}; max {MAX_STAC_EPOCHS})"
         )));
     }
 
@@ -148,7 +148,7 @@ pub fn plan_multi_epoch_stac(
     if asset_entries.is_empty() {
         if expr_tokens.is_empty() {
             return Err(TilerError::BadRequest(
-                "missing ?assets= (or epoch-qualified tokens in ?expression=)".into(),
+                "missing 'assets' (or epoch-qualified tokens in 'expression')".into(),
             ));
         }
         for &epoch in &referenced_epochs {
@@ -170,7 +170,7 @@ pub fn plan_multi_epoch_stac(
                             }
                         } else {
                             return Err(TilerError::BadRequest(format!(
-                                "missing ?assets= for positional band token 't{epoch}_b...' when epoch t{epoch} has {} assets",
+                                "missing 'assets' for positional band token 't{epoch}_b...' when epoch t{epoch} has {} assets",
                                 item.assets.len()
                             )));
                         }
@@ -220,7 +220,7 @@ pub fn plan_multi_epoch_stac(
                     .any(|s| s.epoch_1based == *epoch && s.asset_name == *asset)
             {
                 return Err(TilerError::BadRequest(format!(
-                    "expression references 't{epoch}_{asset}' which is not included in ?assets="
+                    "expression references 't{epoch}_{asset}' which is not included in 'assets'"
                 )));
             }
         }

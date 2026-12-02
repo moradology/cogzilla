@@ -76,7 +76,7 @@ pub fn parse_points_body(
         |arr: &[serde_json::Value], out: &mut Vec<[f64; 2]>| -> Result<(), TilerError> {
             if max_batch_points > 0 && out.len().saturating_add(arr.len()) > max_batch_points {
                 return Err(TilerError::BadRequest(format!(
-                    "batch point count exceeds COGZILLA_MAX_BATCH_POINTS ({max_batch_points})"
+                    "batch point count exceeds maximum limit ({max_batch_points})"
                 )));
             }
             for (i, item) in arr.iter().enumerate() {
@@ -442,7 +442,7 @@ mod tests {
         ));
         assert!(matches!(
             parse_points_body(br#"{"coordinates":[[0,0],[1,1],[2,2]]}"#, 2),
-            Err(TilerError::BadRequest(msg)) if msg.contains("COGZILLA_MAX_BATCH_POINTS")
+            Err(TilerError::BadRequest(msg)) if msg.contains("maximum limit")
         ));
     }
 

@@ -97,7 +97,7 @@ pub fn extract_geojson_crs(
             .map_err(|e| ZonalError::BadRequest(format!("invalid GeoJSON crs: {e}")))?;
         return Ok(Some(model));
     }
-    Err(ZonalError::BadRequest("unsupported GeoJSON crs member (expected type 'name' or 'EPSG'; pass ?coord_crs=EPSG:<code>)".to_string()))
+    Err(ZonalError::BadRequest("unsupported GeoJSON crs member (expected type 'name' or 'EPSG'; specify coord_crs)".to_string()))
 }
 
 impl PolygonMask {
@@ -253,7 +253,7 @@ impl PolygonMask {
                 if x.abs() > 360.0 || y.abs() > 90.0 {
                     return Err(ZonalError::BadRequest(format!(
                         "GeoJSON coordinate [{x}, {y}] is outside WGS84 lon/lat bounds ([-360, 360] x [-90, 90]); \
-                         if coordinates are in a projected CRS, pass ?coord_crs=EPSG:<code> or include a GeoJSON 'crs' member"
+                         if coordinates are in a projected CRS, specify coord_crs or include a GeoJSON 'crs' member"
                     )));
                 }
                 Ok((x, y))
@@ -513,7 +513,7 @@ impl PolygonMask {
                 if x.abs() > 360.0 || y.abs() > 90.0 {
                     return Err(ZonalError::BadRequest(format!(
                         "zone coordinate [{x}, {y}] is outside WGS84 lon/lat bounds ([-360, 360] x [-90, 90]); \
-                         pass ?coord_crs=EPSG:<code> or include CRS metadata in the FlatGeobuf header"
+                         specify coord_crs or include CRS metadata in the FlatGeobuf header"
                     )));
                 }
                 Ok((x, y))

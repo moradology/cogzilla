@@ -916,7 +916,7 @@ pub fn build_render_style(
                 [1, 2]
             } else {
                 return Err(TilerError::BadRequest(format!(
-                    "complex_mode=coherence requires exactly 2 complex bands (pass ?bidx=1,2; got {} bands)",
+                    "complex_mode=coherence requires exactly 2 complex bands (select 2 bands via 'bidx'; got {} bands)",
                     if pq.bidx.is_empty() {
                         default_bands as usize
                     } else {

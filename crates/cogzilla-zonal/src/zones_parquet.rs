@@ -415,7 +415,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         let remaining_cap = cap.saturating_sub(prior_bytes);
         if max_zones_bytes > 0 && remaining_cap < 12 {
             return Err(IoError::InvalidZone(format!(
-                "COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes}) too small to read GeoParquet footer"
+                "max_zones_bytes ({max_zones_bytes}) too small to read GeoParquet footer"
             )));
         }
         let suffix_len = SPECULATIVE_FOOTER_BYTES.min(remaining_cap);
@@ -437,7 +437,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
                 range_requests += 1;
                 if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
                     return Err(IoError::InvalidZone(format!(
-                        "zone file read ({bytes_read} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)"
+                        "zone file read ({bytes_read} B) exceeds max_zones_bytes ({max_zones_bytes} B)"
                     )));
                 }
                 let tstart = fsize.saturating_sub(rr.bytes.len() as u64);
@@ -468,7 +468,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
                 range_requests += 1;
                 if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
                     return Err(IoError::InvalidZone(format!(
-                        "zone file read ({bytes_read} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)"
+                        "zone file read ({bytes_read} B) exceeds max_zones_bytes ({max_zones_bytes} B)"
                     )));
                 }
                 (rr.bytes, fsize, tstart)
@@ -554,7 +554,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
                 async move {
                     if max_zones_bytes > 0 && bytes_read.saturating_add(length) > max_zones_bytes {
                         return Err(IoError::InvalidZone(format!(
-                            "GeoParquet footer ({} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)",
+                            "GeoParquet footer ({} B) exceeds max_zones_bytes ({max_zones_bytes} B)",
                             bytes_read.saturating_add(length)
                         )));
                     }
@@ -565,7 +565,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
                     *range_requests += 1;
                     if max_zones_bytes > 0 && *bytes_read > max_zones_bytes {
                         return Err(IoError::InvalidZone(format!(
-                            "zone file read ({} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)",
+                            "zone file read ({} B) exceeds max_zones_bytes ({max_zones_bytes} B)",
                             *bytes_read
                         )));
                     }
@@ -750,7 +750,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
             && self.metrics.bytes_read.saturating_add(need_bytes) > self.max_zones_bytes
         {
             return Err(IoError::InvalidZone(format!(
-                "zone source read exceeds COGZILLA_MAX_ZONES_BYTES ({} B)",
+                "zone source read exceeds max_zones_bytes ({} B)",
                 self.max_zones_bytes
             )));
         }
@@ -774,7 +774,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         self.metrics.range_requests += 1;
         if self.max_zones_bytes > 0 && self.metrics.bytes_read > self.max_zones_bytes {
             return Err(IoError::InvalidZone(format!(
-                "zone source read ({} B) exceeds COGZILLA_MAX_ZONES_BYTES ({} B)",
+                "zone source read ({} B) exceeds max_zones_bytes ({} B)",
                 self.metrics.bytes_read, self.max_zones_bytes
             )));
         }
@@ -1123,7 +1123,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
             self.yielded += 1;
             if self.max_features > 0 && self.yielded > self.max_features {
                 return Err(IoError::InvalidZone(format!(
-                    "matching zones exceed COGZILLA_MAX_STATISTICS_FEATURES ({})",
+                    "matching zones exceed max_features limit ({})",
                     self.max_features
                 )));
             }
