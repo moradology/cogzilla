@@ -3,8 +3,8 @@
 //!
 //! All ray marching runs in physical ground metres `(dx_m, dy_m)` with anisotropic pixel
 //! stepping `(sin(az) / dx_m, -cos(az) / dy_m)` normalized to <= 1 px along the dominant axis,
-//! SIMD vectorization (`aarch64` NEON `f32x4` / `x86_64` AVX2+FMA `f32x8`) on clean interior
-//! planes, and finite-checked coastline/`NaN`/`±Inf` ray safety.
+//! SIMD vectorization (`aarch64` NEON `f32x4` / `x86_64` AVX2+FMA `f32x8` / `wasm32` `simd128`
+//! `f32x4`) on clean interior planes, and finite-checked coastline/`NaN`/`±Inf` ray safety.
 
 use std::f32::consts::TAU;
 
@@ -156,7 +156,11 @@ fn shadow_lit_from_max_tan(max_tan: f32, altitude_deg: f32, penumbra_deg: f32, t
 }
 
 #[cfg_attr(
-    not(any(target_arch = "aarch64", target_arch = "x86_64")),
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )),
     allow(dead_code)
 )]
 #[derive(Debug, Clone, Copy)]
@@ -169,7 +173,11 @@ struct FlatTap {
 }
 
 #[cfg_attr(
-    not(any(target_arch = "aarch64", target_arch = "x86_64")),
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )),
     allow(dead_code)
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,7 +189,11 @@ enum RayPattern {
 }
 
 #[cfg_attr(
-    not(any(target_arch = "aarch64", target_arch = "x86_64")),
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )),
     allow(dead_code)
 )]
 #[derive(Debug, Clone)]
@@ -191,7 +203,11 @@ struct FlatRay {
 }
 
 #[cfg_attr(
-    not(any(target_arch = "aarch64", target_arch = "x86_64")),
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )),
     allow(dead_code)
 )]
 fn flatten_ray(
@@ -258,7 +274,11 @@ fn flatten_ray(
 /// Fast check whether `max(elev) - min(elev)` is finite (guarantees `z1 - z0` cannot overflow
 /// to `±Inf`, preventing `Inf * 0.0 = NaN` on exact taps inside `HorizOnly`/`VertOnly` rays).
 #[cfg_attr(
-    not(any(target_arch = "aarch64", target_arch = "x86_64")),
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )),
     allow(dead_code)
 )]
 #[inline]
@@ -275,6 +295,12 @@ fn plane_diffs_finite(elev: &[f32]) -> bool {
             return unsafe { plane_diffs_finite_avx2(elev) };
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if elev.len() >= 8 {
+            return unsafe { plane_diffs_finite_wasm(elev) };
+        }
+    }
     let mut lo = f32::INFINITY;
     let mut hi = f32::NEG_INFINITY;
     for &v in elev {
@@ -286,6 +312,42 @@ fn plane_diffs_finite(elev: &[f32]) -> bool {
         }
     }
     (hi - lo).is_finite()
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn plane_diffs_finite_wasm(elev: &[f32]) -> bool {
+    use core::arch::wasm32::*;
+    unsafe {
+        let mut vmin = f32x4_splat(f32::INFINITY);
+        let mut vmax = f32x4_splat(f32::NEG_INFINITY);
+        let ptr = elev.as_ptr();
+        let n = elev.len();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let v0 = v128_load(ptr.add(i) as *const v128);
+            let v1 = v128_load(ptr.add(i + 4) as *const v128);
+            vmin = f32x4_pmin(vmin, f32x4_pmin(v0, v1));
+            vmax = f32x4_pmax(vmax, f32x4_pmax(v0, v1));
+            i += 8;
+        }
+        let mut lo_arr = [0.0f32; 4];
+        let mut hi_arr = [0.0f32; 4];
+        v128_store(lo_arr.as_mut_ptr() as *mut v128, vmin);
+        v128_store(hi_arr.as_mut_ptr() as *mut v128, vmax);
+        let mut lo = lo_arr[0].min(lo_arr[1]).min(lo_arr[2]).min(lo_arr[3]);
+        let mut hi = hi_arr[0].max(hi_arr[1]).max(hi_arr[2]).max(hi_arr[3]);
+        while i < n {
+            let v = *ptr.add(i);
+            if v < lo {
+                lo = v;
+            }
+            if v > hi {
+                hi = v;
+            }
+            i += 1;
+        }
+        (hi - lo).is_finite()
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -369,7 +431,11 @@ unsafe fn plane_diffs_finite_avx2(elev: &[f32]) -> bool {
 /// - `max_tan <= lit_tan` guarantees `shadow_lit_from_max_tan == 1.0`
 /// - `max_tan >= sat_tan` guarantees `shadow_lit_from_max_tan == 0.0`
 #[cfg_attr(
-    not(any(target_arch = "aarch64", target_arch = "x86_64")),
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )),
     allow(dead_code)
 )]
 #[inline]
@@ -402,7 +468,11 @@ fn penumbra_tan_bounds(altitude_deg: f32, penumbra_deg: f32, tan_alt: f32) -> (f
 }
 
 #[cfg_attr(
-    not(any(target_arch = "aarch64", target_arch = "x86_64")),
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )),
     allow(dead_code)
 )]
 enum FlatOp<'a> {
@@ -549,13 +619,13 @@ fn eval_horizon_row_scalar(
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-unsafe fn sample_tap_wasm(
+unsafe fn sample_flat_tap_generic_wasm(
     base_ptr: *const f32,
     pad: usize,
-    tap: RayTap,
+    tap: FlatTap,
 ) -> core::arch::wasm32::v128 {
     use core::arch::wasm32::*;
-    let p0 = unsafe { base_ptr.offset(tap.iy_off * (pad as isize) + tap.ix_off) };
+    let p0 = unsafe { base_ptr.offset(tap.off) };
     match tap.kind {
         TapKind::Exact => unsafe { v128_load(p0 as *const v128) },
         TapKind::Horiz => unsafe {
@@ -582,6 +652,372 @@ unsafe fn sample_tap_wasm(
     }
 }
 
+/// Vectorized `atan(x)` in WASM SIMD128 using Cephes 3-interval range reduction.
+/// Max error < 2e-7 rad (< 1.2e-5 deg) across all finite `f32` and `±Inf`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn atan_ps_wasm(x: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    let sign_mask = u32x4_splat(0x8000_0000);
+    let sign = v128_and(x, sign_mask);
+    let ax = f32x4_abs(x);
+
+    let v_one = f32x4_splat(1.0);
+    let t_hi = f32x4_splat(2.414_213_7); // tan(3*pi/8)
+    let t_lo = f32x4_splat(0.414_213_57); // tan(pi/8)
+    let pi_2 = f32x4_splat(std::f32::consts::FRAC_PI_2);
+    let pi_4 = f32x4_splat(std::f32::consts::FRAC_PI_4);
+
+    let gt_hi = f32x4_gt(ax, t_hi);
+    let gt_lo = f32x4_gt(ax, t_lo);
+
+    // Mid interval: z = (ax - 1) / (ax + 1), offset = pi/4
+    let z_mid = f32x4_div(f32x4_sub(ax, v_one), f32x4_add(ax, v_one));
+    // High interval: z = -1 / ax, offset = pi/2
+    let z_hi = f32x4_div(f32x4_splat(-1.0), ax);
+
+    let z = v128_bitselect(z_hi, v128_bitselect(z_mid, ax, gt_lo), gt_hi);
+    let offset = v128_bitselect(
+        pi_2,
+        v128_bitselect(pi_4, f32x4_splat(0.0), gt_lo),
+        gt_hi,
+    );
+
+    // Degree-9 odd Cephes minimax polynomial on [-tan(pi/8), tan(pi/8)]
+    let z2 = f32x4_mul(z, z);
+    let mut p = f32x4_splat(8.053_744_6e-2);
+    p = f32x4_add(f32x4_mul(p, z2), f32x4_splat(-1.387_768_5e-1));
+    p = f32x4_add(f32x4_mul(p, z2), f32x4_splat(1.997_771_1e-1));
+    p = f32x4_add(f32x4_mul(p, z2), f32x4_splat(-3.333_295e-1));
+    let poly = f32x4_add(f32x4_mul(f32x4_mul(p, z2), z), z);
+
+    let res = f32x4_add(offset, poly);
+    v128_or(res, sign)
+}
+
+/// Vectorized `max_tan / sqrt(1 + max_tan^2)` using WASM SIMD128 `f32x4_sqrt` + `f32x4_div`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn sin_atan_nonneg_wasm(max_tan: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    let v_one = f32x4_splat(1.0);
+    let denom = f32x4_sqrt(f32x4_add(v_one, f32x4_mul(max_tan, max_tan)));
+    let res = f32x4_div(max_tan, denom);
+    // Avoid overflow to Inf in max_tan^2 (which yields 0.0 or NaN) if max_tan > 1e18
+    let huge = f32x4_gt(max_tan, f32x4_splat(1e18));
+    v128_bitselect(v_one, res, huge)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn march_max_slice_wasm(
+    base_ptr: *const f32,
+    pad: usize,
+    z_c: core::arch::wasm32::v128,
+    pattern: RayPattern,
+    taps: &[FlatTap],
+    mut acc: core::arch::wasm32::v128,
+) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    unsafe {
+        match pattern {
+            RayPattern::ExactOnly => {
+                for t in taps {
+                    let z_k = v128_load(base_ptr.offset(t.off) as *const v128);
+                    let slope = f32x4_mul(f32x4_sub(z_k, z_c), f32x4_splat(t.scale));
+                    acc = f32x4_pmax(acc, slope);
+                }
+            }
+            RayPattern::HorizOnly => {
+                for t in taps {
+                    let p0 = base_ptr.offset(t.off);
+                    let z0 = v128_load(p0 as *const v128);
+                    let z1 = v128_load(p0.add(1) as *const v128);
+                    let z_k = f32x4_add(z0, f32x4_mul(f32x4_sub(z1, z0), f32x4_splat(t.wx)));
+                    let slope = f32x4_mul(f32x4_sub(z_k, z_c), f32x4_splat(t.scale));
+                    acc = f32x4_pmax(acc, slope);
+                }
+            }
+            RayPattern::VertOnly => {
+                for t in taps {
+                    let p0 = base_ptr.offset(t.off);
+                    let z0 = v128_load(p0 as *const v128);
+                    let z1 = v128_load(p0.add(pad) as *const v128);
+                    let z_k = f32x4_add(z0, f32x4_mul(f32x4_sub(z1, z0), f32x4_splat(t.wy)));
+                    let slope = f32x4_mul(f32x4_sub(z_k, z_c), f32x4_splat(t.scale));
+                    acc = f32x4_pmax(acc, slope);
+                }
+            }
+            RayPattern::Generic => {
+                for &t in taps {
+                    let z_k = sample_flat_tap_generic_wasm(base_ptr, pad, t);
+                    let slope = f32x4_mul(f32x4_sub(z_k, z_c), f32x4_splat(t.scale));
+                    acc = f32x4_pmax(acc, slope);
+                }
+            }
+        }
+        acc
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn march_min_slice_wasm(
+    base_ptr: *const f32,
+    pad: usize,
+    z_c: core::arch::wasm32::v128,
+    pattern: RayPattern,
+    taps: &[FlatTap],
+    mut acc: core::arch::wasm32::v128,
+) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    unsafe {
+        match pattern {
+            RayPattern::ExactOnly => {
+                for t in taps {
+                    let z_k = v128_load(base_ptr.offset(t.off) as *const v128);
+                    let slope = f32x4_mul(f32x4_sub(z_k, z_c), f32x4_splat(t.scale));
+                    acc = f32x4_pmin(acc, slope);
+                }
+            }
+            RayPattern::HorizOnly => {
+                for t in taps {
+                    let p0 = base_ptr.offset(t.off);
+                    let z0 = v128_load(p0 as *const v128);
+                    let z1 = v128_load(p0.add(1) as *const v128);
+                    let z_k = f32x4_add(z0, f32x4_mul(f32x4_sub(z1, z0), f32x4_splat(t.wx)));
+                    let slope = f32x4_mul(f32x4_sub(z_k, z_c), f32x4_splat(t.scale));
+                    acc = f32x4_pmin(acc, slope);
+                }
+            }
+            RayPattern::VertOnly => {
+                for t in taps {
+                    let p0 = base_ptr.offset(t.off);
+                    let z0 = v128_load(p0 as *const v128);
+                    let z1 = v128_load(p0.add(pad) as *const v128);
+                    let z_k = f32x4_add(z0, f32x4_mul(f32x4_sub(z1, z0), f32x4_splat(t.wy)));
+                    let slope = f32x4_mul(f32x4_sub(z_k, z_c), f32x4_splat(t.scale));
+                    acc = f32x4_pmin(acc, slope);
+                }
+            }
+            RayPattern::Generic => {
+                for &t in taps {
+                    let z_k = sample_flat_tap_generic_wasm(base_ptr, pad, t);
+                    let slope = f32x4_mul(f32x4_sub(z_k, z_c), f32x4_splat(t.scale));
+                    acc = f32x4_pmin(acc, slope);
+                }
+            }
+        }
+        acc
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn march_max_slice_4x_wasm(
+    base_ptr: *const f32,
+    pad: usize,
+    z_c: [core::arch::wasm32::v128; 4],
+    pattern: RayPattern,
+    taps: &[FlatTap],
+    mut acc: [core::arch::wasm32::v128; 4],
+) -> [core::arch::wasm32::v128; 4] {
+    use core::arch::wasm32::*;
+    unsafe {
+        match pattern {
+            RayPattern::ExactOnly => {
+                for t in taps {
+                    let p = base_ptr.offset(t.off);
+                    let sc = f32x4_splat(t.scale);
+                    acc[0] = f32x4_pmax(
+                        acc[0],
+                        f32x4_mul(f32x4_sub(v128_load(p as *const v128), z_c[0]), sc),
+                    );
+                    acc[1] = f32x4_pmax(
+                        acc[1],
+                        f32x4_mul(f32x4_sub(v128_load(p.add(4) as *const v128), z_c[1]), sc),
+                    );
+                    acc[2] = f32x4_pmax(
+                        acc[2],
+                        f32x4_mul(f32x4_sub(v128_load(p.add(8) as *const v128), z_c[2]), sc),
+                    );
+                    acc[3] = f32x4_pmax(
+                        acc[3],
+                        f32x4_mul(f32x4_sub(v128_load(p.add(12) as *const v128), z_c[3]), sc),
+                    );
+                }
+            }
+            RayPattern::HorizOnly => {
+                for t in taps {
+                    let p = base_ptr.offset(t.off);
+                    let wx = f32x4_splat(t.wx);
+                    let sc = f32x4_splat(t.scale);
+                    let l0 = v128_load(p as *const v128);
+                    let l1 = v128_load(p.add(4) as *const v128);
+                    let l2 = v128_load(p.add(8) as *const v128);
+                    let l3 = v128_load(p.add(12) as *const v128);
+                    let r0 = u32x4_shuffle::<1, 2, 3, 4>(l0, l1);
+                    let r1 = u32x4_shuffle::<1, 2, 3, 4>(l1, l2);
+                    let r2 = u32x4_shuffle::<1, 2, 3, 4>(l2, l3);
+                    let r3 = v128_load(p.add(13) as *const v128);
+                    let z0 = f32x4_add(l0, f32x4_mul(f32x4_sub(r0, l0), wx));
+                    let z1 = f32x4_add(l1, f32x4_mul(f32x4_sub(r1, l1), wx));
+                    let z2 = f32x4_add(l2, f32x4_mul(f32x4_sub(r2, l2), wx));
+                    let z3 = f32x4_add(l3, f32x4_mul(f32x4_sub(r3, l3), wx));
+                    acc[0] = f32x4_pmax(acc[0], f32x4_mul(f32x4_sub(z0, z_c[0]), sc));
+                    acc[1] = f32x4_pmax(acc[1], f32x4_mul(f32x4_sub(z1, z_c[1]), sc));
+                    acc[2] = f32x4_pmax(acc[2], f32x4_mul(f32x4_sub(z2, z_c[2]), sc));
+                    acc[3] = f32x4_pmax(acc[3], f32x4_mul(f32x4_sub(z3, z_c[3]), sc));
+                }
+            }
+            RayPattern::VertOnly => {
+                for t in taps {
+                    let p = base_ptr.offset(t.off);
+                    let p1 = p.add(pad);
+                    let wy = f32x4_splat(t.wy);
+                    let sc = f32x4_splat(t.scale);
+                    let t0 = v128_load(p as *const v128);
+                    let b0 = v128_load(p1 as *const v128);
+                    let z0 = f32x4_add(t0, f32x4_mul(f32x4_sub(b0, t0), wy));
+                    acc[0] = f32x4_pmax(acc[0], f32x4_mul(f32x4_sub(z0, z_c[0]), sc));
+
+                    let t1 = v128_load(p.add(4) as *const v128);
+                    let b1 = v128_load(p1.add(4) as *const v128);
+                    let z1 = f32x4_add(t1, f32x4_mul(f32x4_sub(b1, t1), wy));
+                    acc[1] = f32x4_pmax(acc[1], f32x4_mul(f32x4_sub(z1, z_c[1]), sc));
+
+                    let t2 = v128_load(p.add(8) as *const v128);
+                    let b2 = v128_load(p1.add(8) as *const v128);
+                    let z2 = f32x4_add(t2, f32x4_mul(f32x4_sub(b2, t2), wy));
+                    acc[2] = f32x4_pmax(acc[2], f32x4_mul(f32x4_sub(z2, z_c[2]), sc));
+
+                    let t3 = v128_load(p.add(12) as *const v128);
+                    let b3 = v128_load(p1.add(12) as *const v128);
+                    let z3 = f32x4_add(t3, f32x4_mul(f32x4_sub(b3, t3), wy));
+                    acc[3] = f32x4_pmax(acc[3], f32x4_mul(f32x4_sub(z3, z_c[3]), sc));
+                }
+            }
+            RayPattern::Generic => {
+                for &t in taps {
+                    let sc = f32x4_splat(t.scale);
+                    let z0 = sample_flat_tap_generic_wasm(base_ptr, pad, t);
+                    let z1 = sample_flat_tap_generic_wasm(base_ptr.add(4), pad, t);
+                    let z2 = sample_flat_tap_generic_wasm(base_ptr.add(8), pad, t);
+                    let z3 = sample_flat_tap_generic_wasm(base_ptr.add(12), pad, t);
+                    acc[0] = f32x4_pmax(acc[0], f32x4_mul(f32x4_sub(z0, z_c[0]), sc));
+                    acc[1] = f32x4_pmax(acc[1], f32x4_mul(f32x4_sub(z1, z_c[1]), sc));
+                    acc[2] = f32x4_pmax(acc[2], f32x4_mul(f32x4_sub(z2, z_c[2]), sc));
+                    acc[3] = f32x4_pmax(acc[3], f32x4_mul(f32x4_sub(z3, z_c[3]), sc));
+                }
+            }
+        }
+        acc
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn march_min_slice_4x_wasm(
+    base_ptr: *const f32,
+    pad: usize,
+    z_c: [core::arch::wasm32::v128; 4],
+    pattern: RayPattern,
+    taps: &[FlatTap],
+    mut acc: [core::arch::wasm32::v128; 4],
+) -> [core::arch::wasm32::v128; 4] {
+    use core::arch::wasm32::*;
+    unsafe {
+        match pattern {
+            RayPattern::ExactOnly => {
+                for t in taps {
+                    let p = base_ptr.offset(t.off);
+                    let sc = f32x4_splat(t.scale);
+                    acc[0] = f32x4_pmin(
+                        acc[0],
+                        f32x4_mul(f32x4_sub(v128_load(p as *const v128), z_c[0]), sc),
+                    );
+                    acc[1] = f32x4_pmin(
+                        acc[1],
+                        f32x4_mul(f32x4_sub(v128_load(p.add(4) as *const v128), z_c[1]), sc),
+                    );
+                    acc[2] = f32x4_pmin(
+                        acc[2],
+                        f32x4_mul(f32x4_sub(v128_load(p.add(8) as *const v128), z_c[2]), sc),
+                    );
+                    acc[3] = f32x4_pmin(
+                        acc[3],
+                        f32x4_mul(f32x4_sub(v128_load(p.add(12) as *const v128), z_c[3]), sc),
+                    );
+                }
+            }
+            RayPattern::HorizOnly => {
+                for t in taps {
+                    let p = base_ptr.offset(t.off);
+                    let wx = f32x4_splat(t.wx);
+                    let sc = f32x4_splat(t.scale);
+                    let l0 = v128_load(p as *const v128);
+                    let l1 = v128_load(p.add(4) as *const v128);
+                    let l2 = v128_load(p.add(8) as *const v128);
+                    let l3 = v128_load(p.add(12) as *const v128);
+                    let r0 = u32x4_shuffle::<1, 2, 3, 4>(l0, l1);
+                    let r1 = u32x4_shuffle::<1, 2, 3, 4>(l1, l2);
+                    let r2 = u32x4_shuffle::<1, 2, 3, 4>(l2, l3);
+                    let r3 = v128_load(p.add(13) as *const v128);
+                    let z0 = f32x4_add(l0, f32x4_mul(f32x4_sub(r0, l0), wx));
+                    let z1 = f32x4_add(l1, f32x4_mul(f32x4_sub(r1, l1), wx));
+                    let z2 = f32x4_add(l2, f32x4_mul(f32x4_sub(r2, l2), wx));
+                    let z3 = f32x4_add(l3, f32x4_mul(f32x4_sub(r3, l3), wx));
+                    acc[0] = f32x4_pmin(acc[0], f32x4_mul(f32x4_sub(z0, z_c[0]), sc));
+                    acc[1] = f32x4_pmin(acc[1], f32x4_mul(f32x4_sub(z1, z_c[1]), sc));
+                    acc[2] = f32x4_pmin(acc[2], f32x4_mul(f32x4_sub(z2, z_c[2]), sc));
+                    acc[3] = f32x4_pmin(acc[3], f32x4_mul(f32x4_sub(z3, z_c[3]), sc));
+                }
+            }
+            RayPattern::VertOnly => {
+                for t in taps {
+                    let p = base_ptr.offset(t.off);
+                    let p1 = p.add(pad);
+                    let wy = f32x4_splat(t.wy);
+                    let sc = f32x4_splat(t.scale);
+                    let t0 = v128_load(p as *const v128);
+                    let b0 = v128_load(p1 as *const v128);
+                    let z0 = f32x4_add(t0, f32x4_mul(f32x4_sub(b0, t0), wy));
+                    acc[0] = f32x4_pmin(acc[0], f32x4_mul(f32x4_sub(z0, z_c[0]), sc));
+
+                    let t1 = v128_load(p.add(4) as *const v128);
+                    let b1 = v128_load(p1.add(4) as *const v128);
+                    let z1 = f32x4_add(t1, f32x4_mul(f32x4_sub(b1, t1), wy));
+                    acc[1] = f32x4_pmin(acc[1], f32x4_mul(f32x4_sub(z1, z_c[1]), sc));
+
+                    let t2 = v128_load(p.add(8) as *const v128);
+                    let b2 = v128_load(p1.add(8) as *const v128);
+                    let z2 = f32x4_add(t2, f32x4_mul(f32x4_sub(b2, t2), wy));
+                    acc[2] = f32x4_pmin(acc[2], f32x4_mul(f32x4_sub(z2, z_c[2]), sc));
+
+                    let t3 = v128_load(p.add(12) as *const v128);
+                    let b3 = v128_load(p1.add(12) as *const v128);
+                    let z3 = f32x4_add(t3, f32x4_mul(f32x4_sub(b3, t3), wy));
+                    acc[3] = f32x4_pmin(acc[3], f32x4_mul(f32x4_sub(z3, z_c[3]), sc));
+                }
+            }
+            RayPattern::Generic => {
+                for &t in taps {
+                    let sc = f32x4_splat(t.scale);
+                    let z0 = sample_flat_tap_generic_wasm(base_ptr, pad, t);
+                    let z1 = sample_flat_tap_generic_wasm(base_ptr.add(4), pad, t);
+                    let z2 = sample_flat_tap_generic_wasm(base_ptr.add(8), pad, t);
+                    let z3 = sample_flat_tap_generic_wasm(base_ptr.add(12), pad, t);
+                    acc[0] = f32x4_pmin(acc[0], f32x4_mul(f32x4_sub(z0, z_c[0]), sc));
+                    acc[1] = f32x4_pmin(acc[1], f32x4_mul(f32x4_sub(z1, z_c[1]), sc));
+                    acc[2] = f32x4_pmin(acc[2], f32x4_mul(f32x4_sub(z2, z_c[2]), sc));
+                    acc[3] = f32x4_pmin(acc[3], f32x4_mul(f32x4_sub(z3, z_c[3]), sc));
+                }
+            }
+        }
+        acc
+    }
+}
+
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 unsafe fn eval_horizon_row_wasm(
     elev: &[f32],
@@ -589,7 +1025,7 @@ unsafe fn eval_horizon_row_wasm(
     pad: usize,
     halo: usize,
     py: usize,
-    op: HorizonOp<'_>,
+    op: &FlatOp<'_>,
     out_row: &mut [f32],
 ) -> usize {
     use core::arch::wasm32::*;
@@ -600,107 +1036,323 @@ unsafe fn eval_horizon_row_wasm(
         let v_zero = f32x4_splat(0.0);
         let v_one = f32x4_splat(1.0);
 
-        while px + 4 <= w {
-            let base_ptr = elev.as_ptr().add(row_base + px);
-            let z_c = v128_load(base_ptr as *const v128);
-
-            match op {
-                HorizonOp::Svf { rays, z_factor } => {
+        match *op {
+            FlatOp::Svf { rays } => {
+                let inv_d = f32x4_splat(1.0 / (rays.len().max(1) as f32));
+                while px + 16 <= w {
+                    let base_ptr = elev.as_ptr().add(row_base + px);
+                    let z_c = [
+                        v128_load(base_ptr as *const v128),
+                        v128_load(base_ptr.add(4) as *const v128),
+                        v128_load(base_ptr.add(8) as *const v128),
+                        v128_load(base_ptr.add(12) as *const v128),
+                    ];
+                    let mut s0 = v_zero;
+                    let mut s1 = v_zero;
+                    let mut s2 = v_zero;
+                    let mut s3 = v_zero;
+                    for ray in rays {
+                        let [m0, m1, m2, m3] = march_max_slice_4x_wasm(
+                            base_ptr,
+                            pad,
+                            z_c,
+                            ray.pattern,
+                            &ray.taps,
+                            [v_zero; 4],
+                        );
+                        s0 = f32x4_add(s0, sin_atan_nonneg_wasm(m0));
+                        s1 = f32x4_add(s1, sin_atan_nonneg_wasm(m1));
+                        s2 = f32x4_add(s2, sin_atan_nonneg_wasm(m2));
+                        s3 = f32x4_add(s3, sin_atan_nonneg_wasm(m3));
+                    }
+                    let svf0 = f32x4_pmin(
+                        f32x4_pmax(f32x4_sub(v_one, f32x4_mul(s0, inv_d)), v_zero),
+                        v_one,
+                    );
+                    let svf1 = f32x4_pmin(
+                        f32x4_pmax(f32x4_sub(v_one, f32x4_mul(s1, inv_d)), v_zero),
+                        v_one,
+                    );
+                    let svf2 = f32x4_pmin(
+                        f32x4_pmax(f32x4_sub(v_one, f32x4_mul(s2, inv_d)), v_zero),
+                        v_one,
+                    );
+                    let svf3 = f32x4_pmin(
+                        f32x4_pmax(f32x4_sub(v_one, f32x4_mul(s3, inv_d)), v_zero),
+                        v_one,
+                    );
+                    v128_store(out_ptr.add(px) as *mut v128, svf0);
+                    v128_store(out_ptr.add(px + 4) as *mut v128, svf1);
+                    v128_store(out_ptr.add(px + 8) as *mut v128, svf2);
+                    v128_store(out_ptr.add(px + 12) as *mut v128, svf3);
+                    px += 16;
+                }
+                while px + 4 <= w {
+                    let base_ptr = elev.as_ptr().add(row_base + px);
+                    let z_c = v128_load(base_ptr as *const v128);
                     let mut sum_sin = v_zero;
                     for ray in rays {
-                        let mut max_tan = v_zero;
-                        for &tap in ray {
-                            let z_k = sample_tap_wasm(base_ptr, pad, tap);
-                            let scale = f32x4_splat(z_factor * tap.inv_dist_m);
-                            let slope_tan = f32x4_mul(f32x4_sub(z_k, z_c), scale);
-                            max_tan = f32x4_pmax(max_tan, slope_tan);
-                        }
-                        let denom = f32x4_sqrt(f32x4_add(v_one, f32x4_mul(max_tan, max_tan)));
-                        let sin_g = f32x4_div(max_tan, denom);
-                        sum_sin = f32x4_add(sum_sin, sin_g);
+                        let max_tan = march_max_slice_wasm(
+                            base_ptr,
+                            pad,
+                            z_c,
+                            ray.pattern,
+                            &ray.taps,
+                            v_zero,
+                        );
+                        sum_sin = f32x4_add(sum_sin, sin_atan_nonneg_wasm(max_tan));
                     }
-                    let inv_d = f32x4_splat(1.0 / (rays.len().max(1) as f32));
-                    let svf = f32x4_min(
-                        f32x4_max(f32x4_sub(v_one, f32x4_mul(sum_sin, inv_d)), v_zero),
+                    let svf = f32x4_pmin(
+                        f32x4_pmax(f32x4_sub(v_one, f32x4_mul(sum_sin, inv_d)), v_zero),
                         v_one,
                     );
                     v128_store(out_ptr.add(px) as *mut v128, svf);
+                    px += 4;
                 }
-                HorizonOp::Openness {
-                    kind,
-                    rays,
-                    z_factor,
-                } => {
-                    let mut buf = [0.0f32; 4];
-                    let mut sum_deg = [0.0f32; 4];
-                    for ray in rays {
-                        let mut extreme = match kind {
-                            OpennessKind::Positive => f32x4_splat(f32::NEG_INFINITY),
-                            OpennessKind::Negative => f32x4_splat(f32::INFINITY),
-                        };
-                        for &tap in ray {
-                            let z_k = sample_tap_wasm(base_ptr, pad, tap);
-                            let scale = f32x4_splat(z_factor * tap.inv_dist_m);
-                            let slope_tan = f32x4_mul(f32x4_sub(z_k, z_c), scale);
-                            extreme = match kind {
-                                OpennessKind::Positive => f32x4_pmax(extreme, slope_tan),
-                                OpennessKind::Negative => f32x4_pmin(extreme, slope_tan),
-                            };
+            }
+            FlatOp::Openness { kind, rays } => {
+                let v_90 = f32x4_splat(90.0);
+                let v_180 = f32x4_splat(180.0);
+                let v_rad_to_deg = f32x4_splat(RAD_TO_DEG);
+                let inv_d = f32x4_splat(1.0 / (rays.len().max(1) as f32));
+                while px + 16 <= w {
+                    let base_ptr = elev.as_ptr().add(row_base + px);
+                    let z_c = [
+                        v128_load(base_ptr as *const v128),
+                        v128_load(base_ptr.add(4) as *const v128),
+                        v128_load(base_ptr.add(8) as *const v128),
+                        v128_load(base_ptr.add(12) as *const v128),
+                    ];
+                    let mut s0 = v_zero;
+                    let mut s1 = v_zero;
+                    let mut s2 = v_zero;
+                    let mut s3 = v_zero;
+                    match kind {
+                        OpennessKind::Positive => {
+                            let v_init = f32x4_splat(f32::NEG_INFINITY);
+                            for ray in rays {
+                                if ray.taps.is_empty() {
+                                    s0 = f32x4_add(s0, v_90);
+                                    s1 = f32x4_add(s1, v_90);
+                                    s2 = f32x4_add(s2, v_90);
+                                    s3 = f32x4_add(s3, v_90);
+                                    continue;
+                                }
+                                let [e0, e1, e2, e3] = march_max_slice_4x_wasm(
+                                    base_ptr,
+                                    pad,
+                                    z_c,
+                                    ray.pattern,
+                                    &ray.taps,
+                                    [v_init; 4],
+                                );
+                                s0 = f32x4_add(
+                                    s0,
+                                    f32x4_sub(v_90, f32x4_mul(atan_ps_wasm(e0), v_rad_to_deg)),
+                                );
+                                s1 = f32x4_add(
+                                    s1,
+                                    f32x4_sub(v_90, f32x4_mul(atan_ps_wasm(e1), v_rad_to_deg)),
+                                );
+                                s2 = f32x4_add(
+                                    s2,
+                                    f32x4_sub(v_90, f32x4_mul(atan_ps_wasm(e2), v_rad_to_deg)),
+                                );
+                                s3 = f32x4_add(
+                                    s3,
+                                    f32x4_sub(v_90, f32x4_mul(atan_ps_wasm(e3), v_rad_to_deg)),
+                                );
+                            }
                         }
-                        v128_store(buf.as_mut_ptr() as *mut v128, extreme);
-                        for lane in 0..4 {
-                            let theta = buf[lane].atan() * RAD_TO_DEG;
-                            sum_deg[lane] += match kind {
-                                OpennessKind::Positive => 90.0 - theta,
-                                OpennessKind::Negative => 90.0 + theta,
-                            };
-                        }
-                    }
-                    let inv_d = 1.0 / (rays.len().max(1) as f32);
-                    for lane in 0..4 {
-                        out_row[px + lane] = (sum_deg[lane] * inv_d).clamp(0.0, 180.0);
-                    }
-                }
-                HorizonOp::Shadows {
-                    ray,
-                    altitude_deg,
-                    penumbra_deg,
-                    z_factor,
-                } => {
-                    if altitude_deg <= 0.0
-                        && (penumbra_deg <= 1e-4 || altitude_deg <= -0.5 * penumbra_deg)
-                    {
-                        v128_store(out_ptr.add(px) as *mut v128, v_zero);
-                    } else {
-                        let mut max_tan = v_zero;
-                        for &tap in ray {
-                            let z_k = sample_tap_wasm(base_ptr, pad, tap);
-                            let scale = f32x4_splat(z_factor * tap.inv_dist_m);
-                            let slope_tan = f32x4_mul(f32x4_sub(z_k, z_c), scale);
-                            max_tan = f32x4_pmax(max_tan, slope_tan);
-                        }
-                        if penumbra_deg <= 1e-4 {
-                            let v_tan_alt = f32x4_splat(altitude_deg.to_radians().tan());
-                            let shadowed = f32x4_gt(max_tan, v_tan_alt);
-                            let lit = v128_bitselect(v_zero, v_one, shadowed);
-                            v128_store(out_ptr.add(px) as *mut v128, lit);
-                        } else {
-                            let mut buf = [0.0f32; 4];
-                            v128_store(buf.as_mut_ptr() as *mut v128, max_tan);
-                            let tan_alt = altitude_deg.to_radians().tan();
-                            for lane in 0..4 {
-                                out_row[px + lane] = shadow_lit_from_max_tan(
-                                    buf[lane],
-                                    altitude_deg,
-                                    penumbra_deg,
-                                    tan_alt,
+                        OpennessKind::Negative => {
+                            let v_init = f32x4_splat(f32::INFINITY);
+                            for ray in rays {
+                                if ray.taps.is_empty() {
+                                    s0 = f32x4_add(s0, v_90);
+                                    s1 = f32x4_add(s1, v_90);
+                                    s2 = f32x4_add(s2, v_90);
+                                    s3 = f32x4_add(s3, v_90);
+                                    continue;
+                                }
+                                let [e0, e1, e2, e3] = march_min_slice_4x_wasm(
+                                    base_ptr,
+                                    pad,
+                                    z_c,
+                                    ray.pattern,
+                                    &ray.taps,
+                                    [v_init; 4],
+                                );
+                                s0 = f32x4_add(
+                                    s0,
+                                    f32x4_add(v_90, f32x4_mul(atan_ps_wasm(e0), v_rad_to_deg)),
+                                );
+                                s1 = f32x4_add(
+                                    s1,
+                                    f32x4_add(v_90, f32x4_mul(atan_ps_wasm(e1), v_rad_to_deg)),
+                                );
+                                s2 = f32x4_add(
+                                    s2,
+                                    f32x4_add(v_90, f32x4_mul(atan_ps_wasm(e2), v_rad_to_deg)),
+                                );
+                                s3 = f32x4_add(
+                                    s3,
+                                    f32x4_add(v_90, f32x4_mul(atan_ps_wasm(e3), v_rad_to_deg)),
                                 );
                             }
                         }
                     }
+                    v128_store(
+                        out_ptr.add(px) as *mut v128,
+                        f32x4_pmin(f32x4_pmax(f32x4_mul(s0, inv_d), v_zero), v_180),
+                    );
+                    v128_store(
+                        out_ptr.add(px + 4) as *mut v128,
+                        f32x4_pmin(f32x4_pmax(f32x4_mul(s1, inv_d), v_zero), v_180),
+                    );
+                    v128_store(
+                        out_ptr.add(px + 8) as *mut v128,
+                        f32x4_pmin(f32x4_pmax(f32x4_mul(s2, inv_d), v_zero), v_180),
+                    );
+                    v128_store(
+                        out_ptr.add(px + 12) as *mut v128,
+                        f32x4_pmin(f32x4_pmax(f32x4_mul(s3, inv_d), v_zero), v_180),
+                    );
+                    px += 16;
+                }
+                while px + 4 <= w {
+                    let base_ptr = elev.as_ptr().add(row_base + px);
+                    let z_c = v128_load(base_ptr as *const v128);
+                    let mut sum_deg = v_zero;
+                    match kind {
+                        OpennessKind::Positive => {
+                            let v_init = f32x4_splat(f32::NEG_INFINITY);
+                            for ray in rays {
+                                if ray.taps.is_empty() {
+                                    sum_deg = f32x4_add(sum_deg, v_90);
+                                    continue;
+                                }
+                                let extreme = march_max_slice_wasm(
+                                    base_ptr,
+                                    pad,
+                                    z_c,
+                                    ray.pattern,
+                                    &ray.taps,
+                                    v_init,
+                                );
+                                sum_deg = f32x4_add(
+                                    sum_deg,
+                                    f32x4_sub(v_90, f32x4_mul(atan_ps_wasm(extreme), v_rad_to_deg)),
+                                );
+                            }
+                        }
+                        OpennessKind::Negative => {
+                            let v_init = f32x4_splat(f32::INFINITY);
+                            for ray in rays {
+                                if ray.taps.is_empty() {
+                                    sum_deg = f32x4_add(sum_deg, v_90);
+                                    continue;
+                                }
+                                let extreme = march_min_slice_wasm(
+                                    base_ptr,
+                                    pad,
+                                    z_c,
+                                    ray.pattern,
+                                    &ray.taps,
+                                    v_init,
+                                );
+                                sum_deg = f32x4_add(
+                                    sum_deg,
+                                    f32x4_add(v_90, f32x4_mul(atan_ps_wasm(extreme), v_rad_to_deg)),
+                                );
+                            }
+                        }
+                    }
+                    let res = f32x4_pmin(f32x4_pmax(f32x4_mul(sum_deg, inv_d), v_zero), v_180);
+                    v128_store(out_ptr.add(px) as *mut v128, res);
+                    px += 4;
                 }
             }
-            px += 4;
+            FlatOp::Shadows {
+                ray,
+                altitude_deg,
+                penumbra_deg,
+                tan_alt,
+                lit_tan,
+                sat_tan,
+            } => {
+                if altitude_deg <= 0.0
+                    && (penumbra_deg <= 1e-4 || altitude_deg <= -0.5 * penumbra_deg)
+                {
+                    while px + 4 <= w {
+                        v128_store(out_ptr.add(px) as *mut v128, v_zero);
+                        px += 4;
+                    }
+                } else if penumbra_deg <= 1e-4 {
+                    let v_tan_alt = f32x4_splat(tan_alt);
+                    while px + 4 <= w {
+                        let base_ptr = elev.as_ptr().add(row_base + px);
+                        let z_c = v128_load(base_ptr as *const v128);
+                        let mut max_tan = v_zero;
+                        for chunk in ray.taps.chunks(4) {
+                            max_tan = march_max_slice_wasm(
+                                base_ptr,
+                                pad,
+                                z_c,
+                                ray.pattern,
+                                chunk,
+                                max_tan,
+                            );
+                            if u32x4_all_true(f32x4_gt(max_tan, v_tan_alt)) {
+                                break;
+                            }
+                        }
+                        let shadowed = f32x4_gt(max_tan, v_tan_alt);
+                        let lit = v128_bitselect(v_zero, v_one, shadowed);
+                        v128_store(out_ptr.add(px) as *mut v128, lit);
+                        px += 4;
+                    }
+                } else {
+                    let v_sat = f32x4_splat(sat_tan);
+                    let v_lit = f32x4_splat(lit_tan);
+                    let mut buf = [0.0f32; 4];
+                    while px + 4 <= w {
+                        let base_ptr = elev.as_ptr().add(row_base + px);
+                        let z_c = v128_load(base_ptr as *const v128);
+                        let mut max_tan = v_zero;
+                        for chunk in ray.taps.chunks(4) {
+                            max_tan = march_max_slice_wasm(
+                                base_ptr,
+                                pad,
+                                z_c,
+                                ray.pattern,
+                                chunk,
+                                max_tan,
+                            );
+                            if u32x4_all_true(f32x4_ge(max_tan, v_sat)) {
+                                break;
+                            }
+                        }
+                        if u32x4_all_true(f32x4_ge(max_tan, v_sat)) {
+                            v128_store(out_ptr.add(px) as *mut v128, v_zero);
+                        } else if u32x4_all_true(f32x4_le(max_tan, v_lit)) {
+                            v128_store(out_ptr.add(px) as *mut v128, v_one);
+                        } else {
+                            v128_store(buf.as_mut_ptr() as *mut v128, max_tan);
+                            for lane in 0..4 {
+                                let v = buf[lane];
+                                out_row[px + lane] = if v >= sat_tan {
+                                    0.0
+                                } else if v <= lit_tan {
+                                    1.0
+                                } else {
+                                    shadow_lit_from_max_tan(v, altitude_deg, penumbra_deg, tan_alt)
+                                };
+                            }
+                        }
+                        px += 4;
+                    }
+                }
+            }
         }
         px
     }
@@ -2194,7 +2846,15 @@ fn eval_horizon_op_plane(
         {
             w >= 8 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            w >= 4
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
         {
             let _ = ph;
             false
@@ -2271,8 +2931,11 @@ fn eval_horizon_op_plane(
             }
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             {
-                let _ = &flat_op;
-                unsafe { eval_horizon_row_wasm(elev, w, pad, halo, py, op, out_row) }
+                if let Some(ref fop) = flat_op {
+                    unsafe { eval_horizon_row_wasm(elev, w, pad, halo, py, fop, out_row) }
+                } else {
+                    0
+                }
             }
             #[cfg(not(any(
                 target_arch = "aarch64",
