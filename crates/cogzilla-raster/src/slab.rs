@@ -1,13 +1,19 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+use std::sync::Arc;
 
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 struct SendF32Ptr(*mut f32);
 // SAFETY: `SendF32Ptr` exclusively owns a heap-allocated, aligned `f32` buffer stored inside a
 // `Mutex`-guarded free list; transferring ownership of that allocation across threads is safe.
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 unsafe impl Send for SendF32Ptr {}
 
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 struct SlabPools {
     /// 256×256 f32 (256 KiB each, max 16 = 4 MiB)
     p256: Mutex<Vec<SendF32Ptr>>,
@@ -17,6 +23,7 @@ struct SlabPools {
     p1024: Mutex<Vec<SendF32Ptr>>,
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 fn slab_pools() -> &'static SlabPools {
     static POOLS: OnceLock<SlabPools> = OnceLock::new();
     POOLS.get_or_init(|| SlabPools {
@@ -26,14 +33,90 @@ fn slab_pools() -> &'static SlabPools {
     })
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 #[inline]
-fn pool_for_len(len: usize) -> Option<(&'static Mutex<Vec<SendF32Ptr>>, usize)> {
-    match len {
-        65_536 => Some((&slab_pools().p256, 16)),
-        262_144 => Some((&slab_pools().p512, 16)),
-        1_048_576 => Some((&slab_pools().p1024, 4)),
-        _ => None,
+fn pop_pooled_slab(len: usize) -> Option<*mut f32> {
+    let pool = match len {
+        65_536 => &slab_pools().p256,
+        262_144 => &slab_pools().p512,
+        1_048_576 => &slab_pools().p1024,
+        _ => return None,
+    };
+    pool.lock().ok().and_then(|mut g| g.pop().map(|SendF32Ptr(p)| p))
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+#[inline]
+fn try_push_pooled_slab(len: usize, ptr: *mut f32) -> bool {
+    let (pool, cap) = match len {
+        65_536 => (&slab_pools().p256, 16),
+        262_144 => (&slab_pools().p512, 16),
+        1_048_576 => (&slab_pools().p1024, 4),
+        _ => return false,
+    };
+    if let Ok(mut guard) = pool.lock()
+        && guard.len() < cap
+    {
+        guard.push(SendF32Ptr(ptr));
+        return true;
     }
+    false
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+struct WasmSlabPools {
+    p256: Vec<*mut f32>,
+    p512: Vec<*mut f32>,
+    p1024: Vec<*mut f32>,
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+thread_local! {
+    static WASM_SLAB_POOLS: std::cell::RefCell<WasmSlabPools> = std::cell::RefCell::new(WasmSlabPools {
+        p256: Vec::with_capacity(16),
+        p512: Vec::with_capacity(16),
+        p1024: Vec::with_capacity(4),
+    });
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+#[inline]
+fn pop_pooled_slab(len: usize) -> Option<*mut f32> {
+    if !matches!(len, 65_536 | 262_144 | 1_048_576) {
+        return None;
+    }
+    WASM_SLAB_POOLS.with(|cell| {
+        let mut pools = cell.borrow_mut();
+        match len {
+            65_536 => pools.p256.pop(),
+            262_144 => pools.p512.pop(),
+            1_048_576 => pools.p1024.pop(),
+            _ => None,
+        }
+    })
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+#[inline]
+fn try_push_pooled_slab(len: usize, ptr: *mut f32) -> bool {
+    if !matches!(len, 65_536 | 262_144 | 1_048_576) {
+        return false;
+    }
+    WASM_SLAB_POOLS.with(|cell| {
+        let mut pools = cell.borrow_mut();
+        let (vec, cap) = match len {
+            65_536 => (&mut pools.p256, 16),
+            262_144 => (&mut pools.p512, 16),
+            1_048_576 => (&mut pools.p1024, 4),
+            _ => return false,
+        };
+        if vec.len() < cap {
+            vec.push(ptr);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// Minimum slab size (2 MiB) for requesting Linux Transparent Huge Pages (`MADV_HUGEPAGE`).
@@ -111,15 +194,13 @@ impl AlignedF32Slab {
                 len: 0,
             };
         }
-        if let Some((pool, _)) = pool_for_len(len)
-            && let Ok(mut guard) = pool.lock()
-                && let Some(SendF32Ptr(raw)) = guard.pop() {
-                    return Self {
-                        // SAFETY: Only non-null `NonNull<f32>` pointers from live `AlignedF32Slab`s are pushed into the pool.
-                        ptr: unsafe { NonNull::new_unchecked(raw) },
-                        len,
-                    };
-                }
+        if let Some(raw) = pop_pooled_slab(len) {
+            return Self {
+                // SAFETY: Only non-null `NonNull<f32>` pointers from live `AlignedF32Slab`s are pushed into the pool.
+                ptr: unsafe { NonNull::new_unchecked(raw) },
+                len,
+            };
+        }
         let layout = slab_layout(len);
         // On Linux (x86_64/aarch64) for >= 2 MiB slabs, allocate uninitialized first and call
         // `madvise(MADV_HUGEPAGE)` *before* zeroing so the first-touch page faults allocate
@@ -213,12 +294,9 @@ impl DerefMut for AlignedF32Slab {
 impl Drop for AlignedF32Slab {
     fn drop(&mut self) {
         if self.len > 0 {
-            if let Some((pool, cap)) = pool_for_len(self.len)
-                && let Ok(mut guard) = pool.lock()
-                    && guard.len() < cap {
-                        guard.push(SendF32Ptr(self.ptr.as_ptr()));
-                        return;
-                    }
+            if try_push_pooled_slab(self.len, self.ptr.as_ptr()) {
+                return;
+            }
             let layout = slab_layout(self.len);
             // SAFETY: `self.ptr` was allocated via the global allocator with `slab_layout(self.len)` and `self.len > 0`.
             unsafe { dealloc(self.ptr.as_ptr() as *mut u8, layout) };

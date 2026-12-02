@@ -63,7 +63,30 @@ fn encode_png_direct(
             Bytes::from(out)
         })
     }
-    #[cfg(not(all(feature = "c-codecs", not(target_arch = "wasm32"))))]
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Browser/WASM tiles stay local in memory and never cross a network, so emit an RFC 1950 /
+        // RFC 1951 stored-block zlib stream directly into `out` without allocating a 32 KiB+
+        // `flate2`/`miniz_oxide` compressor state per tile.
+        let blocks = filtered.len().div_ceil(65_535).max(1);
+        let zlib_len = 2 + blocks * 5 + filtered.len() + 4;
+        let mut out = Vec::with_capacity(header_len + 8 + zlib_len + 4 + PNG_IEND.len());
+        out.extend_from_slice(&PNG_SIG);
+        write_headers(&mut out);
+
+        let idat_hdr = out.len();
+        out.extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T']);
+        let data_start = out.len();
+        write_zlib_stored(&mut out, filtered);
+        let written = out.len() - data_start;
+
+        out[idat_hdr..idat_hdr + 4].copy_from_slice(&(written as u32).to_be_bytes());
+        let crc = crc32fast::hash(&out[idat_hdr + 4..data_start + written]);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out.extend_from_slice(&PNG_IEND);
+        Bytes::from(out)
+    }
+    #[cfg(not(any(all(feature = "c-codecs", not(target_arch = "wasm32")), target_arch = "wasm32")))]
     {
         use std::io::Write;
         let mut out = Vec::with_capacity(header_len + 8 + filtered.len() + 64 + 4 + PNG_IEND.len());
@@ -74,13 +97,7 @@ fn encode_png_direct(
         out.extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T']);
         let data_start = out.len();
         {
-            // Browser/WASM tiles stay local in memory and never cross a network, so skip pure-Rust
-            // miniz_oxide LZ77/Huffman compression and emit RFC 1950/1951 stored blocks instead.
-            #[cfg(target_arch = "wasm32")]
-            let compression = flate2::Compression::none();
-            #[cfg(not(target_arch = "wasm32"))]
-            let compression = flate2::Compression::fast();
-            let mut enc = flate2::write::ZlibEncoder::new(&mut out, compression);
+            let mut enc = flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::fast());
             #[allow(clippy::expect_used)] // invariant: io::Write for Vec<u8> is infallible
             enc.write_all(filtered)
                 .expect("invariant: flate2 write to Vec<u8> is infallible");
@@ -96,6 +113,46 @@ fn encode_png_direct(
         out.extend_from_slice(&PNG_IEND);
         Bytes::from(out)
     }
+}
+
+/// Append an RFC 1950 / RFC 1951 uncompressed (stored-block) zlib stream for `data` directly into
+/// `out` with zero intermediate heap allocations.
+#[cfg(any(target_arch = "wasm32", test))]
+fn write_zlib_stored(out: &mut Vec<u8>, data: &[u8]) {
+    // Zlib header: CMF = 0x78 (deflate, 32 KiB window), FLG = 0x01 ((0x7801 % 31) == 0).
+    out.extend_from_slice(&[0x78, 0x01]);
+    if data.is_empty() {
+        // Single empty final stored block: BFINAL=1, BTYPE=00, LEN=0, NLEN=0xFFFF.
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+    } else {
+        let mut rem = data;
+        while !rem.is_empty() {
+            let chunk_len = rem.len().min(65_535);
+            let (chunk, rest) = rem.split_at(chunk_len);
+            let bfinal = u8::from(rest.is_empty());
+            let len_u16 = chunk_len as u16;
+            let nlen_u16 = !len_u16;
+            out.push(bfinal);
+            out.extend_from_slice(&len_u16.to_le_bytes());
+            out.extend_from_slice(&nlen_u16.to_le_bytes());
+            out.extend_from_slice(chunk);
+            rem = rest;
+        }
+    }
+    // Adler-32 checksum (mod 65521 deferred every 5552 bytes; max s2 before mod fits in u32).
+    const MOD_ADLER: u32 = 65_521;
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for chunk in data.chunks(5_552) {
+        for &b in chunk {
+            s1 += b as u32;
+            s2 += s1;
+        }
+        s1 %= MOD_ADLER;
+        s2 %= MOD_ADLER;
+    }
+    let adler = (s2 << 16) | s1;
+    out.extend_from_slice(&adler.to_be_bytes());
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -380,5 +437,25 @@ mod depth_tests {
         write_chunk(&mut exp_idx, *b"IDAT", &zlib);
         exp_idx.extend_from_slice(&PNG_IEND);
         assert_eq!(got_idx.as_ref(), exp_idx.as_slice());
+    }
+
+    #[test]
+    fn zlib_stored_roundtrips_all_block_boundaries() {
+        for &len in &[0usize, 1, 5_552, 65_534, 65_535, 65_536, 256 * (1 + 256 * 4)] {
+            let src: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
+                .collect();
+            let mut z = Vec::new();
+            write_zlib_stored(&mut z, &src);
+            let mut decoded = vec![0u8; len];
+            let n = cogzilla_codec::inflate_into(
+                &z,
+                &mut decoded,
+                cogzilla_codec::DeflateWrapper::Zlib,
+            )
+            .expect("valid stored-block zlib stream");
+            assert_eq!(n, len);
+            assert_eq!(decoded, src);
+        }
     }
 }
