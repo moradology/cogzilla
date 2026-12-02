@@ -75,7 +75,7 @@ pub mod stac;
 pub mod stats;
 pub mod tile_cache;
 
-pub use aimd::{AimdLimiter, AimdPermit, AimdSnapshot};
+pub use aimd::{AimdLimiter, AimdPermit, AimdSnapshot, WorkloadClass};
 pub use config::{CliOverrides, Config, ConfigSource, ConfigWarning};
 
 pub use cogzilla_tiler::deps::catalog::catalog::{

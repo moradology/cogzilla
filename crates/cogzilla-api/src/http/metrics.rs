@@ -66,7 +66,7 @@ struct GpuSnapshot {
 
 struct MetricsSnapshot {
     core: [MetricEntry; 17],
-    aimd: [MetricEntry; 3],
+    aimd: [MetricEntry; 12],
     disk_cache: Option<DiskCacheSnapshot>,
     gpu: Option<GpuSnapshot>,
     #[cfg(feature = "pgstac")]
@@ -76,6 +76,9 @@ struct MetricsSnapshot {
 impl MetricsSnapshot {
     fn capture(engine: &TileEngine) -> Self {
         let aimd = engine.aimd.snapshot();
+        let aimd_tile = engine.aimd.snapshot_class(crate::aimd::WorkloadClass::Tile);
+        let aimd_meta = engine.aimd.snapshot_class(crate::aimd::WorkloadClass::Metadata);
+        let aimd_heavy = engine.aimd.snapshot_class(crate::aimd::WorkloadClass::Heavy);
         let core = [
             MetricEntry::counter(
                 "tiles_served",
@@ -199,6 +202,60 @@ impl MetricsSnapshot {
                 "cogzilla_aimd_rejected_429_total",
                 "Total HTTP requests shed with 429 Too Many Requests by AIMD.",
                 aimd.rejected_429,
+            ),
+            MetricEntry::gauge(
+                "tile_limit",
+                "cogzilla_aimd_tile_limit",
+                "Current adaptive AIMD concurrency limit for Tile lane.",
+                aimd_tile.limit as u64,
+            ),
+            MetricEntry::gauge(
+                "tile_in_flight",
+                "cogzilla_aimd_tile_in_flight",
+                "Current in-flight Tile lane HTTP requests.",
+                aimd_tile.in_flight as u64,
+            ),
+            MetricEntry::counter(
+                "tile_rejected_429",
+                "cogzilla_aimd_tile_rejected_429_total",
+                "Total Tile lane HTTP requests shed with 429.",
+                aimd_tile.rejected_429,
+            ),
+            MetricEntry::gauge(
+                "metadata_limit",
+                "cogzilla_aimd_metadata_limit",
+                "Current adaptive AIMD concurrency limit for Metadata lane.",
+                aimd_meta.limit as u64,
+            ),
+            MetricEntry::gauge(
+                "metadata_in_flight",
+                "cogzilla_aimd_metadata_in_flight",
+                "Current in-flight Metadata lane HTTP requests.",
+                aimd_meta.in_flight as u64,
+            ),
+            MetricEntry::counter(
+                "metadata_rejected_429",
+                "cogzilla_aimd_metadata_rejected_429_total",
+                "Total Metadata lane HTTP requests shed with 429.",
+                aimd_meta.rejected_429,
+            ),
+            MetricEntry::gauge(
+                "heavy_limit",
+                "cogzilla_aimd_heavy_limit",
+                "Current adaptive AIMD concurrency limit for Heavy lane.",
+                aimd_heavy.limit as u64,
+            ),
+            MetricEntry::gauge(
+                "heavy_in_flight",
+                "cogzilla_aimd_heavy_in_flight",
+                "Current in-flight Heavy lane HTTP requests.",
+                aimd_heavy.in_flight as u64,
+            ),
+            MetricEntry::counter(
+                "heavy_rejected_429",
+                "cogzilla_aimd_heavy_rejected_429_total",
+                "Total Heavy lane HTTP requests shed with 429.",
+                aimd_heavy.rejected_429,
             ),
         ];
 
