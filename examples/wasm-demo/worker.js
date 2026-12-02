@@ -159,8 +159,12 @@ self.onmessage = async (event) => {
       case 'render_tile_rgba':
       case 'render_tile_bitmap': {
         const u8 = msg.kind === 'zarr'
-          ? await mod.render_zarr_tile_rgba_with_handle(msg.url, msg.z, msg.x, msg.y, msg.handle)
-          : await mod.render_tile_rgba_with_handle(msg.url, msg.z, msg.x, msg.y, msg.handle);
+          ? (typeof mod.render_zarr_tile_rgba_with_handle_cancelable === 'function'
+            ? await mod.render_zarr_tile_rgba_with_handle_cancelable(id, msg.url, msg.z, msg.x, msg.y, msg.handle)
+            : await mod.render_zarr_tile_rgba_with_handle(msg.url, msg.z, msg.x, msg.y, msg.handle))
+          : (typeof mod.render_tile_rgba_with_handle_cancelable === 'function'
+            ? await mod.render_tile_rgba_with_handle_cancelable(id, msg.url, msg.z, msg.x, msg.y, msg.handle)
+            : await mod.render_tile_rgba_with_handle(msg.url, msg.z, msg.x, msg.y, msg.handle));
         const dim = Math.round(Math.sqrt(u8.byteLength / 4));
         if (
           op === 'render_tile_bitmap' &&
