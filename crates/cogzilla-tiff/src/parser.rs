@@ -535,6 +535,7 @@ pub fn parse_cog_sparse_batch(chunks: &[(u64, Vec<u8>)]) -> Result<SparseParseRe
     let mut next_ifd = first_ifd;
     let mut missing: Vec<(u64, u64)> = Vec::new();
     let mut is_first_image_ifd = true;
+    let mut parsed_tag_bytes = 0usize;
 
     while next_ifd != 0 {
         if visited_ifds.contains(&next_ifd) {
@@ -552,8 +553,13 @@ pub fn parse_cog_sparse_batch(chunks: &[(u64, Vec<u8>)]) -> Result<SparseParseRe
             }
             Err(e) => return Err(e),
         };
-        let is_mask =
-            collect_missing_ifd_tag_ranges(&reader, &entries, is_first_image_ifd, &mut missing)?;
+        let is_mask = collect_missing_ifd_tag_ranges(
+            &reader,
+            &entries,
+            is_first_image_ifd,
+            &mut parsed_tag_bytes,
+            &mut missing,
+        )?;
         if !is_mask {
             is_first_image_ifd = false;
         }
@@ -585,26 +591,43 @@ fn collect_missing_ifd_tag_ranges(
     r: &Reader<'_>,
     entries: &[TagEntry],
     is_first_image_ifd: bool,
+    parsed_tag_bytes: &mut usize,
     missing: &mut Vec<(u64, u64)>,
 ) -> Result<bool, TiffError> {
     let mut seen_tags: Vec<u16> = Vec::with_capacity(entries.len().min(32));
     let mut is_mask = false;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut has_tile_offsets = false;
+    let mut has_tile_counts = false;
+    let mut has_strip_offsets = false;
+    let mut has_strip_counts = false;
 
-    let probe_typed_array = |entry: &TagEntry,
-                             wire_sz: u64,
-                             out_elem_sz: u64,
-                             missing: &mut Vec<(u64, u64)>|
+    let mut probe_typed_array = |entry: &TagEntry,
+                                 wire_sz: u64,
+                                 out_elem_sz: u64,
+                                 missing: &mut Vec<(u64, u64)>|
      -> Result<(), TiffError> {
+        let out_bytes = entry
+            .count
+            .checked_mul(out_elem_sz)
+            .and_then(|b| usize::try_from(b).ok())
+            .ok_or(TiffError::Corrupt("TIFF metadata tag budget exceeded"))?;
+        let next = parsed_tag_bytes
+            .checked_add(out_bytes)
+            .ok_or(TiffError::Corrupt("TIFF metadata tag budget exceeded"))?;
+        if next > MAX_COG_METADATA_BYTES {
+            return Err(TiffError::Corrupt(
+                "cumulative TIFF tag parsing exceeds 64 MiB limit",
+            ));
+        }
+        *parsed_tag_bytes = next;
         let wire_bytes = entry
             .count
             .checked_mul(wire_sz)
             .filter(|&b| b <= MAX_TAG_ARRAY_BYTES)
             .ok_or(TiffError::Corrupt("TIFF array size overflow"))?;
-        if entry
-            .count
-            .checked_mul(out_elem_sz)
-            .is_none_or(|b| b > MAX_TAG_ARRAY_BYTES)
-        {
+        if (out_bytes as u64) > MAX_TAG_ARRAY_BYTES {
             return Err(TiffError::Corrupt("TIFF array output size overflow"));
         }
         if wire_bytes > 0
@@ -639,6 +662,8 @@ fn collect_missing_ifd_tag_ranges(
                         let sub = to_u32(val)?;
                         is_mask = (sub & 4) != 0;
                     }
+                    TAG_IMAGE_WIDTH => width = to_u32(val)?,
+                    TAG_IMAGE_LENGTH => height = to_u32(val)?,
                     TAG_COMPRESSION => {
                         let code = to_u16(val)?;
                         if !matches!(
@@ -655,7 +680,7 @@ fn collect_missing_ifd_tag_ranges(
                     }
                     TAG_PREDICTOR => {
                         let code = to_u16(val)?;
-                        if !matches!(code, 1 | 2 | 3) {
+                        if !matches!(code, 1..=3) {
                             return Err(TiffError::UnsupportedPredictor(code));
                         }
                     }
@@ -668,11 +693,23 @@ fn collect_missing_ifd_tag_ranges(
                 let wire_sz = u16::wire_size(entry.ty)?;
                 probe_typed_array(entry, wire_sz, 2, missing)?;
             }
-            TAG_TILE_OFFSETS | TAG_STRIP_OFFSETS => {
+            TAG_TILE_OFFSETS => {
+                has_tile_offsets = true;
                 let wire_sz = u64::wire_size(entry.ty)?;
                 probe_typed_array(entry, wire_sz, 8, missing)?;
             }
-            TAG_TILE_BYTE_COUNTS | TAG_STRIP_BYTE_COUNTS => {
+            TAG_STRIP_OFFSETS => {
+                has_strip_offsets = true;
+                let wire_sz = u64::wire_size(entry.ty)?;
+                probe_typed_array(entry, wire_sz, 8, missing)?;
+            }
+            TAG_TILE_BYTE_COUNTS => {
+                has_tile_counts = true;
+                let wire_sz = u32::wire_size(entry.ty)?;
+                probe_typed_array(entry, wire_sz, 4, missing)?;
+            }
+            TAG_STRIP_BYTE_COUNTS => {
+                has_strip_counts = true;
                 let wire_sz = u32::wire_size(entry.ty)?;
                 probe_typed_array(entry, wire_sz, 4, missing)?;
             }
@@ -738,6 +775,14 @@ fn collect_missing_ifd_tag_ranges(
                 }
             }
             _ => {}
+        }
+    }
+    if is_first_image_ifd && !is_mask {
+        let has_data = (has_tile_offsets && has_tile_counts) || (has_strip_offsets && has_strip_counts);
+        if width == 0 || height == 0 || !has_data {
+            return Err(TiffError::Corrupt(
+                "IFD 0 missing required image dimensions or tile/strip tables",
+            ));
         }
     }
     Ok(is_mask)

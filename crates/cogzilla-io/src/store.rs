@@ -1220,7 +1220,7 @@ where
     const WAVE_COALESCE_GAP: u64 = 64 * 1024;
     const WAVE_MAX_SPAN: u64 = 2 * 1024 * 1024;
     const WAVE_CONCURRENCY: usize = 8;
-    const MAX_HEADER_DISCOVERY_SPANS_PER_WAVE: usize = 64;
+    const MAX_HEADER_DISCOVERY_SPANS_PER_WAVE: usize = 128;
     const MAX_HEADER_DISCOVERY_TOTAL_SPANS: usize = 256;
 
     let mut total_fetched = first_chunk.len() as u64;
