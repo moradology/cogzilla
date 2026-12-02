@@ -4927,18 +4927,6 @@ impl CogStore {
         self.fetch_uri_ranges_with(uri, ranges, None, |&r| r).await
     }
 
-    /// Like [`Self::fetch_uri_ranges`], but allows overriding `gap_threshold` (e.g. `Some(0)` for
-    /// strictly adjacent range merging without bridging unrequested gap bytes).
-    pub async fn fetch_uri_ranges_with_gap(
-        &self,
-        uri: &str,
-        ranges: &[(u64, u64)],
-        gap_threshold_override: Option<u64>,
-    ) -> Result<Vec<bytes::Bytes>, IoError> {
-        self.fetch_uri_ranges_with(uri, ranges, gap_threshold_override, |&r| r)
-            .await
-    }
-
     /// Fetch multiple typed [`crate::ByteRange`]s from `uri` in caller order, coalescing
     /// nearby ranges into fewer upstream `Range` GETs.
     ///

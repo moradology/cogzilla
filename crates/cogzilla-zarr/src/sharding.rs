@@ -772,7 +772,7 @@ pub(crate) async fn fetch_sharded_raw_batch(
                 }
                 Ok(delivered)
             })
-            .buffer_unordered(concurrency)
+            .buffer_unordered((concurrency / 4).max(1))
             .collect()
             .await;
 

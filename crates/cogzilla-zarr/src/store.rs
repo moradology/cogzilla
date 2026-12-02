@@ -234,7 +234,7 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         Box::pin(async move {
             use futures_util::stream::{self, StreamExt};
 
-            const DEFAULT_RANGE_CONCURRENCY: usize = 16;
+            const DEFAULT_RANGE_CONCURRENCY: usize = 4;
             let mut spans = Vec::with_capacity(ranges.len());
             for &(offset, len) in ranges {
                 let end = offset.checked_add(len).ok_or_else(|| ZarrError::Io {

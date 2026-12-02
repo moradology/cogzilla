@@ -102,16 +102,6 @@ pub trait ZarrByteStore: ByteStore {
         }
     }
 
-    /// Like [`Self::zarr_fetch_ranges`], but merges only strictly adjacent ranges (`gap = 0`)
-    /// so concurrent sharded tile requests never re-fetch unrequested gap bytes.
-    fn zarr_fetch_ranges_adjacent(
-        &self,
-        uri: &str,
-        ranges: &[(u64, u64)],
-    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
-        self.zarr_fetch_ranges(uri, ranges)
-    }
-
     /// Fetch the last `suffix_bytes` of `uri` together with `total_size` in 1 RTT if supported.
     fn zarr_fetch_suffix_with_size(
         &self,
@@ -211,17 +201,6 @@ impl ZarrByteStore for cogzilla_io::CogStore {
         async move { io.fetch_uri_ranges(&uri_owned, &reqs).await }
     }
 
-    fn zarr_fetch_ranges_adjacent(
-        &self,
-        uri: &str,
-        ranges: &[(u64, u64)],
-    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
-        let io = self.clone();
-        let uri_owned = uri.to_string();
-        let reqs = ranges.to_vec();
-        async move { io.fetch_uri_ranges_with_gap(&uri_owned, &reqs, Some(0)).await }
-    }
-
     fn zarr_fetch_suffix_with_size(
         &self,
         uri: &str,
@@ -287,14 +266,6 @@ impl<T: ZarrByteStore> ZarrByteStore for Arc<T> {
         ranges: &[(u64, u64)],
     ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
         (**self).zarr_fetch_ranges(uri, ranges)
-    }
-
-    fn zarr_fetch_ranges_adjacent(
-        &self,
-        uri: &str,
-        ranges: &[(u64, u64)],
-    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
-        (**self).zarr_fetch_ranges_adjacent(uri, ranges)
     }
 
     fn zarr_fetch_suffix_with_size(
