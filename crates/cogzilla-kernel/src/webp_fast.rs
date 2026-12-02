@@ -189,6 +189,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(any(
+        all(feature = "c-codecs", not(target_arch = "wasm32")),
+        feature = "webp-encode"
+    ))]
     fn fast_webp_encodes_valid_lossy_and_lossless_rgb_and_rgba() {
         let rgb: Vec<u8> = (0..(64 * 64 * 3)).map(|i| (i * 7 % 256) as u8).collect();
         let rgba: Vec<u8> = (0..(64 * 64 * 4)).map(|i| (i * 11 % 256) as u8).collect();
@@ -205,5 +209,19 @@ mod tests {
             let decoded = cogzilla_codec::decode_webp_image(&bytes).expect("valid webp image");
             assert_eq!((decoded.width, decoded.height), (expected_w, expected_h));
         }
+    }
+
+    #[test]
+    #[cfg(not(any(
+        all(feature = "c-codecs", not(target_arch = "wasm32")),
+        feature = "webp-encode"
+    )))]
+    fn webp_encode_returns_empty_when_encoder_disabled() {
+        let rgb = vec![42u8; 16 * 16 * 3];
+        let rgba = vec![42u8; 16 * 16 * 4];
+        assert!(encode_webp_rgb(16, 16, &rgb, Some(82.0)).is_empty());
+        assert!(encode_webp_rgb(16, 16, &rgb, None).is_empty());
+        assert!(encode_webp_rgba(16, 16, &rgba, Some(82.0)).is_empty());
+        assert!(encode_webp_rgba(16, 16, &rgba, None).is_empty());
     }
 }

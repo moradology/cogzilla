@@ -388,6 +388,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(any(
+        all(feature = "mozjpeg", not(target_arch = "wasm32")),
+        feature = "jpeg-encode"
+    ))]
     fn mozjpeg_encodes_valid_rgb_gray_rgba_and_empty_black() {
         let mut rgb = vec![0u8; 64 * 64 * 3];
         for (i, px) in rgb.chunks_exact_mut(3).enumerate() {
@@ -458,12 +462,24 @@ mod tests {
                 got: 10
             })
         ));
+        #[cfg(any(
+            all(feature = "mozjpeg", not(target_arch = "wasm32")),
+            feature = "jpeg-encode"
+        ))]
         assert!(matches!(
             try_encode_jpeg_gray(16, 16, &[0u8; 10], 85),
             Err(CodecError::SizeMismatch {
                 expected: 256,
                 got: 10
             })
+        ));
+        #[cfg(not(any(
+            all(feature = "mozjpeg", not(target_arch = "wasm32")),
+            feature = "jpeg-encode"
+        )))]
+        assert!(matches!(
+            try_encode_jpeg_gray(16, 16, &[0u8; 10], 85),
+            Err(CodecError::Jpeg(ref msg)) if msg.contains("disabled")
         ));
         assert!(matches!(
             try_encode_jpeg_rgba_as(16, 16, &[0u8; 10], 85, false),
@@ -473,15 +489,37 @@ mod tests {
             })
         ));
 
-        // Valid buffers succeed with SOI..EOI JPEG bytes
+        // Valid buffers succeed with SOI..EOI JPEG bytes when an encoder feature is enabled,
+        // or return a disabled-encoder CodecError::Jpeg when neither feature is enabled.
         let rgb = vec![42u8; 16 * 16 * 3];
-        let jpg_rgb = try_encode_jpeg_rgb(16, 16, &rgb, 85).expect("valid RGB JPEG");
-        assert!(jpg_rgb.starts_with(&[0xFF, 0xD8, 0xFF]));
-        assert!(jpg_rgb.ends_with(&[0xFF, 0xD9]));
-
         let rgba = vec![200u8; 16 * 16 * 4];
-        let jpg_rgba = try_encode_jpeg_rgba_as(16, 16, &rgba, 85, false).expect("valid RGBA JPEG");
-        assert!(jpg_rgba.starts_with(&[0xFF, 0xD8, 0xFF]));
-        assert!(jpg_rgba.ends_with(&[0xFF, 0xD9]));
+        #[cfg(any(
+            all(feature = "mozjpeg", not(target_arch = "wasm32")),
+            feature = "jpeg-encode"
+        ))]
+        {
+            let jpg_rgb = try_encode_jpeg_rgb(16, 16, &rgb, 85).expect("valid RGB JPEG");
+            assert!(jpg_rgb.starts_with(&[0xFF, 0xD8, 0xFF]));
+            assert!(jpg_rgb.ends_with(&[0xFF, 0xD9]));
+
+            let jpg_rgba =
+                try_encode_jpeg_rgba_as(16, 16, &rgba, 85, false).expect("valid RGBA JPEG");
+            assert!(jpg_rgba.starts_with(&[0xFF, 0xD8, 0xFF]));
+            assert!(jpg_rgba.ends_with(&[0xFF, 0xD9]));
+        }
+        #[cfg(not(any(
+            all(feature = "mozjpeg", not(target_arch = "wasm32")),
+            feature = "jpeg-encode"
+        )))]
+        {
+            assert!(matches!(
+                try_encode_jpeg_rgb(16, 16, &rgb, 85),
+                Err(CodecError::Jpeg(ref msg)) if msg.contains("disabled")
+            ));
+            assert!(matches!(
+                try_encode_jpeg_rgba_as(16, 16, &rgba, 85, false),
+                Err(CodecError::Jpeg(ref msg)) if msg.contains("disabled")
+            ));
+        }
     }
 }

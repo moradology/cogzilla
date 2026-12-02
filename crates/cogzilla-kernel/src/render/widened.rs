@@ -2006,7 +2006,7 @@ mod widened_kernel_tests {
                 src_max_row: 95,
                 all_in_bounds: true,
             };
-            for fmt in [OutputFormat::Jpeg { quality: 85 }, OutputFormat::Png] {
+            let assert_non_empty = |format| {
                 let bytes = render_rgb_bands(
                     &plan,
                     &srcs,
@@ -2014,11 +2014,17 @@ mod widened_kernel_tests {
                         rescale_min: [0.0; 3],
                         rescale_max: [255.0; 3],
                         resample: mode,
-                        format: fmt,
+                        format,
                     },
                 );
                 assert!(!bytes.is_empty());
-            }
+            };
+            #[cfg(any(
+                all(feature = "mozjpeg", not(target_arch = "wasm32")),
+                feature = "jpeg-encode"
+            ))]
+            assert_non_empty(OutputFormat::Jpeg { quality: 85 });
+            assert_non_empty(OutputFormat::Png);
         }
     }
 }

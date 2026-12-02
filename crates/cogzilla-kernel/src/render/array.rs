@@ -370,32 +370,44 @@ mod tests {
         assert_eq!(cmap_rgba[7], 255, "valid pixel must be opaque");
 
         // JPEG
-        let jpeg = render_f32_array(
-            &data,
-            w,
-            h,
-            &SingleBandStyle::default()
-                .rescale(0.0, 510.0)
-                .format(OutputFormat::Jpeg { quality: 85 }),
-        )
-        .unwrap();
-        assert!(jpeg.len() > 4);
-        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
-        assert_eq!(&jpeg[jpeg.len() - 2..], &[0xFF, 0xD9]);
+        #[cfg(any(
+            all(feature = "mozjpeg", not(target_arch = "wasm32")),
+            feature = "jpeg-encode"
+        ))]
+        {
+            let jpeg = render_f32_array(
+                &data,
+                w,
+                h,
+                &SingleBandStyle::default()
+                    .rescale(0.0, 510.0)
+                    .format(OutputFormat::Jpeg { quality: 85 }),
+            )
+            .unwrap();
+            assert!(jpeg.len() > 4);
+            assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+            assert_eq!(&jpeg[jpeg.len() - 2..], &[0xFF, 0xD9]);
+        }
 
         // WebP
-        let webp = render_f32_array(
-            &data,
-            w,
-            h,
-            &SingleBandStyle::default()
-                .rescale(0.0, 510.0)
-                .format(OutputFormat::Webp { quality: Some(80.0) }),
-        )
-        .unwrap();
-        assert!(webp.len() > 12);
-        assert_eq!(&webp[..4], b"RIFF");
-        assert_eq!(&webp[8..12], b"WEBP");
+        #[cfg(any(
+            all(feature = "c-codecs", not(target_arch = "wasm32")),
+            feature = "webp-encode"
+        ))]
+        {
+            let webp = render_f32_array(
+                &data,
+                w,
+                h,
+                &SingleBandStyle::default()
+                    .rescale(0.0, 510.0)
+                    .format(OutputFormat::Webp { quality: Some(80.0) }),
+            )
+            .unwrap();
+            assert!(webp.len() > 12);
+            assert_eq!(&webp[..4], b"RIFF");
+            assert_eq!(&webp[8..12], b"WEBP");
+        }
 
         // RawF32
         let raw = render_f32_array(
