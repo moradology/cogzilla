@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SharedFetchPool, parseExplicitRange, parseContentRange } from './shared-fetch-pool.js';
+import {
+  MAX_RANGE_FALLBACK_200_BYTES,
+  SharedFetchPool,
+  parseExplicitRange,
+  parseContentRange,
+} from './shared-fetch-pool.js';
 
 test('parseExplicitRange and parseContentRange parse valid headers and reject suffix ranges', () => {
   assert.deepEqual(parseExplicitRange('bytes=0-1023'), { start: 0, end: 1023 });
@@ -147,4 +152,125 @@ test('byte-bounded LRU eviction enforces maxCacheBytes', async () => {
   assert.equal(pool.stats().usedBytes, 100);
   assert.equal(pool.stats().evictions, 1);
   assert.equal(originCalls, 3);
+});
+
+test('200 OK range fallback with Content-Length > 4 MiB cancels stream and is not cached', async () => {
+  let originCalls = 0;
+  let canceled = false;
+  let pulls = 0;
+  const bigLen = MAX_RANGE_FALLBACK_200_BYTES + 1024;
+
+  const baseFetch = async () => {
+    originCalls += 1;
+    const stream = new ReadableStream(
+      {
+        pull(controller) {
+          pulls += 1;
+          controller.enqueue(new Uint8Array(64 * 1024));
+        },
+        cancel() {
+          canceled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    return new Response(stream, {
+      status: 200,
+      headers: { 'Content-Length': String(bigLen) },
+    });
+  };
+
+  const pool = new SharedFetchPool({ baseFetch, maxCacheBytes: 1024 * 1024 });
+  const resp1 = await pool.fetch('https://cdn.example/big-200.tif', {
+    headers: { Range: 'bytes=0-1023' },
+  });
+  assert.equal(resp1.status, 200);
+  assert.equal((await resp1.arrayBuffer()).byteLength, 0);
+  assert.equal(resp1.headers.get('content-length'), String(bigLen));
+  assert.equal(canceled, true, 'oversized 200 stream must be canceled via Content-Length');
+  assert.equal(pulls, 0, 'stream must not be pulled when Content-Length exceeds cap');
+  assert.equal(pool.stats().usedBytes, 0, 'capped 200 response must not be cached');
+
+  // A second request must hit origin again because the capped record was not cached.
+  await pool.fetch('https://cdn.example/big-200.tif', {
+    headers: { Range: 'bytes=0-1023' },
+  });
+  assert.equal(originCalls, 2);
+});
+
+test('chunked 200 OK range fallback exceeding 4 MiB cancels mid-stream and is not cached', async () => {
+  let originCalls = 0;
+  let canceled = false;
+  let chunksProduced = 0;
+  const chunkSize = 512 * 1024; // 512 KiB chunks; 9 chunks = 4.5 MiB > 4 MiB
+
+  const baseFetch = async () => {
+    originCalls += 1;
+    let produced = 0;
+    const stream = new ReadableStream({
+      pull(controller) {
+        produced += 1;
+        chunksProduced += 1;
+        if (produced > 32) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(chunkSize));
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    // No Content-Length header (chunked transfer)
+    return new Response(stream, { status: 200 });
+  };
+
+  const pool = new SharedFetchPool({ baseFetch, maxCacheBytes: 8 * 1024 * 1024 });
+  const resp = await pool.fetch('https://cdn.example/chunked-200.tif', {
+    headers: { Range: 'bytes=0-1023' },
+  });
+  assert.equal(resp.status, 200);
+  assert.equal((await resp.arrayBuffer()).byteLength, 0);
+  assert.equal(canceled, true, 'chunked 200 stream exceeding cap must be canceled');
+  assert.ok(
+    chunksProduced <= 12,
+    `expected stream to stop shortly after 4 MiB cap, produced ${chunksProduced} chunks`,
+  );
+  assert.equal(pool.stats().usedBytes, 0, 'capped chunked 200 response must not be cached');
+
+  await pool.fetch('https://cdn.example/chunked-200.tif', {
+    headers: { Range: 'bytes=0-1023' },
+  });
+  assert.equal(originCalls, 2);
+});
+
+test('small 200 OK range fallback within 4 MiB cap is returned intact and cached', async () => {
+  let originCalls = 0;
+  const payload = new Uint8Array([10, 20, 30, 40, 50, 60]);
+
+  const baseFetch = async () => {
+    originCalls += 1;
+    return new Response(payload, {
+      status: 200,
+      headers: { 'Content-Length': String(payload.byteLength), ETag: '"small-v1"' },
+    });
+  };
+
+  const pool = new SharedFetchPool({ baseFetch, maxCacheBytes: 1024 * 1024 });
+  const resp1 = await pool.fetch('https://cdn.example/small-200.tif', {
+    headers: { Range: 'bytes=0-5' },
+  });
+  assert.equal(resp1.status, 200);
+  assert.deepEqual(Array.from(new Uint8Array(await resp1.arrayBuffer())), Array.from(payload));
+  assert.equal(originCalls, 1);
+  assert.equal(pool.stats().usedBytes, payload.byteLength);
+
+  // Second request hits cache with 0 additional origin calls
+  const resp2 = await pool.fetch('https://cdn.example/small-200.tif', {
+    headers: { Range: 'bytes=0-5' },
+  });
+  assert.equal(resp2.status, 200);
+  assert.deepEqual(Array.from(new Uint8Array(await resp2.arrayBuffer())), Array.from(payload));
+  assert.equal(originCalls, 1);
+  assert.equal(pool.stats().cacheHitsExact, 1);
 });
