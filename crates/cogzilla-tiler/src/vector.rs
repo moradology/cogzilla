@@ -22,7 +22,9 @@ use crate::block_store::CogBlockStore;
 use crate::cog::{BandRequest, TilerContext};
 use crate::error::TilerError;
 
-use super::bbox::{render_crs_bbox_with_ortho, render_exact_f64_array_with_ortho};
+use super::bbox::{
+    ExactF64RenderRequest, render_crs_bbox_with_ortho, render_exact_f64_array_with_ortho,
+};
 
 pub const MAX_CONTOUR_LEVELS: usize = 256;
 pub const DEFAULT_CONTOUR_INCREMENT: f64 = 35.0;
@@ -723,21 +725,23 @@ pub async fn sample_cog_scalar_grid_with_ortho<S: CogBlockStore>(
         let raw = render_exact_f64_array_with_ortho(
             engine,
             &cogs[0],
-            render_bbox,
-            grid_crs,
-            false,
-            width,
-            height,
-            None,
-            &[*band_1based],
-            resample,
-            nodata_override,
-            unscale,
-            SampleType::Float64,
-            false,
-            true,
-            true,
-            ortho,
+            &ExactF64RenderRequest {
+                bbox: render_bbox,
+                dst_crs: grid_crs,
+                native_preview: false,
+                width,
+                height,
+                poly_mask: None,
+                bands_1based: &[*band_1based],
+                resample,
+                nodata_override,
+                unscale,
+                out_kind: SampleType::Float64,
+                return_mask: false,
+                as_raw_f64: true,
+                allow_empty: true,
+                ortho,
+            },
         )
         .await?;
         let mut out = Vec::with_capacity(expected_len);

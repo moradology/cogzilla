@@ -92,11 +92,28 @@ async fn render_and_finalize(
         render_stac_with_plan(engine, src.item, src.names, src.assets, src.slot_bands.map(<[u16]>::to_vec), &geobox, &plan).await?
     } else {
         render_stac_raster_bbox_opt_with_ortho(
-            &engine.tiler, src.assets, src.slot_bands, target.render_bbox, target.dst_crs, target.native_preview,
-            target.out_w, target.out_h, target.mask, &style.style, target.resample, style.fmt,
-            pq.nodata, style.custom_lut.as_ref(), style.cf.as_ref(),
-            pq.return_mask, pq.unscale, target.ortho,
-        ).await?
+            &engine.tiler,
+            src.assets,
+            src.slot_bands,
+            &cogzilla_tiler::bbox::BboxRenderRequest {
+                bbox: target.render_bbox,
+                dst_crs: target.dst_crs,
+                native_preview: target.native_preview,
+                width: target.out_w,
+                height: target.out_h,
+                poly_mask: target.mask,
+                style: &style.style,
+                resample: target.resample,
+                format: style.fmt,
+                nodata_override: pq.nodata,
+                custom_lut: style.custom_lut.as_ref(),
+                color_formula: style.cf.as_ref(),
+                return_mask: pq.return_mask,
+                unscale: pq.unscale,
+                ortho: target.ortho,
+            },
+        )
+        .await?
     };
     Ok(style.finalize_output(
         pq,
