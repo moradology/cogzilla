@@ -567,6 +567,18 @@ impl ByteRange {
     pub const fn to_offset_len(self) -> (u64, u64) {
         (self.start, self.len())
     }
+
+    /// Borrow the half-open subslice `bytes[start..end]`, returning `None` if `end < start`,
+    /// if either offset cannot be converted to `usize`, or if `end > bytes.len()`.
+    #[inline]
+    pub fn slice(self, bytes: &[u8]) -> Option<&[u8]> {
+        if self.end < self.start {
+            return None;
+        }
+        let start = usize::try_from(self.start).ok()?;
+        let end = usize::try_from(self.end).ok()?;
+        bytes.get(start..end)
+    }
 }
 
 impl fmt::Display for ByteRange {
@@ -861,11 +873,30 @@ mod tests {
         assert_eq!(ByteRange::from_offset_len(1, u64::MAX), None);
         assert_eq!(ByteRange::from_offset_len(u64::MAX / 2 + 1, u64::MAX / 2 + 1), None);
 
-        // Direct struct construction with inverted bounds saturates len to 0
+        // Direct struct construction with inverted bounds saturates len to 0 and fails slice
         let inverted = ByteRange { start: 50, end: 10 };
         assert_eq!(inverted.len(), 0);
         assert!(inverted.is_empty());
         assert_eq!(inverted.to_offset_len(), (50, 0));
+        assert_eq!(inverted.slice(&[0u8; 64]), None);
+
+        // Checked in-memory slicing
+        assert_eq!(
+            ByteRange::from_start_end(1, 3).unwrap().slice(b"abcd"),
+            Some(&b"bc"[..])
+        );
+        assert_eq!(
+            ByteRange::from_start_end(0, 4).unwrap().slice(b"abcd"),
+            Some(&b"abcd"[..])
+        );
+        assert_eq!(
+            ByteRange::from_start_end(4, 4).unwrap().slice(b"abcd"),
+            Some(&b""[..])
+        );
+        assert_eq!(ByteRange::from_start_end(1, 5).unwrap().slice(b"abcd"), None);
+        assert_eq!(ByteRange::from_start_end(5, 5).unwrap().slice(b"abcd"), None);
+        assert_eq!(full.slice(b"abcd"), None);
+        assert_eq!(at_max.slice(b"abcd"), None);
 
         // Hash / Eq
         let mut set = std::collections::HashSet::new();

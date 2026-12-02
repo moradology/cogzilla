@@ -323,6 +323,79 @@ impl BlockStats {
     };
 }
 
+/// Native typed pixel sample value returned by [`BandData::sample`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SampleValue {
+    /// Unsigned 8-bit integer sample (`BandData::U8`, `BandData::RgbU8Channel`).
+    U8(u8),
+    /// Signed 8-bit integer sample.
+    I8(i8),
+    /// Unsigned 16-bit integer sample (`BandData::U16`).
+    U16(u16),
+    /// Signed 16-bit integer sample.
+    I16(i16),
+    /// Unsigned 32-bit integer sample.
+    U32(u32),
+    /// Signed 32-bit integer sample.
+    I32(i32),
+    /// Unsigned 64-bit integer sample (`BandData::U64`).
+    U64(u64),
+    /// Signed 64-bit integer sample (`BandData::I64`).
+    I64(i64),
+    /// IEEE-754 32-bit float sample (`BandData::F32`).
+    F32(f32),
+    /// IEEE-754 64-bit float sample (`BandData::F64`).
+    F64(f64),
+    /// Paired `(re, im)` IEEE-754 32-bit float complex sample (`BandData::ComplexF32`).
+    ComplexF32(f32, f32),
+    /// Paired `(re, im)` IEEE-754 64-bit float complex sample (`BandData::ComplexF64`).
+    ComplexF64(f64, f64),
+}
+
+/// A single raster sample with its native typed [`SampleValue`] and separate validity flag.
+///
+/// Keeping `value` and `valid` separate preserves the exact underlying value (including nodata
+/// sentinels such as `u16::MAX` or `NaN`) while distinguishing valid zero samples from invalid
+/// nodata or masked pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sample {
+    /// Exact native sample value stored at the requested pixel index.
+    pub value: SampleValue,
+    /// `true` when the sample is valid data; `false` when it matches nodata, is masked, or is `NaN`.
+    pub valid: bool,
+}
+
+/// Borrowed band-local validity view returned by [`BandData::validity`].
+///
+/// Agrees with [`BandData::sample`] at every index: returns `None` for out-of-bounds
+/// indices, `Some(true)` for valid samples (including valid zero), and `Some(false)` for
+/// nodata, masked, or non-finite samples.
+#[derive(Debug, Clone, Copy)]
+pub struct BandValidity<'a> {
+    band: &'a BandData,
+}
+
+impl<'a> BandValidity<'a> {
+    /// Number of pixels in the underlying band.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.band.len()
+    }
+
+    /// Returns `true` when the underlying band has zero pixels.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.band.is_empty()
+    }
+
+    /// Returns `Some(true)` if pixel `index` is valid, `Some(false)` if it is nodata or masked,
+    /// or `None` if `index` is out of bounds.
+    #[inline]
+    pub fn is_valid(&self, index: usize) -> Option<bool> {
+        self.band.sample(index).map(|s| s.valid)
+    }
+}
+
 /// Compact planar tile storage: keeps `uint8` (Sentinel-2 TCI, visual RGB) at 1 byte/px
 /// and `uint16` (Landsat C2, Sentinel-2 L2A) at 2 bytes/px, while storing `f32` and other
 /// numeric types in 64-byte-aligned `AlignedF32Slab`.
@@ -432,6 +505,42 @@ impl BandData {
         }
     }
 
+    /// Borrow the underlying `u16` slice if this band is stored as contiguous `U16`.
+    #[inline(always)]
+    pub fn as_u16_slice(&self) -> Option<&[u16]> {
+        match self {
+            Self::U16 { data, .. } => Some(data),
+            _ => None,
+        }
+    }
+
+    /// Borrow the underlying `u8` slice if this band is stored as contiguous `U8`.
+    #[inline(always)]
+    pub fn as_u8_slice(&self) -> Option<&[u8]> {
+        match self {
+            Self::U8 { data, .. } => Some(data),
+            _ => None,
+        }
+    }
+
+    /// Borrow the underlying `i64` slice if this band is stored as contiguous `I64`.
+    #[inline(always)]
+    pub fn as_i64_slice(&self) -> Option<&[i64]> {
+        match self {
+            Self::I64 { data, .. } => Some(data),
+            _ => None,
+        }
+    }
+
+    /// Borrow the underlying `u64` slice if this band is stored as contiguous `U64`.
+    #[inline(always)]
+    pub fn as_u64_slice(&self) -> Option<&[u64]> {
+        match self {
+            Self::U64 { data, .. } => Some(data),
+            _ => None,
+        }
+    }
+
     /// Borrow the underlying `f32` slice if this band is stored as `F32`.
     #[inline(always)]
     pub fn as_f32_slice(&self) -> Option<&[f32]> {
@@ -448,6 +557,108 @@ impl BandData {
             Self::F64(s) => Some(s),
             _ => None,
         }
+    }
+
+    /// Checked typed read of pixel `index`, returning its native [`SampleValue`] and separate
+    /// validity flag, or `None` if `index` is out of bounds.
+    #[inline]
+    pub fn sample(&self, index: usize) -> Option<Sample> {
+        match self {
+            Self::F32(s) => {
+                let v = *s.as_slice().get(index)?;
+                Some(Sample {
+                    value: SampleValue::F32(v),
+                    valid: !v.is_nan(),
+                })
+            }
+            Self::F64(s) => {
+                let v = *s.get(index)?;
+                Some(Sample {
+                    value: SampleValue::F64(v),
+                    valid: !v.is_nan(),
+                })
+            }
+            Self::U16 { data, nodata } => {
+                let v = *data.get(index)?;
+                Some(Sample {
+                    value: SampleValue::U16(v),
+                    valid: *nodata != Some(v),
+                })
+            }
+            Self::U8 { data, nodata } => {
+                let v = *data.get(index)?;
+                Some(Sample {
+                    value: SampleValue::U8(v),
+                    valid: *nodata != Some(v),
+                })
+            }
+            Self::I64 {
+                data,
+                nodata,
+                valid,
+            } => {
+                let v = *data.get(index)?;
+                let masked = valid
+                    .as_ref()
+                    .is_some_and(|m| m.get(index).copied().unwrap_or(0) == 0);
+                Some(Sample {
+                    value: SampleValue::I64(v),
+                    valid: !masked && *nodata != Some(v),
+                })
+            }
+            Self::U64 {
+                data,
+                nodata,
+                valid,
+            } => {
+                let v = *data.get(index)?;
+                let masked = valid
+                    .as_ref()
+                    .is_some_and(|m| m.get(index).copied().unwrap_or(0) == 0);
+                Some(Sample {
+                    value: SampleValue::U64(v),
+                    valid: !masked && *nodata != Some(v),
+                })
+            }
+            Self::RgbU8Channel {
+                rgb,
+                channel,
+                nodata,
+            } => {
+                if *channel >= 3 || index >= rgb.len() / 3 {
+                    return None;
+                }
+                let offset = index.checked_mul(3)?.checked_add(usize::from(*channel))?;
+                let v = *rgb.get(offset)?;
+                Some(Sample {
+                    value: SampleValue::U8(v),
+                    valid: *nodata != Some(v),
+                })
+            }
+            Self::ComplexF32 { re, im } => {
+                let r = *re.as_slice().get(index)?;
+                let i = *im.as_slice().get(index)?;
+                Some(Sample {
+                    value: SampleValue::ComplexF32(r, i),
+                    valid: r.is_finite() && i.is_finite(),
+                })
+            }
+            Self::ComplexF64 { re, im } => {
+                let r = *re.get(index)?;
+                let i = *im.get(index)?;
+                Some(Sample {
+                    value: SampleValue::ComplexF64(r, i),
+                    valid: r.is_finite() && i.is_finite(),
+                })
+            }
+        }
+    }
+
+    /// Borrow a band-local [`BandValidity`] view whose [`BandValidity::is_valid`] method agrees
+    /// with [`BandData::sample`] at every index.
+    #[inline(always)]
+    pub fn validity(&self) -> BandValidity<'_> {
+        BandValidity { band: self }
     }
 
     /// Borrow paired `(re, im)` `f32` slices if this band is stored as `ComplexF32`.
@@ -915,5 +1126,252 @@ mod tests {
         assert_eq!(slab.len(), len);
         assert_eq!((slab.as_slice().as_ptr() as usize) % 4096, 0);
         assert!(slab.as_slice().iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn sample_and_validity_cover_all_band_data_variants() {
+        // U8 with nodata = 255 and valid 0
+        let u8_band = BandData::U8 {
+            data: Box::new([0, 42, u8::MAX]),
+            nodata: Some(u8::MAX),
+        };
+        assert_eq!(u8_band.as_u8_slice(), Some(&[0, 42, u8::MAX][..]));
+        assert_eq!(u8_band.as_u16_slice(), None);
+        assert_eq!(
+            u8_band.sample(0),
+            Some(Sample {
+                value: SampleValue::U8(0),
+                valid: true
+            })
+        );
+        assert_eq!(
+            u8_band.sample(1),
+            Some(Sample {
+                value: SampleValue::U8(42),
+                valid: true
+            })
+        );
+        assert_eq!(
+            u8_band.sample(2),
+            Some(Sample {
+                value: SampleValue::U8(u8::MAX),
+                valid: false
+            })
+        );
+        assert_eq!(u8_band.sample(3), None);
+        assert_eq!(u8_band.validity().len(), 3);
+        assert!(!u8_band.validity().is_empty());
+        assert_eq!(u8_band.validity().is_valid(0), Some(true));
+        assert_eq!(u8_band.validity().is_valid(1), Some(true));
+        assert_eq!(u8_band.validity().is_valid(2), Some(false));
+        assert_eq!(u8_band.validity().is_valid(3), None);
+
+        // U16 with nodata = u16::MAX and valid 0
+        let u16_band = BandData::U16 {
+            data: Box::new([0, u16::MAX]),
+            nodata: Some(u16::MAX),
+        };
+        assert_eq!(u16_band.as_u16_slice(), Some(&[0, u16::MAX][..]));
+        assert_eq!(u16_band.as_u8_slice(), None);
+        assert_eq!(
+            u16_band.sample(0),
+            Some(Sample {
+                value: SampleValue::U16(0),
+                valid: true
+            })
+        );
+        assert_eq!(
+            u16_band.sample(1),
+            Some(Sample {
+                value: SampleValue::U16(u16::MAX),
+                valid: false
+            })
+        );
+        assert_eq!(u16_band.sample(2), None);
+        assert_eq!(u16_band.validity().is_valid(0), Some(true));
+        assert_eq!(u16_band.validity().is_valid(1), Some(false));
+        assert_eq!(u16_band.validity().is_valid(2), None);
+
+        // I64 with both nodata sentinel and per-pixel validity mask
+        let i64_band = BandData::I64 {
+            data: Box::new([0, i64::MIN, 9_007_199_254_740_993]),
+            nodata: Some(i64::MIN),
+            valid: Some(Box::new([1, 1, 0])),
+        };
+        assert_eq!(
+            i64_band.as_i64_slice(),
+            Some(&[0, i64::MIN, 9_007_199_254_740_993][..])
+        );
+        assert_eq!(
+            i64_band.sample(0),
+            Some(Sample {
+                value: SampleValue::I64(0),
+                valid: true
+            })
+        );
+        assert_eq!(
+            i64_band.sample(1),
+            Some(Sample {
+                value: SampleValue::I64(i64::MIN),
+                valid: false
+            })
+        );
+        assert_eq!(
+            i64_band.sample(2),
+            Some(Sample {
+                value: SampleValue::I64(9_007_199_254_740_993),
+                valid: false
+            })
+        );
+        assert_eq!(i64_band.sample(3), None);
+        assert_eq!(i64_band.validity().is_valid(0), Some(true));
+        assert_eq!(i64_band.validity().is_valid(1), Some(false));
+        assert_eq!(i64_band.validity().is_valid(2), Some(false));
+        assert_eq!(i64_band.validity().is_valid(3), None);
+
+        // U64 with both nodata sentinel and per-pixel validity mask
+        let u64_band = BandData::U64 {
+            data: Box::new([0, u64::MAX, 18_000_000_000_000_000_001]),
+            nodata: Some(u64::MAX),
+            valid: Some(Box::new([1, 1, 0])),
+        };
+        assert_eq!(
+            u64_band.as_u64_slice(),
+            Some(&[0, u64::MAX, 18_000_000_000_000_000_001][..])
+        );
+        assert_eq!(
+            u64_band.sample(0),
+            Some(Sample {
+                value: SampleValue::U64(0),
+                valid: true
+            })
+        );
+        assert_eq!(
+            u64_band.sample(1),
+            Some(Sample {
+                value: SampleValue::U64(u64::MAX),
+                valid: false
+            })
+        );
+        assert_eq!(
+            u64_band.sample(2),
+            Some(Sample {
+                value: SampleValue::U64(18_000_000_000_000_000_001),
+                valid: false
+            })
+        );
+        assert_eq!(u64_band.sample(3), None);
+        assert_eq!(u64_band.validity().is_valid(0), Some(true));
+        assert_eq!(u64_band.validity().is_valid(1), Some(false));
+        assert_eq!(u64_band.validity().is_valid(2), Some(false));
+        assert_eq!(u64_band.validity().is_valid(3), None);
+
+        // F32 with valid 0.0 and NaN nodata
+        let mut f32_slab = AlignedF32Slab::new_uninit(2);
+        f32_slab.as_mut_slice().copy_from_slice(&[0.0, f32::NAN]);
+        let f32_band = BandData::F32(f32_slab);
+        assert_eq!(
+            f32_band.sample(0),
+            Some(Sample {
+                value: SampleValue::F32(0.0),
+                valid: true
+            })
+        );
+        let f32_nan = f32_band.sample(1).unwrap();
+        assert!(!f32_nan.valid);
+        assert!(matches!(f32_nan.value, SampleValue::F32(v) if v.is_nan()));
+        assert_eq!(f32_band.sample(2), None);
+        assert_eq!(f32_band.validity().is_valid(0), Some(true));
+        assert_eq!(f32_band.validity().is_valid(1), Some(false));
+        assert_eq!(f32_band.validity().is_valid(2), None);
+
+        // F64 with valid 0.0 and NaN nodata
+        let f64_band = BandData::F64(Box::new([0.0, f64::NAN]));
+        assert_eq!(
+            f64_band.sample(0),
+            Some(Sample {
+                value: SampleValue::F64(0.0),
+                valid: true
+            })
+        );
+        let f64_nan = f64_band.sample(1).unwrap();
+        assert!(!f64_nan.valid);
+        assert!(matches!(f64_nan.value, SampleValue::F64(v) if v.is_nan()));
+        assert_eq!(f64_band.sample(2), None);
+        assert_eq!(f64_band.validity().is_valid(0), Some(true));
+        assert_eq!(f64_band.validity().is_valid(1), Some(false));
+        assert_eq!(f64_band.validity().is_valid(2), None);
+
+        // RgbU8Channel (interleaved, non-contiguous so as_u8_slice is None)
+        let rgb: Arc<[u8]> = Arc::from([10u8, 0, 255, 20, 255, 30]);
+        let g_band = BandData::RgbU8Channel {
+            rgb,
+            channel: 1,
+            nodata: Some(255),
+        };
+        assert_eq!(g_band.as_u8_slice(), None);
+        assert_eq!(
+            g_band.sample(0),
+            Some(Sample {
+                value: SampleValue::U8(0),
+                valid: true
+            })
+        );
+        assert_eq!(
+            g_band.sample(1),
+            Some(Sample {
+                value: SampleValue::U8(255),
+                valid: false
+            })
+        );
+        assert_eq!(g_band.sample(2), None);
+        assert_eq!(g_band.validity().is_valid(0), Some(true));
+        assert_eq!(g_band.validity().is_valid(1), Some(false));
+        assert_eq!(g_band.validity().is_valid(2), None);
+
+        // ComplexF32 with valid (0.0, 0.0) and NaN imaginary part
+        let mut re32 = AlignedF32Slab::new_uninit(2);
+        let mut im32 = AlignedF32Slab::new_uninit(2);
+        re32.as_mut_slice().copy_from_slice(&[0.0, 1.0]);
+        im32.as_mut_slice().copy_from_slice(&[0.0, f32::NAN]);
+        let c32_band = BandData::ComplexF32 { re: re32, im: im32 };
+        assert_eq!(
+            c32_band.sample(0),
+            Some(Sample {
+                value: SampleValue::ComplexF32(0.0, 0.0),
+                valid: true
+            })
+        );
+        let c32_bad = c32_band.sample(1).unwrap();
+        assert!(!c32_bad.valid);
+        assert!(matches!(c32_bad.value, SampleValue::ComplexF32(r, i) if r == 1.0 && i.is_nan()));
+        assert_eq!(c32_band.sample(2), None);
+        assert_eq!(c32_band.validity().is_valid(0), Some(true));
+        assert_eq!(c32_band.validity().is_valid(1), Some(false));
+        assert_eq!(c32_band.validity().is_valid(2), None);
+
+        // ComplexF64 with valid (0.0, -3.5) and non-finite real part
+        let c64_band = BandData::ComplexF64 {
+            re: Box::new([0.0, f64::INFINITY]),
+            im: Box::new([-3.5, 2.0]),
+        };
+        assert_eq!(
+            c64_band.sample(0),
+            Some(Sample {
+                value: SampleValue::ComplexF64(0.0, -3.5),
+                valid: true
+            })
+        );
+        assert_eq!(
+            c64_band.sample(1),
+            Some(Sample {
+                value: SampleValue::ComplexF64(f64::INFINITY, 2.0),
+                valid: false
+            })
+        );
+        assert_eq!(c64_band.sample(2), None);
+        assert_eq!(c64_band.validity().is_valid(0), Some(true));
+        assert_eq!(c64_band.validity().is_valid(1), Some(false));
+        assert_eq!(c64_band.validity().is_valid(2), None);
     }
 }
