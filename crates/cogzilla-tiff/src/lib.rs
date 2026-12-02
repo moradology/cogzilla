@@ -22,6 +22,29 @@
 //! | Parse Rational Polynomial Coefficients (RPC) metadata | [`RpcCoeffs`], [`rpc::parse_rpc_tag_50844`], [`rpc::parse_rpc_rpb`] |
 //! | Write uncompressed, DEFLATE, or ZSTD GeoTIFFs / COGs | [`geotiff::try_write_geotiff`], [`geotiff::try_write_geotiff_with_options`], [`geotiff::write_geotiff`], [`geotiff::write_geotiff_with_options`], [`geotiff::GeoTiffWriteOptions`] |
 //! | Encode RGBA, `f32`, or `.npy` arrays to GeoTIFF | [`geotiff::encode_geotiff_rgba`], [`geotiff::encode_geotiff_f32`], [`geotiff::encode_geotiff_from_f32_npy`] |
+//!
+//! # Example
+//!
+//! ```
+//! use cogzilla_raster::{BandIndex, SampleValue};
+//! use cogzilla_tiff::geotiff::encode_geotiff_f32;
+//! use cogzilla_tiff::parse_cog;
+//!
+//! let values: [f32; 4] = [10.0, 20.0, 30.0, 40.0];
+//! let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+//! let tiff = encode_geotiff_f32(2, 2, &raw, [0.0, 0.0, 2.0, 2.0], 4326, false);
+//!
+//! let index = parse_cog(&tiff)?;
+//! assert_eq!(index.epsg(), Some(4326));
+//! let block = index
+//!     .block(0, (0, 0), BandIndex::new(1).unwrap())?
+//!     .expect("populated tile");
+//! let decoded = block.decode_from_slice(&tiff)?;
+//! let first = decoded.sample(0).expect("pixel (0, 0)");
+//! assert!(first.valid);
+//! assert_eq!(first.value, SampleValue::F32(10.0));
+//! # Ok::<(), cogzilla_tiff::TiffError>(())
+//! ```
 
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]

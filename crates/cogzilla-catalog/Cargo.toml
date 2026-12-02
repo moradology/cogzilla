@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "STAC and mosaic spatial catalog indexing, STAC-GeoParquet querying, and OGC CQL2 filtering"
+readme = "README.md"
+keywords = ["stac", "geoparquet", "cql2", "mosaic", "gis"]
+categories = ["science::geo", "data-structures", "parsing"]
 
 [features]
 default = ["native-io", "c-codecs", "brotli"]

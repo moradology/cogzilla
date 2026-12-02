@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "SIMD raster resampling, band math expression VM, colormaps, terrain algorithms, and fast tile encoders"
+readme = "README.md"
+keywords = ["gis", "raster", "resampling", "colormap", "dem"]
+categories = ["science::geo", "multimedia::images", "algorithms"]
 
 [features]
 default = ["c-codecs", "mozjpeg", "full-codecs", "jpeg-encode", "webp-encode"]

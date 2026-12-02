@@ -6,6 +6,22 @@
 //! Re-exports the `cogzilla_api` library surface alongside the TCP listener helpers
 //! (`serve`, `serve_listener`, `serve_listener_with_shutdown`) so existing integration
 //! tests and benchmarks continue to work unchanged.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use cogzilla_server::{TileEngine, serve_listener_with_shutdown};
+//! use tokio::net::TcpListener;
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let engine = Arc::new(TileEngine::new(64 * 1024 * 1024));
+//! let listener = TcpListener::bind("127.0.0.1:0").await?;
+//! let shutdown = async { let _ = tokio::signal::ctrl_c().await; };
+//! serve_listener_with_shutdown(engine, listener, shutdown).await?;
+//! # Ok(())
+//! # }
+//! ```
 
 pub mod http_server;
 

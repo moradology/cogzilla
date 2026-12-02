@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Lightweight async PostgreSQL client for querying pgSTAC spatial catalogs"
+readme = "README.md"
+keywords = ["pgstac", "stac", "postgres", "postgis", "gis"]
+categories = ["database", "science::geo", "asynchronous"]
 
 [dependencies]
 base64.workspace = true

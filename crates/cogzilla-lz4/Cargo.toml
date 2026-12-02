@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Safe, no_std LZ4 block decoder matching lz4 1.10.0 acceptance rules"
+readme = "README.md"
+keywords = ["lz4", "compression", "decompression", "no-std", "decoder"]
+categories = ["compression", "no-std", "encoding"]
 
 [dependencies]
 

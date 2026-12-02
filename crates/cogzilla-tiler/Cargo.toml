@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Core dataset reading, tile rendering, orthorectification, vector extraction, and zonal statistics engine for cogzilla"
+readme = "README.md"
+keywords = ["cog", "zarr", "stac", "tiler", "gis"]
+categories = ["science::geo", "multimedia::images", "asynchronous"]
 
 [features]
 default = ["native", "zarr", "pmtiles", "stac", "mosaic"]

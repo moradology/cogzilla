@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "TiTiler-compatible HTTP API library for Cogzilla, shared by cogzilla-server, cogzilla-lambda, and embedders"
+readme = "README.md"
+keywords = ["titiler", "cog", "stac", "tiles", "http"]
+categories = ["web-programming::http-server", "science::geo", "asynchronous"]
 
 [features]
 default = ["gpu", "pgstac"]

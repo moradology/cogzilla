@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Zero-unsafe coordinate reference system (CRS), EPSG, ellipsoid, geodesic, Web Mercator, and RPC projection engine"
+readme = "README.md"
+keywords = ["gis", "crs", "epsg", "projection", "geodesic"]
+categories = ["science::geo", "mathematics", "algorithms"]
 
 [dependencies]
 cogzilla-raster.workspace = true

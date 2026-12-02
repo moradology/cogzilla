@@ -25,7 +25,7 @@
 //! use cogzilla_parquet::writer::{
 //!     ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,
 //! };
-//! use cogzilla_parquet::{FooterParse, TypedValues, decode_column_chunk, parse_footer_from_tail};
+//! use cogzilla_parquet::{ParquetFile, TypedValues};
 //!
 //! let cols = [WriteColumn::required(
 //!     "id",
@@ -33,19 +33,13 @@
 //! )];
 //! let bytes = write_parquet(&cols, &ParquetWriterOptions::default())?;
 //!
-//! // 1. Parse footer
-//! let FooterParse::Complete(meta) = parse_footer_from_tail(&bytes, bytes.len() as u64)? else {
-//!     unreachable!("full buffer contains footer");
-//! };
-//! assert_eq!(meta.num_rows, 2);
+//! let file = ParquetFile::from_slice(&bytes)?;
+//! assert_eq!(file.metadata().num_rows, 2);
 //!
-//! // 2. Locate column byte range
-//! let (start, end) = meta.column_byte_range(0, "id").unwrap();
-//! let leaf = meta.leaf_by_path(&["id"]).unwrap();
-//! let col_meta = meta.column_meta_by_name(0, "id").unwrap();
-//!
-//! // 3. Decode column chunk
-//! let decoded = decode_column_chunk(leaf, col_meta, &bytes[start as usize..end as usize])?;
+//! let proj = file.project_row_group(0, &[&["id"]])?;
+//! let id_col = proj.column(&["id"]).expect("projected id column");
+//! let range = id_col.range();
+//! let decoded = id_col.decode(&bytes[range.start as usize..range.end as usize])?;
 //! assert!(matches!(decoded.values, TypedValues::Int64(ref v) if v == &[1, 2]));
 //! # Ok::<(), cogzilla_parquet::ParquetError>(())
 //! ```

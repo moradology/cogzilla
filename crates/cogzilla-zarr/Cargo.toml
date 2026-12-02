@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Pure-Rust Zarr v2 and v3 array metadata, chunk addressing, and codec pipeline support for cogzilla"
+readme = "README.md"
+keywords = ["zarr", "kerchunk", "icechunk", "gis", "nd-array"]
+categories = ["science", "science::geo", "encoding"]
 
 [features]
 default = ["c-codecs", "native-io", "brotli", "pcodec"]
