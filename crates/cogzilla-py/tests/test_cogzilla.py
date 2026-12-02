@@ -816,6 +816,20 @@ def test_rotated_sheared_geobox_to_cog_bytes_and_to_xarray():
             expected_y = d * (c + 0.5) + e * (r + 0.5) + f0
             assert float(da.coords["xc"][r, c]) == pytest.approx(expected_x, abs=1e-12)
             assert float(da.coords["yc"][r, c]) == pytest.approx(expected_y, abs=1e-12)
+
+
+def test_to_cog_bytes_rejects_non_multiple_of_16_tile_size():
+    """Regression test for #1241: to_cog_bytes() must reject tile_size values that violate TIFF 6.0 §15."""
+    gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 32.0, 32.0], crs="EPSG:4326", width=32, height=32)
+    src = np.zeros((1, 32, 32), dtype=np.uint8)
+    arr = cogzilla.RasterArray.from_numpy(src, gbox)
+
+    with pytest.raises(ValueError, match="multiple of 16"):
+        arr.to_cog_bytes(compression="deflate", predictor=2, tile_size=20, overviews=False)
+
+    assert len(arr.to_cog_bytes(compression="deflate", predictor=2, tile_size=16, overviews=False)) > 0
+    assert len(arr.to_cog_bytes(compression="deflate", predictor=2, tile_size=32, overviews=False)) > 0
+    assert len(arr.to_cog_bytes(compression="deflate", predictor=2, tile_size=None, overviews=False)) > 0
     assert da.attrs["crs"] == "EPSG:3857"
     assert tuple(da.attrs["transform"]) == pytest.approx(affine, abs=1e-12)
 

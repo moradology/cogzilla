@@ -282,10 +282,19 @@ impl PyRasterArray {
                 )));
             }
         };
+        let tile_size = match tile_size {
+            None | Some(0) => None,
+            Some(ts) if ts.is_multiple_of(16) => Some(ts),
+            Some(ts) => {
+                return Err(PyValueError::new_err(format!(
+                    "invalid TIFF tile_size {ts}: tile width and height must be a positive multiple of 16 (or None for stripped)"
+                )));
+            }
+        };
         let opts = GeoTiffWriteOptions {
             compression: comp,
             predictor: pred,
-            tile_size: tile_size.filter(|&s| s > 0),
+            tile_size,
             overviews,
             ..GeoTiffWriteOptions::default()
         };
