@@ -156,3 +156,27 @@ async fn capabilities_1_3_0_root_binds_its_namespace_to_the_schema() {
         Some("http://www.opengis.net/wms http://schemas.opengis.net/wms/1.3.0/capabilities_1_3_0.xsd")
     );
 }
+
+// WMS 1.1.1 §7.1.4: the response "shall be valid according to the XML Document Type
+// Definition (DTD) in Annex A.1 of this document", and "A server's Capabilities XML may
+// reference an exact copy of the DTD in Annex A.1 instead of the master copy at the URL
+// stated in the Annex. The DTD copy shall be located at a fully-qualified and accessible
+// URL to permit XML validating software to retrieve it." XML 1.0 §2.8: "An XML document is
+// valid if it has an associated document type declaration and if the document complies with
+// the constraints expressed in it." The master copy's host no longer answers; the copy
+// referenced is the one OGC serves.
+#[tokio::test]
+async fn capabilities_1_1_1_declares_its_document_type() {
+    let (_temp, url) = fixture();
+    let document = text(&wms(&test_engine(), &url, "SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.1.1").await);
+    let mut lines = document.lines();
+    assert_eq!(lines.next(), Some(r#"<?xml version="1.0" encoding="UTF-8"?>"#));
+    assert_eq!(
+        lines.next(),
+        Some(r#"<!DOCTYPE WMT_MS_Capabilities SYSTEM "http://schemas.opengis.net/wms/1.1.1/capabilities_1_1_1.dtd">"#)
+    );
+    assert_eq!(lines.next(), Some(r#"<WMT_MS_Capabilities version="1.1.1">"#));
+    // The 1.3.0 document is described by a schema and has no document type declaration.
+    let v130 = text(&wms(&test_engine(), &url, "SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0").await);
+    assert!(!v130.contains("<!DOCTYPE"));
+}

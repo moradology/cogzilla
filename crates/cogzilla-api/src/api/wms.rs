@@ -103,6 +103,7 @@ pub fn build_wms_capabilities(
         };
         return format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE WMT_MS_Capabilities SYSTEM "http://schemas.opengis.net/wms/1.1.1/capabilities_1_1_1.dtd">
 <WMT_MS_Capabilities version="1.1.1">
   <Service>
     <Name>OGC:WMS</Name>
