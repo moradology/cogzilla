@@ -648,6 +648,18 @@ mod tests {
             "isfinite(b1)",
             "isnan(b1)",
             "isinf(b1)",
+            // Logical NOT over predicates, boolean `where`, and boolean combinations (#1184)
+            "~isfinite(b1)",
+            "~isnan(b1)",
+            "~isinf(b1)",
+            "~~isfinite(b1)",
+            "where(~isfinite(b1), 0, b1)",
+            "where(~isnan(b1), b1, 0)",
+            "~where(b1 > 50, isfinite(b2), isnan(b2))",
+            "~where(b1 > 100, isfinite(b2), isnan(b2))",
+            "~where(b1 > 50, b1, b2)",
+            "~(isnan(b1) | isinf(b1))",
+            "~(isfinite(b1) & (b1 > 50))",
             // Case-insensitive band names & multi-band indexing
             "B1 + B2 + b3 + B4",
         ];
@@ -658,6 +670,27 @@ mod tests {
                 vm_val as f64, pt_val,
                 "exact parity mismatch for `{expr}`: expr_vm={vm_val}, point_expr={pt_val}"
             );
+        }
+
+        // Predicate & logical-NOT parity over non-finite inputs (NaN, +inf, -inf) (#1184).
+        let nonfinite_exprs = [
+            "isfinite(b1)",
+            "isnan(b1)",
+            "isinf(b1)",
+            "~isfinite(b1)",
+            "~isnan(b1)",
+            "~isinf(b1)",
+            "where(~isfinite(b1), 0, b1)",
+            "~(isnan(b1) | isinf(b1))",
+        ];
+        for sample in [5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for expr in nonfinite_exprs {
+                let (vm_val, pt_val) = eval_both(expr, &[sample]);
+                assert_eq!(
+                    vm_val as f64, pt_val,
+                    "non-finite parity mismatch for `{expr}` on {sample}: expr_vm={vm_val}, point_expr={pt_val}"
+                );
+            }
         }
 
         // Floating-point & transcendental corpus: agree within f32 precision (~1e-5 relative).
