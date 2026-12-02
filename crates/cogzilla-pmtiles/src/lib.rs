@@ -5,31 +5,64 @@
 
 //! Pure-Rust, IO-free PMTiles v3 parser, Hilbert curve mapper, directory decoder, and writer.
 //!
+//! Decodes PMTiles v3 headers, root/leaf directories, JSON metadata, and tile payloads over
+//! arbitrary byte slices or caller-supplied sync/async range-read callbacks without tying
+//! callers to a specific HTTP client, filesystem, or async runtime.
+//!
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Parse, validate, and encode 127-byte v3 headers | [`PmTilesHeader`], [`PmTilesHeader::parse`], [`PmTilesHeader::encode`], [`PMTILES_HEADER_LEN`], [`SPECULATIVE_OPEN_BYTES`] |
+//! | Inspect archive bounds, compression, and tile format | [`PmTilesHeader::wgs84_bounds`], [`PmTilesHeader::tile_within_bounds`], [`Compression`], [`TileType`], [`xyz_wgs84_bounds`] |
+//! | Checked sync & async tile lookup across root/leaf dirs | [`PmTilesHeader::find_tile`], [`PmTilesHeader::find_tile_async`], [`TileDescriptor`], [`TileDescriptor::decode_payload`], [`LookupError`] |
+//! | Low-level directory decoding and single-step lookup | [`DirEntry`], [`DirLookup`], [`TileLookupStep`], [`parse_directory`], [`encode_directory`], [`lookup_entry`], [`lookup_tile_step`], [`resolve_tile`] |
+//! | Bounded payload compression and decompression | [`compress_pmtiles_bytes`], [`decompress_pmtiles_bytes`] |
+//! | Map between XYZ `(z, x, y)` and Hilbert `tile_id` | [`zxy_to_tile_id`], [`tile_id_to_zxy`], [`zoom_base_tile_id`] |
+//! | Parse JSON metadata and detect terrain elevation encodings | [`PmTilesMetadata`], [`TerrainEncoding`], [`MAX_METADATA_BYTES`] |
+//! | Build clustered PMTiles v3 archives in memory | [`PmTilesBuilder`] |
+//! | Handle parsing, bounds, and size-cap errors | [`PmTilesError`] |
+//!
 //! # Example
+//!
+//! Build an in-memory PMTiles v3 archive, parse its header and metadata, look up a tile via
+//! [`PmTilesHeader::find_tile`], and decode its payload (no external files or network required):
 //!
 //! ```
 //! use cogzilla_pmtiles::{
-//!     Compression, PmTilesBuilder, PmTilesHeader, TileLookupStep, TileType,
-//!     lookup_tile_step, parse_directory, zxy_to_tile_id,
+//!     Compression, PmTilesBuilder, PmTilesHeader, PmTilesMetadata, TerrainEncoding, TileType,
+//!     tile_id_to_zxy, zxy_to_tile_id,
 //! };
+//! use cogzilla_raster::TileCoord;
 //!
 //! let mut builder = PmTilesBuilder::new(TileType::Png)
 //!     .with_internal_compression(Compression::None)
-//!     .with_tile_compression(Compression::None);
+//!     .with_tile_compression(Compression::None)
+//!     .with_metadata(serde_json::json!({
+//!         "name": "demo-dem",
+//!         "encoding": "terrarium",
+//!     }));
 //! builder.add_tile(0, 0, 0, b"tile-bytes".to_vec())?;
 //! let archive = builder.build()?;
 //!
 //! let hdr = PmTilesHeader::parse(&archive)?;
-//! let root = parse_directory(
-//!     &archive[hdr.root_dir_offset as usize..(hdr.root_dir_offset + hdr.root_dir_bytes) as usize],
-//!     hdr.internal_compression,
-//! )?;
-//! let TileLookupStep::Tile { start, end } =
-//!     lookup_tile_step(&hdr, &root, zxy_to_tile_id(0, 0, 0)?)?
-//! else {
-//!     unreachable!("tile (0, 0, 0) is in the root directory");
-//! };
-//! assert_eq!(&archive[start as usize..end as usize], b"tile-bytes");
+//! let meta_slice = &archive[hdr.json_metadata_offset as usize
+//!     ..(hdr.json_metadata_offset + hdr.json_metadata_bytes) as usize];
+//! let meta = PmTilesMetadata::from_compressed(meta_slice, hdr.internal_compression)?;
+//! assert_eq!(meta.terrain_encoding, Some(TerrainEncoding::Terrarium));
+//!
+//! // Checked range-callback lookup resolves root and leaf directories automatically.
+//! let tile = hdr
+//!     .find_tile(TileCoord { z: 0, x: 0, y: 0 }, |range| {
+//!         Ok(&archive[range.start as usize..range.end as usize])
+//!     })?
+//!     .expect("tile (0, 0, 0) exists");
+//! let raw = &archive[tile.range().start as usize..tile.range().end as usize];
+//! assert_eq!(tile.decode_payload(raw, 1024)?, b"tile-bytes");
+//!
+//! // Hilbert curve coordinates round-trip bijectively.
+//! let id = zxy_to_tile_id(4, 5, 3)?;
+//! assert_eq!(tile_id_to_zxy(id)?, (4, 5, 3));
 //! # Ok::<(), cogzilla_pmtiles::PmTilesError>(())
 //! ```
 

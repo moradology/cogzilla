@@ -6,10 +6,11 @@ Decodes PMTiles v3 headers, root/leaf directories, and tile payloads over arbitr
 
 ## Main Public Entry Points
 
-- `PmTilesHeader::parse`, `PmTilesHeader::find_tile`, `PmTilesHeader::find_tile_async` — header parsing and checked root/leaf directory lookup.
-- `parse_directory`, `lookup_tile_step`, `TileLookupStep` — low-level directory decoding and single-step lookup state machine.
-- `zxy_to_tile_id`, `tile_id_to_zxy` — Hilbert curve `(z, x, y)` ↔ `tile_id` mapping.
-- `PmTilesBuilder`, `TileType`, `Compression` — in-memory PMTiles v3 archive writer.
+- **Header & bounds**: `PmTilesHeader` (`parse`, `encode`, `wgs84_bounds`, `center`, `tile_within_bounds`, `point_within_bounds`), `Compression`, `TileType`, `xyz_wgs84_bounds`, `PMTILES_HEADER_LEN`, `SPECULATIVE_OPEN_BYTES`.
+- **Checked tile lookup**: `PmTilesHeader::find_tile`, `PmTilesHeader::find_tile_async`, `TileDescriptor` (`range`, `compression`, `tile_type`, `decode_payload`), `LookupError`.
+- **Low-level directories & codecs**: `DirEntry`, `DirLookup`, `TileLookupStep`, `parse_directory`, `parse_uncompressed_directory`, `encode_directory`, `lookup_entry`, `lookup_tile_step`, `resolve_tile`, `compress_pmtiles_bytes`, `decompress_pmtiles_bytes`.
+- **Hilbert curve mapping**: `zxy_to_tile_id`, `tile_id_to_zxy`, `zoom_base_tile_id`.
+- **Metadata & archive writing**: `PmTilesMetadata` (`from_compressed`, `from_json_bytes`), `TerrainEncoding`, `PmTilesBuilder`, `PmTilesError`.
 
 ## Installation
 
@@ -29,27 +30,37 @@ Requires Rust **1.88+**.
 
 ```rust
 use cogzilla_pmtiles::{
-    Compression, PmTilesBuilder, PmTilesHeader, TileLookupStep, TileType,
-    lookup_tile_step, parse_directory, zxy_to_tile_id,
+    Compression, PmTilesBuilder, PmTilesHeader, PmTilesMetadata, TerrainEncoding, TileType,
+    tile_id_to_zxy, zxy_to_tile_id,
 };
+use cogzilla_raster::TileCoord;
 
 let mut builder = PmTilesBuilder::new(TileType::Png)
     .with_internal_compression(Compression::None)
-    .with_tile_compression(Compression::None);
+    .with_tile_compression(Compression::None)
+    .with_metadata(serde_json::json!({
+        "name": "demo-dem",
+        "encoding": "terrarium",
+    }));
 builder.add_tile(0, 0, 0, b"tile-bytes".to_vec())?;
 let archive = builder.build()?;
 
 let hdr = PmTilesHeader::parse(&archive)?;
-let root = parse_directory(
-    &archive[hdr.root_dir_offset as usize..(hdr.root_dir_offset + hdr.root_dir_bytes) as usize],
-    hdr.internal_compression,
-)?;
-let TileLookupStep::Tile { start, end } =
-    lookup_tile_step(&hdr, &root, zxy_to_tile_id(0, 0, 0)?)?
-else {
-    unreachable!("tile (0, 0, 0) is in the root directory");
-};
-assert_eq!(&archive[start as usize..end as usize], b"tile-bytes");
+let meta_slice = &archive[hdr.json_metadata_offset as usize
+    ..(hdr.json_metadata_offset + hdr.json_metadata_bytes) as usize];
+let meta = PmTilesMetadata::from_compressed(meta_slice, hdr.internal_compression)?;
+assert_eq!(meta.terrain_encoding, Some(TerrainEncoding::Terrarium));
+
+let tile = hdr
+    .find_tile(TileCoord { z: 0, x: 0, y: 0 }, |range| {
+        Ok(&archive[range.start as usize..range.end as usize])
+    })?
+    .expect("tile (0, 0, 0) exists");
+let raw = &archive[tile.range().start as usize..tile.range().end as usize];
+assert_eq!(tile.decode_payload(raw, 1024)?, b"tile-bytes");
+
+let id = zxy_to_tile_id(4, 5, 3)?;
+assert_eq!(tile_id_to_zxy(id)?, (4, 5, 3));
 # Ok::<(), cogzilla_pmtiles::PmTilesError>(())
 ```
 

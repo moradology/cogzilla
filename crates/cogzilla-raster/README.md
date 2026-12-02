@@ -6,13 +6,13 @@ Format-agnostic raster vocabulary shared across all [Cogzilla](https://github.co
 
 ## Main Public Entry Points
 
-- `SampleType` (`from_numpy_name`, `bytes_per_sample`, `FromStr`) — pixel data types (`Uint8`..`Float64`, complex types).
-- `Affine2D` (`from_gdal`, `to_gdal`, `forward`, `invert`) — 2D pixel-to-CRS affine transforms.
-- `Bounds`, `Size`, `PixelWindow`, `ValueRange`, `ByteRange`, `BandIndex`, `Crs` — strongly typed spatial and byte-range primitives.
-- `BandData`, `BandData::sample`, `BandValidity`, `Sample`, `SampleValue`, `AlignedF32Slab`, `DecodedBand`, `DecodedTile` — 64-byte SIMD-aligned decoded raster storage and checked sample access.
-- `TileCoord`, `tile_bounds_3857`, `lonlat_deg_to_mercator`, `mercator_to_lonlat_deg` — Web Mercator (`EPSG:3857`) helpers.
-- `GeoKeys`, `GcpPoly`, `fit_gcps`, `RpcCoeffs` — GeoTIFF georeferencing metadata structures.
-- `DemAlgorithm`, `CurvatureKind`, `OpennessKind`, `ComplexMode`, `SpeckleAlgorithm`, `PansharpenMethod`, `TemporalOp` — shared processing descriptors.
+- **Sample types & transforms**: `SampleType` (`from_numpy_name`, `bytes_per_sample`, `FromStr`), `Affine2D` (`from_gdal`, `to_gdal`, `forward`, `invert`, `matches_grid`), `DEFAULT_SUBPIXEL_TOLERANCE`, `ParseEnumError`.
+- **Spatial & range vocabulary**: `Bounds`, `Size`, `PixelWindow`, `ValueRange`, `ByteRange`, `BandIndex`, `Crs`, `bboxes_intersect`.
+- **Aligned raster slabs & checked samples**: `BandData` (`sample`), `BandValidity`, `Sample`, `SampleValue`, `AlignedF32Slab`, `DecodedBand`, `DecodedTile`, `BlockStats`.
+- **Web Mercator (`EPSG:3857`)**: `TileCoord`, `tile_bounds_3857`, `tile_ground_dxy_3857`, `lonlat_deg_to_mercator`, `lonlat_deg_to_mercator_checked`, `mercator_to_lonlat_deg`.
+- **Georeferencing**: `GeoKeys`, `GcpPoly`, `GcpFit`, `fit_gcps`, `RpcCoeffs`, `is_geographic_epsg`, `WGS84_LIKE_GCS`.
+- **Algorithm & GPU descriptors**: `DemAlgorithm`, `CurvatureKind`, `OpennessKind`, `ComplexMode`, `SpeckleAlgorithm`, `PansharpenMethod`, `PansharpenParams`, `TemporalOp`, `GpuBandStats`, `GpuWeightedBandStats`, `GpuPixelSelection`.
+- **Text & numeric utilities**: `text` (`percent_encode_component`, `percent_encode_path`, `percent_decode_utf8`, `xml_escape`, `normalize_path_segments`), `is_valid_mask_sample`, `retype_value_with_mask`, `exact_i64_from_f64`, `exact_u64_from_f64`, `f32_npy_shape`.
 
 ## Installation
 
@@ -26,16 +26,32 @@ Requires Rust **1.88+**.
 
 ```rust
 use std::str::FromStr;
-use cogzilla_raster::{Affine2D, SampleType};
+use cogzilla_raster::{
+    Affine2D, BandData, SampleType, SampleValue, TileCoord, tile_bounds_3857,
+};
 
 let gt = [500_000.0, 10.0, 0.0, 4_500_000.0, 0.0, -10.0];
 let affine = Affine2D::from_gdal(gt);
 assert_eq!(affine.to_gdal(), gt);
 assert_eq!(affine.forward(0.5, 0.5), (500_005.0, 4_499_995.0));
+let inv = affine.invert().expect("non-singular transform");
+assert_eq!(inv.forward(500_005.0, 4_499_995.0), (0.5, 0.5));
 
 let dtype = SampleType::from_str("uint16")?;
 assert_eq!(dtype, SampleType::Uint16);
 assert_eq!(dtype.bytes_per_sample(), 2);
+
+let (min_x, min_y, max_x, max_y) = tile_bounds_3857(TileCoord { z: 0, x: 0, y: 0 });
+assert!(min_x < max_x && min_y < max_y);
+
+let band = BandData::U16 {
+    data: vec![10, 0, 25].into_boxed_slice(),
+    nodata: Some(0),
+};
+let s0 = band.sample(0).expect("index 0 in bounds");
+assert_eq!(s0.value, SampleValue::U16(10));
+assert!(s0.valid);
+assert!(!band.sample(1).expect("index 1 in bounds").valid);
 # Ok::<(), cogzilla_raster::ParseEnumError>(())
 ```
 

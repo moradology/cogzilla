@@ -1,20 +1,44 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Pure safe-Rust (`#![forbid(unsafe_code)]`, `#![no_std]`-compatible) LZ4 block decoder
-//! matching lz4 1.10.0 `LZ4_decompress_safe` acceptance rules 1:1.
+//! Pure safe-Rust (`#![forbid(unsafe_code)]`, `#![no_std]`) raw LZ4 block decoder
+//! matching `lz4` 1.10.0 `LZ4_decompress_safe` acceptance rules 1:1.
+//!
+//! # Format & Usage Notes
+//!
+//! - Decodes **raw LZ4 blocks** (not the framed `.lz4` stream container format). Callers pass the
+//!   compressed block slice `src` and a pre-sized output buffer `dst` large enough to hold the
+//!   expected uncompressed payload.
+//! - Zero dependencies, zero heap allocations, and no `unsafe` code.
+//! - Main public items: [`decompress_into`] and [`DecodeError`].
 //!
 //! # Example
 //!
+//! Decode a literal-only block, a back-reference match block, and verify invalid input returns
+//! [`DecodeError`]:
+//!
 //! ```
-//! use cogzilla_lz4::decompress_into;
+//! use cogzilla_lz4::{DecodeError, decompress_into};
 //!
 //! // Literal-only LZ4 block encoding b"hello" (token 0x50 = 5 literals, 0 match).
-//! let compressed = [0x50, b'h', b'e', b'l', b'l', b'o'];
+//! let literal_block = [0x50, b'h', b'e', b'l', b'l', b'o'];
 //! let mut out = [0u8; 5];
-//! let n = decompress_into(&compressed, &mut out)?;
+//! let n = decompress_into(&literal_block, &mut out)?;
 //! assert_eq!(&out[..n], b"hello");
-//! # Ok::<(), cogzilla_lz4::DecodeError>(())
+//!
+//! // Back-reference block: 4 literals ("abcd"), overlapping 8-byte match at offset 4,
+//! // followed by 5 trailing literals ("!done") -> 17 bytes from 13 compressed bytes.
+//! let match_block = [
+//!     0x44, b'a', b'b', b'c', b'd', 4, 0, // 4 literals + 8-byte match at offset 4
+//!     0x50, b'!', b'd', b'o', b'n', b'e', // final 5 literals
+//! ];
+//! let mut decoded = [0u8; 17];
+//! let n = decompress_into(&match_block, &mut decoded)?;
+//! assert_eq!(&decoded[..n], b"abcdabcdabcd!done");
+//!
+//! // Truncated or malformed blocks are rejected with DecodeError.
+//! assert_eq!(decompress_into(&[0x50, b'h'], &mut out), Err(DecodeError));
+//! # Ok::<(), DecodeError>(())
 //! ```
 
 /// The input is not a valid LZ4 block for this output buffer.
@@ -443,7 +467,17 @@ enum Entry {
     SafeMatchCopy,
 }
 
-/// Decodes the LZ4 block `src` into `dst`, matching lz4 1.10.0 `LZ4_decompress_safe` 1:1.
+/// Decode a raw LZ4 block `src` into `dst`, returning the number of decompressed bytes written.
+///
+/// Matches `lz4` 1.10.0 `LZ4_decompress_safe` acceptance rules 1:1, including end-of-block
+/// literal constraints (`LASTLITERALS = 5`, `MFLIMIT = 12`). This function expects a raw LZ4
+/// block, not an LZ4 frame container.
+///
+/// # Errors
+///
+/// Returns [`DecodeError`] if `src` is empty (except `[0]` for an empty output), truncated,
+/// contains an out-of-bounds back-reference offset, violates LZ4 end-of-block rules, or
+/// decompresses to more bytes than `dst.len()`.
 pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError> {
     let iend = src.len();
     let oend = dst.len();
