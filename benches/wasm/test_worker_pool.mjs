@@ -66,6 +66,7 @@ test('CogzillaWorkerPool routes, aggregates stats, and supports AbortSignal', as
           return nextHandle++;
         case 'drop_options':
         case 'register_local_cog':
+        case 'register_local_file':
         case 'clear_caches':
           return null;
         case 'open_cog':
@@ -127,7 +128,9 @@ test('CogzillaWorkerPool routes, aggregates stats, and supports AbortSignal', as
   });
 
   await pool.registerLocalCog('local://drop.tif', new Uint8Array([1, 2, 3, 4]));
-  assert.equal(calls.filter((c) => c.op === 'register_local_cog').length, 4);
+  const expectedLocalOp =
+    typeof Blob !== 'undefined' ? 'register_local_file' : 'register_local_cog';
+  assert.equal(calls.filter((c) => c.op === expectedLocalOp).length, 4);
 
   await pool.dropOptions(handle);
   assert.equal(calls.filter((c) => c.op === 'drop_options').length, 4);

@@ -347,7 +347,10 @@ export class CogzillaWorkerPool {
         const copy = u8.slice();
         return c
           .call({ op: 'register_local_cog', vurl, bytes: copy }, [copy.buffer])
-          .catch(() => {});
+          .catch((err) => {
+            if (c.draining || !c.ready) return;
+            throw err;
+          });
       }),
     );
   }
@@ -358,11 +361,14 @@ export class CogzillaWorkerPool {
    */
   async registerLocalFile(vurl, file) {
     this._localFiles.set(vurl, file);
-    // Send to every current worker (ignoring rejections if a draining worker is terminated
+    // Send to every current worker (ignoring rejections only if a draining worker is terminated
     // mid-flight, since `_syncWorkerState` replays `_localFiles` onto its replacement).
     await Promise.all(
       this.clients.map((c) =>
-        c.call({ op: 'register_local_file', vurl, file }).catch(() => {}),
+        c.call({ op: 'register_local_file', vurl, file }).catch((err) => {
+          if (c.draining || !c.ready) return;
+          throw err;
+        }),
       ),
     );
   }
@@ -468,8 +474,10 @@ export class CogzillaWorkerPool {
    * route cleanly to another ready worker without racing termination.
    */
   async recycleIdleHighWaterWorkers(maxWorkerBytes = 48 * 1024 * 1024) {
+    // Never recycle the sole worker in a size-1 pool (it has no peer to absorb concurrent renders).
+    if (this.clients.length <= 1) return 0;
     let recycled = 0;
-    const minReadyToKeep = this.clients.length > 1 ? 1 : 0;
+    const minReadyToKeep = 1;
     for (let i = 0; i < this.clients.length; i++) {
       const c = this.clients[i];
       if (!c.ready || c.draining || c.inFlightCount > 0) continue;
@@ -526,6 +534,8 @@ export class CogzillaWorkerPool {
   }
 
   async clearCaches() {
+    this._localFiles.clear();
+    this._localCogs.clear();
     this._fetchPool?.clearCache();
     await this._persistentCache?.clear();
     await Promise.all(
