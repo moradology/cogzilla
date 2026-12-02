@@ -672,6 +672,34 @@ pub fn decompress_gzip_limited(
     ))
 }
 
+/// High-level cause classification for [`CodecError`] and downstream codec/container errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Malformed or invalid caller input.
+    InvalidInput,
+    /// Requested object or entry does not exist.
+    NotFound,
+    /// Coordinate or index falls outside the valid range.
+    OutOfBounds,
+    /// Access refused by policy or authorization.
+    Forbidden,
+    /// Codec, compression method, predictor, or sample layout is not supported.
+    Unsupported,
+    /// Decompressed output exceeded a configured size limit.
+    LimitExceeded,
+    /// Remote origin or upstream service failed.
+    Upstream,
+    /// Request or upstream operation timed out.
+    Timeout,
+    /// Compressed stream or encoded block is structurally corrupt, truncated, or mismatched in size.
+    Corrupt,
+    /// Underlying I/O failure.
+    Io,
+    /// Unexpected internal error.
+    Internal,
+}
+
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum CodecError {
@@ -701,6 +729,27 @@ pub enum CodecError {
     SizeMismatch { expected: usize, got: usize },
     #[error("decompressed output exceeds {limit} B limit")]
     OutputLimitExceeded { limit: usize },
+}
+
+impl CodecError {
+    /// Classify this error into a high-level [`ErrorKind`] cause.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Unsupported(_) => ErrorKind::Unsupported,
+            Self::OutputLimitExceeded { .. } => ErrorKind::LimitExceeded,
+            Self::Deflate(_)
+            | Self::Brotli(_)
+            | Self::Zstd(_)
+            | Self::ZstdHeader(_)
+            | Self::Lzw(_)
+            | Self::Jpeg(_)
+            | Self::Png(_)
+            | Self::Webp
+            | Self::Lerc(_)
+            | Self::Jxl(_)
+            | Self::SizeMismatch { .. } => ErrorKind::Corrupt,
+        }
+    }
 }
 
 struct ThreadCodecState {
@@ -4345,6 +4394,41 @@ mod tests {
             let bytes = vec![0u8; st.row_bytes(8, 1).unwrap() * 4];
             decode_tile(&bytes, &layout, None)
                 .unwrap_or_else(|e| panic!("expected {pred:?} on {st:?} to succeed, got {e:?}"));
+        }
+    }
+
+    #[test]
+    fn codec_error_kind_classifies_every_variant() {
+        let cases: &[(CodecError, ErrorKind)] = &[
+            (CodecError::Deflate("bad stream".into()), ErrorKind::Corrupt),
+            (CodecError::Brotli("bad stream".into()), ErrorKind::Corrupt),
+            (CodecError::Zstd(1), ErrorKind::Corrupt),
+            (CodecError::ZstdHeader("truncated frame"), ErrorKind::Corrupt),
+            (CodecError::Lzw("invalid code"), ErrorKind::Corrupt),
+            (CodecError::Jpeg("bad SOI".into()), ErrorKind::Corrupt),
+            (CodecError::Png("bad CRC".into()), ErrorKind::Corrupt),
+            (CodecError::Webp, ErrorKind::Corrupt),
+            (CodecError::Lerc("bad header".into()), ErrorKind::Corrupt),
+            (CodecError::Jxl("bad codestream".into()), ErrorKind::Corrupt),
+            (
+                CodecError::Unsupported("compression 99".into()),
+                ErrorKind::Unsupported,
+            ),
+            (
+                CodecError::SizeMismatch {
+                    expected: 64,
+                    got: 32,
+                },
+                ErrorKind::Corrupt,
+            ),
+            (
+                CodecError::OutputLimitExceeded { limit: 1024 },
+                ErrorKind::LimitExceeded,
+            ),
+        ];
+
+        for (err, expected) in cases {
+            assert_eq!(err.kind(), *expected, "unexpected kind for {err:?}");
         }
     }
 }

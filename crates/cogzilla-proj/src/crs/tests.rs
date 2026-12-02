@@ -1157,3 +1157,32 @@ fn crs_model_transform_bounds_and_wgs84_bounds_of() {
     assert_eq!(wgs84.transform_bounds(&merc, bad), None);
     assert_eq!(merc.wgs84_bounds_of(bad), None);
 }
+
+#[test]
+fn proj_error_kind_classifies_every_variant() {
+    let cases: &[(ProjError, ErrorKind)] = &[
+        (
+            ProjError::UnsupportedCrs {
+                reason: "unknown projection method".into(),
+                projected: Some(9999),
+                geographic: None,
+                coord_trans: Some(99),
+            },
+            ErrorKind::Unsupported,
+        ),
+        (
+            ProjError::InvalidCrsString {
+                input: "EPSG:notanumber".into(),
+                reason: "invalid EPSG code".into(),
+            },
+            ErrorKind::InvalidInput,
+        ),
+    ];
+
+    for (err, expected) in cases {
+        assert_eq!(err.kind(), *expected, "unexpected kind for {err:?}");
+    }
+    // Crate-root re-export matches crs::ErrorKind.
+    let root_kind: crate::ErrorKind = ErrorKind::InvalidInput;
+    assert_eq!(root_kind, ErrorKind::InvalidInput);
+}

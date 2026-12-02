@@ -52,7 +52,7 @@ mod zoom;
 
 pub use cogzilla_raster::mercator;
 pub use cogzilla_raster::{Affine2D, Bounds, Crs, GcpPoly, GeoKeys, RpcCoeffs, Size, ValueRange};
-pub use crs::{CrsModel, LonDomain, ProjError};
+pub use crs::{CrsModel, ErrorKind, LonDomain, ProjError};
 pub use gcp::{GcpFit, GcpPolyExt, fit_gcps, gcp_crs_to_pixel, gcp_pixel_to_crs, gcp_scaled_for_overview};
 pub use parse::{extract_epsg_from_wkt, parse_coord_crs_with_epsg};
 pub use wkt::{DeclaredCrsParams, validate_crs_params_against_epsg, validate_wkt_against_epsg};
