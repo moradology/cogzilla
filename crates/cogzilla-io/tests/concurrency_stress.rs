@@ -703,18 +703,20 @@ async fn disk_cache_serves_ram_misses_with_zero_remote_requests() {
     let first = store.get_blocks(&cog, 0, &[Some(0), Some(1), Some(2)]).await.unwrap();
     assert!(first.iter().all(|b| b.is_some()));
 
-    // Wait briefly for the non-blocking background writer to flush the 3 blocks
+    // Wait for the non-blocking background writer to flush and index all 3 blocks.
     let mut flushed = false;
-    for _ in 0..50 {
-        if dc.stats().bytes_used > 0 {
+    for _ in 0..500 {
+        if dc.entry_count() >= 3 {
             flushed = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(flushed, "background disk cache writer never flushed");
-    // Give any remaining queued block a moment to rename
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        flushed,
+        "background disk cache writer flushed only {} of 3 blocks",
+        dc.entry_count()
+    );
 
     let reqs_after_first = reqs.load(Ordering::Relaxed);
     // Clear RAM completely!

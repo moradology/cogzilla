@@ -184,7 +184,13 @@ pub fn empty_transparent_webp(size: u32) -> Bytes {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        all(feature = "c-codecs", not(target_arch = "wasm32")),
+        feature = "webp-encode"
+    )
+))]
 mod tests {
     use super::*;
 

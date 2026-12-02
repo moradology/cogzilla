@@ -2006,7 +2006,15 @@ mod widened_kernel_tests {
                 src_max_row: 95,
                 all_in_bounds: true,
             };
-            for fmt in [OutputFormat::Jpeg { quality: 85 }, OutputFormat::Png] {
+            let formats: &[OutputFormat] = &[
+                #[cfg(any(
+                    all(feature = "mozjpeg", not(target_arch = "wasm32")),
+                    feature = "jpeg-encode"
+                ))]
+                OutputFormat::Jpeg { quality: 85 },
+                OutputFormat::Png,
+            ];
+            for &fmt in formats {
                 let bytes = render_rgb_bands(
                     &plan,
                     &srcs,
