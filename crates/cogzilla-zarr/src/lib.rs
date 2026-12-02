@@ -107,6 +107,7 @@ mod lz4_tests;
 
 use std::collections::BTreeMap;
 
+use base64::Engine as _;
 use serde_json::Value;
 
 pub use codecs::{
@@ -454,13 +455,13 @@ impl CodecSpec {
                     name: id.as_str().map_or_else(|| id.to_string(), str::to_string),
                     configuration,
                 },
-                UnreadableArray {
+                UnreadableArray::bad_field(
                     field,
-                    detail: format!(
+                    format!(
                         "unsupported codec id {id} (accepted ids: {})",
                         V2_CODEC_IDS.join(", ")
                     ),
-                },
+                ),
             ))),
         }
     }
@@ -537,11 +538,11 @@ pub struct ArrayMeta {
     /// `.zattrs` in v2, the `attributes` object in v3. Carries CF and GeoZarr georeferencing
     /// consumed by [`resolve_crs`] and [`resolve_geo`].
     pub attributes: BTreeMap<String, Value>,
-    /// Set on a v2 array whose `filters` / `compressor` chain has no v3 conversion (a codec id
-    /// without a decoder, or codecs out of order). The array is listed with its shape, dtype and
-    /// attributes, [`ArrayMeta::codecs`] holds the chain as the store states it, and every read
-    /// returns this error through [`ArrayMeta::require_readable`].
-    pub unreadable: Option<UnreadableArray>,
+    /// Set on an array whose metadata (v2 codec chain, unsupported data type, or undecodable CF
+    /// fill attributes) cannot be decoded. The array is still listed in the hierarchy so one
+    /// unreadable array does not block opening the rest of the store, and every read or
+    /// selection returns this error through [`ArrayMeta::require_readable`].
+    pub unreadable: Option<Box<UnreadableArray>>,
     /// True when a signed integer stored dtype (`int8`, `int16`, `int32`, `int64`) was
     /// bit-reinterpreted as unsigned (`uint8`, `uint16`, `uint32`, `uint64`) via the CF
     /// `_Unsigned = "true"` / `true` attribute. Wire codecs still decode using
@@ -555,6 +556,27 @@ pub struct ArrayMeta {
 pub struct UnreadableArray {
     pub field: &'static str,
     pub detail: String,
+    /// When set, the array is unreadable because its data type is unsupported, and
+    /// [`ArrayMeta::require_readable`] returns [`ZarrError::UnsupportedSampleType`].
+    pub unsupported_dtype: Option<String>,
+}
+
+impl UnreadableArray {
+    fn bad_field(field: &'static str, detail: String) -> Self {
+        Self {
+            field,
+            detail,
+            unsupported_dtype: None,
+        }
+    }
+
+    fn unsupported_dtype(field: &'static str, dtype_name: String) -> Self {
+        Self {
+            field,
+            detail: format!("unsupported data type {dtype_name}"),
+            unsupported_dtype: Some(dtype_name),
+        }
+    }
 }
 
 impl ArrayMeta {
@@ -576,14 +598,21 @@ impl ArrayMeta {
         Self::from_v2_value_listed(&v, attrs_val.as_ref())
     }
 
-    /// The error every read of this array returns, if its codec chain cannot be decoded.
+    /// The error every read of this array returns, if its metadata (codec chain, data type, or
+    /// CF fill attributes) cannot be decoded.
     pub fn require_readable(&self) -> Result<(), ZarrError> {
-        match &self.unreadable {
+        match self.unreadable.as_deref() {
             None => Ok(()),
-            Some(why) => Err(ZarrError::BadField {
-                field: why.field,
-                detail: why.detail.clone(),
-            }),
+            Some(why) => {
+                if let Some(dtype_name) = &why.unsupported_dtype {
+                    Err(ZarrError::UnsupportedSampleType(dtype_name.clone()))
+                } else {
+                    Err(ZarrError::BadField {
+                        field: why.field,
+                        detail: why.detail.clone(),
+                    })
+                }
+            }
         }
     }
 
@@ -637,103 +666,147 @@ impl ArrayMeta {
                 });
             }
         };
-        let (mut codecs, bytes_index, unreadable) = parse_v2_codecs(v)?;
+        let (mut codecs, bytes_index, mut unreadable) = parse_v2_codecs(v)?;
 
-        let dtype_str = v
+        let dtype_val = v
             .get("dtype")
-            .and_then(Value::as_str)
             .ok_or(ZarrError::MissingField { field: "dtype" })?;
-        let (dtype, string_dtype, endianness) =
-            if let Some(sd) = parse_v2_string_dtype(dtype_str, &codecs)? {
-                let end = match &sd {
-                    StringDtype::FixedUtf32 { endianness, .. } => *endianness,
-                    _ => Endianness::Little,
-                };
-                (SampleType::Uint8, Some(sd), end)
-            } else {
-                let (dt, end) = parse_v2_dtype(dtype_str)?;
-                let one_byte = dt.bytes_per_sample() == 1;
-                match dtype_str.as_bytes().first() {
-                    Some(b'<' | b'>') => {}
-                    Some(b'|') if one_byte => {}
-                    _ => {
-                        return Err(ZarrError::BadField {
-                            field: "dtype",
-                            detail: format!(
-                                "expected '<' or '>' (or '|' for b1, i1 and u1), got {dtype_str:?}"
-                            ),
-                        });
-                    }
-                }
-                for codec in &mut codecs {
-                    if let Value::Object(configuration) = &mut codec.configuration {
-                        configuration.remove("id");
-                    }
-                }
-                // An unreadable chain is kept as the store states it: there is nothing to convert.
-                let bytes_index = bytes_index.filter(|_| unreadable.is_none());
-                let order_f = order_f && unreadable.is_none();
-                if let Some(index) = bytes_index {
-                    // The serialized dtype is the one the last array-to-array codec encodes to.
-                    // When that codec declares an explicit byte order (even if the array dtype is
-                    // 1-byte `|u1` widened via `astype` to `>i2`), it wins over the array dtype's.
-                    let wire_end_override = codecs[..index].iter().rev().find_map(|codec| {
-                        let keys: &[&str] = match codec.name.as_str() {
-                            "fixedscaleoffset" | "delta" | "quantize" => &["astype", "dtype"],
-                            "astype" => &["encode_dtype"],
-                            _ => return None,
-                        };
-                        keys.iter().find_map(|key| {
-                            let dtype = codec.configuration.get(key)?.as_str()?;
-                            match dtype.as_bytes().first() {
-                                Some(b'<') => Some(Endianness::Little),
-                                Some(b'>') => Some(Endianness::Big),
-                                _ => None,
-                            }
-                        })
-                    });
-                    let configuration = match wire_end_override {
-                        Some(wire_end) => {
-                            let endian = match wire_end {
-                                Endianness::Little => "little",
-                                Endianness::Big => "big",
-                            };
-                            serde_json::json!({ "endian": endian })
-                        }
-                        None if one_byte => Value::Null,
-                        None => {
-                            let endian = match end {
-                                Endianness::Little => "little",
-                                Endianness::Big => "big",
-                            };
-                            serde_json::json!({ "endian": endian })
-                        }
+        let (dtype, string_dtype, endianness, has_unsupported_dtype) = match dtype_val {
+            Value::Array(_) => {
+                unreadable.get_or_insert_with(|| {
+                    UnreadableArray::unsupported_dtype("dtype", dtype_val.to_string())
+                });
+                (SampleType::Uint8, None, Endianness::Little, true)
+            }
+            Value::String(dtype_str) => match parse_v2_string_dtype(dtype_str, &codecs) {
+                Ok(Some(sd)) => {
+                    let end = match &sd {
+                        StringDtype::FixedUtf32 { endianness, .. } => *endianness,
+                        _ => Endianness::Little,
                     };
-                    codecs.insert(
-                        index,
-                        CodecSpec {
-                            name: "bytes".into(),
-                            configuration,
-                        },
-                    );
+                    (SampleType::Uint8, Some(sd), end, false)
                 }
-                if order_f && shape.len() > 1 {
-                    let order: Vec<_> = (0..shape.len()).rev().collect();
-                    codecs.insert(
-                        0,
-                        CodecSpec {
-                            name: "transpose".into(),
-                            configuration: serde_json::json!({ "order": order }),
-                        },
-                    );
+                Err(ZarrError::UnsupportedSampleType(name)) => {
+                    unreadable
+                        .get_or_insert_with(|| UnreadableArray::unsupported_dtype("dtype", name));
+                    (SampleType::Uint8, None, Endianness::Little, true)
                 }
-                (dt, None, end)
-            };
+                Err(other) => return Err(other),
+                Ok(None) => match parse_v2_dtype(dtype_str) {
+                    Err(ZarrError::UnsupportedSampleType(name)) => {
+                        unreadable.get_or_insert_with(|| {
+                            UnreadableArray::unsupported_dtype("dtype", name)
+                        });
+                        (SampleType::Uint8, None, Endianness::Little, true)
+                    }
+                    Err(other) => return Err(other),
+                    Ok((dt, end)) => {
+                        let one_byte = dt.bytes_per_sample() == 1;
+                        match dtype_str.as_bytes().first() {
+                            Some(b'<' | b'>') => {}
+                            Some(b'|') if one_byte => {}
+                            _ => {
+                                return Err(ZarrError::BadField {
+                                    field: "dtype",
+                                    detail: format!(
+                                        "expected '<' or '>' (or '|' for b1, i1 and u1), got {dtype_str:?}"
+                                    ),
+                                });
+                            }
+                        }
+                        for codec in &mut codecs {
+                            if let Value::Object(configuration) = &mut codec.configuration {
+                                configuration.remove("id");
+                            }
+                        }
+                        // An unreadable chain is kept as the store states it: there is nothing to convert.
+                        let bytes_index = bytes_index.filter(|_| unreadable.is_none());
+                        let order_f = order_f && unreadable.is_none();
+                        if let Some(index) = bytes_index {
+                            // The serialized dtype is the one the last array-to-array codec encodes to.
+                            // When that codec declares an explicit byte order (even if the array dtype is
+                            // 1-byte `|u1` widened via `astype` to `>i2`), it wins over the array dtype's.
+                            let wire_end_override = codecs[..index].iter().rev().find_map(|codec| {
+                                let keys: &[&str] = match codec.name.as_str() {
+                                    "fixedscaleoffset" | "delta" | "quantize" => {
+                                        &["astype", "dtype"]
+                                    }
+                                    "astype" => &["encode_dtype"],
+                                    _ => return None,
+                                };
+                                keys.iter().find_map(|key| {
+                                    let dtype = codec.configuration.get(key)?.as_str()?;
+                                    match dtype.as_bytes().first() {
+                                        Some(b'<') => Some(Endianness::Little),
+                                        Some(b'>') => Some(Endianness::Big),
+                                        _ => None,
+                                    }
+                                })
+                            });
+                            let configuration = match wire_end_override {
+                                Some(wire_end) => {
+                                    let endian = match wire_end {
+                                        Endianness::Little => "little",
+                                        Endianness::Big => "big",
+                                    };
+                                    serde_json::json!({ "endian": endian })
+                                }
+                                None if one_byte => Value::Null,
+                                None => {
+                                    let endian = match end {
+                                        Endianness::Little => "little",
+                                        Endianness::Big => "big",
+                                    };
+                                    serde_json::json!({ "endian": endian })
+                                }
+                            };
+                            codecs.insert(
+                                index,
+                                CodecSpec {
+                                    name: "bytes".into(),
+                                    configuration,
+                                },
+                            );
+                        }
+                        if order_f && shape.len() > 1 {
+                            let order: Vec<_> = (0..shape.len()).rev().collect();
+                            codecs.insert(
+                                0,
+                                CodecSpec {
+                                    name: "transpose".into(),
+                                    configuration: serde_json::json!({ "order": order }),
+                                },
+                            );
+                        }
+                        (dt, None, end, false)
+                    }
+                },
+            },
+            other => {
+                return Err(ZarrError::BadField {
+                    field: "dtype",
+                    detail: format!("expected dtype string or structured dtype array, got {other}"),
+                });
+            }
+        };
 
         let attributes = zattrs.map(object_map).unwrap_or_default();
-        let (dtype, cf_unsigned) =
-            apply_cf_unsigned(dtype, string_dtype.as_ref(), parse_cf_unsigned(&attributes)?)?;
-        let raw_fill = fill_value(v.get("fill_value"));
+        let (dtype, cf_unsigned) = if has_unsupported_dtype {
+            (dtype, false)
+        } else {
+            apply_cf_unsigned(dtype, string_dtype.as_ref(), parse_cf_unsigned(&attributes)?)?
+        };
+        if !has_unsupported_dtype && string_dtype.is_none()
+            && let Err(why) = validate_cf_fill_attrs(&attributes, dtype, endianness)
+        {
+            unreadable.get_or_insert(why);
+        }
+        let raw_fill = if has_unsupported_dtype || string_dtype.is_some() {
+            None
+        } else {
+            v.get("fill_value")
+                .and_then(|fv| decode_fill_value(fv, dtype, endianness).ok().flatten())
+        };
         let fill_value = if cf_unsigned {
             raw_fill.map(|fv| reinterpret_unsigned_f64(fv, dtype))
         } else {
@@ -757,7 +830,7 @@ impl ArrayMeta {
             chunk_key: ChunkKeyEncoding::V2 { separator },
             dimension_names,
             attributes,
-            unreadable,
+            unreadable: unreadable.map(Box::new),
             cf_unsigned,
         })
     }
@@ -770,19 +843,61 @@ impl ArrayMeta {
 
     /// Parse a v3 array from an already-parsed JSON value (used by v3 consolidated metadata).
     pub fn from_v3_value(v: &Value) -> Result<Self, ZarrError> {
+        let meta = Self::from_v3_value_listed(v)?;
+        meta.require_readable()?;
+        Ok(meta)
+    }
+
+    /// [`Self::from_v3_value`], except that an array with an unsupported `data_type` (including
+    /// extension/object-form types such as `fixed_length_utf32` or `numpy.datetime64`) or an
+    /// undecodable CF `_FillValue` / `missing_value` attribute does not fail opening the whole
+    /// store. The array comes back with [`ArrayMeta::unreadable`] set, and reading or selecting
+    /// it returns the error `from_v3_value` would have.
+    pub fn from_v3_value_listed(v: &Value) -> Result<Self, ZarrError> {
         match v.get("zarr_format").and_then(Value::as_u64) {
             Some(3) | None => {}
             Some(other) => return Err(ZarrError::UnsupportedVersion(other)),
         }
         let shape = u64_vec(v, "shape")?;
-        let raw_dtype = v
+        let dtype_val = v
             .get("data_type")
-            .and_then(Value::as_str)
             .ok_or(ZarrError::MissingField { field: "data_type" })?;
-        let (dtype, string_dtype) = if raw_dtype == "string" {
-            (SampleType::Uint8, Some(StringDtype::VlenUtf8))
-        } else {
-            (parse_v3_dtype(raw_dtype)?, None)
+        let mut unreadable = None;
+        let (dtype, string_dtype, has_unsupported_dtype) = match dtype_val {
+            Value::String(raw_dtype) => {
+                if raw_dtype == "string" {
+                    (SampleType::Uint8, Some(StringDtype::VlenUtf8), false)
+                } else {
+                    match parse_v3_dtype(raw_dtype) {
+                        Ok(dt) => (dt, None, false),
+                        Err(ZarrError::UnsupportedSampleType(name)) => {
+                            unreadable =
+                                Some(UnreadableArray::unsupported_dtype("data_type", name));
+                            (SampleType::Uint8, None, true)
+                        }
+                        Err(other) => return Err(other),
+                    }
+                }
+            }
+            Value::Object(obj) => {
+                let name = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or(ZarrError::MissingField {
+                        field: "data_type.name",
+                    })?;
+                unreadable = Some(UnreadableArray::unsupported_dtype(
+                    "data_type",
+                    name.to_string(),
+                ));
+                (SampleType::Uint8, None, true)
+            }
+            other => {
+                return Err(ZarrError::BadField {
+                    field: "data_type",
+                    detail: format!("expected data_type string or extension object, got {other}"),
+                });
+            }
         };
 
         let grid = v.get("chunk_grid").ok_or(ZarrError::MissingField {
@@ -844,9 +959,22 @@ impl ArrayMeta {
         });
 
         let attributes = v.get("attributes").map(object_map).unwrap_or_default();
-        let (dtype, cf_unsigned) =
-            apply_cf_unsigned(dtype, string_dtype.as_ref(), parse_cf_unsigned(&attributes)?)?;
-        let raw_fill = fill_value(v.get("fill_value"));
+        let (dtype, cf_unsigned) = if has_unsupported_dtype {
+            (dtype, false)
+        } else {
+            apply_cf_unsigned(dtype, string_dtype.as_ref(), parse_cf_unsigned(&attributes)?)?
+        };
+        if !has_unsupported_dtype && string_dtype.is_none()
+            && let Err(why) = validate_cf_fill_attrs(&attributes, dtype, endianness)
+        {
+            unreadable.get_or_insert(why);
+        }
+        let raw_fill = if has_unsupported_dtype || string_dtype.is_some() {
+            None
+        } else {
+            v.get("fill_value")
+                .and_then(|fv| decode_fill_value(fv, dtype, endianness).ok().flatten())
+        };
         let fill_value = if cf_unsigned {
             raw_fill.map(|fv| reinterpret_unsigned_f64(fv, dtype))
         } else {
@@ -865,7 +993,7 @@ impl ArrayMeta {
             chunk_key,
             dimension_names,
             attributes,
-            unreadable: None,
+            unreadable: unreadable.map(Box::new),
             cf_unsigned,
         })
     }
@@ -900,8 +1028,10 @@ impl ArrayMeta {
         self.string_dtype.is_some()
     }
 
-    /// Numeric sample type for renderable data / numeric coordinate arrays; rejects string arrays.
+    /// Numeric sample type for renderable data / numeric coordinate arrays; rejects string arrays
+    /// and arrays with an unreadable data type.
     pub fn numeric_dtype(&self) -> Result<SampleType, ZarrError> {
+        self.require_readable()?;
         if self.string_dtype.is_some() {
             return Err(ZarrError::UnsupportedSampleType(self.dtype_label()));
         }
@@ -924,8 +1054,16 @@ impl ArrayMeta {
         })
     }
 
-    /// Human-readable dtype string (preserves `"|S8"`, `"<U12"`, `"string"` on string arrays).
+    /// Human-readable dtype string (preserves `"|S8"`, `"<U12"`, `"string"` on string arrays,
+    /// and the unsupported dtype name on unreadable arrays).
     pub fn dtype_label(&self) -> String {
+        if let Some(dtype_name) = self
+            .unreadable
+            .as_ref()
+            .and_then(|u| u.unsupported_dtype.as_deref())
+        {
+            return dtype_name.to_string();
+        }
         match &self.string_dtype {
             Some(sd) => sd.label(),
             None => self.dtype.numpy_name().to_string(),
@@ -970,12 +1108,15 @@ impl ArrayMeta {
             ZarrVersion::V2 => self.fill_value,
             ZarrVersion::V3 => None,
         };
-        fill_value(self.attributes.get("_FillValue"))
+        self.attributes
+            .get("_FillValue")
+            .and_then(|v| decode_fill_value(v, self.dtype, self.endianness).ok().flatten())
             .map(reinterpret)
             .or_else(|| {
-                fill_values_list(self.attributes.get("missing_value"))
-                    .into_iter()
-                    .next()
+                self.attributes
+                    .get("missing_value")
+                    .and_then(|v| decode_fill_values_list(v, self.dtype, self.endianness).ok())
+                    .and_then(|list| list.into_iter().next())
                     .map(reinterpret)
             })
             .or(storage_fallback)
@@ -1004,14 +1145,21 @@ impl ArrayMeta {
             ZarrVersion::V3 => None,
         };
         let mut out = Vec::new();
-        let primary = fill_value(self.attributes.get("_FillValue"))
+        let primary = self
+            .attributes
+            .get("_FillValue")
+            .and_then(|v| decode_fill_value(v, self.dtype, self.endianness).ok().flatten())
             .map(reinterpret)
             .or(storage_fallback);
         if let Some(v) = primary {
             push_unique_f64(&mut out, v);
         }
-        for v in fill_values_list(self.attributes.get("missing_value")) {
-            push_unique_f64(&mut out, reinterpret(v));
+        if let Some(mv) = self.attributes.get("missing_value")
+            && let Ok(vals) = decode_fill_values_list(mv, self.dtype, self.endianness)
+        {
+            for v in vals {
+                push_unique_f64(&mut out, reinterpret(v));
+            }
         }
         out
     }
@@ -1101,9 +1249,8 @@ fn parse_v2_codecs(
             _ => V2CodecKind::ByteToByte,
         };
         if kind < last_kind || (kind == last_kind && kind == V2CodecKind::ArrayToBytes) {
-            unreadable.get_or_insert(UnreadableArray {
-                field,
-                detail: format!("codec {:?} is out of order", codec.name),
+            unreadable.get_or_insert_with(|| {
+                UnreadableArray::bad_field(field, format!("codec {:?} is out of order", codec.name))
             });
         }
         match kind {
@@ -1175,29 +1322,177 @@ fn object_map(v: &Value) -> BTreeMap<String, Value> {
         .unwrap_or_default()
 }
 
-/// Both versions allow a number, `null`, or one of the three non-finite spellings. Raw base64 fill
-/// values for byte-array dtypes are not rendered by cogzilla and read as "no fill value".
-fn fill_value(v: Option<&Value>) -> Option<f64> {
+fn is_float_dtype(dtype: SampleType) -> bool {
+    matches!(
+        dtype,
+        SampleType::Float16 | SampleType::Float32 | SampleType::Float64
+    )
+}
+
+fn is_complex_dtype(dtype: SampleType) -> bool {
+    matches!(
+        dtype,
+        SampleType::CInt16 | SampleType::CInt32 | SampleType::CFloat32 | SampleType::CFloat64
+    )
+}
+
+/// Validate CF `_FillValue` and `missing_value` attributes on a numeric array so an undecodable
+/// sentinel is reported via [`ArrayMeta::unreadable`] instead of silently falling back to the
+/// array's `fill_value`.
+fn validate_cf_fill_attrs(
+    attributes: &BTreeMap<String, Value>,
+    dtype: SampleType,
+    endianness: Endianness,
+) -> Result<(), UnreadableArray> {
+    if is_complex_dtype(dtype) {
+        return Ok(());
+    }
+    if let Some(v) = attributes.get("_FillValue")
+        && let Err(detail) = decode_fill_value(v, dtype, endianness)
+    {
+        return Err(UnreadableArray::bad_field("_FillValue", detail));
+    }
+    if let Some(v) = attributes.get("missing_value")
+        && let Err(detail) = decode_fill_values_list(v, dtype, endianness)
+    {
+        return Err(UnreadableArray::bad_field("missing_value", detail));
+    }
+    Ok(())
+}
+
+/// Decode a Zarr/CF fill value (`fill_value`, `_FillValue`, or one element of `missing_value`)
+/// for a numeric array of `dtype` and `endianness`.
+///
+/// Accepts JSON `null` (`Ok(None)`), numbers, booleans, special float spellings (`"NaN"`,
+/// `"Infinity"`, `"-Infinity"`), numeric strings, and — on floating-point dtypes — Zarr v3
+/// `"0x..."` hex bit patterns and standard base64-encoded IEEE 754 floats (2, 4, or 8 bytes in
+/// the array's byte order).
+fn decode_fill_value(
+    v: &Value,
+    dtype: SampleType,
+    endianness: Endianness,
+) -> Result<Option<f64>, String> {
     match v {
-        None | Some(Value::Null) => None,
-        Some(Value::Number(n)) => n.as_f64(),
-        Some(Value::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
-        Some(Value::String(s)) => match s.as_str() {
-            "NaN" => Some(f64::NAN),
-            "Infinity" => Some(f64::INFINITY),
-            "-Infinity" => Some(f64::NEG_INFINITY),
-            _ => None,
-        },
-        Some(_) => None,
+        Value::Null => Ok(None),
+        Value::Number(n) => n
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| format!("numeric fill value {n} is out of f64 range")),
+        Value::Bool(b) => Ok(Some(if *b { 1.0 } else { 0.0 })),
+        Value::String(s) => decode_fill_value_str(s, dtype, endianness).map(Some),
+        other => Err(format!("cannot decode fill value {other}")),
+    }
+}
+
+fn decode_fill_value_str(
+    s: &str,
+    dtype: SampleType,
+    endianness: Endianness,
+) -> Result<f64, String> {
+    match s {
+        "NaN" => return Ok(f64::NAN),
+        "Infinity" => return Ok(f64::INFINITY),
+        "-Infinity" => return Ok(f64::NEG_INFINITY),
+        _ => {}
+    }
+
+    if is_float_dtype(dtype) {
+        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            return decode_hex_float(hex, s);
+        }
+        if let Ok(v) = s.parse::<f64>() {
+            return Ok(v);
+        }
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(s) {
+            return decode_float_bytes(&bytes, endianness, s);
+        }
+        return Err(format!(
+            "cannot decode string {s:?} as a {} fill value (expected number, NaN/Infinity/-Infinity, 0x hex, or 2/4/8-byte base64 float)",
+            dtype.numpy_name()
+        ));
+    }
+
+    if let Ok(v) = s.parse::<f64>() {
+        return Ok(v);
+    }
+
+    Err(format!(
+        "cannot decode string {s:?} as a {} fill value",
+        dtype.numpy_name()
+    ))
+}
+
+fn decode_hex_float(hex: &str, raw: &str) -> Result<f64, String> {
+    match hex.len() {
+        4 => u16::from_str_radix(hex, 16)
+            .map(|bits| f64::from(half::f16::from_bits(bits).to_f32()))
+            .map_err(|_| format!("invalid hex float fill value {raw:?}")),
+        8 => u32::from_str_radix(hex, 16)
+            .map(|bits| f64::from(f32::from_bits(bits)))
+            .map_err(|_| format!("invalid hex float fill value {raw:?}")),
+        16 => u64::from_str_radix(hex, 16)
+            .map(f64::from_bits)
+            .map_err(|_| format!("invalid hex float fill value {raw:?}")),
+        _ => Err(format!(
+            "invalid hex float fill value {raw:?}: expected 4, 8, or 16 hex digits"
+        )),
+    }
+}
+
+fn decode_float_bytes(bytes: &[u8], endianness: Endianness, raw: &str) -> Result<f64, String> {
+    match bytes.len() {
+        2 => {
+            let arr = [bytes[0], bytes[1]];
+            let f = match endianness {
+                Endianness::Little => half::f16::from_le_bytes(arr),
+                Endianness::Big => half::f16::from_be_bytes(arr),
+            };
+            Ok(f64::from(f.to_f32()))
+        }
+        4 => {
+            let arr = [bytes[0], bytes[1], bytes[2], bytes[3]];
+            let f = match endianness {
+                Endianness::Little => f32::from_le_bytes(arr),
+                Endianness::Big => f32::from_be_bytes(arr),
+            };
+            Ok(f64::from(f))
+        }
+        8 => {
+            let arr = [
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ];
+            let f = match endianness {
+                Endianness::Little => f64::from_le_bytes(arr),
+                Endianness::Big => f64::from_be_bytes(arr),
+            };
+            Ok(f)
+        }
+        n => Err(format!(
+            "cannot decode base64 fill value {raw:?}: decoded {n} bytes, expected 2, 4, or 8 bytes for IEEE 754 float"
+        )),
     }
 }
 
 /// Extract one or more fill/missing values from a JSON scalar or array (used for CF `missing_value`).
-fn fill_values_list(v: Option<&Value>) -> Vec<f64> {
+fn decode_fill_values_list(
+    v: &Value,
+    dtype: SampleType,
+    endianness: Endianness,
+) -> Result<Vec<f64>, String> {
     match v {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(arr)) => arr.iter().filter_map(|elem| fill_value(Some(elem))).collect(),
-        Some(scalar) => fill_value(Some(scalar)).into_iter().collect(),
+        Value::Null => Ok(Vec::new()),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for elem in arr {
+                if let Some(val) = decode_fill_value(elem, dtype, endianness)? {
+                    out.push(val);
+                }
+            }
+            Ok(out)
+        }
+        scalar => Ok(decode_fill_value(scalar, dtype, endianness)?
+            .into_iter()
+            .collect()),
     }
 }
 
@@ -1819,5 +2114,199 @@ mod tests {
         .unwrap();
         assert_eq!(v2_null.effective_nodata(), None);
         assert!(v2_null.nodata_values().is_empty());
+    }
+
+    #[test]
+    fn v3_extension_and_v2_structured_dtypes_report_unsupported_data_type() {
+        // v3 fixed_length_utf32 (xarray string coordinate)
+        let v3_utf32 = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [3],
+            "data_type": {"name": "fixed_length_utf32", "configuration": {"length_bytes": 16}},
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3]}},
+            "fill_value": "",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["labels"],
+            "attributes": {}
+        });
+        let err = ArrayMeta::from_v3_value(&v3_utf32).unwrap_err();
+        assert!(
+            matches!(&err, ZarrError::UnsupportedSampleType(name) if name == "fixed_length_utf32"),
+            "{err}"
+        );
+        assert_eq!(err.to_string(), "unsupported data type fixed_length_utf32");
+        let listed = ArrayMeta::from_v3_value_listed(&v3_utf32).unwrap();
+        assert!(listed.unreadable.is_some());
+        assert_eq!(listed.dtype_label(), "fixed_length_utf32");
+        assert_eq!(listed.require_readable().unwrap_err().to_string(), err.to_string());
+
+        // v3 numpy.datetime64
+        let v3_dt64 = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [4],
+            "data_type": {"name": "numpy.datetime64", "configuration": {"unit": "ns", "scale_factor": 1}},
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
+            "fill_value": 0,
+            "codecs": ["bytes"],
+            "attributes": {}
+        });
+        let err_dt = ArrayMeta::from_v3_value(&v3_dt64).unwrap_err();
+        assert_eq!(err_dt.to_string(), "unsupported data type numpy.datetime64");
+        let listed_dt = ArrayMeta::from_v3_value_listed(&v3_dt64).unwrap();
+        assert_eq!(listed_dt.dtype_label(), "numpy.datetime64");
+
+        // v2 datetime64[ns]
+        let v2_dt64 = serde_json::json!({
+            "zarr_format": 2,
+            "shape": [4, 4],
+            "chunks": [4, 4],
+            "dtype": "<M8[ns]",
+            "fill_value": null,
+            "order": "C"
+        });
+        let err_v2_dt = ArrayMeta::from_v2_value(&v2_dt64, None).unwrap_err();
+        assert!(
+            matches!(&err_v2_dt, ZarrError::UnsupportedSampleType(d) if d == "M8[ns]"),
+            "{err_v2_dt}"
+        );
+        let listed_v2_dt = ArrayMeta::from_v2_value_listed(&v2_dt64, None).unwrap();
+        assert_eq!(
+            listed_v2_dt.require_readable().unwrap_err().to_string(),
+            err_v2_dt.to_string()
+        );
+
+        // v2 structured dtype
+        let v2_struct = serde_json::json!({
+            "zarr_format": 2,
+            "shape": [4, 4],
+            "chunks": [4, 4],
+            "dtype": [["a", "<i4"], ["b", "<f4"]],
+            "fill_value": null,
+            "order": "C"
+        });
+        let err_v2_struct = ArrayMeta::from_v2_value(&v2_struct, None).unwrap_err();
+        assert!(
+            matches!(&err_v2_struct, ZarrError::UnsupportedSampleType(d) if d.contains("<i4")),
+            "{err_v2_struct}"
+        );
+        let listed_v2_struct = ArrayMeta::from_v2_value_listed(&v2_struct, None).unwrap();
+        assert_eq!(
+            listed_v2_struct.require_readable().unwrap_err().to_string(),
+            err_v2_struct.to_string()
+        );
+    }
+
+    #[test]
+    fn base64_and_hex_float_fill_and_missing_values_decode_and_reject_garbage() {
+        let make_v3 = |dtype: &str, endian: &str, attrs: Value| {
+            serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [4, 4],
+                "data_type": dtype,
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
+                "fill_value": "NaN",
+                "codecs": [{"name": "bytes", "configuration": {"endian": endian}}],
+                "attributes": attrs,
+            })
+        };
+
+        // 1) xarray v3 float32 with 8-byte LE f64 base64 _FillValue ("AAAAAICHw8A=" == -9999.0)
+        let m_xarray = ArrayMeta::from_v3_value(&make_v3(
+            "float32",
+            "little",
+            serde_json::json!({"_FillValue": "AAAAAICHw8A="}),
+        ))
+        .unwrap();
+        assert_eq!(m_xarray.effective_nodata(), Some(-9999.0));
+        assert_eq!(m_xarray.nodata_values(), vec![-9999.0]);
+
+        // 2) xarray v3 default NaN base64 ("AAAAAAAA+H8=")
+        let m_nan = ArrayMeta::from_v3_value(&make_v3(
+            "float32",
+            "little",
+            serde_json::json!({"_FillValue": "AAAAAAAA+H8="}),
+        ))
+        .unwrap();
+        assert!(m_nan.effective_nodata().unwrap().is_nan());
+
+        // 3) 4-byte LE f32 base64 and 4-byte BE f32 base64
+        let f32_le_b64 = base64::engine::general_purpose::STANDARD.encode((-9999.0_f32).to_le_bytes());
+        let f32_be_b64 = base64::engine::general_purpose::STANDARD.encode((-9999.0_f32).to_be_bytes());
+        let m_f32_le = ArrayMeta::from_v3_value(&make_v3(
+            "float32",
+            "little",
+            serde_json::json!({"_FillValue": f32_le_b64}),
+        ))
+        .unwrap();
+        assert_eq!(m_f32_le.effective_nodata(), Some(-9999.0));
+        let m_f32_be = ArrayMeta::from_v3_value(&make_v3(
+            "float32",
+            "big",
+            serde_json::json!({"_FillValue": f32_be_b64}),
+        ))
+        .unwrap();
+        assert_eq!(m_f32_be.effective_nodata(), Some(-9999.0));
+
+        // 4) 2-byte LE f16 base64
+        let f16_val = half::f16::from_f32(-999.0);
+        let f16_b64 = base64::engine::general_purpose::STANDARD.encode(f16_val.to_le_bytes());
+        let m_f16 = ArrayMeta::from_v3_value(&make_v3(
+            "float16",
+            "little",
+            serde_json::json!({"_FillValue": f16_b64}),
+        ))
+        .unwrap();
+        assert_eq!(m_f16.effective_nodata(), Some(f64::from(f16_val.to_f32())));
+
+        // 5) 0x hex strings (f32 and f64)
+        let m_hex = ArrayMeta::from_v3_value(&make_v3(
+            "float32",
+            "little",
+            serde_json::json!({
+                "_FillValue": "0xc61c3c00",
+                "missing_value": ["0xc0c3878000000000", "0xc45e0000"]
+            }),
+        ))
+        .unwrap();
+        assert_eq!(m_hex.effective_nodata(), Some(-9999.0));
+        assert_eq!(m_hex.nodata_values(), vec![-9999.0, -888.0]);
+
+        // 6) Vector missing_value with base64 elements
+        let m888_b64 = base64::engine::general_purpose::STANDARD.encode((-888.0_f32).to_le_bytes());
+        let m_vec = ArrayMeta::from_v3_value(&make_v3(
+            "float32",
+            "little",
+            serde_json::json!({"missing_value": ["AAAAAICHw8A=", m888_b64]}),
+        ))
+        .unwrap();
+        assert_eq!(m_vec.effective_nodata(), Some(-9999.0));
+        assert_eq!(m_vec.nodata_values(), vec![-9999.0, -888.0]);
+
+        // 7) Undecodable _FillValue or missing_value is reported, not silently ignored
+        for bad_val in ["not-a-float!", "AAAA", ""] {
+            let err = ArrayMeta::from_v3_value(&make_v3(
+                "float32",
+                "little",
+                serde_json::json!({"_FillValue": bad_val}),
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(err, ZarrError::BadField { field: "_FillValue", .. }),
+                "expected BadField(_FillValue) for {bad_val:?}, got {err:?}"
+            );
+        }
+        let err_mv = ArrayMeta::from_v3_value(&make_v3(
+            "float32",
+            "little",
+            serde_json::json!({"missing_value": ["AAAAAICHw8A=", "bogus!"]}),
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(err_mv, ZarrError::BadField { field: "missing_value", .. }),
+            "{err_mv:?}"
+        );
     }
 }

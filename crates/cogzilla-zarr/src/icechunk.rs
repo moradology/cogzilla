@@ -531,7 +531,7 @@ fn synthesize_array_meta(
     {
         obj.insert("dimension_names".into(), serde_json::json!(names));
     }
-    let meta = ArrayMeta::from_v3_value(&val)?;
+    let meta = ArrayMeta::from_v3_value_listed(&val)?;
     Ok((meta, val))
 }
 

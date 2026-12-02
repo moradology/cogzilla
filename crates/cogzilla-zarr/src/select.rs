@@ -148,6 +148,7 @@ fn build_selected<'a>(
     store_prefix: String,
     meta: &'a ArrayMeta,
 ) -> Result<SelectedVariable<'a>, ZarrError> {
+    meta.require_readable()?;
     meta.require_renderable_rank()?;
     meta.numeric_dtype()?;
     let dims = arrange_dims(meta)?;

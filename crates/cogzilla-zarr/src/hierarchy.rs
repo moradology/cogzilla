@@ -131,7 +131,7 @@ impl ZarrHierarchy {
             .unwrap_or("group");
 
         if node_type == "array" {
-            let meta = ArrayMeta::from_v3_value(root_val)?;
+            let meta = ArrayMeta::from_v3_value_listed(root_val)?;
             let mut nodes = BTreeMap::new();
             nodes.insert(String::new(), ZarrNode::Array(meta));
             tracing::debug!("opened Zarr v3 root array");
@@ -174,7 +174,7 @@ impl ZarrHierarchy {
                     .unwrap_or("group");
                 match nt {
                     "array" => {
-                        let meta = ArrayMeta::from_v3_value(entry)?;
+                        let meta = ArrayMeta::from_v3_value_listed(entry)?;
                         nodes.insert(path, ZarrNode::Array(meta));
                     }
                     "group" => {
@@ -488,7 +488,7 @@ async fn walk_v3_group(
                 .unwrap_or("group");
             match nt {
                 "array" => {
-                    let meta = ArrayMeta::from_v3_value(&val)?;
+                    let meta = ArrayMeta::from_v3_value_listed(&val)?;
                     nodes.insert(child_path, ZarrNode::Array(meta));
                 }
                 "group" => {
@@ -1653,6 +1653,171 @@ mod tests {
             serde_json::json!({"compressor": {"level": 1}}),
         ] {
             assert!(ArrayMeta::from_v2_value_listed(&array(extra), None).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn v3_and_v2_stores_open_when_one_array_has_unsupported_dtype() {
+        // 1) Zarr v3 (consolidated & walked) with fixed_length_utf32 + numpy.datetime64 + good float32
+        let good_v3 = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2],
+            "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": "NaN",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y", "x"],
+            "attributes": {}
+        });
+        let utf32_v3 = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2],
+            "data_type": {"name": "fixed_length_utf32", "configuration": {"length_bytes": 16}},
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+            "fill_value": "",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["labels"],
+            "attributes": {}
+        });
+        let dt64_v3 = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2],
+            "data_type": {"name": "numpy.datetime64", "configuration": {"unit": "ns", "scale_factor": 1}},
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "fill_value": 0,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y", "x"],
+            "attributes": {}
+        });
+
+        for consolidated in [true, false] {
+            let mut store = MemoryStore::new();
+            if consolidated {
+                store.insert(
+                    "zarr.json",
+                    serde_json::to_vec(&serde_json::json!({
+                        "zarr_format": 3,
+                        "node_type": "group",
+                        "attributes": {},
+                        "consolidated_metadata": {
+                            "kind": "inline",
+                            "metadata": {
+                                "good": good_v3,
+                                "labels": utf32_v3,
+                                "ts": dt64_v3,
+                            }
+                        }
+                    }))
+                    .unwrap(),
+                );
+            } else {
+                store.insert(
+                    "zarr.json",
+                    r#"{"zarr_format":3,"node_type":"group","attributes":{}}"#,
+                );
+                store.insert("good/zarr.json", serde_json::to_vec(&good_v3).unwrap());
+                store.insert("labels/zarr.json", serde_json::to_vec(&utf32_v3).unwrap());
+                store.insert("ts/zarr.json", serde_json::to_vec(&dt64_v3).unwrap());
+            }
+            let h = ZarrHierarchy::open(&store).await.unwrap();
+            assert_eq!(
+                h.open_mode,
+                if consolidated {
+                    OpenMode::V3Consolidated
+                } else {
+                    OpenMode::V3Walked
+                }
+            );
+            assert!(crate::select_variable(&h, None, Some("good")).is_ok());
+            let err_lbl = crate::select_variable(&h, None, Some("labels")).unwrap_err();
+            assert_eq!(err_lbl.to_string(), "unsupported data type fixed_length_utf32");
+            let err_ts = crate::select_variable(&h, None, Some("ts")).unwrap_err();
+            assert_eq!(err_ts.to_string(), "unsupported data type numpy.datetime64");
+        }
+
+        // 2) Zarr v2 (consolidated & walked) with <M8[ns] + structured dtype + good float32
+        let good_v2 = serde_json::json!({
+            "zarr_format": 2,
+            "shape": [2, 2],
+            "chunks": [2, 2],
+            "dtype": "<f4",
+            "compressor": null,
+            "fill_value": "NaN",
+            "order": "C",
+            "filters": null
+        });
+        let dt64_v2 = serde_json::json!({
+            "zarr_format": 2,
+            "shape": [2, 2],
+            "chunks": [2, 2],
+            "dtype": "<M8[ns]",
+            "compressor": null,
+            "fill_value": null,
+            "order": "C",
+            "filters": null
+        });
+        let struct_v2 = serde_json::json!({
+            "zarr_format": 2,
+            "shape": [2, 2],
+            "chunks": [2, 2],
+            "dtype": [["a", "<i4"], ["b", "<f4"]],
+            "compressor": null,
+            "fill_value": null,
+            "order": "C",
+            "filters": null
+        });
+        let attrs_yx = serde_json::json!({"_ARRAY_DIMENSIONS": ["y", "x"]});
+
+        for consolidated in [true, false] {
+            let mut store = MemoryStore::new();
+            if consolidated {
+                store.insert(
+                    ".zmetadata",
+                    serde_json::to_vec(&serde_json::json!({
+                        "zarr_consolidated_format": 1,
+                        "metadata": {
+                            ".zgroup": {"zarr_format": 2},
+                            "good/.zarray": good_v2,
+                            "good/.zattrs": attrs_yx,
+                            "ts/.zarray": dt64_v2,
+                            "ts/.zattrs": attrs_yx,
+                            "rec/.zarray": struct_v2,
+                            "rec/.zattrs": attrs_yx,
+                        }
+                    }))
+                    .unwrap(),
+                );
+            } else {
+                store.insert(".zgroup", r#"{"zarr_format":2}"#);
+                store.insert("good/.zarray", serde_json::to_vec(&good_v2).unwrap());
+                store.insert("good/.zattrs", serde_json::to_vec(&attrs_yx).unwrap());
+                store.insert("ts/.zarray", serde_json::to_vec(&dt64_v2).unwrap());
+                store.insert("ts/.zattrs", serde_json::to_vec(&attrs_yx).unwrap());
+                store.insert("rec/.zarray", serde_json::to_vec(&struct_v2).unwrap());
+                store.insert("rec/.zattrs", serde_json::to_vec(&attrs_yx).unwrap());
+            }
+            let h = ZarrHierarchy::open(&store).await.unwrap();
+            assert_eq!(
+                h.open_mode,
+                if consolidated {
+                    OpenMode::V2Consolidated
+                } else {
+                    OpenMode::V2Walked
+                }
+            );
+            assert!(crate::select_variable(&h, None, Some("good")).is_ok());
+            let err_ts = crate::select_variable(&h, None, Some("ts")).unwrap_err();
+            assert!(err_ts.to_string().contains("M8[ns]"), "{err_ts}");
+            let err_rec = crate::select_variable(&h, None, Some("rec")).unwrap_err();
+            assert!(
+                err_rec.to_string().contains("unsupported data type")
+                    && err_rec.to_string().contains("<i4"),
+                "{err_rec}"
+            );
         }
     }
 }
