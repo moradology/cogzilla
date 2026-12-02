@@ -1680,6 +1680,266 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
     }
 }
 
+#[inline(always)]
+fn write_rgb_nonclean_px(
+    row_rgba: &mut [u8],
+    off: usize,
+    rgb: [f32; 3],
+    inv: [f32; 3],
+    mins: [f32; 3],
+    fill: [f32; 3],
+) {
+    let [r, g, b] = rgb;
+    if r.is_nan() && g.is_nan() && b.is_nan() {
+        row_rgba[off] = 0;
+        row_rgba[off + 1] = 0;
+        row_rgba[off + 2] = 0;
+        row_rgba[off + 3] = 0;
+    } else {
+        let r = if r.is_nan() { fill[0] } else { r };
+        let g = if g.is_nan() { fill[1] } else { g };
+        let b = if b.is_nan() { fill[2] } else { b };
+        row_rgba[off] = rescale_u8(r, inv[0], mins[0]);
+        row_rgba[off + 1] = rescale_u8(g, inv[1], mins[1]);
+        row_rgba[off + 2] = rescale_u8(b, inv[2], mins[2]);
+        row_rgba[off + 3] = 255;
+    }
+}
+
+/// Fused 3-band non-clean RGBA row sampler for nearest-neighbor and bilinear resampling.
+///
+/// When all 3 bands share the same IFD dimensions and tile grid (and have no per-band
+/// `nodata_override` or `scale_offset`), computes `(x, y)` and block/pixel indices once per
+/// pixel instead of 3× and caches the last decoded `F32` block triple across consecutive pixels
+/// in the row. Falls back to per-band `sample_val` on block/type mismatches or boundary quads,
+/// preserving bit-exact output.
+fn sample_rgb_row_nonclean<const N: usize, const BILINEAR: bool>(
+    plan: &CoordPlan<N>,
+    py: usize,
+    srcs: &[BandSource<'_>; 3],
+    inv: [f32; 3],
+    mins: [f32; 3],
+    fill: [f32; 3],
+    row_rgba: &mut [u8],
+) {
+    let s0 = &srcs[0];
+    let s1 = &srcs[1];
+    let s2 = &srcs[2];
+    let aligned = s0.same_grid_as(s1)
+        && s0.same_grid_as(s2)
+        && s0.ifd_w() == s1.ifd_w()
+        && s0.ifd_w() == s2.ifd_w()
+        && s0.ifd_h() == s1.ifd_h()
+        && s0.ifd_h() == s2.ifd_h()
+        && s0.nodata_override().is_none()
+        && s1.nodata_override().is_none()
+        && s2.nodata_override().is_none()
+        && s0.scale_offset().is_none()
+        && s1.scale_offset().is_none()
+        && s2.scale_offset().is_none();
+
+    if !aligned {
+        for_each_pixel_in_row(plan, py, |px, u, v| {
+            let r = sample_val::<BILINEAR, false>(s0, u, v);
+            let g = sample_val::<BILINEAR, false>(s1, u, v);
+            let b = sample_val::<BILINEAR, false>(s2, u, v);
+            write_rgb_nonclean_px(row_rgba, px * 4, [r, g, b], inv, mins, fill);
+        });
+        return;
+    }
+
+    let ifd_w = s0.ifd_w() as u32;
+    let ifd_h = s0.ifd_h() as u32;
+    let mut cached_bidx = usize::MAX;
+    let mut cached_f32: Option<(&[f32], &[f32], &[f32])> = None;
+
+    if !BILINEAR {
+        for_each_pixel_in_row(plan, py, |px, u, v| {
+            let off = px * 4;
+            if !u.is_finite() || !v.is_finite() {
+                row_rgba[off..off + 4].fill(0);
+                return;
+            }
+            let x = fast_floor_i32(u + 0.5).0;
+            let y = fast_floor_i32(v + 0.5).0;
+            if (x as u32) >= ifd_w || (y as u32) >= ifd_h {
+                row_rgba[off..off + 4].fill(0);
+                return;
+            }
+            let ux = x as u32;
+            let uy = y as u32;
+            let (r, g, b) = if let Some((bidx, pidx)) = s0.pixel_loc(ux, uy) {
+                if bidx == cached_bidx
+                    && let Some((rs, gs, bs)) = cached_f32
+                {
+                    // SAFETY: `pixel_loc` verified `pidx` is in-bounds for `b0` and `cached_f32`
+                    // verified `b0`, `b1`, `b2` have identical dimensions and `BandData::F32`.
+                    unsafe {
+                        (
+                            *rs.get_unchecked(pidx),
+                            *gs.get_unchecked(pidx),
+                            *bs.get_unchecked(pidx),
+                        )
+                    }
+                } else {
+                    // SAFETY: `pixel_loc` guarantees `bidx < s0.blocks().len()`, and `same_grid_as`
+                    // guarantees identical block grid dimensions for `s1` and `s2`.
+                    let (b0, b1, b2) = unsafe {
+                        (
+                            *s0.blocks().get_unchecked(bidx),
+                            *s1.blocks().get_unchecked(bidx),
+                            *s2.blocks().get_unchecked(bidx),
+                        )
+                    };
+                    if let (Some(b0), Some(b1), Some(b2)) = (b0, b1, b2)
+                        && b1.width == b0.width
+                        && b1.height == b0.height
+                        && b2.width == b0.width
+                        && b2.height == b0.height
+                    {
+                        if let (
+                            cogzilla_codec::BandData::F32(rs),
+                            cogzilla_codec::BandData::F32(gs),
+                            cogzilla_codec::BandData::F32(bs),
+                        ) = (&b0.data, &b1.data, &b2.data)
+                        {
+                            let rs = rs.as_slice();
+                            let gs = gs.as_slice();
+                            let bs = bs.as_slice();
+                            cached_bidx = bidx;
+                            cached_f32 = Some((rs, gs, bs));
+                            unsafe {
+                                (
+                                    *rs.get_unchecked(pidx),
+                                    *gs.get_unchecked(pidx),
+                                    *bs.get_unchecked(pidx),
+                                )
+                            }
+                        } else {
+                            unsafe {
+                                (
+                                    b0.data.get_f32_unchecked(pidx),
+                                    b1.data.get_f32_unchecked(pidx),
+                                    b2.data.get_f32_unchecked(pidx),
+                                )
+                            }
+                        }
+                    } else {
+                        (
+                            s0.sample_inbounds(ux, uy),
+                            s1.sample_inbounds(ux, uy),
+                            s2.sample_inbounds(ux, uy),
+                        )
+                    }
+                }
+            } else {
+                (
+                    s0.sample_inbounds(ux, uy),
+                    s1.sample_inbounds(ux, uy),
+                    s2.sample_inbounds(ux, uy),
+                )
+            };
+            write_rgb_nonclean_px(row_rgba, off, [r, g, b], inv, mins, fill);
+        });
+    } else {
+        let mut cached_clean = false;
+        for_each_pixel_in_row(plan, py, |px, u, v| {
+            let off = px * 4;
+            if !s0.contains_sample(u, v) {
+                row_rgba[off..off + 4].fill(0);
+                return;
+            }
+            let (x0, fx) = fast_floor_i32(u);
+            let (y0, fy) = fast_floor_i32(v);
+            if x0 >= 0
+                && y0 >= 0
+                && (x0 as u32) + 1 < ifd_w
+                && (y0 as u32) + 1 < ifd_h
+                && let Some((bidx, p00, p01)) = s0.interior_quad_loc(x0 as u32, y0 as u32)
+            {
+                if bidx != cached_bidx {
+                    cached_bidx = bidx;
+                    cached_f32 = None;
+                    cached_clean = false;
+                    // SAFETY: `interior_quad_loc` guarantees `bidx < s0.blocks().len()` and
+                    // `same_grid_as` guarantees matching block grid lengths across `s0..s2`.
+                    let (b0, b1, b2) = unsafe {
+                        (
+                            *s0.blocks().get_unchecked(bidx),
+                            *s1.blocks().get_unchecked(bidx),
+                            *s2.blocks().get_unchecked(bidx),
+                        )
+                    };
+                    if let (Some(b0), Some(b1), Some(b2)) = (b0, b1, b2)
+                        && b1.width == b0.width
+                        && b1.height == b0.height
+                        && b2.width == b0.width
+                        && b2.height == b0.height
+                        && let (
+                            cogzilla_codec::BandData::F32(rs),
+                            cogzilla_codec::BandData::F32(gs),
+                            cogzilla_codec::BandData::F32(bs),
+                        ) = (&b0.data, &b1.data, &b2.data)
+                    {
+                        cached_f32 = Some((rs.as_slice(), gs.as_slice(), bs.as_slice()));
+                        cached_clean = b0.stats.no_nodata && b1.stats.no_nodata && b2.stats.no_nodata;
+                    }
+                }
+                if let Some((rs, gs, bs)) = cached_f32 {
+                    // SAFETY: `interior_quad_loc` verified `p00 + 1` and `p01 + 1` are in-bounds.
+                    let (r00, r10, r01, r11, g00, g10, g01, g11, b00, b10, b01, b11) = unsafe {
+                        (
+                            *rs.get_unchecked(p00),
+                            *rs.get_unchecked(p00 + 1),
+                            *rs.get_unchecked(p01),
+                            *rs.get_unchecked(p01 + 1),
+                            *gs.get_unchecked(p00),
+                            *gs.get_unchecked(p00 + 1),
+                            *gs.get_unchecked(p01),
+                            *gs.get_unchecked(p01 + 1),
+                            *bs.get_unchecked(p00),
+                            *bs.get_unchecked(p00 + 1),
+                            *bs.get_unchecked(p01),
+                            *bs.get_unchecked(p01 + 1),
+                        )
+                    };
+                    if cached_clean
+                        || (!r00.is_nan()
+                            && !r10.is_nan()
+                            && !r01.is_nan()
+                            && !r11.is_nan()
+                            && !g00.is_nan()
+                            && !g10.is_nan()
+                            && !g01.is_nan()
+                            && !g11.is_nan()
+                            && !b00.is_nan()
+                            && !b10.is_nan()
+                            && !b01.is_nan()
+                            && !b11.is_nan())
+                    {
+                        let w00 = (1.0 - fx) * (1.0 - fy);
+                        let w10 = fx * (1.0 - fy);
+                        let w01 = (1.0 - fx) * fy;
+                        let w11 = fx * fy;
+                        let r = r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11;
+                        let g = g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11;
+                        let b = b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11;
+                        row_rgba[off] = rescale_u8(r, inv[0], mins[0]);
+                        row_rgba[off + 1] = rescale_u8(g, inv[1], mins[1]);
+                        row_rgba[off + 2] = rescale_u8(b, inv[2], mins[2]);
+                        row_rgba[off + 3] = 255;
+                        return;
+                    }
+                }
+            }
+            let r = sample_bilinear::<false>(s0, u, v);
+            let g = sample_bilinear::<false>(s1, u, v);
+            let b = sample_bilinear::<false>(s2, u, v);
+            write_rgb_nonclean_px(row_rgba, off, [r, g, b], inv, mins, fill);
+        });
+    }
+}
+
 fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: bool>(
     plan: &CoordPlan<N>,
     srcs: &[BandSource<'_>; 3],
@@ -1748,26 +2008,7 @@ fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: boo
                 }
                 for py in 0..N {
                     let row_rgba = &mut sc.row_buf[..N * 4];
-                    for_each_pixel_in_row(plan, py, |px, u, v| {
-                        let r = sample_val::<BILINEAR, false>(&srcs[0], u, v);
-                        let g = sample_val::<BILINEAR, false>(&srcs[1], u, v);
-                        let b = sample_val::<BILINEAR, false>(&srcs[2], u, v);
-                        let off = px * 4;
-                        if r.is_nan() && g.is_nan() && b.is_nan() {
-                            row_rgba[off] = 0;
-                            row_rgba[off + 1] = 0;
-                            row_rgba[off + 2] = 0;
-                            row_rgba[off + 3] = 0;
-                        } else {
-                            let r = if r.is_nan() { fill[0] } else { r };
-                            let g = if g.is_nan() { fill[1] } else { g };
-                            let b = if b.is_nan() { fill[2] } else { b };
-                            row_rgba[off] = rescale_u8(r, inv[0], mins[0]);
-                            row_rgba[off + 1] = rescale_u8(g, inv[1], mins[1]);
-                            row_rgba[off + 2] = rescale_u8(b, inv[2], mins[2]);
-                            row_rgba[off + 3] = 255;
-                        }
-                    });
+                    sample_rgb_row_nonclean::<N, BILINEAR>(plan, py, srcs, inv, mins, fill, row_rgba);
                     filter_sub_rgba_row(row_rgba, &mut sc.img_buf[py * stride..(py + 1) * stride]);
                 }
                 encode_filtered_png(N as u32, N as u32, 6, &sc.img_buf[..total])
@@ -1818,26 +2059,15 @@ fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: boo
                 let buf = &mut sc.img_buf[..total];
                 for py in 0..N {
                     let row_off = py * N * 4;
-                    for_each_pixel_in_row(plan, py, |px, u, v| {
-                        let r = sample_val::<BILINEAR, false>(&srcs[0], u, v);
-                        let g = sample_val::<BILINEAR, false>(&srcs[1], u, v);
-                        let b = sample_val::<BILINEAR, false>(&srcs[2], u, v);
-                        let off = row_off + px * 4;
-                        if r.is_nan() && g.is_nan() && b.is_nan() {
-                            buf[off] = 0;
-                            buf[off + 1] = 0;
-                            buf[off + 2] = 0;
-                            buf[off + 3] = 0;
-                        } else {
-                            let r = if r.is_nan() { fill[0] } else { r };
-                            let g = if g.is_nan() { fill[1] } else { g };
-                            let b = if b.is_nan() { fill[2] } else { b };
-                            buf[off] = rescale_u8(r, inv[0], mins[0]);
-                            buf[off + 1] = rescale_u8(g, inv[1], mins[1]);
-                            buf[off + 2] = rescale_u8(b, inv[2], mins[2]);
-                            buf[off + 3] = 255;
-                        }
-                    });
+                    sample_rgb_row_nonclean::<N, BILINEAR>(
+                        plan,
+                        py,
+                        srcs,
+                        inv,
+                        mins,
+                        fill,
+                        &mut buf[row_off..row_off + N * 4],
+                    );
                 }
                 encode_rgba_or_rgb_tail(N as u32, buf, false, style.format)
             }
@@ -2518,6 +2748,115 @@ mod tests {
         assert!(dark[0] >= 10.0 && dark[0] > dark[1] && dark[1] > dark[2], "dark={dark:?}");
 
         assert_eq!(lupton_rgb_u8(50.0, 100.0, 20.0, &p), [0, 0, 0]);
+    }
+
+    #[test]
+    #[allow(clippy::manual_is_multiple_of)] // keep MSRV 1.88 compatible
+    fn fused_nonclean_rgb_matches_scalar_reference_nearest_and_bilinear() {
+        use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
+        use cogzilla_proj::GRID_DIM;
+
+        // 2x2 grid of 16x16 F32 blocks (IFD 30x29 so edge blocks have partial dims)
+        let make_block = |seed: f32, bx: u32, by: u32, w: u32, h: u32, inject_nan: bool| {
+            let mut slab = AlignedF32Slab::new_uninit(16 * 16);
+            for y in 0..16u32 {
+                for x in 0..16u32 {
+                    let gx = bx * 16 + x;
+                    let gy = by * 16 + y;
+                    let mut v = ((gx as f32 * 7.3 + gy as f32 * 13.1 + seed) % 200.0) + 10.0;
+                    if inject_nan && (gx + gy) % 11 == 0 {
+                        v = f32::NAN;
+                    }
+                    slab.as_mut_slice()[(y * 16 + x) as usize] = v;
+                }
+            }
+            DecodedBand {
+                width: w,
+                height: h,
+                data: BandData::F32(slab),
+                stats: BlockStats {
+                    all_nodata: false,
+                    no_nodata: !inject_nan,
+                    min: 0.0,
+                    max: 250.0,
+                },
+            }
+        };
+
+        let r_blks = [
+            make_block(0.0, 0, 0, 16, 16, true),
+            make_block(0.0, 1, 0, 14, 16, false),
+            make_block(0.0, 0, 1, 16, 13, false),
+            make_block(0.0, 1, 1, 14, 13, true),
+        ];
+        let g_blks = [
+            make_block(37.0, 0, 0, 16, 16, true),
+            make_block(37.0, 1, 0, 14, 16, false),
+            make_block(37.0, 0, 1, 16, 13, true),
+            make_block(37.0, 1, 1, 14, 13, false),
+        ];
+        let b_blks = [
+            make_block(91.0, 0, 0, 16, 16, false),
+            make_block(91.0, 1, 0, 14, 16, false),
+            make_block(91.0, 0, 1, 16, 13, false),
+            make_block(91.0, 1, 1, 14, 13, true),
+        ];
+        let r_refs = [Some(&r_blks[0]), Some(&r_blks[1]), Some(&r_blks[2]), Some(&r_blks[3])];
+        let g_refs = [Some(&g_blks[0]), Some(&g_blks[1]), Some(&g_blks[2]), Some(&g_blks[3])];
+        let b_refs = [Some(&b_blks[0]), Some(&b_blks[1]), Some(&b_blks[2]), Some(&b_blks[3])];
+        let srcs = [
+            BandSource::new(30, 29, 16, 16, 0, 0, 2, 2, &r_refs),
+            BandSource::new(30, 29, 16, 16, 0, 0, 2, 2, &g_refs),
+            BandSource::new(30, 29, 16, 16, 0, 0, 2, 2, &b_refs),
+        ];
+
+        // Rotated Grid2D covering both in-bounds and out-of-bounds pixels
+        let mut grid_u = [0.0f32; GRID_DIM * GRID_DIM];
+        let mut grid_v = [0.0f32; GRID_DIM * GRID_DIM];
+        for gy in 0..GRID_DIM {
+            for gx in 0..GRID_DIM {
+                let fx = gx as f32 / (GRID_DIM - 1) as f32;
+                let fy = gy as f32 / (GRID_DIM - 1) as f32;
+                grid_u[gy * GRID_DIM + gx] = -2.0 + fx * 33.0 + fy * 1.5;
+                grid_v[gy * GRID_DIM + gx] = -2.0 + fy * 32.0 - fx * 1.2;
+            }
+        }
+        let plan = CoordPlan::<64>::Grid2D {
+            grid_u,
+            grid_v,
+            src_min_col: -2,
+            src_max_col: 33,
+            src_min_row: -4,
+            src_max_row: 31,
+            all_in_bounds: false,
+        };
+        let inv = [255.0 / 250.0; 3];
+        let mins = [0.0; 3];
+        let fill = [12.0, 34.0, 56.0];
+
+        for py in 0..64 {
+            let mut got_nn = [0u8; 64 * 4];
+            let mut ref_nn = [0u8; 64 * 4];
+            sample_rgb_row_nonclean::<64, false>(&plan, py, &srcs, inv, mins, fill, &mut got_nn);
+            for_each_pixel_in_row(&plan, py, |px, u, v| {
+                let r = sample_val::<false, false>(&srcs[0], u, v);
+                let g = sample_val::<false, false>(&srcs[1], u, v);
+                let b = sample_val::<false, false>(&srcs[2], u, v);
+                write_rgb_nonclean_px(&mut ref_nn, px * 4, [r, g, b], inv, mins, fill);
+            });
+            assert_eq!(got_nn, ref_nn, "nearest mismatch on row {py}");
+
+            let mut got_bi = [0u8; 64 * 4];
+            let mut ref_bi = [0u8; 64 * 4];
+            sample_rgb_row_nonclean::<64, true>(&plan, py, &srcs, inv, mins, fill, &mut got_bi);
+            for_each_pixel_in_row(&plan, py, |px, u, v| {
+                let r = sample_val::<true, false>(&srcs[0], u, v);
+                let g = sample_val::<true, false>(&srcs[1], u, v);
+                let b = sample_val::<true, false>(&srcs[2], u, v);
+                write_rgb_nonclean_px(&mut ref_bi, px * 4, [r, g, b], inv, mins, fill);
+            });
+            assert_eq!(got_bi, ref_bi, "bilinear mismatch on row {py}");
+        }
     }
 }
 
