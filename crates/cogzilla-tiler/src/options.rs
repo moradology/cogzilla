@@ -34,38 +34,18 @@ pub const DEFAULT_WEBP_QUALITY: f32 = 85.0;
 
 /// Parse a resampling mode name (ASCII case-insensitive) into [`ResampleMode`].
 ///
-/// Rejects unknown names with [`TilerError::BadRequest`] rather than silently falling back.
+/// Delegates to [`std::str::FromStr`] on [`ResampleMode`] and rejects unknown names with [`TilerError::BadRequest`].
 pub fn parse_resample_mode(name: &str) -> Result<ResampleMode, TilerError> {
-    let trimmed = name.trim();
-    match trimmed.to_ascii_lowercase().as_str() {
-        "nearest" | "near" => Ok(ResampleMode::Nearest),
-        "bilinear" | "linear" => Ok(ResampleMode::Bilinear),
-        "cubic" => Ok(ResampleMode::Cubic),
-        "cubic_spline" | "cubicspline" => Ok(ResampleMode::CubicSpline),
-        "lanczos" => Ok(ResampleMode::Lanczos),
-        "average" | "avg" => Ok(ResampleMode::Average),
-        "mode" => Ok(ResampleMode::Mode),
-        "gauss" => Ok(ResampleMode::Gauss),
-        "rms" => Ok(ResampleMode::Rms),
-        "min" => Ok(ResampleMode::Min),
-        "max" => Ok(ResampleMode::Max),
-        "med" | "median" => Ok(ResampleMode::Med),
-        "q1" => Ok(ResampleMode::Q1),
-        "q3" => Ok(ResampleMode::Q3),
-        "sum" => Ok(ResampleMode::Sum),
-        other => Err(TilerError::BadRequest(format!(
-            "unsupported resample mode '{other}'"
-        ))),
-    }
+    name.parse::<ResampleMode>()
+        .map_err(|e| TilerError::BadRequest(e.to_string()))
 }
 
 /// Parse a colormap name (ASCII case-insensitive) into [`ColormapName`].
 ///
-/// Rejects unknown names with [`TilerError::BadRequest`].
+/// Delegates to [`std::str::FromStr`] on [`ColormapName`] and rejects unknown names with [`TilerError::BadRequest`].
 pub fn parse_colormap(name: &str) -> Result<ColormapName, TilerError> {
-    let trimmed = name.trim();
-    ColormapName::from_str_opt(trimmed)
-        .ok_or_else(|| TilerError::BadRequest(format!("unknown colormap '{trimmed}'")))
+    name.parse::<ColormapName>()
+        .map_err(|e| TilerError::BadRequest(e.to_string()))
 }
 
 /// Parse an output format name (`"png"`, `"jpg"`, `"jpeg"`, `"webp"`, `"npy"`, `"tif"`,

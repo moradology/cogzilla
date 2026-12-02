@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_tiler::{
-    ByteStore, CatalogError, CatalogQuery, CogReader, DatasetInfo, DatasetReader,
-    DatasetStatistics, DatasetStatsOpts, EncodedOutput, GeoBox, GeoparquetCatalog,
-    GeoparquetOptions, MaybeSend, MosaicJsonCatalog, MosaicQuery, MosaicReader, OrthoOptions,
-    PointOpts, PointResult, RasterBuffer, ReadOpts, RenderOptions, RenderPlan, ResampleMode,
-    SceneCatalog, Selection, StacItem, StacReader, StatsOptions, TilerContext, TilerError,
-    WEB_MERCATOR_MAX_LAT, ZarrOpenOpts, ZarrReader, is_geoparquet_catalog_uri,
-    load_catalog_json_str, lookup_tms, parse_resample_mode, stac_item_from_json,
+    ByteStore, CatalogError, CatalogQuery, CogReader, ColormapName, DEFAULT_WEBP_QUALITY,
+    DatasetInfo, DatasetReader, DatasetStatistics, DatasetStatsOpts, EncodedOutput, GeoBox,
+    GeoparquetCatalog, GeoparquetOptions, MaybeSend, MosaicJsonCatalog, MosaicQuery, MosaicReader,
+    OrthoOptions, OutputFormat, PointOpts, PointResult, RasterBuffer, ReadOpts, RenderOptions,
+    RenderPlan, ResampleMode, SceneCatalog, Selection, StacItem, StacReader, StatsOptions,
+    TilerContext, TilerError, TilerOutputFormat, WEB_MERCATOR_MAX_LAT, ZarrOpenOpts, ZarrReader,
+    is_geoparquet_catalog_uri, load_catalog_json_str, lookup_tms, stac_item_from_json,
     wgs84_bbox_to_3857,
 };
 use futures_util::stream::{self, StreamExt};
@@ -29,9 +29,62 @@ use crate::raster::PyRasterArray;
 use crate::store::PyByteStore;
 use crate::table::{PyTable, json_to_py, py_to_json};
 
-/// Parse a resampling algorithm name (e.g. `"nearest"`, `"bilinear"`, `"cubic"`, `"lanczos"`).
+/// Parse a resampling algorithm name via the canonical `ResampleMode::from_str` parser.
+///
+/// Accepts all 15 canonical names (`nearest`, `bilinear`, `cubic`, `cubic_spline`, `lanczos`,
+/// `average`, `mode`, `gauss`, `rms`, `min`, `max`, `med`, `q1`, `q3`, `sum`) and canonical
+/// aliases (`near`, `linear`, `cubicspline`, `avg`, `median`), ASCII case-insensitively with
+/// surrounding whitespace trimmed. Rejects unknown or empty inputs with `ValueError`.
 pub fn parse_resample(name: &str) -> PyResult<ResampleMode> {
-    parse_resample_mode(name).map_err(|e| PyValueError::new_err(e.to_string()))
+    name.parse::<ResampleMode>()
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+/// Parse an output format name via the canonical `TilerOutputFormat::from_str` parser.
+///
+/// Accepts Python-supported formats (`auto`, `png`, `webp`, `jpg`/`jpeg`, `npy`,
+/// `tif`/`tiff`/`geotiff`, `geojson`, `mvt`), ASCII case-insensitively with surrounding
+/// whitespace trimmed, preserving Python's default WebP quality (`DEFAULT_WEBP_QUALITY = 85.0`).
+/// Rejects raw/f64 formats (`raw_f32`, `raw_f64`, `npy_f64`, `raw_rgba`), `pbf`, and unknown
+/// or empty inputs with `BadRequestError`.
+pub fn parse_output_format(name: &str) -> PyResult<TilerOutputFormat> {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("pbf") {
+        return Err(BadRequestError::new_err(
+            "unsupported output format 'pbf' (use 'mvt' for Mapbox Vector Tiles)",
+        ));
+    }
+    let parsed = trimmed
+        .parse::<TilerOutputFormat>()
+        .map_err(|e| BadRequestError::new_err(e.to_string()))?;
+    match parsed {
+        TilerOutputFormat::Raster(OutputFormat::Webp { .. }) => {
+            Ok(TilerOutputFormat::Raster(OutputFormat::Webp {
+                quality: Some(DEFAULT_WEBP_QUALITY),
+            }))
+        }
+        TilerOutputFormat::Raster(
+            OutputFormat::RawF32
+            | OutputFormat::RawF64
+            | OutputFormat::NpyF64
+            | OutputFormat::RawRgba,
+        ) => Err(BadRequestError::new_err(format!(
+            "unsupported Python output format '{trimmed}'"
+        ))),
+        other => Ok(other),
+    }
+}
+
+/// Parse a colormap name via the canonical `ColormapName::from_str` parser.
+pub fn parse_colormap_name(name: &str) -> PyResult<ColormapName> {
+    name.parse::<ColormapName>()
+        .map_err(|e| BadRequestError::new_err(e.to_string()))
+}
+
+/// Parse a mosaic pixel-selection method via the canonical `Selection::from_str` parser.
+pub fn parse_pixel_selection(name: &str) -> PyResult<Selection> {
+    name.parse::<Selection>()
+        .map_err(|e| BadRequestError::new_err(e.to_string()))
 }
 
 fn build_ortho_opts(ortho_dem: Option<String>) -> OrthoOptions {
@@ -51,10 +104,11 @@ pub fn build_read_opts(
     nodata: Option<f64>,
     ortho_dem: Option<String>,
 ) -> PyResult<ReadOpts> {
+    let parsed_resample = parse_resample(resample)?;
     RenderOptions {
         bands,
         expression: expression.map(str::to_string),
-        resample: Some(resample.to_string()),
+        resample: Some(parsed_resample.as_str().to_string()),
         unscale,
         nodata,
         ortho: build_ortho_opts(ortho_dem),
@@ -80,20 +134,32 @@ fn build_render_plan(
     band_count: impl FnOnce() -> u16,
     params: RenderGeoboxParams<'_>,
 ) -> PyResult<RenderPlan> {
-    RenderOptions {
+    let resample = params
+        .resample
+        .parse::<ResampleMode>()
+        .map_err(|e| BadRequestError::new_err(e.to_string()))?;
+    let format = parse_output_format(params.format)?;
+    let colormap = params
+        .colormap
+        .map(parse_colormap_name)
+        .transpose()?
+        .map(|cm| cm.as_str().to_string());
+    let mut plan = RenderOptions {
         bands: params.bands,
         expression: params.expression.map(str::to_string),
-        format: Some(params.format.to_string()),
-        resample: Some(params.resample.to_string()),
+        format: None,
+        resample: Some(resample.as_str().to_string()),
         rescale: params.rescale,
-        colormap: params.colormap.map(str::to_string),
+        colormap,
         unscale: params.unscale,
         nodata: params.nodata,
         ortho: build_ortho_opts(params.ortho_dem),
         ..Default::default()
     }
     .into_render_plan(band_count)
-    .map_err(|e| BadRequestError::new_err(e.to_string()))
+    .map_err(|e| BadRequestError::new_err(e.to_string()))?;
+    plan.format = format;
+    Ok(plan)
 }
 
 fn tile_geobox_for(tms: &str, z: u8, x: u32, y: u32, tile_size: Option<u32>) -> PyResult<GeoBox> {
@@ -1125,9 +1191,7 @@ impl PyMosaicReader {
         max_scenes: usize,
         ctx: Option<&PyContext>,
     ) -> PyResult<PyClassInitializer<Self>> {
-        let sel = Selection::parse(&pixel_selection.to_ascii_lowercase()).ok_or_else(|| {
-            BadRequestError::new_err(format!("unknown pixel_selection '{pixel_selection}'"))
-        })?;
+        let sel = parse_pixel_selection(pixel_selection)?;
         let context = match ctx {
             Some(c) => c.inner.clone(),
             None => catalog.ctx.clone(),
@@ -1996,7 +2060,8 @@ mod tests {
     fn parse_resample_accepts_all_modes_and_rejects_unknown() {
         Python::initialize();
         Python::attach(|py| {
-            let valid = [
+            // All 15 canonical ResampleMode names
+            let canonical = [
                 ("nearest", ResampleMode::Nearest),
                 ("bilinear", ResampleMode::Bilinear),
                 ("cubic", ResampleMode::Cubic),
@@ -2012,20 +2077,188 @@ mod tests {
                 ("q1", ResampleMode::Q1),
                 ("q3", ResampleMode::Q3),
                 ("sum", ResampleMode::Sum),
-                ("BILINEAR", ResampleMode::Bilinear),
             ];
-            for (name, expected) in valid {
+            for (name, expected) in canonical {
+                let parsed = parse_resample(name)
+                    .unwrap_or_else(|e| panic!("canonical '{name}' failed: {e}"));
+                assert_eq!(parsed, expected);
+                assert_eq!(parsed.as_str(), name);
+            }
+
+            // Canonical aliases, mixed case, and surrounding whitespace
+            let aliases_and_case = [
+                ("near", ResampleMode::Nearest),
+                ("linear", ResampleMode::Bilinear),
+                ("cubicspline", ResampleMode::CubicSpline),
+                ("avg", ResampleMode::Average),
+                ("median", ResampleMode::Med),
+                ("BILINEAR", ResampleMode::Bilinear),
+                (" Cubic_Spline ", ResampleMode::CubicSpline),
+                ("  RMS\t", ResampleMode::Rms),
+                ("MeDiAn", ResampleMode::Med),
+                ("  Q1 ", ResampleMode::Q1),
+                ("Q3", ResampleMode::Q3),
+                ("SUM", ResampleMode::Sum),
+            ];
+            for (name, expected) in aliases_and_case {
                 assert_eq!(
                     parse_resample(name).unwrap_or_else(|e| panic!("'{name}' failed: {e}")),
                     expected
                 );
             }
 
-            for bad in ["", "bicubic_invalid", "spline99", "not_a_mode"] {
+            for bad in ["", "   ", "bicubic_invalid", "spline99", "not_a_mode"] {
                 let err = parse_resample(bad).expect_err("invalid resample must fail");
                 assert!(
                     err.is_instance_of::<PyValueError>(py),
                     "expected ValueError for '{bad}', got {err}"
+                );
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("unknown resample mode") && msg.contains("nearest") && msg.contains("sum"),
+                    "expected clear ValueError listing valid modes for '{bad}', got: {msg}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn parse_output_format_accepts_canonical_aliases_and_rejects_unknown() {
+        use cogzilla_tiler::OutputFormat;
+
+        Python::initialize();
+        Python::attach(|py| {
+            type FormatCheck = fn(&TilerOutputFormat) -> bool;
+            let valid: [(&str, FormatCheck); 16] = [
+                ("auto", |f| matches!(f, TilerOutputFormat::Auto)),
+                ("png", |f| {
+                    matches!(f, TilerOutputFormat::Raster(OutputFormat::Png))
+                }),
+                ("webp", |f| {
+                    matches!(f, TilerOutputFormat::Raster(OutputFormat::Webp { quality: Some(q) }) if (*q - 85.0).abs() < 1e-6)
+                }),
+                ("jpeg", |f| {
+                    matches!(f, TilerOutputFormat::Raster(OutputFormat::Jpeg { .. }))
+                }),
+                ("jpg", |f| {
+                    matches!(f, TilerOutputFormat::Raster(OutputFormat::Jpeg { .. }))
+                }),
+                ("npy", |f| {
+                    matches!(f, TilerOutputFormat::Raster(OutputFormat::Npy))
+                }),
+                ("geotiff", |f| matches!(f, TilerOutputFormat::GeoTiff(_))),
+                ("tif", |f| matches!(f, TilerOutputFormat::GeoTiff(_))),
+                ("tiff", |f| matches!(f, TilerOutputFormat::GeoTiff(_))),
+                ("geojson", |f| matches!(f, TilerOutputFormat::GeoJson)),
+                ("mvt", |f| matches!(f, TilerOutputFormat::Mvt)),
+                // Case-insensitivity & whitespace trimming
+                ("PNG", |f| {
+                    matches!(f, TilerOutputFormat::Raster(OutputFormat::Png))
+                }),
+                ("  JPG ", |f| {
+                    matches!(f, TilerOutputFormat::Raster(OutputFormat::Jpeg { .. }))
+                }),
+                ("GeoTiff", |f| matches!(f, TilerOutputFormat::GeoTiff(_))),
+                (" TiFf\t", |f| matches!(f, TilerOutputFormat::GeoTiff(_))),
+                (" WebP ", |f| {
+                    matches!(f, TilerOutputFormat::Raster(OutputFormat::Webp { quality: Some(q) }) if (*q - 85.0).abs() < 1e-6)
+                }),
+            ];
+            for (raw, check) in valid {
+                let parsed = parse_output_format(raw)
+                    .unwrap_or_else(|e| panic!("format '{raw}' failed: {e}"));
+                assert!(check(&parsed), "unexpected parsed format for '{raw}': {parsed:?}");
+            }
+
+            for bad in ["", "   ", "bmp", "gif", "bmp_unsupported"] {
+                let err = parse_output_format(bad).expect_err("invalid format must fail");
+                assert!(
+                    err.is_instance_of::<BadRequestError>(py),
+                    "expected BadRequestError for '{bad}', got {err}"
+                );
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("unknown tiler output format") && msg.contains("png") && msg.contains("geotiff"),
+                    "expected clear error listing valid formats for '{bad}', got: {msg}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn parse_pixel_selection_accepts_canonical_aliases_and_rejects_unknown() {
+        Python::initialize();
+        Python::attach(|py| {
+            let valid = [
+                ("first", Selection::First),
+                ("highest", Selection::Highest),
+                ("lowest", Selection::Lowest),
+                ("mean", Selection::Mean),
+                ("median", Selection::Median),
+                ("stdev", Selection::Stdev),
+                ("count", Selection::Count),
+                ("lastbandlow", Selection::LastBandLow),
+                ("lastbandhigh", Selection::LastBandHigh),
+                ("iqr", Selection::Iqr),
+                ("medoid", Selection::Medoid),
+                ("quality_high", Selection::QualityHigh),
+                ("quality_low", Selection::QualityLow),
+                ("p1", Selection::Percentile(1)),
+                ("p25", Selection::Percentile(25)),
+                ("p99", Selection::Percentile(99)),
+                // Canonical aliases & case/whitespace normalization
+                ("std", Selection::Stdev),
+                ("p50", Selection::Median),
+                ("percentile_50", Selection::Median),
+                ("percentile_10", Selection::Percentile(10)),
+                ("qualityhigh", Selection::QualityHigh),
+                ("qualitylow", Selection::QualityLow),
+                ("  FIRST ", Selection::First),
+                ("Std", Selection::Stdev),
+                (" Percentile_75 ", Selection::Percentile(75)),
+            ];
+            for (raw, expected) in valid {
+                assert_eq!(
+                    parse_pixel_selection(raw)
+                        .unwrap_or_else(|e| panic!("pixel_selection '{raw}' failed: {e}")),
+                    expected
+                );
+            }
+
+            for bad in ["", "   ", "p0", "p100", "not_a_selection"] {
+                let err = parse_pixel_selection(bad).expect_err("invalid pixel_selection must fail");
+                assert!(
+                    err.is_instance_of::<BadRequestError>(py),
+                    "expected BadRequestError for '{bad}', got {err}"
+                );
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("unknown pixel selection method") && msg.contains("first"),
+                    "expected clear error listing valid methods for '{bad}', got: {msg}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn parse_colormap_name_accepts_canonical_and_rejects_unknown() {
+        Python::initialize();
+        Python::attach(|py| {
+            for raw in ["viridis", "MAGMA", "  terrain ", "rdylgn", "grayscale", "gray"] {
+                parse_colormap_name(raw)
+                    .unwrap_or_else(|e| panic!("colormap '{raw}' failed: {e}"));
+            }
+
+            for bad in ["", "   ", "nonexistent_colormap_xyz"] {
+                let err = parse_colormap_name(bad).expect_err("invalid colormap must fail");
+                assert!(
+                    err.is_instance_of::<BadRequestError>(py),
+                    "expected BadRequestError for '{bad}', got {err}"
+                );
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("unknown colormap") && msg.contains("viridis"),
+                    "expected clear error for '{bad}', got: {msg}"
                 );
             }
         });
@@ -2089,10 +2322,15 @@ mod tests {
                 .expect_err("malformed expression must fail");
             assert!(err_syntax.is_instance_of::<PyValueError>(py));
 
-            // Invalid resample -> ValueError
-            let err_resample = build_read_opts(None, None, "bogus", false, None, None)
-                .expect_err("invalid resample must fail");
-            assert!(err_resample.is_instance_of::<PyValueError>(py));
+            // Invalid or empty resample -> ValueError
+            for bad in ["bogus", "", "   "] {
+                let err_resample = build_read_opts(None, None, bad, false, None, None)
+                    .expect_err("invalid resample must fail");
+                assert!(
+                    err_resample.is_instance_of::<PyValueError>(py),
+                    "expected ValueError for resample='{bad}', got {err_resample}"
+                );
+            }
         });
     }
 
@@ -2230,14 +2468,34 @@ mod tests {
             .expect_err("unknown colormap must fail");
             assert!(bad_cmap.is_instance_of::<BadRequestError>(py));
 
-            // Invalid resample -> BadRequestError
-            let bad_res = build_render_plan(
+            // Invalid or empty resample -> BadRequestError
+            for bad in ["invalid_mode", "", "   "] {
+                let bad_res = build_render_plan(
+                    || 3,
+                    RenderGeoboxParams {
+                        format: "png",
+                        bands: None,
+                        expression: None,
+                        resample: bad,
+                        rescale: None,
+                        colormap: None,
+                        unscale: false,
+                        nodata: None,
+                        ortho_dem: None,
+                    },
+                )
+                .expect_err("invalid resample in render plan must fail");
+                assert!(bad_res.is_instance_of::<BadRequestError>(py));
+            }
+
+            // Empty/whitespace format -> BadRequestError
+            let empty_fmt = build_render_plan(
                 || 3,
                 RenderGeoboxParams {
-                    format: "png",
+                    format: "   ",
                     bands: None,
                     expression: None,
-                    resample: "invalid_mode",
+                    resample: "bilinear",
                     rescale: None,
                     colormap: None,
                     unscale: false,
@@ -2245,8 +2503,36 @@ mod tests {
                     ortho_dem: None,
                 },
             )
-            .expect_err("invalid resample in render plan must fail");
-            assert!(bad_res.is_instance_of::<BadRequestError>(py));
+            .expect_err("empty format must fail");
+            assert!(empty_fmt.is_instance_of::<BadRequestError>(py));
+
+            // Empty/whitespace colormap -> BadRequestError
+            let empty_cmap = build_render_plan(
+                || 1,
+                RenderGeoboxParams {
+                    format: "png",
+                    bands: Some(vec![1]),
+                    expression: None,
+                    resample: "bilinear",
+                    rescale: Some((0.0, 1.0)),
+                    colormap: Some("   "),
+                    unscale: false,
+                    nodata: None,
+                    ortho_dem: None,
+                },
+            )
+            .expect_err("empty colormap must fail");
+            assert!(empty_cmap.is_instance_of::<BadRequestError>(py));
+
+            // WebP preserves DEFAULT_WEBP_QUALITY (85.0) and unsupported raw/pbf formats fail.
+            assert!(matches!(
+                parse_output_format("webp").unwrap(),
+                TilerOutputFormat::Raster(OutputFormat::Webp { quality: Some(q) }) if (q - 85.0).abs() < 1e-6
+            ));
+            for rejected in ["pbf", "raw_f32", "raw_f64", "npy_f64", "raw_rgba"] {
+                let err = parse_output_format(rejected).expect_err("must reject unsupported format");
+                assert!(err.is_instance_of::<BadRequestError>(py), "format={rejected}");
+            }
         });
     }
 
