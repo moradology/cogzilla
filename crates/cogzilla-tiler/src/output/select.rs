@@ -235,8 +235,8 @@ pub fn geotiff_render_format(
         && q.algorithm.is_none()
         && !q.has_expr_raw
         && q.buffer == 0.0
-        && matches!(q.resample, ResampleMode::Nearest | ResampleMode::Bilinear)
-        && matches!(q.reproject, ResampleMode::Nearest | ResampleMode::Bilinear)
+        && matches!(q.resample, ResampleMode::Nearest | ResampleMode::Bilinear | ResampleMode::Average | ResampleMode::Mode)
+        && matches!(q.reproject, ResampleMode::Nearest | ResampleMode::Bilinear | ResampleMode::Average | ResampleMode::Mode)
         && matches!(
             bands,
             RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. }
@@ -503,4 +503,74 @@ pub fn array_in_its_type_rounded(
         cogzilla_kernel::retype_f32_npy_with(&data, kind, mask, nodata_fill, prepare)
     };
     typed.unwrap_or(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_dtypes_select_exact_f64_for_mode_and_average() {
+        let style = RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 1.0),
+            colormap: cogzilla_kernel::ColormapName::Grayscale,
+        };
+        for st in [
+            SampleType::Uint32,
+            SampleType::Int32,
+            SampleType::Float64,
+            SampleType::Int64,
+            SampleType::Uint64,
+        ] {
+            for mode in [
+                ResampleMode::Nearest,
+                ResampleMode::Bilinear,
+                ResampleMode::Average,
+                ResampleMode::Mode,
+            ] {
+                let inputs = OutputInputs {
+                    has_rescale: false,
+                    colormap_explicit: false,
+                    has_custom_colormap: false,
+                    has_color_formula: false,
+                    unscale: false,
+                    is_shown: false,
+                    algorithm: None,
+                    has_expr_raw: false,
+                    has_embedded_palette: false,
+                    buffer: 0.0,
+                    resample: mode,
+                    reproject: mode,
+                    return_mask: false,
+                };
+                assert_eq!(
+                    geotiff_render_format(
+                        OutputFormat::Npy,
+                        "application/x-binary",
+                        &inputs,
+                        None,
+                        &style,
+                        st,
+                        true,
+                    ),
+                    OutputFormat::NpyF64,
+                    "npy {st:?} {mode:?}"
+                );
+                assert_eq!(
+                    geotiff_render_format(
+                        OutputFormat::RawF32,
+                        GEOTIFF_CONTENT_TYPE,
+                        &inputs,
+                        None,
+                        &style,
+                        st,
+                        true,
+                    ),
+                    OutputFormat::RawF64,
+                    "geotiff {st:?} {mode:?}"
+                );
+            }
+        }
+    }
 }

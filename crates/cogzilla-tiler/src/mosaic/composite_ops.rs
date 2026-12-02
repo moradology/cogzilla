@@ -854,7 +854,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             sample_type.needs_f64()
                 && !opts.unscale
                 && opts.expr_raw.is_none()
-                && matches!(opts.resample, ResampleMode::Nearest | ResampleMode::Bilinear)
+                && matches!(opts.resample, ResampleMode::Nearest | ResampleMode::Bilinear | ResampleMode::Average | ResampleMode::Mode)
         });
         let raw = match classify_scene_render_result(
             render_scene_crs_bbox(

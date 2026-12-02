@@ -94,7 +94,10 @@ impl<S: CogBlockStore> TilerContext<S> {
             && !req.unscale
             && matches!(
                 req.resample,
-                cogzilla_kernel::ResampleMode::Nearest | cogzilla_kernel::ResampleMode::Bilinear
+                cogzilla_kernel::ResampleMode::Nearest
+                    | cogzilla_kernel::ResampleMode::Bilinear
+                    | cogzilla_kernel::ResampleMode::Average
+                    | cogzilla_kernel::ResampleMode::Mode
             )
         {
             let bands_1based: Option<Vec<u16>> = match req.style {
