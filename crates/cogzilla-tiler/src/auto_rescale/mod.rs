@@ -116,6 +116,15 @@ impl AutoRescaleCache {
         self.inflight.clear();
     }
 
+    /// Evict only cached rescale sketches whose key references any URI in `uris` (#1224).
+    pub fn evict_uris(&self, uris: &[&str]) {
+        if uris.is_empty() {
+            return;
+        }
+        self.sketches
+            .retain(|k, _| !uris.iter().any(|u| k.contains(u)));
+    }
+
     pub fn get_cached(&self, key: &str) -> Option<Arc<Vec<f64>>> {
         self.sketches.with_value(key, |entry| {
             let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;

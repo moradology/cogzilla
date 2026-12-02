@@ -26,6 +26,42 @@ pub fn is_retryable_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504)
 }
 
+/// Check whether an HTTP error response indicates explicit upstream rate-limiting / backpressure
+/// that should shrink the per-origin AIMD concurrency limit.
+///
+/// Only explicit throttling signals shrink the concurrency limit:
+/// - `429 Too Many Requests`
+/// - `503 Service Unavailable` accompanied by a `Retry-After` header
+///
+/// Generic origin failures (`500`, `502`, `504`, or bare `503` without `Retry-After`) are still
+/// retried per [`is_retryable_status`], but release their permit neutrally without throttling.
+#[inline]
+pub fn is_throttle_response(status: u16, has_retry_after: bool) -> bool {
+    status == 429 || (status == 503 && has_retry_after)
+}
+
+#[inline]
+pub(crate) fn deadline_exceeded_error(deadline: Duration, url: &str) -> IoError {
+    IoError::UpstreamTimeout(format!(
+        "upstream fetch exceeded total deadline of {:.2}s for {url}",
+        deadline.as_secs_f64()
+    ))
+}
+
+/// Sleep `delay` before a retry attempt if there is still time remaining before `overall_deadline`.
+/// Returns `false` immediately (without sleeping) if the backoff would exceed `overall_deadline`.
+pub(crate) async fn sleep_before_retry(
+    delay: Duration,
+    overall_deadline: tokio::time::Instant,
+) -> bool {
+    let now = tokio::time::Instant::now();
+    if now >= overall_deadline || overall_deadline.saturating_duration_since(now) <= delay {
+        return false;
+    }
+    tokio::time::sleep(delay).await;
+    true
+}
+
 /// Transport-level failures worth retrying for an idempotent (ranged) `GET`: connect/read timeouts,
 /// connections dropped before or during the response, and truncated or undecodable bodies.
 pub fn is_retryable_transport_error(e: &reqwest::Error) -> bool {
@@ -169,29 +205,42 @@ pub(crate) async fn execute_get_with_retry<F>(
 where
     F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
 {
+    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
     let eff_cap = spec.max_bytes.or_else(|| {
         spec.range
             .map(|(s, e)| e.saturating_sub(s).min(64 * 1024 * 1024) as usize)
     });
 
+    let fetch_deadline = limiter.fetch_deadline();
+    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
+
     for attempt in 0..=spec.max_retries {
         // Acquire AIMD concurrency permit before building/signing the request so queued tasks
         // do not hold stale SigV4 / SharedKey timestamps under congestion.
-        let permit = limiter.acquire().await;
+        let permit = limiter.acquire_until(overall_deadline).await?;
         let (req, redacted_url) = build_req()?;
         metrics.remote_range_requests.fetch_add(1, Ordering::Relaxed);
 
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                if is_retryable_transport_error(&e) {
+        let resp = match tokio::time::timeout_at(overall_deadline, req.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                if e.is_timeout() {
                     permit.on_throttle();
-                    if attempt < spec.max_retries {
-                        tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
-                        continue;
-                    }
+                } else {
+                    drop(permit);
+                }
+                if is_retryable_transport_error(&e)
+                    && attempt < spec.max_retries
+                    && sleep_before_retry(retry_backoff_duration(attempt, None), overall_deadline)
+                        .await
+                {
+                    continue;
                 }
                 return Err(io_error_from_reqwest(e));
+            }
+            Err(_) => {
+                permit.on_throttle();
+                return Err(deadline_exceeded_error(fetch_deadline, &redacted_url));
             }
         };
 
@@ -201,14 +250,24 @@ where
         }
 
         if is_retryable_status(status) {
+            let has_retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
             let retry_after = resp
                 .headers()
-                .get("retry-after")
+                .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok());
-            permit.on_throttle();
-            if attempt < spec.max_retries {
-                tokio::time::sleep(retry_backoff_duration(attempt, retry_after)).await;
+            if is_throttle_response(status, has_retry_after) {
+                permit.on_throttle();
+            } else {
+                drop(permit);
+            }
+            if attempt < spec.max_retries
+                && sleep_before_retry(
+                    retry_backoff_duration(attempt, retry_after),
+                    overall_deadline,
+                )
+                .await
+            {
                 continue;
             }
             return Err(IoError::HttpStatus {
@@ -276,14 +335,16 @@ where
             None
         };
 
-        let body_res = if let Some(cap) = eff_cap {
-            read_response_capped(resp, cap).await
-        } else {
-            resp.bytes().await.map_err(IoError::Http)
+        let body_future = async {
+            if let Some(cap) = eff_cap {
+                read_response_capped(resp, cap).await
+            } else {
+                resp.bytes().await.map_err(IoError::Http)
+            }
         };
 
-        match body_res {
-            Ok(data) => {
+        match tokio::time::timeout_at(overall_deadline, body_future).await {
+            Ok(Ok(data)) => {
                 permit.on_success();
                 metrics
                     .remote_bytes_fetched
@@ -300,20 +361,29 @@ where
                     total_size,
                 });
             }
-            Err(IoError::ResponseTooLarge { .. }) if status == 200 && spec.range.is_some() => {
+            Ok(Err(IoError::ResponseTooLarge { .. })) if status == 200 && spec.range.is_some() => {
                 return Err(IoError::RangeNotSupported { url: redacted_url });
             }
-            Err(IoError::Http(e)) => {
-                if is_retryable_transport_error(&e) {
+            Ok(Err(IoError::Http(e))) => {
+                if e.is_timeout() {
                     permit.on_throttle();
-                    if attempt < spec.max_retries {
-                        tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
-                        continue;
-                    }
+                } else {
+                    drop(permit);
+                }
+                if is_retryable_transport_error(&e)
+                    && attempt < spec.max_retries
+                    && sleep_before_retry(retry_backoff_duration(attempt, None), overall_deadline)
+                        .await
+                {
+                    continue;
                 }
                 return Err(io_error_from_reqwest(e));
             }
-            Err(e) => return Err(e),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                permit.on_throttle();
+                return Err(deadline_exceeded_error(fetch_deadline, &redacted_url));
+            }
         }
     }
 
@@ -353,22 +423,35 @@ pub(crate) async fn execute_conditional_get_with_retry<F>(
 where
     F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
 {
+    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
+    let fetch_deadline = limiter.fetch_deadline();
+    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
+
     for attempt in 0..=max_retries {
-        let permit = limiter.acquire().await;
+        let permit = limiter.acquire_until(overall_deadline).await?;
         let (req, redacted_url) = build_req()?;
         metrics.remote_range_requests.fetch_add(1, Ordering::Relaxed);
 
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                if is_retryable_transport_error(&e) {
+        let resp = match tokio::time::timeout_at(overall_deadline, req.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                if e.is_timeout() {
                     permit.on_throttle();
-                    if attempt < max_retries {
-                        tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
-                        continue;
-                    }
+                } else {
+                    drop(permit);
+                }
+                if is_retryable_transport_error(&e)
+                    && attempt < max_retries
+                    && sleep_before_retry(retry_backoff_duration(attempt, None), overall_deadline)
+                        .await
+                {
+                    continue;
                 }
                 return Err(io_error_from_reqwest(e));
+            }
+            Err(_) => {
+                permit.on_throttle();
+                return Err(deadline_exceeded_error(fetch_deadline, &redacted_url));
             }
         };
 
@@ -379,14 +462,24 @@ where
         }
 
         if is_retryable_status(status) {
+            let has_retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
             let retry_after = resp
                 .headers()
-                .get("retry-after")
+                .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok());
-            permit.on_throttle();
-            if attempt < max_retries {
-                tokio::time::sleep(retry_backoff_duration(attempt, retry_after)).await;
+            if is_throttle_response(status, has_retry_after) {
+                permit.on_throttle();
+            } else {
+                drop(permit);
+            }
+            if attempt < max_retries
+                && sleep_before_retry(
+                    retry_backoff_duration(attempt, retry_after),
+                    overall_deadline,
+                )
+                .await
+            {
                 continue;
             }
             return Err(IoError::HttpStatus {
@@ -415,8 +508,9 @@ where
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        match read_response_capped(resp, max_bytes).await {
-            Ok(data) => {
+        match tokio::time::timeout_at(overall_deadline, read_response_capped(resp, max_bytes)).await
+        {
+            Ok(Ok(data)) => {
                 permit.on_success();
                 metrics
                     .remote_bytes_fetched
@@ -429,17 +523,26 @@ where
                     total_size,
                 }));
             }
-            Err(IoError::Http(e)) => {
-                if is_retryable_transport_error(&e) {
+            Ok(Err(IoError::Http(e))) => {
+                if e.is_timeout() {
                     permit.on_throttle();
-                    if attempt < max_retries {
-                        tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
-                        continue;
-                    }
+                } else {
+                    drop(permit);
+                }
+                if is_retryable_transport_error(&e)
+                    && attempt < max_retries
+                    && sleep_before_retry(retry_backoff_duration(attempt, None), overall_deadline)
+                        .await
+                {
+                    continue;
                 }
                 return Err(io_error_from_reqwest(e));
             }
-            Err(e) => return Err(e),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                permit.on_throttle();
+                return Err(deadline_exceeded_error(fetch_deadline, &redacted_url));
+            }
         }
     }
 
@@ -468,25 +571,36 @@ where
     if validator.etag.is_none() && validator.last_modified.is_none() {
         return Ok(false);
     }
+    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
+    let fetch_deadline = limiter.fetch_deadline();
+    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
     let mut attempt = 0u32;
     loop {
-        let permit = limiter.acquire().await;
+        let permit = limiter.acquire_until(overall_deadline).await?;
         let (req, redacted_url) = build_req()?;
         metrics.remote_range_requests.fetch_add(1, Ordering::Relaxed);
 
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) if attempt < max_retries && is_retryable_transport_error(&e) => {
-                permit.on_throttle();
-                tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
-                attempt += 1;
-                continue;
-            }
-            Err(e) => {
-                if is_retryable_transport_error(&e) {
+        let resp = match tokio::time::timeout_at(overall_deadline, req.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                if e.is_timeout() {
                     permit.on_throttle();
+                } else {
+                    drop(permit);
+                }
+                if attempt < max_retries
+                    && is_retryable_transport_error(&e)
+                    && sleep_before_retry(retry_backoff_duration(attempt, None), overall_deadline)
+                        .await
+                {
+                    attempt += 1;
+                    continue;
                 }
                 return Err(io_error_from_reqwest(e));
+            }
+            Err(_) => {
+                permit.on_throttle();
+                return Err(deadline_exceeded_error(fetch_deadline, &redacted_url));
             }
         };
 
@@ -520,23 +634,32 @@ where
             // reqwest can return the HTTP/1.1 keep-alive connection to the pool instead of
             // tearing it down. Never drain a `200` (origin may have ignored Range on a huge file).
             if status == 206 && resp.content_length().is_some_and(|n| n <= 64) {
-                let _ = resp.bytes().await;
+                let _ = tokio::time::timeout_at(overall_deadline, resp.bytes()).await;
             }
             return Ok(unchanged);
         }
-        if is_retryable_status(status) && attempt < max_retries {
+        if is_retryable_status(status) {
+            let has_retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
             let retry_after = resp
                 .headers()
-                .get("retry-after")
+                .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok());
-            permit.on_throttle();
-            tokio::time::sleep(retry_backoff_duration(attempt, retry_after)).await;
-            attempt += 1;
-            continue;
-        }
-        if is_retryable_status(status) {
-            permit.on_throttle();
+            if is_throttle_response(status, has_retry_after) {
+                permit.on_throttle();
+            } else {
+                drop(permit);
+            }
+            if attempt < max_retries
+                && sleep_before_retry(
+                    retry_backoff_duration(attempt, retry_after),
+                    overall_deadline,
+                )
+                .await
+            {
+                attempt += 1;
+                continue;
+            }
         }
         return Err(IoError::HttpStatus {
             status,
@@ -933,5 +1056,178 @@ mod tests {
                 "{label} expected 404 on delete, got {del_err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn generic_5xx_retries_without_throttling_while_429_and_503_retry_after_shrink_limit() {
+        use super::{FetchSpec, IoError, execute_get_with_retry};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
+                        let path = req.uri().path();
+                        let mut resp = Response::new(Full::new(Bytes::from_static(b"err")));
+                        match path {
+                            "/bare-503" => {
+                                *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                            }
+                            "/bare-500" => {
+                                *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                            }
+                            "/bare-502" => {
+                                *resp.status_mut() = StatusCode::BAD_GATEWAY;
+                            }
+                            "/throttled-503" => {
+                                *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                                resp.headers_mut().insert(
+                                    hyper::header::RETRY_AFTER,
+                                    hyper::header::HeaderValue::from_static("0"),
+                                );
+                            }
+                            "/throttled-429" => {
+                                *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                            }
+                            _ => {
+                                *resp.status_mut() = StatusCode::OK;
+                            }
+                        }
+                        Ok::<_, std::convert::Infallible>(resp)
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let metrics = IoMetrics::default();
+        let limiter = AimdLimiter::new(4, 32);
+
+        // Generic 503/500/502 without Retry-After must NOT shrink limit or increment throttles.
+        for path in ["/bare-503", "/bare-500", "/bare-502"] {
+            let url = format!("http://{addr}{path}");
+            let err = execute_get_with_retry(
+                || Ok((client.get(&url), url.clone())),
+                FetchSpec {
+                    range: None,
+                    max_bytes: Some(1024),
+                    validator: None,
+                    max_retries: 1,
+                },
+                &limiter,
+                &metrics,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, IoError::HttpStatus { .. }));
+        }
+        assert_eq!(
+            limiter.current_limit(),
+            32,
+            "generic 5xx without Retry-After must not shrink AIMD limit"
+        );
+        assert_eq!(limiter.throttle_events(), 0);
+        assert_eq!(limiter.in_flight(), 0);
+
+        // 503 with Retry-After and 429 MUST shrink limit and record throttle events.
+        for path in ["/throttled-503", "/throttled-429"] {
+            let url = format!("http://{addr}{path}");
+            let err = execute_get_with_retry(
+                || Ok((client.get(&url), url.clone())),
+                FetchSpec {
+                    range: None,
+                    max_bytes: Some(1024),
+                    validator: None,
+                    max_retries: 0,
+                },
+                &limiter,
+                &metrics,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, IoError::HttpStatus { .. }));
+        }
+        assert_eq!(limiter.throttle_events(), 2);
+        assert!(
+            limiter.current_limit() < 32,
+            "explicit throttling (429 / 503+Retry-After) must shrink AIMD limit"
+        );
+        assert_eq!(limiter.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn trickle_body_is_cut_off_by_total_fetch_deadline_and_releases_permit() {
+        use std::time::Duration;
+        use super::{FetchSpec, IoError, execute_get_with_retry};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\n";
+                    if stream.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    // Trickle 1 byte every 40ms (well below any per-read timeout).
+                    for _ in 0..200 {
+                        if stream.write_all(b"x").await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .read_timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let metrics = IoMetrics::default();
+        let limiter = AimdLimiter::with_deadlines(
+            2,
+            8,
+            Duration::from_secs(2),
+            Duration::from_millis(220),
+        );
+        let url = format!("http://{addr}/trickle");
+
+        let start = std::time::Instant::now();
+        let err = execute_get_with_retry(
+            || Ok((client.get(&url), url.clone())),
+            FetchSpec {
+                range: None,
+                max_bytes: Some(100_000),
+                validator: None,
+                max_retries: 2,
+            },
+            &limiter,
+            &metrics,
+        )
+        .await
+        .expect_err("trickle response must hit total fetch deadline");
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(err, IoError::UpstreamTimeout(_)),
+            "expected UpstreamTimeout, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "trickle fetch took too long ({elapsed:?})"
+        );
+        assert_eq!(limiter.in_flight(), 0, "permit must be released on timeout");
     }
 }

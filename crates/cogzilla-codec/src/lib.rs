@@ -35,6 +35,7 @@ pub mod layout;
 pub mod lzw;
 pub mod png;
 pub mod predictor;
+pub mod unshuffle;
 pub mod varint;
 
 use std::cell::RefCell;

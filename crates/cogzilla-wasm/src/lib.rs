@@ -186,6 +186,46 @@ mod browser_bindings {
         Ok(js_sys::Uint8Array::from(bytes.as_ref()))
     }
 
+    /// Render a 256×256 uncompressed RGBA8 tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL upload.
+    #[wasm_bindgen]
+    pub async fn render_tile_rgba(
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        options_json: String,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let opts: RenderOptions = if options_json.trim().is_empty() {
+            RenderOptions::default()
+        } else {
+            serde_json::from_str(&options_json).map_err(|e| {
+                to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
+            })?
+        };
+        let bytes = engine()
+            .render_tile_rgba(&url, z, x, y, &opts)
+            .await
+            .map_err(to_js_error)?;
+        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
+    }
+
+    /// Render a 256×256 uncompressed RGBA8 tile (`262,144` bytes) using a pre-compiled handle from
+    /// [`compile_render_options`].
+    #[wasm_bindgen]
+    pub async fn render_tile_rgba_with_handle(
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let bytes = engine()
+            .render_tile_rgba_with_handle(&url, z, x, y, handle)
+            .await
+            .map_err(to_js_error)?;
+        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
+    }
+
     /// Pre-parse and validate `ZarrRenderOptions` JSON once per layer, returning an integer handle
     /// for use with [`render_zarr_tile_with_handle`].
     #[wasm_bindgen]
@@ -217,6 +257,46 @@ mod browser_bindings {
     ) -> Result<js_sys::Uint8Array, JsValue> {
         let bytes = engine()
             .render_zarr_tile_with_handle(&url, z, x, y, handle)
+            .await
+            .map_err(to_js_error)?;
+        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
+    }
+
+    /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL upload.
+    #[wasm_bindgen]
+    pub async fn render_zarr_tile_rgba(
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        options_json: String,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let opts: ZarrRenderOptions = if options_json.trim().is_empty() {
+            ZarrRenderOptions::default()
+        } else {
+            serde_json::from_str(&options_json).map_err(|e| {
+                to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
+            })?
+        };
+        let bytes = engine()
+            .render_zarr_tile_rgba(&url, z, x, y, &opts)
+            .await
+            .map_err(to_js_error)?;
+        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
+    }
+
+    /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) using a pre-compiled handle
+    /// from [`compile_zarr_options`].
+    #[wasm_bindgen]
+    pub async fn render_zarr_tile_rgba_with_handle(
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let bytes = engine()
+            .render_zarr_tile_rgba_with_handle(&url, z, x, y, handle)
             .await
             .map_err(to_js_error)?;
         Ok(js_sys::Uint8Array::from(bytes.as_ref()))
@@ -266,6 +346,7 @@ mod browser_bindings {
 pub use browser_bindings::{
     WasmCacheStatsJs, cache_stats, clear_caches, compile_render_options, compile_zarr_options,
     drop_render_options, drop_zarr_options, open_cog, open_zarr, register_local_cog, render_tile,
-    render_tile_with_handle, render_zarr_tile, render_zarr_tile_with_handle,
+    render_tile_rgba, render_tile_rgba_with_handle, render_tile_with_handle, render_zarr_tile,
+    render_zarr_tile_rgba, render_zarr_tile_rgba_with_handle, render_zarr_tile_with_handle,
     set_zarr_latest_ttl_ms,
 };

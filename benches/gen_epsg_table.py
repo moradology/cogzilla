@@ -25,6 +25,7 @@ Writes:
 from __future__ import annotations
 
 import math
+import re
 import warnings
 from collections import Counter
 from pathlib import Path
@@ -33,6 +34,7 @@ import pyproj
 from pyproj import CRS, Transformer
 from pyproj.database import query_crs_info
 from pyproj.enums import PJType
+from pyproj.exceptions import ProjError
 
 warnings.filterwarnings("ignore")
 
@@ -41,6 +43,41 @@ TABLE = ROOT / "crates/cogzilla-proj/src/epsg_table.rs"
 REFERENCE = ROOT / "crates/cogzilla-proj/tests/data/epsg_reference.csv"
 
 DATUM_TOLERANCE_M = 2.0
+# Modern geocentric frames known to agree with WGS84 within ~2 m even when PROJ
+# only offers a ballpark transformation to EPSG:4326 (for example, newer
+# realizations without an explicit EPSG transform to WGS84, or zones outside a
+# regional transformation's area of use). Any ballpark-only CRS whose datum is
+# NOT matched here is rejected rather than treated as a zero-shift match.
+WGS84_EQUIVALENT_BALLPARK_DATUMS = frozenset({
+    "China 2000",
+    "North American Datum 1983",
+    "European Terrestrial Reference System 1989 ensemble",
+    "Geocentric Datum of Australia 1994",
+    "Geocentric Datum of Australia 2020",
+    "World Geodetic System 1984 ensemble",
+})
+WGS84_EQUIVALENT_BALLPARK_PREFIXES = (
+    "NAD83 (",
+    "North American Datum of 1983 (",
+    "ETRS89",
+    "Nordic Geodetic Commission ETRF",
+    "International Terrestrial Reference Frame ",
+    "SIRGAS",
+    "CR-SIRGAS",
+)
+_IGS_DATUM_RE = re.compile(r"^IG[Sb]\d\d$")
+
+
+def is_wgs84_equivalent_ballpark_datum(crs: CRS) -> bool:
+    d = crs.datum or crs.datum_ensemble
+    if d is None:
+        return False
+    name = d.name or ""
+    return (
+        name in WGS84_EQUIVALENT_BALLPARK_DATUMS
+        or name.startswith(WGS84_EQUIVALENT_BALLPARK_PREFIXES)
+        or bool(_IGS_DATUM_RE.match(name))
+    )
 UNITS = {"m": (0, 1.0), "ft": (1, 0.3048), "us-ft": (2, 1200.0 / 3937.0)}
 ALLOWED_KEYS = {
     "proj", "zone", "south", "lat_0", "lon_0", "lat_1", "lat_2", "lat_ts", "k", "k_0", "x_0", "y_0",
@@ -162,7 +199,16 @@ def classify(code: int):
         return "no area of use"
     lons, lats = [q[0] for q in pts], [q[1] for q in pts]
     geo = Transformer.from_crs(crs.geodetic_crs, crs, always_xy=True)
-    wgs = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
+    try:
+        wgs = Transformer.from_crs("EPSG:4326", crs, always_xy=True, allow_ballpark=False)
+    except ProjError:
+        # Authalic sphere equal-area projections (rf == 0.0, already gated by
+        # ellipsoid_ok) intentionally project WGS84 lon/lat onto the sphere
+        # with no datum shift, as PROJ and GDAL do. All other ballpark-only
+        # CRSs must be on the explicit WGS84-equivalent datum allowlist.
+        if rf != 0.0 and not is_wgs84_equivalent_ballpark_datum(crs):
+            return "ballpark-only datum transform"
+        wgs = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
     gx, gy = geo.transform(lons, lats)
     wx, wy = wgs.transform(lons, lats)
     rows = []
@@ -193,7 +239,12 @@ def wgs84_like_geographic():
             pts = sample_points(crs)
             if not pts:
                 continue
-            t = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
+            try:
+                t = Transformer.from_crs("EPSG:4326", crs, always_xy=True, allow_ballpark=False)
+            except ProjError:
+                if not is_wgs84_equivalent_ballpark_datum(crs):
+                    continue
+                t = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
             xs, ys = t.transform([q[0] for q in pts], [q[1] for q in pts])
             worst = max(
                 math.hypot((x - lon) * math.cos(math.radians(lat)), y - lat) * 111_320.0
@@ -241,7 +292,7 @@ def main():
         "//",
         "// Every entry is checked against PROJ in tests/epsg_table.rs.",
         "",
-        "use crate::epsg::{EpsgDef, Method::*};",
+        "use crate::epsg_def::{EpsgDef, Method::*};",
         "",
         f"/// {len(entries)} projected EPSG codes, sorted by code.",
         "#[rustfmt::skip]",

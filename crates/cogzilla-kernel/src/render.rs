@@ -750,6 +750,86 @@ fn bilinear_row_flat_dispatch<const N: usize>(
     }
 }
 
+/// WebAssembly `simd128` 4-wide bilinear row sampler for single-block `U16`/`U8` (`Separable1D + CleanFastPath`).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn bilinear_row_typed_wasm<T: Copy, F: Fn(T) -> f32, const N: usize>(
+    u_coords: &[f32; N],
+    base_col: u32,
+    row0_ptr: *const T,
+    row1_ptr: *const T,
+    max_x: i32,
+    fy: f32,
+    out_row: &mut [f32],
+    to_f32: &F,
+) {
+    use core::arch::wasm32::*;
+    let v_fy = f32x4_splat(fy);
+    let v_base = f32x4_splat(base_col as f32);
+    let v_zero = i32x4_splat(0);
+    let v_max_x = i32x4_splat(max_x);
+    let mut px = 0usize;
+    while px + 4 <= N {
+        unsafe {
+            let u = f32x4_sub(v128_load(u_coords.as_ptr().add(px) as *const v128), v_base);
+            let x0_f = f32x4_floor(u);
+            let fx = f32x4_sub(u, x0_f);
+            let idx = i32x4_min(i32x4_max(i32x4_trunc_sat_f32x4(x0_f), v_zero), v_max_x);
+
+            let c0 = i32x4_extract_lane::<0>(idx) as usize;
+            let c1 = i32x4_extract_lane::<1>(idx) as usize;
+            let c2 = i32x4_extract_lane::<2>(idx) as usize;
+            let c3 = i32x4_extract_lane::<3>(idx) as usize;
+
+            let v00 = f32x4(
+                to_f32(*row0_ptr.add(c0)),
+                to_f32(*row0_ptr.add(c1)),
+                to_f32(*row0_ptr.add(c2)),
+                to_f32(*row0_ptr.add(c3)),
+            );
+            let v10 = f32x4(
+                to_f32(*row0_ptr.add(c0 + 1)),
+                to_f32(*row0_ptr.add(c1 + 1)),
+                to_f32(*row0_ptr.add(c2 + 1)),
+                to_f32(*row0_ptr.add(c3 + 1)),
+            );
+            let v01 = f32x4(
+                to_f32(*row1_ptr.add(c0)),
+                to_f32(*row1_ptr.add(c1)),
+                to_f32(*row1_ptr.add(c2)),
+                to_f32(*row1_ptr.add(c3)),
+            );
+            let v11 = f32x4(
+                to_f32(*row1_ptr.add(c0 + 1)),
+                to_f32(*row1_ptr.add(c1 + 1)),
+                to_f32(*row1_ptr.add(c2 + 1)),
+                to_f32(*row1_ptr.add(c3 + 1)),
+            );
+
+            let top = f32x4_add(v00, f32x4_mul(f32x4_sub(v10, v00), fx));
+            let bot = f32x4_add(v01, f32x4_mul(f32x4_sub(v11, v01), fx));
+            let res = f32x4_add(top, f32x4_mul(f32x4_sub(bot, top), v_fy));
+            v128_store(out_row.as_mut_ptr().add(px) as *mut v128, res);
+        }
+        px += 4;
+    }
+    let bc_f = base_col as f32;
+    while px < N {
+        let (x0_raw, fx) = fast_floor_i32(u_coords[px] - bc_f);
+        let c = x0_raw.clamp(0, max_x) as usize;
+        unsafe {
+            let v00 = to_f32(*row0_ptr.add(c));
+            let v10 = to_f32(*row0_ptr.add(c + 1));
+            let v01 = to_f32(*row1_ptr.add(c));
+            let v11 = to_f32(*row1_ptr.add(c + 1));
+            let top = v00 + (v10 - v00) * fx;
+            let bot = v01 + (v11 - v01) * fx;
+            *out_row.get_unchecked_mut(px) = top + (bot - top) * fy;
+        }
+        px += 1;
+    }
+}
+
 /// ARM NEON 4-wide bilinear row sampler for single-block `U16`/`U8` (`Separable1D + CleanFastPath`).
 #[cfg(target_arch = "aarch64")]
 #[inline]
@@ -934,8 +1014,27 @@ fn bilinear_row_typed_dispatch<T: Copy, F: Fn(T) -> f32, const N: usize>(
     if row_len < 2 || out_row.len() < N {
         return;
     }
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
     let max_x = (row_len as i32) - 2;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe {
+            bilinear_row_typed_wasm::<T, F, N>(
+                u_coords,
+                base_col,
+                row0.as_ptr(),
+                row1.as_ptr(),
+                max_x,
+                fy,
+                out_row,
+                &to_f32,
+            );
+        }
+    }
     #[cfg(target_arch = "aarch64")]
     {
         unsafe {
@@ -969,7 +1068,10 @@ fn bilinear_row_typed_dispatch<T: Copy, F: Fn(T) -> f32, const N: usize>(
             return;
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     {
         let bc = base_col as f32;
         let max_x_u = row_len.saturating_sub(2);
@@ -1116,12 +1218,12 @@ impl<'a> SingleBlockRef<'a> {
 /// baseline x86-64 SSE2 builds (where `f32::floor` emits a `floorf@PLT` call per pixel).
 #[inline(always)]
 fn fast_floor_i32(x: f32) -> (i32, f32) {
-    #[cfg(any(target_arch = "aarch64", target_feature = "sse4.1"))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32", target_feature = "sse4.1"))]
     {
         let f = x.floor();
         (f as i32, x - f)
     }
-    #[cfg(not(any(target_arch = "aarch64", target_feature = "sse4.1")))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32", target_feature = "sse4.1")))]
     {
         let i = x as i32;
         let adj = i.saturating_sub((i as f32 > x) as i32);

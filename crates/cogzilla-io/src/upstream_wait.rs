@@ -1,0 +1,188 @@
+//! Task-local wall-clock tracker for upstream network I/O waits.
+//!
+//! Used by HTTP admission control (`cogzilla-api`) to distinguish time spent waiting on remote
+//! origins (HTTP/S3/GCS/Azure range GETs, retries, upstream limiter queues, and remote
+//! singleflight/coalescer waits) from local server saturation (CPU decode/warp/encode work and
+//! blocking-pool or GPU queueing).
+//!
+//! Concurrent overlapping waits (for example, parallel range GETs via `JoinSet` or `join_all`
+//! sharing the same tracker) are merged into their non-overlapping wall-clock union via an
+//! active-depth counter so `N` parallel 250 ms fetches count as 250 ms, not `N × 250 ms`.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+#[derive(Debug, Default)]
+struct WaitState {
+    active: usize,
+    started: Option<Instant>,
+    total: Duration,
+}
+
+/// Accumulates non-overlapping wall-clock time spent waiting on upstream network I/O for a
+/// single logical request.
+#[derive(Debug, Default)]
+pub struct UpstreamWaitTracker {
+    state: Mutex<WaitState>,
+}
+
+impl UpstreamWaitTracker {
+    /// Create a new zeroed tracker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mark the start of an upstream I/O wait interval.
+    #[inline]
+    pub fn enter(&self) {
+        let mut st = self.state.lock();
+        if st.active == 0 {
+            st.started = Some(Instant::now());
+        }
+        st.active = st.active.saturating_add(1);
+    }
+
+    /// Mark the end of an upstream I/O wait interval.
+    #[inline]
+    pub fn exit(&self) {
+        let mut st = self.state.lock();
+        st.active = st.active.saturating_sub(1);
+        if st.active == 0
+            && let Some(started) = st.started.take()
+        {
+            st.total += started.elapsed();
+        }
+    }
+
+    /// Return total accumulated non-overlapping upstream wait duration so far (including any
+    /// currently open wait interval).
+    #[inline]
+    pub fn elapsed(&self) -> Duration {
+        let st = self.state.lock();
+        let mut total = st.total;
+        if st.active > 0
+            && let Some(started) = st.started
+        {
+            total += started.elapsed();
+        }
+        total
+    }
+}
+
+/// RAII guard that closes an upstream I/O wait interval on drop (cancel-safe).
+#[derive(Debug)]
+pub struct UpstreamWaitGuard {
+    tracker: Option<Arc<UpstreamWaitTracker>>,
+}
+
+impl Drop for UpstreamWaitGuard {
+    fn drop(&mut self) {
+        if let Some(tracker) = self.tracker.take() {
+            tracker.exit();
+        }
+    }
+}
+
+tokio::task_local! {
+    static CURRENT_TRACKER: Arc<UpstreamWaitTracker>;
+}
+
+/// Run `fut` with `tracker` installed as the task-local [`UpstreamWaitTracker`].
+pub fn scope_upstream_wait<F: Future>(
+    tracker: Arc<UpstreamWaitTracker>,
+    fut: F,
+) -> impl Future<Output = F::Output> {
+    CURRENT_TRACKER.scope(tracker, fut)
+}
+
+/// Run `fut` with `tracker` installed if `Some`, or directly if `None`.
+pub async fn maybe_scope_upstream_wait<F: Future>(
+    tracker: Option<Arc<UpstreamWaitTracker>>,
+    fut: F,
+) -> F::Output {
+    match tracker {
+        Some(t) => CURRENT_TRACKER.scope(t, fut).await,
+        None => fut.await,
+    }
+}
+
+/// Return the currently installed task-local [`UpstreamWaitTracker`], if any.
+#[inline]
+pub fn current_upstream_wait_tracker() -> Option<Arc<UpstreamWaitTracker>> {
+    CURRENT_TRACKER.try_with(Arc::clone).ok()
+}
+
+/// Begin an upstream I/O wait interval on the current task's tracker, if one is installed.
+///
+/// Zero-cost when no tracker is installed (returns an inert guard).
+#[inline]
+pub fn track_upstream_wait() -> UpstreamWaitGuard {
+    let tracker = current_upstream_wait_tracker();
+    if let Some(ref t) = tracker {
+        t.enter();
+    }
+    UpstreamWaitGuard { tracker }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn overlapping_waits_count_union_not_sum() {
+        let tracker = Arc::new(UpstreamWaitTracker::new());
+        scope_upstream_wait(Arc::clone(&tracker), async {
+            let f1 = async {
+                let _g = track_upstream_wait();
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            };
+            let f2 = async {
+                let _g = track_upstream_wait();
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            };
+            let f3 = async {
+                let _g = track_upstream_wait();
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            };
+            tokio::join!(f1, f2, f3);
+        })
+        .await;
+        let waited = tracker.elapsed();
+        assert!(
+            waited >= Duration::from_millis(45) && waited < Duration::from_millis(130),
+            "expected union ~60ms (not 180ms), got {waited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sequential_waits_accumulate_and_exclude_non_wait_gaps() {
+        let tracker = Arc::new(UpstreamWaitTracker::new());
+        scope_upstream_wait(Arc::clone(&tracker), async {
+            {
+                let _g = track_upstream_wait();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            // Local work gap (not tracked)
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            {
+                let _g = track_upstream_wait();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await;
+        let waited = tracker.elapsed();
+        assert!(
+            waited >= Duration::from_millis(45) && waited < Duration::from_millis(95),
+            "expected ~60ms (excluding 40ms gap), got {waited:?}"
+        );
+    }
+
+    #[test]
+    fn guard_outside_scope_is_inert() {
+        let _g = track_upstream_wait();
+        assert!(current_upstream_wait_tracker().is_none());
+    }
+}

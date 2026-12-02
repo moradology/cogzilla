@@ -124,6 +124,9 @@ where
     } else {
         None
     };
+    let fut: std::pin::Pin<
+        Box<dyn std::future::Future<Output = super::super::Resp> + Send + '_>,
+    > = Box::pin(async move {
     let caches = &engine.tiler.zarr_caches;
     let is_head = method == Method::HEAD;
     let dm = if is_head { Method::GET } else { method };
@@ -252,4 +255,6 @@ where
         engine.stats.http_304_not_modified.fetch_add(1, Ordering::Relaxed);
     }
     finish_head(resp, is_head)
+    });
+    fut.await
 }

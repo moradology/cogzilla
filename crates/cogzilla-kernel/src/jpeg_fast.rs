@@ -100,7 +100,10 @@ fn try_encode_mozjpeg(
     })
 }
 
-#[cfg(not(all(feature = "mozjpeg", not(target_arch = "wasm32"))))]
+#[cfg(all(
+    not(all(feature = "mozjpeg", not(target_arch = "wasm32"))),
+    feature = "jpeg-encode"
+))]
 fn try_encode_jpeg_pure_rust(
     width: u32,
     height: u32,
@@ -140,7 +143,10 @@ fn try_encode_jpeg_rgb_raw(
     try_encode_mozjpeg(width, height, ColorSpace::JCS_RGB, rgb, quality)
 }
 
-#[cfg(not(all(feature = "mozjpeg", not(target_arch = "wasm32"))))]
+#[cfg(all(
+    not(all(feature = "mozjpeg", not(target_arch = "wasm32"))),
+    feature = "jpeg-encode"
+))]
 fn try_encode_jpeg_rgb_raw(
     width: u32,
     height: u32,
@@ -148,6 +154,21 @@ fn try_encode_jpeg_rgb_raw(
     quality: u8,
 ) -> Result<Bytes, CodecError> {
     try_encode_jpeg_pure_rust(width, height, jpeg_encoder::ColorType::Rgb, rgb, quality)
+}
+
+#[cfg(not(any(
+    all(feature = "mozjpeg", not(target_arch = "wasm32")),
+    feature = "jpeg-encode"
+)))]
+fn try_encode_jpeg_rgb_raw(
+    _width: u32,
+    _height: u32,
+    _rgb: &[u8],
+    _quality: u8,
+) -> Result<Bytes, CodecError> {
+    Err(CodecError::Jpeg(
+        "JPEG encoding disabled (enable the `jpeg-encode` or `mozjpeg` feature)".to_string(),
+    ))
 }
 
 /// Fallible counterpart to [`encode_jpeg_rgb`]: validates dimensions and buffer length and
@@ -209,7 +230,10 @@ pub fn try_encode_jpeg_gray(
 
 /// Fallible counterpart to [`encode_jpeg_gray`]: encodes a 1-channel Grayscale (`Luma`) buffer
 /// to JPEG and propagates dimension, buffer-length, or encoder errors as [`CodecError`].
-#[cfg(not(all(feature = "mozjpeg", not(target_arch = "wasm32"))))]
+#[cfg(all(
+    not(all(feature = "mozjpeg", not(target_arch = "wasm32"))),
+    feature = "jpeg-encode"
+))]
 pub fn try_encode_jpeg_gray(
     width: u32,
     height: u32,
@@ -217,6 +241,23 @@ pub fn try_encode_jpeg_gray(
     quality: u8,
 ) -> Result<Bytes, CodecError> {
     try_encode_jpeg_pure_rust(width, height, jpeg_encoder::ColorType::Luma, gray, quality)
+}
+
+/// Fallible counterpart to [`encode_jpeg_gray`]: encodes a 1-channel Grayscale (`Luma`) buffer
+/// to JPEG and propagates dimension, buffer-length, or encoder errors as [`CodecError`].
+#[cfg(not(any(
+    all(feature = "mozjpeg", not(target_arch = "wasm32")),
+    feature = "jpeg-encode"
+)))]
+pub fn try_encode_jpeg_gray(
+    _width: u32,
+    _height: u32,
+    _gray: &[u8],
+    _quality: u8,
+) -> Result<Bytes, CodecError> {
+    Err(CodecError::Jpeg(
+        "JPEG encoding disabled (enable the `jpeg-encode` or `mozjpeg` feature)".to_string(),
+    ))
 }
 
 /// Encode a 1-channel Grayscale (`Luma`) buffer to JPEG (SIMD `mozjpeg` or pure-Rust `jpeg-encoder`).
@@ -346,6 +387,7 @@ pub fn empty_black_jpeg(size: u32) -> Bytes {
 mod tests {
     use super::*;
 
+    #[cfg(any(all(feature = "mozjpeg", not(target_arch = "wasm32")), feature = "jpeg-encode"))]
     #[test]
     fn mozjpeg_encodes_valid_rgb_gray_rgba_and_empty_black() {
         let mut rgb = vec![0u8; 64 * 64 * 3];
@@ -385,6 +427,7 @@ mod tests {
         assert!(empty_black_jpeg(70_000).is_empty());
     }
 
+    #[cfg(any(all(feature = "mozjpeg", not(target_arch = "wasm32")), feature = "jpeg-encode"))]
     #[test]
     fn try_encode_jpeg_returns_typed_errors_instead_of_empty_bytes() {
         // Zero and oversized dimensions return CodecError::Jpeg

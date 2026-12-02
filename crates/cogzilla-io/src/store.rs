@@ -161,7 +161,7 @@ use crate::cache::{BlockKey, InFlightGuard, LookupResult, SingleflightBlockCache
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::disk_cache::DiskBlockCache;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use crate::limiter::AimdLimiter;
+use crate::limiter::{AimdLimiter, OriginLimiterPool, upstream_origin_key};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::s3::S3Config;
 
@@ -1335,6 +1335,9 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                         if !Arc::ptr_eq(&flight, &live_flight) {
                             Some(live_flight)
                         } else {
+                            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+                            let _upstream_wait = crate::allowlist::is_remote_uri(&cog.uri)
+                                .then(crate::upstream_wait::track_upstream_wait);
                             fut.await;
                             None
                         }
@@ -1531,7 +1534,7 @@ pub struct CogStore {
     pub raw_cache: Arc<crate::cache::RawBlockCache>,
     pub disk_cache: Option<Arc<DiskBlockCache>>,
     range_coalescer: Arc<crate::coalescer::RemoteRangeCoalescer>,
-    pub upstream_limiter: Arc<AimdLimiter>,
+    pub upstream_limiter: Arc<OriginLimiterPool>,
     /// Bounds concurrent heavy CPU offloads (`spawn_blocking` for >2 MiB blocks, large stats/bbox)
     /// to `num_cpus` so pathological workloads never oversubscribe OS threads or starve Tokio I/O.
     pub heavy_cpu_sem: Arc<tokio::sync::Semaphore>,
@@ -1551,7 +1554,38 @@ pub struct CogStore {
     /// Monotonic counter incremented whenever any cached source is invalidated or deleted,
     /// allowing downstream caches (e.g. rendered tile cache) to flush stale entries in O(1).
     pub invalidation_epoch: Arc<AtomicU64>,
+    /// Bounded log of recent `(epoch, Option<InvalidatedSource>)` events so downstream caches
+    /// can evict only the invalidated URI instead of flushing every dataset's tiles (#1224).
+    /// `None` marks a full store-wide flush (`clear_open_uris` / `reload_dataset`).
+    invalidation_log: Arc<std::sync::Mutex<std::collections::VecDeque<(u64, Option<InvalidatedSource>)>>>,
 }
+
+/// Identifies a single invalidated COG source for scoped downstream cache eviction (#1224).
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidatedSource {
+    pub uri: String,
+    pub dataset_id: u64,
+    pub source_id: u64,
+}
+
+/// Result of [`CogStore::drain_invalidations_since`] describing how downstream caches should sync.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone)]
+pub enum InvalidationDelta {
+    /// No invalidations occurred since `seen_epoch`.
+    None,
+    /// A store-wide flush occurred (or the caller fell behind the bounded log): flush everything.
+    FullFlush { new_epoch: u64 },
+    /// Only the listed sources were invalidated since `seen_epoch`.
+    Scoped {
+        new_epoch: u64,
+        sources: Vec<InvalidatedSource>,
+    },
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+const INVALIDATION_LOG_CAP: usize = 1024;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl std::fmt::Debug for CogStore {
@@ -1828,6 +1862,7 @@ pub struct CogStoreBuilder {
     allowlist: Option<crate::allowlist::UrlAllowlist>,
     range_coalescing: bool,
     custom_ca_pems: Vec<Vec<u8>>,
+    upstream_limiter: Option<Arc<OriginLimiterPool>>,
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -1848,6 +1883,7 @@ impl CogStoreBuilder {
             allowlist: None,
             range_coalescing: true,
             custom_ca_pems: Vec::new(),
+            upstream_limiter: None,
         }
     }
 
@@ -1891,9 +1927,19 @@ impl CogStoreBuilder {
         self
     }
 
+    /// Override the per-origin upstream concurrency limiter pool (and its permit/fetch deadlines).
+    pub fn upstream_limiter(mut self, pool: Arc<OriginLimiterPool>) -> Self {
+        self.upstream_limiter = Some(pool);
+        self
+    }
+
     /// Construct the [`CogStore`] with the configured options.
     pub fn build(self) -> CogStore {
-        let mut store = CogStore::new(self.cache_bytes);
+        let mut store = if let Some(pool) = self.upstream_limiter {
+            CogStore::with_limits(self.cache_bytes, DEFAULT_MAX_OPEN_URIS, pool)
+        } else {
+            CogStore::new(self.cache_bytes)
+        };
         if let Some(raw_bytes) = self.raw_cache_bytes {
             let raw_cache = Arc::new(crate::cache::RawBlockCache::new(raw_bytes));
             store.cache = Arc::new(SingleflightBlockCache::new_with_peer(
@@ -1959,7 +2005,18 @@ impl CogStore {
             },
             _ => DEFAULT_MAX_OPEN_URIS,
         };
-        Self::with_limits(cache_max_bytes, max_open_uris, Arc::new(AimdLimiter::from_env()))
+        Self::with_limits(
+            cache_max_bytes,
+            max_open_uris,
+            Arc::new(OriginLimiterPool::from_env()),
+        )
+    }
+
+    /// Return the per-origin [`AimdLimiter`] for `uri`.
+    pub fn limiter_for_uri(&self, uri: &str) -> Arc<AimdLimiter> {
+        let s3_ep = self.s3_cfg.as_ref().and_then(|c| c.endpoint_url.as_deref());
+        let origin = upstream_origin_key(uri, s3_ep, None, None);
+        self.upstream_limiter.for_origin(&origin)
     }
 
     /// Process-unique monotonic identifier for this store instance (preserved across `Clone`).
@@ -1999,7 +2056,7 @@ impl CogStore {
     pub fn with_limits(
         cache_max_bytes: usize,
         max_open_uris: usize,
-        upstream_limiter: Arc<AimdLimiter>,
+        upstream_limiter: Arc<OriginLimiterPool>,
     ) -> Self {
         // Without these a stalled S3 response would hang the tile request forever. The read timeout
         // is per read, not per response, so large range bodies are fine as long as bytes keep flowing.
@@ -2077,6 +2134,7 @@ impl CogStore {
             metrics: Arc::new(IoMetrics::default()),
             remote_cache_ttl,
             invalidation_epoch: Arc::new(AtomicU64::new(0)),
+            invalidation_log: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         }
     }
 
@@ -2443,7 +2501,55 @@ impl CogStore {
         self.inner
             .rpc_views
             .retain(|_, v| v.source_id != cog.source_id);
-        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+        self.record_invalidation(None);
+    }
+
+    fn record_invalidation(&self, source: Option<InvalidatedSource>) {
+        // Hold the log lock across the epoch bump so entries are appended in strictly
+        // monotonic epoch order and `drain_invalidations_since` never observes a gap.
+        let mut log = self
+            .invalidation_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ep = self.invalidation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if log.len() >= INVALIDATION_LOG_CAP {
+            log.pop_front();
+        }
+        log.push_back((ep, source));
+    }
+
+    /// Return all invalidations recorded after `seen_epoch` so downstream caches can evict only
+    /// affected URIs/datasets instead of flushing every dataset's tiles (#1224).
+    pub fn drain_invalidations_since(&self, seen_epoch: u64) -> InvalidationDelta {
+        let log = self
+            .invalidation_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cur = self.invalidation_epoch.load(Ordering::Acquire);
+        if cur == seen_epoch {
+            return InvalidationDelta::None;
+        }
+        // If the log overflowed past `seen_epoch + 1`, fall back to a full flush.
+        let Some(&(oldest_ep, _)) = log.front() else {
+            return InvalidationDelta::FullFlush { new_epoch: cur };
+        };
+        if oldest_ep > seen_epoch.saturating_add(1) {
+            return InvalidationDelta::FullFlush { new_epoch: cur };
+        }
+        let mut sources = Vec::new();
+        for (ep, entry) in log.iter() {
+            if *ep <= seen_epoch {
+                continue;
+            }
+            match entry {
+                None => return InvalidationDelta::FullFlush { new_epoch: cur },
+                Some(src) => sources.push(src.clone()),
+            }
+        }
+        InvalidationDelta::Scoped {
+            new_epoch: cur,
+            sources,
+        }
     }
 
     /// Evict a cached URI (optionally only if its `OpenedCog::id` matches `expected_id`) and
@@ -2469,7 +2575,14 @@ impl CogStore {
             self.inner
                 .rpc_views
                 .retain(|_, v| v.source_id != cog.source_id);
-            self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+            // Drop orphaned decoded & raw blocks for this old dataset id (#1224).
+            self.cache.evict_dataset(cog.id);
+            self.raw_cache.evict_dataset(cog.id);
+            self.record_invalidation(Some(InvalidatedSource {
+                uri: uri.to_string(),
+                dataset_id: cog.id,
+                source_id: cog.source_id,
+            }));
         }
     }
 
@@ -2482,7 +2595,7 @@ impl CogStore {
             .retain(|_, slot| matches!(slot, OpenSlot::InFlight(_)));
         self.inner.nodata_views.clear();
         self.inner.rpc_views.clear();
-        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+        self.record_invalidation(None);
         if let Some(ref dc) = self.disk_cache {
             dc.clear();
         }
@@ -2603,7 +2716,7 @@ impl CogStore {
             },
             self.s3_cfg.clone(),
             self.metrics.clone(),
-            self.upstream_limiter.clone(),
+            self.limiter_for_uri(uri),
             crate::backend::CloudAuthCaches {
                 dynamic_creds: self.inner.dynamic_creds.clone(),
                 gcs_token_cache: self.inner.gcs_token_cache.clone(),
@@ -2686,7 +2799,11 @@ impl CogStore {
                         continue;
                     }
                 }
-                fut.await;
+                {
+                    let _upstream_wait = crate::allowlist::is_remote_uri(uri)
+                        .then(crate::upstream_wait::track_upstream_wait);
+                    fut.await;
+                }
                 if let Some(outcome) = flight.take_outcome() {
                     return outcome.map_err(IoError::Shared);
                 }
@@ -3659,16 +3776,18 @@ impl CogStore {
                 tile_byte_counts: Arc::from(&ctx.ifd.tile_byte_counts[..]),
             }
         });
-        let fetched = self
-            .range_coalescer
-            .fetch_ranges(
-                ctx.cog.id,
-                ctx.cog_source.clone(),
-                remote_val,
-                &ranges,
-                gap_stash,
-            )
-            .await;
+        let fetched = {
+            let _upstream_wait = crate::upstream_wait::track_upstream_wait();
+            self.range_coalescer
+                .fetch_ranges(
+                    ctx.cog.id,
+                    ctx.cog_source.clone(),
+                    remote_val,
+                    &ranges,
+                    gap_stash,
+                )
+                .await
+        };
 
         let byte_order = ctx.cog.index.byte_order;
         let nodata = cog_tile_nodata(&ctx.cog.index);
@@ -3823,7 +3942,11 @@ impl CogStore {
             let next_span = if let Some(pair) = single_span.take() {
                 Some(Ok(pair))
             } else {
-                match join_set.join_next().await {
+                let joined = {
+                    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
+                    join_set.join_next().await
+                };
+                match joined {
                     Some(Ok(r)) => Some(r),
                     Some(Err(e)) => {
                         fetch_err = Some(IoError::Fs(std::io::Error::other(format!(
@@ -4281,6 +4404,8 @@ impl CogStore {
                             if !Arc::ptr_eq(&flight, &live_flight) {
                                 Some(live_flight)
                             } else {
+                                let _upstream_wait = crate::allowlist::is_remote_uri(&cog.uri)
+                                    .then(crate::upstream_wait::track_upstream_wait);
                                 fut.await;
                                 None
                             }
@@ -4404,12 +4529,14 @@ impl CogStore {
                 .s3_cfg
                 .clone()
                 .unwrap_or_else(crate::s3::S3Config::from_env_full);
+            let origin_key = upstream_origin_key(uri, cfg.endpoint_url.as_deref(), None, None);
+            let limiter = self.upstream_limiter.for_origin(&origin_key);
             return crate::s3::fetch_s3_object_capped(
                 &crate::s3::S3RequestContext {
                     client: &self.cloud_client,
                     cfg: &cfg,
                     dynamic_creds: Some(&self.inner.dynamic_creds),
-                    limiter: Some(&self.upstream_limiter),
+                    limiter: Some(&limiter),
                     metrics: Some(&self.metrics),
                 },
                 bucket,
@@ -4425,6 +4552,8 @@ impl CogStore {
 
         if let Some((bucket, key)) = crate::cloud::parse_gcs_uri(uri) {
             let cfg = crate::cloud::GcsConfig::from_env();
+            let origin_key = upstream_origin_key(uri, None, Some(&cfg.endpoint), None);
+            let limiter = self.upstream_limiter.for_origin(&origin_key);
             return crate::cloud::fetch_gcs_object_capped(
                 &self.cloud_client,
                 bucket,
@@ -4433,7 +4562,7 @@ impl CogStore {
                 &self.inner.gcs_token_cache,
                 max_bytes,
                 &self.metrics,
-                &self.upstream_limiter,
+                &limiter,
             )
             .await;
         }
@@ -4443,6 +4572,9 @@ impl CogStore {
 
         if let Some(target) = crate::cloud::parse_azure_uri(uri, None) {
             let az_cfg = crate::cloud::AzureConfig::from_env();
+            let origin_key =
+                upstream_origin_key(uri, None, None, az_cfg.endpoint_override.as_deref());
+            let limiter = self.upstream_limiter.for_origin(&origin_key);
             return crate::cloud::fetch_azure_object_capped_with_cache(
                 &self.cloud_client,
                 &target,
@@ -4450,7 +4582,7 @@ impl CogStore {
                 &self.inner.azure_token_cache,
                 max_bytes,
                 &self.metrics,
-                &self.upstream_limiter,
+                &limiter,
             )
             .await;
         }
@@ -4476,6 +4608,7 @@ impl CogStore {
         if let Some(uri) = http_uri {
             let max_retries = crate::retry::RetryPolicy::global().max_retries;
             let redacted = crate::backend::redact_http_url(uri);
+            let limiter = self.limiter_for_uri(uri);
             return crate::retry::execute_get_bytes_with_retry(
                 || Ok((self.client.get(uri), redacted.clone())),
                 crate::retry::FetchSpec {
@@ -4484,7 +4617,7 @@ impl CogStore {
                     validator: None,
                     max_retries,
                 },
-                &self.upstream_limiter,
+                &limiter,
                 &self.metrics,
             )
             .await;
@@ -4545,6 +4678,7 @@ impl CogStore {
         if let Some(http_uri) = http_uri {
             let max_retries = crate::retry::RetryPolicy::global().max_retries;
             let redacted = crate::backend::redact_http_url(http_uri);
+            let limiter = self.limiter_for_uri(http_uri);
             let res = crate::retry::execute_conditional_get_with_retry(
                 || {
                     let mut req = self.client.get(http_uri);
@@ -4559,7 +4693,7 @@ impl CogStore {
                 },
                 max_bytes,
                 max_retries,
-                &self.upstream_limiter,
+                &limiter,
                 &self.metrics,
             )
             .await?;
@@ -4775,7 +4909,15 @@ impl CogStore {
                     Ok::<_, IoError>((span, bytes))
                 });
             }
-            while let Some(res) = join_set.join_next().await {
+            loop {
+                let next = {
+                    let _upstream_wait =
+                        (!source.is_local()).then(crate::upstream_wait::track_upstream_wait);
+                    join_set.join_next().await
+                };
+                let Some(res) = next else {
+                    break;
+                };
                 let item = res.map_err(|e| {
                     IoError::Fs(std::io::Error::other(format!("range task failed: {e}")))
                 })??;
@@ -4836,7 +4978,10 @@ impl CogStore {
         }
         let http_uri = uri.strip_prefix("/vsicurl/").unwrap_or(uri);
         if http_uri.starts_with("http://") || http_uri.starts_with("https://") {
-            let resp = self.client.head(http_uri).send().await.ok()?;
+            let resp = {
+                let _upstream_wait = crate::upstream_wait::track_upstream_wait();
+                self.client.head(http_uri).send().await.ok()?
+            };
             if !resp.status().is_success() {
                 return None;
             }
@@ -4880,19 +5025,41 @@ impl CogStore {
         self.allowlist.check_url(uri)?;
         let http_uri = uri.strip_prefix("/vsicurl/").unwrap_or(uri);
         if http_uri.starts_with("http://") || http_uri.starts_with("https://") {
-            let permit = self.upstream_limiter.acquire().await;
-            let resp = self
-                .client
-                .head(http_uri)
-                .send()
-                .await
-                .map_err(crate::backend::io_error_from_reqwest)?;
+            let limiter = self.limiter_for_uri(http_uri);
+            let fetch_deadline = limiter.fetch_deadline();
+            let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
+            let permit = limiter.acquire_until(overall_deadline).await?;
+            let resp = match tokio::time::timeout_at(
+                overall_deadline,
+                self.client.head(http_uri).send(),
+            )
+            .await
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    if e.is_timeout() {
+                        permit.on_throttle();
+                    }
+                    return Err(crate::backend::io_error_from_reqwest(e));
+                }
+                Err(_) => {
+                    permit.on_throttle();
+                    return Err(crate::retry::deadline_exceeded_error(
+                        fetch_deadline,
+                        &crate::backend::redact_http_url(http_uri),
+                    ));
+                }
+            };
             let status = resp.status().as_u16();
             if status == 404 {
                 permit.on_success();
                 return Ok(None);
             }
             if !resp.status().is_success() {
+                let has_retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
+                if crate::retry::is_throttle_response(status, has_retry_after) {
+                    permit.on_throttle();
+                }
                 return Err(IoError::HttpStatus {
                     status,
                     url: crate::backend::redact_http_url(http_uri),
@@ -4981,12 +5148,15 @@ impl CogStore {
                 .s3_cfg
                 .clone()
                 .unwrap_or_else(crate::s3::S3Config::from_env_full);
+            let origin_key =
+                upstream_origin_key(&probe, cfg.endpoint_url.as_deref(), None, None);
+            let limiter = self.upstream_limiter.for_origin(&origin_key);
             let keys = crate::s3::list_s3_prefix(
                 &crate::s3::S3RequestContext {
                     client: &self.cloud_client,
                     cfg: &cfg,
                     dynamic_creds: Some(&self.inner.dynamic_creds),
-                    limiter: Some(&self.upstream_limiter),
+                    limiter: Some(&limiter),
                     metrics: Some(&self.metrics),
                 },
                 bucket,
@@ -5002,15 +5172,18 @@ impl CogStore {
 
         if let Some((bucket, raw_key)) = crate::cloud::parse_gcs_uri(&probe) {
             let prefix = strip_probe(raw_key);
+            let cfg = crate::cloud::GcsConfig::from_env();
+            let origin_key = upstream_origin_key(&probe, None, Some(&cfg.endpoint), None);
+            let limiter = self.upstream_limiter.for_origin(&origin_key);
             let keys = crate::cloud::list_gcs_prefix(
                 &self.cloud_client,
                 bucket,
                 &prefix,
-                &crate::cloud::GcsConfig::from_env(),
+                &cfg,
                 &self.inner.gcs_token_cache,
                 backend_keys,
                 &self.metrics,
-                &self.upstream_limiter,
+                &limiter,
             )
             .await?;
             return Ok(normalize_relative(keys, &prefix));
@@ -5022,14 +5195,18 @@ impl CogStore {
         if let Some(mut target) = crate::cloud::parse_azure_uri(&probe, None) {
             let prefix = strip_probe(&target.blob);
             target.blob = prefix.clone();
+            let az_cfg = crate::cloud::AzureConfig::from_env();
+            let origin_key =
+                upstream_origin_key(&probe, None, None, az_cfg.endpoint_override.as_deref());
+            let limiter = self.upstream_limiter.for_origin(&origin_key);
             let keys = crate::cloud::list_azure_prefix_with_cache(
                 &self.cloud_client,
                 &target,
-                &crate::cloud::AzureConfig::from_env(),
+                &az_cfg,
                 &self.inner.azure_token_cache,
                 backend_keys,
                 &self.metrics,
-                &self.upstream_limiter,
+                &limiter,
             )
             .await?;
             return Ok(normalize_relative(keys, &prefix));

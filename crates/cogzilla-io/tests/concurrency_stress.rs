@@ -498,7 +498,7 @@ async fn flaky_remote_singleflight_and_aborts_never_deadlock() {
 /// backs off on HTTP 503 SlowDown, recovers on clean 206s, and leaks 0 permits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn aimd_limiter_bounds_upstream_concurrency_and_adapts_on_503() {
-    use cogzilla_io::AimdLimiter;
+    use cogzilla_io::OriginLimiterPool;
     use std::sync::atomic::AtomicUsize;
 
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -547,10 +547,14 @@ async fn aimd_limiter_bounds_upstream_concurrency_and_adapts_on_503() {
                         let n = req_num.fetch_add(1, Ordering::Relaxed);
                         tokio::time::sleep(Duration::from_millis(8)).await;
 
-                        // Header (n == 0) succeeds; requests 1..=4 return 503 SlowDown
+                        // Header (n == 0) succeeds; requests 1..=4 return 503 SlowDown with Retry-After
                         if (1..=4).contains(&n) {
                             let mut resp = Response::new(Full::new(Bytes::from_static(b"SlowDown")));
                             *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                            resp.headers_mut().insert(
+                                hyper::header::RETRY_AFTER,
+                                HeaderValue::from_static("0"),
+                            );
                             return Ok::<_, Infallible>(resp);
                         }
 
@@ -590,7 +594,7 @@ async fn aimd_limiter_bounds_upstream_concurrency_and_adapts_on_503() {
     });
 
     let max_cap = 6usize;
-    let limiter = Arc::new(AimdLimiter::new(2, max_cap));
+    let limiter = Arc::new(OriginLimiterPool::new(2, max_cap));
     let store = Arc::new(
         CogStore::with_limits(64 * 1024 * 1024, 64, limiter.clone()).without_range_coalescing(),
     );
@@ -632,7 +636,7 @@ async fn aimd_limiter_bounds_upstream_concurrency_and_adapts_on_503() {
 /// Verifies `datasets_by_uri` stays strictly bounded by `max_open_uris` under concurrent opens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn datasets_by_uri_cap_enforced_under_concurrent_opens() {
-    use cogzilla_io::AimdLimiter;
+    use cogzilla_io::OriginLimiterPool;
 
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../benches/fixtures/mercator_4k_zstd_p3.tif");
@@ -646,7 +650,7 @@ async fn datasets_by_uri_cap_enforced_under_concurrent_opens() {
     let store = Arc::new(CogStore::with_limits(
         16 * 1024 * 1024,
         max_uris,
-        Arc::new(AimdLimiter::new(4, 32)),
+        Arc::new(OriginLimiterPool::new(4, 32)),
     ));
 
     let mut handles = Vec::new();
@@ -699,18 +703,20 @@ async fn disk_cache_serves_ram_misses_with_zero_remote_requests() {
     let first = store.get_blocks(&cog, 0, &[Some(0), Some(1), Some(2)]).await.unwrap();
     assert!(first.iter().all(|b| b.is_some()));
 
-    // Wait briefly for the non-blocking background writer to flush the 3 blocks
+    // Wait for the non-blocking background writer to flush and index all 3 blocks.
     let mut flushed = false;
-    for _ in 0..50 {
-        if dc.stats().bytes_used > 0 {
+    for _ in 0..500 {
+        if dc.entry_count() >= 3 {
             flushed = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(flushed, "background disk cache writer never flushed");
-    // Give any remaining queued block a moment to rename
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        flushed,
+        "background disk cache writer flushed only {} of 3 blocks",
+        dc.entry_count()
+    );
 
     let reqs_after_first = reqs.load(Ordering::Relaxed);
     // Clear RAM completely!

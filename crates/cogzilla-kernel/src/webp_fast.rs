@@ -97,7 +97,10 @@ fn encode_webp_impl(width: u32, height: u32, data: &[u8], has_alpha: bool, quali
 }
 
 /// Pure-Rust lossless VP8L WebP encoder via `image-webp` when `c-codecs` is disabled or on `wasm32`.
-#[cfg(not(all(feature = "c-codecs", not(target_arch = "wasm32"))))]
+#[cfg(all(
+    not(all(feature = "c-codecs", not(target_arch = "wasm32"))),
+    feature = "webp-encode"
+))]
 fn encode_webp_impl(
     width: u32,
     height: u32,
@@ -126,6 +129,20 @@ fn encode_webp_impl(
         return Bytes::new();
     }
     Bytes::from(out)
+}
+
+#[cfg(not(any(
+    all(feature = "c-codecs", not(target_arch = "wasm32")),
+    feature = "webp-encode"
+)))]
+fn encode_webp_impl(
+    _width: u32,
+    _height: u32,
+    _data: &[u8],
+    _has_alpha: bool,
+    _quality: Option<f32>,
+) -> Bytes {
+    Bytes::new()
 }
 
 /// Encode an RGB8 buffer to WebP via native C `libwebp` (fast `method = 1` preset).
@@ -167,7 +184,13 @@ pub fn empty_transparent_webp(size: u32) -> Bytes {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        all(feature = "c-codecs", not(target_arch = "wasm32")),
+        feature = "webp-encode"
+    )
+))]
 mod tests {
     use super::*;
 

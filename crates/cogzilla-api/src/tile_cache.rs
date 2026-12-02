@@ -127,6 +127,7 @@ struct ReadyEntry {
 struct InFlightSlot {
     notify: Notify,
     result: std::sync::Mutex<Option<Result<CachedTile, Arc<EngineError>>>>,
+    stale: std::sync::atomic::AtomicBool,
 }
 
 struct InFlightGuard<'a> {
@@ -220,6 +221,32 @@ impl TileCache {
         self.ready.retain(|_, entry| {
             removed = removed.saturating_add(entry.byte_len as u64);
             false
+        });
+        if removed > 0 {
+            self.budget.sub(removed);
+        }
+    }
+
+    /// Evict cached tiles that may have been derived from any URI in `uris`, leaving unrelated
+    /// single-URI `/cog/` tiles cached (#1224). Also marks matching in-flight renders stale so
+    /// they do not re-populate the ready cache with pre-invalidation bytes.
+    pub fn evict_uris(&self, uris: &[&str]) {
+        if uris.is_empty() {
+            return;
+        }
+        for entry in self.inflight.iter() {
+            if tile_key_affected_by_uris(entry.key(), uris) {
+                entry.value().stale.store(true, Ordering::Release);
+            }
+        }
+        let mut removed = 0u64;
+        self.ready.retain(|key, entry| {
+            if tile_key_affected_by_uris(key, uris) {
+                removed = removed.saturating_add(entry.byte_len as u64);
+                false
+            } else {
+                true
+            }
         });
         if removed > 0 {
             self.budget.sub(removed);
@@ -488,7 +515,9 @@ impl TileCache {
                         let slot = Arc::new(InFlightSlot {
                             notify: Notify::new(),
                             result: std::sync::Mutex::new(None),
+                            stale: std::sync::atomic::AtomicBool::new(false),
                         });
+                        let slot_ref = Arc::clone(&slot);
                         let _ = vac.insert(slot.clone());
 
                         // We own this render!
@@ -521,11 +550,12 @@ impl TileCache {
                                 // Wake all singleflight waiters immediately BEFORE any LRU eviction scan.
                                 guard.complete(Ok(tile.clone()));
                                 // Skip caching if `cache_ready` is false (e.g. local Zarr stores),
-                                // `clear()` fired while this render was in flight, or any upstream
-                                // scene failed (`x-failed-assets`), so mutable local chunks or
-                                // transient failures never poison the cache.
+                                // `clear()` or scoped `evict_uris()` fired while this render was
+                                // in flight, or any upstream scene failed (`x-failed-assets`), so
+                                // mutable local chunks or stale/failed tiles never poison the cache.
                                 if cache_ready
                                     && !has_failed
+                                    && !slot_ref.stale.load(Ordering::Acquire)
                                     && self.clear_epoch.load(Ordering::Acquire) == start_epoch
                                 {
                                     self.insert_ready(key, tile.clone());
@@ -601,6 +631,73 @@ impl EvictTarget for TileCache {
         let (_, entry) = self.ready.remove(key)?;
         Some(entry.byte_len as u64)
     }
+}
+
+/// Percent-decode a single query parameter value (`%XX` and `+` -> space).
+fn percent_decode_query_val(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `key` may have been derived from any URI in `uris`.
+///
+/// Single-COG routes (`/cog/...` or `GET:/cog/...`) carry all of their source URIs in `*url=`
+/// query parameters (`url=`, `dem_url=`, etc.), so an unrelated `/cog/` entry is guaranteed
+/// unaffected and stays cached. Multi-asset or registered-name routes (`/stac/`, `/mosaicjson/`,
+/// `/pgstac/`, `/datasets/`, `/tiles/`) are conservatively evicted so stale tiles are never served.
+fn tile_key_affected_by_uris(key: &str, uris: &[&str]) -> bool {
+    let path_part = key.split('?').next().unwrap_or(key);
+    let is_cog_route = path_part.starts_with("/cog/") || path_part.starts_with("GET:/cog/");
+    if !is_cog_route {
+        return true;
+    }
+    let Some((_, rest)) = key.split_once('?') else {
+        return true;
+    };
+    let query = rest.split('#').next().unwrap_or(rest);
+    let mut saw_url_param = false;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k.eq_ignore_ascii_case("url") || k.to_ascii_lowercase().ends_with("_url") {
+            saw_url_param = true;
+            if uris.contains(&v) {
+                return true;
+            }
+            if v.contains('%') || v.contains('+') {
+                let decoded = percent_decode_query_val(v);
+                if uris.iter().any(|u| *u == decoded) {
+                    return true;
+                }
+            }
+        }
+    }
+    !saw_url_param
 }
 
 #[cfg(test)]
@@ -945,5 +1042,53 @@ mod tests {
         assert_eq!(warm.bytes.as_ref(), b"COMPLETE_PNG");
         assert_eq!(warm.extra_headers.as_ref(), complete_headers.as_slice());
         assert_eq!(cache.hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn evict_uris_keeps_unrelated_cog_tiles_and_evicts_matching_1224() {
+        let cache = TileCache::new(64 * 1024);
+        let key_a_raw = "/cog/tiles/WebMercatorQuad/0/0/0.png?url=http://origin-a/a.tif";
+        let key_a_enc = "/cog/tiles/WebMercatorQuad/1/0/0.png?url=http%3A%2F%2Forigin-a%2Fa.tif";
+        let key_a_dem =
+            "/cog/tiles/WebMercatorQuad/1/0/1.png?url=http://origin-b/b.tif&dem_url=http://origin-a/a.tif";
+        let key_b = "/cog/tiles/WebMercatorQuad/0/0/0.png?url=http%3A%2F%2Forigin-b%2Fb.tif";
+        let key_mosaic = "/mosaicjson/tiles/WebMercatorQuad/0/0/0.png?url=http://origin-b/m.json";
+
+        for k in [key_a_raw, key_a_enc, key_a_dem, key_b, key_mosaic] {
+            cache
+                .get_or_render(k.to_string(), || async {
+                    Ok((Bytes::from_static(b"PNG_DATA"), "image/png"))
+                })
+                .await
+                .unwrap();
+        }
+        assert!(cache.current_bytes() > 0);
+
+        // Invalidating origin-a/a.tif must evict A's tiles (raw, percent-encoded, dem_url) and
+        // conservatively evict non-/cog/ entries, while keeping origin-b/b.tif cached!
+        cache.evict_uris(&["http://origin-a/a.tif"]);
+
+        let hits_before = cache.hits.load(Ordering::Relaxed);
+        let b_tile = cache
+            .get_or_render(key_b.to_string(), || async {
+                panic!("unrelated COG B tile must remain cached after A invalidation");
+            })
+            .await
+            .unwrap();
+        assert_eq!(b_tile.bytes.as_ref(), b"PNG_DATA");
+        assert_eq!(cache.hits.load(Ordering::Relaxed), hits_before + 1);
+
+        // A's tiles must have been evicted (miss -> re-render).
+        for evicted_key in [key_a_raw, key_a_enc, key_a_dem, key_mosaic] {
+            let mut rendered = false;
+            cache
+                .get_or_render(evicted_key.to_string(), || {
+                    rendered = true;
+                    async { Ok((Bytes::from_static(b"FRESH_PNG"), "image/png")) }
+                })
+                .await
+                .unwrap();
+            assert!(rendered, "{evicted_key} must be evicted on A invalidation");
+        }
     }
 }

@@ -278,7 +278,9 @@ pub(crate) fn classify_io_error(io_e: &cogzilla_tiler::deps::io::IoError) -> Htt
         IoError::Tiff(e) => classify_tiff_error(e),
         IoError::Forbidden(_) | IoError::HttpStatus { status: 401 | 403, .. } => HttpErrorClass::Forbidden,
         IoError::HttpStatus { status: 404, .. } => HttpErrorClass::NotFound,
-        IoError::HttpStatus { status: 408 | 504, .. } => HttpErrorClass::UpstreamTimeout,
+        IoError::UpstreamTimeout(_) | IoError::HttpStatus { status: 408 | 504, .. } => {
+            HttpErrorClass::UpstreamTimeout
+        }
         IoError::Codec(_)
         | IoError::Transport(_)
         | IoError::HttpStatus { .. }

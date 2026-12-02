@@ -389,6 +389,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
         (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedSampleFormat { format: 4, bits: 32 }), StatusCode::NOT_IMPLEMENTED),
         (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedGcpGeoreferencing(2)), StatusCode::NOT_IMPLEMENTED),
         (cogzilla_tiler::deps::io::IoError::Codec(cogzilla_tiler::deps::codec::CodecError::Deflate("corrupt deflate payload".into())), StatusCode::BAD_GATEWAY),
+        (cogzilla_tiler::deps::io::IoError::UpstreamTimeout("fetch deadline exceeded".into()), StatusCode::GATEWAY_TIMEOUT),
     ] {
         assert_eq!(error_to_http_response(&EngineError::Io(io_err)).status(), want);
     }

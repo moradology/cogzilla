@@ -26,6 +26,174 @@ pub fn fast_db_from_power(power: f32) -> f32 {
     3.010_3 * (exp + log2_m)
 }
 
+/// 4-wide `wasm32` `simd128` vectorization of [`fast_db_from_power`] (bit-identical to scalar).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn eval_db_row_wasm(s: &mut [f32]) {
+    use core::arch::wasm32::*;
+    let v_zero = f32x4_splat(0.0);
+    let v_one = f32x4_splat(1.0);
+    let v_inf = f32x4_splat(f32::INFINITY);
+    let v_nan = f32x4_splat(f32::NAN);
+    let v_bias = i32x4_splat(127);
+    let v_mant_mask = i32x4_splat(0x007F_FFFF);
+    let v_exp_one = i32x4_splat(0x3F80_0000);
+    let c4 = f32x4_splat(-0.081_615_807);
+    let c3 = f32x4_splat(0.345_287_06);
+    let c2 = f32x4_splat(-0.706_980_2);
+    #[allow(clippy::approx_constant)]
+    let c1 = f32x4_splat(1.442_695);
+    let v_scale = f32x4_splat(3.010_3);
+
+    let len = s.len();
+    let ptr = s.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        unsafe {
+            let x = v128_load(ptr.add(i) as *const v128);
+            let is_pos = f32x4_gt(x, v_zero);
+            let is_inf = f32x4_eq(x, v_inf);
+            let exp = f32x4_convert_i32x4(i32x4_sub(u32x4_shr(x, 23), v_bias));
+            let m = v128_or(v128_and(x, v_mant_mask), v_exp_one);
+            let t = f32x4_sub(m, v_one);
+            let p = f32x4_add(f32x4_mul(c4, t), c3);
+            let p = f32x4_add(f32x4_mul(p, t), c2);
+            let p = f32x4_add(f32x4_mul(p, t), c1);
+            let log2_m = f32x4_mul(p, t);
+            let val = f32x4_mul(v_scale, f32x4_add(exp, log2_m));
+            let res = v128_bitselect(v_inf, val, is_inf);
+            let res = v128_bitselect(res, v_nan, is_pos);
+            v128_store(ptr.add(i) as *mut v128, res);
+        }
+        i += 4;
+    }
+    while i < len {
+        s[i] = fast_db_from_power(s[i]);
+        i += 1;
+    }
+}
+
+/// 4-wide `wasm32` `simd128` vectorized `scale * log2(x)` (`scale = 1.0`, `LN_2`, or `LOG10_2`).
+/// Uses range reduction to `m ∈ [sqrt(0.5), sqrt(2))` and the odd-series `2*u*(1 + u^2/3 + ...)`
+/// in `u = (m - 1) / (m + 1)` (max error <= 2 ULP across all normal and subnormal positive `f32`).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn eval_log_row_wasm(s: &mut [f32], scale: f32) {
+    use core::arch::wasm32::*;
+    let v_zero = f32x4_splat(0.0);
+    let v_one = f32x4_splat(1.0);
+    let v_inf = f32x4_splat(f32::INFINITY);
+    let v_nan = f32x4_splat(f32::NAN);
+    let v_min_norm = f32x4_splat(f32::MIN_POSITIVE);
+    let v_sub_scale = f32x4_splat(16_777_216.0); // 2^24
+    let v_sub_bias = f32x4_splat(24.0);
+    // Offset so mantissa lands in [sqrt(0.5), sqrt(2)): 0x3F80_0000 - 0x3F35_04F3 = 0x004A_FB0D.
+    let v_sqrt_off = i32x4_splat(0x004A_FB0D);
+    let v_sqrt_half = i32x4_splat(0x3F35_04F3);
+    let v_mant_mask = i32x4_splat(0x007F_FFFF);
+    let v_bias = i32x4_splat(127);
+    let v_two_log2_e = f32x4_splat(2.0 * core::f32::consts::LOG2_E);
+    let c3 = f32x4_splat(1.0 / 3.0);
+    let c5 = f32x4_splat(1.0 / 5.0);
+    let c7 = f32x4_splat(1.0 / 7.0);
+    let c9 = f32x4_splat(1.0 / 9.0);
+    let v_scale = f32x4_splat(scale);
+
+    let len = s.len();
+    let ptr = s.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        unsafe {
+            let x = v128_load(ptr.add(i) as *const v128);
+            let is_pos = f32x4_gt(x, v_zero);
+            let is_inf = f32x4_eq(x, v_inf);
+            let is_sub = f32x4_lt(x, v_min_norm);
+            let xn = v128_bitselect(f32x4_mul(x, v_sub_scale), x, is_sub);
+            let sub_adj = v128_bitselect(v_sub_bias, v_zero, is_sub);
+
+            let adj = i32x4_add(xn, v_sqrt_off);
+            let exp = f32x4_sub(
+                f32x4_convert_i32x4(i32x4_sub(u32x4_shr(adj, 23), v_bias)),
+                sub_adj,
+            );
+            let m = i32x4_add(v128_and(adj, v_mant_mask), v_sqrt_half);
+            let u = f32x4_div(f32x4_sub(m, v_one), f32x4_add(m, v_one));
+            let u2 = f32x4_mul(u, u);
+            let p = f32x4_add(f32x4_mul(c9, u2), c7);
+            let p = f32x4_add(f32x4_mul(p, u2), c5);
+            let p = f32x4_add(f32x4_mul(p, u2), c3);
+            let p = f32x4_add(f32x4_mul(p, u2), v_one);
+            let log2_m = f32x4_mul(f32x4_mul(v_two_log2_e, u), p);
+            let val = f32x4_mul(v_scale, f32x4_add(exp, log2_m));
+            let res = v128_bitselect(v_inf, val, is_inf);
+            let res = v128_bitselect(res, v_nan, is_pos);
+            v128_store(ptr.add(i) as *mut v128, res);
+        }
+        i += 4;
+    }
+    while i < len {
+        let x = s[i];
+        s[i] = if x > 0.0 { x.log2() * scale } else { f32::NAN };
+        i += 1;
+    }
+}
+
+/// 4-wide `wasm32` `simd128` vectorized `exp(x)` via Cody-Waite range reduction `x = k*ln(2) + r`
+/// (`|r| <= ln(2)/2`) and degree-6 Taylor polynomial (<= 2 ULP across normal `f32` outputs).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn eval_exp_row_wasm(s: &mut [f32]) {
+    use core::arch::wasm32::*;
+    let v_zero = f32x4_splat(0.0);
+    let v_one = f32x4_splat(1.0);
+    let v_inf = f32x4_splat(f32::INFINITY);
+    let v_max_x = f32x4_splat(88.722_84);
+    let v_min_x = f32x4_splat(-87.336_55);
+    let v_log2_e = f32x4_splat(core::f32::consts::LOG2_E);
+    // Cody-Waite split of ln(2): LN2_HI + LN2_LO = ln(2) to 40+ bits.
+    let v_ln2_hi = f32x4_splat(0.693_145_75);
+    let v_ln2_lo = f32x4_splat(1.428_606_8e-6);
+    let v_bias = i32x4_splat(127);
+    let c2 = f32x4_splat(0.5);
+    let c3 = f32x4_splat(1.0 / 6.0);
+    let c4 = f32x4_splat(1.0 / 24.0);
+    let c5 = f32x4_splat(1.0 / 120.0);
+    let c6 = f32x4_splat(1.0 / 720.0);
+
+    let len = s.len();
+    let ptr = s.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        unsafe {
+            let x = v128_load(ptr.add(i) as *const v128);
+            let is_nan = f32x4_ne(x, x);
+            let is_ovf = f32x4_gt(x, v_max_x);
+            let is_udf = f32x4_lt(x, v_min_x);
+            let xc = f32x4_pmin(v_max_x, f32x4_pmax(v_min_x, x));
+            let kf = f32x4_nearest(f32x4_mul(xc, v_log2_e));
+            let r = f32x4_sub(f32x4_sub(xc, f32x4_mul(kf, v_ln2_hi)), f32x4_mul(kf, v_ln2_lo));
+            let p = f32x4_add(f32x4_mul(c6, r), c5);
+            let p = f32x4_add(f32x4_mul(p, r), c4);
+            let p = f32x4_add(f32x4_mul(p, r), c3);
+            let p = f32x4_add(f32x4_mul(p, r), c2);
+            let p = f32x4_add(f32x4_mul(p, r), v_one);
+            let p = f32x4_add(f32x4_mul(p, r), v_one);
+            let ki = i32x4_trunc_sat_f32x4(kf);
+            let pow2k = i32x4_shl(i32x4_add(ki, v_bias), 23);
+            let val = f32x4_mul(p, pow2k);
+            let res = v128_bitselect(v_inf, val, is_ovf);
+            let res = v128_bitselect(v_zero, res, is_udf);
+            let res = v128_bitselect(x, res, is_nan);
+            v128_store(ptr.add(i) as *mut v128, res);
+        }
+        i += 4;
+    }
+    while i < len {
+        s[i] = s[i].exp();
+        i += 1;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Op {
     PushConst(f32),
@@ -1586,6 +1754,9 @@ fn eval_ops_row_with_slice<const N: usize>(
                 }
                 Op::Log10 => {
                     let s = &mut stack[sp - 1];
+                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    eval_log_row_wasm(s, core::f32::consts::LOG10_2);
+                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
                     for i in 0..N {
                         let x = s[i];
                         s[i] = if x > 0.0 { x.log10() } else { f32::NAN };
@@ -1593,6 +1764,9 @@ fn eval_ops_row_with_slice<const N: usize>(
                 }
                 Op::Ln => {
                     let s = &mut stack[sp - 1];
+                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    eval_log_row_wasm(s, core::f32::consts::LN_2);
+                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
                     for i in 0..N {
                         let x = s[i];
                         s[i] = if x > 0.0 { x.ln() } else { f32::NAN };
@@ -1600,6 +1774,9 @@ fn eval_ops_row_with_slice<const N: usize>(
                 }
                 Op::Log2 => {
                     let s = &mut stack[sp - 1];
+                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    eval_log_row_wasm(s, 1.0);
+                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
                     for i in 0..N {
                         let x = s[i];
                         s[i] = if x > 0.0 { x.log2() } else { f32::NAN };
@@ -1614,12 +1791,18 @@ fn eval_ops_row_with_slice<const N: usize>(
                 }
                 Op::Db => {
                     let s = &mut stack[sp - 1];
+                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    eval_db_row_wasm(s);
+                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
                     for i in 0..N {
                         s[i] = fast_db_from_power(s[i]);
                     }
                 }
                 Op::Exp => {
                     let s = &mut stack[sp - 1];
+                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    eval_exp_row_wasm(s);
+                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
                     for i in 0..N {
                         s[i] = s[i].exp();
                     }

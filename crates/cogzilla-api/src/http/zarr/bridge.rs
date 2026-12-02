@@ -26,11 +26,17 @@ pub(crate) async fn open_zarr_asset(
     opts: &ZarrOpenOpts<'_>,
 ) -> Result<Arc<OpenedZarrAsset>, EngineError> {
     let caches = zarr_caches_for_store(io);
-    Box::pin(cogzilla_tiler::zarr::open_zarr_asset(
+    let fut: std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Arc<OpenedZarrAsset>, EngineError>>
+                + Send
+                + '_,
+        >,
+    > = Box::pin(cogzilla_tiler::zarr::open_zarr_asset(
         io, &caches, href, opts.variable_hint, opts.group_hint, opts.sel, opts.bidx_0based,
         opts.decode_times, opts.cube_vars_hint, opts.require_pinned,
-    ))
-    .await
+    ));
+    fut.await
 }
 
 pub(crate) use cogzilla_tiler::zarr::{build_zarr_asset_info_value, zarr_zoom_range};

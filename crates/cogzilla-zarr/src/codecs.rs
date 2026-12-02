@@ -1994,6 +1994,7 @@ mod tests {
         assert!(matches!(err, ZarrError::ChunkTooLarge { .. }), "{err}");
     }
 
+    #[cfg(feature = "pcodec")]
     #[test]
     fn python_parity_pcodec_all_dtypes_multichunk_v2_v3_and_fso() {
         // V2 pcodec across f32, f64, f16, i16, i32, u16, u32 (including >f4 no double-swap)
@@ -2170,6 +2171,7 @@ mod tests {
         assert_eq!(u64_got, u64_vals);
     }
 
+    #[cfg(feature = "pcodec")]
     #[test]
     fn hostile_pcodec_oversized_counts_truncated_and_dtype_mismatch_fail_safely() {
         // 1. Stream with huge n_hint (1_000_000_000) in header but actual 4 elements succeeds when

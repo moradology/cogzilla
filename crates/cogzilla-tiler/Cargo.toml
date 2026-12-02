@@ -17,6 +17,7 @@ full-codecs = [
     "cogzilla-io/full-codecs",
     "cogzilla-kernel/full-codecs",
     "cogzilla-zarr?/brotli",
+    "cogzilla-zarr?/pcodec",
     "cogzilla-catalog?/brotli",
     "cogzilla-parquet?/brotli",
 ]
