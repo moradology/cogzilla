@@ -475,16 +475,18 @@ impl CogSource {
                 limiter,
             } => {
                 crate::cloud::fetch_gcs_range_with_meta(
-                    client,
+                    &crate::cloud::GcsRequestContext {
+                        client,
+                        cfg,
+                        token_cache,
+                        metrics,
+                        limiter,
+                    },
                     bucket,
                     key,
-                    cfg,
-                    token_cache,
                     start,
                     end,
                     validator,
-                    metrics,
-                    limiter,
                 )
                 .await
             }
@@ -629,14 +631,16 @@ impl CogSource {
                 limiter,
             } => {
                 let res = crate::cloud::fetch_gcs_suffix_with_size(
-                    client,
+                    &crate::cloud::GcsRequestContext {
+                        client,
+                        cfg,
+                        token_cache,
+                        metrics,
+                        limiter,
+                    },
                     bucket,
                     key,
-                    cfg,
-                    token_cache,
                     suffix_bytes,
-                    metrics,
-                    limiter,
                 )
                 .await;
                 match res {
@@ -731,13 +735,15 @@ impl CogSource {
                 metrics,
                 limiter,
             } => crate::cloud::fetch_gcs_size(
-                client,
+                &crate::cloud::GcsRequestContext {
+                    client,
+                    cfg,
+                    token_cache,
+                    metrics,
+                    limiter,
+                },
                 bucket,
                 key,
-                cfg,
-                token_cache,
-                metrics,
-                limiter,
             )
             .await,
             Self::RemoteAzure {
@@ -827,14 +833,16 @@ impl CogSource {
                 limiter,
             } => {
                 crate::cloud::revalidate_gcs_object(
-                    client,
+                    &crate::cloud::GcsRequestContext {
+                        client,
+                        cfg,
+                        token_cache,
+                        metrics,
+                        limiter,
+                    },
                     bucket,
                     key,
-                    cfg,
-                    token_cache,
                     validator,
-                    metrics,
-                    limiter,
                 )
                 .await
             }

@@ -1091,27 +1091,8 @@ pub struct S3RequestContext<'a> {
 ///
 /// Properly sorts and signs ALL required headers including `x-amz-security-token` (for STS/IAM roles)
 /// and `x-amz-request-payer` (for Requester Pays buckets like Landsat Collection 2), plus optional `Range`.
-pub fn sign_s3_get(
-    access_key: &str,
-    secret_key: &str,
-    session_token: Option<&str>,
-    region: &str,
-    host: &str,
-    canonical_uri: &str,
-    range_header: Option<&str>,
-    requester_pays: bool,
-) -> Vec<(&'static str, String)> {
-    sign_s3_get_with_query(&S3SignRequest {
-        access_key,
-        secret_key,
-        session_token,
-        region,
-        host,
-        canonical_uri,
-        canonical_query: "",
-        range_header,
-        requester_pays,
-    })
+pub fn sign_s3_get(req: &S3SignRequest<'_>) -> Vec<(&'static str, String)> {
+    sign_s3_get_with_query(req)
 }
 
 /// Sign an S3 `GET` request with an optional canonicalized query string (`list-type=2&...`).
@@ -1305,29 +1286,31 @@ pub(crate) async fn revalidate_s3_object(
 
         if !cfg.no_sign_request {
             if cfg.has_credentials() {
-                for (k, v) in sign_s3_get(
-                    &cfg.access_key,
-                    &cfg.secret_key,
-                    cfg.session_token.as_deref(),
-                    &region,
-                    &host,
-                    &canonical_uri,
+                for (k, v) in sign_s3_get(&S3SignRequest {
+                    access_key: &cfg.access_key,
+                    secret_key: &cfg.secret_key,
+                    session_token: cfg.session_token.as_deref(),
+                    region: &region,
+                    host: &host,
+                    canonical_uri: &canonical_uri,
+                    canonical_query: "",
                     range_header,
-                    cfg.requester_pays,
-                ) {
+                    requester_pays: cfg.requester_pays,
+                }) {
                     req = req.header(k, v);
                 }
             } else if let Some(ref creds) = resolved_dynamic {
-                for (k, v) in sign_s3_get(
-                    &creds.access_key,
-                    &creds.secret_key,
-                    creds.session_token.as_deref(),
-                    &region,
-                    &host,
-                    &canonical_uri,
+                for (k, v) in sign_s3_get(&S3SignRequest {
+                    access_key: &creds.access_key,
+                    secret_key: &creds.secret_key,
+                    session_token: creds.session_token.as_deref(),
+                    region: &region,
+                    host: &host,
+                    canonical_uri: &canonical_uri,
+                    canonical_query: "",
                     range_header,
-                    cfg.requester_pays,
-                ) {
+                    requester_pays: cfg.requester_pays,
+                }) {
                     req = req.header(k, v);
                 }
             } else if cfg.requester_pays {
@@ -1742,29 +1725,31 @@ async fn fetch_s3_inner(
         // Sign request using static config or pre-resolved dynamic ECS/IMDSv2 creds
         if !cfg.no_sign_request {
             if cfg.has_credentials() {
-                for (k, v) in sign_s3_get(
-                    &cfg.access_key,
-                    &cfg.secret_key,
-                    cfg.session_token.as_deref(),
-                    &region,
-                    &host,
-                    &canonical_uri,
+                for (k, v) in sign_s3_get(&S3SignRequest {
+                    access_key: &cfg.access_key,
+                    secret_key: &cfg.secret_key,
+                    session_token: cfg.session_token.as_deref(),
+                    region: &region,
+                    host: &host,
+                    canonical_uri: &canonical_uri,
+                    canonical_query: "",
                     range_header,
-                    cfg.requester_pays,
-                ) {
+                    requester_pays: cfg.requester_pays,
+                }) {
                     req = req.header(k, v);
                 }
             } else if let Some(ref creds) = resolved_dynamic {
-                for (k, v) in sign_s3_get(
-                    &creds.access_key,
-                    &creds.secret_key,
-                    creds.session_token.as_deref(),
-                    &region,
-                    &host,
-                    &canonical_uri,
+                for (k, v) in sign_s3_get(&S3SignRequest {
+                    access_key: &creds.access_key,
+                    secret_key: &creds.secret_key,
+                    session_token: creds.session_token.as_deref(),
+                    region: &region,
+                    host: &host,
+                    canonical_uri: &canonical_uri,
+                    canonical_query: "",
                     range_header,
-                    cfg.requester_pays,
-                ) {
+                    requester_pays: cfg.requester_pays,
+                }) {
                     req = req.header(k, v);
                 }
             } else if cfg.requester_pays {

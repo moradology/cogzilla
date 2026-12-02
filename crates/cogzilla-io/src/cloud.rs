@@ -1022,13 +1022,19 @@ async fn resolve_gcs_auth<'a>(
     (bearer, hmac_pair)
 }
 
-#[derive(Clone, Copy)]
-struct GcsRequestContext<'a> {
-    client: &'a reqwest::Client,
-    cfg: &'a GcsConfig,
-    token_cache: &'a GcsTokenCache,
-    metrics: &'a IoMetrics,
-    limiter: &'a AimdLimiter,
+/// Borrowed client, configuration, token cache, metrics, and rate-limiter for Google Cloud Storage requests.
+#[derive(Debug, Clone, Copy)]
+pub struct GcsRequestContext<'a> {
+    /// Shared HTTP client.
+    pub client: &'a reqwest::Client,
+    /// Google Cloud Storage configuration and credentials.
+    pub cfg: &'a GcsConfig,
+    /// Shared OAuth2 bearer token cache.
+    pub token_cache: &'a GcsTokenCache,
+    /// I/O metrics collector.
+    pub metrics: &'a IoMetrics,
+    /// Adaptive concurrency limiter.
+    pub limiter: &'a AimdLimiter,
 }
 
 /// Borrowed client, configuration, token cache, metrics, and rate-limiter for Azure Blob requests.
@@ -1046,26 +1052,15 @@ pub struct AzureRequestContext<'a> {
     pub limiter: &'a AimdLimiter,
 }
 
-/// Fetch a byte range `[start, end)` from Google Cloud Storage with AIMD concurrency control and retry.
+/// List object keys under `prefix` in a Google Cloud Storage bucket with AIMD concurrency control and retry.
 pub async fn list_gcs_prefix(
-    client: &reqwest::Client,
+    ctx: &GcsRequestContext<'_>,
     bucket: &str,
     prefix: &str,
-    cfg: &GcsConfig,
-    token_cache: &GcsTokenCache,
     max_keys: usize,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
 ) -> Result<Vec<String>, IoError> {
-    let ctx = GcsRequestContext {
-        client,
-        cfg,
-        token_cache,
-        metrics,
-        limiter,
-    };
     crate::xml::collect_listing(max_keys, |marker, page_keys| async move {
-        list_gcs_page(&ctx, bucket, prefix, marker.as_deref(), page_keys).await
+        list_gcs_page(ctx, bucket, prefix, marker.as_deref(), page_keys).await
     })
     .await
 }
@@ -1268,65 +1263,45 @@ async fn list_azure_page(
     crate::xml::azure_listing_page(&body)
 }
 
+/// Fetch a byte range `[start, end)` from Google Cloud Storage with AIMD concurrency control and retry.
 pub async fn fetch_gcs_range(
-    client: &reqwest::Client,
+    ctx: &GcsRequestContext<'_>,
     bucket: &str,
     key: &str,
-    cfg: &GcsConfig,
-    token_cache: &GcsTokenCache,
     start: u64,
     end: u64,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
-    let ctx = GcsRequestContext {
-        client,
-        cfg,
-        token_cache,
-        metrics,
-        limiter,
-    };
-    fetch_gcs_inner(&ctx, bucket, key, Some((start, end)), None).await
+    fetch_gcs_inner(ctx, bucket, key, Some((start, end)), None).await
 }
 
 /// Fetch a byte range `[start, end)` from Google Cloud Storage returning full
 /// [`crate::error::RangeResponse`] metadata and enforcing optional `If-Match` / validator checks.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_gcs_range_with_meta(
-    client: &reqwest::Client,
+    ctx: &GcsRequestContext<'_>,
     bucket: &str,
     key: &str,
-    cfg: &GcsConfig,
-    token_cache: &GcsTokenCache,
     start: u64,
     end: u64,
     validator: Option<&crate::error::RemoteValidator>,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
 ) -> Result<crate::error::RangeResponse, IoError> {
-    let ctx = GcsRequestContext {
+    fetch_gcs_inner_with_header(ctx, bucket, key, Some((start, end)), None, None, validator).await
+}
+
+/// Revalidate a cached Google Cloud Storage object via a 1-byte `Range: bytes=0-0` conditional
+/// GET (`If-None-Match` or `If-Modified-Since`).
+pub(crate) async fn revalidate_gcs_object(
+    ctx: &GcsRequestContext<'_>,
+    bucket: &str,
+    key: &str,
+    validator: &crate::error::RemoteValidator,
+) -> Result<bool, IoError> {
+    let GcsRequestContext {
         client,
         cfg,
         token_cache,
         metrics,
         limiter,
-    };
-    fetch_gcs_inner_with_header(&ctx, bucket, key, Some((start, end)), None, None, validator).await
-}
-
-/// Revalidate a cached Google Cloud Storage object via a 1-byte `Range: bytes=0-0` conditional
-/// GET (`If-None-Match` or `If-Modified-Since`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn revalidate_gcs_object(
-    client: &reqwest::Client,
-    bucket: &str,
-    key: &str,
-    cfg: &GcsConfig,
-    token_cache: &GcsTokenCache,
-    validator: &crate::error::RemoteValidator,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
-) -> Result<bool, IoError> {
+    } = *ctx;
     if validator.etag.is_none() && validator.last_modified.is_none() {
         return Ok(false);
     }
@@ -1349,16 +1324,17 @@ pub(crate) async fn revalidate_gcs_object(
             } else if let Some((ak, sk)) = hmac_pair {
                 let (norm_host, full_canonical) =
                     normalize_gcs_hmac_endpoint(&cfg.endpoint, &canonical_uri);
-                let sig_headers = crate::s3::sign_s3_get(
-                    ak,
-                    sk,
-                    None,
-                    "auto",
-                    &norm_host,
-                    &full_canonical,
-                    Some("bytes=0-0"),
-                    false,
-                );
+                let sig_headers = crate::s3::sign_s3_get(&crate::s3::S3SignRequest {
+                    access_key: ak,
+                    secret_key: sk,
+                    session_token: None,
+                    region: "auto",
+                    host: &norm_host,
+                    canonical_uri: &full_canonical,
+                    canonical_query: "",
+                    range_header: Some("bytes=0-0"),
+                    requester_pays: false,
+                });
                 for (k, v) in sig_headers {
                     req = req.header(k, v);
                 }
@@ -1385,70 +1361,36 @@ pub(crate) async fn revalidate_gcs_object(
 /// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Google Cloud Storage and return
 /// `(tail_bytes, total_size)` when `Content-Range` includes the object length.
 pub async fn fetch_gcs_suffix_with_size(
-    client: &reqwest::Client,
+    ctx: &GcsRequestContext<'_>,
     bucket: &str,
     key: &str,
-    cfg: &GcsConfig,
-    token_cache: &GcsTokenCache,
     suffix_bytes: u64,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
 ) -> Result<(Bytes, Option<u64>), IoError> {
-    let ctx = GcsRequestContext {
-        client,
-        cfg,
-        token_cache,
-        metrics,
-        limiter,
-    };
     fetch_suffix_with_size(suffix_bytes, |range_hdr, max_bytes| async move {
-        fetch_gcs_inner_with_header(&ctx, bucket, key, None, Some(&range_hdr), max_bytes, None)
-            .await
+        fetch_gcs_inner_with_header(ctx, bucket, key, None, Some(&range_hdr), max_bytes, None).await
     })
     .await
 }
 
 /// Fetch `[0, 1)` from Google Cloud Storage to obtain the total object size from `Content-Range`.
 pub async fn fetch_gcs_size(
-    client: &reqwest::Client,
+    ctx: &GcsRequestContext<'_>,
     bucket: &str,
     key: &str,
-    cfg: &GcsConfig,
-    token_cache: &GcsTokenCache,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
 ) -> Result<Option<u64>, IoError> {
-    let ctx = GcsRequestContext {
-        client,
-        cfg,
-        token_cache,
-        metrics,
-        limiter,
-    };
     map_size_probe(
-        fetch_gcs_inner_with_header(&ctx, bucket, key, Some((0, 1)), None, Some(1), None).await,
+        fetch_gcs_inner_with_header(ctx, bucket, key, Some((0, 1)), None, Some(1), None).await,
     )
 }
 
 /// Fetch a full object from Google Cloud Storage with AIMD concurrency control, retry, and a hard byte cap.
 pub async fn fetch_gcs_object_capped(
-    client: &reqwest::Client,
+    ctx: &GcsRequestContext<'_>,
     bucket: &str,
     key: &str,
-    cfg: &GcsConfig,
-    token_cache: &GcsTokenCache,
     max_bytes: usize,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
-    let ctx = GcsRequestContext {
-        client,
-        cfg,
-        token_cache,
-        metrics,
-        limiter,
-    };
-    fetch_gcs_inner(&ctx, bucket, key, None, Some(max_bytes)).await
+    fetch_gcs_inner(ctx, bucket, key, None, Some(max_bytes)).await
 }
 
 async fn fetch_gcs_inner(
@@ -1507,16 +1449,17 @@ async fn fetch_gcs_inner_with_header(
             } else if let Some((ak, sk)) = hmac_pair {
                 let (norm_host, full_canonical) =
                     normalize_gcs_hmac_endpoint(&cfg.endpoint, &canonical_uri);
-                let sig_headers = crate::s3::sign_s3_get(
-                    ak,
-                    sk,
-                    None,
-                    "auto",
-                    &norm_host,
-                    &full_canonical,
-                    range_hdr.as_deref(),
-                    false,
-                );
+                let sig_headers = crate::s3::sign_s3_get(&crate::s3::S3SignRequest {
+                    access_key: ak,
+                    secret_key: sk,
+                    session_token: None,
+                    region: "auto",
+                    host: &norm_host,
+                    canonical_uri: &full_canonical,
+                    canonical_query: "",
+                    range_header: range_hdr.as_deref(),
+                    requester_pays: false,
+                });
                 for (k, v) in sig_headers {
                     req = req.header(k, v);
                 }
@@ -1545,6 +1488,18 @@ async fn fetch_gcs_inner_with_header(
     })
 }
 
+struct AzureSharedKeySignRequest<'a> {
+    account: &'a str,
+    container: &'a str,
+    blob: &'a str,
+    range_hdr: &'a str,
+    if_modified_since: &'a str,
+    if_match: &'a str,
+    if_none_match: &'a str,
+    x_ms_date: &'a str,
+    access_key_b64: &'a str,
+}
+
 /// Compute Azure Blob SharedKey `Authorization` header (`SharedKey {account}:{b64_hmac_sha256}`).
 pub fn sign_azure_shared_key(
     account: &str,
@@ -1554,31 +1509,31 @@ pub fn sign_azure_shared_key(
     x_ms_date: &str,
     access_key_b64: &str,
 ) -> Option<String> {
-    sign_azure_shared_key_with_conditionals(
+    sign_azure_shared_key_with_conditionals(&AzureSharedKeySignRequest {
         account,
         container,
         blob,
         range_hdr,
-        "",
-        "",
-        "",
+        if_modified_since: "",
+        if_match: "",
+        if_none_match: "",
         x_ms_date,
         access_key_b64,
-    )
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sign_azure_shared_key_with_conditionals(
-    account: &str,
-    container: &str,
-    blob: &str,
-    range_hdr: &str,
-    if_modified_since: &str,
-    if_match: &str,
-    if_none_match: &str,
-    x_ms_date: &str,
-    access_key_b64: &str,
-) -> Option<String> {
+fn sign_azure_shared_key_with_conditionals(req: &AzureSharedKeySignRequest<'_>) -> Option<String> {
+    let AzureSharedKeySignRequest {
+        account,
+        container,
+        blob,
+        range_hdr,
+        if_modified_since,
+        if_match,
+        if_none_match,
+        x_ms_date,
+        access_key_b64,
+    } = *req;
     let key_bytes = STANDARD.decode(access_key_b64.trim()).ok()?;
     // CanonicalizedHeaders (sorted lowercase) + CanonicalizedResource
     let canonical_headers = format!("x-ms-date:{x_ms_date}\nx-ms-version:{AZURE_API_VERSION}\n");
@@ -1702,17 +1657,19 @@ pub(crate) async fn revalidate_azure_object(
                 } else if let Some(key) = &cfg.access_key {
                     let date_hdr = format_rfc1123_now();
                     req = req.header("x-ms-date", &date_hdr);
-                    let Some(auth) = sign_azure_shared_key_with_conditionals(
-                        &target.account,
-                        &target.container,
-                        &target.blob,
-                        "bytes=0-0",
-                        if_modified_since,
-                        "",
-                        if_none_match,
-                        &date_hdr,
-                        key,
-                    ) else {
+                    let Some(auth) =
+                        sign_azure_shared_key_with_conditionals(&AzureSharedKeySignRequest {
+                            account: &target.account,
+                            container: &target.container,
+                            blob: &target.blob,
+                            range_hdr: "bytes=0-0",
+                            if_modified_since,
+                            if_match: "",
+                            if_none_match,
+                            x_ms_date: &date_hdr,
+                            access_key_b64: key,
+                        })
+                    else {
                         return Err(IoError::InvalidUri(
                             "invalid base64 AZURE_STORAGE_ACCESS_KEY".to_string(),
                         ));
@@ -1924,17 +1881,19 @@ async fn fetch_azure_inner_with_header(
                 } else if let Some(key) = &cfg.access_key {
                     let date_hdr = format_rfc1123_now();
                     req = req.header("x-ms-date", &date_hdr);
-                    let Some(auth) = sign_azure_shared_key_with_conditionals(
-                        &target.account,
-                        &target.container,
-                        &target.blob,
-                        range_hdr.as_deref().unwrap_or(""),
-                        "",
-                        strong_etag.unwrap_or(""),
-                        "",
-                        &date_hdr,
-                        key,
-                    ) else {
+                    let Some(auth) =
+                        sign_azure_shared_key_with_conditionals(&AzureSharedKeySignRequest {
+                            account: &target.account,
+                            container: &target.container,
+                            blob: &target.blob,
+                            range_hdr: range_hdr.as_deref().unwrap_or(""),
+                            if_modified_since: "",
+                            if_match: strong_etag.unwrap_or(""),
+                            if_none_match: "",
+                            x_ms_date: &date_hdr,
+                            access_key_b64: key,
+                        })
+                    else {
                         return Err(IoError::InvalidUri(
                             "invalid base64 AZURE_STORAGE_ACCESS_KEY".to_string(),
                         ));
@@ -2149,15 +2108,17 @@ mod tests {
             max_retries: 2,
         };
         let gcs_bytes = fetch_gcs_range(
-            &client,
+            &GcsRequestContext {
+                client: &client,
+                cfg: &gcs_cfg,
+                token_cache: &GcsTokenCache::default(),
+                metrics: &metrics,
+                limiter: &limiter,
+            },
             "gcs-bkt",
             "scene.tif",
-            &gcs_cfg,
-            &GcsTokenCache::default(),
             0,
             8,
-            &metrics,
-            &limiter,
         )
         .await
         .unwrap();
@@ -2307,15 +2268,17 @@ mod tests {
             max_retries: 0,
         };
         let bytes = fetch_gcs_range(
-            &client,
+            &GcsRequestContext {
+                client: &client,
+                cfg: &gcs_hmac_cfg,
+                token_cache: &GcsTokenCache::default(),
+                metrics: &IoMetrics::default(),
+                limiter: &AimdLimiter::new(8, 4),
+            },
             "my-gcs-bucket",
             "tile.tif",
-            &gcs_hmac_cfg,
-            &GcsTokenCache::default(),
             0,
             8,
-            &IoMetrics::default(),
-            &AimdLimiter::new(8, 4),
         )
         .await
         .unwrap();
@@ -2464,15 +2427,17 @@ mod tests {
             max_retries: 0,
         };
         let gcs_err = fetch_gcs_range(
-            &client,
+            &GcsRequestContext {
+                client: &client,
+                cfg: &gcs_cfg,
+                token_cache: &gcs_cache,
+                metrics: &IoMetrics::default(),
+                limiter: &AimdLimiter::new(4, 2),
+            },
             "priv-gcs",
             "scene.tif",
-            &gcs_cfg,
-            &gcs_cache,
             0,
             8,
-            &IoMetrics::default(),
-            &AimdLimiter::new(4, 2),
         )
         .await
         .unwrap_err();

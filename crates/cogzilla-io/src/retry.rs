@@ -682,7 +682,10 @@ mod tests {
     use tokio::net::TcpListener;
 
     use crate::backend::{CogSource, IoMetrics};
-    use crate::cloud::{AzureConfig, AzureTarget, GcsConfig, GcsTokenCache, fetch_azure_range, fetch_gcs_range};
+    use crate::cloud::{
+        AzureConfig, AzureTarget, GcsConfig, GcsRequestContext, GcsTokenCache, fetch_azure_range,
+        fetch_gcs_range,
+    };
     use crate::limiter::AimdLimiter;
     use crate::s3::{S3Config, fetch_s3_object_capped};
 
@@ -791,9 +794,21 @@ mod tests {
             max_retries: 3,
         };
         let tc = GcsTokenCache::default();
-        let b = fetch_gcs_range(&client, "bkt", "tile.tif", &gcs_cfg, &tc, 0, 8, &m_gcs, &lim_gcs)
-            .await
-            .unwrap();
+        let b = fetch_gcs_range(
+            &GcsRequestContext {
+                client: &client,
+                cfg: &gcs_cfg,
+                token_cache: &tc,
+                metrics: &m_gcs,
+                limiter: &lim_gcs,
+            },
+            "bkt",
+            "tile.tif",
+            0,
+            8,
+        )
+        .await
+        .unwrap();
         assert_eq!(&b[..], payload);
         assert_eq!(m_gcs.remote_range_requests.load(Ordering::Relaxed), 3);
         assert_eq!(m_gcs.remote_bytes_fetched.load(Ordering::Relaxed), 8);
