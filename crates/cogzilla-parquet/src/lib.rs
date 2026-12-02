@@ -80,6 +80,34 @@ pub use metadata::{
     parse_footer_from_tail,
 };
 
+/// High-level cause classification for [`ParquetError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Malformed or invalid caller input.
+    InvalidInput,
+    /// Requested Parquet column or entry does not exist.
+    NotFound,
+    /// Coordinate or index falls outside the valid range.
+    OutOfBounds,
+    /// Access refused by policy or authorization.
+    Forbidden,
+    /// Parquet encoding, compression codec, or logical type is not supported.
+    Unsupported,
+    /// Payload or metadata exceeded a configured size limit.
+    LimitExceeded,
+    /// Remote origin or upstream service failed.
+    Upstream,
+    /// Request or upstream operation timed out.
+    Timeout,
+    /// Parquet header, footer, Thrift metadata, or page payload is structurally corrupt or truncated.
+    Corrupt,
+    /// Underlying I/O failure.
+    Io,
+    /// Unexpected internal error.
+    Internal,
+}
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ParquetError {
@@ -93,6 +121,17 @@ pub enum ParquetError {
     Unsupported(String),
     #[error("unknown Parquet column: {}", path.join("."))]
     UnknownColumn { path: Vec<String> },
+}
+
+impl ParquetError {
+    /// Classify this error into a high-level [`ErrorKind`] cause.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Format(_) | Self::Thrift(_) | Self::Codec(_) => ErrorKind::Corrupt,
+            Self::Unsupported(_) => ErrorKind::Unsupported,
+            Self::UnknownColumn { .. } => ErrorKind::NotFound,
+        }
+    }
 }
 
 /// Planned byte range for a single column chunk within a row group.
@@ -670,5 +709,37 @@ mod tests {
         assert!(nested_meta.column_meta_by_name(0, "bbox.xmin").is_some());
         assert_eq!(nested_meta.column_byte_range(0, "bbox.xmin"), Some((start, end)));
         assert!(nested_meta.column_byte_range(0, "bbox.missing").is_none());
+    }
+
+    #[test]
+    fn parquet_error_kind_classifies_every_variant() {
+        let cases: &[(ParquetError, ErrorKind)] = &[
+            (
+                ParquetError::Format("bad PAR1 magic".into()),
+                ErrorKind::Corrupt,
+            ),
+            (
+                ParquetError::Thrift("truncated varint".into()),
+                ErrorKind::Corrupt,
+            ),
+            (
+                ParquetError::Codec("snappy decode failed".into()),
+                ErrorKind::Corrupt,
+            ),
+            (
+                ParquetError::Unsupported("LZ4_RAW".into()),
+                ErrorKind::Unsupported,
+            ),
+            (
+                ParquetError::UnknownColumn {
+                    path: vec!["bbox".into(), "missing".into()],
+                },
+                ErrorKind::NotFound,
+            ),
+        ];
+
+        for (err, expected) in cases {
+            assert_eq!(err.kind(), *expected, "unexpected kind for {err:?}");
+        }
     }
 }

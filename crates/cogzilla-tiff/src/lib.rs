@@ -67,4 +67,6 @@ pub use cogzilla_codec::{
 };
 pub use cogzilla_raster::{Affine2D, GcpFit, GcpPoly, GeoKeys, RpcCoeffs, SampleType, fit_gcps};
 pub use parser::{parse_cog, parse_cog_sparse, parse_gdal_nodata};
-pub use types::{CogIndex, IfdMeta, MaskIfdMeta, TiffError, TileLocation, photometric_name};
+pub use types::{
+    CogIndex, ErrorKind, IfdMeta, MaskIfdMeta, TiffError, TileLocation, photometric_name,
+};

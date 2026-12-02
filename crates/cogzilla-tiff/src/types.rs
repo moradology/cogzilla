@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+pub use cogzilla_codec::ErrorKind;
+
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum TiffError {
@@ -44,6 +46,28 @@ pub enum TiffError {
     },
     #[error(transparent)]
     Codec(#[from] cogzilla_codec::CodecError),
+}
+
+impl TiffError {
+    /// Classify this error into a high-level [`ErrorKind`] cause.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::UnsupportedSampleFormat { .. }
+            | Self::UnsupportedCompression(_)
+            | Self::UnsupportedPredictor(_)
+            | Self::UnsupportedPredictorForSampleType { .. }
+            | Self::UnsupportedPhotometric { .. }
+            | Self::NotTiled
+            | Self::MissingGeoTransform
+            | Self::UnsupportedGcpGeoreferencing(_) => ErrorKind::Unsupported,
+            Self::TileOutOfRange { .. } => ErrorKind::OutOfBounds,
+            Self::Codec(err) => err.kind(),
+            Self::NeedMoreBytes { .. }
+            | Self::NeedRange { .. }
+            | Self::InvalidHeader
+            | Self::Corrupt(_) => ErrorKind::Corrupt,
+        }
+    }
 }
 
 /// Human-readable TIFF specification name for a `PhotometricInterpretation` (tag 262) code.
@@ -594,5 +618,91 @@ mod tests {
             planar.tile(0, 0, 2),
             Err(TiffError::TileOutOfRange { band: 2, bands: 2, .. })
         ));
+    }
+
+    #[test]
+    fn tiff_error_kind_classifies_every_variant() {
+        let cases: &[(TiffError, ErrorKind)] = &[
+            (
+                TiffError::NeedMoreBytes {
+                    required: 128,
+                    available: 64,
+                },
+                ErrorKind::Corrupt,
+            ),
+            (
+                TiffError::NeedRange {
+                    offset: 1024,
+                    end: 2048,
+                },
+                ErrorKind::Corrupt,
+            ),
+            (TiffError::InvalidHeader, ErrorKind::Corrupt),
+            (
+                TiffError::UnsupportedSampleFormat { format: 9, bits: 32 },
+                ErrorKind::Unsupported,
+            ),
+            (
+                TiffError::UnsupportedCompression(999),
+                ErrorKind::Unsupported,
+            ),
+            (TiffError::UnsupportedPredictor(99), ErrorKind::Unsupported),
+            (
+                TiffError::UnsupportedPredictorForSampleType {
+                    predictor: 3,
+                    predictor_name: "FloatingPoint",
+                    sample_type: "uint8",
+                },
+                ErrorKind::Unsupported,
+            ),
+            (
+                TiffError::UnsupportedPhotometric {
+                    code: 8,
+                    name: "CIELab",
+                },
+                ErrorKind::Unsupported,
+            ),
+            (TiffError::NotTiled, ErrorKind::Unsupported),
+            (TiffError::MissingGeoTransform, ErrorKind::Unsupported),
+            (
+                TiffError::UnsupportedGcpGeoreferencing(4),
+                ErrorKind::Unsupported,
+            ),
+            (TiffError::Corrupt("IFD cycle"), ErrorKind::Corrupt),
+            (
+                TiffError::TileOutOfRange {
+                    tx: 4,
+                    ty: 0,
+                    band: 0,
+                    tiles_across: 4,
+                    tiles_down: 4,
+                    bands: 1,
+                },
+                ErrorKind::OutOfBounds,
+            ),
+            (
+                TiffError::Codec(cogzilla_codec::CodecError::Unsupported(
+                    "jxl disabled".into(),
+                )),
+                ErrorKind::Unsupported,
+            ),
+            (
+                TiffError::Codec(cogzilla_codec::CodecError::OutputLimitExceeded {
+                    limit: 4096,
+                }),
+                ErrorKind::LimitExceeded,
+            ),
+            (
+                TiffError::Codec(cogzilla_codec::CodecError::Lzw("bad table")),
+                ErrorKind::Corrupt,
+            ),
+        ];
+
+        for (err, expected) in cases {
+            assert_eq!(err.kind(), *expected, "unexpected kind for {err:?}");
+        }
+        // Crate-root re-export matches types::ErrorKind.
+        let root_kind: crate::ErrorKind = ErrorKind::OutOfBounds;
+        assert_eq!(root_kind, ErrorKind::OutOfBounds);
     }
 }
