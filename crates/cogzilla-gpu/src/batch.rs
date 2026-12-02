@@ -47,7 +47,7 @@ pub struct BatchRenderOptions<'a> {
 /// Metal (1.5 ms) / Vulkan (50–240 µs) submission floor across the entire batch.
 ///
 /// Note: Intentionally kept at depth 1 (see the deferred PR 2 multi-slot ring-scheduler note
-/// on [`crate::wgpu_util::GpuCompletionPoller`] before adding pipelined batch slots).
+/// on `crate::wgpu_util::GpuCompletionPoller` before adding pipelined batch slots).
 pub struct GpuTileBatcher {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
