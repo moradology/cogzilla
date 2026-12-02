@@ -108,6 +108,7 @@ pub struct GeoTiffWriteOptions {
     /// and `FloatingPoint` for floats when compressed; omitted when uncompressed).
     pub predictor: Option<Predictor>,
     /// `Some(tile_size)` emits a tiled COG (`TileWidth = TileLength = tile_size`); `None` emits a single strip.
+    /// Per TIFF 6.0 §15, `tile_size` must be a positive multiple of 16.
     pub tile_size: Option<u32>,
     /// Emit `2×` downsampled overview IFDs when tiled.
     pub overviews: bool,
@@ -862,11 +863,22 @@ pub fn write_geotiff(
     write_geotiff_with_options(spec, GeoTiffWriteOptions::default(), write_pixels)
 }
 
+/// Validate that a TIFF tile dimension obeys TIFF 6.0 §15 (positive multiple of 16).
+fn validate_tile_size(tile_size: u32) -> Result<u32, cogzilla_codec::CodecError> {
+    if tile_size == 0 || !tile_size.is_multiple_of(16) {
+        return Err(cogzilla_codec::CodecError::Unsupported(format!(
+            "invalid TIFF tile_size {tile_size}: tile width and height must be a positive multiple of 16 (TIFF 6.0 section 15)"
+        )));
+    }
+    Ok(tile_size)
+}
+
 /// Fallible GeoTIFF writer described by `spec` and `options`, taking pixel bytes from
 /// `write_pixels` (in `spec.layout` order, exact length `spec.pixel_bytes()`).
 ///
 /// Returns `Err(CodecError::Unsupported(_))` when `Compression::Zstd` is requested
-/// without the `c-codecs` feature (or on `wasm32`).
+/// without the `c-codecs` feature (or on `wasm32`), or when `options.tile_size` is
+/// `Some(ts)` with `ts == 0` or `ts % 16 != 0` (TIFF 6.0 §15).
 pub fn try_write_geotiff_with_options(
     spec: &GeoTiffSpec<'_>,
     options: GeoTiffWriteOptions,
@@ -974,6 +986,8 @@ fn try_write_geotiff_placed_with_options(
         ));
     }
 
+    let validated_tile_size = options.tile_size.map(validate_tile_size).transpose()?;
+
     let bands = spec.bands as usize;
     let pixel_bytes = spec.pixel_bytes();
     let planar = spec.layout == GeoTiffLayout::Planar && bands > 1;
@@ -993,8 +1007,7 @@ fn try_write_geotiff_placed_with_options(
         raw_pixels.truncate(pixel_bytes);
     }
 
-    if let Some(ts) = options.tile_size {
-        let ts = ts.max(1);
+    if let Some(ts) = validated_tile_size {
         let w = spec.width as usize;
         let h = spec.height as usize;
         let bw = spec.sample.byte_width();
@@ -1142,7 +1155,8 @@ const fn row_stride_hint(_spec: &GeoTiffSpec<'_>) -> usize {
 /// pixels of each tile directly into the reusable `tile_buf` (pre-padded with nodata/zero).
 ///
 /// Returns `Err(CodecError::Unsupported(_))` when `Compression::Zstd` is requested
-/// without the `c-codecs` feature (or on `wasm32`), or if tile byte dimensions overflow or
+/// without the `c-codecs` feature (or on `wasm32`), when `options.tile_size` is not a
+/// positive multiple of 16 (TIFF 6.0 §15), or if tile byte dimensions overflow or
 /// compression fails.
 pub fn try_write_geotiff_tiled_with_options<F>(
     spec: &GeoTiffSpec<'_>,
@@ -1153,7 +1167,7 @@ where
     F: FnMut(u32, u32, u16, &mut [u8]),
 {
     let (pixel_size, corner) = spec.pixel_size_and_corner();
-    let ts = options.tile_size.unwrap_or(256).max(1);
+    let ts = validate_tile_size(options.tile_size.unwrap_or(256))?;
     let mut fill = fill_tile;
     try_write_geotiff_tiled_levels(
         spec,
@@ -1204,6 +1218,7 @@ fn try_write_geotiff_tiled_levels<F>(
 where
     F: FnMut(usize, u32, u32, u16, &mut [u8]),
 {
+    let tile_size = validate_tile_size(tile_size)?;
     let bands = spec.bands as usize;
     let planar = spec.layout == GeoTiffLayout::Planar && bands > 1;
     let planes = if planar { bands } else { 1 };
@@ -4108,7 +4123,7 @@ mod cog_compressed_tests {
 
         let overflow_opts = GeoTiffWriteOptions {
             compression: Compression::None,
-            tile_size: Some(u32::MAX),
+            tile_size: Some(u32::MAX - 15),
             ..Default::default()
         };
         let err = try_write_geotiff_tiled_with_options(
@@ -4122,5 +4137,127 @@ mod cog_compressed_tests {
         )
         .expect_err("overflowing tile byte size must return Err, not panic");
         assert!(matches!(err, cogzilla_codec::CodecError::Unsupported(_)));
+        assert!(err.to_string().contains("overflows usize"));
+    }
+
+    #[test]
+    fn try_write_geotiff_enforces_tile_size_multiple_of_16_buffered_and_callback() {
+        let spec = GeoTiffSpec {
+            width: 32,
+            height: 32,
+            bands: 1,
+            sample: GeoTiffSample::U8,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            nodata: None,
+            bbox: [0.0, 0.0, 32.0, 32.0],
+            epsg: 3857,
+        };
+        let affine = [1.0, 0.0, 0.0, 0.0, -1.0, 32.0];
+
+        // Reject 0 and non-multiples of 16 across buffered, affine, and callback-based writers.
+        for bad_ts in [0u32, 1, 15, 17, 20, 255] {
+            let opts = GeoTiffWriteOptions {
+                compression: Compression::Deflate,
+                tile_size: Some(bad_ts),
+                ..Default::default()
+            };
+
+            let mut buffered_called = false;
+            let err = try_write_geotiff_with_options(&spec, opts, |buf| {
+                buffered_called = true;
+                buf.put_bytes(0, 32 * 32);
+            })
+            .expect_err("buffered writer must reject non-multiple-of-16 tile_size");
+            assert!(!buffered_called, "buffered callback must not run for invalid tile_size={bad_ts}");
+            assert!(matches!(err, cogzilla_codec::CodecError::Unsupported(_)));
+            assert!(
+                err.to_string().contains("positive multiple of 16"),
+                "unexpected error message for tile_size={bad_ts}: {err}"
+            );
+
+            let err_affine = try_write_geotiff_affine_with_options(&spec, affine, opts, |buf| {
+                buf.put_bytes(0, 32 * 32);
+            })
+            .expect_err("affine writer must reject non-multiple-of-16 tile_size");
+            assert!(matches!(err_affine, cogzilla_codec::CodecError::Unsupported(_)));
+            assert!(err_affine.to_string().contains("positive multiple of 16"));
+
+            let mut tile_called = false;
+            let err_tiled = try_write_geotiff_tiled_with_options(&spec, opts, |_tx, _ty, _b, _dst| {
+                tile_called = true;
+            })
+            .expect_err("callback tiled writer must reject non-multiple-of-16 tile_size");
+            assert!(!tile_called, "tile callback must not run for invalid tile_size={bad_ts}");
+            assert!(matches!(err_tiled, cogzilla_codec::CodecError::Unsupported(_)));
+            assert!(err_tiled.to_string().contains("positive multiple of 16"));
+        }
+
+        // Valid multiples of 16 produce valid tiled GeoTIFFs with matching TileWidth/TileLength.
+        for good_ts in [16u32, 32] {
+            let opts = GeoTiffWriteOptions {
+                compression: Compression::Deflate,
+                tile_size: Some(good_ts),
+                ..Default::default()
+            };
+
+            let file_buf = try_write_geotiff_with_options(&spec, opts, |buf| {
+                buf.put_bytes(7, 32 * 32);
+            })
+            .expect("buffered writer must accept valid multiple-of-16 tile_size");
+            let (ifd_buf, _) = decode_full_res_pixels_f64(&file_buf);
+            assert!(!ifd_buf.is_stripped);
+            assert_eq!(ifd_buf.tile_width, good_ts);
+            assert_eq!(ifd_buf.tile_height, good_ts);
+
+            let file_affine = try_write_geotiff_affine_with_options(&spec, affine, opts, |buf| {
+                buf.put_bytes(7, 32 * 32);
+            })
+            .expect("affine writer must accept valid multiple-of-16 tile_size");
+            let (ifd_affine, _) = decode_full_res_pixels_f64(&file_affine);
+            assert!(!ifd_affine.is_stripped);
+            assert_eq!(ifd_affine.tile_width, good_ts);
+            assert_eq!(ifd_affine.tile_height, good_ts);
+
+            let file_tiled = try_write_geotiff_tiled_with_options(&spec, opts, |_tx, _ty, _b, dst| {
+                dst.fill(7);
+            })
+            .expect("callback tiled writer must accept valid multiple-of-16 tile_size");
+            let (ifd_tiled, _) = decode_full_res_pixels_f64(&file_tiled);
+            assert!(!ifd_tiled.is_stripped);
+            assert_eq!(ifd_tiled.tile_width, good_ts);
+            assert_eq!(ifd_tiled.tile_height, good_ts);
+        }
+
+        // None produces a valid stripped GeoTIFF for buffered/affine writers, and default 256-tile COG for tiled writer.
+        let strip_opts = GeoTiffWriteOptions {
+            compression: Compression::Deflate,
+            tile_size: None,
+            ..Default::default()
+        };
+        let file_strip = try_write_geotiff_with_options(&spec, strip_opts, |buf| {
+            buf.put_bytes(3, 32 * 32);
+        })
+        .expect("buffered writer with tile_size=None must emit stripped GeoTIFF");
+        let (ifd_strip, _) = decode_full_res_pixels_f64(&file_strip);
+        assert!(ifd_strip.is_stripped);
+
+        let file_affine_strip = try_write_geotiff_affine_with_options(&spec, affine, strip_opts, |buf| {
+            buf.put_bytes(3, 32 * 32);
+        })
+        .expect("affine writer with tile_size=None must emit stripped GeoTIFF");
+        let (ifd_affine_strip, _) = decode_full_res_pixels_f64(&file_affine_strip);
+        assert!(ifd_affine_strip.is_stripped);
+
+        let file_tiled_default = try_write_geotiff_tiled_with_options(&spec, strip_opts, |_tx, _ty, _b, dst| {
+            dst.fill(3);
+        })
+        .expect("callback tiled writer with tile_size=None must default to 256x256 tiles");
+        let (ifd_tiled_default, _) = decode_full_res_pixels_f64(&file_tiled_default);
+        assert!(!ifd_tiled_default.is_stripped);
+        assert_eq!(ifd_tiled_default.tile_width, 256);
+        assert_eq!(ifd_tiled_default.tile_height, 256);
     }
 }

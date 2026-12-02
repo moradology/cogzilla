@@ -828,3 +828,17 @@ def test_rotated_sheared_geobox_to_cog_bytes_and_to_xarray():
     assert axis_da.coords["y"].ndim == 1
     assert np.allclose(axis_da.coords["x"].values, [1.0, 3.0, 5.0])
     assert np.allclose(axis_da.coords["y"].values, [3.0, 1.0])
+
+
+def test_to_cog_bytes_rejects_non_multiple_of_16_tile_size():
+    """Regression test for #1241: to_cog_bytes() must reject tile_size values that violate TIFF 6.0 §15."""
+    gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 32.0, 32.0], crs="EPSG:4326", width=32, height=32)
+    src = np.zeros((1, 32, 32), dtype=np.uint8)
+    arr = cogzilla.RasterArray.from_numpy(src, gbox)
+
+    with pytest.raises(ValueError, match="multiple of 16"):
+        arr.to_cog_bytes(compression="deflate", predictor=2, tile_size=20, overviews=False)
+
+    assert len(arr.to_cog_bytes(compression="deflate", predictor=2, tile_size=16, overviews=False)) > 0
+    assert len(arr.to_cog_bytes(compression="deflate", predictor=2, tile_size=32, overviews=False)) > 0
+    assert len(arr.to_cog_bytes(compression="deflate", predictor=2, tile_size=None, overviews=False)) > 0
