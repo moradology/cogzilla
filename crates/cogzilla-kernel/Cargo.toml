@@ -9,10 +9,12 @@ homepage.workspace = true
 description = "SIMD raster resampling, band math expression VM, colormaps, terrain algorithms, and fast tile encoders"
 
 [features]
-default = ["c-codecs", "mozjpeg", "full-codecs"]
+default = ["c-codecs", "mozjpeg", "full-codecs", "jpeg-encode", "webp-encode"]
 c-codecs = ["cogzilla-codec/c-codecs", "dep:libdeflater", "dep:libwebp-sys"]
 mozjpeg = ["dep:mozjpeg"]
-full-codecs = ["cogzilla-codec/all-pure"]
+jpeg-encode = ["dep:jpeg-encoder"]
+webp-encode = ["dep:image-webp"]
+full-codecs = ["cogzilla-codec/all-pure", "jpeg-encode", "webp-encode"]
 
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }
@@ -23,8 +25,8 @@ bytes.workspace = true
 crc32fast.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
-image-webp.workspace = true
-jpeg-encoder.workspace = true
+image-webp = { workspace = true, optional = true }
+jpeg-encoder = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libdeflater = { workspace = true, optional = true }

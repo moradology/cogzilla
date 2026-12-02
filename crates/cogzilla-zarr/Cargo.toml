@@ -9,10 +9,11 @@ homepage.workspace = true
 description = "Pure-Rust Zarr v2 and v3 array metadata, chunk addressing, and codec pipeline support for cogzilla"
 
 [features]
-default = ["c-codecs", "native-io", "brotli"]
+default = ["c-codecs", "native-io", "brotli", "pcodec"]
 c-codecs = ["cogzilla-codec/c-codecs"]
 native-io = ["dep:tokio"]
 brotli = ["cogzilla-codec/brotli"]
+pcodec = ["dep:pco"]
 
 [dependencies]
 cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd"] }
@@ -24,7 +25,7 @@ crc32c = "0.6"
 half.workspace = true
 cogzilla-lz4 = { path = "../cogzilla-lz4" }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode"] }
-pco.workspace = true
+pco = { workspace = true, optional = true }
 serde_json.workspace = true
 tracing.workspace = true
 twox-hash = { version = "2", default-features = false, features = ["xxhash32"] }
