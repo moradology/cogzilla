@@ -6,7 +6,8 @@
 //! LZW, JPEG, PNG, WebP, LERC, JPEG-XL), TIFF predictor decoding, and protobuf varint helpers.
 //!
 //! Use [`CompressionCodec`] for a unified compress/decompress API with consistent argument order
-//! and [`CodecError`] reporting, or [`decode_tile`] with a [`BlockLayout`] to decode compressed
+//! and [`CodecError`] reporting, [`decode_block`] for checked typed block decoding with
+//! [`BlockDecodeOptions`], or [`decode_tile`] with a [`BlockLayout`] to decode compressed
 //! raster tiles/strips without depending on a container parser.
 //!
 //! # Example
@@ -29,6 +30,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+mod block;
 #[cfg(feature = "jxl")]
 pub mod jxl;
 pub mod layout;
@@ -43,6 +45,7 @@ use std::cell::RefCell;
 use cogzilla_raster::SampleType;
 use thiserror::Error;
 
+pub use block::{BlockDecodeOptions, DecodedBlock, DecodedBlockBand, decode_block};
 pub use cogzilla_raster::slab;
 pub use cogzilla_raster::slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
 pub use layout::{
