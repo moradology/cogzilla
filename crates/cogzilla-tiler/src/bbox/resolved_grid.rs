@@ -42,7 +42,7 @@ impl ResolvedCogGrid {
     pub fn band_source_refs(
         &self,
         slot: usize,
-        nodata_override: Option<f32>,
+        nodata_override: Option<f64>,
         apply_unscale: bool,
     ) -> (Vec<Option<&cogzilla_codec::DecodedBand>>, f32, f32) {
         let b1 = self.src_bands_1based[slot];

@@ -235,7 +235,7 @@ struct CogSlotSampleParams<'a> {
     h: usize,
     poly_mask: Option<&'a PolygonMask>,
     resample: ResampleMode,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     return_mask: bool,
     sub_unscale: bool,
     ortho: &'a OrthoOptions,

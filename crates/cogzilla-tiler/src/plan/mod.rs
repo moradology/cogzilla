@@ -741,7 +741,7 @@ pub struct RenderPlan {
     pub unscale: bool,
     /// Explicit nodata sentinel overriding dataset metadata, or `None` to use source metadata
     /// (default: `None`).
-    pub nodata_override: Option<f32>,
+    pub nodata_override: Option<f64>,
     /// When `true`, preserve transparency/alpha mask in the encoded output; when `false`,
     /// output opaque RGB without an alpha channel where supported (default: `true`).
     pub return_mask: bool,
@@ -858,7 +858,7 @@ pub struct PointOpts {
     pub unscale: bool,
     /// Explicit nodata sentinel overriding dataset metadata, or `None` to use source metadata
     /// (default: `None`).
-    pub nodata_override: Option<f32>,
+    pub nodata_override: Option<f64>,
     /// RPC orthorectification options (default: [`OrthoOptions::default`]).
     pub ortho: OrthoOptions,
 }
@@ -885,7 +885,7 @@ pub struct DatasetStatsOpts {
     pub unscale: bool,
     /// Explicit nodata sentinel overriding dataset metadata, or `None` to use source metadata
     /// (default: `None`).
-    pub nodata_override: Option<f32>,
+    pub nodata_override: Option<f64>,
     /// Histogram, percentile, and categorical summary options (default: [`StatsOptions::default`]).
     pub stats: StatsOptions,
     /// RPC orthorectification options (default: [`OrthoOptions::default`]).

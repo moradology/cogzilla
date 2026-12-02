@@ -182,7 +182,7 @@ pub struct RasterDispatchParams<'a> {
     /// Resampling kernel.
     pub resample: ResampleMode,
     /// Optional nodata override.
-    pub nodata_override: Option<f32>,
+    pub nodata_override: Option<f64>,
     /// Encoded output format.
     pub format: OutputFormat,
 }
@@ -218,7 +218,7 @@ pub async fn dispatch_raster_n<const N: usize>(
         grid_w: u32,
         grid_h: u32,
         tile_px: u32,
-        nodata_override: Option<f32>,
+        nodata_override: Option<f64>,
     ) -> cogzilla_kernel::BandSource<'a> {
         cogzilla_kernel::BandSource::new(
             grid_w * tile_px,

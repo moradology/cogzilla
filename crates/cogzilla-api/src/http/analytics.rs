@@ -361,7 +361,7 @@ pub(super) async fn handle_zarr_points_from_parts(
     let cfg = crate::config::Config::global();
     sample_zarr_points_bands_json(
         src.store, src.array_prefix, src.meta, src.x_axis, src.y_axis, src.geo, src.bands,
-        coord_crs, resample, unscale, nodata.map(|v| v as f32), expression, body_bytes,
+        coord_crs, resample, unscale, nodata, expression, body_bytes,
         cfg.max_batch_points, cfg.max_batch_blocks, EngineError::from,
     ).await
 }
@@ -379,7 +379,7 @@ pub(super) async fn finish_zarr_profile(
 ) -> Result<serde_json::Value, EngineError> {
     finish_zarr_profile_bands_json(
         src.store, src.array_prefix, src.meta, src.x_axis, src.y_axis, src.geo, src.bands,
-        prof, resample, unscale, nodata.map(|v| v as f32), expression,
+        prof, resample, unscale, nodata, expression,
         crate::config::Config::global().max_batch_blocks, EngineError::from,
     ).await
 }

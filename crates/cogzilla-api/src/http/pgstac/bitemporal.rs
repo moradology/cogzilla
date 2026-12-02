@@ -176,7 +176,7 @@ async fn composite_pg_windows_raster(
     let params = TemporalRasterParams {
         assets: &rw.query.assets, asset_names: &rw.asset_names, bidx: &pq.bidx, expr_raw: &rw.expr_raw,
         resampling: rw.query.resampling, reproject: rw.query.reproject, quality_expr: rw.query.quality_expr.as_deref(),
-        nodata: pq.nodata.map(|v| v as f32), unscale: pq.unscale, bbox, dst_crs, dst_epsg, out_w, out_h, poly_mask,
+        nodata: pq.nodata, unscale: pq.unscale, bbox, dst_crs, dst_epsg, out_w, out_h, poly_mask,
         max_scenes_per_tile: per_win_cap,
     };
     composite_windows_raster(
@@ -236,7 +236,7 @@ async fn handle_temporal_point(
     let windows = build_window_scenes(&rw.plans, &per_win, &rw.asset_names, per_win_cap, false).map_err(|e| engine_error(&e))?;
     let (values, band_names, band_descriptions, used) = composite_windows_point(
         &ctx.engine.tiler, &windows, &rw.query.assets, &rw.asset_names, rw.query.asset_as_band,
-        &rw.expr_raw, rw.query.quality_expr.as_deref(), pq.nodata.map(|v| v as f32), pq.unscale, lon, lat, rw.mode, per_win_cap,
+        &rw.expr_raw, rw.query.quality_expr.as_deref(), pq.nodata, pq.unscale, lon, lat, rw.mode, per_win_cap,
     ).await.map_err(|e| engine_error(&e))?;
     let mut resp = json_resp(StatusCode::OK, &json!({ "coordinates": [x, y], "values": values, "band_names": band_names, "band_descriptions": band_descriptions }));
     attach_x_assets(&mut resp, &used);

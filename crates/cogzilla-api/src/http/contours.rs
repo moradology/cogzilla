@@ -294,7 +294,7 @@ async fn render_stac_scalar_grid(
             bands: &style,
             resample,
             fmt: OutputFormat::RawF32,
-            nodata: stac.pq.nodata.map(|v| v as f32),
+            nodata: stac.pq.nodata,
             custom_lut: None,
             cf: None,
             return_mask: true,
@@ -313,7 +313,7 @@ pub(super) async fn handle_cog_contours(engine: &Arc<TileEngine>, pq: &ParsedQue
     let bands = scalar_band_request_for_contours(pq, &cogs, None)?;
     extract_cog_contours(
         &engine.tiler, &cogs, dst_bbox, &dst_crs, out_w, out_h, &bands,
-        vector_resample(pq, mode), pq.nodata.map(|v| v as f32), pq.unscale, &pq.ortho_options(), mode, &spec, fmt,
+        vector_resample(pq, mode), pq.nodata, pq.unscale, &pq.ortho_options(), mode, &spec, fmt,
     ).await
 }
 
@@ -345,7 +345,7 @@ pub(super) async fn handle_cog_vector_tile(
     let bands = scalar_band_request_for_contours(pq, &cogs, None)?;
     extract_cog_vector_tile(
         &engine.tiler, &cogs, tms, coord, &plan, &tms_crs, &dst_crs, &bands,
-        pq.nodata.map(|v| v as f32), pq.unscale, &pq.ortho_options(), fmt,
+        pq.nodata, pq.unscale, &pq.ortho_options(), fmt,
     ).await
 }
 

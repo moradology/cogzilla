@@ -91,8 +91,8 @@ impl AutoChannel {
         }
     }
 
-    pub fn cache_key(&self, stack_sig: &str, unscale: bool, nodata: Option<f32>) -> String {
-        let nd_bits = nodata.map_or(0u32, f32::to_bits);
+    pub fn cache_key(&self, stack_sig: &str, unscale: bool, nodata: Option<f64>) -> String {
+        let nd_bits = nodata.map_or(0u64, f64::to_bits);
         let desc = match self {
             Self::Band { cache_tag, .. } => cache_tag.clone(),
             Self::Spectral1 { expr, band_1based, .. } => format!("sp1:{expr:?}:b{band_1based}"),

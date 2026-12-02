@@ -58,7 +58,7 @@ pub struct BboxBandRenderRequest<'a> {
     /// Encoded output format.
     pub format: OutputFormat,
     /// Optional nodata override.
-    pub nodata_override: Option<f32>,
+    pub nodata_override: Option<f64>,
     /// Optional custom colormap lookup table.
     pub custom_lut: Option<&'a CustomColormap>,
     /// Optional color formula applied to RGBA output.
@@ -87,7 +87,7 @@ pub struct BboxStatsRequest<'a> {
     /// Resampling kernel.
     pub resample: ResampleMode,
     /// Optional nodata override.
-    pub nodata_override: Option<f32>,
+    pub nodata_override: Option<f64>,
     /// Whether to apply band scale/offset unscaling.
     pub unscale: bool,
     /// Output band/algorithm description label.
@@ -109,7 +109,7 @@ pub async fn render_native_preview_style<S: CogBlockStore>(
     style: &RenderStyle,
     resample: ResampleMode,
     format: OutputFormat,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     custom_lut: Option<&CustomColormap>,
     color_formula: Option<&ColorFormula>,
     return_mask: bool,
@@ -153,7 +153,7 @@ pub async fn render_native_preview<S: CogBlockStore>(
     bands: &BandRequest,
     resample: ResampleMode,
     format: OutputFormat,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     custom_lut: Option<&CustomColormap>,
     color_formula: Option<&ColorFormula>,
     return_mask: bool,
@@ -192,7 +192,7 @@ pub async fn render_wgs84_bbox_with_ortho<S: CogBlockStore>(
     bands: &BandRequest,
     resample: ResampleMode,
     format: OutputFormat,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     custom_lut: Option<&CustomColormap>,
     color_formula: Option<&ColorFormula>,
     return_mask: bool,
@@ -236,7 +236,7 @@ pub async fn render_crs_bbox_style_with_ortho<S: CogBlockStore>(
     style: &RenderStyle,
     resample: ResampleMode,
     format: OutputFormat,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     custom_lut: Option<&CustomColormap>,
     color_formula: Option<&ColorFormula>,
     return_mask: bool,
@@ -412,7 +412,7 @@ pub async fn render_native_preview_stats<S: CogBlockStore>(
     height: u32,
     bands: &BandRequest,
     resample: ResampleMode,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     unscale: bool,
     description: &str,
     stats_opts: &StatsOptions,
@@ -483,7 +483,7 @@ pub async fn render_wgs84_bbox_stats_with_ortho<S: CogBlockStore>(
     poly_mask: Option<&PolygonMask>,
     bands: &BandRequest,
     resample: ResampleMode,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     unscale: bool,
     description: &str,
     stats_opts: &StatsOptions,

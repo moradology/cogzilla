@@ -32,7 +32,7 @@ pub struct WarpNearestParams<'a> {
     pub pool: bool,
     pub only: &'a [u16],
     pub every_pixel: bool,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
 }
 
 struct WarpNearestPrepared {
@@ -204,6 +204,10 @@ pub async fn warp_nearest<S: CogBlockStore>(
         let WarpNearestPrepared { level, bands, planar, tx0, ty0, grid_w, grid_h, cells, tiles, skip } = prep;
         let cog = cog_for_planes;
         let ifd = &cog.index.ifds[level];
+        let own_f64 = cog.index.nodata_f64.or_else(|| cog.index.nodata.map(f64::from));
+        let post_nodata = nodata.filter(|&named| {
+            !own_f64.is_some_and(|o| o == named || (o.is_nan() && named.is_nan()))
+        });
         let mut planes = Vec::with_capacity(bands);
         for band in 0..bands {
             if !skip.is_empty() && skip[band] {
@@ -219,14 +223,14 @@ pub async fn warp_nearest<S: CogBlockStore>(
                 ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
                 tx0, ty0, grid_w, grid_h, &blocks,
             );
-            if unscale && nodata.is_none() {
+            if unscale && post_nodata.is_none() {
                 let scale = cog.index.scales.get(band).copied().unwrap_or(1.0);
                 let offset = cog.index.offsets.get(band).copied().unwrap_or(0.0);
                 source = source.with_scale_offset(scale, offset);
             }
             planes.push(cells.iter().map(|&(col, row)| source.sample_checked(col, row)).collect::<Vec<f32>>());
         }
-        if let Some(named) = nodata {
+        if let Some(named) = post_nodata {
             let own = cog.index.nodata.filter(|n| !n.is_nan());
             for plane in planes.iter_mut().filter(|p| !p.is_empty()) {
                 for (v, &(col, _)) in plane.iter_mut().zip(&cells) {
@@ -236,7 +240,7 @@ pub async fn warp_nearest<S: CogBlockStore>(
                     if let (true, Some(own)) = (v.is_nan(), own) {
                         *v = own;
                     }
-                    if *v == named {
+                    if f64::from(*v) == named {
                         *v = f32::NAN;
                     }
                 }
@@ -273,6 +277,10 @@ pub async fn warp_nearest_f64<S: CogBlockStore>(
         let WarpNearestPrepared { level, bands, planar, tx0, ty0, grid_w, grid_h, cells, tiles, skip } = prep;
         let cog = cog_for_planes;
         let ifd = &cog.index.ifds[level];
+        let own_f64 = cog.index.nodata_f64.or_else(|| cog.index.nodata.map(f64::from));
+        let post_nodata = nodata.filter(|&named| {
+            !own_f64.is_some_and(|o| o == named || (o.is_nan() && named.is_nan()))
+        });
         let mut planes = Vec::with_capacity(bands);
         for band in 0..bands {
             if !skip.is_empty() && skip[band] {
@@ -288,16 +296,15 @@ pub async fn warp_nearest_f64<S: CogBlockStore>(
                 ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
                 tx0, ty0, grid_w, grid_h, &blocks,
             );
-            if unscale && nodata.is_none() {
+            if unscale && post_nodata.is_none() {
                 let scale = cog.index.scales.get(band).copied().unwrap_or(1.0);
                 let offset = cog.index.offsets.get(band).copied().unwrap_or(0.0);
                 source = source.with_scale_offset(scale, offset);
             }
             planes.push(cells.iter().map(|&(col, row)| source.sample_f64_checked(col, row)).collect::<Vec<f64>>());
         }
-        if let Some(named) = nodata {
-            let named = f64::from(named);
-            let own = cog.index.nodata_f64.or_else(|| cog.index.nodata.map(f64::from)).filter(|n| !n.is_nan());
+        if let Some(named) = post_nodata {
+            let own = own_f64.filter(|n| !n.is_nan());
             for plane in planes.iter_mut().filter(|p| !p.is_empty()) {
                 for (v, &(col, _)) in plane.iter_mut().zip(&cells) {
                     if col < 0 {
@@ -337,7 +344,7 @@ pub struct ResampledPlanesParams<'a> {
     pub shape: Option<&'a PolygonMask>,
     pub resample: ResampleMode,
     pub unscale: bool,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
 }
 
 /// Bands of one raster on a grid in degrees or Web Mercator metres through the shared renderer.

@@ -782,8 +782,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let scene_style = plan.style.for_mosaic_scene();
 
         for hrefs in &scene_hrefs {
-            let open_res =
-                try_join_all(hrefs.iter().map(|uri| self.ctx.open_cog(uri))).await;
+            let open_res = try_join_all(hrefs.iter().map(|uri| async {
+                self.ctx
+                    .open_cog(uri)
+                    .await
+                    .map(|c| self.ctx.store.with_nodata(&c, plan.nodata_override))
+            }))
+            .await;
             let cogs = match open_res {
                 Ok(c) if !c.is_empty() => c,
                 Ok(_) => continue,
@@ -793,7 +798,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 Err(e) => return Err(e),
             };
             if first_nodata.is_none() {
-                first_nodata = cogs[0].index.nodata.map(f64::from);
+                first_nodata = cogs[0]
+                    .index
+                    .nodata_f64
+                    .or_else(|| cogs[0].index.nodata.map(f64::from));
             }
             if is_f64_out {
                 let st = cogs
@@ -818,7 +826,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     &scene_style,
                     plan.resample,
                     scene_fmt,
-                    plan.nodata_override,
+                    None,
                     if is_f32_out {
                         None
                     } else {
@@ -848,7 +856,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         style: &scene_style,
                         resample: plan.resample,
                         format: scene_fmt,
-                        nodata_override: plan.nodata_override,
+                        nodata_override: None,
                         custom_lut: if is_f32_out {
                             None
                         } else {
@@ -1155,7 +1163,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                     bands,
                     resample: plan.resample,
                     unscale: plan.unscale,
-                    nodata_override: plan.nodata_override.map(f64::from),
+                    nodata_override: plan.nodata_override,
                     return_mask: true,
                     ortho: plan.ortho.clone(),
                 };
@@ -1289,7 +1297,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 bands,
                 resample: plan.resample,
                 unscale: plan.unscale,
-                nodata_override: plan.nodata_override.map(f64::from),
+                nodata_override: plan.nodata_override,
                 return_mask: plan.return_mask,
                 ortho: plan.ortho.clone(),
             };
@@ -1322,7 +1330,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 bands: BandSelection::All,
                 resample: cogzilla_kernel::ResampleMode::Nearest,
                 unscale: opts.unscale,
-                nodata_override: opts.nodata_override.map(f64::from),
+                nodata_override: opts.nodata_override,
                 return_mask: true,
                 ortho: opts.ortho.clone(),
             };
@@ -1368,7 +1376,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
             let read_opts = ReadOpts {
                 bands: BandSelection::All,
                 unscale: opts.unscale,
-                nodata_override: opts.nodata_override.map(f64::from),
+                nodata_override: opts.nodata_override,
                 ortho: opts.ortho.clone(),
                 ..Default::default()
             };
@@ -1637,7 +1645,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
                 bands: BandSelection::All,
                 resample: cogzilla_kernel::ResampleMode::Nearest,
                 unscale: opts.unscale,
-                nodata_override: opts.nodata_override.map(f64::from),
+                nodata_override: opts.nodata_override,
                 return_mask: true,
                 ortho: opts.ortho.clone(),
             };
@@ -1678,7 +1686,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
             let read_opts = ReadOpts {
                 bands: BandSelection::All,
                 unscale: opts.unscale,
-                nodata_override: opts.nodata_override.map(f64::from),
+                nodata_override: opts.nodata_override,
                 ortho: opts.ortho.clone(),
                 ..Default::default()
             };

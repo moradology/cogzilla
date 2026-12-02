@@ -553,7 +553,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         {
             let mut render_opts = ZarrRenderOpts {
                 unscale: plan.unscale,
-                nodata: plan.nodata_override.map(f64::from),
+                nodata: plan.nodata_override,
                 resample: plan.resample,
                 return_mask: plan.return_mask,
                 ..ZarrRenderOpts::default()
@@ -636,7 +636,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
 
         let mut opts = ZarrRenderOpts {
             unscale: plan.unscale,
-            nodata: plan.nodata_override.map(f64::from),
+            nodata: plan.nodata_override,
             resample: plan.resample,
             return_mask: plan.return_mask,
             has_colormap_override: plan.custom_colormap.is_some(),
@@ -1123,7 +1123,7 @@ impl<S: ZarrByteStore> DatasetReader for ZarrReader<S> {
     ) -> impl Future<Output = Result<PointResult, TilerError>> + MaybeSend {
         let this = self.clone();
         let unscale = opts.unscale;
-        let nodata = opts.nodata_override.map(f64::from);
+        let nodata = opts.nodata_override;
         async move {
             this.point_zarr(lon, lat, None, unscale, nodata, None)
                 .await
@@ -1140,7 +1140,7 @@ impl<S: ZarrByteStore> DatasetReader for ZarrReader<S> {
         async move {
             if opts.max_size == 0 || this.selection.is_temporal() {
                 let val = this
-                    .whole_statistics_json(opts.unscale, opts.nodata_override.map(f64::from), &opts.stats)
+                    .whole_statistics_json(opts.unscale, opts.nodata_override, &opts.stats)
                     .await
                     .map_err(TilerError::Zarr)?;
                 let mut bands = BTreeMap::new();

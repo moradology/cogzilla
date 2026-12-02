@@ -47,7 +47,7 @@ pub struct StatsPlanesParams<'a> {
     pub single: bool,
     pub algorithm: Option<&'a BandAlgorithm>,
     pub unscale: bool,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     pub cover_scale: usize,
 }
 
@@ -115,7 +115,7 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
     for (name, hrefs) in scenes {
         let mut cogs = Vec::with_capacity(hrefs.len());
         for href in &hrefs {
-            cogs.push(tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, params.nodata.map(f64::from)))?);
+            cogs.push(tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, params.nodata))?);
         }
         let mut planes: Vec<Vec<f64>> = Vec::new();
         let mut names: Vec<String> = Vec::new();
@@ -439,7 +439,7 @@ pub async fn resolve_empty_stats_descriptions<S: CogBlockStore>(
     asset_as_band: bool,
     expression: Option<&str>,
     selection: Option<Selection>,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
 ) -> Result<Vec<(String, String)>, TilerError> {
     let mut descriptions: Option<Vec<String>> = None;
     for (_, hrefs) in probe_scenes {
@@ -449,7 +449,7 @@ pub async fn resolve_empty_stats_descriptions<S: CogBlockStore>(
             let Ok(cog) = tiler
                 .open_cog(href)
                 .await
-                .map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))
+                .map(|c| tiler.store.with_nodata(&c, nodata))
             else {
                 opened_all = false;
                 break;

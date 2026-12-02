@@ -67,7 +67,7 @@ pub(super) async fn handle_get_statistics(
         let (out_w, out_h) = preview_scaled_dims(full_w, full_h, pq_dem.max_size, pq_dem.width, pq_dem.height);
         let val = eval_single_epoch_spatial_alg_stats_native(
             &engine.tiler, &assets, all_cog, dem_slots.as_deref(), &bands, bbox, out_w, out_h,
-            pq_dem.resample, pq_dem.nodata.map(|v| v as f32), pq_dem.unscale, pq_dem.algorithm.as_deref().unwrap_or("algorithm"), &build_stats_options(&pq_dem, false)?,
+            pq_dem.resample, pq_dem.nodata, pq_dem.unscale, pq_dem.algorithm.as_deref().unwrap_or("algorithm"), &build_stats_options(&pq_dem, false)?,
         ).await?;
         return Ok((Bytes::from(val.to_string()), "application/json"));
     }
@@ -83,7 +83,7 @@ pub(super) async fn handle_get_statistics(
         let (out_w, out_h) = preview_scaled_dims(w, h, pq.max_size, pq.width, pq.height);
         let mut stats_opts = build_stats_options(&pq, false)?;
         if expr_hist.is_some() { stats_opts.hist_dtype = expr_hist; }
-        let val = eval_compiled_expr_stats_native(&engine.tiler, &assets, slot_bands.as_deref(), compiled, bbox, &cogzilla_tiler::deps::proj::CrsModel::Geographic, true, out_w, out_h, pq.resample, pq.nodata.map(|v| v as f32), pq.unscale, &stats_opts, |b| apply_unscale_cogs(b, &assets, slot_bands.as_deref())).await?;
+        let val = eval_compiled_expr_stats_native(&engine.tiler, &assets, slot_bands.as_deref(), compiled, bbox, &cogzilla_tiler::deps::proj::CrsModel::Geographic, true, out_w, out_h, pq.resample, pq.nodata, pq.unscale, &stats_opts, |b| apply_unscale_cogs(b, &assets, slot_bands.as_deref())).await?;
         return Ok((Bytes::from(val.to_string()), "application/json"));
     }
 
@@ -117,7 +117,7 @@ async fn handle_get_statistics_multi_epoch(
         let db = if r.assets.len() > 1 { r.assets.len() as u16 } else { r.assets[0].band_count() };
         let mut bands = build_render_style(&pq_stac, db, widest_sample_type(&r.assets))?;
         if pq_stac.unscale { apply_unscale_cogs(&mut bands, &r.assets, r.slot_bands.as_deref()); }
-        let raw = render_stac_raster_bbox_opt_with_ortho(&engine.tiler, &r.assets, r.slot_bands.as_deref(), eval_bbox, &eval_crs, false, out_w, out_h, None, &bands, pq_stac.resample, OutputFormat::RawF32, pq_stac.nodata.map(|v| v as f32), None, None, true, pq_stac.unscale, &ortho_def).await?;
+        let raw = render_stac_raster_bbox_opt_with_ortho(&engine.tiler, &r.assets, r.slot_bands.as_deref(), eval_bbox, &eval_crs, false, out_w, out_h, None, &bands, pq_stac.resample, OutputFormat::RawF32, pq_stac.nodata, None, None, true, pq_stac.unscale, &ortho_def).await?;
         let val = raw_f32_planes_to_stats_map(&engine.tiler, &raw, (out_w as usize) * (out_h as usize), pq_stac.algorithm.as_deref().unwrap_or("algorithm"), &build_stats_options(&pq_stac, false)?);
         return Ok((Bytes::from(val.to_string()), "application/json"));
     }
@@ -132,6 +132,6 @@ async fn handle_get_statistics_multi_epoch(
     };
     let mut stats_opts = build_stats_options(&pq_stac, false)?;
     if expr_hist.is_some() { stats_opts.hist_dtype = expr_hist; }
-    let val = eval_compiled_expr_stats_native(&engine.tiler, &r.assets, r.slot_bands.as_deref(), compiled, eval_bbox, &eval_crs, false, out_w, out_h, pq_stac.resample, pq_stac.nodata.map(|v| v as f32), pq_stac.unscale, &stats_opts, |b| apply_unscale_cogs(b, &r.assets, r.slot_bands.as_deref())).await?;
+    let val = eval_compiled_expr_stats_native(&engine.tiler, &r.assets, r.slot_bands.as_deref(), compiled, eval_bbox, &eval_crs, false, out_w, out_h, pq_stac.resample, pq_stac.nodata, pq_stac.unscale, &stats_opts, |b| apply_unscale_cogs(b, &r.assets, r.slot_bands.as_deref())).await?;
     Ok((Bytes::from(val.to_string()), "application/json"))
 }

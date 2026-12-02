@@ -117,7 +117,7 @@ pub(super) struct StacBboxRenderSpec<'a> {
     pub(super) bands: &'a RenderStyle,
     pub(super) resample: ResampleMode,
     pub(super) fmt: OutputFormat,
-    pub(super) nodata: Option<f32>,
+    pub(super) nodata: Option<f64>,
     pub(super) custom_lut: Option<&'a CustomColormap>,
     pub(super) cf: Option<&'a ColorFormula>,
     pub(super) return_mask: bool,

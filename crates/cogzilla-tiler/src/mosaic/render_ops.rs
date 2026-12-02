@@ -385,7 +385,7 @@ pub struct SceneCrsBboxParams<'a> {
     pub bands: &'a RenderStyle,
     pub resample: ResampleMode,
     pub fmt: OutputFormat,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     pub custom_lut: Option<&'a CustomColormap>,
     pub cf: Option<&'a ColorFormula>,
     pub return_mask: bool,

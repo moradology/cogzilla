@@ -40,7 +40,7 @@ pub struct TemporalRasterParams<'a> {
     pub resampling: ResampleMode,
     pub reproject: ResampleMode,
     pub quality_expr: Option<&'a str>,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     pub unscale: bool,
     pub bbox: [f64; 4],
     pub dst_crs: &'a CrsModel,
@@ -91,7 +91,7 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
             }
             let mut cogs = Vec::with_capacity(hrefs.len());
             for h in hrefs {
-                cogs.push(tiler.open_cog(h).await.map(|c| tiler.store.with_nodata(&c, p.nodata.map(f64::from)))?);
+                cogs.push(tiler.open_cog(h).await.map(|c| tiler.store.with_nodata(&c, p.nodata))?);
             }
             let same_crs = cogs[0].index.geo_keys.projected_cs_type == Some(p.dst_epsg)
                 || (p.dst_epsg == 4326 && cogs[0].index.geo_keys.projected_cs_type.is_none());
@@ -176,7 +176,7 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
                             "temporal window image exceeds pixel_selection working memory limit".into(),
                         ));
                     }
-                    let absent = p.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
+                    let absent = p.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
                     fold.insert(
                         Fold::new(method, scene_nb, total_px, scene_integer)
                             .absent_as(absent)
@@ -263,7 +263,7 @@ pub async fn composite_windows_point<S: CogBlockStore>(
     asset_as_band: bool,
     expr_raw: &str,
     quality_expr: Option<&str>,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     unscale: bool,
     lon: f64,
     lat: f64,
@@ -290,7 +290,7 @@ pub async fn composite_windows_point<S: CogBlockStore>(
             let mut scene_vals = Vec::new();
             let mut missed = false;
             for (spec, href) in assets.iter().zip(hrefs) {
-                let cog = match tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from))) {
+                let cog = match tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata)) {
                     Ok(c) => c,
                     Err(_) => {
                         missed = true;
@@ -335,7 +335,7 @@ pub async fn composite_windows_point<S: CogBlockStore>(
                     raw_nb_opt = Some(nb);
                     let mut nf = Fold::<f64>::new(win.selection, nb, 1, false);
                     if let Some(nd) = nodata {
-                        nf = nf.absent_as(f64::from(nd));
+                        nf = nf.absent_as(nd);
                     }
                     if let Some(qe) = quality_expr {
                         nf = nf.with_quality_expr(Some(qe)).map_err(|e| TilerError::BadRequest(e.to_string()))?;

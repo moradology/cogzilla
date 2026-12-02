@@ -138,7 +138,7 @@ pub async fn render_via_read<R: DatasetReader + ?Sized>(
         bands,
         resample: plan.resample,
         unscale: plan.unscale,
-        nodata_override: plan.nodata_override.map(f64::from),
+        nodata_override: plan.nodata_override,
         return_mask: plan.return_mask,
         ortho: plan.ortho.clone(),
     };

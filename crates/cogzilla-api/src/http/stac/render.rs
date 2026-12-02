@@ -88,13 +88,13 @@ async fn render_and_finalize(
 ) -> Result<(Bytes, &'static str), EngineError> {
     let data = if !target.native_preview && target.mask.is_none() {
         let geobox = GeoBox::from_bbox(target.render_bbox, target.dst_crs.clone(), target.out_w, target.out_h)?;
-        let plan = style.to_render_plan(pq, target.resample, pq.nodata.map(|v| v as f32), target.ortho.clone());
+        let plan = style.to_render_plan(pq, target.resample, pq.nodata, target.ortho.clone());
         render_stac_with_plan(engine, src.item, src.names, src.assets, src.slot_bands.map(<[u16]>::to_vec), &geobox, &plan).await?
     } else {
         render_stac_raster_bbox_opt_with_ortho(
             &engine.tiler, src.assets, src.slot_bands, target.render_bbox, target.dst_crs, target.native_preview,
             target.out_w, target.out_h, target.mask, &style.style, target.resample, style.fmt,
-            pq.nodata.map(|v| v as f32), style.custom_lut.as_ref(), style.cf.as_ref(),
+            pq.nodata, style.custom_lut.as_ref(), style.cf.as_ref(),
             pq.return_mask, pq.unscale, target.ortho,
         ).await?
     };

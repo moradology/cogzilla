@@ -56,7 +56,7 @@ pub(super) fn parse_window_specs(pq: &ParsedQuery) -> Result<Vec<TemporalWindow>
 pub(super) fn temporal_raster_opts(pq: &ParsedQuery) -> Result<TemporalRasterOpts<'_>, EngineError> {
     let expr_raw = pq.expr_raw.as_deref().ok_or_else(|| EngineError::BadRequest("dual-window mosaic differencing requires ?expression= (e.g. t2_b1-t1_b1)".into()))?;
     Ok(TemporalRasterOpts {
-        expr_raw, bidx: &pq.bidx, unscale: pq.unscale, nodata: pq.nodata.map(|v| v as f32),
+        expr_raw, bidx: &pq.bidx, unscale: pq.unscale, nodata: pq.nodata,
         quality_expr: pq.quality_expr.as_deref(), max_median_buffer_bytes: MAX_MEDIAN_BUFFER_BYTES,
     })
 }

@@ -215,7 +215,7 @@ async fn apply_cog_nodata_and_rpc<S: CogBlockStore>(
     meta_rpc: Option<cogzilla_tiff::RpcCoeffs>,
     item_rpc: Option<cogzilla_tiff::RpcCoeffs>,
     sidecar_href: Option<&str>,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
 ) -> Arc<OpenedCog> {
     let mut cog = cog;
     if cog.index.rpc.is_none() {
@@ -227,7 +227,7 @@ async fn apply_cog_nodata_and_rpc<S: CogBlockStore>(
             cog = ctx.store.with_rpc(&cog, (*rpc).clone());
         }
     }
-    ctx.store.with_nodata(&cog, nodata.map(f64::from))
+    ctx.store.with_nodata(&cog, nodata)
 }
 
 #[derive(Debug, Clone)]
@@ -238,7 +238,7 @@ struct OpenOneAssetOpts<'a> {
     cube_hint: Option<&'a [String]>,
     item_rpc: Option<cogzilla_tiff::RpcCoeffs>,
     sidecar_href: Option<&'a str>,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
 }
 
 async fn open_one_asset<S: CogBlockStore + ZarrByteStore>(
@@ -322,7 +322,7 @@ pub struct OpenStacAssetsOpts<'a> {
     /// Optional raw expression string (used for asset selection and rewriting).
     pub expr_raw: Option<&'a str>,
     /// Optional nodata override.
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
 }
 
 /// Resolve requested STAC asset names and open all referenced COG and Zarr assets concurrently
@@ -380,7 +380,7 @@ pub async fn open_multi_epoch_assets<S: CogBlockStore + ZarrByteStore>(
     plan: &MultiEpochPlan,
     top_variable: Option<&str>,
     top_group: Option<&str>,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
 ) -> Result<ResolvedAssets<S>, TilerError> {
     let mut metas = Vec::with_capacity(plan.selections.len());
     for sel in &plan.selections {

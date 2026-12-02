@@ -316,7 +316,7 @@ where
                 item_uri,
                 &spec.assets,
                 spec.expression.as_deref(),
-                spec.nodata.map(|v| v as f32),
+                spec.nodata,
             )
             .await?;
             let opts = build_modality_read_opts(spec, false, true)?;

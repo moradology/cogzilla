@@ -42,7 +42,7 @@ pub struct AutoChannelQuery {
     pub cast_dtype: Option<String>,
     pub threshold: f32,
     pub unscale: bool,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     pub band_math_type: Option<SampleType>,
 }
 

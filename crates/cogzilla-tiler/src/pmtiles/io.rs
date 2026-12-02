@@ -664,7 +664,7 @@ pub async fn sample_pmtiles_point_elevation<S: CogBlockStore>(
     lat: f64,
     z_override: Option<u8>,
     encoding_override: Option<TerrainEncoding>,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
 ) -> Result<PmTilesPointSample, TilerError> {
     let archive = open_pmtiles(io, pmtiles, url).await?;
     if archive.header.tile_type == TileType::Mvt {
@@ -724,7 +724,7 @@ pub async fn sample_pmtiles_point_elevation<S: CogBlockStore>(
     let mut elev = band.data.get_f32(idx);
     if let Some(nd) = nodata
         && !nd.is_nan()
-        && elev == nd
+        && f64::from(elev) == nd
     {
         elev = f32::NAN;
     }

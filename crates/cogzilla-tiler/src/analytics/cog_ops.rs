@@ -227,7 +227,7 @@ pub async fn compute_cog_whole_dem_stats<S: CogBlockStore>(
     out_h: u32,
     bands: &BandRequest,
     resample: ResampleMode,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     unscale: bool,
     alg_name: &str,
     stats_opts: &StatsOptions,

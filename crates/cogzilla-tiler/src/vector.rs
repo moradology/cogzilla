@@ -683,7 +683,7 @@ pub struct CogScalarGridRequest<'a> {
     /// Resampling kernel.
     pub resample: ResampleMode,
     /// Optional nodata override.
-    pub nodata_override: Option<f32>,
+    pub nodata_override: Option<f64>,
     /// Whether to apply band scale/offset unscaling.
     pub unscale: bool,
     /// Orthorectification options.

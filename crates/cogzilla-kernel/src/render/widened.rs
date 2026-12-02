@@ -476,7 +476,7 @@ fn plane_key(src: &BandSource<'_>) -> Option<PlaneKey> {
         Some(Some(b)) => b,
         _ => src.blocks().iter().flatten().next()?,
     };
-    let nodata = src.nodata_override().map_or(u64::MAX, |nd| nd.to_bits() as u64);
+    let nodata = src.nodata_override().map_or(u64::MAX, |nd| nd.to_bits());
     let so = src
         .scale_offset()
         .map_or(u64::MAX, |(sc, off)| ((sc.to_bits() as u64) << 32) | off.to_bits() as u64);

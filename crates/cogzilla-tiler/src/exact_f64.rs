@@ -44,7 +44,7 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
     poly_mask: Option<&PolygonMask>,
     bands_1based: &[u16],
     resample: ResampleMode,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     unscale: bool,
     out_kind: cogzilla_raster::SampleType,
     return_mask: bool,

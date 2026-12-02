@@ -293,7 +293,7 @@ async fn handle_point(
         return Err(TilerError::NotFound(format!("point ({px}, {py}) is outside WebMercator bounds")));
     };
     let sample = sample_pmtiles_point_elevation(
-        io, pmtiles, url, px, py, norm_lon, lat, pp.z, pp.terrain_encoding, pq.nodata.map(|v| v as f32),
+        io, pmtiles, url, px, py, norm_lon, lat, pp.z, pp.terrain_encoding, pq.nodata,
     )
     .await?;
     let val_json = if sample.elevation.is_finite() { json!(sample.elevation) } else { Value::Null };
@@ -550,7 +550,7 @@ async fn handle_tile(
         max_ts: crate::config::Config::global().max_tilesize,
         buffer: pq.buffer,
         resample: pq.resample,
-        nodata: pq.nodata.map(|v| v as f32),
+        nodata: pq.nodata,
         return_mask: pq.return_mask,
         algorithm: pq.algorithm.as_deref(),
         expr_raw: pq.expr_raw.as_deref(),

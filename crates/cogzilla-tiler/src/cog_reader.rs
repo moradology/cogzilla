@@ -139,7 +139,7 @@ async fn try_auto_jpeg_passthrough_inner<S: CogBlockStore>(
     cog: &OpenedCog,
     geobox: &GeoBox,
     plan: &RenderPlan,
-    effective_nodata: Option<f32>,
+    effective_nodata: Option<f64>,
 ) -> Result<Option<EncodedOutput>, TilerError> {
     if plan.buffer_px != 0
         || effective_nodata.is_some()
@@ -181,11 +181,11 @@ async fn try_auto_jpeg_passthrough_inner<S: CogBlockStore>(
 #[inline]
 pub(crate) fn normalize_nodata_override(
     cog: &OpenedCog,
-    override_nd: Option<f32>,
-) -> Option<f32> {
+    override_nd: Option<f64>,
+) -> Option<f64> {
     let nd = override_nd?;
     let same = match cog.index.nodata_f64.or(cog.index.nodata.map(f64::from)) {
-        Some(own) => own == f64::from(nd) || (own.is_nan() && nd.is_nan()),
+        Some(own) => own == nd || (own.is_nan() && nd.is_nan()),
         None => nd.is_nan(),
     };
     if same { None } else { Some(nd) }
@@ -770,8 +770,8 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
             let w = geobox.width;
             let h = geobox.height;
             let pixels = (w as usize).saturating_mul(h as usize);
-            let nodata_f32 =
-                normalize_nodata_override(&cog, opts.nodata_override.map(|v| v as f32));
+            let cog = ctx.store.with_nodata(&cog, opts.nodata_override);
+            let nodata_f32 = normalize_nodata_override(&cog, opts.nodata_override);
 
             // Handle raw Complex SAR (re, im) read -> contiguous interleaved `RasterPlanes::ComplexF32`.
             if let BandSelection::Complex {
@@ -1071,6 +1071,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         };
         let plan = plan.clone();
         async move {
+            let cog = ctx.store.with_nodata(&cog, plan.nodata_override);
             let effective_nodata = normalize_nodata_override(&cog, plan.nodata_override);
 
             // 1. Vector extraction path (MVT 2.1 / GeoJSON contours, isobands, polygonize; #813)
@@ -1280,6 +1281,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     "point ({lon}, {lat}) is outside dataset bounds"
                 )));
             };
+            let cog = ctx.store.with_nodata(&cog, opts.nodata_override);
             let sampled = sample_cog_points_at_ifd_with_ortho(
                 &ctx,
                 &cog,
@@ -1324,7 +1326,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         async move {
             let cog = ctx
                 .store
-                .with_nodata(&cog, opts.nodata_override.map(f64::from));
+                .with_nodata(&cog, opts.nodata_override);
             let json = compute_statistics_with_options_and_ortho(
                 &ctx,
                 &cog,
@@ -1410,7 +1412,7 @@ mod tests {
             Some(0.0)
         );
         assert_eq!(
-            normalize_nodata_override(&reader_plain.cog, Some(f32::NAN)),
+            normalize_nodata_override(&reader_plain.cog, Some(f64::NAN)),
             None
         );
         assert_eq!(

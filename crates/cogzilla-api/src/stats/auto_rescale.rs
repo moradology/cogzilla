@@ -95,7 +95,7 @@ pub(crate) async fn resolve_zarr_rescale(
         req.algorithm,
         req.threshold,
         req.unscale,
-        req.nodata.map(|v| v as f32),
+        req.nodata,
         req.validator,
     )
     .await?;

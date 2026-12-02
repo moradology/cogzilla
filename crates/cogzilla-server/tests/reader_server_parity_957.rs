@@ -246,7 +246,7 @@ async fn cog_reader_vs_http_info_point_statistics_f32_with_nodata() {
 
     // 2c. point parity (custom nodata override masking the sampled pixel)
     let nd_opts = PointOpts {
-        nodata_override: Some(sampled_val as f32),
+        nodata_override: Some(sampled_val),
         ..PointOpts::default()
     };
     let r_override = reader
@@ -375,7 +375,7 @@ async fn cog_reader_vs_http_multiband_rgb_epsg3857_parity() {
     // 4. statistics parity with explicit nodata override on a COG without declared nodata
     let nd_val = 20.0f32;
     let nd_opts = DatasetStatsOpts {
-        nodata_override: Some(nd_val),
+        nodata_override: Some(f64::from(nd_val)),
         stats: StatsOptions {
             bidx: Some(vec![1]),
             ..StatsOptions::default()

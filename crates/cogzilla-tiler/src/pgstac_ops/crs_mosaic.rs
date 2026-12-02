@@ -40,7 +40,7 @@ pub struct CrsMosaicParams<'a> {
     pub reproject: ResampleMode,
     pub selection: Option<Selection>,
     pub quality_expr: Option<&'a str>,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     pub unscale: bool,
     pub colormap_explicit: bool,
     pub custom_lut: Option<&'a CustomColormap>,
@@ -111,7 +111,7 @@ where
     for (n, scene) in p.scenes.iter().enumerate() {
         let mut cogs = Vec::with_capacity(scene.len());
         for href in scene {
-            cogs.push(tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, p.nodata.map(f64::from)))?);
+            cogs.push(tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, p.nodata))?);
         }
         if n == 0 {
             raw_reads = cogs.iter().map(|c| c.index.full_res().sample_type).collect();
@@ -465,11 +465,11 @@ where
 pub async fn open_first_scene_cogs<S: crate::block_store::CogBlockStore>(
     tiler: &TilerContext<S>,
     hrefs: &[String],
-    nodata: Option<f32>,
+    nodata: Option<f64>,
 ) -> Result<(Vec<Arc<OpenedCog>>, bool), TilerError> {
     let mut first = Vec::with_capacity(hrefs.len());
     for href in hrefs {
-        first.push(tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))?);
+        first.push(tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?);
     }
     let alpha = first.iter().any(|cog| !cog.index.full_res().extra_samples.is_empty())
         || (first.len() == 1 && !matches!(first[0].index.full_res().samples_per_pixel, 1 | 3));

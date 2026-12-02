@@ -310,7 +310,7 @@ async fn handle_cog_wms_inner(
                 &bands,
                 resample,
                 render_fmt,
-                pq.nodata.map(|v| v as f32),
+                pq.nodata,
                 custom_lut.as_ref(),
                 cf.as_ref(),
                 render_mask,

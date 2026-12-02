@@ -55,9 +55,9 @@ fn div_mod(coord: u32, tile_dim: u32, shift: Option<u32>, mask: u32) -> (u32, u3
 }
 
 #[inline(always)]
-fn apply_nd_scale(v: f32, nd_ov: Option<f32>, sc_off: Option<(f32, f32)>) -> f32 {
+fn apply_nd_scale(v: f32, nd_ov: Option<f64>, sc_off: Option<(f32, f32)>) -> f32 {
     if let Some(nd) = nd_ov
-        && v == nd
+        && f64::from(v) == nd
     {
         return f32::NAN;
     }
@@ -204,7 +204,7 @@ fn sample_nearest_block_run(
     row_off: usize,
     max_lx: usize,
     lx: &[u32],
-    nd_ov: Option<f32>,
+    nd_ov: Option<f64>,
     sc_off: Option<(f32, f32)>,
     dst: &mut [f32],
 ) {
@@ -254,7 +254,8 @@ fn sample_nearest_block_run(
         BandData::F64(s) => {
             let row = &s[row_off..row_end];
             for (o, &x) in dst.iter_mut().zip(lx.iter()) {
-                *o = unsafe { *row.get_unchecked(x as usize) } as f32;
+                let v = unsafe { *row.get_unchecked(x as usize) };
+                *o = if nd_ov == Some(v) { f32::NAN } else { v as f32 };
             }
         }
         BandData::I64 { .. } | BandData::U64 { .. } => {
@@ -294,7 +295,7 @@ fn sample_nearest_block_run(
         (Some(nd), Some((sc, off))) => {
             for o in dst.iter_mut() {
                 let v = *o;
-                if v == nd {
+                if f64::from(v) == nd {
                     *o = f32::NAN;
                 } else if !v.is_nan() {
                     *o = v * sc + off;
@@ -303,7 +304,7 @@ fn sample_nearest_block_run(
         }
         (Some(nd), None) => {
             for o in dst.iter_mut() {
-                if *o == nd {
+                if f64::from(*o) == nd {
                     *o = f32::NAN;
                 }
             }
@@ -509,7 +510,7 @@ struct BilinearRunParams<'a> {
     lx: &'a [u32],
     fx: &'a [f32],
     fy: f32,
-    nd_ov: Option<f32>,
+    nd_ov: Option<f64>,
     sc_off: Option<(f32, f32)>,
 }
 

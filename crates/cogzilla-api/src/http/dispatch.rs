@@ -345,7 +345,7 @@ async fn handle_registered_tile(
             format: if auto_fmt { TilerOutputFormat::Auto } else { TilerOutputFormat::Raster(out_fmt) },
             resample: treq.resample,
             unscale: pq.unscale,
-            nodata_override: pq.nodata.map(|v| v as f32),
+            nodata_override: pq.nodata,
             return_mask: pq.return_mask,
             buffer_px,
             custom_colormap: custom_lut,

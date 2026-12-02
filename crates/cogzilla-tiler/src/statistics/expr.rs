@@ -82,7 +82,7 @@ pub(super) struct ExprStatsParams<'a> {
     pub(super) ifd: &'a cogzilla_tiff::IfdMeta,
     pub(super) poly_mask: Option<&'a PolygonMask>,
     pub(super) unscale: bool,
-    pub(super) nodata_override: Option<f32>,
+    pub(super) nodata_override: Option<f64>,
     pub(super) step: usize,
     pub(super) tile_xs: &'a Option<Vec<Vec<usize>>>,
     pub(super) tile_ys: &'a Option<Vec<Vec<usize>>>,
@@ -305,7 +305,7 @@ pub(super) fn compute_expression_statistics_cpu(
                     break;
                 }
                 if let Some(nd) = nodata_override
-                    && raw == nd
+                    && f64::from(raw) == nd
                 {
                     if allow_nan {
                         slot_vals[si] = f32::NAN;

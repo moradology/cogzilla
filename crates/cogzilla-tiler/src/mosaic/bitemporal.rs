@@ -43,7 +43,7 @@ pub struct TemporalRasterOpts<'a> {
     pub expr_raw: &'a str,
     pub bidx: &'a [u16],
     pub unscale: bool,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     pub quality_expr: Option<&'a str>,
     pub max_median_buffer_bytes: usize,
 }
@@ -187,7 +187,7 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
             let cog = match ctx
                 .open_cog(u)
                 .await
-                .map(|c| ctx.store.with_nodata(&c, opts.nodata.map(f64::from)))
+                .map(|c| ctx.store.with_nodata(&c, opts.nodata))
             {
                 Ok(c) => c,
                 Err(e) if e.is_fatal() => return Err(e),
@@ -273,7 +273,7 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
                     )
                     .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
                     let integer = reads_whole_numbers(opts.unscale, &scene_bands, full.sample_type);
-                    let absent = opts.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
+                    let absent = opts.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
                     fold.insert(
                         Fold::new(method, nb, total_px, integer)
                             .absent_as(absent)

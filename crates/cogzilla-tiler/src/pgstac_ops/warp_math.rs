@@ -269,9 +269,8 @@ pub fn check_working_bytes(bytes: usize) -> Result<(), TilerError> {
 }
 
 /// Whether samples of this kind can hold `named`.
-pub fn nodata_fits(named: f32, kind: SampleType) -> bool {
+pub fn nodata_fits(named: f64, kind: SampleType) -> bool {
     use SampleType as T;
-    let named = f64::from(named);
     let within = |lo: f64, hi: f64| named >= lo && named <= hi;
     match kind {
         T::Uint8 => within(0.0, f64::from(u8::MAX)),

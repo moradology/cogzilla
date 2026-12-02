@@ -202,7 +202,7 @@ impl PreparedRenderStyle {
         &self,
         pq: &ParsedQuery,
         resample: cogzilla_tiler::deps::kernel::ResampleMode,
-        nodata_override: Option<f32>,
+        nodata_override: Option<f64>,
         ortho: cogzilla_tiler::ortho::OrthoOptions,
     ) -> cogzilla_tiler::RenderPlan {
         cogzilla_tiler::RenderPlan {

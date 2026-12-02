@@ -51,7 +51,7 @@ impl GpuBackend {
     pub fn try_reduce_f32_stats(
         &self,
         pixels: &[f32],
-        nodata: Option<f32>,
+        nodata: Option<f64>,
         num_bins: usize,
         hist_range: Option<(f64, f64)>,
         percentiles: &[f64],
@@ -64,9 +64,15 @@ impl GpuBackend {
         if pixels.len() < min_px {
             return None;
         }
+        let nodata_f32 = match nodata {
+            None => None,
+            Some(nd) if nd.is_nan() => Some(f32::NAN),
+            Some(nd) if f64::from(nd as f32) == nd => Some(nd as f32),
+            Some(_) => return None,
+        };
         let mut guard = self.stats.lock().ok()?;
         guard
-            .reduce_f32(pixels, nodata, num_bins, hist_range, percentiles)
+            .reduce_f32(pixels, nodata_f32, num_bins, hist_range, percentiles)
             .ok()
     }
 
