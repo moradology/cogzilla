@@ -2220,7 +2220,7 @@ pub fn render_rgb_bands<const N: usize>(
                     );
                     let out = render_rgb_planes::<N>([&p0[..len], &p1[..len], &p2[..len]], style, clean, fill);
                     for p in planes.iter_mut() {
-                        super::trim_tls_vec(p, super::MAX_TLS_F32_ELEMS / 2);
+                        super::trim_tls_vec(p, super::MAX_TLS_F32_ELEMS);
                     }
                     out
                 })
