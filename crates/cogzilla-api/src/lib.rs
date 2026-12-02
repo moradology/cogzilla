@@ -8,6 +8,40 @@
 //! Shared by `cogzilla-server` (standalone HTTP/1.1+HTTP/2 binary), `cogzilla-lambda`
 //! (AWS Lambda API Gateway / ALB adapter), and embedders.
 //!
+//! # Feature Flags & Downstream Configurations
+//!
+//! - `default` = `["gpu", "pgstac"]`
+//! - `gpu` — enables `cogzilla-tiler/gpu` (`wgpu` Metal/Vulkan/DX12 acceleration).
+//! - `pgstac` — enables `cogzilla-pgstac` dynamic pgSTAC mosaic endpoints.
+//! - `tower` — implements `tower_service::Service<hyper::Request<B>>` for [`Api`]
+//!   (compatible with `axum::Router::fallback_service`).
+//!
+//! Default (GPU + pgSTAC):
+//!
+//! ```toml
+//! [dependencies]
+//! cogzilla-api = "0.14"
+//! ```
+//!
+//! Slim downstream build (no GPU, no pgSTAC):
+//!
+//! ```toml
+//! [dependencies]
+//! cogzilla-api = { version = "0.14", default-features = false }
+//! ```
+//!
+//! Slim `axum` / `tower` embedder (no GPU, no pgSTAC, with `tower_service::Service`):
+//!
+//! ```toml
+//! [dependencies]
+//! cogzilla-api = { version = "0.14", default-features = false, features = ["tower"] }
+//! ```
+//!
+//! Multiple [`Api`] / [`TileEngine`] instances can coexist in the same process with
+//! independent per-engine request and administration policies
+//! ([`TileEngine::with_admin_token`], [`TileEngine::with_disable_html_ui`],
+//! [`TileEngine::with_trust_proxy_headers`], [`TileEngine::with_public_url`]).
+//!
 //! # Example
 //!
 //! ```

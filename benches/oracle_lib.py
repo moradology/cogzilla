@@ -17,7 +17,7 @@ import time
 import warnings
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import quote
 
 Diff = tuple[bool, str]
@@ -133,6 +133,67 @@ def compare_images(
     return ok, f"shape={im_a.shape[:2]} mask={mask_pct:.2f}% MAE={mae:.2f} PSNR={psnr:.1f}dB{alpha_note}"
 
 
+def _compare_data_bands(
+    data_a: Any,
+    data_b: Any,
+    ma: Any,
+    mb: Any,
+    *,
+    shape_label: tuple[int, ...],
+    tops: bool = True,
+    smooth: bool = False,
+    rtol: float = 0.02,
+    atol: float = 1e-9,
+    min_mask_pct: float = 99.0,
+    min_same_pct: float = 75.0,
+) -> Diff:
+    """Compare data bands on valid pixels (`ma & mb`), keeping integer dtypes native."""
+    import numpy as np
+
+    mask = float((ma == mb).mean()) * 100.0
+    both = ma & mb
+    if not both.any():
+        return bool(mask >= min_mask_pct and tops), f"{data_a.dtype} {shape_label}, mask {mask:.2f}%"
+    if data_a.shape[0] == 0:
+        return False, f"{data_a.dtype} {shape_label}, no data bands to compare"
+    if data_a.dtype.kind == "f":
+        va, vb = data_a[:, both].astype(np.float64), data_b[:, both].astype(np.float64)
+        # Halved first: FLT_MAX / DBL_MAX sentinel values overflow an unscaled sum.
+        ha, hb = float((va / 2.0).mean()), float((vb / 2.0).mean())
+        close = bool(ha == hb or abs(ha - hb) <= rtol * abs(hb) + atol)
+        mean_a, mean_b = float(va.mean()), float(vb.mean())
+        return (
+            bool(mask >= min_mask_pct and tops and close),
+            f"{data_a.dtype} {shape_label}, mask {mask:.2f}%, mean {mean_a:.5g} vs {mean_b:.5g}",
+        )
+    # Compare integer and other non-float dtypes natively without float64 conversion,
+    # preserving exact int64/uint64 bit precision above 2**53.
+    va, vb = data_a[:, both], data_b[:, both]
+    # Band by band: one wrong band is not hidden by the others.
+    same = min(float((va[i] == vb[i]).mean()) * 100.0 for i in range(va.shape[0]))
+    if smooth:
+        def _band_rel_diff(x: Any, y: Any) -> float:
+            hi = np.maximum(x, y)
+            lo = np.minimum(x, y)
+            with np.errstate(over="ignore", under="ignore"):
+                if x.dtype.kind == "i":
+                    abs_diff = (hi.astype(np.uint64) - lo.astype(np.uint64)).astype(np.float64)
+                else:
+                    abs_diff = (hi - lo).astype(np.float64)
+            denom = float(np.abs(y.astype(np.float64)).mean()) + 1e-9
+            return float(abs_diff.mean()) / denom
+
+        off = max(_band_rel_diff(va[i], vb[i]) for i in range(va.shape[0])) * 100.0
+        return (
+            bool(mask >= min_mask_pct and tops and off <= 10.0),
+            f"{data_a.dtype} {shape_label}, mask {mask:.2f}%, values {off:.1f}% apart in the worst band",
+        )
+    return (
+        bool(mask >= min_mask_pct and tops and same >= min_same_pct),
+        f"{data_a.dtype} {shape_label}, mask {mask:.2f}%, {same:.1f}% of values equal in the worst band",
+    )
+
+
 def compare_arrays(
     a_bytes: bytes,
     b_bytes: bytes,
@@ -142,11 +203,13 @@ def compare_arrays(
     rtol: float = 0.02,
     atol: float = 1e-9,
     min_mask_pct: float = 99.0,
+    min_same_pct: float = 75.0,
 ) -> Diff:
     """Compare two `.npy` raster arrays: dtype, shape, mask band agreement, and numeric tolerance.
 
     When `masked=False` (`return_mask=false`), a pixel counts as valid where any band of the
-    reference array is non-zero.
+    reference array is non-zero. Integer dtypes (including `int64`/`uint64`) are compared
+    natively without casting to `float64`.
     """
     import numpy as np
 
@@ -159,43 +222,28 @@ def compare_arrays(
     if not masked:
         there = (b != 0).any(axis=0)
         top = np.iinfo(a.dtype).max if a.dtype.kind in "ui" else 1
-        a = np.concatenate([a, (there * top).astype(a.dtype)[None]])
-        b = np.concatenate([b, (there * top).astype(b.dtype)[None]])
+        mask_band = np.where(there, a.dtype.type(top), a.dtype.type(0))[None]
+        a = np.concatenate([a, mask_band])
+        b = np.concatenate([b, mask_band])
         ma, mb = a[-1] != 0, b[-1] != 0
     else:
         # Signed int and float `.npy` mask bands use dtype min for masked and dtype max for valid
         # (unsigned ints use 0 for masked and 255 / 65535 for valid).
         low = np.finfo(a.dtype).min if a.dtype.kind == "f" else np.iinfo(a.dtype).min
         ma, mb = a[-1] > low, b[-1] > low
-    mask = float((ma == mb).mean()) * 100.0
     tops = bool(set(np.unique(a[-1][ma]).tolist()) == set(np.unique(b[-1][mb]).tolist()))
-    both = ma & mb
-    if not both.any():
-        return bool(mask >= min_mask_pct and tops), f"{a.dtype} {a.shape}, mask {mask:.2f}%"
-    va, vb = a[:-1][:, both].astype(np.float64), b[:-1][:, both].astype(np.float64)
-    if a.dtype.kind == "f":
-        # Halved first: FLT_MAX / DBL_MAX sentinel values overflow an unscaled sum.
-        ha, hb = float((va / 2.0).mean()), float((vb / 2.0).mean())
-        close = bool(ha == hb or abs(ha - hb) <= rtol * abs(hb) + atol)
-        mean_a, mean_b = float(va.mean()), float(vb.mean())
-        return (
-            bool(mask >= min_mask_pct and tops and close),
-            f"{a.dtype} {a.shape}, mask {mask:.2f}%, mean {mean_a:.5g} vs {mean_b:.5g}",
-        )
-    # Band by band: one wrong band is not hidden by the others.
-    same = min(float((va[i] == vb[i]).mean()) * 100.0 for i in range(va.shape[0]))
-    if smooth:
-        off = max(
-            float(np.abs(va[i] - vb[i]).mean() / (np.abs(vb[i]).mean() + 1e-9))
-            for i in range(va.shape[0])
-        ) * 100.0
-        return (
-            bool(mask >= min_mask_pct and tops and off <= 10.0),
-            f"{a.dtype} {a.shape}, mask {mask:.2f}%, values {off:.1f}% apart in the worst band",
-        )
-    return (
-        bool(mask >= min_mask_pct and tops and same >= 75.0),
-        f"{a.dtype} {a.shape}, mask {mask:.2f}%, {same:.1f}% of values equal in the worst band",
+    return _compare_data_bands(
+        a[:-1],
+        b[:-1],
+        ma,
+        mb,
+        shape_label=a.shape,
+        tops=tops,
+        smooth=smooth,
+        rtol=rtol,
+        atol=atol,
+        min_mask_pct=min_mask_pct,
+        min_same_pct=min_same_pct,
     )
 
 
@@ -206,10 +254,19 @@ def compare_npy(
     check_values: bool = True,
     smooth: bool = False,
     masked: bool = True,
+    min_mask_pct: float = 99.0,
+    min_same_pct: float = 75.0,
 ) -> Diff:
     """Compare two `.npy` payloads (full pixel/mask check by default, or shape-only when `check_values=False`)."""
     if check_values:
-        return compare_arrays(a_bytes, b_bytes, smooth=smooth, masked=masked)
+        return compare_arrays(
+            a_bytes,
+            b_bytes,
+            smooth=smooth,
+            masked=masked,
+            min_mask_pct=min_mask_pct,
+            min_same_pct=min_same_pct,
+        )
     import numpy as np
 
     try:
@@ -222,21 +279,45 @@ def compare_npy(
     return True, f"cw={a_cw.shape}:{a_cw.dtype} tt={a_tt.shape}:{a_tt.dtype}"
 
 
-def geotiff_array(body: bytes) -> tuple[bytes, str]:
-    """Decode a GeoTIFF into a `.npy` buffer and a summary of its dtype, bands, colorinterp, EPSG, and bounds."""
-    import numpy as np
+class DecodedGeoTiff(NamedTuple):
+    """Decoded GeoTIFF bands, GDAL validity masks, color interpretation, and metadata summary."""
+
+    data: Any
+    dataset_mask: Any
+    band_masks: Any
+    colorinterp: tuple[str, ...]
+    said: str
+
+
+def decode_geotiff(body: bytes) -> DecodedGeoTiff:
+    """Decode a GeoTIFF into native data bands, GDAL validity masks, colorinterp, and summary."""
     from rasterio.io import MemoryFile
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with MemoryFile(body) as memory, memory.open() as ds:
+            ci = tuple(c.name for c in ds.colorinterp)
             said = (
-                f"{ds.dtypes[0]} x{ds.count} {[c.name for c in ds.colorinterp]} "
+                f"{ds.dtypes[0]} x{ds.count} {list(ci)} "
                 f"epsg {ds.crs.to_epsg() if ds.crs else None} {[round(v, 3 if abs(v) > 1000 else 6) for v in ds.bounds]}"
             )
-            out = io.BytesIO()
-            np.save(out, ds.read())
-            return out.getvalue(), said
+            return DecodedGeoTiff(
+                data=ds.read(),
+                dataset_mask=ds.dataset_mask(),
+                band_masks=ds.read_masks(),
+                colorinterp=ci,
+                said=said,
+            )
+
+
+def geotiff_array(body: bytes) -> tuple[bytes, str]:
+    """Decode a GeoTIFF into a `.npy` buffer and a summary of its dtype, bands, colorinterp, EPSG, and bounds."""
+    import numpy as np
+
+    decoded = decode_geotiff(body)
+    out = io.BytesIO()
+    np.save(out, decoded.data)
+    return out.getvalue(), decoded.said
 
 
 def compare_geotiffs(
@@ -247,21 +328,76 @@ def compare_geotiffs(
     smooth: bool = False,
     masked: bool = True,
     bounds_rel_tol: float = 1e-3,
+    min_mask_pct: float = 99.0,
+    min_same_pct: float = 75.0,
 ) -> Diff:
     """Compare two GeoTIFFs.
 
     When `compare_pixels=True` (default), verifies exact metadata summary (dtype, band count,
-    colorinterp, EPSG, rounded bounds) plus pixel agreement via `compare_arrays`.
+    colorinterp, EPSG, rounded bounds), GDAL validity masks (`dataset_mask()` and `read_masks()`),
+    and native pixel agreement.
     When `compare_pixels=False`, verifies dimensions, EPSG, and bounds within `bounds_rel_tol`.
     """
     if compare_pixels:
+        import numpy as np
+
         try:
-            (arr_a, said_a), (arr_b, said_b) = geotiff_array(a_bytes), geotiff_array(b_bytes)
+            ga, gb = decode_geotiff(a_bytes), decode_geotiff(b_bytes)
         except Exception as e:  # noqa: BLE001 - an unreadable GeoTIFF is a failed check
             return False, f"unreadable GeoTIFF: {e}"
-        if said_a != said_b:
-            return False, f"{said_a} vs {said_b}"
-        ok, note = compare_arrays(arr_a, arr_b, smooth=smooth, masked=masked)
+        if ga.said != gb.said:
+            return False, f"{ga.said} vs {gb.said}"
+        if ga.data.dtype != gb.data.dtype or ga.data.shape != gb.data.shape:
+            return False, f"GeoTIFF, {ga.data.dtype} {ga.data.shape} vs {gb.data.dtype} {gb.data.shape}"
+
+        # Always inspect actual GDAL validity masks (internal mask IFDs, nodata masks, alpha masks).
+        dmask_a = ga.dataset_mask > 0
+        dmask_b = gb.dataset_mask > 0
+        dmask_pct = float(np.mean(dmask_a == dmask_b)) * 100.0
+        rmask_pct = float(np.mean((ga.band_masks > 0) == (gb.band_masks > 0))) * 100.0
+        if dmask_pct < min_mask_pct or rmask_pct < min_mask_pct:
+            return (
+                False,
+                f"GeoTIFF, validity mask mismatch: dataset_mask={dmask_pct:.2f}% band_masks={rmask_pct:.2f}%",
+            )
+
+        has_alpha = bool(ga.colorinterp) and ga.colorinterp[-1] == "alpha" and ga.data.shape[0] >= 2
+        if masked and has_alpha:
+            # Trailing alpha band encodes per-pixel mask (including float32 alpha bands where
+            # GDAL dataset_mask() reports all-valid).
+            low = np.finfo(ga.data.dtype).min if ga.data.dtype.kind == "f" else np.iinfo(ga.data.dtype).min
+            ma, mb = (ga.data[-1] > low) & dmask_a, (gb.data[-1] > low) & dmask_b
+            tops = bool(set(np.unique(ga.data[-1][ma]).tolist()) == set(np.unique(gb.data[-1][mb]).tolist()))
+            ok, note = _compare_data_bands(
+                ga.data[:-1],
+                gb.data[:-1],
+                ma,
+                mb,
+                shape_label=ga.data.shape,
+                tops=tops,
+                smooth=smooth,
+                min_mask_pct=min_mask_pct,
+                min_same_pct=min_same_pct,
+            )
+            return bool(ok), f"GeoTIFF, {note}"
+
+        # All bands in `ga.data` are data bands; validity comes from GDAL's dataset_mask().
+        if not masked and bool(dmask_a.all()) and bool(dmask_b.all()):
+            there = (gb.data != 0).any(axis=0)
+            ma, mb = there, there
+        else:
+            ma, mb = dmask_a, dmask_b
+        ok, note = _compare_data_bands(
+            ga.data,
+            gb.data,
+            ma,
+            mb,
+            shape_label=ga.data.shape,
+            tops=True,
+            smooth=smooth,
+            min_mask_pct=min_mask_pct,
+            min_same_pct=min_same_pct,
+        )
         return bool(ok), f"GeoTIFF, {note}"
 
     from rasterio.io import MemoryFile
@@ -557,8 +693,10 @@ def compare_response(content_type: str, a: bytes, b: bytes, **kw: Any) -> Diff:
             rtol=kw.get("rtol", 0.02),
             atol=kw.get("atol", 1e-9),
             min_mask_pct=kw.get("min_mask_pct", 99.0),
+            min_same_pct=kw.get("min_same_pct", 75.0),
         )
-    if a[:4] in (b"II*\x00", b"MM\x00*") or b[:4] in (b"II*\x00", b"MM\x00*") or "tiff" in ct:
+    tiff_magic = (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")
+    if a[:4] in tiff_magic or b[:4] in tiff_magic or "tiff" in ct:
         return compare_geotiffs(
             a,
             b,
@@ -566,6 +704,8 @@ def compare_response(content_type: str, a: bytes, b: bytes, **kw: Any) -> Diff:
             smooth=kw.get("smooth", False),
             masked=kw.get("masked", True),
             bounds_rel_tol=kw.get("bounds_rel_tol", 1e-3),
+            min_mask_pct=kw.get("min_mask_pct", 99.0),
+            min_same_pct=kw.get("min_same_pct", 75.0),
         )
     if ct.startswith("image/"):
         ok, note = compare_images(
