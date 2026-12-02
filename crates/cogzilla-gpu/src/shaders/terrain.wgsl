@@ -1179,7 +1179,7 @@ fn dem_shaded_relief_horizon_rgba8(@builtin(global_invocation_id) gid: vec3<u32>
 
     let ix = i32(px);
     let iy = i32(py);
-    let offs = array<vec2<i32>, 4>(
+    var offs = array<vec2<i32>, 4>(
         vec2<i32>(0, -1),
         vec2<i32>(-1, 0),
         vec2<i32>(1, 0),
