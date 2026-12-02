@@ -569,4 +569,146 @@ mod tests {
 
         srv.abort();
     }
+
+    #[test]
+    fn accessors_and_stash_gap_blocks_behavior() {
+        let off = RemoteRangeCoalescer::new(Duration::ZERO, 1024, 65536);
+        assert!(!off.is_enabled());
+        assert_eq!(off.gap_threshold(), 1024);
+        assert_eq!(off.max_span_bytes(), 65536);
+        assert!(format!("{off:?}").contains("RemoteRangeCoalescer"));
+
+        let on = RemoteRangeCoalescer::new(Duration::from_millis(2), 1024, 65536);
+        assert!(on.is_enabled());
+
+        // stash_gap_blocks populates only unrequested, non-empty intermediate blocks inside span.
+        let raw_cache = Arc::new(RawBlockCache::new(64 * 1024));
+        let gs = GapStashTarget {
+            raw_cache: Arc::clone(&raw_cache),
+            dataset_id: 7,
+            ifd_idx: 0,
+            decoded_block_bytes: 256,
+            tile_offsets: Arc::from([100u64, 200, 300, 400, 500]),
+            tile_byte_counts: Arc::from([50u32, 0, 50, 50, 50]),
+        };
+        let span = crate::backend::CoalescedSpan {
+            start: 100,
+            end: 450,
+            items: vec![
+                TileByteReq { slot: 0, offset: 100, len: 50 },
+                TileByteReq { slot: 1, offset: 400, len: 50 },
+            ],
+        };
+        let data = Bytes::from((0..350u32).map(|i| (i & 0xff) as u8).collect::<Vec<u8>>());
+        stash_gap_blocks(&gs, &span, &data);
+
+        // Tile 0 & 3 were requested -> not stashed; tile 1 has len=0 -> skipped;
+        // tile 4 is outside span -> skipped; ONLY tile 2 (offset 300, len 50) is stashed!
+        assert!(raw_cache.get(&BlockKey { dataset_id: 7, ifd_idx: 0, tile_idx: 0 }).is_none());
+        assert!(raw_cache.get(&BlockKey { dataset_id: 7, ifd_idx: 0, tile_idx: 1 }).is_none());
+        assert!(raw_cache.get(&BlockKey { dataset_id: 7, ifd_idx: 0, tile_idx: 3 }).is_none());
+        assert!(raw_cache.get(&BlockKey { dataset_id: 7, ifd_idx: 0, tile_idx: 4 }).is_none());
+        let stashed = raw_cache
+            .get(&BlockKey { dataset_id: 7, ifd_idx: 0, tile_idx: 2 })
+            .expect("gap block tile 2 should be stashed");
+        assert_eq!(stashed.as_ref(), &data[200..250]);
+    }
+
+    #[tokio::test]
+    async fn empty_ranges_multi_span_order_and_error_fanout() {
+        let payload: Arc<Vec<u8>> = Arc::new((0..4096u32).map(|i| (i & 0xff) as u8).collect());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let p_srv = Arc::clone(&payload);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let p = Arc::clone(&p_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if path == "/missing.tif" {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let mut start = 0usize;
+                    let mut end = p.len() - 1;
+                    for line in req.lines() {
+                        if let Some(r) = line
+                            .strip_prefix("range: bytes=")
+                            .or_else(|| line.strip_prefix("Range: bytes="))
+                        {
+                            let (s, e) = r.trim().split_once('-').unwrap();
+                            start = s.parse().unwrap();
+                            end = e.parse::<usize>().unwrap().min(p.len() - 1);
+                        }
+                    }
+                    let body = &p[start..=end];
+                    let mut hdr = Vec::new();
+                    write!(
+                        hdr,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p.len(),
+                        body.len()
+                    )
+                    .unwrap();
+                    let _ = sock.write_all(&hdr).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let metrics = Arc::new(crate::backend::IoMetrics::default());
+        let ok_src = CogSource::open_remote(
+            &format!("http://{addr}/ok.tif"),
+            client.clone(),
+            None,
+            Arc::clone(&metrics),
+        )
+        .unwrap();
+        let bad_src = CogSource::open_remote(
+            &format!("http://{addr}/missing.tif"),
+            client,
+            None,
+            metrics,
+        )
+        .unwrap();
+
+        // Small gap_threshold (64) forces two separate spans dispatched in parallel.
+        let coalescer = RemoteRangeCoalescer::new(Duration::ZERO, 64, 4096);
+
+        // 1. Empty input returns empty Vec immediately without creating a pending slot.
+        assert!(coalescer.fetch_ranges(1, ok_src.clone(), None, &[], None).await.is_empty());
+        assert_eq!(coalescer.pending_len(), 0);
+
+        // 2. Multi-span batch preserves exact input order even when second range is earlier.
+        let res = coalescer
+            .fetch_ranges(2, ok_src, None, &[(2000, 100), (100, 50)], None)
+            .await;
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].as_ref().unwrap().as_ref(), &payload[2000..2100]);
+        assert_eq!(res[1].as_ref().unwrap().as_ref(), &payload[100..150]);
+        assert_eq!(coalescer.pending_len(), 0);
+
+        // 3. Error fan-out delivers the 404 to every coalesced item in the span.
+        let errs = coalescer
+            .fetch_ranges(3, bad_src, None, &[(0, 16), (16, 16)], None)
+            .await;
+        assert_eq!(errs.len(), 2);
+        for item in errs {
+            let e = item.unwrap_err();
+            assert!(matches!(e.root(), IoError::HttpStatus { status: 404, .. }));
+        }
+        assert_eq!(coalescer.pending_len(), 0);
+
+        srv.abort();
+    }
 }

@@ -1245,4 +1245,293 @@ mod tests {
         );
         assert_eq!(limiter.in_flight(), 0, "permit must be released on timeout");
     }
+
+    #[test]
+    fn status_classification_and_backoff_duration_bounds() {
+        use std::time::Duration;
+        use super::{
+            RetryPolicy, deadline_exceeded_error, is_retryable_status, is_throttle_response,
+            retry_backoff_duration,
+        };
+        use crate::error::IoError;
+
+        for s in [429, 500, 502, 503, 504] {
+            assert!(is_retryable_status(s), "status {s} must be retryable");
+        }
+        for s in [200, 206, 304, 400, 401, 403, 404, 408, 412, 416, 501, 505] {
+            assert!(!is_retryable_status(s), "status {s} must not be retryable");
+        }
+
+        // Throttle classification: only 429 or 503+Retry-After
+        assert!(is_throttle_response(429, false));
+        assert!(is_throttle_response(429, true));
+        assert!(is_throttle_response(503, true));
+        assert!(!is_throttle_response(503, false));
+        for s in [200, 500, 502, 504] {
+            assert!(!is_throttle_response(s, false));
+            assert!(!is_throttle_response(s, true));
+        }
+
+        // Retry-After overrides exponential backoff and caps at 10s
+        assert_eq!(retry_backoff_duration(0, Some(0)), Duration::from_secs(0));
+        assert_eq!(retry_backoff_duration(3, Some(5)), Duration::from_secs(5));
+        assert_eq!(retry_backoff_duration(0, Some(999)), Duration::from_secs(10));
+
+        // Exponential backoff stays within [base, base + 49ms] and caps at 4000ms without overflow
+        let d0 = retry_backoff_duration(0, None);
+        assert!(d0 >= Duration::from_millis(100) && d0 <= Duration::from_millis(149), "{d0:?}");
+        let d1 = retry_backoff_duration(1, None);
+        assert!(d1 >= Duration::from_millis(200) && d1 <= Duration::from_millis(249), "{d1:?}");
+        let d2 = retry_backoff_duration(2, None);
+        assert!(d2 >= Duration::from_millis(400) && d2 <= Duration::from_millis(449), "{d2:?}");
+        let d_hi = retry_backoff_duration(100, None);
+        assert!(d_hi >= Duration::from_millis(3200) && d_hi <= Duration::from_millis(4000), "{d_hi:?}");
+
+        // Deadline exceeded error format
+        let err = deadline_exceeded_error(Duration::from_millis(2500), "https://example.com/a.tif");
+        assert!(matches!(err, IoError::UpstreamTimeout(_)));
+        assert!(err.to_string().contains("2.50s"));
+        assert!(err.to_string().contains("https://example.com/a.tif"));
+
+        // RetryPolicy edge cases: whitespace primary falls back, "0" disables, default clamped
+        assert_eq!(
+            RetryPolicy::from_lookup_with_fallback(
+                &|k| match k {
+                    super::GDAL_HTTP_MAX_RETRY_ENV => Some("   ".into()),
+                    "AWS_MAX_ATTEMPTS" => Some("0".into()),
+                    _ => None,
+                },
+                Some("AWS_MAX_ATTEMPTS"),
+                3
+            )
+            .max_retries,
+            0
+        );
+        assert_eq!(
+            RetryPolicy::from_lookup_with_fallback(&|_| None, None, 999).max_retries,
+            super::MAX_RETRIES_CAP
+        );
+    }
+
+    #[tokio::test]
+    async fn sleep_before_retry_returns_false_when_budget_exhausted() {
+        use std::time::Duration;
+        use super::sleep_before_retry;
+
+        let past = tokio::time::Instant::now() - Duration::from_millis(10);
+        assert!(!sleep_before_retry(Duration::from_millis(1), past).await);
+
+        let tight = tokio::time::Instant::now() + Duration::from_millis(5);
+        assert!(!sleep_before_retry(Duration::from_secs(1), tight).await);
+    }
+
+    #[tokio::test]
+    async fn execute_get_conditional_and_revalidate_handle_edge_cases() {
+        use super::{
+            FetchSpec, IoError, execute_conditional_get_with_retry, execute_get_with_retry,
+            execute_revalidate_with_retry,
+        };
+        use crate::error::RemoteValidator;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let h = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let h = Arc::clone(&h);
+                        async move {
+                            h.fetch_add(1, Ordering::SeqCst);
+                            let resp = match req.uri().path() {
+                                "/not-found" => Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                                "/full-200" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("etag", "\"e1\"")
+                                    .header("last-modified", "Mon, 01 Jan 2026 00:00:00 GMT")
+                                    .body(Full::new(Bytes::from_static(b"0123456789")))
+                                    .unwrap(),
+                                "/bad-cr" => Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header("content-range", "bytes 0-3/10")
+                                    .body(Full::new(Bytes::from_static(b"0123")))
+                                    .unwrap(),
+                                "/changed-etag" => Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header("content-range", "bytes 0-3/10")
+                                    .header("etag", "\"e2\"")
+                                    .body(Full::new(Bytes::from_static(b"0123")))
+                                    .unwrap(),
+                                "/not-modified" => Response::builder()
+                                    .status(StatusCode::NOT_MODIFIED)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                                _ => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(b"ok")))
+                                    .unwrap(),
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let metrics = IoMetrics::default();
+        let limiter = AimdLimiter::new(2, 8);
+
+        // 1. 404 is non-retryable: fails after exactly 1 attempt even with max_retries = 3.
+        hits.store(0, Ordering::SeqCst);
+        let url_404 = format!("http://{addr}/not-found");
+        let err = execute_get_with_retry(
+            || Ok((client.get(&url_404), url_404.clone())),
+            FetchSpec {
+                range: None,
+                max_bytes: Some(1024),
+                validator: None,
+                max_retries: 3,
+            },
+            &limiter,
+            &metrics,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, IoError::HttpStatus { status: 404, .. }));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 2. 200 OK when requesting a non-zero range start -> RangeNotSupported.
+        let url_200 = format!("http://{addr}/full-200");
+        let err = execute_get_with_retry(
+            || Ok((client.get(&url_200), url_200.clone())),
+            FetchSpec {
+                range: Some((4, 8)),
+                max_bytes: Some(1024),
+                validator: None,
+                max_retries: 0,
+            },
+            &limiter,
+            &metrics,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, IoError::RangeNotSupported { .. }));
+
+        // 3. 206 with mismatched Content-Range start -> RangeNotSupported.
+        let url_bad_cr = format!("http://{addr}/bad-cr");
+        let err = execute_get_with_retry(
+            || Ok((client.get(&url_bad_cr), url_bad_cr.clone())),
+            FetchSpec {
+                range: Some((4, 8)),
+                max_bytes: Some(1024),
+                validator: None,
+                max_retries: 0,
+            },
+            &limiter,
+            &metrics,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, IoError::RangeNotSupported { .. }));
+
+        // 4. 206 with changed ETag vs validator -> SourceChanged.
+        let url_etag = format!("http://{addr}/changed-etag");
+        let v1 = RemoteValidator {
+            etag: Some("\"e1\"".into()),
+            last_modified: None,
+        };
+        let err = execute_get_with_retry(
+            || Ok((client.get(&url_etag), url_etag.clone())),
+            FetchSpec {
+                range: Some((0, 4)),
+                max_bytes: Some(1024),
+                validator: Some(&v1),
+                max_retries: 0,
+            },
+            &limiter,
+            &metrics,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, IoError::SourceChanged { .. }));
+
+        // 5. Response exceeding max_bytes cap -> ResponseTooLarge with actual Content-Length.
+        let err = execute_get_with_retry(
+            || Ok((client.get(&url_200), url_200.clone())),
+            FetchSpec {
+                range: None,
+                max_bytes: Some(5),
+                validator: None,
+                max_retries: 0,
+            },
+            &limiter,
+            &metrics,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            IoError::ResponseTooLarge {
+                limit: 5,
+                actual: Some(10)
+            }
+        ));
+
+        // 6. Conditional GET: 304 -> Ok(None), 200 -> Ok(Some(RangeResponse)), 404 -> Err.
+        let url_304 = format!("http://{addr}/not-modified");
+        let res_304 = execute_conditional_get_with_retry(
+            || Ok((client.get(&url_304), url_304.clone())),
+            1024,
+            0,
+            &limiter,
+            &metrics,
+        )
+        .await
+        .unwrap();
+        assert!(res_304.is_none());
+
+        let res_200 = execute_conditional_get_with_retry(
+            || Ok((client.get(&url_200), url_200.clone())),
+            1024,
+            0,
+            &limiter,
+            &metrics,
+        )
+        .await
+        .unwrap()
+        .expect("200 should return Some(RangeResponse)");
+        assert_eq!(res_200.bytes.as_ref(), b"0123456789");
+        assert_eq!(res_200.etag.as_deref(), Some("\"e1\""));
+        assert_eq!(res_200.total_size, Some(10));
+
+        // 7. Revalidate with empty validator short-circuits to Ok(false) with 0 network calls.
+        hits.store(0, Ordering::SeqCst);
+        let empty_v = RemoteValidator::default();
+        let reval = execute_revalidate_with_retry(
+            || Ok((client.get(&url_200), url_200.clone())),
+            &empty_v,
+            0,
+            &limiter,
+            &metrics,
+        )
+        .await
+        .unwrap();
+        assert!(!reval);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        srv.abort();
+    }
 }

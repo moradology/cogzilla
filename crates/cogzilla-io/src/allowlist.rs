@@ -761,6 +761,121 @@ mod tests {
             Err(IoError::Forbidden(_))
         ));
     }
+
+    #[test]
+    fn strip_file_uri_and_remote_uri_classification() {
+        assert_eq!(strip_file_uri_prefix("file:///data/a.tif"), Ok(Some("/data/a.tif")));
+        assert_eq!(
+            strip_file_uri_prefix("file://localhost/data/a.tif"),
+            Ok(Some("/data/a.tif"))
+        );
+        assert_eq!(strip_file_uri_prefix("file://localhost"), Ok(Some("/")));
+        assert_eq!(strip_file_uri_prefix("file://otherhost/data/a.tif"), Err(()));
+        assert_eq!(strip_file_uri_prefix("file://"), Err(()));
+        assert_eq!(strip_file_uri_prefix("/data/a.tif"), Ok(None));
+        assert_eq!(strip_file_uri_prefix("https://example.com/a.tif"), Ok(None));
+
+        for remote in [
+            "http://example.com/a.tif",
+            "https://example.com/a.tif",
+            "  https://example.com/a.tif  ",
+            "s3://bucket/a.tif",
+            "gs://bucket/a.tif",
+            "az://acct/cont/a.tif",
+            "abfs://cont@acct/a.tif",
+            "abfss://cont@acct/a.tif",
+            "/vsicurl/http://example.com/a.tif",
+            "/vsicurl/https://example.com/a.tif",
+            "/vsis3/bucket/a.tif",
+            "/vsigs/bucket/a.tif",
+            "/vsiaz/cont/a.tif",
+        ] {
+            assert!(is_remote_uri(remote), "expected remote: {remote}");
+            assert!(!is_local_or_non_remote_uri(remote), "expected not local: {remote}");
+        }
+
+        for local in [
+            "/etc/passwd",
+            "relative/a.tif",
+            "file:///etc/passwd",
+            "/vsicurl/file:///etc/passwd",
+            "ftp://example.com/a.tif",
+            "",
+        ] {
+            assert!(!is_remote_uri(local), "expected not remote: {local}");
+            assert!(is_local_or_non_remote_uri(local), "expected local/non-remote: {local}");
+        }
+    }
+
+    #[test]
+    fn check_child_uri_blocks_remote_to_local_even_when_allow_all() {
+        let open = UrlAllowlist::allow_all();
+        // Remote parent referencing local child is always forbidden regardless of allowlist.
+        for child in [
+            "/etc/passwd",
+            "file:///etc/passwd",
+            "relative.tif",
+            "/vsicurl/file:///etc/passwd",
+        ] {
+            let err = open
+                .check_child_uri_allowed("https://stac.example/item.json", child, "STAC item")
+                .unwrap_err();
+            assert!(matches!(err, IoError::Forbidden(_)), "expected Forbidden for {child}");
+            assert!(err.to_string().contains("STAC item"));
+        }
+
+        // Local parent -> local child allowed when allow_all, enforced when allowlist active.
+        assert!(open
+            .check_child_uri_allowed("/data/item.json", "/data/asset.tif", "STAC item")
+            .is_ok());
+        let strict = UrlAllowlist::new(vec!["  /data/public/ ".into(), " ".into()], false)
+            .with_resolve_symlinks(true);
+        assert_eq!(strict.allowed_prefixes, vec!["/data/public/"]);
+        assert!(strict.resolve_symlinks);
+        assert!(strict
+            .check_child_uri_allowed("/data/item.json", "/data/private/secret.tif", "STAC item")
+            .is_err());
+
+        // Remote parent -> remote child enforces allowlist and redacts credentials in error.
+        let remote_only = UrlAllowlist::new(vec!["https://allowed.example/".into()], false);
+        assert!(remote_only
+            .check_child_uri_allowed(
+                "https://allowed.example/item.json",
+                "https://allowed.example/cog.tif",
+                "STAC item"
+            )
+            .is_ok());
+        let err = remote_only
+            .check_child_uri_allowed(
+                "https://allowed.example/item.json",
+                "https://user:secret@evil.example/cog.tif?token=TOPSECRET",
+                "STAC item",
+            )
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains("secret"), "error leaked password: {msg}");
+        assert!(!msg.contains("TOPSECRET"), "error leaked query token: {msg}");
+    }
+
+    #[test]
+    fn rejects_backslash_del_nul_and_triple_encoded_traversal() {
+        let p = list(&["https://bucket.example.com/public/", "/data/public/"]);
+        for bad in [
+            "https://bucket.example.com/public/a\\..\\b.tif",
+            "https://bucket.example.com/public/a%5cb.tif",
+            "https://bucket.example.com/public/a%2fb.tif",
+            "https://bucket.example.com/public/%25252e%25252e/secret.tif",
+            "https://bucket.example.com/public/a\x7fb.tif",
+            "https://bucket.example.com/public/a\0b.tif",
+            "https://bucket.example.com/public/a%00b.tif",
+            "/data/public/..\\secret.tif",
+        ] {
+            assert!(!matches_any_prefix(&p, bad), "expected rejection for {bad:?}");
+        }
+        // Malformed HTTP URL that passes prefix check is still rejected by Url::parse.
+        let malformed_p = list(&["http://127.0.0.1:99999/"]);
+        assert!(!matches_any_prefix(&malformed_p, "http://127.0.0.1:99999/a.tif"));
+    }
 }
 }
 

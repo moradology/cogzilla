@@ -901,4 +901,148 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn byte_budget_accounting_clock_and_large_partition_eviction() {
+        let budget = ByteBudget::new(100);
+        assert_eq!(budget.max_bytes(), 100);
+        assert_eq!(budget.current_bytes(), 0);
+        assert_eq!(budget.current_bytes_acquire(), 0);
+
+        assert_eq!(budget.add(40), 40);
+        assert_eq!(budget.add(35), 75);
+        assert_eq!(budget.sub(25), 50);
+        // Saturating subtract never underflows below 0.
+        assert_eq!(budget.sub(999), 0);
+        assert_eq!(budget.current_bytes(), 0);
+
+        // touch() is monotonic; touch_hit() updates stamp to current clock without advancing clock.
+        let t1 = budget.touch();
+        let t2 = budget.touch();
+        assert!(t2 > t1);
+        let stamp = AtomicU64::new(t1);
+        budget.touch_hit(&stamp);
+        assert_eq!(stamp.load(Ordering::Relaxed), t2 + 1);
+
+        // Exercise >256 candidates partition path (`select_nth_unstable_by_key`) in evict_to_limit.
+        let target = InstrumentedTarget::new(200);
+        for k in 0..300u64 {
+            target.insert(k, 1);
+        }
+        assert!(target.budget.current_bytes() <= 200);
+        assert_eq!(target.budget.current_bytes(), target.actual_bytes());
+        // Most recent entries survived; oldest entries were evicted.
+        assert!(target.map.contains_key(&299));
+        assert!(!target.map.contains_key(&0));
+    }
+
+    #[test]
+    fn singleflight_lru_cache_put_overwrite_lru_and_clear() {
+        let cache: SingleflightLruCache<u32> = SingleflightLruCache::with_max_entry_bytes(100, 60);
+        assert!(cache.is_empty());
+        assert_eq!(cache.max_bytes(), 100);
+
+        // Ignored sizes: 0, > max_entry_bytes, > max_bytes.
+        cache.put(Arc::from("zero"), 1, 0);
+        cache.put(Arc::from("too-big-entry"), 2, 61);
+        cache.put(Arc::from("too-big-budget"), 3, 200);
+        assert!(cache.is_empty());
+        assert_eq!(cache.current_bytes(), 0);
+
+        // Insert two 40-byte entries, touch "a" so "b" is colder, then insert "c" (40 bytes)
+        // which exceeds 100 -> evicts cold "b" while keeping hot "a".
+        cache.put(Arc::from("a"), 10, 40);
+        cache.put(Arc::from("b"), 20, 40);
+        assert_eq!(cache.current_bytes(), 80);
+        assert_eq!(cache.get("a"), Some(10));
+        cache.put(Arc::from("c"), 30, 40);
+        assert!(cache.current_bytes() <= 100);
+        assert_eq!(cache.get("a"), Some(10));
+        assert_eq!(cache.get("c"), Some(30));
+        assert_eq!(cache.get("b"), None);
+
+        // Overwriting an existing key adjusts current_bytes accurately (shrink & grow).
+        let before = cache.current_bytes();
+        cache.put(Arc::from("a"), 11, 15);
+        assert_eq!(cache.current_bytes(), before - 40 + 15);
+        assert_eq!(cache.get("a"), Some(11));
+
+        cache.put(Arc::from("a"), 12, 50);
+        assert_eq!(cache.current_bytes(), before - 40 + 50);
+        assert_eq!(cache.get("a"), Some(12));
+
+        let dbg = format!("{cache:?}");
+        assert!(dbg.contains("SingleflightLruCache"));
+
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.current_bytes(), 0);
+    }
+
+    #[cfg(feature = "native-io")]
+    #[tokio::test]
+    async fn singleflight_lru_cache_fetch_and_fetch_opt_error_and_none_handling() {
+        let cache: SingleflightLruCache<String> = SingleflightLruCache::new(1024);
+        let calls = AtomicUsize::new(0);
+
+        // Err is not cached and cleans up inflight lock.
+        let err: Result<String, &str> = cache
+            .get_or_try_fetch(
+                "k1",
+                |_, v| v.len() as u64,
+                || async {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Err("boom")
+                },
+            )
+            .await;
+        assert_eq!(err, Err("boom"));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.inflight_len(), 0);
+
+        // Ok is cached; second call hits cache without invoking fetch.
+        let ok1: Result<String, &str> = cache
+            .get_or_try_fetch(
+                "k1",
+                |_, v| v.len() as u64,
+                || async {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok("hello".to_string())
+                },
+            )
+            .await;
+        assert_eq!(ok1.as_deref(), Ok("hello"));
+        let ok2: Result<String, &str> = cache
+            .get_or_try_fetch(
+                "k1",
+                |_, v| v.len() as u64,
+                || async {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok("should-not-run".to_string())
+                },
+            )
+            .await;
+        assert_eq!(ok2.as_deref(), Ok("hello"));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(cache.current_bytes(), 5);
+        assert_eq!(cache.inflight_len(), 0);
+
+        // get_or_try_fetch_opt: Ok(None) is NOT cached; Ok(Some) IS cached.
+        let opt_none: Result<Option<String>, &str> = cache
+            .get_or_try_fetch_opt("k2", |_, v| v.len() as u64, || async { Ok(None) })
+            .await;
+        assert_eq!(opt_none, Ok(None));
+        assert_eq!(cache.get("k2"), None);
+        assert_eq!(cache.inflight_len(), 0);
+
+        let opt_some: Result<Option<String>, &str> = cache
+            .get_or_try_fetch_opt("k2", |_, v| v.len() as u64, || async {
+                Ok(Some("world".to_string()))
+            })
+            .await;
+        assert_eq!(opt_some, Ok(Some("world".to_string())));
+        assert_eq!(cache.get("k2").as_deref(), Some("world"));
+        assert_eq!(cache.inflight_len(), 0);
+    }
 }
