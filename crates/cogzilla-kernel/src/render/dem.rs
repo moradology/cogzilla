@@ -586,6 +586,13 @@ pub(super) fn srgb_to_linear_lut() -> &'static [f32; 256] {
 /// When `a = P(t) + 0.5` is more than `1/256` away from an integer boundary (~99.2% of floats),
 /// truncation is guaranteed 0-LSB identical to the exact `powf(1/2.4)` encoder; otherwise falls
 /// back to the exact `powf` formula.
+#[cold]
+#[inline(never)]
+fn linear_to_srgb_ch_exact(c: f32) -> u8 {
+    let s = 1.055 * c.powf(1.0 / 2.4) - 0.055;
+    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
 #[inline(always)]
 #[allow(clippy::excessive_precision)]
 pub(super) fn linear_to_srgb_ch(c: f32) -> u8 {
@@ -604,8 +611,7 @@ pub(super) fn linear_to_srgb_ch(c: f32) -> u8 {
     if (a - a.round()).abs() > (1.0 / 256.0) {
         a.clamp(0.0, 255.0) as u8
     } else {
-        let s = 1.055 * c.powf(1.0 / 2.4) - 0.055;
-        (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+        linear_to_srgb_ch_exact(c)
     }
 }
 
@@ -721,6 +727,448 @@ pub struct ShadedReliefStyle<'a> {
     pub custom: Option<&'a CustomColormap>,
     /// Shaded-relief DEM algorithm configuration.
     pub alg: DemAlgorithm,
+}
+
+/// Precomputed 256-entry OKLab colormap table (`[l_ok, dl, dm, ds]`, 4 KiB) + hoisted hillshade
+/// constants so tile-wide `ShadedRelief` avoids 196k per-pixel `cbrt` + trig calls per 256×256 tile.
+#[allow(clippy::excessive_precision)]
+struct ShadedReliefFastPlan {
+    /// Per colormap index: `[l_ok, 0.3963377774*a + 0.2158037573*b, -0.1055613458*a - 0.0638541728*b, -0.0894841775*a - 1.2914855480*b]`.
+    oklab: [[f32; 4]; 256],
+    z_factor: f32,
+    sin_alt: f32,
+    cos_alt: f32,
+    sun_e: f32,
+    sun_n: f32,
+    multidirectional: bool,
+    inv_pos: f32,
+    inv_neg: f32,
+    blend_pos: f32,
+    blend_neg: f32,
+}
+
+impl ShadedReliefFastPlan {
+    #[allow(clippy::excessive_precision)]
+    fn build(
+        lut_rgb: &[[u8; 3]; 256],
+        azimuth_deg: f32,
+        altitude_deg: f32,
+        z_factor: f32,
+        blend: f32,
+        multidirectional: bool,
+    ) -> Self {
+        let s2l = srgb_to_linear_lut();
+        let mut oklab = [[0.0f32; 4]; 256];
+        for (i, &[r, g, b]) in lut_rgb.iter().enumerate() {
+            let lr = s2l[usize::from(r)];
+            let lg = s2l[usize::from(g)];
+            let lb = s2l[usize::from(b)];
+            let l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
+            let m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
+            let s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
+            let l_ = fast_cbrt_nonneg_f32(l);
+            let m_ = fast_cbrt_nonneg_f32(m);
+            let s_ = fast_cbrt_nonneg_f32(s);
+            let l_ok = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
+            let a_ok = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
+            let b_ok = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
+            oklab[i] = [
+                l_ok,
+                0.3963377774 * a_ok + 0.2158037573 * b_ok,
+                -0.1055613458 * a_ok - 0.0638541728 * b_ok,
+                -0.0894841775 * a_ok - 1.2914855480 * b_ok,
+            ];
+        }
+        let alt = altitude_deg.to_radians();
+        let (sin_alt, cos_alt) = (alt.sin(), alt.cos());
+        let az = azimuth_deg.to_radians();
+        Self {
+            oklab,
+            z_factor,
+            sin_alt,
+            cos_alt,
+            sun_e: az.sin() * cos_alt,
+            sun_n: az.cos() * cos_alt,
+            multidirectional,
+            inv_pos: 1.0 / (1.0 - sin_alt).max(1e-4),
+            inv_neg: 1.0 / (1.0 + sin_alt).max(1e-4),
+            blend_pos: blend * 0.65,
+            blend_neg: blend * 0.85,
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::excessive_precision)]
+    fn eval_pixel(&self, idx: usize, gx: f32, gy: f32) -> [u8; 4] {
+        let nx = -self.z_factor * gx;
+        let ny = self.z_factor * gy;
+        let r_sq = nx * nx + ny * ny;
+        let dot = if self.multidirectional {
+            let weighted_p = if r_sq > 1e-24 {
+                const S2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+                let inv_r_sq = 1.0 / r_sq;
+                let p0 = -S2 * (nx + ny);
+                let p1 = -nx;
+                let p2 = S2 * (ny - nx);
+                let p3 = ny;
+                let w0 = 1.0 - p0 * p0 * inv_r_sq;
+                let w1 = 1.0 - p1 * p1 * inv_r_sq;
+                let w2 = 1.0 - p2 * p2 * inv_r_sq;
+                let w3 = 1.0 - p3 * p3 * inv_r_sq;
+                0.5 * (w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3)
+            } else {
+                0.0
+            };
+            (weighted_p * self.cos_alt + self.sin_alt) / (r_sq + 1.0).sqrt()
+        } else {
+            (nx * self.sun_e + ny * self.sun_n + self.sin_alt) / (r_sq + 1.0).sqrt()
+        };
+
+        let delta = dot - self.sin_alt;
+        let rel = if delta >= 0.0 {
+            delta * self.inv_pos
+        } else {
+            delta * self.inv_neg
+        }
+        .clamp(-1.0, 1.0);
+
+        let [l_ok, dl, dm, ds] = self.oklab[idx];
+        let l_new = if rel >= 0.0 {
+            l_ok + (1.0 - l_ok) * rel * self.blend_pos
+        } else {
+            l_ok * (1.0 + rel * self.blend_neg)
+        }
+        .clamp(0.0, 1.0);
+
+        let l_p = l_new + dl;
+        let m_p = l_new + dm;
+        let s_p = l_new + ds;
+
+        let l3 = l_p * l_p * l_p;
+        let m3 = m_p * m_p * m_p;
+        let s3 = s_p * s_p * s_p;
+
+        let mut or = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
+        let mut og = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
+        let mut ob = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
+
+        let g_gray = (l_new * l_new * l_new).clamp(0.0, 1.0);
+        let mut t = 1.0f32;
+        let c_min = or.min(og).min(ob);
+        if c_min < 0.0 {
+            t = t.min(g_gray / (g_gray - c_min).max(1e-6));
+        }
+        let c_max = or.max(og).max(ob);
+        if c_max > 1.0 {
+            t = t.min((1.0 - g_gray) / (c_max - g_gray).max(1e-6));
+        }
+        if t < 1.0 {
+            let t = t.max(0.0);
+            or = g_gray + t * (or - g_gray);
+            og = g_gray + t * (og - g_gray);
+            ob = g_gray + t * (ob - g_gray);
+        }
+
+        [
+            linear_to_srgb_ch(or),
+            linear_to_srgb_ch(og),
+            linear_to_srgb_ch(ob),
+            255,
+        ]
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[allow(clippy::excessive_precision)]
+    #[target_feature(enable = "simd128")]
+    unsafe fn linear_to_srgb_4x_wasm(v: core::arch::wasm32::v128) -> [u8; 4] {
+        use core::arch::wasm32::*;
+        let zero = f32x4_splat(0.0);
+        let one = f32x4_splat(1.0);
+        let c = f32x4_pmin(f32x4_pmax(v, zero), one);
+        let t = f32x4_sqrt(f32x4_sqrt(c));
+        let p = f32x4_add(
+            f32x4_mul(
+                f32x4_add(
+                    f32x4_mul(
+                        f32x4_add(
+                            f32x4_mul(
+                                f32x4_add(
+                                    f32x4_mul(
+                                        f32x4_add(
+                                            f32x4_mul(f32x4_splat(-16.134_857_177_7), t),
+                                            f32x4_splat(69.987_907_409_7),
+                                        ),
+                                        t,
+                                    ),
+                                    f32x4_splat(-142.735_229_492_2),
+                                ),
+                                t,
+                            ),
+                            f32x4_splat(317.617_462_158_2),
+                        ),
+                        t,
+                    ),
+                    f32x4_splat(41.968_143_463_1),
+                ),
+                t,
+            ),
+            f32x4_splat(-15.704_491_615_3),
+        );
+        let half = f32x4_splat(0.5);
+        let a = f32x4_add(p, half);
+        let lin = f32x4_add(f32x4_mul(c, f32x4_splat(12.92 * 255.0)), half);
+        let is_toe = f32x4_le(c, f32x4_splat(0.0031308));
+        let out_f = f32x4_pmin(
+            f32x4_pmax(v128_bitselect(lin, a, is_toe), zero),
+            f32x4_splat(255.0),
+        );
+        let u = u32x4_trunc_sat_f32x4(out_f);
+        let mut res = [
+            u32x4_extract_lane::<0>(u) as u8,
+            u32x4_extract_lane::<1>(u) as u8,
+            u32x4_extract_lane::<2>(u) as u8,
+            u32x4_extract_lane::<3>(u) as u8,
+        ];
+        let diff = f32x4_abs(f32x4_sub(a, f32x4_nearest(a)));
+        let need_exact = v128_andnot(f32x4_le(diff, f32x4_splat(1.0 / 256.0)), is_toe);
+        if v128_any_true(need_exact) {
+            let mask = i32x4_bitmask(need_exact);
+            if (mask & 1) != 0 {
+                res[0] = linear_to_srgb_ch_exact(f32x4_extract_lane::<0>(c));
+            }
+            if (mask & 2) != 0 {
+                res[1] = linear_to_srgb_ch_exact(f32x4_extract_lane::<1>(c));
+            }
+            if (mask & 4) != 0 {
+                res[2] = linear_to_srgb_ch_exact(f32x4_extract_lane::<2>(c));
+            }
+            if (mask & 8) != 0 {
+                res[3] = linear_to_srgb_ch_exact(f32x4_extract_lane::<3>(c));
+            }
+        }
+        res
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[allow(clippy::excessive_precision, clippy::too_many_arguments)]
+    #[target_feature(enable = "simd128")]
+    unsafe fn eval_row_wasm(
+        &self,
+        row_n: &[f32],
+        row_c: &[f32],
+        row_s: &[f32],
+        halo: usize,
+        px_start: usize,
+        px_end: usize,
+        min_val: f32,
+        inv_range: f32,
+        dst_row: &mut [u8],
+    ) -> bool {
+        use core::arch::wasm32::*;
+        let v_min = f32x4_splat(min_val);
+        let v_inv = f32x4_splat(inv_range);
+        let v_zero = f32x4_splat(0.0);
+        let v_one = f32x4_splat(1.0);
+        let v_neg_one = f32x4_splat(-1.0);
+        let v_255 = f32x4_splat(255.0);
+        let v_half = f32x4_splat(0.5);
+        let v_zf = f32x4_splat(self.z_factor);
+        let v_neg_zf = f32x4_splat(-self.z_factor);
+        let v_sin_alt = f32x4_splat(self.sin_alt);
+        let v_cos_alt = f32x4_splat(self.cos_alt);
+        let v_sun_e = f32x4_splat(self.sun_e);
+        let v_sun_n = f32x4_splat(self.sun_n);
+        let v_inv_pos = f32x4_splat(self.inv_pos);
+        let v_inv_neg = f32x4_splat(self.inv_neg);
+        let v_blend_pos = f32x4_splat(self.blend_pos);
+        let v_blend_neg = f32x4_splat(self.blend_neg);
+        let v_eps = f32x4_splat(1e-6);
+
+        let v_inf = f32x4_splat(f32::INFINITY);
+        let mut any_transparent = false;
+
+        let mut px = px_start;
+        while px + 4 <= px_end {
+            let c = px + halo;
+            // SAFETY: Caller ensures `row_n`, `row_c`, `row_s` have length `>= px_end + 2 * halo`
+            // with `halo >= 1`, so `c - 1..c + 5` is strictly in bounds.
+            let vn = unsafe { v128_load(row_n.as_ptr().add(c).cast()) };
+            let vw = unsafe { v128_load(row_c.as_ptr().add(c - 1).cast()) };
+            let vc = unsafe { v128_load(row_c.as_ptr().add(c).cast()) };
+            let ve = unsafe { v128_load(row_c.as_ptr().add(c + 1).cast()) };
+            let vs = unsafe { v128_load(row_s.as_ptr().add(c).cast()) };
+
+            let fin_n = f32x4_lt(f32x4_abs(vn), v_inf);
+            let fin_w = f32x4_lt(f32x4_abs(vw), v_inf);
+            let fin_c = f32x4_lt(f32x4_abs(vc), v_inf);
+            let fin_e = f32x4_lt(f32x4_abs(ve), v_inf);
+            let fin_s = f32x4_lt(f32x4_abs(vs), v_inf);
+            let all_fin = v128_and(v128_and(v128_and(fin_n, fin_w), v128_and(fin_c, fin_e)), fin_s);
+            if !i32x4_all_true(all_fin) {
+                for k in 0..4 {
+                    let ck = c + k;
+                    let z_c = row_c[ck];
+                    let dst = &mut dst_row[(px + k) * 4..(px + k) * 4 + 4];
+                    if z_c.is_finite() {
+                        let idx = rescale_u8(z_c, inv_range, min_val) as usize;
+                        let gx = dem_gradient(row_c[ck - 1], z_c, row_c[ck + 1]);
+                        let gy = dem_gradient(row_n[ck], z_c, row_s[ck]);
+                        dst.copy_from_slice(&self.eval_pixel(idx, gx, gy));
+                    } else {
+                        any_transparent = true;
+                        dst.copy_from_slice(&[0, 0, 0, 0]);
+                    }
+                }
+                px += 4;
+                continue;
+            }
+
+            let idxs = u32x4_trunc_sat_f32x4(f32x4_pmin(
+                f32x4_pmax(f32x4_mul(f32x4_sub(vc, v_min), v_inv), v_zero),
+                v_255,
+            ));
+            let i0 = u32x4_extract_lane::<0>(idxs) as usize;
+            let i1 = u32x4_extract_lane::<1>(idxs) as usize;
+            let i2 = u32x4_extract_lane::<2>(idxs) as usize;
+            let i3 = u32x4_extract_lane::<3>(idxs) as usize;
+
+            let e0 = self.oklab[i0];
+            let e1 = self.oklab[i1];
+            let e2 = self.oklab[i2];
+            let e3 = self.oklab[i3];
+            let v_lok = f32x4(e0[0], e1[0], e2[0], e3[0]);
+            let v_dl = f32x4(e0[1], e1[1], e2[1], e3[1]);
+            let v_dm = f32x4(e0[2], e1[2], e2[2], e3[2]);
+            let v_ds = f32x4(e0[3], e1[3], e2[3], e3[3]);
+
+            let gx = f32x4_mul(v_half, f32x4_sub(ve, vw));
+            let gy = f32x4_mul(v_half, f32x4_sub(vs, vn));
+            let nx = f32x4_mul(v_neg_zf, gx);
+            let ny = f32x4_mul(v_zf, gy);
+            let r_sq = f32x4_add(f32x4_mul(nx, nx), f32x4_mul(ny, ny));
+            let norm = f32x4_sqrt(f32x4_add(r_sq, v_one));
+
+            let dot = if self.multidirectional {
+                let s2 = f32x4_splat(std::f32::consts::FRAC_1_SQRT_2);
+                let safe_r_sq = f32x4_pmax(r_sq, f32x4_splat(1e-24));
+                let inv_r_sq = f32x4_div(v_one, safe_r_sq);
+                let p0 = f32x4_mul(f32x4_neg(s2), f32x4_add(nx, ny));
+                let p1 = f32x4_neg(nx);
+                let p2 = f32x4_mul(s2, f32x4_sub(ny, nx));
+                let p3 = ny;
+                let w0 = f32x4_sub(v_one, f32x4_mul(f32x4_mul(p0, p0), inv_r_sq));
+                let w1 = f32x4_sub(v_one, f32x4_mul(f32x4_mul(p1, p1), inv_r_sq));
+                let w2 = f32x4_sub(v_one, f32x4_mul(f32x4_mul(p2, p2), inv_r_sq));
+                let w3 = f32x4_sub(v_one, f32x4_mul(f32x4_mul(p3, p3), inv_r_sq));
+                let wp_raw = f32x4_mul(
+                    v_half,
+                    f32x4_add(
+                        f32x4_add(f32x4_mul(w0, p0), f32x4_mul(w1, p1)),
+                        f32x4_add(f32x4_mul(w2, p2), f32x4_mul(w3, p3)),
+                    ),
+                );
+                let wp = v128_bitselect(wp_raw, v_zero, f32x4_gt(r_sq, f32x4_splat(1e-24)));
+                f32x4_div(f32x4_add(f32x4_mul(wp, v_cos_alt), v_sin_alt), norm)
+            } else {
+                let num = f32x4_add(
+                    f32x4_add(f32x4_mul(nx, v_sun_e), f32x4_mul(ny, v_sun_n)),
+                    v_sin_alt,
+                );
+                f32x4_div(num, norm)
+            };
+
+            let delta = f32x4_sub(dot, v_sin_alt);
+            let delta_ge0 = f32x4_ge(delta, v_zero);
+            let rel_raw = f32x4_mul(delta, v128_bitselect(v_inv_pos, v_inv_neg, delta_ge0));
+            let rel = f32x4_pmin(f32x4_pmax(rel_raw, v_neg_one), v_one);
+
+            let l_pos = f32x4_add(
+                v_lok,
+                f32x4_mul(f32x4_mul(f32x4_sub(v_one, v_lok), rel), v_blend_pos),
+            );
+            let l_neg = f32x4_mul(v_lok, f32x4_add(v_one, f32x4_mul(rel, v_blend_neg)));
+            let l_new = f32x4_pmin(
+                f32x4_pmax(v128_bitselect(l_pos, l_neg, f32x4_ge(rel, v_zero)), v_zero),
+                v_one,
+            );
+
+            let l_p = f32x4_add(l_new, v_dl);
+            let m_p = f32x4_add(l_new, v_dm);
+            let s_p = f32x4_add(l_new, v_ds);
+
+            let l3 = f32x4_mul(f32x4_mul(l_p, l_p), l_p);
+            let m3 = f32x4_mul(f32x4_mul(m_p, m_p), m_p);
+            let s3 = f32x4_mul(f32x4_mul(s_p, s_p), s_p);
+
+            let mut or = f32x4_add(
+                f32x4_add(
+                    f32x4_mul(f32x4_splat(4.0767416621), l3),
+                    f32x4_mul(f32x4_splat(-3.3077115913), m3),
+                ),
+                f32x4_mul(f32x4_splat(0.2309699292), s3),
+            );
+            let mut og = f32x4_add(
+                f32x4_add(
+                    f32x4_mul(f32x4_splat(-1.2684380046), l3),
+                    f32x4_mul(f32x4_splat(2.6097574011), m3),
+                ),
+                f32x4_mul(f32x4_splat(-0.3413193965), s3),
+            );
+            let mut ob = f32x4_add(
+                f32x4_add(
+                    f32x4_mul(f32x4_splat(-0.0041960863), l3),
+                    f32x4_mul(f32x4_splat(-0.7034186147), m3),
+                ),
+                f32x4_mul(f32x4_splat(1.7076147010), s3),
+            );
+
+            let g_gray = f32x4_pmin(
+                f32x4_pmax(f32x4_mul(f32x4_mul(l_new, l_new), l_new), v_zero),
+                v_one,
+            );
+            let c_min = f32x4_pmin(f32x4_pmin(or, og), ob);
+            let c_max = f32x4_pmax(f32x4_pmax(or, og), ob);
+            let t_lo = f32x4_div(g_gray, f32x4_pmax(f32x4_sub(g_gray, c_min), v_eps));
+            let t_hi = f32x4_div(
+                f32x4_sub(v_one, g_gray),
+                f32x4_pmax(f32x4_sub(c_max, g_gray), v_eps),
+            );
+            let mut t = v128_bitselect(f32x4_pmin(v_one, t_lo), v_one, f32x4_lt(c_min, v_zero));
+            t = v128_bitselect(f32x4_pmin(t, t_hi), t, f32x4_gt(c_max, v_one));
+            if v128_any_true(f32x4_lt(t, v_one)) {
+                let t = f32x4_pmax(t, v_zero);
+                or = f32x4_add(g_gray, f32x4_mul(t, f32x4_sub(or, g_gray)));
+                og = f32x4_add(g_gray, f32x4_mul(t, f32x4_sub(og, g_gray)));
+                ob = f32x4_add(g_gray, f32x4_mul(t, f32x4_sub(ob, g_gray)));
+            }
+
+            let rs = unsafe { Self::linear_to_srgb_4x_wasm(or) };
+            let gs = unsafe { Self::linear_to_srgb_4x_wasm(og) };
+            let bs = unsafe { Self::linear_to_srgb_4x_wasm(ob) };
+            let out = &mut dst_row[px * 4..px * 4 + 16];
+            out[0] = rs[0]; out[1] = gs[0]; out[2] = bs[0]; out[3] = 255;
+            out[4] = rs[1]; out[5] = gs[1]; out[6] = bs[1]; out[7] = 255;
+            out[8] = rs[2]; out[9] = gs[2]; out[10] = bs[2]; out[11] = 255;
+            out[12] = rs[3]; out[13] = gs[3]; out[14] = bs[3]; out[15] = 255;
+            px += 4;
+        }
+        while px < px_end {
+            let c = px + halo;
+            let z_c = row_c[c];
+            let dst = &mut dst_row[px * 4..px * 4 + 4];
+            if z_c.is_finite() {
+                let idx = rescale_u8(z_c, inv_range, min_val) as usize;
+                let gx = dem_gradient(row_c[c - 1], z_c, row_c[c + 1]);
+                let gy = dem_gradient(row_n[c], z_c, row_s[c]);
+                dst.copy_from_slice(&self.eval_pixel(idx, gx, gy));
+            } else {
+                any_transparent = true;
+                dst.copy_from_slice(&[0, 0, 0, 0]);
+            }
+            px += 1;
+        }
+        any_transparent
+    }
 }
 
 /// Evaluate a single Shaded Relief pixel (hypsometric tint modulated in OKLab by
@@ -1785,6 +2233,95 @@ pub fn render_dem_algorithm<const N: usize>(
                             }
                             rgba[i * 4..i * 4 + 4].copy_from_slice(px_rgba);
                         }
+                    } else if sr_style.custom.is_none()
+                        && let DemAlgorithm::ShadedRelief {
+                            azimuth_deg,
+                            altitude_deg,
+                            z_factor,
+                            blend_intensity,
+                            multidirectional,
+                            ..
+                        } = sr_style.alg
+                    {
+                        let blend = blend_intensity.clamp(0.0, 1.0);
+                        if blend <= 0.0 {
+                            let lut_rgb = sr_style.lut_rgb;
+                            let min_val = sr_style.min_val;
+                            let inv_range = sr_style.inv_range;
+                            for py in 0..N {
+                                let r1 = (py + halo) * pad;
+                                let row_off = py * N * 4;
+                                for px in 0..N {
+                                    let z_c = elev[r1 + px + halo];
+                                    let dst = &mut rgba[row_off + px * 4..row_off + px * 4 + 4];
+                                    if halo_clean || z_c.is_finite() {
+                                        let [r, g, b] = lut_rgb[rescale_u8(z_c, inv_range, min_val) as usize];
+                                        dst.copy_from_slice(&[r, g, b, 255]);
+                                    } else {
+                                        all_opaque = false;
+                                        dst.copy_from_slice(&[0, 0, 0, 0]);
+                                    }
+                                }
+                            }
+                        } else {
+                            let fast = ShadedReliefFastPlan::build(
+                                sr_style.lut_rgb,
+                                azimuth_deg,
+                                altitude_deg,
+                                z_factor,
+                                blend,
+                                multidirectional,
+                            );
+                            let min_val = sr_style.min_val;
+                            let inv_range = sr_style.inv_range;
+                            for py in 0..N {
+                                let r0 = (py + halo - 1) * pad;
+                                let r1 = (py + halo) * pad;
+                                let r2 = (py + halo + 1) * pad;
+                                let row_off = py * N * 4;
+                                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                                {
+                                    // SAFETY: `simd128` enabled; `elev` rows have length `pad = N + 2*halo`,
+                                    // `halo >= 1`, and `rgba[row_off..row_off + N * 4]` has length `N * 4`.
+                                    let row_has_transparent = unsafe {
+                                        fast.eval_row_wasm(
+                                            &elev[r0..r0 + pad],
+                                            &elev[r1..r1 + pad],
+                                            &elev[r2..r2 + pad],
+                                            halo,
+                                            0,
+                                            N,
+                                            min_val,
+                                            inv_range,
+                                            &mut rgba[row_off..row_off + N * 4],
+                                        )
+                                    };
+                                    if row_has_transparent {
+                                        all_opaque = false;
+                                    }
+                                }
+                                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                                for px in 0..N {
+                                    let c = px + halo;
+                                    let z_c = elev[r1 + c];
+                                    let dst = &mut rgba[row_off + px * 4..row_off + px * 4 + 4];
+                                    if halo_clean {
+                                        let idx = rescale_u8(z_c, inv_range, min_val) as usize;
+                                        let gx = 0.5 * (elev[r1 + c + 1] - elev[r1 + c - 1]);
+                                        let gy = 0.5 * (elev[r2 + c] - elev[r0 + c]);
+                                        dst.copy_from_slice(&fast.eval_pixel(idx, gx, gy));
+                                    } else if z_c.is_finite() {
+                                        let idx = rescale_u8(z_c, inv_range, min_val) as usize;
+                                        let gx = dem_gradient(elev[r1 + c - 1], z_c, elev[r1 + c + 1]);
+                                        let gy = dem_gradient(elev[r0 + c], z_c, elev[r2 + c]);
+                                        dst.copy_from_slice(&fast.eval_pixel(idx, gx, gy));
+                                    } else {
+                                        all_opaque = false;
+                                        dst.copy_from_slice(&[0, 0, 0, 0]);
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         for py in 0..N {
                             let r0 = (py + halo - 1) * pad;
@@ -1968,5 +2505,74 @@ mod oklab_lut_tests {
             max_rel = max_rel.max(rel);
         }
         assert!(max_rel < 1e-6, "fast_cbrt max rel err {max_rel:e} >= 1e-6");
+    }
+
+    #[test]
+    fn shaded_relief_fast_plan_matches_scalar_reference() {
+        let mut lut = [[0u8; 3]; 256];
+        for (i, rgb) in lut.iter_mut().enumerate() {
+            // Mix saturated primaries, midtones, and dark/bright extremes.
+            *rgb = [
+                i as u8,
+                ((i * 3 + 70) & 0xff) as u8,
+                (255 - i) as u8,
+            ];
+        }
+        let slopes: &[(f32, f32)] = &[
+            (0.0, 0.0),
+            (0.25, -0.15),
+            (-1.5, 2.0),
+            (10.0, -10.0),
+            (-0.01, 0.02),
+        ];
+        for &multidirectional in &[false, true] {
+            for &blend in &[0.0f32, 0.5, 0.85, 1.0] {
+                let az = 315.0f32;
+                let alt = 45.0f32;
+                let zf = 1.5f32;
+                let fast = ShadedReliefFastPlan::build(&lut, az, alt, zf, blend, multidirectional);
+                let alg = DemAlgorithm::ShadedRelief {
+                    azimuth_deg: az,
+                    altitude_deg: alt,
+                    z_factor: zf,
+                    blend_intensity: blend,
+                    multidirectional,
+                    cast_shadows: false,
+                    ambient_svf: 0.0,
+                    shadow_radius: 0,
+                    penumbra_deg: 0.0,
+                };
+                let style = ShadedReliefStyle {
+                    min_val: 0.0,
+                    inv_range: 1.0,
+                    lut_rgb: &lut,
+                    custom: None,
+                    alg,
+                };
+                let mut max_err = 0u8;
+                for idx in (0..256usize).step_by(5) {
+                    let z_c = idx as f32;
+                    for &(gx, gy) in slopes {
+                        // With cell_dx = cell_dy = 1.0, dem_gradient returns ((e - w)/2, (s - n)/2).
+                        let cross = [z_c - gy, z_c - gx, z_c, z_c + gx, z_c + gy];
+                        let ref_px = eval_shaded_relief_pixel(cross, style);
+                        let fast_px = if blend <= 0.0 {
+                            let [r, g, b] = lut[idx];
+                            [r, g, b, 255]
+                        } else {
+                            fast.eval_pixel(idx, gx, gy)
+                        };
+                        assert_eq!(fast_px[3], ref_px[3]);
+                        for c in 0..3 {
+                            max_err = max_err.max(fast_px[c].abs_diff(ref_px[c]));
+                        }
+                    }
+                }
+                assert!(
+                    max_err <= 1,
+                    "multidirectional={multidirectional} blend={blend}: max channel diff {max_err} > 1 LSB"
+                );
+            }
+        }
     }
 }
