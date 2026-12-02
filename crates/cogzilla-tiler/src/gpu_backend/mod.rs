@@ -150,6 +150,14 @@ impl GpuBackend {
     pub fn in_flight(&self) -> usize {
         self.in_flight.load(Ordering::Relaxed)
     }
+
+    /// Returns `true` while the underlying `wgpu` device has not suffered an uncaptured error
+    /// or device-lost event. When `false`, all GPU render paths immediately return `None` to
+    /// fall back to CPU.
+    #[inline]
+    pub fn is_healthy(&self) -> bool {
+        self.ctx.is_healthy()
+    }
 }
 
 struct InFlightGuard<'a>(&'a AtomicUsize);
@@ -606,6 +614,9 @@ impl GpuBackend {
         warm: Option<Arc<GpuSlab>>,
         src: &BandSource<'_>,
     ) -> Option<(Arc<GpuSlab>, u32, u32)> {
+        if !self.ctx.is_healthy() {
+            return None;
+        }
         if let Some((slice, base_col, base_row, stride)) = src.single_block_flat() {
             let blk = src.blocks().first().and_then(|b| *b)?;
             let max_w = (src.ifd_w().max(0) as u32).saturating_sub(base_col);
@@ -674,6 +685,9 @@ impl GpuBackend {
         src: &BandSource<'_>,
         gate: PolicyGate,
     ) -> Option<(Arc<GpuSlab>, u32, u32)> {
+        if !self.ctx.is_healthy() {
+            return None;
+        }
         let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k));
         let upload_bytes = Self::estimate_upload_bytes(&warm_slab, src) + gate.coord_upload_bytes;
         let decision = self.policy.decide(&DispatchRequest {
@@ -696,6 +710,9 @@ impl GpuBackend {
         srcs: &[BandSource<'_>],
         gate: PolicyGate,
     ) -> Option<(Arc<cogzilla_gpu::GpuMultiBandSlab>, u32, u32)> {
+        if !self.ctx.is_healthy() {
+            return None;
+        }
         let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
         let band_upload_bytes: usize = if warm_slab.is_some() {
             0
@@ -719,6 +736,9 @@ impl GpuBackend {
     }
 
     async fn submit_coalesced_async(&self, job: CoalescedJob) -> Option<Vec<u8>> {
+        if !self.ctx.is_healthy() {
+            return None;
+        }
         struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
         impl Drop for CancelOnDrop {
             fn drop(&mut self) {
@@ -1035,6 +1055,9 @@ impl GpuBackend {
         warm_slab: Option<Arc<cogzilla_gpu::GpuMultiBandSlab>>,
         srcs: &[BandSource<'_>],
     ) -> Option<(Arc<cogzilla_gpu::GpuMultiBandSlab>, u32, u32)> {
+        if !self.ctx.is_healthy() {
+            return None;
+        }
         if let Some(slab) = warm_slab {
             let (bc, br, _, _) = stitch_band_source_geom(&srcs[0])?;
             return Some((slab, bc, br));

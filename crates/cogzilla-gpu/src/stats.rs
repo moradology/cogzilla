@@ -12,8 +12,9 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::context::{GpuContext, GpuError};
+use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::resample::GpuSlab;
+use crate::wgpu_util::create_buffer_checked;
 
 pub(crate) const MAX_WG: u32 = 1024;
 pub(crate) const CDF_BINS: usize = 1024;
@@ -64,6 +65,7 @@ pub use cogzilla_raster::GpuBandStats;
 pub struct GpuStatsReducer {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
+    health: Arc<GpuHealth>,
     bgl: wgpu::BindGroupLayout,
     pipe_pass1: wgpu::ComputePipeline,
     pipe_finalize1: wgpu::ComputePipeline,
@@ -90,6 +92,7 @@ impl GpuStatsReducer {
     pub fn new(ctx: &GpuContext) -> Self {
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
+        let health = ctx.health_handle();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-stats-wgsl"),
@@ -181,6 +184,7 @@ impl GpuStatsReducer {
         Self {
             device,
             queue,
+            health,
             bgl,
             pipe_pass1,
             pipe_finalize1,
@@ -215,6 +219,7 @@ impl GpuStatsReducer {
         hist_range: Option<(f64, f64)>,
         percentiles: &[f64],
     ) -> Result<GpuBandStats, GpuError> {
+        self.health.check()?;
         if pixels.is_empty() {
             return Ok(empty_stats(0, percentiles));
         }
@@ -227,8 +232,17 @@ impl GpuStatsReducer {
         }
         if pixels.len() > self.src_cap_elems {
             let max_elems = (max_binding / 4) as usize;
-            self.src_cap_elems = pixels.len().next_power_of_two().min(max_elems);
-            self.src_buf = Self::alloc_src(&self.device, self.src_cap_elems);
+            let next_cap = pixels.len().next_power_of_two().min(max_elems);
+            self.src_buf = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-stats-src"),
+                    size: (next_cap.max(1) * std::mem::size_of::<f32>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )?;
+            self.src_cap_elems = next_cap;
         }
         self.queue
             .write_buffer(&self.src_buf, 0, bytemuck::cast_slice(pixels));
@@ -245,6 +259,7 @@ impl GpuStatsReducer {
         hist_range: Option<(f64, f64)>,
         percentiles: &[f64],
     ) -> Result<GpuBandStats, GpuError> {
+        self.health.check()?;
         let len = (slab.stride as usize).saturating_mul(slab.height as usize);
         if len == 0 {
             return Ok(empty_stats(0, percentiles));
@@ -270,6 +285,7 @@ impl GpuStatsReducer {
         hist_range: Option<(f64, f64)>,
         percentiles: &[f64],
     ) -> Result<GpuBandStats, GpuError> {
+        self.health.check()?;
         let len_u32 = u32::try_from(len)
             .map_err(|_| GpuError::InvalidDimensions("stats len exceeds u32::MAX".into()))?;
         let num_wg = len_u32.div_ceil(256 * 16).clamp(1, MAX_WG);

@@ -3,8 +3,9 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 
 use crate::colormap::{GpuColormapMode, GpuPixelOutput};
-use crate::context::{GpuContext, GpuError};
+use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::resample::GpuSlab;
+use crate::wgpu_util::create_buffer_checked;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -37,6 +38,7 @@ pub struct TileCoordSlice<'a> {
 pub struct GpuTileBatcher {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
+    health: Arc<GpuHealth>,
     bind_group_layout: wgpu::BindGroupLayout,
     rgba8_pipeline: wgpu::ComputePipeline,
     indexed_pipeline: wgpu::ComputePipeline,
@@ -67,6 +69,7 @@ impl GpuTileBatcher {
     pub fn new(ctx: &GpuContext) -> Self {
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
+        let health = ctx.health_handle();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-batch-tile-wgsl"),
@@ -131,6 +134,7 @@ impl GpuTileBatcher {
         Self {
             device,
             queue,
+            health,
             bind_group_layout,
             rgba8_pipeline,
             indexed_pipeline,
@@ -174,21 +178,63 @@ impl GpuTileBatcher {
         (out_buf, staging_buf)
     }
 
-    fn ensure_capacities(&mut self, u_elems: usize, v_elems: usize, out_words: usize) {
+    fn ensure_capacities(
+        &mut self,
+        u_elems: usize,
+        v_elems: usize,
+        out_words: usize,
+    ) -> Result<(), GpuError> {
         if u_elems > self.u_cap {
-            self.u_cap = u_elems.next_power_of_two();
-            self.u_buf = Self::alloc_coord_buf(&self.device, "cogzilla-batch-u", self.u_cap);
+            let next_cap = u_elems.next_power_of_two();
+            self.u_buf = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-batch-u"),
+                    size: (next_cap.max(1) * std::mem::size_of::<f32>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )?;
+            self.u_cap = next_cap;
         }
         if v_elems > self.v_cap {
-            self.v_cap = v_elems.next_power_of_two();
-            self.v_buf = Self::alloc_coord_buf(&self.device, "cogzilla-batch-v", self.v_cap);
+            let next_cap = v_elems.next_power_of_two();
+            self.v_buf = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-batch-v"),
+                    size: (next_cap.max(1) * std::mem::size_of::<f32>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )?;
+            self.v_cap = next_cap;
         }
         if out_words > self.out_words_cap {
-            self.out_words_cap = out_words;
-            let (out_buf, staging_buf) = Self::alloc_out_pair(&self.device, self.out_words_cap);
+            let byte_size = (out_words.max(1) * std::mem::size_of::<u32>()) as u64;
+            let out_buf = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-batch-out"),
+                    size: byte_size,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                },
+            )?;
+            let staging_buf = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-batch-staging"),
+                    size: byte_size,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )?;
             self.out_buf = out_buf;
             self.staging_buf = staging_buf;
+            self.out_words_cap = out_words;
         }
+        Ok(())
     }
 
     /// Render a micro-batch of `tiles.len()` uniform-sized tiles from a GPU-resident `GpuSlab`
@@ -208,6 +254,7 @@ impl GpuTileBatcher {
         lut_rgba_u32: &[u32; 256],
         output: GpuPixelOutput,
     ) -> Result<Vec<u8>, GpuError> {
+        self.health.check()?;
         let batch_size = tiles.len();
         if batch_size == 0 {
             return Ok(Vec::new());
@@ -238,7 +285,7 @@ impl GpuTileBatcher {
 
         let u_total = tile_w * batch_size;
         let v_total = tile_h * batch_size;
-        self.ensure_capacities(u_total, v_total, total_words);
+        self.ensure_capacities(u_total, v_total, total_words)?;
 
         self.u_scratch.clear();
         self.v_scratch.clear();

@@ -8,8 +8,9 @@ use std::sync::{Arc, mpsc};
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::context::{GpuContext, GpuError};
+use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::expr::GpuInstr;
+use crate::wgpu_util::{create_buffer_checked, safe_unmap};
 use crate::stats::{CDF_BINS, MAX_WG};
 
 #[repr(C)]
@@ -155,6 +156,7 @@ impl WeightedBandSlot {
 pub struct GpuWeightedStatsReducer {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
+    health: Arc<GpuHealth>,
     bgl: wgpu::BindGroupLayout,
     pipe_pass1: wgpu::ComputePipeline,
     pipe_finalize1: wgpu::ComputePipeline,
@@ -190,6 +192,7 @@ impl GpuWeightedStatsReducer {
     pub fn new(ctx: &GpuContext) -> Self {
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
+        let health = ctx.health_handle();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-weighted-stats-wgsl"),
@@ -306,6 +309,7 @@ impl GpuWeightedStatsReducer {
         Self {
             device,
             queue,
+            health,
             bgl,
             pipe_pass1,
             pipe_finalize1,
@@ -335,17 +339,21 @@ impl GpuWeightedStatsReducer {
         need: usize,
         max_elems: usize,
         label: &'static str,
-    ) {
+    ) -> Result<(), GpuError> {
         if need > *cap {
             let new_cap = need.next_power_of_two().max(1024).min(max_elems.max(need));
-            *buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: (new_cap * 4) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            *buf = create_buffer_checked(
+                device,
+                &wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: (new_cap * 4) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )?;
             *cap = new_cap;
         }
+        Ok(())
     }
 
     fn wait_map_async(
@@ -385,6 +393,7 @@ impl GpuWeightedStatsReducer {
         hist_range: Option<(f64, f64)>,
         percentiles: &[f64],
     ) -> Result<Vec<GpuWeightedBandStats>, GpuError> {
+        self.health.check()?;
         let len = covs.len();
         const MAX_HIST_PIXELS: usize = (u32::MAX / 64) as usize;
         if len == 0
@@ -426,7 +435,7 @@ impl GpuWeightedStatsReducer {
             n_bins,
             hist_range,
             max_elems,
-        });
+        })?;
         for (bi, &band) in bands.iter().enumerate() {
             self.queue
                 .write_buffer(&self.slots[bi].src_buf, 0, bytemuck::cast_slice(band));
@@ -445,7 +454,7 @@ impl GpuWeightedStatsReducer {
     fn prepare_weighted_common(
         &mut self,
         p: PrepareWeightedCommonParams<'_>,
-    ) -> (u32, Vec<wgpu::BindGroup>) {
+    ) -> Result<(u32, Vec<wgpu::BindGroup>), GpuError> {
         let PrepareWeightedCommonParams {
             n_slots,
             len,
@@ -467,12 +476,15 @@ impl GpuWeightedStatsReducer {
             ));
         }
         if n_slots > self.staging_cap_bands {
-            self.staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("wstats-staging"),
-                size: READBACK_BYTES * (n_slots as u64),
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            self.staging_buf = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("wstats-staging"),
+                    size: READBACK_BYTES * (n_slots as u64),
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )?;
             self.staging_cap_bands = n_slots;
         }
         for slot in self.slots.iter_mut().take(n_slots) {
@@ -483,7 +495,7 @@ impl GpuWeightedStatsReducer {
                 len,
                 max_elems,
                 "wstats-src",
-            );
+            )?;
         }
         Self::ensure_buf(
             &self.device,
@@ -492,7 +504,7 @@ impl GpuWeightedStatsReducer {
             len,
             max_elems,
             "wstats-cov",
-        );
+        )?;
         Self::ensure_buf(
             &self.device,
             &mut self.row_area_buf,
@@ -500,7 +512,7 @@ impl GpuWeightedStatsReducer {
             row_areas.len(),
             max_elems,
             "wstats-row-areas",
-        );
+        )?;
 
         self.queue
             .write_buffer(&self.cov_buf, 0, bytemuck::cast_slice(covs));
@@ -573,7 +585,7 @@ impl GpuWeightedStatsReducer {
                 })
             })
             .collect();
-        (num_wg, stats_bgs)
+        Ok((num_wg, stats_bgs))
     }
 
     fn execute_weighted_slots(
@@ -649,7 +661,10 @@ impl GpuWeightedStatsReducer {
         let sub_idx = self.queue.submit(Some(enc.finish()));
         let total_readback = per_band_bytes * (n_slots as u64);
         let slice = self.staging_buf.slice(0..total_readback);
-        Self::wait_map_async(&self.device, &slice, sub_idx)?;
+        if let Err(e) = Self::wait_map_async(&self.device, &slice, sub_idx) {
+            safe_unmap(&self.device, &self.staging_buf);
+            return Err(e);
+        }
 
         let mapped = slice.get_mapped_range();
         let stride_bytes = per_band_bytes as usize;
@@ -694,6 +709,7 @@ impl GpuWeightedStatsReducer {
         hist_range: Option<(f64, f64)>,
         percentiles: &[f64],
     ) -> Result<Vec<GpuWeightedBandStats>, GpuError> {
+        self.health.check()?;
         let len = covs.len();
         const MAX_HIST_PIXELS: usize = (u32::MAX / 64) as usize;
         if len == 0
@@ -749,24 +765,31 @@ impl GpuWeightedStatsReducer {
             n_bins,
             hist_range,
             max_elems,
-        });
+        })?;
         if total_raw_elems > self.raw_bands_cap_elems {
+            self.raw_bands_buf = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("wstats-raw-bands"),
+                    size: total_raw_bytes.max(256),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )?;
             self.raw_bands_cap_elems = total_raw_elems;
-            self.raw_bands_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("wstats-raw-bands"),
-                size: total_raw_bytes.max(256),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
         }
         if total_instrs > self.instrs_cap {
-            self.instrs_cap = total_instrs.next_power_of_two().max(64);
-            self.instrs_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("wstats-expr-instrs"),
-                size: (self.instrs_cap * std::mem::size_of::<GpuInstr>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let next_cap = total_instrs.next_power_of_two().max(64);
+            self.instrs_buf = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("wstats-expr-instrs"),
+                    size: (next_cap * std::mem::size_of::<GpuInstr>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )?;
+            self.instrs_cap = next_cap;
         }
 
         // Upload shared raw bands + packed instructions ONCE!

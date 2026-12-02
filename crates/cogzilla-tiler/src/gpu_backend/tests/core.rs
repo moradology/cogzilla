@@ -1275,3 +1275,166 @@ async fn zarr_tif_gpu_and_cpu_have_identical_dtype_and_mask_1284() {
     }
 }
 
+#[tokio::test]
+async fn destroyed_gpu_device_falls_back_to_cpu_without_aborting_1183() {
+    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+        eprintln!("skipping GPU device-lost fallback test (no adapter)");
+        return;
+    };
+
+    let mut store = cogzilla_zarr::MemoryStore::new();
+    store.insert(
+        "zarr.json",
+        br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#.to_vec(),
+    );
+    store.insert(
+        "data/zarr.json",
+        br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2],
+            "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "chunk_key_encoding": {"name": "default"},
+            "fill_value": 0,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y", "x"],
+            "attributes": {}
+        }"#
+        .to_vec(),
+    );
+    store.insert("data/c/0/0", vec![10u8, 42, 128, 255]);
+    store.insert(
+        "y/zarr.json",
+        br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+            "chunk_key_encoding": {"name": "default"},
+            "fill_value": "NaN",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y"],
+            "attributes": {"standard_name": "latitude", "units": "degrees_north"}
+        }"#
+        .to_vec(),
+    );
+    store.insert(
+        "y/c/0",
+        [1.5f64, 0.5f64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    );
+    store.insert(
+        "x/zarr.json",
+        br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+            "chunk_key_encoding": {"name": "default"},
+            "fill_value": "NaN",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["x"],
+            "attributes": {"standard_name": "longitude", "units": "degrees_east"}
+        }"#
+        .to_vec(),
+    );
+    store.insert(
+        "x/c/0",
+        [0.5f64, 1.5f64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    );
+
+    let hier = cogzilla_zarr::ZarrHierarchy::open(&store).await.unwrap();
+    let group = hier.group(None).unwrap();
+    let sel_var = cogzilla_zarr::select_variable(&hier, None, Some("data")).unwrap();
+    let geo = cogzilla_zarr::resolve_geo(&store, &group, sel_var.meta)
+        .await
+        .unwrap();
+    let caches = crate::zarr::ZarrCaches::new();
+    let dst_crs = cogzilla_proj::CrsModel::from_epsg(4326).unwrap();
+    let dst_bounds = [0.0, 0.0, 2.0, 2.0];
+    let selection = crate::zarr::ZarrBandSelection::Single(vec![]);
+    let spec = crate::zarr::ZarrRenderSpec::default();
+    let opts = crate::zarr::ZarrRenderOpts {
+        resample: ResampleMode::Nearest,
+        return_mask: true,
+        ..crate::zarr::ZarrRenderOpts::default()
+    };
+
+    // 1. Healthy GPU path succeeds on GPU.
+    let (gpu_bytes, healthy_path) = crate::zarr::render::render_zarr_coords_to_bytes_with_path(
+        &crate::zarr::ZarrCoordsRenderParams {
+            gpu: Some(&gpu),
+            stats: None,
+            caches: &caches,
+            store_url: "mem://device-lost-1183",
+            validator: "v1",
+            store: &store,
+            sel_var: &sel_var,
+            geo: &geo,
+            selection: &selection,
+            dst_crs: &dst_crs,
+            dst_bounds,
+            dst_epsg: 4326,
+            out_w: 2,
+            out_h: 2,
+            poly_mask: None,
+            opts: &opts,
+            spec: &spec,
+            fmt: OutputFormat::RawF32,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(healthy_path, crate::plan::RenderPath::Gpu);
+    assert!(gpu.is_healthy());
+
+    // 2. Destroy the underlying wgpu device. Must NOT panic/abort; must mark unhealthy.
+    gpu.ctx.device.destroy();
+    gpu.ctx.poll_wait();
+    assert!(
+        !gpu.is_healthy(),
+        "destroying wgpu device must mark GpuBackend unhealthy"
+    );
+
+    // 3. Subsequent render with the dead GpuBackend must fall back to CPU cleanly and match.
+    let (fallback_bytes, fallback_path) =
+        crate::zarr::render::render_zarr_coords_to_bytes_with_path(
+            &crate::zarr::ZarrCoordsRenderParams {
+                gpu: Some(&gpu),
+                stats: None,
+                caches: &caches,
+                store_url: "mem://device-lost-1183",
+                validator: "v1",
+                store: &store,
+                sel_var: &sel_var,
+                geo: &geo,
+                selection: &selection,
+                dst_crs: &dst_crs,
+                dst_bounds,
+                dst_epsg: 4326,
+                out_w: 2,
+                out_h: 2,
+                poly_mask: None,
+                opts: &opts,
+                spec: &spec,
+                fmt: OutputFormat::RawF32,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fallback_path,
+        crate::plan::RenderPath::FusedCpu,
+        "destroyed GPU must fall back cleanly to CPU"
+    );
+    assert_eq!(fallback_bytes, gpu_bytes);
+}
+

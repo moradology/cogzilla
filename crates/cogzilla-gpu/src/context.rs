@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
 
@@ -15,6 +16,64 @@ pub enum GpuError {
     InvalidDimensions(String),
     #[error("unsupported GPU mode: {0}")]
     Unsupported(String),
+    #[error("GPU device lost or unhealthy: {0}")]
+    DeviceLost(String),
+    #[error("GPU device error: {0}")]
+    DeviceError(String),
+}
+
+/// Shared health state for a [`GpuContext`] and all pipelines/coalescers attached to it.
+///
+/// Flipped to unhealthy by `wgpu`'s `on_uncaptured_error` and `set_device_lost_callback`
+/// handlers so subsequent GPU operations fail fast and fall back to CPU cleanly.
+#[derive(Debug)]
+pub(crate) struct GpuHealth {
+    healthy: AtomicBool,
+    last_error: Mutex<Option<String>>,
+}
+
+impl GpuHealth {
+    pub(crate) fn new() -> Self {
+        Self {
+            healthy: AtomicBool::new(true),
+            last_error: Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn last_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn mark_unhealthy(&self, reason: impl Into<String>) {
+        let msg = reason.into();
+        {
+            let mut guard = self.last_error.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(msg);
+            }
+        }
+        self.healthy.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn check(&self) -> Result<(), GpuError> {
+        if self.is_healthy() {
+            Ok(())
+        } else {
+            Err(GpuError::DeviceLost(
+                self.last_error()
+                    .unwrap_or_else(|| "GPU device marked unhealthy".into()),
+            ))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -58,12 +117,14 @@ pub struct GpuContext {
     pub device: Arc<wgpu::Device>,
     pub queue: Arc<wgpu::Queue>,
     pub info: GpuAdapterInfo,
+    health: Arc<GpuHealth>,
 }
 
 impl std::fmt::Debug for GpuContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GpuContext")
             .field("info", &self.info)
+            .field("healthy", &self.health.is_healthy())
             .finish_non_exhaustive()
     }
 }
@@ -149,15 +210,188 @@ impl GpuContext {
             None,
         ))?;
 
+        let health = Arc::new(GpuHealth::new());
+        {
+            let h = Arc::clone(&health);
+            device.on_uncaptured_error(Box::new(move |err| {
+                h.mark_unhealthy(format!("uncaptured wgpu error: {err}"));
+            }));
+        }
+        {
+            let h = Arc::clone(&health);
+            device.set_device_lost_callback(move |reason, msg| {
+                h.mark_unhealthy(format!("wgpu device lost ({reason:?}): {msg}"));
+            });
+        }
+
         Ok(Self {
             device: Arc::new(device),
             queue: Arc::new(queue),
             info,
+            health,
         })
     }
 
     /// Convenience constructor using default options (`COGZILLA_GPU_INDEX` if set, else adapter 0).
     pub fn new_default() -> Result<Self, GpuError> {
         Self::new(GpuOptions::default())
+    }
+
+    /// Returns `true` while no uncaptured `wgpu` error or device-lost event has occurred.
+    #[inline]
+    pub fn is_healthy(&self) -> bool {
+        self.health.is_healthy()
+    }
+
+    /// Returns the first recorded `wgpu` error or device-lost reason, if the context is unhealthy.
+    pub fn last_error(&self) -> Option<String> {
+        self.health.last_error()
+    }
+
+    /// Returns `Ok(())` if the device is healthy, or `Err(GpuError::DeviceLost(_))` otherwise.
+    #[inline]
+    pub fn check_healthy(&self) -> Result<(), GpuError> {
+        self.health.check()
+    }
+
+    /// Mark this GPU context unhealthy so subsequent GPU dispatches fail fast and fall back to CPU.
+    pub fn mark_unhealthy(&self, reason: impl Into<String>) {
+        self.health.mark_unhealthy(reason);
+    }
+
+    /// Block until all currently queued device callbacks (including error/lost callbacks) settle.
+    pub fn poll_wait(&self) {
+        self.device.poll(wgpu::Maintain::Wait);
+    }
+
+    #[inline]
+    pub(crate) fn health_handle(&self) -> Arc<GpuHealth> {
+        Arc::clone(&self.health)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coalesce::{CoalescedJob, CoalescedOutput, GpuCoalescer, OwnedCoordPlan};
+    use crate::colormap::GpuColormapMode;
+    use crate::resample::GpuSlab;
+
+    #[test]
+    fn uncaptured_error_marks_context_unhealthy_without_panicking() {
+        let Ok(ctx) = GpuContext::new_default() else {
+            eprintln!("skipping uncaptured error test (no hardware GPU adapter)");
+            return;
+        };
+        assert!(ctx.is_healthy());
+        assert!(ctx.last_error().is_none());
+
+        // Trigger a wgpu validation error outside any error scope (oversized buffer).
+        // Without on_uncaptured_error, wgpu's default handler panics (and aborts under panic=abort).
+        let oversized = ctx.device.limits().max_buffer_size.saturating_add(4096);
+        let _bad = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test-oversized-uncaptured"),
+            size: oversized,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        ctx.device.poll(wgpu::Maintain::Wait);
+
+        assert!(
+            !ctx.is_healthy(),
+            "uncaptured wgpu error must mark GpuContext unhealthy"
+        );
+        assert!(
+            ctx.last_error().is_some(),
+            "uncaptured wgpu error must record last_error"
+        );
+        let err = ctx.check_healthy().unwrap_err();
+        assert!(
+            matches!(err, GpuError::DeviceLost(_)),
+            "expected DeviceLost, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn checked_buffer_allocation_catches_oversized_buffer_without_tripping_uncaptured_error() {
+        let Ok(ctx) = GpuContext::new_default() else {
+            eprintln!("skipping error scope test (no hardware GPU adapter)");
+            return;
+        };
+        assert!(ctx.is_healthy());
+
+        let oversized = ctx.device.limits().max_buffer_size.saturating_add(4096);
+        let err = crate::wgpu_util::create_buffer_checked(
+            &ctx.device,
+            &wgpu::BufferDescriptor {
+                label: Some("test-oversized-scoped"),
+                size: oversized,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, GpuError::DeviceError(_)),
+            "expected DeviceError from error scope, got {err:?}"
+        );
+        assert!(
+            ctx.is_healthy(),
+            "scoped allocation error must not trip on_uncaptured_error"
+        );
+    }
+
+    #[test]
+    fn device_destroy_marks_context_unhealthy_and_coalescer_returns_err() {
+        let Ok(ctx) = GpuContext::new_default() else {
+            eprintln!("skipping device destroy test (no hardware GPU adapter)");
+            return;
+        };
+        let coalescer = GpuCoalescer::new(&ctx, 4, 0);
+        let data = vec![0.5f32; 16];
+        let slab = Arc::new(GpuSlab::upload(&ctx.device, &data, 4, 4, 4).unwrap());
+        let plan = OwnedCoordPlan::Separable1D {
+            u: vec![0.0, 1.0, 2.0, 3.0],
+            v: vec![0.0, 1.0, 2.0, 3.0],
+        };
+
+        // Sanity check: renders cleanly while healthy.
+        let ok = coalescer
+            .submit(CoalescedJob::Colormap {
+                slab: Arc::clone(&slab),
+                plan: plan.clone(),
+                mode: GpuColormapMode::Nearest,
+                rescale_min: 0.0,
+                rescale_max: 1.0,
+                lut_u32: [0xFF00_00FF; 256],
+                output: CoalescedOutput::Rgba8,
+            })
+            .unwrap();
+        assert_eq!(ok.len(), 4 * 4 * 4);
+
+        // Destroy the wgpu device. Must not panic/abort, must mark unhealthy, and subsequent
+        // submissions must return Err so callers can fall back to CPU cleanly.
+        ctx.device.destroy();
+        ctx.device.poll(wgpu::Maintain::Wait);
+        assert!(
+            !ctx.is_healthy(),
+            "device.destroy() must mark GpuContext unhealthy via device-lost callback"
+        );
+
+        let err = coalescer
+            .submit(CoalescedJob::Colormap {
+                slab,
+                plan,
+                mode: GpuColormapMode::Nearest,
+                rescale_min: 0.0,
+                rescale_max: 1.0,
+                lut_u32: [0xFF00_00FF; 256],
+                output: CoalescedOutput::Rgba8,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, GpuError::DeviceLost(_)),
+            "expected DeviceLost after device.destroy(), got {err:?}"
+        );
     }
 }

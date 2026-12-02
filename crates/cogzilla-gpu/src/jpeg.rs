@@ -8,7 +8,8 @@ use std::sync::{Arc, OnceLock, mpsc};
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::context::{GpuContext, GpuError};
+use crate::context::{GpuContext, GpuError, GpuHealth};
+use crate::wgpu_util::{create_buffer_checked, safe_unmap};
 
 // Standard JPEG Annex K quantization tables (natural raster order)
 const STD_LUMA_Q: [u8; 64] = [
@@ -504,6 +505,7 @@ pub(crate) struct JpegParams {
 pub struct GpuJpegEncoder {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
+    health: Arc<GpuHealth>,
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
     params_buf: wgpu::Buffer,
@@ -528,6 +530,7 @@ impl GpuJpegEncoder {
     pub fn new(ctx: &GpuContext) -> Self {
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
+        let health = ctx.health_handle();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-jpeg-dct-wgsl"),
@@ -578,6 +581,7 @@ impl GpuJpegEncoder {
         Self {
             device,
             queue,
+            health,
             bgl,
             pipeline,
             params_buf,
@@ -626,6 +630,7 @@ impl GpuJpegEncoder {
         height: u32,
         quality: u8,
     ) -> Result<Vec<u8>, GpuError> {
+        self.health.check()?;
         let expected = (width as usize)
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
@@ -642,8 +647,17 @@ impl GpuJpegEncoder {
             )));
         }
         if expected > self.src_cap_bytes {
-            self.src_cap_bytes = expected.next_power_of_two().min(max_binding);
-            self.src_buf = Self::alloc_src(&self.device, self.src_cap_bytes);
+            let next_cap = expected.next_power_of_two().min(max_binding);
+            self.src_buf = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-jpeg-src"),
+                    size: next_cap.max(4) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )?;
+            self.src_cap_bytes = next_cap;
         }
         self.queue.write_buffer(&self.src_buf, 0, &rgba[..expected]);
         let src_buf = self.src_buf.clone();
@@ -658,6 +672,7 @@ impl GpuJpegEncoder {
         height: u32,
         quality: u8,
     ) -> Result<Vec<u8>, GpuError> {
+        self.health.check()?;
         if width == 0 || height == 0 || width > 65535 || height > 65535 {
             return Err(GpuError::InvalidDimensions(
                 "invalid RGBA8 dimensions for GPU JPEG".into(),
@@ -678,6 +693,7 @@ impl GpuJpegEncoder {
         height: u32,
         quality: u8,
     ) -> Result<u64, GpuError> {
+        self.health.check()?;
         if width == 0 || height == 0 || width > 65535 || height > 65535 {
             return Err(GpuError::InvalidDimensions(
                 "invalid RGBA8 dimensions for GPU JPEG".into(),
@@ -699,10 +715,29 @@ impl GpuJpegEncoder {
             )));
         }
         if total_words > self.out_cap_words {
-            self.out_cap_words = total_words.next_power_of_two().min(max_words);
-            let (o, s) = Self::alloc_out(&self.device, self.out_cap_words);
+            let next_cap = total_words.next_power_of_two().min(max_words);
+            let bytes = (next_cap.max(1) * 4) as u64;
+            let o = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-jpeg-out"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                },
+            )?;
+            let s = create_buffer_checked(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-jpeg-staging"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )?;
             self.out_buf = o;
             self.staging_buf = s;
+            self.out_cap_words = next_cap;
         }
 
         let (_q_y, _q_c, inv_q) = build_inv_qtables(quality);
@@ -763,15 +798,21 @@ impl GpuJpegEncoder {
         height: u32,
         quality: u8,
     ) -> Result<Vec<u8>, GpuError> {
+        self.health.check()?;
         let slice = self.staging_buf.slice(..out_bytes);
         let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
         self.device.poll(wgpu::Maintain::Wait);
-        rx.recv()
-            .map_err(|e| GpuError::BufferMap(e.to_string()))?
-            .map_err(|e| GpuError::BufferMap(e.to_string()))?;
+        let map_res = rx
+            .recv()
+            .map_err(|e| GpuError::BufferMap(e.to_string()))
+            .and_then(|r| r.map_err(|e| GpuError::BufferMap(e.to_string())));
+        if let Err(e) = map_res {
+            safe_unmap(&self.device, &self.staging_buf);
+            return Err(e);
+        }
 
         let mapped = slice.get_mapped_range();
         let jpg = huffman_encode_coeffs(&mapped, width, height, quality);

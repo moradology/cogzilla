@@ -111,6 +111,40 @@ pub(crate) fn rgb_inv_255(min: [f32; 3], max: [f32; 3]) -> [f32; 4] {
     ]
 }
 
+/// Run `f` inside `OutOfMemory` and `Validation` `wgpu` error scopes so allocation or
+/// validation failures return `Err(GpuError::DeviceError(_))` instead of triggering
+/// `on_uncaptured_error`.
+pub(crate) fn with_error_scopes<T>(
+    device: &wgpu::Device,
+    f: impl FnOnce() -> T,
+) -> Result<T, GpuError> {
+    device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let out = f();
+    let val_err = pollster::block_on(device.pop_error_scope());
+    let oom_err = pollster::block_on(device.pop_error_scope());
+    if let Some(err) = oom_err.or(val_err) {
+        return Err(GpuError::DeviceError(err.to_string()));
+    }
+    Ok(out)
+}
+
+/// Create a `wgpu::Buffer` wrapped in `OutOfMemory` and `Validation` error scopes.
+pub(crate) fn create_buffer_checked(
+    device: &wgpu::Device,
+    desc: &wgpu::BufferDescriptor<'_>,
+) -> Result<wgpu::Buffer, GpuError> {
+    with_error_scopes(device, || device.create_buffer(desc))
+}
+
+/// Best-effort unmap of a staging buffer on error/timeout recovery paths without triggering
+/// uncaptured `wgpu` validation errors if the buffer was already unmapped or destroyed.
+pub(crate) fn safe_unmap(device: &wgpu::Device, buf: &wgpu::Buffer) {
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    buf.unmap();
+    let _ = pollster::block_on(device.pop_error_scope());
+}
+
 /// Allocate a `STORAGE` buffer of `total_elems` `f32`s with `mapped_at_creation: true`,
 /// enforcing adapter `max_buffer_size` and `max_storage_buffer_binding_size`, and invoke `fill`
 /// directly on the mapped slice before unmapping.
@@ -136,12 +170,15 @@ where
             "{label} {byte_size} B exceeds adapter limit {max_bytes} B"
         )));
     }
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: byte_size,
-        usage: wgpu::BufferUsages::STORAGE,
-        mapped_at_creation: true,
-    });
+    let buffer = create_buffer_checked(
+        device,
+        &wgpu::BufferDescriptor {
+            label: Some(label),
+            size: byte_size,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: true,
+        },
+    )?;
     let res = {
         let mut mapped = buffer.slice(..).get_mapped_range_mut();
         let dst: &mut [f32] = bytemuck::cast_slice_mut(&mut mapped);
@@ -166,9 +203,14 @@ pub(crate) fn readback_staging_sync<R>(
         let _ = tx.send(res);
     });
     device.poll(wgpu::Maintain::Wait);
-    rx.recv()
-        .map_err(|e| GpuError::BufferMap(e.to_string()))?
-        .map_err(|e| GpuError::BufferMap(e.to_string()))?;
+    let map_res = rx
+        .recv()
+        .map_err(|e| GpuError::BufferMap(e.to_string()))
+        .and_then(|r| r.map_err(|e| GpuError::BufferMap(e.to_string())));
+    if let Err(e) = map_res {
+        safe_unmap(device, staging_buf);
+        return Err(e);
+    }
     let out = {
         let mapped = slice.get_mapped_range();
         f(&mapped)
