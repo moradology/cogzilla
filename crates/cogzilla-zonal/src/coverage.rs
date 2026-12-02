@@ -1026,7 +1026,7 @@ const UNION_AREA_MAX_CELLS: f64 = 4_194_304.0;
 /// caller rasterized it from exactly these polygons (no shifted copies) over
 /// `[c0, c0 + win_w) × [r0, r0 + win_h)`, every vertex lies in that window and the window is no
 /// wider than one turn (no extra work); otherwise by rasterizing the parts again over their own
-/// extent (folded into one turn when it is wider), on a grid of at most [`UNION_AREA_MAX_CELLS`]
+/// extent (folded into one turn when it is wider), on a grid of at most 2048²
 /// cells. Overlaps that only partly cover a pixel are measured at that clamped-coverage precision.
 #[allow(clippy::too_many_arguments)]
 pub fn polygon_union_area_px(
