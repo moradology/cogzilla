@@ -26,7 +26,7 @@ use cogzilla_tiler::deps::tiff::geotiff::{
     GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64,
 };
 use cogzilla_tiler::plan::TilerOutputFormat;
-use http_body_util::Empty;
+use http_body_util::{BodyExt, Empty};
 use hyper::header::CONTENT_TYPE;
 use hyper::{Request, StatusCode};
 
@@ -47,6 +47,26 @@ impl TempGeoTiff {
                 pixels.push(((x * 16 + y) % 250 + 5) as f64);
             }
         }
+        let tif_bytes = write_geotiff_typed_f64(
+            &pixels,
+            1,
+            SampleType::Uint8,
+            GeoTiffGridSpec::uncompressed(width, height, [-10.0, 40.0, -9.0, 41.0], 4326, false),
+        );
+        let id = FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "cogzilla_options_parity_973_{}_{}.tif",
+            std::process::id(),
+            id
+        ));
+        std::fs::write(&path, tif_bytes.as_ref()).expect("write temp GeoTIFF fixture");
+        Self { path }
+    }
+
+    fn create_constant_uint8_wgs84(value: u8) -> Self {
+        let width = 16u32;
+        let height = 16u32;
+        let pixels = vec![f64::from(value); (width * height) as usize];
         let tif_bytes = write_geotiff_typed_f64(
             &pixels,
             1,
@@ -85,7 +105,7 @@ fn test_api_with_mosaic(cog_url: &str) -> Api {
     Api::new(engine)
 }
 
-async fn get_status_and_ct(api: &Api, uri: &str) -> (StatusCode, String) {
+async fn get_status_ct_and_body(api: &Api, uri: &str) -> (StatusCode, String, Bytes) {
     let req = Request::builder()
         .uri(uri)
         .body(Empty::<Bytes>::new())
@@ -98,6 +118,17 @@ async fn get_status_and_ct(api: &Api, uri: &str) -> (StatusCode, String) {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect response body")
+        .to_bytes();
+    (status, ct, body)
+}
+
+async fn get_status_and_ct(api: &Api, uri: &str) -> (StatusCode, String) {
+    let (status, ct, _) = get_status_ct_and_body(api, uri).await;
     (status, ct)
 }
 
@@ -694,6 +725,22 @@ async fn http_format_accepts_canonical_names_and_aliases_and_rejects_invalid() {
         let (status, _) = get_status_and_ct(&api, &uri).await;
         assert_client_error(status, &format!("tile_format={invalid}"));
     }
+
+    // WMS GetCapabilities must not be broken by a blank/whitespace `format=%20` query param,
+    // even while raster tile endpoints reject `format=` cleanly with 4xx above.
+    let wms_uri = format!(
+        "/cog/wms?SERVICE=WMS&REQUEST=GetCapabilities&url={url}&format=%20"
+    );
+    let (wms_status, wms_ct) = get_status_and_ct(&api, &wms_uri).await;
+    assert_eq!(
+        wms_status,
+        StatusCode::OK,
+        "WMS GetCapabilities with blank format=%20 should still return 200 XML"
+    );
+    assert!(
+        wms_ct.contains("xml"),
+        "expected XML Content-Type for WMS GetCapabilities, got '{wms_ct}'"
+    );
 }
 
 #[tokio::test]
@@ -767,6 +814,96 @@ async fn http_pixel_selection_accepts_all_canonical_names_and_aliases_and_reject
             StatusCode::OK,
             "expected 200 on mosaic tile for pixel_selection={raw}"
         );
+    }
+
+    // Prove padded `pixel_selection=%20MEAN%20` actually executes `Selection::Mean` (and does
+    // not silently fall back to `Selection::First`): two overlapping constant scenes with pixel
+    // values 10 and 30 must yield 20.0 under `%20MEAN%20` vs 10.0 (or 30.0) under `first`.
+    let scene_10 = TempGeoTiff::create_constant_uint8_wgs84(10);
+    let scene_30 = TempGeoTiff::create_constant_uint8_wgs84(30);
+    let mean_engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    let bbox_3857 = wgs84_bbox_to_3857([-10.0, 40.0, -9.0, 41.0]);
+    mean_engine.register_catalog(
+        "parity_mean",
+        Arc::new(InMemoryCatalog::new(vec![
+            SceneEntry {
+                uri: scene_10.url(),
+                bbox_3857,
+                priority: 10,
+            },
+            SceneEntry {
+                uri: scene_30.url(),
+                bbox_3857,
+                priority: 1,
+            },
+        ])),
+    );
+    let mean_api = Api::new(mean_engine);
+
+    let decode_finite_f32s = |body: &Bytes| -> Vec<f32> {
+        assert_eq!(body.len() % 4, 0, "raw f32 tile length must be a multiple of 4");
+        body.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .collect()
+    };
+
+    let (first_status, _, first_body) = get_status_ct_and_body(
+        &mean_api,
+        "/mosaic/parity_mean/tiles/WebMercatorQuad/8/121/96.f32?pixel_selection=first",
+    )
+    .await;
+    assert_eq!(
+        first_status,
+        StatusCode::OK,
+        "first tile failed: {}",
+        String::from_utf8_lossy(&first_body)
+    );
+    let first_vals = decode_finite_f32s(&first_body);
+    assert!(!first_vals.is_empty(), "expected non-empty pixels for first");
+    assert!(
+        first_vals.iter().all(|&v| (v - 10.0).abs() < 1e-3 || (v - 30.0).abs() < 1e-3),
+        "expected Selection::First to pick a single scene (10 or 30), got {:?}",
+        &first_vals[..first_vals.len().min(8)]
+    );
+
+    let (mean_status, _, mean_body) = get_status_ct_and_body(
+        &mean_api,
+        "/mosaic/parity_mean/tiles/WebMercatorQuad/8/121/96.f32?pixel_selection=%20MEAN%20",
+    )
+    .await;
+    assert_eq!(
+        mean_status,
+        StatusCode::OK,
+        "mean tile failed: {}",
+        String::from_utf8_lossy(&mean_body)
+    );
+    let mean_vals = decode_finite_f32s(&mean_body);
+    assert!(!mean_vals.is_empty(), "expected non-empty pixels for padded MEAN");
+    assert!(
+        mean_vals.iter().all(|&v| (v - 20.0).abs() < 1e-3),
+        "expected padded pixel_selection=%20MEAN%20 to average 10 and 30 to 20.0, got {:?}",
+        &mean_vals[..mean_vals.len().min(8)]
+    );
+
+    // Percent-encoded/padded temporal override `pixel_selection_a` is accepted and invalid values rejected.
+    for raw in ["%20MEAN%20", "+std+", "%09p25%09"] {
+        let uri = format!(
+            "/mosaic/parity/WebMercatorQuad/tilejson.json?pixel_selection_a={raw}"
+        );
+        let (status, _) = get_status_and_ct(&api, &uri).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "expected 200 for pixel_selection_a={raw}"
+        );
+    }
+    for invalid in ["", "%20%20", "bogus"] {
+        let uri = format!(
+            "/mosaic/parity/WebMercatorQuad/tilejson.json?pixel_selection_a={invalid}"
+        );
+        let (status, _) = get_status_and_ct(&api, &uri).await;
+        assert_client_error(status, &format!("pixel_selection_a={invalid}"));
     }
 
     // Reject unknown, blank, and out-of-range values cleanly (no silent fallback to First).
