@@ -18,7 +18,7 @@ use crate::stac::item::{
 };
 use crate::stac::ZarrByteStore;
 #[cfg(feature = "zarr")]
-use crate::zarr::{OpenedZarrAsset, open_zarr_asset};
+use crate::zarr::{OpenedZarrAsset, ZarrAssetOpenOpts, open_zarr_asset};
 
 /// Format-polymorphic raster handle resolved for STAC items (#715, #856).
 #[derive(Clone)]
@@ -288,13 +288,15 @@ async fn open_one_asset<S: CogBlockStore + ZarrByteStore>(
                     &ctx.store,
                     &ctx.zarr_caches,
                     &meta.href,
-                    var_hint,
-                    grp_hint,
-                    &slot_opt.sel,
-                    slot_opt.bidx_0based,
-                    true,
-                    effective_cube_hint,
-                    true,
+                    &ZarrAssetOpenOpts {
+                        variable_hint: var_hint,
+                        group_hint: grp_hint,
+                        sel: &slot_opt.sel,
+                        bidx_0based: slot_opt.bidx_0based,
+                        decode_times: true,
+                        cube_vars_hint: effective_cube_hint,
+                        require_pinned: true,
+                    },
                 )
                 .await?;
                 Ok(StacRasterAsset::Zarr(opened))

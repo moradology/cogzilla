@@ -9,7 +9,7 @@ use cogzilla_tiler::parquet::{
 };
 use cogzilla_tiler::{
     ByteStore, CogBlockStore, CogReader, DatasetReader, TilerContext, ZarrByteStore, ZarrCaches,
-    build_zarr_asset_info_value, open_zarr_asset,
+    ZarrAssetOpenOpts, build_zarr_asset_info_value, open_zarr_asset,
 };
 use serde_json::{Value, json};
 
@@ -137,13 +137,12 @@ where
         store,
         &caches,
         uri,
-        opts.variable.as_deref(),
-        opts.group.as_deref(),
-        &[],
-        None,
-        true,
-        None,
-        false,
+        &ZarrAssetOpenOpts {
+            variable_hint: opts.variable.as_deref(),
+            group_hint: opts.group.as_deref(),
+            decode_times: true,
+            ..Default::default()
+        },
     )
     .await?;
     let info = build_zarr_asset_info_value(&opened);

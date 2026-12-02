@@ -332,9 +332,9 @@ pub use crate::stac::{
 #[cfg(feature = "zarr")]
 pub use crate::zarr::{
     ByteStoreZarrAdapter, OpenedZarrAsset, TemporalPlan, TemporalRasterCube, TimeseriesPointSeries,
-    TimeseriesPointsOutput, TimeseriesZonesOutput, ZarrAlg, ZarrBandSelection, ZarrByteStore,
-    ZarrCacheStats, ZarrCaches, ZarrGeoCache, ZarrHierarchyCache, ZarrMetrics, ZarrOpenOpts,
-    ZarrReader, ZarrRefCache, ZarrRemoteChunkCache, ZarrRenderOpts, ZarrRenderSpec,
+    TimeseriesPointsOutput, TimeseriesZonesOutput, ZarrAlg, ZarrAssetOpenOpts, ZarrBandSelection,
+    ZarrByteStore, ZarrCacheStats, ZarrCaches, ZarrGeoCache, ZarrHierarchyCache, ZarrMetrics,
+    ZarrOpenOpts, ZarrReader, ZarrRefCache, ZarrRemoteChunkCache, ZarrRenderOpts, ZarrRenderSpec,
     ZarrShardIndexCache, build_zarr_asset_info_value, clear_zarr_caches, open_zarr_asset,
 };
 #[cfg(feature = "mosaic")]

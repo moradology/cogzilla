@@ -9,16 +9,7 @@ use super::zarr_caches_for_store;
 pub(crate) type OpenedZarrAsset =
     cogzilla_tiler::zarr::OpenedZarrAsset<Arc<cogzilla_tiler::deps::io::CogStore>>;
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ZarrOpenOpts<'a> {
-    pub(crate) variable_hint: Option<&'a str>,
-    pub(crate) group_hint: Option<&'a str>,
-    pub(crate) sel: &'a [String],
-    pub(crate) bidx_0based: Option<u64>,
-    pub(crate) decode_times: bool,
-    pub(crate) cube_vars_hint: Option<&'a [String]>,
-    pub(crate) require_pinned: bool,
-}
+pub(crate) type ZarrOpenOpts<'a> = cogzilla_tiler::zarr::ZarrAssetOpenOpts<'a>;
 
 pub(crate) async fn open_zarr_asset(
     io: &Arc<cogzilla_tiler::deps::io::CogStore>,
@@ -33,8 +24,7 @@ pub(crate) async fn open_zarr_asset(
                 + '_,
         >,
     > = Box::pin(cogzilla_tiler::zarr::open_zarr_asset(
-        io, &caches, href, opts.variable_hint, opts.group_hint, opts.sel, opts.bidx_0based,
-        opts.decode_times, opts.cube_vars_hint, opts.require_pinned,
+        io, &caches, href, opts,
     ));
     fut.await
 }

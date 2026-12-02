@@ -2310,7 +2310,8 @@ impl<'a> TemporalWindowRequest<'a> {
         self.read_temporal_window_with_gpu(store, None).await
     }
 
-    /// Stream-reduce this temporal window, optionally offloading non-`f64` Welford ops to `gpu`.
+    /// Stream-reduce this temporal window, optionally offloading non-`f64` Welford ops to `gpu`
+    /// when `gpu` approves (#729, #797, #806).
     pub async fn read_temporal_window_with_gpu(
         &self,
         store: &dyn ZarrStore,
@@ -2334,315 +2335,270 @@ impl<'a> TemporalWindowRequest<'a> {
                     })?
             }
         };
-        read_temporal_window_nd_with_caps_and_gpu(
-            store,
-            self.array_prefix,
-            self.meta,
-            self.dims,
+        let Self {
+            array_prefix,
+            meta,
+            dims,
+            pinned,
+            op,
+            ref params,
+            slices,
+            x0,
+            y0,
+            x1,
+            y1,
+            max_concurrency,
+            ref caps,
+            nodata_override,
+            unscale,
+            ..
+        } = *self;
+        params.validate_for_op(op, slices.len())?;
+
+        let window = ChunkWindow::from_pixel_window_dims(meta, dims, x0, y0, x1, y1)?;
+        let plan = TemporalChunkPlan::new(
+            meta,
+            dims,
             time_axis,
-            self.pinned,
-            self.op,
-            &self.params,
-            self.slices,
-            self.x0,
-            self.y0,
-            self.x1,
-            self.y1,
-            self.max_concurrency,
-            &self.caps,
-            self.nodata_override,
-            self.unscale,
-            gpu,
-        )
-        .await
+            pinned,
+            slices,
+            nodata_override,
+            unscale,
+        )?;
+
+        // Check aggregate fan-out + decoded bytes over all unique (tz, ty, tx) chunks BEFORE fetching!
+        window.check_caps_for_time_chunks(meta, caps, plan.num_time_chunks())?;
+        if window.chunk_count() == 0 {
+            return Ok(ZarrWindowBlocks {
+                window,
+                blocks: Vec::new(),
+                scale_offset: None,
+            });
+        }
+
+        let tw = window.tile_w as usize;
+        let th = window.tile_h as usize;
+        let mut slot_dims = Vec::with_capacity(window.chunk_count());
+        for gy in 0..window.grid_h {
+            let ty = window.ty0 + gy;
+            for gx in 0..window.grid_w {
+                let tx = window.tx0 + gx;
+                let (vw, vh) = window.valid_chunk_dims(tx, ty);
+                slot_dims.push((tx, ty, vw as usize, vh as usize));
+            }
+        }
+
+        let slot_plane = tw.checked_mul(th).unwrap_or(0);
+        let total_state_elems = slot_dims.len().checked_mul(slot_plane).unwrap_or(0);
+        let can_gpu = gpu
+            .filter(|_| {
+                op.supports_gpu()
+                    && !meta.dtype.needs_f64()
+                    && !matches!(
+                        meta.dtype,
+                        SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12
+                    )
+                    && tw <= 65_535
+                    && total_state_elems > 0
+            })
+            .filter(|g| g.should_use_gpu(op, slices.len(), slot_dims.len(), tw, th));
+        let mut gpu_session = can_gpu.and_then(|g| g.start_session(total_state_elems).ok());
+
+        let mut accumulators = if gpu_session.is_none() {
+            slot_dims
+                .iter()
+                .map(|&(_, _, vw, vh)| {
+                    TileTemporalAccumulator::new_with_params(op, params, tw, th, vw, vh)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut slot_started = vec![false; slot_dims.len()];
+        let prefix = array_prefix.trim_matches('/');
+        let concurrency = max_concurrency.max(1);
+        let index_cache = Arc::new(ShardIndexCache::new());
+
+        // Build jobs ordered by `tz` so `.buffered(concurrency)` downloads/decodes up to
+        // `concurrency` chunks in parallel while yielding chunks in deterministic chronological order.
+        let mut jobs = Vec::with_capacity(plan.tz_groups.len() * slot_dims.len());
+        for (tz_pos, (tz, _)) in plan.tz_groups.iter().enumerate() {
+            for (slot, &(tx, ty, _, _)) in slot_dims.iter().enumerate() {
+                let idx = plan.chunk_coords_for(*tz, tx, ty);
+                jobs.push((tz_pos, slot, idx));
+            }
+        }
+
+        let mut chunk_stream = stream::iter(jobs)
+            .map(|(tz_pos, slot, idx)| {
+                let sharding = plan.sharding.clone();
+                let index_cache = Arc::clone(&index_cache);
+                let has_fill = plan.has_fill;
+                async move {
+                    let decoded = fetch_and_decode_nd_chunk(
+                        store,
+                        prefix,
+                        meta,
+                        sharding.as_deref(),
+                        &index_cache,
+                        &idx,
+                        has_fill,
+                    )
+                    .await?;
+                    Ok::<_, ZarrError>((tz_pos, slot, decoded))
+                }
+            })
+            .buffered(concurrency);
+
+        let omega = params.harmonic_omega.unwrap_or(2.0 * std::f64::consts::PI);
+        let is_harmonic = op.is_harmonic();
+
+        while let Some(res) = chunk_stream.next().await {
+            let (tz_pos, slot, Some(bytes)) = res? else {
+                continue;
+            };
+            if bytes.len() < plan.expected_bytes {
+                return Err(ZarrError::Codec {
+                    codec: "chunk".into(),
+                    chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
+                    detail: format!(
+                        "decoded N-D chunk len {} < expected {}",
+                        bytes.len(),
+                        plan.expected_bytes
+                    ),
+                });
+            }
+            let (_, _, vw, vh) = slot_dims[slot];
+            if let Some(session) = gpu_session.as_mut() {
+                let tz_slices = &plan.tz_groups[tz_pos].1;
+                let mut batch_f32 = Vec::with_capacity(tz_slices.len() * vw * vh);
+                let mut t_vals_f32 = Vec::with_capacity(tz_slices.len());
+                let mut last_flags = Vec::with_capacity(tz_slices.len());
+                for s in tz_slices {
+                    t_vals_f32.push(s.t_val as f32);
+                    last_flags.push(s.is_last);
+                    for r in 0..vh {
+                        for c in 0..vw {
+                            let y = plan.decode_sample(&bytes, s.lz, r, c);
+                            batch_f32.push(if y.is_finite() { y as f32 } else { f32::NAN });
+                        }
+                    }
+                }
+                session
+                    .push_slot_batch(
+                        (slot * slot_plane) as u32,
+                        tw as u32,
+                        vw as u32,
+                        vh as u32,
+                        &batch_f32,
+                        &t_vals_f32,
+                        &last_flags,
+                        slot_started[slot],
+                    )
+                    .map_err(|detail| ZarrError::Codec {
+                        codec: "gpu-temporal".into(),
+                        chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
+                        detail,
+                    })?;
+                slot_started[slot] = true;
+            } else {
+                let acc = &mut accumulators[slot];
+                for s in &plan.tz_groups[tz_pos].1 {
+                    let (sin_wt, cos_wt) = if is_harmonic {
+                        (omega * s.t_val).sin_cos()
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    for r in 0..vh {
+                        let px_row = r * tw;
+                        for c in 0..vw {
+                            let y = plan.decode_sample(&bytes, s.lz, r, c);
+                            acc.update_pixel_with_trig(
+                                px_row + c,
+                                y,
+                                s.t_val,
+                                cos_wt,
+                                sin_wt,
+                                s.is_last,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let blocks = if let Some(session) = gpu_session {
+            let gpu_out = session
+                .finish_grid(op, tw as u32)
+                .map_err(|detail| ZarrError::Codec {
+                    codec: "gpu-temporal".into(),
+                    chunk_key: prefix.into(),
+                    detail,
+                })?;
+            slot_dims
+                .iter()
+                .enumerate()
+                .map(|(slot, &(_, _, vw, vh))| {
+                    let start = slot * slot_plane;
+                    let mut slab = AlignedF32Slab::new_uninit(slot_plane);
+                    slab.as_mut_slice()
+                        .copy_from_slice(&gpu_out[start..start + slot_plane]);
+                    let stats = compute_stats_f32(slab.as_slice(), tw, vw, vh);
+                    if stats.all_nodata {
+                        None
+                    } else {
+                        Some(DecodedBand {
+                            data: BandData::F32(slab),
+                            width: vw as u32,
+                            height: vh as u32,
+                            stats,
+                        })
+                    }
+                })
+                .collect()
+        } else {
+            accumulators
+                .into_iter()
+                .map(TileTemporalAccumulator::finalize)
+                .collect()
+        };
+        Ok(ZarrWindowBlocks {
+            window,
+            blocks,
+            // Both `scale_offset` and `nodata` were already applied per sample during folding.
+            scale_offset: None,
+        })
     }
 }
 
 /// Stream-reduce a 3-D Zarr temporal window in `O(W * H)` pixel memory via single-pass
 /// `f64` Welford, fetching and decoding each unique `(tz, ty, tx)` chunk at most once after
-/// validating `caps` up front (#729).
+/// validating `req.caps` up front (#729).
 pub async fn read_temporal_window_with_caps(
     store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    dims: &ArrangedDims,
-    op: TemporalOp,
-    slices: &[TemporalSlice],
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
-    max_concurrency: usize,
-    caps: &ZarrCaps,
-    nodata_override: Option<f64>,
-    unscale: bool,
+    req: &TemporalWindowRequest<'_>,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
-    TemporalWindowRequest::new(array_prefix, meta, dims, op, slices, x0, y0, x1, y1)
-        .with_concurrency(max_concurrency)
-        .with_caps(*caps)
-        .with_nodata_override(nodata_override)
-        .with_unscale(unscale)
-        .read_temporal_window(store)
-        .await
+    req.read_temporal_window(store).await
 }
 
 /// Stream-reduce a 3-D Zarr temporal window, offloading non-`f64` cubes to GPU Welford when
 /// `gpu` is provided and [`TemporalCubeGpu::should_use_gpu`] approves (#806).
 pub async fn read_temporal_window_with_caps_and_gpu(
     store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    dims: &ArrangedDims,
-    op: TemporalOp,
-    slices: &[TemporalSlice],
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
-    max_concurrency: usize,
-    caps: &ZarrCaps,
-    nodata_override: Option<f64>,
-    unscale: bool,
+    req: &TemporalWindowRequest<'_>,
     gpu: Option<&dyn TemporalCubeGpu>,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
-    TemporalWindowRequest::new(array_prefix, meta, dims, op, slices, x0, y0, x1, y1)
-        .with_concurrency(max_concurrency)
-        .with_caps(*caps)
-        .with_nodata_override(nodata_override)
-        .with_unscale(unscale)
-        .read_temporal_window_with_gpu(store, gpu)
-        .await
+    req.read_temporal_window_with_gpu(store, gpu).await
 }
 
 /// Stream-reduce any 3-D or `?sel=`-pinned N-D Zarr temporal window, optionally offloading
 /// non-`f64` Welford ops to GPU when `gpu` approves (#729, #797, #806).
 pub async fn read_temporal_window_nd_with_caps_and_gpu(
     store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    dims: &ArrangedDims,
-    time_axis: usize,
-    pinned: &[(usize, u64)],
-    op: TemporalOp,
-    params: &TemporalParams,
-    slices: &[TemporalSlice],
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
-    max_concurrency: usize,
-    caps: &ZarrCaps,
-    nodata_override: Option<f64>,
-    unscale: bool,
+    req: &TemporalWindowRequest<'_>,
     gpu: Option<&dyn TemporalCubeGpu>,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
-    params.validate_for_op(op, slices.len())?;
-
-    let window = ChunkWindow::from_pixel_window_dims(meta, dims, x0, y0, x1, y1)?;
-    let plan = TemporalChunkPlan::new(
-        meta,
-        dims,
-        time_axis,
-        pinned,
-        slices,
-        nodata_override,
-        unscale,
-    )?;
-
-    // Check aggregate fan-out + decoded bytes over all unique (tz, ty, tx) chunks BEFORE fetching!
-    window.check_caps_for_time_chunks(meta, caps, plan.num_time_chunks())?;
-    if window.chunk_count() == 0 {
-        return Ok(ZarrWindowBlocks {
-            window,
-            blocks: Vec::new(),
-            scale_offset: None,
-        });
-    }
-
-    let tw = window.tile_w as usize;
-    let th = window.tile_h as usize;
-    let mut slot_dims = Vec::with_capacity(window.chunk_count());
-    for gy in 0..window.grid_h {
-        let ty = window.ty0 + gy;
-        for gx in 0..window.grid_w {
-            let tx = window.tx0 + gx;
-            let (vw, vh) = window.valid_chunk_dims(tx, ty);
-            slot_dims.push((tx, ty, vw as usize, vh as usize));
-        }
-    }
-
-    let slot_plane = tw.checked_mul(th).unwrap_or(0);
-    let total_state_elems = slot_dims.len().checked_mul(slot_plane).unwrap_or(0);
-    let can_gpu = gpu
-        .filter(|_| {
-            op.supports_gpu()
-                && !meta.dtype.needs_f64()
-                && !matches!(
-                    meta.dtype,
-                    SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12
-                )
-                && tw <= 65_535
-                && total_state_elems > 0
-        })
-        .filter(|g| g.should_use_gpu(op, slices.len(), slot_dims.len(), tw, th));
-    let mut gpu_session = can_gpu.and_then(|g| g.start_session(total_state_elems).ok());
-
-    let mut accumulators = if gpu_session.is_none() {
-        slot_dims
-            .iter()
-            .map(|&(_, _, vw, vh)| {
-                TileTemporalAccumulator::new_with_params(op, params, tw, th, vw, vh)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut slot_started = vec![false; slot_dims.len()];
-    let prefix = array_prefix.trim_matches('/');
-    let concurrency = max_concurrency.max(1);
-    let index_cache = Arc::new(ShardIndexCache::new());
-
-    // Build jobs ordered by `tz` so `.buffered(concurrency)` downloads/decodes up to
-    // `concurrency` chunks in parallel while yielding chunks in deterministic chronological order.
-    let mut jobs = Vec::with_capacity(plan.tz_groups.len() * slot_dims.len());
-    for (tz_pos, (tz, _)) in plan.tz_groups.iter().enumerate() {
-        for (slot, &(tx, ty, _, _)) in slot_dims.iter().enumerate() {
-            let idx = plan.chunk_coords_for(*tz, tx, ty);
-            jobs.push((tz_pos, slot, idx));
-        }
-    }
-
-    let mut chunk_stream = stream::iter(jobs)
-        .map(|(tz_pos, slot, idx)| {
-            let sharding = plan.sharding.clone();
-            let index_cache = Arc::clone(&index_cache);
-            let has_fill = plan.has_fill;
-            async move {
-                let decoded = fetch_and_decode_nd_chunk(
-                    store,
-                    prefix,
-                    meta,
-                    sharding.as_deref(),
-                    &index_cache,
-                    &idx,
-                    has_fill,
-                )
-                .await?;
-                Ok::<_, ZarrError>((tz_pos, slot, decoded))
-            }
-        })
-        .buffered(concurrency);
-
-    let omega = params.harmonic_omega.unwrap_or(2.0 * std::f64::consts::PI);
-    let is_harmonic = op.is_harmonic();
-
-    while let Some(res) = chunk_stream.next().await {
-        let (tz_pos, slot, Some(bytes)) = res? else {
-            continue;
-        };
-        if bytes.len() < plan.expected_bytes {
-            return Err(ZarrError::Codec {
-                codec: "chunk".into(),
-                chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
-                detail: format!(
-                    "decoded N-D chunk len {} < expected {}",
-                    bytes.len(),
-                    plan.expected_bytes
-                ),
-            });
-        }
-        let (_, _, vw, vh) = slot_dims[slot];
-        if let Some(session) = gpu_session.as_mut() {
-            let tz_slices = &plan.tz_groups[tz_pos].1;
-            let mut batch_f32 = Vec::with_capacity(tz_slices.len() * vw * vh);
-            let mut t_vals_f32 = Vec::with_capacity(tz_slices.len());
-            let mut last_flags = Vec::with_capacity(tz_slices.len());
-            for s in tz_slices {
-                t_vals_f32.push(s.t_val as f32);
-                last_flags.push(s.is_last);
-                for r in 0..vh {
-                    for c in 0..vw {
-                        let y = plan.decode_sample(&bytes, s.lz, r, c);
-                        batch_f32.push(if y.is_finite() { y as f32 } else { f32::NAN });
-                    }
-                }
-            }
-            session
-                .push_slot_batch(
-                    (slot * slot_plane) as u32,
-                    tw as u32,
-                    vw as u32,
-                    vh as u32,
-                    &batch_f32,
-                    &t_vals_f32,
-                    &last_flags,
-                    slot_started[slot],
-                )
-                .map_err(|detail| ZarrError::Codec {
-                    codec: "gpu-temporal".into(),
-                    chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
-                    detail,
-                })?;
-            slot_started[slot] = true;
-        } else {
-            let acc = &mut accumulators[slot];
-            for s in &plan.tz_groups[tz_pos].1 {
-                let (sin_wt, cos_wt) = if is_harmonic {
-                    (omega * s.t_val).sin_cos()
-                } else {
-                    (0.0, 0.0)
-                };
-                for r in 0..vh {
-                    let px_row = r * tw;
-                    for c in 0..vw {
-                        let y = plan.decode_sample(&bytes, s.lz, r, c);
-                        acc.update_pixel_with_trig(px_row + c, y, s.t_val, cos_wt, sin_wt, s.is_last);
-                    }
-                }
-            }
-        }
-    }
-
-    let blocks = if let Some(session) = gpu_session {
-        let gpu_out = session
-            .finish_grid(op, tw as u32)
-            .map_err(|detail| ZarrError::Codec {
-                codec: "gpu-temporal".into(),
-                chunk_key: prefix.into(),
-                detail,
-            })?;
-        slot_dims
-            .iter()
-            .enumerate()
-            .map(|(slot, &(_, _, vw, vh))| {
-                let start = slot * slot_plane;
-                let mut slab = AlignedF32Slab::new_uninit(slot_plane);
-                slab.as_mut_slice().copy_from_slice(&gpu_out[start..start + slot_plane]);
-                let stats = compute_stats_f32(slab.as_slice(), tw, vw, vh);
-                if stats.all_nodata {
-                    None
-                } else {
-                    Some(DecodedBand {
-                        data: BandData::F32(slab),
-                        width: vw as u32,
-                        height: vh as u32,
-                        stats,
-                    })
-                }
-            })
-            .collect()
-    } else {
-        accumulators
-            .into_iter()
-            .map(TileTemporalAccumulator::finalize)
-            .collect()
-    };
-    Ok(ZarrWindowBlocks {
-        window,
-        blocks,
-        // Both `scale_offset` and `nodata` were already applied per sample during folding.
-        scale_offset: None,
-    })
+    req.read_temporal_window_with_gpu(store, gpu).await
 }
 
 fn spatial_dims(meta: &ArrayMeta, chunk_shape: &[u64]) -> Result<(u64, u64, u64, u64), ZarrError> {
@@ -3719,19 +3675,10 @@ mod tests {
         };
         let err = read_temporal_window_with_caps(
             &store,
-            "var",
-            &meta,
-            &dims,
-            TemporalOp::TrendSlope,
-            &slices,
-            0,
-            0,
-            4,
-            4,
-            4,
-            &small_caps,
-            None,
-            true,
+            &TemporalWindowRequest::new("var", &meta, &dims, TemporalOp::TrendSlope, &slices, 0, 0, 4, 4)
+                .with_concurrency(4)
+                .with_caps(small_caps)
+                .with_unscale(true),
         )
         .await
         .expect_err("3 time chunks exceed cap=2");
@@ -3741,19 +3688,9 @@ mod tests {
         // 2. Full 36-step temporal reduction reads ONLY 3 unique chunks total and yields F64 slope!
         let wb = read_temporal_window_with_caps(
             &store,
-            "var",
-            &meta,
-            &dims,
-            TemporalOp::TrendSlope,
-            &slices,
-            0,
-            0,
-            4,
-            4,
-            4,
-            &ZarrCaps::default(),
-            None,
-            true,
+            &TemporalWindowRequest::new("var", &meta, &dims, TemporalOp::TrendSlope, &slices, 0, 0, 4, 4)
+                .with_concurrency(4)
+                .with_unscale(true),
         )
         .await
         .unwrap();
@@ -4156,22 +4093,20 @@ mod tests {
         let fresh_store = MemoryStore::new();
         let err = read_temporal_window_nd_with_caps_and_gpu(
             &fresh_store,
-            "var",
-            &meta_arc,
-            &dims,
-            0,
-            &[(1, 2)],
-            TemporalOp::TheilSen,
-            &TemporalParams::default(),
-            &over_slices,
-            0,
-            0,
-            8,
-            8,
-            4,
-            &ZarrCaps::default(),
-            None,
-            false,
+            &TemporalWindowRequest::new(
+                "var",
+                &meta_arc,
+                &dims,
+                TemporalOp::TheilSen,
+                &over_slices,
+                0,
+                0,
+                8,
+                8,
+            )
+            .with_time_axis(0)
+            .with_pinned(&[(1, 2)])
+            .with_concurrency(4),
             None,
         )
         .await
@@ -4764,19 +4699,8 @@ mod tests {
         ];
         let wb_t = read_temporal_window_with_caps(
             &store,
-            "t3d",
-            &meta_t,
-            &dims_t,
-            TemporalOp::Mean,
-            &slices,
-            0,
-            0,
-            1,
-            1,
-            4,
-            &ZarrCaps::default(),
-            None,
-            false,
+            &TemporalWindowRequest::new("t3d", &meta_t, &dims_t, TemporalOp::Mean, &slices, 0, 0, 1, 1)
+                .with_concurrency(4),
         )
         .await
         .unwrap();
