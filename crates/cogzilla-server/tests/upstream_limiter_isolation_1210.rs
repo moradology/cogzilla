@@ -383,8 +383,16 @@ async fn saturated_origin_permit_wait_times_out_with_504_while_other_origin_succ
         })
     };
 
-    // Wait until both permits on slow_addr are held.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait deterministically until both permits on slow_addr are held.
+    let sat_deadline = Instant::now() + Duration::from_secs(2);
+    while pool.in_flight() < 2 {
+        assert!(
+            Instant::now() < sat_deadline,
+            "timed out waiting for both slow_addr permits to be acquired (in_flight={})",
+            pool.in_flight()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     // 3rd request to the same saturated origin must fail cleanly with 504 after ~160ms.
     let wait_start = Instant::now();

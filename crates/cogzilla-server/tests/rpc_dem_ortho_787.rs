@@ -844,7 +844,7 @@ async fn cog_tiles_with_http_dem_url_revalidates_after_ttl_and_busts_tile_cache_
     let dem_http_url = mock.put("/dem.tif", dem_v1_bytes, "\"dem-v1\"").await;
 
     let mut store = CogStore::new(16 * 1024 * 1024);
-    store.remote_cache_ttl = Duration::from_millis(60);
+    store.remote_cache_ttl = Duration::from_millis(300);
     let engine = Arc::new(TileEngine::with_store_and_tile_cache(
         Arc::new(store),
         4 * 1024 * 1024,
@@ -872,7 +872,7 @@ async fn cog_tiles_with_http_dem_url_revalidates_after_ttl_and_busts_tile_cache_
 
     // Update the remote DEM with a new ETag and wait for TTL to expire.
     let _ = mock.put("/dem.tif", dem_v2_bytes, "\"dem-v2\"").await;
-    tokio::time::sleep(Duration::from_millis(90)).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
 
     let r2 = get(&engine, &tile_url).await;
     assert_eq!(r2.status, StatusCode::OK);
