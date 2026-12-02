@@ -88,6 +88,41 @@ fn content_range_starts_at(header: &str, expected_start: u64) -> bool {
     start_str.trim().parse::<u64>().ok() == Some(expected_start)
 }
 
+/// Compute the expected byte length for `[offset, offset + requested_len)` clamped to `total_size`
+/// at EOF when `total_size` is known. Shared across streaming coalescer, buffered coalescer, and
+/// fallback `get_ranges` so EOF clamping and truncation detection never diverge.
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline]
+pub(crate) fn expected_range_len(
+    offset: u64,
+    requested_len: u64,
+    total_size: Option<u64>,
+) -> usize {
+    total_size.map_or(requested_len, |t| requested_len.min(t.saturating_sub(offset))) as usize
+}
+
+/// Verify that response `etag` / `last_modified` headers match the caller's expected validator.
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline]
+pub(crate) fn validator_matches(
+    expected: Option<&cogzilla_tiler::RemoteValidator>,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> bool {
+    let Some(exp) = expected else {
+        return true;
+    };
+    let etag_mismatch = matches!(
+        (exp.etag.as_deref(), etag),
+        (Some(e), Some(g)) if e != g
+    );
+    let lm_mismatch = matches!(
+        (exp.last_modified.as_deref(), last_modified),
+        (Some(e), Some(g)) if e != g
+    );
+    !(etag_mismatch || lm_mismatch)
+}
+
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod wasm_impl {
     use super::*;
@@ -399,20 +434,10 @@ pub(crate) mod wasm_impl {
         let total_size = cr.as_deref().and_then(parse_content_range_total);
         let etag = get_hdr("etag");
         let last_modified = get_hdr("last-modified");
-        if let Some(expected) = validator {
-            let etag_mismatch = matches!(
-                (&expected.etag, &etag),
-                (Some(exp), Some(got)) if exp != got
-            );
-            let lm_mismatch = matches!(
-                (&expected.last_modified, &last_modified),
-                (Some(exp), Some(got)) if exp != got
-            );
-            if etag_mismatch || lm_mismatch {
-                return Err(IoError::SourceChanged {
-                    url: uri.to_string(),
-                });
-            }
+        if !validator_matches(validator, etag.as_deref(), last_modified.as_deref()) {
+            return Err(IoError::SourceChanged {
+                url: uri.to_string(),
+            });
         }
 
         let body = js_sys::Reflect::get(&resp_val, &JsValue::from_str("body"))
@@ -452,9 +477,7 @@ pub(crate) mod wasm_impl {
 
         let mut slots: Vec<StreamSlot> = Vec::with_capacity(span_waiters.len());
         for (req, w) in span_waiters {
-            let expected_len = total_size.map_or(u64::from(req.len), |t| {
-                u64::from(req.len).min(t.saturating_sub(req.offset))
-            }) as usize;
+            let expected_len = expected_range_len(req.offset, u64::from(req.len), total_size);
             if expected_len == 0 {
                 complete_waiter(
                     w,
@@ -832,9 +855,8 @@ pub(crate) mod wasm_impl {
                     match fetch_res {
                         Ok(rr) => {
                             let fetched = rr.bytes.len() as u64;
-                            let expected_span_len = rr
-                                .total_size
-                                .map_or(span_len, |t| span_len.min(t.saturating_sub(span_start)));
+                            let expected_span_len =
+                                expected_range_len(span_start, span_len, rr.total_size) as u64;
                             if fetched > 0 {
                                 on_bytes_c(fetched);
                                 if fetched >= expected_span_len {
@@ -845,9 +867,8 @@ pub(crate) mod wasm_impl {
                                 let rel_start =
                                     usize::try_from(req.offset.saturating_sub(span_start))
                                         .unwrap_or(usize::MAX);
-                                let expected_len = rr.total_size.map_or(u64::from(req.len), |t| {
-                                    u64::from(req.len).min(t.saturating_sub(req.offset))
-                                }) as usize;
+                                let expected_len =
+                                    expected_range_len(req.offset, u64::from(req.len), rr.total_size);
                                 let rel_end = rel_start.saturating_add(expected_len);
                                 if expected_len == 0 {
                                     complete_waiter(
@@ -1123,5 +1144,46 @@ mod tests {
         assert!(!content_range_starts_at("bytes */1000", 0));
         assert!(!content_range_starts_at("bytes abc-99/1000", 0));
         assert!(!content_range_starts_at("", 0));
+    }
+
+    #[test]
+    fn expected_range_len_clamps_to_eof_when_total_known() {
+        use super::expected_range_len;
+        // Small 64 KiB file with 128 KiB header read -> clamped to 64 KiB
+        assert_eq!(expected_range_len(0, 131_072, Some(65_536)), 65_536);
+        // Normal interior range
+        assert_eq!(expected_range_len(1000, 500, Some(10_000)), 500);
+        // Offset past EOF -> 0
+        assert_eq!(expected_range_len(10_000, 500, Some(10_000)), 0);
+        // Unknown total ('*') -> full requested length
+        assert_eq!(expected_range_len(0, 131_072, None), 131_072);
+    }
+
+    #[test]
+    fn validator_matches_detects_etag_and_last_modified_rotations() {
+        use super::validator_matches;
+        use cogzilla_tiler::RemoteValidator;
+        let v_etag = RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+        assert!(validator_matches(Some(&v_etag), Some("\"v1\""), None));
+        assert!(!validator_matches(Some(&v_etag), Some("\"v2\""), None));
+
+        let v_lm = RemoteValidator {
+            etag: None,
+            last_modified: Some("Mon, 01 Jan 2024 00:00:00 GMT".into()),
+        };
+        assert!(validator_matches(
+            Some(&v_lm),
+            None,
+            Some("Mon, 01 Jan 2024 00:00:00 GMT")
+        ));
+        assert!(!validator_matches(
+            Some(&v_lm),
+            None,
+            Some("Tue, 02 Jan 2024 00:00:00 GMT")
+        ));
+        assert!(validator_matches(None, Some("\"anything\""), None));
     }
 }

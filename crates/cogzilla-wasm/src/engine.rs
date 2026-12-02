@@ -839,23 +839,37 @@ impl WasmEngine {
             return Ok(out.bytes);
         }
 
-        // 2. Single-COG path via `CogReader::render`.
+        // 2. Single-COG path via `CogReader::render`, with one transparent reopen retry when a
+        //    remote COG's ETag / Last-Modified rotates (`SourceChanged` / HTTP 412).
         let resolved = self.resolve_uri(url);
-        let reader = CogReader::open(Arc::clone(&self.ctx), &resolved)
-            .await
-            .map_err(WasmError::from)?;
-        self.with_tables_mut(|t| {
-            t.opened_cogs.insert(url.to_string());
-        });
-        let info = reader.info();
-        let mut plan = build_render_plan(opts, info.band_count, 1).map_err(WasmError::bad_request)?;
-        plan.format = TilerOutputFormat::Raster(format);
-        let out = reader
-            .render(&geobox, &plan)
-            .await
-            .map_err(WasmError::from)?;
-        self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
-        Ok(out.bytes)
+        for attempt in 0..2 {
+            let reader = CogReader::open(Arc::clone(&self.ctx), &resolved)
+                .await
+                .map_err(WasmError::from)?;
+            self.with_tables_mut(|t| {
+                t.opened_cogs.insert(url.to_string());
+            });
+            let info = reader.info();
+            let mut plan =
+                build_render_plan(opts, info.band_count, 1).map_err(WasmError::bad_request)?;
+            plan.format = TilerOutputFormat::Raster(format);
+            match reader.render(&geobox, &plan).await {
+                Ok(out) => {
+                    self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
+                    return Ok(out.bytes);
+                }
+                Err(TilerError::Io(ref io))
+                    if attempt == 0
+                        && matches!(io.root(), cogzilla_tiler::IoError::SourceChanged { .. }) =>
+                {
+                    self.ctx.evict_cog_uri(&resolved, reader.cog.id);
+                    self.ctx.store.invalidate_uri(&resolved);
+                    continue;
+                }
+                Err(err) => return Err(WasmError::from(err)),
+            }
+        }
+        unreachable!("single-COG retry loop always returns on attempt 0 or 1")
     }
 
     async fn get_or_open_zarr(

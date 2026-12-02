@@ -196,6 +196,10 @@ mod imp {
             self.coalescer.range_cache().borrow_mut().clear();
         }
 
+        pub fn invalidate_uri(&self, uri: &str) {
+            self.coalescer.range_cache().borrow_mut().invalidate_uri(uri);
+        }
+
         pub fn register_local(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
             let key = uri.into();
             self.local_blobs.borrow_mut().remove(&key);
@@ -436,10 +440,11 @@ mod imp {
                     for item in span.items {
                         let rel_start = usize::try_from(item.offset.saturating_sub(span.start))
                             .unwrap_or(usize::MAX);
-                        let expected_len = total_size
-                            .map_or(u64::from(item.len), |t| {
-                                u64::from(item.len).min(t.saturating_sub(item.offset))
-                            }) as usize;
+                        let expected_len = crate::coalescer::expected_range_len(
+                            item.offset,
+                            u64::from(item.len),
+                            total_size,
+                        );
                         let rel_end = rel_start.saturating_add(expected_len);
                         if expected_len == 0 {
                             results[item.slot] = Bytes::new();
@@ -618,6 +623,8 @@ mod imp {
         pub fn set_compressed_range_cache_bytes(&self, _max_bytes: usize) {}
 
         pub fn clear_compressed_range_cache(&self) {}
+
+        pub fn invalidate_uri(&self, _uri: &str) {}
 
         /// Seed a simulated remote object for native host tests.
         pub fn insert_remote(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
