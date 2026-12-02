@@ -30,16 +30,16 @@ fn parse_json_rgba(v: &serde_json::Value) -> Option<[u8; 4]> {
     None
 }
 
-/// Custom TiTiler JSON `?colormap=` supporting discrete class maps (`{"10": [r,g,b,a], ...}`),
-/// linear continuous ramps (`?colormap_type=linear&colormap={"0":"#0000ff","255":"#ff0000"}`),
-/// and interval colormaps (`[[[min, max], [r,g,b,a]], ...]`).
+/// Custom JSON colormap supporting discrete class maps (`{"10": [r,g,b,a], ...}`),
+/// linear continuous ramps (`{"0":"#0000ff","255":"#ff0000"}`), and interval colormaps
+/// (`[[[min, max], [r,g,b,a]], ...]`).
 #[derive(Debug, Clone)]
 pub enum CustomColormap {
     Discrete {
         lut: Box<ColormapLut>,
         extra: HashMap<i64, [u8; 4]>,
-        /// When true (`?rescale=` was NOT explicitly supplied), look up raw integer values directly
-        /// instead of rescaling by the dtype range (fixes classified `Uint16`/`Int16`/`Float32` COGs).
+        /// When true (no explicit rescale was supplied), look up raw integer values directly
+        /// instead of rescaling by the dtype range (preserves classified `Uint16`/`Int16`/`Float32` rasters).
         direct_lookup: bool,
     },
     Linear {
@@ -325,7 +325,7 @@ pub enum ColormapName {
 }
 
 impl ColormapName {
-    /// Named catalog constants so internal defaults and explicit `?colormap_name=` requests
+    /// Named catalog constants so internal defaults and explicit colormap lookups
     /// resolve to the exact same `Catalog(idx)` entry and LUT bytes.
     #[allow(non_upper_case_globals)]
     pub const Viridis: Self = Self::Catalog(crate::colormap_catalog::lookup_catalog_index_const("viridis"));

@@ -36,23 +36,23 @@
 //!   [`encode_npy_typed`], [`encode_npy_typed_f64`], plus the low-level codec modules
 //!   [`png_fast`], [`jpeg_fast`], and [`webp_fast`].
 //!
-//! Additional lower-level resampling, stencil, and NPY helpers are re-exported at the crate root
-//! for workspace crates (`cogzilla-tiler`, `cogzilla-gpu`, `cogzilla-zonal`, `cogzilla-server`).
+//! Additional lower-level resampling, stencil, horizon, and NPY helpers are re-exported at the
+//! crate root for callers building custom rendering pipelines.
 //!
 //! # Where to Find Common Operations
 //!
 //! | Operation | Where to find it |
 //! |---|---|
 //! | Render an in-memory `f32` grid to PNG/WebP/JPEG or encode numeric arrays | [`render_f32_array`], [`render_f32_array_to_size`], [`encode_f32_array`], [`ArrayEncoding`], [`SingleBandStyle`] |
-//! | Render single-band or multi-band RGB tiles | [`render_single_band`], [`render_rgb_bands`], [`RgbStyle`] |
-//! | Compile & evaluate band-math expressions | [`ExprProgram`], [`render_expr_vm`], [`point_expr`] |
+//! | Render single-band, RGB, or astronomical Lupton tiles | [`render_single_band`], [`render_rgb_bands`], [`render_lupton_rgb`], [`RgbStyle`], [`LuptonParams`] |
+//! | Compile & evaluate band-math expressions | [`ExprProgram`], [`ExprStage`], [`SpatialOp`], [`render_expr_vm`], [`point_expr`] |
 //! | Compute built-in spectral indices (NDVI, EVI, …) | [`SpectralExpr`], [`render_bandmath`], [`bandmath`] |
-//! | Render DEM terrain & hillshade derivatives | [`render_terrain_tile`], [`render_dem_algorithm`], [`DemAlgorithm`] |
-//! | Filter SAR speckle & project complex SAR/InSAR | [`render_speckle_tile`], [`render_sar_rgb`], [`render_complex_tile`], [`render_complex_coherence_tile`] |
-//! | Apply colormaps, LUTs, and color formulas | [`ColormapName`], [`ColormapLut`], [`CustomColormap`], [`ColorFormula`] |
-//! | Resample decoded tile blocks with nodata/scale | [`BandSource`], [`ResampleMode`], [`sample_general`] |
+//! | Render DEM terrain, hillshade, & horizon/sky-view derivatives | [`render_terrain_tile`], [`render_dem_algorithm`], [`DemAlgorithm`], [`eval_horizon_plane`], [`eval_shaded_relief_horizon_plane`], [`HorizonPlaneGrid`] |
+//! | Filter SAR speckle, project complex SAR/InSAR, & pansharpen | [`render_speckle_tile`], [`render_sar_rgb`], [`render_complex_tile`], [`render_complex_coherence_tile`], [`pansharpen_scanline`], [`PansharpenMethod`] |
+//! | Apply colormaps, LUTs, and `rio-color` formulas | [`ColormapName`], [`ColormapLut`], [`CustomColormap`], [`ColorFormula`] |
+//! | Resample decoded tile blocks with nodata/scale | [`BandSource`], [`ResampleMode`], [`sample_general`], [`sample_f64_general`] |
 //! | Encode RGBA or typed NumPy `.npy` outputs | [`encode_rgba_tile`], [`encode_npy_typed`], [`OutputFormat`], [`png_fast`], [`jpeg_fast`], [`webp_fast`] |
-//! | Extract isoline contours & polygonized grids | [`vector::march_isobands`], [`vector::polygonize_grid`], [`pixel_selection::Selection`] |
+//! | Extract isoline contours, filled isobands, polygons, & MVT tiles | [`vector::march_contours`], [`vector::march_isobands`], [`vector::polygonize_grid`], [`vector::encode_mvt_tile`], [`pixel_selection::Selection`] |
 //!
 //! # Example: Render an in-memory `f32` array to PNG
 //!
@@ -71,19 +71,55 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! # Example: Band-math expression VM
+//! # Example: Band-math expression VM & colormaps
 //!
 //! ```
 //! use std::str::FromStr;
-//! use cogzilla_kernel::{ColormapName, ExprProgram};
+//! use cogzilla_kernel::{ColormapName, ColorFormula, ExprProgram, SpectralExpr};
 //!
 //! let ndvi = ExprProgram::compile("(b2 - b1) / (b2 + b1)")?;
 //! let val = ndvi.eval_by_band(&[0.2, 0.6]);
 //! assert!((val - 0.5).abs() < 1e-6);
 //!
+//! let preset = SpectralExpr::from_str("ndvi")?;
+//! assert!((preset.eval_slice(&[0.6, 0.2]) - 0.5).abs() < 1e-6);
+//!
 //! let cmap = ColormapName::from_str("viridis")?;
 //! let rgb = cmap.lut().rgb[128];
 //! assert_ne!(rgb, [0, 0, 0]);
+//!
+//! let formula = ColorFormula::parse("Gamma RGB 1.5")?;
+//! let (r, g, b) = formula.apply_rgb(rgb[0], rgb[1], rgb[2]);
+//! assert!(r >= rgb[0] && g >= rgb[1] && b >= rgb[2]);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Example: Marching-squares contours & discrete polygonization
+//!
+//! ```
+//! use cogzilla_kernel::vector::{ContourGrid, march_contours, polygonize_grid};
+//!
+//! // Simple 3x3 elevation ramp from 0.0 to 2.0 across [0, 3] x [0, 3].
+//! let elev = ContourGrid::from_pixel_centers(
+//!     [0.0, 0.0, 3.0, 3.0],
+//!     3,
+//!     3,
+//!     vec![0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0],
+//! )?;
+//! let contours = march_contours(&elev, &[0.5, 1.5], 0)?;
+//! assert_eq!(contours.len(), 2);
+//! assert!(contours.iter().all(|c| !c.lines.is_empty()));
+//!
+//! let classes = ContourGrid::from_pixel_centers(
+//!     [0.0, 0.0, 2.0, 2.0],
+//!     2,
+//!     2,
+//!     vec![1.0, 1.0, 2.0, 2.0],
+//! )?;
+//! let polys = polygonize_grid(&classes, 0)?;
+//! assert_eq!(polys.len(), 2);
+//! assert_eq!(polys[0].value, 1);
+//! assert_eq!(polys[1].value, 2);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 

@@ -104,7 +104,7 @@ impl SpectralExpr {
         }
     }
 
-    /// Default visualization rescale `(min, max)` when `?rescale=` is omitted.
+    /// Default visualization rescale `(min, max)` when no explicit rescale is supplied.
     #[inline(always)]
     pub const fn default_rescale(self) -> (f32, f32) {
         match self {

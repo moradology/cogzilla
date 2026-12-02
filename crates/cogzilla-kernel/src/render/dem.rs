@@ -495,8 +495,8 @@ pub fn render_terrain_tile<const N: usize>(
     }
 }
 
-/// Rescale denominator preserving sign for inverted stretches (`?rescale=255,0`) and negative
-/// GDAL `scale` (`?unscale=true`), while avoiding division by zero on degenerate `min == max`.
+/// Rescale denominator preserving sign for inverted stretches (`min > max`) and negative
+/// GDAL `scale` (when unscaling), while avoiding division by zero on degenerate `min == max`.
 #[inline(always)]
 pub fn safe_rescale_denom(min: f32, max: f32) -> f32 {
     let d = max - min;

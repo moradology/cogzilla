@@ -9,17 +9,18 @@ enum ColorStage {
     Saturation(f64),
 }
 
-/// Precompiled `rio-color` / TiTiler `?color_formula=` pipeline
-/// (supports `Gamma`, `Sigmoidal`, and `Saturation`, with either space-separated or
-/// comma-separated ops, e.g. `"Gamma RGB 1.5 Sigmoidal RGB 15 0.35 Saturation 1.2"`).
-/// Consecutive LUT ops (Gamma & Sigmoidal) are fused into 3x 256-byte LUTs while preserving
-/// exact left-to-right ordering around `Saturation` stages.
 /// Borrowed `(R, G, B)` 256-entry color lookup tables.
 pub type RgbLutRefs<'a> = (&'a [u8; 256], &'a [u8; 256], &'a [u8; 256]);
 
 /// Optional fused RGB LUT stage followed by an optional LCH saturation factor.
 pub type LutThenSaturation<'a> = (Option<RgbLutRefs<'a>>, Option<f32>);
 
+/// Precompiled `rio-color` color-formula pipeline (supports `Gamma`, `Sigmoidal`, and
+/// `Saturation`, with either space-separated or comma-separated ops, e.g.
+/// `"Gamma RGB 1.5 Sigmoidal RGB 15 0.35 Saturation 1.2"`).
+///
+/// Consecutive LUT ops (`Gamma` & `Sigmoidal`) are fused into 3x 256-byte LUTs while preserving
+/// exact left-to-right ordering around `Saturation` stages.
 #[derive(Debug, Clone)]
 pub struct ColorFormula {
     stages: Vec<ColorStage>,

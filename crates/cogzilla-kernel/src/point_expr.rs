@@ -270,7 +270,7 @@ impl More {
 /// Whether a tree is true or false rather than a number: what `~` turns over as logic.
 ///
 /// Kept in sync with [`crate::expr_vm`]'s boolean-result tracking so `~` chooses logical NOT
-/// versus bitwise integer NOT identically on point and tile routes.
+/// versus bitwise integer NOT identically across point and tile evaluation.
 fn is_logical(node: &Node) -> bool {
     match node {
         Node::More(more) => match more.as_ref() {
