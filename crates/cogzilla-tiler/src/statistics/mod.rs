@@ -896,3 +896,312 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use cogzilla_io::{MemoryByteStore, OpenedCog};
+    use cogzilla_kernel::ExprProgram;
+    use cogzilla_tiff::geotiff::{
+        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
+    };
+    use cogzilla_zonal::StatsOptions;
+
+    use crate::cog::TilerContext;
+    use crate::error::TilerError;
+
+    use super::compute_statistics_with_options;
+
+    async fn open_f32_cog(
+        uri: &str,
+        w: u32,
+        h: u32,
+        vals: &[f32],
+        nodata: Option<&str>,
+    ) -> (TilerContext<MemoryByteStore>, Arc<OpenedCog>) {
+        let mut raw = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let spec = GeoTiffSpec {
+            width: w,
+            height: h,
+            bands: 1,
+            sample: GeoTiffSample::F32,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            nodata,
+            bbox: [0.0, 0.0, w as f64, h as f64],
+            epsg: 4326,
+        };
+        let bytes = write_geotiff(&spec, |buf| buf.extend_from_slice(&raw)).to_vec();
+        let store = MemoryByteStore::new();
+        store.insert(uri, bytes);
+        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+        let cog = ctx.open_cog(uri).await.unwrap();
+        (ctx, cog)
+    }
+
+    async fn open_u8_cog(
+        uri: &str,
+        w: u32,
+        h: u32,
+        vals: &[u8],
+        nodata: Option<&str>,
+    ) -> (TilerContext<MemoryByteStore>, Arc<OpenedCog>) {
+        let spec = GeoTiffSpec {
+            width: w,
+            height: h,
+            bands: 1,
+            sample: GeoTiffSample::U8,
+            sample_format_tag: false,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            nodata,
+            bbox: [0.0, 0.0, w as f64, h as f64],
+            epsg: 4326,
+        };
+        let bytes = write_geotiff(&spec, |buf| buf.extend_from_slice(vals)).to_vec();
+        let store = MemoryByteStore::new();
+        store.insert(uri, bytes);
+        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+        let cog = ctx.open_cog(uri).await.unwrap();
+        (ctx, cog)
+    }
+
+    #[tokio::test]
+    async fn statistics_min_max_mean_std_and_percentiles_accuracy() {
+        // 4x4 raster with exact values 1..=16:
+        // sum = 136, mean = 8.5, population variance = 21.25, std = sqrt(21.25) ≈ 4.6097722
+        let vals: Vec<f32> = (1..=16).map(|v| v as f32).collect();
+        let (ctx, cog) = open_f32_cog("mem://stats_ramp.tif", 4, 4, &vals, None).await;
+        let opts = StatsOptions {
+            percentiles: vec![0.0, 25.0, 50.0, 75.0, 100.0],
+            ..StatsOptions::default()
+        };
+
+        let json = compute_statistics_with_options(&ctx, &cog, 1024, None, false, None, &opts)
+            .await
+            .unwrap();
+        let b1 = &json["b1"];
+
+        assert_eq!(b1["min"].as_f64(), Some(1.0));
+        assert_eq!(b1["max"].as_f64(), Some(16.0));
+        assert!((b1["mean"].as_f64().unwrap() - 8.5).abs() < 1e-5);
+        assert!((b1["std"].as_f64().unwrap() - 21.25_f64.sqrt()).abs() < 1e-4);
+        // rio-tiler quantile_rank: ceil(q * n) - 1 -> for 1..=16, 50% is lower middle (8.0)
+        assert!((b1["median"].as_f64().unwrap() - 8.0).abs() < 1e-5);
+        assert!((b1["sum"].as_f64().unwrap() - 136.0).abs() < 1e-5);
+        assert_eq!(b1["valid_pixels"].as_u64(), Some(16));
+        assert_eq!(b1["masked_pixels"].as_u64(), Some(0));
+        assert!((b1["valid_percent"].as_f64().unwrap() - 100.0).abs() < 1e-5);
+
+        assert!((b1["percentile_0"].as_f64().unwrap() - 1.0).abs() < 1e-5);
+        assert!((b1["percentile_25"].as_f64().unwrap() - 4.0).abs() < 1e-5);
+        assert!((b1["percentile_50"].as_f64().unwrap() - 8.0).abs() < 1e-5);
+        assert!((b1["percentile_75"].as_f64().unwrap() - 12.0).abs() < 1e-5);
+        assert!((b1["percentile_100"].as_f64().unwrap() - 16.0).abs() < 1e-5);
+    }
+
+    #[tokio::test]
+    async fn statistics_histogram_bins_edges_and_range() {
+        // 16 values: four each in [0, 10), [10, 20), [20, 30), [30, 40]
+        let vals: Vec<f32> = vec![
+            1.0, 2.0, 5.0, 9.0, //
+            11.0, 12.0, 15.0, 19.0, //
+            21.0, 22.0, 25.0, 29.0, //
+            31.0, 32.0, 35.0, 40.0, //
+        ];
+        let (ctx, cog) = open_f32_cog("mem://stats_hist.tif", 4, 4, &vals, None).await;
+
+        // Explicit histogram_bins + histogram_range
+        let opts_range = StatsOptions {
+            histogram_bins: 4,
+            histogram_range: Some((0.0, 40.0)),
+            ..StatsOptions::default()
+        };
+        let json =
+            compute_statistics_with_options(&ctx, &cog, 1024, None, false, None, &opts_range)
+                .await
+                .unwrap();
+        let hist = json["b1"]["histogram"].as_array().expect("histogram [counts, edges]");
+        assert_eq!(hist.len(), 2);
+        let counts: Vec<u64> = hist[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        let edges: Vec<f64> = hist[1]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert_eq!(counts, vec![4, 4, 4, 4]);
+        assert_eq!(edges.len(), 5);
+        assert!((edges[0] - 0.0).abs() < 1e-6);
+        assert!((edges[4] - 40.0).abs() < 1e-6);
+
+        // Custom non-uniform histogram_edges: [0, 10, 30, 40] -> counts [4, 8, 4]
+        let opts_edges = StatsOptions {
+            histogram_edges: Some(vec![0.0, 10.0, 30.0, 40.0]),
+            ..StatsOptions::default()
+        };
+        let json_e =
+            compute_statistics_with_options(&ctx, &cog, 1024, None, false, None, &opts_edges)
+                .await
+                .unwrap();
+        let hist_e = json_e["b1"]["histogram"].as_array().unwrap();
+        let counts_e: Vec<u64> = hist_e[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert_eq!(counts_e, vec![4, 8, 4]);
+    }
+
+    #[tokio::test]
+    async fn statistics_nodata_exclusion_and_all_nodata_handling() {
+        // Partial nodata (-9999): 8 masked, 8 valid (4x 10.0, 4x 30.0 => mean=20, std=10)
+        let partial: Vec<f32> = vec![
+            -9999.0, -9999.0, -9999.0, -9999.0, //
+            -9999.0, -9999.0, -9999.0, -9999.0, //
+            10.0, 10.0, 10.0, 10.0, //
+            30.0, 30.0, 30.0, 30.0, //
+        ];
+        let (ctx, cog) =
+            open_f32_cog("mem://stats_partial_nd.tif", 4, 4, &partial, Some("-9999")).await;
+        let json = compute_statistics_with_options(
+            &ctx,
+            &cog,
+            1024,
+            None,
+            false,
+            None,
+            &StatsOptions::default(),
+        )
+        .await
+        .unwrap();
+        let b1 = &json["b1"];
+        assert_eq!(b1["valid_pixels"].as_u64(), Some(8));
+        assert_eq!(b1["masked_pixels"].as_u64(), Some(8));
+        assert!((b1["valid_percent"].as_f64().unwrap() - 50.0).abs() < 1e-5);
+        assert_eq!(b1["min"].as_f64(), Some(10.0));
+        assert_eq!(b1["max"].as_f64(), Some(30.0));
+        assert!((b1["mean"].as_f64().unwrap() - 20.0).abs() < 1e-5);
+        assert!((b1["std"].as_f64().unwrap() - 10.0).abs() < 1e-5);
+
+        // All-nodata raster: 0 valid, 16 masked, valid_percent == 0.0
+        let all_nd = vec![-9999.0f32; 16];
+        let (ctx_nd, cog_nd) =
+            open_f32_cog("mem://stats_all_nd.tif", 4, 4, &all_nd, Some("-9999")).await;
+        let json_nd = compute_statistics_with_options(
+            &ctx_nd,
+            &cog_nd,
+            1024,
+            None,
+            false,
+            None,
+            &StatsOptions::default(),
+        )
+        .await
+        .unwrap();
+        let b1_nd = &json_nd["b1"];
+        assert_eq!(b1_nd["valid_pixels"].as_u64(), Some(0));
+        assert_eq!(b1_nd["masked_pixels"].as_u64(), Some(16));
+        assert_eq!(b1_nd["valid_percent"].as_f64(), Some(0.0));
+        assert!(b1_nd["min"].is_null());
+        assert!(b1_nd["max"].is_null());
+        assert!(b1_nd["mean"].is_null());
+    }
+
+    #[tokio::test]
+    async fn statistics_categorical_vs_continuous_and_category_filter() {
+        // 4x4 uint8: 1 (x5), 2 (x7), 5 (x4)
+        let vals: Vec<u8> = vec![
+            1, 1, 1, 1, //
+            1, 2, 2, 2, //
+            2, 2, 2, 2, //
+            5, 5, 5, 5, //
+        ];
+        let (ctx, cog) = open_u8_cog("mem://stats_cat.tif", 4, 4, &vals, None).await;
+
+        // Continuous mode: no categories map, continuous histogram [[counts], [edges]]
+        let cont = compute_statistics_with_options(
+            &ctx,
+            &cog,
+            1024,
+            None,
+            false,
+            None,
+            &StatsOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(cont["b1"].get("categories").is_none());
+        assert_eq!(cont["b1"]["histogram"].as_array().unwrap().len(), 2);
+
+        // Categorical mode: categories map has exact counts for 1, 2, 5
+        let cat_opts = StatsOptions {
+            categorical: true,
+            ..StatsOptions::default()
+        };
+        let cat = compute_statistics_with_options(&ctx, &cog, 1024, None, false, None, &cat_opts)
+            .await
+            .unwrap();
+        let cats = cat["b1"]["categories"].as_object().expect("categories object");
+        assert_eq!(cats.get("1").and_then(|v| v.as_u64()), Some(5));
+        assert_eq!(cats.get("2").and_then(|v| v.as_u64()), Some(7));
+        assert_eq!(cats.get("5").and_then(|v| v.as_u64()), Some(4));
+
+        // Categorical mode with explicit `categories` filter restricts reported keys
+        let filtered_opts = StatsOptions {
+            categorical: true,
+            categories: Some(vec![1.0, 5.0]),
+            ..StatsOptions::default()
+        };
+        let filtered =
+            compute_statistics_with_options(&ctx, &cog, 1024, None, false, None, &filtered_opts)
+                .await
+                .unwrap();
+        let fcats = filtered["b1"]["categories"].as_object().unwrap();
+        assert_eq!(fcats.len(), 2);
+        assert_eq!(fcats.get("1").and_then(|v| v.as_u64()), Some(5));
+        assert_eq!(fcats.get("5").and_then(|v| v.as_u64()), Some(4));
+        assert!(!fcats.contains_key("2"));
+    }
+
+    #[tokio::test]
+    async fn statistics_rejects_out_of_range_bidx_and_expression_bands() {
+        let vals = vec![1.0f32; 16];
+        let (ctx, cog) = open_f32_cog("mem://stats_oob_bidx.tif", 4, 4, &vals, None).await;
+
+        for bad_bidx in [vec![0u16], vec![2u16]] {
+            let opts = StatsOptions {
+                bidx: Some(bad_bidx),
+                ..StatsOptions::default()
+            };
+            let err = compute_statistics_with_options(&ctx, &cog, 1024, None, false, None, &opts)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, TilerError::BadRequest(_)), "got {err:?}");
+        }
+
+        let prog = ExprProgram::compile("b1 + b2").unwrap();
+        let opts_expr = StatsOptions {
+            expressions: Some(vec![("b1 + b2".to_string(), prog)]),
+            ..StatsOptions::default()
+        };
+        let err =
+            compute_statistics_with_options(&ctx, &cog, 1024, None, false, None, &opts_expr)
+                .await
+                .unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(_)), "got {err:?}");
+    }
+}
