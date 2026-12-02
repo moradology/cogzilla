@@ -42,6 +42,8 @@ pub enum TiffError {
         tiles_down: u32,
         bands: u16,
     },
+    #[error(transparent)]
+    Codec(#[from] cogzilla_codec::CodecError),
 }
 
 /// Human-readable TIFF specification name for a `PhotometricInterpretation` (tag 262) code.
@@ -224,7 +226,7 @@ impl IfdMeta {
 
     #[inline(always)]
     pub fn tile_byte_range(&self, tx: u32, ty: u32, band: u16) -> Option<(u64, u32)> {
-        if tx >= self.tiles_across || ty >= self.tiles_down {
+        if tx >= self.tiles_across || ty >= self.tiles_down || band >= self.samples_per_pixel {
             return None;
         }
         let idx = self.tile_index(tx, ty, band);
