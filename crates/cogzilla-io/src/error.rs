@@ -523,4 +523,144 @@ mod tests {
             ErrorKind::LimitExceeded
         );
     }
+
+    #[test]
+    fn root_and_is_fatal_unwrap_shared_and_distinguish_forbidden() {
+        let leaf = IoError::Forbidden("https://denied.example/a.tif".into());
+        let wrapped = IoError::Shared(Arc::new(IoError::Shared(Arc::new(leaf))));
+        assert!(matches!(wrapped.root(), IoError::Forbidden(_)));
+        assert!(wrapped.is_fatal());
+
+        // Upstream 403 / filesystem PermissionDenied have ErrorKind::Forbidden but are NOT fatal
+        // allowlist refusals.
+        let http_403 = IoError::HttpStatus {
+            status: 403,
+            url: "https://example.com/private.tif".into(),
+        };
+        assert_eq!(http_403.kind(), ErrorKind::Forbidden);
+        assert!(!http_403.is_fatal());
+
+        let fs_denied = IoError::Fs(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "eacces",
+        ));
+        assert_eq!(fs_denied.kind(), ErrorKind::Forbidden);
+        assert!(!fs_denied.is_fatal());
+    }
+
+    #[test]
+    fn format_limit_exceeded_handles_zero_and_non_mib_boundaries() {
+        let zero = IoError::LimitExceeded {
+            what: "items",
+            limit: 0,
+            actual: 1,
+        };
+        assert_eq!(zero.to_string(), "limit exceeded: 1 > 0 items");
+
+        let exact_mib = IoError::LimitExceeded {
+            what: "bytes",
+            limit: 1024 * 1024,
+            actual: 2 * 1024 * 1024,
+        };
+        assert_eq!(
+            exact_mib.to_string(),
+            "limit exceeded: 2097152 > 1 MiB (1048576 bytes) bytes"
+        );
+
+        let non_mib = IoError::LimitExceeded {
+            what: "bytes",
+            limit: 1024 * 1024 + 1,
+            actual: 2 * 1024 * 1024,
+        };
+        assert_eq!(non_mib.to_string(), "limit exceeded: 2097152 > 1048577 bytes");
+    }
+
+    #[test]
+    fn format_error_chain_deduplicates_and_skips_empty_sources() {
+        #[derive(Debug)]
+        struct ChainErr {
+            msg: &'static str,
+            src: Option<Box<ChainErr>>,
+        }
+        impl std::fmt::Display for ChainErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.msg)
+            }
+        }
+        impl std::error::Error for ChainErr {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.src.as_deref().map(|e| e as &(dyn std::error::Error + 'static))
+            }
+        }
+
+        let err = ChainErr {
+            msg: "outer: inner-sub",
+            src: Some(Box::new(ChainErr {
+                msg: "inner-sub", // already contained in prev -> skipped
+                src: Some(Box::new(ChainErr {
+                    msg: "", // empty -> skipped
+                    src: Some(Box::new(ChainErr {
+                        msg: "tls handshake failed",
+                        src: Some(Box::new(ChainErr {
+                            msg: "tls handshake failed", // exact duplicate -> skipped
+                            src: Some(Box::new(ChainErr {
+                                msg: "UnknownIssuer",
+                                src: None,
+                            })),
+                        })),
+                    })),
+                })),
+            })),
+        };
+        assert_eq!(
+            format_error_chain(&err),
+            "outer: inner-sub: tls handshake failed: UnknownIssuer"
+        );
+    }
+
+    #[test]
+    fn redact_http_url_handles_edge_cases() {
+        assert_eq!(
+            redact_http_url("https://user:p@ss@host.example.com:8443/a/b?k=v#h"),
+            "https://host.example.com:8443/a/b"
+        );
+        assert_eq!(
+            redact_http_url("https://user:pass@host.example.com"),
+            "https://host.example.com"
+        );
+        assert_eq!(
+            redact_http_url("https://host.example.com/path#only-frag"),
+            "https://host.example.com/path"
+        );
+        assert_eq!(redact_http_url("/local/path/file.tif"), "/local/path/file.tif");
+    }
+
+    #[test]
+    fn parse_content_range_total_and_validate_headers_edge_cases() {
+        assert_eq!(parse_content_range_total_str("bytes 0-99/1000"), Some(1000));
+        assert_eq!(parse_content_range_total_str("  BYTES 10-19/ 20  "), Some(20));
+        assert_eq!(parse_content_range_total_str("bytes 0-99/*"), None);
+        assert_eq!(parse_content_range_total_str("bytes */1000"), Some(1000));
+        assert_eq!(parse_content_range_total_str("items 0-9/10"), None);
+        assert_eq!(parse_content_range_total_str("bytes 0-9"), None);
+        assert_eq!(parse_content_range_total_str("bytes 0-9/notanumber"), None);
+        assert_eq!(parse_content_range_total_str(""), None);
+
+        // validate_content_range_headers edge cases
+        assert!(validate_content_range_headers(None, Some("  bytes   128 - 255/1024 "), 128));
+        assert!(!validate_content_range_headers(None, Some("bytes */1024"), 0));
+        assert!(!validate_content_range_headers(None, Some("bytes abc-255/1024"), 0));
+        assert!(!validate_content_range_headers(
+            Some("  MULTIPART/BYTERANGES; boundary=xyz"),
+            Some("bytes 0-10/100"),
+            0
+        ));
+
+        // parse_range_header_start edge cases
+        assert_eq!(parse_range_header_start("bytes=100-"), Some(100));
+        assert_eq!(parse_range_header_start("bytes=-500"), None);
+        assert_eq!(parse_range_header_start("bytes=abc-500"), None);
+        assert_eq!(parse_range_header_start("bytes=100"), None);
+        assert_eq!(parse_range_header_start(""), None);
+    }
 }
