@@ -74,6 +74,7 @@ from oracle_lib import (
     compare_images,
     compare_npy,
     first_json_diff,
+    geometry_coverage_truth,
     lonlat_to_tile,
     require_nonzero_cases,
     same_place,
@@ -3014,7 +3015,12 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
     return out
 
 
-def compare_stats_strict(j_cw: dict, j_tt: dict) -> tuple[bool, str]:
+def compare_stats_strict(
+    j_cw: dict, j_tt: dict, *, coverage: bool = True, valid_percent_tol: float = 1.0
+) -> tuple[bool, str]:
+    """Compare statistics field by field. `coverage=False` for geometry statistics, whose
+    count / masked_pixels / valid_percent are geometry-relative in cogzilla and window-relative
+    in TiTiler (titiler-divergences.md 1.1); check those with `geometry_coverage_truth`."""
     if set(j_cw.keys()) != set(j_tt.keys()):
         return False, f"KEYS DIFF cw={sorted(j_cw.keys())} vs tt={sorted(j_tt.keys())}"
     diffs = []
@@ -3093,7 +3099,7 @@ def compare_stats_strict(j_cw: dict, j_tt: dict) -> tuple[bool, str]:
         ca, cb = a.get("count"), b.get("count")
         if (ca is None) != (cb is None):
             diffs.append(f"{k}.count: cw={ca} vs tt={cb}")
-        cov_diff = check_stats_coverage(a, b, k)
+        cov_diff = check_stats_coverage(a, b, k, valid_percent_tol=valid_percent_tol) if coverage else None
         if cov_diff is not None:
             diffs.append(cov_diff)
     if diffs:
@@ -12727,7 +12733,11 @@ def main() -> int:
                         else:
                             with rasterio.MemoryFile(r_cw.content) as mfc, mfc.open() as dc, rasterio.MemoryFile(r_tt.content) as mft, mft.open() as dt:
                                 ac, at = dc.read(), dt.read()
-                                mc, mt = ac[1] > 0, at[1] > 0
+                                # Validity from a trailing alpha band when there is one (TiTiler's
+                                # float64 alpha, which GDAL ignores), else from GDAL's mask
+                                # (cogzilla's internal mask IFD, #1404).
+                                mc = ac[1] > 0 if ac.shape[0] > 1 else dc.dataset_mask() > 0
+                                mt = at[1] > 0 if at.shape[0] > 1 else dt.dataset_mask() > 0
                                 both = mc & mt
                                 mask_eq = float((mc == mt).mean()) * 100.0
                                 merr = float(np.max(np.abs(ac[0][both] - at[0][both]))) if both.any() else 999.0
@@ -12932,7 +12942,13 @@ def main() -> int:
                         else:
                             ok, detail = same_place(r_cw, r_tt)
                     elif kind == "stats":
-                        ok, detail = compare_stats_strict(r_cw.json(), r_tt.json())
+                        # Smoothing resamplers keep a pixel only where most of the kernel weight is
+                        # valid (titiler-divergences.md, nodata boundary), so masks differ along
+                        # nodata edges: allow 2 points of valid_percent there.
+                        smoothing = "resampling=" in path and "resampling=nearest" not in path
+                        ok, detail = compare_stats_strict(
+                            r_cw.json(), r_tt.json(), valid_percent_tol=2.0 if smoothing else 1.0
+                        )
                     elif kind == "stats_w23":
                         jc, jt = r_cw.json(), r_tt.json()
                         ok, detail = compare_stats_strict(jc, jt)
@@ -13159,12 +13175,22 @@ def main() -> int:
                         for fi in range(2):
                             sc = fc_c["features"][fi]["properties"]["statistics"]
                             st = fc_t["features"][fi]["properties"]["statistics"]
-                            fok, fdet = compare_stats_strict(sc, st)
+                            fok, fdet = compare_stats_strict(sc, st, coverage=False)
+                            feats = body.get("features") if isinstance(body, dict) else None
+                            truth = geometry_coverage_truth(
+                                path, feats[fi] if feats and fi < len(feats) else None, sc, f"f{fi}:"
+                            )
+                            if truth is not None:
+                                fok, fdet = False, f"{fdet} ({truth})"
                             ok = ok and fok
                             dets.append(f"f{fi}:{fdet}")
                         detail = " | ".join(dets)
                     elif kind == "post_stats":
-                        ok, detail = compare_stats_strict(r_cw.json()["properties"]["statistics"], r_tt.json()["properties"]["statistics"])
+                        sc = r_cw.json()["properties"]["statistics"]
+                        ok, detail = compare_stats_strict(sc, r_tt.json()["properties"]["statistics"], coverage=False)
+                        truth = geometry_coverage_truth(path, body if isinstance(body, dict) else None, sc, "")
+                        if truth is not None:
+                            ok, detail = False, f"{detail} ({truth})"
                     elif kind == "point":
                         ok, detail = compare_point_strict(r_cw.json(), r_tt.json())
                     else:

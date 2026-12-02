@@ -1146,8 +1146,6 @@ class OracleLibTests(unittest.TestCase):
         # on a raster with no nodata under the polygons. The file, not TiTiler, settles it.
         import tempfile
 
-        import titiler_diff_oracle as tdo
-
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "valid.tif")
             with rasterio.open(path, "w", driver="GTiff", height=100, width=100, count=1, dtype="float32",
@@ -1161,13 +1159,13 @@ class OracleLibTests(unittest.TestCase):
             ]}}
             good = {"b1": {"count": 4600.0, "masked_pixels": 0.0, "valid_percent": 100.0}}
             bad = {"b1": {"count": 4600.0, "masked_pixels": 400.0, "valid_percent": 92.0}}
-            self.assertIsNone(tdo._geometry_coverage_truth(req, gc, good, ""))
-            self.assertIsNotNone(tdo._geometry_coverage_truth(req, gc, bad, ""))
+            self.assertIsNone(olib.geometry_coverage_truth(req, gc, good, ""))
+            self.assertIsNotNone(olib.geometry_coverage_truth(req, gc, bad, ""))
             # Out-of-range fields fail whatever the geometry.
-            self.assertIsNotNone(tdo._geometry_coverage_truth(req, None, {"b1": {"valid_percent": 140.0}}, ""))
+            self.assertIsNotNone(olib.geometry_coverage_truth(req, None, {"b1": {"valid_percent": 140.0}}, ""))
             # A polygon reaching outside the raster has no exact expectation.
             out = {"type": "Polygon", "coordinates": [[[50, 50], [150, 50], [150, 150], [50, 150], [50, 50]]]}
-            self.assertIsNone(tdo._geometry_coverage_truth(req, out, bad, ""))
+            self.assertIsNone(olib.geometry_coverage_truth(req, out, bad, ""))
 
     @unittest.skipIf(np is None or rasterio is None, "numpy or rasterio not installed")
     def test_compare_geotiffs_float_alpha_band_against_internal_mask(self):

@@ -884,14 +884,85 @@ def require_nonzero_cases(count: int, filter_desc: str = "") -> Diff:
     return True, f"{count} checks matched"
 
 
-def check_stats_coverage(a: Mapping[str, Any], b: Mapping[str, Any], path: str = "$") -> str | None:
+def geometry_coverage_truth(path: str, feature: dict | None, stats: dict, label: str) -> str | None:
+    """Check geometry statistics coverage against the source file instead of TiTiler.
+
+    cogzilla reports `count`, `masked_pixels` and `valid_percent` relative to the polygon (exact
+    coverage, titiler-divergences.md 1.1); TiTiler relative to the polygon's bounding window, and
+    with `max_size` the two servers count on different grids. What the file settles: a polygon
+    inside the raster whose bounding box holds no masked source pixel is 100% valid.
+    """
+    from urllib.parse import parse_qs, urlparse
+
+    import rasterio
+    from rasterio.warp import transform_geom
+
+    for band, b in stats.items():
+        if not isinstance(b, dict) or "valid_percent" not in b:
+            continue
+        vp, masked = b.get("valid_percent"), b.get("masked_pixels")
+        if not (_is_finite_number(vp) and 0.0 <= float(vp) <= 100.0):
+            return f"{label}{band}.valid_percent out of range: {vp}"
+        if masked is not None and not (_is_finite_number(masked) and float(masked) >= 0.0):
+            return f"{label}{band}.masked_pixels negative or non-finite: {masked}"
+    if not feature:
+        return None
+    geom = feature.get("geometry", feature)
+    kinds = {g.get("type") for g in (geom.get("geometries") or [geom])}
+    if not kinds <= {"Polygon", "MultiPolygon"}:
+        return None
+    parsed = urlparse(path)
+    query = parse_qs(parsed.query)
+    url = (query.get("url") or [None])[0]
+    # Only a single local raster has a file to check against (not STAC items or mosaics).
+    if not parsed.path.startswith("/cog/") or not url or "://" in url:
+        return None
+    try:
+        ds = rasterio.open(url)
+    except rasterio.errors.RasterioIOError:
+        return None
+    with ds:
+        coord_crs = (query.get("coord_crs") or ["EPSG:4326"])[0]
+        xs, ys = [], []
+
+        def walk(coords: object) -> None:
+            if isinstance(coords, (list, tuple)) and coords and isinstance(coords[0], (int, float)):
+                xs.append(float(coords[0]))
+                ys.append(float(coords[1]))
+            elif isinstance(coords, (list, tuple)):
+                for c in coords:
+                    walk(c)
+
+        projected = transform_geom(coord_crs, ds.crs, geom)
+        for part in projected.get("geometries") or [projected]:
+            walk(part["coordinates"])
+        left, bottom, right, top = ds.bounds
+        if not xs or not (min(xs) >= left and min(ys) >= bottom and max(xs) <= right and max(ys) <= top):
+            return None
+        from rasterio.windows import from_bounds as window_from_bounds
+
+        window = window_from_bounds(min(xs), min(ys), max(xs), max(ys), ds.transform).round_offsets().round_lengths()
+        if not (ds.dataset_mask(window=window) > 0).all():
+            return None  # some source pixel near the polygon is nodata: no exact expectation
+    for band, b in stats.items():
+        if not isinstance(b, dict) or "valid_percent" not in b:
+            continue
+        vp, masked = float(b["valid_percent"]), float(b.get("masked_pixels") or 0.0)
+        if abs(vp - 100.0) > 1e-6 or masked > 1e-6 * max(1.0, float(b.get("count") or 0.0)):
+            return f"{label}{band} inside an all-valid raster: valid_percent={vp} masked_pixels={masked}"
+    return None
+
+
+def check_stats_coverage(
+    a: Mapping[str, Any], b: Mapping[str, Any], path: str = "$", *, valid_percent_tol: float = 1.0
+) -> str | None:
     """Compare `valid_percent`, `count`, `valid_pixels`, and `masked_pixels` when present."""
     if ("valid_percent" in a) != ("valid_percent" in b):
         return f"{path}.valid_percent: missing on one side"
     if "valid_percent" in a and "valid_percent" in b:
         va, vb = a["valid_percent"], b["valid_percent"]
         if not (va is None and vb is None):
-            if not (_is_finite_number(va) and _is_finite_number(vb)) or abs(float(va) - float(vb)) > 1.0:
+            if not (_is_finite_number(va) and _is_finite_number(vb)) or abs(float(va) - float(vb)) > valid_percent_tol:
                 return f"{path}.valid_percent: {va} vs {vb}"
     for key in ("count", "valid_pixels", "masked_pixels"):
         if (key in a) != (key in b):
