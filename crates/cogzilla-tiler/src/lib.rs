@@ -20,7 +20,7 @@
 //! | Operation | Where to find it |
 //! |---|---|
 //! | Open and read a single COG | [`CogReader`], [`DatasetReader::read`], [`ReadOpts`], [`RasterBuffer`] |
-//! | Render a styled PNG/WebP/JPEG/NPY tile | [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`style`], [`EncodedOutput`] |
+//! | Render a styled PNG/WebP/JPEG/NPY tile | [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
 //! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`] |
 //! | Read a multi-asset COG stack (RGB / SAR) | [`MultiCogReader`], [`BandSelection`] |
 //! | Read a Zarr v2/v3 spatiotemporal cube | `ZarrReader`, `ZarrOpenOpts`, `ZarrBandSelection` *(requires `zarr`)* |
@@ -30,7 +30,6 @@
 //! | Configure stores, caches, and runtime context | [`TilerContext`], `CogStore` *(requires `native-io`)*, [`ByteStore`], [`GpuBackend`] |
 //! | Open and render raster/terrain PMTiles archives | `pmtiles` *(requires `pmtiles`)* |
 //! | Query supported raster/DEM algorithms & params | [`algorithms`], [`ALGORITHMS`], [`AlgorithmId`], [`array_type`] |
-//! | Auto-rescale & overview quantile estimation | [`auto_rescale`], [`AutoRescaleCache`] |
 //! | CRS/bbox reprojection & tile intersection | [`geo`] |
 //! | Orthorectify RPC scenes & extract vectors | [`ortho`], [`OrthoOptions`], [`vector`], [`contours`], [`ContourExtractSpec`], [`march_isobands`], [`polygonize_grid`] |
 //!
@@ -155,13 +154,11 @@ pub(crate) mod zonal_native;
 // Public domain modules.
 pub mod algorithms;
 pub mod array_type;
-pub mod auto_rescale;
 pub mod contours;
 pub mod geo;
 pub mod ortho;
 #[cfg(feature = "pmtiles")]
 pub mod pmtiles;
-pub mod style;
 pub mod vector;
 
 // Server-compatibility bridge modules: hidden from public docs and only `pub` when
@@ -169,6 +166,7 @@ pub mod vector;
 server_compat_mod!(
     algorithm_math,
     analytics,
+    auto_rescale,
     band_stats,
     bbox,
     cog,
@@ -186,6 +184,7 @@ server_compat_mod!(
     #[cfg(feature = "stac")]
     stac,
     statistics,
+    style,
     #[cfg(feature = "zarr")]
     #[allow(rustdoc::private_intra_doc_links)]
     zarr,

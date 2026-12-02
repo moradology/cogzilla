@@ -14,6 +14,7 @@ use crate::cog::TilerContext;
 use crate::error::TilerError;
 
 /// Maximum DEM blocks prefetched for a single tile/bbox/batch request to prevent OOM on global spans.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_PREFETCHED_DEM_BLOCKS: usize = 256;
 
 /// Request-level orthorectification options parsed from query parameters.
