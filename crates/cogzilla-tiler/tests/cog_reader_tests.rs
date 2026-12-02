@@ -165,43 +165,55 @@ async fn cog_reader_render_formats_dem_sar_vector_point_and_typed_stats() {
     assert_eq!(&png.bytes[..4], b"\x89PNG");
 
     // 2. JPEG
-    let jpg = reader
-        .render(
-            &geobox,
-            &RenderPlan::new(
-                RenderStyle::Rgb {
-                    bands_1based: [1, 2, 3],
-                    rescale_min: [0.0, 100.0, 200.0],
-                    rescale_max: [200.0, 300.0, 400.0],
-                },
-                TilerOutputFormat::Raster(OutputFormat::Jpeg { quality: 85 }),
-            ),
-        )
-        .await
-        .unwrap();
-    assert_eq!(jpg.content_type, "image/jpeg");
-    assert_eq!(&jpg.bytes[..2], &[0xFF, 0xD8]);
+    #[cfg(any(
+        feature = "full-codecs",
+        all(feature = "mozjpeg", not(target_arch = "wasm32"))
+    ))]
+    {
+        let jpg = reader
+            .render(
+                &geobox,
+                &RenderPlan::new(
+                    RenderStyle::Rgb {
+                        bands_1based: [1, 2, 3],
+                        rescale_min: [0.0, 100.0, 200.0],
+                        rescale_max: [200.0, 300.0, 400.0],
+                    },
+                    TilerOutputFormat::Raster(OutputFormat::Jpeg { quality: 85 }),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(jpg.content_type, "image/jpeg");
+        assert_eq!(&jpg.bytes[..2], &[0xFF, 0xD8]);
+    }
 
     // 3. WebP
-    let webp = reader
-        .render(
-            &geobox,
-            &RenderPlan::new(
-                RenderStyle::SingleBand {
-                    band_1based: 1,
-                    rescale: (0.0, 200.0),
-                    colormap: ColormapName::Grayscale,
-                },
-                TilerOutputFormat::Raster(OutputFormat::Webp {
-                    quality: Some(80.0),
-                }),
-            ),
-        )
-        .await
-        .unwrap();
-    assert_eq!(webp.content_type, "image/webp");
-    assert_eq!(&webp.bytes[..4], b"RIFF");
-    assert_eq!(&webp.bytes[8..12], b"WEBP");
+    #[cfg(any(
+        feature = "full-codecs",
+        all(feature = "c-codecs", not(target_arch = "wasm32"))
+    ))]
+    {
+        let webp = reader
+            .render(
+                &geobox,
+                &RenderPlan::new(
+                    RenderStyle::SingleBand {
+                        band_1based: 1,
+                        rescale: (0.0, 200.0),
+                        colormap: ColormapName::Grayscale,
+                    },
+                    TilerOutputFormat::Raster(OutputFormat::Webp {
+                        quality: Some(80.0),
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(webp.content_type, "image/webp");
+        assert_eq!(&webp.bytes[..4], b"RIFF");
+        assert_eq!(&webp.bytes[8..12], b"WEBP");
+    }
 
     // 4. GeoTIFF / COG
     let tif = reader
