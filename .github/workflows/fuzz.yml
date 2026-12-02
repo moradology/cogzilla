@@ -12,6 +12,9 @@ on:
       - "crates/cogzilla-zarr/**"
       - "crates/cogzilla-codec/**"
       - "crates/cogzilla-tiff/**"
+      - "crates/cogzilla-kernel/src/expr_ast.rs"
+      - "crates/cogzilla-kernel/src/expr_vm.rs"
+      - "crates/cogzilla-kernel/src/point_expr.rs"
       - "crates/cogzilla-proj/src/parse.rs"
       - ".github/workflows/fuzz.yml"
   workflow_dispatch:
@@ -19,7 +22,7 @@ on:
       target:
         description: Fuzz target
         type: choice
-        options: [parquet_footer, parquet_column, zarr_chunk, strings, tiff_block, http_file]
+        options: [parquet_footer, parquet_column, zarr_chunk, strings, tiff_block, http_file, expr_row, expr_engines, predictor]
         default: tiff_block
       seconds:
         description: Seconds to fuzz
@@ -58,7 +61,7 @@ jobs:
       - name: Replay seeds
         working-directory: fuzz
         run: |
-          for target in parquet_footer parquet_column zarr_chunk strings tiff_block; do
+          for target in parquet_footer parquet_column zarr_chunk strings tiff_block expr_row expr_engines predictor; do
             cargo fuzz run -O --target x86_64-unknown-linux-gnu "$target" "seeds/$target" -- \
               -runs=0 -rss_limit_mb=2048 -malloc_limit_mb=1024 -timeout=20
           done

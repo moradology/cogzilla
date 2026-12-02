@@ -233,6 +233,7 @@ dependencies = [
  "bytes",
  "cogzilla-api",
  "cogzilla-codec",
+ "cogzilla-kernel",
  "cogzilla-parquet",
  "cogzilla-tiff",
  "cogzilla-zarr",

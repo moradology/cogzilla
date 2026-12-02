@@ -2,6 +2,8 @@
 //! Shared helpers for the fuzz targets: a small TIFF builder and an in-process HTTP driver
 //! for the cogzilla API (behind the `http` feature).
 
+pub mod exprgen;
+
 pub struct W {
     pub be: bool,
     pub big: bool,
