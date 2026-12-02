@@ -46,11 +46,8 @@ const MIN_BYTES_PER_THREAD: usize = 256 * 1024;
 const PARALLEL_MIN_BYTES_RAW_CONCURRENT: usize = 4 * 1024 * 1024;
 
 /// Coarse codec classification for helper-thread eligibility.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(all(feature = "native-io", not(target_arch = "wasm32"))),
-    allow(dead_code)
-)]
 pub(crate) enum DecodeClass {
     /// No compression codecs (only `bytes`/`endian` or empty chain).
     BytesOnly,
@@ -64,19 +61,18 @@ pub(crate) enum DecodeClass {
 
 /// The size of one read's decode: what decides whether helper threads are worth starting.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(
-    not(all(feature = "native-io", not(target_arch = "wasm32"))),
-    allow(dead_code)
-)]
 pub(crate) struct DecodeWork {
     /// Decoded bytes of all the chunks together.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) bytes: usize,
     /// Coarse codec class governing the inline-vs-helper threshold.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) class: DecodeClass,
 }
 
 impl DecodeWork {
     /// `chunks` chunks of `chunk_bytes` decoded bytes each, stored through `codecs`.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) fn new(codecs: &[CodecSpec], chunks: usize, chunk_bytes: usize) -> Self {
         let mut has_entropy = false;
         let mut has_blosc = false;
@@ -121,6 +117,12 @@ impl DecodeWork {
             bytes: chunks.saturating_mul(chunk_bytes),
             class,
         }
+    }
+
+    /// On non-`native-io` or `wasm32` targets, decoding is always inline.
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    pub(crate) fn new(_codecs: &[CodecSpec], _chunks: usize, _chunk_bytes: usize) -> Self {
+        Self {}
     }
 }
 
@@ -425,15 +427,21 @@ mod tests {
         time::Duration,
     };
 
-    use super::{DecodeClass, DecodeWork, TEST_LOCK, decode_parallel, decode_threads_in_use};
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    use super::DecodeClass;
+    use super::{DecodeWork, TEST_LOCK, decode_parallel, decode_threads_in_use};
 
     /// Work large enough for every helper the budget offers.
     const LARGE: DecodeWork = DecodeWork {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         bytes: usize::MAX,
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         class: DecodeClass::FastCodec,
     };
     const SMALL: DecodeWork = DecodeWork {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         bytes: 1,
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         class: DecodeClass::EntropyCoded,
     };
 
