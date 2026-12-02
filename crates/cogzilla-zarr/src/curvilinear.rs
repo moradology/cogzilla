@@ -19,6 +19,8 @@ use crate::ZarrError;
 const PATCH_DIM: usize = 16;
 const MAX_NEWTON_ITERS: usize = 16;
 
+type QuadCorners = ((f64, f64), (f64, f64), (f64, f64), (f64, f64));
+
 /// A 2-D curvilinear grid `(xs[row * w + col], ys[row * w + col])` representing cell centers.
 #[derive(Debug, Clone)]
 pub struct CurvilinearGrid2D {
@@ -310,7 +312,7 @@ impl CurvilinearGrid2D {
     }
 
     #[inline]
-    fn quad_corners(&self, ix: usize, iy: usize) -> ((f64, f64), (f64, f64), (f64, f64), (f64, f64)) {
+    fn quad_corners(&self, ix: usize, iy: usize) -> QuadCorners {
         let w = self.width as usize;
         let i00 = iy * w + ix;
         let i10 = i00 + 1;

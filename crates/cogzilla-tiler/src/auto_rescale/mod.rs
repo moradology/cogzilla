@@ -33,9 +33,12 @@ struct CachedSketch {
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+type SketchResult = Result<Arc<Vec<f64>>, Arc<TilerError>>;
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 struct InFlightSlot {
     notify: tokio::sync::Notify,
-    result: std::sync::Mutex<Option<Result<Arc<Vec<f64>>, Arc<TilerError>>>>,
+    result: std::sync::Mutex<Option<SketchResult>>,
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

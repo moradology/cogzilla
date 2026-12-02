@@ -260,6 +260,8 @@ pub(super) fn resolve_dst_crs(pairs: &[(String, String)], default: (CrsModel, u1
     }
 }
 
+pub(super) type ResolvedPgPartBboxes = ([f64; 4], [f64; 4]);
+
 /// Reproject a pgSTAC part bbox from `(given_crs, given_epsg)` through WGS84 into `(drawn_crs, drawn_epsg)`.
 /// Returns `Ok(None)` when a posted mask covers a zero-area geometry (HTTP 204).
 pub(super) fn resolve_pg_part_bboxes(
@@ -269,7 +271,7 @@ pub(super) fn resolve_pg_part_bboxes(
     drawn_epsg: u16,
     drawn_crs: &CrsModel,
     has_mask: bool,
-) -> Result<Option<([f64; 4], [f64; 4])>, Resp> {
+) -> Result<Option<ResolvedPgPartBboxes>, Resp> {
     resolve_part_bboxes(
         bbox,
         given_epsg,

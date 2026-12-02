@@ -281,10 +281,12 @@ fn mean_scale(vals: impl Iterator<Item = f64> + Clone) -> Option<(f64, f64)> {
     Some((mean, scale))
 }
 
+type PolyPairFit = (f64, f64, f64, f64, [f64; 10], [f64; 10]);
+
 fn fit_poly_pair(
     pts: &[(f64, f64, f64, f64)],
     order: u8,
-) -> Option<(f64, f64, f64, f64, [f64; 10], [f64; 10])> {
+) -> Option<PolyPairFit> {
     let n = term_count(order);
     if pts.len() < n {
         return None;

@@ -146,7 +146,8 @@ pub(super) fn compute_expression_statistics_cpu(
             let hist_bins = opts.histogram_bins.clamp(1, 1000);
             let n_tiles = (ifd.tiles_across * ifd.tiles_down) as usize;
             let eval_expr = |i: usize, expr_str: &str, prog: &cogzilla_kernel::ExprProgram| -> Option<(String, serde_json::Value)> {
-                let ref_vecs: Vec<(Vec<Option<&cogzilla_codec::DecodedBand>>, (f32, f32))> = prog
+                type BandBlocksWithScale<'a> = (Vec<Option<&'a cogzilla_codec::DecodedBand>>, (f32, f32));
+                let ref_vecs: Vec<BandBlocksWithScale<'_>> = prog
                     .used_bands
                     .iter()
                     .map(|&b1| {

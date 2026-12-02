@@ -17,6 +17,8 @@ use hyper::StatusCode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+type OverviewTilesSpec<'a> = (u32, u32, u32, u32, &'a [Vec<u8>]);
+
 struct TiledU16Spec<'a> {
     width: u32,
     height: u32,
@@ -24,7 +26,7 @@ struct TiledU16Spec<'a> {
     tile_h: u32,
     spp: u16,
     base_tiles: &'a [Vec<u8>],
-    ovr_tiles: Option<(u32, u32, u32, u32, &'a [Vec<u8>])>,
+    ovr_tiles: Option<OverviewTilesSpec<'a>>,
     nodata_str: Option<&'a str>,
 }
 

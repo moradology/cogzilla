@@ -130,11 +130,13 @@ pub fn parse_lookup(pairs: &[(String, String)]) -> Result<Lookup, ParamError> {
     }
 }
 
+/// Parsed raw asset specification: `(name, optional_bidx, optional_expression)`.
+pub type RawAssetSpec = (String, Option<Vec<u16>>, Option<String>);
+
 /// Parse only `assets=name|bidx=1,2|expression=...` entries into `(name, indexes, expression)`.
-#[allow(clippy::type_complexity)]
 pub fn parse_assets_only_raw(
     pairs: &[(String, String)],
-) -> Result<Vec<(String, Option<Vec<u16>>, Option<String>)>, ParamError> {
+) -> Result<Vec<RawAssetSpec>, ParamError> {
     let bad = |msg: &str| ParamError::invalid("query", "assets", format!("Value error, {msg}"));
     pairs
         .iter()
@@ -236,10 +238,9 @@ fn parse_top_bidx(pairs: &[(String, String)]) -> Result<Option<Vec<u16>>, ParamE
 /// merging `asset_bidx=name|1,2` and top-level `bidx=1,2` into each asset's band selection
 /// (precedence: inline `|bidx=` > `asset_bidx` > `bidx`).
 /// Rejects `asset_bidx` entries whose asset name is not among the requested `assets` with HTTP 400.
-#[allow(clippy::type_complexity)]
 pub fn parse_assets_raw(
     pairs: &[(String, String)],
-) -> Result<Vec<(String, Option<Vec<u16>>, Option<String>)>, ParamError> {
+) -> Result<Vec<RawAssetSpec>, ParamError> {
     let mut specs = parse_assets_only_raw(pairs)?;
     let by_name = parse_asset_bidx_entries(pairs)?;
     let top_bidx = parse_top_bidx(pairs)?;
@@ -454,13 +455,18 @@ pub fn plain_numbers(
         .join("&")
 }
 
+/// Raw part-size fields `(max_size, width, height, exact)` parsed from a path segment.
+pub type RawPathPartSize = (Option<u32>, Option<u32>, Option<u32>, bool);
+
+/// Raw part-size query dimensions `(width, height, max_size)`.
+pub type RawQueryPartSize = (Option<u32>, Option<u32>, Option<u32>);
+
 /// Parse `{width}x{height}[.{format}]` into `(exact_or_query_dims, ext)`.
 /// Returns `(max_size, width, height, exact)` tuple fields to avoid coupling `PartSize`.
-#[allow(clippy::type_complexity)]
 pub fn parse_path_size<'a>(
     dims: &'a str,
     pairs: &[(String, String)],
-) -> Result<((Option<u32>, Option<u32>, Option<u32>, bool), Option<&'a str>), ParamError> {
+) -> Result<(RawPathPartSize, Option<&'a str>), ParamError> {
     let (sides, ext) = match dims.split_once('.') {
         Some((sides, ext)) => (sides, Some(ext)),
         None => (dims, None),
@@ -490,7 +496,7 @@ pub const MAX_PART_DIMENSION: u32 = 4096;
 /// Parse `width`, `height`, and `max_size` from query pairs.
 pub fn parse_part_size_from_query(
     pairs: &[(String, String)],
-) -> Result<(Option<u32>, Option<u32>, Option<u32>), ParamError> {
+) -> Result<RawQueryPartSize, ParamError> {
     let int = |name: &'static str, max: Option<u32>| -> Result<Option<u32>, ParamError> {
         match query_value(pairs, name) {
             None => Ok(None),
@@ -763,10 +769,13 @@ pub fn parse_raw_stats_params(pairs: &[(String, String)]) -> Result<RawStatsPara
     })
 }
 
+/// Parsed `GET /searches/list` parameters: `(limit, offset, sortby, metadata_filters)`.
+pub type ListSearchesQuery = (i64, i64, Vec<SearchOrder>, Vec<(String, String)>);
+
 /// Parse `GET /searches/list` query parameters (`limit`, `offset`, `sortby`, and metadata filters).
 pub fn parse_list_searches_query(
     pairs: &[(String, String)],
-) -> Result<(i64, i64, Vec<SearchOrder>, Vec<(String, String)>), ParamError> {
+) -> Result<ListSearchesQuery, ParamError> {
     let limit = match query_value(pairs, "limit").map(str::parse::<i64>) {
         None => 10,
         Some(Ok(n)) if (1..=1000).contains(&n) => n,

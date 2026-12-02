@@ -652,7 +652,8 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         lx0 < x_max && ly0 < y_max
     };
 
-    let (tile_masks, mask_total_pixels): (Option<Vec<Option<Vec<u8>>>>, usize) =
+    type TileMaskList = Vec<Option<Vec<u8>>>;
+    let (tile_masks, mask_total_pixels): (Option<TileMaskList>, usize) =
         if let Some(pm) = poly_mask {
             pm.check_work_budget(poly_win_pixels)?;
             if n_tiles > MAX_STATS_MASK_TILES {
@@ -664,7 +665,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 let ifd = ifd.clone();
                 let crs = crs.clone();
                 let pm = pm.clone();
-                move || -> Result<(Option<Vec<Option<Vec<u8>>>>, usize), TilerError> {
+                move || -> Result<(Option<TileMaskList>, usize), TilerError> {
                     let mut masks = Vec::with_capacity(n_tiles);
                     let mut inside_total = 0usize;
                     let mut active_blocks = 0usize;

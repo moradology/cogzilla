@@ -473,14 +473,16 @@ pub async fn query_temporal_window_items(
     Ok(Some(per_win))
 }
 
+/// A named scene with its resolved asset hrefs: `(item_name, asset_hrefs)`.
+pub type NamedSceneHrefs = (String, Vec<String>);
+
 /// Collect `(item_name, asset_hrefs)` per temporal window, optionally failing on missing assets.
-#[allow(clippy::type_complexity)]
 pub fn extract_window_scenes(
     per_win_items: &[std::sync::Arc<Vec<MosaicItem>>],
     asset_names: &[String],
     max_scenes: usize,
     strict_assets: bool,
-) -> Result<Vec<Vec<(String, Vec<String>)>>, ParamError> {
+) -> Result<Vec<Vec<NamedSceneHrefs>>, ParamError> {
     per_win_items
         .iter()
         .map(|items| {

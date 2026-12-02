@@ -702,13 +702,17 @@ pub fn union_native_assets_bounds<S: CogBlockStore>(
         .ok_or_else(|| TilerError::BadRequest("STAC item has no valid bounds".into()))
 }
 
+/// Pre-resolved epoch assets and slot-to-epoch mapping for [`compute_epochs_wgs84_bounds_native`].
+pub type PreResolvedEpochAssets<'a, S> =
+    (&'a [NativeStacAsset<S>], &'a [usize], &'a [usize], EpochFootprintMode);
+
 /// Compute single- or multi-epoch WGS84 bounds for STAC items, resolving fallback assets lazily
 /// when items omit top-level `bbox`.
 #[allow(clippy::too_many_arguments)]
 pub async fn compute_epochs_wgs84_bounds_native<S: CogBlockStore, F, Fut>(
     ctx: &TilerContext<S>,
     items: &[Arc<crate::stac::StacItem>],
-    pre_resolved: Option<(&[NativeStacAsset<S>], &[usize], &[usize], EpochFootprintMode)>,
+    pre_resolved: Option<PreResolvedEpochAssets<'_, S>>,
     requested_assets: &[String],
     asset_specs: &[crate::stac::AssetSpec],
     asset_bidx_by_name: &[(String, Vec<u16>)],

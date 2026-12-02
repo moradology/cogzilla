@@ -57,9 +57,11 @@ fn build_refs_parquet(rows: &[(&str, i64, i64, Option<&[u8]>)]) -> Vec<u8> {
     write_parquet(&cols, &opts).expect("write refs parquet")
 }
 
+type KerchunkParquetFixture = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+
 /// Build `.zmetadata`, `lat/refs.0.parq`, `lon/refs.0.parq`, and two 4x4 chunk payloads
 /// (constant 10.0 and constant 200.0) for a global EPSG:4326 Kerchunk Parquet store.
-fn build_kerchunk_parquet_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+fn build_kerchunk_parquet_fixture() -> KerchunkParquetFixture {
     let lats: Vec<f64> = (0..4).map(|i| 67.5 - (i as f64) * 45.0).collect();
     let lons: Vec<f64> = (0..4).map(|i| -135.0 + (i as f64) * 90.0).collect();
     let lat_bytes = f64_le(&lats);

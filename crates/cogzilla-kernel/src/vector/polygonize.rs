@@ -50,7 +50,8 @@ pub fn polygonize_grid(
     }
 
     // Collect directed CW pixel-corner edges per discrete class in one O(W * H) pass.
-    let mut by_class: BTreeMap<i64, Vec<([u32; 2], [u32; 2])>> = BTreeMap::new();
+    type DirectedPixelEdge = ([u32; 2], [u32; 2]);
+    let mut by_class: BTreeMap<i64, Vec<DirectedPixelEdge>> = BTreeMap::new();
     for r in 0..h {
         let rr = r as u32;
         for c in 0..w {

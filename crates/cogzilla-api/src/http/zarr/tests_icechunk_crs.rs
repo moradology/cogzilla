@@ -114,7 +114,9 @@ enum IcChunkRef {
     Virtual(String, u64, u64),
 }
 
-fn build_ic_manifest(mid: [u8; 12], arr_chunks: Vec<([u8; 8], Vec<(Vec<u32>, IcChunkRef)>)>) -> Vec<u8> {
+type IcArrayChunks = ([u8; 8], Vec<(Vec<u32>, IcChunkRef)>);
+
+fn build_ic_manifest(mid: [u8; 12], arr_chunks: Vec<IcArrayChunks>) -> Vec<u8> {
     let mut fb = TestFb::new();
     let am_tabs: Vec<usize> = arr_chunks
         .into_iter()
@@ -420,7 +422,8 @@ async fn zarr_info_point_tiles_support_geos_rad_m_omerc_rotated_pole_and_krovak(
     let rlon: Vec<f64> = (0..n).map(|i| 331.75 + i as f64 * 0.5).collect();
     let rlat: Vec<f64> = (0..n).map(|i| 15.0 - i as f64 * 0.5).collect();
 
-    let cases: [(&str, Value, &[f64], &[f64], &str, &str); 5] = [
+    type GridMappingCase<'a> = (&'a str, Value, &'a [f64], &'a [f64], &'a str, &'a str);
+    let cases: [GridMappingCase<'_>; 5] = [
         ("geos_rad.zarr", json!({ "grid_mapping_name": "geostationary", "perspective_point_height": 35_786_023.0, "longitude_of_projection_origin": -75.0, "sweep_angle_axis": "x", "semi_major_axis": 6_378_137.0, "inverse_flattening": 298.257_222_101 }), &x_rad, &y_rad, "rad", "-75.0,0.0"),
         ("geos_m.zarr", json!({ "grid_mapping_name": "geostationary", "perspective_point_height": 35_785_831.0, "longitude_of_projection_origin": 0.0, "sweep_angle_axis": "y" }), &x_m, &y_m, "m", "0.0,0.0"),
         ("rotated.zarr", json!({ "grid_mapping_name": "rotated_latitude_longitude", "grid_north_pole_latitude": 39.25, "grid_north_pole_longitude": -162.0, "north_pole_grid_longitude": 0.0 }), &rlon, &rlat, "degrees", "10.0,50.0"),

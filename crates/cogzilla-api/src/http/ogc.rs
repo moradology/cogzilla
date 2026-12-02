@@ -3,7 +3,7 @@
 
 use crate::http::array_type;
 use bytes::Bytes;
-use cogzilla_tiler::deps::kernel::{ExprProgram, OutputFormat};
+use cogzilla_tiler::deps::kernel::OutputFormat;
 use cogzilla_tiler::deps::proj::TileCoord;
 use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::plan::tile::{self as core_tile, ResolvedTileRequest};
@@ -383,7 +383,7 @@ pub(super) fn compile_stats_parts(
     pq: &ParsedQuery,
     parts: Vec<(String, String)>,
     read: Option<cogzilla_tiler::deps::raster::SampleType>,
-) -> Result<(Vec<(String, ExprProgram)>, Option<cogzilla_tiler::deps::zonal::histogram::HistDtype>), EngineError> {
+) -> Result<core_stats_opts::CompiledStatsParts, EngineError> {
     let inputs = stats_inputs(pq);
     core_stats_opts::compile_stats_parts(&inputs, parts, read)
 }

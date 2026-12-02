@@ -588,7 +588,8 @@ async fn zarr_http_routes_f32_gif_scale_and_resampling_parity() {
 fn issue_937_zarr_err_to_tiler_err_and_classify_zarr_error_agree() {
     use cogzilla_tiler::zarr::zarr_err_to_tiler_err;
 
-    let cases: Vec<(fn() -> ZarrError, StatusCode, &str)> = vec![
+    type ZarrErrCase<'a> = (fn() -> ZarrError, StatusCode, &'a str);
+    let cases: Vec<ZarrErrCase<'_>> = vec![
         (
             || ZarrError::UpstreamTimeout {
                 key: "https://example.com/zarr.json".into(),

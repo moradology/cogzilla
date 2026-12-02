@@ -64,7 +64,8 @@ pub(super) fn compute_statistics_cpu(
 
     // Precompute exact target grid local coordinates per tile column/row when sampling
     // unmasked full-image statistics at exact `(out_w, out_h)` (matching rio-tiler's max_size).
-    let (tile_xs, tile_ys): (Option<Vec<Vec<usize>>>, Option<Vec<Vec<usize>>>) =
+    type TileCoordTable = Vec<Vec<usize>>;
+    let (tile_xs, tile_ys): (Option<TileCoordTable>, Option<TileCoordTable>) =
         if let Some((ow, oh)) = sample_dims {
             let mut xs_by_tx = vec![Vec::new(); ifd.tiles_across as usize];
             for px in 0..ow {

@@ -1696,10 +1696,12 @@ async fn hive_listing_is_complete_or_an_error() {
     );
 }
 
+type Int64PrecisionRow<'a> = (&'a str, [f64; 4], i64, i64, f64, &'a str);
+
 /// Build a 3-RowGroup GeoParquet 1.1 file with INT64 `scene_no` and `neg_scene_no` columns
 /// and DOUBLE `cloud_cover`, optionally writing Parquet min/max statistics on those columns.
 fn build_int64_precision_geoparquet(
-    rows: &[(&str, [f64; 4], i64, i64, f64, &str)],
+    rows: &[Int64PrecisionRow<'_>],
     write_filter_stats: bool,
 ) -> Vec<u8> {
     let mut pfile = Vec::from(*PARQUET_MAGIC);

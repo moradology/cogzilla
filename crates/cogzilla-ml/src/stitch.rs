@@ -918,13 +918,16 @@ fn blend_center_crop_band0_f64(
     Ok(out)
 }
 
+/// Flat `(C, H, W)` stitched `f32` grid with spatial metadata: `(data, width, height, channels, epsg, bbox)`.
+pub type StitchedF32Grid = (Vec<f32>, u32, u32, usize, u16, [f64; 4]);
+
 /// Stitch `patches` in memory into a flat `(C, H, W)` `f32` buffer (useful for unit tests and
 /// vectorization).
 pub fn stitch_to_f32_grid(
     patches: &[StitchPatch],
     blend: BlendMode,
     nodata_fill: f32,
-) -> Result<(Vec<f32>, u32, u32, usize, u16, [f64; 4]), MlError> {
+) -> Result<StitchedF32Grid, MlError> {
     let layout = compute_mosaic_layout(patches)?;
     let data = blend_strip(
         patches,
@@ -1155,10 +1158,12 @@ fn extract_vector_features(
     Ok(out)
 }
 
+type PolygonRings = Vec<Vec<[f64; 2]>>;
+
 fn reproject_polygons(
-    polygons: &[Vec<Vec<[f64; 2]>>],
+    polygons: &[PolygonRings],
     src_crs: &CrsModel,
-) -> Result<(Vec<Vec<Vec<[f64; 2]>>>, [f64; 4]), MlError> {
+) -> Result<(Vec<PolygonRings>, [f64; 4]), MlError> {
     let mut xmin = f64::INFINITY;
     let mut ymin = f64::INFINITY;
     let mut xmax = f64::NEG_INFINITY;

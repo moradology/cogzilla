@@ -444,6 +444,8 @@ fn emit_level_segs(
     }
 }
 
+type ClosedRingWithArea = (Vec<[f64; 2]>, f64);
+
 /// Trace closed directed loops from half-edges, breaking ties at pinch corners via rightmost turn
 /// (smallest CCW angle from incoming back-vector in `(col, row)` Y-down space).
 fn trace_closed_rings(
@@ -451,7 +453,7 @@ fn trace_closed_rings(
     out_adj: &HashMap<TopoVertex, Vec<usize>>,
     total_vertices: &mut usize,
     max_vertices: usize,
-) -> Result<Vec<(Vec<[f64; 2]>, f64)>, String> {
+) -> Result<Vec<ClosedRingWithArea>, String> {
     let mut visited = vec![false; segs.len()];
     let mut rings = Vec::new();
 

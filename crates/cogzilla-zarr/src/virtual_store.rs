@@ -71,9 +71,12 @@ pub fn fetch_chunk_payloads<'a>(
         }
         let concurrency = max_concurrency.max(1);
 
+        type SlotChunk = (usize, Option<Vec<u8>>);
+        type RangeGroupItem = (usize, u64, u64, String);
+
         // Zero-overhead native Zarr fast path.
         let Some(resolver) = store.virtual_resolver() else {
-            let fetched: Vec<Result<(usize, Option<Vec<u8>>), ZarrError>> =
+            let fetched: Vec<Result<SlotChunk, ZarrError>> =
                 stream::iter(0..keys.len())
                     .map(|slot| async move {
                         let key = &keys[slot];
@@ -104,7 +107,7 @@ pub fn fetch_chunk_payloads<'a>(
         let mut out: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
         let mut store_gets: Vec<(usize, String, String)> = Vec::new();
         let mut whole_gets: Vec<(usize, Arc<str>, String)> = Vec::new();
-        let mut range_groups: BTreeMap<Arc<str>, Vec<(usize, u64, u64, String)>> = BTreeMap::new();
+        let mut range_groups: BTreeMap<Arc<str>, Vec<RangeGroupItem>> = BTreeMap::new();
 
         for (slot, loc_opt) in resolved.into_iter().enumerate() {
             let orig_key = &keys[slot];
@@ -158,7 +161,7 @@ pub fn fetch_chunk_payloads<'a>(
         }
 
         if !store_gets.is_empty() {
-            let res: Vec<Result<(usize, Option<Vec<u8>>), ZarrError>> = stream::iter(store_gets)
+            let res: Vec<Result<SlotChunk, ZarrError>> = stream::iter(store_gets)
                 .map(|(slot, k, orig_key)| async move {
                     match store.get(&k).await {
                         Ok(Some(raw)) => Ok((slot, Some(raw))),
@@ -190,7 +193,7 @@ pub fn fetch_chunk_payloads<'a>(
         }
 
         if !whole_gets.is_empty() {
-            let res: Vec<Result<(usize, Option<Vec<u8>>), ZarrError>> = stream::iter(whole_gets)
+            let res: Vec<Result<SlotChunk, ZarrError>> = stream::iter(whole_gets)
                 .map(|(slot, uri, orig_key)| async move {
                     match store
                         .get_external_object(&uri, MAX_DECODED_CHUNK_BYTES)
@@ -211,7 +214,7 @@ pub fn fetch_chunk_payloads<'a>(
         }
 
         if !range_groups.is_empty() {
-            let batches: Vec<Result<Vec<(usize, Option<Vec<u8>>)>, ZarrError>> =
+            let batches: Vec<Result<Vec<SlotChunk>, ZarrError>> =
                 stream::iter(range_groups)
                     .map(|(uri, items)| async move {
                         let reqs: Vec<(u64, u64)> = items.iter().map(|&(_, o, l, _)| (o, l)).collect();

@@ -185,7 +185,8 @@ pub fn negotiate_colormap_accept(accept: &str) -> Option<&'static str> {
         (q > 0.0).then_some((q, spec, pos))
     };
 
-    let candidates: [(Option<&'static str>, Option<(f32, u8, usize)>); 5] = [
+    type AcceptScore = (f32, u8, usize);
+    let candidates: [(Option<&'static str>, Option<AcceptScore>); 5] = [
         (None, eff(best_json, best_app_wild, best_any_wild)),
         // Wildcards do not trigger HTML on their own (consistent with accepts_html).
         (None, eff(best_html, None, None)),
@@ -195,7 +196,7 @@ pub fn negotiate_colormap_accept(accept: &str) -> Option<&'static str> {
         (Some("webp"), eff(best_webp, None, None)),
     ];
 
-    let mut winner: Option<(Option<&'static str>, (f32, u8, usize))> = None;
+    let mut winner: Option<(Option<&'static str>, AcceptScore)> = None;
     for (fmt, score) in candidates {
         let Some((q, spec, pos)) = score else {
             continue;

@@ -238,7 +238,8 @@ async fn nodata_f64_replace_semantics_across_all_http_routes() {
         ("&nodata=0", [Some(f64::from(HIGH_VAL)), Some(f64::from(FILE_NODATA)), None]),
     ];
 
-    let routes: Vec<(&str, bool, Box<dyn Fn(f64, f64, &str) -> String>)> = vec![
+    type PointRouteCase<'a> = (&'a str, bool, Box<dyn Fn(f64, f64, &str) -> String>);
+    let routes: Vec<PointRouteCase<'_>> = vec![
         (
             "/cog/point",
             false,
@@ -299,7 +300,8 @@ async fn nodata_f64_replace_semantics_across_all_http_routes() {
     }
 
     // Verify /mosaicjson/bbox/0,0,3,1/3x1.npy with default, nodata=16777217, and nodata=0
-    let npy_cases: &[(&str, [bool; 3], [Option<u32>; 3])] = &[
+    type NpyCase<'a> = (&'a str, [bool; 3], [Option<u32>; 3]);
+    let npy_cases: &[NpyCase<'_>] = &[
         ("", [true, false, true], [Some(HIGH_VAL), None, Some(0)]),
         ("&nodata=16777217", [false, true, true], [None, Some(FILE_NODATA), Some(0)]),
         ("&nodata=0", [true, true, false], [Some(HIGH_VAL), Some(FILE_NODATA), None]),

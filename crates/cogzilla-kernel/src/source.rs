@@ -1932,6 +1932,9 @@ pub fn band_math_nan_to_num_f64(v: f64) -> f64 {
     }
 }
 
+/// Per-band input tuple for [`band_math_blocks`]: `(blocks, nodata, scale_offset)`.
+pub type BandMathBlockInput<'a> = (&'a [Option<&'a DecodedBand>], Option<f64>, Option<(f32, f32)>);
+
 /// One band of band math, block by block: for a terrain algorithm (hillshade, slope, ...)
 /// over an expression's first output, read like any one band. `inputs` are the blocks of
 /// each band `prog` reads, in its slot order (`prog.used_bands`), each with the request's
@@ -1939,7 +1942,7 @@ pub fn band_math_nan_to_num_f64(v: f64) -> f64 {
 /// result (`NaN`), as rio-tiler masks band math. Blocks missing in every band stay missing.
 pub fn band_math_blocks(
     prog: &crate::expr_vm::ExprProgram,
-    inputs: &[(&[Option<&DecodedBand>], Option<f64>, Option<(f32, f32)>)],
+    inputs: &[BandMathBlockInput<'_>],
 ) -> Vec<Option<DecodedBand>> {
     use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats};
     let blocks = inputs.iter().map(|(b, _, _)| b.len()).max().unwrap_or(0);

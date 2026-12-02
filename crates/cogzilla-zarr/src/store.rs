@@ -11,6 +11,9 @@ use futures_util::stream::{self, StreamExt};
 
 use crate::ZarrError;
 
+/// Suffix byte payload paired with the total object size in bytes.
+pub type SuffixWithSize = (Vec<u8>, u64);
+
 /// Marker trait requiring `Send` on native targets and relaxed on single-threaded `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
 pub trait MaybeSend: Send {}
@@ -176,7 +179,7 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         &'a self,
         key: &'a str,
         suffix_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<(Vec<u8>, u64)>, ZarrError>> {
+    ) -> BoxFuture<'a, Result<Option<SuffixWithSize>, ZarrError>> {
         Box::pin(async move {
             let Some(total_size) = self.size(key).await? else {
                 return Ok(None);

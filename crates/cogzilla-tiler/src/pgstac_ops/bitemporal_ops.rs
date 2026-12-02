@@ -253,8 +253,11 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
     Ok((Selected { bands: out_bands, values: out_vals }, used_assets, orig_parts))
 }
 
+/// Point-composited temporal window result: `(values, band_names, used_assets, orig_parts)`.
+pub type CompositeWindowsPointResult = (Vec<Value>, Vec<String>, Vec<String>, Vec<String>);
+
 /// Composite each temporal window at `(lon, lat)` and evaluate `expr_raw` across epochs.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 pub async fn composite_windows_point<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     windows: &[TemporalWindowScenes],
@@ -269,7 +272,7 @@ pub async fn composite_windows_point<S: CogBlockStore>(
     lat: f64,
     mode: EpochFootprintMode,
     max_scenes_per_tile: usize,
-) -> Result<(Vec<Value>, Vec<String>, Vec<String>, Vec<String>), TilerError> {
+) -> Result<CompositeWindowsPointResult, TilerError> {
     let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
         return Err(TilerError::NoContent);
     };

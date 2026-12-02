@@ -14,6 +14,12 @@ enum ColorStage {
 /// comma-separated ops, e.g. `"Gamma RGB 1.5 Sigmoidal RGB 15 0.35 Saturation 1.2"`).
 /// Consecutive LUT ops (Gamma & Sigmoidal) are fused into 3x 256-byte LUTs while preserving
 /// exact left-to-right ordering around `Saturation` stages.
+/// Borrowed `(R, G, B)` 256-entry color lookup tables.
+pub type RgbLutRefs<'a> = (&'a [u8; 256], &'a [u8; 256], &'a [u8; 256]);
+
+/// Optional fused RGB LUT stage followed by an optional LCH saturation factor.
+pub type LutThenSaturation<'a> = (Option<RgbLutRefs<'a>>, Option<f32>);
+
 #[derive(Debug, Clone)]
 pub struct ColorFormula {
     stages: Vec<ColorStage>,
@@ -193,10 +199,7 @@ impl ColorFormula {
     /// formula is representable as an optional fused LUT stage followed by an optional saturation
     /// stage (e.g. `"Gamma RGB 1.5 Sigmoidal RGB 15 0.35 Saturation 1.2"`). Returns `None` for
     /// multi-stage formulas with LUT ops *after* a Saturation stage.
-    #[allow(clippy::type_complexity)]
-    pub fn as_lut_then_saturation(
-        &self,
-    ) -> Option<(Option<(&[u8; 256], &[u8; 256], &[u8; 256])>, Option<f32>)> {
+    pub fn as_lut_then_saturation(&self) -> Option<LutThenSaturation<'_>> {
         match self.stages.as_slice() {
             [] => Some((None, None)),
             [ColorStage::Lut { r, g, b }] => Some((Some((r, g, b)), None)),

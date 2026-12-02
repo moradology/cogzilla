@@ -214,7 +214,8 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
     let (mode, referenced_epochs) = inspect_temporal_window_expr(expr_raw, windows.len())?;
     let n_pts = lonlat_pts.len();
     let eps = 1e-6;
-    let mut per_window_mats: Vec<Option<(Vec<String>, Vec<Vec<f64>>)>> =
+    type WindowSampleMatrix = (Vec<String>, Vec<Vec<f64>>);
+    let mut per_window_mats: Vec<Option<WindowSampleMatrix>> =
         Vec::with_capacity(windows.len());
     let mut used_assets = Vec::new();
     let mut ref_nb: Option<usize> = None;

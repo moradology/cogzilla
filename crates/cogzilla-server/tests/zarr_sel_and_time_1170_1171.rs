@@ -182,7 +182,8 @@ async fn issue_1171_cf_time_units_utc_offsets_and_360_day() {
     let tmp = TempDir::new("zarr_1171_units");
     let engine = test_engine();
 
-    let cases: &[(&str, &str, Option<&str>, &[f64], &[&str])] = &[
+    type CfTimeCase<'a> = (&'a str, &'a str, Option<&'a str>, &'a [f64], &'a [&'a str]);
+    let cases: &[CfTimeCase<'_>] = &[
         (
             "minus_06",
             "hours since 2000-01-01 00:00:00 -06:00",

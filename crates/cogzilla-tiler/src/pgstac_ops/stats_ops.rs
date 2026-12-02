@@ -91,13 +91,16 @@ pub fn polygons_of_collection(feature: &Value) -> Cow<'_, Value> {
     Cow::Borrowed(feature)
 }
 
+/// Callback that burns a [`PolygonMask`] onto a `(width, height)` grid over `bounds`.
+pub type BurnMaskCountsFn = fn(&PolygonMask, [f64; 4], (usize, usize), bool) -> Result<Vec<u32>, TilerError>;
+
 /// Read, warp, composite, and post-process all scenes for a feature statistics query.
 pub async fn compute_feature_stats_planes<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     scenes: Vec<(String, Vec<String>)>,
     mask: &PolygonMask,
     params: &StatsPlanesParams<'_>,
-    burn_counts: fn(&PolygonMask, [f64; 4], (usize, usize), bool) -> Result<Vec<u32>, TilerError>,
+    burn_counts: BurnMaskCountsFn,
 ) -> Result<Option<StatsPlanes>, TilerError> {
     let assets = params.assets;
     let mercator = params.mercator;

@@ -1252,7 +1252,8 @@ fn web_mercator_tile(lon: f64, lat: f64, z: u32) -> (u32, u32) {
 async fn tile_templates_keep_an_awkwardly_named_dataset_url() {
     let engine = test_engine();
     type Fixture = fn() -> (TempDir, String);
-    let cases: [(&str, Fixture, &str, Option<(u32, u32, u32)>); 4] = [
+    type TileTemplateCase<'a> = (&'a str, Fixture, &'a str, Option<(u32, u32, u32)>);
+    let cases: [TileTemplateCase<'_>; 4] = [
         ("cog", cog_fixture, "&bidx=1&rescale=0,1", None),
         ("stac", stac_fixture, "&assets=temp_zarr&rescale=0,100", None),
         ("mosaicjson", mosaicjson_fixture, "&rescale=0,2000", Some((12, 655, 1583))),

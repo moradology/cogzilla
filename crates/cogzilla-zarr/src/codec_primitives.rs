@@ -737,10 +737,9 @@ mod shuffle_tests {
         dst
     }
 
-    fn median_mbps<const N: usize>(
-        src: &[u8],
-        decoders: [&dyn Fn(&[u8]) -> Vec<u8>; N],
-    ) -> [f64; N] {
+    type DecoderFn<'a> = &'a dyn Fn(&[u8]) -> Vec<u8>;
+
+    fn median_mbps<const N: usize>(src: &[u8], decoders: [DecoderFn<'_>; N]) -> [f64; N] {
         const RUNS: usize = 9;
         const MIN_RUN_BYTES: usize = 256 * 1024 * 1024;
         let repeats = MIN_RUN_BYTES.div_ceil(src.len());

@@ -150,7 +150,8 @@ struct StacAssetCandidate<'a> {
 /// media types or extensions) and prefers raster media types (COG > GeoTIFF/TIFF > raster
 /// extensions) and `data`/`visual` roles over overviews or untyped fallbacks.
 fn select_stac_raster_asset_href<'a>(assets: &[StacAssetCandidate<'a>]) -> Option<&'a str> {
-    let mut best: Option<((u8, usize, u8, &str), &'a str)> = None;
+    type AssetRank<'b> = (u8, usize, u8, &'b str);
+    let mut best: Option<(AssetRank<'_>, &'a str)> = None;
 
     for asset in assets {
         if asset.href.is_empty() {

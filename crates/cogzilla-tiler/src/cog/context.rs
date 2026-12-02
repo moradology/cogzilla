@@ -557,7 +557,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                     ResampleMode::Cubic => 2i64,
                     _ => 3i64,
                 };
-                let uv_bounds: Option<(Vec<f32>, Vec<f32>, f32, f32, f32, f32)> =
+                type SeparableUvBounds = (Vec<f32>, Vec<f32>, f32, f32, f32, f32);
+                let uv_bounds: Option<SeparableUvBounds> =
                     if req.tile_size == 256 {
                         CoordPlan::<256>::build(
                             &crs,
