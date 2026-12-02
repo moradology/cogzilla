@@ -498,28 +498,24 @@ impl<S: CogBlockStore> std::fmt::Debug for TilerContext<S> {
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl TilerContext<cogzilla_io::CogStore> {
-    /// Construct a `TilerContext<CogStore>` sharing `store`'s decoded-block cache, raw-block
-    /// cache, and unified CPU compute semaphore (`store.heavy_cpu_sem`) so block decodes and
-    /// tile renders never oversubscribe 2× CPU cores.
+    /// Construct a `TilerContext<CogStore>` sharing `store`'s decoded-block and raw-block caches
+    /// while keeping a full `cores`-permit CPU render semaphore (`ctx.cpu_render_sem`) and a
+    /// `75%` heavy-analytics lane cap (`ctx.heavy_lane_sem`) so interactive 512px tiles retain
+    /// full throughput and guaranteed headroom under heavy `/statistics` or `/bbox` bursts.
     pub fn from_cog_store(store: cogzilla_io::CogStore) -> Self {
         let block_cache = Arc::clone(&store.cache);
         let raw_block_cache = Arc::clone(&store.raw_cache);
-        let shared_cpu_sem = Arc::clone(&store.heavy_cpu_sem);
-        let total = shared_cpu_sem.available_permits().max(1);
-        let mut ctx = Self::with_caches(store, block_cache, raw_block_cache);
-        ctx.cpu_render_sem = shared_cpu_sem;
-        ctx.heavy_lane_sem = Arc::new(tokio::sync::Semaphore::new(heavy_lane_permits(total)));
-        ctx
+        Self::with_caches(store, block_cache, raw_block_cache)
     }
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[inline]
 fn heavy_lane_permits(total: usize) -> usize {
-    // Cap bulk heavy analytics (`run_heavy_cpu`) at 50% of total CPU permits (`(total / 2).max(1)`)
-    // so at least half the machine stays immediately available for interactive tile renders and
-    // Tokio I/O.
-    (total / 2).max(1)
+    // Cap bulk heavy analytics (`run_heavy_cpu`) at 75% of CPU render permits (`(total * 3 / 4).max(1)`)
+    // so uncontended `/statistics` and `/bbox` sustain high throughput while guaranteeing at least
+    // 25% of cores remain immediately available for interactive tile renders and Tokio I/O.
+    (total.saturating_mul(3) / 4).max(1)
 }
 
 impl<S: CogBlockStore> TilerContext<S> {
@@ -921,26 +917,31 @@ mod runtime_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn unified_two_lane_compute_scheduling_shares_sem_and_caps_heavy_lane() {
+    async fn two_lane_compute_scheduling_keeps_full_tile_permits_and_caps_heavy_lane() {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
         let store = cogzilla_io::CogStore::builder().cache_mb(4).build();
-        let store_sem = Arc::clone(&store.heavy_cpu_sem);
-        let expected_total = store_sem.available_permits().max(1);
         let ctx = TilerContext::from_cog_store(store);
-        assert!(Arc::ptr_eq(ctx.cpu_render_semaphore(), &store_sem));
+        assert_eq!(ctx.cpu_render_semaphore().available_permits(), cores);
         assert_eq!(
             ctx.heavy_lane_sem.available_permits(),
-            (expected_total / 2).max(1)
+            heavy_lane_permits(cores)
         );
 
         let bounded = Arc::new(
             TilerContext::new(MemoryByteStore::new(), 1024 * 1024).with_cpu_render_permits(4),
         );
         assert_eq!(bounded.cpu_render_semaphore().available_permits(), 4);
-        assert_eq!(bounded.heavy_lane_sem.available_permits(), 2);
+        assert_eq!(bounded.heavy_lane_sem.available_permits(), 3);
 
-        // Saturate the 2-permit heavy lane and verify 2 CPU permits remain free for interactive renders.
+        // Exercise `run_heavy_cpu` directly and verify it runs behind `heavy_lane_sem`.
+        assert_eq!(bounded.run_heavy_cpu(|| 42u32).await, 42);
+
+        // Saturate the 3-permit heavy lane and verify 1 CPU permit remains free for interactive renders.
         let _h1 = bounded.heavy_lane_sem.acquire().await.unwrap();
         let _h2 = bounded.heavy_lane_sem.acquire().await.unwrap();
+        let _h3 = bounded.heavy_lane_sem.acquire().await.unwrap();
         assert!(bounded.heavy_lane_sem.try_acquire().is_err());
         let val = bounded
             .run_cpu_render(512, ResampleMode::Cubic, || 99u32)

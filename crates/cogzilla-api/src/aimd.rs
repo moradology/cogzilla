@@ -151,12 +151,10 @@ impl WorkloadClass {
             op,
             "statistics"
                 | "asset_statistics"
-                | "zonal"
-                | "zonal-stats"
-                | "histogram"
                 | "bbox"
                 | "feature"
-                | "crop"
+                | "map"
+                | "wms"
                 | "points"
                 | "timeseries"
                 | "profile"
@@ -547,14 +545,18 @@ impl AimdLimiter {
         let max_limit = max_limit.max(min_limit);
         let tile = ClassWindow::new(initial_limit, min_limit, max_limit, target_ms);
 
-        let meta_min = (min_limit / 2).max(1);
+        // Metadata lane keeps the same floor and target_ms as Tile so Postgres/pgSTAC metadata
+        // routes (`info`, `tilejson.json`, `.../assets`) over 50 ms do not falsely ratchet down.
+        let meta_min = min_limit;
         let meta_init = initial_limit.clamp(meta_min, max_limit);
         let meta_max = max_limit.max(meta_init);
-        let metadata = ClassWindow::new(meta_init, meta_min, meta_max, target_ms.clamp(1, 50));
+        let metadata = ClassWindow::new(meta_init, meta_min, meta_max, target_ms);
 
-        let heavy_min = (min_limit / 4).max(1);
-        let heavy_init = (initial_limit / 4).clamp(heavy_min, max_limit);
-        let heavy_max = (max_limit / 4).clamp(heavy_init, max_limit);
+        // Cap Heavy at 50% of `max_limit` (minimum 1) so even under small or pinned caps
+        // (`MIN == MAX == 8`), Heavy can never consume 100% of `hard_max_limit` and starve Tiles.
+        let heavy_max = (max_limit / 2).max(1);
+        let heavy_min = (min_limit / 2).max(1).min(heavy_max);
+        let heavy_init = (initial_limit / 2).clamp(heavy_min, heavy_max);
         let heavy_target = target_ms.saturating_mul(4).max(500);
         let heavy = ClassWindow::new(heavy_init, heavy_min, heavy_max, heavy_target);
 
@@ -925,8 +927,8 @@ mod tests {
         );
         assert_eq!(
             lim.current_limit_for(WorkloadClass::Heavy),
-            4,
-            "idle recovery must return heavy limit to initial_limit (4) without exceeding it"
+            8,
+            "idle recovery must return heavy limit to initial_limit (8) without exceeding it"
         );
     }
 
@@ -966,11 +968,9 @@ mod tests {
         assert_eq!(WorkloadClass::classify_path("/searches/abc123/info"), WorkloadClass::Metadata);
         assert_eq!(WorkloadClass::classify_path("/collections/c1/items/i1/info"), WorkloadClass::Metadata);
 
-        // Tile / point / map renders
+        // Tile / point renders
         assert_eq!(WorkloadClass::classify_path("/cog/tiles/WebMercatorQuad/10/512/341.png"), WorkloadClass::Tile);
         assert_eq!(WorkloadClass::classify_path("/cog/point/-122.4,37.8"), WorkloadClass::Tile);
-        assert_eq!(WorkloadClass::classify_path("/cog/wms"), WorkloadClass::Tile);
-        assert_eq!(WorkloadClass::classify_path("/cog/map"), WorkloadClass::Tile);
         assert_eq!(WorkloadClass::classify_path("/tiles/statistics/3/1/2.png"), WorkloadClass::Tile);
         assert_eq!(WorkloadClass::classify_path("/zarr/tiles/WebMercatorQuad/5/10/12.png"), WorkloadClass::Tile);
         assert_eq!(WorkloadClass::classify_path("/pmtiles/tiles/WebMercatorQuad/5/10/12.mvt"), WorkloadClass::Tile);
@@ -978,11 +978,13 @@ mod tests {
         assert_eq!(WorkloadClass::classify_path("/mosaic/mycat/tiles/WebMercatorQuad/5/10/12.png"), WorkloadClass::Tile);
         assert_eq!(WorkloadClass::classify_path("/collections/c1/items/i1/tiles/WebMercatorQuad/5/10/12.png"), WorkloadClass::Tile);
 
-        // Heavy analytics / extraction
+        // Heavy analytics / extraction / arbitrary-size renders
         assert_eq!(WorkloadClass::classify_path("/cog/statistics"), WorkloadClass::Heavy);
         assert_eq!(WorkloadClass::classify_path("/cog/preview.png"), WorkloadClass::Heavy);
         assert_eq!(WorkloadClass::classify_path("/cog/preview/512x512.png"), WorkloadClass::Heavy);
-        assert_eq!(WorkloadClass::classify_path("/cog/zonal"), WorkloadClass::Heavy);
+        assert_eq!(WorkloadClass::classify_path("/cog/wms"), WorkloadClass::Heavy);
+        assert_eq!(WorkloadClass::classify_path("/cog/map"), WorkloadClass::Heavy);
+        assert_eq!(WorkloadClass::classify_path("/stac/map"), WorkloadClass::Heavy);
         assert_eq!(WorkloadClass::classify_path("/cog/bbox/-122,37,-121,38.png"), WorkloadClass::Heavy);
         assert_eq!(WorkloadClass::classify_path("/cog/feature"), WorkloadClass::Heavy);
         assert_eq!(WorkloadClass::classify_path("/cog/points"), WorkloadClass::Heavy);
@@ -1019,5 +1021,22 @@ mod tests {
         assert!(lim.try_acquire_class(WorkloadClass::Tile).is_some());
         assert!(lim.try_acquire_class(WorkloadClass::Metadata).is_some());
         drop(held);
+    }
+
+    #[test]
+    fn pinned_small_cap_still_isolates_tiles_from_heavy_flood() {
+        // With MIN == MAX == 8, Heavy is capped at 4 (50% of hard_max_limit), guaranteeing
+        // 4 permits remain isolated for interactive Tiles and Metadata.
+        let lim = AimdLimiter::new(true, 8, 8, 8, 150);
+        assert_eq!(lim.current_limit_for(WorkloadClass::Heavy), 4);
+        let held_heavy: Vec<_> = (0..4)
+            .map(|_| lim.try_acquire_class(WorkloadClass::Heavy).unwrap())
+            .collect();
+        assert!(lim.try_acquire_class(WorkloadClass::Heavy).is_none());
+        let held_tiles: Vec<_> = (0..4)
+            .map(|_| lim.try_acquire_class(WorkloadClass::Tile).unwrap())
+            .collect();
+        assert!(lim.try_acquire_class(WorkloadClass::Tile).is_none());
+        drop((held_heavy, held_tiles));
     }
 }

@@ -216,7 +216,10 @@ where
                 );
                 log_request(&req_id, &req_method, req_uri.path(), StatusCode::TOO_MANY_REQUESTS, t0.elapsed().as_secs_f64() * 1000.0);
                 resp.headers_mut().insert(X_REQUEST_ID, req_id);
-                resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("X-Request-Id"));
+                resp.headers_mut().insert(
+                    hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    HeaderValue::from_static("X-Request-Id, X-Cogzilla-Aimd-Limit, X-Cogzilla-Aimd-Class, Retry-After"),
+                );
                 return Ok(resp);
             }
         }
