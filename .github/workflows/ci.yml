@@ -121,14 +121,21 @@ jobs:
           sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
       - name: Run GPU-vs-CPU parity tests (Lavapipe)
         env:
-          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           WGPU_BACKEND: vulkan
           COGZILLA_ALLOW_SOFTWARE_GPU: "1"
           COGZILLA_REQUIRE_GPU: "1"
           RUST_MIN_STACK: "16777216"
         run: |
           set -euo pipefail
+          ls -la /usr/share/vulkan/icd.d/
+          LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)"
+          if [[ -z "$LVP_ICD" || ! -f "$LVP_ICD" ]]; then
+            echo "::error::Lavapipe ICD JSON not found in /usr/share/vulkan/icd.d/" >&2
+            exit 1
+          fi
+          echo "Using Lavapipe ICD: $LVP_ICD"
+          export VK_DRIVER_FILES="$LVP_ICD"
+          export VK_ICD_FILENAMES="$LVP_ICD"
           run_nonzero_test() {
             local log status=0
             log="$(mktemp)"
