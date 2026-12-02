@@ -92,6 +92,7 @@ impl WasmError {
             | ZarrError::UnsupportedSampleType(_)
             | ZarrError::UnsupportedRank(_)
             | ZarrError::UnsupportedCodec { .. }
+            | ZarrError::UnsupportedCodecId { .. }
             | ZarrError::UnsupportedCrs { .. }
             | ZarrError::UnsupportedCalendar { .. }
             | ZarrError::IrregularGrid { .. } => Self::UNSUPPORTED,

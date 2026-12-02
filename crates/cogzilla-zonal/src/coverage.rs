@@ -1070,6 +1070,65 @@ pub fn polygon_union_area_px(
             let (ox, oy) = (x0.floor(), y0.floor());
             let h = (y1 - oy).ceil().max(1.0);
             let fold = period.filter(|&p| x1 - ox > p);
+            // Fast path: if all parts' bounding boxes (folded onto one turn when `fold` is active)
+            // are pairwise disjoint, their union area is identically `parts_area_px` — skip the
+            // expensive 2048² second-pass rasterization and ~100 MB transient buffer allocation.
+            let mut bboxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(planar_polys_px.len());
+            let mut self_wrapping = false;
+            for poly in planar_polys_px {
+                let Some(outer) = poly.first() else {
+                    continue;
+                };
+                let (mut px0, mut py0, mut px1, mut py1) =
+                    (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for &(x, y) in outer {
+                    if x.is_finite() && y.is_finite() {
+                        px0 = px0.min(x);
+                        py0 = py0.min(y);
+                        px1 = px1.max(x);
+                        py1 = py1.max(y);
+                    }
+                }
+                if !px0.is_finite() || px1 <= px0 || py1 <= py0 {
+                    continue;
+                }
+                if let Some(p) = fold {
+                    if px1 - px0 >= p {
+                        self_wrapping = true;
+                        break;
+                    }
+                    let shift = ((px0 - ox) / p).floor() * p;
+                    let a0 = px0 - ox - shift;
+                    let a1 = px1 - ox - shift;
+                    if a1 <= p {
+                        bboxes.push((a0, py0, a1, py1));
+                    } else {
+                        bboxes.push((a0, py0, p, py1));
+                        bboxes.push((0.0, py0, a1 - p, py1));
+                    }
+                } else {
+                    bboxes.push((px0, py0, px1, py1));
+                }
+            }
+            if !self_wrapping && bboxes.len() >= 2 {
+                bboxes.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut any_overlap = false;
+                'sweep: for i in 0..bboxes.len() {
+                    let (_, ay0, ax1, ay1) = bboxes[i];
+                    for &(bx0, by0, _, by1) in &bboxes[i + 1..] {
+                        if bx0 >= ax1 {
+                            break;
+                        }
+                        if by0 < ay1 && by1 > ay0 {
+                            any_overlap = true;
+                            break 'sweep;
+                        }
+                    }
+                }
+                if !any_overlap {
+                    return parts_area_px;
+                }
+            }
             let w = fold.unwrap_or_else(|| (x1 - ox).ceil().max(1.0));
             // Coarsen by k until the rounded grid fits, also for extreme aspect ratios; a folded
             // turn needs k to divide its width so the wrap lands on a cell edge.
