@@ -45,7 +45,9 @@ jobs:
           --health-retries 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
 
       # The integration tests panic in CI when benches/fixtures is missing,
@@ -100,7 +102,9 @@ jobs:
           --health-retries 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p cogzilla-server --test pgstac_api --locked
         env:
@@ -113,7 +117,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: Install Mesa Lavapipe Vulkan driver
         run: |
@@ -164,7 +170,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: Test pure-Rust fallbacks (--no-default-features)
         env:
@@ -198,7 +206,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: Run codec and kernel tests on ARM64 (NEON)
         env:
@@ -211,9 +221,12 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           components: clippy
+      - name: Verify pinned Rust toolchain
+        run: rustc --version | grep -q "^rustc 1\.100\.1 "
       - name: Check crate boundaries and ratchets
         run: python3 scripts/check_crate_boundaries.py
       - name: Run release and semver helper unit tests
@@ -240,9 +253,13 @@ jobs:
     name: MSRV (Rust 1.88)
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      # Override root rust-toolchain.toml (1.100.1) so this job genuinely tests MSRV 1.88.0.
+      RUSTUP_TOOLCHAIN: "1.88.0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88.0
+      - run: rustc --version | grep -q "^rustc 1\.88\.0 "
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv-1.88
@@ -289,8 +306,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Check wasm32-clean crates and cogzilla-wasm
@@ -345,7 +363,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
       - name: Run differential oracle library unit tests

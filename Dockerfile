@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1-bookworm AS build
+FROM rust:1.100.1-bookworm AS build
 WORKDIR /src
 # Install the tiny (~150 KB, libc-only) Vulkan loader so `docker run --gpus all`
 # can auto-detect hardware GPUs while CPU-only hosts still fall back cleanly to CPU.
