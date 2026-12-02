@@ -1492,7 +1492,7 @@ pub fn sample_general_scaled(
 
 /// [`sample_general_scaled`] for callers that already sent widened convolution kernels to
 /// [`sample_kernel_widened`]: fixed-size kernels (1:1 and upsampling) and footprint modes.
-#[inline]
+#[inline(never)]
 pub fn sample_general_unwidened(
     src: &BandSource<'_>,
     u: f32,
