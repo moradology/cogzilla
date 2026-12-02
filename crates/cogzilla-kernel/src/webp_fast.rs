@@ -89,6 +89,7 @@ fn encode_webp_impl(width: u32, height: u32, data: &[u8], has_alpha: bool, quali
         libwebp_sys::WebPPictureFree(&mut pic);
 
         if encoded && !out.is_empty() {
+            out.shrink_to_fit();
             Bytes::from(out)
         } else {
             Bytes::new()
@@ -128,6 +129,7 @@ fn encode_webp_impl(
     if enc.encode(&data[..expected], width, height, color).is_err() {
         return Bytes::new();
     }
+    out.shrink_to_fit();
     Bytes::from(out)
 }
 

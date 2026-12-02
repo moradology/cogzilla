@@ -10,10 +10,20 @@ const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const PNG_IEND: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
 
 #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
+const MAX_RETAINED_PNG_SCRATCH_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
+struct PngTlsState {
+    compressor: Compressor,
+    scratch: Vec<u8>,
+}
+
+#[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
 thread_local! {
-    static PNG_COMPRESSOR: RefCell<Compressor> = RefCell::new(
-        Compressor::new(CompressionLvl::new(1).unwrap_or_default()),
-    );
+    static PNG_TLS: RefCell<PngTlsState> = RefCell::new(PngTlsState {
+        compressor: Compressor::new(CompressionLvl::new(1).unwrap_or_default()),
+        scratch: Vec::new(),
+    });
 }
 
 #[inline(always)]
@@ -27,9 +37,9 @@ fn write_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
     out.extend_from_slice(&hasher.finalize().to_be_bytes());
 }
 
-/// Reserve an output PNG buffer, write the header chunks via `write_headers`, then compress
-/// `filtered` directly into the `IDAT` payload in place and append CRC + `IEND` with zero
-/// intermediate copy.
+/// Compress `filtered` into a reusable bounded TLS scratch buffer and return an exact-sized
+/// `Bytes` (`capacity == len`) so downstream byte-budgeted caches (e.g. `TileCache`) never
+/// silently pin 12×–52× unused `zlib_compress_bound` capacity in heap RAM.
 #[inline]
 fn encode_png_direct(
     header_len: usize,
@@ -38,29 +48,40 @@ fn encode_png_direct(
 ) -> Bytes {
     #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
     {
-        PNG_COMPRESSOR.with(|cell| {
-            let mut compressor = cell.borrow_mut();
+        PNG_TLS.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let PngTlsState { compressor, scratch } = &mut *state;
             let bound = compressor.zlib_compress_bound(filtered.len());
-            let mut out = Vec::with_capacity(header_len + 8 + bound + 4 + PNG_IEND.len());
-            out.extend_from_slice(&PNG_SIG);
-            write_headers(&mut out);
+            let needed = header_len + 8 + bound + 4 + PNG_IEND.len();
+            scratch.clear();
+            if scratch.capacity() < needed {
+                scratch.reserve(needed);
+            }
+            scratch.extend_from_slice(&PNG_SIG);
+            write_headers(scratch);
 
-            let idat_hdr = out.len();
-            out.extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T']);
-            let data_start = out.len();
-            out.resize(data_start + bound, 0);
+            let idat_hdr = scratch.len();
+            scratch.extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T']);
+            let data_start = scratch.len();
+            scratch.resize(data_start + bound, 0);
 
             #[allow(clippy::expect_used)] // invariant: dst length equals compressor.zlib_compress_bound(filtered.len())
             let written = compressor
-                .zlib_compress(filtered, &mut out[data_start..data_start + bound])
+                .zlib_compress(filtered, &mut scratch[data_start..data_start + bound])
                 .expect("invariant: libdeflate zlib_compress_bound guarantees sufficient space");
-            out.truncate(data_start + written);
+            scratch.truncate(data_start + written);
 
-            out[idat_hdr..idat_hdr + 4].copy_from_slice(&(written as u32).to_be_bytes());
-            let crc = crc32fast::hash(&out[idat_hdr + 4..data_start + written]);
-            out.extend_from_slice(&crc.to_be_bytes());
-            out.extend_from_slice(&PNG_IEND);
-            Bytes::from(out)
+            scratch[idat_hdr..idat_hdr + 4].copy_from_slice(&(written as u32).to_be_bytes());
+            let crc = crc32fast::hash(&scratch[idat_hdr + 4..data_start + written]);
+            scratch.extend_from_slice(&crc.to_be_bytes());
+            scratch.extend_from_slice(&PNG_IEND);
+
+            let bytes = Bytes::copy_from_slice(scratch);
+            scratch.clear();
+            if scratch.capacity() > MAX_RETAINED_PNG_SCRATCH_BYTES {
+                *scratch = Vec::new();
+            }
+            bytes
         })
     }
     #[cfg(target_arch = "wasm32")]
@@ -111,7 +132,7 @@ fn encode_png_direct(
         let crc = crc32fast::hash(&out[idat_hdr + 4..data_start + written]);
         out.extend_from_slice(&crc.to_be_bytes());
         out.extend_from_slice(&PNG_IEND);
-        Bytes::from(out)
+        Bytes::copy_from_slice(&out)
     }
 }
 
