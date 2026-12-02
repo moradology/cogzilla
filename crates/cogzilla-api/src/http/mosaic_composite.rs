@@ -55,6 +55,28 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     ).await
 }
 
+pub(super) async fn compute_mosaic_empty_polygon_stats(
+    engine: &TileEngine,
+    mosaic: &cogzilla_tiler::mosaic::catalog_ops::ResolvedMosaic,
+    mask: &PolygonMask,
+    pq: &ParsedQuery,
+    stats_opts: &crate::stats::StatsOptions,
+) -> Result<(serde_json::Value, Vec<String>), EngineError> {
+    let (eff_pq, orig_expr_raw) = (prepare_mosaic_pq(pq)?, pq.expr_raw.as_deref());
+    let pq = &eff_pq;
+    let opts = MosaicStatsOpts {
+        pixel_selection: pq.pixel_selection, nodata: pq.nodata, unscale: pq.unscale,
+        resample: pq.resample, max_size: pq.max_size, width: pq.width, height: pq.height,
+        bidx: &pq.bidx, assets: &pq.assets, expr_raw: pq.expr_raw.as_deref(),
+        orig_expr_raw, quality_expr: pq.quality_expr.as_deref(),
+    };
+    let params = crate::http::mosaic_render::filter_params_from_pq(pq);
+    composite_ops::compute_mosaic_empty_polygon_stats(
+        &engine.tiler, mosaic, &params, mask, &opts, stats_opts,
+        |db, st| build_style_for_output(pq, db, st, OutputFormat::RawF32, "application/octet-stream"),
+    ).await
+}
+
 pub(super) async fn compute_mosaic_scenes_statistics_with_fold(
     engine: &TileEngine, scenes: &[Vec<String>], wgs_bbox: [f64; 4], poly_mask: Option<&PolygonMask>,
     pq: &ParsedQuery, stats_opts: &crate::stats::StatsOptions,

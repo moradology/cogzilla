@@ -586,67 +586,16 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                 };
                 let dims = (w.clamp(1, 4096), h.clamp(1, 4096));
                 out_dims = Some(dims);
-                if opts.expr_raw.is_some() {
-                    let req = build_expr_bands(data_bands, sample_type)?;
-                    let out_count = req.output_bands();
-                    selected_bidx = (1..=out_count as u16).collect();
-                    let raw_parts: Vec<String> = opts
-                        .orig_expr_raw
-                        .map(|r| {
-                            r.split(';')
-                                .map(str::trim)
-                                .filter(|p| !p.is_empty())
-                                .map(str::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    band_descs = (0..out_count)
-                        .map(|i| {
-                            raw_parts
-                                .get(i)
-                                .cloned()
-                                .unwrap_or_else(|| format!("b{}", i + 1))
-                        })
-                        .collect();
-                    expr_bands_tmpl = Some(req);
-                } else {
-                    selected_bidx = if opts.bidx.is_empty() {
-                        (1..=data_bands.max(1)).collect()
-                    } else {
-                        for &b in opts.bidx {
-                            if b == 0 || b > data_bands {
-                                return Err(TilerError::BadRequest(format!(
-                                    "band index b{b} out of range (dataset has {data_bands} bands)"
-                                )));
-                            }
-                        }
-                        opts.bidx.to_vec()
-                    };
-                    band_descs = if cogs.len() > 1 {
-                        selected_bidx
-                            .iter()
-                            .map(|&b| {
-                                opts.assets
-                                    .get((b - 1) as usize)
-                                    .cloned()
-                                    .unwrap_or_else(|| format!("b{b}"))
-                            })
-                            .collect()
-                    } else {
-                        selected_bidx
-                            .iter()
-                            .map(|&b| {
-                                cogs[0]
-                                    .index
-                                    .band_descriptions
-                                    .get((b - 1) as usize)
-                                    .filter(|s| !s.is_empty())
-                                    .cloned()
-                                    .unwrap_or_else(|| format!("b{b}"))
-                            })
-                            .collect()
-                    };
-                }
+                let (bidx, descs, expr_tmpl) = resolve_mosaic_stats_bands(
+                    &cogs,
+                    data_bands,
+                    sample_type,
+                    opts,
+                    &build_expr_bands,
+                )?;
+                selected_bidx = bidx;
+                band_descs = descs;
+                expr_bands_tmpl = expr_tmpl;
                 dims
             }
         };
@@ -709,9 +658,29 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     }
 
     if !any_ok {
-        return Err(last_err.unwrap_or_else(|| {
-            TilerError::NotFound("no readable mosaic scenes intersect requested bounds".into())
-        }));
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        if let Some(mask) = poly_mask
+            && out_dims.is_some()
+        {
+            let geom_kind = (!mask.is_empty()).then(|| cogzilla_zonal::geom_kind_for_mask(mask));
+            return Ok((
+                build_empty_mosaic_stats_json(
+                    &selected_bidx,
+                    &band_descs,
+                    first_sample_type,
+                    method,
+                    opts,
+                    stats_opts,
+                    geom_kind,
+                ),
+                Vec::new(),
+            ));
+        }
+        return Err(TilerError::NotFound(
+            "no readable mosaic scenes intersect requested bounds".into(),
+        ));
     }
 
     let (out_w, out_h) = out_dims.unwrap_or((1, 1));
@@ -786,4 +755,208 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         out.insert(key, compute_f32_band_stats(plane, &desc, &eff_opts));
     }
     Ok((Value::Object(out), used_assets))
+}
+
+fn resolve_mosaic_stats_bands(
+    cogs: &[Arc<OpenedCog>],
+    data_bands: u16,
+    sample_type: SampleType,
+    opts: &MosaicStatsOpts<'_>,
+    build_expr_bands: &impl Fn(u16, SampleType) -> Result<RenderStyle, TilerError>,
+) -> Result<(Vec<u16>, Vec<String>, Option<RenderStyle>), TilerError> {
+    if opts.expr_raw.is_some() {
+        let req = build_expr_bands(data_bands, sample_type)?;
+        let out_count = req.output_bands();
+        let selected_bidx = (1..=out_count as u16).collect();
+        let raw_parts: Vec<String> = opts
+            .orig_expr_raw
+            .map(|r| {
+                r.split(';')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let band_descs = (0..out_count)
+            .map(|i| {
+                raw_parts
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| format!("b{}", i + 1))
+            })
+            .collect();
+        return Ok((selected_bidx, band_descs, Some(req)));
+    }
+    let selected_bidx = if opts.bidx.is_empty() {
+        (1..=data_bands.max(1)).collect()
+    } else {
+        for &b in opts.bidx {
+            if b == 0 || b > data_bands {
+                return Err(TilerError::BadRequest(format!(
+                    "band index b{b} out of range (dataset has {data_bands} bands)"
+                )));
+            }
+        }
+        opts.bidx.to_vec()
+    };
+    let band_descs = if cogs.len() > 1 {
+        selected_bidx
+            .iter()
+            .map(|&b| {
+                opts.assets
+                    .get((b - 1) as usize)
+                    .cloned()
+                    .unwrap_or_else(|| format!("b{b}"))
+            })
+            .collect()
+    } else {
+        selected_bidx
+            .iter()
+            .map(|&b| {
+                cogs[0]
+                    .index
+                    .band_descriptions
+                    .get((b - 1) as usize)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("b{b}"))
+            })
+            .collect()
+    };
+    Ok((selected_bidx, band_descs, None))
+}
+
+fn build_empty_mosaic_stats_json(
+    selected_bidx: &[u16],
+    band_descs: &[String],
+    first_sample_type: Option<SampleType>,
+    method: Selection,
+    opts: &MosaicStatsOpts<'_>,
+    stats_opts: &StatsOptions,
+    geom_kind: Option<cogzilla_zonal::ZonalGeomKind>,
+) -> Value {
+    let out_nb = if method == Selection::Count {
+        1
+    } else if method.by_last_band() {
+        selected_bidx.len().saturating_sub(1).max(1)
+    } else {
+        selected_bidx.len().max(1)
+    };
+    let mut eff_opts = stats_opts.clone();
+    if eff_opts.hist_dtype.is_none()
+        && let Some(st) = first_sample_type
+    {
+        let band_dtype = HistDtype::for_sample_type(st, opts.unscale);
+        eff_opts.hist_dtype = Some(if method == Selection::Count {
+            HistDtype::Float64
+        } else if let Some(expr) = opts.expr_raw {
+            HistDtype::for_expression(expr, band_dtype)
+        } else {
+            band_dtype
+        });
+    }
+    let mut out = Map::with_capacity(out_nb);
+    for bi in 0..out_nb {
+        let key = if method == Selection::Count {
+            "b1".to_string()
+        } else {
+            format!(
+                "b{}",
+                selected_bidx.get(bi).copied().unwrap_or((bi + 1) as u16)
+            )
+        };
+        let desc = if method == Selection::Count {
+            "count".to_string()
+        } else {
+            band_descs.get(bi).cloned().unwrap_or_else(|| key.clone())
+        };
+        out.insert(
+            key,
+            crate::zonal_native::empty_band_stats_json(&desc, geom_kind, &eff_opts),
+        );
+    }
+    Value::Object(out)
+}
+
+/// Build empty per-band statistics for a mosaic polygon/mask that intersects no scenes,
+/// matching the band keys, descriptions, histogram dtype, and geometry fields of an
+/// intersecting feature on the same mosaic.
+#[allow(clippy::too_many_arguments)]
+pub async fn compute_mosaic_empty_polygon_stats<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    mosaic: &crate::mosaic::catalog_ops::ResolvedMosaic,
+    params: &crate::mosaic::catalog_ops::CatalogFilterParams,
+    mask: &PolygonMask,
+    opts: &MosaicStatsOpts<'_>,
+    stats_opts: &StatsOptions,
+    build_expr_bands: impl Fn(u16, SampleType) -> Result<RenderStyle, TilerError>,
+) -> Result<(Value, Vec<String>), TilerError> {
+    let geom_kind = (!mask.is_empty()).then(|| cogzilla_zonal::geom_kind_for_mask(mask));
+    let method = opts.pixel_selection;
+    let (_, grouped) = crate::mosaic::catalog_ops::query_scenes_wgs84(
+        mosaic,
+        mosaic.effective_bounds_wgs84(),
+        params,
+        None,
+    )
+    .await?;
+
+    let mut probed: Option<(Vec<u16>, Vec<String>, SampleType)> = None;
+    let mut last_err: Option<TilerError> = None;
+    for scene in grouped.iter().take(8) {
+        let Some(cogs) =
+            try_open_scene_cogs(&tiler.store, scene, opts.nodata, None, &mut last_err).await?
+        else {
+            continue;
+        };
+        let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
+        let (selected_bidx, band_descs, _) =
+            resolve_mosaic_stats_bands(&cogs, data_bands, sample_type, opts, &build_expr_bands)?;
+        probed = Some((selected_bidx, band_descs, sample_type));
+        break;
+    }
+
+    let (selected_bidx, band_descs, first_sample_type) = match probed {
+        Some((b, d, st)) => (b, d, Some(st)),
+        None => {
+            if let Some(expr) = opts.orig_expr_raw.or(opts.expr_raw) {
+                let parts: Vec<String> = expr
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let n = parts.len().max(1);
+                let bidx = (1..=n as u16).collect();
+                let descs = if parts.is_empty() {
+                    vec!["b1".to_string()]
+                } else {
+                    parts
+                };
+                (bidx, descs, None)
+            } else if !opts.bidx.is_empty() {
+                let descs = opts.bidx.iter().map(|b| format!("b{b}")).collect();
+                (opts.bidx.to_vec(), descs, None)
+            } else if !opts.assets.is_empty() {
+                let bidx = (1..=opts.assets.len() as u16).collect();
+                (bidx, opts.assets.to_vec(), None)
+            } else {
+                (vec![1], vec!["b1".to_string()], None)
+            }
+        }
+    };
+
+    Ok((
+        build_empty_mosaic_stats_json(
+            &selected_bidx,
+            &band_descs,
+            first_sample_type,
+            method,
+            opts,
+            stats_opts,
+            geom_kind,
+        ),
+        Vec::new(),
+    ))
 }

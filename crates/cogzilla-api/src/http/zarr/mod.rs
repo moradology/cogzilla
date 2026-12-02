@@ -122,7 +122,7 @@ pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
         | ZarrError::MissingField { .. }
         | ZarrError::BadField { .. }
         | ZarrError::Json(_) => super::HttpErrorClass::ClientFault,
-        ZarrError::NotFound { .. } => super::HttpErrorClass::NotFound,
+        ZarrError::NotFound { .. } | ZarrError::OutOfBounds { .. } => super::HttpErrorClass::NotFound,
         ZarrError::UpstreamRefused { .. } => super::HttpErrorClass::Forbidden,
         ZarrError::UpstreamTimeout { .. } => super::HttpErrorClass::UpstreamTimeout,
         ZarrError::UnsupportedCodec { .. } | ZarrError::UnsupportedOperation { .. } => {
@@ -175,6 +175,7 @@ fn redact_zarr_error_detail(err: &ZarrError) -> String {
             "store or key {:?} not found at origin",
             cogzilla_tiler::deps::io::redact_http_url(key)
         ),
+        ZarrError::OutOfBounds { detail } => redact_urls_in_text(detail),
         ZarrError::UpstreamRefused { key, status } => format!(
             "origin refused access to {:?} (HTTP {status})",
             cogzilla_tiler::deps::io::redact_http_url(key)

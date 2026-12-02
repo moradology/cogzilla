@@ -229,6 +229,8 @@ pub enum ZarrError {
     UnsupportedCalendar { calendar: String, detail: String },
     #[error("store or key {key:?} not found at origin")]
     NotFound { key: String },
+    #[error("{detail}")]
+    OutOfBounds { detail: String },
     #[error("unsupported store operation: {detail}")]
     UnsupportedOperation { detail: String },
     #[error("origin refused access to {key:?} (HTTP {status})")]

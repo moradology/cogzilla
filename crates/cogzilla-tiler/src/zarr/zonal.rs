@@ -134,8 +134,8 @@ impl PreparedZarrZone {
             if empty_if_outside {
                 return Ok(None);
             }
-            return Err(ZarrError::NotFound {
-                key: "GeoJSON feature does not intersect Zarr dataset bounds".into(),
+            return Err(ZarrError::OutOfBounds {
+                detail: "GeoJSON feature does not intersect Zarr dataset bounds".into(),
             });
         }
 

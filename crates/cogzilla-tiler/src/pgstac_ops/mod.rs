@@ -48,7 +48,7 @@ pub use self::point_ops::{apply_point_asset_math, point_expression};
 #[cfg(feature = "native-io")]
 pub use self::stats_ops::{
     MAX_COVER_SIDE, MAX_STATS_PIXELS, MAX_STATS_VALUES, StatsPlanes, StatsPlanesParams,
-    compute_feature_stats_planes, polygons_of_collection,
+    compute_feature_stats_planes, polygons_of_collection, resolve_empty_stats_descriptions,
 };
 #[cfg(feature = "native-io")]
 pub use self::tile_ops::{

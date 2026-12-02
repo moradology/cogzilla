@@ -124,6 +124,7 @@ fn status_table_covers_every_row_of_issue_388() {
     let cases: Vec<(ZarrError, StatusCode, &str)> = vec![
         (ZarrError::NotAZarrStore { searched: "zarr.json, .zmetadata, .zgroup, .zarray" }, StatusCode::BAD_REQUEST, "zarr.json"),
         (ZarrError::NotFound { key: "s3://bucket/missing.zarr".into() }, StatusCode::NOT_FOUND, "missing.zarr"),
+        (ZarrError::OutOfBounds { detail: "GeoJSON feature does not intersect Zarr dataset bounds".into() }, StatusCode::NOT_FOUND, "does not intersect Zarr dataset bounds"),
         (ZarrError::UpstreamRefused { key: "s3://private/store".into(), status: 403 }, StatusCode::FORBIDDEN, "403"),
         (ZarrError::UpstreamTimeout { key: "https://example.com/zarr.json".into(), detail: "timed out".into() }, StatusCode::GATEWAY_TIMEOUT, "zarr.json"),
         (ZarrError::UpstreamError { key: "https://example.com/c/0/0".into(), detail: "truncated".into() }, StatusCode::BAD_GATEWAY, "c/0/0"),

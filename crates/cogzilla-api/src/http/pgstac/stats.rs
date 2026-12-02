@@ -4,11 +4,11 @@ use crate::pgstac_http::query_params::{error_parameter, extract_posted_geometrie
 use crate::pgstac_http::search_meta::bbox_polygon;
 use cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator;
 use super::BandAlgorithmParseExt;
-use cogzilla_tiler::pgstac_ops::{BandAlgorithm, PartSize, StatsPlanesParams, burn_polygon_counts, compute_band_statistics_from_planes, compute_feature_stats_planes, polygons_of_collection, rings_on_grid};
-use cogzilla_tiler::zonal_grid::{Bins, StatsOptions};
+use cogzilla_tiler::pgstac_ops::{BandAlgorithm, PartSize, StatsPlanesParams, burn_polygon_counts, compute_band_statistics_from_planes, compute_feature_stats_planes, polygons_of_collection, resolve_empty_stats_descriptions, rings_on_grid};
+use cogzilla_tiler::zonal_grid::{Bins, StatsOptions, band_statistics};
 use crate::engine::EngineError;
 use crate::http::Resp;
-use crate::http::pgstac::{Ctx, MAX_SCENES_PER_TILE, PixelItemsQuery, db_error, detail, engine_error, invalid_param, json_resp, no_content, param_error, pixel_items};
+use crate::http::pgstac::{Ctx, MAX_SCENES_PER_TILE, PixelItemsQuery, db_error, detail, engine_error, invalid_param, json_resp, param_error, pixel_items};
 use crate::http::pgstac::search::collect_named_scenes;
 use crate::http::pgstac::validation::{MosaicQuery, check_coord_crs, check_mosaic_query, drawn_in_mercator, part_grid, part_size_from_query};
 use crate::http::query::ParsedQuery;
@@ -126,9 +126,87 @@ pub(super) async fn mosaic_statistics(
             algorithm, unscale: pq.unscale, nodata: pq.nodata.map(|v| v as f32), mercator,
         };
         let posted = extract_posted_geometries(as_posted.map(Bytes::as_ref));
+        let mut results: Vec<Option<(Value, Vec<String>)>> = Vec::with_capacity(features.len());
+        for feature in &features {
+            results.push(feature_statistics(ctx, pg, hash, feature, &req).await?);
+        }
+        let empty_bands: Option<Vec<(String, String)>> = if results.iter().any(Option::is_none) {
+            if let Some(bands) = results.iter().find_map(|res| {
+                let (stats, _) = res.as_ref()?;
+                let obj = stats.as_object()?;
+                if obj.is_empty() {
+                    return None;
+                }
+                Some(
+                    obj.iter()
+                        .map(|(k, v)| {
+                            let desc = v
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .unwrap_or(k.as_str())
+                                .to_string();
+                            (k.clone(), desc)
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }) {
+                Some(bands)
+            } else {
+                let names: Vec<String> = req.query.assets.iter().map(|a| a.name.clone()).collect();
+                let lookup = if req.query.lookup == Lookup::Lean { Lookup::Lean } else { Lookup::Reference };
+                let mut probe_limits = req.query.limits;
+                probe_limits.items_limit = 1;
+                probe_limits.exitwhenfull = false;
+                probe_limits.skipcovered = false;
+                let world_box = bbox_polygon([-180.0, -90.0, 180.0, 90.0]);
+                let probe_items = pixel_items(
+                    ctx,
+                    pg,
+                    &PixelItemsQuery {
+                        geometry: &world_box,
+                        hash,
+                        limits: probe_limits,
+                        names: &names,
+                        grid: None,
+                        lookup,
+                    },
+                )
+                .await
+                .map_err(|e| db_error(&e))?;
+                let probe_scenes = if probe_items.is_empty() {
+                    Vec::new()
+                } else {
+                    collect_named_scenes(&probe_items, &names, 1)?
+                };
+                Some(
+                    resolve_empty_stats_descriptions(
+                        &ctx.engine.tiler,
+                        &probe_scenes,
+                        &req.query.assets,
+                        req.query.asset_as_band,
+                        req.expression,
+                        req.query.selection,
+                        req.nodata,
+                    )
+                    .await
+                    .map_err(|e| engine_error(&e))?,
+                )
+            }
+        } else {
+            None
+        };
         let mut out = Vec::with_capacity(features.len());
-        for (nth, feature) in features.iter().enumerate() {
-            let Some((stats, used)) = feature_statistics(ctx, pg, hash, feature, &req).await? else { return Ok(no_content()); };
+        for (nth, (feature, res)) in features.iter().zip(results).enumerate() {
+            let (stats, used) = match res {
+                Some(pair) => pair,
+                None => {
+                    let mut map = serde_json::Map::new();
+                    for (key, desc) in empty_bands.as_deref().unwrap_or(&[]) {
+                        map.insert(key.clone(), band_statistics(&[], &[], desc, &req.opts));
+                    }
+                    (Value::Object(map), Vec::new())
+                }
+            };
             out.push(build_statistics_feature(feature, posted.get(nth), stats, ctx.only.is_none().then_some(used), true));
         }
         let mut resp = json_resp(StatusCode::OK, &build_statistics_response(out, single));

@@ -82,6 +82,7 @@ impl WasmError {
     fn classify_zarr(err: &ZarrError) -> &'static str {
         match err {
             ZarrError::NotFound { .. }
+            | ZarrError::OutOfBounds { .. }
             | ZarrError::GroupNotFound { .. }
             | ZarrError::VariableNotFound { .. }
             | ZarrError::MissingChunk { .. } => Self::NOT_FOUND,

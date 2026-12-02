@@ -391,6 +391,7 @@ pub async fn resolve_zarr_rescale(
             .await
             .map_err(|e| match e {
                 ZarrError::NotFound { key } => TilerError::NotFound(key),
+                ZarrError::OutOfBounds { detail } => TilerError::NotFound(detail),
                 ZarrError::UpstreamRefused { .. } => {
                     TilerError::Io(cogzilla_io::IoError::Forbidden(e.to_string()))
                 }
