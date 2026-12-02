@@ -816,6 +816,18 @@ def test_rotated_sheared_geobox_to_cog_bytes_and_to_xarray():
             expected_y = d * (c + 0.5) + e * (r + 0.5) + f0
             assert float(da.coords["xc"][r, c]) == pytest.approx(expected_x, abs=1e-12)
             assert float(da.coords["yc"][r, c]) == pytest.approx(expected_y, abs=1e-12)
+    assert da.attrs["crs"] == "EPSG:3857"
+    assert tuple(da.attrs["transform"]) == pytest.approx(affine, abs=1e-12)
+
+    # 3. Axis-aligned grids must still emit 1-D x and y coordinates
+    axis_gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 6.0, 4.0], crs="EPSG:3857", width=3, height=2)
+    axis_da = cogzilla.RasterArray.from_numpy(src, axis_gbox).to_xarray()
+    assert axis_da.dims == ("band", "y", "x")
+    assert "x" in axis_da.coords and "y" in axis_da.coords
+    assert axis_da.coords["x"].ndim == 1
+    assert axis_da.coords["y"].ndim == 1
+    assert np.allclose(axis_da.coords["x"].values, [1.0, 3.0, 5.0])
+    assert np.allclose(axis_da.coords["y"].values, [3.0, 1.0])
 
 
 def test_to_cog_bytes_rejects_non_multiple_of_16_tile_size():
@@ -830,15 +842,3 @@ def test_to_cog_bytes_rejects_non_multiple_of_16_tile_size():
     assert len(arr.to_cog_bytes(compression="deflate", predictor=2, tile_size=16, overviews=False)) > 0
     assert len(arr.to_cog_bytes(compression="deflate", predictor=2, tile_size=32, overviews=False)) > 0
     assert len(arr.to_cog_bytes(compression="deflate", predictor=2, tile_size=None, overviews=False)) > 0
-    assert da.attrs["crs"] == "EPSG:3857"
-    assert tuple(da.attrs["transform"]) == pytest.approx(affine, abs=1e-12)
-
-    # 3. Axis-aligned grids must still emit 1-D x and y coordinates
-    axis_gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 6.0, 4.0], crs="EPSG:3857", width=3, height=2)
-    axis_da = cogzilla.RasterArray.from_numpy(src, axis_gbox).to_xarray()
-    assert axis_da.dims == ("band", "y", "x")
-    assert "x" in axis_da.coords and "y" in axis_da.coords
-    assert axis_da.coords["x"].ndim == 1
-    assert axis_da.coords["y"].ndim == 1
-    assert np.allclose(axis_da.coords["x"].values, [1.0, 3.0, 5.0])
-    assert np.allclose(axis_da.coords["y"].values, [3.0, 1.0])
