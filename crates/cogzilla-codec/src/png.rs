@@ -48,16 +48,454 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     let a = a as i32;
     let b = b as i32;
     let c = c as i32;
-    let p = a + b - c;
-    let pa = (p - a).abs();
-    let pb = (p - b).abs();
-    let pc = (p - c).abs();
+    let da = b - c;
+    let db = a - c;
+    let pa = da.abs();
+    let pb = db.abs();
+    let pc = (da + db).abs();
     if pa <= pb && pa <= pc {
         a as u8
     } else if pb <= pc {
         b as u8
     } else {
         c as u8
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn paeth_step_sse2(
+    a: std::arch::x86_64::__m128i,
+    b: std::arch::x86_64::__m128i,
+    c: std::arch::x86_64::__m128i,
+) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is guaranteed on x86_64.
+    unsafe {
+        // Baseline SSE2: abs(x) = max(x, -x) in 4x i16 lanes.
+        let da = _mm_sub_epi16(b, c);
+        let db = _mm_sub_epi16(a, c);
+        let dc = _mm_add_epi16(da, db);
+        let zero = _mm_setzero_si128();
+        let pa = _mm_max_epi16(da, _mm_sub_epi16(zero, da));
+        let pb = _mm_max_epi16(db, _mm_sub_epi16(zero, db));
+        let pc = _mm_max_epi16(dc, _mm_sub_epi16(zero, dc));
+
+        // Exact PNG tie-breaking: pa <= pb && pa <= pc -> a; else pb <= pc -> b; else c.
+        let min_ab = _mm_min_epi16(pa, pb);
+        let min_abc = _mm_min_epi16(min_ab, pc);
+        let mask_a = _mm_cmpeq_epi16(pa, min_abc);
+        let mask_b = _mm_andnot_si128(mask_a, _mm_cmpeq_epi16(pb, min_abc));
+        let mask_ab = _mm_or_si128(mask_a, mask_b);
+        _mm_or_si128(
+            _mm_or_si128(_mm_and_si128(mask_a, a), _mm_and_si128(mask_b, b)),
+            _mm_andnot_si128(mask_ab, c),
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn unfilter_sub4_sse2(row: &mut [u8]) {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is guaranteed on x86_64; each 4-byte chunk is in-bounds of `row`.
+    unsafe {
+        let mut a = _mm_setzero_si128();
+        for chunk in row.chunks_exact_mut(4) {
+            let cur = _mm_cvtsi32_si128(i32::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3],
+            ]));
+            a = _mm_add_epi8(a, cur);
+            chunk.copy_from_slice(&_mm_cvtsi128_si32(a).to_ne_bytes());
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn unfilter_avg4_sse2(row: &mut [u8], prev: &[u8]) {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is guaranteed on x86_64; `row` and `prev` are zipped in 4-byte chunks.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let mut a = zero;
+        for (rc, pc) in row.chunks_exact_mut(4).zip(prev.chunks_exact(4)) {
+            let b = _mm_unpacklo_epi8(
+                _mm_cvtsi32_si128(i32::from_ne_bytes([pc[0], pc[1], pc[2], pc[3]])),
+                zero,
+            );
+            let cur = _mm_unpacklo_epi8(
+                _mm_cvtsi32_si128(i32::from_ne_bytes([rc[0], rc[1], rc[2], rc[3]])),
+                zero,
+            );
+            let avg = _mm_srli_epi16(_mm_add_epi16(a, b), 1);
+            let sum = _mm_add_epi8(cur, avg);
+            a = _mm_and_si128(sum, _mm_set1_epi16(0x00FF));
+            let packed = _mm_packus_epi16(a, zero);
+            rc.copy_from_slice(&_mm_cvtsi128_si32(packed).to_ne_bytes());
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn unfilter_paeth4_sse2(row: &mut [u8], prev: &[u8]) {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is guaranteed on x86_64; `row` and `prev` are zipped in 4-byte chunks.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let mask_ff = _mm_set1_epi16(0x00FF);
+        let mut a = zero;
+        let mut c = zero;
+        for (rc, pc) in row.chunks_exact_mut(4).zip(prev.chunks_exact(4)) {
+            let b = _mm_unpacklo_epi8(
+                _mm_cvtsi32_si128(i32::from_ne_bytes([pc[0], pc[1], pc[2], pc[3]])),
+                zero,
+            );
+            let cur = _mm_unpacklo_epi8(
+                _mm_cvtsi32_si128(i32::from_ne_bytes([rc[0], rc[1], rc[2], rc[3]])),
+                zero,
+            );
+            let pred = paeth_step_sse2(a, b, c);
+            a = _mm_and_si128(_mm_add_epi16(cur, pred), mask_ff);
+            c = b;
+            let packed = _mm_packus_epi16(a, zero);
+            rc.copy_from_slice(&_mm_cvtsi128_si32(packed).to_ne_bytes());
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn unfilter_paeth3_sse2(row: &mut [u8], prev: &[u8]) {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is guaranteed on x86_64; `row` and `prev` are zipped in 3-byte chunks.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let mask_ff = _mm_set1_epi16(0x00FF);
+        let mut a = zero;
+        let mut c = zero;
+        for (rc, pc) in row.chunks_exact_mut(3).zip(prev.chunks_exact(3)) {
+            let b = _mm_unpacklo_epi8(
+                _mm_cvtsi32_si128(i32::from_ne_bytes([pc[0], pc[1], pc[2], 0])),
+                zero,
+            );
+            let cur = _mm_unpacklo_epi8(
+                _mm_cvtsi32_si128(i32::from_ne_bytes([rc[0], rc[1], rc[2], 0])),
+                zero,
+            );
+            let pred = paeth_step_sse2(a, b, c);
+            a = _mm_and_si128(_mm_add_epi16(cur, pred), mask_ff);
+            c = b;
+            let packed = _mm_packus_epi16(a, zero);
+            let out = _mm_cvtsi128_si32(packed).to_ne_bytes();
+            rc[0] = out[0];
+            rc[1] = out[1];
+            rc[2] = out[2];
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn paeth_step_neon(
+    a: std::arch::aarch64::int16x4_t,
+    b: std::arch::aarch64::int16x4_t,
+    c: std::arch::aarch64::int16x4_t,
+) -> std::arch::aarch64::int16x4_t {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is guaranteed on aarch64.
+    unsafe {
+        let da = vsub_s16(b, c);
+        let db = vsub_s16(a, c);
+        let pa = vabs_s16(da);
+        let pb = vabs_s16(db);
+        let pc = vabs_s16(vadd_s16(da, db));
+        let min_abc = vmin_s16(vmin_s16(pa, pb), pc);
+        let mask_a = vceq_s16(pa, min_abc);
+        let mask_b = vceq_s16(pb, min_abc);
+        vbsl_s16(mask_a, a, vbsl_s16(mask_b, b, c))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn unfilter_paeth4_neon(row: &mut [u8], prev: &[u8]) {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is guaranteed on aarch64; `row` and `prev` are zipped in 4-byte chunks.
+    unsafe {
+        let mut a = vdup_n_s16(0);
+        let mut c = vdup_n_s16(0);
+        let mask_ff = vdup_n_s16(0x00FF);
+        for (rc, pc) in row.chunks_exact_mut(4).zip(prev.chunks_exact(4)) {
+            let b_u8 = vcreate_u8(u32::from_ne_bytes([pc[0], pc[1], pc[2], pc[3]]) as u64);
+            let cur_u8 = vcreate_u8(u32::from_ne_bytes([rc[0], rc[1], rc[2], rc[3]]) as u64);
+            let b = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(b_u8)));
+            let cur = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(cur_u8)));
+            let pred = paeth_step_neon(a, b, c);
+            a = vand_s16(vadd_s16(cur, pred), mask_ff);
+            c = b;
+            let packed = vqmovun_s16(vcombine_s16(a, a));
+            let out = (vget_lane_u32(vreinterpret_u32_u8(packed), 0)).to_ne_bytes();
+            rc.copy_from_slice(&out);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn unfilter_paeth3_neon(row: &mut [u8], prev: &[u8]) {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is guaranteed on aarch64; `row` and `prev` are zipped in 3-byte chunks.
+    unsafe {
+        let mut a = vdup_n_s16(0);
+        let mut c = vdup_n_s16(0);
+        let mask_ff = vdup_n_s16(0x00FF);
+        for (rc, pc) in row.chunks_exact_mut(3).zip(prev.chunks_exact(3)) {
+            let b_u8 = vcreate_u8(u32::from_ne_bytes([pc[0], pc[1], pc[2], 0]) as u64);
+            let cur_u8 = vcreate_u8(u32::from_ne_bytes([rc[0], rc[1], rc[2], 0]) as u64);
+            let b = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(b_u8)));
+            let cur = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(cur_u8)));
+            let pred = paeth_step_neon(a, b, c);
+            a = vand_s16(vadd_s16(cur, pred), mask_ff);
+            c = b;
+            let packed = vqmovun_s16(vcombine_s16(a, a));
+            let out = (vget_lane_u32(vreinterpret_u32_u8(packed), 0)).to_ne_bytes();
+            rc[0] = out[0];
+            rc[1] = out[1];
+            rc[2] = out[2];
+        }
+    }
+}
+
+fn unfilter_sub(row: &mut [u8], bpp: usize) {
+    match bpp {
+        1 => {
+            let mut acc = 0u8;
+            for b in row.iter_mut() {
+                acc = acc.wrapping_add(*b);
+                *b = acc;
+            }
+        }
+        3 => {
+            let (mut r, mut g, mut b) = (0u8, 0u8, 0u8);
+            for c in row.chunks_exact_mut(3) {
+                r = r.wrapping_add(c[0]);
+                g = g.wrapping_add(c[1]);
+                b = b.wrapping_add(c[2]);
+                c[0] = r;
+                c[1] = g;
+                c[2] = b;
+            }
+        }
+        4 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unfilter_sub4_sse2(row);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let (mut r, mut g, mut b, mut a) = (0u8, 0u8, 0u8, 0u8);
+                for c in row.chunks_exact_mut(4) {
+                    r = r.wrapping_add(c[0]);
+                    g = g.wrapping_add(c[1]);
+                    b = b.wrapping_add(c[2]);
+                    a = a.wrapping_add(c[3]);
+                    c[0] = r;
+                    c[1] = g;
+                    c[2] = b;
+                    c[3] = a;
+                }
+            }
+        }
+        _ => {
+            for i in bpp..row.len() {
+                row[i] = row[i].wrapping_add(row[i - bpp]);
+            }
+        }
+    }
+}
+
+fn unfilter_avg(row: &mut [u8], prev: &[u8], bpp: usize) {
+    if prev.is_empty() {
+        match bpp {
+            1 => {
+                let mut a = 0u8;
+                for dst in row.iter_mut() {
+                    a = dst.wrapping_add(a >> 1);
+                    *dst = a;
+                }
+            }
+            3 => {
+                let (mut r, mut g, mut b) = (0u8, 0u8, 0u8);
+                for c in row.chunks_exact_mut(3) {
+                    r = c[0].wrapping_add(r >> 1);
+                    g = c[1].wrapping_add(g >> 1);
+                    b = c[2].wrapping_add(b >> 1);
+                    c[0] = r;
+                    c[1] = g;
+                    c[2] = b;
+                }
+            }
+            4 => {
+                let (mut r, mut g, mut b, mut a) = (0u8, 0u8, 0u8, 0u8);
+                for c in row.chunks_exact_mut(4) {
+                    r = c[0].wrapping_add(r >> 1);
+                    g = c[1].wrapping_add(g >> 1);
+                    b = c[2].wrapping_add(b >> 1);
+                    a = c[3].wrapping_add(a >> 1);
+                    c[0] = r;
+                    c[1] = g;
+                    c[2] = b;
+                    c[3] = a;
+                }
+            }
+            _ => {
+                for i in bpp..row.len() {
+                    row[i] = row[i].wrapping_add(row[i - bpp] >> 1);
+                }
+            }
+        }
+        return;
+    }
+
+    match bpp {
+        1 => {
+            let mut a = 0u16;
+            for (dst, &up) in row.iter_mut().zip(prev.iter()) {
+                let v = dst.wrapping_add(((a + up as u16) >> 1) as u8);
+                *dst = v;
+                a = v as u16;
+            }
+        }
+        3 => {
+            let (mut r, mut g, mut b) = (0u16, 0u16, 0u16);
+            for (rc, pc) in row.chunks_exact_mut(3).zip(prev.chunks_exact(3)) {
+                let nr = rc[0].wrapping_add(((r + pc[0] as u16) >> 1) as u8);
+                let ng = rc[1].wrapping_add(((g + pc[1] as u16) >> 1) as u8);
+                let nb = rc[2].wrapping_add(((b + pc[2] as u16) >> 1) as u8);
+                rc[0] = nr;
+                rc[1] = ng;
+                rc[2] = nb;
+                r = nr as u16;
+                g = ng as u16;
+                b = nb as u16;
+            }
+        }
+        4 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unfilter_avg4_sse2(row, prev);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let (mut r, mut g, mut b, mut a) = (0u16, 0u16, 0u16, 0u16);
+                for (rc, pc) in row.chunks_exact_mut(4).zip(prev.chunks_exact(4)) {
+                    let nr = rc[0].wrapping_add(((r + pc[0] as u16) >> 1) as u8);
+                    let ng = rc[1].wrapping_add(((g + pc[1] as u16) >> 1) as u8);
+                    let nb = rc[2].wrapping_add(((b + pc[2] as u16) >> 1) as u8);
+                    let na = rc[3].wrapping_add(((a + pc[3] as u16) >> 1) as u8);
+                    rc[0] = nr;
+                    rc[1] = ng;
+                    rc[2] = nb;
+                    rc[3] = na;
+                    r = nr as u16;
+                    g = ng as u16;
+                    b = nb as u16;
+                    a = na as u16;
+                }
+            }
+        }
+        _ => {
+            let head = bpp.min(row.len());
+            for i in 0..head {
+                row[i] = row[i].wrapping_add(prev[i] >> 1);
+            }
+            for i in head..row.len() {
+                row[i] = row[i].wrapping_add(((row[i - bpp] as u16 + prev[i] as u16) >> 1) as u8);
+            }
+        }
+    }
+}
+
+fn unfilter_paeth(row: &mut [u8], prev: &[u8], bpp: usize) {
+    // Row 0 (`prev` empty): `b = c = 0`, so `paeth_predictor(a, 0, 0) == a` (identical to Sub).
+    if prev.is_empty() {
+        unfilter_sub(row, bpp);
+        return;
+    }
+
+    match bpp {
+        1 => {
+            let mut a = 0u8;
+            let mut c = 0u8;
+            for (dst, &b) in row.iter_mut().zip(prev.iter()) {
+                let v = dst.wrapping_add(paeth_predictor(a, b, c));
+                *dst = v;
+                a = v;
+                c = b;
+            }
+        }
+        3 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unfilter_paeth3_sse2(row, prev);
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                unfilter_paeth3_neon(row, prev);
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                let (mut ar, mut ag, mut ab) = (0u8, 0u8, 0u8);
+                let (mut cr, mut cg, mut cb) = (0u8, 0u8, 0u8);
+                for (rc, pc) in row.chunks_exact_mut(3).zip(prev.chunks_exact(3)) {
+                    let (br, bg, bb) = (pc[0], pc[1], pc[2]);
+                    ar = rc[0].wrapping_add(paeth_predictor(ar, br, cr));
+                    ag = rc[1].wrapping_add(paeth_predictor(ag, bg, cg));
+                    ab = rc[2].wrapping_add(paeth_predictor(ab, bb, cb));
+                    rc[0] = ar;
+                    rc[1] = ag;
+                    rc[2] = ab;
+                    cr = br;
+                    cg = bg;
+                    cb = bb;
+                }
+            }
+        }
+        4 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unfilter_paeth4_sse2(row, prev);
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                unfilter_paeth4_neon(row, prev);
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                let (mut ar, mut ag, mut ab, mut aa) = (0u8, 0u8, 0u8, 0u8);
+                let (mut cr, mut cg, mut cb, mut ca) = (0u8, 0u8, 0u8, 0u8);
+                for (rc, pc) in row.chunks_exact_mut(4).zip(prev.chunks_exact(4)) {
+                    let (br, bg, bb, ba) = (pc[0], pc[1], pc[2], pc[3]);
+                    ar = rc[0].wrapping_add(paeth_predictor(ar, br, cr));
+                    ag = rc[1].wrapping_add(paeth_predictor(ag, bg, cg));
+                    ab = rc[2].wrapping_add(paeth_predictor(ab, bb, cb));
+                    aa = rc[3].wrapping_add(paeth_predictor(aa, ba, ca));
+                    rc[0] = ar;
+                    rc[1] = ag;
+                    rc[2] = ab;
+                    rc[3] = aa;
+                    cr = br;
+                    cg = bg;
+                    cb = bb;
+                    ca = ba;
+                }
+            }
+        }
+        _ => {
+            let head = bpp.min(row.len());
+            for i in 0..head {
+                row[i] = row[i].wrapping_add(prev[i]);
+            }
+            for i in head..row.len() {
+                row[i] = row[i].wrapping_add(paeth_predictor(row[i - bpp], prev[i], prev[i - bpp]));
+            }
+        }
     }
 }
 
@@ -70,9 +508,7 @@ fn unfilter_scanline(
     match filter {
         0 => Ok(()),
         1 => {
-            for i in bpp..row.len() {
-                row[i] = row[i].wrapping_add(row[i - bpp]);
-            }
+            unfilter_sub(row, bpp);
             Ok(())
         }
         2 => {
@@ -84,24 +520,11 @@ fn unfilter_scanline(
             Ok(())
         }
         3 => {
-            for i in 0..row.len() {
-                let left = if i >= bpp { row[i - bpp] as u16 } else { 0 };
-                let up = if !prev.is_empty() { prev[i] as u16 } else { 0 };
-                row[i] = row[i].wrapping_add(((left + up) >> 1) as u8);
-            }
+            unfilter_avg(row, prev, bpp);
             Ok(())
         }
         4 => {
-            for i in 0..row.len() {
-                let a = if i >= bpp { row[i - bpp] } else { 0 };
-                let b = if !prev.is_empty() { prev[i] } else { 0 };
-                let c = if i >= bpp && !prev.is_empty() {
-                    prev[i - bpp]
-                } else {
-                    0
-                };
-                row[i] = row[i].wrapping_add(paeth_predictor(a, b, c));
-            }
+            unfilter_paeth(row, prev, bpp);
             Ok(())
         }
         other => Err(CodecError::Png(format!("unsupported PNG row filter {other}"))),
@@ -576,4 +999,72 @@ pub fn decode_png_rgba(src: &[u8]) -> Result<(u32, u32, Vec<u8>), CodecError> {
         _ => unreachable!(),
     };
     Ok((img.width, img.height, rgba))
+}
+
+#[cfg(test)]
+mod unfilter_tests {
+    use super::*;
+
+    fn ref_unfilter(filter: u8, row: &mut [u8], prev: &[u8], bpp: usize) {
+        match filter {
+            0 => {}
+            1 => {
+                for i in bpp..row.len() {
+                    row[i] = row[i].wrapping_add(row[i - bpp]);
+                }
+            }
+            2 => {
+                if !prev.is_empty() {
+                    for i in 0..row.len() {
+                        row[i] = row[i].wrapping_add(prev[i]);
+                    }
+                }
+            }
+            3 => {
+                for i in 0..row.len() {
+                    let a = if i >= bpp { row[i - bpp] as u16 } else { 0 };
+                    let b = if !prev.is_empty() { prev[i] as u16 } else { 0 };
+                    row[i] = row[i].wrapping_add(((a + b) >> 1) as u8);
+                }
+            }
+            4 => {
+                for i in 0..row.len() {
+                    let a = if i >= bpp { row[i - bpp] } else { 0 };
+                    let b = if !prev.is_empty() { prev[i] } else { 0 };
+                    let c = if i >= bpp && !prev.is_empty() {
+                        prev[i - bpp]
+                    } else {
+                        0
+                    };
+                    row[i] = row[i].wrapping_add(paeth_predictor(a, b, c));
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn simd_and_specialized_unfilter_match_reference() {
+        let mut x = 0xDEAD_BEEFu32;
+        for bpp in [1usize, 2, 3, 4, 6] {
+            let len = 64 * bpp;
+            let mut prev = vec![0u8; len];
+            let mut base = vec![0u8; len];
+            for i in 0..len {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                prev[i] = if i < 16 { [0, 1, 127, 128, 255][i % 5] } else { (x >> 24) as u8 };
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                base[i] = if i < 16 { [0, 255, 128, 127, 1][i % 5] } else { (x >> 24) as u8 };
+            }
+            for filter in 0..=4u8 {
+                for p in [&[][..], &prev[..]] {
+                    let mut got = base.clone();
+                    let mut want = base.clone();
+                    unfilter_scanline(filter, &mut got, p, bpp).unwrap();
+                    ref_unfilter(filter, &mut want, p, bpp);
+                    assert_eq!(got, want, "mismatch for filter={filter} bpp={bpp} has_prev={}", !p.is_empty());
+                }
+            }
+        }
+    }
 }
