@@ -1318,7 +1318,26 @@ async fn read_chunk_coords_with_slices_and_caps(
     // value as data. Absent/unwritten chunks remain `None`.
     let nodata_values = nodata_values_with_override(req.meta, req.nodata_override);
     let prefix = req.array_prefix.trim_matches('/');
-    let exact_int64_nodata = resolve_exact_int64_nodata(store, prefix, req.meta).await;
+    let mut exact_int64_nodata = resolve_exact_int64_nodata(store, prefix, req.meta).await;
+    if let Some(nd) = req.nodata_override {
+        match dtype {
+            SampleType::Int64 => {
+                if let Some(v) = exact_i64_from_f64(nd) {
+                    exact_int64_nodata
+                        .get_or_insert_with(|| ExactInt64NodataList::I64(Vec::new()))
+                        .push(ExactInt64Nodata::I64(v));
+                }
+            }
+            SampleType::Uint64 => {
+                if let Some(v) = exact_u64_from_f64(nd) {
+                    exact_int64_nodata
+                        .get_or_insert_with(|| ExactInt64NodataList::U64(Vec::new()))
+                        .push(ExactInt64Nodata::U64(v));
+                }
+            }
+            _ => {}
+        }
+    }
     let tile_w = req.grid.tile_w;
     let tile_h = req.grid.tile_h;
     read_chunk_coords_with_slices_and_caps_map(
@@ -5218,5 +5237,69 @@ mod tests {
         assert_eq!(exact_frac.sample_i64_checked(0, 0), None);
         assert_eq!(exact_frac.sample_i64_checked(1, 0), Some(-7));
         assert_eq!(exact_frac.sample_i64_checked(2, 0), None);
+
+        // 5) Ordinary window & sparse reads on Int64 and Uint64 with CF sentinels + nodata_override:
+        let i64_bytes2: Vec<u8> = [-9999i64, -7, 10]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        store.insert("i64w/c/0/0", i64_bytes2);
+        let i64_win = ChunkWindowRequest::new("i64w", &meta_i64, 0, 0, 3, 1)
+            .with_nodata_override(Some(-7.0))
+            .read_chunk_window(&store)
+            .await
+            .unwrap();
+        let i64_blk = i64_win.blocks[0].as_ref().unwrap();
+        assert!(i64_blk.data.get_f64(0).is_nan(), "CF _FillValue -9999 must be masked");
+        assert!(i64_blk.data.get_f64(1).is_nan(), "override -7 must be masked on ordinary Int64 window");
+        assert_eq!(i64_blk.data.get_f64(2), 10.0);
+
+        let i64_sparse = SparseChunksRequest::new("i64w", &meta_i64, &[(0, 0)])
+            .with_nodata_override(Some(-7.0))
+            .read_sparse_chunks(&store)
+            .await
+            .unwrap();
+        let i64_sblk = i64_sparse.chunks.get(&(0, 0)).unwrap().as_ref().unwrap();
+        assert!(i64_sblk.data.get_f64(0).is_nan());
+        assert!(i64_sblk.data.get_f64(1).is_nan());
+        assert_eq!(i64_sblk.data.get_f64(2), 10.0);
+
+        let meta_u64 = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [1, 3],
+            "data_type": "uint64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 3]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": 9999,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y", "x"],
+            "attributes": {"_FillValue": 9999},
+        }))
+        .unwrap();
+        let u64_bytes: Vec<u8> = [9999u64, 7, 10]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        store.insert("u64w/c/0/0", u64_bytes);
+        let u64_win = ChunkWindowRequest::new("u64w", &meta_u64, 0, 0, 3, 1)
+            .with_nodata_override(Some(7.0))
+            .read_chunk_window(&store)
+            .await
+            .unwrap();
+        let u64_blk = u64_win.blocks[0].as_ref().unwrap();
+        assert!(u64_blk.data.get_f64(0).is_nan(), "CF _FillValue 9999 must be masked");
+        assert!(u64_blk.data.get_f64(1).is_nan(), "override 7 must be masked on ordinary Uint64 window");
+        assert_eq!(u64_blk.data.get_f64(2), 10.0);
+
+        let u64_sparse = SparseChunksRequest::new("u64w", &meta_u64, &[(0, 0)])
+            .with_nodata_override(Some(7.0))
+            .read_sparse_chunks(&store)
+            .await
+            .unwrap();
+        let u64_sblk = u64_sparse.chunks.get(&(0, 0)).unwrap().as_ref().unwrap();
+        assert!(u64_sblk.data.get_f64(0).is_nan());
+        assert!(u64_sblk.data.get_f64(1).is_nan());
+        assert_eq!(u64_sblk.data.get_f64(2), 10.0);
     }
 }
