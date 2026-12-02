@@ -3,6 +3,7 @@
 
 use bytes::Bytes;
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, CodecError, DecodedBand};
+use cogzilla_raster::Size;
 
 use crate::colormap::{ColormapLut, ColormapName, nodata_index};
 use crate::jpeg_fast::{encode_jpeg_rgb, encode_jpeg_rgba};
@@ -14,9 +15,22 @@ use crate::webp_fast::{encode_webp_rgb, encode_webp_rgba};
 
 use super::{
     OutputFormat, ResampleMode, SingleBandStyle, build_plte_nodata, build_plte_opaque,
-    kernel_widens, rescale_u8, safe_rescale_denom, sample_bilinear, sample_cubic,
-    sample_general_unwidened, sample_nearest, widened_plane_separable,
+    encode_npy_header, kernel_widens, rescale_u8, safe_rescale_denom, sample_bilinear,
+    sample_cubic, sample_general_unwidened, sample_nearest, widened_plane_separable,
 };
+
+/// Numeric encoding for a dense 2D `f32` array produced by [`encode_f32_array`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArrayEncoding {
+    /// Headerless row-major little-endian `f32` bytes (`4` bytes/sample).
+    RawF32,
+    /// Headerless row-major little-endian `f64` bytes (`8` bytes/sample, widened from `f32`).
+    RawF64,
+    /// NumPy v1.0 `.npy` array with `<f4` dtype and 2D C-order shape `(height, width)`.
+    NpyF32,
+    /// NumPy v1.0 `.npy` array with `<f8` dtype and 2D C-order shape `(height, width)` (widened from `f32`).
+    NpyF64,
+}
 
 fn validate_dims(width: u32, height: u32) -> Result<usize, CodecError> {
     if width == 0 || height == 0 {
@@ -32,16 +46,117 @@ fn validate_dims(width: u32, height: u32) -> Result<usize, CodecError> {
         .ok_or_else(|| CodecError::Unsupported(format!("array dimensions {width}x{height} overflow")))
 }
 
-/// Render a row-major `width × height` single-band `f32` array directly to PNG, WebP, JPEG,
-/// or raw bytes without constructing a [`BandSource`] or [`cogzilla_proj::CoordPlan`].
+fn ensure_visual_format(format: OutputFormat) -> Result<(), CodecError> {
+    match format {
+        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
+            Err(CodecError::Unsupported(format!(
+                "render_f32_array only supports visual output formats (got {format}); use encode_f32_array for numeric array encodings"
+            )))
+        }
+        OutputFormat::Png
+        | OutputFormat::Webp { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::RawRgba => Ok(()),
+    }
+}
+
+/// Encode a row-major `size.width × size.height` single-band `f32` array into a numeric
+/// binary format ([`ArrayEncoding::RawF32`], [`ArrayEncoding::RawF64`],
+/// [`ArrayEncoding::NpyF32`], or [`ArrayEncoding::NpyF64`]).
+///
+/// NumPy `.npy` outputs write a 64-byte-aligned v1.0 header with C-order 2D shape
+/// `(size.height, size.width)` and `<f4` or `<f8` dtype descriptors.
+///
+/// # Errors
+///
+/// Returns [`CodecError::SizeMismatch`] when `data.len() != (size.width as usize) * (size.height as usize)`,
+/// or [`CodecError::Unsupported`] when either dimension is zero or the encoded byte size
+/// overflows `usize`.
+pub fn encode_f32_array(
+    data: &[f32],
+    size: Size,
+    encoding: ArrayEncoding,
+) -> Result<Bytes, CodecError> {
+    let expected = validate_dims(size.width, size.height)?;
+    if data.len() != expected {
+        return Err(CodecError::SizeMismatch {
+            expected,
+            got: data.len(),
+        });
+    }
+
+    let sample_bytes = match encoding {
+        ArrayEncoding::RawF32 | ArrayEncoding::NpyF32 => 4usize,
+        ArrayEncoding::RawF64 | ArrayEncoding::NpyF64 => 8usize,
+    };
+    let payload_bytes = expected.checked_mul(sample_bytes).ok_or_else(|| {
+        CodecError::Unsupported(format!(
+            "array byte size overflow for {}x{}",
+            size.width, size.height
+        ))
+    })?;
+
+    match encoding {
+        ArrayEncoding::RawF32 => {
+            let mut out = Vec::with_capacity(payload_bytes);
+            for &v in data {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(Bytes::from(out))
+        }
+        ArrayEncoding::RawF64 => {
+            let mut out = Vec::with_capacity(payload_bytes);
+            for &v in data {
+                out.extend_from_slice(&f64::from(v).to_le_bytes());
+            }
+            Ok(Bytes::from(out))
+        }
+        ArrayEncoding::NpyF32 => {
+            let hdr = encode_npy_header("<f4", &[size.height as usize, size.width as usize]);
+            let total = hdr.len().checked_add(payload_bytes).ok_or_else(|| {
+                CodecError::Unsupported(format!(
+                    "NPY output size overflow for {}x{}",
+                    size.width, size.height
+                ))
+            })?;
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(&hdr);
+            for &v in data {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(Bytes::from(out))
+        }
+        ArrayEncoding::NpyF64 => {
+            let hdr = encode_npy_header("<f8", &[size.height as usize, size.width as usize]);
+            let total = hdr.len().checked_add(payload_bytes).ok_or_else(|| {
+                CodecError::Unsupported(format!(
+                    "NPY output size overflow for {}x{}",
+                    size.width, size.height
+                ))
+            })?;
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(&hdr);
+            for &v in data {
+                out.extend_from_slice(&f64::from(v).to_le_bytes());
+            }
+            Ok(Bytes::from(out))
+        }
+    }
+}
+
+/// Render a row-major `width × height` single-band `f32` array directly to a styled visual image
+/// (`PNG`, `WebP`, `JPEG`, or `RawRgba`) without constructing a [`BandSource`] or
+/// [`cogzilla_proj::CoordPlan`].
 ///
 /// `NaN` values are treated as transparent nodata in PNG, WebP, and `RawRgba` outputs.
+/// For numeric array encodings (`RawF32`, `RawF64`, `NpyF32`, `NpyF64`), use [`encode_f32_array`].
 ///
 /// # Errors
 ///
 /// Returns [`CodecError::SizeMismatch`] when `data.len() != (width as usize) * (height as usize)`,
-/// or [`CodecError::Unsupported`] when `width == 0`, `height == 0`, dimensions overflow, or the
-/// target encoder rejects the image dimensions.
+/// or [`CodecError::Unsupported`] when `width == 0`, `height == 0`, dimensions overflow,
+/// `style.format` is a numeric array format, or the target encoder is disabled or rejects the
+/// image dimensions.
 pub fn render_f32_array(
     data: &[f32],
     width: u32,
@@ -55,6 +170,7 @@ pub fn render_f32_array(
             got: data.len(),
         });
     }
+    ensure_visual_format(style.format)?;
 
     let w = width as usize;
     let h = height as usize;
@@ -64,11 +180,8 @@ pub fn render_f32_array(
 
     match style.format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            let mut out = Vec::with_capacity(expected.saturating_mul(4));
-            for &v in data {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            Ok(Bytes::from(out))
+            ensure_visual_format(style.format)?;
+            unreachable!("numeric formats rejected by ensure_visual_format")
         }
         OutputFormat::Png => {
             let has_nan = data.iter().any(|v| v.is_nan());
@@ -206,7 +319,7 @@ fn pack_rgba(data: &[f32], lut: &ColormapLut, inv_range: f32, min_val: f32) -> V
 }
 
 /// Resample a row-major `src_w × src_h` single-band `f32` array to `dst_w × dst_h` using
-/// `style.resample` and render it to `style.format`.
+/// `style.resample` and render it to a visual `style.format`.
 ///
 /// When `src_w == dst_w && src_h == dst_h`, this delegates directly to [`render_f32_array`]
 /// with zero resampling overhead.
@@ -214,8 +327,9 @@ fn pack_rgba(data: &[f32], lut: &ColormapLut, inv_range: f32, min_val: f32) -> V
 /// # Errors
 ///
 /// Returns [`CodecError::SizeMismatch`] when `data.len() != (src_w as usize) * (src_h as usize)`,
-/// or [`CodecError::Unsupported`] when any dimension is zero, dimensions overflow, or the target
-/// encoder rejects `dst_w × dst_h`.
+/// or [`CodecError::Unsupported`] when any dimension is zero, dimensions overflow,
+/// `style.format` is a numeric array format, or the target encoder is disabled or rejects
+/// `dst_w × dst_h`.
 pub fn render_f32_array_to_size(
     data: &[f32],
     src_w: u32,
@@ -232,6 +346,7 @@ pub fn render_f32_array_to_size(
             got: data.len(),
         });
     }
+    ensure_visual_format(style.format)?;
     if src_w == dst_w && src_h == dst_h {
         return render_f32_array(data, src_w, src_h, style);
     }
@@ -403,15 +518,36 @@ mod tests {
             assert_eq!(&webp[8..12], b"WEBP");
         }
 
-        // RawF32
-        let raw = render_f32_array(
+        // RawRgba (visual styled RGBA8)
+        let rgba = render_f32_array(
             &data,
             w,
             h,
-            &SingleBandStyle::default().format(OutputFormat::RawF32),
+            &SingleBandStyle::default()
+                .rescale(0.0, 510.0)
+                .format(OutputFormat::RawRgba),
         )
         .unwrap();
-        assert_eq!(raw.len(), (w * h * 4) as usize);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+
+        // Numeric formats are rejected by render_f32_array and handled by encode_f32_array.
+        for numeric_fmt in [
+            OutputFormat::RawF32,
+            OutputFormat::RawF64,
+            OutputFormat::Npy,
+            OutputFormat::NpyF64,
+        ] {
+            assert!(matches!(
+                render_f32_array(&data, w, h, &SingleBandStyle::default().format(numeric_fmt)),
+                Err(CodecError::Unsupported(_))
+            ));
+        }
+
+        let size = Size::new(w, h);
+        let raw32 = encode_f32_array(&data, size, ArrayEncoding::RawF32).unwrap();
+        assert_eq!(raw32.len(), (w * h * 4) as usize);
+        let raw64 = encode_f32_array(&data, size, ArrayEncoding::RawF64).unwrap();
+        assert_eq!(raw64.len(), (w * h * 8) as usize);
     }
 
     #[test]
