@@ -1636,6 +1636,11 @@ pub enum ConditionalBytes {
     },
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+type InvalidationLogEntry = (u64, Option<InvalidatedSource>);
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+type InvalidationLog = std::sync::Mutex<std::collections::VecDeque<InvalidationLogEntry>>;
+
 /// Manages opened COGs (local mmap + remote HTTP/S3) and the shared singleflight block cache.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[derive(Clone)]
@@ -1668,7 +1673,7 @@ pub struct CogStore {
     /// Bounded log of recent `(epoch, Option<InvalidatedSource>)` events so downstream caches
     /// can evict only the invalidated URI instead of flushing every dataset's tiles (#1224).
     /// `None` marks a full store-wide flush (`clear_open_uris` / `reload_dataset`).
-    invalidation_log: Arc<std::sync::Mutex<std::collections::VecDeque<(u64, Option<InvalidatedSource>)>>>,
+    invalidation_log: Arc<InvalidationLog>,
 }
 
 /// Identifies a single invalidated COG source for scoped downstream cache eviction (#1224).

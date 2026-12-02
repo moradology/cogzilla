@@ -93,10 +93,12 @@ mod browser_bindings {
         max_gap_bytes: u32,
         max_span_bytes: u32,
     ) {
-        let mut cfg = crate::CoalescerConfig::default();
-        cfg.enabled = enabled;
-        cfg.window_ms = window_ms;
-        cfg.max_gap_bytes = u64::from(max_gap_bytes);
+        let mut cfg = crate::CoalescerConfig {
+            enabled,
+            window_ms,
+            max_gap_bytes: u64::from(max_gap_bytes),
+            ..Default::default()
+        };
         if max_span_bytes > 0 {
             cfg.max_span_bytes = u64::from(max_span_bytes);
             cfg.early_flush_bytes = cfg.early_flush_bytes.max(cfg.max_span_bytes);

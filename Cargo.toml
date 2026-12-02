@@ -74,11 +74,10 @@ excluded = [
 ]
 
 [workspace.lints.clippy]
-# `too_many_arguments` is enforced workspace-wide; keep targeted `#[allow]`
-# attributes only on SIMD/pixel kernels and FFI entrypoints.
-# Index-based tight loops and nested tuple/future types remain allowed.
+# `too_many_arguments` and `type_complexity` are enforced workspace-wide;
+# keep targeted `#[allow]` attributes only on SIMD/pixel kernels and FFI entrypoints.
+# Index-based tight loops remain allowed.
 needless_range_loop = "allow"
-type_complexity = "allow"
 
 [workspace.dependencies]
 # Internal publishable workspace crates (lockstep version with [workspace.package]).
