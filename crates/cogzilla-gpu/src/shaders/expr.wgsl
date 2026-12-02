@@ -21,6 +21,10 @@ struct ExprParams {
     rgb_min: vec4<f32>,
     rgb_inv_255: vec4<f32>,
     rgb_nodata_fill: vec4<f32>,
+    scale_x: f32,
+    scale_y: f32,
+    _pad2: u32,
+    _pad3: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: ExprParams;
@@ -33,11 +37,18 @@ struct ExprParams {
 @group(0) @binding(5) var<storage, read> lut_u32: array<u32>;
 @group(0) @binding(6) var<storage, read_write> dst_words: array<u32>;
 
+fn sample_band_expr(band: u32, u: f32, v: f32) -> f32 {
+    if (params.scale_x > 1.0 || params.scale_y > 1.0) {
+        return sample_widened_band(band, params.resample_mode, u, v, params.scale_x, params.scale_y);
+    }
+    return sample_band(band, u, v);
+}
+
 fn eval_expr_vm(u: f32, v: f32) -> f32 {
     var bvals: array<f32, 8>;
     let nb = min(params.num_bands, 8u);
     for (var b: u32 = 0u; b < nb; b = b + 1u) {
-        bvals[b] = sample_band(b, u, v);
+        bvals[b] = sample_band_expr(b, u, v);
     }
     return eval_expr_vm_range(&bvals, 0u, params.num_instrs);
 }
@@ -182,9 +193,19 @@ fn rgb_color_formula_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let uv = eval_uv(px, py);
-    let vr = sample_band(0u, uv.x, uv.y);
-    let vg = sample_band(1u, uv.x, uv.y);
-    let vb = sample_band(2u, uv.x, uv.y);
+    var vr: f32;
+    var vg: f32;
+    var vb: f32;
+    if (params.scale_x > 1.0 || params.scale_y > 1.0) {
+        let rgb = sample_widened_rgb(params.resample_mode, uv.x, uv.y, params.scale_x, params.scale_y);
+        vr = rgb.x;
+        vg = rgb.y;
+        vb = rgb.z;
+    } else {
+        vr = sample_band(0u, uv.x, uv.y);
+        vg = sample_band(1u, uv.x, uv.y);
+        vb = sample_band(2u, uv.x, uv.y);
+    }
     let out_idx = py * params.dst_w + px;
 
     let r_ok = is_finite_f32(vr);
@@ -363,9 +384,19 @@ fn lupton_rgb_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
     let uv = eval_uv(px, py);
     let plane_pix = params.dst_w * params.dst_h;
     let pix = py * params.dst_w + px;
-    let vr = sample_band(0u, uv.x, uv.y);
-    let vg = sample_band(1u, uv.x, uv.y);
-    let vb = sample_band(2u, uv.x, uv.y);
+    var vr: f32;
+    var vg: f32;
+    var vb: f32;
+    if (params.scale_x > 1.0 || params.scale_y > 1.0) {
+        let rgb = sample_widened_rgb(params.resample_mode, uv.x, uv.y, params.scale_x, params.scale_y);
+        vr = rgb.x;
+        vg = rgb.y;
+        vb = rgb.z;
+    } else {
+        vr = sample_band(0u, uv.x, uv.y);
+        vg = sample_band(1u, uv.x, uv.y);
+        vb = sample_band(2u, uv.x, uv.y);
+    }
     let r_ok = is_finite_f32(vr);
     let g_ok = is_finite_f32(vg);
     let b_ok = is_finite_f32(vb);

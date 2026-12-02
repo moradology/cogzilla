@@ -37,8 +37,8 @@ struct ColormapParams {
     inv_range_255: f32,
     inv_range_254: f32,
     coord_mode: u32,
-    _pad1: u32,
-    _pad2: u32,
+    scale_x: f32,
+    scale_y: f32,
 }
 
 #[repr(C)]
@@ -97,6 +97,10 @@ struct ExprParams {
     rgb_min: [f32; 4],
     rgb_inv_255: [f32; 4],
     rgb_nodata_fill: [f32; 4],
+    scale_x: f32,
+    scale_y: f32,
+    _pad2: u32,
+    _pad3: u32,
 }
 
 #[repr(C)]
@@ -171,7 +175,136 @@ pub enum OwnedCoordPlan {
 
 type CoordPlanSlices<'a> = (usize, usize, u32, &'a [u8], &'a [u8]);
 
+/// Snap near-integer downsampling scale factors to their exact integer (matching `gdal_kernel_scale`
+/// / WGSL shader widening) and clamp upsampling or non-finite scales to `1.0`.
+#[inline]
+pub(crate) fn snap_widened_scale(s: f32) -> f32 {
+    if !s.is_finite() || s <= 1.0 {
+        return 1.0;
+    }
+    let r = s.round();
+    if (s - r).abs() < 0.05 { r } else { s }
+}
+
+/// Canonical separable coordinate scale estimator (mirrors `cogzilla_kernel::separable_coord_scale`).
+#[inline]
+pub(crate) fn separable_coord_scale(u: &[f32], v: &[f32]) -> (f32, f32) {
+    let span = |c: &[f32]| match (c.first(), c.last()) {
+        (Some(a), Some(b)) => (b - a).abs() / (c.len().saturating_sub(1)).max(1) as f32,
+        _ => 1.0,
+    };
+    let usable = |s: f32| if s.is_finite() && s > 1e-4 { s } else { 1.0 };
+    (usable(span(u)), usable(span(v)))
+}
+
+/// Canonical 17x17 Grid2D coordinate scale estimator (mirrors `cogzilla_kernel::grid_coord_scale`
+/// using integer cell-step `(dst / 16).max(1)` so GPU and CPU tiler gate agree).
+#[inline]
+fn grid_coord_scale(grid_u: &[f32], grid_v: &[f32], dst_w: usize, dst_h: usize) -> (f32, f32) {
+    let i00 = 8 * 17 + 8;
+    let i10 = i00 + 1;
+    let i01 = 9 * 17 + 8;
+    let cell_x = (dst_w / 16).max(1) as f32;
+    let cell_y = (dst_h / 16).max(1) as f32;
+    let sx = (grid_u[i10] - grid_u[i00]).hypot(grid_v[i10] - grid_v[i00]) / cell_x;
+    let sy = (grid_u[i01] - grid_u[i00]).hypot(grid_v[i01] - grid_v[i00]) / cell_y;
+    let usable = |s: f32| if s.is_finite() && s > 1e-4 { s } else { 1.0 };
+    (usable(sx), usable(sy))
+}
+
+/// Canonical dense Exact2D coordinate scale estimator (mirrors `cogzilla_kernel::exact_coord_scale`:
+/// centre first, then coarse 16-step scan, then full scan for the first finite non-degenerate step).
+fn exact_coord_scale(u: &[f32], v: &[f32], w: usize, h: usize) -> (f32, f32) {
+    if w <= 1 || h <= 1 || u.len() < w * h || v.len() < w * h {
+        return (1.0, 1.0);
+    }
+    let probe = |py: usize, px: usize| -> Option<(f32, f32)> {
+        let i00 = py * w + px;
+        let i10 = i00 + 1;
+        let i01 = (py + 1) * w + px;
+        let sx = (u[i10] - u[i00]).hypot(v[i10] - v[i00]);
+        let sy = (u[i01] - u[i00]).hypot(v[i01] - v[i00]);
+        if sx.is_finite() && sx > 1e-4 && sy.is_finite() && sy > 1e-4 {
+            Some((sx, sy))
+        } else {
+            None
+        }
+    };
+    if let Some(s) = probe((h / 2).min(h - 2), (w / 2).min(w - 2)) {
+        return s;
+    }
+    let (step_y, step_x) = ((h / 16).max(1), (w / 16).max(1));
+    for py in (0..h - 1).step_by(step_y) {
+        for px in (0..w - 1).step_by(step_x) {
+            if let Some(s) = probe(py, px) {
+                return s;
+            }
+        }
+    }
+    for py in 0..h - 1 {
+        for px in 0..w - 1 {
+            if let Some(s) = probe(py, px) {
+                return s;
+            }
+        }
+    }
+    (1.0, 1.0)
+}
+
 impl OwnedCoordPlan {
+    /// Post-overview GDAL widened kernel scales `(sx, sy) >= (1.0, 1.0)` for `mode`.
+    /// Returns `(1.0, 1.0)` for `Nearest` or upsampling/1:1 (keeping the fixed-tap GPU fast path).
+    /// Matches `cogzilla_kernel::{separable,grid,exact}_coord_scale` so GPU shader widening agrees
+    /// with the CPU tiler gate (including Exact2D plans with NaN centres and Grid2D integer cell steps).
+    pub(crate) fn widened_scale(&self, mode: GpuColormapMode) -> (f32, f32) {
+        if matches!(mode, GpuColormapMode::Nearest) {
+            return (1.0, 1.0);
+        }
+        let (sx, sy) = match self {
+            Self::Separable1D { u, v } => separable_coord_scale(u, v),
+            Self::Grid2D {
+                dst_w,
+                dst_h,
+                grid_u,
+                grid_v,
+            } => grid_coord_scale(grid_u, grid_v, *dst_w, *dst_h),
+            Self::Exact2D { dst_w, dst_h, u, v } => exact_coord_scale(u, v, *dst_w, *dst_h),
+            Self::SeparableMasked {
+                dst_w,
+                dst_h,
+                uv_packed,
+                ..
+            } => {
+                if uv_packed.len() >= *dst_w + *dst_h {
+                    separable_coord_scale(
+                        &uv_packed[..*dst_w],
+                        &uv_packed[*dst_w..*dst_w + *dst_h],
+                    )
+                } else {
+                    (1.0, 1.0)
+                }
+            }
+            Self::Grid2DMasked {
+                dst_w,
+                dst_h,
+                uv_packed,
+                ..
+            } => {
+                if uv_packed.len() >= 578 {
+                    grid_coord_scale(
+                        &uv_packed[..289],
+                        &uv_packed[289..578],
+                        *dst_w,
+                        *dst_h,
+                    )
+                } else {
+                    (1.0, 1.0)
+                }
+            }
+        };
+        (snap_widened_scale(sx), snap_widened_scale(sy))
+    }
+
     fn dims(&self) -> (usize, usize) {
         match self {
             Self::Separable1D { u, v } => (u.len(), v.len()),
@@ -2276,6 +2409,7 @@ impl WorkerGpu {
 
         let (inv_range_255, inv_range_254) =
             crate::wgpu_util::safe_inv_ranges(rescale_min, rescale_max);
+        let (scale_x, scale_y) = plan.widened_scale(mode);
         let params = ColormapParams {
             src_w: slab.width,
             src_h: slab.height,
@@ -2287,8 +2421,8 @@ impl WorkerGpu {
             inv_range_255,
             inv_range_254,
             coord_mode,
-            _pad1: 0,
-            _pad2: 0,
+            scale_x,
+            scale_y,
         };
         self.queue
             .write_buffer(&slot.cm_params_buf, 0, bytemuck::bytes_of(&params));
@@ -2429,6 +2563,10 @@ impl WorkerGpu {
                     rgb_min: [0.0; 4],
                     rgb_inv_255: [1.0; 4],
                     rgb_nodata_fill: [0.0; 4],
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    _pad2: 0,
+                    _pad3: 0,
                 };
                 self.queue
                     .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&ep));
@@ -2627,6 +2765,7 @@ impl WorkerGpu {
 
         let (inv_range_255, inv_range_254) =
             crate::wgpu_util::safe_inv_ranges(rescale_min, rescale_max);
+        let (scale_x, scale_y) = plan.widened_scale(mode);
         let params = ExprParams {
             src_w: slab.width,
             src_h: slab.height,
@@ -2647,6 +2786,10 @@ impl WorkerGpu {
             rgb_min: [0.0; 4],
             rgb_inv_255: [1.0; 4],
             rgb_nodata_fill: [0.0; 4],
+            scale_x,
+            scale_y,
+            _pad2: 0,
+            _pad3: 0,
         };
         self.queue
             .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&params));
@@ -2729,6 +2872,7 @@ impl WorkerGpu {
         } else {
             crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max)
         };
+        let (scale_x, scale_y) = plan.widened_scale(mode);
         let params = ExprParams {
             src_w: slab.width,
             src_h: slab.height,
@@ -2749,6 +2893,10 @@ impl WorkerGpu {
             rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
             rgb_inv_255,
             rgb_nodata_fill: [nodata_fill[0], nodata_fill[1], nodata_fill[2], 0.0],
+            scale_x,
+            scale_y,
+            _pad2: 0,
+            _pad3: 0,
         };
         self.queue
             .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&params));
@@ -2814,6 +2962,7 @@ impl WorkerGpu {
 
         let (flags, saturation) = self.upload_color_formula(&slot.lut_buf, 0, &formula);
         let packed_lens = (lens[0] as u32) | ((lens[1] as u32) << 8) | ((lens[2] as u32) << 16);
+        let (scale_x, scale_y) = plan.widened_scale(mode);
         let params = ExprParams {
             src_w: slab.width,
             src_h: slab.height,
@@ -2834,6 +2983,10 @@ impl WorkerGpu {
             rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
             rgb_inv_255: crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max),
             rgb_nodata_fill: [0.0; 4],
+            scale_x,
+            scale_y,
+            _pad2: 0,
+            _pad3: 0,
         };
         self.queue
             .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&params));
@@ -2879,6 +3032,7 @@ impl WorkerGpu {
         let out_words = dst_w * dst_h * (slab.num_bands as usize);
         slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
 
+        let (scale_x, scale_y) = plan.widened_scale(mode);
         let params = ExprParams {
             src_w: slab.width,
             src_h: slab.height,
@@ -2899,6 +3053,10 @@ impl WorkerGpu {
             rgb_min: [0.0; 4],
             rgb_inv_255: [1.0; 4],
             rgb_nodata_fill: [0.0; 4],
+            scale_x,
+            scale_y,
+            _pad2: 0,
+            _pad3: 0,
         };
         self.queue
             .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&params));
@@ -2949,6 +3107,7 @@ impl WorkerGpu {
         slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
 
         let packed_lens = (lens[0] as u32) | ((lens[1] as u32) << 8) | ((lens[2] as u32) << 16);
+        let (scale_x, scale_y) = plan.widened_scale(mode);
         let params = ExprParams {
             src_w: slab.width,
             src_h: slab.height,
@@ -2969,6 +3128,10 @@ impl WorkerGpu {
             rgb_min: [0.0; 4],
             rgb_inv_255: [1.0; 4],
             rgb_nodata_fill: [0.0; 4],
+            scale_x,
+            scale_y,
+            _pad2: 0,
+            _pad3: 0,
         };
         self.queue
             .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&params));
@@ -3170,6 +3333,10 @@ impl WorkerGpu {
             rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
             rgb_inv_255: crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max),
             rgb_nodata_fill: [0.0; 4],
+            scale_x: 1.0,
+            scale_y: 1.0,
+            _pad2: 0,
+            _pad3: 0,
         };
         self.queue
             .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&ep));
@@ -3284,6 +3451,10 @@ impl WorkerGpu {
             rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
             rgb_inv_255: crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max),
             rgb_nodata_fill: [0.0; 4],
+            scale_x: 1.0,
+            scale_y: 1.0,
+            _pad2: 0,
+            _pad3: 0,
         };
         let pp = PanParams {
             pan_src_w: pan_slab.width,
@@ -4933,5 +5104,71 @@ mod tests {
         }
         assert!(advance_oversized_idle_frames(&mut idle, true, false));
         assert_eq!(idle, 0);
+    }
+
+    #[test]
+    fn owned_coord_plan_widened_scale_small_exact2d() {
+        // 1×1 Exact2D must not panic and must return (1.0, 1.0).
+        let plan_1x1 = OwnedCoordPlan::Exact2D {
+            dst_w: 1,
+            dst_h: 1,
+            u: vec![5.0],
+            v: vec![7.0],
+        };
+        assert_eq!(plan_1x1.widened_scale(GpuColormapMode::Bilinear), (1.0, 1.0));
+        assert_eq!(plan_1x1.widened_scale(GpuColormapMode::Lanczos3), (1.0, 1.0));
+
+        // 2×2 Exact2D with 2.0x / 3.0x downsampling: mid_r = 0, mid_c = 0 -> no OOB panic.
+        let plan_2x2 = OwnedCoordPlan::Exact2D {
+            dst_w: 2,
+            dst_h: 2,
+            u: vec![0.0, 2.0, 0.0, 2.0],
+            v: vec![0.0, 0.0, 3.0, 3.0],
+        };
+        assert_eq!(plan_2x2.widened_scale(GpuColormapMode::Bilinear), (2.0, 3.0));
+        assert_eq!(plan_2x2.widened_scale(GpuColormapMode::Cubic), (2.0, 3.0));
+        assert_eq!(plan_2x2.widened_scale(GpuColormapMode::Nearest), (1.0, 1.0));
+
+        // 2×3 and 3×2 rectangular Exact2D plans must also stay strictly in bounds.
+        let plan_2x3 = OwnedCoordPlan::Exact2D {
+            dst_w: 2,
+            dst_h: 3,
+            u: vec![0.0, 1.5, 0.0, 1.5, 0.0, 1.5],
+            v: vec![0.0, 0.0, 2.5, 2.5, 5.0, 5.0],
+        };
+        assert_eq!(plan_2x3.widened_scale(GpuColormapMode::Lanczos3), (1.5, 2.5));
+
+        let plan_3x2 = OwnedCoordPlan::Exact2D {
+            dst_w: 3,
+            dst_h: 2,
+            u: vec![0.0, 4.0, 8.0, 0.0, 4.0, 8.0],
+            v: vec![0.0, 0.0, 0.0, 2.0, 2.0, 2.0],
+        };
+        assert_eq!(plan_3x2.widened_scale(GpuColormapMode::Cubic), (4.0, 2.0));
+
+        // Exact2D plan with NaN at the centre coordinate must scan for a finite probe and still
+        // recover the true 2.0x downsampling scale (matching `cogzilla_kernel::exact_coord_scale`).
+        let (w, h) = (8usize, 8usize);
+        let mut u = vec![0.0f32; w * h];
+        let mut v = vec![0.0f32; w * h];
+        for r in 0..h {
+            for c in 0..w {
+                u[r * w + c] = (c as f32) * 2.0;
+                v[r * w + c] = (r as f32) * 2.0;
+            }
+        }
+        let mid = (h / 2) * w + (w / 2);
+        u[mid] = f32::NAN;
+        v[mid] = f32::NAN;
+        let plan_nan_center = OwnedCoordPlan::Exact2D {
+            dst_w: w,
+            dst_h: h,
+            u,
+            v,
+        };
+        assert_eq!(
+            plan_nan_center.widened_scale(GpuColormapMode::Bilinear),
+            (2.0, 2.0)
+        );
     }
 }
