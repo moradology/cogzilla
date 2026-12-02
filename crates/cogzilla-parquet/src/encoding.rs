@@ -9,6 +9,10 @@ use crate::metadata::{
 };
 
 pub const MAX_UNCOMPRESSED_PAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of values allowed in a single Parquet data or dictionary page.
+pub const MAX_PAGE_VALUES: usize = 4 * 1024 * 1024;
+/// Maximum number of values allowed in a single Parquet column chunk.
+pub const MAX_COLUMN_CHUNK_VALUES: usize = 16 * 1024 * 1024;
 
 #[inline]
 pub fn bits_required(max_val: u16) -> u8 {
@@ -73,12 +77,18 @@ impl TypedValues {
                 }
             }
             (Self::ByteArray(dst), Self::ByteArray(d)) => {
+                let mut total_bytes = 0usize;
                 for &i in indices {
-                    dst.push(
-                        d.get(i as usize)
-                            .ok_or_else(|| dict_oob(i, d.len()))?
-                            .clone(),
-                    );
+                    let entry = d.get(i as usize).ok_or_else(|| dict_oob(i, d.len()))?;
+                    total_bytes = total_bytes
+                        .checked_add(entry.len())
+                        .filter(|&n| n <= MAX_UNCOMPRESSED_PAGE_BYTES)
+                        .ok_or_else(|| {
+                            ParquetError::Format(format!(
+                                "Parquet dictionary-decoded BYTE_ARRAY page exceeds cap {MAX_UNCOMPRESSED_PAGE_BYTES}"
+                            ))
+                        })?;
+                    dst.push(entry.clone());
                 }
             }
             _ => return Err(ParquetError::Format("dictionary type mismatch".into())),
@@ -286,9 +296,22 @@ pub fn decode_column_chunk(
     let mut values = TypedValues::new_empty(leaf.physical_type)?;
 
     let mut pos = 0usize;
-    let total_target = col_meta.num_values.max(0) as usize;
+    let total_target = usize::try_from(col_meta.num_values).map_err(|_| {
+        ParquetError::Format(format!(
+            "negative Parquet column chunk num_values: {}",
+            col_meta.num_values
+        ))
+    })?;
+    if total_target > MAX_COLUMN_CHUNK_VALUES {
+        return Err(ParquetError::Format(format!(
+            "Parquet column chunk num_values {total_target} exceeds cap {MAX_COLUMN_CHUNK_VALUES}"
+        )));
+    }
 
-    while pos < chunk_bytes.len() && (def_levels.len() < total_target || dict.is_none() && col_meta.dictionary_page_offset.is_some()) {
+    while pos < chunk_bytes.len()
+        && (def_levels.len() < total_target
+            || dict.is_none() && col_meta.dictionary_page_offset.is_some())
+    {
         let (hdr, hdr_len) = read_page_header(&chunk_bytes[pos..])?;
         pos += hdr_len;
         let payload_end = pos
@@ -310,6 +333,11 @@ pub fn decode_column_chunk(
                 num_values,
                 encoding,
             } => {
+                if num_values > MAX_PAGE_VALUES {
+                    return Err(ParquetError::Format(format!(
+                        "Parquet dictionary page num_values {num_values} exceeds cap {MAX_PAGE_VALUES}"
+                    )));
+                }
                 let raw = decompress_page(
                     col_meta.codec,
                     compressed_slice,
@@ -336,47 +364,57 @@ pub fn decode_column_chunk(
                 num_values,
                 encoding,
             } => {
+                let remaining = total_target.saturating_sub(def_levels.len());
+                if num_values > remaining {
+                    return Err(ParquetError::Format(format!(
+                        "Parquet data page num_values {num_values} exceeds remaining column chunk values {remaining}"
+                    )));
+                }
+                if num_values > MAX_PAGE_VALUES {
+                    return Err(ParquetError::Format(format!(
+                        "Parquet data page num_values {num_values} exceeds cap {MAX_PAGE_VALUES}"
+                    )));
+                }
                 let raw = decompress_page(
                     col_meta.codec,
                     compressed_slice,
                     hdr.uncompressed_page_size,
                 )?;
                 let mut cur = raw.as_slice();
-                let page_reps = if leaf.max_rep_level > 0 {
-                    let (levels, rest) =
-                        read_v1_levels(cur, bits_required(leaf.max_rep_level), num_values)?;
+                let rep_bytes = if leaf.max_rep_level > 0 {
+                    let (lvl, rest) = slice_v1_level_bytes(cur)?;
                     cur = rest;
-                    levels
+                    Some(lvl)
                 } else {
-                    Vec::new()
+                    None
                 };
-                let page_defs = if leaf.max_def_level > 0 {
-                    let (levels, rest) =
-                        read_v1_levels(cur, bits_required(leaf.max_def_level), num_values)?;
+                let def_bytes = if leaf.max_def_level > 0 {
+                    let (lvl, rest) = slice_v1_level_bytes(cur)?;
                     cur = rest;
-                    levels
+                    Some(lvl)
                 } else {
-                    vec![0u16; num_values]
+                    None
                 };
+                let max_non_null =
+                    max_encodable_values(leaf.physical_type, leaf.type_length, encoding, cur.len())?;
 
-                let non_null = page_defs
-                    .iter()
-                    .filter(|&&d| d == leaf.max_def_level)
-                    .count();
-
-                decode_page_values(
+                decode_and_append_data_page(
                     leaf,
                     encoding,
-                    cur,
-                    non_null,
+                    num_values,
+                    DataPageSlices {
+                        rep_bytes,
+                        def_bytes,
+                        val_bytes: cur,
+                        max_non_null,
+                    },
                     dict.as_ref(),
-                    &mut values,
+                    &mut PageOut {
+                        def_levels: &mut def_levels,
+                        rep_levels: &mut rep_levels,
+                        values: &mut values,
+                    },
                 )?;
-
-                def_levels.extend_from_slice(&page_defs);
-                if leaf.max_rep_level > 0 {
-                    rep_levels.extend_from_slice(&page_reps);
-                }
             }
             PageHeaderKind::DataV2 {
                 num_values,
@@ -385,30 +423,32 @@ pub fn decode_column_chunk(
                 rep_levels_byte_len,
                 is_compressed,
             } => {
+                let remaining = total_target.saturating_sub(def_levels.len());
+                if num_values > remaining {
+                    return Err(ParquetError::Format(format!(
+                        "Parquet DataPageV2 num_values {num_values} exceeds remaining column chunk values {remaining}"
+                    )));
+                }
+                if num_values > MAX_PAGE_VALUES {
+                    return Err(ParquetError::Format(format!(
+                        "Parquet DataPageV2 num_values {num_values} exceeds cap {MAX_PAGE_VALUES}"
+                    )));
+                }
                 let lvl_end = rep_levels_byte_len
                     .checked_add(def_levels_byte_len)
                     .filter(|&e| e <= compressed_slice.len())
                     .ok_or_else(|| ParquetError::Format("truncated DataPageV2 levels".into()))?;
-                let rep_bytes = &compressed_slice[..rep_levels_byte_len];
-                let def_bytes = &compressed_slice[rep_levels_byte_len..lvl_end];
+                let rep_bytes = if leaf.max_rep_level > 0 {
+                    Some(&compressed_slice[..rep_levels_byte_len])
+                } else {
+                    None
+                };
+                let def_bytes = if leaf.max_def_level > 0 {
+                    Some(&compressed_slice[rep_levels_byte_len..lvl_end])
+                } else {
+                    None
+                };
                 let val_compressed = &compressed_slice[lvl_end..];
-
-                let page_reps = if leaf.max_rep_level > 0 {
-                    decode_rle_hybrid(rep_bytes, bits_required(leaf.max_rep_level), num_values)?
-                        .into_iter()
-                        .map(|v| v as u16)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let page_defs: Vec<u16> = if leaf.max_def_level > 0 {
-                    decode_rle_hybrid(def_bytes, bits_required(leaf.max_def_level), num_values)?
-                        .into_iter()
-                        .map(|v| v as u16)
-                        .collect()
-                } else {
-                    vec![0u16; num_values]
-                };
 
                 let expected_vals = hdr
                     .uncompressed_page_size
@@ -418,24 +458,30 @@ pub fn decode_column_chunk(
                 } else {
                     val_compressed.to_vec()
                 };
-
-                let non_null = page_defs
-                    .iter()
-                    .filter(|&&d| d == leaf.max_def_level)
-                    .count();
-                decode_page_values(
-                    leaf,
+                let max_non_null = max_encodable_values(
+                    leaf.physical_type,
+                    leaf.type_length,
                     encoding,
-                    &val_raw,
-                    non_null,
-                    dict.as_ref(),
-                    &mut values,
+                    val_raw.len(),
                 )?;
 
-                def_levels.extend_from_slice(&page_defs);
-                if leaf.max_rep_level > 0 {
-                    rep_levels.extend_from_slice(&page_reps);
-                }
+                decode_and_append_data_page(
+                    leaf,
+                    encoding,
+                    num_values,
+                    DataPageSlices {
+                        rep_bytes,
+                        def_bytes,
+                        val_bytes: &val_raw,
+                        max_non_null,
+                    },
+                    dict.as_ref(),
+                    &mut PageOut {
+                        def_levels: &mut def_levels,
+                        rep_levels: &mut rep_levels,
+                        values: &mut values,
+                    },
+                )?;
             }
             PageHeaderKind::Other => {}
         }
@@ -560,11 +606,20 @@ fn decode_page_values(
     }
 }
 
-fn read_v1_levels(
-    src: &[u8],
-    bit_width: u8,
-    num_values: usize,
-) -> Result<(Vec<u16>, &[u8]), ParquetError> {
+struct DataPageSlices<'a> {
+    rep_bytes: Option<&'a [u8]>,
+    def_bytes: Option<&'a [u8]>,
+    val_bytes: &'a [u8],
+    max_non_null: Option<usize>,
+}
+
+struct PageOut<'a> {
+    def_levels: &'a mut Vec<u16>,
+    rep_levels: &'a mut Vec<u16>,
+    values: &'a mut TypedValues,
+}
+
+fn slice_v1_level_bytes(src: &[u8]) -> Result<(&[u8], &[u8]), ParquetError> {
     let Some(len_bytes) = src.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
         return Err(ParquetError::Format("truncated RLE level length".into()));
     };
@@ -573,11 +628,207 @@ fn read_v1_levels(
         .checked_add(byte_len)
         .filter(|&e| e <= src.len())
         .ok_or_else(|| ParquetError::Format("truncated RLE level payload".into()))?;
-    let levels = decode_rle_hybrid(&src[4..end], bit_width, num_values)?
-        .into_iter()
-        .map(|v| v as u16)
-        .collect();
-    Ok((levels, &src[end..]))
+    Ok((&src[4..end], &src[end..]))
+}
+
+/// Upper bound on how many non-null values `val_len` payload bytes can encode for `encoding`.
+/// Returns `None` for encodings whose wire size depends on data-dependent runs/deltas.
+fn max_encodable_values(
+    ptype: PhysicalType,
+    type_length: Option<i32>,
+    encoding: Encoding,
+    val_len: usize,
+) -> Result<Option<usize>, ParquetError> {
+    if encoding != Encoding::Plain {
+        return Ok(None);
+    }
+    let cap = match ptype {
+        PhysicalType::Boolean => val_len.saturating_mul(8),
+        PhysicalType::Int32 | PhysicalType::Float | PhysicalType::ByteArray => val_len / 4,
+        PhysicalType::Int64 | PhysicalType::Double => val_len / 8,
+        PhysicalType::FixedLenByteArray => {
+            let flen = usize::try_from(type_length.unwrap_or(0))
+                .map_err(|_| ParquetError::Format("negative type_length".into()))?;
+            val_len.checked_div(flen).unwrap_or(0)
+        }
+        PhysicalType::Int96 => return Err(ParquetError::Unsupported("Parquet INT96".into())),
+    };
+    Ok(Some(cap))
+}
+
+fn decode_and_append_data_page(
+    leaf: &LeafColumn,
+    encoding: Encoding,
+    num_values: usize,
+    slices: DataPageSlices<'_>,
+    dict: Option<&TypedValues>,
+    out: &mut PageOut<'_>,
+) -> Result<(), ParquetError> {
+    if let Some(def_bytes) = slices.def_bytes {
+        let (page_defs, non_null) = decode_rle_levels_u16(
+            def_bytes,
+            bits_required(leaf.max_def_level),
+            num_values,
+            Some((leaf.max_def_level, slices.max_non_null)),
+        )?;
+        let page_reps = if let Some(rep_bytes) = slices.rep_bytes {
+            let (reps, _) =
+                decode_rle_levels_u16(rep_bytes, bits_required(leaf.max_rep_level), num_values, None)?;
+            Some(reps)
+        } else {
+            None
+        };
+        decode_page_values(leaf, encoding, slices.val_bytes, non_null, dict, out.values)?;
+        out.def_levels.extend_from_slice(&page_defs);
+        if let Some(reps) = page_reps {
+            out.rep_levels.extend_from_slice(&reps);
+        }
+    } else {
+        // No definition levels: all `num_values` are non-null. Validate and decode values
+        // BEFORE extending `def_levels` so a malformed page cannot force a large allocation.
+        if let Some(max_nn) = slices.max_non_null
+            && num_values > max_nn
+        {
+            return Err(ParquetError::Format(format!(
+                "Parquet page declares {num_values} non-null values, exceeding payload capacity {max_nn}"
+            )));
+        }
+        let page_reps = if let Some(rep_bytes) = slices.rep_bytes {
+            let (reps, _) =
+                decode_rle_levels_u16(rep_bytes, bits_required(leaf.max_rep_level), num_values, None)?;
+            Some(reps)
+        } else {
+            None
+        };
+        decode_page_values(leaf, encoding, slices.val_bytes, num_values, dict, out.values)?;
+        out.def_levels.extend(std::iter::repeat_n(0u16, num_values));
+        if let Some(reps) = page_reps {
+            out.rep_levels.extend_from_slice(&reps);
+        }
+    }
+    Ok(())
+}
+
+fn read_v1_levels(
+    src: &[u8],
+    bit_width: u8,
+    num_values: usize,
+) -> Result<(Vec<u16>, &[u8]), ParquetError> {
+    let (lvl_bytes, rest) = slice_v1_level_bytes(src)?;
+    let (levels, _) = decode_rle_levels_u16(lvl_bytes, bit_width, num_values, None)?;
+    Ok((levels, rest))
+}
+
+/// Decode RLE/Bit-Packed hybrid levels directly into `Vec<u16>`, optionally tracking and bounding
+/// how many elements equal `max_def_level` before expanding repeat runs.
+fn decode_rle_levels_u16(
+    mut src: &[u8],
+    bit_width: u8,
+    num_values: usize,
+    non_null_check: Option<(u16, Option<usize>)>,
+) -> Result<(Vec<u16>, usize), ParquetError> {
+    if num_values > MAX_PAGE_VALUES {
+        return Err(ParquetError::Format(format!(
+            "RLE level count {num_values} exceeds cap {MAX_PAGE_VALUES}"
+        )));
+    }
+    if bit_width == 0 {
+        let non_null = match non_null_check {
+            Some((0, max_nn)) => {
+                if let Some(cap) = max_nn
+                    && num_values > cap
+                {
+                    return Err(ParquetError::Format(format!(
+                        "Parquet page declares {num_values} non-null values, exceeding payload capacity {cap}"
+                    )));
+                }
+                num_values
+            }
+            _ => 0,
+        };
+        return Ok((vec![0u16; num_values], non_null));
+    }
+    if bit_width > 16 {
+        return Err(ParquetError::Format(format!(
+            "invalid RLE level bit_width {bit_width}"
+        )));
+    }
+    let mut out = Vec::with_capacity(num_values.min(65536));
+    let mut non_null = 0usize;
+    let bw = bit_width as usize;
+    let byte_width = bw.div_ceil(8);
+
+    while out.len() < num_values {
+        let header = read_uleb128_u32(&mut src)?;
+        if (header & 1) == 1 {
+            let num_groups = (header >> 1) as usize;
+            let total_bytes = num_groups
+                .checked_mul(bw)
+                .filter(|&b| b <= src.len())
+                .ok_or_else(|| ParquetError::Format("truncated bit-packed RLE run".into()))?;
+            let packed = &src[..total_bytes];
+            src = &src[total_bytes..];
+
+            let mask = (1u32 << bit_width) - 1;
+            let mut bit_pos = 0usize;
+            let run_vals = num_groups.saturating_mul(8);
+            for _ in 0..run_vals {
+                if out.len() >= num_values {
+                    break;
+                }
+                let byte_idx = bit_pos / 8;
+                let bit_off = bit_pos % 8;
+                let mut acc = 0u64;
+                for k in 0..byte_width.saturating_add(1) {
+                    if let Some(&b) = packed.get(byte_idx + k) {
+                        acc |= (b as u64) << (k * 8);
+                    }
+                }
+                let v = (((acc >> bit_off) as u32) & mask) as u16;
+                if let Some((max_def, max_nn)) = non_null_check
+                    && v == max_def
+                {
+                    non_null += 1;
+                    if let Some(cap) = max_nn
+                        && non_null > cap
+                    {
+                        return Err(ParquetError::Format(format!(
+                            "Parquet page non-null count {non_null} exceeds payload capacity {cap}"
+                        )));
+                    }
+                }
+                out.push(v);
+                bit_pos += bw;
+            }
+        } else {
+            let count = (header >> 1) as usize;
+            if src.len() < byte_width {
+                return Err(ParquetError::Format("truncated RLE repeat value".into()));
+            }
+            let mut v = 0u32;
+            for (k, &b) in src[..byte_width].iter().enumerate() {
+                v |= (b as u32) << (k * 8);
+            }
+            src = &src[byte_width..];
+            let v16 = v as u16;
+            let take = count.min(num_values - out.len());
+            if let Some((max_def, max_nn)) = non_null_check
+                && v16 == max_def
+            {
+                non_null += take;
+                if let Some(cap) = max_nn
+                    && non_null > cap
+                {
+                    return Err(ParquetError::Format(format!(
+                        "Parquet page non-null count {non_null} exceeds payload capacity {cap}"
+                    )));
+                }
+            }
+            out.extend(std::iter::repeat_n(v16, take));
+        }
+    }
+
+    Ok((out, non_null))
 }
 
 /// Parquet RLE/Bit-Packed hybrid decoder.
@@ -586,6 +837,11 @@ pub fn decode_rle_hybrid(
     bit_width: u8,
     num_values: usize,
 ) -> Result<Vec<u32>, ParquetError> {
+    if num_values > MAX_PAGE_VALUES {
+        return Err(ParquetError::Format(format!(
+            "RLE value count {num_values} exceeds cap {MAX_PAGE_VALUES}"
+        )));
+    }
     if bit_width == 0 {
         return Ok(vec![0u32; num_values]);
     }
@@ -686,7 +942,9 @@ fn decode_plain_values(
             Ok((TypedValues::Boolean(out), &src[need..]))
         }
         PhysicalType::Int32 => {
-            let need = count * 4;
+            let need = count
+                .checked_mul(4)
+                .ok_or_else(|| ParquetError::Format("PLAIN INT32 count overflow".into()))?;
             if src.len() < need {
                 return Err(ParquetError::Format("truncated PLAIN INT32".into()));
             }
@@ -699,7 +957,9 @@ fn decode_plain_values(
             Ok((TypedValues::Int32(out), &src[need..]))
         }
         PhysicalType::Int64 => {
-            let need = count * 8;
+            let need = count
+                .checked_mul(8)
+                .ok_or_else(|| ParquetError::Format("PLAIN INT64 count overflow".into()))?;
             if src.len() < need {
                 return Err(ParquetError::Format("truncated PLAIN INT64".into()));
             }
@@ -712,7 +972,9 @@ fn decode_plain_values(
             Ok((TypedValues::Int64(out), &src[need..]))
         }
         PhysicalType::Float => {
-            let need = count * 4;
+            let need = count
+                .checked_mul(4)
+                .ok_or_else(|| ParquetError::Format("PLAIN FLOAT count overflow".into()))?;
             if src.len() < need {
                 return Err(ParquetError::Format("truncated PLAIN FLOAT".into()));
             }
@@ -725,7 +987,9 @@ fn decode_plain_values(
             Ok((TypedValues::Float(out), &src[need..]))
         }
         PhysicalType::Double => {
-            let need = count * 8;
+            let need = count
+                .checked_mul(8)
+                .ok_or_else(|| ParquetError::Format("PLAIN DOUBLE count overflow".into()))?;
             if src.len() < need {
                 return Err(ParquetError::Format("truncated PLAIN DOUBLE".into()));
             }
@@ -738,6 +1002,13 @@ fn decode_plain_values(
             Ok((TypedValues::Double(out), &src[need..]))
         }
         PhysicalType::ByteArray => {
+            // Every PLAIN BYTE_ARRAY entry carries a 4-byte length prefix.
+            let min_need = count
+                .checked_mul(4)
+                .ok_or_else(|| ParquetError::Format("PLAIN BYTE_ARRAY count overflow".into()))?;
+            if src.len() < min_need {
+                return Err(ParquetError::Format("truncated PLAIN BYTE_ARRAY len".into()));
+            }
             let mut out = Vec::with_capacity(count.min(4096));
             for _ in 0..count {
                 let Some(len_bytes) = src.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
@@ -756,7 +1027,17 @@ fn decode_plain_values(
         PhysicalType::FixedLenByteArray => {
             let flen = usize::try_from(type_length.unwrap_or(0))
                 .map_err(|_| ParquetError::Format("negative type_length".into()))?;
-            let need = count * flen;
+            if flen == 0 {
+                if count == 0 {
+                    return Ok((TypedValues::ByteArray(Vec::new()), src));
+                }
+                return Err(ParquetError::Format(
+                    "FIXED_LEN_BYTE_ARRAY requires positive type_length".into(),
+                ));
+            }
+            let need = count
+                .checked_mul(flen)
+                .ok_or_else(|| ParquetError::Format("FIXED_LEN_BYTE_ARRAY count overflow".into()))?;
             if src.len() < need {
                 return Err(ParquetError::Format("truncated FIXED_LEN_BYTE_ARRAY".into()));
             }
@@ -779,28 +1060,52 @@ fn decode_delta_binary_packed(
     let miniblocks_per_block = r.read_varint_u32()? as usize;
     let total_count = r.read_varint_u32()? as usize;
     let first_value = r.read_i64()?;
-    if block_size == 0 || miniblocks_per_block == 0 {
+    if block_size == 0
+        || miniblocks_per_block == 0
+        || !block_size.is_multiple_of(128)
+        || !block_size.is_multiple_of(miniblocks_per_block)
+    {
         return Err(ParquetError::Format("invalid DELTA_BINARY_PACKED block".into()));
+    }
+    if total_count > expect_max {
+        return Err(ParquetError::Format(format!(
+            "DELTA_BINARY_PACKED total_count {total_count} exceeds expected {expect_max}"
+        )));
+    }
+    if total_count == 0 {
+        return Ok((Vec::new(), r.pos()));
     }
     let vals_per_mini = block_size / miniblocks_per_block;
 
-    let mut out = Vec::with_capacity(total_count.min(expect_max));
+    let mut out = Vec::with_capacity(total_count.min(65536));
     out.push(first_value);
     let mut prev = first_value;
 
     while out.len() < total_count {
         let min_delta = r.read_i64()?;
-        let bws = r.read_bytes(miniblocks_per_block)?.to_vec();
-        for bw in bws {
-            let byte_len = (vals_per_mini * bw as usize).div_ceil(8);
+        let bws = r.read_bytes(miniblocks_per_block)?;
+        for &bw in bws {
+            if out.len() >= total_count {
+                break;
+            }
+            if bw > 64 {
+                return Err(ParquetError::Format(format!(
+                    "invalid DELTA_BINARY_PACKED bit width {bw}"
+                )));
+            }
+            let total_bits = vals_per_mini
+                .checked_mul(bw as usize)
+                .ok_or_else(|| ParquetError::Format("DELTA_BINARY_PACKED bit count overflow".into()))?;
+            let byte_len = total_bits.div_ceil(8);
             let packed = r.read_bytes(byte_len)?;
             let mask = if bw == 64 {
                 u64::MAX
             } else {
                 (1u64 << bw) - 1
             };
+            let take = vals_per_mini.min(total_count - out.len());
             let mut bit_pos = 0usize;
-            for _ in 0..vals_per_mini {
+            for _ in 0..take {
                 let mut delta = 0u64;
                 if bw > 0 {
                     let byte_idx = bit_pos / 8;
@@ -815,14 +1120,11 @@ fn decode_delta_binary_packed(
                     delta = ((acc >> bit_off) as u64) & mask;
                 }
                 bit_pos += bw as usize;
-                if out.len() < total_count {
-                    prev = prev.wrapping_add(min_delta).wrapping_add(delta as i64);
-                    out.push(prev);
-                }
+                prev = prev.wrapping_add(min_delta).wrapping_add(delta as i64);
+                out.push(prev);
             }
         }
     }
-    out.truncate(expect_max);
     Ok((out, r.pos()))
 }
 
@@ -831,6 +1133,12 @@ fn decode_delta_length_byte_array(
     count: usize,
 ) -> Result<Vec<Vec<u8>>, ParquetError> {
     let (lens, used) = decode_delta_binary_packed(src, count)?;
+    if lens.len() != count {
+        return Err(ParquetError::Format(format!(
+            "DELTA_LENGTH_BYTE_ARRAY decoded {} lengths, expected {count}",
+            lens.len()
+        )));
+    }
     let mut data = &src[used..];
     let mut out = Vec::with_capacity(count.min(4096));
     for l in lens {
@@ -849,23 +1157,373 @@ fn decode_delta_length_byte_array(
 
 fn decode_delta_byte_array(src: &[u8], count: usize) -> Result<Vec<Vec<u8>>, ParquetError> {
     let (prefixes, used_p) = decode_delta_binary_packed(src, count)?;
+    if prefixes.len() != count {
+        return Err(ParquetError::Format(format!(
+            "DELTA_BYTE_ARRAY decoded {} prefixes, expected {count}",
+            prefixes.len()
+        )));
+    }
     let suffixes = decode_delta_length_byte_array(&src[used_p..], count)?;
     let mut out: Vec<Vec<u8>> = Vec::with_capacity(suffixes.len());
+    let mut total_bytes = 0usize;
     for (p, suf) in prefixes.into_iter().zip(suffixes) {
         let plen = usize::try_from(p)
             .map_err(|_| ParquetError::Format("negative DELTA_BYTE_ARRAY prefix".into()))?;
-        let mut cur = Vec::with_capacity(plen + suf.len());
-        if plen > 0 {
+        let prefix_len = if plen > 0 {
             let prev = out
                 .last()
                 .ok_or_else(|| ParquetError::Format("DELTA_BYTE_ARRAY missing prev".into()))?;
             if plen > prev.len() {
                 return Err(ParquetError::Format("DELTA_BYTE_ARRAY prefix overflow".into()));
             }
-            cur.extend_from_slice(&prev[..plen]);
+            plen
+        } else {
+            0
+        };
+        let entry_len = prefix_len
+            .checked_add(suf.len())
+            .ok_or_else(|| ParquetError::Format("DELTA_BYTE_ARRAY length overflow".into()))?;
+        total_bytes = total_bytes
+            .checked_add(entry_len)
+            .filter(|&n| n <= MAX_UNCOMPRESSED_PAGE_BYTES)
+            .ok_or_else(|| {
+                ParquetError::Format(format!(
+                    "DELTA_BYTE_ARRAY decoded size exceeds cap {MAX_UNCOMPRESSED_PAGE_BYTES}"
+                ))
+            })?;
+        let mut cur = Vec::with_capacity(entry_len);
+        if prefix_len > 0
+            && let Some(prev) = out.last()
+        {
+            cur.extend_from_slice(&prev[..prefix_len]);
         }
         cur.extend_from_slice(&suf);
         out.push(cur);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::compact::{CompactType, CompactWriter};
+    use crate::{
+        FooterParse, PARQUET_MAGIC, Repetition, decode_row_group_leaves_from_slice,
+        parse_footer_from_tail,
+    };
+
+    fn encode_uleb128(mut v: u32, dst: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            dst.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn encode_zigzag_i64(v: i64, dst: &mut Vec<u8>) {
+        let mut zz = ((v << 1) ^ (v >> 63)) as u64;
+        loop {
+            let mut b = (zz & 0x7f) as u8;
+            zz >>= 7;
+            if zz != 0 {
+                b |= 0x80;
+            }
+            dst.push(b);
+            if zz == 0 {
+                break;
+            }
+        }
+    }
+
+    /// Build a minimal single-column Parquet file with custom `rg_num_rows`, `col_num_values`,
+    /// `page_num_values`, `repetition`, `physical_type`, `type_length`, `encoding`, and raw page payload.
+    #[allow(clippy::too_many_arguments)]
+    fn build_single_page_parquet(
+        rg_num_rows: i64,
+        col_num_values: i64,
+        page_num_values: i32,
+        repetition: Repetition,
+        physical_type: PhysicalType,
+        type_length: Option<i32>,
+        encoding: Encoding,
+        page_raw: &[u8],
+    ) -> Vec<u8> {
+        let mut file = Vec::from(*PARQUET_MAGIC);
+        let data_off = file.len() as i64;
+
+        let mut dp_hdr = CompactWriter::new();
+        let mut l = 0i16;
+        dp_hdr.write_i32_field(&mut l, 1, 0); // DATA_PAGE
+        dp_hdr.write_i32_field(&mut l, 2, page_raw.len() as i32);
+        dp_hdr.write_i32_field(&mut l, 3, page_raw.len() as i32);
+        dp_hdr.write_field_hdr(&mut l, 5, CompactType::Struct);
+        let mut dh = 0i16;
+        dp_hdr.write_i32_field(&mut dh, 1, page_num_values);
+        dp_hdr.write_i32_field(&mut dh, 2, encoding as i32);
+        dp_hdr.write_i32_field(&mut dh, 3, Encoding::Rle as i32);
+        dp_hdr.write_i32_field(&mut dh, 4, Encoding::Rle as i32);
+        dp_hdr.write_stop();
+        dp_hdr.write_stop();
+        file.extend_from_slice(&dp_hdr.buf);
+        file.extend_from_slice(page_raw);
+        let total_comp = file.len() as i64 - data_off;
+
+        let mut fmd = CompactWriter::new();
+        let mut fl = 0i16;
+        fmd.write_i32_field(&mut fl, 1, 2);
+        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 2);
+        // root
+        let mut sl = 0i16;
+        fmd.write_str_field(&mut sl, 4, "schema");
+        fmd.write_i32_field(&mut sl, 5, 1);
+        fmd.write_stop();
+        // geometry column
+        let mut sl = 0i16;
+        fmd.write_i32_field(&mut sl, 1, physical_type as i32);
+        if let Some(tlen) = type_length {
+            fmd.write_i32_field(&mut sl, 2, tlen);
+        }
+        fmd.write_i32_field(&mut sl, 3, repetition as i32);
+        fmd.write_str_field(&mut sl, 4, "geometry");
+        fmd.write_stop();
+
+        fmd.write_i64_field(&mut fl, 3, rg_num_rows);
+        fmd.write_field_hdr(&mut fl, 4, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 1);
+        let mut rl = 0i16;
+        fmd.write_field_hdr(&mut rl, 1, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 1);
+        let mut cc = 0i16;
+        fmd.write_i64_field(&mut cc, 2, data_off);
+        fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
+        let mut cm = 0i16;
+        fmd.write_i32_field(&mut cm, 1, physical_type as i32);
+        fmd.write_field_hdr(&mut cm, 2, CompactType::List);
+        fmd.write_list_header(CompactType::I32, 1);
+        fmd.write_i32(encoding as i32);
+        fmd.write_field_hdr(&mut cm, 3, CompactType::List);
+        fmd.write_list_header(CompactType::Binary, 1);
+        fmd.write_binary(b"geometry");
+        fmd.write_i32_field(&mut cm, 4, CompressionCodec::Uncompressed as i32);
+        fmd.write_i64_field(&mut cm, 5, col_num_values);
+        fmd.write_i64_field(&mut cm, 6, total_comp);
+        fmd.write_i64_field(&mut cm, 7, total_comp);
+        fmd.write_i64_field(&mut cm, 9, data_off);
+        fmd.write_stop();
+        fmd.write_stop();
+        fmd.write_i64_field(&mut rl, 2, total_comp);
+        fmd.write_i64_field(&mut rl, 3, rg_num_rows);
+        fmd.write_stop();
+        fmd.write_stop();
+
+        let meta_bytes = fmd.buf;
+        file.extend_from_slice(&meta_bytes);
+        file.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+        file.extend_from_slice(PARQUET_MAGIC);
+        file
+    }
+
+    #[test]
+    fn rejects_tiny_parquet_with_huge_page_num_values_and_rle_repeat_run() {
+        // Issue #1180: ~252-byte Parquet file with OPTIONAL BYTE_ARRAY column, huge page
+        // num_values, and a single RLE repeat run of 1s (all non-null) with 0 value bytes.
+        for &(rg_rows, col_vals, page_vals) in &[
+            (1i64, 1i64, 1i32 << 27),             // page > column chunk remaining
+            (1i64 << 27, 1i64 << 27, 1i32 << 27), // all declared 2^27 (> cap)
+            (1i64 << 20, 1i64 << 20, 1i32 << 20), // within MAX_PAGE_VALUES, caught by payload cap
+            (1i64, 10i64, 10i32),                 // non-repeated col_num_values > rg.num_rows
+        ] {
+            let mut rle = Vec::new();
+            encode_uleb128((page_vals as u32) << 1, &mut rle); // repeat run of `page_vals`
+            rle.push(1u8); // def_level = 1 (non-null)
+
+            let mut page_raw = Vec::new();
+            page_raw.extend_from_slice(&(rle.len() as u32).to_le_bytes());
+            page_raw.extend_from_slice(&rle);
+
+            let file = build_single_page_parquet(
+                rg_rows,
+                col_vals,
+                page_vals,
+                Repetition::Optional,
+                PhysicalType::ByteArray,
+                None,
+                Encoding::Plain,
+                &page_raw,
+            );
+            assert!(file.len() < 300, "crafted file should stay tiny, got {}", file.len());
+
+            let FooterParse::Complete(meta) =
+                parse_footer_from_tail(&file, file.len() as u64).unwrap()
+            else {
+                panic!("expected complete footer");
+            };
+            let start = Instant::now();
+            let err = decode_row_group_leaves_from_slice(&meta, 0, &file, &[0]).unwrap_err();
+            assert!(
+                matches!(err, ParquetError::Format(_)),
+                "expected Format error for ({rg_rows}, {col_vals}, {page_vals}), got {err:?}"
+            );
+            assert!(start.elapsed() < Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn rejects_required_page_with_huge_num_values_and_rle_bit_width_zero() {
+        // Required column (no definition levels): must fail before allocating `def_levels`.
+        for page_vals in [1i32 << 20, 1i32 << 27, i32::MAX] {
+            let file = build_single_page_parquet(
+                page_vals as i64,
+                page_vals as i64,
+                page_vals,
+                Repetition::Required,
+                PhysicalType::ByteArray,
+                None,
+                Encoding::Plain,
+                &[],
+            );
+            let FooterParse::Complete(meta) =
+                parse_footer_from_tail(&file, file.len() as u64).unwrap()
+            else {
+                panic!("expected complete footer");
+            };
+            let start = Instant::now();
+            let err = decode_row_group_leaves_from_slice(&meta, 0, &file, &[0]).unwrap_err();
+            assert!(matches!(err, ParquetError::Format(_)));
+            assert!(start.elapsed() < Duration::from_millis(50));
+        }
+
+        // Direct decode_rle_hybrid with bit_width == 0 above MAX_PAGE_VALUES must fail.
+        let err = decode_rle_hybrid(&[], 0, 1 << 27).unwrap_err();
+        assert!(matches!(err, ParquetError::Format(_)));
+    }
+
+    #[test]
+    fn rejects_delta_binary_packed_huge_total_count_and_invalid_headers() {
+        // Crafted DELTA_BINARY_PACKED stream with total_count = u32::MAX and miniblock bit width 0.
+        let mut delta = Vec::new();
+        encode_uleb128(128, &mut delta); // block_size = 128
+        encode_uleb128(4, &mut delta); // miniblocks_per_block = 4
+        encode_uleb128(u32::MAX, &mut delta); // total_count = u32::MAX (32 GiB of i64 if unchecked)
+        encode_zigzag_i64(0, &mut delta); // first_value = 0
+        encode_zigzag_i64(0, &mut delta); // min_delta = 0
+        delta.extend_from_slice(&[0, 0, 0, 0]); // 4 miniblocks with bit width 0
+
+        let start = Instant::now();
+        let err = decode_delta_binary_packed(&delta, 10).unwrap_err();
+        assert!(matches!(err, ParquetError::Format(_)));
+        assert!(err.to_string().contains("exceeds expected"));
+        assert!(start.elapsed() < Duration::from_millis(50));
+
+        // Same payload inside a tiny Parquet file must fail cleanly without allocating.
+        let file = build_single_page_parquet(
+            10,
+            10,
+            10,
+            Repetition::Required,
+            PhysicalType::Int64,
+            None,
+            Encoding::DeltaBinaryPacked,
+            &delta,
+        );
+        let FooterParse::Complete(meta) =
+            parse_footer_from_tail(&file, file.len() as u64).unwrap()
+        else {
+            panic!("expected complete footer");
+        };
+        let err = decode_row_group_leaves_from_slice(&meta, 0, &file, &[0]).unwrap_err();
+        assert!(matches!(err, ParquetError::Format(_)));
+
+        // Invalid block_size (not multiple of 128, or not divisible by miniblocks_per_block, or 0)
+        for &(bs, mb) in &[(0u32, 4u32), (128, 0), (64, 2), (129, 3), (128, 3)] {
+            let mut bad = Vec::new();
+            encode_uleb128(bs, &mut bad);
+            encode_uleb128(mb, &mut bad);
+            encode_uleb128(2, &mut bad);
+            encode_zigzag_i64(0, &mut bad);
+            let err = decode_delta_binary_packed(&bad, 10).unwrap_err();
+            assert!(matches!(err, ParquetError::Format(_)));
+        }
+
+        // Invalid miniblock bit width > 64 must return Format error (no shift panic)
+        let mut bad_bw = Vec::new();
+        encode_uleb128(128, &mut bad_bw);
+        encode_uleb128(4, &mut bad_bw);
+        encode_uleb128(2, &mut bad_bw);
+        encode_zigzag_i64(0, &mut bad_bw);
+        encode_zigzag_i64(0, &mut bad_bw);
+        bad_bw.extend_from_slice(&[65, 0, 0, 0]);
+        let err = decode_delta_binary_packed(&bad_bw, 10).unwrap_err();
+        assert!(matches!(err, ParquetError::Format(_)));
+
+        // Valid DELTA_BINARY_PACKED round-trip: [10, 12, 14, 16, 18] (constant delta +2, bw = 0)
+        let mut valid = Vec::new();
+        encode_uleb128(128, &mut valid);
+        encode_uleb128(4, &mut valid);
+        encode_uleb128(5, &mut valid);
+        encode_zigzag_i64(10, &mut valid);
+        encode_zigzag_i64(2, &mut valid); // min_delta = 2
+        valid.extend_from_slice(&[0, 0, 0, 0]);
+        let (vals, used) = decode_delta_binary_packed(&valid, 5).unwrap();
+        assert_eq!(vals, vec![10, 12, 14, 16, 18]);
+        assert_eq!(used, valid.len());
+    }
+
+    #[test]
+    fn rejects_delta_byte_array_prefix_overflow_before_allocation() {
+        // Issue #1180 comment: `plen` from DELTA_BINARY_PACKED must be validated against
+        // `prev.len()` BEFORE `Vec::with_capacity(plen + suf.len())`.
+        let mut buf = Vec::new();
+        // prefixes: [0, 1_000_000_000_000_000] (min_delta = 10^15, bw = 0)
+        encode_uleb128(128, &mut buf);
+        encode_uleb128(4, &mut buf);
+        encode_uleb128(2, &mut buf);
+        encode_zigzag_i64(0, &mut buf);
+        encode_zigzag_i64(1_000_000_000_000_000, &mut buf);
+        buf.extend_from_slice(&[0, 0, 0, 0]);
+        // suffixes: lengths [1, 1] + bytes "ab"
+        encode_uleb128(128, &mut buf);
+        encode_uleb128(4, &mut buf);
+        encode_uleb128(2, &mut buf);
+        encode_zigzag_i64(1, &mut buf);
+        encode_zigzag_i64(0, &mut buf);
+        buf.extend_from_slice(&[0, 0, 0, 0]);
+        buf.extend_from_slice(b"ab");
+
+        let err = decode_delta_byte_array(&buf, 2).unwrap_err();
+        assert!(matches!(err, ParquetError::Format(_)));
+        assert!(err.to_string().contains("prefix overflow"));
+    }
+
+    #[test]
+    fn rejects_plain_byte_array_and_fixed_len_oversized_counts() {
+        // Issue #1180 comment: dictionary / plain BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY
+        // must validate count against payload bytes (and reject flen == 0) before allocating.
+        let err = decode_plain_values(PhysicalType::ByteArray, None, &[0u8; 16], 1_000_000)
+            .unwrap_err();
+        assert!(matches!(err, ParquetError::Format(_)));
+
+        // FIXED_LEN_BYTE_ARRAY with type_length = None or Some(0) and count > 0
+        for tlen in [None, Some(0)] {
+            let err =
+                decode_plain_values(PhysicalType::FixedLenByteArray, tlen, &[0u8; 16], 1_000_000)
+                    .unwrap_err();
+            assert!(matches!(err, ParquetError::Format(_)));
+        }
+
+        // FIXED_LEN_BYTE_ARRAY with valid type_length but truncated payload
+        let err =
+            decode_plain_values(PhysicalType::FixedLenByteArray, Some(16), &[0u8; 16], 1_000_000)
+                .unwrap_err();
+        assert!(matches!(err, ParquetError::Format(_)));
+    }
 }

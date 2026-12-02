@@ -67,9 +67,10 @@ pub use geoparquet::{
 };
 pub use metadata::{
     ColumnChunkMetaData, ColumnMetaData, ColumnOrder, ColumnStats, CompressionCodec, Encoding,
-    FileMetaData, FooterParse, LeafColumn, LogicalType, MAX_FOOTER_METADATA_BYTES, PARQUET_MAGIC,
-    PhysicalType, Repetition, RowGroupMetaData, SPECULATIVE_FOOTER_BYTES, SchemaElement, TimeUnit,
-    parse_file_metadata, parse_footer_from_tail,
+    FileMetaData, FooterParse, LeafColumn, LogicalType, MAX_FOOTER_METADATA_BYTES,
+    MAX_SCHEMA_DEPTH, PARQUET_MAGIC, PhysicalType, Repetition, RowGroupMetaData,
+    SPECULATIVE_FOOTER_BYTES, SchemaElement, TimeUnit, parse_file_metadata,
+    parse_footer_from_tail,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -188,6 +189,12 @@ pub fn decode_row_group_leaves<B: AsRef<[u8]>>(
             meta.row_groups.len()
         ))
     })?;
+    if rg.num_rows < 0 {
+        return Err(ParquetError::Format(format!(
+            "negative Parquet row group num_rows: {}",
+            rg.num_rows
+        )));
+    }
     let mut decoded = HashMap::with_capacity(planned.len());
     for (plan, raw) in planned.iter().zip(raw_chunks.iter()) {
         let leaf = meta.leaves.get(plan.leaf_index).ok_or_else(|| {
@@ -203,6 +210,12 @@ pub fn decode_row_group_leaves<B: AsRef<[u8]>>(
                     plan.leaf_index
                 ))
             })?;
+        if leaf.max_rep_level == 0 && cm.num_values > rg.num_rows {
+            return Err(ParquetError::Format(format!(
+                "Parquet column chunk num_values {} exceeds row group num_rows {}",
+                cm.num_values, rg.num_rows
+            )));
+        }
         let dc = decode_column_chunk(leaf, cm, raw.as_ref())?;
         decoded.insert(plan.leaf_index, dc);
     }
