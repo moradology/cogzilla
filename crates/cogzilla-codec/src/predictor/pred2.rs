@@ -13,7 +13,11 @@ use super::prefix_sum_stride1_neon;
 use crate::CodecError;
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 use crate::slab::BlockStats;
 
 // ============================================================================
@@ -26,13 +30,404 @@ use crate::slab::BlockStats;
 /// # Safety
 /// Must be called on an `aarch64` target (NEON is mandatory). Caller must ensure
 /// `slice.len() >= w * h * 3`.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 #[derive(Debug)]
 struct Rgb3U8Stats<'a> {
     any_valid: &'a mut [bool; 3],
     any_nodata: &'a mut [bool; 3],
     min_u8: &'a mut [u8; 3],
     max_u8: &'a mut [u8; 3],
+}
+
+/// SIMD 4-lane `u32` horizontal prefix-sum -> `f32` + nodata/stats on WASM `simd128` (Predictor 2).
+///
+/// # Safety
+/// Must be called on `wasm32` with `simd128` enabled. Caller must ensure
+/// `raw.len() >= (tile_w as usize) * (tile_h as usize) * 4` and
+/// `dst.len() >= (tile_w as usize) * (tile_h as usize)`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn reconstruct_predictor2_le_wasm(
+    raw: &[u8],
+    tile_w: u32,
+    tile_h: u32,
+    dst: &mut [f32],
+    finite_nodata: Option<f32>,
+) -> BlockStats {
+    use core::arch::wasm32::*;
+    let w = tile_w as usize;
+    let h = tile_h as usize;
+    let row_bytes = w * 4;
+    let zero = u32x4_splat(0);
+    let v_nan = f32x4_splat(f32::NAN);
+    let has_finite_nd = finite_nodata.is_some();
+    let v_nd = f32x4_splat(finite_nodata.unwrap_or(0.0));
+
+    let mut v_min = f32x4_splat(f32::INFINITY);
+    let mut v_max = f32x4_splat(f32::NEG_INFINITY);
+    let mut v_av = zero;
+    let mut v_an = zero;
+    let mut any_valid = false;
+    let mut any_nodata = false;
+    let mut min_val = f32::INFINITY;
+    let mut max_val = f32::NEG_INFINITY;
+
+    for y in 0..h {
+        let row_src = &raw[y * row_bytes..(y + 1) * row_bytes];
+        let row_dst = &mut dst[y * w..(y + 1) * w];
+        let mut carry = zero;
+        let mut i = 0usize;
+
+        while i + 4 <= w {
+            // SAFETY: `i + 4 <= w` with `row_src.len() == w * 4` and `row_dst.len() == w`.
+            unsafe {
+                let mut v = v128_load(row_src.as_ptr().add(i * 4) as *const v128);
+                v = u32x4_add(v, u32x4_shuffle::<3, 4, 5, 6>(zero, v));
+                v = u32x4_add(v, u32x4_shuffle::<2, 3, 4, 5>(zero, v));
+                v = u32x4_add(v, carry);
+                carry = u32x4_shuffle::<3, 3, 3, 3>(v, v);
+
+                let mut fv = v;
+                let not_nan = f32x4_eq(fv, fv);
+                let valid = if has_finite_nd {
+                    v128_andnot(not_nan, f32x4_eq(fv, v_nd))
+                } else {
+                    not_nan
+                };
+                v_av = v128_or(v_av, valid);
+                v_an = v128_or(v_an, v128_not(valid));
+                if has_finite_nd {
+                    fv = v128_bitselect(fv, v_nan, valid);
+                }
+                v_min = f32x4_pmin(v_min, fv);
+                v_max = f32x4_pmax(v_max, fv);
+                v128_store(row_dst.as_mut_ptr().add(i) as *mut v128, fv);
+            }
+            i += 4;
+        }
+
+        if i < w {
+            let mut acc: u32 = if i > 0 {
+                u32x4_extract_lane::<3>(carry)
+            } else {
+                0
+            };
+            while i < w {
+                let off = i * 4;
+                let delta = u32::from_le_bytes([
+                    row_src[off],
+                    row_src[off + 1],
+                    row_src[off + 2],
+                    row_src[off + 3],
+                ]);
+                acc = acc.wrapping_add(delta);
+                let (v, is_nd) = check_val(f32::from_bits(acc), finite_nodata);
+                row_dst[i] = v;
+                if is_nd {
+                    any_nodata = true;
+                } else {
+                    any_valid = true;
+                    if v < min_val {
+                        min_val = v;
+                    }
+                    if v > max_val {
+                        max_val = v;
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+
+    if v128_any_true(v_av) {
+        any_valid = true;
+        let mn = f32x4_extract_lane::<0>(v_min)
+            .min(f32x4_extract_lane::<1>(v_min))
+            .min(f32x4_extract_lane::<2>(v_min))
+            .min(f32x4_extract_lane::<3>(v_min));
+        let mx = f32x4_extract_lane::<0>(v_max)
+            .max(f32x4_extract_lane::<1>(v_max))
+            .max(f32x4_extract_lane::<2>(v_max))
+            .max(f32x4_extract_lane::<3>(v_max));
+        if mn < min_val {
+            min_val = mn;
+        }
+        if mx > max_val {
+            max_val = mx;
+        }
+    }
+    if v128_any_true(v_an) {
+        any_nodata = true;
+    }
+
+    finalize_stats(any_valid, any_nodata, min_val, max_val)
+}
+
+/// SIMD 8-lane `u16` horizontal prefix-sum directly into compact `u16` + nodata/stats on WASM `simd128`.
+///
+/// # Safety
+/// Must be called on `wasm32` with `simd128` enabled. Caller must ensure `src_u16.len() >= dst_u16.len() * 2`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn u16_pred2_row_wasm(
+    src_u16: &[u8],
+    dst_u16: &mut [u16],
+    nd_u16: Option<u16>,
+    any_valid: &mut bool,
+    any_nodata: &mut bool,
+    min_val: &mut f32,
+    max_val: &mut f32,
+) {
+    use core::arch::wasm32::*;
+    let w = dst_u16.len();
+    let zero = u16x8_splat(0);
+    let mut carry = zero;
+    let max_u16 = u16x8_splat(u16::MAX);
+    let mut v_min = max_u16;
+    let mut v_max = zero;
+    let mut v_av = zero;
+    let mut v_an = zero;
+    let has_nd = nd_u16.is_some();
+    let v_nd = u16x8_splat(nd_u16.unwrap_or(0));
+
+    let mut i = 0usize;
+    while i + 8 <= w {
+        // SAFETY: `i + 8 <= w` and caller guarantees `src_u16.len() >= w * 2`, `dst_u16.len() == w`.
+        unsafe {
+            let mut v = v128_load(src_u16.as_ptr().add(i * 2) as *const v128);
+            v = u16x8_add(v, u16x8_shuffle::<7, 8, 9, 10, 11, 12, 13, 14>(zero, v));
+            v = u16x8_add(v, u16x8_shuffle::<6, 7, 8, 9, 10, 11, 12, 13>(zero, v));
+            v = u16x8_add(v, u16x8_shuffle::<4, 5, 6, 7, 8, 9, 10, 11>(zero, v));
+            v = u16x8_add(v, carry);
+            carry = u16x8_shuffle::<7, 7, 7, 7, 7, 7, 7, 7>(v, v);
+            v128_store(dst_u16.as_mut_ptr().add(i) as *mut v128, v);
+
+            if has_nd {
+                let is_nd = u16x8_eq(v, v_nd);
+                let valid = v128_not(is_nd);
+                v_av = v128_or(v_av, valid);
+                v_an = v128_or(v_an, is_nd);
+                v_min = u16x8_min(v_min, v128_bitselect(v, max_u16, valid));
+                v_max = u16x8_max(v_max, v128_bitselect(v, zero, valid));
+            } else {
+                v_av = max_u16;
+                v_min = u16x8_min(v_min, v);
+                v_max = u16x8_max(v_max, v);
+            }
+        }
+        i += 8;
+    }
+
+    if v128_any_true(v_av) {
+        *any_valid = true;
+        let mn = u16x8_extract_lane::<0>(v_min)
+            .min(u16x8_extract_lane::<1>(v_min))
+            .min(u16x8_extract_lane::<2>(v_min))
+            .min(u16x8_extract_lane::<3>(v_min))
+            .min(u16x8_extract_lane::<4>(v_min))
+            .min(u16x8_extract_lane::<5>(v_min))
+            .min(u16x8_extract_lane::<6>(v_min))
+            .min(u16x8_extract_lane::<7>(v_min)) as f32;
+        let mx = u16x8_extract_lane::<0>(v_max)
+            .max(u16x8_extract_lane::<1>(v_max))
+            .max(u16x8_extract_lane::<2>(v_max))
+            .max(u16x8_extract_lane::<3>(v_max))
+            .max(u16x8_extract_lane::<4>(v_max))
+            .max(u16x8_extract_lane::<5>(v_max))
+            .max(u16x8_extract_lane::<6>(v_max))
+            .max(u16x8_extract_lane::<7>(v_max)) as f32;
+        if mn < *min_val {
+            *min_val = mn;
+        }
+        if mx > *max_val {
+            *max_val = mx;
+        }
+    }
+    if v128_any_true(v_an) {
+        *any_nodata = true;
+    }
+
+    let mut acc = if i > 0 { dst_u16[i - 1] } else { 0 };
+    while i < w {
+        let delta = u16::from_le_bytes([src_u16[i * 2], src_u16[i * 2 + 1]]);
+        acc = acc.wrapping_add(delta);
+        dst_u16[i] = acc;
+        if nd_u16 == Some(acc) {
+            *any_nodata = true;
+        } else {
+            *any_valid = true;
+            let f = acc as f32;
+            if f < *min_val {
+                *min_val = f;
+            }
+            if f > *max_val {
+                *max_val = f;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// 12-byte WASM `simd128` 3-band chunky RGB `u8` horizontal diff + stats.
+///
+/// # Safety
+/// Must be called on `wasm32` with `simd128` enabled; `slice.len() == w * h * 3`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn reconstruct_u8_rgb3_wasm(
+    slice: &mut [u8],
+    w: usize,
+    h: usize,
+    horizontal_diff: bool,
+    nd_u8: Option<u8>,
+    stats: &mut Rgb3U8Stats<'_>,
+) {
+    use core::arch::wasm32::*;
+    let Rgb3U8Stats {
+        any_valid,
+        any_nodata,
+        min_u8,
+        max_u8,
+    } = stats;
+    let zero = u8x16_splat(0);
+    let v255 = u8x16_splat(255);
+    let v_nd = u8x16_splat(nd_u8.unwrap_or(0));
+    let has_nd = nd_u8.is_some();
+    let mut vmin_r = v255;
+    let mut vmin_g = v255;
+    let mut vmin_b = v255;
+    let mut vmax_r = zero;
+    let mut vmax_g = zero;
+    let mut vmax_b = zero;
+    let mut v_av_r = zero;
+    let mut v_av_g = zero;
+    let mut v_av_b = zero;
+    let mut v_an_r = zero;
+    let mut v_an_g = zero;
+    let mut v_an_b = zero;
+    let mut simd_any_pixels = false;
+
+    for y in 0..h {
+        let row = &mut slice[y * w * 3..(y + 1) * w * 3];
+        let len = row.len();
+        let ptr = row.as_mut_ptr();
+        let mut carry = zero;
+        let mut i = 0usize;
+
+        while i + 16 <= len {
+            simd_any_pixels = true;
+            // SAFETY: `i + 16 <= len` guarantees 16 readable bytes and 12 writable bytes at `ptr.add(i)`.
+            unsafe {
+                let mut v = v128_load(ptr.add(i) as *const v128);
+                if horizontal_diff {
+                    v = u8x16_add(v, i8x16_shuffle::<13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28>(zero, v));
+                    v = u8x16_add(v, i8x16_shuffle::<10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25>(zero, v));
+                    v = u8x16_add(v, carry);
+                    v128_store64_lane::<0>(v, ptr.add(i) as *mut u64);
+                    v128_store32_lane::<2>(v, ptr.add(i + 8) as *mut u32);
+                    carry = i8x16_shuffle::<9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, 16, 16, 16, 16>(v, zero);
+                }
+
+                let vr = i8x16_shuffle::<0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9>(v, v);
+                let vg = i8x16_shuffle::<1, 4, 7, 10, 1, 4, 7, 10, 1, 4, 7, 10, 1, 4, 7, 10>(v, v);
+                let vb = i8x16_shuffle::<2, 5, 8, 11, 2, 5, 8, 11, 2, 5, 8, 11, 2, 5, 8, 11>(v, v);
+
+                if has_nd {
+                    macro_rules! acc_nd {
+                        ($ch:expr, $mn:expr, $mx:expr, $av:expr, $an:expr) => {
+                            let is_nd = u8x16_eq($ch, v_nd);
+                            let is_val = v128_not(is_nd);
+                            $an = v128_or($an, is_nd);
+                            $av = v128_or($av, is_val);
+                            $mn = u8x16_min($mn, v128_bitselect($ch, v255, is_val));
+                            $mx = u8x16_max($mx, v128_bitselect($ch, zero, is_val));
+                        };
+                    }
+                    acc_nd!(vr, vmin_r, vmax_r, v_av_r, v_an_r);
+                    acc_nd!(vg, vmin_g, vmax_g, v_av_g, v_an_g);
+                    acc_nd!(vb, vmin_b, vmax_b, v_av_b, v_an_b);
+                } else {
+                    vmin_r = u8x16_min(vmin_r, vr);
+                    vmax_r = u8x16_max(vmax_r, vr);
+                    vmin_g = u8x16_min(vmin_g, vg);
+                    vmax_g = u8x16_max(vmax_g, vg);
+                    vmin_b = u8x16_min(vmin_b, vb);
+                    vmax_b = u8x16_max(vmax_b, vb);
+                }
+            }
+            i += 12;
+        }
+
+        let x = i / 3;
+        if x < w {
+            let mut acc = if horizontal_diff && x > 0 {
+                [row[(x - 1) * 3], row[(x - 1) * 3 + 1], row[(x - 1) * 3 + 2]]
+            } else {
+                [0u8; 3]
+            };
+            for px in row[x * 3..].chunks_exact_mut(3) {
+                for b in 0..3 {
+                    let v = if horizontal_diff {
+                        acc[b] = acc[b].wrapping_add(px[b]);
+                        px[b] = acc[b];
+                        acc[b]
+                    } else {
+                        px[b]
+                    };
+                    if nd_u8 == Some(v) {
+                        any_nodata[b] = true;
+                    } else {
+                        any_valid[b] = true;
+                        if v < min_u8[b] {
+                            min_u8[b] = v;
+                        }
+                        if v > max_u8[b] {
+                            max_u8[b] = v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if simd_any_pixels {
+        let mins = [vmin_r, vmin_g, vmin_b];
+        let maxs = [vmax_r, vmax_g, vmax_b];
+        let avs = [v_av_r, v_av_g, v_av_b];
+        let ans = [v_an_r, v_an_g, v_an_b];
+        for b in 0..3 {
+            let reduce_min = |v: v128| {
+                u8x16_extract_lane::<0>(v)
+                    .min(u8x16_extract_lane::<1>(v))
+                    .min(u8x16_extract_lane::<2>(v))
+                    .min(u8x16_extract_lane::<3>(v))
+            };
+            let reduce_max = |v: v128| {
+                u8x16_extract_lane::<0>(v)
+                    .max(u8x16_extract_lane::<1>(v))
+                    .max(u8x16_extract_lane::<2>(v))
+                    .max(u8x16_extract_lane::<3>(v))
+            };
+            if has_nd {
+                if v128_any_true(ans[b]) {
+                    any_nodata[b] = true;
+                }
+                if v128_any_true(avs[b]) {
+                    any_valid[b] = true;
+                    min_u8[b] = min_u8[b].min(reduce_min(mins[b]));
+                    max_u8[b] = max_u8[b].max(reduce_max(maxs[b]));
+                }
+            } else {
+                any_valid[b] = true;
+                min_u8[b] = min_u8[b].min(reduce_min(mins[b]));
+                max_u8[b] = max_u8[b].max(reduce_max(maxs[b]));
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -802,6 +1197,22 @@ pub fn reconstruct_predictor2(
     let w = tile_w as usize;
     let h = tile_h as usize;
 
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if bands_in_tile == 1 && byte_order == ByteOrder::Little {
+        let mut slab = AlignedF32Slab::new_uninit(pixels);
+        // SAFETY: `simd128` enabled; `validate_tile_buf` verified `raw.len() >= pixels * 4`
+        // and `slab.len() == pixels`.
+        let stats = unsafe {
+            reconstruct_predictor2_le_wasm(raw, tile_w, tile_h, slab.as_mut_slice(), finite_nodata)
+        };
+        return Ok(vec![DecodedBand {
+            data: BandData::F32(slab),
+            width: tile_w,
+            height: tile_h,
+            stats,
+        }]);
+    }
+
     #[cfg(target_arch = "aarch64")]
     if bands_in_tile == 1 && byte_order == ByteOrder::Little {
         let mut slab = AlignedF32Slab::new_uninit(pixels);
@@ -925,6 +1336,38 @@ pub fn reconstruct_u16(
             // has `>= w * 2` bytes matching `dst_u16.len() == w`.
             unsafe {
                 u16_pred2_row_neon(
+                    &raw[y * row_bytes..(y + 1) * row_bytes],
+                    &mut data[y * w..(y + 1) * w],
+                    nd_u16,
+                    &mut any_valid,
+                    &mut any_nodata,
+                    &mut min_val,
+                    &mut max_val,
+                );
+            }
+        }
+        return Ok(vec![DecodedBand {
+            data: BandData::U16 {
+                data,
+                nodata: nd_u16,
+            },
+            width: tile_w,
+            height: tile_h,
+            stats: finalize_stats(any_valid, any_nodata, min_val, max_val),
+        }]);
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if bands_in_tile == 1 && byte_order == ByteOrder::Little && horizontal_diff {
+        let mut data = vec![0u16; pixels].into_boxed_slice();
+        let mut any_valid = false;
+        let mut any_nodata = false;
+        let mut min_val = f32::INFINITY;
+        let mut max_val = f32::NEG_INFINITY;
+        for y in 0..h {
+            // SAFETY: `simd128` enabled; `row_bytes == w * 2`, matching `dst_u16.len() == w`.
+            unsafe {
+                u16_pred2_row_wasm(
                     &raw[y * row_bytes..(y + 1) * row_bytes],
                     &mut data[y * w..(y + 1) * w],
                     nd_u16,
@@ -1650,7 +2093,28 @@ pub fn reconstruct_u8(
             false
         };
 
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let handled = if let Some(slice) = std::sync::Arc::get_mut(&mut rgb) {
+            let mut stats = Rgb3U8Stats {
+                any_valid: &mut any_valid,
+                any_nodata: &mut any_nodata,
+                min_u8: &mut min_u8,
+                max_u8: &mut max_u8,
+            };
+            // SAFETY: `simd128` enabled; `slice.len() == pixels * 3 == w * h * 3`.
+            unsafe {
+                reconstruct_u8_rgb3_wasm(slice, w, h, horizontal_diff, nd_u8, &mut stats);
+            }
+            true
+        } else {
+            false
+        };
+
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
         let handled = false;
 
         if !handled {
