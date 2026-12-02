@@ -817,13 +817,20 @@ class OracleLibTests(unittest.TestCase):
             ok, detail = toracle.evaluate_response("json_stats", "/cog/statistics", make_resp(bad), make_resp(ref_stats))
             self.assertFalse(ok, f"expected json_stats to fail on {field}={bad_val!r}, got pass: {detail}")
 
-        # Same for json_post_stats (Feature with properties.statistics).
+        # json_post_stats: coverage is geometry-relative in cogzilla and window-relative in TiTiler
+        # (titiler-divergences.md 1.1), so it is not compared across servers; impossible values
+        # still fail, and _geometry_coverage_truth checks it against the source file.
         ref_feat = {"type": "Feature", "properties": {"statistics": ref_stats}}
-        bad_feat = json.loads(json.dumps(ref_feat))
-        bad_feat["properties"]["statistics"]["b1"]["valid_percent"] = 100.0
         self.assertTrue(
             toracle.evaluate_response("json_post_stats", "/cog/statistics", make_resp(ref_feat), make_resp(ref_feat))[0]
         )
+        relative = json.loads(json.dumps(ref_feat))
+        relative["properties"]["statistics"]["b1"]["valid_percent"] = 100.0
+        self.assertTrue(
+            toracle.evaluate_response("json_post_stats", "/cog/statistics", make_resp(relative), make_resp(ref_feat))[0]
+        )
+        bad_feat = json.loads(json.dumps(ref_feat))
+        bad_feat["properties"]["statistics"]["b1"]["valid_percent"] = 140.0
         ok_post, detail_post = toracle.evaluate_response(
             "json_post_stats", "/cog/statistics", make_resp(bad_feat), make_resp(ref_feat)
         )
@@ -1133,6 +1140,34 @@ class OracleLibTests(unittest.TestCase):
             src = (benches_dir / filename).read_text()
             for sym in symbols:
                 self.assertIn(sym, src, f"Expected {filename} to reuse oracle_lib.{sym}")
+    @unittest.skipIf(np is None or rasterio is None, "numpy or rasterio not installed")
+    def test_geometry_coverage_truth_flags_masked_pixels_inside_an_all_valid_raster(self):
+        # An overlapping GeometryCollection once reported its overlap as masked (84.6% valid)
+        # on a raster with no nodata under the polygons. The file, not TiTiler, settles it.
+        import tempfile
+
+        import titiler_diff_oracle as tdo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "valid.tif")
+            with rasterio.open(path, "w", driver="GTiff", height=100, width=100, count=1, dtype="float32",
+                               nodata=float("nan"), crs=CRS.from_epsg(3857),
+                               transform=from_bounds(0, 0, 100, 100, 100, 100)) as dst:
+                dst.write(np.ones((1, 100, 100), dtype=np.float32))
+            req = f"/cog/statistics?url={path}&coord_crs=EPSG:3857"
+            gc = {"type": "Feature", "geometry": {"type": "GeometryCollection", "geometries": [
+                {"type": "Polygon", "coordinates": [[[10, 10], [60, 10], [60, 60], [10, 60], [10, 10]]]},
+                {"type": "Polygon", "coordinates": [[[40, 40], [90, 40], [90, 90], [40, 90], [40, 40]]]},
+            ]}}
+            good = {"b1": {"count": 4600.0, "masked_pixels": 0.0, "valid_percent": 100.0}}
+            bad = {"b1": {"count": 4600.0, "masked_pixels": 400.0, "valid_percent": 92.0}}
+            self.assertIsNone(tdo._geometry_coverage_truth(req, gc, good, ""))
+            self.assertIsNotNone(tdo._geometry_coverage_truth(req, gc, bad, ""))
+            # Out-of-range fields fail whatever the geometry.
+            self.assertIsNotNone(tdo._geometry_coverage_truth(req, None, {"b1": {"valid_percent": 140.0}}, ""))
+            # A polygon reaching outside the raster has no exact expectation.
+            out = {"type": "Polygon", "coordinates": [[[50, 50], [150, 50], [150, 150], [50, 150], [50, 50]]]}
+            self.assertIsNone(tdo._geometry_coverage_truth(req, out, bad, ""))
 
     @unittest.skipIf(np is None or rasterio is None, "numpy or rasterio not installed")
     def test_compare_geotiffs_float_alpha_band_against_internal_mask(self):

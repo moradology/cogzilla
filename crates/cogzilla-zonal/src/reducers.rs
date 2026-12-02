@@ -10,7 +10,8 @@ use crate::band_stats::{
 pub use crate::band_stats::sort_f32_radix;
 use crate::coverage::{
     COV_EPS, PIXEL_SET_EPS, PixelAreaModel, RingToPixelOpts, ZonalGeomKind,
-    densify_ring_lonlat_to_pixel, polygon_total_area_px, rasterize_exact_coverage,
+    densify_ring_lonlat_to_pixel, polygon_total_area_px,
+    rasterize_exact_coverage_with_overlap,
     rasterize_line_geodesic_lengths_m, ring_lon_shifts, snap_near_int,
 };
 use crate::histogram::{HistDtype, sorted_bin_ranges};
@@ -1176,7 +1177,8 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
         }
     }
 
-    let cov = rasterize_exact_coverage(&polys_px, &lines_px, &pts_px, 0, 0, win_w, win_h);
+    let (cov, polygon_overlap) =
+        rasterize_exact_coverage_with_overlap(&polys_px, &lines_px, &pts_px, 0, 0, win_w, win_h);
     let line_len_m = if geom_kind == ZonalGeomKind::Line {
         Some(rasterize_line_geodesic_lengths_m(
             &lines_px,
@@ -1196,7 +1198,7 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
         PixelAreaModel::Constant(1.0)
     };
     let total_poly_area_px =
-        (geom_kind == ZonalGeomKind::Polygon).then_some(total_poly_area_px_val);
+        (geom_kind == ZonalGeomKind::Polygon).then_some(total_poly_area_px_val - polygon_overlap);
 
     let mut out = serde_json::Map::new();
     for &(key, desc, plane) in planes {
@@ -1227,7 +1229,7 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
 mod tests {
     use super::*;
     use cogzilla_raster::Affine2D;
-    use crate::coverage::{ring_area_px, wgs84_geographic_cell_area_m2};
+    use crate::coverage::{rasterize_exact_coverage, ring_area_px, wgs84_geographic_cell_area_m2};
 
     fn sum_cov(cov: &[f64]) -> f64 {
         cov.iter().sum()

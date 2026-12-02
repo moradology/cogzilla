@@ -12,7 +12,7 @@ use cogzilla_zonal::{
     COV_EPS, HistDtype, PixelAreaModel, PolygonMask, ProjectedMaskWindow, StatsOptions,
     WeightedStatsParams, ZonalGeomKind, compute_f32_band_stats,
     compute_weighted_band_stats_with_params, compute_weighted_f64_band_stats_with_params,
-    geom_kind_for_mask, insert_empty_geom_fields, project_mask_to_ifd, rasterize_exact_coverage,
+    geom_kind_for_mask, insert_empty_geom_fields, project_mask_to_ifd, rasterize_exact_coverage_with_overlap,
     rasterize_line_geodesic_lengths_m,
 };
 
@@ -397,10 +397,11 @@ impl ExactGeomContext {
         } else {
             ZonalGeomKind::Point
         };
-        let total_poly_area_px = (geom_kind == ZonalGeomKind::Polygon).then_some(proj.poly_area_px);
-        let cov = rasterize_exact_coverage(
+        let (cov, polygon_overlap) = rasterize_exact_coverage_with_overlap(
             &proj.polys_px, &proj.lines_px, &proj.pts_px, proj.c0, proj.r0, win_w, win_h,
         );
+        let total_poly_area_px = (geom_kind == ZonalGeomKind::Polygon)
+            .then_some(proj.poly_area_px - polygon_overlap);
         let line_len_m = (geom_kind == ZonalGeomKind::Line).then(|| {
             rasterize_line_geodesic_lengths_m(&proj.lines_px, crs, p2c, proj.c0, proj.r0, win_w, win_h)
         });

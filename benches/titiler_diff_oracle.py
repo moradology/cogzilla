@@ -25,7 +25,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
 import numpy as np
@@ -36,6 +36,7 @@ from rasterio.transform import from_bounds
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oracle_lib import (
+    _is_finite_number,
     check_stats_coverage,
     compare_geotiffs,
     compare_images,
@@ -291,14 +292,85 @@ def _finite_err(a: object, b: object) -> float | None:
     return abs(fa - fb)
 
 
+def _geometry_coverage_truth(path: str, feature: dict | None, stats: dict, label: str) -> str | None:
+    """Check geometry statistics coverage against the source file instead of TiTiler.
+
+    cogzilla reports `count`, `masked_pixels` and `valid_percent` relative to the polygon (exact
+    coverage, titiler-divergences.md 1.1); TiTiler relative to the polygon's bounding window, and
+    with `max_size` the two servers count on different grids. What the file settles: a polygon
+    inside the raster whose bounding box holds no masked source pixel is 100% valid.
+    """
+    import rasterio
+    from rasterio.warp import transform_geom
+
+    for band, b in stats.items():
+        if not isinstance(b, dict) or "valid_percent" not in b:
+            continue
+        vp, masked = b.get("valid_percent"), b.get("masked_pixels")
+        if not (_is_finite_number(vp) and 0.0 <= float(vp) <= 100.0):
+            return f"{label}{band}.valid_percent out of range: {vp}"
+        if masked is not None and not (_is_finite_number(masked) and float(masked) >= 0.0):
+            return f"{label}{band}.masked_pixels negative or non-finite: {masked}"
+    if not feature:
+        return None
+    geom = feature.get("geometry", feature)
+    kinds = {g.get("type") for g in (geom.get("geometries") or [geom])}
+    if not kinds <= {"Polygon", "MultiPolygon"}:
+        return None
+    query = parse_qs(urlparse(path).query)
+    url = (query.get("url") or [None])[0]
+    if not url or "://" in url:
+        return None
+    with rasterio.open(url) as ds:
+        coord_crs = (query.get("coord_crs") or ["EPSG:4326"])[0]
+        xs, ys = [], []
+
+        def walk(coords: object) -> None:
+            if isinstance(coords, (list, tuple)) and coords and isinstance(coords[0], (int, float)):
+                xs.append(float(coords[0]))
+                ys.append(float(coords[1]))
+            elif isinstance(coords, (list, tuple)):
+                for c in coords:
+                    walk(c)
+
+        projected = transform_geom(coord_crs, ds.crs, geom)
+        for part in projected.get("geometries") or [projected]:
+            walk(part["coordinates"])
+        left, bottom, right, top = ds.bounds
+        if not xs or not (min(xs) >= left and min(ys) >= bottom and max(xs) <= right and max(ys) <= top):
+            return None
+        from rasterio.windows import from_bounds as window_from_bounds
+
+        window = window_from_bounds(min(xs), min(ys), max(xs), max(ys), ds.transform).round_offsets().round_lengths()
+        if not (ds.dataset_mask(window=window) > 0).all():
+            return None  # some source pixel near the polygon is nodata: no exact expectation
+    for band, b in stats.items():
+        if not isinstance(b, dict) or "valid_percent" not in b:
+            continue
+        vp, masked = float(b["valid_percent"]), float(b.get("masked_pixels") or 0.0)
+        if abs(vp - 100.0) > 1e-6 or masked > 1e-6 * max(1.0, float(b.get("count") or 0.0)):
+            return f"{label}{band} inside an all-valid raster: valid_percent={vp} masked_pixels={masked}"
+    return None
+
+
+def _request_feature(response: object) -> dict | None:
+    """The GeoJSON body a POST case sent, read back from the httpx response."""
+    try:
+        body = response.request.content
+        return json.loads(body) if body else None
+    except Exception:  # noqa: BLE001 - no body means no geometry to check
+        return None
+
+
 def _compare_band_stats(
     j_cw: dict,
     j_tt: dict,
     *,
     rel_tol: float,
     prefix: str = "",
+    coverage_vs_reference: bool = True,
 ) -> tuple[bool, str]:
-    """Compare b1 mean/std and coverage fields (`valid_percent`, `count`, `valid_pixels`, `masked_pixels`)."""
+    """Compare b1 mean/std and, unless disabled, the coverage fields against the reference."""
     b1_cw, b1_tt = j_cw["b1"], j_tt["b1"]
     m_err = _finite_err(b1_cw.get("mean"), b1_tt.get("mean"))
     s_err = _finite_err(b1_cw.get("std"), b1_tt.get("std"))
@@ -307,6 +379,8 @@ def _compare_band_stats(
     scale = max(1.0, abs(float(b1_tt["mean"])))
     ok = (m_err / scale) < rel_tol and (s_err / scale) < rel_tol
     parity = f"{prefix}b1.mean_err={m_err:.5f} b1.std_err={s_err:.5f}"
+    if not coverage_vs_reference:
+        return ok, parity
     for band in sorted(set(j_cw) & set(j_tt)):
         if isinstance(j_cw[band], dict) and isinstance(j_tt[band], dict):
             cov_diff = check_stats_coverage(j_cw[band], j_tt[band], f"{prefix}{band}")
@@ -439,7 +513,9 @@ def evaluate_response(kind: str, path: str, r_cw: object, r_tt: object) -> tuple
     if kind == "json_post_stats":
         j_cw = r_cw.json()["properties"]["statistics"]
         j_tt = r_tt.json()["properties"]["statistics"]
-        return _compare_band_stats(j_cw, j_tt, rel_tol=2e-2, prefix="poly ")
+        ok, note = _compare_band_stats(j_cw, j_tt, rel_tol=2e-2, prefix="poly ", coverage_vs_reference=False)
+        truth = _geometry_coverage_truth(path, _request_feature(r_cw), j_cw, "poly ")
+        return (False, f"{note} ({truth})") if truth else (ok, note)
     if kind == "json_post_stats_fc":
         f_cw = r_cw.json()["features"]
         f_tt = r_tt.json()["features"]
@@ -453,9 +529,13 @@ def evaluate_response(kind: str, path: str, r_cw: object, r_tt: object) -> tuple
             if e is None:
                 return False, f"feature[{idx}] non-finite mean"
             errs.append(e)
-            cov_diff = check_stats_coverage(sc["b1"], st["b1"], f"features[{idx}].b1")
-            if cov_diff is not None:
-                return False, f"features={len(f_cw)} ({cov_diff})"
+            sent = _request_feature(r_cw)
+            feats = sent.get("features") if isinstance(sent, dict) else None
+            truth = _geometry_coverage_truth(
+                path, feats[idx] if feats and idx < len(feats) else None, sc, f"features[{idx}]."
+            )
+            if truth is not None:
+                return False, f"features={len(f_cw)} ({truth})"
         m_err = max(errs)
         return m_err < 0.02, f"features={len(f_cw)} max_mean_err={m_err:.5f}"
     if kind == "json_algs":

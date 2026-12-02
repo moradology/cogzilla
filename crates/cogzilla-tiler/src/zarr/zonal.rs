@@ -13,7 +13,7 @@ use cogzilla_zonal::{
     WeightedStatsParams, ZonalGeomKind, compute_weighted_band_stats_with_params,
     compute_weighted_f64_band_stats_with_params, densify_ring_lonlat_to_pixel,
     densify_ring_lonlat_with, lonlat_to_dataset_crs, polygon_total_area_px,
-    rasterize_exact_coverage, ring_lon_shifts, wgs84_geographic_cell_area_m2,
+    rasterize_exact_coverage_with_overlap, ring_lon_shifts, wgs84_geographic_cell_area_m2,
     wgs84_radii_and_cos,
 };
 use serde_json::Value;
@@ -147,7 +147,8 @@ impl PreparedZarrZone {
         let win_w = c1.saturating_sub(c0).max(1);
         let win_h = r1.saturating_sub(r0).max(1);
 
-        let cov = rasterize_exact_coverage(&px_polys, &px_lines, &px_points, c0, r0, win_w, win_h);
+        let (cov, polygon_overlap) =
+            rasterize_exact_coverage_with_overlap(&px_polys, &px_lines, &px_points, c0, r0, win_w, win_h);
         let geom_kind = if !px_polys.is_empty() {
             ZonalGeomKind::Polygon
         } else if !px_lines.is_empty() {
@@ -157,7 +158,8 @@ impl PreparedZarrZone {
         };
         let area_model = build_zarr_pixel_area_model(geo, c0, r0, win_w, win_h);
         let total_poly_area_px =
-            (geom_kind == ZonalGeomKind::Polygon).then(|| polygon_total_area_px(&px_polys));
+            (geom_kind == ZonalGeomKind::Polygon)
+            .then(|| polygon_total_area_px(&px_polys) - polygon_overlap);
         Ok(Some(Self {
             c0,
             r0,
