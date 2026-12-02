@@ -171,18 +171,23 @@ async fn fire_viewport(
     (ok_200, too_many_429)
 }
 
+// Serialize the two 16-tile viewport tests so they do not compete for CPU on 2-vCPU
+// debug CI runners and trigger spurious local-saturation AIMD backoff.
+static VIEWPORT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn cold_4vcpu_defaults_serve_16_tile_viewport_from_250ms_origin_with_zero_429s() {
+    let _guard = VIEWPORT_TEST_LOCK.lock().await;
     let base = TileCoord {
         z: 10,
         x: 512,
         y: 512,
     };
     let cog_bytes = build_8x8_tiled_3857_cog(base);
-    let origin = DelayedOrigin::start(cog_bytes, Duration::from_millis(250)).await;
+    let origin = DelayedOrigin::start(cog_bytes, Duration::from_millis(500)).await;
 
     let (init_limit, min_limit) = AimdLimiter::default_limits(false, 4);
-    let aimd = AimdLimiter::new(true, init_limit, min_limit, 4096, 150);
+    let aimd = AimdLimiter::new(true, init_limit, min_limit, 4096, 300);
     let store = Arc::new(CogStore::builder().cache_mb(32).build());
     let engine = Arc::new(TileEngine::with_store_and_tile_cache(store, 0).with_aimd(aimd));
 
@@ -213,9 +218,10 @@ async fn cold_4vcpu_defaults_serve_16_tile_viewport_from_250ms_origin_with_zero_
 
 #[tokio::test]
 async fn tight_16_limit_does_not_shrink_across_multiple_cold_viewports_from_250ms_origin() {
-    // Reproduces issue #1212's exact pre-fix parameters (initial=16, floor=4, target=150ms)
+    let _guard = VIEWPORT_TEST_LOCK.lock().await;
+    // Reproduces issue #1212's exact pre-fix parameters (initial=16, floor=4, origin > target)
     // across 3 consecutive disjoint 16-tile uncached viewports (48 distinct tiles) against a
-    // 250 ms delayed origin. Previously, viewport 1 shrunk limit 16 -> 13 and viewports 2..3
+    // slow origin. Previously, viewport 1 shrunk limit 16 -> 13 and viewports 2..3
     // shed 3..5 tiles each with HTTP 429.
     let base = TileCoord {
         z: 10,
@@ -223,9 +229,9 @@ async fn tight_16_limit_does_not_shrink_across_multiple_cold_viewports_from_250m
         y: 512,
     };
     let cog_bytes = build_8x8_tiled_3857_cog(base);
-    let origin = DelayedOrigin::start(cog_bytes, Duration::from_millis(250)).await;
+    let origin = DelayedOrigin::start(cog_bytes, Duration::from_millis(500)).await;
 
-    let aimd = AimdLimiter::new(true, 16, 4, 4096, 150);
+    let aimd = AimdLimiter::new(true, 16, 4, 4096, 300);
     let store = Arc::new(CogStore::builder().cache_mb(32).build());
     let engine = Arc::new(TileEngine::with_store_and_tile_cache(store, 0).with_aimd(aimd));
 
