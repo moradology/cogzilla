@@ -130,6 +130,7 @@ fn try_encode_jpeg_pure_rust(
     let enc = jpeg_encoder::Encoder::new(&mut out, quality.clamp(1, 100));
     enc.encode(&pixels[..expected_len], w, h, color)
         .map_err(|e| CodecError::Jpeg(format!("jpeg-encoder failed: {e}")))?;
+    out.shrink_to_fit();
     Ok(Bytes::from(out))
 }
 
