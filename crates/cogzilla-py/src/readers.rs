@@ -64,29 +64,32 @@ pub fn build_read_opts(
     .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_render_plan(
-    band_count: impl FnOnce() -> u16,
+struct RenderGeoboxParams<'a> {
+    format: &'a str,
     bands: Option<Vec<u16>>,
-    expression: Option<&str>,
-    format: &str,
-    resample: &str,
+    expression: Option<&'a str>,
+    resample: &'a str,
     rescale: Option<(f32, f32)>,
-    colormap: Option<&str>,
+    colormap: Option<&'a str>,
     unscale: bool,
     nodata: Option<f64>,
     ortho_dem: Option<String>,
+}
+
+fn build_render_plan(
+    band_count: impl FnOnce() -> u16,
+    params: RenderGeoboxParams<'_>,
 ) -> PyResult<RenderPlan> {
     RenderOptions {
-        bands,
-        expression: expression.map(str::to_string),
-        format: Some(format.to_string()),
-        resample: Some(resample.to_string()),
-        rescale,
-        colormap: colormap.map(str::to_string),
-        unscale,
-        nodata,
-        ortho: build_ortho_opts(ortho_dem),
+        bands: params.bands,
+        expression: params.expression.map(str::to_string),
+        format: Some(params.format.to_string()),
+        resample: Some(params.resample.to_string()),
+        rescale: params.rescale,
+        colormap: params.colormap.map(str::to_string),
+        unscale: params.unscale,
+        nodata: params.nodata,
+        ortho: build_ortho_opts(params.ortho_dem),
         ..Default::default()
     }
     .into_render_plan(band_count)
@@ -546,34 +549,14 @@ impl PyDatasetReader {
         guard.pid = guard.pid.wrapping_add(1);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_geobox<'py>(
         &self,
         py: Python<'py>,
         gbox: GeoBox,
-        format: &str,
-        bands: Option<Vec<u16>>,
-        expression: Option<&str>,
-        resample: &str,
-        rescale: Option<(f32, f32)>,
-        colormap: Option<&str>,
-        unscale: bool,
-        nodata: Option<f64>,
-        ortho_dem: Option<String>,
+        params: RenderGeoboxParams<'_>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let reader = self.current_reader(py)?;
-        let plan = build_render_plan(
-            || reader.band_count(),
-            bands,
-            expression,
-            format,
-            resample,
-            rescale,
-            colormap,
-            unscale,
-            nodata,
-            ortho_dem,
-        )?;
+        let plan = build_render_plan(|| reader.band_count(), params)?;
         let out = self
             .ctx
             .run_gil_free(py, async move { reader.render(&gbox, &plan).await }, tiler_err)?;
@@ -686,15 +669,17 @@ impl PyDatasetReader {
         self.render_geobox(
             py,
             geobox.inner.clone(),
-            format,
-            bands,
-            expression,
-            resample,
-            rescale,
-            colormap,
-            unscale,
-            nodata,
-            ortho_dem,
+            RenderGeoboxParams {
+                format,
+                bands,
+                expression,
+                resample,
+                rescale,
+                colormap,
+                unscale,
+                nodata,
+                ortho_dem,
+            },
         )
     }
 
@@ -735,8 +720,19 @@ impl PyDatasetReader {
     ) -> PyResult<Bound<'py, PyBytes>> {
         let gbox = tile_geobox_for(tms, z, x, y, Some(tile_size))?;
         self.render_geobox(
-            py, gbox, format, bands, expression, resample, rescale, colormap, unscale, nodata,
-            ortho_dem,
+            py,
+            gbox,
+            RenderGeoboxParams {
+                format,
+                bands,
+                expression,
+                resample,
+                rescale,
+                colormap,
+                unscale,
+                nodata,
+                ortho_dem,
+            },
         )
     }
 

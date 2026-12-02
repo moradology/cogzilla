@@ -338,17 +338,27 @@ async fn compute_dataset_polygon_stats_mode<R: DatasetReader>(
     Ok(serde_json::Value::Object(out))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_zonal_on_reader<R: DatasetReader + 'static>(
-    store: crate::store::PyByteStore,
-    reader: Arc<R>,
-    zones_input: ZonesInput,
+struct ZonalRunOpts {
     read_opts: ReadOpts,
     stats_opts: StatsOptions,
     max_size: u32,
     id_field: Option<String>,
     exact: bool,
+}
+
+async fn run_zonal_on_reader<R: DatasetReader + 'static>(
+    store: crate::store::PyByteStore,
+    reader: Arc<R>,
+    zones_input: ZonesInput,
+    opts: ZonalRunOpts,
 ) -> Result<Vec<ZoneStatsRecord>, cogzilla_tiler::TilerError> {
+    let ZonalRunOpts {
+        read_opts,
+        stats_opts,
+        max_size,
+        id_field,
+        exact,
+    } = opts;
     match zones_input {
         ZonesInput::Url(url) => {
             let stream_opts = ZoneStreamOptions {
@@ -563,11 +573,13 @@ pub fn zonal_stats(
             store,
             reader,
             zones_input,
-            read_opts,
-            stats_opts,
-            max_size,
-            id_field,
-            exact,
+            ZonalRunOpts {
+                read_opts,
+                stats_opts,
+                max_size,
+                id_field,
+                exact,
+            },
         ),
         tiler_err,
     )?;
