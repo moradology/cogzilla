@@ -1294,7 +1294,7 @@ async fn zarr_tif_gpu_and_cpu_have_identical_dtype_and_mask_1284() {
 
 #[tokio::test]
 async fn destroyed_gpu_device_falls_back_to_cpu_without_aborting_1183() {
-    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_always_fresh(64 * 1024 * 1024) else {
         eprintln!("skipping GPU device-lost fallback test (no adapter)");
         return;
     };

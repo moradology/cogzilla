@@ -500,7 +500,7 @@ fn source_slab_key(cog_id: u64, ifd_idx: usize, band0: u16, src: &BandSource<'_>
 
 impl GpuBackend {
     #[cfg(test)]
-    fn try_init_test(slab_cache_bytes: usize) -> Option<Arc<Self>> {
+    fn try_init_test_fresh(slab_cache_bytes: usize) -> Option<Arc<Self>> {
         match Self::try_init(slab_cache_bytes) {
             Some(gpu) => Some(gpu),
             None => {
@@ -515,10 +515,34 @@ impl GpuBackend {
     }
 
     #[cfg(test)]
-    fn try_init_always(slab_cache_bytes: usize) -> Option<Arc<Self>> {
-        let mut backend = Arc::try_unwrap(Self::try_init_test(slab_cache_bytes)?).ok()?;
+    fn try_init_test(slab_cache_bytes: usize) -> Option<Arc<Self>> {
+        // Reuse one process-wide GPU backend across non-destructive parity tests so
+        // software Vulkan drivers (Mesa Lavapipe) do not hit LLVM JIT teardown crashes
+        // from creating and destroying 30+ Vulkan devices in one test binary.
+        static SHARED: std::sync::OnceLock<Option<Arc<GpuBackend>>> = std::sync::OnceLock::new();
+        let gpu = SHARED
+            .get_or_init(|| Self::try_init_test_fresh(slab_cache_bytes.max(64 * 1024 * 1024)))
+            .clone()?;
+        gpu.slab_cache.clear();
+        Some(gpu)
+    }
+
+    #[cfg(test)]
+    fn try_init_always_fresh(slab_cache_bytes: usize) -> Option<Arc<Self>> {
+        let mut backend = Arc::try_unwrap(Self::try_init_test_fresh(slab_cache_bytes)?).ok()?;
         backend.policy.override_mode = PolicyOverride::Always;
         Some(Arc::new(backend))
+    }
+
+    #[cfg(test)]
+    fn try_init_always(slab_cache_bytes: usize) -> Option<Arc<Self>> {
+        static SHARED_ALWAYS: std::sync::OnceLock<Option<Arc<GpuBackend>>> =
+            std::sync::OnceLock::new();
+        let gpu = SHARED_ALWAYS
+            .get_or_init(|| Self::try_init_always_fresh(slab_cache_bytes.max(64 * 1024 * 1024)))
+            .clone()?;
+        gpu.slab_cache.clear();
+        Some(gpu)
     }
 
     /// Initialize GPU context + calibrated `DispatchPolicy` if a hardware GPU is available and
