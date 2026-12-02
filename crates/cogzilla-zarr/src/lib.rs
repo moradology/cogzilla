@@ -1015,23 +1015,35 @@ impl ArrayMeta {
         out
     }
 
-    /// CF `scale_factor` and `add_offset` if either is non-identity.
-    pub fn scale_offset(&self) -> Option<(f32, f32)> {
-        let scale = self
-            .attributes
-            .get("scale_factor")
-            .and_then(Value::as_f64)
-            .unwrap_or(1.0) as f32;
-        let offset = self
-            .attributes
-            .get("add_offset")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0) as f32;
+    /// CF `scale_factor` and `add_offset` in `f64` precision if either is non-identity.
+    pub fn scale_offset_f64(&self) -> Option<(f64, f64)> {
+        let scale = cf_scalar_f64(self.attributes.get("scale_factor")).unwrap_or(1.0);
+        let offset = cf_scalar_f64(self.attributes.get("add_offset")).unwrap_or(0.0);
         if scale != 1.0 || offset != 0.0 {
             Some((scale, offset))
         } else {
             None
         }
+    }
+
+    /// CF `scale_factor` and `add_offset` if either is non-identity.
+    pub fn scale_offset(&self) -> Option<(f32, f32)> {
+        let scale = cf_scalar_f64(self.attributes.get("scale_factor")).unwrap_or(1.0) as f32;
+        let offset = cf_scalar_f64(self.attributes.get("add_offset")).unwrap_or(0.0) as f32;
+        if scale != 1.0 || offset != 0.0 {
+            Some((scale, offset))
+        } else {
+            None
+        }
+    }
+}
+
+/// Extract a finite scalar `f64` from a CF attribute value (number or single-element numeric array).
+fn cf_scalar_f64(v: Option<&Value>) -> Option<f64> {
+    match v? {
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        Value::Array(arr) if arr.len() == 1 => arr[0].as_f64().filter(|x| x.is_finite()),
+        _ => None,
     }
 }
 
