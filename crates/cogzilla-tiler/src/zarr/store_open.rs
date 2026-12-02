@@ -413,6 +413,7 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
             parquet_revalidator: None,
             base_validator: validator.clone(),
             validator: validator.clone(),
+            #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
             geo_cache: Arc::new(ZarrGeoCache::default()),
             fetched_at: Timestamp::now(),
             last_used: AtomicU64::new(stamp),
@@ -574,6 +575,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     parquet_revalidator,
                     base_validator,
                     validator: validator.clone(),
+                    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
                     geo_cache: Arc::new(ZarrGeoCache::default()),
                     fetched_at: Timestamp::now(),
                     last_used: AtomicU64::new(stamp),
@@ -675,7 +677,13 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                         }
                         if entry.validator != validator {
                             entry.validator = validator.clone();
-                            entry.geo_cache = Arc::new(ZarrGeoCache::default());
+                            #[cfg_attr(
+                                target_arch = "wasm32",
+                                allow(clippy::arc_with_non_send_sync)
+                            )]
+                            {
+                                entry.geo_cache = Arc::new(ZarrGeoCache::default());
+                            }
                         }
                         entry.fetched_at = Timestamp::now();
                         caches.hierarchies.touch(entry);
@@ -767,6 +775,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     parquet_revalidator,
                     base_validator,
                     validator: validator.clone(),
+                    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
                     geo_cache: Arc::new(ZarrGeoCache::default()),
                     fetched_at: Timestamp::now(),
                     last_used: AtomicU64::new(stamp),

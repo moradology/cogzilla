@@ -79,6 +79,7 @@ fn eval_speckle_pixel(z: f64, s: f64, q: f64, n: u32, mu0: f64, alg: SpeckleAlgo
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn rect_stats(
     sat_sum: &[f64],
@@ -397,6 +398,7 @@ fn eval_refined_lee_pixel(z: f64, sx: usize, sy: usize, ctx: &RefinedLeeCtx<'_>)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn filter_sat_into<T: Copy>(
     padded: &[T],
     pad_w: usize,

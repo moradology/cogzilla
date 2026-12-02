@@ -618,8 +618,6 @@ pub async fn resolve_zarr_profile_target<'a, Z: ZarrStore>(
     threshold_explicit: Option<f64>,
     ds_m: Option<f64>,
 ) -> ResolvedProfileTarget<'a> {
-    let base_w = sel_var.meta.shape[sel_var.dims.x_axis].min(u32::MAX as u64) as u32;
-    let base_h = sel_var.meta.shape[sel_var.dims.y_axis].min(u32::MAX as u64) as u32;
     let mut out = ResolvedProfileTarget {
         store_prefix: sel_var.store_prefix.clone(),
         meta: sel_var.meta,
@@ -631,16 +629,15 @@ pub async fn resolve_zarr_profile_target<'a, Z: ZarrStore>(
 
     if let Some(d) = ds_m
         && d > 0.0
-        && let Some(lvl) = crate::profile::select_zarr_profile_level(
-            hierarchy,
-            explicit_group,
-            Some(&sel_var.name),
-            &sel_var.store_prefix,
-            &out.geo,
-            base_w,
-            base_h,
-            d,
-        )
+        && let Some(lvl) =
+            crate::profile::select_zarr_profile_level(&crate::profile::ZarrProfileLevelRequest {
+                hierarchy,
+                group_path: explicit_group,
+                variable: Some(&sel_var.name),
+                base_array_prefix: &sel_var.store_prefix,
+                base_geo: &out.geo,
+                ds_m: d,
+            })
         && let Ok(lvl_var) =
             select_variable(hierarchy, Some(&lvl.group_path), Some(&lvl.variable))
         && let Ok(lvl_group) = hierarchy.group(Some(&lvl.group_path))

@@ -67,6 +67,7 @@ struct NeonStatsAcc<'a> {
 use super::{prefix_sum_stride1_wasm, prefix_sum_stride3_wasm};
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 unsafe fn transpose_and_store_16_f32_wasm(
     bytes: [core::arch::wasm32::v128; 4], // [LSB (p3), byte 1 (p2), byte 2 (p1), MSB (p0)]

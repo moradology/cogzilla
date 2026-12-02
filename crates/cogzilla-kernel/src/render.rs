@@ -696,7 +696,6 @@ fn bilinear_row_flat_dispatch<const N: usize>(
                 out_row,
             );
         }
-        return;
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -754,6 +753,7 @@ fn bilinear_row_flat_dispatch<const N: usize>(
 
 /// WebAssembly `simd128` 4-wide bilinear row sampler for single-block `U16`/`U8` (`Separable1D + CleanFastPath`).
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn bilinear_row_typed_wasm<T: Copy, F: Fn(T) -> f32, const N: usize>(
     u_coords: &[f32; N],
@@ -834,6 +834,7 @@ unsafe fn bilinear_row_typed_wasm<T: Copy, F: Fn(T) -> f32, const N: usize>(
 
 /// ARM NEON 4-wide bilinear row sampler for single-block `U16`/`U8` (`Separable1D + CleanFastPath`).
 #[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn bilinear_row_typed_neon<T: Copy, F: Fn(T) -> f32, const N: usize>(
     u_coords: &[f32; N],
@@ -926,6 +927,7 @@ unsafe fn bilinear_row_typed_neon<T: Copy, F: Fn(T) -> f32, const N: usize>(
 /// x86_64 AVX2+FMA 8-wide bilinear row sampler for single-block `U16`/`U8` (`Separable1D + CleanFastPath`).
 // SAFETY: Caller checks AVX2+FMA and guarantees `row0_ptr`/`row1_ptr` have `>= max_x + 2` elements and `out_row.len() >= N`.
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn bilinear_row_typed_avx2<T: Copy, F: Fn(T) -> f32, const N: usize>(
     u_coords: &[f32; N],

@@ -1181,6 +1181,7 @@ pub(super) fn eval_hillshade_row_clean<const N: usize>(
 
 // SAFETY: Caller checks AVX2+FMA and guarantees 3x3 stencil rows (`r0`, `r1`, `r2`) have `>= N + 2` elements and `out_idx.len() >= N`.
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn eval_hillshade_row_clean_avx2<const N: usize>(
     r0: *const f32,
