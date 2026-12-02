@@ -147,7 +147,7 @@ deadpool-postgres = "0.14"
 tokio-postgres-rustls = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 image-webp = "0.2"
 wasm-bindgen = "=0.2.130"
