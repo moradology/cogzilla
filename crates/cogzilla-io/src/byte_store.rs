@@ -804,9 +804,20 @@ impl FetchByteStore {
             win.fetch_with_request(req)
         } else if let Some(worker) = global.dyn_ref::<web_sys::WorkerGlobalScope>() {
             worker.fetch_with_request(req)
+        } else if let Ok(fetch_fn) =
+            js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("fetch"))
+                .and_then(|v| v.dyn_into::<js_sys::Function>())
+        {
+            fetch_fn
+                .call1(&global, req.as_ref())
+                .map_err(|e| IoError::Transport(format!("globalThis.fetch() threw: {e:?}")))?
+                .dyn_into::<js_sys::Promise>()
+                .map_err(|_| {
+                    IoError::Transport("globalThis.fetch() did not return a Promise".to_string())
+                })?
         } else {
             return Err(IoError::Transport(
-                "neither Window nor WorkerGlobalScope available for fetch()".to_string(),
+                "neither Window, WorkerGlobalScope, nor globalThis.fetch available".to_string(),
             ));
         };
         let resp_val = JsFuture::from(promise)
