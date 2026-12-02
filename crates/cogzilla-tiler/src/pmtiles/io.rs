@@ -178,41 +178,65 @@ pub async fn open_pmtiles<S: CogBlockStore>(
             }));
         };
         match &source {
-            CogSource::LocalMmap { mmap } => {
+            CogSource::LocalFile { .. } => {
                 let local_path = cogzilla_io::resolve_local_or_reject_scheme(url)?;
                 let meta = std::fs::metadata(local_path).map_err(IoError::Fs)?;
-                let header = PmTilesHeader::parse(mmap).map_err(map_pmtiles_err)?;
+                let first = source
+                    .read_local_up_to(0, SPECULATIVE_OPEN_BYTES)?
+                    .unwrap_or_default();
+                let header = PmTilesHeader::parse(&first).map_err(map_pmtiles_err)?;
                 ensure_supported_archive_header(&header)?;
                 let root_end = header
                     .root_dir_offset
                     .checked_add(header.root_dir_bytes)
-                    .and_then(|e| usize::try_from(e).ok())
-                    .filter(|&e| e <= mmap.len())
+                    .filter(|&e| e <= meta.len())
                     .ok_or_else(|| {
                         TilerError::BadRequest(
                             "PMTiles root directory extends past end of local file".into(),
                         )
                     })?;
-                let root_dir = parse_directory(
-                    &mmap[header.root_dir_offset as usize..root_end],
-                    header.internal_compression,
-                )
-                .map_err(map_pmtiles_err)?;
+                let root_bytes = if root_end <= first.len() as u64 {
+                    first[header.root_dir_offset as usize..root_end as usize].to_vec()
+                } else {
+                    if header.root_dir_bytes > MAX_DECOMPRESSED_DIR_BYTES as u64 {
+                        return Err(TilerError::BadRequest(
+                            "PMTiles root directory exceeds maximum size limit".into(),
+                        ));
+                    }
+                    let root_len = u32::try_from(header.root_dir_bytes).map_err(|_| {
+                        TilerError::BadRequest(
+                            "PMTiles root directory exceeds maximum size limit".into(),
+                        )
+                    })?;
+                    source
+                        .read_local_exact(header.root_dir_offset, root_len)?
+                        .unwrap_or_default()
+                };
+                let root_dir = parse_directory(&root_bytes, header.internal_compression)
+                    .map_err(map_pmtiles_err)?;
                 let cell = tokio::sync::OnceCell::new();
                 if header.json_metadata_bytes == 0 {
                     let _ = cell.set(Arc::new(PmTilesMetadata::default()));
                 } else if let Some(meta_end) = header
                     .json_metadata_offset
                     .checked_add(header.json_metadata_bytes)
-                    .and_then(|e| usize::try_from(e).ok())
-                    .filter(|&e| e <= mmap.len())
+                    .filter(|&e| e <= meta.len())
                 {
-                    let md = PmTilesMetadata::from_compressed(
-                        &mmap[header.json_metadata_offset as usize..meta_end],
-                        header.internal_compression,
-                    )
-                    .map_err(map_pmtiles_err)?;
-                    let _ = cell.set(Arc::new(md));
+                    let md_bytes = if meta_end <= first.len() as u64 {
+                        Some(first[header.json_metadata_offset as usize..meta_end as usize].to_vec())
+                    } else if let Ok(md_len) = u32::try_from(header.json_metadata_bytes) {
+                        source.read_local_exact(header.json_metadata_offset, md_len)?
+                    } else {
+                        None
+                    };
+                    if let Some(md_bytes) = md_bytes {
+                        let md = PmTilesMetadata::from_compressed(
+                            &md_bytes,
+                            header.internal_compression,
+                        )
+                        .map_err(map_pmtiles_err)?;
+                        let _ = cell.set(Arc::new(md));
+                    }
                 }
                 let mtime_ns = meta
                     .modified()
@@ -306,7 +330,7 @@ pub async fn open_pmtiles<S: CogBlockStore>(
                     CogSource::RemoteS3 { .. } => "s3",
                     CogSource::RemoteGcs { .. } => "gcs",
                     CogSource::RemoteAzure { .. } => "azure",
-                    CogSource::LocalMmap { .. } => "local",
+                    CogSource::LocalFile { .. } => "local",
                 };
                 let validator = if rv.etag.is_some() || rv.last_modified.is_some() {
                     format!(

@@ -275,15 +275,26 @@ async fn handle_registered_tile(
     if z > 30 {
         return to_http_response(engine, Err(EngineError::BadRequest(format!("invalid zoom level z={z} (expected 0..=30)"))), if_none_match);
     }
+    let cogs: Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>> = match engine.get_scene_fresh(ds) {
+        Ok(Some(scene)) => scene,
+        Ok(None) => match engine.store.get_registered_fresh(ds) {
+            Ok(Some(cog)) => vec![cog],
+            Ok(None) => {
+                return to_http_response(engine, Err(EngineError::NotFound(ds.to_string())), if_none_match);
+            }
+            Err(e) => {
+                engine.sync_tile_cache_epoch();
+                return to_http_response(engine, Err(EngineError::Io(e)), if_none_match);
+            }
+        },
+        Err(e) => {
+            engine.sync_tile_cache_epoch();
+            return to_http_response(engine, Err(e), if_none_match);
+        }
+    };
+    engine.sync_tile_cache_epoch();
     let cache_key = format!("{path}?{raw_query}");
     let cached = engine.tile_cache.get_or_render_with_etag(cache_key, || async {
-        let cogs: Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>> = if let Some(scene) = engine.get_scene(ds) {
-            scene
-        } else if let Some(cog) = engine.store.get_registered(ds) {
-            vec![cog]
-        } else {
-            return Err(EngineError::NotFound(ds.to_string()));
-        };
         let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
         let st = widest_sample_type(&cogs);
         let mut pq_tile = pq.clone();

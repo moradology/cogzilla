@@ -21,7 +21,7 @@ A tile or analytics request flows through four tiers before reaching upstream cl
 4. **Tier 2 (`DiskBlockCache`):** On a Tier 1.5 miss (when `--disk-cache-mb > 0`), check the in-memory disk index (zero syscalls on a miss) and read+verify the CRC32-checked `*.cgz` file on the blocking pool. On checksum/read error, the file is deleted and treated as a miss (fail-open).
 5. **Origin Range GET (`CogStore`):** Fetch the compressed bytes from HTTP/S3/GCS/Azure (coalescing nearby blocks within `COGZILLA_RANGE_GAP_KB`, default `32 KiB`, and optionally across concurrent requests via `COGZILLA_RANGE_COALESCE_MS`). Bridged unrequested blocks are stashed into Tier 1.5; fetched blocks are decoded into Tier 1, stashed into Tier 1.5 if compressible (`>= 2×`), and asynchronously queued to Tier 2 (never blocking the response).
 
-Local COGs are memory-mapped (`mmap`) directly from the OS page cache, so they populate Tier 1 (decoded blocks) and skip Tier 1.5 and Tier 2.
+Local COGs are read via positioned `pread` (`seek_read` on Windows) directly through the OS page cache (safe against in-place truncation without `SIGBUS`), so they populate Tier 1 (decoded blocks) and skip Tier 1.5 and Tier 2.
 
 ## Complete inventory of process caches
 
@@ -42,7 +42,7 @@ Beyond the four COG block/tile tiers above, `cogzilla` maintains dedicated bound
 
 ## Freshness, ETags & HTTP `Cache-Control`
 
-- **Local files** (COGs, Zarr stores, STAC, GeoParquet) are checked via `stat(len, mtime[, inode])` on open; overwrites and appends take effect immediately, and deleted files return `404`.
+- **Local files** (COGs via both `?url=` and `--dataset` / `--scene`, plus Zarr stores, STAC, and GeoParquet) are checked via `stat(len, mtime[, inode])` on open; overwrites and appends take effect immediately, in-place truncations return an error cleanly instead of crashing (`pread` never raises `SIGBUS`), and deleted files return `404`. For tear-free updates under concurrent traffic, replace files via atomic rename (`mv`) rather than writing in place.
 - **Remote HTTP/S3/GCS/Azure sources** remain warm with zero upstream metadata requests for `COGZILLA_CACHE_TTL_SECS` (default `5 s`; `0` revalidates every request). Once expired, origins with `ETag`/`Last-Modified` are conditionally revalidated (`304 Not Modified` renews the TTL without re-reading), and validator-less origins expire. Remote COG range GETs also check validators (`If-Match`) and invalidate+retry once on mid-read version change so a tile never mixes two file versions.
 - **Response headers:** Raster responses emit strong validator-folded `ETag` headers, honor `If-None-Match` (`304 Not Modified`), and send `Cache-Control: public, max-age=<N>` from `COGZILLA_CACHE_CONTROL_MAX_AGE` (default `3600`; `0` emits `no-cache`), with an optional `/zarr/*`-specific override `COGZILLA_CACHE_CONTROL_MAX_AGE_ZARR`.
 
