@@ -21,7 +21,7 @@ use crate::http::responses::{attach_geo_headers, to_http_response};
 
 pub(super) use crate::api::wms::{
     WmsNativeCrs, WmsVersion, build_wms_capabilities, build_wms_service_exception,
-    negotiate_wms_version, parse_wms_format, validate_wms_layers,
+    negotiate_wms_version, parse_wms_format, validate_wms_layers, wms_layer_crs,
 };
 
 enum WmsOutcome {
@@ -152,15 +152,7 @@ async fn handle_cog_wms_inner(
                 full.width,
                 full.height,
             );
-            // The dataset's own CRS is listed only when GetMap accepts it and the dataset has
-            // an extent in it to state.
-            let (native_epsg, native_bounds) = cog_native_epsg_and_bounds(&cogs[0]);
-            let native = native_epsg.filter(|_| full.gcp_poly.is_none()).and_then(|epsg| {
-                let (model, _) = parse_coord_crs_with_epsg(&format!("EPSG:{epsg}")).ok()?;
-                let [x0, y0, x1, y1] = native_bounds;
-                let has_area = native_bounds.iter().all(|v| v.is_finite()) && x0 < x1 && y0 < y1;
-                has_area.then_some(WmsNativeCrs { epsg, bounds: native_bounds, latitude_first: model.is_geographic() })
-            });
+            let native = wms_native_crs(&cogs[0]);
             let xml = build_wms_capabilities(host, raw_query, bounds, native, version);
             // WMS 1.1.1 §6.5.3 gives its capabilities document a MIME type of its own, and §6.6
             // has the server return it. WMS 1.3.0 §7.2.3.1: the default is text/xml, FORMAT may
@@ -204,8 +196,11 @@ async fn handle_cog_wms_inner(
                 Ok(request) => request,
                 Err(fault) => return Ok(fault.report(wms_ver)),
             };
-            let GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent: wms_transparent, bgcolor } = request;
+            let GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent: wms_transparent, bgcolor, crs_name } = request;
             let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
+            if let Err(fault) = check_crs_is_offered(&crs_name, &cogs[0], wms_ver) {
+                return Ok(fault.report(wms_ver));
+            }
             let full = cogs[0].index.full_res();
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
             let st = widest_sample_type(&cogs);
@@ -365,6 +360,41 @@ fn lay_on_background(rgba: &mut [u8], colour: [u8; 3]) {
     }
 }
 
+/// The dataset's own CRS as the layer offers it: only when GetMap can render in it and the
+/// dataset has an extent in it to state.
+fn wms_native_crs(cog: &cogzilla_tiler::deps::io::OpenedCog) -> Option<WmsNativeCrs> {
+    let (native_epsg, native_bounds) = cog_native_epsg_and_bounds(cog);
+    native_epsg.filter(|_| cog.index.full_res().gcp_poly.is_none()).and_then(|epsg| {
+        let (model, _) = parse_coord_crs_with_epsg(&format!("EPSG:{epsg}")).ok()?;
+        let [x0, y0, x1, y1] = native_bounds;
+        let has_area = native_bounds.iter().all(|v| v.is_finite()) && x0 < x1 && y0 < y1;
+        has_area.then_some(WmsNativeCrs { epsg, bounds: native_bounds, latitude_first: model.is_geographic() })
+    })
+}
+
+/// "If a request contains a CRS not offered by a particular server, the server shall throw a
+/// service exception (code = "InvalidCRS")." (WMS 1.3.0 §7.3.3.5) WMS 1.1.1 §6.5.5: "If a
+/// request contains an SRS not offered by a particular server, the server shall throw a Service
+/// Exception (code = "InvalidSRS")." What the layer offers is what its capabilities list.
+fn check_crs_is_offered(
+    requested: &str,
+    cog: &cogzilla_tiler::deps::io::OpenedCog,
+    version: WmsVersion,
+) -> Result<(), WmsFault> {
+    let offered = wms_layer_crs(wms_native_crs(cog), version);
+    if offered.iter().any(|crs| crs.eq_ignore_ascii_case(requested.trim())) {
+        return Ok(());
+    }
+    let (name, code) = match version {
+        WmsVersion::V1_3_0 => ("CRS", "InvalidCRS"),
+        WmsVersion::V1_1_1 => ("SRS", "InvalidSRS"),
+    };
+    Err(WmsFault::coded(
+        code,
+        format!("the layer does not offer {name} '{}' (it offers {})", requested.trim(), offered.join(", ")),
+    ))
+}
+
 /// An error's text for a service exception, without the prefix its type prints for JSON bodies.
 fn fault_text(error: &impl std::fmt::Display) -> String {
     let text = error.to_string();
@@ -401,6 +431,8 @@ struct GetMapRequest {
     transparent: Option<bool>,
     /// The background of an opaque map.
     bgcolor: [u8; 3],
+    /// The reference system as the request names it.
+    crs_name: String,
 }
 
 /// Check a GetMap request against WMS 1.3.0 §7.3.3 / WMS 1.1.1 §7.2.3. An `Err` is a request
@@ -481,5 +513,5 @@ fn parse_getmap_request(p: &GetMapParams<'_>) -> Result<GetMapRequest, WmsFault>
             WmsFault::uncoded(format!("invalid WMS BGCOLOR '{raw}' (expected 0xRRGGBB)"))
         })?,
     };
-    Ok(GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent, bgcolor })
+    Ok(GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent, bgcolor, crs_name: crs_str.to_string() })
 }

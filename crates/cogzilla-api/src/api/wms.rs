@@ -72,6 +72,21 @@ pub struct WmsNativeCrs {
     pub latitude_first: bool,
 }
 
+/// The reference systems the layer offers in `version`, as `build_wms_capabilities` lists
+/// them in `<CRS>` (1.3.0) or `<SRS>` (1.1.1) and as `GetMap` accepts them: `CRS:84` (1.3.0
+/// only; WMS 1.1.1 has no such name), `EPSG:4326`, `EPSG:3857` and the dataset's own.
+pub fn wms_layer_crs(native: Option<WmsNativeCrs>, version: WmsVersion) -> Vec<String> {
+    let mut offered = Vec::with_capacity(4);
+    if version == WmsVersion::V1_3_0 {
+        offered.push("CRS:84".to_string());
+    }
+    offered.extend(["EPSG:4326".to_string(), "EPSG:3857".to_string()]);
+    if let Some(native) = native.filter(|c| c.epsg != 4326 && c.epsg != 3857) {
+        offered.push(format!("EPSG:{}", native.epsg));
+    }
+    offered
+}
+
 /// Build the OGC WMS `GetCapabilities` document for a COG dataset: `WMS_Capabilities` for
 /// 1.3.0, `WMT_MS_Capabilities` for 1.1.1. `bounds` is the WGS84 extent; `native` adds the
 /// dataset's own CRS with its bounding box (WMS 1.3.0 §7.2.4.6.8).
@@ -92,14 +107,18 @@ pub fn build_wms_capabilities(
     let [w, s, e, n] = bounds;
     let [mw, ms, me, mn] = cogzilla_tiler::deps::catalog::catalog::wgs84_bbox_to_3857(bounds);
     let native = native.filter(|c| c.epsg != 4326 && c.epsg != 3857);
+    let element = if version == WmsVersion::V1_1_1 { "SRS" } else { "CRS" };
+    let crs_lines: String = wms_layer_crs(native, version)
+        .iter()
+        .map(|crs| format!("      <{element}>{crs}</{element}>\n"))
+        .collect();
     if version == WmsVersion::V1_1_1 {
         // WMS 1.1.1 has no CRS:84, and every bounding box is east or longitude first (§6.5.5.1).
-        let (native_srs, native_bbox) = match native {
-            Some(WmsNativeCrs { epsg, bounds: [x0, y0, x1, y1], .. }) => (
-                format!("      <SRS>EPSG:{epsg}</SRS>\n"),
-                format!("      <BoundingBox SRS=\"EPSG:{epsg}\" minx=\"{x0}\" miny=\"{y0}\" maxx=\"{x1}\" maxy=\"{y1}\"/>\n"),
-            ),
-            None => (String::new(), String::new()),
+        let native_bbox = match native {
+            Some(WmsNativeCrs { epsg, bounds: [x0, y0, x1, y1], .. }) => {
+                format!("      <BoundingBox SRS=\"EPSG:{epsg}\" minx=\"{x0}\" miny=\"{y0}\" maxx=\"{x1}\" maxy=\"{y1}\"/>\n")
+            }
+            None => String::new(),
         };
         return format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -130,9 +149,7 @@ pub fn build_wms_capabilities(
     <Layer queryable="0">
       <Name>{WMS_COG_LAYER}</Name>
       <Title>Cloud Optimized GeoTIFF</Title>
-      <SRS>EPSG:4326</SRS>
-      <SRS>EPSG:3857</SRS>
-{native_srs}      <LatLonBoundingBox minx="{w}" miny="{s}" maxx="{e}" maxy="{n}"/>
+{crs_lines}      <LatLonBoundingBox minx="{w}" miny="{s}" maxx="{e}" maxy="{n}"/>
       <BoundingBox SRS="EPSG:4326" minx="{w}" miny="{s}" maxx="{e}" maxy="{n}"/>
       <BoundingBox SRS="EPSG:3857" minx="{mw}" miny="{ms}" maxx="{me}" maxy="{mn}"/>
 {native_bbox}    </Layer>
@@ -141,15 +158,12 @@ pub fn build_wms_capabilities(
         );
     }
     // WMS 1.3.0 §6.7.4: x is the first axis of the layer CRS and y the second.
-    let (extra_crs, native_bbox) = match native {
+    let native_bbox = match native {
         Some(WmsNativeCrs { epsg, bounds: [x0, y0, x1, y1], latitude_first }) => {
             let [minx, miny, maxx, maxy] = if latitude_first { [y0, x0, y1, x1] } else { [x0, y0, x1, y1] };
-            (
-                format!("      <CRS>EPSG:{epsg}</CRS>\n"),
-                format!("      <BoundingBox CRS=\"EPSG:{epsg}\" minx=\"{minx}\" miny=\"{miny}\" maxx=\"{maxx}\" maxy=\"{maxy}\"/>\n"),
-            )
+            format!("      <BoundingBox CRS=\"EPSG:{epsg}\" minx=\"{minx}\" miny=\"{miny}\" maxx=\"{maxx}\" maxy=\"{maxy}\"/>\n")
         }
-        None => (String::new(), String::new()),
+        None => String::new(),
     };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -182,10 +196,7 @@ pub fn build_wms_capabilities(
     <Layer queryable="0">
       <Name>{WMS_COG_LAYER}</Name>
       <Title>Cloud Optimized GeoTIFF</Title>
-      <CRS>CRS:84</CRS>
-      <CRS>EPSG:4326</CRS>
-      <CRS>EPSG:3857</CRS>
-{extra_crs}      <EX_GeographicBoundingBox>
+{crs_lines}      <EX_GeographicBoundingBox>
         <westBoundLongitude>{w}</westBoundLongitude>
         <eastBoundLongitude>{e}</eastBoundLongitude>
         <southBoundLatitude>{s}</southBoundLatitude>

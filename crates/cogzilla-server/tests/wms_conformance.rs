@@ -649,3 +649,60 @@ async fn a_bbox_outside_the_layer_is_a_blank_map() {
         assert!(pixels.chunks_exact(4 * samples).all(|p| f32::from_le_bytes(p[..4].try_into().unwrap()).is_nan()), "{version}");
     }
 }
+
+// WMS 1.3.0 §7.3.3.5: "The value of the CRS parameter in a request to a particular server shall
+// be one of the values defined in that server's service metadata in a <CRS> element defined or
+// inherited by the requested layer. ... A WMS server is not required to support all possible
+// CRSs, but it shall advertise in its service metadata those CRSs which it does offer and shall
+// accept requests for all advertised CRSs. If a request contains a CRS not offered by a
+// particular server, the server shall throw a service exception (code = \"InvalidCRS\")."
+// WMS 1.1.1 §7.2.3.5:
+// "The value of the SRS parameter shall be one of the values defined in the character data
+// section of an <SRS> element defined or inherited by the requested layer"; Annex A.3 gives
+// InvalidSRS: "Request contains an SRS not offered by the server for one or more of the Layers
+// in the request."
+#[tokio::test]
+async fn getmap_serves_the_listed_reference_systems_and_no_other() {
+    let (_temp, url) = fixture();
+    let engine = test_engine();
+    for (version, element, parameter, code, listed) in [
+        ("1.3.0", "CRS", "CRS", "InvalidCRS", &["CRS:84", "EPSG:4326", "EPSG:3857", "EPSG:32610"][..]),
+        ("1.1.1", "SRS", "SRS", "InvalidSRS", &["EPSG:4326", "EPSG:3857", "EPSG:32610"][..]),
+    ] {
+        let document = text(&wms(&engine, &url, &format!("SERVICE=WMS&REQUEST=GetCapabilities&VERSION={version}")).await);
+        let offered: Vec<&str> = document
+            .split(&format!("<{element}>"))
+            .skip(1)
+            .map(|rest| rest.split(&format!("</{element}>")).next().unwrap())
+            .collect();
+        assert_eq!(offered, listed, "{version}");
+        let map = |crs: &str, bbox: &str| {
+            let query = format!(
+                "REQUEST=GetMap&VERSION={version}&LAYERS=cog&STYLES=&{parameter}={crs}&BBOX={bbox}&WIDTH=64&HEIGHT=64&FORMAT=image/png"
+            );
+            let (engine, url) = (Arc::clone(&engine), url.clone());
+            async move { wms(&engine, &url, &query).await }
+        };
+        // Each listed one is served over the bounding box the document gives for it.
+        for crs in &offered {
+            let tag = document.split(&format!("<BoundingBox {element}=\"{crs}\"")).nth(1).expect("a BoundingBox");
+            let tag = format!("<BoundingBox{}>", &tag[..tag.find('>').unwrap()]);
+            let side = |name: &str| attribute(&tag, "BoundingBox", name).unwrap();
+            let bbox = format!("{},{},{},{}", side("minx"), side("miny"), side("maxx"), side("maxy"));
+            let response = map(crs, &bbox).await;
+            assert!(is_png(&response), "{version} {crs} {bbox}: {}", text(&response));
+            let (_, _, rgba) = decode_png_rgba(&response.body);
+            let data = rgba.chunks_exact(4).filter(|p| p[..3] != [255, 255, 255]).count();
+            assert!(data > 64 * 64 / 2, "{version} {crs}: {data} pixels of data");
+        }
+        // Any other is refused, whether or not the server could have drawn it.
+        let mut others = vec!["EPSG:32611", "EPSG:4258", "EPSG:3395", "EPSG:900913", "EPSG:2154", "urn:ogc:def:crs:EPSG::4326", "OGC:CRS84"];
+        if version == "1.1.1" {
+            others.push("CRS:84");
+        }
+        for crs in others {
+            let message = assert_exception(&map(crs, LON_LAT).await, version, Some(code));
+            assert!(message.contains(crs), "{version} {crs}: {message}");
+        }
+    }
+}
