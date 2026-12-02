@@ -12,8 +12,11 @@
 //!   (`Retry-After: 1`) instead of queueing into multi-second latency collapse or Tokio worker
 //!   starvation.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use cogzilla_tiler::deps::io::UpstreamWaitTracker;
 
 /// Snapshot of AIMD limiter telemetry (exported via `/metrics`).
 #[derive(Debug, Clone, Copy)]
@@ -43,11 +46,13 @@ pub struct AimdLimiter {
 }
 
 /// RAII permit acquired from [`AimdLimiter::try_acquire`]. Releases the in-flight slot and
-/// updates the AIMD window on drop using the observed request RTT.
+/// updates the AIMD window on drop using the observed local processing latency (wall-clock RTT
+/// minus upstream origin I/O wait time, #1212).
 #[derive(Debug)]
 pub struct AimdPermit<'a> {
     limiter: &'a AimdLimiter,
     started: Instant,
+    upstream_wait: Option<Arc<UpstreamWaitTracker>>,
     record_rtt: bool,
     released: bool,
 }
@@ -56,6 +61,7 @@ pub struct AimdPermit<'a> {
 pub(crate) struct OwnedAimdPermit {
     engine: std::sync::Arc<crate::engine::TileEngine>,
     started: Instant,
+    upstream_wait: Option<Arc<UpstreamWaitTracker>>,
     record_rtt: bool,
 }
 
@@ -68,11 +74,23 @@ impl OwnedAimdPermit {
 impl Drop for OwnedAimdPermit {
     fn drop(&mut self) {
         let rtt = self.started.elapsed();
-        self.engine.aimd.release(rtt, self.record_rtt);
+        let wait = self
+            .upstream_wait
+            .as_ref()
+            .map_or(Duration::ZERO, |t| t.elapsed());
+        self.engine
+            .aimd
+            .release(rtt.saturating_sub(wait), self.record_rtt);
     }
 }
 
 impl<'a> AimdPermit<'a> {
+    /// Attach a per-request [`UpstreamWaitTracker`] so upstream origin latency is excluded
+    /// from local server saturation feedback (#1212).
+    pub fn attach_upstream_wait(&mut self, tracker: Arc<UpstreamWaitTracker>) {
+        self.upstream_wait = Some(tracker);
+    }
+
     /// Skip RTT-based AIMD feedback on drop (e.g. for `/healthz`, `/metrics`, or `4xx` bad
     /// requests whose sub-millisecond RTT does not reflect rendering capacity).
     pub fn ignore_rtt(&mut self) {
@@ -84,6 +102,7 @@ impl<'a> AimdPermit<'a> {
         OwnedAimdPermit {
             engine,
             started: self.started,
+            upstream_wait: self.upstream_wait.take(),
             record_rtt: self.record_rtt,
         }
     }
@@ -93,7 +112,12 @@ impl Drop for AimdPermit<'_> {
     fn drop(&mut self) {
         if !self.released {
             let rtt = self.started.elapsed();
-            self.limiter.release(rtt, self.record_rtt);
+            let wait = self
+                .upstream_wait
+                .as_ref()
+                .map_or(Duration::ZERO, |t| t.elapsed());
+            self.limiter
+                .release(rtt.saturating_sub(wait), self.record_rtt);
         }
     }
 }
@@ -161,10 +185,12 @@ impl AimdLimiter {
             return Some(AimdPermit {
                 limiter: self,
                 started: Instant::now(),
+                upstream_wait: None,
                 record_rtt: false,
                 released: false,
             });
         }
+        self.recover_if_idle();
         let cur = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
         if cur > self.limit.load(Ordering::Relaxed) {
             self.in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -175,6 +201,7 @@ impl AimdLimiter {
         Some(AimdPermit {
             limiter: self,
             started: Instant::now(),
+            upstream_wait: None,
             record_rtt: true,
             released: false,
         })
@@ -275,11 +302,49 @@ impl AimdLimiter {
         }
     }
 
+    /// Recover `limit` back toward `initial_limit` over idle time when no requests are in flight
+    /// (#1212). Single relaxed load on the hot path when `limit >= initial_limit`.
+    fn recover_if_idle(&self) {
+        if !self.enabled {
+            return;
+        }
+        let lim = self.limit.load(Ordering::Relaxed);
+        if lim >= self.initial_limit || self.in_flight.load(Ordering::Acquire) > 0 {
+            return;
+        }
+        let now_ms = self.epoch.elapsed().as_millis() as i64;
+        let last_dec = self.last_dec_ms.load(Ordering::Relaxed);
+        let prev_inc = self.last_inc_ms.load(Ordering::Relaxed);
+        let quiet_since = last_dec.max(prev_inc).max(0);
+        let idle_ms = now_ms - quiet_since;
+        if idle_ms < 250 {
+            return;
+        }
+        let steps = (idle_ms / 250) as usize;
+        let delta = steps.saturating_mul(2);
+        if delta > 0
+            && self
+                .last_inc_ms
+                .compare_exchange(prev_inc, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.cas_update_limit(|cur| {
+                if cur >= self.initial_limit {
+                    return None;
+                }
+                let next = cur.saturating_add(delta).min(self.initial_limit);
+                (next != cur).then_some(next)
+            });
+        }
+    }
+
     pub fn current_limit(&self) -> usize {
+        self.recover_if_idle();
         self.limit.load(Ordering::Relaxed)
     }
 
     pub fn snapshot(&self) -> AimdSnapshot {
+        self.recover_if_idle();
         AimdSnapshot {
             enabled: self.enabled,
             in_flight: self.in_flight.load(Ordering::Relaxed),
@@ -449,5 +514,63 @@ mod tests {
         let final_lim = lim.current_limit();
         assert!((8..=256).contains(&final_lim));
         assert_eq!(lim.snapshot().in_flight, 0);
+    }
+
+    #[test]
+    fn aimd_excludes_upstream_wait_from_overload_detection_1212() {
+        let lim = AimdLimiter::new(true, 16, 4, 64, 40);
+        let mut p1 = lim.try_acquire().unwrap();
+        let mut p2 = lim.try_acquire().unwrap();
+        let t1 = Arc::new(UpstreamWaitTracker::new());
+        let t2 = Arc::new(UpstreamWaitTracker::new());
+        p1.attach_upstream_wait(Arc::clone(&t1));
+        p2.attach_upstream_wait(Arc::clone(&t2));
+        let _g1 = t1.enter();
+        let _g2 = t2.enter();
+        std::thread::sleep(Duration::from_millis(80));
+        drop((_g1, _g2));
+        drop((p1, p2));
+        assert_eq!(
+            lim.current_limit(),
+            16,
+            "upstream I/O waits exceeding target_ms must not shrink AIMD limit"
+        );
+    }
+
+    #[test]
+    fn aimd_still_decreases_when_local_work_exceeds_target_with_upstream_wait_1212() {
+        let lim = AimdLimiter::new(true, 16, 4, 64, 40);
+        let mut p1 = lim.try_acquire().unwrap();
+        let mut p2 = lim.try_acquire().unwrap();
+        let t1 = Arc::new(UpstreamWaitTracker::new());
+        let t2 = Arc::new(UpstreamWaitTracker::new());
+        p1.attach_upstream_wait(Arc::clone(&t1));
+        p2.attach_upstream_wait(Arc::clone(&t2));
+        // 30ms upstream wait + 65ms local work => local_rtt ~65ms > 40ms target.
+        let g1 = t1.enter();
+        let g2 = t2.enter();
+        std::thread::sleep(Duration::from_millis(30));
+        drop((g1, g2));
+        std::thread::sleep(Duration::from_millis(65));
+        drop((p1, p2));
+        assert!(
+            lim.current_limit() < 16,
+            "local processing time exceeding target_ms must still shrink AIMD limit"
+        );
+    }
+
+    #[test]
+    fn aimd_recovers_toward_initial_limit_over_idle_time_1212() {
+        let lim = AimdLimiter::new(true, 16, 4, 64, 50);
+        lim.record_overload();
+        let lowered = lim.current_limit();
+        assert!(lowered < 16, "expected decrease below 16, got {lowered}");
+        // Wait idle (zero in-flight requests) for 600ms => >= 2 idle recovery steps (+4).
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(
+            lim.current_limit(),
+            16,
+            "AIMD limit must recover back to initial_limit over idle time"
+        );
     }
 }

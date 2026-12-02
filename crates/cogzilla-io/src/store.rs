@@ -2662,6 +2662,9 @@ impl CogStore {
                         continue;
                     }
                 }
+                let _upstream_wait = crate::allowlist::is_remote_uri(uri)
+                    .then(crate::upstream_wait::enter_upstream_wait)
+                    .flatten();
                 fut.await;
                 if let Some(outcome) = flight.take_outcome() {
                     return outcome.map_err(IoError::Shared);
@@ -3077,7 +3080,8 @@ impl CogStore {
         }
 
         if !waiters.is_empty() {
-            self.resolve_block_waiters::<APPLY_MASK>(cog, ifd_idx, waiters, &mut results)
+            let is_remote = self.resolve_cog_source(cog).is_ok_and(|s| !s.is_local());
+            self.resolve_block_waiters::<APPLY_MASK>(cog, ifd_idx, is_remote, waiters, &mut results)
                 .await?;
         }
 
@@ -4215,6 +4219,7 @@ impl CogStore {
         &self,
         cog: &OpenedCog,
         ifd_idx: usize,
+        is_remote: bool,
         waiters: Vec<BlockWaiter>,
         results: &mut [Option<Arc<DecodedTile>>],
     ) -> Result<(), IoError> {
@@ -4257,6 +4262,9 @@ impl CogStore {
                             if !Arc::ptr_eq(&flight, &live_flight) {
                                 Some(live_flight)
                             } else {
+                                let _upstream_wait = is_remote
+                                    .then(crate::upstream_wait::enter_upstream_wait)
+                                    .flatten();
                                 fut.await;
                                 None
                             }
@@ -4821,6 +4829,7 @@ impl CogStore {
         }
         let http_uri = uri.strip_prefix("/vsicurl/").unwrap_or(uri);
         if http_uri.starts_with("http://") || http_uri.starts_with("https://") {
+            let _upstream_wait = crate::upstream_wait::enter_upstream_wait();
             let resp = self.client.head(http_uri).send().await.ok()?;
             if !resp.status().is_success() {
                 return None;

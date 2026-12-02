@@ -205,6 +205,7 @@ pub(crate) async fn execute_get_with_retry<F>(
 where
     F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
 {
+    let _upstream_wait = crate::upstream_wait::enter_upstream_wait();
     let eff_cap = spec.max_bytes.or_else(|| {
         spec.range
             .map(|(s, e)| e.saturating_sub(s).min(64 * 1024 * 1024) as usize)

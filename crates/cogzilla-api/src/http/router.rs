@@ -239,7 +239,20 @@ where
         let hdrs = req.headers();
         std::array::from_fn::<Option<HeaderValue>, 6, _>(|i| hdrs.get(&RETRY_HEADER_NAMES[i]).cloned())
     });
-    let mut resp = Box::pin(handle_request_inner(engine.clone(), req, is_head)).await?;
+    let upstream_wait = aimd_permit.as_mut().map(|permit| {
+        let tracker = Arc::new(cogzilla_tiler::deps::io::UpstreamWaitTracker::new());
+        permit.attach_upstream_wait(Arc::clone(&tracker));
+        tracker
+    });
+    let mut resp = if let Some(ref tracker) = upstream_wait {
+        cogzilla_tiler::deps::io::scope_upstream_wait(
+            Arc::clone(tracker),
+            Box::pin(handle_request_inner(engine.clone(), req, is_head)),
+        )
+        .await?
+    } else {
+        Box::pin(handle_request_inner(engine.clone(), req, is_head)).await?
+    };
     if resp.headers_mut().remove("x-cogzilla-retry").is_some()
         && let Some(saved_headers) = retry_headers
     {
@@ -252,7 +265,15 @@ where
                 retry_req.headers_mut().insert(name, v);
             }
         }
-        resp = Box::pin(handle_request_inner(engine.clone(), retry_req, is_head)).await?;
+        resp = if let Some(ref tracker) = upstream_wait {
+            cogzilla_tiler::deps::io::scope_upstream_wait(
+                Arc::clone(tracker),
+                Box::pin(handle_request_inner(engine.clone(), retry_req, is_head)),
+            )
+            .await?
+        } else {
+            Box::pin(handle_request_inner(engine.clone(), retry_req, is_head)).await?
+        };
         resp.headers_mut().remove("x-cogzilla-retry");
     }
     if let Some(permit) = aimd_permit.as_mut()

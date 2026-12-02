@@ -199,6 +199,7 @@ impl RemoteRangeCoalescer {
         }
 
         let mut out = Vec::with_capacity(receivers.len());
+        let _upstream_wait = crate::upstream_wait::enter_upstream_wait();
         for rx in receivers {
             match rx.await {
                 Ok(res) => out.push(res),
