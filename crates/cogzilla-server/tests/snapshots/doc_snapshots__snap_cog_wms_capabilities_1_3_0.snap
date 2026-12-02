@@ -40,6 +40,14 @@ expression: "xml_document(&temp,\n&format!(\"/cog/wms?SERVICE=WMS&VERSION=1.3.0&
       <CRS>EPSG:4326</CRS>
       <CRS>EPSG:3857</CRS>
       <CRS>EPSG:32610</CRS>
+      <CRS>EPSG:3978</CRS>
+      <CRS>EPSG:3035</CRS>
+      <CRS>EPSG:5482</CRS>
+      <CRS>EPSG:2193</CRS>
+      <CRS>EPSG:5042</CRS>
+      <CRS>EPSG:5041</CRS>
+      <CRS>EPSG:32631</CRS>
+      <CRS>EPSG:3395</CRS>
       <EX_GeographicBoundingBox>
         <westBoundLongitude>-123</westBoundLongitude>
         <eastBoundLongitude>-122.2997482</eastBoundLongitude>

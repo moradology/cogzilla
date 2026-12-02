@@ -37,6 +37,14 @@ expression: "xml_document(&temp,\n&format!(\"/cog/wms?SERVICE=WMS&VERSION=1.1.1&
       <SRS>EPSG:4326</SRS>
       <SRS>EPSG:3857</SRS>
       <SRS>EPSG:32610</SRS>
+      <SRS>EPSG:3978</SRS>
+      <SRS>EPSG:3035</SRS>
+      <SRS>EPSG:5482</SRS>
+      <SRS>EPSG:2193</SRS>
+      <SRS>EPSG:5042</SRS>
+      <SRS>EPSG:5041</SRS>
+      <SRS>EPSG:32631</SRS>
+      <SRS>EPSG:3395</SRS>
       <LatLonBoundingBox minx="-123" miny="37.49487858" maxx="-122.2997482" maxy="38.05069716"/>
       <BoundingBox SRS="EPSG:4326" minx="-123" miny="37.49487858" maxx="-122.2997482" maxy="38.05069716"/>
       <BoundingBox SRS="EPSG:3857" minx="-13692297.37" miny="4508312.805" maxx="-13614345.7" maxy="4586590.099"/>

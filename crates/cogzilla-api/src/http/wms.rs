@@ -25,7 +25,7 @@ use crate::http::responses::{attach_geo_headers, to_http_response};
 pub(super) use crate::api::wms::{
     WmsNativeCrs, WmsVersion, build_wms_capabilities, build_wms_service_exception,
     WMS_COG_LAYER, WMS_INFO_FORMATS, negotiate_wms_version, parse_wms_format, validate_wms_layers,
-    wms_layer_crs,
+    wms_layer_crs, wms_projected_crs_is_northing_first,
 };
 
 enum WmsOutcome {
@@ -428,7 +428,7 @@ fn wms_native_crs(cog: &cogzilla_tiler::deps::io::OpenedCog) -> Option<WmsNative
         let (model, _) = parse_coord_crs_with_epsg(&format!("EPSG:{epsg}")).ok()?;
         let [x0, y0, x1, y1] = native_bounds;
         let has_area = native_bounds.iter().all(|v| v.is_finite()) && x0 < x1 && y0 < y1;
-        has_area.then_some(WmsNativeCrs { epsg, bounds: native_bounds, latitude_first: model.is_geographic() })
+        has_area.then_some(WmsNativeCrs { epsg, bounds: native_bounds, latitude_first: model.is_geographic() || wms_projected_crs_is_northing_first(epsg) })
     })
 }
 
@@ -616,7 +616,8 @@ fn parse_getmap_request(p: &GetMapParams<'_>) -> Result<GetMapRequest, WmsFault>
         )));
     }
     // OGC WMS 1.3.0 specifies (lat, lon) axis order for geographic EPSG CRSes (unlike CRS:84 and WMS 1.1.1).
-    if p.is_wms_130 && dst_crs.is_geographic() && !is_crs84 {
+    // The same holds for a projected CRS whose first axis is northing (§6.7.4).
+    if p.is_wms_130 && ((dst_crs.is_geographic() && !is_crs84) || wms_projected_crs_is_northing_first(dst_epsg)) {
         bbox = [bbox[1], bbox[0], bbox[3], bbox[2]];
     }
     let bbox = resolve_input_bbox(bbox, Some(&dst_crs)).map_err(|e| WmsFault::uncoded(fault_text(&e)))?;

@@ -658,21 +658,45 @@ async fn a_bbox_outside_the_layer_is_a_blank_map() {
 // section of an <SRS> element defined or inherited by the requested layer"; Annex A.3 gives
 // InvalidSRS: "Request contains an SRS not offered by the server for one or more of the Layers
 // in the request."
+// The list is curated: CRS:84 (1.3.0), EPSG:4326, EPSG:3857, the dataset's own and the reference
+// system of every TileMatrixSet the server ships, each once and named EPSG:<code>. §7.2.4.6.8:
+// "a Layer may support CRSs for which it does not provide a BoundingBox", so the bounding
+// boxes stay those of CRS:84, EPSG:4326, EPSG:3857 and the dataset's own. §6.7.4: "The order
+// in which ordinates in each pair are listed shall be as defined by the Layer CRS; x
+// corresponds to the first axis in the Layer CRS and y to the second." §7.3.3.6: "If the
+// Bounding Box values are not defined for the given CRS ... the server should return empty
+// content for areas outside the valid range of the CRS."
 #[tokio::test]
 async fn getmap_serves_the_listed_reference_systems_and_no_other() {
     let (_temp, url) = fixture();
     let engine = test_engine();
-    for (version, element, parameter, code, listed) in [
-        ("1.3.0", "CRS", "CRS", "InvalidCRS", &["CRS:84", "EPSG:4326", "EPSG:3857", "EPSG:32610"][..]),
-        ("1.1.1", "SRS", "SRS", "InvalidSRS", &["EPSG:4326", "EPSG:3857", "EPSG:32610"][..]),
-    ] {
+    // The TileMatrixSet reference systems, in the order of the registry, without the two the
+    // list already has; EPSG:32610 is the fixture's own.
+    const CURATED: [&str; 11] = [
+        "EPSG:4326", "EPSG:3857", "EPSG:32610", "EPSG:3978", "EPSG:3035", "EPSG:5482", "EPSG:2193", "EPSG:5042",
+        "EPSG:5041", "EPSG:32631", "EPSG:3395",
+    ];
+    // The ones whose first axis is northing (or latitude): WMS 1.3.0 reads their BBOX that way.
+    const NORTHING_FIRST: [&str; 4] = ["EPSG:4326", "EPSG:3035", "EPSG:5482", "EPSG:2193"];
+    // The fixture lies outside the range of UTM zone 31: `/cog/bounds` cannot state its extent
+    // there, and a map there is blank.
+    const LAYER_OUTSIDE: [&str; 1] = ["EPSG:32631"];
+    for (version, element, parameter, code) in [("1.3.0", "CRS", "CRS", "InvalidCRS"), ("1.1.1", "SRS", "SRS", "InvalidSRS")] {
         let document = text(&wms(&engine, &url, &format!("SERVICE=WMS&REQUEST=GetCapabilities&VERSION={version}")).await);
         let offered: Vec<&str> = document
             .split(&format!("<{element}>"))
             .skip(1)
             .map(|rest| rest.split(&format!("</{element}>")).next().unwrap())
             .collect();
+        let mut listed: Vec<&str> = if version == "1.3.0" { vec!["CRS:84"] } else { Vec::new() };
+        listed.extend(CURATED);
         assert_eq!(offered, listed, "{version}");
+        let boxed: Vec<&str> = document
+            .split(&format!("<BoundingBox {element}=\""))
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap())
+            .collect();
+        assert_eq!(boxed, listed[..listed.len() - 8], "{version}: one bounding box each for the first four");
         let map = |crs: &str, bbox: &str| {
             let query = format!(
                 "REQUEST=GetMap&VERSION={version}&LAYERS=cog&STYLES=&{parameter}={crs}&BBOX={bbox}&WIDTH=64&HEIGHT=64&FORMAT=image/png"
@@ -680,20 +704,60 @@ async fn getmap_serves_the_listed_reference_systems_and_no_other() {
             let (engine, url) = (Arc::clone(&engine), url.clone());
             async move { wms(&engine, &url, &query).await }
         };
-        // Each listed one is served over the bounding box the document gives for it.
+        let data_pixels = |response: &TestResp| {
+            let (width, height, rgba) = decode_png_rgba(&response.body);
+            assert_eq!((width, height), (64, 64));
+            rgba.chunks_exact(4).filter(|p| p[..3] != [255, 255, 255]).count()
+        };
         for crs in &offered {
-            let tag = document.split(&format!("<BoundingBox {element}=\"{crs}\"")).nth(1).expect("a BoundingBox");
-            let tag = format!("<BoundingBox{}>", &tag[..tag.find('>').unwrap()]);
-            let side = |name: &str| attribute(&tag, "BoundingBox", name).unwrap();
-            let bbox = format!("{},{},{},{}", side("minx"), side("miny"), side("maxx"), side("maxy"));
+            // Where the document gives a bounding box, the map over it is full of data.
+            if let Some(tag) = document.split(&format!("<BoundingBox {element}=\"{crs}\"")).nth(1) {
+                let tag = format!("<BoundingBox{}>", &tag[..tag.find('>').unwrap()]);
+                let side = |name: &str| attribute(&tag, "BoundingBox", name).unwrap();
+                let bbox = format!("{},{},{},{}", side("minx"), side("miny"), side("maxx"), side("maxy"));
+                let response = map(crs, &bbox).await;
+                assert!(is_png(&response), "{version} {crs} {bbox}: {}", text(&response));
+                assert!(data_pixels(&response) > 64 * 64 / 2, "{version} {crs}: over its BoundingBox");
+            }
+            // Every listed one is served over the extent `/cog/bounds` states in it (east
+            // first), in the axis order of the version. The extent of a rotated footprint is
+            // partly empty, so a third of the map is asked to hold data.
+            let name = if *crs == "CRS:84" { "EPSG:4326" } else { crs };
+            let bounds = get(&engine, &format!("/cog/bounds?url={url}&crs={name}")).await;
+            if LAYER_OUTSIDE.contains(crs) {
+                assert_eq!(bounds.status, StatusCode::BAD_REQUEST, "{crs}: {}", text(&bounds));
+                let response = map(crs, "300000,5000000,400000,5100000").await;
+                assert!(is_png(&response), "{version} {crs}: {}", text(&response));
+                assert_eq!(data_pixels(&response), 0, "{version} {crs}: a blank map");
+                continue;
+            }
+            assert_eq!(bounds.status, StatusCode::OK, "{crs}: {}", text(&bounds));
+            let b: Vec<f64> = bounds.json()["bounds"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            let northing_first = version == "1.3.0" && NORTHING_FIRST.contains(crs);
+            let bbox = if northing_first {
+                format!("{},{},{},{}", b[1], b[0], b[3], b[2])
+            } else {
+                format!("{},{},{},{}", b[0], b[1], b[2], b[3])
+            };
             let response = map(crs, &bbox).await;
             assert!(is_png(&response), "{version} {crs} {bbox}: {}", text(&response));
-            let (_, _, rgba) = decode_png_rgba(&response.body);
-            let data = rgba.chunks_exact(4).filter(|p| p[..3] != [255, 255, 255]).count();
-            assert!(data > 64 * 64 / 2, "{version} {crs}: {data} pixels of data");
+            let data = data_pixels(&response);
+            assert!(data > 64 * 64 / 3, "{version} {crs} {bbox}: {data} pixels of data");
+            // The other axis order names another place: nothing of the layer is there.
+            if NORTHING_FIRST.contains(crs) && *crs != "EPSG:4326" {
+                let other = if northing_first {
+                    format!("{},{},{},{}", b[0], b[1], b[2], b[3])
+                } else {
+                    format!("{},{},{},{}", b[1], b[0], b[3], b[2])
+                };
+                let response = map(crs, &other).await;
+                assert!(is_png(&response), "{version} {crs} {other}: {}", text(&response));
+                assert_eq!(data_pixels(&response), 0, "{version} {crs} {other}");
+            }
         }
-        // Any other is refused, whether or not the server could have drawn it.
-        let mut others = vec!["EPSG:32611", "EPSG:4258", "EPSG:3395", "EPSG:900913", "EPSG:2154", "urn:ogc:def:crs:EPSG::4326", "OGC:CRS84"];
+        // Any other is refused, whether or not the server could have drawn it: another UTM
+        // zone, a national grid, another spelling of a listed one.
+        let mut others = vec!["EPSG:32611", "EPSG:32632", "EPSG:4258", "EPSG:900913", "EPSG:2154", "urn:ogc:def:crs:EPSG::4326", "OGC:CRS84"];
         if version == "1.1.1" {
             others.push("CRS:84");
         }
