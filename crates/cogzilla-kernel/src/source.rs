@@ -1332,20 +1332,25 @@ pub fn copy_band_data_rect_to_f32(
             }
         }
         BandData::F64(sdata) => {
+            let nd_ovr_f64 = nd_ovr.map(f64::from);
             for dy in 0..copy_h {
                 let s0 = (ly0 + dy) * src_stride + lx0;
                 let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
                 let srow = &sdata[s0..s0 + copy_w];
                 let drow = &mut dst[d0..d0 + copy_w];
                 for (d, &v64) in drow.iter_mut().zip(srow) {
-                    let v = v64 as f32;
-                    if reject_non_finite && !v.is_finite() {
+                    if reject_non_finite && !v64.is_finite() {
                         *d = f32::NAN;
                         continue;
                     }
-                    if let Some(nd) = nd_ovr
-                        && v == nd
+                    if let Some(nd) = nd_ovr_f64
+                        && v64 == nd
                     {
+                        *d = f32::NAN;
+                        continue;
+                    }
+                    let v = v64 as f32;
+                    if reject_non_finite && !v.is_finite() {
                         *d = f32::NAN;
                         continue;
                     }
@@ -1490,6 +1495,241 @@ pub fn copy_band_data_rect_to_f32(
                         && v == nd
                     {
                         *d = f32::NAN;
+                        continue;
+                    }
+                    *d = match scale_offset {
+                        Some((sc, off)) if !v.is_nan() => v * sc + off,
+                        _ => v,
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// Copy a rectangle `[lx0..lx0+copy_w) x [ly0..ly0+copy_h)` from a decoded `BandData` tile into
+/// an `f64` destination buffer at `(dst_x0, dst_y0)` with row stride `dst_stride`, preserving
+/// full `f64` precision for wide sample types (`uint32`/`int32`/`uint64`/`int64`/`float64`) and
+/// comparing `nodata_override` at `f64` source precision.
+///
+/// When `reject_non_finite` is `true`, `±Inf` values are masked to `f64::NAN` (used by zonal
+/// statistics); otherwise `F64` tiles without overrides copy via fast `copy_from_slice`.
+#[allow(clippy::too_many_arguments)]
+pub fn copy_band_data_rect_to_f64(
+    data: &cogzilla_codec::BandData,
+    src_stride: usize,
+    lx0: usize,
+    ly0: usize,
+    copy_w: usize,
+    copy_h: usize,
+    dst: &mut [f64],
+    dst_stride: usize,
+    dst_x0: usize,
+    dst_y0: usize,
+    nodata_override: Option<f64>,
+    scale_offset: Option<(f64, f64)>,
+    reject_non_finite: bool,
+) {
+    use cogzilla_codec::BandData;
+
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
+
+    let Some(src_end) = ly0
+        .checked_add(copy_h - 1)
+        .and_then(|y| y.checked_mul(src_stride))
+        .and_then(|row| row.checked_add(lx0))
+        .and_then(|off| off.checked_add(copy_w))
+    else {
+        return;
+    };
+    let Some(dst_end) = dst_y0
+        .checked_add(copy_h - 1)
+        .and_then(|y| y.checked_mul(dst_stride))
+        .and_then(|row| row.checked_add(dst_x0))
+        .and_then(|off| off.checked_add(copy_w))
+    else {
+        return;
+    };
+    if dst_end > dst.len() {
+        return;
+    }
+    let src_ok = match data {
+        BandData::F32(slab) => src_end <= slab.len(),
+        BandData::F64(sdata) => src_end <= sdata.len(),
+        BandData::U16 { data: sdata, .. } => src_end <= sdata.len(),
+        BandData::U8 { data: sdata, .. } => src_end <= sdata.len(),
+        BandData::RgbU8Channel { rgb, channel, .. } => {
+            (*channel as usize) < 3 && src_end.checked_mul(3).is_some_and(|n| n <= rgb.len())
+        }
+        BandData::ComplexF32 { re, im } => src_end <= re.len().min(im.len()),
+        BandData::ComplexF64 { re, im } => src_end <= re.len().min(im.len()),
+    };
+    if !src_ok {
+        return;
+    }
+
+    let nd_ovr = nodata_override.filter(|nd| !nd.is_nan());
+
+    match data {
+        BandData::F64(sdata) => {
+            if nd_ovr.is_none() && scale_offset.is_none() && !reject_non_finite {
+                for dy in 0..copy_h {
+                    let s0 = (ly0 + dy) * src_stride + lx0;
+                    let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
+                    dst[d0..d0 + copy_w].copy_from_slice(&sdata[s0..s0 + copy_w]);
+                }
+            } else {
+                for dy in 0..copy_h {
+                    let s0 = (ly0 + dy) * src_stride + lx0;
+                    let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
+                    let srow = &sdata[s0..s0 + copy_w];
+                    let drow = &mut dst[d0..d0 + copy_w];
+                    for (d, &v) in drow.iter_mut().zip(srow) {
+                        if reject_non_finite && !v.is_finite() {
+                            *d = f64::NAN;
+                            continue;
+                        }
+                        if let Some(nd) = nd_ovr
+                            && v == nd
+                        {
+                            *d = f64::NAN;
+                            continue;
+                        }
+                        *d = match scale_offset {
+                            Some((sc, off)) if !v.is_nan() => v * sc + off,
+                            _ => v,
+                        };
+                    }
+                }
+            }
+        }
+        BandData::F32(slab) => {
+            let sdata = slab.as_slice();
+            for dy in 0..copy_h {
+                let s0 = (ly0 + dy) * src_stride + lx0;
+                let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
+                let srow = &sdata[s0..s0 + copy_w];
+                let drow = &mut dst[d0..d0 + copy_w];
+                for (d, &v32) in drow.iter_mut().zip(srow) {
+                    let v = f64::from(v32);
+                    if reject_non_finite && !v.is_finite() {
+                        *d = f64::NAN;
+                        continue;
+                    }
+                    if let Some(nd) = nd_ovr
+                        && v == nd
+                    {
+                        *d = f64::NAN;
+                        continue;
+                    }
+                    *d = match scale_offset {
+                        Some((sc, off)) if !v.is_nan() => v * sc + off,
+                        _ => v,
+                    };
+                }
+            }
+        }
+        BandData::U16 { data: sdata, nodata } => {
+            let nd_u16 = *nodata;
+            for dy in 0..copy_h {
+                let s0 = (ly0 + dy) * src_stride + lx0;
+                let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
+                let srow = &sdata[s0..s0 + copy_w];
+                let drow = &mut dst[d0..d0 + copy_w];
+                for (d, &s) in drow.iter_mut().zip(srow) {
+                    if nd_u16 == Some(s) {
+                        *d = f64::NAN;
+                        continue;
+                    }
+                    let v = f64::from(s);
+                    if let Some(nd) = nd_ovr
+                        && v == nd
+                    {
+                        *d = f64::NAN;
+                        continue;
+                    }
+                    *d = match scale_offset {
+                        Some((sc, off)) => v * sc + off,
+                        None => v,
+                    };
+                }
+            }
+        }
+        BandData::U8 { data: sdata, nodata } => {
+            let nd_u8 = *nodata;
+            for dy in 0..copy_h {
+                let s0 = (ly0 + dy) * src_stride + lx0;
+                let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
+                let srow = &sdata[s0..s0 + copy_w];
+                let drow = &mut dst[d0..d0 + copy_w];
+                for (d, &s) in drow.iter_mut().zip(srow) {
+                    if nd_u8 == Some(s) {
+                        *d = f64::NAN;
+                        continue;
+                    }
+                    let v = f64::from(s);
+                    if let Some(nd) = nd_ovr
+                        && v == nd
+                    {
+                        *d = f64::NAN;
+                        continue;
+                    }
+                    *d = match scale_offset {
+                        Some((sc, off)) => v * sc + off,
+                        None => v,
+                    };
+                }
+            }
+        }
+        BandData::RgbU8Channel {
+            rgb,
+            channel,
+            nodata,
+        } => {
+            let ch = *channel as usize;
+            let nd_u8 = *nodata;
+            let raw: &[u8] = rgb;
+            for dy in 0..copy_h {
+                let s_base = ((ly0 + dy) * src_stride + lx0) * 3 + ch;
+                let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
+                let drow = &mut dst[d0..d0 + copy_w];
+                for (i, d) in drow.iter_mut().enumerate() {
+                    let s = raw[s_base + i * 3];
+                    if nd_u8 == Some(s) {
+                        *d = f64::NAN;
+                        continue;
+                    }
+                    let v = f64::from(s);
+                    if let Some(nd) = nd_ovr
+                        && v == nd
+                    {
+                        *d = f64::NAN;
+                        continue;
+                    }
+                    *d = match scale_offset {
+                        Some((sc, off)) => v * sc + off,
+                        None => v,
+                    };
+                }
+            }
+        }
+        BandData::ComplexF32 { .. } | BandData::ComplexF64 { .. } => {
+            for dy in 0..copy_h {
+                let s0 = (ly0 + dy) * src_stride + lx0;
+                let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
+                let drow = &mut dst[d0..d0 + copy_w];
+                for (i, d) in drow.iter_mut().enumerate() {
+                    let v = data.get_f64(s0 + i);
+                    if reject_non_finite && !v.is_finite() {
+                        *d = f64::NAN;
+                        continue;
+                    }
+                    if let Some(nd) = nd_ovr
+                        && v == nd
+                    {
+                        *d = f64::NAN;
                         continue;
                     }
                     *d = match scale_offset {
@@ -1830,6 +2070,67 @@ mod tests {
         };
         copy_band_data_rect_to_f32(&rgb_band, 2, 0, 0, 2, 2, &mut dst, 2, 0, 0, None, None, false);
         assert_eq!(dst, vec![-1.0; 4]);
+    }
+
+    #[test]
+    fn copy_band_data_rect_to_f64_preserves_wide_values_and_exact_nodata() {
+        use cogzilla_codec::BandData;
+
+        // #1157: 16_777_217 rounds to 16_777_216.0 in f32; f64 copy must keep 16_777_217 valid
+        // while masking only exact 16_777_216 nodata and preserving int32/uint32/float64 precision.
+        let wide = BandData::F64(
+            vec![
+                16_777_217.0,
+                16_777_216.0,
+                2_147_483_627.0,
+                1_000_000.000_1,
+                1_000_000.000_2,
+                2_147_483_651.0,
+            ]
+            .into_boxed_slice(),
+        );
+        let mut dst64 = vec![f64::NAN; 6];
+        copy_band_data_rect_to_f64(
+            &wide,
+            3,
+            0,
+            0,
+            3,
+            2,
+            &mut dst64,
+            3,
+            0,
+            0,
+            Some(16_777_216.0),
+            None,
+            true,
+        );
+        assert_eq!(dst64[0], 16_777_217.0);
+        assert!(dst64[1].is_nan(), "exact nodata 16777216 must be masked");
+        assert_eq!(dst64[2], 2_147_483_627.0);
+        assert_eq!(dst64[3], 1_000_000.000_1);
+        assert_eq!(dst64[4], 1_000_000.000_2);
+        assert_eq!(dst64[5], 2_147_483_651.0);
+
+        // Even copy_band_data_rect_to_f32 must compare f64 source against nodata before narrowing.
+        let mut dst32 = vec![f32::NAN; 6];
+        copy_band_data_rect_to_f32(
+            &wide,
+            3,
+            0,
+            0,
+            3,
+            2,
+            &mut dst32,
+            3,
+            0,
+            0,
+            Some(16_777_216.0_f32),
+            None,
+            true,
+        );
+        assert!(dst32[0].is_finite(), "16777217 must not be masked as nodata 16777216");
+        assert!(dst32[1].is_nan(), "exact nodata 16777216 must be masked");
     }
 
     #[test]
