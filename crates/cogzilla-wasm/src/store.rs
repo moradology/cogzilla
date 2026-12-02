@@ -14,6 +14,8 @@ use bytes::Bytes;
 use cogzilla_tiler::RemoteValidator;
 use cogzilla_tiler::{ByteStore, CogBlockStore, IoError, MaybeSend, RangeResponse, ZarrByteStore};
 
+use crate::coalescer::CoalescerConfig;
+
 /// Telemetry snapshot from [`WasmByteStore`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StoreTelemetrySnapshot {
@@ -66,9 +68,13 @@ mod imp {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use cogzilla_tiler::FetchByteStore;
+    use cogzilla_tiler::{FetchByteStore, TileByteReq, coalesce_ranges};
+    use futures_util::future::try_join_all;
+    use futures_util::stream::{self, StreamExt};
     use wasm_bindgen::JsValue;
     use wasm_bindgen_futures::{JsFuture, future_to_promise};
+
+    use crate::coalescer::wasm_impl::WasmRangeCoalescer;
 
     #[derive(Clone)]
     enum ClonedIoError {
@@ -130,18 +136,27 @@ mod imp {
     }
 
     /// Single-threaded `wasm32` byte store wrapping [`FetchByteStore`] with `local://`
-    /// drag-and-drop overlay and single-flight `Promise` coalescing.
+    /// drag-and-drop overlay, single-flight `Promise` coalescing, and cross-tile range coalescing.
     #[derive(Clone, Default)]
     pub struct WasmByteStore {
         inner: FetchByteStore,
         local: Rc<RefCell<FxHashMap<String, Bytes>>>,
         in_flight: Rc<RefCell<InFlight>>,
         telemetry: Rc<RefCell<Telemetry>>,
+        coalescer: WasmRangeCoalescer,
     }
 
     impl WasmByteStore {
         pub fn new() -> Self {
             Self::default()
+        }
+
+        pub fn coalescer_config(&self) -> CoalescerConfig {
+            self.coalescer.config()
+        }
+
+        pub fn set_coalescer_config(&self, cfg: CoalescerConfig) {
+            self.coalescer.set_config(cfg);
         }
 
         pub fn register_local(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
@@ -260,19 +275,126 @@ mod imp {
                 }
                 let inner = store.inner.clone();
                 let key = (uri_owned.clone(), offset, len);
-                store
-                    .singleflight(
-                        |f| &mut f.ranges,
-                        key,
-                        "range",
-                        |rr| rr.bytes.len() as u64,
-                        move || async move {
-                            inner
-                                .get_range_validated(&uri_owned, offset, len, validator_owned.as_ref())
-                                .await
-                        },
-                    )
-                    .await
+                if store.coalescer.config().enabled {
+                    let coalescer = store.coalescer.clone();
+                    let telemetry = Rc::clone(&store.telemetry);
+                    store
+                        .singleflight(
+                            |f| &mut f.ranges,
+                            key,
+                            "range",
+                            |_| 0,
+                            move || async move {
+                                coalescer
+                                    .fetch_range(
+                                        inner,
+                                        uri_owned,
+                                        offset,
+                                        len,
+                                        validator_owned,
+                                        move |n| {
+                                            telemetry.borrow_mut().remote_bytes_fetched += n;
+                                        },
+                                    )
+                                    .await
+                            },
+                        )
+                        .await
+                } else {
+                    store
+                        .singleflight(
+                            |f| &mut f.ranges,
+                            key,
+                            "range",
+                            |rr| rr.bytes.len() as u64,
+                            move || async move {
+                                inner
+                                    .get_range_validated(
+                                        &uri_owned,
+                                        offset,
+                                        len,
+                                        validator_owned.as_ref(),
+                                    )
+                                    .await
+                            },
+                        )
+                        .await
+                }
+            }
+        }
+
+        fn get_ranges(
+            &self,
+            uri: &str,
+            reqs: &[TileByteReq],
+            max_concurrency: usize,
+        ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
+            let store = self.clone();
+            let uri_owned = uri.to_string();
+            let indexed: Vec<TileByteReq> = reqs
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| TileByteReq {
+                    slot: idx,
+                    offset: r.offset,
+                    len: r.len,
+                })
+                .collect();
+            let count = indexed.len();
+            let concurrency = max_concurrency.max(1);
+            async move {
+                if count == 0 {
+                    return Ok(Vec::new());
+                }
+                if let Some(local) = store.lookup_local(&uri_owned) {
+                    return Ok(indexed
+                        .into_iter()
+                        .map(|r| slice_local_range(&local, r.offset, u64::from(r.len)).bytes)
+                        .collect());
+                }
+                let cfg = store.coalescer.config();
+                if cfg.enabled {
+                    let futs = indexed.into_iter().map(|r| {
+                        let s = store.clone();
+                        let u = uri_owned.clone();
+                        async move {
+                            let rr = s.get_range(&u, r.offset, u64::from(r.len)).await?;
+                            Ok::<_, IoError>(rr.bytes)
+                        }
+                    });
+                    return try_join_all(futs).await;
+                }
+                // Use the same gap and span thresholds when cross-tile coalescing is disabled
+                // so enabled vs disabled compares cross-tile batching apples-to-apples.
+                let spans = coalesce_ranges(indexed, cfg.max_gap_bytes, cfg.max_span_bytes);
+                let mut results: Vec<Bytes> = vec![Bytes::new(); count];
+                let mut fetches = stream::iter(spans.into_iter().map(|span| {
+                    let s = store.clone();
+                    let u = uri_owned.clone();
+                    async move {
+                        let len = span.end.saturating_sub(span.start);
+                        let resp = s.get_range(&u, span.start, len).await?;
+                        Ok::<_, IoError>((span, resp.bytes))
+                    }
+                }))
+                .buffer_unordered(concurrency);
+
+                while let Some(res) = fetches.next().await {
+                    let (span, bytes) = res?;
+                    for item in span.items {
+                        let rel_start = usize::try_from(item.offset.saturating_sub(span.start))
+                            .unwrap_or(usize::MAX);
+                        let rel_end = rel_start.saturating_add(item.len as usize);
+                        if rel_start <= bytes.len() && rel_end <= bytes.len() {
+                            results[item.slot] = bytes.slice(rel_start..rel_end);
+                        } else if rel_start < bytes.len() {
+                            results[item.slot] = bytes.slice(rel_start..bytes.len());
+                        } else {
+                            results[item.slot] = Bytes::new();
+                        }
+                    }
+                }
+                Ok(results)
             }
         }
 
@@ -374,6 +496,7 @@ mod imp {
         inner: MemoryByteStore,
         local: Arc<RwLock<FxHashMap<String, Bytes>>>,
         telemetry: Arc<AtomicTelemetry>,
+        coalescer_config: Arc<RwLock<CoalescerConfig>>,
     }
 
     impl WasmByteStore {
@@ -382,7 +505,22 @@ mod imp {
                 inner: MemoryByteStore::new(),
                 local: Arc::new(RwLock::new(FxHashMap::default())),
                 telemetry: Arc::new(AtomicTelemetry::default()),
+                coalescer_config: Arc::new(RwLock::new(CoalescerConfig::default())),
             }
+        }
+
+        pub fn coalescer_config(&self) -> CoalescerConfig {
+            *self
+                .coalescer_config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+        }
+
+        pub fn set_coalescer_config(&self, cfg: CoalescerConfig) {
+            *self
+                .coalescer_config
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = cfg;
         }
 
         /// Seed a simulated remote object for native host tests.

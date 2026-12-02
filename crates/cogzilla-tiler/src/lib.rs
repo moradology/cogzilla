@@ -248,8 +248,9 @@ pub use cogzilla_io::{CogStore, DiskBlockCache};
 #[cfg(target_arch = "wasm32")]
 pub use cogzilla_io::FetchByteStore;
 pub use cogzilla_io::{
-    ByteStore, CoarseBlockSample, IoError, MaybeSend, MemoryByteStore, OpenedCog, RangeResponse,
-    RawBlockCache, RemoteValidator, SingleflightBlockCache, TileByteReq,
+    ByteStore, CoarseBlockSample, CoalescedSpan, IoError, MaybeSend, MemoryByteStore, OpenedCog,
+    RangeResponse, RawBlockCache, RemoteValidator, SingleflightBlockCache, TileByteReq,
+    coalesce_ranges,
 };
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
 pub use cogzilla_kernel::pixel_selection::Selection;
