@@ -631,6 +631,28 @@ impl RawBlockCache {
         None
     }
 
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.budget.max_bytes() > 0
+    }
+
+    /// Non-touching pre-copy admission check for opportunistic stashing (e.g. bridged gap blocks).
+    ///
+    /// Returns `true` iff the cache is enabled, `len` satisfies the >=2x compression ratio and
+    /// per-entry size cap, and `key` is not already present (without mutating hit/miss counters
+    /// or LRU recency).
+    #[inline]
+    pub fn would_admit(&self, key: &BlockKey, len: usize, decoded_bytes: usize) -> bool {
+        let max = self.budget.max_bytes();
+        if max == 0 || len == 0 {
+            return false;
+        }
+        if len.saturating_mul(2) > decoded_bytes || (len as u64) > (max / 4).max(1) {
+            return false;
+        }
+        self.map.with_value(key, |_| ()).is_none()
+    }
+
     /// Store raw compressed block bytes if compression ratio is >= 2x and size fits within budget.
     pub fn put(&self, key: BlockKey, bytes: Bytes, decoded_bytes: usize) {
         let max = self.budget.max_bytes();

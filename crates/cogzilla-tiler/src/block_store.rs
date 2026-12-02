@@ -282,7 +282,7 @@ pub trait CogBlockStore: ByteStore {
                 .is_some()
         });
         let sparse_fill = (!fill.is_nan() && fill != nd && !masked).then_some(fill);
-        let mut index = cog.index.clone();
+        let mut index = (*cog.index).clone();
         index.nodata = Some(nd as f32);
         index.nodata_f64 = Some(nd);
         index.nodata_i64 = nd_i64;
@@ -306,7 +306,7 @@ pub trait CogBlockStore: ByteStore {
         if cog.index.rpc.as_deref() == Some(&rpc) {
             return Arc::clone(cog);
         }
-        let mut index = cog.index.clone();
+        let mut index = (*cog.index).clone();
         index.attach_rpc(rpc);
         let mut view = OpenedCog::from_index(next_block_store_cog_id(), cog.uri.clone(), index)
             .with_validator(cog.validator.clone());

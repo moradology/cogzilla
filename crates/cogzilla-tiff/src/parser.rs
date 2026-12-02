@@ -63,6 +63,7 @@ fn is_recognized_tag(tag: u16) -> bool {
     )
 }
 
+#[derive(Clone, Copy)]
 enum Backing<'a> {
     Contiguous(&'a [u8]),
     Sparse(&'a [(u64, Vec<u8>)]),
@@ -503,6 +504,116 @@ pub fn parse_cog(bytes: &[u8]) -> Result<CogIndex, TiffError> {
 /// Returns `Err(TiffError::NeedRange { offset, end })` whenever a needed IFD or out-of-line tag
 /// array is not covered by any chunk in `chunks`, allowing the caller to jump directly to `offset`
 /// with a bounded HTTP Range request instead of reading the intervening pixel data.
+/// Result of a multi-range sans-IO sparse TIFF/BigTIFF parse pass.
+///
+/// Unlike [`parse_cog_sparse`] (which stops at the first missing byte range),
+/// [`parse_cog_sparse_batch`] walks every currently-resident IFD directory and collects ALL
+/// currently-knowable missing out-of-line tag ranges (plus the next nonresident IFD head) in one
+/// pass so remote callers can fetch them in a single parallel/coalesced HTTP wave.
+#[derive(Debug)]
+pub enum SparseParseResult {
+    Complete(Box<CogIndex>),
+    NeedsRanges(Vec<(u64, u64)>),
+}
+
+/// Multi-range sans-IO sparse TIFF/BigTIFF parser.
+pub fn parse_cog_sparse_batch(chunks: &[(u64, Vec<u8>)]) -> Result<SparseParseResult, TiffError> {
+    let backing = Backing::Sparse(chunks);
+    let TiffHeader {
+        reader,
+        is_bigtiff,
+        first_ifd,
+    } = match parse_tiff_header(backing) {
+        Ok(h) => h,
+        Err(TiffError::NeedRange { offset, end }) => {
+            return Ok(SparseParseResult::NeedsRanges(vec![(offset, end)]));
+        }
+        Err(e) => return Err(e),
+    };
+
+    let mut visited_ifds: Vec<u64> = Vec::with_capacity(16);
+    let mut next_ifd = first_ifd;
+    let mut missing: Vec<(u64, u64)> = Vec::new();
+
+    while next_ifd != 0 {
+        if visited_ifds.contains(&next_ifd) {
+            return Err(TiffError::Corrupt("cyclic IFD chain"));
+        }
+        if visited_ifds.len() >= 64 {
+            return Err(TiffError::Corrupt("IFD chain exceeds 64 entries"));
+        }
+        visited_ifds.push(next_ifd);
+        let (entries, following) = match parse_ifd_entries(&reader, next_ifd, is_bigtiff) {
+            Ok(pair) => pair,
+            Err(TiffError::NeedRange { offset, end }) => {
+                missing.push((offset, end));
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        collect_missing_ifd_tag_ranges(&reader, &entries, &mut missing);
+        next_ifd = following;
+    }
+
+    if !missing.is_empty() {
+        missing.sort_unstable();
+        missing.dedup();
+        return Ok(SparseParseResult::NeedsRanges(missing));
+    }
+
+    // All resident IFD bodies and recognized out-of-line tag arrays are present; materialize once.
+    match parse_cog_with_backing(backing) {
+        Ok(idx) => Ok(SparseParseResult::Complete(Box::new(idx))),
+        Err(TiffError::NeedRange { offset, end }) => {
+            Ok(SparseParseResult::NeedsRanges(vec![(offset, end)]))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Probe all recognized tags in `entries` and collect any missing byte ranges without aborting on
+/// the first miss. Unknown tags and oversized/corrupt counts are skipped here so the finalization
+/// pass enforces exact validation rules.
+fn collect_missing_ifd_tag_ranges(
+    r: &Reader<'_>,
+    entries: &[TagEntry],
+    missing: &mut Vec<(u64, u64)>,
+) {
+    const MAX_PROBE_TAG_BYTES: u64 = 32 * 1024 * 1024;
+    for e in entries {
+        if !is_recognized_tag(e.tag) || e.count == 0 {
+            continue;
+        }
+        let Some(elem_sz) = type_size(e.ty) else {
+            continue;
+        };
+        // Scalar tags only read 1 element even if count > 1.
+        let effective_count = match e.tag {
+            TAG_NEW_SUBFILE_TYPE
+            | TAG_IMAGE_WIDTH
+            | TAG_IMAGE_LENGTH
+            | TAG_COMPRESSION
+            | TAG_PHOTOMETRIC
+            | TAG_SAMPLES_PER_PIXEL
+            | TAG_ROWS_PER_STRIP
+            | TAG_PLANAR_CONFIG
+            | TAG_PREDICTOR
+            | TAG_TILE_WIDTH
+            | TAG_TILE_LENGTH => 1u64,
+            _ => e.count,
+        };
+        let Some(bytes) = elem_sz.checked_mul(effective_count) else {
+            continue;
+        };
+        if bytes == 0 || bytes > MAX_PROBE_TAG_BYTES {
+            continue;
+        }
+        if let Err(TiffError::NeedRange { offset, end }) = r.need(e.value_offset, bytes) {
+            missing.push((offset, end));
+        }
+    }
+}
+
 pub fn parse_cog_sparse(chunks: &[(u64, Vec<u8>)]) -> Result<CogIndex, TiffError> {
     parse_cog_with_backing(Backing::Sparse(chunks))
 }
