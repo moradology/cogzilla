@@ -382,3 +382,165 @@ impl CogIndex {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geotiff::{
+        BigTiffMode, GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
+        GeoTiffWriteOptions, try_write_geotiff_with_options,
+    };
+    use crate::parse_cog;
+    use bytes::BufMut;
+
+    #[test]
+    fn cog_index_block_out_of_range_and_truncated_slice_errors() {
+        let spec = GeoTiffSpec {
+            width: 32,
+            height: 32,
+            bands: 2,
+            sample: GeoTiffSample::U16,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[0],
+            bbox: [0.0, 0.0, 32.0, 32.0],
+            epsg: 3857,
+            nodata: Some("0"),
+        };
+        let opts = GeoTiffWriteOptions {
+            tile_size: Some(16),
+            ..Default::default()
+        };
+        let bytes = try_write_geotiff_with_options(&spec, opts, |buf| {
+            for i in 0..(32 * 32 * 2) {
+                buf.put_u16_le((i % 1000) as u16);
+            }
+        })
+        .unwrap();
+
+        let index = parse_cog(&bytes).unwrap();
+        let b1 = BandIndex::new(1).unwrap();
+        let b3 = BandIndex::new(3).unwrap();
+
+        // Out-of-range IFD, tx, ty, and band all return TileOutOfRange.
+        assert!(matches!(
+            index.block(99, (0, 0), b1),
+            Err(TiffError::TileOutOfRange {
+                tiles_across: 0,
+                tiles_down: 0,
+                bands: 0,
+                ..
+            })
+        ));
+        assert!(matches!(
+            index.block(0, (2, 0), b1),
+            Err(TiffError::TileOutOfRange { tx: 2, ty: 0, .. })
+        ));
+        assert!(matches!(
+            index.block(0, (0, 2), b1),
+            Err(TiffError::TileOutOfRange { tx: 0, ty: 2, .. })
+        ));
+        assert!(matches!(
+            index.block(0, (0, 0), b3),
+            Err(TiffError::TileOutOfRange { band: 2, .. })
+        ));
+
+        // Valid block accessors + truncated buffer triggers NeedMoreBytes.
+        let blk = index.block(0, (1, 1), b1).unwrap().expect("populated tile");
+        assert_eq!(blk.ifd_index(), 0);
+        assert_eq!(blk.coord(), (1, 1));
+        assert_eq!(blk.band(), b1);
+        assert_eq!(blk.stored_rows(), 16);
+        assert_eq!(blk.nodata(), Some(SampleValue::U16(0)));
+        assert_eq!(blk.layout().tile_width, 16);
+        assert_eq!(blk.decode_options().actual_rows(), 16);
+        assert_eq!(blk.decode_options().nodata(), Some(SampleValue::U16(0)));
+
+        let truncated = &bytes[..(blk.range().end as usize - 1)];
+        assert!(matches!(
+            blk.decode_from_slice(truncated),
+            Err(TiffError::NeedMoreBytes { required, available })
+                if required == blk.range().end && available == truncated.len() as u64
+        ));
+    }
+
+    #[test]
+    fn cog_index_block_decodes_classic_and_bigtiff_chunky_and_planar_with_nodata() {
+        for bigtiff in [BigTiffMode::Auto, BigTiffMode::Force] {
+            for layout in [GeoTiffLayout::Chunky, GeoTiffLayout::Planar] {
+                let spec = GeoTiffSpec {
+                    width: 16,
+                    height: 16,
+                    bands: 2,
+                    sample: GeoTiffSample::I16,
+                    sample_format_tag: true,
+                    layout,
+                    photometric: GeoTiffPhotometric::MinIsBlack,
+                    extra_samples: &[0],
+                    bbox: [-10.0, -5.0, 6.0, 11.0],
+                    epsg: 4326,
+                    nodata: Some("-9999"),
+                };
+                let opts = GeoTiffWriteOptions {
+                    tile_size: Some(16),
+                    bigtiff,
+                    ..Default::default()
+                };
+                let band0_vals: Vec<i16> = (0..256)
+                    .map(|i| if i % 17 == 0 { -9999 } else { (i as i16) - 100 })
+                    .collect();
+                let band1_vals: Vec<i16> = (0..256)
+                    .map(|i| if i % 19 == 0 { -9999 } else { (i as i16) * 3 })
+                    .collect();
+
+                let tiff = try_write_geotiff_with_options(&spec, opts, |buf| match layout {
+                    GeoTiffLayout::Chunky => {
+                        for i in 0..256 {
+                            buf.put_i16_le(band0_vals[i]);
+                            buf.put_i16_le(band1_vals[i]);
+                        }
+                    }
+                    GeoTiffLayout::Planar => {
+                        for &v in &band0_vals {
+                            buf.put_i16_le(v);
+                        }
+                        for &v in &band1_vals {
+                            buf.put_i16_le(v);
+                        }
+                    }
+                })
+                .unwrap();
+
+                let index = parse_cog(&tiff).unwrap();
+                assert_eq!(index.is_bigtiff, bigtiff == BigTiffMode::Force);
+                assert_eq!(index.epsg(), Some(4326));
+
+                for (b_idx, expected) in [(1u16, &band0_vals), (2u16, &band1_vals)] {
+                    let blk = index
+                        .block(0, (0, 0), BandIndex::new(b_idx).unwrap())
+                        .unwrap()
+                        .expect("tile");
+                    let decoded = blk.decode_from_slice(&tiff).unwrap();
+                    assert_eq!(decoded.size(), Size::new(16, 16));
+                    assert_eq!(decoded.len(), 256);
+                    assert!(!decoded.is_empty());
+                    assert_eq!(decoded.sample_type(), SampleType::Int16);
+                    assert_eq!(decoded.sample(256), None);
+                    assert_eq!(decoded.is_valid(256), None);
+
+                    for (p, &want) in expected.iter().enumerate() {
+                        assert_eq!(
+                            decoded.sample(p),
+                            Some(Sample {
+                                value: SampleValue::I16(want),
+                                valid: want != -9999,
+                            }),
+                            "bigtiff={bigtiff:?} layout={layout:?} band={b_idx} p={p}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

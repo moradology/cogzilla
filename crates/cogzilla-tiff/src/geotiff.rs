@@ -6137,4 +6137,223 @@ mod cog_compressed_tests {
         assert_eq!(ov_mask[8], 255, "straddling overview pixel must be valid");
         assert_eq!(ov_mask[9], 0, "fully masked overview pixel must be invalid");
     }
+
+    #[test]
+    fn try_write_geotiff_validates_payload_size_and_rejects_size_mismatch() {
+        let spec = GeoTiffSpec {
+            width: 4,
+            height: 3,
+            bands: 2,
+            sample: GeoTiffSample::U16,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[0],
+            bbox: [0.0, 0.0, 4.0, 3.0],
+            epsg: 4326,
+            nodata: None,
+        };
+        let expected = spec.pixel_bytes(); // 4 * 3 * 2 * 2 = 48
+        assert_eq!(expected, 48);
+
+        // Short, empty, and oversized writes all return CodecError::SizeMismatch.
+        for bad_len in [0usize, expected - 1, expected + 4] {
+            let err1 = try_write_geotiff(&spec, |buf| {
+                buf.put_slice(&vec![0u8; bad_len]);
+            })
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err1,
+                    cogzilla_codec::CodecError::SizeMismatch {
+                        expected: e,
+                        got: g
+                    } if e == expected && g == bad_len
+                ),
+                "try_write_geotiff bad_len={bad_len}: got {err1:?}"
+            );
+
+            let err2 = try_write_geotiff_with_options(
+                &spec,
+                GeoTiffWriteOptions {
+                    compression: Compression::Deflate,
+                    tile_size: Some(16),
+                    ..Default::default()
+                },
+                |buf| buf.put_slice(&vec![0u8; bad_len]),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err2,
+                    cogzilla_codec::CodecError::SizeMismatch {
+                        expected: e,
+                        got: g
+                    } if e == expected && g == bad_len
+                ),
+                "try_write_geotiff_with_options bad_len={bad_len}: got {err2:?}"
+            );
+
+            let err3 = try_write_geotiff_affine_with_options(
+                &spec,
+                [1.0, 0.0, 0.0, 0.0, -1.0, 3.0],
+                GeoTiffWriteOptions::default(),
+                |buf| buf.put_slice(&vec![0u8; bad_len]),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err3,
+                    cogzilla_codec::CodecError::SizeMismatch {
+                        expected: e,
+                        got: g
+                    } if e == expected && g == bad_len
+                ),
+                "try_write_geotiff_affine_with_options bad_len={bad_len}: got {err3:?}"
+            );
+        }
+
+        // Exact length succeeds and parses cleanly.
+        let ok = try_write_geotiff(&spec, |buf| buf.put_slice(&vec![0u8; expected])).unwrap();
+        let idx = parse_cog(&ok).unwrap();
+        assert_eq!((idx.full_res().width, idx.full_res().height), (4, 3));
+    }
+
+    #[test]
+    fn try_write_geotiff_multiband_tiled_roundtrip_across_dtypes_with_nodata_and_affine() {
+        use cogzilla_raster::{BandIndex, SampleValue};
+
+        // 20x18 3-band tiled GeoTIFF (tile_size=16 -> 2x2 tiles with edge padding)
+        // across Uint8, Int16, Uint16, Float32, Float64 with nodata and rotated affine.
+        let width = 20u32;
+        let height = 18u32;
+        let bands = 3u16;
+        let rotated_affine = [0.5_f64, 0.125, 100.0, 0.25, -0.5, 200.0];
+        let north_up_affine = [2.0_f64, 0.0, -120.0, 0.0, -2.0, 45.0];
+
+        let cases: &[(GeoTiffSample, SampleType, &str, [f64; 6], SampleValue)] = &[
+            (GeoTiffSample::U8, SampleType::Uint8, "255", north_up_affine, SampleValue::U8(255)),
+            (GeoTiffSample::I16, SampleType::Int16, "-9999", rotated_affine, SampleValue::I16(-9999)),
+            (GeoTiffSample::U16, SampleType::Uint16, "65535", north_up_affine, SampleValue::U16(65535)),
+            (GeoTiffSample::F32, SampleType::Float32, "-9999.5", rotated_affine, SampleValue::F32(-9999.5)),
+            (GeoTiffSample::F64, SampleType::Float64, "-12345.25", rotated_affine, SampleValue::F64(-12345.25)),
+        ];
+
+        for &(gt_sample, dtype, nodata_str, affine, expected_nodata) in cases {
+            let spec = GeoTiffSpec {
+                width,
+                height,
+                bands,
+                sample: gt_sample,
+                sample_format_tag: true,
+                layout: GeoTiffLayout::Chunky,
+                photometric: if gt_sample == GeoTiffSample::U8 {
+                    GeoTiffPhotometric::Rgb
+                } else {
+                    GeoTiffPhotometric::MinIsBlack
+                },
+                extra_samples: if gt_sample == GeoTiffSample::U8 {
+                    &[]
+                } else {
+                    &[0, 0]
+                },
+                bbox: [0.0, 0.0, 1.0, 1.0], // ignored by try_write_geotiff_affine_with_options
+                epsg: 32610,
+                nodata: Some(nodata_str),
+            };
+            let opts = GeoTiffWriteOptions {
+                compression: Compression::Deflate,
+                tile_size: Some(16),
+                ..Default::default()
+            };
+
+            let tiff = try_write_geotiff_affine_with_options(&spec, affine, opts, |buf| {
+                for y in 0..height {
+                    for x in 0..width {
+                        let is_nd = (x + y) % 11 == 0;
+                        for b in 0..bands {
+                            let idx = (y * width + x) as i32 + i32::from(b) * 10;
+                            match dtype {
+                                SampleType::Uint8 => {
+                                    buf.put_u8(if is_nd { 255 } else { (idx % 250) as u8 });
+                                }
+                                SampleType::Int16 => {
+                                    buf.put_i16_le(if is_nd { -9999 } else { (idx as i16) - 500 });
+                                }
+                                SampleType::Uint16 => {
+                                    buf.put_u16_le(if is_nd { 65535 } else { (idx as u16) * 7 });
+                                }
+                                SampleType::Float32 => {
+                                    buf.put_f32_le(if is_nd {
+                                        -9999.5
+                                    } else {
+                                        (idx as f32) * 0.25
+                                    });
+                                }
+                                SampleType::Float64 => {
+                                    buf.put_f64_le(if is_nd {
+                                        -12345.25
+                                    } else {
+                                        (idx as f64) * 0.125
+                                    });
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                    }
+                }
+            })
+            .unwrap();
+
+            let cog = parse_cog(&tiff).unwrap();
+            assert_eq!(cog.epsg(), Some(32610), "dtype={dtype:?}");
+            assert_eq!(cog.typed_nodata(dtype), Some(expected_nodata), "dtype={dtype:?}");
+            let ifd = cog.full_res();
+            assert_eq!((ifd.width, ifd.height, ifd.samples_per_pixel), (width, height, bands));
+            assert_eq!((ifd.tiles_across, ifd.tiles_down), (2, 2));
+            let aff = ifd.pixel_to_crs;
+            assert!((aff.a - affine[0]).abs() < 1e-12, "a mismatch for {dtype:?}");
+            assert!((aff.b - affine[1]).abs() < 1e-12, "b mismatch for {dtype:?}");
+            assert!((aff.c - affine[2]).abs() < 1e-12, "c mismatch for {dtype:?}");
+            assert!((aff.d - affine[3]).abs() < 1e-12, "d mismatch for {dtype:?}");
+            assert!((aff.e - affine[4]).abs() < 1e-12, "e mismatch for {dtype:?}");
+            assert!((aff.f - affine[5]).abs() < 1e-12, "f mismatch for {dtype:?}");
+
+            // Verify tile (0, 0) and edge tile (1, 1) across all 3 bands via CogIndex::block.
+            for (tx, ty) in [(0u32, 0u32), (1, 1)] {
+                let valid_w = (width - tx * 16).min(16);
+                let valid_h = (height - ty * 16).min(16);
+                for b in 0..bands {
+                    let blk = cog
+                        .block(0, (tx, ty), BandIndex::new(b + 1).unwrap())
+                        .unwrap()
+                        .expect("tile");
+                    let dec = blk.decode_from_slice(&tiff).unwrap();
+                    for ly in 0..valid_h {
+                        for lx in 0..valid_w {
+                            let gx = tx * 16 + lx;
+                            let gy = ty * 16 + ly;
+                            let is_nd = (gx + gy) % 11 == 0;
+                            let idx = (gy * width + gx) as i32 + i32::from(b) * 10;
+                            let s = dec.sample((ly * 16 + lx) as usize).unwrap();
+                            assert_eq!(s.valid, !is_nd, "dtype={dtype:?} b={b} ({gx},{gy})");
+                            let want = if is_nd {
+                                expected_nodata
+                            } else {
+                                match dtype {
+                                    SampleType::Uint8 => SampleValue::U8((idx % 250) as u8),
+                                    SampleType::Int16 => SampleValue::I16((idx as i16) - 500),
+                                    SampleType::Uint16 => SampleValue::U16((idx as u16) * 7),
+                                    SampleType::Float32 => SampleValue::F32((idx as f32) * 0.25),
+                                    SampleType::Float64 => SampleValue::F64((idx as f64) * 0.125),
+                                    _ => unreachable!(),
+                                }
+                            };
+                            assert_eq!(s.value, want, "dtype={dtype:?} b={b} ({gx},{gy})");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
