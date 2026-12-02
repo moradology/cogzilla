@@ -75,7 +75,8 @@ impl WasmError {
             IoError::Unsupported(_) | IoError::RangeNotSupported { .. } => Self::UNSUPPORTED,
             IoError::InvalidUri(_)
             | IoError::InvalidZone(_)
-            | IoError::ResponseTooLarge { .. } => Self::BAD_REQUEST,
+            | IoError::ResponseTooLarge { .. }
+            | IoError::LimitExceeded { .. } => Self::BAD_REQUEST,
             _ => Self::IO_ERROR,
         }
     }

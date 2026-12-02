@@ -222,6 +222,7 @@ pub(super) fn json_error_resp(status: StatusCode, msg: &str) -> Resp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HttpErrorClass {
     ClientFault,
+    PayloadTooLarge,
     Forbidden,
     NotFound,
     NotImplemented,
@@ -234,6 +235,7 @@ impl HttpErrorClass {
     pub(crate) const fn status(self) -> StatusCode {
         match self {
             Self::ClientFault => StatusCode::BAD_REQUEST,
+            Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::NotImplemented => StatusCode::NOT_IMPLEMENTED,
@@ -272,6 +274,7 @@ pub(crate) fn classify_io_error(io_e: &cogzilla_tiler::deps::io::IoError) -> Htt
     use cogzilla_tiler::deps::io::IoError;
     match io_e.root() {
         IoError::InvalidUri(_) | IoError::InvalidZone(_) => HttpErrorClass::ClientFault,
+        IoError::LimitExceeded { .. } => HttpErrorClass::PayloadTooLarge,
         IoError::Unsupported(_) | IoError::Codec(cogzilla_tiler::deps::codec::CodecError::Unsupported(_)) => {
             HttpErrorClass::NotImplemented
         }

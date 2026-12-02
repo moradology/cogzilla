@@ -18,7 +18,7 @@ pub use crate::error::io_error_from_reqwest;
 #[cfg(test)]
 use crate::error::parse_range_header_start;
 pub use crate::error::{
-    IoError, IoMetrics, RangeResponse, RemoteValidator, parse_content_range_total_str,
+    ErrorKind, IoError, IoMetrics, RangeResponse, RemoteValidator, parse_content_range_total_str,
     redact_http_url, validate_content_range_headers,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

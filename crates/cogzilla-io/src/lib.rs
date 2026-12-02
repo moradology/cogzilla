@@ -139,7 +139,7 @@ pub use allowlist::{
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use backend::{CogSource, io_error_from_reqwest};
 pub use backend::{
-    CoalescedSpan, IoError, IoMetrics, RangeResponse, RemoteValidator, TileByteReq,
+    CoalescedSpan, ErrorKind, IoError, IoMetrics, RangeResponse, RemoteValidator, TileByteReq,
     coalesce_ranges, parse_content_range_total_str, redact_http_url,
     resolve_local_or_reject_scheme, validate_content_range_headers,
 };

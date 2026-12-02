@@ -59,7 +59,8 @@ fn io_err_to_zarr_err(io_e: &cogzilla_tiler::deps::io::IoError) -> ZarrError {
                 detail: msg,
             }
         }
-        crate::http::HttpErrorClass::ClientFault => ZarrError::InvalidSelection { detail: msg },
+        crate::http::HttpErrorClass::ClientFault
+        | crate::http::HttpErrorClass::PayloadTooLarge => ZarrError::InvalidSelection { detail: msg },
     }
 }
 
@@ -85,7 +86,8 @@ fn tiler_err_to_zarr_err_ref(err: &TilerError) -> ZarrError {
                     detail: z.to_string(),
                 }
             }
-            crate::http::HttpErrorClass::ClientFault => ZarrError::InvalidSelection {
+            crate::http::HttpErrorClass::ClientFault
+            | crate::http::HttpErrorClass::PayloadTooLarge => ZarrError::InvalidSelection {
                 detail: z.to_string(),
             },
         },

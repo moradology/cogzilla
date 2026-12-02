@@ -6,6 +6,46 @@ use std::sync::atomic::AtomicU64;
 use bytes::Bytes;
 use thiserror::Error;
 
+/// High-level cause classification shared by [`IoError`] and downstream library error types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Malformed or invalid caller input (bad URI, invalid parameters, invalid CRS/projection).
+    InvalidInput,
+    /// Requested dataset, asset, object, or tile matrix set does not exist.
+    NotFound,
+    /// Query falls outside the dataset's spatial, temporal, or zoom extent (or produced no content).
+    OutOfBounds,
+    /// Access refused by policy allowlist or upstream authentication/authorization (HTTP 401/403).
+    Forbidden,
+    /// Feature, compression, sample format, codec, or operation is not supported.
+    Unsupported,
+    /// Request or payload exceeded a configured policy cap or size limit.
+    LimitExceeded,
+    /// Remote origin or upstream service failed (HTTP 5xx, transport error, source mutated mid-read).
+    Upstream,
+    /// Request or upstream operation timed out.
+    Timeout,
+    /// Input file or compressed stream is structurally corrupt or truncated.
+    Corrupt,
+    /// Local filesystem or generic I/O failure.
+    Io,
+    /// Unexpected internal error.
+    Internal,
+}
+
+fn format_limit_exceeded(what: &str, limit: u64, actual: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if limit > 0 && limit.is_multiple_of(MIB) {
+        format!(
+            "limit exceeded: {actual} > {} MiB ({limit} bytes) {what}",
+            limit / MIB
+        )
+    } else {
+        format!("limit exceeded: {actual} > {limit} {what}")
+    }
+}
+
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum IoError {
@@ -26,6 +66,12 @@ pub enum IoError {
     SourceChanged { url: String },
     #[error("remote response exceeded limit of {limit} bytes")]
     ResponseTooLarge { limit: usize, actual: Option<u64> },
+    #[error("{}", format_limit_exceeded(.what, *.limit, *.actual))]
+    LimitExceeded {
+        what: &'static str,
+        limit: u64,
+        actual: u64,
+    },
     #[error("TIFF parse error: {0}")]
     Tiff(#[from] cogzilla_tiff::TiffError),
     #[error("codec error: {0}")]
@@ -42,6 +88,35 @@ pub enum IoError {
     Shared(Arc<IoError>),
 }
 
+fn classify_codec_error(err: &cogzilla_codec::CodecError) -> ErrorKind {
+    match err {
+        cogzilla_codec::CodecError::Unsupported(_) => ErrorKind::Unsupported,
+        cogzilla_codec::CodecError::OutputLimitExceeded { .. } => ErrorKind::LimitExceeded,
+        _ => ErrorKind::Corrupt,
+    }
+}
+
+fn classify_tiff_error(err: &cogzilla_tiff::TiffError) -> ErrorKind {
+    use cogzilla_tiff::TiffError;
+    match err {
+        TiffError::UnsupportedSampleFormat { .. }
+        | TiffError::UnsupportedCompression(_)
+        | TiffError::UnsupportedPredictor(_)
+        | TiffError::UnsupportedPredictorForSampleType { .. }
+        | TiffError::UnsupportedPhotometric { .. }
+        | TiffError::NotTiled
+        | TiffError::MissingGeoTransform
+        | TiffError::UnsupportedGcpGeoreferencing(_) => ErrorKind::Unsupported,
+        TiffError::TileOutOfRange { .. } => ErrorKind::OutOfBounds,
+        TiffError::Codec(c) => classify_codec_error(c),
+        TiffError::NeedMoreBytes { .. }
+        | TiffError::NeedRange { .. }
+        | TiffError::InvalidHeader
+        | TiffError::Corrupt(_)
+        | _ => ErrorKind::Corrupt,
+    }
+}
+
 impl IoError {
     /// Unwrap any [`IoError::Shared`] singleflight wrapper to inspect the underlying cause.
     pub fn root(&self) -> &IoError {
@@ -50,6 +125,51 @@ impl IoError {
             cur = inner;
         }
         cur
+    }
+
+    /// Classify this error into a high-level [`ErrorKind`] cause.
+    pub fn kind(&self) -> ErrorKind {
+        match self.root() {
+            IoError::Fs(e) => match e.kind() {
+                std::io::ErrorKind::NotFound => ErrorKind::NotFound,
+                std::io::ErrorKind::PermissionDenied => ErrorKind::Forbidden,
+                std::io::ErrorKind::TimedOut => ErrorKind::Timeout,
+                _ => ErrorKind::Io,
+            },
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            IoError::Http(req_err) => {
+                let mut src: Option<&(dyn std::error::Error + 'static)> =
+                    std::error::Error::source(req_err);
+                while let Some(s) = src {
+                    if matches!(s.downcast_ref::<IoError>(), Some(IoError::Forbidden(_))) {
+                        return ErrorKind::Forbidden;
+                    }
+                    src = s.source();
+                }
+                if req_err.is_timeout() {
+                    ErrorKind::Timeout
+                } else {
+                    ErrorKind::Upstream
+                }
+            }
+            IoError::Transport(_) | IoError::SourceChanged { .. } => ErrorKind::Upstream,
+            IoError::UpstreamTimeout(_) => ErrorKind::Timeout,
+            IoError::HttpStatus { status, .. } => match *status {
+                401 | 403 => ErrorKind::Forbidden,
+                404 => ErrorKind::NotFound,
+                408 | 504 => ErrorKind::Timeout,
+                _ => ErrorKind::Upstream,
+            },
+            IoError::RangeNotSupported { .. } | IoError::Unsupported(_) => ErrorKind::Unsupported,
+            IoError::ResponseTooLarge { .. } | IoError::LimitExceeded { .. } => {
+                ErrorKind::LimitExceeded
+            }
+            IoError::Tiff(e) => classify_tiff_error(e),
+            IoError::Codec(c) => classify_codec_error(c),
+            IoError::InvalidUri(_) | IoError::InvalidZone(_) => ErrorKind::InvalidInput,
+            IoError::Forbidden(_) => ErrorKind::Forbidden,
+            IoError::Shared(_) => ErrorKind::Internal,
+        }
     }
 
     /// An error that must never be absorbed by a per-asset fallback:
@@ -218,4 +338,189 @@ pub fn parse_content_range_total_str(content_range: &str) -> Option<u64> {
 pub(crate) fn parse_content_range_total(resp: &reqwest::Response) -> Option<u64> {
     let cr = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
     parse_content_range_total_str(cr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_codec::CodecError;
+    use cogzilla_tiff::TiffError;
+
+    #[test]
+    fn io_error_kind_classifies_every_variant() {
+        // Fs variants
+        assert_eq!(
+            IoError::Fs(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")).kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            IoError::Fs(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")).kind(),
+            ErrorKind::Forbidden
+        );
+        assert_eq!(
+            IoError::Fs(std::io::Error::new(std::io::ErrorKind::TimedOut, "slow")).kind(),
+            ErrorKind::Timeout
+        );
+        assert_eq!(
+            IoError::Fs(std::io::Error::other("disk io")).kind(),
+            ErrorKind::Io
+        );
+
+        // Transport, timeout, HTTP status, range, source changed
+        assert_eq!(IoError::Transport("reset".into()).kind(), ErrorKind::Upstream);
+        assert_eq!(IoError::UpstreamTimeout("5s".into()).kind(), ErrorKind::Timeout);
+        assert_eq!(
+            IoError::HttpStatus { status: 401, url: "https://ex".into() }.kind(),
+            ErrorKind::Forbidden
+        );
+        assert_eq!(
+            IoError::HttpStatus { status: 403, url: "https://ex".into() }.kind(),
+            ErrorKind::Forbidden
+        );
+        assert_eq!(
+            IoError::HttpStatus { status: 404, url: "https://ex".into() }.kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            IoError::HttpStatus { status: 408, url: "https://ex".into() }.kind(),
+            ErrorKind::Timeout
+        );
+        assert_eq!(
+            IoError::HttpStatus { status: 504, url: "https://ex".into() }.kind(),
+            ErrorKind::Timeout
+        );
+        assert_eq!(
+            IoError::HttpStatus { status: 502, url: "https://ex".into() }.kind(),
+            ErrorKind::Upstream
+        );
+        assert_eq!(
+            IoError::RangeNotSupported { url: "https://ex".into() }.kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            IoError::SourceChanged { url: "https://ex".into() }.kind(),
+            ErrorKind::Upstream
+        );
+
+        // Limits
+        assert_eq!(
+            IoError::ResponseTooLarge { limit: 1024, actual: Some(2048) }.kind(),
+            ErrorKind::LimitExceeded
+        );
+        let lim = IoError::LimitExceeded {
+            what: "source blocks per operation",
+            limit: 512,
+            actual: 513,
+        };
+        assert_eq!(lim.kind(), ErrorKind::LimitExceeded);
+        assert!(lim.to_string().contains("512 source blocks per operation"));
+        assert!(lim.to_string().contains("513"));
+
+        let lim_mib = IoError::LimitExceeded {
+            what: "decoded blocks per operation",
+            limit: 256 * 1024 * 1024,
+            actual: 258 * 1024 * 1024,
+        };
+        assert_eq!(lim_mib.kind(), ErrorKind::LimitExceeded);
+        assert!(lim_mib.to_string().contains("256 MiB"));
+
+        // TIFF variants
+        assert_eq!(
+            IoError::Tiff(TiffError::Corrupt("bad ifd")).kind(),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            IoError::Tiff(TiffError::InvalidHeader).kind(),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            IoError::Tiff(TiffError::NeedMoreBytes { required: 100, available: 10 }).kind(),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            IoError::Tiff(TiffError::NeedRange { offset: 0, end: 100 }).kind(),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            IoError::Tiff(TiffError::UnsupportedCompression(99)).kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            IoError::Tiff(TiffError::UnsupportedPredictor(99)).kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            IoError::Tiff(TiffError::UnsupportedSampleFormat { format: 4, bits: 32 }).kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            IoError::Tiff(TiffError::UnsupportedPhotometric { code: 8, name: "CIELab" }).kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            IoError::Tiff(TiffError::NotTiled).kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            IoError::Tiff(TiffError::MissingGeoTransform).kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            IoError::Tiff(TiffError::UnsupportedGcpGeoreferencing(4)).kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            IoError::Tiff(TiffError::TileOutOfRange {
+                tx: 10,
+                ty: 0,
+                band: 0,
+                tiles_across: 4,
+                tiles_down: 4,
+                bands: 1,
+            })
+            .kind(),
+            ErrorKind::OutOfBounds
+        );
+        assert_eq!(
+            IoError::Tiff(TiffError::Codec(CodecError::OutputLimitExceeded { limit: 64 })).kind(),
+            ErrorKind::LimitExceeded
+        );
+        assert_eq!(
+            IoError::Tiff(TiffError::Codec(CodecError::Unsupported("j2k".into()))).kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            IoError::Tiff(TiffError::Codec(CodecError::Webp)).kind(),
+            ErrorKind::Corrupt
+        );
+
+        // Codec variants
+        assert_eq!(
+            IoError::Codec(CodecError::Unsupported("lerc".into())).kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            IoError::Codec(CodecError::OutputLimitExceeded { limit: 128 }).kind(),
+            ErrorKind::LimitExceeded
+        );
+        assert_eq!(
+            IoError::Codec(CodecError::Deflate("bad stream".into())).kind(),
+            ErrorKind::Corrupt
+        );
+
+        // Input / Forbidden / Unsupported / Shared
+        assert_eq!(IoError::InvalidUri("ftp://x".into()).kind(), ErrorKind::InvalidInput);
+        assert_eq!(IoError::InvalidZone("bad".into()).kind(), ErrorKind::InvalidInput);
+        assert_eq!(IoError::Forbidden("https://evil".into()).kind(), ErrorKind::Forbidden);
+        assert_eq!(IoError::Unsupported("feature".into()).kind(), ErrorKind::Unsupported);
+        assert_eq!(
+            IoError::Shared(Arc::new(IoError::LimitExceeded {
+                what: "compressed tile bytes",
+                limit: 64 * 1024 * 1024,
+                actual: 65 * 1024 * 1024,
+            }))
+            .kind(),
+            ErrorKind::LimitExceeded
+        );
+    }
 }

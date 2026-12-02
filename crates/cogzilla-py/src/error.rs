@@ -152,7 +152,9 @@ fn io_err_ref(err: &EngineIoError) -> PyErr {
             BadRequestError::new_err(msg.clone())
         }
         EngineIoError::Unsupported(msg) => UnsupportedError::new_err(msg.clone()),
-        EngineIoError::ResponseTooLarge { .. } => LimitError::new_err(err.to_string()),
+        EngineIoError::ResponseTooLarge { .. } | EngineIoError::LimitExceeded { .. } => {
+            LimitError::new_err(err.to_string())
+        }
         EngineIoError::Fs(io_e) if io_e.kind() == std::io::ErrorKind::NotFound => {
             NotFoundError::new_err(err.to_string())
         }
