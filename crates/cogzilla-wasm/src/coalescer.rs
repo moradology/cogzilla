@@ -1,12 +1,15 @@
-//! Cross-tile byte-range coalescer for single-threaded `wasm32` (`#1392`, `#1384`, `#1394`).
+//! Cross-tile byte-range coalescer for single-threaded `wasm32` (`#1392`, `#1384`, `#1394`,
+//! `#1402`, `#1385`, `#1393`).
 //!
 //! Batches concurrent `ByteStore::get_range_validated` misses targeting the same `(uri, validator)`
-//! across neighboring viewport tiles, merges overlapping/adjacent (or gap-bounded) spans with
-//! `cogzilla_io::byte_store::coalesce_ranges`, dispatches one `fetch()` per merged span, and
-//! slices each caller's exact sub-range without altering block/chunk cache keys.
+//! across neighboring viewport tiles, prunes canceled callers before dispatch, merges
+//! overlapping/adjacent/gap-bounded spans with `cogzilla_io::coalesce_ranges`, streams `206`
+//! merged responses via `Response.body` (`ReadableStream`) so each tile wakes as soon as its
+//! sub-range arrives, and aborts a shared in-flight `AbortController` only when its final
+//! consumer cancels.
 
 #[cfg(target_arch = "wasm32")]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 #[cfg(target_arch = "wasm32")]
 use std::future::Future;
 #[cfg(target_arch = "wasm32")]
@@ -35,6 +38,9 @@ pub struct CoalescerConfig {
     pub early_flush_items: usize,
     /// Trigger an immediate flush when a batch reaches this many queued bytes.
     pub early_flush_bytes: u64,
+    /// Stream merged `206` spans via `Response.body` (`ReadableStream`) so earlier blocks wake
+    /// decoders before the full merged span finishes (`#1402`).
+    pub streaming: bool,
 }
 
 impl Default for CoalescerConfig {
@@ -50,6 +56,7 @@ impl Default for CoalescerConfig {
             max_span_bytes: 2 * 1024 * 1024,
             early_flush_items: 32,
             early_flush_bytes: 2 * 1024 * 1024,
+            streaming: true,
         }
     }
 }
@@ -67,6 +74,8 @@ pub(crate) mod wasm_impl {
     use wasm_bindgen::JsValue;
     use wasm_bindgen::closure::Closure;
     use wasm_bindgen_futures::{JsFuture, spawn_local};
+
+    use crate::range_cache::CompressedRangeCache;
 
     fn clone_io_error(err: &IoError) -> IoError {
         match err {
@@ -113,9 +122,51 @@ pub(crate) mod wasm_impl {
         }
     }
 
+    /// Ref-counted in-flight span handle (`#1385` / `#1393`): aborts the underlying JS
+    /// `AbortController` only when its final consumer cancels.
+    struct SpanFlight {
+        live_waiters: Cell<usize>,
+        aborted: Cell<bool>,
+        abort_controller: Option<JsValue>,
+    }
+
+    impl SpanFlight {
+        fn new(live_waiters: usize, abort_controller: Option<JsValue>) -> Rc<Self> {
+            Rc::new(Self {
+                live_waiters: Cell::new(live_waiters),
+                aborted: Cell::new(false),
+                abort_controller,
+            })
+        }
+
+        fn release_one(&self, cancelled: bool) {
+            let prev = self.live_waiters.get();
+            if prev == 0 {
+                return;
+            }
+            let next = prev - 1;
+            self.live_waiters.set(next);
+            if next == 0 && cancelled && !self.aborted.replace(true) {
+                if let Some(ref ac) = self.abort_controller
+                    && let Ok(abort_fn) = js_sys::Reflect::get(ac, &JsValue::from_str("abort"))
+                    && let Ok(f) = abort_fn.dyn_into::<js_sys::Function>()
+                {
+                    let _ = f.call0(ac);
+                }
+            }
+        }
+
+        fn is_aborted(&self) -> bool {
+            self.aborted.get()
+        }
+    }
+
     struct WaiterState {
         result: Option<Result<RangeResponse, IoError>>,
         waker: Option<Waker>,
+        cancelled: bool,
+        completed: bool,
+        flight: Option<Rc<SpanFlight>>,
     }
 
     struct WaiterFuture {
@@ -136,12 +187,37 @@ pub(crate) mod wasm_impl {
         }
     }
 
+    impl Drop for WaiterFuture {
+        fn drop(&mut self) {
+            let flight = {
+                let mut st = self.state.borrow_mut();
+                if st.completed || st.cancelled {
+                    None
+                } else {
+                    st.cancelled = true;
+                    st.waker = None;
+                    st.flight.take()
+                }
+            };
+            if let Some(f) = flight {
+                f.release_one(true);
+            }
+        }
+    }
+
     fn complete_waiter(waiter: &Rc<RefCell<WaiterState>>, res: Result<RangeResponse, IoError>) {
-        let waker = {
+        let (waker, flight) = {
             let mut st = waiter.borrow_mut();
+            if st.completed || st.cancelled {
+                return;
+            }
+            st.completed = true;
             st.result = Some(res);
-            st.waker.take()
+            (st.waker.take(), st.flight.take())
         };
+        if let Some(f) = flight {
+            f.release_one(false);
+        }
         if let Some(w) = waker {
             w.wake();
         }
@@ -159,13 +235,11 @@ pub(crate) mod wasm_impl {
         flushed: bool,
     }
 
-    /// Yield one microtask turn so all synchronous enqueues in the current JS tick land in the batch.
     async fn yield_microtask() {
         let p = js_sys::Promise::resolve(&JsValue::UNDEFINED);
         let _ = JsFuture::from(p).await;
     }
 
-    /// Sleep `ms` milliseconds via `globalThis.setTimeout` (falls back to microtask if unavailable).
     async fn sleep_ms(ms: u32) {
         if ms == 0 {
             yield_microtask().await;
@@ -187,11 +261,313 @@ pub(crate) mod wasm_impl {
         let _ = JsFuture::from(promise).await;
     }
 
+    fn create_abort_controller() -> Option<(JsValue, JsValue)> {
+        let global = js_sys::global();
+        let ctor = js_sys::Reflect::get(&global, &JsValue::from_str("AbortController"))
+            .ok()?
+            .dyn_into::<js_sys::Function>()
+            .ok()?;
+        let ac = js_sys::Reflect::construct(&ctor, &js_sys::Array::new()).ok()?;
+        let signal = js_sys::Reflect::get(&ac, &JsValue::from_str("signal")).ok()?;
+        Some((ac, signal))
+    }
+
+    fn parse_content_range_total(header: &str) -> Option<u64> {
+        let trimmed = header.trim();
+        let slash = trimmed.rfind('/')?;
+        let total_str = trimmed[slash + 1..].trim();
+        if total_str == "*" {
+            None
+        } else {
+            total_str.parse::<u64>().ok()
+        }
+    }
+
+    fn content_range_starts_at(header: &str, expected_start: u64) -> bool {
+        let trimmed = header.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("bytes ")
+            .or_else(|| trimmed.strip_prefix("BYTES "))
+        else {
+            return false;
+        };
+        let Some((start_str, _)) = rest.split_once('-') else {
+            return false;
+        };
+        start_str.trim().parse::<u64>().ok() == Some(expected_start)
+    }
+
+    /// Fetch a merged `206` span via `globalThis.fetch` + `AbortController` + `ReadableStream`,
+    /// delivering each completed waiter immediately as its sub-range finishes arriving (`#1402`).
+    ///
+    /// Returns `Ok(true)` if handled via streaming, `Ok(false)` if the caller should fall back
+    /// to `FetchByteStore::get_range_validated` (e.g. non-206 status or missing `Response.body`).
+    async fn try_stream_merged_span<F>(
+        uri: &str,
+        span_start: u64,
+        span_len: u64,
+        validator: Option<&RemoteValidator>,
+        span_waiters: &[(TileByteReq, Rc<RefCell<WaiterState>>)],
+        flight: &Rc<SpanFlight>,
+        signal: Option<&JsValue>,
+        range_cache: &Rc<RefCell<CompressedRangeCache>>,
+        on_remote_bytes: &F,
+    ) -> Result<bool, IoError>
+    where
+        F: Fn(u64),
+    {
+        if flight.is_aborted() || span_len == 0 {
+            return Ok(true);
+        }
+        let global = js_sys::global();
+        let Ok(fetch_fn) = js_sys::Reflect::get(&global, &JsValue::from_str("fetch"))
+            .and_then(|v| v.dyn_into::<js_sys::Function>())
+        else {
+            return Ok(false);
+        };
+
+        let init = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&init, &JsValue::from_str("method"), &JsValue::from_str("GET"));
+        let _ = js_sys::Reflect::set(&init, &JsValue::from_str("mode"), &JsValue::from_str("cors"));
+        if let Some(sig) = signal {
+            let _ = js_sys::Reflect::set(&init, &JsValue::from_str("signal"), sig);
+        }
+        let headers = js_sys::Object::new();
+        let end_incl = span_start.saturating_add(span_len).saturating_sub(1);
+        let range_hdr = format!("bytes={span_start}-{end_incl}");
+        let _ = js_sys::Reflect::set(
+            &headers,
+            &JsValue::from_str("Range"),
+            &JsValue::from_str(&range_hdr),
+        );
+        if let Some(etag) = validator.and_then(|v| v.etag.as_deref()) {
+            let _ = js_sys::Reflect::set(
+                &headers,
+                &JsValue::from_str("If-Match"),
+                &JsValue::from_str(etag),
+            );
+        }
+        let _ = js_sys::Reflect::set(&init, &JsValue::from_str("headers"), &headers);
+
+        let promise = fetch_fn
+            .call2(&global, &JsValue::from_str(uri), &init)
+            .map_err(|e| IoError::Transport(format!("fetch() call failed: {e:?}")))?
+            .dyn_into::<js_sys::Promise>()
+            .map_err(|_| IoError::Transport("fetch() did not return Promise".into()))?;
+
+        let resp_val = JsFuture::from(promise)
+            .await
+            .map_err(|e| IoError::Transport(format!("fetch() rejected: {e:?}")))?;
+
+        let status = js_sys::Reflect::get(&resp_val, &JsValue::from_str("status"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .map(|n| n as u16)
+            .unwrap_or(0);
+
+        if status == 412 {
+            return Err(IoError::SourceChanged {
+                url: uri.to_string(),
+            });
+        }
+        if status != 206 {
+            // Fall back to FetchByteStore for 200 / 416 / error handling
+            return Ok(false);
+        }
+
+        let resp_headers = js_sys::Reflect::get(&resp_val, &JsValue::from_str("headers"))
+            .unwrap_or(JsValue::NULL);
+        let get_hdr = |name: &str| -> Option<String> {
+            let f = js_sys::Reflect::get(&resp_headers, &JsValue::from_str("get"))
+                .ok()?
+                .dyn_into::<js_sys::Function>()
+                .ok()?;
+            f.call1(&resp_headers, &JsValue::from_str(name))
+                .ok()?
+                .as_string()
+        };
+        let cr = get_hdr("content-range");
+        if let Some(ref cr_val) = cr
+            && !content_range_starts_at(cr_val, span_start)
+        {
+            return Err(IoError::RangeNotSupported {
+                url: uri.to_string(),
+            });
+        }
+        let total_size = cr.as_deref().and_then(parse_content_range_total);
+        let etag = get_hdr("etag");
+        let last_modified = get_hdr("last-modified");
+
+        let body = js_sys::Reflect::get(&resp_val, &JsValue::from_str("body"))
+            .unwrap_or(JsValue::NULL);
+        if body.is_null() || body.is_undefined() {
+            return Ok(false);
+        }
+        let Ok(get_reader) = js_sys::Reflect::get(&body, &JsValue::from_str("getReader"))
+            .and_then(|v| v.dyn_into::<js_sys::Function>())
+        else {
+            return Ok(false);
+        };
+        let Ok(reader) = get_reader.call0(&body) else {
+            return Ok(false);
+        };
+        let Ok(read_fn) = js_sys::Reflect::get(&reader, &JsValue::from_str("read"))
+            .and_then(|v| v.dyn_into::<js_sys::Function>())
+        else {
+            return Ok(false);
+        };
+        let cancel_fn = js_sys::Reflect::get(&reader, &JsValue::from_str("cancel"))
+            .ok()
+            .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+        let release_fn = js_sys::Reflect::get(&reader, &JsValue::from_str("releaseLock"))
+            .ok()
+            .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+
+        struct StreamSlot {
+            start: u64,
+            end: u64,
+            len: usize,
+            buf: Option<Vec<u8>>,
+            written: usize,
+            done: bool,
+            waiter: Rc<RefCell<WaiterState>>,
+        }
+
+        let mut slots: Vec<StreamSlot> = span_waiters
+            .iter()
+            .map(|(req, w)| StreamSlot {
+                start: req.offset,
+                end: req.offset.saturating_add(u64::from(req.len)),
+                len: req.len as usize,
+                buf: None,
+                written: 0,
+                done: false,
+                waiter: Rc::clone(w),
+            })
+            .collect();
+        slots.sort_by_key(|s| s.start);
+
+        let mut active = slots.len();
+        let mut stream_pos = span_start;
+        let mut total_bytes_read: u64 = 0;
+
+        loop {
+            if active == 0 || flight.is_aborted() {
+                if let Some(ref cancel) = cancel_fn
+                    && let Ok(p) = cancel.call0(&reader)
+                    && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
+                {
+                    let _ = JsFuture::from(promise).await;
+                }
+                break;
+            }
+            let read_promise = read_fn
+                .call0(&reader)
+                .map_err(|e| IoError::Transport(format!("ReadableStream.read() failed: {e:?}")))?
+                .dyn_into::<js_sys::Promise>()
+                .map_err(|_| IoError::Transport("ReadableStream.read() returned non-Promise".into()))?;
+            let chunk_obj = JsFuture::from(read_promise)
+                .await
+                .map_err(|e| IoError::Transport(format!("ReadableStream.read() rejected: {e:?}")))?;
+            let done = js_sys::Reflect::get(&chunk_obj, &JsValue::from_str("done"))
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if done {
+                break;
+            }
+            let val = js_sys::Reflect::get(&chunk_obj, &JsValue::from_str("value"))
+                .unwrap_or(JsValue::UNDEFINED);
+            if val.is_null() || val.is_undefined() {
+                continue;
+            }
+            let u8arr = js_sys::Uint8Array::new(&val);
+            let chunk_len = u8arr.length() as usize;
+            if chunk_len == 0 {
+                continue;
+            }
+            let mut chunk_buf = vec![0u8; chunk_len];
+            u8arr.copy_to(&mut chunk_buf);
+
+            let chunk_start = stream_pos;
+            let chunk_end = stream_pos.saturating_add(chunk_len as u64);
+            stream_pos = chunk_end;
+            total_bytes_read = total_bytes_read.saturating_add(chunk_len as u64);
+
+            for slot in &mut slots {
+                if slot.done {
+                    continue;
+                }
+                if slot.waiter.borrow().cancelled {
+                    slot.done = true;
+                    slot.buf = None;
+                    active = active.saturating_sub(1);
+                    continue;
+                }
+                if slot.start >= chunk_end {
+                    break;
+                }
+                if slot.end <= chunk_start {
+                    continue;
+                }
+                let copy_start = slot.start.max(chunk_start);
+                let copy_end = slot.end.min(chunk_end);
+                let copy_len = usize::try_from(copy_end.saturating_sub(copy_start)).unwrap_or(0);
+                if copy_len == 0 {
+                    continue;
+                }
+                let buf = slot.buf.get_or_insert_with(|| vec![0u8; slot.len]);
+                let src_off = usize::try_from(copy_start - chunk_start).unwrap_or(0);
+                let dst_off = usize::try_from(copy_start - slot.start).unwrap_or(0);
+                if src_off + copy_len <= chunk_buf.len() && dst_off + copy_len <= buf.len() {
+                    buf[dst_off..dst_off + copy_len]
+                        .copy_from_slice(&chunk_buf[src_off..src_off + copy_len]);
+                    slot.written += copy_len;
+                }
+                if slot.written >= slot.len {
+                    slot.done = true;
+                    active = active.saturating_sub(1);
+                    let completed_bytes = Bytes::from(slot.buf.take().unwrap_or_default());
+                    let rr = RangeResponse {
+                        bytes: completed_bytes,
+                        etag: etag.clone(),
+                        last_modified: last_modified.clone(),
+                        total_size,
+                    };
+                    range_cache.borrow_mut().insert(uri, slot.start, &rr);
+                    complete_waiter(&slot.waiter, Ok(rr));
+                }
+            }
+        }
+
+        if let Some(release) = release_fn {
+            let _ = release.call0(&reader);
+        }
+        if total_bytes_read > 0 {
+            on_remote_bytes(total_bytes_read);
+        }
+
+        // Fail any remaining incomplete (non-cancelled) slots due to truncated stream
+        for slot in slots {
+            if !slot.done && !slot.waiter.borrow().cancelled {
+                complete_waiter(
+                    &slot.waiter,
+                    Err(IoError::Transport(format!(
+                        "truncated coalesced range at offset {}: expected {}, received {}",
+                        slot.start, slot.len, slot.written
+                    ))),
+                );
+            }
+        }
+        Ok(true)
+    }
+
     /// Per-store cross-tile range coalescer shared by all clones of `WasmByteStore`.
     #[derive(Clone)]
     pub(crate) struct WasmRangeCoalescer {
         config: Rc<RefCell<CoalescerConfig>>,
         pending: Rc<RefCell<FxHashMap<BatchKey, Rc<RefCell<PendingBatch>>>>>,
+        range_cache: Rc<RefCell<CompressedRangeCache>>,
     }
 
     impl Default for WasmRangeCoalescer {
@@ -199,6 +575,7 @@ pub(crate) mod wasm_impl {
             Self {
                 config: Rc::new(RefCell::new(CoalescerConfig::default())),
                 pending: Rc::new(RefCell::new(FxHashMap::default())),
+                range_cache: Rc::new(RefCell::new(CompressedRangeCache::default())),
             }
         }
     }
@@ -210,6 +587,10 @@ pub(crate) mod wasm_impl {
 
         pub(crate) fn set_config(&self, cfg: CoalescerConfig) {
             *self.config.borrow_mut() = cfg;
+        }
+
+        pub(crate) fn range_cache(&self) -> &Rc<RefCell<CompressedRangeCache>> {
+            &self.range_cache
         }
 
         pub(crate) async fn fetch_range<F>(
@@ -224,6 +605,14 @@ pub(crate) mod wasm_impl {
         where
             F: Fn(u64) + Clone + 'static,
         {
+            if let Some(hit) = self
+                .range_cache
+                .borrow_mut()
+                .get(&uri, offset, len, validator.as_ref())
+            {
+                return Ok(hit);
+            }
+
             let Ok(len_u32) = u32::try_from(len) else {
                 let rr = inner
                     .get_range_validated(&uri, offset, len, validator.as_ref())
@@ -239,6 +628,9 @@ pub(crate) mod wasm_impl {
             let waiter = Rc::new(RefCell::new(WaiterState {
                 result: None,
                 waker: None,
+                cancelled: false,
+                completed: false,
+                flight: None,
             }));
 
             let (batch_rc, is_new, should_early_flush) = {
@@ -312,6 +704,11 @@ pub(crate) mod wasm_impl {
                     map.remove(&key);
                 }
             }
+            // Pre-dispatch pruning (#1393 / #1385): drop any caller that canceled before flush!
+            let items: Vec<QueuedRange> = items
+                .into_iter()
+                .filter(|q| !q.waiter.borrow().cancelled)
+                .collect();
             if items.is_empty() {
                 return;
             }
@@ -343,10 +740,60 @@ pub(crate) mod wasm_impl {
                 let uri_c = key.uri.clone();
                 let val_c = validator.clone();
                 let on_bytes_c = on_remote_bytes.clone();
+                let range_cache_c = Rc::clone(&self.range_cache);
                 let span_start = span.start;
                 let span_len = span.end.saturating_sub(span.start);
+                let use_streaming = cfg.streaming && span_waiters.len() >= 2;
+
+                let (ac, sig) = match create_abort_controller() {
+                    Some((a, s)) => (Some(a), Some(s)),
+                    None => (None, None),
+                };
+                let flight = SpanFlight::new(span_waiters.len(), ac);
+                for (_, w) in &span_waiters {
+                    w.borrow_mut().flight = Some(Rc::clone(&flight));
+                }
 
                 spawn_local(async move {
+                    if use_streaming {
+                        match try_stream_merged_span(
+                            &uri_c,
+                            span_start,
+                            span_len,
+                            val_c.as_ref(),
+                            &span_waiters,
+                            &flight,
+                            sig.as_ref(),
+                            &range_cache_c,
+                            &on_bytes_c,
+                        )
+                        .await
+                        {
+                            Ok(true) => return,
+                            Ok(false) => {} // fall through to standard FetchByteStore
+                            Err(err) => {
+                                let last_idx = span_waiters.len().saturating_sub(1);
+                                let mut err_opt = Some(err);
+                                for (idx, (_req, w)) in span_waiters.into_iter().enumerate() {
+                                    let e = if idx == last_idx {
+                                        err_opt.take().unwrap_or_else(|| {
+                                            IoError::Transport("coalesced span fetch failed".into())
+                                        })
+                                    } else if let Some(ref orig) = err_opt {
+                                        clone_io_error(orig)
+                                    } else {
+                                        IoError::Transport("coalesced span fetch failed".into())
+                                    };
+                                    complete_waiter(&w, Err(e));
+                                }
+                                return;
+                            }
+                        }
+                    }
+
+                    if flight.is_aborted() {
+                        return;
+                    }
                     let fetch_res = inner_c
                         .get_range_validated(&uri_c, span_start, span_len, val_c.as_ref())
                         .await;
@@ -355,6 +802,7 @@ pub(crate) mod wasm_impl {
                             let fetched = rr.bytes.len() as u64;
                             if fetched > 0 {
                                 on_bytes_c(fetched);
+                                range_cache_c.borrow_mut().insert(&uri_c, span_start, &rr);
                             }
                             for (req, w) in span_waiters {
                                 let rel_start =
@@ -410,9 +858,10 @@ mod tests {
     use cogzilla_tiler::{TileByteReq, coalesce_ranges};
 
     #[test]
-    fn default_config_uses_1ms_window_and_32k_gap_coalescing() {
+    fn default_config_uses_1ms_window_streaming_and_32k_gap_coalescing() {
         let cfg = CoalescerConfig::default();
         assert!(cfg.enabled);
+        assert!(cfg.streaming);
         assert_eq!(cfg.window_ms, 1);
         assert_eq!(cfg.max_gap_bytes, 32 * 1024);
         assert_eq!(cfg.max_span_bytes, 2 * 1024 * 1024);
@@ -429,14 +878,12 @@ mod tests {
             TileByteReq { slot: 3, offset: 2001, len: 100 }, // 1-byte gap
             TileByteReq { slot: 4, offset: 50_000, len: 100 }, // > 32 KiB gap
         ];
-        // Zero-gap mode splits at the 1-byte gap
         let zero_spans = coalesce_ranges(reqs.clone(), 0, 2 * 1024 * 1024);
         assert_eq!(zero_spans.len(), 3);
         assert_eq!((zero_spans[0].start, zero_spans[0].end), (1000, 2000));
         assert_eq!((zero_spans[1].start, zero_spans[1].end), (2001, 2101));
         assert_eq!((zero_spans[2].start, zero_spans[2].end), (50_000, 50_100));
 
-        // Default 32 KiB gap bridges the 1-byte gap but splits the >32 KiB gap
         let cfg = CoalescerConfig::default();
         let default_spans = coalesce_ranges(reqs, cfg.max_gap_bytes, cfg.max_span_bytes);
         assert_eq!(default_spans.len(), 2);

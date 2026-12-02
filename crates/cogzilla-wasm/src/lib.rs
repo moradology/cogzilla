@@ -11,10 +11,12 @@
 pub mod coalescer;
 pub mod engine;
 pub mod options;
+pub mod range_cache;
 pub mod store;
 
 pub use coalescer::CoalescerConfig;
 pub use engine::{DEFAULT_ZARR_LATEST_TTL, WasmEngine, WasmError};
+pub use range_cache::{CompressedRangeCache, DEFAULT_COMPRESSED_RANGE_CACHE_BYTES};
 pub use options::{
     CogMetadata, ParsedWasmZarrSel, RenderOptions, WasmCacheStats, ZarrMetadata, ZarrRenderOptions,
     build_dem_params, build_render_plan, parse_colormap, parse_pixel_selection, parse_resample,
@@ -73,11 +75,27 @@ mod browser_bindings {
     pub fn clear_caches() {
         ENGINE.with(|cell| {
             let cfg = cell.borrow().ctx.store.coalescer_config();
+            let rc_bytes = cell.borrow().ctx.store.compressed_range_cache_bytes();
             cell.borrow().clear_caches();
             let next = WasmEngine::default();
             next.ctx.store.set_coalescer_config(cfg);
+            next.ctx.store.set_compressed_range_cache_bytes(rc_bytes);
             *cell.borrow_mut() = Rc::new(next);
         });
+    }
+
+    /// Enable or disable `ReadableStream` streaming of merged `206` coalesced ranges (`#1402`).
+    #[wasm_bindgen]
+    pub fn set_range_coalescer_streaming(streaming: bool) {
+        let mut cfg = engine().ctx.store.coalescer_config();
+        cfg.streaming = streaming;
+        engine().ctx.store.set_coalescer_config(cfg);
+    }
+
+    /// Configure the byte-bounded compressed-range reuse cache (`#1385`, default 16 MiB; `0` disables).
+    #[wasm_bindgen]
+    pub fn set_compressed_range_cache_bytes(bytes: u32) {
+        engine().ctx.store.set_compressed_range_cache_bytes(bytes as usize);
     }
 
     /// Configure the cross-tile HTTP byte-range coalescer (`#1392`, `#1384`, `#1394`).
@@ -379,5 +397,6 @@ pub use browser_bindings::{
     drop_render_options, drop_zarr_options, open_cog, open_zarr, register_local_cog, render_tile,
     render_tile_rgba, render_tile_rgba_with_handle, render_tile_with_handle, render_zarr_tile,
     render_zarr_tile_rgba, render_zarr_tile_rgba_with_handle, render_zarr_tile_with_handle,
-    set_range_coalescer_config, set_zarr_latest_ttl_ms,
+    set_compressed_range_cache_bytes, set_range_coalescer_config, set_range_coalescer_streaming,
+    set_zarr_latest_ttl_ms,
 };
