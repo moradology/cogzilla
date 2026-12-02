@@ -186,12 +186,105 @@ pub(crate) struct StencilTileGrid {
     pub(crate) tile_h: u32,
 }
 
-pub(crate) fn collect_stencil_tiles(
+/// Small-set accumulator for touched `(tx, ty)` tiles (#956): stores up to 8 unique tiles inline
+/// on the stack (covering all single-point queries without SipHash/heap allocation) and promotes
+/// to a `HashSet` only for larger multi-point batches.
+enum TouchedTiles {
+    Small { buf: [(u32, u32); 8], len: usize },
+    Large(HashSet<(u32, u32)>),
+}
+
+impl TouchedTiles {
+    #[inline]
+    fn new() -> Self {
+        Self::Small {
+            buf: [(0, 0); 8],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Small { len, .. } => *len == 0,
+            Self::Large(set) => set.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, tile: (u32, u32)) {
+        match self {
+            Self::Small { buf, len } => {
+                if buf[..*len].contains(&tile) {
+                    return;
+                }
+                if *len < buf.len() {
+                    buf[*len] = tile;
+                    *len += 1;
+                } else {
+                    let mut set = HashSet::with_capacity(16);
+                    set.extend(buf.iter().copied());
+                    set.insert(tile);
+                    *self = Self::Large(set);
+                }
+            }
+            Self::Large(set) => {
+                set.insert(tile);
+            }
+        }
+    }
+
+    fn into_vec(self) -> Vec<(u32, u32)> {
+        match self {
+            Self::Small { buf, len } => buf[..len].to_vec(),
+            Self::Large(set) => set.into_iter().collect(),
+        }
+    }
+}
+
+/// Small-map lookup for fetched tiles (#956): avoids `HashMap` allocation for `<= 8` blocks
+/// (all single-point queries).
+enum TileLookup<'a, K: Copy + Eq + std::hash::Hash> {
+    Small(Vec<(K, &'a Arc<DecodedTile>)>),
+    Large(HashMap<K, &'a Arc<DecodedTile>>),
+}
+
+impl<'a, K: Copy + Eq + std::hash::Hash> TileLookup<'a, K> {
+    fn from_pairs(pairs: impl ExactSizeIterator<Item = (K, Option<&'a Arc<DecodedTile>>)>) -> Self {
+        if pairs.len() <= 8 {
+            let mut v = Vec::with_capacity(pairs.len());
+            for (k, opt) in pairs {
+                if let Some(t) = opt {
+                    v.push((k, t));
+                }
+            }
+            Self::Small(v)
+        } else {
+            let mut m = HashMap::with_capacity(pairs.len());
+            for (k, opt) in pairs {
+                if let Some(t) = opt {
+                    m.insert(k, t);
+                }
+            }
+            Self::Large(m)
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &K) -> Option<&'a Arc<DecodedTile>> {
+        match self {
+            Self::Small(v) => v.iter().find_map(|(k, t)| (k == key).then_some(*t)),
+            Self::Large(m) => m.get(key).copied(),
+        }
+    }
+}
+
+pub(crate) fn collect_stencil_tiles_with(
     col_f: f64,
     row_f: f64,
     grid: StencilTileGrid,
     mode: PointResample,
-    tile_set: &mut HashSet<(u32, u32)>,
+    mut emit: impl FnMut((u32, u32)),
 ) -> bool {
     if !col_f.is_finite() || !row_f.is_finite() {
         return false;
@@ -207,7 +300,7 @@ pub(crate) fn collect_stencil_tiles(
             if col < 0 || row < 0 || col >= ifd_w || row >= ifd_h {
                 return false;
             }
-            tile_set.insert(((col / tw) as u32, (row / th) as u32));
+            emit(((col / tw) as u32, (row / th) as u32));
             true
         }
         PointResample::Bilinear => {
@@ -226,7 +319,7 @@ pub(crate) fn collect_stencil_tiles(
                 for dx in 0..=1 {
                     let px = x0 + dx;
                     if px >= 0 && px < ifd_w {
-                        tile_set.insert(((px / tw) as u32, (py / th) as u32));
+                        emit(((px / tw) as u32, (py / th) as u32));
                     }
                 }
             }
@@ -248,13 +341,25 @@ pub(crate) fn collect_stencil_tiles(
                 for dx in -1..=2 {
                     let px = x0 + dx;
                     if px >= 0 && px < ifd_w {
-                        tile_set.insert(((px / tw) as u32, (py / th) as u32));
+                        emit(((px / tw) as u32, (py / th) as u32));
                     }
                 }
             }
             true
         }
     }
+}
+
+pub(crate) fn collect_stencil_tiles(
+    col_f: f64,
+    row_f: f64,
+    grid: StencilTileGrid,
+    mode: PointResample,
+    tile_set: &mut HashSet<(u32, u32)>,
+) -> bool {
+    collect_stencil_tiles_with(col_f, row_f, grid, mode, |t| {
+        tile_set.insert(t);
+    })
 }
 
 pub(crate) fn eval_stencil_f64(
@@ -481,7 +586,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
     let rpc_scale_y = (full.height as f64) / (ifd.height.max(1) as f64);
 
     let mut pixel_coords: Vec<Option<(f64, f64)>> = Vec::with_capacity(lonlat_pts.len());
-    let mut touched_tiles: HashSet<(u32, u32)> = HashSet::new();
+    let mut touched_tiles = TouchedTiles::new();
 
     for &(norm_lon, lat) in lonlat_pts {
         if !norm_lon.is_finite() || !lat.is_finite() || lat.abs() > 90.0 {
@@ -506,7 +611,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
             let sx = lon_domain.wrap_lon_into_domain(sx);
             ifd.crs_to_pixel_pt(sx, sy)
         };
-        if collect_stencil_tiles(
+        if collect_stencil_tiles_with(
             col_f,
             row_f,
             StencilTileGrid {
@@ -516,7 +621,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
                 tile_h: ifd.tile_height,
             },
             mode,
-            &mut touched_tiles,
+            |t| touched_tiles.insert(t),
         ) {
             pixel_coords.push(Some((col_f, row_f)));
         } else {
@@ -533,8 +638,10 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
     }
     let in_bounds_points = pixel_coords.iter().filter(|pc| pc.is_some()).count();
 
-    let mut morton_tiles: Vec<(u32, u32)> = touched_tiles.into_iter().collect();
-    morton_tiles.sort_unstable_by_key(|&(tx, ty)| (morton2d(tx, ty), ty, tx));
+    let mut morton_tiles: Vec<(u32, u32)> = touched_tiles.into_vec();
+    if morton_tiles.len() > 1 {
+        morton_tiles.sort_unstable_by_key(|&(tx, ty)| (morton2d(tx, ty), ty, tx));
+    }
 
     let maybe_unscale = |b: usize, v: f64| -> f64 {
         if let Some(nd) = nodata_override
@@ -570,11 +677,12 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
                 .collect();
             let tiles = engine.get_blocks(cog, effective_ifd, &indices).await?;
             let n_blocks = indices.len();
-            let tile_map: HashMap<(u32, u32), &Arc<DecodedTile>> = morton_tiles
-                .iter()
-                .zip(tiles.iter())
-                .filter_map(|(&k, opt)| opt.as_ref().map(|t| (k, t)))
-                .collect();
+            let tile_map = TileLookup::from_pairs(
+                morton_tiles
+                    .iter()
+                    .copied()
+                    .zip(tiles.iter().map(Option::as_ref)),
+            );
 
             let mut out_rows = Vec::with_capacity(lonlat_pts.len());
             for pc in pixel_coords {
@@ -622,11 +730,11 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
                 }
             }
             let tiles = engine.get_blocks(cog, effective_ifd, &indices).await?;
-            let tile_map: HashMap<(u32, u32, usize), &Arc<DecodedTile>> = keys
-                .iter()
-                .zip(tiles.iter())
-                .filter_map(|(&k, opt)| opt.as_ref().map(|t| (k, t)))
-                .collect();
+            let tile_map = TileLookup::from_pairs(
+                keys.iter()
+                    .copied()
+                    .zip(tiles.iter().map(Option::as_ref)),
+            );
 
             let mut out_rows = Vec::with_capacity(lonlat_pts.len());
             for pc in pixel_coords {
@@ -961,5 +1069,31 @@ mod tests {
             crate::geo::coord_to_lonlat(0.0, 200.0, Some(&wgs84)),
             Err(TilerError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn touched_tiles_deduplicates_inline_and_promotes_past_eight_956() {
+        let mut small = TouchedTiles::new();
+        assert!(small.is_empty());
+        for _ in 0..3 {
+            small.insert((1, 2));
+            small.insert((3, 4));
+        }
+        assert!(matches!(small, TouchedTiles::Small { len: 2, .. }));
+        let mut v = small.into_vec();
+        v.sort_unstable();
+        assert_eq!(v, vec![(1, 2), (3, 4)]);
+
+        let mut promoted = TouchedTiles::new();
+        for i in 0..12u32 {
+            promoted.insert((i, i + 1));
+            promoted.insert((i, i + 1));
+        }
+        assert!(matches!(promoted, TouchedTiles::Large(_)));
+        let mut v = promoted.into_vec();
+        v.sort_unstable();
+        assert_eq!(v.len(), 12);
+        assert_eq!(v[0], (0, 1));
+        assert_eq!(v[11], (11, 12));
     }
 }

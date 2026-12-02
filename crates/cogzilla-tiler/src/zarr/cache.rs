@@ -9,8 +9,8 @@ use bytes::Bytes;
 pub(crate) use cogzilla_io::FlightLock;
 use cogzilla_io::{ByteBudget, EvictTarget, SingleflightLruCache, SyncMap, new_flight_lock};
 use cogzilla_zarr::{
-    ArrayMeta, GroupView, TimeseriesTzSlab, ZarrError, ZarrGeo, ZarrHierarchy, ZarrStore,
-    ZarrWindowBlocks, resolve_geo,
+    ArrayMeta, GroupView, MultiscalePyramid, TimeseriesTzSlab, ZarrError, ZarrGeo, ZarrHierarchy,
+    ZarrStore, ZarrWindowBlocks, resolve_geo,
 };
 use serde::{Deserialize, Serialize};
 
@@ -113,6 +113,8 @@ struct ZarrGeoEntry {
 pub struct ZarrGeoCache {
     map: SyncMap<(String, String), ZarrGeoEntry>,
     inflight: SyncMap<(String, String), FlightLock>,
+    /// Per-store-validator cache of discovered [`MultiscalePyramid`] keyed by `variable.unwrap_or("")` (#956).
+    multiscales: SyncMap<String, Option<Arc<MultiscalePyramid>>>,
     budget: ByteBudget,
 }
 
@@ -139,6 +141,7 @@ impl ZarrGeoCache {
         Self {
             map: SyncMap::new(),
             inflight: SyncMap::new(),
+            multiscales: SyncMap::new(),
             budget: ByteBudget::new(max_entries.max(1) as u64),
         }
     }
@@ -154,6 +157,7 @@ impl ZarrGeoCache {
     pub fn clear(&self) {
         self.map.clear();
         self.inflight.clear();
+        self.multiscales.clear();
     }
 
     pub(crate) fn get(&self, key: &(String, String)) -> Option<Arc<ZarrGeo>> {
@@ -776,6 +780,37 @@ impl ZarrCaches {
     /// inside `ZarrHierarchyCache` so 1D rectilinear tables and 2D curvilinear 16x16-patch
     /// BVHs are built once per store validator and reused across every open/tile/bbox/preview/
     /// contours/point/stats/timeseries/STAC-open request (#820, #855).
+    /// Discover and cache the root [`MultiscalePyramid`] for `(url, validator, variable)` (#956).
+    /// Caches negative (`None`) results too so non-multiscale stores skip re-walking root attrs.
+    pub fn discover_multiscale_cached(
+        &self,
+        url: Option<&str>,
+        validator: &str,
+        hierarchy: &ZarrHierarchy,
+        variable: Option<&str>,
+    ) -> Option<Arc<MultiscalePyramid>> {
+        let var_key = variable.unwrap_or("");
+        if let Some(gc) = url.and_then(|u| self.hierarchies.geo_cache_for(u, validator)) {
+            if let Some(hit) = gc.multiscales.with_value(var_key, Clone::clone) {
+                return hit;
+            }
+            let discovered = hierarchy
+                .group(None)
+                .ok()
+                .and_then(|root_g| MultiscalePyramid::discover(hierarchy, &root_g, variable).ok().flatten())
+                .map(Arc::new);
+            if gc.multiscales.len() < MAX_ZARR_GEO_CACHE_ENTRIES {
+                gc.multiscales.insert(var_key.to_string(), discovered.clone());
+            }
+            return discovered;
+        }
+        hierarchy
+            .group(None)
+            .ok()
+            .and_then(|root_g| MultiscalePyramid::discover(hierarchy, &root_g, variable).ok().flatten())
+            .map(Arc::new)
+    }
+
     pub async fn resolve_geo_cached<Z: ZarrStore>(
         &self,
         params: &ZarrGeoResolveParams<'_, Z>,

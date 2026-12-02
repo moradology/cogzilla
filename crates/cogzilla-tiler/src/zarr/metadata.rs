@@ -76,8 +76,7 @@ pub async fn resolve_multiscale_group_for_tile<Z: ZarrStore>(
     } = *params;
     let mut effective_group = explicit_group.map(str::to_string);
     if effective_group.is_none()
-        && let Ok(root_g) = hierarchy.group(None)
-        && let Ok(Some(pyr)) = MultiscalePyramid::discover(hierarchy, &root_g, variable)
+        && let Some(pyr) = caches.discover_multiscale_cached(url, validator, hierarchy, variable)
     {
         let base_lvl = &pyr.levels[0];
         if let Ok(base_g) = hierarchy.group(Some(&base_lvl.group_path))
