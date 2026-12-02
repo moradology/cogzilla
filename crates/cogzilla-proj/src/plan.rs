@@ -1751,5 +1751,140 @@ mod rpc_plan_tests {
             }
         }
     }
+
+    struct NodataDem;
+    impl ElevationSampler for NodataDem {
+        fn sample_lonlat(&self, _lon_deg: f64, _lat_deg: f64) -> Option<f64> {
+            None
+        }
+    }
+
+    #[test]
+    fn build_rpc_low_zoom_off_tile_dem_fallback_and_overview_scale() {
+        let rpc = make_off_nadir_rpc();
+
+        // Tile completely outside RPC footprint (opposite hemisphere) returns None
+        let far_tile = TileCoord { z: 14, x: 12000, y: 8000 };
+        assert!(
+            CoordPlan::<256>::build_rpc(
+                &rpc,
+                None,
+                RpcPlanSpec {
+                    rpc_height: 0.0,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    ifd_w: 4096,
+                    ifd_h: 4096,
+                },
+                far_tile,
+            )
+            .is_none()
+        );
+
+        // Low zoom (z <= 8) bypasses Grid2D and builds Exact2D
+        let n8 = 1u32 << 8;
+        let tx8 = (((-122.25 + 180.0) / 360.0) * (n8 as f64)).floor() as u32;
+        let lat_r = 37.75_f64.to_radians();
+        let ty8 = (((1.0 - (lat_r.tan() + 1.0 / lat_r.cos()).ln() / std::f64::consts::PI) / 2.0)
+            * (n8 as f64))
+            .floor() as u32;
+        let low_z_tile = TileCoord { z: 8, x: tx8, y: ty8 };
+        let low_plan = CoordPlan::<64>::build_rpc(
+            &rpc,
+            None,
+            RpcPlanSpec {
+                rpc_height: 50.0,
+                scale_x: 2.0,
+                scale_y: 2.0,
+                ifd_w: 2048,
+                ifd_h: 2048,
+            },
+            low_z_tile,
+        )
+        .expect("z=8 tile covers RPC scene");
+        assert!(matches!(low_plan, CoordPlan::Exact2D { .. }));
+        let (c0, c1, r0, r1) = low_plan.src_pixel_bounds();
+        assert!(c0 >= 0 && c0 <= c1 && c1 < 2048);
+        assert!(r0 >= 0 && r0 <= r1 && r1 < 2048);
+        let (tx0, tx1, ty0, ty1) = low_plan.src_tile_range(256, 256, 8, 8);
+        assert!(tx0 <= tx1 && tx1 < 8 && ty0 <= ty1 && ty1 < 8);
+
+        // Nodata DEM falls back to RpcPlanSpec::rpc_height identically to dem = None
+        let n14 = 1u32 << 14;
+        let tx14 = (((-122.25 + 180.0) / 360.0) * (n14 as f64)).floor() as u32;
+        let ty14 = (((1.0 - (lat_r.tan() + 1.0 / lat_r.cos()).ln() / std::f64::consts::PI) / 2.0)
+            * (n14 as f64))
+            .floor() as u32;
+        let tile14 = TileCoord { z: 14, x: tx14, y: ty14 };
+        let spec_ov = RpcPlanSpec {
+            rpc_height: 125.0,
+            scale_x: 2.0,
+            scale_y: 2.0,
+            ifd_w: 2048,
+            ifd_h: 2048,
+        };
+        let plan_none = CoordPlan::<256>::build_rpc(&rpc, None, spec_ov, tile14).unwrap();
+        let nodata = NodataDem;
+        let plan_nodata = CoordPlan::<256>::build_rpc(&rpc, Some(&nodata), spec_ov, tile14).unwrap();
+        assert_eq!(plan_none.src_pixel_bounds(), plan_nodata.src_pixel_bounds());
+        assert_eq!(plan_none.all_in_bounds(), plan_nodata.all_in_bounds());
+
+        // Verify Grid2D knots match exact forward_to_ifd_uv at overview scale (2.0, 2.0)
+        let CoordPlan::Grid2D { ref grid_u, ref grid_v, .. } = plan_none else {
+            panic!("expected Grid2D for z=14 constant-height overview RPC");
+        };
+        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile14);
+        let step_x = (max_x - min_x) / 256.0;
+        let step_y = (max_y - min_y) / 256.0;
+        let (lon_c, lat_c) = mercator_to_lonlat_deg(
+            min_x + (128.0 + 0.5) * step_x,
+            max_y - (128.0 + 0.5) * step_y,
+        );
+        let (eu, ev) = rpc.forward_to_ifd_uv(lon_c, lat_c, 125.0, 2.0, 2.0);
+        let mid_idx = 8 * GRID_DIM + 8;
+        assert!((grid_u[mid_idx] as f64 - eu).abs() < 1e-3);
+        assert!((grid_v[mid_idx] as f64 - ev).abs() < 1e-3);
+    }
+
+    #[test]
+    fn coord_plan_debug_variants_and_zero_size_adaptive_grid() {
+        let grid_plan: CoordPlan<4> = CoordPlan::Grid2D {
+            grid_u: [0.0; GRID_DIM * GRID_DIM],
+            grid_v: [0.0; GRID_DIM * GRID_DIM],
+            src_min_col: 0,
+            src_max_col: 3,
+            src_min_row: 0,
+            src_max_row: 3,
+            all_in_bounds: false,
+        };
+        let exact_plan: CoordPlan<4> = CoordPlan::Exact2D {
+            u: vec![0.0; 16].into_boxed_slice(),
+            v: vec![0.0; 16].into_boxed_slice(),
+            src_min_col: 1,
+            src_max_col: 2,
+            src_min_row: 1,
+            src_max_row: 2,
+            all_in_bounds: false,
+        };
+        assert!(format!("{grid_plan:?}").contains("CoordPlan::Grid2D"));
+        assert!(format!("{exact_plan:?}").contains("CoordPlan::Exact2D"));
+        assert!(!grid_plan.all_in_bounds());
+        assert_eq!(exact_plan.src_pixel_bounds(), (1, 2, 1, 2));
+
+        // Zero-sized adaptive grid returns empty default bounds without panicking
+        let cfg = AdaptiveGridConfig {
+            grid_w: 0,
+            grid_h: 0,
+            halo: 0,
+            out_w: 0,
+            out_h: 0,
+            src_w: 10.0,
+            src_h: 10.0,
+            check_subcell: false,
+            jump_guard: true,
+        };
+        let bounds = fill_adaptive_grid(&cfg, |_, _| (0.0, 0.0), |_, _, _, _| false, &mut [], &mut []);
+        assert!(!bounds.any_in);
+    }
 }
 

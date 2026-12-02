@@ -1385,5 +1385,143 @@ mod tests {
         assert!(wm.tiles_covering_wgs84([-10.0, 20.0, 10.0, 10.0], 2).is_none());
         assert!(wm.tiles_covering_wgs84([f64::NAN, -10.0, 10.0, 10.0], 2).is_none());
     }
+
+    #[test]
+    fn lookup_tms_exact_case_and_unknown_errors() {
+        for tms in ALL_TMS {
+            assert_eq!(lookup_tms(tms.id).unwrap().id, tms.id);
+            assert_eq!(lookup_tms_or_err(tms.id).unwrap().id, tms.id);
+            assert_eq!(TmsDef::by_id(tms.id).unwrap().id, tms.id);
+        }
+
+        // Canonical OGC TMS identifiers are case-sensitive exact matches
+        for bad in [
+            "webmercatorquad",
+            "WEBMERCATORQUAD",
+            "worldcrs84quad",
+            " WebMercatorQuad ",
+            "",
+            "UnknownTMS",
+        ] {
+            assert!(lookup_tms(bad).is_none(), "expected None for {bad:?}");
+            assert!(
+                matches!(
+                    lookup_tms_or_err(bad),
+                    Err(TmsError::UnknownTileMatrixSet(ref id)) if id == bad
+                ),
+                "expected UnknownTileMatrixSet for {bad:?}"
+            );
+            assert!(matches!(
+                TmsDef::by_id(bad),
+                Err(TmsError::UnknownTileMatrixSet(ref id)) if id == bad
+            ));
+        }
+    }
+
+    #[test]
+    fn all_tms_matrix_bounds_out_of_range_coords_and_ogc_json() {
+        for tms in ALL_TMS {
+            let json = tms.to_ogc_json();
+            assert_eq!(json["id"], tms.id);
+            assert_eq!(json["title"], tms.title);
+            assert_eq!(json["crs"], tms.crs_uri);
+            assert_eq!(json["orderedAxes"][0], tms.ordered_axes[0]);
+            assert_eq!(json["orderedAxes"][1], tms.ordered_axes[1]);
+            let matrices = json["tileMatrices"].as_array().unwrap();
+            assert_eq!(matrices.len(), tms.matrices.len());
+
+            // Verify pointOfOrigin honors invert_axis and cornerOfOrigin is topLeft
+            let first = &tms.matrices[0];
+            assert_eq!(matrices[0]["cornerOfOrigin"], "topLeft");
+            let expected_origin = if tms.invert_axis {
+                serde_json::json!([first.origin_y, first.origin_x])
+            } else {
+                serde_json::json!([first.origin_x, first.origin_y])
+            };
+            assert_eq!(matrices[0]["pointOfOrigin"], expected_origin);
+
+            // Check first integer zoom level matrix bounds & out-of-range InvalidTileCoord
+            let first_z = tms
+                .matrices
+                .iter()
+                .find_map(|m| m.id.parse::<u8>().ok())
+                .expect("every TMS has at least one integer zoom");
+            let m = tms.matrix(first_z).unwrap();
+            let max_x = (m.matrix_width - 1) as u32;
+            let max_y = (m.matrix_height - 1) as u32;
+            assert!(tms.tile_bounds(first_z, 0, 0, 0.0, 256).is_some());
+            assert!(tms.tile_bounds(first_z, max_x, max_y, 0.0, 256).is_some());
+            assert!(tms.geobox(TileCoord { z: first_z, x: 0, y: 0 }).is_ok());
+
+            // Out-of-range column, row, and zoom produce None / InvalidTileCoord
+            assert_eq!(tms.tile_bounds(first_z, max_x + 1, 0, 0.0, 256), None);
+            assert_eq!(tms.tile_bounds(first_z, 0, max_y + 1, 0.0, 256), None);
+            assert_eq!(tms.tile_bounds(255, 0, 0, 0.0, 256), None);
+            assert!(matches!(
+                tms.geobox(TileCoord { z: first_z, x: max_x + 1, y: 0 }),
+                Err(TmsError::InvalidTileCoord { z, x, y, .. }) if z == first_z && x == max_x + 1 && y == 0
+            ));
+            assert!(matches!(
+                tms.geobox(TileCoord { z: 255, x: 0, y: 0 }),
+                Err(TmsError::InvalidTileCoord { z: 255, .. })
+            ));
+        }
+
+        // Verify wellKnownScaleSet mapping on key OGC grids
+        assert!(
+            lookup_tms("WebMercatorQuad").unwrap().to_ogc_json()["wellKnownScaleSet"]
+                .as_str()
+                .unwrap()
+                .ends_with("GoogleMapsCompatible")
+        );
+        assert!(
+            lookup_tms("WorldCRS84Quad").unwrap().to_ogc_json()["wellKnownScaleSet"]
+                .as_str()
+                .unwrap()
+                .ends_with("GoogleCRS84Quad")
+        );
+        assert!(
+            lookup_tms("WorldMercatorWGS84Quad").unwrap().to_ogc_json()["wellKnownScaleSet"]
+                .as_str()
+                .unwrap()
+                .ends_with("WorldMercatorWGS84")
+        );
+    }
+
+    #[test]
+    fn tile_bounds_buffer_tile_at_lonlat_and_zoom_range_for_cog() {
+        let wm = TmsDef::by_id("WebMercatorQuad").unwrap();
+        let unbuf = wm.tile_bounds(2, 1, 1, 0.0, 256).unwrap();
+        let buf = wm.tile_bounds(2, 1, 1, 64.0, 256).unwrap();
+        let span_x = unbuf[2] - unbuf[0];
+        let span_y = unbuf[3] - unbuf[1];
+        // 64 / 256 = 0.25 tile span expansion on all 4 sides
+        assert!((unbuf[0] - buf[0] - 0.25 * span_x).abs() < 1e-6);
+        assert!((buf[2] - unbuf[2] - 0.25 * span_x).abs() < 1e-6);
+        assert!((unbuf[1] - buf[1] - 0.25 * span_y).abs() < 1e-6);
+        assert!((buf[3] - unbuf[3] - 0.25 * span_y).abs() < 1e-6);
+
+        assert_eq!(
+            wm.tile_at_lonlat(-122.4194, 37.7749, 4),
+            Some(TileCoord { z: 4, x: 2, y: 6 })
+        );
+        assert_eq!(wm.tile_at_lonlat(0.0, 89.0, 4), None);
+
+        // zoom_range_for_cog across WebMercatorQuad, WorldCRS84Quad, and EuropeanETRS89_LAEAQuad
+        let affine = Affine2D {
+            a: 100.0,
+            b: 0.0,
+            c: 4_000_000.0,
+            d: 0.0,
+            e: -100.0,
+            f: 3_000_000.0,
+        };
+        let laea_crs = CrsModel::from_epsg(3035).unwrap();
+        for tms_id in ["WebMercatorQuad", "WorldCRS84Quad", "EuropeanETRS89_LAEAQuad"] {
+            let tms = TmsDef::by_id(tms_id).unwrap();
+            let (min_z, max_z) = tms.zoom_range_for_cog(&laea_crs, &affine, 1024, 1024, 4.0);
+            assert!(min_z <= max_z, "{tms_id}: min_z={min_z} > max_z={max_z}");
+        }
+    }
 }
 
