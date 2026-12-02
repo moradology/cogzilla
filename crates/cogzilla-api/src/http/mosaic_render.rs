@@ -29,6 +29,7 @@ pub(super) fn filter_params_from_pq(pq: &ParsedQuery) -> cogzilla_tiler::mosaic:
         filter_lang: pq.filter_lang.clone(),
         scan_limit: pq.scan_limit,
         sort_by_datetime: pq.sort_by_datetime,
+        allow_coverage_pruning: pq.pixel_selection == cogzilla_tiler::deps::kernel::pixel_selection::Selection::First,
     }
 }
 

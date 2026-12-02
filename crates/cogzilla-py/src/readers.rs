@@ -1046,6 +1046,7 @@ impl PyCatalog {
             filter_lang: None,
             scan_limit: limit,
             sort_by_datetime: None,
+            allow_coverage_pruning: false,
         };
         let cat = self.current_catalog(py)?;
         let mut scenes = self

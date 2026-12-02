@@ -330,6 +330,13 @@ pub struct CatalogQuery {
     pub filter_lang: Option<String>,
     pub scan_limit: Option<usize>,
     pub sort_by_datetime: Option<bool>,
+    /// Whether the catalog may skip scenes that add no new spatial coverage and
+    /// early-exit once the query footprint is 100% covered.
+    ///
+    /// Only valid for `Selection::First` compositing; must remain `false` for
+    /// folding/combining pixel selections (`highest`, `lowest`, `mean`, `median`,
+    /// `stdev`, `count`, `lastbandlow`, `lastbandhigh`, etc.) and asset/point queries.
+    pub allow_coverage_pruning: bool,
 }
 
 pub use crate::datetime::{DatetimeRange, epoch_int_to_ns, parse_iso_datetime_bounds_ns};

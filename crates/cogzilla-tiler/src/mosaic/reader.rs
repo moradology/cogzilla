@@ -244,7 +244,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
     async fn catalog_scene_hrefs(&self, geobox: &GeoBox) -> Result<Vec<Vec<String>>, TilerError> {
         let wgs = geobox.bounds_wgs84();
         let bbox_3857 = wgs84_bbox_to_3857(wgs);
-        let grid = if self.query.pixel_selection == Selection::First {
+        let allow_coverage_pruning = self.query.pixel_selection == Selection::First;
+        let grid = if allow_coverage_pruning {
             cogzilla_catalog::coverage::SampleGrid::for_image(geobox.width, geobox.height, true)
         } else {
             None
@@ -259,6 +260,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             filter_lang: self.query.cql2_filter_lang.clone(),
             scan_limit: self.query.scan_limit,
             sort_by_datetime: self.query.sort_by_datetime,
+            allow_coverage_pruning,
         };
         let scenes = self
             .catalog
@@ -614,6 +616,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             filter_lang: self.query.cql2_filter_lang.clone(),
             scan_limit: self.query.scan_limit,
             sort_by_datetime: self.query.sort_by_datetime,
+            allow_coverage_pruning: false,
         };
         let scenes = self
             .catalog
