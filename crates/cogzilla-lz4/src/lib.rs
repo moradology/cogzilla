@@ -515,7 +515,7 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError>
                 }
             }
 
-            if offset > op {
+            if offset == 0 || offset > op {
                 return Err(DecodeError);
             }
             copy_match_fastloop(dst, op, offset, length);
@@ -603,7 +603,7 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError>
             }
             length = length.wrapping_add(MINMATCH);
         }
-        if offset > op {
+        if offset == 0 || offset > op {
             return Err(DecodeError);
         }
         let Some(cpy) = op.checked_add(length) else {
