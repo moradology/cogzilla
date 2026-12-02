@@ -36,6 +36,17 @@ pub struct ZarrCrs {
     pub description: String,
 }
 
+impl ZarrCrs {
+    /// The CRS as an `info` document names it: the OGC URI of the EPSG code, as rio-tiler's
+    /// `CRS_to_uri` writes one, or the description when the CRS has no EPSG code.
+    pub fn info_label(&self) -> String {
+        match self.epsg {
+            Some(epsg) => format!("http://www.opengis.net/def/crs/EPSG/0/{epsg}"),
+            None => self.description.clone(),
+        }
+    }
+}
+
 /// Resolve the CRS for `meta` inside `group`.
 pub fn resolve_crs(group: &GroupView<'_>, meta: &ArrayMeta) -> Result<ZarrCrs, ZarrError> {
     resolve_crs_with_units(group, meta, None, None)

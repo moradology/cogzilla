@@ -1,6 +1,6 @@
 ---
 source: crates/cogzilla-server/tests/doc_snapshots.rs
-expression: "json_document_with_engine(&engine, \"/mosaic/demo/bounds\").await"
+expression: "json_document_with_engine(&engine, Some(&temp), \"/mosaic/demo/bounds\").await"
 ---
 {
   "bounds": [
@@ -9,5 +9,6 @@ expression: "json_document_with_engine(&engine, \"/mosaic/demo/bounds\").await"
     -122.0,
     38.0
   ],
+  "crs": "http://www.opengis.net/def/crs/EPSG/0/4326",
   "scenes": 2
 }

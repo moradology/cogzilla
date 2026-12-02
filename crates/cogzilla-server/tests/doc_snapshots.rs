@@ -771,6 +771,180 @@ async fn snap_cog_wms_capabilities_1_3_0() {
     );
 }
 
+#[tokio::test]
+async fn snap_cog_wms_capabilities_1_1_1() {
+    let (temp, url) = cog_fixture();
+    insta::assert_snapshot!(
+        xml_document(
+            &temp,
+            &format!("/cog/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetCapabilities&url={url}")
+        )
+        .await
+    );
+}
+
+// OGC WMS 1.3.0 §6.2.4 (and WMS 1.1.1 §6.1.4): no VERSION gets the highest supported
+// version, a supported one gets itself, an unknown one gets the highest supported version
+// below it, and one below every supported version gets the lowest.
+#[tokio::test]
+async fn wms_getcapabilities_answers_in_the_negotiated_version() {
+    let (_temp, url) = cog_fixture();
+    let engine = test_engine();
+    let v130 = ("<WMS_Capabilities version=\"1.3.0\"", "application/xml");
+    let v111 = ("<WMT_MS_Capabilities version=\"1.1.1\"", "application/vnd.ogc.wms_xml");
+    for (version, (root, content_type)) in [
+        ("", v130),
+        ("&VERSION=1.3.0", v130),
+        ("&VERSION=1.1.1", v111),
+        ("&version=1.1.1", v111),
+        ("&VERSION=1.2.0", v111),
+        ("&VERSION=1.1.0", v111),
+        ("&VERSION=1.0.0", v111),
+        ("&VERSION=0.9", v111),
+        ("&VERSION=1.3.1", v130),
+        ("&VERSION=2.0.0", v130),
+    ] {
+        let uri = format!("/cog/wms?SERVICE=WMS&REQUEST=GetCapabilities&url={url}{version}");
+        let response = get_hdrs(&engine, &uri, &[("host", SERVER_HOST)]).await;
+        assert_eq!(response.status, StatusCode::OK, "{version}");
+        let text = String::from_utf8_lossy(&response.body);
+        assert!(text.contains(root), "{version}: {text}");
+        assert_eq!(response.content_type(), Some(content_type), "{version}");
+        // The two documents share no layer vocabulary.
+        let (crs, srs) = (text.contains("<CRS>"), text.contains("<SRS>"));
+        assert_eq!((crs, srs), (root == v130.0, root == v111.0), "{version}");
+        assert_eq!(text.contains("<EX_GeographicBoundingBox>"), root == v130.0, "{version}");
+        assert_eq!(text.contains("<LatLonBoundingBox "), root == v111.0, "{version}");
+        assert_eq!(text.contains("CRS:84"), root == v130.0, "{version}");
+    }
+    let uri = format!("/cog/wms?SERVICE=WMS&REQUEST=GetCapabilities&VERSION=latest&url={url}");
+    assert_eq!(get_hdrs(&engine, &uri, &[]).await.status, StatusCode::BAD_REQUEST);
+}
+
+/// The value of `name="..."` in an XML start tag.
+fn xml_attribute<'a>(tag: &'a str, name: &str) -> &'a str {
+    let start = tag.find(&format!("{name}=\"")).unwrap_or_else(|| panic!("{name} in {tag}")) + name.len() + 2;
+    &tag[start..start + tag[start..].find('"').unwrap()]
+}
+
+// WMS 1.3.0 §7.2.4.6.8: "The server should provide BoundingBox information for at least the
+// native CRS of the Layer", with x the first axis of that CRS (§6.7.4). Every CRS the layer
+// lists has one here, and GetMap over each stated box returns the dataset's pixels.
+#[tokio::test]
+async fn wms_layer_has_a_bounding_box_for_every_crs_it_lists_and_serves_each() {
+    let (_temp, url) = cog_fixture();
+    let engine = test_engine();
+    for (version, crs_element, crs_attribute) in [("1.3.0", "CRS", "CRS"), ("1.1.1", "SRS", "SRS")] {
+        let uri = format!("/cog/wms?SERVICE=WMS&REQUEST=GetCapabilities&VERSION={version}&url={url}");
+        let body = document(&engine, &uri).await;
+        let text = std::str::from_utf8(&body).unwrap();
+        let listed: Vec<&str> = text
+            .split(&format!("<{crs_element}>"))
+            .skip(1)
+            .map(|rest| &rest[..rest.find('<').unwrap()])
+            .collect();
+        let boxes: Vec<&str> = text
+            .split("<BoundingBox ")
+            .skip(1)
+            .map(|rest| &rest[..rest.find("/>").unwrap()])
+            .collect();
+        assert!(listed.contains(&"EPSG:32610"), "{version}: {listed:?}");
+        assert_eq!(
+            listed,
+            boxes.iter().map(|tag| xml_attribute(tag, crs_attribute)).collect::<Vec<_>>(),
+            "{version}"
+        );
+        // The fixture is 2048 x 2048 pixels of 30 m from (500000, 4211440) in EPSG:32610,
+        // whose first axis is the easting; rasterio reports the same bounds.
+        let native = boxes.iter().find(|tag| xml_attribute(tag, crs_attribute) == "EPSG:32610").unwrap();
+        let corner = |name| xml_attribute(native, name).parse::<f64>().unwrap();
+        assert_eq!(
+            [corner("minx"), corner("miny"), corner("maxx"), corner("maxy")],
+            [500_000.0, 4_150_000.0, 561_440.0, 4_211_440.0],
+            "{version}"
+        );
+        for tag in &boxes {
+            let (crs, bbox) = (
+                xml_attribute(tag, crs_attribute),
+                ["minx", "miny", "maxx", "maxy"].map(|name| xml_attribute(tag, name)).join(","),
+            );
+            let uri = format!(
+                "/cog/wms?SERVICE=WMS&REQUEST=GetMap&VERSION={version}&{crs_attribute}={crs}&BBOX={bbox}&WIDTH=64&HEIGHT=64&FORMAT=image/tiff&url={url}&bidx=1"
+            );
+            let response = get_hdrs(&engine, &uri, &[]).await;
+            assert_eq!(response.status, StatusCode::OK, "{version} {crs}: {}", String::from_utf8_lossy(&response.body));
+            let values = geotiff_f32_values(&response.body);
+            let valid = values.iter().filter(|v| !v.is_nan()).count();
+            assert!(valid * 2 > values.len(), "{version} {crs} {bbox}: {valid} of {} pixels", values.len());
+        }
+    }
+}
+
+/// The first sample of every pixel of an uncompressed, single-strip, pixel-interleaved
+/// float32 GeoTIFF, as GetMap writes one (the data band, then a mask).
+fn geotiff_f32_values(tiff: &[u8]) -> Vec<f32> {
+    assert_eq!(&tiff[..4], b"II*\0");
+    let u16_at = |at: usize| u16::from_le_bytes([tiff[at], tiff[at + 1]]) as usize;
+    let u32_at = |at: usize| u32::from_le_bytes(tiff[at..at + 4].try_into().unwrap()) as usize;
+    let ifd = u32_at(4);
+    let mut tags = std::collections::HashMap::new();
+    for entry in 0..u16_at(ifd) {
+        let at = ifd + 2 + entry * 12;
+        let value = if u16_at(at + 2) == 3 { u16_at(at + 8) } else { u32_at(at + 8) };
+        tags.insert(u16_at(at), (u32_at(at + 4), value));
+    }
+    assert_eq!((tags[&258].1, tags[&259].1, tags[&339].1), (32, 1, 3), "float32, uncompressed");
+    let ((strips, offset), (_, bytes)) = (tags[&273], tags[&279]);
+    assert_eq!(strips, 1, "one strip");
+    let samples = tags.get(&277).map_or(1, |tag| tag.1);
+    assert!(samples == 1 || tags.get(&284).is_none_or(|tag| tag.1 == 1), "pixel-interleaved");
+    tiff[offset..offset + bytes]
+        .chunks_exact(4 * samples)
+        .map(|c| f32::from_le_bytes(c[..4].try_into().unwrap()))
+        .collect()
+}
+
+// WMS 1.3.0 §6.7.3.3: "EPSG:4326 refers to WGS 84 geographic latitude, then longitude", and
+// §6.7.3.2: CRS:84 is longitude then latitude. WMS 1.1.1 §6.5.5.1: BBOX for a geographic
+// SRS is "minimum longitude, minimum latitude, maximum longitude, maximum latitude".
+#[tokio::test]
+async fn wms_getmap_reads_epsg_4326_bbox_in_the_axis_order_of_its_version() {
+    let (_temp, url) = cog_fixture();
+    let engine = test_engine();
+    let (lon_lat, lat_lon) = ("-122.9,37.6,-122.5,37.8", "37.6,-122.9,37.8,-122.5");
+    let map = |version: &'static str, crs: &'static str, bbox: &'static str| {
+        let (engine, url) = (Arc::clone(&engine), url.clone());
+        async move {
+            let uri = format!(
+                "/cog/wms?SERVICE=WMS&REQUEST=GetMap&VERSION={version}&{crs}&BBOX={bbox}&WIDTH=64&HEIGHT=32&FORMAT=image/tiff&url={url}&bidx=1"
+            );
+            get_hdrs(&engine, &uri, &[]).await
+        }
+    };
+    let reference = map("1.3.0", "CRS=CRS:84", lon_lat).await;
+    assert_eq!(reference.status, StatusCode::OK);
+    let reference = geotiff_f32_values(&reference.body);
+    assert_eq!(reference.len(), 64 * 32);
+    assert!(reference.iter().all(|v| !v.is_nan()), "the box lies inside the dataset");
+    for (version, crs, bbox) in [
+        ("1.3.0", "CRS=EPSG:4326", lat_lon),
+        ("1.1.1", "SRS=EPSG:4326", lon_lat),
+        ("1.1.1", "CRS=EPSG:4326", lon_lat),
+        ("1.0.0", "SRS=EPSG:4326", lon_lat),
+    ] {
+        let response = map(version, crs, bbox).await;
+        assert_eq!(response.status, StatusCode::OK, "{version} {crs}");
+        assert_eq!(geotiff_f32_values(&response.body), reference, "{version} {crs} {bbox}");
+    }
+    // The other order names a box with latitudes near -122: nothing of the dataset is in it.
+    for (version, crs, bbox) in [("1.3.0", "CRS=EPSG:4326", lon_lat), ("1.1.1", "SRS=EPSG:4326", lat_lon)] {
+        let response = map(version, crs, bbox).await;
+        let nothing = response.status != StatusCode::OK
+            || geotiff_f32_values(&response.body).iter().all(|v| v.is_nan());
+        assert!(nothing, "{version} {crs} {bbox}: {}", response.status);
+    }
+}
+
 /// Whether an OpenAPI path belongs to the pgSTAC route families, which the server documents
 /// only when built with the `pgstac` feature.
 fn is_pgstac_path(path: &str) -> bool {
@@ -872,13 +1046,297 @@ async fn snap_openapi() {
     insta::assert_json_snapshot!(openapi_digest(&spec, |path| !is_pgstac_path(path)));
 }
 
-// The pgSTAC paths are few and short, so they are kept in full.
+// The pgSTAC operations, in the same reduced form (without the parts `snap_openapi` pins).
 #[cfg(feature = "pgstac")]
 #[tokio::test]
 async fn snap_openapi_pgstac_paths() {
-    let mut spec = openapi_document().await;
-    let paths = spec["paths"].as_object_mut().expect("paths object");
-    paths.retain(|path, _| is_pgstac_path(path));
-    assert!(!paths.is_empty());
-    insta::assert_json_snapshot!(spec["paths"]);
+    let spec = openapi_document().await;
+    let mut digest = openapi_digest(&spec, is_pgstac_path);
+    let digest = digest.as_object_mut().expect("digest object");
+    digest.retain(|key, _| key != "openapi" && key != "info" && key != "components");
+    assert!(!digest["operations"].as_object().expect("operations").is_empty());
+    insta::assert_json_snapshot!(digest);
+}
+
+// OpenAPI 3.1.0, Path Item / Parameter Object: a path parameter's name "MUST correspond to a
+// template expression occurring within the path field", and each templated segment needs
+// one. Every operation of every family also states its responses.
+#[tokio::test]
+async fn openapi_operations_declare_their_path_parameters_and_responses() {
+    let spec = openapi_document().await;
+    let mut operations = 0;
+    for (path, item) in spec["paths"].as_object().expect("paths object") {
+        let mut templated: Vec<&str> = path
+            .split('{')
+            .skip(1)
+            .map(|rest| rest.split_once('}').expect("closed template").0)
+            .collect();
+        templated.sort_unstable();
+        for (method, operation) in item.as_object().expect("path item object") {
+            operations += 1;
+            let parameters = operation["parameters"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{method} {path}: no parameters array"));
+            let mut in_path: Vec<&str> = parameters
+                .iter()
+                .filter(|parameter| parameter["in"] == "path")
+                .map(|parameter| {
+                    assert_eq!(parameter["required"], json!(true), "{method} {path}: {parameter}");
+                    parameter["name"].as_str().expect("parameter name")
+                })
+                .collect();
+            in_path.sort_unstable();
+            assert_eq!(in_path, templated, "{method} {path}");
+            let mut seen = std::collections::BTreeSet::new();
+            for parameter in parameters {
+                let key = (parameter["name"].as_str(), parameter["in"].as_str());
+                assert!(parameter["schema"].is_object(), "{method} {path}: {parameter}");
+                assert!(seen.insert(key), "{method} {path}: {key:?} twice");
+            }
+            let responses = operation["responses"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{method} {path}: no responses"));
+            assert!(responses.contains_key("200"), "{method} {path}");
+            assert!(operation["summary"].is_string() && operation["tags"].is_array(), "{method} {path}");
+            assert_eq!(operation.get("requestBody").is_some(), method == "post", "{method} {path}");
+        }
+    }
+    assert!(operations > 190, "{operations} operations");
+    #[cfg(feature = "pgstac")]
+    {
+        let tile = &spec["paths"]["/searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}"]["get"];
+        let named = |name: &str| {
+            tile["parameters"].as_array().unwrap().iter().find(|p| p["name"] == name)
+        };
+        assert_eq!(named("assets").expect("assets")["required"], json!(true));
+        for name in ["scan_limit", "items_limit", "pixel_selection", "rescale", "tilesize"] {
+            assert_eq!(named(name).unwrap_or_else(|| panic!("{name}"))["in"], "query");
+        }
+        assert!(named("format").is_some_and(|p| p["in"] == "path"));
+    }
+}
+
+// TiTiler's `/bounds` (0.19 to 0.24; 0.25 dropped the route) answered with the bounds and
+// the CRS they are in: `http://www.opengis.net/def/crs/EPSG/0/4326`, or the `crs=` asked
+// for. The reprojected numbers below are what titiler.core / titiler.xarray 0.24.2 return
+// for the same grids.
+#[tokio::test]
+async fn bounds_documents_name_the_crs_of_their_bounds() {
+    let wgs84 = "http://www.opengis.net/def/crs/EPSG/0/4326";
+    let web_mercator = "http://www.opengis.net/def/crs/EPSG/0/3857";
+    let engine = test_engine();
+    let (_cog, cog) = cog_fixture();
+    let (_stac, stac) = stac_fixture();
+    let (_mosaicjson, mosaicjson) = mosaicjson_bounds_fixture();
+    let (_zarr, zarr) = zarr_metadata_fixture();
+    let (_named, named) = named_mosaic_fixture();
+    engine.register_catalog("demo", cogzilla_server::load_catalog_json_file(&named).unwrap());
+    let mosaicjson = quoted_fixture_uri("/mosaicjson/bounds", &mosaicjson);
+    let cases: [(String, [f64; 4], Option<[f64; 4]>); 5] = [
+        (
+            format!("/cog/bounds?url={cog}"),
+            [-123.00000000000001, 37.49487858304972, -122.29974823267558, 38.05069716439784],
+            Some([-13692297.36757265, 4508312.805344957, -13614345.697407005, 4586590.099473835]),
+        ),
+        (format!("/stac/bounds?url={stac}"), [10.0, 20.0, 12.0, 22.0], None),
+        (mosaicjson, [-122.5, 37.5, -122.0, 38.0], None),
+        ("/mosaic/demo/bounds?".to_string(), [-122.5, 37.5, -122.0, 38.0], None),
+        (
+            format!("/zarr/bounds?url={zarr}"),
+            [-122.5, 37.5, -122.0, 38.0],
+            Some([-13636637.622176014, 4509031.393076654, -13580977.876779376, 4579425.812870099]),
+        ),
+    ];
+    let close = |got: &Value, want: [f64; 4], uri: &str| {
+        let got: Vec<f64> = got.as_array().expect("bounds").iter().map(|v| v.as_f64().unwrap()).collect();
+        assert_eq!(got.len(), 4, "{uri}");
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() <= 1e-9 * w.abs().max(1.0), "{uri}: {got:?} is not {want:?}");
+        }
+    };
+    for (uri, degrees, metres) in cases {
+        let plain = json_document_with_engine(&engine, None, &uri).await;
+        assert_eq!(plain["crs"], wgs84, "{uri}");
+        close(&plain["bounds"], degrees, &uri);
+        for spelling in ["epsg:4326", "EPSG:4326"] {
+            let asked = json_document_with_engine(&engine, None, &format!("{uri}&crs={spelling}")).await;
+            assert_eq!((&asked["crs"], &asked["bounds"]), (&json!(wgs84), &plain["bounds"]), "{uri} {spelling}");
+        }
+        let uri = format!("{uri}&crs=epsg:3857");
+        let projected = json_document_with_engine(&engine, None, &uri).await;
+        assert_eq!(projected["crs"], web_mercator, "{uri}");
+        let bounds = projected["bounds"].as_array().expect("bounds");
+        assert!(bounds[0].as_f64().unwrap().abs() > 1e6, "{uri}: {bounds:?} are not metres");
+        if let Some(metres) = metres {
+            close(&projected["bounds"], metres, &uri);
+        }
+    }
+}
+
+// titiler.xarray 2.4.1 `/info` names the CRS by its OGC URI, as TiTiler does for a COG.
+#[tokio::test]
+async fn zarr_info_names_its_crs_by_ogc_uri() {
+    for (fixture, epsg) in [(zarr_metadata_fixture as fn() -> (TempDir, String), 4326), (zarr_twin_fixture, 3857)] {
+        let (temp, url) = fixture();
+        let uri = format!("http://www.opengis.net/def/crs/EPSG/0/{epsg}");
+        let info = json_document(Some(&temp), &format!("/zarr/info?url={url}")).await;
+        assert_eq!(info["crs"], uri);
+        let feature = json_document(Some(&temp), &format!("/zarr/info.geojson?url={url}")).await;
+        assert_eq!(feature["properties"]["crs"], uri);
+    }
+    let (temp, url) = stac_fixture();
+    let info = json_document(Some(&temp), &format!("/stac/info?url={url}&assets=temp_zarr")).await;
+    assert_eq!(info["temp_zarr"]["crs"], "http://www.opengis.net/def/crs/EPSG/0/4326");
+}
+
+/// A file or directory name with every character that has a meaning in a URL query or in
+/// XML: `&` and `=` separate pairs, `#` starts a fragment, `+` and `%20` are both a space,
+/// `%` starts an escape, `<`, `"`, `'` end XML text or an attribute, and `{z}` is a
+/// placeholder in a tile URL template.
+const AWKWARD_NAME: &str = "a&b=c #d+e %41f<g>\"h'{z}{x}";
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    if from.is_dir() {
+        fs::create_dir(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            copy_tree(&entry.path(), &to.join(entry.file_name()));
+        }
+    } else {
+        fs::copy(from, to).unwrap();
+    }
+}
+
+/// RFC 3986 percent-encoding of everything but unreserved characters (a space is `%20`).
+fn percent_encoded(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// `application/x-www-form-urlencoded` encoding, as Python's `urlencode` writes it (a space
+/// is `+`).
+fn form_encoded(text: &str) -> String {
+    reqwest::Url::parse_with_params("http://localhost/", [("k", text)]).unwrap().query().unwrap()[2..].to_string()
+}
+
+fn xml_unescaped(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// The XYZ tile of `tms` zoom `z` holding a WGS84 point (Web Mercator tiling).
+fn web_mercator_tile(lon: f64, lat: f64, z: u32) -> (u32, u32) {
+    let n = f64::from(1u32 << z);
+    let x = (lon + 180.0) / 360.0 * n;
+    let y = (1.0 - lat.to_radians().tan().asinh() / std::f64::consts::PI) / 2.0 * n;
+    (x as u32, y as u32)
+}
+
+// A tile URL template is only useful if the URL it makes names the dataset the document was
+// asked for. TiTiler 2.4.1 rebuilds the query with `urlencode`; cogzilla repeats the query
+// it was sent. Either way the `url` in the template has to decode to the same name, the
+// tile behind it has to be that dataset's, and inside WMTS XML the `&` between parameters
+// has to be `&amp;`.
+#[tokio::test]
+async fn tile_templates_keep_an_awkwardly_named_dataset_url() {
+    let engine = test_engine();
+    type Fixture = fn() -> (TempDir, String);
+    let cases: [(&str, Fixture, &str, Option<(u32, u32, u32)>); 4] = [
+        ("cog", cog_fixture, "&bidx=1&rescale=0,1", None),
+        ("stac", stac_fixture, "&assets=temp_zarr&rescale=0,100", None),
+        ("mosaicjson", mosaicjson_fixture, "&rescale=0,2000", Some((12, 655, 1583))),
+        ("zarr", zarr_twin_fixture, "&rescale=0,1000", None),
+    ];
+    for (family, fixture, extra, tile) in cases {
+        let (_temp, plain) = fixture();
+        let plain_path = std::path::Path::new(&plain);
+        let extension = plain_path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        let awkward_path = plain_path.with_file_name(format!("{AWKWARD_NAME}{extension}"));
+        copy_tree(plain_path, &awkward_path);
+        let awkward = awkward_path.to_string_lossy().into_owned();
+
+        // Sent raw, the name is cut at its first `&`, in cogzilla as in TiTiler.
+        let raw = get_hdrs(&engine, &format!("/{family}/WebMercatorQuad/tilejson.json?url={}{extra}", awkward.replace(' ', "%20")), &[]).await;
+        assert_ne!(raw.status, StatusCode::OK, "{family}: a raw url");
+
+        // `{` and `}` reach a server unencoded from a browser (the WHATWG URL query
+        // percent-encode set leaves them alone). In a template they would read as a placeholder.
+        let braces = [("braces", percent_encoded(&awkward).replace("%7B", "{").replace("%7D", "}"))];
+        assert!(braces[0].1.contains("{z}"));
+        for (encoding, encoded) in [("percent", percent_encoded(&awkward)), ("form", form_encoded(&awkward))].into_iter().chain(braces) {
+            let context = format!("{family}, {encoding}-encoded");
+            let query = format!("url={encoded}{extra}");
+            let headers = [("host", SERVER_HOST)];
+            let origin = format!("http://{SERVER_HOST}");
+
+            let tilejson = get_hdrs(&engine, &format!("/{family}/WebMercatorQuad/tilejson.json?{query}"), &headers).await;
+            assert_eq!(tilejson.status, StatusCode::OK, "{context}: {}", String::from_utf8_lossy(&tilejson.body));
+            let tilejson = tilejson.json();
+            let (z, x, y) = tile.unwrap_or_else(|| {
+                let z = tilejson["minzoom"].as_u64().unwrap() as u32;
+                let center = &tilejson["center"];
+                let (x, y) = web_mercator_tile(center[0].as_f64().unwrap(), center[1].as_f64().unwrap(), z);
+                (z, x, y)
+            });
+            let xyz_template = tilejson["tiles"][0].as_str().unwrap().to_string();
+
+            let capabilities = get_hdrs(&engine, &format!("/{family}/WebMercatorQuad/WMTSCapabilities.xml?{query}"), &headers).await;
+            assert_eq!(capabilities.status, StatusCode::OK, "{context}");
+            let capabilities = String::from_utf8(capabilities.body.to_vec()).unwrap();
+            // Well-formed where the query is repeated: every `&` starts one of XML's five
+            // entities, and no `<` or `"` of the name is left inside an attribute.
+            for (at, _) in capabilities.match_indices('&') {
+                let rest = &capabilities[at..];
+                assert!(
+                    ["&amp;", "&lt;", "&gt;", "&quot;", "&apos;"].iter().any(|entity| rest.starts_with(entity)),
+                    "{context}: bare & in WMTS XML at {}",
+                    &rest[..rest.len().min(60)]
+                );
+            }
+            let resource = capabilities.split("<ResourceURL ").nth(1).expect("ResourceURL");
+            let resource = &resource[..resource.find("/>").unwrap()];
+            assert!(!resource.contains('<'), "{context}: {resource}");
+            let wmts_template = xml_unescaped(xml_attribute(resource, "template"))
+                .replace("{TileMatrix}", "{z}")
+                .replace("{TileCol}", "{x}")
+                .replace("{TileRow}", "{y}");
+
+            for (document, template) in [("TileJSON", xyz_template), ("WMTS", wmts_template)] {
+                let context = format!("{context}, {document} template {template}");
+                let filled = template
+                    .replace("{z}", &z.to_string())
+                    .replace("{x}", &x.to_string())
+                    .replace("{y}", &y.to_string());
+                assert!(!filled.contains(' '), "{context}");
+                // An independent parser (the `url` crate) reads the same name out of it.
+                let parsed = reqwest::Url::parse(&filled).unwrap_or_else(|e| panic!("{context}: {e}"));
+                let urls: Vec<String> = parsed
+                    .query_pairs()
+                    .filter(|(key, _)| key == "url")
+                    .map(|(_, value)| value.into_owned())
+                    .collect();
+                assert_eq!(urls, std::slice::from_ref(&awkward), "{context}");
+
+                let uri = filled.strip_prefix(&origin).unwrap_or_else(|| panic!("{context}: origin"));
+                let through_template = get_hdrs(&engine, uri, &[]).await;
+                assert_eq!(through_template.status, StatusCode::OK, "{context}: {}", String::from_utf8_lossy(&through_template.body));
+                // The same request for the copy under its plain name returns the same tile.
+                let mut plain_uri = parsed.clone();
+                plain_uri.query_pairs_mut().clear().extend_pairs(
+                    parsed.query_pairs().map(|(key, value)| if key == "url" { (key, plain.as_str().into()) } else { (key, value) }),
+                );
+                let plain_tile = get_hdrs(&engine, &format!("{}?{}", plain_uri.path(), plain_uri.query().unwrap()), &[]).await;
+                assert_eq!(plain_tile.status, StatusCode::OK, "{context}");
+                assert!(plain_tile.body.len() > 100, "{context}");
+                assert_eq!(through_template.body, plain_tile.body, "{context}");
+            }
+        }
+    }
 }

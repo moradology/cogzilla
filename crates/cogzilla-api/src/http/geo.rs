@@ -14,6 +14,17 @@ pub(super) use cogzilla_tiler::geo::{
     cog_standard_epsg, native_bbox_dims_in_crs, wgs84_bboxes_intersect,
 };
 
+/// A `/bounds` document as TiTiler wrote it from 0.19 until it dropped the route in 0.25:
+/// the bounds and the CRS they are in, which is WGS84 unless `crs=` asked for another.
+pub(super) fn bounds_document(bounds: [f64; 4], asked: Option<&(CrsModel, u16)>) -> serde_json::Value {
+    serde_json::json!({ "bounds": bounds, "crs": crs_uri(asked.map_or(4326, |(_, epsg)| *epsg)) })
+}
+
+/// The OGC URI of an EPSG CRS, as rio-tiler's `CRS_to_uri` writes it.
+pub(super) fn crs_uri(epsg: u16) -> String {
+    format!("http://www.opengis.net/def/crs/EPSG/0/{epsg}")
+}
+
 pub(super) fn dataset_native_crs_and_bounds_with_ortho(
     engine: &TileEngine,
     cog: &cogzilla_tiler::deps::io::OpenedCog,

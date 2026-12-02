@@ -799,21 +799,23 @@ pub fn empty_mosaic_b1_stats(opts: &cogzilla_zonal::StatsOptions) -> (Value, Vec
     (json!({"b1": empty}), Vec::new())
 }
 
-/// Build `/mosaic*/bounds` JSON response with optional `bounds_crs` reprojection.
+/// Build `/mosaic*/bounds` JSON response: the bounds and the CRS they are in, which is WGS84
+/// unless `bounds_crs` (a CRS and its EPSG code) asks for a reprojection.
 pub fn build_mosaic_bounds_json(
     mosaic: &ResolvedMosaic,
-    bounds_crs: Option<&cogzilla_proj::CrsModel>,
+    bounds_crs: Option<(&cogzilla_proj::CrsModel, u16)>,
 ) -> Result<Value, TilerError> {
     let bounds_opt = match mosaic.bounds_wgs84() {
         Some(b) => Some(match bounds_crs {
-            Some(dst) => crate::stac::server_helpers::reproject_wgs84_bounds(b, dst)?,
+            Some((dst, _)) => crate::stac::server_helpers::reproject_wgs84_bounds(b, dst)?,
             None => b,
         }),
         None => None,
     };
+    let crs = format!("http://www.opengis.net/def/crs/EPSG/0/{}", bounds_crs.map_or(4326, |(_, epsg)| epsg));
     Ok(match mosaic {
-        ResolvedMosaic::MosaicJson(_) => json!({ "bounds": bounds_opt }),
-        ResolvedMosaic::Catalog { catalog } => json!({ "bounds": bounds_opt, "scenes": catalog.len() }),
+        ResolvedMosaic::MosaicJson(_) => json!({ "bounds": bounds_opt, "crs": crs }),
+        ResolvedMosaic::Catalog { catalog } => json!({ "bounds": bounds_opt, "crs": crs, "scenes": catalog.len() }),
     })
 }
 

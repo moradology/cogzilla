@@ -17,7 +17,7 @@ use crate::http::request_helpers::{MAX_POST_BODY_BYTES, check_feature_collection
 use crate::http::responses::{classify_io_error, error_to_http_response};
 use crate::http::router::{PreferredEncoding, X_REQUEST_ID, handle_request, negotiate_encoding};
 use crate::http::stac_helpers::resolve_bbox_dst_crs;
-use crate::http::wms::{build_wms_capabilities, parse_wms_format};
+use crate::http::wms::{WmsNativeCrs, WmsVersion, build_wms_capabilities, negotiate_wms_version, parse_wms_format};
 use crate::stac::get_colormap_image;
 use crate::stats::{PolygonMask, WmtsParams, build_wmts_capabilities, encode_rgba_output, get_algorithm_json, list_algorithms_json};
 use http_body_util::Full;
@@ -459,8 +459,18 @@ fn xyz_bounds_and_http_error_status_mapping() {
     assert!(pq_wms.errors.is_empty() && validate_query(&["cog", "wms"], &pq_wms).is_ok());
     assert_eq!(parse_coord_crs_with_epsg("CRS:84").unwrap().1, 4326);
     assert!(parse_wms_format(Some("image/png"), None, 85).is_ok() && parse_wms_format(Some("image/tiff"), None, 85).is_ok() && parse_wms_format(Some("IMAGE/PNG"), None, 85).is_ok() && parse_wms_format(Some("image/gif"), None, 85).is_err());
-    let cap = build_wms_capabilities("https://example.com", "url=https://example.com/a.tif&SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0", [-123.0, 37.0, -122.0, 38.0], Some(32610));
+    let cap = build_wms_capabilities("https://example.com", "url=https://example.com/a.tif&SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0", [-123.0, 37.0, -122.0, 38.0], Some(WmsNativeCrs { epsg: 32610, bounds: [500000.0, 4150000.0, 561440.0, 4211440.0], latitude_first: false }), WmsVersion::V1_3_0);
     assert!(cap.contains("<WMS_Capabilities version=\"1.3.0\"") && cap.contains("<CRS>EPSG:32610</CRS>") && cap.contains("<BoundingBox CRS=\"EPSG:4326\" minx=\"37\" miny=\"-123\" maxx=\"38\" maxy=\"-122\"/>") && cap.contains("xlink:href=\"https://example.com/cog/wms?url=https://example.com/a.tif&amp;\"") && !cap.contains("REQUEST=GetCapabilities"));
+    for (asked, answered) in [(None, WmsVersion::V1_3_0), (Some("1.3.0"), WmsVersion::V1_3_0), (Some("1.1.1"), WmsVersion::V1_1_1), (Some("1.2"), WmsVersion::V1_1_1), (Some("1.0.0"), WmsVersion::V1_1_1), (Some("1.4.0"), WmsVersion::V1_3_0), (Some(" "), WmsVersion::V1_3_0)] {
+        assert_eq!(negotiate_wms_version(asked).unwrap(), answered, "{asked:?}");
+    }
+    assert!(negotiate_wms_version(Some("1.x")).is_err() && negotiate_wms_version(Some("1.1.1.1")).is_err());
+    // A geographic EPSG CRS is latitude first in WMS 1.3.0 and longitude first in WMS 1.1.1.
+    let nad83 = Some(WmsNativeCrs { epsg: 4269, bounds: [-100.0, 39.0, -99.0, 40.0], latitude_first: true });
+    let cap_130 = build_wms_capabilities("https://example.com", "url=a.tif", [-100.0, 39.0, -99.0, 40.0], nad83, WmsVersion::V1_3_0);
+    let cap_111 = build_wms_capabilities("https://example.com", "url=a.tif", [-100.0, 39.0, -99.0, 40.0], nad83, WmsVersion::V1_1_1);
+    assert!(cap_130.contains("<BoundingBox CRS=\"EPSG:4269\" minx=\"39\" miny=\"-100\" maxx=\"40\" maxy=\"-99\"/>"), "{cap_130}");
+    assert!(cap_111.contains("<WMT_MS_Capabilities version=\"1.1.1\">") && cap_111.contains("<BoundingBox SRS=\"EPSG:4269\" minx=\"-100\" miny=\"39\" maxx=\"-99\" maxy=\"40\"/>") && !cap_111.contains("CRS"), "{cap_111}");
     assert!(validate_query(&["mosaicjson", "WorldCRS84Quad", "WMTSCapabilities.xml"], &pq_wmts).is_ok() && validate_query(&["mosaicjson", "NotATms", "WMTSCapabilities.xml"], &pq_wmts).is_err());
 }
 
