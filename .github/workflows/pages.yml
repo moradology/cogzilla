@@ -54,6 +54,7 @@ jobs:
           wasm-bindgen --target web --out-dir examples/wasm-demo/pkg \
             target/wasm32-unknown-unknown/release/cogzilla_wasm.wasm
           ls -lh examples/wasm-demo/pkg/
+          python3 benches/wasm/inspect_wasm.py examples/wasm-demo/pkg/cogzilla_wasm_bg.wasm
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
