@@ -452,6 +452,27 @@ impl SingleflightBlockCache {
         self.budget.sub(removed_bytes);
     }
 
+    /// Evict all cached ready blocks belonging to `dataset_id`, leaving in-flight fetches
+    /// and all other datasets untouched.
+    pub fn evict_dataset(&self, dataset_id: u64) {
+        let mut removed_bytes = 0u64;
+        self.map.retain(|key, entry| {
+            if key.dataset_id != dataset_id {
+                return true;
+            }
+            match entry {
+                CacheEntry::InFlight(_) => true,
+                CacheEntry::Ready { tile, .. } => {
+                    removed_bytes = removed_bytes.saturating_add(tile_bytes(tile) as u64);
+                    false
+                }
+            }
+        });
+        if removed_bytes > 0 {
+            self.budget.sub(removed_bytes);
+        }
+    }
+
     pub fn current_bytes(&self) -> usize {
         self.budget.current_bytes_acquire() as usize
     }
@@ -639,6 +660,21 @@ impl RawBlockCache {
     pub fn clear(&self) {
         let mut removed = 0u64;
         self.map.retain(|_, entry| {
+            removed = removed.saturating_add(entry.bytes.len() as u64);
+            false
+        });
+        if removed > 0 {
+            self.budget.sub(removed);
+        }
+    }
+
+    /// Evict all cached raw compressed blocks belonging to `dataset_id`.
+    pub fn evict_dataset(&self, dataset_id: u64) {
+        let mut removed = 0u64;
+        self.map.retain(|key, entry| {
+            if key.dataset_id != dataset_id {
+                return true;
+            }
             removed = removed.saturating_add(entry.bytes.len() as u64);
             false
         });

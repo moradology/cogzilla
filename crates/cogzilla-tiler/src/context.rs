@@ -368,6 +368,14 @@ impl<K: Eq + Hash + Clone, V> BoundedLruMap<K, V> {
         );
     }
 
+    fn remove<Q>(&self, key: &Q) -> Option<Arc<V>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.remove(key).map(|(_, entry)| entry.value)
+    }
+
     fn clear(&self) {
         self.map.clear();
     }
@@ -585,6 +593,16 @@ impl<S: CogBlockStore> TilerContext<S> {
     /// or `POST /admin/clear-cache` bumps the store's invalidation epoch).
     pub fn clear_cog_cache(&self) {
         self.cog_cache.clear();
+    }
+
+    /// Evict only the cached handle, CRS model, and GPU slabs for a single invalidated URI/dataset (#1224).
+    pub fn evict_cog_uri(&self, uri: &str, dataset_id: u64) {
+        self.cog_cache.remove(uri);
+        self.crs_cache.remove(&dataset_id);
+        if let Some(gpu) = &self.gpu {
+            gpu.slab_cache.evict_dataset(dataset_id);
+            gpu.multi_slab_cache.evict_dataset(dataset_id);
+        }
     }
 
     /// Open a [`crate::cog_reader::CogReader`] handle for `uri`.

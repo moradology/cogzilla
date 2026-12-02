@@ -1512,7 +1512,38 @@ pub struct CogStore {
     /// Monotonic counter incremented whenever any cached source is invalidated or deleted,
     /// allowing downstream caches (e.g. rendered tile cache) to flush stale entries in O(1).
     pub invalidation_epoch: Arc<AtomicU64>,
+    /// Bounded log of recent `(epoch, Option<InvalidatedSource>)` events so downstream caches
+    /// can evict only the invalidated URI instead of flushing every dataset's tiles (#1224).
+    /// `None` marks a full store-wide flush (`clear_open_uris` / `reload_dataset`).
+    invalidation_log: Arc<std::sync::Mutex<std::collections::VecDeque<(u64, Option<InvalidatedSource>)>>>,
 }
+
+/// Identifies a single invalidated COG source for scoped downstream cache eviction (#1224).
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidatedSource {
+    pub uri: String,
+    pub dataset_id: u64,
+    pub source_id: u64,
+}
+
+/// Result of [`CogStore::drain_invalidations_since`] describing how downstream caches should sync.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone)]
+pub enum InvalidationDelta {
+    /// No invalidations occurred since `seen_epoch`.
+    None,
+    /// A store-wide flush occurred (or the caller fell behind the bounded log): flush everything.
+    FullFlush { new_epoch: u64 },
+    /// Only the listed sources were invalidated since `seen_epoch`.
+    Scoped {
+        new_epoch: u64,
+        sources: Vec<InvalidatedSource>,
+    },
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+const INVALIDATION_LOG_CAP: usize = 1024;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl std::fmt::Debug for CogStore {
@@ -2061,6 +2092,7 @@ impl CogStore {
             metrics: Arc::new(IoMetrics::default()),
             remote_cache_ttl,
             invalidation_epoch: Arc::new(AtomicU64::new(0)),
+            invalidation_log: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         }
     }
 
@@ -2419,7 +2451,55 @@ impl CogStore {
         self.inner
             .rpc_views
             .retain(|_, v| v.source_id != cog.source_id);
-        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+        self.record_invalidation(None);
+    }
+
+    fn record_invalidation(&self, source: Option<InvalidatedSource>) {
+        // Hold the log lock across the epoch bump so entries are appended in strictly
+        // monotonic epoch order and `drain_invalidations_since` never observes a gap.
+        let mut log = self
+            .invalidation_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ep = self.invalidation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if log.len() >= INVALIDATION_LOG_CAP {
+            log.pop_front();
+        }
+        log.push_back((ep, source));
+    }
+
+    /// Return all invalidations recorded after `seen_epoch` so downstream caches can evict only
+    /// affected URIs/datasets instead of flushing every dataset's tiles (#1224).
+    pub fn drain_invalidations_since(&self, seen_epoch: u64) -> InvalidationDelta {
+        let log = self
+            .invalidation_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cur = self.invalidation_epoch.load(Ordering::Acquire);
+        if cur == seen_epoch {
+            return InvalidationDelta::None;
+        }
+        // If the log overflowed past `seen_epoch + 1`, fall back to a full flush.
+        let Some(&(oldest_ep, _)) = log.front() else {
+            return InvalidationDelta::FullFlush { new_epoch: cur };
+        };
+        if oldest_ep > seen_epoch.saturating_add(1) {
+            return InvalidationDelta::FullFlush { new_epoch: cur };
+        }
+        let mut sources = Vec::new();
+        for (ep, entry) in log.iter() {
+            if *ep <= seen_epoch {
+                continue;
+            }
+            match entry {
+                None => return InvalidationDelta::FullFlush { new_epoch: cur },
+                Some(src) => sources.push(src.clone()),
+            }
+        }
+        InvalidationDelta::Scoped {
+            new_epoch: cur,
+            sources,
+        }
     }
 
     /// Evict a cached URI (optionally only if its `OpenedCog::id` matches `expected_id`) and
@@ -2445,7 +2525,14 @@ impl CogStore {
             self.inner
                 .rpc_views
                 .retain(|_, v| v.source_id != cog.source_id);
-            self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+            // Drop orphaned decoded & raw blocks for this old dataset id (#1224).
+            self.cache.evict_dataset(cog.id);
+            self.raw_cache.evict_dataset(cog.id);
+            self.record_invalidation(Some(InvalidatedSource {
+                uri: uri.to_string(),
+                dataset_id: cog.id,
+                source_id: cog.source_id,
+            }));
         }
     }
 
@@ -2458,7 +2545,7 @@ impl CogStore {
             .retain(|_, slot| matches!(slot, OpenSlot::InFlight(_)));
         self.inner.nodata_views.clear();
         self.inner.rpc_views.clear();
-        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+        self.record_invalidation(None);
         if let Some(ref dc) = self.disk_cache {
             dc.clear();
         }

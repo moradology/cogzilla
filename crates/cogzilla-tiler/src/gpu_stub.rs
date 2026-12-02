@@ -35,6 +35,9 @@ impl StubSlabCache {
     pub fn clear(&self) {}
 
     #[inline(always)]
+    pub fn evict_dataset(&self, _dataset_id: u64) {}
+
+    #[inline(always)]
     pub fn stats(&self) -> StubCacheStats {
         StubCacheStats::default()
     }

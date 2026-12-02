@@ -270,8 +270,10 @@ async fn handle_mock_request(
             .unwrap();
     };
 
+    let has_etag = !entry.etag.is_empty();
     let total = entry.data.len();
     if req.method() == Method::GET
+        && has_etag
         && im_h.as_deref().is_some_and(|v| v.trim() != "*" && v.trim() != entry.etag)
     {
         stats.request_log.lock().unwrap().push((method, path, None));
@@ -282,6 +284,7 @@ async fn handle_mock_request(
             .unwrap();
     }
     if req.method() == Method::GET
+        && has_etag
         && inm_h.as_deref().is_some_and(|v| v.trim() == entry.etag)
     {
         stats.request_log.lock().unwrap().push((method, path, None));
@@ -294,13 +297,14 @@ async fn handle_mock_request(
 
     if req.method() == Method::HEAD {
         stats.request_log.lock().unwrap().push((method, path, None));
-        return Response::builder()
+        let mut b = Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_LENGTH, total.to_string())
-            .header("accept-ranges", "bytes")
-            .header("etag", &entry.etag)
-            .body(Full::new(Bytes::new()))
-            .unwrap();
+            .header("accept-ranges", "bytes");
+        if has_etag {
+            b = b.header("etag", &entry.etag);
+        }
+        return b.body(Full::new(Bytes::new())).unwrap();
     }
 
     let parsed_range = range_h.as_deref().and_then(|rng| {
@@ -335,33 +339,36 @@ async fn handle_mock_request(
             .push((method, path, Some((start as u64, end_inc as u64))));
         let slice = Bytes::copy_from_slice(&entry.data[start..=end_inc]);
         stats.bytes_sent.fetch_add(slice.len() as u64, Ordering::SeqCst);
-        return Response::builder()
+        let mut b = Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
             .header("content-range", format!("bytes {start}-{end_inc}/{total}"))
             .header(CONTENT_LENGTH, slice.len().to_string())
-            .header("accept-ranges", "bytes")
-            .header("etag", &entry.etag)
-            .body(Full::new(slice))
-            .unwrap();
+            .header("accept-ranges", "bytes");
+        if has_etag {
+            b = b.header("etag", &entry.etag);
+        }
+        return b.body(Full::new(slice)).unwrap();
     }
 
     stats.request_log.lock().unwrap().push((method, path, None));
     if range_h.is_some() && !mismatch && total > 0 {
-        return Response::builder()
+        let mut b = Response::builder()
             .status(StatusCode::RANGE_NOT_SATISFIABLE)
-            .header("content-range", format!("bytes */{total}"))
-            .header("etag", &entry.etag)
-            .body(Full::new(Bytes::new()))
-            .unwrap();
+            .header("content-range", format!("bytes */{total}"));
+        if has_etag {
+            b = b.header("etag", &entry.etag);
+        }
+        return b.body(Full::new(Bytes::new())).unwrap();
     }
 
     let all = Bytes::from(entry.data);
     stats.bytes_sent.fetch_add(all.len() as u64, Ordering::SeqCst);
-    Response::builder()
+    let mut b = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_LENGTH, all.len().to_string())
-        .header("accept-ranges", "bytes")
-        .header("etag", &entry.etag)
-        .body(Full::new(all))
-        .unwrap()
+        .header("accept-ranges", "bytes");
+    if has_etag {
+        b = b.header("etag", &entry.etag);
+    }
+    b.body(Full::new(all)).unwrap()
 }

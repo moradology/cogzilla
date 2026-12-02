@@ -375,6 +375,7 @@ pub struct TileEngine {
     pub tile_cache: Arc<TileCache>,
     pub auto_rescale_cache: Arc<cogzilla_tiler::AutoRescaleCache>,
     tile_cache_epoch: AtomicU64,
+    tile_cache_sync_lock: std::sync::Mutex<()>,
     pub stats: Arc<EngineStats>,
     #[cfg(feature = "pgstac")]
     pgstac: std::sync::OnceLock<Arc<cogzilla_pgstac::PgStac>>,
@@ -464,6 +465,7 @@ impl TileEngine {
             tile_cache: Arc::new(TileCache::new(tile_cache_max_bytes)),
             auto_rescale_cache,
             tile_cache_epoch: AtomicU64::new(0),
+            tile_cache_sync_lock: std::sync::Mutex::new(()),
             stats,
             #[cfg(feature = "pgstac")]
             pgstac: std::sync::OnceLock::new(),
@@ -673,16 +675,39 @@ impl TileEngine {
         self
     }
 
-    /// Flush the rendered tile cache if any underlying source was invalidated or replaced.
+    /// Flush stale downstream cache entries if any underlying source was invalidated or replaced.
+    /// Single-URI invalidations evict only that URI's tiles, rescale sketches, COG handles, and
+    /// GPU slabs (#1224); store-wide clears fall back to a full flush.
     #[inline(always)]
     pub fn sync_tile_cache_epoch(&self) {
         let cur = self.store.invalidation_epoch.load(Ordering::Acquire);
-        let seen = self.tile_cache_epoch.load(Ordering::Relaxed);
-        if cur != seen && self.tile_cache_epoch.swap(cur, Ordering::AcqRel) != cur {
-            self.tile_cache.clear();
-            self.auto_rescale_cache.clear();
-            self.tiler.clear_cog_cache();
-            self.clear_gpu_caches();
+        let seen = self.tile_cache_epoch.load(Ordering::Acquire);
+        if cur == seen {
+            return;
+        }
+        let _guard = self
+            .tile_cache_sync_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seen = self.tile_cache_epoch.load(Ordering::Acquire);
+        match self.store.drain_invalidations_since(seen) {
+            cogzilla_tiler::deps::io::InvalidationDelta::None => {}
+            cogzilla_tiler::deps::io::InvalidationDelta::FullFlush { new_epoch } => {
+                self.tile_cache.clear();
+                self.auto_rescale_cache.clear();
+                self.tiler.clear_cog_cache();
+                self.clear_gpu_caches();
+                self.tile_cache_epoch.store(new_epoch, Ordering::Release);
+            }
+            cogzilla_tiler::deps::io::InvalidationDelta::Scoped { new_epoch, sources } => {
+                let uri_refs: Vec<&str> = sources.iter().map(|s| s.uri.as_str()).collect();
+                self.tile_cache.evict_uris(&uri_refs);
+                self.auto_rescale_cache.evict_uris(&uri_refs);
+                for src in &sources {
+                    self.tiler.evict_cog_uri(&src.uri, src.dataset_id);
+                }
+                self.tile_cache_epoch.store(new_epoch, Ordering::Release);
+            }
         }
     }
 
