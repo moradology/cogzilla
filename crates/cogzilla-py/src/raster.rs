@@ -419,3 +419,76 @@ impl PyRasterArray {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use cogzilla_tiler::{CrsModel, GeoBox};
+
+    use super::*;
+
+    fn sample_u8_raster() -> PyRasterArray {
+        let gbox = GeoBox::from_bbox([0.0, 0.0, 16.0, 16.0], CrsModel::Geographic, 16, 16).unwrap();
+        PyRasterArray::from_buffer(RasterBuffer {
+            geobox: gbox,
+            storage: RasterStorage::ContiguousChw {
+                bands: 2,
+                data: RasterPlanes::U8(vec![42u8; 2 * 16 * 16]),
+            },
+            mask: RasterMask::AllValid,
+            band_meta: vec![
+                BandMeta {
+                    name: "red".to_string(),
+                    nodata: Some(0.0),
+                    ..BandMeta::default()
+                },
+                BandMeta::default(),
+            ],
+        })
+    }
+
+    #[test]
+    fn to_cog_bytes_validates_compression_predictor_and_tile_size() {
+        Python::initialize();
+        Python::attach(|py| {
+            let arr = sample_u8_raster();
+            assert_eq!(arr.shape(), (2, 16, 16));
+            assert_eq!(arr.dtype(), "uint8");
+            assert_eq!(arr.band_names(), vec!["red", "b2"]);
+            assert_eq!(arr.nodata(), Some(0.0));
+
+            // Valid compression / predictor / tile_size combinations succeed and produce TIFF magic
+            for (comp, pred, ts) in [
+                ("none", 1u16, None),
+                ("deflate", 2, Some(16)),
+                ("zstd", 0, Some(0)),
+            ] {
+                let bytes = arr
+                    .to_cog_bytes(py, comp, pred, ts, false)
+                    .unwrap_or_else(|e| panic!("to_cog_bytes({comp}, {pred}, {ts:?}) failed: {e}"));
+                let raw = bytes.as_bytes();
+                assert!(
+                    raw.starts_with(b"II*\0") || raw.starts_with(b"MM\0*"),
+                    "expected TIFF header for ({comp}, {pred}, {ts:?})"
+                );
+            }
+
+            // Invalid compression -> ValueError
+            let bad_comp = arr
+                .to_cog_bytes(py, "lzma_unsupported", 2, Some(16), false)
+                .expect_err("unsupported compression must fail");
+            assert!(bad_comp.is_instance_of::<PyValueError>(py));
+
+            // Invalid predictor -> ValueError
+            let bad_pred = arr
+                .to_cog_bytes(py, "deflate", 9, Some(16), false)
+                .expect_err("unsupported predictor must fail");
+            assert!(bad_pred.is_instance_of::<PyValueError>(py));
+
+            // Non-multiple-of-16 tile_size -> ValueError
+            let bad_ts = arr
+                .to_cog_bytes(py, "deflate", 2, Some(20), false)
+                .expect_err("non-multiple-of-16 tile_size must fail");
+            assert!(bad_ts.is_instance_of::<PyValueError>(py));
+        });
+    }
+}
