@@ -111,7 +111,13 @@ impl<'a> BboxSampler<'a> {
 
     fn init_wide(&self, mode: ResampleMode) -> Option<WidenedSampler> {
         let use_sep = matches!(self.coord_map, BboxCoordMap::Separable { .. })
-            && matches!(mode, ResampleMode::CubicSpline | ResampleMode::Lanczos);
+            && matches!(
+                mode,
+                ResampleMode::Bilinear
+                    | ResampleMode::Cubic
+                    | ResampleMode::CubicSpline
+                    | ResampleMode::Lanczos
+            );
         if !self.widen_kernel && !use_sep {
             return None;
         }

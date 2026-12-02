@@ -182,7 +182,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         hrefs: &[String],
         geobox: &GeoBox,
         base_opts: &ReadOpts,
-    ) -> Result<(Vec<f32>, usize, SampleType), TilerError> {
+    ) -> Result<(cogzilla_raster::AlignedF32Slab, usize, SampleType), TilerError> {
         let w = geobox.width as usize;
         let h = geobox.height as usize;
         let n = w * h;
@@ -192,18 +192,50 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             let st = reader.info().sample_type;
             let buf = reader.read(geobox, base_opts).await?;
             let nb = buf.bands().max(1);
+            let is_direct_f32 = matches!(
+                &buf.storage,
+                RasterStorage::ContiguousChw {
+                    bands,
+                    data: RasterPlanes::F32(slab),
+                } if *bands == nb && slab.len() == nb * n
+            );
+            if is_direct_f32 {
+                let RasterBuffer { storage, mask, .. } = buf;
+                let RasterStorage::ContiguousChw {
+                    data: RasterPlanes::F32(mut slab),
+                    ..
+                } = storage
+                else {
+                    unreachable!();
+                };
+                if !matches!(mask, RasterMask::AllValid) {
+                    let alpha = mask.to_alpha_vec(n);
+                    let dst = slab.as_mut_slice();
+                    for b in 0..nb {
+                        let plane = &mut dst[b * n..(b + 1) * n];
+                        for (v, &a) in plane.iter_mut().zip(alpha.iter()) {
+                            if a == 0 {
+                                *v = f32::NAN;
+                            }
+                        }
+                    }
+                }
+                return Ok((slab, nb, st));
+            }
             let alpha = buf.mask.to_alpha_vec(n);
-            let mut flat = Vec::with_capacity(nb * n);
+            let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(nb * n);
+            let dst = slab.as_mut_slice();
             for b in 0..nb {
-                let mut p = buf.band_to_f32(b).unwrap_or_else(|| vec![f32::NAN; n]);
-                for (v, &a) in p.iter_mut().zip(alpha.iter()) {
+                let p = buf.band_to_f32(b).unwrap_or_else(|| vec![f32::NAN; n]);
+                let out = &mut dst[b * n..(b + 1) * n];
+                out.copy_from_slice(&p);
+                for (v, &a) in out.iter_mut().zip(alpha.iter()) {
                     if a == 0 {
                         *v = f32::NAN;
                     }
                 }
-                flat.extend_from_slice(&p);
             }
-            return Ok((flat, nb, st));
+            return Ok((slab, nb, st));
         }
 
         // Multi-asset scene: open each asset concurrently and stack band 1 of each.
@@ -227,18 +259,31 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             .first()
             .map(|(_, s)| *s)
             .unwrap_or(SampleType::Float32);
-        let mut flat = Vec::with_capacity(nb * n);
-        for (buf, _) in bufs {
-            let alpha = buf.mask.to_alpha_vec(n);
-            let mut p = buf.band_to_f32(0).unwrap_or_else(|| vec![f32::NAN; n]);
-            for (v, &a) in p.iter_mut().zip(alpha.iter()) {
-                if a == 0 {
-                    *v = f32::NAN;
+        let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(nb * n);
+        let dst = slab.as_mut_slice();
+        for (b, (buf, _)) in bufs.into_iter().enumerate() {
+            let out = &mut dst[b * n..(b + 1) * n];
+            let alpha = (!matches!(buf.mask, RasterMask::AllValid)).then(|| buf.mask.to_alpha_vec(n));
+            if let RasterStorage::ContiguousChw {
+                data: RasterPlanes::F32(ref src),
+                ..
+            } = buf.storage
+                && src.len() >= n
+            {
+                out.copy_from_slice(&src.as_slice()[..n]);
+            } else {
+                let p = buf.band_to_f32(0).unwrap_or_else(|| vec![f32::NAN; n]);
+                out.copy_from_slice(&p);
+            }
+            if let Some(alpha) = alpha {
+                for (v, &a) in out.iter_mut().zip(alpha.iter()) {
+                    if a == 0 {
+                        *v = f32::NAN;
+                    }
                 }
             }
-            flat.extend_from_slice(&p);
         }
-        Ok((flat, nb, st))
+        Ok((slab, nb, st))
     }
 
     async fn catalog_scene_hrefs(&self, geobox: &GeoBox) -> Result<Vec<Vec<String>>, TilerError> {
@@ -390,7 +435,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     "mosaic max_scenes or tile size",
                 )
                 .map_err(catalog_err_to_tiler)?;
-                f.add(flat.into_iter());
+                f.add(flat.as_slice().iter().copied());
                 if f.is_done() {
                     done = true;
                     break;
@@ -414,6 +459,59 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             }
             None => (None, false),
         };
+
+        if post_exprs.is_none()
+            && let Some(Selected { bands, values }) = selected
+        {
+            let mut metas = Vec::with_capacity(bands);
+            for b in 0..bands {
+                metas.push(BandMeta {
+                    name: if method == Selection::Count {
+                        "count".to_string()
+                    } else {
+                        format!("b{}", b + 1)
+                    },
+                    source_sample_type: sample_type,
+                    ..Default::default()
+                });
+            }
+            let mut alpha = vec![255u8; n_px];
+            let mut all_valid = true;
+            if bands > 0 {
+                for (i, a) in alpha.iter_mut().enumerate() {
+                    let mut any_finite = false;
+                    for b in 0..bands {
+                        if values[b * n_px + i].is_finite() {
+                            any_finite = true;
+                            break;
+                        }
+                    }
+                    if !any_finite {
+                        *a = 0;
+                        all_valid = false;
+                    }
+                }
+            }
+            let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(values.len());
+            slab.as_mut_slice().copy_from_slice(&values);
+            return Ok((
+                RasterBuffer {
+                    geobox: geobox.clone(),
+                    storage: RasterStorage::ContiguousChw {
+                        bands,
+                        data: RasterPlanes::F32(slab),
+                    },
+                    mask: if all_valid {
+                        RasterMask::AllValid
+                    } else {
+                        RasterMask::AlphaU8(alpha)
+                    },
+                    band_meta: metas,
+                },
+                scenes_evaluated,
+                gpu_used,
+            ));
+        }
 
         let (mut planes, mut metas): (Vec<Vec<f32>>, Vec<BandMeta>) = match selected {
             Some(Selected { bands, values }) => {
@@ -1742,24 +1840,48 @@ fn encode_mosaic_composited_buffer(
     let h = buf.height();
     let n = buf.pixels();
     let c = buf.bands().max(1);
-    let mut planes: Vec<Vec<f32>> = Vec::with_capacity(c);
-    for b in 0..c {
-        let p = buf
-            .band_to_f32(b)
-            .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))?;
-        planes.push(p);
-    }
-    let alpha = buf.mask.to_alpha_vec(n);
+    let owned_planes: Vec<Vec<f32>>;
+    let plane_slices: Vec<&[f32]> = if let RasterStorage::ContiguousChw {
+        bands,
+        data: RasterPlanes::F32(slab),
+    } = &buf.storage
+        && *bands >= c
+        && slab.len() >= c * n
+    {
+        let s = slab.as_slice();
+        (0..c).map(|b| &s[b * n..(b + 1) * n]).collect()
+    } else {
+        let mut ps = Vec::with_capacity(c);
+        for b in 0..c {
+            let p = buf
+                .band_to_f32(b)
+                .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))?;
+            ps.push(p);
+        }
+        owned_planes = ps;
+        owned_planes.iter().map(Vec::as_slice).collect()
+    };
+    let planes = &plane_slices;
+    let owned_alpha: Vec<u8>;
+    let alpha_slice: Option<&[u8]> = match &buf.mask {
+        RasterMask::AllValid => None,
+        RasterMask::AlphaU8(a) if a.len() == n => Some(a.as_slice()),
+        _ => {
+            owned_alpha = buf.mask.to_alpha_vec(n);
+            Some(owned_alpha.as_slice())
+        }
+    };
+    let alpha_at = |i: usize| alpha_slice.map_or(255u8, |a| a[i]);
 
     // Derive styled f32 output planes for `Spectral`, `SarRgb`, `LuptonRgb`, `Terrain` when
-    // writing raw/npy/GeoTIFF outputs.
-    let raw_planes: Vec<Vec<f32>> = match &plan.style {
+    // writing raw/npy/GeoTIFF outputs or styled RGBA outputs that consume them.
+    let derived_raw_planes: Option<Vec<Vec<f32>>> = match &plan.style {
         RenderStyle::Spectral { expr, .. } => {
             let nb = expr.required_bands().min(planes.len());
             let mut out = vec![f32::NAN; n];
             let mut vals = [0.0f32; 4];
             for i in 0..n {
-                if alpha[i] == 0 {
+                if alpha_at(i) == 0 {
                     continue;
                 }
                 let mut ok = true;
@@ -1775,14 +1897,14 @@ fn encode_mosaic_composited_buffer(
                     out[i] = expr.eval_slice(&vals[..nb]);
                 }
             }
-            vec![out]
+            Some(vec![out])
         }
         RenderStyle::SarRgb { .. } if planes.len() >= 2 => {
             let mut r = vec![f32::NAN; n];
             let mut g = vec![f32::NAN; n];
             let mut b = vec![f32::NAN; n];
             for i in 0..n {
-                if alpha[i] == 0 {
+                if alpha_at(i) == 0 {
                     continue;
                 }
                 let vv = cogzilla_kernel::fast_db_from_power(planes[0][i]);
@@ -1793,14 +1915,14 @@ fn encode_mosaic_composited_buffer(
                     b[i] = vv - vh;
                 }
             }
-            vec![r, g, b]
+            Some(vec![r, g, b])
         }
         RenderStyle::LuptonRgb { params, .. } if planes.len() >= 3 => {
             let mut r = vec![f32::NAN; n];
             let mut g = vec![f32::NAN; n];
             let mut b = vec![f32::NAN; n];
             for i in 0..n {
-                if alpha[i] == 0 {
+                if alpha_at(i) == 0 {
                     continue;
                 }
                 let (rv, gv, bv) = (planes[0][i], planes[1][i], planes[2][i]);
@@ -1816,7 +1938,7 @@ fn encode_mosaic_composited_buffer(
                     b[i] = bo;
                 }
             }
-            vec![r, g, b]
+            Some(vec![r, g, b])
         }
         RenderStyle::Terrain { algorithm, .. } => {
             let [miss_r, miss_g, miss_b] = cogzilla_kernel::terrain_missing_planes(*algorithm);
@@ -1825,16 +1947,20 @@ fn encode_mosaic_composited_buffer(
             let mut b = vec![miss_b; n];
             for i in 0..n {
                 let v = planes[0][i];
-                if alpha[i] != 0 && v.is_finite() {
+                if alpha_at(i) != 0 && v.is_finite() {
                     let [ru, gu, bu] = cogzilla_kernel::encode_terrain_pixel(*algorithm, v);
                     r[i] = f32::from(ru);
                     g[i] = f32::from(gu);
                     b[i] = f32::from(bu);
                 }
             }
-            vec![r, g, b]
+            Some(vec![r, g, b])
         }
-        _ => planes.clone(),
+        _ => None,
+    };
+    let raw_planes: Vec<&[f32]> = match derived_raw_planes.as_ref() {
+        Some(v) => v.iter().map(Vec::as_slice).collect(),
+        None => planes.clone(),
     };
 
     match &plan.format {
@@ -1843,13 +1969,12 @@ fn encode_mosaic_composited_buffer(
             let nodata = buf.band_meta.first().and_then(|m| m.nodata);
             let mut raw_f32 = Vec::with_capacity(raw_planes.len() * n * 4);
             for p in &raw_planes {
-                for &v in p {
+                for &v in *p {
                     raw_f32.extend_from_slice(&v.to_le_bytes());
                 }
             }
-            let alpha_f32: Vec<f32> = alpha
-                .iter()
-                .map(|&a| if a != 0 { 255.0 } else { 0.0 })
+            let alpha_f32: Vec<f32> = (0..n)
+                .map(|i| if alpha_at(i) != 0 { 255.0 } else { 0.0 })
                 .collect();
             let bytes = write_geotiff_typed_f32_chw_with_options(
                 &raw_f32,
@@ -1873,9 +1998,8 @@ fn encode_mosaic_composited_buffer(
             });
         }
         TilerOutputFormat::Raster(OutputFormat::Npy) => {
-            let refs: Vec<&[f32]> = raw_planes.iter().map(Vec::as_slice).collect();
             return Ok(EncodedOutput {
-                bytes: encode_npy_f32_planes(&refs, w, h),
+                bytes: encode_npy_f32_planes(&raw_planes, w, h),
                 content_type: raster_content_type(OutputFormat::Npy),
                 path: RenderPath::Generic,
             });
@@ -1902,7 +2026,7 @@ fn encode_mosaic_composited_buffer(
         TilerOutputFormat::Raster(OutputFormat::RawF32) => {
             let mut out = Vec::with_capacity(raw_planes.len() * n * 4);
             for p in &raw_planes {
-                for &v in p {
+                for &v in *p {
                     out.extend_from_slice(&v.to_le_bytes());
                 }
             }
@@ -1915,7 +2039,7 @@ fn encode_mosaic_composited_buffer(
         TilerOutputFormat::Raster(OutputFormat::RawF64) => {
             let mut out = Vec::with_capacity(raw_planes.len() * n * 8);
             for p in &raw_planes {
-                for &v in p {
+                for &v in *p {
                     out.extend_from_slice(&f64::from(v).to_le_bytes());
                 }
             }
@@ -1983,9 +2107,10 @@ fn encode_mosaic_composited_buffer(
             let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(*rmin, *rmax);
             for i in 0..n {
                 let v = planes[0][i];
-                if alpha[i] != 0 && v.is_finite() {
+                let a = alpha_at(i);
+                if a != 0 && v.is_finite() {
                     let mut px = map_color(v, *rmin, inv, *colormap);
-                    px[3] = ((u16::from(px[3]) * u16::from(alpha[i])) / 255) as u8;
+                    px[3] = ((u16::from(px[3]) * u16::from(a)) / 255) as u8;
                     rgba[i * 4..i * 4 + 4].copy_from_slice(&px);
                 }
             }
@@ -1998,9 +2123,10 @@ fn encode_mosaic_composited_buffer(
             let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(*rmin, *rmax);
             for i in 0..n {
                 let v = raw_planes[0][i];
-                if alpha[i] != 0 && v.is_finite() {
+                let a = alpha_at(i);
+                if a != 0 && v.is_finite() {
                     let mut px = map_color(v, *rmin, inv, *colormap);
-                    px[3] = ((u16::from(px[3]) * u16::from(alpha[i])) / 255) as u8;
+                    px[3] = ((u16::from(px[3]) * u16::from(a)) / 255) as u8;
                     rgba[i * 4..i * 4 + 4].copy_from_slice(&px);
                 }
             }
@@ -2021,20 +2147,20 @@ fn encode_mosaic_composited_buffer(
                 255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
                 255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]),
             ];
+            let (p0, p1, p2) = (planes[0], planes[1], planes[2]);
+            let (r0, g0, b0) = (rescale_min[0], rescale_min[1], rescale_min[2]);
+            let (ir, ig, ib) = (inv[0], inv[1], inv[2]);
             for i in 0..n {
-                if alpha[i] == 0 {
+                let a = alpha_at(i);
+                if a == 0 {
                     continue;
                 }
-                for k in 0..3 {
-                    let v = planes[k][i];
-                    let u = if v.is_finite() {
-                        ((v - rescale_min[k]) * inv[k]).clamp(0.0, 255.0) as u8
-                    } else {
-                        0
-                    };
-                    rgba[i * 4 + k] = u;
-                }
-                rgba[i * 4 + 3] = alpha[i];
+                let (vr, vg, vb) = (p0[i], p1[i], p2[i]);
+                let dst = &mut rgba[i * 4..i * 4 + 4];
+                dst[0] = if vr.is_finite() { ((vr - r0) * ir).clamp(0.0, 255.0) as u8 } else { 0 };
+                dst[1] = if vg.is_finite() { ((vg - g0) * ig).clamp(0.0, 255.0) as u8 } else { 0 };
+                dst[2] = if vb.is_finite() { ((vb - b0) * ib).clamp(0.0, 255.0) as u8 } else { 0 };
+                dst[3] = a;
             }
         }
         RenderStyle::SarRgb {
@@ -2049,7 +2175,8 @@ fn encode_mosaic_composited_buffer(
                 255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]),
             ];
             for i in 0..n {
-                if alpha[i] == 0 {
+                let a = alpha_at(i);
+                if a == 0 {
                     continue;
                 }
                 let (vv, vh, diff) = (raw_planes[0][i], raw_planes[1][i], raw_planes[2][i]);
@@ -2057,14 +2184,15 @@ fn encode_mosaic_composited_buffer(
                     rgba[i * 4] = ((vv - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
                     rgba[i * 4 + 1] = ((vh - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
                     rgba[i * 4 + 2] = ((diff - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 3] = alpha[i];
+                    rgba[i * 4 + 3] = a;
                 }
             }
         }
         RenderStyle::LuptonRgb { params, .. } if planes.len() >= 3 => {
             apply_rgba_color_formula = true;
             for i in 0..n {
-                if alpha[i] == 0 {
+                let a = alpha_at(i);
+                if a == 0 {
                     continue;
                 }
                 let (r, g, b) = (planes[0][i], planes[1][i], planes[2][i]);
@@ -2075,7 +2203,7 @@ fn encode_mosaic_composited_buffer(
                         if b.is_finite() { b } else { 0.0 },
                         params,
                     );
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[ru, gu, bu, alpha[i]]);
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[ru, gu, bu, a]);
                 }
             }
         }
@@ -2083,9 +2211,10 @@ fn encode_mosaic_composited_buffer(
             apply_rgba_color_formula = true;
             for i in 0..n {
                 let v = planes[0][i];
-                if alpha[i] != 0 && v.is_finite() {
+                let a = alpha_at(i);
+                if a != 0 && v.is_finite() {
                     let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(*algorithm, v);
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, alpha[i]]);
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, a]);
                 }
             }
         }
@@ -2109,7 +2238,8 @@ fn encode_mosaic_composited_buffer(
     let fmt = match &plan.format {
         TilerOutputFormat::Auto => {
             // A `nodata_height` fills every clear pixel below, leaving no mask to keep.
-            if plan.return_mask && alpha.iter().any(|&a| a < 255) && plan.style.terrain_nodata_fill().is_none() {
+            let has_transparent = alpha_slice.is_some_and(|a| a.iter().any(|&v| v < 255));
+            if plan.return_mask && has_transparent && plan.style.terrain_nodata_fill().is_none() {
                 OutputFormat::Png
             } else {
                 OutputFormat::Jpeg { quality: 85 }
