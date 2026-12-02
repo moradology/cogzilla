@@ -538,6 +538,7 @@ impl GpuBackend {
             .get_or_init(|| Self::try_init_always_fresh(slab_cache_bytes.max(64 * 1024 * 1024)))
             .clone()?;
         gpu.slab_cache.clear();
+        gpu.multi_slab_cache.clear();
         Some(gpu)
     }
 
