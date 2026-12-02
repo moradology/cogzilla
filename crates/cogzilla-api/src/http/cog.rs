@@ -224,7 +224,7 @@ where
         }
         (Method::GET, ["stac"]) => handle_cog_stac(&engine, &pq, raw_query).await,
         (Method::GET, ["map"]) => handle_cog_map(&engine, &mut pq, cog_has_typed_retype, &mut geo_meta).await,
-        (Method::GET, ["wms"]) => handle_cog_wms(&engine, host, raw_query, &pq, &mut geo_meta).await,
+        (Method::GET, ["wms"]) => return handle_cog_wms(&engine, host, raw_query, &pq, if_none_match).await,
         (Method::GET, [_, "WMTSCapabilities.xml"]) | (Method::GET, ["WMTSCapabilities.xml"]) => {
             handle_cog_wmts(&engine, &pq, host, raw_query, (sub.len() == 2).then_some(sub[0])).await
         }

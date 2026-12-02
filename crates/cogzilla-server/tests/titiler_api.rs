@@ -2503,11 +2503,11 @@ async fn ogc_wms_getcapabilities_and_getmap_end_to_end() {
     let cap_xml = srv.get_text(&format!("/cog/wms?url={sat_url}&SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0")).await;
     assert!(cap_xml.contains("<WMS_Capabilities version=\"1.3.0\"") && !cap_xml.contains("REQUEST=GetCapabilities"));
 
-    let b_4326 = srv.get_png(&format!("/cog/wms?url={sat_url}&SERVICE=WMS&REQUEST=GetMap&VERSION=1.3.0&CRS=EPSG:4326&BBOX=37.6,-122.8,37.8,-122.5&WIDTH=64&HEIGHT=64&FORMAT=image/png")).await;
-    let b_crs84 = srv.get_png(&format!("/cog/wms?url={sat_url}&SERVICE=WMS&REQUEST=GetMap&VERSION=1.3.0&CRS=CRS:84&BBOX=-122.8,37.6,-122.5,37.8&WIDTH=64&HEIGHT=64&FORMAT=image/png")).await;
+    let b_4326 = srv.get_png(&format!("/cog/wms?url={sat_url}&SERVICE=WMS&REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&CRS=EPSG:4326&BBOX=37.6,-122.8,37.8,-122.5&WIDTH=64&HEIGHT=64&FORMAT=image/png")).await;
+    let b_crs84 = srv.get_png(&format!("/cog/wms?url={sat_url}&SERVICE=WMS&REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&CRS=CRS:84&BBOX=-122.8,37.6,-122.5,37.8&WIDTH=64&HEIGHT=64&FORMAT=image/png")).await;
     assert_eq!(b_4326, b_crs84);
-    assert_eq!(srv.get_png(&format!("/cog/wms?url={sat_url}&SERVICE=WMS&REQUEST=GetMap&VERSION=1.1.1&SRS=EPSG:4326&BBOX=-122.8,37.6,-122.5,37.8&WIDTH=64&HEIGHT=64&FORMAT=image/png")).await, b_crs84);
-    srv.get_status(&format!("/cog/wms?url={sat_url}&REQUEST=GetMap&CRS=CRS:84&BBOX=-122.8,37.6,-122.5,37.8&WIDTH=64&HEIGHT=64&TRANSPARENT=maybe"), 400).await;
+    assert_eq!(srv.get_png(&format!("/cog/wms?url={sat_url}&SERVICE=WMS&REQUEST=GetMap&VERSION=1.1.1&LAYERS=cog&SRS=EPSG:4326&BBOX=-122.8,37.6,-122.5,37.8&WIDTH=64&HEIGHT=64&FORMAT=image/png")).await, b_crs84);
+    srv.get_status(&format!("/cog/wms?url={sat_url}&REQUEST=GetMap&LAYERS=cog&CRS=CRS:84&BBOX=-122.8,37.6,-122.5,37.8&WIDTH=64&HEIGHT=64&TRANSPARENT=maybe"), 400).await;
 }
 
 fn npy_middle_bands(npy: &NpyArray) -> Vec<f64> {

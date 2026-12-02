@@ -127,7 +127,7 @@ pub fn build_wms_capabilities(
       <Format>application/vnd.ogc.se_xml</Format>
     </Exception>
     <Layer queryable="0">
-      <Name>cog</Name>
+      <Name>{WMS_COG_LAYER}</Name>
       <Title>Cloud Optimized GeoTIFF</Title>
       <SRS>EPSG:4326</SRS>
       <SRS>EPSG:3857</SRS>
@@ -179,7 +179,7 @@ pub fn build_wms_capabilities(
       <Format>XML</Format>
     </Exception>
     <Layer queryable="0">
-      <Name>cog</Name>
+      <Name>{WMS_COG_LAYER}</Name>
       <Title>Cloud Optimized GeoTIFF</Title>
       <CRS>CRS:84</CRS>
       <CRS>EPSG:4326</CRS>
@@ -197,6 +197,61 @@ pub fn build_wms_capabilities(
   </Capability>
 </WMS_Capabilities>"#
     )
+}
+
+/// The single layer name advertised by `GET /cog/wms` `GetCapabilities`.
+pub const WMS_COG_LAYER: &str = "cog";
+
+/// Validate the OGC WMS `GetMap` `LAYERS` parameter against the advertised `cog` layer.
+///
+/// Per OGC WMS 1.3.0 §7.3.3.3, `LAYERS` is a mandatory comma-separated list of one or more
+/// valid layer names; any missing, empty, or unknown name (including inside a comma-separated
+/// list) returns an error message suitable for a `LayerNotDefined` service exception.
+pub fn validate_wms_layers(raw: Option<&str>) -> Result<(), String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(format!(
+            "WMS GetMap requires LAYERS (available layer: {WMS_COG_LAYER})"
+        ));
+    };
+    for layer in raw.split(',') {
+        let name = layer.trim();
+        if name != WMS_COG_LAYER {
+            return Err(format!(
+                "unknown WMS layer '{name}' (available layer: {WMS_COG_LAYER})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Build an OGC WMS `ServiceExceptionReport` XML document and its MIME content type.
+pub fn build_wms_service_exception(
+    code: &str,
+    message: &str,
+    version: WmsVersion,
+) -> (String, &'static str) {
+    let code_esc = cogzilla_tiler::metadata::xml_escape(code);
+    let msg_esc = cogzilla_tiler::metadata::xml_escape(message);
+    match version {
+        WmsVersion::V1_1_1 => (
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<ServiceExceptionReport version="1.1.1">
+  <ServiceException code="{code_esc}">{msg_esc}</ServiceException>
+</ServiceExceptionReport>"#
+            ),
+            "application/vnd.ogc.se_xml",
+        ),
+        WmsVersion::V1_3_0 => (
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<ServiceExceptionReport version="1.3.0" xmlns="http://www.opengis.net/ogc">
+  <ServiceException code="{code_esc}">{msg_esc}</ServiceException>
+</ServiceExceptionReport>"#
+            ),
+            "application/xml",
+        ),
+    }
 }
 
 /// Parse an OGC WMS `FORMAT` parameter (`image/png`, `image/jpeg`, `image/webp`, `image/tiff`,
