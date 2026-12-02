@@ -8,6 +8,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_io::{MaybeSend, OpenedCog};
+#[cfg(not(target_arch = "wasm32"))]
 use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord, normalize_geographic_lon, tile_bounds_3857};
@@ -30,9 +31,11 @@ use crate::plan::{
 use crate::point_batch::{CogPointSampleOptions, sample_cog_points_at_ifd_with_ortho};
 use crate::reader::{DatasetReader, json_to_band_stats};
 use crate::statistics::compute_statistics_with_options_and_ortho;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::vector::sample_cog_scalar_grid_with_ortho;
 use crate::vector::{
     ContourExtractSpec as VectorContourSpec, VectorExtractMode as VecMode, expanded_corner_bbox,
-    extract_vector_geojson, extract_vector_mvt, sample_cog_scalar_grid_with_ortho,
+    extract_vector_geojson, extract_vector_mvt,
 };
 
 /// Cheaply cloneable COG dataset reader backed by any [`CogBlockStore`] (`CogStore`,
@@ -1092,6 +1095,13 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
             let effective_nodata = normalize_nodata_override(&cog, plan.nodata_override);
 
             // 1. Vector extraction path (MVT 2.1 / GeoJSON contours, isobands, polygonize; #813)
+            #[cfg(target_arch = "wasm32")]
+            if matches!(plan.style, RenderStyle::Vector { .. }) {
+                return Err(TilerError::NotImplemented(
+                    "vector tile extraction is not enabled on wasm32".into(),
+                ));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             if let RenderStyle::Vector {
                 band_1based,
                 math,
@@ -1155,6 +1165,13 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
             }
 
             // 2. GeoTIFF / COG output via cogzilla-kernel::geotiff (#850)
+            #[cfg(target_arch = "wasm32")]
+            if matches!(plan.format, TilerOutputFormat::GeoTiff(_)) {
+                return Err(TilerError::NotImplemented(
+                    "GeoTIFF output encoding is not enabled on wasm32".into(),
+                ));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             if let TilerOutputFormat::GeoTiff(ref gt_opts) = plan.format {
                 let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
                 let (raw, path) = render_crs_bbox_style_with_ortho_and_path(
