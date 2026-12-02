@@ -145,7 +145,7 @@ async fn fire_viewport(
         for dx in 0..4u32 {
             let eng = Arc::clone(engine);
             let uri = format!(
-                "/cog/tiles/WebMercatorQuad/{z}/{}/{}.png?url={cog_url}",
+                "/cog/tiles/WebMercatorQuad/{z}/{}/{}.npy?url={cog_url}",
                 x0 + dx,
                 y0 + dy
             );
