@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use cogzilla_pgstac::PgStac;
-use crate::pgstac_http::item_meta::{applies_algorithm, item_applies_algorithm, item_route_methods, openapi_paths_json};
+use crate::pgstac_http::item_meta::{applies_algorithm, item_applies_algorithm, item_route_methods};
 use crate::pgstac_http::query_params::{is_known_format, py_whole, query_value};
 use crate::pgstac_http::search_meta::{bbox_polygon, layer_queries};
 use cogzilla_tiler::deps::proj::mercator_to_lonlat_deg;
