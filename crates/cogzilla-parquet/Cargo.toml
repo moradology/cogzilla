@@ -15,6 +15,7 @@ test-util = []
 
 [dependencies]
 cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd"] }
+cogzilla-raster = { path = "../cogzilla-raster" }
 serde_json.workspace = true
 snap.workspace = true
 thiserror.workspace = true

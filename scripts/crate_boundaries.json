@@ -53,7 +53,8 @@
       "cogzilla-tiler"
     ],
     "cogzilla-parquet": [
-      "cogzilla-codec"
+      "cogzilla-codec",
+      "cogzilla-raster"
     ],
     "cogzilla-pgstac": [
       "cogzilla-catalog",
