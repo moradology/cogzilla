@@ -584,21 +584,34 @@ impl WasmEngine {
         })
     }
 
-    /// Register an in-memory GeoTIFF byte buffer under a virtual URL (e.g. `local://myfile.tif`),
-    /// invalidating any previously cached opened reader/metadata for `name`.
-    pub fn register_local_cog(&self, name: String, bytes: Bytes) {
+    fn bump_local_alias(&self, name: &str) -> String {
         let (prev_alias, next_alias) = self.with_tables_mut(|t| {
-            let generation = t.local_generations.entry(name.clone()).or_insert(0);
+            let generation = t.local_generations.entry(name.to_string()).or_insert(0);
             *generation += 1;
             let next = format!("{name}#gen={generation}");
-            let prev = t.local_aliases.insert(name.clone(), next.clone());
-            t.opened_cogs.remove(&name);
+            let prev = t.local_aliases.insert(name.to_string(), next.clone());
+            t.opened_cogs.remove(name);
             (prev, next)
         });
         if let Some(old) = prev_alias {
             self.ctx.store.remove_local(&old);
         }
+        next_alias
+    }
+
+    /// Register an in-memory GeoTIFF byte buffer under a virtual URL (e.g. `local://myfile.tif`),
+    /// invalidating any previously cached opened reader/metadata for `name`.
+    pub fn register_local_cog(&self, name: String, bytes: Bytes) {
+        let next_alias = self.bump_local_alias(&name);
         self.ctx.store.register_local(next_alias, bytes);
+    }
+
+    /// Register a browser `File`/`Blob` handle under a virtual URL (e.g. `local://myfile.tif`)
+    /// for lazy `Blob.slice()` byte-range reads without reading the entire file into RAM upfront.
+    #[cfg(target_arch = "wasm32")]
+    pub fn register_local_file(&self, name: String, blob: web_sys::Blob) {
+        let next_alias = self.bump_local_alias(&name);
+        self.ctx.store.register_local_blob(next_alias, blob);
     }
 
     /// Open a remote (CORS-enabled) or registered local COG and return its bounds & metadata.

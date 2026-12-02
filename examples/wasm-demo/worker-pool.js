@@ -148,6 +148,16 @@ export class CogzillaWorkerPool {
     );
   }
 
+  /**
+   * Register a browser `File`/`Blob` across all workers via zero-copy structured clone so each
+   * worker reads only the requested COG byte ranges via `Blob.slice()`.
+   */
+  async registerLocalFile(vurl, file) {
+    await Promise.all(
+      this.clients.map((c) => c.call({ op: 'register_local_file', vurl, file })),
+    );
+  }
+
   async compileOptions(kind, optsJson) {
     const handles = await Promise.all(
       this.clients.map((c) => c.call({ op: 'compile_options', kind, optsJson })),
@@ -240,6 +250,9 @@ export async function createCogzillaEngine(opts = {}) {
     openZarr: (url, variable = '', selJson = '[]') => mod.open_zarr(url, variable, selJson),
     registerLocalCog: async (vurl, bytes) => {
       mod.register_local_cog(vurl, bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+    },
+    registerLocalFile: async (vurl, file) => {
+      mod.register_local_file(vurl, file);
     },
     compileOptions: async (kind, optsJson) => ({
       kind,

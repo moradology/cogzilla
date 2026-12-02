@@ -44,6 +44,11 @@ self.onmessage = async (event) => {
         self.postMessage({ id, ok: true, result: null });
         return;
       }
+      case 'register_local_file': {
+        mod.register_local_file(msg.vurl, msg.file);
+        self.postMessage({ id, ok: true, result: null });
+        return;
+      }
       case 'compile_options': {
         const handle = msg.kind === 'zarr'
           ? mod.compile_zarr_options(msg.optsJson)

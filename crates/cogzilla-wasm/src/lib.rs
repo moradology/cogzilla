@@ -67,6 +67,13 @@ mod browser_bindings {
         engine().register_local_cog(name, Bytes::from(bytes));
     }
 
+    /// Register a browser `File` or `Blob` under a virtual URL (e.g. `local://myfile.tif`) for
+    /// lazy `Blob.slice()` byte-range reads without loading the entire file into linear memory.
+    #[wasm_bindgen]
+    pub fn register_local_file(name: String, file: web_sys::Blob) {
+        engine().register_local_file(name, file);
+    }
+
     /// Clear all registered `local://` COGs, opened dataset handles, and decoded block/chunk
     /// caches held by the WASM engine.
     #[wasm_bindgen]
@@ -374,7 +381,8 @@ mod browser_bindings {
 #[cfg(target_arch = "wasm32")]
 pub use browser_bindings::{
     WasmCacheStatsJs, cache_stats, clear_caches, compile_render_options, compile_zarr_options,
-    drop_render_options, drop_zarr_options, open_cog, open_zarr, register_local_cog, render_tile,
+    drop_render_options, drop_zarr_options, open_cog, open_zarr, register_local_cog,
+    register_local_file, render_tile,
     render_tile_rgba, render_tile_rgba_with_handle, render_tile_with_handle, render_zarr_tile,
     render_zarr_tile_rgba, render_zarr_tile_rgba_with_handle, render_zarr_tile_with_handle,
     set_range_coalescer_config, set_zarr_latest_ttl_ms,
