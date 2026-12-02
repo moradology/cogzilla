@@ -19,6 +19,8 @@ type OpenedHierarchy = (
     Option<Arc<dyn ParquetRefsRevalidator>>,
 );
 
+static STORE_GENERATION_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn effective_validator(base: &str, reval: Option<&Arc<dyn ParquetRefsRevalidator>>) -> String {
     match reval {
         Some(r) => format!("{base}#parq:{}", r.refs_generation()),
@@ -599,7 +601,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     caches.hierarchies.touch(entry);
                     let out_store = match &entry.virtual_store {
                         Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
-                        None => adapter.clone(),
+                        None => adapter.with_cache_scope(&entry.base_validator),
                     };
                     Some((
                         out_store,
@@ -623,7 +625,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     caches.hierarchies.touch(entry);
                     let out_store = match &entry.virtual_store {
                         Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
-                        None => adapter.clone(),
+                        None => adapter.with_cache_scope(&entry.base_validator),
                     };
                     Some((
                         out_store,
@@ -679,7 +681,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                         caches.hierarchies.touch(entry);
                         let out_store = match &entry.virtual_store {
                             Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
-                            None => adapter.clone(),
+                            None => adapter.with_cache_scope(&entry.base_validator),
                         };
                         Some((out_store, Arc::clone(&entry.hierarchy), validator.clone()))
                     }) {
@@ -696,7 +698,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     caches.hierarchies.touch(entry);
                     let out_store = match &entry.virtual_store {
                         Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
-                        None => adapter.clone(),
+                        None => adapter.with_cache_scope(&entry.base_validator),
                     };
                     Some((
                         out_store,
@@ -711,7 +713,18 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                 }
             }
 
-            let open_res = Box::pin(open_byte_store_hierarchy(&adapter, base_uri, inner_store)).await;
+            let base_validator = if !remote_validator.is_empty() {
+                remote_validator
+            } else if *is_remote {
+                let seq = STORE_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed);
+                format!("http:gen:{seq}")
+            } else {
+                let seq = STORE_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed);
+                format!("mem:gen:{seq}")
+            };
+            let scoped_adapter = adapter.with_cache_scope(&base_validator);
+            let open_res =
+                Box::pin(open_byte_store_hierarchy(&scoped_adapter, base_uri, inner_store)).await;
             let (hierarchy, virtual_store, parquet_revalidator) = match open_res {
                 Ok(triple) => triple,
                 Err(ZarrError::NotAZarrStore { .. })
@@ -739,24 +752,11 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                 }
             };
             caches.metrics.stores_opened.fetch_add(1, Ordering::Relaxed);
-            let base_validator = if !remote_validator.is_empty() {
-                remote_validator
-            } else if *is_remote {
-                format!(
-                    "http:gen:{}",
-                    caches.metrics.stores_opened.load(Ordering::Relaxed)
-                )
-            } else {
-                format!(
-                    "mem:gen:{}",
-                    caches.metrics.stores_opened.load(Ordering::Relaxed)
-                )
-            };
             let validator = effective_validator(&base_validator, parquet_revalidator.as_ref());
             let max_open = inner_store.zarr_max_open_uris();
             let out_store = match &virtual_store {
                 Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
-                None => adapter,
+                None => scoped_adapter,
             };
             let stamp = caches.hierarchies.next_stamp();
             caches.hierarchies.insert_and_evict(

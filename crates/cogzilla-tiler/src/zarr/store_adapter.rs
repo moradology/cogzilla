@@ -308,6 +308,7 @@ pub enum ByteStoreZarrAdapter<S: ByteStore> {
         store: S,
         caches: Arc<ZarrCaches>,
         is_remote: bool,
+        cache_scope: Option<Arc<str>>,
     },
     Virtual(Arc<dyn ZarrStore>),
 }
@@ -321,10 +322,16 @@ impl<S: ByteStore> std::fmt::Debug for ByteStoreZarrAdapter<S> {
                 .field("root", &fs.root())
                 .field("single_file", single_file)
                 .finish_non_exhaustive(),
-            Self::ByteStore { base_uri, is_remote, .. } => f
+            Self::ByteStore {
+                base_uri,
+                is_remote,
+                cache_scope,
+                ..
+            } => f
                 .debug_struct("ByteStore")
                 .field("base_uri", &cogzilla_io::redact_http_url(base_uri))
                 .field("is_remote", is_remote)
+                .field("cache_scope", cache_scope)
                 .finish_non_exhaustive(),
             Self::Virtual(_) => f.debug_tuple("Virtual").field(&"..").finish(),
         }
@@ -351,11 +358,13 @@ impl<S: ByteStore> Clone for ByteStoreZarrAdapter<S> {
                 store,
                 caches,
                 is_remote,
+                cache_scope,
             } => Self::ByteStore {
                 base_uri: base_uri.clone(),
                 store: store.clone(),
                 caches: Arc::clone(caches),
                 is_remote: *is_remote,
+                cache_scope: cache_scope.clone(),
             },
             Self::Virtual(vs) => Self::Virtual(Arc::clone(vs)),
         }
@@ -566,10 +575,32 @@ pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
     }
 }
 
+fn scoped_cache_key(uri: &str, scope: Option<&str>) -> String {
+    match scope {
+        Some(s) if !s.is_empty() => format!("{uri}\0gen:{s}"),
+        _ => uri.to_string(),
+    }
+}
+
+fn scoped_range_cache_key(uri: &str, scope: Option<&str>, start: u64, end: u64) -> String {
+    match scope {
+        Some(s) if !s.is_empty() => format!("{uri}\0gen:{s}#r:{start}-{end}"),
+        _ => format!("{uri}#r:{start}-{end}"),
+    }
+}
+
+fn scoped_suffix_cache_key(uri: &str, scope: Option<&str>, suffix_bytes: u64) -> String {
+    match scope {
+        Some(s) if !s.is_empty() => format!("{uri}\0gen:{s}#suffix:{suffix_bytes}"),
+        _ => format!("{uri}#suffix:{suffix_bytes}"),
+    }
+}
+
 async fn store_get_ranges<S: ZarrByteStore>(
     store: &S,
     caches: &ZarrCaches,
     uri: &str,
+    cache_scope: Option<&str>,
     ranges: &[(u64, u64)],
     allow_not_found: bool,
 ) -> Result<Vec<Option<Vec<u8>>>, ZarrError> {
@@ -588,7 +619,7 @@ async fn store_get_ranges<S: ZarrByteStore>(
             chunk_key: cogzilla_io::redact_http_url(uri),
             detail: format!("byte range {start}+{len} overflows u64"),
         })?;
-        let cache_key = format!("{uri}#r:{start}-{end}");
+        let cache_key = scoped_range_cache_key(uri, cache_scope, start, end);
         if let Some(hit) = caches.remote_chunks.get(&cache_key) {
             out[idx] = Some(hit.to_vec());
         } else {
@@ -601,7 +632,7 @@ async fn store_get_ranges<S: ZarrByteStore>(
             Ok(fetched) => {
                 for ((idx, start, len), data) in misses.into_iter().zip(fetched) {
                     let end = start + len;
-                    let cache_key = format!("{uri}#r:{start}-{end}");
+                    let cache_key = scoped_range_cache_key(uri, cache_scope, start, end);
                     caches
                         .remote_chunks
                         .put(Arc::from(cache_key), data.clone());
@@ -629,11 +660,13 @@ async fn store_get_object<S: ZarrByteStore>(
     store: &S,
     caches: &ZarrCaches,
     uri: &str,
+    cache_scope: Option<&str>,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, ZarrError> {
+    let cache_key = scoped_cache_key(uri, cache_scope);
     caches
         .remote_chunks
-        .get_or_fetch(uri, || async {
+        .get_or_fetch(&cache_key, || async {
             match store.get_bytes_capped(uri, max_bytes).await {
                 Ok(bytes) => Ok(Some(bytes)),
                 Err(err) => map_io_err_external(cogzilla_io::redact_http_url(uri), err),
@@ -668,6 +701,7 @@ impl<S: ZarrByteStore> ByteStoreZarrAdapter<S> {
                 store,
                 caches,
                 is_remote: true,
+                cache_scope: None,
             });
         }
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -723,6 +757,7 @@ impl<S: ZarrByteStore> ByteStoreZarrAdapter<S> {
             store,
             caches,
             is_remote: false,
+            cache_scope: None,
         })
     }
 }
@@ -743,6 +778,20 @@ pub(crate) struct UncachedByteStoreZarrAdapter<'a, S: ByteStore>(&'a ByteStoreZa
 impl<S: ByteStore> ByteStoreZarrAdapter<S> {
     pub(crate) fn uncached(&self) -> UncachedByteStoreZarrAdapter<'_, S> {
         UncachedByteStoreZarrAdapter(self)
+    }
+
+    /// Return a clone of this adapter whose `remote_chunks` and `shard_indexes` cache keys are
+    /// scoped to `scope` (typically the store's root metadata validator or generation token).
+    ///
+    /// Scoping cache keys by store generation ensures that when a remote Zarr store's root
+    /// metadata validator changes, subsequent metadata, chunk, range, size, and shard-index reads
+    /// bypass stale entries from prior generations without locking or affecting other stores.
+    pub(crate) fn with_cache_scope(&self, scope: &str) -> Self {
+        let mut cloned = self.clone();
+        if let Self::ByteStore { cache_scope, .. } = &mut cloned {
+            *cache_scope = (!scope.is_empty()).then(|| Arc::<str>::from(scope));
+        }
+        cloned
     }
 }
 
@@ -1053,9 +1102,11 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 base_uri,
                 store,
                 caches,
+                cache_scope,
                 ..
             } => {
                 let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let cache_key = scoped_cache_key(&uri, cache_scope.as_deref());
                 let store = store.clone();
                 let caches = Arc::clone(caches);
                 let key_owned = key.to_string();
@@ -1072,7 +1123,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                     }
                     caches
                         .remote_chunks
-                        .get_or_fetch(&uri, || async {
+                        .get_or_fetch(&cache_key, || async {
                             match store
                                 .get_bytes_capped(&uri, cogzilla_zarr::MAX_DECODED_CHUNK_BYTES)
                                 .await
@@ -1101,9 +1152,11 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 base_uri,
                 store,
                 caches,
+                cache_scope,
                 ..
             } => {
                 let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let cache_scope = cache_scope.clone();
                 let store = store.clone();
                 let caches = Arc::clone(caches);
                 let key_owned = key.to_string();
@@ -1111,7 +1164,8 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                     if start >= end {
                         return Ok(Some(Vec::new()));
                     }
-                    let cache_key = format!("{uri}#r:{start}-{end}");
+                    let cache_key =
+                        scoped_range_cache_key(&uri, cache_scope.as_deref(), start, end);
                     caches
                         .remote_chunks
                         .get_or_fetch(&cache_key, || async {
@@ -1135,16 +1189,18 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 base_uri,
                 store,
                 caches,
+                cache_scope,
                 ..
             } => {
                 let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let cache_key = scoped_cache_key(&uri, cache_scope.as_deref());
                 let store = store.clone();
                 let caches = Arc::clone(caches);
                 let key_owned = key.to_string();
                 Box::pin(async move {
                     caches
                         .remote_chunks
-                        .get_or_fetch_size(&uri, || async {
+                        .get_or_fetch_size(&cache_key, || async {
                             match store.zarr_fetch_size(&uri).await {
                                 Ok(size) => Ok(size),
                                 Err(err) => map_io_err(key_owned, err),
@@ -1169,20 +1225,23 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 base_uri,
                 store,
                 caches,
+                cache_scope,
                 ..
             } => {
                 let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let cache_key =
+                    scoped_suffix_cache_key(&uri, cache_scope.as_deref(), suffix_bytes);
+                let size_key = scoped_cache_key(&uri, cache_scope.as_deref());
                 let store = store.clone();
                 let caches = Arc::clone(caches);
                 let key_owned = key.to_string();
                 Box::pin(async move {
-                    let cache_key = format!("{uri}#suffix:{suffix_bytes}");
                     caches
                         .shard_indexes
                         .get_or_fetch(&cache_key, || async {
                             match store.zarr_fetch_suffix_with_size(&uri, suffix_bytes).await {
                                 Ok(Some((bytes, total_size))) => {
-                                    caches.remote_chunks.record_size(&uri, Some(total_size));
+                                    caches.remote_chunks.record_size(&size_key, Some(total_size));
                                     return Ok(Some((bytes, total_size)));
                                 }
                                 Ok(None) => {}
@@ -1190,7 +1249,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                             }
                             let Some(total_size) = caches
                                 .remote_chunks
-                                .get_or_fetch_size(&uri, || async {
+                                .get_or_fetch_size(&size_key, || async {
                                     match store.zarr_fetch_size(&uri).await {
                                         Ok(sz) => Ok(sz),
                                         Err(err) => map_io_err(key_owned.clone(), err),
@@ -1225,12 +1284,17 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 base_uri,
                 store,
                 caches,
+                cache_scope,
                 ..
             } => {
                 let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
                 let store = store.clone();
                 let caches = Arc::clone(caches);
-                Box::pin(async move { store_get_ranges(&store, &caches, &uri, ranges, true).await })
+                let cache_scope = cache_scope.clone();
+                Box::pin(async move {
+                    store_get_ranges(&store, &caches, &uri, cache_scope.as_deref(), ranges, true)
+                        .await
+                })
             }
             Self::Virtual(vs) => vs.get_ranges_for_key(key, ranges),
         }
@@ -1327,18 +1391,25 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 Box::pin(async move {
                     self.check_external_uri(uri)?;
                     if is_remote_zarr_uri(uri) {
-                        store_get_ranges(&store, &caches, uri, ranges, false).await
+                        store_get_ranges(&store, &caches, uri, None, ranges, false).await
                     } else {
                         fs.get_external_ranges(uri, ranges).await
                     }
                 })
             }
-            Self::ByteStore { store, caches, .. } => {
+            Self::ByteStore {
+                store,
+                caches,
+                cache_scope,
+                ..
+            } => {
                 let store = store.clone();
                 let caches = Arc::clone(caches);
+                let cache_scope = cache_scope.clone();
                 Box::pin(async move {
                     self.check_external_uri(uri)?;
-                    store_get_ranges(&store, &caches, uri, ranges, false).await
+                    store_get_ranges(&store, &caches, uri, cache_scope.as_deref(), ranges, false)
+                        .await
                 })
             }
             Self::Virtual(vs) => vs.get_external_ranges(uri, ranges),
@@ -1360,18 +1431,24 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 Box::pin(async move {
                     self.check_external_uri(uri)?;
                     if is_remote_zarr_uri(uri) {
-                        store_get_object(&store, &caches, uri, max_bytes).await
+                        store_get_object(&store, &caches, uri, None, max_bytes).await
                     } else {
                         fs.get_external_object(uri, max_bytes).await
                     }
                 })
             }
-            Self::ByteStore { store, caches, .. } => {
+            Self::ByteStore {
+                store,
+                caches,
+                cache_scope,
+                ..
+            } => {
                 let store = store.clone();
                 let caches = Arc::clone(caches);
+                let cache_scope = cache_scope.clone();
                 Box::pin(async move {
                     self.check_external_uri(uri)?;
-                    store_get_object(&store, &caches, uri, max_bytes).await
+                    store_get_object(&store, &caches, uri, cache_scope.as_deref(), max_bytes).await
                 })
             }
             Self::Virtual(vs) => vs.get_external_object(uri, max_bytes),
@@ -1578,17 +1655,19 @@ mod tests {
 
         let store = MemoryByteStore::new();
         let caches = Arc::new(ZarrCaches::default());
-        let overflow_err = store_get_ranges(&store, &caches, signed, &[(u64::MAX - 2, 10)], false)
-            .await
-            .unwrap_err();
+        let overflow_err =
+            store_get_ranges(&store, &caches, signed, None, &[(u64::MAX - 2, 10)], false)
+                .await
+                .unwrap_err();
         assert_redacted(&overflow_err.to_string(), "store_get_ranges overflow");
 
-        let fetch_err = store_get_ranges(&RefusingByteStore, &caches, signed, &[(0, 4)], false)
-            .await
-            .unwrap_err();
+        let fetch_err =
+            store_get_ranges(&RefusingByteStore, &caches, signed, None, &[(0, 4)], false)
+                .await
+                .unwrap_err();
         assert_redacted(&fetch_err.to_string(), "store_get_ranges fetch failure");
 
-        let obj_err = store_get_object(&RefusingByteStore, &caches, signed, 1024)
+        let obj_err = store_get_object(&RefusingByteStore, &caches, signed, None, 1024)
             .await
             .unwrap_err();
         assert_redacted(&obj_err.to_string(), "store_get_object fetch failure");
@@ -1826,6 +1905,112 @@ mod tests {
             store.requests(),
             reqs_before_imm,
             "immutable Icechunk snapshot/manifest/chunk objects must stay cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_scope_isolates_cached_objects_ranges_sizes_and_shards_across_generations() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://zarr/data/c/0/0", b"gen1-chunk".to_vec());
+        store.insert("mem://zarr/shard/c/0", b"0123456789abcdef".to_vec());
+
+        let caches = Arc::new(ZarrCaches::default());
+        let base =
+            ByteStoreZarrAdapter::from_url("mem://zarr", store.clone(), Arc::clone(&caches))
+                .expect("adapter");
+        let gen1 = base.with_cache_scope("zarr.json:\"etag-1\"");
+        let gen2 = base.with_cache_scope("zarr.json:\"etag-2\"");
+
+        // Populate gen1 caches (object, single range, multi range, size, suffix/shard index).
+        assert_eq!(
+            gen1.get("data/c/0/0").await.unwrap().as_deref(),
+            Some(b"gen1-chunk".as_slice())
+        );
+        assert_eq!(
+            gen1.get_range("shard/c/0", 0, 4).await.unwrap().as_deref(),
+            Some(b"0123".as_slice())
+        );
+        assert_eq!(
+            gen1.get_ranges_for_key("shard/c/0", &[(4, 4)])
+                .await
+                .unwrap(),
+            vec![Some(b"4567".to_vec())]
+        );
+        assert_eq!(gen1.size("shard/c/0").await.unwrap(), Some(16));
+        assert_eq!(
+            gen1.get_suffix_with_size("shard/c/0", 4).await.unwrap(),
+            Some((b"cdef".to_vec(), 16))
+        );
+
+        // Mutate underlying origin bytes.
+        store.insert("mem://zarr/data/c/0/0", b"gen2-chunk-updated".to_vec());
+        store.insert(
+            "mem://zarr/shard/c/0",
+            b"ABCDEFGHIJKLMNOPQRST".to_vec(),
+        );
+
+        // Same generation still hits cache with 0 origin requests.
+        let reqs_before_gen1 = store.requests();
+        assert_eq!(
+            gen1.get("data/c/0/0").await.unwrap().as_deref(),
+            Some(b"gen1-chunk".as_slice())
+        );
+        assert_eq!(
+            gen1.get_range("shard/c/0", 0, 4).await.unwrap().as_deref(),
+            Some(b"0123".as_slice())
+        );
+        assert_eq!(
+            gen1.get_ranges_for_key("shard/c/0", &[(4, 4)])
+                .await
+                .unwrap(),
+            vec![Some(b"4567".to_vec())]
+        );
+        assert_eq!(gen1.size("shard/c/0").await.unwrap(), Some(16));
+        assert_eq!(
+            gen1.get_suffix_with_size("shard/c/0", 4).await.unwrap(),
+            Some((b"cdef".to_vec(), 16))
+        );
+        assert_eq!(
+            store.requests(),
+            reqs_before_gen1,
+            "same generation must serve all cached reads without origin requests"
+        );
+
+        // New generation bypasses gen1 entries and fetches fresh bytes/sizes/suffixes.
+        assert_eq!(
+            gen2.get("data/c/0/0").await.unwrap().as_deref(),
+            Some(b"gen2-chunk-updated".as_slice())
+        );
+        assert_eq!(
+            gen2.get_range("shard/c/0", 0, 4).await.unwrap().as_deref(),
+            Some(b"ABCD".as_slice())
+        );
+        assert_eq!(
+            gen2.get_ranges_for_key("shard/c/0", &[(4, 4)])
+                .await
+                .unwrap(),
+            vec![Some(b"EFGH".to_vec())]
+        );
+        assert_eq!(gen2.size("shard/c/0").await.unwrap(), Some(20));
+        assert_eq!(
+            gen2.get_suffix_with_size("shard/c/0", 4).await.unwrap(),
+            Some((b"QRST".to_vec(), 20))
+        );
+
+        // Repeat gen2 reads stay cached with 0 additional origin requests.
+        let reqs_before_gen2_hit = store.requests();
+        assert_eq!(
+            gen2.get("data/c/0/0").await.unwrap().as_deref(),
+            Some(b"gen2-chunk-updated".as_slice())
+        );
+        assert_eq!(
+            gen2.get_suffix_with_size("shard/c/0", 4).await.unwrap(),
+            Some((b"QRST".to_vec(), 20))
+        );
+        assert_eq!(
+            store.requests(),
+            reqs_before_gen2_hit,
+            "repeat reads within gen2 must hit cache"
         );
     }
 }
