@@ -5,7 +5,7 @@ WORKDIR /src
 # Install the tiny (~150 KB, libc-only) Vulkan loader so `docker run --gpus all`
 # can auto-detect hardware GPUs while CPU-only hosts still fall back cleanly to CPU.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libvulkan1 nasm \
+    && apt-get install -y --no-install-recommends libvulkan1 nasm python3 \
     && rm -rf /var/lib/apt/lists/*
 COPY . .
 # .cargo/config.toml sets target-cpu=native; default to empty RUSTFLAGS so the
@@ -14,13 +14,19 @@ COPY . .
 ARG RUSTFLAGS=""
 ENV RUSTFLAGS="${RUSTFLAGS}"
 RUN cargo build --release --locked -p cogzilla-server \
-    && mkdir -p /out-lib \
-    && cp -a /usr/lib/*-linux-gnu/libvulkan.so.1* /out-lib/
+    && mkdir -p /out-lib /out-doc \
+    && cp -a /usr/lib/*-linux-gnu/libvulkan.so.1* /out-lib/ \
+    && cp LICENSE NOTICE /out-doc/ \
+    && cp /usr/share/doc/libvulkan1/copyright /out-doc/libvulkan1.copyright \
+    && python3 scripts/generate_third_party_licenses.py \
+        --package cogzilla-server \
+        --output /out-doc/THIRD-PARTY-LICENSES.txt
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 ARG GIT_SHA=""
 ENV COGZILLA_GIT_SHA="${GIT_SHA}"
 COPY --from=build /out-lib/ /usr/lib/
+COPY --from=build /out-doc/ /usr/share/doc/cogzilla/
 COPY --from=build /src/target/release/cogzilla-server /usr/local/bin/cogzilla-server
 EXPOSE 8080
 # The server defaults to 127.0.0.1, which is unreachable from outside the

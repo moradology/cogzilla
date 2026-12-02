@@ -10,6 +10,9 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "Dockerfile"
+      - "LICENSE"
+      - "NOTICE"
+      - "scripts/generate_third_party_licenses.py"
       - ".github/workflows/publish-main.yml"
   workflow_dispatch:
 

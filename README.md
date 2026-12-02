@@ -111,4 +111,6 @@ Change the base URL. The `/cog`, `/stac`, `/mosaicjson`, `/zarr`, `/algorithms`,
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) — see [NOTICE](NOTICE) for third-party library, colormap (`rio-tiler`), and EPSG/PROJ attributions.
+
+This software is based in part on the work of the Independent JPEG Group.
