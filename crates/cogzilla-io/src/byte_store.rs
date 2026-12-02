@@ -1413,11 +1413,7 @@ mod tests {
     }
 
     fn is_too_large_error(err: &IoError) -> bool {
-        match err.root() {
-            IoError::ResponseTooLarge { .. } => true,
-            IoError::Fs(io_err) => io_err.to_string().contains("exceeds limit"),
-            _ => false,
-        }
+        matches!(err.root(), IoError::ResponseTooLarge { .. })
     }
 
     /// Reusable `ByteStore` contract conformance suite (#1021).
@@ -1541,11 +1537,11 @@ mod tests {
             missing_full.as_ref().is_err_and(is_not_found_error),
             "expected NotFound for missing URI get_bytes_capped, got {missing_full:?}"
         );
-        match store.get_size(missing_uri).await {
-            Ok(None) => {}
-            Err(ref e) if is_not_found_error(e) => {}
-            other => panic!("expected Ok(None) or NotFound for missing URI get_size, got {other:?}"),
-        }
+        assert_eq!(
+            store.get_size(missing_uri).await.unwrap(),
+            None,
+            "get_size(missing) must return Ok(None) across all ByteStore backends"
+        );
     }
 
     #[tokio::test]
