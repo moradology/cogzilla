@@ -232,13 +232,23 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         ranges: &'a [(u64, u64)],
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
         Box::pin(async move {
-            let mut out = Vec::with_capacity(ranges.len());
+            use futures_util::stream::{self, StreamExt};
+
+            const DEFAULT_RANGE_CONCURRENCY: usize = 16;
+            let mut spans = Vec::with_capacity(ranges.len());
             for &(offset, len) in ranges {
                 let end = offset.checked_add(len).ok_or_else(|| ZarrError::Io {
                     key: key.to_string(),
                     message: format!("range {offset}+{len} overflows u64"),
                 })?;
-                out.push(self.get_range(key, offset, end).await?);
+                spans.push((offset, end));
+            }
+            let mut results = stream::iter(spans)
+                .map(|(offset, end)| self.get_range(key, offset, end))
+                .buffered(DEFAULT_RANGE_CONCURRENCY);
+            let mut out = Vec::with_capacity(ranges.len());
+            while let Some(res) = results.next().await {
+                out.push(res?);
             }
             Ok(out)
         })

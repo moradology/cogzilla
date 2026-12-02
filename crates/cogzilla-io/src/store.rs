@@ -4969,10 +4969,7 @@ impl CogStore {
 
         let source = self.open_source_unchecked(uri)?;
 
-        if ranges.len() == 1
-            && self.range_coalescer.is_enabled()
-            && gap_threshold_override.is_none()
-        {
+        if ranges.len() == 1 && self.range_coalescer.is_enabled() {
             let (offset, len) = to_offset_len(&ranges[0]);
             if len == 0 {
                 return Ok(vec![bytes::Bytes::new()]);

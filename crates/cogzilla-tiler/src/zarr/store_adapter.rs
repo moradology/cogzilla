@@ -716,7 +716,7 @@ async fn store_get_ranges<S: ZarrByteStore>(
                     .iter()
                     .map(|(u, _)| (unique_ranges[*u].0, unique_ranges[*u].1))
                     .collect();
-                match store.zarr_fetch_ranges_adjacent(uri, &reqs).await {
+                match store.zarr_fetch_ranges(uri, &reqs).await {
                     Ok(fetched) => {
                         if fetched.len() != owned.len() {
                             let err = Arc::new(IoError::Fs(std::io::Error::new(
@@ -878,7 +878,7 @@ async fn store_get_ranges<S: ZarrByteStore>(
                 .iter()
                 .map(|&u| (unique_ranges[u].0, unique_ranges[u].1))
                 .collect();
-            match store.zarr_fetch_ranges_adjacent(uri, &reqs).await {
+            match store.zarr_fetch_ranges(uri, &reqs).await {
                 Ok(fetched) => {
                     for (u_idx, data) in misses.into_iter().zip(fetched) {
                         let compact = Bytes::copy_from_slice(&data);
@@ -1628,17 +1628,30 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                         const SPECULATIVE_INFLIGHT_BUDGET: u64 = 1024 * 1024;
                         const SMALL_UNCOMPRESSED_SHARD_CAP: u64 = 2 * 1024 * 1024;
 
+                        let cached_speculative_tail = |total_size: u64| -> Option<(Bytes, u64)> {
+                            let packed = caches.remote_chunks.get(&whole_shard_key)?;
+                            if packed.len() < 8 {
+                                return None;
+                            }
+                            let start = u64::from_le_bytes(packed[..8].try_into().ok()?);
+                            let payload = packed.slice(8..);
+                            if start.checked_add(payload.len() as u64) == Some(total_size)
+                                && (payload.len() as u64) >= index_bytes
+                            {
+                                Some((payload, start))
+                            } else {
+                                None
+                            }
+                        };
+
                         loop {
                             if let Some((footer, total_size)) =
                                 caches.shard_indexes.get(&canonical_key)
                             {
-                                if total_size <= SPECULATIVE_MAX_BYTES
-                                    && let Some(whole) = caches.remote_chunks.get(&whole_shard_key)
-                                    && whole.len() as u64 == total_size
-                                {
+                                if let Some((tail, start)) = cached_speculative_tail(total_size) {
                                     return Ok(Some(cogzilla_zarr::ShardIndexTail {
-                                        raw: whole.to_vec(),
-                                        start: 0,
+                                        raw: tail.to_vec(),
+                                        start,
                                         total_size,
                                     }));
                                 }
@@ -1656,16 +1669,14 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                     if let Some((footer, total_size)) =
                                         caches.shard_indexes.get(&canonical_key)
                                     {
-                                        if total_size <= SPECULATIVE_MAX_BYTES
-                                            && let Some(whole) =
-                                                caches.remote_chunks.get(&whole_shard_key)
-                                            && whole.len() as u64 == total_size
+                                        if let Some((tail, start)) =
+                                            cached_speculative_tail(total_size)
                                         {
-                                            let raw = whole.to_vec();
-                                            flight.finish(Ok(Some((whole, 0, total_size))));
+                                            let raw = tail.to_vec();
+                                            flight.finish(Ok(Some((tail, start, total_size))));
                                             return Ok(Some(cogzilla_zarr::ShardIndexTail {
                                                 raw,
-                                                start: 0,
+                                                start,
                                                 total_size,
                                             }));
                                         }
@@ -1683,13 +1694,17 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                         }));
                                     }
 
-                                    // Per-array prefix (strip trailing chunk coordinates after `/c/`)
-                                    // so once one shard in an array reveals its size, sibling shards
-                                    // know whether whole-shard 1-RTT fetch fits or should be suppressed.
-                                    let array_size_hint_key = uri.rsplit_once("/c/").map(|(prefix, _)| {
-                                        let base = format!("{prefix}/#shard_size_hint");
-                                        scoped_cache_key(&base, cache_scope.as_deref())
-                                    });
+                                    // Per-array prefix (strip trailing chunk coordinates after `/c/`,
+                                    // or fall back to stripping the final path segment for `.`-separated
+                                    // chunk keys) so once one shard reveals its size, sibling shards
+                                    // know whether speculative suffix fetch fits or should be suppressed.
+                                    let array_size_hint_key = uri
+                                        .rsplit_once("/c/")
+                                        .or_else(|| uri.rsplit_once('/'))
+                                        .map(|(prefix, _)| {
+                                            let base = format!("{prefix}/#shard_size_hint");
+                                            scoped_cache_key(&base, cache_scope.as_deref())
+                                        });
 
                                     // Decide speculative probe width under nonblocking credit budget.
                                     let known_or_hint_sz = caches
@@ -1751,17 +1766,22 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                             }
                                             let tail_start =
                                                 total_size.saturating_sub(bytes.len() as u64);
-                                            // Publish whole-shard body into byte-accounted
-                                            // remote_chunks BEFORE publishing the footer so
-                                            // sibling viewport tiles never observe a footer hit
-                                            // without the whole-shard body.
-                                            if tail_start == 0
-                                                && total_size <= SPECULATIVE_MAX_BYTES
-                                                && bytes.len() as u64 == total_size
+                                            // Publish speculative tail (whole small shard or
+                                            // partial tail up to SPECULATIVE_MAX_BYTES + index_bytes)
+                                            // into byte-accounted remote_chunks BEFORE publishing
+                                            // the footer so sibling/repeat reads hit cache with 0 GETs.
+                                            if (bytes.len() as u64) > index_bytes
+                                                && (bytes.len() as u64)
+                                                    <= SPECULATIVE_MAX_BYTES
+                                                        .saturating_add(index_bytes)
                                             {
+                                                let mut packed =
+                                                    Vec::with_capacity(8 + bytes.len());
+                                                packed.extend_from_slice(&tail_start.to_le_bytes());
+                                                packed.extend_from_slice(&bytes);
                                                 caches.remote_chunks.put(
                                                     Arc::clone(&whole_shard_key),
-                                                    Bytes::copy_from_slice(&bytes),
+                                                    Bytes::from(packed),
                                                 );
                                             }
                                             // Retain ONLY the compact footer in durable shard_indexes
