@@ -215,7 +215,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         let (mut treq, ct) = build_tile_request(Some(engine), pq, &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st }, false, Some(&first_cog))?;
         validate_mosaic_tile_params(pq, treq.tile_size)?;
         if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
-            treq.format = geotiff_render_format(treq.format, ct, pq, Some(&first_cog), &treq.style, st, pq.return_mask && pq.pixel_selection == Selection::First);
+            treq.format = geotiff_render_format(treq.format, ct, pq, Some(&first_cog), &treq.style, st, pq.pixel_selection == Selection::First);
         }
         let auto_fmt = ext.is_none() && pq.format_param.is_none();
         if auto_fmt {

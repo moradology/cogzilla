@@ -14,12 +14,13 @@ use cogzilla_zonal::{
 };
 use serde_json::{Map, Value};
 
+use crate::array_type::wider_type;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
 use crate::encode::encode_rgba_output;
 use crate::error::{TilerError, asset_fetch_error};
-use crate::mosaic::engine::composite_rgba_first;
+use crate::mosaic::engine::{composite_float_first, composite_rgba_first};
 use crate::mosaic::gpu::FoldGpuExt;
 use crate::mosaic::render_ops::{
     MAX_MEDIAN_BUFFER_BYTES, SceneRenderStep, classify_scene_render_result, default_raw_band_count,
@@ -102,6 +103,9 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     let mut first_bands: Option<RenderStyle> = None;
     let mut first_lut: Option<CustomColormap> = None;
     let mut acc_rgba: Option<Vec<u8>> = None;
+    let mut acc_f64: Option<(usize, Vec<f64>)> = None;
+    let mut out_kind_f64: Option<SampleType> = None;
+    let mut filled_mask_f64: Vec<bool> = Vec::new();
     let mut fold: Option<Fold> = None;
     let mut taken = 0usize;
     let mut filled = 0usize;
@@ -196,6 +200,97 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             )
             .await?;
             return Ok((wrap_output(d, scene_fmt, true), scene.clone()));
+        }
+        if method == Selection::First
+            && matches!(scene_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64)
+        {
+            out_kind_f64 = Some(match out_kind_f64 {
+                Some(prev) => wider_type(prev, sample_type),
+                None => sample_type,
+            });
+            let raw = match classify_scene_render_result(
+                render_scene_crs_bbox(
+                    tiler,
+                    &SceneCrsBboxParams {
+                        cogs: &cogs,
+                        bbox,
+                        dst_crs,
+                        out_w,
+                        out_h,
+                        poly_mask,
+                        bands: &bands,
+                        resample,
+                        fmt: OutputFormat::RawF64,
+                        nodata: None,
+                        custom_lut: None,
+                        cf: None,
+                        return_mask: opts.return_mask,
+                        unscale: opts.unscale,
+                    },
+                )
+                .await,
+                scene,
+                None,
+                &mut last_err,
+            )? {
+                SceneRenderStep::Rendered(b) => b,
+                SceneRenderStep::OutOfBounds => {
+                    any_ok = true;
+                    continue;
+                }
+                SceneRenderStep::Skipped => continue,
+            };
+            any_ok = true;
+            used_assets.extend(scene.iter().cloned());
+            if total_px == 0 {
+                continue;
+            }
+            let expected_nb = default_raw_band_count(&bands, method);
+            let (nb, is_f64) = if expected_nb > 0 && raw.len() == expected_nb * total_px * 8 {
+                (expected_nb, true)
+            } else if expected_nb > 0 && raw.len() == expected_nb * total_px * 4 {
+                (expected_nb, false)
+            } else if raw.len() >= total_px * 8 && raw.len().is_multiple_of(total_px * 8) {
+                (raw.len() / (total_px * 8), true)
+            } else if raw.len() >= total_px * 4 && raw.len().is_multiple_of(total_px * 4) {
+                (raw.len() / (total_px * 4), false)
+            } else {
+                continue;
+            };
+            if nb == 0 {
+                continue;
+            }
+            if filled_mask_f64.is_empty() {
+                filled_mask_f64.resize(total_px, false);
+            }
+            let (acc_nb, acc) =
+                acc_f64.get_or_insert_with(|| (nb, vec![f64::NAN; nb * total_px]));
+            if *acc_nb != nb {
+                continue;
+            }
+            if is_f64 {
+                composite_float_first::<f64, f64>(
+                    acc,
+                    &mut filled_mask_f64,
+                    &raw,
+                    nb,
+                    total_px,
+                    &mut filled,
+                );
+            } else {
+                composite_float_first::<f32, f64>(
+                    acc,
+                    &mut filled_mask_f64,
+                    &raw,
+                    nb,
+                    total_px,
+                    &mut filled,
+                );
+            }
+            if filled >= total_px {
+                break;
+            }
+            continue;
         }
         if is_float_out || method != Selection::First {
             let raw = match classify_scene_render_result(
@@ -295,6 +390,37 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         }));
     }
     let final_fmt = eff_fmt.unwrap_or(fmt);
+    if method == Selection::First
+        && matches!(final_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64)
+    {
+        let (out_nb, vals_f64) = acc_f64.unwrap_or_else(|| {
+            let nb = first_bands
+                .as_ref()
+                .map(|b| default_raw_band_count(b, method))
+                .unwrap_or(1);
+            (nb, vec![f64::NAN; nb * total_px])
+        });
+        if matches!(final_fmt, OutputFormat::NpyF64) && ct != GEOTIFF_CONTENT_TYPE {
+            let kind = out_kind_f64.unwrap_or(SampleType::Float64);
+            return Ok((
+                cogzilla_kernel::encode_npy_typed_f64(
+                    &vals_f64,
+                    out_nb,
+                    out_h as usize,
+                    out_w as usize,
+                    kind,
+                    None,
+                    opts.return_mask,
+                ),
+                used_assets,
+            ));
+        }
+        let mut raw_buf = BytesMut::with_capacity(vals_f64.len() * 8);
+        for v in vals_f64 {
+            raw_buf.extend_from_slice(&v.to_le_bytes());
+        }
+        return Ok((wrap_output(raw_buf.freeze(), final_fmt, true), used_assets));
+    }
     if matches!(
         final_fmt,
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
