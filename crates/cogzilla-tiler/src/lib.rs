@@ -36,7 +36,33 @@
 //! - `default` = `["native", "zarr", "pmtiles", "stac", "mosaic"]`
 //! - `native` = `["native-io", "c-codecs", "mozjpeg", "full-codecs"]`
 //! - `native-io` — Tokio/DashMap async I/O and concurrent caches (disable for `wasm32`)
+//! - `full-codecs` — all pure-Rust codecs across `cogzilla-codec`, `cogzilla-tiff`, `cogzilla-kernel`, `cogzilla-zarr`, and `cogzilla-parquet`
+//! - `c-codecs` / `mozjpeg` — C-accelerated codecs and MozJPEG SIMD encoder (requires a C compiler, plus `nasm` on x86/x86_64)
+//! - Format features: `zarr`, `pmtiles`, `stac`, `mosaic`, `parquet`, `server-compat`
 //! - `gpu` *(opt-in)* — optional wgpu/Metal/Vulkan compute acceleration via [`GpuBackend`]
+//!
+//! ## Default vs. Slim Downstream Configurations
+//!
+//! Default (full native stack with C codecs and all format readers):
+//!
+//! ```toml
+//! [dependencies]
+//! cogzilla-tiler = "0.14"
+//! ```
+//!
+//! Slim native COG-only build (Tokio/HTTP/local I/O, no C codecs, no Zarr/PMTiles/STAC/mosaic/GPU):
+//!
+//! ```toml
+//! [dependencies]
+//! cogzilla-tiler = { version = "0.14", default-features = false, features = ["native-io"] }
+//! ```
+//!
+//! Minimal pure-Rust / `wasm32`-compatible core (no Tokio, no C codecs, no optional format crates):
+//!
+//! ```toml
+//! [dependencies]
+//! cogzilla-tiler = { version = "0.14", default-features = false }
+//! ```
 //!
 //! ## Runtime
 //!

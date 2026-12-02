@@ -12,22 +12,49 @@ Unifies Cloud Optimized GeoTIFFs, multi-asset COG stacks, Zarr v2/v3 cubes, STAC
 - `compute_dataset_zone_stats`, `compute_dataset_polygon_stats`, `burn_zones_to_geobox` — dataset-level zonal statistics and label burning.
 - `OrthoOptions`, `contours`, `ContourExtractSpec`, `march_isobands`, `polygonize_grid`, `pmtiles` *(feature `pmtiles`)*, `GpuBackend` *(feature `gpu`)*.
 
-## Installation
+## Installation & Feature Configurations
 
-```sh
-cargo add cogzilla-tiler
+### Default (full native stack)
+
+```toml
+[dependencies]
+cogzilla-tiler = "0.14"
 ```
 
-For a slim pure-Rust build (no C codecs, no MozJPEG, suitable for `wasm32-unknown-unknown` or C-free environments):
+Enables `default = ["native", "zarr", "pmtiles", "stac", "mosaic"]`, where `native = ["native-io", "c-codecs", "mozjpeg", "full-codecs"]`.
 
-```sh
-cargo add cogzilla-tiler --no-default-features --features full-codecs,zarr,pmtiles,stac,mosaic
+### Slim downstream configurations
+
+Choose the smallest feature set your application needs:
+
+- **Slim native COG-only** (Tokio/HTTP/local I/O, pure-Rust core codecs, no C compiler/`nasm`, no Zarr/PMTiles/STAC/mosaic/GPU):
+
+```toml
+[dependencies]
+cogzilla-tiler = { version = "0.14", default-features = false, features = ["native-io"] }
 ```
 
-To opt into native `wgpu` GPU acceleration:
+  Add `"full-codecs"` (`features = ["native-io", "full-codecs"]`) to enable all pure-Rust codecs (Brotli, JXL, LERC, Pcodec) without C toolchains.
 
-```sh
-cargo add cogzilla-tiler --features gpu
+- **Minimal pure-Rust / `wasm32`-compatible core** (COG reading/rendering with caller-supplied `BlockStore`, no Tokio, no C codecs, no optional format crates):
+
+```toml
+[dependencies]
+cogzilla-tiler = { version = "0.14", default-features = false }
+```
+
+  To include all pure-Rust codecs and formats without `native-io` or C codecs:
+
+```toml
+[dependencies]
+cogzilla-tiler = { version = "0.14", default-features = false, features = ["full-codecs", "zarr", "pmtiles", "stac", "mosaic"] }
+```
+
+- **Opt-in GPU acceleration** (`wgpu` Metal/Vulkan/DX12):
+
+```toml
+[dependencies]
+cogzilla-tiler = { version = "0.14", features = ["gpu"] }
 ```
 
 Requires Rust **1.88+**.
