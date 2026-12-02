@@ -649,12 +649,67 @@ impl ByteStore for crate::backend::CogSource {
     }
 }
 
+/// Cached object size and validator for CORS-safelisted explicit suffix ranges (#1401).
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KnownObjectSize {
+    size: u64,
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+#[cfg(target_arch = "wasm32")]
+const MAX_KNOWN_OBJECT_SIZES: usize = 1024;
+
+/// Compute an inclusive `bytes=start-end` tail range (CORS-safelisted) for a known object size (#1401).
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline]
+fn explicit_suffix_range(total_size: u64, suffix_len: u64) -> Option<(u64, u64)> {
+    if total_size == 0 || suffix_len == 0 {
+        return None;
+    }
+    let start = total_size.saturating_sub(suffix_len);
+    Some((start, total_size - 1))
+}
+
+/// Verify that a `206 Partial Content` response to an explicit `bytes=start-end` tail request
+/// still matches the cached object size and validator (#1401).
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline]
+fn known_size_response_matches(
+    known: &KnownObjectSize,
+    expected_len: usize,
+    actual_len: usize,
+    cr_total: Option<u64>,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> bool {
+    if actual_len != expected_len {
+        return false;
+    }
+    if cr_total.is_some_and(|t| t != known.size) {
+        return false;
+    }
+    if let (Some(prev), Some(cur)) = (known.etag.as_deref(), etag)
+        && prev != cur
+    {
+        return false;
+    }
+    if let (Some(prev), Some(cur)) = (known.last_modified.as_deref(), last_modified)
+        && prev != cur
+    {
+        return false;
+    }
+    true
+}
+
 /// Browser `fetch()` range client for `wasm32` (supports both `Window` and `WorkerGlobalScope`
 /// plus an in-memory local overlay for drag-and-drop `File`/`ArrayBuffer` objects).
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone, Default)]
 pub struct FetchByteStore {
     local: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, Bytes>>>,
+    known_sizes: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, KnownObjectSize>>>,
     telemetry: std::rc::Rc<std::cell::RefCell<FetchTelemetry>>,
 }
 
@@ -688,11 +743,42 @@ impl FetchByteStore {
 
     /// Register an in-memory byte buffer under `uri` (e.g. a drag-and-drop local file).
     pub fn register_local_bytes(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
-        self.local.borrow_mut().insert(uri.into(), bytes.into());
+        let key = uri.into();
+        self.known_sizes.borrow_mut().remove(&key);
+        self.local.borrow_mut().insert(key, bytes.into());
     }
 
     pub fn remove_local_bytes(&self, uri: &str) -> Option<Bytes> {
+        self.known_sizes.borrow_mut().remove(uri);
         self.local.borrow_mut().remove(uri)
+    }
+
+    fn record_known_size(
+        &self,
+        uri: &str,
+        size: u64,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) {
+        if size == 0 {
+            return;
+        }
+        let mut map = self.known_sizes.borrow_mut();
+        if map.len() >= MAX_KNOWN_OBJECT_SIZES && !map.contains_key(uri) {
+            map.clear();
+        }
+        map.insert(
+            uri.to_string(),
+            KnownObjectSize {
+                size,
+                etag: etag.map(str::to_string),
+                last_modified: last_modified.map(str::to_string),
+            },
+        );
+    }
+
+    fn invalidate_known_size(&self, uri: &str) {
+        self.known_sizes.borrow_mut().remove(uri);
     }
 
     pub fn requests(&self) -> u64 {
@@ -830,11 +916,13 @@ impl ByteStore for FetchByteStore {
             let status = resp.status();
 
             if status == 412 {
+                store.invalidate_known_size(&uri_owned);
                 return Err(IoError::SourceChanged {
                     url: crate::backend::redact_http_url(&uri_owned),
                 });
             }
             if status == 416 {
+                store.invalidate_known_size(&uri_owned);
                 return Ok(RangeResponse {
                     bytes: Bytes::new(),
                     etag: None,
@@ -868,6 +956,14 @@ impl ByteStore for FetchByteStore {
                 let total_size = cr
                     .as_deref()
                     .and_then(crate::backend::parse_content_range_total_str);
+                if let Some(total) = total_size {
+                    store.record_known_size(
+                        &uri_owned,
+                        total,
+                        etag.as_deref(),
+                        last_modified.as_deref(),
+                    );
+                }
                 let bytes = Self::read_response_bytes(&resp).await?;
                 store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
                 return Ok(RangeResponse {
@@ -886,6 +982,12 @@ impl ByteStore for FetchByteStore {
             }
             let bytes = Self::read_response_bytes(&resp).await?;
             let total_size = Some(bytes.len() as u64);
+            store.record_known_size(
+                &uri_owned,
+                bytes.len() as u64,
+                etag.as_deref(),
+                last_modified.as_deref(),
+            );
             let max_len = usize::try_from(len).unwrap_or(usize::MAX);
             let out = if bytes.len() > max_len {
                 bytes.slice(..max_len)
@@ -927,12 +1029,91 @@ impl ByteStore for FetchByteStore {
                 }));
             }
 
+            // Fast path (#1401): when the object's total size was already observed from an earlier
+            // `Content-Range`, `200 OK`, or `HEAD`, issue a CORS-safelisted `bytes=start-end`
+            // range instead of `bytes=-N` to avoid an extra cross-origin `OPTIONS` preflight.
+            let known_opt = store.known_sizes.borrow().get(&uri_owned).cloned();
+            if let Some(known) = known_opt
+                && let Some((start, end_incl)) = explicit_suffix_range(known.size, suffix_len)
+            {
+                let expected_len = usize::try_from(end_incl - start + 1).unwrap_or(usize::MAX);
+                store.telemetry.borrow_mut().requests += 1;
+                let range_hdr = format!("bytes={start}-{end_incl}");
+                let req = Self::build_request(&uri_owned, "GET", Some(&range_hdr), None)?;
+                let resp = Self::fetch_request(&req).await?;
+                let status = resp.status();
+                if status == 206 {
+                    let headers = resp.headers();
+                    let cr = headers.get("content-range").ok().flatten();
+                    let etag = headers.get("etag").ok().flatten();
+                    let last_modified = headers.get("last-modified").ok().flatten();
+                    let cr_total = cr
+                        .as_deref()
+                        .and_then(crate::backend::parse_content_range_total_str);
+                    let bytes = Self::read_response_bytes(&resp).await?;
+                    store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
+                    if known_size_response_matches(
+                        &known,
+                        expected_len,
+                        bytes.len(),
+                        cr_total,
+                        etag.as_deref(),
+                        last_modified.as_deref(),
+                    ) {
+                        store.record_known_size(
+                            &uri_owned,
+                            known.size,
+                            etag.as_deref().or(known.etag.as_deref()),
+                            last_modified.as_deref().or(known.last_modified.as_deref()),
+                        );
+                        return Ok(Some(RangeResponse {
+                            bytes,
+                            etag,
+                            last_modified,
+                            total_size: Some(known.size),
+                        }));
+                    }
+                    // Object size or validator changed; drop stale cache entry and fall back.
+                    store.invalidate_known_size(&uri_owned);
+                } else if status == 200 {
+                    let headers = resp.headers();
+                    let etag = headers.get("etag").ok().flatten();
+                    let last_modified = headers.get("last-modified").ok().flatten();
+                    let bytes = Self::read_response_bytes(&resp).await?;
+                    store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
+                    let total_size = bytes.len() as u64;
+                    store.record_known_size(
+                        &uri_owned,
+                        total_size,
+                        etag.as_deref(),
+                        last_modified.as_deref(),
+                    );
+                    let n = usize::try_from(suffix_len)
+                        .unwrap_or(usize::MAX)
+                        .min(bytes.len());
+                    return Ok(Some(RangeResponse {
+                        bytes: bytes.slice(bytes.len() - n..),
+                        etag,
+                        last_modified,
+                        total_size: Some(total_size),
+                    }));
+                } else if status == 416 || status == 400 {
+                    store.invalidate_known_size(&uri_owned);
+                } else {
+                    return Err(IoError::HttpStatus {
+                        status,
+                        url: crate::backend::redact_http_url(&uri_owned),
+                    });
+                }
+            }
+
             store.telemetry.borrow_mut().requests += 1;
             let range_hdr = format!("bytes=-{suffix_len}");
             let req = Self::build_request(&uri_owned, "GET", Some(&range_hdr), None)?;
             let resp = Self::fetch_request(&req).await?;
             let status = resp.status();
             if status == 416 || status == 400 {
+                store.invalidate_known_size(&uri_owned);
                 return Ok(None);
             }
             if status != 206 && status != 200 {
@@ -955,6 +1136,12 @@ impl ByteStore for FetchByteStore {
                 else {
                     return Ok(None);
                 };
+                store.record_known_size(
+                    &uri_owned,
+                    total_size,
+                    etag.as_deref(),
+                    last_modified.as_deref(),
+                );
                 return Ok(Some(RangeResponse {
                     bytes,
                     etag,
@@ -965,6 +1152,12 @@ impl ByteStore for FetchByteStore {
 
             // 200 OK full object returned
             let total_size = bytes.len() as u64;
+            store.record_known_size(
+                &uri_owned,
+                total_size,
+                etag.as_deref(),
+                last_modified.as_deref(),
+            );
             let n = usize::try_from(suffix_len).unwrap_or(usize::MAX).min(bytes.len());
             let slice = bytes.slice(bytes.len() - n..);
             Ok(Some(RangeResponse {
@@ -1000,12 +1193,17 @@ impl ByteStore for FetchByteStore {
                     url: crate::backend::redact_http_url(&uri_owned),
                 });
             }
-            let cl = resp
-                .headers()
+            let headers = resp.headers();
+            let cl = headers
                 .get("content-length")
                 .ok()
                 .flatten()
                 .and_then(|s| s.trim().parse::<u64>().ok());
+            if let Some(total) = cl {
+                let etag = headers.get("etag").ok().flatten();
+                let last_modified = headers.get("last-modified").ok().flatten();
+                store.record_known_size(&uri_owned, total, etag.as_deref(), last_modified.as_deref());
+            }
             Ok(cl)
         }
     }
@@ -1603,5 +1801,42 @@ mod tests {
         .await;
 
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn explicit_suffix_range_and_validator_matching_1401() {
+        assert_eq!(explicit_suffix_range(0, 64), None);
+        assert_eq!(explicit_suffix_range(1000, 0), None);
+        assert_eq!(explicit_suffix_range(1000, 64), Some((936, 999)));
+        assert_eq!(explicit_suffix_range(32, 64), Some((0, 31)));
+
+        let known = KnownObjectSize {
+            size: 1000,
+            etag: Some("\"v1\"".into()),
+            last_modified: Some("Mon, 01 Jan 2026 00:00:00 GMT".into()),
+        };
+        // Exact match with exposed Content-Range and matching ETag.
+        assert!(known_size_response_matches(
+            &known,
+            64,
+            64,
+            Some(1000),
+            Some("\"v1\""),
+            None
+        ));
+        // CORS-hidden Content-Range (None) still accepted when length + validator match.
+        assert!(known_size_response_matches(&known, 64, 64, None, None, None));
+        // Mismatched byte length, resized Content-Range, or changed ETag/Last-Modified triggers fallback.
+        assert!(!known_size_response_matches(&known, 64, 63, Some(1000), Some("\"v1\""), None));
+        assert!(!known_size_response_matches(&known, 64, 64, Some(2000), Some("\"v1\""), None));
+        assert!(!known_size_response_matches(&known, 64, 64, Some(1000), Some("\"v2\""), None));
+        assert!(!known_size_response_matches(
+            &known,
+            64,
+            64,
+            Some(1000),
+            None,
+            Some("Tue, 02 Jan 2026 00:00:00 GMT")
+        ));
     }
 }
