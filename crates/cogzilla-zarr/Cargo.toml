@@ -10,6 +10,8 @@ description = "Pure-Rust Zarr v2 and v3 array metadata, chunk addressing, and co
 readme = "README.md"
 keywords = ["zarr", "kerchunk", "icechunk", "gis", "nd-array"]
 categories = ["science", "science::geo", "encoding"]
+# Repo-only integration tests reading generated `../../benches/fixtures/zarr` stay in workspace CI.
+exclude = ["tests/fixtures_smoke.rs"]
 
 [package.metadata.docs.rs]
 no-default-features = true

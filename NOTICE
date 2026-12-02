@@ -76,7 +76,22 @@ The projected and geographic CRS parameter tables in
   SOFTWARE.
 
 -------------------------------------------------------------------------------
-3. Statically Linked Vendored Native Libraries (Default Builds)
+3. Embedded OGC TileMatrixSet 2.0 Definitions (`crates/cogzilla-tms/src/tms.rs`)
+-------------------------------------------------------------------------------
+
+The 13 built-in OGC TileMatrixSet 2.0 definitions in
+`crates/cogzilla-tms/src/tms.rs` are derived from `morecantile` and conform to
+the OGC Two Dimensional Tile Matrix Set and Tile Set Metadata 2.0 standard.
+
+  morecantile (MIT License)
+  https://github.com/developmentseed/morecantile
+  Copyright (c) 2020-2025, Development Seed and morecantile contributors
+
+  OGC Two Dimensional Tile Matrix Set and Tile Set Metadata 2.0
+  https://www.ogc.org/standards/tms
+
+-------------------------------------------------------------------------------
+4. Statically Linked Vendored Native Libraries (Default Builds)
 -------------------------------------------------------------------------------
 
 Default native builds of `cogzilla-server`, `cogzilla-lambda`, and
@@ -104,7 +119,7 @@ vendored library are bundled in `THIRD-PARTY-LICENSES.txt` in binary releases.
     Licenses: Apache-2.0 AND ISC, with BoringSSL / OpenSSL / Fiat-Crypto notices
 
 -------------------------------------------------------------------------------
-4. Container Image Runtime Libraries (`Dockerfile`)
+5. Container Image Runtime Libraries (`Dockerfile`)
 -------------------------------------------------------------------------------
 
 The published `ghcr.io/moradology/cogzilla` container image is based on

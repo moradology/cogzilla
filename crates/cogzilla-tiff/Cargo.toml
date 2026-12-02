@@ -10,6 +10,8 @@ description = "Zero-unsafe Cloud Optimized GeoTIFF (COG), BigTIFF, GeoKeys, GCP,
 readme = "README.md"
 keywords = ["geotiff", "cog", "tiff", "bigtiff", "gis"]
 categories = ["science::geo", "parsing", "encoding", "multimedia::images"]
+# Repo-only integration tests reading generated `../../benches/fixtures` stay in workspace CI.
+exclude = ["tests/codec_parity.rs"]
 
 [package.metadata.docs.rs]
 no-default-features = true
