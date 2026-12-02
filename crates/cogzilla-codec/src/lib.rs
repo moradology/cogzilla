@@ -2026,7 +2026,14 @@ fn decode_tile_rows_exact_impl(
         impl Drop for ScratchShrinkGuard<'_> {
             fn drop(&mut self) {
                 if self.0.scratch.capacity() > 4 * 1024 * 1024 {
-                    self.0.scratch = Vec::with_capacity(512 * 512 * 4);
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        self.0.scratch = Vec::new();
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.0.scratch = Vec::with_capacity(512 * 512 * 4);
+                    }
                 }
                 #[cfg(feature = "jpeg")]
                 if self.0.jpeg_merge.capacity() > 1024 * 1024 {
