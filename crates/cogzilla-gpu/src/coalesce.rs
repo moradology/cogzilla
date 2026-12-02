@@ -175,84 +175,114 @@ pub enum OwnedCoordPlan {
 
 type CoordPlanSlices<'a> = (usize, usize, u32, &'a [u8], &'a [u8]);
 
+/// Snap near-integer downsampling scale factors to their exact integer (matching `gdal_kernel_scale`
+/// / WGSL shader widening) and clamp upsampling or non-finite scales to `1.0`.
+#[inline]
+pub(crate) fn snap_widened_scale(s: f32) -> f32 {
+    if !s.is_finite() || s <= 1.0 {
+        return 1.0;
+    }
+    let r = s.round();
+    if (s - r).abs() < 0.05 { r } else { s }
+}
+
+/// Canonical separable coordinate scale estimator (mirrors `cogzilla_kernel::separable_coord_scale`).
+#[inline]
+pub(crate) fn separable_coord_scale(u: &[f32], v: &[f32]) -> (f32, f32) {
+    let span = |c: &[f32]| match (c.first(), c.last()) {
+        (Some(a), Some(b)) => (b - a).abs() / (c.len().saturating_sub(1)).max(1) as f32,
+        _ => 1.0,
+    };
+    let usable = |s: f32| if s.is_finite() && s > 1e-4 { s } else { 1.0 };
+    (usable(span(u)), usable(span(v)))
+}
+
+/// Canonical 17x17 Grid2D coordinate scale estimator (mirrors `cogzilla_kernel::grid_coord_scale`
+/// using integer cell-step `(dst / 16).max(1)` so GPU and CPU tiler gate agree).
+#[inline]
+fn grid_coord_scale(grid_u: &[f32], grid_v: &[f32], dst_w: usize, dst_h: usize) -> (f32, f32) {
+    let i00 = 8 * 17 + 8;
+    let i10 = i00 + 1;
+    let i01 = 9 * 17 + 8;
+    let cell_x = (dst_w / 16).max(1) as f32;
+    let cell_y = (dst_h / 16).max(1) as f32;
+    let sx = (grid_u[i10] - grid_u[i00]).hypot(grid_v[i10] - grid_v[i00]) / cell_x;
+    let sy = (grid_u[i01] - grid_u[i00]).hypot(grid_v[i01] - grid_v[i00]) / cell_y;
+    let usable = |s: f32| if s.is_finite() && s > 1e-4 { s } else { 1.0 };
+    (usable(sx), usable(sy))
+}
+
+/// Canonical dense Exact2D coordinate scale estimator (mirrors `cogzilla_kernel::exact_coord_scale`:
+/// centre first, then coarse 16-step scan, then full scan for the first finite non-degenerate step).
+fn exact_coord_scale(u: &[f32], v: &[f32], w: usize, h: usize) -> (f32, f32) {
+    if w <= 1 || h <= 1 || u.len() < w * h || v.len() < w * h {
+        return (1.0, 1.0);
+    }
+    let probe = |py: usize, px: usize| -> Option<(f32, f32)> {
+        let i00 = py * w + px;
+        let i10 = i00 + 1;
+        let i01 = (py + 1) * w + px;
+        let sx = (u[i10] - u[i00]).hypot(v[i10] - v[i00]);
+        let sy = (u[i01] - u[i00]).hypot(v[i01] - v[i00]);
+        if sx.is_finite() && sx > 1e-4 && sy.is_finite() && sy > 1e-4 {
+            Some((sx, sy))
+        } else {
+            None
+        }
+    };
+    if let Some(s) = probe((h / 2).min(h - 2), (w / 2).min(w - 2)) {
+        return s;
+    }
+    let (step_y, step_x) = ((h / 16).max(1), (w / 16).max(1));
+    for py in (0..h - 1).step_by(step_y) {
+        for px in (0..w - 1).step_by(step_x) {
+            if let Some(s) = probe(py, px) {
+                return s;
+            }
+        }
+    }
+    for py in 0..h - 1 {
+        for px in 0..w - 1 {
+            if let Some(s) = probe(py, px) {
+                return s;
+            }
+        }
+    }
+    (1.0, 1.0)
+}
+
 impl OwnedCoordPlan {
     /// Post-overview GDAL widened kernel scales `(sx, sy) >= (1.0, 1.0)` for `mode`.
     /// Returns `(1.0, 1.0)` for `Nearest` or upsampling/1:1 (keeping the fixed-tap GPU fast path).
+    /// Matches `cogzilla_kernel::{separable,grid,exact}_coord_scale` so GPU shader widening agrees
+    /// with the CPU tiler gate (including Exact2D plans with NaN centres and Grid2D integer cell steps).
     pub(crate) fn widened_scale(&self, mode: GpuColormapMode) -> (f32, f32) {
         if matches!(mode, GpuColormapMode::Nearest) {
             return (1.0, 1.0);
         }
-        let snap = |s: f32| -> f32 {
-            if !s.is_finite() || s <= 1.0 {
-                return 1.0;
-            }
-            let r = s.round();
-            if (s - r).abs() < 0.05 { r } else { s }
-        };
         let (sx, sy) = match self {
-            Self::Separable1D { u, v } => {
-                let dx = if u.len() >= 2 {
-                    (u[u.len() - 1] - u[0]).abs() / (u.len() - 1) as f32
-                } else {
-                    1.0
-                };
-                let dy = if v.len() >= 2 {
-                    (v[v.len() - 1] - v[0]).abs() / (v.len() - 1) as f32
-                } else {
-                    1.0
-                };
-                (dx, dy)
-            }
+            Self::Separable1D { u, v } => separable_coord_scale(u, v),
             Self::Grid2D {
                 dst_w,
                 dst_h,
                 grid_u,
                 grid_v,
-            } => {
-                let step_x = (*dst_w as f32) / 16.0;
-                let step_y = (*dst_h as f32) / 16.0;
-                let c = 8 * 17 + 8;
-                let du_dx = (grid_u[c + 1] - grid_u[c]) / step_x.max(1e-6);
-                let dv_dx = (grid_v[c + 1] - grid_v[c]) / step_x.max(1e-6);
-                let du_dy = (grid_u[c + 17] - grid_u[c]) / step_y.max(1e-6);
-                let dv_dy = (grid_v[c + 17] - grid_v[c]) / step_y.max(1e-6);
-                (du_dx.hypot(dv_dx), du_dy.hypot(dv_dy))
-            }
-            Self::Exact2D { dst_w, dst_h, u, v } => {
-                if *dst_w >= 2
-                    && *dst_h >= 2
-                    && u.len() >= dst_w * dst_h
-                    && v.len() >= dst_w * dst_h
-                {
-                    let mid_r = (*dst_h - 1) / 2;
-                    let mid_c = (*dst_w - 1) / 2;
-                    let idx = mid_r * *dst_w + mid_c;
-                    let du_dx = u[idx + 1] - u[idx];
-                    let dv_dx = v[idx + 1] - v[idx];
-                    let du_dy = u[idx + *dst_w] - u[idx];
-                    let dv_dy = v[idx + *dst_w] - v[idx];
-                    (du_dx.hypot(dv_dx), du_dy.hypot(dv_dy))
-                } else {
-                    (1.0, 1.0)
-                }
-            }
+            } => grid_coord_scale(grid_u, grid_v, *dst_w, *dst_h),
+            Self::Exact2D { dst_w, dst_h, u, v } => exact_coord_scale(u, v, *dst_w, *dst_h),
             Self::SeparableMasked {
                 dst_w,
                 dst_h,
                 uv_packed,
                 ..
             } => {
-                let dx = if *dst_w >= 2 && uv_packed.len() >= *dst_w {
-                    (uv_packed[*dst_w - 1] - uv_packed[0]).abs() / (*dst_w - 1) as f32
+                if uv_packed.len() >= *dst_w + *dst_h {
+                    separable_coord_scale(
+                        &uv_packed[..*dst_w],
+                        &uv_packed[*dst_w..*dst_w + *dst_h],
+                    )
                 } else {
-                    1.0
-                };
-                let dy = if *dst_h >= 2 && uv_packed.len() >= *dst_w + *dst_h {
-                    (uv_packed[*dst_w + *dst_h - 1] - uv_packed[*dst_w]).abs() / (*dst_h - 1) as f32
-                } else {
-                    1.0
-                };
-                (dx, dy)
+                    (1.0, 1.0)
+                }
             }
             Self::Grid2DMasked {
                 dst_w,
@@ -261,20 +291,18 @@ impl OwnedCoordPlan {
                 ..
             } => {
                 if uv_packed.len() >= 578 {
-                    let step_x = (*dst_w as f32) / 16.0;
-                    let step_y = (*dst_h as f32) / 16.0;
-                    let c = 8 * 17 + 8;
-                    let du_dx = (uv_packed[c + 1] - uv_packed[c]) / step_x.max(1e-6);
-                    let dv_dx = (uv_packed[289 + c + 1] - uv_packed[289 + c]) / step_x.max(1e-6);
-                    let du_dy = (uv_packed[c + 17] - uv_packed[c]) / step_y.max(1e-6);
-                    let dv_dy = (uv_packed[289 + c + 17] - uv_packed[289 + c]) / step_y.max(1e-6);
-                    (du_dx.hypot(dv_dx), du_dy.hypot(dv_dy))
+                    grid_coord_scale(
+                        &uv_packed[..289],
+                        &uv_packed[289..578],
+                        *dst_w,
+                        *dst_h,
+                    )
                 } else {
                     (1.0, 1.0)
                 }
             }
         };
-        (snap(sx), snap(sy))
+        (snap_widened_scale(sx), snap_widened_scale(sy))
     }
 
     fn dims(&self) -> (usize, usize) {
@@ -5117,5 +5145,30 @@ mod tests {
             v: vec![0.0, 0.0, 0.0, 2.0, 2.0, 2.0],
         };
         assert_eq!(plan_3x2.widened_scale(GpuColormapMode::Cubic), (4.0, 2.0));
+
+        // Exact2D plan with NaN at the centre coordinate must scan for a finite probe and still
+        // recover the true 2.0x downsampling scale (matching `cogzilla_kernel::exact_coord_scale`).
+        let (w, h) = (8usize, 8usize);
+        let mut u = vec![0.0f32; w * h];
+        let mut v = vec![0.0f32; w * h];
+        for r in 0..h {
+            for c in 0..w {
+                u[r * w + c] = (c as f32) * 2.0;
+                v[r * w + c] = (r as f32) * 2.0;
+            }
+        }
+        let mid = (h / 2) * w + (w / 2);
+        u[mid] = f32::NAN;
+        v[mid] = f32::NAN;
+        let plan_nan_center = OwnedCoordPlan::Exact2D {
+            dst_w: w,
+            dst_h: h,
+            u,
+            v,
+        };
+        assert_eq!(
+            plan_nan_center.widened_scale(GpuColormapMode::Bilinear),
+            (2.0, 2.0)
+        );
     }
 }

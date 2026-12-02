@@ -311,26 +311,12 @@ impl GpuTileBatcher {
         let (scale_x, scale_y) = if matches!(mode, GpuColormapMode::Nearest) {
             (1.0, 1.0)
         } else {
-            let snap = |s: f32| -> f32 {
-                if !s.is_finite() || s <= 1.0 {
-                    return 1.0;
-                }
-                let r = s.round();
-                if (s - r).abs() < 0.05 { r } else { s }
-            };
-            let u0 = tiles[0].u_coords;
-            let v0 = tiles[0].v_coords;
-            let dx = if u0.len() >= 2 {
-                (u0[u0.len() - 1] - u0[0]).abs() / (u0.len() - 1) as f32
-            } else {
-                1.0
-            };
-            let dy = if v0.len() >= 2 {
-                (v0[v0.len() - 1] - v0[0]).abs() / (v0.len() - 1) as f32
-            } else {
-                1.0
-            };
-            (snap(dx), snap(dy))
+            let (dx, dy) =
+                crate::coalesce::separable_coord_scale(tiles[0].u_coords, tiles[0].v_coords);
+            (
+                crate::coalesce::snap_widened_scale(dx),
+                crate::coalesce::snap_widened_scale(dy),
+            )
         };
         let params = BatchParams {
             src_w: slab.width,
