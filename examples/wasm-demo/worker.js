@@ -1,15 +1,70 @@
 let mod = null;
+let wasmMemory = null;
 let initialized = false;
 
-async function ensureInit(jsUrl, module) {
+const nativeFetch = globalThis.fetch.bind(globalThis);
+let proxyFetchInstalled = false;
+let nextFetchId = 1;
+const pendingFetches = new Map();
+
+function installSharedFetchProxy() {
+  if (proxyFetchInstalled) return;
+  proxyFetchInstalled = true;
+  globalThis.fetch = async (input, init = {}) => {
+    const isReq = typeof Request !== 'undefined' && input instanceof Request;
+    const url = isReq ? input.url : String(input);
+    const method = (init.method || (isReq ? input.method : 'GET') || 'GET').toUpperCase();
+    // Only proxy http(s) GETs through the shared main-thread pool
+    if (method !== 'GET' || !/^https?:\/\//i.test(url)) {
+      return nativeFetch(input, init);
+    }
+    const signal = init.signal || (isReq ? input.signal : undefined);
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    const hdrObj = {};
+    const hdrs = new Headers(init.headers ?? (isReq ? input.headers : undefined));
+    hdrs.forEach((v, k) => {
+      hdrObj[k] = v;
+    });
+    const fetchId = nextFetchId++;
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        if (!pendingFetches.has(fetchId)) return;
+        pendingFetches.delete(fetchId);
+        self.postMessage({ type: 'proxy_fetch_abort', fetchId });
+        reject(new DOMException('Aborted', 'AbortError'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      pendingFetches.set(fetchId, {
+        resolve: (res) => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve(res);
+        },
+        reject: (err) => {
+          signal?.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      });
+      self.postMessage({ type: 'proxy_fetch', fetchId, url, method, headers: hdrObj });
+    });
+  };
+}
+
+async function ensureInit(jsUrl, module, blockCacheBytes, useSharedFetch) {
+  if (useSharedFetch) {
+    installSharedFetchProxy();
+  }
   if (!mod) {
     mod = await import(jsUrl || './pkg/cogzilla_wasm.js');
   }
   if (!initialized) {
-    if (module) {
-      await mod.default({ module_or_path: module });
-    } else {
-      await mod.default();
+    const exports = module
+      ? await mod.default({ module_or_path: module })
+      : await mod.default();
+    wasmMemory = exports?.memory || null;
+    if (blockCacheBytes > 0 && typeof mod.set_block_cache_bytes === 'function') {
+      mod.set_block_cache_bytes(blockCacheBytes);
     }
     initialized = true;
   }
@@ -17,15 +72,40 @@ async function ensureInit(jsUrl, module) {
 
 self.onmessage = async (event) => {
   const msg = event.data;
+  if (msg && msg.type === 'proxy_fetch_response') {
+    const entry = pendingFetches.get(msg.fetchId);
+    if (!entry) return;
+    pendingFetches.delete(msg.fetchId);
+    if (msg.ok) {
+      entry.resolve(
+        new Response(msg.body, {
+          status: msg.status,
+          headers: msg.headers,
+        }),
+      );
+    } else {
+      const err = new Error(msg.error || 'Proxy fetch failed');
+      if (msg.aborted) err.name = 'AbortError';
+      entry.reject(err);
+    }
+    return;
+  }
+
   const { id, op } = msg;
+  if (op === 'cancel_render') {
+    if (mod && typeof mod.cancel_render === 'function') {
+      mod.cancel_render(msg.targetId);
+    }
+    return;
+  }
   try {
     if (op === 'init') {
-      await ensureInit(msg.jsUrl, msg.module);
+      await ensureInit(msg.jsUrl, msg.module, msg.blockCacheBytes || 0, !!msg.useSharedFetch);
       self.postMessage({ id, ok: true, result: null });
       return;
     }
 
-    await ensureInit(msg.jsUrl, null);
+    await ensureInit(msg.jsUrl, null, 0, false);
 
     switch (op) {
       case 'open_cog': {
@@ -64,8 +144,12 @@ self.onmessage = async (event) => {
       }
       case 'render_tile': {
         const u8 = msg.kind === 'zarr'
-          ? await mod.render_zarr_tile_with_handle(msg.url, msg.z, msg.x, msg.y, msg.handle)
-          : await mod.render_tile_with_handle(msg.url, msg.z, msg.x, msg.y, msg.handle);
+          ? (typeof mod.render_zarr_tile_with_handle_cancelable === 'function'
+            ? await mod.render_zarr_tile_with_handle_cancelable(id, msg.url, msg.z, msg.x, msg.y, msg.handle)
+            : await mod.render_zarr_tile_with_handle(msg.url, msg.z, msg.x, msg.y, msg.handle))
+          : (typeof mod.render_tile_with_handle_cancelable === 'function'
+            ? await mod.render_tile_with_handle_cancelable(id, msg.url, msg.z, msg.x, msg.y, msg.handle)
+            : await mod.render_tile_with_handle(msg.url, msg.z, msg.x, msg.y, msg.handle));
         const buf = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
           ? u8.buffer
           : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
@@ -83,6 +167,7 @@ self.onmessage = async (event) => {
               cache_hits: s.cache_hits,
               cache_misses: s.cache_misses,
               remote_bytes_fetched: s.remote_bytes_fetched,
+              memory_bytes: wasmMemory ? wasmMemory.buffer.byteLength : 0,
             },
           });
         } finally {
