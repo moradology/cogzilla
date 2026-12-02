@@ -475,4 +475,111 @@ mod tests {
         lying.extend(u32::MAX.to_le_bytes());
         assert_eq!(polygons_from_wkb(&lying), None);
     }
+
+    #[test]
+    fn partial_vs_full_coverage_remaining_and_disjoint_footprints() {
+        let mut cover = Coverage::new(&[square(0.0, 0.0, 10.0, 10.0)], grid(10)).unwrap();
+        assert_eq!(cover.remaining(), 100);
+        assert!(!cover.is_full());
+
+        // Completely disjoint footprints add 0 and leave remaining unchanged.
+        assert_eq!(cover.add(&[square(20.0, 20.0, 30.0, 30.0)]), 0);
+        assert_eq!(cover.add(&[square(-20.0, -20.0, -1.0, -1.0)]), 0);
+        assert_eq!(cover.remaining(), 100);
+
+        // Four quadrants fill the tile monotonically, with an overlapping patch adding only fresh samples.
+        assert_eq!(cover.add(&[square(0.0, 0.0, 5.0, 5.0)]), 25);
+        assert_eq!(cover.remaining(), 75);
+        assert_eq!(cover.add(&[square(0.0, 0.0, 10.0, 5.0)]), 25);
+        assert_eq!(cover.remaining(), 50);
+        assert!(!cover.is_full());
+        assert_eq!(cover.add(&[square(0.0, 5.0, 5.0, 10.0)]), 25);
+        assert_eq!(cover.remaining(), 25);
+        assert_eq!(cover.add(&[square(5.0, 5.0, 10.0, 10.0)]), 25);
+        assert_eq!(cover.remaining(), 0);
+        assert!(cover.is_full());
+        // Adding anything after full coverage returns 0.
+        assert_eq!(cover.add(&[square(-5.0, -5.0, 15.0, 15.0)]), 0);
+    }
+
+    #[test]
+    fn antimeridian_inverted_empty_and_non_finite_footprints() {
+        // Zero-sized grids and non-finite request bounds are refused.
+        assert!(Coverage::new(&[square(0.0, 0.0, 10.0, 10.0)], SampleGrid { cols: 0, rows: 10, mercator_rows: false }).is_none());
+        assert!(Coverage::new(&[square(0.0, 0.0, 10.0, 10.0)], SampleGrid { cols: 10, rows: 0, mercator_rows: false }).is_none());
+        assert!(Coverage::new(&[square(f64::NAN, 0.0, 10.0, 10.0)], grid(10)).is_none());
+        assert!(Coverage::new(&[square(0.0, 0.0, f64::INFINITY, 10.0)], grid(10)).is_none());
+        assert_eq!(SampleGrid::for_image(10, 0, false), None);
+
+        // Inverted winding (reversed vertex order) covers the exact same samples as standard winding.
+        let mut cover = Coverage::new(&[square(0.0, 0.0, 10.0, 10.0)], grid(10)).unwrap();
+        // Empty, degenerate, and NaN footprints are safely ignored.
+        assert_eq!(cover.add(&[]), 0);
+        assert_eq!(cover.add(&[vec![]]), 0);
+        assert_eq!(cover.add(&[vec![vec![]]]), 0);
+        assert_eq!(cover.add(&[square(f64::NAN, 0.0, 5.0, 5.0)]), 0);
+        assert_eq!(cover.remaining(), 100);
+
+        let reversed_half: Polygon = vec![vec![[0.0, 0.0], [5.0, 0.0], [5.0, 10.0], [0.0, 10.0], [0.0, 0.0]]];
+        assert_eq!(cover.add(&[reversed_half]), 50);
+        assert_eq!(cover.remaining(), 50);
+
+        // Antimeridian-split multipolygon ([-180..-170] and [170..180]) covers both edges of a global box.
+        let mut global = Coverage::new(&[square(-180.0, -10.0, 180.0, 10.0)], SampleGrid { cols: 36, rows: 2, mercator_rows: false }).unwrap();
+        assert_eq!(global.remaining(), 72);
+        let gained = global.add(&[square(-180.0, -10.0, -170.0, 10.0), square(170.0, -10.0, 180.0, 10.0)]);
+        assert_eq!(gained, 4);
+        assert_eq!(global.remaining(), 68);
+    }
+
+    #[test]
+    fn wkb_ewkb_srid_geometry_collection_and_error_cases() {
+        let ring: &[[f64; 2]] = &[[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 0.0]];
+        let expect = vec![vec![ring.to_vec()]];
+
+        // ISO M (2003) polygon
+        assert_eq!(polygons_from_wkb(&wkb_polygon(2003, 1, &[ring])), Some(expect.clone()));
+
+        // EWKB Polygon with SRID (0x2000_0003) and with Z+M+SRID (0xE000_0003)
+        let mut ewkb_srid = vec![1u8];
+        ewkb_srid.extend((0x2000_0003u32).to_le_bytes());
+        ewkb_srid.extend(4326u32.to_le_bytes());
+        ewkb_srid.extend(1u32.to_le_bytes());
+        ewkb_srid.extend((ring.len() as u32).to_le_bytes());
+        for [x, y] in ring {
+            ewkb_srid.extend(x.to_le_bytes());
+            ewkb_srid.extend(y.to_le_bytes());
+        }
+        assert_eq!(polygons_from_wkb(&ewkb_srid), Some(expect.clone()));
+
+        // LineString (type 2) yields empty polygon list.
+        let mut line = vec![1u8];
+        line.extend(2u32.to_le_bytes());
+        line.extend(2u32.to_le_bytes());
+        line.extend([0u8; 32]);
+        assert_eq!(polygons_from_wkb(&line), Some(vec![]));
+
+        // GeometryCollection (type 7) containing a LineString and a Polygon extracts only the Polygon.
+        let mut gc = vec![1u8];
+        gc.extend(7u32.to_le_bytes());
+        gc.extend(2u32.to_le_bytes());
+        gc.extend(&line);
+        gc.extend(wkb_polygon(3, 0, &[ring]));
+        assert_eq!(polygons_from_wkb(&gc), Some(expect));
+
+        // Invalid byte order, empty input, unknown ISO dim prefix, and excessive nesting depth (>8).
+        assert_eq!(polygons_from_wkb(&[]), None);
+        assert_eq!(polygons_from_wkb(&[2u8, 3, 0, 0, 0]), None);
+        assert_eq!(polygons_from_wkb(&wkb_polygon(4003, 0, &[ring])), None);
+
+        let mut deep = wkb_polygon(3, 0, &[ring]);
+        for _ in 0..10 {
+            let mut wrap = vec![1u8];
+            wrap.extend(7u32.to_le_bytes());
+            wrap.extend(1u32.to_le_bytes());
+            wrap.extend(deep);
+            deep = wrap;
+        }
+        assert_eq!(polygons_from_wkb(&deep), None);
+    }
 }

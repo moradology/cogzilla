@@ -2289,4 +2289,319 @@ mod tests {
             vec!["https://cdn.example/band1.tif".to_string()]
         );
     }
+
+    #[test]
+    fn mosaicjson_quadkey_roundtrip_zoom_bounds_and_validation() {
+        // Quadkey encode/decode roundtrip across zoom levels.
+        assert_eq!(tile_to_quadkey(0, 0, 0), "");
+        assert_eq!(quadkey_to_tile(""), Some((0, 0)));
+        for (z, x, y) in [(1, 1, 0), (1, 0, 1), (4, 9, 6), (12, 655, 1583), (16, 12345, 54321)] {
+            let qk = tile_to_quadkey(z, x, y);
+            assert_eq!(qk.len(), z as usize);
+            assert_eq!(quadkey_to_tile(&qk), Some((x, y)), "z={z} x={x} y={y}");
+        }
+        assert_eq!(quadkey_to_tile("0124"), None);
+        assert_eq!(quadkey_to_tile(&"0".repeat(31)), None);
+
+        // Empty tiles object is valid, infers quadkey_zoom from minzoom, and reports empty.
+        let empty_mj = MosaicJsonCatalog::from_json_str(
+            r#"{"mosaicjson":"0.0.3","version":"2.1.0","minzoom":6,"maxzoom":14,"bounds":null,"tiles":{}}"#,
+        )
+        .unwrap();
+        assert!(empty_mj.is_empty());
+        assert_eq!(empty_mj.len(), 0);
+        assert_eq!(empty_mj.quadkey_zoom, 6);
+        assert_eq!(empty_mj.minzoom(), 6);
+        assert_eq!(empty_mj.maxzoom(), 14);
+        assert_eq!(empty_mj.doc_version(), "2.1.0");
+        assert_eq!(empty_mj.first_asset(), None);
+        assert_eq!(
+            empty_mj.bounds_wgs84(),
+            Some([-180.0, -WEB_MERCATOR_MAX_LAT, 180.0, WEB_MERCATOR_MAX_LAT])
+        );
+
+        // Quadkey zoom inferred from tile key length when omitted; doc_version defaults to 1.0.0.
+        let inferred = MosaicJsonCatalog::from_json_str(
+            r#"{"mosaicjson":"0.0.2","minzoom":0,"maxzoom":30,"tiles":{"0123":["a.tif"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(inferred.quadkey_zoom, 4);
+        assert_eq!(inferred.doc_version(), "1.0.0");
+        assert_eq!(inferred.first_asset(), Some("a.tif"));
+
+        // Invalid MosaicJSON documents rejected.
+        for bad in [
+            r#"{"minzoom":0,"maxzoom":5,"tiles":{}}"#,
+            r#"{"mosaicjson":"0.0.3","minzoom":0,"tiles":{}}"#,
+            r#"{"mosaicjson":"0.0.3","minzoom":31,"maxzoom":31,"tiles":{}}"#,
+            r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":31,"tiles":{}}"#,
+            r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":5,"quadkey_zoom":31,"tiles":{}}"#,
+            r#"{"mosaicjson":"0.0.3","minzoom":-1,"maxzoom":5,"tiles":{}}"#,
+            r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":5,"bounds":[10,0,-10,10],"tiles":{}}"#,
+            r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":5}"#,
+            r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":5,"tiles":{"01":[42]}}"#,
+            r#"not-json"#,
+        ] {
+            assert!(
+                matches!(MosaicJsonCatalog::from_json_str(bad), Err(crate::CatalogError::InvalidJson(_))),
+                "expected InvalidJson for: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn mosaicjson_asset_prefix_multi_tile_dedup_and_deterministic_order() {
+        // Asset prefix applies to relative paths, preserves absolute paths and scheme URIs.
+        let mj = MosaicJsonCatalog::from_json_str(
+            r#"{
+                "mosaicjson": "0.0.3",
+                "name": "prefixed",
+                "minzoom": 0,
+                "maxzoom": 10,
+                "quadkey_zoom": 1,
+                "asset_prefix": "s3://bucket/scenes",
+                "tiles": {
+                    "0": ["shared.tif", "nw.tif"],
+                    "1": ["shared.tif", "https://cdn.example/ne.tif"],
+                    "2": ["/abs/sw.tif"],
+                    "3": []
+                }
+            }"#,
+        )
+        .unwrap();
+        // Empty asset list for quadkey "3" is dropped.
+        assert_eq!(mj.len(), 3);
+
+        // Full world bbox at z=1 scans (ty=0,tx=0)->"0", (ty=0,tx=1)->"1", (ty=1,tx=0)->"2"
+        // in deterministic row-major order, deduplicating shared.tif.
+        let hits = mj.query_bbox_3857(-ORIGIN_SHIFT, -ORIGIN_SHIFT, ORIGIN_SHIFT, ORIGIN_SHIFT);
+        assert_eq!(
+            hits,
+            vec![
+                "s3://bucket/scenes/shared.tif".to_string(),
+                "s3://bucket/scenes/nw.tif".to_string(),
+                "https://cdn.example/ne.tif".to_string(),
+                "/abs/sw.tif".to_string(),
+            ]
+        );
+
+        // Trailing slash in asset_prefix does not double-slash.
+        let mj_slash = MosaicJsonCatalog::from_json_str(
+            r#"{
+                "mosaicjson": "0.0.3",
+                "minzoom": 0,
+                "maxzoom": 2,
+                "quadkey_zoom": 0,
+                "asset_prefix": "s3://bucket/scenes/",
+                "tiles": { "": ["a.tif"] }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(mj_slash.first_asset(), Some("s3://bucket/scenes/a.tif"));
+
+        // Invalid / inverted / non-finite query bboxes return empty.
+        assert!(mj.query_bbox_3857(100.0, 0.0, 50.0, 100.0).is_empty());
+        assert!(mj.query_bbox_3857(0.0, 100.0, 100.0, 50.0).is_empty());
+        assert!(mj.query_bbox_3857(f64::NAN, 0.0, 10.0, 10.0).is_empty());
+        assert!(mj.query_bbox_3857(f64::NEG_INFINITY, 0.0, 10.0, 10.0).is_empty());
+
+        // Very zoomed-out span (> 4096 tiles at quadkey_zoom=10) iterates indexed quadkeys
+        // in deterministic lexicographic order, filtering out-of-bbox quadkeys and deduplicating.
+        let qk_nw = tile_to_quadkey(10, 10, 10); // starts with "0..."
+        let qk_ne = tile_to_quadkey(10, 900, 10); // starts with "1..."
+        let qk_sw = tile_to_quadkey(10, 10, 900); // starts with "2..."
+        let zoomed_out_json = serde_json::json!({
+            "mosaicjson": "0.0.3",
+            "minzoom": 0,
+            "maxzoom": 12,
+            "quadkey_zoom": 10,
+            "tiles": {
+                qk_sw.clone(): ["sw.tif"],
+                qk_ne.clone(): ["shared.tif", "ne.tif"],
+                qk_nw.clone(): ["shared.tif", "nw.tif"]
+            }
+        })
+        .to_string();
+        let zo = MosaicJsonCatalog::from_json_str(&zoomed_out_json).unwrap();
+        // Query northern hemisphere (spans 1024 * 512 > 4096 tiles): excludes qk_sw, sorts qk_nw < qk_ne.
+        let north_hits = zo.query_bbox_3857(-ORIGIN_SHIFT, 0.0, ORIGIN_SHIFT, ORIGIN_SHIFT);
+        assert_eq!(
+            north_hits,
+            vec![
+                "shared.tif".to_string(),
+                "nw.tif".to_string(),
+                "ne.tif".to_string(),
+            ]
+        );
+
+        // info_json sorts quadkeys deterministically.
+        let info = mj.info_json();
+        assert_eq!(info["name"], "prefixed");
+        assert_eq!(info["tiles_count"], 3);
+        assert_eq!(info["quadkeys"], serde_json::json!(["0", "1", "2"]));
+    }
+
+    #[test]
+    fn in_memory_catalog_tiers_priority_ties_and_json_array_format() {
+        // Combine fine-grid scene, coarse-grid scene, overflow (global) scene,
+        // inverted bbox, and equal-priority ties.
+        let cat = InMemoryCatalog::new(vec![
+            SceneEntry {
+                uri: "fine_tie_a.tif".into(),
+                bbox_3857: [-1_000.0, -1_000.0, 1_000.0, 1_000.0],
+                priority: 10,
+            },
+            SceneEntry {
+                uri: "fine_tie_b.tif".into(),
+                // Inverted bbox coordinates are normalized at construction.
+                bbox_3857: [1_000.0, 1_000.0, -1_000.0, -1_000.0],
+                priority: 10,
+            },
+            SceneEntry {
+                uri: "coarse_mid.tif".into(),
+                bbox_3857: [-2_000_000.0, -2_000_000.0, 2_000_000.0, 2_000_000.0],
+                priority: 20,
+            },
+            SceneEntry {
+                uri: "overflow_top.tif".into(),
+                bbox_3857: [-ORIGIN_SHIFT, -ORIGIN_SHIFT, ORIGIN_SHIFT, ORIGIN_SHIFT],
+                priority: 30,
+            },
+        ]);
+        let hits = cat.query_bbox_3857(-500.0, -500.0, 500.0, 500.0);
+        assert_eq!(
+            hits,
+            vec![
+                "overflow_top.tif".to_string(),
+                "coarse_mid.tif".to_string(),
+                "fine_tie_a.tif".to_string(),
+                "fine_tie_b.tif".to_string(),
+            ]
+        );
+
+        // Distinct instances get distinct cache generations.
+        let cat2 = InMemoryCatalog::new(vec![]);
+        assert_ne!(cat.cache_generation(), cat2.cache_generation());
+
+        // JSON array format supports url/uri/href, bbox_3857, and explicit priority.
+        let arr_json = r#"[
+            {"url": "/a.tif", "bbox_3857": [-100, -100, 100, 100], "priority": 5},
+            {"uri": "/b.tif", "bbox": [-0.01, -0.01, 0.01, 0.01], "priority": 15},
+            {"href": "/c.tif", "bbox_3857": [-100, -100, 100, 100], "datetime": "2024-05-01T00:00:00Z"}
+        ]"#;
+        let arr_cat = InMemoryCatalog::from_json_str(arr_json).unwrap();
+        assert_eq!(arr_cat.len(), 3);
+        let arr_hits = arr_cat.query_bbox_3857(-50.0, -50.0, 50.0, 50.0);
+        // /c.tif derives nanosecond timestamp priority (> 15), then /b.tif (15), then /a.tif (5).
+        assert_eq!(
+            arr_hits,
+            vec!["/c.tif".to_string(), "/b.tif".to_string(), "/a.tif".to_string()]
+        );
+
+        // Malformed array entries and unknown top-level objects are rejected.
+        for bad in [
+            r#"["not-an-object"]"#,
+            r#"[{"bbox": [0, 0, 1, 1]}]"#,
+            r#"[{"url": "/a.tif", "bbox_3857": [1, 2]}]"#,
+            r#"{"unexpected": true}"#,
+        ] {
+            assert!(
+                matches!(InMemoryCatalog::from_json_str(bad), Err(crate::CatalogError::InvalidJson(_))),
+                "expected InvalidJson for: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_scene_asset_selection_and_resolve_hrefs() {
+        // CatalogScene::resolve_hrefs with multi-asset scene.
+        let mut assets = BTreeMap::new();
+        assets.insert("B04".into(), "s3://b/red.tif".into());
+        assets.insert("B08".into(), "s3://b/nir.tif".into());
+        assets.insert("visual".into(), "s3://b/vis.tif".into());
+        let scene = CatalogScene {
+            id: Some("s1".into()),
+            collection: Some("s2".into()),
+            bbox_wgs84: None,
+            assets,
+        };
+        assert_eq!(scene.primary_href(), Some("s3://b/vis.tif"));
+        assert_eq!(scene.resolve_hrefs(&[], false), Some(vec!["s3://b/vis.tif".into()]));
+        assert_eq!(
+            scene.resolve_hrefs(&["B08".into(), "B04".into()], false),
+            Some(vec!["s3://b/nir.tif".into(), "s3://b/red.tif".into()])
+        );
+        assert_eq!(scene.resolve_hrefs(&["B04".into(), "missing".into()], false), None);
+
+        // Single-URI scene respects allow_flat_fallback.
+        let flat = CatalogScene::from_single_uri("s3://b/single.tif".into());
+        assert_eq!(
+            flat.resolve_hrefs(&["B04".into()], true),
+            Some(vec!["s3://b/single.tif".into()])
+        );
+        assert_eq!(flat.resolve_hrefs(&["B04".into()], false), None);
+
+        // select_primary_asset_href fallback chain: raster tiff > rendered_preview > first non-empty.
+        assert_eq!(
+            select_primary_asset_href(&[
+                ("rendered_preview", "https://ex/prev.png", Some("image/png")),
+                ("band_a", "https://ex/a.tif", Some("image/tiff")),
+            ]),
+            Some("https://ex/a.tif")
+        );
+        assert_eq!(
+            select_primary_asset_href(&[
+                ("meta", "https://ex/meta.xml", Some("application/xml")),
+                ("rendered_preview", "https://ex/prev.png", Some("image/png")),
+            ]),
+            Some("https://ex/prev.png")
+        );
+        assert_eq!(
+            select_primary_asset_href(&[("empty", "", None), ("other", "https://ex/raw.bin", None)]),
+            Some("https://ex/raw.bin")
+        );
+        assert_eq!(select_primary_asset_href(&[("empty", "", None)]), None);
+    }
+
+    #[test]
+    fn wgs84_bbox_to_3857_antimeridian_shifted_and_polar_bounds() {
+        // Antimeridian crossing (west > east) conservatively covers full WebMercator X span.
+        let anti = wgs84_bbox_to_3857([170.0, -10.0, -170.0, 10.0]);
+        assert!((anti[0] - (-ORIGIN_SHIFT)).abs() < 1e-6);
+        assert!((anti[2] - ORIGIN_SHIFT).abs() < 1e-6);
+        assert!(anti[1] < 0.0 && anti[3] > 0.0);
+
+        // Wholly west-shifted regional bbox (<-180°) normalizes by +360°.
+        let west_shifted = wgs84_bbox_to_3857([-300.0, 10.0, -250.0, 20.0]);
+        let normal = wgs84_bbox_to_3857([60.0, 10.0, 110.0, 20.0]);
+        for i in 0..4 {
+            assert!((west_shifted[i] - normal[i]).abs() < 1e-6, "axis {i}");
+        }
+
+        // Polar latitudes clamp cleanly to WebMercator bounds without NaN/Inf.
+        let polar = wgs84_bbox_to_3857([-10.0, -90.0, 10.0, 90.0]);
+        assert!(polar.iter().all(|v| v.is_finite()));
+        assert!((polar[1] - (-ORIGIN_SHIFT)).abs() < 1.0);
+        assert!((polar[3] - ORIGIN_SHIFT).abs() < 1.0);
+
+        // Inverted latitude order normalizes so min_y <= max_y.
+        let inv_lat = wgs84_bbox_to_3857([0.0, 40.0, 10.0, 20.0]);
+        assert!(inv_lat[1] < inv_lat[3]);
+    }
+
+    #[tokio::test]
+    async fn query_scenes_applies_scan_limit() {
+        let mem = InMemoryCatalog::new(vec![
+            SceneEntry { uri: "/low.tif".into(), bbox_3857: [-100.0, -100.0, 100.0, 100.0], priority: 1 },
+            SceneEntry { uri: "/high.tif".into(), bbox_3857: [-100.0, -100.0, 100.0, 100.0], priority: 2 },
+        ]);
+        let q = CatalogQuery {
+            bbox_3857: [-50.0, -50.0, 50.0, 50.0],
+            scan_limit: Some(1),
+            ..Default::default()
+        };
+        let scenes = mem.query_scenes_3857_async(&q).await.unwrap();
+        assert_eq!(scenes.len(), 1);
+        assert_eq!(scenes[0].primary_href(), Some("/high.tif"));
+    }
 }
