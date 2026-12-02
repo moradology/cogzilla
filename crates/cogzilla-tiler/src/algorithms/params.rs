@@ -7,7 +7,9 @@
 
 use serde_json::Value;
 
-use crate::algorithms::{ParamDef, ParamKind, lookup_algorithm};
+use crate::algorithms::{
+    DEFAULT_CONTOUR_MAXZ, DEFAULT_CONTOUR_MINZ, ParamDef, ParamKind, lookup_algorithm,
+};
 
 /// A value as Python writes it in pydantic's messages, and the name of its type.
 fn python(v: &Value) -> (String, &'static str) {
@@ -228,8 +230,8 @@ pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), 
         }
     }
     if def.id == crate::algorithms::AlgorithmId::Contours && errors.is_empty() {
-        let minz = params.get("minz").and_then(|v| lax(ParamKind::Float, v).ok().flatten()).unwrap_or(-12_000.0);
-        let maxz = params.get("maxz").and_then(|v| lax(ParamKind::Float, v).ok().flatten()).unwrap_or(8_000.0);
+        let minz = params.get("minz").and_then(|v| lax(ParamKind::Float, v).ok().flatten()).unwrap_or(DEFAULT_CONTOUR_MINZ);
+        let maxz = params.get("maxz").and_then(|v| lax(ParamKind::Float, v).ok().flatten()).unwrap_or(DEFAULT_CONTOUR_MAXZ);
         if !minz.is_finite() || !maxz.is_finite() || minz >= maxz {
             errors.push(format!(
                 "minz\n  Input minz ({minz}) must be finite and strictly less than maxz ({maxz}) [type=value_error]"

@@ -62,6 +62,10 @@ pub const DEFAULT_SPECKLE_TO_DB: bool = false;
 pub const DEFAULT_TERRAINRGB_INTERVAL: f64 = 0.1;
 /// Canonical `terrainrgb` elevation encoding base value.
 pub const DEFAULT_TERRAINRGB_BASEVAL: f64 = -10_000.0;
+/// Canonical `lupton_rgb` non-linearity softening parameter (`Q`).
+pub const DEFAULT_LUPTON_Q: f64 = 8.0;
+/// Canonical `lupton_rgb` linear normalization scale (`stretch`).
+pub const DEFAULT_LUPTON_STRETCH: f64 = 0.5;
 
 /// Canonical query parameters for resolving DEM / terrain algorithms (#848 / #818).
 ///
