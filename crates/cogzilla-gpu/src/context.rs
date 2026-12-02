@@ -134,6 +134,12 @@ pub struct GpuAdapterInfo {
 }
 
 impl GpuAdapterInfo {
+    /// Returns `true` when this adapter is a CPU/software rasterizer (e.g. Mesa Lavapipe).
+    #[inline]
+    pub fn is_software(&self) -> bool {
+        self.device_type == wgpu::DeviceType::Cpu
+    }
+
     fn from_wgpu(index: usize, info: &wgpu::AdapterInfo) -> Self {
         let unified_memory = info.device_type == wgpu::DeviceType::IntegratedGpu
             && info.backend == wgpu::Backend::Metal;

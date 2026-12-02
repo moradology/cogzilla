@@ -964,73 +964,108 @@ fn eval_horizon_shadow_at(
     return 1.0 - t * t * (3.0 - 2.0 * t);
 }
 
-fn eval_horizon_openness_at(px: u32, py: u32, z_c: f32, dirs: u32, radius: u32, is_neg: bool) -> f32 {
-    let dx_m = 1.0 / max(params.inv_dx, 1e-9);
-    let dy_m = 1.0 / max(params.inv_dy, 1e-9);
-    let d_count = max(dirs, 1u);
-    var sum_deg: f32 = 0.0;
-    for (var d: u32 = 0u; d < d_count; d += 1u) {
-        let az = f32(d) * (TAU_F32 / f32(d_count));
-        let vx = sin(az) * params.inv_dx;
-        let vy = -cos(az) * params.inv_dy;
-        let max_v = max(max(abs(vx), abs(vy)), 1e-12);
-        let step_x = vx / max_v;
-        let step_y = vy / max_v;
-        let ds_m = max(length(vec2<f32>(step_x * dx_m, step_y * dy_m)), 1e-9);
-        var extreme: f32 = select(-1e30, 1e30, is_neg);
-        var has_valid: bool = false;
-        for (var k: u32 = 1u; k <= radius; k += 1u) {
-            let kf = f32(k);
-            let uv = eval_uv_extrap_f32(f32(px) + kf * step_x, f32(py) + kf * step_y);
-            let z_k = sample_elev(uv.x, uv.y);
-            if (!is_finite_f32(z_k)) {
-                continue;
-            }
-            let slope_tan = params.z_factor * (z_k - z_c) / (kf * ds_m);
-            if (is_neg) {
-                extreme = min(extreme, slope_tan);
-            } else {
-                extreme = max(extreme, slope_tan);
-            }
-            has_valid = true;
-        }
-        var deg: f32 = 90.0;
-        if (has_valid) {
-            let theta = atan(extreme) * RAD_TO_DEG;
-            deg = select(90.0 - theta, 90.0 + theta, is_neg);
-        }
-        sum_deg += deg;
-    }
-    return clamp(sum_deg / f32(d_count), 0.0, 180.0);
-}
-
+/// Unified horizon ray-marcher for `svf` (11), `openness` (12), and `shadows` (13).
+/// Keeping a single `eval_uv_extrap_f32` + `sample_elev` call site avoids 4x shader IR
+/// blowup in software Vulkan JITs (e.g. Mesa Lavapipe), where inlining `sample_mode_1band`
+/// four times inside nested loops pushed first-dispatch compilation past wgpu's 60s wait ceiling.
 fn eval_horizon_pixel(px: u32, py: u32) -> f32 {
     let uv_c = eval_uv(px, py);
     let z_c = sample_elev(uv_c.x, uv_c.y);
     if (!is_finite_f32(z_c)) {
         return nan_f32();
     }
-    if (params.alg_mode == 11u) {
-        return eval_horizon_svf_at(px, py, z_c, params.horizon_dirs, params.horizon_radius);
-    } else if (params.alg_mode == 12u) {
-        if (params.alg_submode == 0u) {
-            return eval_horizon_openness_at(px, py, z_c, params.horizon_dirs, params.horizon_radius, false);
-        } else if (params.alg_submode == 1u) {
-            return eval_horizon_openness_at(px, py, z_c, params.horizon_dirs, params.horizon_radius, true);
+    let is_svf = params.alg_mode == 11u;
+    var is_openness = false;
+    var is_neg = false;
+    if (params.alg_mode == 12u) {
+        is_openness = true;
+        let is_pos = params.alg_submode == 0u;
+        is_neg = params.alg_submode == 1u;
+        if (!is_pos && !is_neg) {
+            return nan_f32();
         }
-        return nan_f32();
-    } else if (params.alg_mode == 13u) {
-        return eval_horizon_shadow_at(
-            px,
-            py,
-            z_c,
-            params._pad3,
-            params._pad2,
-            params.horizon_radius,
-            params.penumbra_deg,
-        );
     }
-    return nan_f32();
+    let is_shadow = params.alg_mode == 13u;
+    if (!is_svf && !is_openness && !is_shadow) {
+        return nan_f32();
+    }
+    let altitude_deg = params._pad2;
+    let penumbra_deg = params.penumbra_deg;
+    if (is_shadow && altitude_deg <= 0.0 && (penumbra_deg <= 1e-4 || altitude_deg <= -0.5 * penumbra_deg)) {
+        return 0.0;
+    }
+
+    let dx_m = 1.0 / max(params.inv_dx, 1e-9);
+    let dy_m = 1.0 / max(params.inv_dy, 1e-9);
+    let d_count = select(max(params.horizon_dirs, 1u), 1u, is_shadow);
+    let radius = params.horizon_radius;
+    var accum: f32 = 0.0;
+    var shadow_max_tan: f32 = 0.0;
+
+    for (var d: u32 = 0u; d < d_count; d += 1u) {
+        let az = select(f32(d) * (TAU_F32 / f32(d_count)), params._pad3, is_shadow);
+        let vx = sin(az) * params.inv_dx;
+        let vy = -cos(az) * params.inv_dy;
+        let max_v = max(max(abs(vx), abs(vy)), 1e-12);
+        let step_x = vx / max_v;
+        let step_y = vy / max_v;
+        let ds_m = max(length(vec2<f32>(step_x * dx_m, step_y * dy_m)), 1e-9);
+
+        var extreme: f32 = select(0.0, select(-1e30, 1e30, is_neg), is_openness);
+        var has_valid: bool = false;
+        for (var k: u32 = 1u; k <= radius; k += 1u) {
+            let kf = f32(k);
+            let uv = eval_uv_extrap_f32(f32(px) + kf * step_x, f32(py) + kf * step_y);
+            let z_k = sample_elev(uv.x, uv.y);
+            if (!is_finite_f32(z_k)) {
+                if (is_openness) {
+                    continue;
+                }
+                break;
+            }
+            let slope_tan = params.z_factor * (z_k - z_c) / (kf * ds_m);
+            if (is_openness && is_neg) {
+                extreme = min(extreme, slope_tan);
+            } else {
+                extreme = max(extreme, slope_tan);
+            }
+            has_valid = true;
+        }
+
+        if (is_svf) {
+            if (extreme > 0.0) {
+                accum += extreme * inverseSqrt(1.0 + extreme * extreme);
+            }
+        } else if (is_openness) {
+            var deg: f32 = 90.0;
+            if (has_valid) {
+                let theta = atan(extreme) * RAD_TO_DEG;
+                deg = select(90.0 - theta, 90.0 + theta, is_neg);
+            }
+            accum += deg;
+        } else {
+            shadow_max_tan = extreme;
+        }
+    }
+
+    if (is_svf) {
+        return clamp(1.0 - accum / f32(d_count), 0.0, 1.0);
+    }
+    if (is_openness) {
+        return clamp(accum / f32(d_count), 0.0, 180.0);
+    }
+    if (penumbra_deg <= 1e-4) {
+        let tan_alt = tan(altitude_deg * (1.0 / RAD_TO_DEG));
+        if (shadow_max_tan > tan_alt) {
+            return 0.0;
+        }
+        return 1.0;
+    }
+    let horizon_deg = atan(max(shadow_max_tan, 0.0)) * RAD_TO_DEG;
+    let lo = altitude_deg - 0.5 * penumbra_deg;
+    let hi = altitude_deg + 0.5 * penumbra_deg;
+    let t = clamp((horizon_deg - lo) / max(hi - lo, 1e-6), 0.0, 1.0);
+    return 1.0 - t * t * (3.0 - 2.0 * t);
 }
 
 fn oklab_modulate_rgba8_horizon(

@@ -516,15 +516,11 @@ impl GpuBackend {
 
     #[cfg(test)]
     fn try_init_test(slab_cache_bytes: usize) -> Option<Arc<Self>> {
-        // Reuse one process-wide GPU backend across non-destructive parity tests so
-        // software Vulkan drivers (Mesa Lavapipe) do not hit LLVM JIT teardown crashes
-        // from creating and destroying 30+ Vulkan devices in one test binary.
-        static SHARED: std::sync::OnceLock<Option<Arc<GpuBackend>>> = std::sync::OnceLock::new();
-        let gpu = SHARED
-            .get_or_init(|| Self::try_init_test_fresh(slab_cache_bytes.max(64 * 1024 * 1024)))
-            .clone()?;
-        gpu.slab_cache.clear();
-        Some(gpu)
+        // Reuse the single process-wide `PolicyOverride::Always` GPU backend across all
+        // non-destructive parity tests so software Vulkan drivers (Mesa Lavapipe) only
+        // create ONE Vulkan device for the entire test binary and never skip GPU parity
+        // due to slow-runner calibration heuristics.
+        Self::try_init_always(slab_cache_bytes)
     }
 
     #[cfg(test)]
@@ -542,6 +538,7 @@ impl GpuBackend {
             .get_or_init(|| Self::try_init_always_fresh(slab_cache_bytes.max(64 * 1024 * 1024)))
             .clone()?;
         gpu.slab_cache.clear();
+        gpu.multi_slab_cache.clear();
         Some(gpu)
     }
 
