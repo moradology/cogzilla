@@ -74,7 +74,7 @@ mod imp {
     use wasm_bindgen::JsValue;
     use wasm_bindgen_futures::{JsFuture, future_to_promise};
 
-    use crate::coalescer::wasm_impl::{RenderFlightGuard, WasmRangeCoalescer};
+    use crate::coalescer::wasm_impl::WasmRangeCoalescer;
 
     #[derive(Clone)]
     enum ClonedIoError {
@@ -157,12 +157,6 @@ mod imp {
 
         pub fn set_coalescer_config(&self, cfg: CoalescerConfig) {
             self.coalescer.set_config(cfg);
-        }
-
-        /// Track an active tile render for adaptive coalescing (`0 ms` when `<= 1` render is in
-        /// flight, `window_ms` when multiple renders are concurrently in flight).
-        pub fn enter_render(&self) -> RenderFlightGuard {
-            self.coalescer.enter_render()
         }
 
         pub fn register_local(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
@@ -528,8 +522,6 @@ mod imp {
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = cfg;
         }
-
-        pub fn enter_render(&self) {}
 
         /// Seed a simulated remote object for native host tests.
         pub fn insert_remote(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {

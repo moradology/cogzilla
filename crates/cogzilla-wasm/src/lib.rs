@@ -93,26 +93,14 @@ mod browser_bindings {
         max_gap_bytes: u32,
         max_span_bytes: u32,
     ) {
-        let mut cfg = engine().ctx.store.coalescer_config();
+        let mut cfg = crate::CoalescerConfig::default();
         cfg.enabled = enabled;
         cfg.window_ms = window_ms;
-        if window_ms == 0 {
-            cfg.adaptive_window = false;
-        }
         cfg.max_gap_bytes = u64::from(max_gap_bytes);
         if max_span_bytes > 0 {
             cfg.max_span_bytes = u64::from(max_span_bytes);
             cfg.early_flush_bytes = cfg.early_flush_bytes.max(cfg.max_span_bytes);
         }
-        engine().ctx.store.set_coalescer_config(cfg);
-    }
-
-    /// Enable or disable adaptive coalescing (`true` = microtask flush when `<= 1` render is in
-    /// flight, `window_ms` timer when `> 1` renders are in flight; `false` = always use `window_ms`).
-    #[wasm_bindgen]
-    pub fn set_range_coalescer_adaptive(adaptive: bool) {
-        let mut cfg = engine().ctx.store.coalescer_config();
-        cfg.adaptive_window = adaptive;
         engine().ctx.store.set_coalescer_config(cfg);
     }
 
@@ -140,9 +128,7 @@ mod browser_bindings {
                 to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
             })?
         };
-        let eng = engine();
-        let _render_guard = eng.ctx.store.enter_render();
-        let bytes = eng
+        let bytes = engine()
             .render_tile(&url, z, x, y, &opts)
             .await
             .map_err(to_js_error)?;
@@ -186,9 +172,7 @@ mod browser_bindings {
                 to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
             })?
         };
-        let eng = engine();
-        let _render_guard = eng.ctx.store.enter_render();
-        let bytes = eng
+        let bytes = engine()
             .render_zarr_tile(&url, z, x, y, &opts)
             .await
             .map_err(to_js_error)?;
@@ -224,9 +208,7 @@ mod browser_bindings {
         y: u32,
         handle: u32,
     ) -> Result<js_sys::Uint8Array, JsValue> {
-        let eng = engine();
-        let _render_guard = eng.ctx.store.enter_render();
-        let bytes = eng
+        let bytes = engine()
             .render_tile_with_handle(&url, z, x, y, handle)
             .await
             .map_err(to_js_error)?;
@@ -249,9 +231,7 @@ mod browser_bindings {
                 to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
             })?
         };
-        let eng = engine();
-        let _render_guard = eng.ctx.store.enter_render();
-        let bytes = eng
+        let bytes = engine()
             .render_tile_rgba(&url, z, x, y, &opts)
             .await
             .map_err(to_js_error)?;
@@ -268,9 +248,7 @@ mod browser_bindings {
         y: u32,
         handle: u32,
     ) -> Result<js_sys::Uint8Array, JsValue> {
-        let eng = engine();
-        let _render_guard = eng.ctx.store.enter_render();
-        let bytes = eng
+        let bytes = engine()
             .render_tile_rgba_with_handle(&url, z, x, y, handle)
             .await
             .map_err(to_js_error)?;
@@ -306,9 +284,7 @@ mod browser_bindings {
         y: u32,
         handle: u32,
     ) -> Result<js_sys::Uint8Array, JsValue> {
-        let eng = engine();
-        let _render_guard = eng.ctx.store.enter_render();
-        let bytes = eng
+        let bytes = engine()
             .render_zarr_tile_with_handle(&url, z, x, y, handle)
             .await
             .map_err(to_js_error)?;
@@ -331,9 +307,7 @@ mod browser_bindings {
                 to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
             })?
         };
-        let eng = engine();
-        let _render_guard = eng.ctx.store.enter_render();
-        let bytes = eng
+        let bytes = engine()
             .render_zarr_tile_rgba(&url, z, x, y, &opts)
             .await
             .map_err(to_js_error)?;
@@ -350,9 +324,7 @@ mod browser_bindings {
         y: u32,
         handle: u32,
     ) -> Result<js_sys::Uint8Array, JsValue> {
-        let eng = engine();
-        let _render_guard = eng.ctx.store.enter_render();
-        let bytes = eng
+        let bytes = engine()
             .render_zarr_tile_rgba_with_handle(&url, z, x, y, handle)
             .await
             .map_err(to_js_error)?;
@@ -405,5 +377,5 @@ pub use browser_bindings::{
     drop_render_options, drop_zarr_options, open_cog, open_zarr, register_local_cog, render_tile,
     render_tile_rgba, render_tile_rgba_with_handle, render_tile_with_handle, render_zarr_tile,
     render_zarr_tile_rgba, render_zarr_tile_rgba_with_handle, render_zarr_tile_with_handle,
-    set_range_coalescer_adaptive, set_range_coalescer_config, set_zarr_latest_ttl_ms,
+    set_range_coalescer_config, set_zarr_latest_ttl_ms,
 };
