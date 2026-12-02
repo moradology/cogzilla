@@ -47,7 +47,7 @@ assert_eq!(&resp.bytes[..], b"hello");
 ## Features & Toolchain Requirements
 
 - `default` = `["native-io", "full-codecs"]`
-- `native-io` — enables Tokio, `reqwest` (rustls), `memmap2`, `ring`, `dashmap`, and cloud-signing backends. Requires a Tokio runtime with `rt-multi-thread`, `time`, and `io` drivers enabled for `CogStore` and `DiskBlockCache`. Note: `ring` compiles C/assembly on native targets (**requires a C compiler**).
+- `native-io` — enables Tokio, `reqwest` (rustls), `ring`, `dashmap`, and cloud-signing backends. Requires a Tokio runtime with `rt-multi-thread`, `time`, and `io` drivers enabled for `CogStore` and `DiskBlockCache`. Note: `ring` compiles C/assembly on native targets (**requires a C compiler**).
 - `full-codecs` — enables `cogzilla-codec/all-pure` for all pure-Rust tile codecs.
 - Disable default features (`--no-default-features`) for `wasm32` (`FetchByteStore`) or pure in-memory `ByteStore` usage.
 - Call `DiskBlockCache::flush()` during graceful shutdown when using a disk cache.

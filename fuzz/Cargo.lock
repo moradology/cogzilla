@@ -259,11 +259,11 @@ dependencies = [
  "hex",
  "hmac",
  "js-sys",
- "memmap2",
  "parking_lot",
  "quick-xml",
  "reqwest",
  "ring",
+ "rustc-hash",
  "serde_json",
  "sha2",
  "thiserror",
@@ -294,10 +294,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cogzilla-lz4"
+version = "0.14.0"
+
+[[package]]
 name = "cogzilla-parquet"
 version = "0.14.0"
 dependencies = [
  "cogzilla-codec",
+ "cogzilla-raster",
  "serde_json",
  "snap",
  "thiserror",
@@ -379,6 +384,7 @@ version = "0.14.0"
 dependencies = [
  "base64 0.22.1",
  "cogzilla-codec",
+ "cogzilla-lz4",
  "cogzilla-proj",
  "cogzilla-raster",
  "crc32c",
@@ -390,6 +396,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "twox-hash",
 ]
 
 [[package]]
@@ -1253,24 +1260,12 @@ name = "lz4_flex"
 version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
-dependencies = [
- "twox-hash",
-]
 
 [[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
-
-[[package]]
-name = "memmap2"
-version = "0.9.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
-dependencies = [
- "libc",
-]
 
 [[package]]
 name = "miniz_oxide"
