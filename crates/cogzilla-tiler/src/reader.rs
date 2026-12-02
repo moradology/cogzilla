@@ -31,7 +31,18 @@ use crate::plan::{
 /// statically without heap-allocated futures while single-threaded `wasm32` builds compile cleanly.
 pub trait DatasetReader: MaybeSend + MaybeSync {
     /// Return summary spatial & band metadata for this dataset.
+    ///
+    /// Note: this infallible convenience method may fall back to world bounds and `crs: None` when
+    /// georeferencing, CRS, or bounds cannot be resolved. Prefer [`Self::try_info`] when you need
+    /// explicit [`TilerError`] outcomes for unsupported CRS or unavailable bounds.
     fn info(&self) -> DatasetInfo;
+
+    /// Fallible version of [`Self::info`] that returns an explicit [`TilerError`] instead of
+    /// fabricating fallback bounds or `crs: None` when CRS resolution fails or dataset bounds are
+    /// unavailable.
+    fn try_info(&self) -> Result<DatasetInfo, TilerError> {
+        Ok(self.info())
+    }
 
     /// Read a typed `(C, H, W)` [`RasterBuffer`] aligned to `geobox`.
     fn read(
@@ -69,6 +80,10 @@ pub trait DatasetReader: MaybeSend + MaybeSync {
 impl<R: DatasetReader> DatasetReader for Arc<R> {
     fn info(&self) -> DatasetInfo {
         (**self).info()
+    }
+
+    fn try_info(&self) -> Result<DatasetInfo, TilerError> {
+        (**self).try_info()
     }
 
     fn read(

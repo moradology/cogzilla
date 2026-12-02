@@ -883,6 +883,51 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
         }
     }
 
+    fn try_info(&self) -> Result<crate::plan::DatasetInfo, TilerError> {
+        let Some(primary) = self.cogs.first() else {
+            return Err(TilerError::BadRequest(
+                "multi-COG dataset has no bands; bounds are unavailable".into(),
+            ));
+        };
+        let full = primary.index.full_res();
+        let ortho = crate::ortho::OrthoOptions::default();
+        let crs = self.ctx.get_or_build_crs(primary)?;
+        let bounds_wgs84 =
+            crate::ortho::cog_wgs84_bounds_with_ortho(&self.ctx, primary, &ortho)?;
+        if !bounds_wgs84.iter().all(|v| v.is_finite()) || bounds_wgs84[1] >= bounds_wgs84[3] {
+            return Err(TilerError::BadRequest(
+                "multi-COG dataset has non-finite or empty WGS84 bounds".into(),
+            ));
+        }
+        let (minzoom, maxzoom) =
+            crate::ortho::cog_web_mercator_zoom_range_with_ortho(&self.ctx, primary, &ortho)?;
+        let band_descriptions = self
+            .cogs
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                c.index
+                    .band_descriptions
+                    .first()
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("b{}", i + 1))
+            })
+            .collect();
+        Ok(crate::plan::DatasetInfo {
+            bounds_wgs84,
+            minzoom,
+            maxzoom,
+            width: full.width,
+            height: full.height,
+            band_count: self.cogs.len() as u16,
+            sample_type: full.sample_type,
+            nodata: primary.index.nodata.map(f64::from),
+            band_descriptions,
+            crs: Some(crs),
+        })
+    }
+
     fn read(
         &self,
         geobox: &cogzilla_tms::GeoBox,

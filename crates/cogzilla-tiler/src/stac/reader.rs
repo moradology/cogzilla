@@ -88,7 +88,20 @@ fn compute_assets_info_with_ortho<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
         .iter()
         .map(|a| asset_dataset_info_with_ortho(ctx, a, ortho))
         .collect::<Result<_, _>>()?;
-    Ok(combine_asset_infos(infos, names, fallback_bbox, mode))
+    if infos.is_empty() && fallback_bbox.is_none() {
+        return Err(TilerError::BadRequest(
+            "STAC item has no georeferenced assets or bbox; bounds are unavailable".into(),
+        ));
+    }
+    let combined = combine_asset_infos(infos, names, fallback_bbox, mode);
+    if !combined.bounds_wgs84.iter().all(|v| v.is_finite())
+        || combined.bounds_wgs84[1] >= combined.bounds_wgs84[3]
+    {
+        return Err(TilerError::BadRequest(
+            "STAC item has non-finite or empty WGS84 bounds".into(),
+        ));
+    }
+    Ok(combined)
 }
 
 fn combine_asset_infos(
@@ -342,6 +355,10 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
     fn info(&self) -> DatasetInfo {
         let poly = self.assets.as_polymorphic();
         compute_assets_info(&self.ctx, &poly, &self.asset_names, self.item.bbox, EpochFootprintMode::Union)
+    }
+
+    fn try_info(&self) -> Result<DatasetInfo, TilerError> {
+        self.info_with_ortho(&crate::ortho::OrthoOptions::default())
     }
 
     fn read(
@@ -719,6 +736,17 @@ impl<S: CogBlockStore + ZarrByteStore> DatasetReader for StacMultiEpochReader<S>
         compute_assets_info(
             &self.ctx, &self.assets, &self.slot_descriptions,
             self.items.first().and_then(|i| i.bbox), self.plan.footprint_mode,
+        )
+    }
+
+    fn try_info(&self) -> Result<DatasetInfo, TilerError> {
+        compute_assets_info_with_ortho(
+            &self.ctx,
+            &self.assets,
+            &self.slot_descriptions,
+            self.items.first().and_then(|i| i.bbox),
+            self.plan.footprint_mode,
+            &crate::ortho::OrthoOptions::default(),
         )
     }
 

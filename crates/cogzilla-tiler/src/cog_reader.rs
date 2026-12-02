@@ -84,11 +84,24 @@ impl<S: CogBlockStore> CogReader<S> {
     /// Compute [`DatasetInfo`] honouring explicit RPC00B / DEM orthorectification options (#823).
     pub fn info_with_ortho(&self, ortho: &OrthoOptions) -> Result<DatasetInfo, TilerError> {
         let full = self.cog.index.full_res();
-        let bounds_wgs84 = if let Some(resolved) = crate::ortho::resolve_cog_rpc(&self.cog, ortho)? {
-            resolved.model.wgs84_bounds(full.width, full.height, resolved.base_height)
-        } else {
-            self.ctx.cached_wgs84_bounds(&self.cog)?
-        };
+        let (bounds_wgs84, crs) =
+            if let Some(resolved) = crate::ortho::resolve_cog_rpc(&self.cog, ortho)? {
+                (
+                    resolved
+                        .model
+                        .wgs84_bounds(full.width, full.height, resolved.base_height),
+                    CrsModel::Geographic,
+                )
+            } else {
+                let crs = self.ctx.get_or_build_crs(&self.cog)?;
+                let bounds = self.ctx.cached_wgs84_bounds(&self.cog)?;
+                (bounds, crs)
+            };
+        if !bounds_wgs84.iter().all(|v| v.is_finite()) || bounds_wgs84[1] >= bounds_wgs84[3] {
+            return Err(TilerError::BadRequest(
+                "dataset has non-finite or empty WGS84 bounds".into(),
+            ));
+        }
         let (minzoom, maxzoom) =
             cog_web_mercator_zoom_range_with_ortho(&self.ctx, &self.cog, ortho)?;
         Ok(DatasetInfo {
@@ -101,7 +114,7 @@ impl<S: CogBlockStore> CogReader<S> {
             sample_type: full.sample_type,
             nodata: self.cog.index.nodata.map(f64::from),
             band_descriptions: self.cog.index.band_descriptions.clone(),
-            crs: self.ctx.get_or_build_crs(&self.cog).ok(),
+            crs: Some(crs),
         })
     }
 
@@ -752,6 +765,10 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     crs: self.ctx.get_or_build_crs(&self.cog).ok(),
                 }
             })
+    }
+
+    fn try_info(&self) -> Result<DatasetInfo, TilerError> {
+        self.info_with_ortho(&OrthoOptions::default())
     }
 
     fn read(
@@ -2049,5 +2066,132 @@ mod tests {
         assert_eq!(ov_json["min"], server_json["b1"]["min"]);
         assert_eq!(ov_json["max"], server_json["b1"]["max"]);
         assert_eq!(ov_json["sum"], server_json["b1"]["sum"]);
+    }
+
+    #[test]
+    fn try_info_reports_explicit_errors_for_unsupported_crs_and_missing_bounds() {
+        let make_cog = |id: u64, is_georeferenced: bool, geo_keys: cogzilla_tiff::GeoKeys| {
+            let pixel_to_crs = cogzilla_tiff::Affine2D::from_gdal([10.0, 0.5, 0.0, 20.0, 0.0, -0.5]);
+            let ifd = cogzilla_tiff::IfdMeta {
+                width: 16,
+                height: 16,
+                tile_width: 16,
+                tile_height: 16,
+                tiles_across: 1,
+                tiles_down: 1,
+                samples_per_pixel: 1,
+                sample_type: SampleType::Uint8,
+                planar_config: cogzilla_tiff::PlanarConfig::Chunky,
+                compression: cogzilla_tiff::Compression::None,
+                predictor: cogzilla_tiff::Predictor::None,
+                photometric: 1,
+                extra_samples: vec![],
+                is_stripped: false,
+                layout: cogzilla_tiff::BlockLayout {
+                    tile_width: 16,
+                    tile_height: 16,
+                    sample_type: SampleType::Uint8,
+                    samples_per_pixel: 1,
+                    planar_config: cogzilla_tiff::PlanarConfig::Chunky,
+                    compression: cogzilla_tiff::Compression::None,
+                    predictor: cogzilla_tiff::Predictor::None,
+                    byte_order: cogzilla_tiff::ByteOrder::Little,
+                    photometric: 1,
+                    extra_samples: vec![],
+                    jpeg_tables: None,
+                    is_stripped: false,
+                },
+                tile_offsets: vec![0].into_boxed_slice(),
+                tile_byte_counts: vec![256].into_boxed_slice(),
+                jpeg_tables: None,
+                pixel_to_crs,
+                crs_to_pixel: pixel_to_crs.invert().unwrap(),
+                gcp_poly: None,
+                mask_ifd: None,
+            };
+            let index = cogzilla_tiff::CogIndex {
+                byte_order: cogzilla_tiff::ByteOrder::Little,
+                is_bigtiff: false,
+                main_ifd_offset: 8,
+                ifd_offsets: vec![8],
+                geo_keys,
+                nodata: None,
+                nodata_f64: None,
+                nodata_i64: None,
+                nodata_u64: None,
+                nodata_raw: None,
+                color_map: None,
+                scales: vec![1.0],
+                offsets: vec![0.0],
+                scales_f64: vec![1.0],
+                offsets_f64: vec![0.0],
+                band_descriptions: vec![],
+                band_metadata: vec![],
+                is_georeferenced,
+                has_geo_transform: is_georeferenced,
+                has_rpc: false,
+                rpc: None,
+                gcp_residual_px: None,
+                ifds: vec![ifd].into(),
+            };
+            Arc::new(OpenedCog::from_index(id, "mem://try_info.tif", index))
+        };
+
+        let ctx = Arc::new(TilerContext::new(MemoryByteStore::new(), 1024 * 1024));
+
+        // 1. Valid EPSG:4326 COG -> Ok with exact bounds and Geographic CRS.
+        let ok_cog = make_cog(
+            3001,
+            true,
+            cogzilla_tiff::GeoKeys {
+                model_type: Some(2),
+                geographic_type: Some(4326),
+                ..cogzilla_tiff::GeoKeys::default()
+            },
+        );
+        let ok_reader = CogReader::from_opened(Arc::clone(&ctx), ok_cog);
+        let ok_info = ok_reader.try_info().expect("valid COG try_info");
+        assert_eq!(ok_info.crs, Some(CrsModel::Geographic));
+        assert_eq!(ok_info.bounds_wgs84, [10.0, 12.0, 18.0, 20.0]);
+
+        // 2. Ungeoreferenced COG -> explicit BadRequest error (never silent [-180, -90, 180, 90]).
+        let ungeo_cog = make_cog(3002, false, cogzilla_tiff::GeoKeys::default());
+        let ungeo_reader = CogReader::from_opened(Arc::clone(&ctx), Arc::clone(&ungeo_cog));
+        let ungeo_err = ungeo_reader
+            .try_info()
+            .expect_err("ungeoreferenced COG try_info must fail");
+        assert!(
+            matches!(ungeo_err, TilerError::BadRequest(_)),
+            "expected BadRequest for ungeoreferenced COG, got {ungeo_err:?}"
+        );
+
+        // 3. Unsupported CRS code -> explicit Proj error (never silent EPSG:4326).
+        let bad_crs_cog = make_cog(
+            3003,
+            true,
+            cogzilla_tiff::GeoKeys {
+                model_type: Some(1),
+                projected_cs_type: Some(65000),
+                ..cogzilla_tiff::GeoKeys::default()
+            },
+        );
+        let bad_crs_reader = CogReader::from_opened(Arc::clone(&ctx), Arc::clone(&bad_crs_cog));
+        let crs_err = bad_crs_reader
+            .try_info()
+            .expect_err("unsupported CRS try_info must fail");
+        assert!(
+            matches!(crs_err, TilerError::Proj(_)),
+            "expected Proj error for unsupported EPSG, got {crs_err:?}"
+        );
+
+        // 4. MultiCogReader::try_info propagates the same explicit errors.
+        let multi_empty = crate::MultiCogReader::new(Arc::clone(&ctx), vec![]);
+        assert!(matches!(multi_empty.try_info(), Err(TilerError::BadRequest(_))));
+
+        let multi_ungeo = crate::MultiCogReader::new(Arc::clone(&ctx), vec![ungeo_cog]);
+        assert!(matches!(multi_ungeo.try_info(), Err(TilerError::BadRequest(_))));
+
+        let multi_bad_crs = crate::MultiCogReader::new(ctx, vec![bad_crs_cog]);
+        assert!(matches!(multi_bad_crs.try_info(), Err(TilerError::Proj(_))));
     }
 }
