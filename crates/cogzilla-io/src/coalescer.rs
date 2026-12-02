@@ -845,7 +845,10 @@ mod tests {
         started.notified().await;
         h1.abort();
         let _ = h1.await;
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while aborts.load(Ordering::SeqCst) < 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(
             aborts.load(Ordering::SeqCst),
             1,
