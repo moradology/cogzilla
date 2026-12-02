@@ -48,26 +48,6 @@ const ALL_RESAMPLE_MODES: &[ResampleMode] = &[
     ResampleMode::Sum,
 ];
 
-const fn resample_mode_name(mode: ResampleMode) -> &'static str {
-    match mode {
-        ResampleMode::Nearest => "nearest",
-        ResampleMode::Bilinear => "bilinear",
-        ResampleMode::Cubic => "cubic",
-        ResampleMode::CubicSpline => "cubic_spline",
-        ResampleMode::Lanczos => "lanczos",
-        ResampleMode::Average => "average",
-        ResampleMode::Mode => "mode",
-        ResampleMode::Gauss => "gauss",
-        ResampleMode::Rms => "rms",
-        ResampleMode::Min => "min",
-        ResampleMode::Max => "max",
-        ResampleMode::Med => "med",
-        ResampleMode::Q1 => "q1",
-        ResampleMode::Q3 => "q3",
-        ResampleMode::Sum => "sum",
-    }
-}
-
 /// Return all built-in colormap names supported by `render()` / `render_tile()`.
 #[pyfunction]
 pub fn colormaps() -> Vec<&'static str> {
@@ -80,7 +60,7 @@ pub fn resampling_modes() -> Vec<&'static str> {
     ALL_RESAMPLE_MODES
         .iter()
         .copied()
-        .map(resample_mode_name)
+        .map(ResampleMode::as_str)
         .collect()
 }
 
@@ -227,8 +207,10 @@ assert "from_numpy" in stub_classes["RasterArray"], "RasterArray.from_numpy miss
         assert_eq!(cmaps.len(), COLORMAP_CATALOG_NAMES.len());
         assert!(cmaps.contains(&"viridis"));
         for name in &cmaps {
-            cogzilla_tiler::parse_colormap(name)
+            let parsed = name
+                .parse::<cogzilla_tiler::ColormapName>()
                 .unwrap_or_else(|e| panic!("colormap '{name}' failed to parse: {e}"));
+            assert_eq!(parsed.as_str(), *name);
         }
 
         let modes = resampling_modes();
@@ -236,9 +218,20 @@ assert "from_numpy" in stub_classes["RasterArray"], "RasterArray.from_numpy miss
         assert!(modes.contains(&"nearest"));
         assert!(modes.contains(&"bilinear"));
         assert!(modes.contains(&"lanczos"));
+        assert!(modes.contains(&"rms"));
+        assert!(modes.contains(&"q1"));
+        assert!(modes.contains(&"q3"));
+        assert!(modes.contains(&"sum"));
         for name in &modes {
-            cogzilla_tiler::parse_resample_mode(name)
+            let parsed = name
+                .parse::<ResampleMode>()
                 .unwrap_or_else(|e| panic!("resampling mode '{name}' failed to parse: {e}"));
+            assert_eq!(parsed.as_str(), *name);
+            assert_eq!(
+                crate::readers::parse_resample(name)
+                    .unwrap_or_else(|e| panic!("parse_resample('{name}') failed: {e}")),
+                parsed
+            );
         }
     }
 
