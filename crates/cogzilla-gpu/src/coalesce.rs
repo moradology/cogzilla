@@ -18,9 +18,10 @@ use std::time::{Duration, Instant};
 use bytemuck::{Pod, Zeroable};
 
 use crate::colormap::{GpuColormapMode, GpuPixelOutput};
-use crate::context::{GpuContext, GpuError};
+use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::expr::{GpuColorFormula, GpuInstr, GpuMultiBandSlab};
 use crate::resample::GpuSlab;
+use crate::wgpu_util::{create_buffer_checked, safe_unmap, with_error_scopes};
 use cogzilla_raster::{DemAlgorithm, PansharpenParams, SpeckleAlgorithm};
 
 #[repr(C)]
@@ -673,47 +674,49 @@ struct StatsSlotBuffers {
 }
 
 impl StatsSlotBuffers {
-    fn new(device: &wgpu::Device) -> Self {
-        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-stats-params"),
-            size: std::mem::size_of::<crate::stats::StatsParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let partials_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-stats-partials"),
-            size: (crate::stats::MAX_WG as usize * std::mem::size_of::<crate::stats::PartialStats>())
-                as u64,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let resolved_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-stats-resolved"),
-            size: std::mem::size_of::<crate::stats::ResolvedStats>() as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let hist_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-stats-hist"),
-            size: (2 * crate::stats::CDF_BINS * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let var_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-stats-var"),
-            size: (crate::stats::MAX_WG as usize * std::mem::size_of::<f32>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        Self {
-            params_buf,
-            partials_buf,
-            resolved_buf,
-            hist_buf,
-            var_buf,
-        }
+    fn new(device: &wgpu::Device) -> Result<Self, GpuError> {
+        with_error_scopes(device, || {
+            let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-stats-params"),
+                size: std::mem::size_of::<crate::stats::StatsParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let partials_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-stats-partials"),
+                size: (crate::stats::MAX_WG as usize
+                    * std::mem::size_of::<crate::stats::PartialStats>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let resolved_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-stats-resolved"),
+                size: std::mem::size_of::<crate::stats::ResolvedStats>() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let hist_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-stats-hist"),
+                size: (2 * crate::stats::CDF_BINS * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let var_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-stats-var"),
+                size: (crate::stats::MAX_WG as usize * std::mem::size_of::<f32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            Self {
+                params_buf,
+                partials_buf,
+                resolved_buf,
+                hist_buf,
+                var_buf,
+            }
+        })
     }
 }
 
@@ -748,114 +751,116 @@ struct JobSlot {
 }
 
 impl JobSlot {
-    fn new(device: &wgpu::Device) -> Self {
-        let cm_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-cm-params"),
-            size: std::mem::size_of::<TerrainParams>().max(std::mem::size_of::<ColormapParams>())
-                as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let tr_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-tr-params"),
-            size: std::mem::size_of::<TerrainParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let expr_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-expr-params"),
-            size: std::mem::size_of::<ExprParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let speckle_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-speckle-params"),
-            size: std::mem::size_of::<SpeckleParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let instr_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-instrs"),
-            size: (256 * std::mem::size_of::<GpuInstr>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let lut_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-lut"),
-            // 512 entries: [0..256] colormap LUT, [256..512] optional ColorFormula RGB LUT.
-            size: (512 * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let dummy_ro_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-dummy-ro"),
-            size: 16,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let aux_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-aux"),
-            size: 16,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let init_coord = 512usize;
-        let u_buf = Self::alloc_coord(device, init_coord);
-        let v_buf = Self::alloc_coord(device, init_coord);
-        let pan_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-pan-params"),
-            size: std::mem::size_of::<PanParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let pan_u_buf = Self::alloc_coord(device, init_coord);
-        let pan_v_buf = Self::alloc_coord(device, init_coord);
-        let init_words = 256 * 256;
-        let out_buf = Self::alloc_out(device, init_words);
-        let jpeg_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-jpeg-params"),
-            size: std::mem::size_of::<crate::jpeg::JpegParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let jpeg_inv_q_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-jpeg-inv-q"),
-            size: (128 * std::mem::size_of::<f32>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        Self {
-            cm_params_buf,
-            tr_params_buf,
-            expr_params_buf,
-            speckle_params_buf,
-            instr_buf,
-            lut_buf,
-            dummy_ro_buf,
-            aux_buf,
-            aux_words_cap: 4,
-            u_buf,
-            u_cap: init_coord,
-            v_buf,
-            v_cap: init_coord,
-            pan_params_buf,
-            pan_u_buf,
-            pan_u_cap: init_coord,
-            pan_v_buf,
-            pan_v_cap: init_coord,
-            out_buf,
-            out_words_cap: init_words,
-            scratch_slab_buf: None,
-            scratch_slab_words_cap: 0,
-            jpeg_params_buf,
-            jpeg_inv_q_buf,
-            jpeg_out_buf: None,
-            jpeg_out_cap_words: 0,
-            stats_slot: None,
-        }
+    fn new(device: &wgpu::Device) -> Result<Self, GpuError> {
+        with_error_scopes(device, || {
+            let cm_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-cm-params"),
+                size: std::mem::size_of::<TerrainParams>()
+                    .max(std::mem::size_of::<ColormapParams>()) as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let tr_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-tr-params"),
+                size: std::mem::size_of::<TerrainParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let expr_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-expr-params"),
+                size: std::mem::size_of::<ExprParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let speckle_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-speckle-params"),
+                size: std::mem::size_of::<SpeckleParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let instr_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-instrs"),
+                size: (256 * std::mem::size_of::<GpuInstr>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let lut_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-lut"),
+                // 512 entries: [0..256] colormap LUT, [256..512] optional ColorFormula RGB LUT.
+                size: (512 * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let dummy_ro_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-dummy-ro"),
+                size: 16,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let aux_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-aux"),
+                size: 16,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let init_coord = 512usize;
+            let u_buf = Self::alloc_coord_raw(device, init_coord);
+            let v_buf = Self::alloc_coord_raw(device, init_coord);
+            let pan_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-pan-params"),
+                size: std::mem::size_of::<PanParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let pan_u_buf = Self::alloc_coord_raw(device, init_coord);
+            let pan_v_buf = Self::alloc_coord_raw(device, init_coord);
+            let init_words = 256 * 256;
+            let out_buf = Self::alloc_out_raw(device, init_words);
+            let jpeg_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-jpeg-params"),
+                size: std::mem::size_of::<crate::jpeg::JpegParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let jpeg_inv_q_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-jpeg-inv-q"),
+                size: (128 * std::mem::size_of::<f32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            Self {
+                cm_params_buf,
+                tr_params_buf,
+                expr_params_buf,
+                speckle_params_buf,
+                instr_buf,
+                lut_buf,
+                dummy_ro_buf,
+                aux_buf,
+                aux_words_cap: 4,
+                u_buf,
+                u_cap: init_coord,
+                v_buf,
+                v_cap: init_coord,
+                pan_params_buf,
+                pan_u_buf,
+                pan_u_cap: init_coord,
+                pan_v_buf,
+                pan_v_cap: init_coord,
+                out_buf,
+                out_words_cap: init_words,
+                scratch_slab_buf: None,
+                scratch_slab_words_cap: 0,
+                jpeg_params_buf,
+                jpeg_inv_q_buf,
+                jpeg_out_buf: None,
+                jpeg_out_cap_words: 0,
+                stats_slot: None,
+            }
+        })
     }
 
-    fn alloc_coord(device: &wgpu::Device, elems: usize) -> wgpu::Buffer {
+    fn alloc_coord_raw(device: &wgpu::Device, elems: usize) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cogzilla-coal-coord"),
             size: (elems.max(1) * std::mem::size_of::<f32>()) as u64,
@@ -864,7 +869,19 @@ impl JobSlot {
         })
     }
 
-    fn alloc_out(device: &wgpu::Device, words: usize) -> wgpu::Buffer {
+    fn alloc_coord(device: &wgpu::Device, elems: usize) -> Result<wgpu::Buffer, GpuError> {
+        create_buffer_checked(
+            device,
+            &wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-coord"),
+                size: (elems.max(1) * std::mem::size_of::<f32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        )
+    }
+
+    fn alloc_out_raw(device: &wgpu::Device, words: usize) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cogzilla-coal-out"),
             size: (words.max(1) * std::mem::size_of::<u32>()) as u64,
@@ -873,79 +890,133 @@ impl JobSlot {
         })
     }
 
-    fn ensure_caps(&mut self, device: &wgpu::Device, u_len: usize, v_len: usize, out_words: usize) {
+    fn alloc_out(device: &wgpu::Device, words: usize) -> Result<wgpu::Buffer, GpuError> {
+        create_buffer_checked(
+            device,
+            &wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-out"),
+                size: (words.max(1) * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            },
+        )
+    }
+
+    fn ensure_caps(
+        &mut self,
+        device: &wgpu::Device,
+        u_len: usize,
+        v_len: usize,
+        out_words: usize,
+    ) -> Result<(), GpuError> {
         let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
         if u_len > self.u_cap {
-            self.u_cap = u_len.next_power_of_two().min(max_words.max(u_len));
-            self.u_buf = Self::alloc_coord(device, self.u_cap);
+            let next_cap = u_len.next_power_of_two().min(max_words.max(u_len));
+            self.u_buf = Self::alloc_coord(device, next_cap)?;
+            self.u_cap = next_cap;
         }
         if v_len > self.v_cap {
-            self.v_cap = v_len.next_power_of_two().min(max_words.max(v_len));
-            self.v_buf = Self::alloc_coord(device, self.v_cap);
+            let next_cap = v_len.next_power_of_two().min(max_words.max(v_len));
+            self.v_buf = Self::alloc_coord(device, next_cap)?;
+            self.v_cap = next_cap;
         }
         if out_words > self.out_words_cap {
-            self.out_words_cap = out_words.next_power_of_two().min(max_words.max(out_words));
-            self.out_buf = Self::alloc_out(device, self.out_words_cap);
+            let next_cap = out_words.next_power_of_two().min(max_words.max(out_words));
+            self.out_buf = Self::alloc_out(device, next_cap)?;
+            self.out_words_cap = next_cap;
         }
+        Ok(())
     }
 
-    fn ensure_pan_caps(&mut self, device: &wgpu::Device, pan_u_len: usize, pan_v_len: usize) {
+    fn ensure_pan_caps(
+        &mut self,
+        device: &wgpu::Device,
+        pan_u_len: usize,
+        pan_v_len: usize,
+    ) -> Result<(), GpuError> {
         let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
         if pan_u_len > self.pan_u_cap {
-            self.pan_u_cap = pan_u_len
-                .next_power_of_two()
-                .min(max_words.max(pan_u_len));
-            self.pan_u_buf = Self::alloc_coord(device, self.pan_u_cap);
+            let next_cap = pan_u_len.next_power_of_two().min(max_words.max(pan_u_len));
+            self.pan_u_buf = Self::alloc_coord(device, next_cap)?;
+            self.pan_u_cap = next_cap;
         }
         if pan_v_len > self.pan_v_cap {
-            self.pan_v_cap = pan_v_len
-                .next_power_of_two()
-                .min(max_words.max(pan_v_len));
-            self.pan_v_buf = Self::alloc_coord(device, self.pan_v_cap);
+            let next_cap = pan_v_len.next_power_of_two().min(max_words.max(pan_v_len));
+            self.pan_v_buf = Self::alloc_coord(device, next_cap)?;
+            self.pan_v_cap = next_cap;
         }
+        Ok(())
     }
 
-    fn ensure_jpeg_caps(&mut self, device: &wgpu::Device, jpeg_words: usize) {
+    fn ensure_jpeg_caps(
+        &mut self,
+        device: &wgpu::Device,
+        jpeg_words: usize,
+    ) -> Result<(), GpuError> {
         let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
         if jpeg_words > self.jpeg_out_cap_words || self.jpeg_out_buf.is_none() {
-            self.jpeg_out_cap_words = jpeg_words
+            let next_cap = jpeg_words
                 .next_power_of_two()
                 .min(max_words.max(jpeg_words));
-            self.jpeg_out_buf = Some(Self::alloc_out(device, self.jpeg_out_cap_words));
+            self.jpeg_out_buf = Some(Self::alloc_out(device, next_cap)?);
+            self.jpeg_out_cap_words = next_cap;
         }
+        Ok(())
     }
 
-    fn ensure_stats_slot(&mut self, device: &wgpu::Device) -> &StatsSlotBuffers {
+    fn ensure_stats_slot(
+        &mut self,
+        device: &wgpu::Device,
+    ) -> Result<&StatsSlotBuffers, GpuError> {
+        if self.stats_slot.is_none() {
+            self.stats_slot = Some(StatsSlotBuffers::new(device)?);
+        }
         self.stats_slot
-            .get_or_insert_with(|| StatsSlotBuffers::new(device))
+            .as_ref()
+            .ok_or_else(|| GpuError::DeviceError("stats slot missing".into()))
     }
 
-    fn ensure_scratch_slab(&mut self, device: &wgpu::Device, words: usize) {
+    fn ensure_scratch_slab(
+        &mut self,
+        device: &wgpu::Device,
+        words: usize,
+    ) -> Result<(), GpuError> {
         let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
         if words > self.scratch_slab_words_cap || self.scratch_slab_buf.is_none() {
-            self.scratch_slab_words_cap = words.next_power_of_two().min(max_words.max(words));
-            self.scratch_slab_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-scratch-slab"),
-                size: (self.scratch_slab_words_cap.max(1) * std::mem::size_of::<u32>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+            let next_cap = words.next_power_of_two().min(max_words.max(words));
+            let buf = create_buffer_checked(
+                device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-coal-scratch-slab"),
+                    size: (next_cap.max(1) * std::mem::size_of::<u32>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_SRC
+                        | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )?;
+            self.scratch_slab_buf = Some(buf);
+            self.scratch_slab_words_cap = next_cap;
         }
+        Ok(())
     }
 
-    fn ensure_aux_caps(&mut self, device: &wgpu::Device, words: usize) {
+    fn ensure_aux_caps(&mut self, device: &wgpu::Device, words: usize) -> Result<(), GpuError> {
         let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
         if words > self.aux_words_cap {
-            self.aux_words_cap = words.next_power_of_two().min(max_words.max(words));
-            self.aux_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-aux"),
-                size: (self.aux_words_cap.max(1) * std::mem::size_of::<u32>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
+            let next_cap = words.next_power_of_two().min(max_words.max(words));
+            self.aux_buf = create_buffer_checked(
+                device,
+                &wgpu::BufferDescriptor {
+                    label: Some("cogzilla-coal-aux"),
+                    size: (next_cap.max(1) * std::mem::size_of::<u32>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                },
+            )?;
+            self.aux_words_cap = next_cap;
         }
+        Ok(())
     }
 }
 
@@ -1059,20 +1130,27 @@ struct InFlightBatch {
 
 struct RingFrame {
     slots: Vec<JobSlot>,
-    staging_buf: wgpu::Buffer,
+    staging_buf: Option<wgpu::Buffer>,
     staging_words_cap: usize,
     in_flight: Option<InFlightBatch>,
 }
 
 impl RingFrame {
     fn new(device: &wgpu::Device) -> Self {
-        let staging_words_cap = 512 * 512 * 4;
-        let staging_buf = WorkerState::alloc_staging(device, staging_words_cap);
-        Self {
-            slots: Vec::new(),
-            staging_buf,
-            staging_words_cap,
-            in_flight: None,
+        let init_cap = 512 * 512 * 4;
+        match WorkerState::alloc_staging(device, init_cap) {
+            Ok(buf) => Self {
+                slots: Vec::new(),
+                staging_buf: Some(buf),
+                staging_words_cap: init_cap,
+                in_flight: None,
+            },
+            Err(_) => Self {
+                slots: Vec::new(),
+                staging_buf: None,
+                staging_words_cap: 0,
+                in_flight: None,
+            },
         }
     }
 }
@@ -1081,6 +1159,7 @@ impl RingFrame {
 struct WorkerGpu {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
+    health: Arc<GpuHealth>,
     bgl: wgpu::BindGroupLayout,
     tr_bgl: wgpu::BindGroupLayout,
     expr_bgl: wgpu::BindGroupLayout,
@@ -1391,6 +1470,7 @@ impl WorkerGpu {
     fn new(ctx: &GpuContext) -> Self {
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
+        let health = ctx.health_handle();
 
         let cm_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-coal-cm-wgsl"),
@@ -1585,6 +1665,7 @@ impl WorkerGpu {
         Self {
             device,
             queue,
+            health,
             bgl,
             tr_bgl,
             expr_bgl,
@@ -2067,7 +2148,7 @@ impl WorkerGpu {
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
         let words_per_row = Self::words_per_row(dst_w, output);
         let out_words = words_per_row * dst_h;
-        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words);
+        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
 
         let (inv_range_255, inv_range_254) =
             crate::wgpu_util::safe_inv_ranges(rescale_min, rescale_max);
@@ -2192,10 +2273,10 @@ impl WorkerGpu {
             _ => None,
         };
         let out_words = words_per_row * dst_h * out_channels;
-        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words);
+        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
         if let Some(r) = tpi_window_r {
             let aux_words = dst_w * (dst_h + 2 * r) * 2;
-            slot.ensure_aux_caps(&self.device, aux_words);
+            slot.ensure_aux_caps(&self.device, aux_words)?;
         }
 
         let mut pre_passes = Vec::new();
@@ -2203,7 +2284,7 @@ impl WorkerGpu {
             TerrainSource::Direct(s) => &s.buffer,
             TerrainSource::FromExpr { slab, instrs } => {
                 let scratch_words = (slab.width as usize) * (slab.height as usize);
-                slot.ensure_scratch_slab(&self.device, scratch_words);
+                slot.ensure_scratch_slab(&self.device, scratch_words)?;
                 let ep = ExprParams {
                     src_w: slab.width,
                     src_h: slab.height,
@@ -2418,7 +2499,7 @@ impl WorkerGpu {
         }
         let words_per_row = Self::words_per_row(dst_w, output);
         let out_words = words_per_row * dst_h;
-        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words);
+        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
 
         let (inv_range_255, inv_range_254) =
             crate::wgpu_util::safe_inv_ranges(rescale_min, rescale_max);
@@ -2515,7 +2596,7 @@ impl WorkerGpu {
         } else {
             dst_w * dst_h
         };
-        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words);
+        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
 
         let (mut flags, saturation) = self.upload_color_formula(&slot.lut_buf, 0, &formula);
         let rgb_inv_255 = if let Some([q, stretch]) = lupton {
@@ -2605,7 +2686,7 @@ impl WorkerGpu {
             ));
         }
         let out_words = dst_w * dst_h;
-        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words);
+        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
 
         let (flags, saturation) = self.upload_color_formula(&slot.lut_buf, 0, &formula);
         let packed_lens = (lens[0] as u32) | ((lens[1] as u32) << 8) | ((lens[2] as u32) << 16);
@@ -2672,7 +2753,7 @@ impl WorkerGpu {
             ));
         }
         let out_words = dst_w * dst_h * (slab.num_bands as usize);
-        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words);
+        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
 
         let params = ExprParams {
             src_w: slab.width,
@@ -2741,7 +2822,7 @@ impl WorkerGpu {
             ));
         }
         let out_words = dst_w * dst_h * 3;
-        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words);
+        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
 
         let packed_lens = (lens[0] as u32) | ((lens[1] as u32) << 8) | ((lens[2] as u32) << 16);
         let params = ExprParams {
@@ -2839,7 +2920,7 @@ impl WorkerGpu {
         };
         let words_per_row = Self::words_per_row(dst_w, output);
         let out_words = words_per_row * dst_h * out_channels;
-        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words);
+        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words)?;
 
         let (inv_range_255, inv_range_254) =
             crate::wgpu_util::safe_inv_ranges(rescale_min[0], rescale_max[0]);
@@ -2906,7 +2987,7 @@ impl WorkerGpu {
         }
 
         let scratch_words = dst_w * dst_h * nb;
-        slot.ensure_scratch_slab(&self.device, scratch_words);
+        slot.ensure_scratch_slab(&self.device, scratch_words)?;
         let scratch_buf = slot
             .scratch_slab_buf
             .as_ref()
@@ -3051,8 +3132,8 @@ impl WorkerGpu {
             ms_u_slice.len() / 4,
             ms_v_slice.len() / 4,
             out_words,
-        );
-        slot.ensure_pan_caps(&self.device, pan_u_slice.len() / 4, pan_v_slice.len() / 4);
+        )?;
+        slot.ensure_pan_caps(&self.device, pan_u_slice.len() / 4, pan_v_slice.len() / 4)?;
 
         let (flags, saturation) = if output == CoalescedOutput::Rgba8 {
             self.upload_color_formula(&slot.lut_buf, 0, &formula)
@@ -3154,7 +3235,7 @@ impl WorkerGpu {
         let mcu_w = (dispatch.dst_w as u32).div_ceil(16);
         let mcu_h = (dispatch.dst_h as u32).div_ceil(16);
         let jpeg_words = (mcu_w as usize) * (mcu_h as usize) * 192;
-        slot.ensure_jpeg_caps(&self.device, jpeg_words);
+        slot.ensure_jpeg_caps(&self.device, jpeg_words)?;
         let jpeg_out_buf = slot
             .jpeg_out_buf
             .as_ref()
@@ -3218,7 +3299,7 @@ impl WorkerGpu {
             h_min: hr_min as f32,
             h_max: hr_max as f32,
         };
-        slot.ensure_stats_slot(&self.device);
+        slot.ensure_stats_slot(&self.device)?;
         let sb = slot
             .stats_slot
             .as_ref()
@@ -3246,7 +3327,12 @@ impl WorkerGpu {
         Ok(())
     }
 
-    fn encode_batch(&self, frame: &RingFrame, prepared: &[PreparedJob]) -> wgpu::CommandBuffer {
+    fn encode_batch(
+        &self,
+        slots: &[JobSlot],
+        staging_buf: &wgpu::Buffer,
+        prepared: &[PreparedJob],
+    ) -> wgpu::CommandBuffer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -3299,7 +3385,7 @@ impl WorkerGpu {
         if prepared.iter().any(|j| j.stats_pass.is_some()) {
             for job in prepared {
                 if job.stats_pass.is_some()
-                    && let Some(sb) = frame.slots[job.slot_idx].stats_slot.as_ref()
+                    && let Some(sb) = slots[job.slot_idx].stats_slot.as_ref()
                 {
                     encoder.clear_buffer(&sb.hist_buf, 0, None);
                 }
@@ -3346,28 +3432,28 @@ impl WorkerGpu {
         }
         for job in prepared {
             if let Some((num_wg, _)) = job.stats_pass {
-                if let Some(sb) = frame.slots[job.slot_idx].stats_slot.as_ref() {
+                if let Some(sb) = slots[job.slot_idx].stats_slot.as_ref() {
                     let rb = std::mem::size_of::<crate::stats::ResolvedStats>() as u64;
                     let hb = (2 * crate::stats::CDF_BINS * std::mem::size_of::<u32>()) as u64;
                     let vb = (num_wg as usize * std::mem::size_of::<f32>()) as u64;
                     encoder.copy_buffer_to_buffer(
                         &sb.resolved_buf,
                         0,
-                        &frame.staging_buf,
+                        staging_buf,
                         job.staging_byte_off,
                         rb,
                     );
                     encoder.copy_buffer_to_buffer(
                         &sb.hist_buf,
                         0,
-                        &frame.staging_buf,
+                        staging_buf,
                         job.staging_byte_off + rb,
                         hb,
                     );
                     encoder.copy_buffer_to_buffer(
                         &sb.var_buf,
                         0,
-                        &frame.staging_buf,
+                        staging_buf,
                         job.staging_byte_off + rb + hb,
                         vb,
                     );
@@ -3376,16 +3462,16 @@ impl WorkerGpu {
             }
             let bytes = (job.out_words * 4) as u64;
             let src_buf = if job.jpeg_pass.is_some()
-                && let Some(jpeg_buf) = frame.slots[job.slot_idx].jpeg_out_buf.as_ref()
+                && let Some(jpeg_buf) = slots[job.slot_idx].jpeg_out_buf.as_ref()
             {
                 jpeg_buf
             } else {
-                &frame.slots[job.slot_idx].out_buf
+                &slots[job.slot_idx].out_buf
             };
             encoder.copy_buffer_to_buffer(
                 src_buf,
                 0,
-                &frame.staging_buf,
+                staging_buf,
                 job.staging_byte_off,
                 bytes,
             );
@@ -3408,13 +3494,16 @@ impl WorkerState {
         }
     }
 
-    fn alloc_staging(device: &wgpu::Device, words: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-staging"),
-            size: (words.max(1) * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
+    fn alloc_staging(device: &wgpu::Device, words: usize) -> Result<wgpu::Buffer, GpuError> {
+        create_buffer_checked(
+            device,
+            &wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-staging"),
+                size: (words.max(1) * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        )
     }
 
     /// Non-blocking submission of a batch into `frame_idx`. Returns `true` if work was submitted
@@ -3424,9 +3513,25 @@ impl WorkerState {
             return false;
         }
         let gpu = &self.gpu;
+        if let Err(e) = gpu.health.check() {
+            let msg = e.to_string();
+            for req in batch {
+                (req.reply)(Err(GpuError::DeviceLost(msg.clone())));
+            }
+            return false;
+        }
         let frame = &mut self.frames[frame_idx];
         while frame.slots.len() < batch.len() {
-            frame.slots.push(JobSlot::new(&gpu.device));
+            match JobSlot::new(&gpu.device) {
+                Ok(slot) => frame.slots.push(slot),
+                Err(e) => {
+                    let msg = e.to_string();
+                    for req in batch {
+                        (req.reply)(Err(GpuError::DeviceError(msg.clone())));
+                    }
+                    return false;
+                }
+            }
         }
 
         let mut prepared = Vec::with_capacity(batch.len());
@@ -3470,21 +3575,50 @@ impl WorkerState {
             return false;
         }
 
-        if total_staging_words > frame.staging_words_cap {
+        if frame.staging_buf.is_none() || total_staging_words > frame.staging_words_cap {
             let max_words = (gpu.device.limits().max_buffer_size / 4) as usize;
-            frame.staging_words_cap = total_staging_words
+            let next_cap = total_staging_words
                 .next_power_of_two()
                 .min(max_words)
                 .max(total_staging_words);
-            frame.staging_buf = Self::alloc_staging(&gpu.device, frame.staging_words_cap);
+            match Self::alloc_staging(&gpu.device, next_cap) {
+                Ok(buf) => {
+                    frame.staging_buf = Some(buf);
+                    frame.staging_words_cap = next_cap;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    for job in prepared {
+                        (job.reply)(Err(GpuError::DeviceError(msg.clone())));
+                    }
+                    return false;
+                }
+            }
         }
 
+        if let Err(e) = gpu.health.check() {
+            let msg = e.to_string();
+            for job in prepared {
+                (job.reply)(Err(GpuError::DeviceLost(msg.clone())));
+            }
+            return false;
+        }
+
+        let Some(ref staging_buf) = frame.staging_buf else {
+            for job in prepared {
+                (job.reply)(Err(GpuError::DeviceError(
+                    "staging buffer unavailable".into(),
+                )));
+            }
+            return false;
+        };
+
         // Encode ALL heterogeneous jobs into ONE CommandEncoder -> ONE non-blocking submit!
-        let cmd = gpu.encode_batch(frame, &prepared);
+        let cmd = gpu.encode_batch(&frame.slots, staging_buf, &prepared);
         let sub_idx = gpu.queue.submit(Some(cmd));
 
         let total_bytes = (total_staging_words * 4) as u64;
-        let slice = frame.staging_buf.slice(..total_bytes);
+        let slice = staging_buf.slice(..total_bytes);
         let (tx, map_rx) = mpsc::channel();
         let ready = Arc::new(AtomicBool::new(false));
         let ready_cb = Arc::clone(&ready);
@@ -3500,6 +3634,66 @@ impl WorkerState {
             ready,
         });
         true
+    }
+
+    /// Complete a single in-flight ring frame by waiting up to `timeout` for its `map_async`
+    /// callback. On timeout or map error, the staging buffer is best-effort unmapped and dropped
+    /// so the frame can never be reused while still mapped or pending-map.
+    fn finish_in_flight_frame(
+        device: &wgpu::Device,
+        frame: &mut RingFrame,
+        batch: InFlightBatch,
+        timeout: Duration,
+    ) {
+        let map_res = batch
+            .map_rx
+            .recv_timeout(timeout)
+            .map_err(|e| GpuError::BufferMap(format!("map callback failed: {e}")))
+            .and_then(|r| r.map_err(|e| GpuError::BufferMap(e.to_string())));
+        match map_res {
+            Err(e) => {
+                // Unmap (best-effort) and drop the staging buffer so the next batch submitted
+                // into this ring frame allocates a fresh buffer instead of colliding with a
+                // still-mapped or pending-map buffer.
+                if let Some(old_buf) = frame.staging_buf.take() {
+                    safe_unmap(device, &old_buf);
+                }
+                frame.staging_words_cap = 0;
+                let msg = e.to_string();
+                for job in batch.prepared {
+                    (job.reply)(Err(GpuError::BufferMap(msg.clone())));
+                }
+            }
+            Ok(()) => {
+                let Some(ref staging_buf) = frame.staging_buf else {
+                    for job in batch.prepared {
+                        (job.reply)(Err(GpuError::BufferMap(
+                            "staging buffer missing after map".into(),
+                        )));
+                    }
+                    return;
+                };
+                let slice = staging_buf.slice(..batch.total_bytes);
+                let mapped = slice.get_mapped_range();
+                for job in batch.prepared {
+                    let start = job.staging_byte_off as usize;
+                    let len = job.out_words * 4;
+                    let bytes = &mapped[start..start + len];
+                    let out = match job.output {
+                        CoalescedOutput::Rgba8 | CoalescedOutput::RawF32 => bytes.to_vec(),
+                        CoalescedOutput::IndexedU8 => crate::wgpu_util::unpack_indexed_u8(
+                            bytes,
+                            job.dst_w,
+                            job.dst_h,
+                            job.words_per_row,
+                        ),
+                    };
+                    (job.reply)(Ok(out));
+                }
+                drop(mapped);
+                staging_buf.unmap();
+            }
+        }
     }
 
     /// Drain completed in-flight ring frames. When `wait_oldest` is true and no frame is ready yet,
@@ -3544,40 +3738,12 @@ impl WorkerState {
             self.in_flight_order.pop_front();
             let frame = &mut self.frames[oldest_idx];
             if let Some(batch) = frame.in_flight.take() {
-                let map_res = batch
-                    .map_rx
-                    .recv_timeout(Duration::from_secs(30))
-                    .map_err(|e| GpuError::BufferMap(format!("map callback failed: {e}")))
-                    .and_then(|r| r.map_err(|e| GpuError::BufferMap(e.to_string())));
-                match map_res {
-                    Err(e) => {
-                        let msg = e.to_string();
-                        for job in batch.prepared {
-                            (job.reply)(Err(GpuError::BufferMap(msg.clone())));
-                        }
-                    }
-                    Ok(()) => {
-                        let slice = frame.staging_buf.slice(..batch.total_bytes);
-                        let mapped = slice.get_mapped_range();
-                        for job in batch.prepared {
-                            let start = job.staging_byte_off as usize;
-                            let len = job.out_words * 4;
-                            let bytes = &mapped[start..start + len];
-                            let out = match job.output {
-                                CoalescedOutput::Rgba8 | CoalescedOutput::RawF32 => bytes.to_vec(),
-                                CoalescedOutput::IndexedU8 => crate::wgpu_util::unpack_indexed_u8(
-                                    bytes,
-                                    job.dst_w,
-                                    job.dst_h,
-                                    job.words_per_row,
-                                ),
-                            };
-                            (job.reply)(Ok(out));
-                        }
-                        drop(mapped);
-                        frame.staging_buf.unmap();
-                    }
-                }
+                Self::finish_in_flight_frame(
+                    &self.gpu.device,
+                    frame,
+                    batch,
+                    Duration::from_secs(30),
+                );
             }
             self.free_frames.push_back(oldest_idx);
             drained += 1;
@@ -3594,6 +3760,7 @@ impl WorkerState {
 pub struct GpuCoalescer {
     tx: Option<mpsc::Sender<PendingRequest>>,
     worker: Option<JoinHandle<()>>,
+    health: Arc<GpuHealth>,
     batches_submitted: Arc<AtomicU64>,
     jobs_executed: Arc<AtomicU64>,
     max_batch_seen: Arc<AtomicUsize>,
@@ -3850,9 +4017,11 @@ impl GpuCoalescer {
             })
             .expect("invariant: OS can spawn cogzilla-gpu-coalescer worker thread");
 
+        let health = ctx.health_handle();
         Self {
             tx: Some(tx),
             worker: Some(worker),
+            health,
             batches_submitted,
             jobs_executed,
             max_batch_seen,
@@ -3892,6 +4061,7 @@ impl GpuCoalescer {
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
         on_done: impl FnOnce(Result<Vec<u8>, GpuError>) + Send + 'static,
     ) -> Result<(), GpuError> {
+        self.health.check()?;
         let Some(ref tx) = self.tx else {
             return Err(GpuError::BufferMap("coalescer shut down".into()));
         };
@@ -4502,5 +4672,104 @@ mod tests {
             matches!(dim_err, GpuError::InvalidDimensions(_)),
             "expected GpuError::InvalidDimensions, got {dim_err:?}"
         );
+    }
+
+    #[test]
+    fn failed_or_timed_out_map_drops_staging_buffer_so_frame_reuses_cleanly() {
+        let Ok(ctx) = GpuContext::new_default() else {
+            eprintln!("skipping staging timeout reuse test (no hardware GPU adapter)");
+            return;
+        };
+        let mut state = WorkerState::new(&ctx, 1);
+        let data = vec![0.5f32; 16];
+        let slab = Arc::new(GpuSlab::upload(&ctx.device, &data, 4, 4, 4).unwrap());
+        let mk_req = |slab: Arc<GpuSlab>| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let req = PendingRequest {
+                job: CoalescedJob::Colormap {
+                    slab,
+                    plan: OwnedCoordPlan::Separable1D {
+                        u: vec![0.0, 1.0, 2.0, 3.0],
+                        v: vec![0.0, 1.0, 2.0, 3.0],
+                    },
+                    mode: GpuColormapMode::Nearest,
+                    rescale_min: 0.0,
+                    rescale_max: 1.0,
+                    lut_u32: [0xFF00_00FF; 256],
+                    output: CoalescedOutput::Rgba8,
+                },
+                reply: Box::new(move |res| {
+                    let _ = tx.send(res);
+                }),
+                cancelled: None,
+            };
+            (req, rx)
+        };
+
+        // Case 1: Simulate map timeout while the real map_async is pending/completed on frame 0.
+        let (req1, rx1) = mk_req(Arc::clone(&slab));
+        assert!(state.submit_batch(0, vec![req1]));
+        // Poll so the real staging buffer actually becomes mapped (worst-case for reuse bug!).
+        state.gpu.device.poll(wgpu::Maintain::Wait);
+        let mut in_flight = state.frames[0].in_flight.take().unwrap();
+        // Replace map_rx with a channel whose sender stays alive so recv_timeout genuinely times out.
+        let (_hold_tx, timeout_rx) = mpsc::channel();
+        in_flight.map_rx = timeout_rx;
+        WorkerState::finish_in_flight_frame(
+            &state.gpu.device,
+            &mut state.frames[0],
+            in_flight,
+            Duration::from_millis(5),
+        );
+        let err1 = rx1.recv().unwrap().unwrap_err();
+        assert!(
+            matches!(err1, GpuError::BufferMap(_)),
+            "expected BufferMap timeout error, got {err1:?}"
+        );
+        assert!(
+            state.frames[0].staging_buf.is_none(),
+            "timed-out staging buffer must be dropped so frame cannot be reused while mapped"
+        );
+        assert_eq!(state.frames[0].staging_words_cap, 0);
+
+        // Reuse the exact same ring frame 0 for a new batch — must allocate a fresh staging
+        // buffer and succeed without "Buffer is still mapped" / "Buffer is already mapped".
+        let (req2, rx2) = mk_req(Arc::clone(&slab));
+        assert!(state.submit_batch(0, vec![req2]));
+        state.in_flight_order.push_back(0);
+        assert_eq!(state.drain_completed(true), 1);
+        let bytes2 = rx2.recv().unwrap().unwrap();
+        assert_eq!(bytes2.len(), 4 * 4 * 4);
+        assert!(ctx.is_healthy(), "reusing frame after timeout must stay healthy");
+
+        // Case 2: Simulate map_async callback returning Err(BufferAsyncError).
+        let (req3, rx3) = mk_req(Arc::clone(&slab));
+        assert!(state.submit_batch(0, vec![req3]));
+        state.gpu.device.poll(wgpu::Maintain::Wait);
+        let mut in_flight3 = state.frames[0].in_flight.take().unwrap();
+        let (err_tx, err_rx) = mpsc::channel();
+        err_tx.send(Err(wgpu::BufferAsyncError)).unwrap();
+        in_flight3.map_rx = err_rx;
+        WorkerState::finish_in_flight_frame(
+            &state.gpu.device,
+            &mut state.frames[0],
+            in_flight3,
+            Duration::from_secs(1),
+        );
+        let err3 = rx3.recv().unwrap().unwrap_err();
+        assert!(
+            matches!(err3, GpuError::BufferMap(_)),
+            "expected BufferMap error on BufferAsyncError, got {err3:?}"
+        );
+        assert!(state.frames[0].staging_buf.is_none());
+
+        // Reuse frame 0 once more and verify clean output.
+        let (req4, rx4) = mk_req(slab);
+        assert!(state.submit_batch(0, vec![req4]));
+        state.in_flight_order.push_back(0);
+        assert_eq!(state.drain_completed(true), 1);
+        let bytes4 = rx4.recv().unwrap().unwrap();
+        assert_eq!(bytes4, bytes2);
+        assert!(ctx.is_healthy());
     }
 }
