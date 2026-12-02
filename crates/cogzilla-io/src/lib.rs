@@ -120,6 +120,9 @@ pub mod store;
 pub mod sync_map;
 #[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub mod upstream_wait;
+#[forbid(unsafe_code)]
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 mod xml;
 
 pub use bytes::Bytes;
@@ -164,3 +167,8 @@ pub use store::{
     open_cog_with_store, pick_strided_coords,
 };
 pub use sync_map::SyncMap;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use upstream_wait::{
+    UpstreamWaitGuard, UpstreamWaitTracker, current_upstream_wait_tracker,
+    maybe_scope_upstream_wait, scope_upstream_wait, track_upstream_wait,
+};

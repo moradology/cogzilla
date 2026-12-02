@@ -17,7 +17,10 @@ pub async fn handle_bytes_request(
     req: Request<Bytes>,
 ) -> Response<Bytes> {
     let (parts, body) = req.into_parts();
-    let Ok(resp) = handle_request(engine, Request::from_parts(parts, Full::new(body))).await;
+    let fut: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Resp, Infallible>> + Send>,
+    > = Box::pin(handle_request(engine, Request::from_parts(parts, Full::new(body))));
+    let Ok(resp) = fut.await;
     let (rparts, rbody) = resp.into_parts();
     let bytes = rbody.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
     Response::from_parts(rparts, bytes)
@@ -213,6 +216,11 @@ where
             }
         }
     };
+    let upstream_wait = aimd_permit.as_mut().map(|permit| {
+        let tracker = Arc::new(cogzilla_tiler::deps::io::UpstreamWaitTracker::new());
+        permit.set_upstream_wait_tracker(Arc::clone(&tracker));
+        tracker
+    });
     let preferred_enc = negotiate_encoding(
         req.headers().get_all(hyper::header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()),
     );
@@ -239,7 +247,14 @@ where
         let hdrs = req.headers();
         std::array::from_fn::<Option<HeaderValue>, 6, _>(|i| hdrs.get(&RETRY_HEADER_NAMES[i]).cloned())
     });
-    let mut resp = Box::pin(handle_request_inner(engine.clone(), req, is_head)).await?;
+    let mut resp = match upstream_wait.clone() {
+        Some(t) => Box::pin(cogzilla_tiler::deps::io::scope_upstream_wait(
+            t,
+            handle_request_inner(engine.clone(), req, is_head),
+        ))
+        .await?,
+        None => Box::pin(handle_request_inner(engine.clone(), req, is_head)).await?,
+    };
     if resp.headers_mut().remove("x-cogzilla-retry").is_some()
         && let Some(saved_headers) = retry_headers
     {
@@ -252,7 +267,14 @@ where
                 retry_req.headers_mut().insert(name, v);
             }
         }
-        resp = Box::pin(handle_request_inner(engine.clone(), retry_req, is_head)).await?;
+        resp = match upstream_wait {
+            Some(t) => Box::pin(cogzilla_tiler::deps::io::scope_upstream_wait(
+                t,
+                handle_request_inner(engine.clone(), retry_req, is_head),
+            ))
+            .await?,
+            None => Box::pin(handle_request_inner(engine.clone(), retry_req, is_head)).await?,
+        };
         resp.headers_mut().remove("x-cogzilla-retry");
     }
     if let Some(permit) = aimd_permit.as_mut()

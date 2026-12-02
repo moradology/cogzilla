@@ -379,9 +379,15 @@ pub(super) async fn open_query_urls(
         return Ok(vec![engine.store.with_nodata(&cog, nodata)]);
     }
     let mut js = tokio::task::JoinSet::new();
+    let tracker = cogzilla_tiler::deps::io::current_upstream_wait_tracker();
     for (idx, u) in urls.iter().enumerate() {
-        let (store, url) = (engine.store.clone(), u.clone());
-        js.spawn(async move { Ok::<_, cogzilla_tiler::deps::io::IoError>((idx, store.open_uri(&url).await?)) });
+        let (store, url, tracker) = (engine.store.clone(), u.clone(), tracker.clone());
+        js.spawn(async move {
+            cogzilla_tiler::deps::io::maybe_scope_upstream_wait(tracker, async move {
+                Ok::<_, cogzilla_tiler::deps::io::IoError>((idx, store.open_uri(&url).await?))
+            })
+            .await
+        });
     }
     let mut slots: Vec<Option<Arc<cogzilla_tiler::deps::io::OpenedCog>>> = vec![None; urls.len()];
     while let Some(res) = js.join_next().await {
