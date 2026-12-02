@@ -383,6 +383,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
         (cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")), StatusCode::NOT_FOUND),
         (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::Corrupt("not a tiff")), StatusCode::BAD_REQUEST),
         (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedPhotometric { code: 8, name: "CIELab" }), StatusCode::BAD_REQUEST),
+        (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedPredictorForSampleType { predictor: 3, predictor_name: "floating-point", sample_type: "uint16 (16-bit unsigned integer)" }), StatusCode::BAD_REQUEST),
         (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedCompression(34712)), StatusCode::NOT_IMPLEMENTED),
         (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedPredictor(99)), StatusCode::NOT_IMPLEMENTED),
         (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedSampleFormat { format: 4, bits: 32 }), StatusCode::NOT_IMPLEMENTED),

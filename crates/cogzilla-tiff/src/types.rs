@@ -15,6 +15,12 @@ pub enum TiffError {
     UnsupportedCompression(u16),
     #[error("unsupported predictor code: {0}")]
     UnsupportedPredictor(u16),
+    #[error("unsupported TIFF predictor {predictor} ({predictor_name}) for sample type {sample_type}")]
+    UnsupportedPredictorForSampleType {
+        predictor: u16,
+        predictor_name: &'static str,
+        sample_type: &'static str,
+    },
     #[error("unsupported photometric interpretation: {name} (code {code})")]
     UnsupportedPhotometric { code: u16, name: &'static str },
     #[error("TIFF is not tiled (missing TileWidth/TileLength/TileOffsets)")]
