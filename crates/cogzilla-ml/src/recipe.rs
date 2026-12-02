@@ -510,4 +510,133 @@ mod tests {
         let err = serde_json::from_str::<DatasetRecipe>(json).unwrap_err().to_string();
         assert!(err.contains("band"), "JSON error should mention unknown key: {err}");
     }
+
+    #[test]
+    fn parse_resample_mode_covers_all_aliases_and_rejects_unknown() {
+        let cases = [
+            ("nearest", ResampleMode::Nearest),
+            ("NEAR", ResampleMode::Nearest),
+            ("bilinear", ResampleMode::Bilinear),
+            (" linear ", ResampleMode::Bilinear),
+            ("cubic", ResampleMode::Cubic),
+            ("cubicspline", ResampleMode::CubicSpline),
+            ("cubic_spline", ResampleMode::CubicSpline),
+            ("lanczos", ResampleMode::Lanczos),
+            ("average", ResampleMode::Average),
+            ("avg", ResampleMode::Average),
+            ("mode", ResampleMode::Mode),
+            ("gauss", ResampleMode::Gauss),
+            ("min", ResampleMode::Min),
+            ("max", ResampleMode::Max),
+            ("med", ResampleMode::Med),
+            ("median", ResampleMode::Med),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(parse_resample_mode(input).unwrap(), expected, "input={input}");
+        }
+        assert!(parse_resample_mode("bicubic_typo").is_err());
+    }
+
+    #[test]
+    fn modality_kind_display_and_from_str_roundtrip() {
+        for kind in [
+            ModalityKind::Cog,
+            ModalityKind::Zarr,
+            ModalityKind::Stac,
+            ModalityKind::Mosaic,
+        ] {
+            let s = kind.to_string();
+            assert_eq!(s, kind.as_str());
+            assert_eq!(ModalityKind::from_str(&s.to_ascii_uppercase()).unwrap(), kind);
+            assert_eq!(ModalityKind::from_str(&format!("  {s}  ")).unwrap(), kind);
+        }
+        assert!(ModalityKind::from_str("netcdf").is_err());
+    }
+
+    #[test]
+    fn parse_simple_toml_recipe_handles_comments_quotes_and_labels_and_file_load() {
+        let toml = r#"
+            # Leading comment
+            version = 1 # inline comment
+
+            [[modalities]]
+            name = "rgb"
+            uri = "s3://bucket/path#not_a_comment.tif" # trailing comment
+            bands = [1, 2, 3]
+            resample = "cubic"
+            nodata = -9999.5
+            unscale = true
+
+            [labels]
+            uri = "mem://labels.geojson"
+            mode = "class_id"
+            attribute = "landcover"
+            class_map = {"forest": 1, "water": 2}
+            num_classes = 3
+            background = -1
+            fill_value = 7
+            all_touched = true
+        "#;
+        let rec = parse_simple_toml_recipe(toml).unwrap();
+        assert_eq!(rec.version, Some(1));
+        assert_eq!(rec.modalities.len(), 1);
+        let m = &rec.modalities[0];
+        assert_eq!(m.uri, "s3://bucket/path#not_a_comment.tif");
+        assert_eq!(m.bands, vec![1, 2, 3]);
+        assert_eq!(m.resample, "cubic");
+        assert_eq!(m.nodata, Some(-9999.5));
+        assert!(m.unscale);
+
+        let lbl = rec.labels.as_ref().expect("labels parsed");
+        assert_eq!(lbl.mode, "class_id");
+        assert_eq!(lbl.attribute.as_deref(), Some("landcover"));
+        assert_eq!(lbl.class_map.as_ref().unwrap().get("water"), Some(&2));
+        assert_eq!(lbl.num_classes, 3);
+        assert_eq!(lbl.background, -1);
+        assert_eq!(lbl.fill_value, 7);
+        assert!(lbl.all_touched);
+
+        // Round-trip through load_recipe on both .toml and .json files.
+        let pid = std::process::id();
+        let toml_path = std::env::temp_dir().join(format!("cogzilla_ml_rec_test_{pid}.toml"));
+        let json_path = std::env::temp_dir().join(format!("cogzilla_ml_rec_test_{pid}.json"));
+        std::fs::write(&toml_path, toml).unwrap();
+        std::fs::write(&json_path, serde_json::to_string_pretty(&rec).unwrap()).unwrap();
+        let loaded_toml = load_recipe(&toml_path).unwrap();
+        let loaded_json = load_recipe(&json_path).unwrap();
+        let _ = std::fs::remove_file(&toml_path);
+        let _ = std::fs::remove_file(&json_path);
+        assert_eq!(loaded_toml.modalities[0].uri, loaded_json.modalities[0].uri);
+        assert_eq!(
+            loaded_toml.labels.as_ref().unwrap().background,
+            loaded_json.labels.as_ref().unwrap().background
+        );
+    }
+
+    #[test]
+    fn parse_simple_toml_recipe_rejects_malformed_syntax_and_values() {
+        // Missing '='
+        let err = parse_simple_toml_recipe("[[modalities]]\njust_a_token\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("line 2"), "got: {err}");
+
+        // Non-integer version
+        let err = parse_simple_toml_recipe("version = \"1\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("line 1"), "got: {err}");
+
+        // Non-string modality kind
+        let err = parse_simple_toml_recipe("[[modalities]]\nname = \"a\"\nkind = 123\nuri = \"x\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("line 3"), "got: {err}");
+
+        // Bare unquoted string value
+        let err = parse_simple_toml_recipe("[[modalities]]\nname = bare_word\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("line 2"), "got: {err}");
+    }
 }

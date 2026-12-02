@@ -799,4 +799,37 @@ mod tests {
         assert_eq!(entries[1].0, long_path);
         assert_eq!(entries[1].1, b"payload-bytes-12345");
     }
+
+    #[test]
+    fn decode_safetensors_and_parse_tar_reject_malformed_inputs() {
+        // Truncated SafeTensors (< 8 bytes)
+        assert!(decode_safetensors(&[0u8; 4]).is_err());
+
+        // SafeTensors header length exceeds buffer
+        let mut bad_len = vec![0u8; 16];
+        bad_len[0..8].copy_from_slice(&1024u64.to_le_bytes());
+        assert!(decode_safetensors(&bad_len).is_err());
+
+        // Shape/byte-length mismatch in encode_safetensors
+        let err = encode_safetensors(
+            &[TensorEntry {
+                name: "x",
+                dtype: SafeTensorDtype::F32,
+                shape: &[2, 2],
+                data: &[0u8; 4], // expects 16 bytes
+            }],
+            &BTreeMap::new(),
+        );
+        assert!(err.is_err());
+
+        // Corrupt tar header checksum
+        let mut buf = Vec::new();
+        {
+            let mut tw = TarWriter::new(&mut buf);
+            tw.write_entry("a.txt", b"hello").unwrap();
+            tw.finish().unwrap();
+        }
+        buf[0] ^= 0xFF; // corrupt name byte without updating checksum
+        assert!(parse_tar_entries(&buf).is_err());
+    }
 }
