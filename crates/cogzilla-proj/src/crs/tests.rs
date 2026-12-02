@@ -104,8 +104,8 @@ fn adaptive_low_zoom_matches_exact_projection_within_0_1_px() {
         }
         assert!(checked > 0, "no in-bounds pixels checked for EPSG:{epsg}");
         assert!(
-            max_err <= 0.1,
-            "EPSG:{epsg} z={} max projection error {max_err} px > 0.1 px",
+            max_err <= 0.055,
+            "EPSG:{epsg} z={} max projection error {max_err} px > 0.055 px",
             tile.z
         );
     }

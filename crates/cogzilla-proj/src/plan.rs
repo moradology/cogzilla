@@ -297,11 +297,12 @@ pub fn fill_cell<F, G>(
                             let row_in_interior = py >= interior_y0 && py < interior_y1;
                             let u_row = &mut u[row_off + x0..=row_off + x1];
                             let v_row = &mut v[row_off + x0..=row_off + x1];
-                            let mut uu = lu;
-                            let mut vv = lv;
                             for (dx, (u_slot, v_slot)) in
                                 u_row.iter_mut().zip(v_row.iter_mut()).enumerate()
                             {
+                                let dxf = dx as f32;
+                                let uu = lu + du * dxf;
+                                let vv = lv + dv * dxf;
                                 *u_slot = uu;
                                 *v_slot = vv;
                                 if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
@@ -314,8 +315,6 @@ pub fn fill_cell<F, G>(
                                     bounds.min_v = bounds.min_v.min(vv);
                                     bounds.max_v = bounds.max_v.max(vv);
                                 }
-                                uu += du;
-                                vv += dv;
                             }
                         }
                     }
@@ -1058,8 +1057,8 @@ impl<const N: usize> CoordPlan<N> {
                                 let ex_v = (row - 0.5) as f32;
                                 ex_u.is_finite()
                                     && ex_v.is_finite()
-                                    && (ex_u - bi_u).abs() <= 0.05
-                                    && (ex_v - bi_v).abs() <= 0.05
+                                    && (ex_u - bi_u).abs() <= 0.045
+                                    && (ex_v - bi_v).abs() <= 0.045
                             };
                             // Check center AND top/left edge midpoints (plus outer right/bottom
                             // borders) so saddle curvature (where d2u/dx2 and d2u/dy2 cancel at
