@@ -48,6 +48,7 @@
     "cogzilla-lambda": [
       "cogzilla-api"
     ],
+    "cogzilla-lz4": [],
     "cogzilla-ml": [
       "cogzilla-tiler"
     ],
@@ -100,6 +101,7 @@
     ],
     "cogzilla-zarr": [
       "cogzilla-codec",
+      "cogzilla-lz4",
       "cogzilla-proj",
       "cogzilla-raster"
     ],

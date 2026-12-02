@@ -4,10 +4,8 @@
 //! workspace's existing decoders (`cogzilla-codec` zstd/zlib, `lz4` decoded with `lz4_flex` in safe mode, and pure-Rust
 //! `blosclz`), and applies the header's `shuffle` or `bitshuffle` inverse filter.
 
-use crate::codec_primitives::{
-    MAX_DECODED_CHUNK_BYTES, decompress_lz4_block, unbitshuffle_bytes, unshuffle_bytes,
-};
 use crate::ZarrError;
+use crate::codec_primitives::{MAX_DECODED_CHUNK_BYTES, unbitshuffle_into, unshuffle_into};
 
 const BLOSC_MIN_HEADER_LEN: usize = 16;
 
@@ -155,8 +153,10 @@ pub fn decompress_blosc(
     let split = (hdr.flags & BLOSC_NON_SPLIT) == 0;
 
     let mut out = vec![0u8; hdr.nbytes];
-    let mut block_scratch = Vec::with_capacity(hdr.blocksize);
-    let mut stream_scratch = Vec::new();
+    // Allocated lazily on the first block that actually decompresses into a filtered layout.
+    let mut block_scratch: Vec<u8> = Vec::new();
+    // Second buffer for bitshuffle with typesize > 1, sized on first use and reused.
+    let mut bit_scratch = Vec::new();
 
     for j in 0..nblocks {
         let off_pos = BLOSC_MIN_HEADER_LEN + j * 4;
@@ -183,7 +183,6 @@ pub fn decompress_blosc(
         };
 
         let mut pos = bstart as usize;
-        block_scratch.clear();
 
         // Blosc 1.x splits a full block into `typesize` independent streams when the no-split
         // bit is clear; the trailing partial block (`bsize < hdr.blocksize`) is never split.
@@ -204,7 +203,62 @@ pub fn decompress_blosc(
         let nstreams = if is_split_block { hdr.typesize } else { 1 };
         let stream_uncomp = bsize / nstreams;
 
-        for _s in 0..nstreams {
+        let dst_start = j * hdr.blocksize;
+        let out_block = &mut out[dst_start..dst_start + bsize];
+        // A bitshuffle block whose element count is not a multiple of 8 was stored as-is.
+        let filter_block =
+            do_shuffle || (do_bitshuffle && blosc_block_is_bitshuffled(bsize, hdr.typesize));
+
+        // Fast path: unsplit verbatim filtered block — unshuffle/unbitshuffle directly from the
+        // borrowed input slice into `out_block`, skipping `block_scratch` entirely.
+        if filter_block && nstreams == 1 {
+            let Some(&ct_bytes) = src
+                .get(pos..hdr.cbytes)
+                .and_then(|s| s.first_chunk::<4>())
+            else {
+                return Err(blosc_err(chunk_key, format!("truncated stream header in block {j}")));
+            };
+            let ctbytes_raw = i32::from_le_bytes(ct_bytes);
+            if ctbytes_raw < 0 {
+                return Err(blosc_err(
+                    chunk_key,
+                    format!("negative stream cbytes {ctbytes_raw} in block {j}"),
+                ));
+            }
+            let ctbytes = ctbytes_raw as usize;
+            if ctbytes == bsize {
+                pos += 4;
+                if pos + ctbytes > hdr.cbytes {
+                    return Err(blosc_err(
+                        chunk_key,
+                        format!("truncated stream payload in block {j} (need {ctbytes})"),
+                    ));
+                }
+                let comp_slice = &src[pos..pos + ctbytes];
+                if do_shuffle {
+                    unshuffle_into(comp_slice, out_block, hdr.typesize);
+                } else {
+                    unbitshuffle_into(comp_slice, out_block, hdr.typesize, &mut bit_scratch);
+                }
+                continue;
+            }
+            if ctbytes == 0 {
+                // Zero-run optimization: filtering all zeros produces all zeros.
+                out_block.fill(0);
+                continue;
+            }
+        }
+
+        let block_dst = if filter_block {
+            if block_scratch.len() < bsize {
+                block_scratch.resize(hdr.blocksize.min(hdr.nbytes).max(bsize), 0);
+            }
+            &mut block_scratch[..bsize]
+        } else {
+            &mut *out_block
+        };
+
+        for stream_dst in block_dst.chunks_exact_mut(stream_uncomp) {
             let Some(&ct_bytes) = src
                 .get(pos..hdr.cbytes)
                 .and_then(|s| s.first_chunk::<4>())
@@ -222,7 +276,7 @@ pub fn decompress_blosc(
             let ctbytes = ctbytes_raw as usize;
             if ctbytes == 0 {
                 // Zero-run optimization: stream is all zero bytes.
-                block_scratch.resize(block_scratch.len() + stream_uncomp, 0u8);
+                stream_dst.fill(0);
                 continue;
             }
             if pos + ctbytes > hdr.cbytes {
@@ -236,44 +290,21 @@ pub fn decompress_blosc(
 
             if ctbytes == stream_uncomp {
                 // Uncompressed stream (stored verbatim because compression did not shrink it).
-                block_scratch.extend_from_slice(comp_slice);
+                stream_dst.copy_from_slice(comp_slice);
             } else {
-                stream_scratch.clear();
-                decompress_blosc_stream(
-                    compcode,
-                    comp_slice,
-                    stream_uncomp,
-                    &mut stream_scratch,
-                    chunk_key,
-                )?;
-                if stream_scratch.len() != stream_uncomp {
-                    return Err(blosc_err(
-                        chunk_key,
-                        format!(
-                            "block {j} stream decoded {} bytes, expected {stream_uncomp}",
-                            stream_scratch.len()
-                        ),
-                    ));
-                }
-                block_scratch.extend_from_slice(&stream_scratch);
+                decompress_blosc_stream(compcode, comp_slice, stream_dst, j, chunk_key)?;
             }
         }
 
         // Apply inverse filter(s) to the decoded block.
-        let filtered = if do_bitshuffle {
-            if blosc_block_is_bitshuffled(bsize, hdr.typesize) {
-                unbitshuffle_bytes(&block_scratch, hdr.typesize, chunk_key)?
+        if filter_block {
+            let block_src = &block_scratch[..bsize];
+            if do_shuffle {
+                unshuffle_into(block_src, out_block, hdr.typesize);
             } else {
-                block_scratch.clone()
+                unbitshuffle_into(block_src, out_block, hdr.typesize, &mut bit_scratch);
             }
-        } else if do_shuffle {
-            unshuffle_bytes(&block_scratch, hdr.typesize, chunk_key)?
-        } else {
-            block_scratch.clone()
-        };
-
-        let dst_start = j * hdr.blocksize;
-        out[dst_start..dst_start + bsize].copy_from_slice(&filtered);
+        }
     }
 
     if do_delta {
@@ -306,88 +337,70 @@ fn blosc_block_is_bitshuffled(bsize: usize, typesize: usize) -> bool {
 fn decompress_blosc_stream(
     compcode: u8,
     src: &[u8],
-    expected: usize,
-    out: &mut Vec<u8>,
+    dst: &mut [u8],
+    block_index: usize,
     chunk_key: &str,
 ) -> Result<(), ZarrError> {
-    match compcode {
-        COMP_BLOSCLZ => decompress_blosclz(src, expected, out, chunk_key),
-        COMP_LZ4 => decompress_lz4_block(src, out, expected, chunk_key),
+    let codec_error = |codec: &str, detail| ZarrError::Codec {
+        codec: codec.into(),
+        chunk_key: chunk_key.into(),
+        detail,
+    };
+    let written = match compcode {
+        COMP_BLOSCLZ => return decompress_blosclz(src, dst, block_index, chunk_key),
+        COMP_LZ4 => cogzilla_lz4::decompress_into(src, dst)
+            .map_err(|e| codec_error("lz4", e.to_string()))?,
         COMP_ZLIB => {
             cogzilla_codec::validate_deflate_header(src, cogzilla_codec::DeflateWrapper::Zlib)
-                .map_err(|e| ZarrError::Codec {
-                    codec: "zlib".into(),
-                    chunk_key: chunk_key.into(),
-                    detail: e.to_string(),
-                })?;
-            let start = out.len();
-            out.resize(start + expected, 0);
-            match cogzilla_codec::inflate_into(
-                src,
-                &mut out[start..start + expected],
-                cogzilla_codec::DeflateWrapper::Zlib,
-            ) {
-                Ok(n) => {
-                    out.truncate(start + n);
-                    Ok(())
-                }
-                Err(e) => {
-                    out.truncate(start);
-                    Err(ZarrError::Codec {
-                        codec: "zlib".into(),
-                        chunk_key: chunk_key.into(),
-                        detail: e.to_string(),
-                    })
-                }
-            }
+                .map_err(|e| codec_error("zlib", e.to_string()))?;
+            cogzilla_codec::inflate_into(src, dst, cogzilla_codec::DeflateWrapper::Zlib)
+                .map_err(|e| codec_error("zlib", e.to_string()))?
         }
         COMP_ZSTD => {
-            cogzilla_codec::validate_zstd_header(src, expected).map_err(|e| ZarrError::Codec {
-                codec: "zstd".into(),
-                chunk_key: chunk_key.into(),
-                detail: e.to_string(),
-            })?;
-            let start = out.len();
-            out.resize(start + expected, 0);
-            match cogzilla_codec::zstd_into(src, &mut out[start..start + expected]) {
-                Ok(n) => {
-                    out.truncate(start + n);
-                    Ok(())
-                }
-                Err(e) => {
-                    out.truncate(start);
-                    Err(ZarrError::Codec {
-                        codec: "zstd".into(),
-                        chunk_key: chunk_key.into(),
-                        detail: e.to_string(),
-                    })
-                }
-            }
+            cogzilla_codec::validate_zstd_header(src, dst.len())
+                .map_err(|e| codec_error("zstd", e.to_string()))?;
+            cogzilla_codec::zstd_into(src, dst).map_err(|e| codec_error("zstd", e.to_string()))?
         }
-        COMP_SNAPPY => Err(blosc_err(
+        COMP_SNAPPY => {
+            return Err(blosc_err(
+                chunk_key,
+                "blosc snappy sub-codec is not supported (supported: blosclz, lz4, zlib, zstd)",
+            ));
+        }
+        other => {
+            return Err(blosc_err(
+                chunk_key,
+                format!("unknown blosc sub-codec id {other}"),
+            ));
+        }
+    };
+    check_blosc_stream_size(written, dst.len(), block_index, chunk_key)
+}
+
+fn check_blosc_stream_size(
+    written: usize,
+    expected: usize,
+    block_index: usize,
+    chunk_key: &str,
+) -> Result<(), ZarrError> {
+    if written != expected {
+        return Err(blosc_err(
             chunk_key,
-            "blosc snappy sub-codec is not supported (supported: blosclz, lz4, zlib, zstd)",
-        )),
-        other => Err(blosc_err(
-            chunk_key,
-            format!("unknown blosc sub-codec id {other}"),
-        )),
+            format!("block {block_index} stream decoded {written} bytes, expected {expected}"),
+        ));
     }
+    Ok(())
 }
 
 /// Pure-Rust bounds-checked BloscLZ decoder (Blosc1 format).
 fn decompress_blosclz(
     src: &[u8],
-    expected: usize,
-    out: &mut Vec<u8>,
+    dst: &mut [u8],
+    block_index: usize,
     chunk_key: &str,
 ) -> Result<(), ZarrError> {
-    out.clear();
-    out.reserve(expected);
-    if src.is_empty() {
-        return Ok(());
-    }
     let mut ip = 0usize;
+    let mut op = 0usize;
     let mut first = true;
     while ip < src.len() {
         // The top 3 bits of the very first byte in a BloscLZ/FastLZ stream carry the format
@@ -405,11 +418,15 @@ fn decompress_blosclz(
             if ip + lit_len > src.len() {
                 return Err(blosc_err(chunk_key, "blosclz truncated literal run"));
             }
-            if out.len() + lit_len > expected {
-                return Err(blosc_err(chunk_key, "blosclz literal run exceeds block size"));
+            if lit_len > dst.len() - op {
+                return Err(blosc_err(
+                    chunk_key,
+                    "blosclz literal run exceeds block size",
+                ));
             }
-            out.extend_from_slice(&src[ip..ip + lit_len]);
+            dst[op..op + lit_len].copy_from_slice(&src[ip..ip + lit_len]);
             ip += lit_len;
+            op += lit_len;
         } else {
             // Match copy
             let mut match_len = (ctrl >> 5) as usize;
@@ -427,7 +444,7 @@ fn decompress_blosclz(
                     }
                 }
             }
-            match_len += 2;
+            let match_len = match_len.saturating_add(2);
             if ip >= src.len() {
                 return Err(blosc_err(chunk_key, "blosclz truncated match offset"));
             }
@@ -443,22 +460,33 @@ fn decompress_blosclz(
                 ip += 2;
             }
             let dist = ofs + 1;
-            if dist > out.len() {
+            if dist > op {
                 return Err(blosc_err(
                     chunk_key,
-                    format!("blosclz invalid match distance {dist} at output len {}", out.len()),
+                    format!("blosclz invalid match distance {dist} at output len {op}"),
                 ));
             }
-            if out.len() + match_len > expected {
+            if match_len > dst.len() - op {
                 return Err(blosc_err(chunk_key, "blosclz match exceeds block size"));
             }
-            for _ in 0..match_len {
-                let b = out[out.len() - dist];
-                out.push(b);
+            if dist >= match_len {
+                dst.copy_within(op - dist..op - dist + match_len, op);
+            } else if dist == 1 {
+                let b = dst[op - 1];
+                dst[op..op + match_len].fill(b);
+            } else {
+                dst.copy_within(op - dist..op, op);
+                let mut copied = dist;
+                while copied < match_len {
+                    let take = copied.min(match_len - copied);
+                    dst.copy_within(op..op + take, op + copied);
+                    copied += take;
+                }
             }
+            op += match_len;
         }
     }
-    Ok(())
+    check_blosc_stream_size(op, dst.len(), block_index, chunk_key)
 }
 
 #[cfg(test)]
@@ -537,6 +565,54 @@ mod tests {
 
         let decoded = decompress_blosc(&buf, nbytes, "era5/0.0.0").unwrap();
         assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn blosc_hostile_streams_error_without_panicking() {
+        let lz4 = include_bytes!("../tests/fixtures/blosc_split/steps_i32.lz4_bitshuffle.blosc");
+        let blosclz =
+            include_bytes!("../tests/fixtures/blosc_split/steps_i32.blosclz_shuffle.blosc");
+        let steps = include_bytes!("../tests/fixtures/blosc_split/steps_i32.raw.bin");
+
+        // A single-segment Zstd frame with one RLE block of 64 bytes.
+        let zstd_frame = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 64, 0x03, 0x02, 0, 42];
+        let nbytes = 64u32;
+        let bstart = BLOSC_MIN_HEADER_LEN as u32 + 4;
+        let frame_size = zstd_frame.len() as u32;
+        let cbytes = bstart + 4 + frame_size;
+        let mut zstd = vec![2, 1, BLOSC_NON_SPLIT | (COMP_ZSTD << 5), 1];
+        for value in [nbytes, nbytes, cbytes, bstart, frame_size] {
+            zstd.extend_from_slice(&value.to_le_bytes());
+        }
+        zstd.extend_from_slice(&zstd_frame);
+
+        for (name, encoded, raw) in [
+            ("lz4", lz4.as_slice(), steps.as_slice()),
+            ("blosclz", blosclz.as_slice(), steps.as_slice()),
+            ("zstd", zstd.as_slice(), [42u8; 64].as_slice()),
+        ] {
+            assert_eq!(decompress_blosc(encoded, raw.len(), name).unwrap(), raw);
+            for len in (BLOSC_MIN_HEADER_LEN..=encoded.len()).step_by(7) {
+                let _ = decompress_blosc(&encoded[..len], raw.len(), name);
+            }
+
+            let mut corrupted = encoded.to_vec();
+            for offset in (BLOSC_MIN_HEADER_LEN..encoded.len()).step_by(5) {
+                corrupted[offset] ^= 0xff;
+                let _ = decompress_blosc(&corrupted, raw.len(), name);
+                corrupted[offset] ^= 0xff;
+            }
+
+            // Header fields: version, flags, typesize, nbytes, blocksize, cbytes.
+            for offset in 0..BLOSC_MIN_HEADER_LEN {
+                let original = corrupted[offset];
+                for value in [0x00, 0x01, 0x02, 0x7f, 0x80, 0xff] {
+                    corrupted[offset] = value;
+                    let _ = decompress_blosc(&corrupted, raw.len(), name);
+                }
+                corrupted[offset] = original;
+            }
+        }
     }
 
     #[test]
