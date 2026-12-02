@@ -698,4 +698,142 @@ mod tests {
         assert_eq!(fallback.cache_ttl_secs, 300);
         assert_eq!(fallback.cache_max_entries, 512);
     }
+
+    #[test]
+    fn from_connection_string_valid_and_invalid_dsns() {
+        let cfg = PgStacConfig::from_connection_string(
+            "postgresql://reader:s3cr3t@db.internal:5433/postgis?sslmode=disable&application_name=custom_app&connect_timeout=7",
+        )
+        .unwrap();
+        assert_eq!(cfg.pg.get_dbname(), Some("postgis"));
+        assert_eq!(cfg.pg.get_ports(), &[5433]);
+        assert_eq!(cfg.pg.get_application_name(), Some("custom_app"));
+        assert_eq!(cfg.pg.get_connect_timeout(), Some(&Duration::from_secs(7)));
+        assert_eq!(cfg.pg.get_ssl_mode(), SslMode::Disable);
+        assert_eq!(cfg.verify, TlsVerify::None);
+        assert!(!format!("{cfg:?}").contains("s3cr3t"));
+        assert!(!format!("{cfg:#?}").contains("s3cr3t"));
+
+        // Invalid DSNs return Config errors without leaking credentials.
+        for bad in [
+            "postgresql://u:topsecret@h/d?badparam",
+            "postgresql://u:topsecret@h/d?host=%FF",
+            "host=h password='unterminated_topsecret",
+            "host=h password=topsecret\\",
+            "=value_without_key",
+            "key_without_equals",
+        ] {
+            let err = PgStacConfig::from_connection_string(bad).unwrap_err();
+            assert_eq!(err.kind(), crate::ErrorKind::InvalidInput, "{bad}");
+            assert!(!err.to_string().contains("topsecret"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn from_lookup_pgdatabase_only_defaults_host_and_validates_port_and_password() {
+        // PGDATABASE alone enables config and defaults host to localhost.
+        let cfg = PgStacConfig::from_lookup(&lookup(&[
+            ("PGDATABASE", "stac"),
+            ("PGPASSWORD", "  padded_secret  "),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.pg.get_dbname(), Some("stac"));
+        assert_eq!(cfg.pg.get_password(), Some(&b"  padded_secret  "[..]));
+        assert_eq!(cfg.pg.get_application_name(), Some("cogzilla"));
+        assert_eq!(cfg.pg.get_connect_timeout(), Some(&Duration::from_secs(10)));
+        // Debug redacts PGPASSWORD too.
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("padded_secret"), "{dbg}");
+        assert!(dbg.contains("PgStacConfig"), "{dbg}");
+        assert!(dbg.contains("stac"), "{dbg}");
+
+        // Invalid PGPORT values are rejected.
+        for bad_port in ["not-a-port", "70000", "-1"] {
+            let err = PgStacConfig::from_lookup(&lookup(&[
+                ("PGHOST", "db.internal"),
+                ("PGPORT", bad_port),
+            ]))
+            .unwrap_err();
+            assert!(err.to_string().contains("PGPORT"), "{bad_port}: {err}");
+        }
+
+        // Whitespace-only PGHOST/PGDATABASE/DATABASE_URL means unconfigured.
+        assert!(
+            PgStacConfig::from_lookup(&lookup(&[
+                ("DATABASE_URL", "   "),
+                ("PGHOST", " \t "),
+                ("PGDATABASE", ""),
+            ]))
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn pool_size_lean_mode_and_search_path_parsing() {
+        // DB_MAX_CONN_SIZE: 0, negative, and non-numeric fall back to 10.
+        for raw in ["0", "-4", "abc", ""] {
+            let cfg = built("host=h", &[("DB_MAX_CONN_SIZE", raw)]);
+            assert_eq!(cfg.max_connections, 10, "raw={raw:?}");
+        }
+        assert_eq!(built("host=h", &[("DB_MAX_CONN_SIZE", " 24 ")]).max_connections, 24);
+
+        // COGZILLA_PGSTAC_LEAN: auto, on/1/true/yes, off/0/false/no, and invalid.
+        assert_eq!(built("host=h", &[]).lean, LeanMode::Auto);
+        assert_eq!(built("host=h", &[("COGZILLA_PGSTAC_LEAN", "AUTO")]).lean, LeanMode::Auto);
+        for on in ["on", "ON", "1", "true", "True", "yes", " YES "] {
+            assert_eq!(built("host=h", &[("COGZILLA_PGSTAC_LEAN", on)]).lean, LeanMode::On, "{on}");
+        }
+        for off in ["off", "OFF", "0", "false", "False", "no", " NO "] {
+            assert_eq!(built("host=h", &[("COGZILLA_PGSTAC_LEAN", off)]).lean, LeanMode::Off, "{off}");
+        }
+        assert!(refusal("host=h", &[("COGZILLA_PGSTAC_LEAN", "maybe")]).contains("lean"));
+
+        // PGSTAC_SEARCH_PATH: custom schemas strip spaces; punctuation/injection is refused.
+        let cfg = built("host=h", &[("PGSTAC_SEARCH_PATH", " custom_1 , public , $user ")]);
+        assert_eq!(
+            cfg.pg.get_options(),
+            Some("-c search_path=custom_1,public,$user -c max_parallel_workers_per_gather=0")
+        );
+        for bad_path in ["pgstac;drop", "pgstac'public", "pgstac-1", "pgstac/public"] {
+            assert!(
+                refusal("host=h", &[("PGSTAC_SEARCH_PATH", bad_path)]).contains("PGSTAC_SEARCH_PATH"),
+                "{bad_path}"
+            );
+        }
+    }
+
+    #[test]
+    fn url_query_edge_cases_and_case_insensitive_sslmode() {
+        // Passwordless URL with literal '@' inside a query value still splits sslmode cleanly.
+        let parts =
+            split_url("postgresql://h/d?application_name=svc@prod&&sslmode=VERIFY-FULL&").unwrap();
+        assert_eq!(parts.conn, "postgresql://h/d?application_name=svc@prod");
+        assert_eq!(parts.sslmode.as_deref(), Some("VERIFY-FULL"));
+
+        // Percent-encoded '@' and empty query segments parse end-to-end through tokio-postgres.
+        let cfg = built(
+            "postgresql://h/d?application_name=svc%40prod&&sslmode=VERIFY-FULL&",
+            &[],
+        );
+        assert_eq!(cfg.pg.get_application_name(), Some("svc@prod"));
+        assert_eq!(cfg.verify, TlsVerify::Full);
+        assert_eq!(cfg.pg.get_ssl_mode(), SslMode::Require);
+
+        // Trailing '?' with no parameters is accepted.
+        let cfg = built("postgresql://h/d?", &[]);
+        assert_eq!(cfg.pg.get_dbname(), Some("d"));
+        assert_eq!(cfg.verify, TlsVerify::None);
+
+        // Case-insensitive sslmode values.
+        assert_eq!(built("host=h sslmode=Disable", &[]).pg.get_ssl_mode(), SslMode::Disable);
+        assert_eq!(built("host=h sslmode=ReQuIrE", &[]).pg.get_ssl_mode(), SslMode::Require);
+
+        // sslrootcert=system rejects every sslmode other than verify-full.
+        for mode in ["disable", "allow", "prefer", "require", "verify-ca"] {
+            let msg = refusal(&format!("host=h sslmode={mode} sslrootcert=system"), &[]);
+            assert!(msg.contains("verify-full"), "{mode}: {msg}");
+        }
+    }
 }
