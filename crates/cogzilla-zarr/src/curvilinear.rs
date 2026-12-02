@@ -1454,12 +1454,18 @@ fn mark_overlapping_patches(
                     let gx_b = (patches[q].px0 as usize) / PATCH_DIM;
                     let gy_b = (patches[q].py0 as usize) / PATCH_DIM;
                     // Adjacent patches sharing a seam normally have overlapping AABBs at the shared
-                    // edge; skip them UNLESS either patch spans > 180° (wrapping > 360° in <= 2 patches).
+                    // edge; skip them UNLESS either patch wraps widely around the globe (> ~100° on
+                    // the unit sphere, e.g. a 33x17 grid winding 400° across 2 patches where
+                    // `use_tangent` is true) so overlapping copies across the wrap are never certified.
+                    let max_3d_span = |b: &[f64; 6]| (b[3] - b[0]).max(b[4] - b[1]).max(b[5] - b[2]);
                     let wraps_globe = is_geographic
-                        && !patches[p_idx].use_tangent
-                        && !patches[q].use_tangent
-                        && ((patches[p_idx].tight_2d[2] - patches[p_idx].tight_2d[0]) > 180.0
-                            || (patches[q].tight_2d[2] - patches[q].tight_2d[0]) > 180.0);
+                        && (max_3d_span(&a3) > 1.5
+                            || max_3d_span(&patches[q].tight_3d) > 1.5
+                            || (!patches[p_idx].use_tangent
+                                && !patches[q].use_tangent
+                                && ((patches[p_idx].tight_2d[2] - patches[p_idx].tight_2d[0])
+                                    > 120.0
+                                    || (patches[q].tight_2d[2] - patches[q].tight_2d[0]) > 120.0)));
                     if wraps_globe || gx_a.abs_diff(gx_b) > 1 || gy_a.abs_diff(gy_b) > 1 || has_invalid[q] {
                         let tight_hit = if is_geographic {
                             aabb3_intersects(&a3, &patches[q].tight_3d)
@@ -2111,6 +2117,44 @@ mod tests {
                 assert_eq!(
                     cur_px, ref_px,
                     "bowtie overlap mismatch at ({sx}, {sy}): cur={cur_px:?} vs ref={ref_px:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn winding_400deg_two_patch_grid_is_not_certified_and_cursor_matches_bvh() {
+        // 33x17 geographic grid winding 400° of longitude across 2 adjacent patches (0..16, 16..32).
+        // Each patch spans 200° (crossing ±180°, so `use_tangent` is true). Certification MUST mark
+        // both patches `may_overlap` so cursor and cold BVH agree everywhere with no scan-history drift.
+        let w = 33u32;
+        let h = 17u32;
+        let mut lons = Vec::with_capacity((w * h) as usize);
+        let mut lats = Vec::with_capacity((w * h) as usize);
+        for r in 0..h {
+            let lat = -10.0 + (r as f64) * 1.25;
+            for c in 0..w {
+                let raw_lon = (c as f64) * (400.0 / 32.0);
+                let lon = if raw_lon > 180.0 { raw_lon - 360.0 } else { raw_lon };
+                lons.push(lon);
+                lats.push(lat);
+            }
+        }
+        let g = CurvilinearGrid2D::new("lon", "lat", w, h, lons, lats, true).unwrap();
+        assert!(
+            g.patches.iter().all(|p| p.may_overlap),
+            "400°-winding 2-patch grid must not certify either patch as injective"
+        );
+        let mut cursor = CurvilinearCursor::new();
+        for lat_i in 0..16 {
+            let lat = -9.5 + (lat_i as f64) * 1.2;
+            for lon_i in 0..36 {
+                let lon = -175.0 + (lon_i as f64) * 10.0;
+                let ref_px = g.crs_to_pixel(lon, lat);
+                let cur_px = g.crs_to_pixel_with_cursor(lon, lat, &mut cursor);
+                assert_eq!(
+                    cur_px, ref_px,
+                    "400°-winding mismatch at ({lon}, {lat}): cur={cur_px:?} vs ref={ref_px:?}"
                 );
             }
         }
