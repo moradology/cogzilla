@@ -27,6 +27,40 @@ fn effective_validator(base: &str, reval: Option<&Arc<dyn ParquetRefsRevalidator
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+const MAX_LOCAL_ZARR_META_DEPTH: usize = 16;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+const MAX_LOCAL_ZARR_META_DIRS: usize = 4_096;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+const MAX_LOCAL_ZARR_META_ENTRIES: usize = 8_192;
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+static LOCAL_ZARR_UNBOUNDED_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn local_zarr_stale_validator() -> String {
+    let seq = LOCAL_ZARR_UNBOUNDED_GEN.fetch_add(1, Ordering::Relaxed);
+    format!("fs:stale:{seq}")
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn local_zarr_meta_hash(entries: &[(String, String)]) -> u64 {
+    let hasher = ahash::RandomState::with_seeds(
+        0x243f_6a88_85a3_08d3,
+        0x1319_8a2e_0370_7344,
+        0xa409_3822_299f_31d0,
+        0x082e_fa98_ec4e_6c89,
+    );
+    hasher.hash_one(entries)
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn has_local_zarr_root_meta(root: &std::path::Path) -> bool {
+    ["zarr.json", ".zmetadata", ".zgroup", ".zarray"]
+        .iter()
+        .any(|rel| local_path_stamp(&root.join(rel)).is_some())
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 fn local_file_validator(path: &std::path::Path) -> String {
     match local_path_stamp(path) {
         Some(stamp) => format!("fs:file:{stamp}"),
@@ -35,13 +69,153 @@ fn local_file_validator(path: &std::path::Path) -> String {
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-fn local_store_validator(root: &std::path::Path) -> String {
-    for rel in ["zarr.json", ".zmetadata", ".zgroup", ".zarray"] {
-        if let Some(stamp) = local_path_stamp(&root.join(rel)) {
-            return format!("fs:{rel}:{stamp}");
+fn local_store_validator(root: &std::path::Path, hierarchy: &ZarrHierarchy) -> String {
+    use cogzilla_zarr::{OpenMode, ZarrNode};
+
+    match hierarchy.open_mode {
+        OpenMode::V3Consolidated | OpenMode::V3RootArray => {
+            match local_path_stamp(&root.join("zarr.json")) {
+                Some(stamp) => format!("fs:zarr.json:{stamp}"),
+                None => "fs:none".to_string(),
+            }
+        }
+        OpenMode::V2Consolidated => {
+            if local_path_stamp(&root.join("zarr.json")).is_some() {
+                return local_zarr_stale_validator();
+            }
+            match local_path_stamp(&root.join(".zmetadata")) {
+                Some(stamp) => format!("fs:.zmetadata:{stamp}"),
+                None => "fs:none".to_string(),
+            }
+        }
+        OpenMode::V2RootArray => {
+            if local_path_stamp(&root.join("zarr.json")).is_some()
+                || local_path_stamp(&root.join(".zmetadata")).is_some()
+                || local_path_stamp(&root.join(".zgroup")).is_some()
+            {
+                return local_zarr_stale_validator();
+            }
+            let Some(za) = local_path_stamp(&root.join(".zarray")) else {
+                return "fs:none".to_string();
+            };
+            match local_path_stamp(&root.join(".zattrs")) {
+                Some(attrs) => format!("fs:.zarray:{za}:.zattrs:{attrs}"),
+                None => format!("fs:.zarray:{za}"),
+            }
+        }
+        OpenMode::V2Walked => {
+            if local_path_stamp(&root.join("zarr.json")).is_some()
+                || local_path_stamp(&root.join(".zmetadata")).is_some()
+            {
+                return local_zarr_stale_validator();
+            }
+            let Some(root_stamp) = local_path_stamp(&root.join(".zgroup")) else {
+                return "fs:none".to_string();
+            };
+            let mut entries = Vec::new();
+            entries.push((".zgroup".to_string(), root_stamp));
+            if let Some(attrs) = local_path_stamp(&root.join(".zattrs")) {
+                entries.push((".zattrs".to_string(), attrs));
+            }
+            let mut stack: Vec<(std::path::PathBuf, String, usize)> =
+                vec![(root.to_path_buf(), String::new(), 0)];
+            let mut visited_dirs: usize = 0;
+
+            while let Some((dir, rel, depth)) = stack.pop() {
+                visited_dirs += 1;
+                if visited_dirs > MAX_LOCAL_ZARR_META_DIRS {
+                    return local_zarr_stale_validator();
+                }
+                let Ok(rd) = std::fs::read_dir(&dir) else {
+                    return local_zarr_stale_validator();
+                };
+                for entry in rd.flatten() {
+                    if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        continue;
+                    }
+                    let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    let child_rel = if rel.is_empty() {
+                        name
+                    } else {
+                        format!("{rel}/{name}")
+                    };
+                    if let Some(za) = local_path_stamp(&path.join(".zarray")) {
+                        entries.push((format!("{child_rel}/.zarray"), za));
+                        if let Some(attrs) = local_path_stamp(&path.join(".zattrs")) {
+                            entries.push((format!("{child_rel}/.zattrs"), attrs));
+                        }
+                    } else if let Some(zg) = local_path_stamp(&path.join(".zgroup")) {
+                        entries.push((format!("{child_rel}/.zgroup"), zg));
+                        if let Some(attrs) = local_path_stamp(&path.join(".zattrs")) {
+                            entries.push((format!("{child_rel}/.zattrs"), attrs));
+                        }
+                        if depth >= MAX_LOCAL_ZARR_META_DEPTH {
+                            return local_zarr_stale_validator();
+                        }
+                        stack.push((path, child_rel, depth + 1));
+                    }
+                    if entries.len() > MAX_LOCAL_ZARR_META_ENTRIES {
+                        return local_zarr_stale_validator();
+                    }
+                }
+            }
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let hash = local_zarr_meta_hash(&entries);
+            format!("fs:v2walk:{hash:016x}:{}", entries.len())
+        }
+        OpenMode::V3Walked => {
+            let Some(root_stamp) = local_path_stamp(&root.join("zarr.json")) else {
+                return "fs:none".to_string();
+            };
+            let mut entries = Vec::new();
+            entries.push(("zarr.json".to_string(), root_stamp));
+            let mut stack: Vec<(std::path::PathBuf, String, usize)> =
+                vec![(root.to_path_buf(), String::new(), 0)];
+            let mut visited_dirs: usize = 0;
+
+            while let Some((dir, rel, depth)) = stack.pop() {
+                visited_dirs += 1;
+                if visited_dirs > MAX_LOCAL_ZARR_META_DIRS {
+                    return local_zarr_stale_validator();
+                }
+                let Ok(rd) = std::fs::read_dir(&dir) else {
+                    return local_zarr_stale_validator();
+                };
+                for entry in rd.flatten() {
+                    if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        continue;
+                    }
+                    let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    let child_rel = if rel.is_empty() {
+                        name
+                    } else {
+                        format!("{rel}/{name}")
+                    };
+                    if let Some(zj) = local_path_stamp(&path.join("zarr.json")) {
+                        entries.push((format!("{child_rel}/zarr.json"), zj));
+                        if entries.len() > MAX_LOCAL_ZARR_META_ENTRIES {
+                            return local_zarr_stale_validator();
+                        }
+                        if matches!(hierarchy.nodes.get(&child_rel), Some(ZarrNode::Group(_))) {
+                            if depth >= MAX_LOCAL_ZARR_META_DEPTH {
+                                return local_zarr_stale_validator();
+                            }
+                            stack.push((path, child_rel, depth + 1));
+                        }
+                    }
+                }
+            }
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let hash = local_zarr_meta_hash(&entries);
+            format!("fs:v3walk:{hash:016x}:{}", entries.len())
         }
     }
-    "fs:none".to_string()
 }
 
 /// Read at most `cap` bytes from `reader`, returning [`ZarrError::CapExceeded`] if more than
@@ -279,61 +453,73 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
         ByteStoreZarrAdapter::Local {
             fs, single_file, ..
         } => {
-            let base_validator = match single_file {
-                Some(file_path) => local_file_validator(file_path),
-                None => local_store_validator(fs.root()),
-            };
             if single_file.is_none()
-                && base_validator == "fs:none"
+                && !has_local_zarr_root_meta(fs.root())
                 && cogzilla_zarr::icechunk::looks_like_icechunk(&adapter, ice_ref).await
             {
                 return Box::pin(open_icechunk_store(store, caches, url, adapter, ice_ref)).await;
             }
-            let cached_hit = caches.hierarchies.get_if(url, |entry| {
-                if entry.base_validator != base_validator {
-                    return None;
+            let matched_validator = match single_file {
+                Some(file_path) => Some(local_file_validator(file_path)),
+                None => {
+                    let cached_check = caches.hierarchies.get_if(url, |entry| {
+                        Some((Arc::clone(&entry.hierarchy), entry.base_validator.clone()))
+                    });
+                    cached_check.and_then(|(cached_h, expected)| {
+                        let cur = local_store_validator(fs.root(), &cached_h);
+                        (cur == expected).then_some(cur)
+                    })
                 }
-                if let Some(reval) = &entry.parquet_revalidator {
-                    return Some(Err(Arc::clone(reval)));
-                }
-                caches.hierarchies.touch(entry);
-                let out_store = match &entry.virtual_store {
-                    Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
-                    None => adapter.clone(),
-                };
-                Some(Ok((
-                    out_store,
-                    Arc::clone(&entry.hierarchy),
-                    entry.validator.clone(),
-                )))
-            });
-            match cached_hit {
-                Some(Ok(hit)) => return Ok(hit),
-                Some(Err(reval)) => {
-                    reval.revalidate_refs().await;
-                    let validator = effective_validator(&base_validator, Some(&reval));
-                    if let Some(hit) = caches.hierarchies.get_mut_if(url, |entry| {
-                        if entry.base_validator != base_validator {
-                            return None;
-                        }
-                        if entry.validator != validator {
-                            entry.validator = validator.clone();
-                            entry.geo_cache = Arc::new(ZarrGeoCache::default());
-                        }
-                        caches.hierarchies.touch(entry);
-                        let out_store = match &entry.virtual_store {
-                            Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
-                            None => adapter.clone(),
-                        };
-                        Some((out_store, Arc::clone(&entry.hierarchy), validator.clone()))
-                    }) {
-                        return Ok(hit);
+            };
+            if let Some(ref cur_validator) = matched_validator {
+                let cached_hit = caches.hierarchies.get_if(url, |entry| {
+                    if entry.base_validator != *cur_validator {
+                        return None;
                     }
+                    if let Some(reval) = &entry.parquet_revalidator {
+                        return Some(Err(Arc::clone(reval)));
+                    }
+                    caches.hierarchies.touch(entry);
+                    let out_store = match &entry.virtual_store {
+                        Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
+                        None => adapter.clone(),
+                    };
+                    Some(Ok((
+                        out_store,
+                        Arc::clone(&entry.hierarchy),
+                        entry.validator.clone(),
+                    )))
+                });
+                match cached_hit {
+                    Some(Ok(hit)) => return Ok(hit),
+                    Some(Err(reval)) => {
+                        reval.revalidate_refs().await;
+                        let validator = effective_validator(cur_validator, Some(&reval));
+                        if let Some(hit) = caches.hierarchies.get_mut_if(url, |entry| {
+                            if entry.base_validator != *cur_validator {
+                                return None;
+                            }
+                            if entry.validator != validator {
+                                entry.validator = validator.clone();
+                                entry.geo_cache = Arc::new(ZarrGeoCache::default());
+                            }
+                            caches.hierarchies.touch(entry);
+                            let out_store = match &entry.virtual_store {
+                                Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
+                                None => adapter.clone(),
+                            };
+                            Some((out_store, Arc::clone(&entry.hierarchy), validator.clone()))
+                        }) {
+                            return Ok(hit);
+                        }
+                    }
+                    None => {}
                 }
-                None => {}
             }
-            let (out_store, hierarchy, virtual_store, parquet_revalidator) =
+            let (out_store, hierarchy, virtual_store, parquet_revalidator, base_validator) =
                 if let Some(file_path) = single_file {
+                    let base_validator = matched_validator
+                        .unwrap_or_else(|| local_file_validator(file_path));
                     let path_owned = file_path.to_path_buf();
                     let url_owned = url.to_string();
                     let bytes =
@@ -361,16 +547,19 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                         h,
                         Some(vs),
                         None,
+                        base_validator,
                     )
                 } else {
+                    let root = fs.root().to_path_buf();
                     let h = Arc::new(ZarrHierarchy::open(&adapter).await?);
+                    let base_validator = local_store_validator(&root, &h);
                     let (h, vs_opt, reval_opt) =
                         maybe_upgrade_kerchunk_parquet(&adapter, url, h).await?;
                     let out_s = match &vs_opt {
                         Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
                         None => adapter,
                     };
-                    (out_s, h, vs_opt, reval_opt)
+                    (out_s, h, vs_opt, reval_opt, base_validator)
                 };
             let validator = effective_validator(&base_validator, parquet_revalidator.as_ref());
             caches.metrics.stores_opened.fetch_add(1, Ordering::Relaxed);
@@ -752,6 +941,107 @@ mod tests {
         assert!(
             tested > 0,
             "expected at least one /proc/self file to be readable"
+        );
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl TempDirGuard {
+        fn new(name: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "cogzilla_store_open_dir_{name}_{}_{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_store_validator_tracks_unconsolidated_v2_and_v3_per_array_meta() {
+        // 1. Unconsolidated v2: editing v/.zarray or v/.zattrs invalidates without touching .zgroup,
+        //    while editing a chunk file inside v/ does not change the metadata validator.
+        let v2 = TempDirGuard::new("v2_uncons");
+        std::fs::write(v2.0.join(".zgroup"), br#"{"zarr_format":2}"#).unwrap();
+        std::fs::create_dir_all(v2.0.join("v")).unwrap();
+        std::fs::write(
+            v2.0.join("v/.zarray"),
+            br#"{"zarr_format":2,"shape":[2,4],"chunks":[1,4],"dtype":"<f4","fill_value":"NaN","order":"C","filters":null,"compressor":null}"#,
+        )
+        .unwrap();
+        std::fs::write(v2.0.join("v/.zattrs"), br#"{"_ARRAY_DIMENSIONS":["t","x"]}"#).unwrap();
+        std::fs::write(v2.0.join("v/0.0"), vec![0u8; 16]).unwrap();
+
+        let fs_v2 = cogzilla_zarr::FsStore::new(&v2.0);
+        let h_v2 = ZarrHierarchy::open(&fs_v2).await.unwrap();
+        assert_eq!(h_v2.open_mode, cogzilla_zarr::OpenMode::V2Walked);
+        let val1 = local_store_validator(&v2.0, &h_v2);
+        assert!(val1.starts_with("fs:v2walk:"), "unexpected validator: {val1}");
+
+        // Chunk-only write inside array dir must not change metadata validator.
+        std::fs::write(v2.0.join("v/0.0"), vec![1u8; 16]).unwrap();
+        assert_eq!(local_store_validator(&v2.0, &h_v2), val1);
+
+        // Per-array .zarray resize must change metadata validator without touching .zgroup.
+        std::fs::write(
+            v2.0.join("v/.zarray"),
+            br#"{"zarr_format":2,"shape":[3,4],"chunks":[1,4],"dtype":"<f4","fill_value":"NaN","order":"C","filters":null,"compressor":null,"extra":1}"#,
+        )
+        .unwrap();
+        let val2 = local_store_validator(&v2.0, &h_v2);
+        assert_ne!(val2, val1, "v/.zarray edit must invalidate v2walk validator");
+
+        // Per-array .zattrs edit must also change metadata validator.
+        std::fs::write(
+            v2.0.join("v/.zattrs"),
+            br#"{"_ARRAY_DIMENSIONS":["t","x"],"units":"K"}"#,
+        )
+        .unwrap();
+        let val3 = local_store_validator(&v2.0, &h_v2);
+        assert_ne!(val3, val2, "v/.zattrs edit must invalidate v2walk validator");
+
+        // 2. Unconsolidated v3: editing v/zarr.json invalidates without touching root zarr.json,
+        //    while editing a chunk file inside v/c/ does not descend into chunks.
+        let v3 = TempDirGuard::new("v3_uncons");
+        std::fs::write(
+            v3.0.join("zarr.json"),
+            br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(v3.0.join("v/c/0")).unwrap();
+        std::fs::write(
+            v3.0.join("v/zarr.json"),
+            br#"{"zarr_format":3,"node_type":"array","shape":[2,4],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,4]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":"NaN","codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["t","x"],"attributes":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(v3.0.join("v/c/0/0"), vec![0u8; 16]).unwrap();
+
+        let fs_v3 = cogzilla_zarr::FsStore::new(&v3.0);
+        let h_v3 = ZarrHierarchy::open(&fs_v3).await.unwrap();
+        assert_eq!(h_v3.open_mode, cogzilla_zarr::OpenMode::V3Walked);
+        let v3_val1 = local_store_validator(&v3.0, &h_v3);
+        assert!(v3_val1.starts_with("fs:v3walk:"), "unexpected validator: {v3_val1}");
+
+        std::fs::write(v3.0.join("v/c/0/0"), vec![9u8; 16]).unwrap();
+        assert_eq!(local_store_validator(&v3.0, &h_v3), v3_val1);
+
+        std::fs::write(
+            v3.0.join("v/zarr.json"),
+            br#"{"zarr_format":3,"node_type":"array","shape":[3,4],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,4]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":"NaN","codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["t","x"],"attributes":{"units":"K"}}"#,
+        )
+        .unwrap();
+        let v3_val2 = local_store_validator(&v3.0, &h_v3);
+        assert_ne!(
+            v3_val2, v3_val1,
+            "v/zarr.json edit must invalidate v3walk validator"
         );
     }
 }

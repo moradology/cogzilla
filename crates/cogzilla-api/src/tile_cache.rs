@@ -306,7 +306,23 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
     {
-        self.get_or_render_full(key, false, || async move {
+        self.get_or_render_maybe_cached(key, true, render_fn).await
+    }
+
+    /// Like [`Self::get_or_render`], but only reads from / inserts into the warm LRU ready map
+    /// when `cache_ready` is `true` (still deduplicating concurrent identical in-flight renders
+    /// and computing deterministic `ETag`s).
+    pub async fn get_or_render_maybe_cached<F, Fut>(
+        &self,
+        key: String,
+        cache_ready: bool,
+        render_fn: F,
+    ) -> Result<CachedTile, EngineError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
+    {
+        self.get_or_render_full(key, false, cache_ready, || async move {
             let (bytes, ct) = render_fn().await?;
             Ok((bytes, ct, None, Vec::new()))
         })
@@ -324,7 +340,7 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
     {
-        self.get_or_render_full(key, true, || async move {
+        self.get_or_render_full(key, true, true, || async move {
             let (bytes, ct) = render_fn().await?;
             Ok((bytes, ct, None, Vec::new()))
         })
@@ -343,7 +359,7 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str, Vec<(HeaderName, HeaderValue)>), EngineError>>,
     {
-        self.get_or_render_full(key, false, || async move {
+        self.get_or_render_full(key, false, true, || async move {
             let (bytes, ct, headers) = render_fn().await?;
             Ok((bytes, ct, None, headers))
         })
@@ -362,7 +378,23 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
     {
-        self.get_or_render_full(key, false, || async move {
+        self.get_or_render_with_etag_maybe_cached(key, true, render_fn)
+            .await
+    }
+
+    /// Like [`Self::get_or_render_with_etag`], but skips warm LRU ready-map lookup and insertion
+    /// when `cache_ready` is `false`.
+    pub async fn get_or_render_with_etag_maybe_cached<F, Fut>(
+        &self,
+        key: String,
+        cache_ready: bool,
+        render_fn: F,
+    ) -> Result<CachedTile, EngineError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
+    {
+        self.get_or_render_full(key, false, cache_ready, || async move {
             let (bytes, ct, etag_extra) = render_fn().await?;
             Ok((bytes, ct, etag_extra, Vec::new()))
         })
@@ -385,13 +417,35 @@ impl TileCache {
             >,
         >,
     {
-        self.get_or_render_full(key, false, render_fn).await
+        self.get_or_render_full(key, false, true, render_fn).await
+    }
+
+    /// Like [`Self::get_or_render_with_etag_and_headers`], but skips warm LRU ready-map lookup
+    /// and insertion when `cache_ready` is `false`.
+    pub async fn get_or_render_with_etag_and_headers_maybe_cached<F, Fut>(
+        &self,
+        key: String,
+        cache_ready: bool,
+        render_fn: F,
+    ) -> Result<CachedTile, EngineError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<
+            Output = Result<
+                (Bytes, &'static str, Option<String>, Vec<(HeaderName, HeaderValue)>),
+                EngineError,
+            >,
+        >,
+    {
+        self.get_or_render_full(key, false, cache_ready, render_fn)
+            .await
     }
 
     async fn get_or_render_full<F, Fut>(
         &self,
         key: String,
         force_etag: bool,
+        cache_ready: bool,
         render_fn: F,
     ) -> Result<CachedTile, EngineError>
     where
@@ -404,7 +458,8 @@ impl TileCache {
         >,
     {
         // 1. Fast path: encoded tile micro-cache hit (zero Arc allocation on hit!)
-        if self.max_bytes() > 0
+        if cache_ready
+            && self.max_bytes() > 0
             && let Some(entry) = self.ready.get(key.as_str()) {
                 self.budget.touch_hit(&entry.last_used);
                 self.hits.fetch_add(1, Ordering::Relaxed);
@@ -417,7 +472,8 @@ impl TileCache {
         let mut render_opt = Some(render_fn);
         loop {
             // Re-check ready cache in case a previous owner just completed
-            if self.max_bytes() > 0
+            if cache_ready
+                && self.max_bytes() > 0
                 && let Some(entry) = self.ready.get(&key) {
                     self.budget.touch_hit(&entry.last_used);
                     self.hits.fetch_add(1, Ordering::Relaxed);
@@ -464,9 +520,14 @@ impl TileCache {
                                 };
                                 // Wake all singleflight waiters immediately BEFORE any LRU eviction scan.
                                 guard.complete(Ok(tile.clone()));
-                                // Skip caching if `clear()` fired while this render was in flight, or if any
-                                // upstream scene failed (`x-failed-assets`), so transient failures never poison the cache.
-                                if !has_failed && self.clear_epoch.load(Ordering::Acquire) == start_epoch {
+                                // Skip caching if `cache_ready` is false (e.g. local Zarr stores),
+                                // `clear()` fired while this render was in flight, or any upstream
+                                // scene failed (`x-failed-assets`), so mutable local chunks or
+                                // transient failures never poison the cache.
+                                if cache_ready
+                                    && !has_failed
+                                    && self.clear_epoch.load(Ordering::Acquire) == start_epoch
+                                {
                                     self.insert_ready(key, tile.clone());
                                 }
                                 Ok(tile)
