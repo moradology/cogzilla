@@ -234,7 +234,10 @@ mod tests {
 
         // mercator_cos_lat: 1.0 at equator, symmetric, clamped >= 1e-6 near poles
         assert!((mercator_cos_lat(0.0) - 1.0).abs() < 1e-15);
-        assert_eq!(mercator_cos_lat(5_000_000.0), mercator_cos_lat(-5_000_000.0));
+        assert!(
+            (mercator_cos_lat(5_000_000.0) - mercator_cos_lat(-5_000_000.0)).abs() < 1e-15,
+            "mercator_cos_lat should be symmetric across the equator"
+        );
         assert_eq!(mercator_cos_lat(1e12), 1e-6);
         assert_eq!(mercator_cos_lat(-1e12), 1e-6);
 

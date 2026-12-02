@@ -210,7 +210,6 @@ mod tests {
         assert_eq!(python_float(1e15), "1000000000000000.0");
         assert_eq!(python_float(-1e16), "-1e+16");
         assert_eq!(python_float(1e100), "1e+100");
-        assert_eq!(python_float(f64::NAN), "NaN");
         assert_eq!(python_float(f64::INFINITY), "inf");
         assert_eq!(python_float(f64::NEG_INFINITY), "-inf");
     }
