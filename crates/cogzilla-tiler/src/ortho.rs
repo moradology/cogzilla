@@ -695,3 +695,466 @@ pub fn tile_box_intersects_rpc(
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_tiff::RpcCoeffs;
+    use cogzilla_tiff::geotiff::{
+        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
+        write_geotiff_with_options,
+    };
+
+    /// Build a well-conditioned linear RPC00B model mapping lon in [10.0, 12.0], lat in [44.0, 46.0]
+    /// onto a 100x100 image (samp in [0, 100], line in [0, 100]) with height_off = 250.0m.
+    fn sample_rpc() -> RpcCoeffs {
+        let mut line_num_coeff = [0.0; 20];
+        let mut line_den_coeff = [0.0; 20];
+        let mut samp_num_coeff = [0.0; 20];
+        let mut samp_den_coeff = [0.0; 20];
+        line_den_coeff[0] = 1.0;
+        samp_den_coeff[0] = 1.0;
+        // RPC00B index 1 = P (normalized lat), index 2 = L (normalized lon).
+        // line = line_off + line_scale * (-P), samp = samp_off + samp_scale * (L).
+        line_num_coeff[1] = -1.0;
+        samp_num_coeff[2] = 1.0;
+        RpcCoeffs {
+            err_bias: 0.0,
+            err_rand: 0.0,
+            line_off: 50.0,
+            samp_off: 50.0,
+            lat_off: 45.0,
+            long_off: 11.0,
+            height_off: 250.0,
+            line_scale: 50.0,
+            samp_scale: 50.0,
+            lat_scale: 1.0,
+            long_scale: 1.0,
+            height_scale: 500.0,
+            line_num_coeff,
+            line_den_coeff,
+            samp_num_coeff,
+            samp_den_coeff,
+            pixel_is_area: true,
+        }
+    }
+
+    fn make_f32_dem_tif(width: u32, height: u32, bbox: [f64; 4], vals: &[f32]) -> bytes::Bytes {
+        let mut raw = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let spec = GeoTiffSpec {
+            width,
+            height,
+            bands: 1,
+            sample: GeoTiffSample::F32,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            nodata: Some("nan"),
+            bbox,
+            epsg: 4326,
+        };
+        let opts = GeoTiffWriteOptions {
+            tile_size: Some(16),
+            ..GeoTiffWriteOptions::default()
+        };
+        write_geotiff_with_options(&spec, opts, |buf| buf.extend_from_slice(&raw))
+    }
+
+    fn make_u8_scene_tif(width: u32, height: u32, overviews: bool) -> bytes::Bytes {
+        let pixels = vec![128u8; (width * height) as usize];
+        let spec = GeoTiffSpec {
+            width,
+            height,
+            bands: 1,
+            sample: GeoTiffSample::U8,
+            sample_format_tag: false,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            nodata: None,
+            bbox: [10.0, 44.0, 12.0, 46.0],
+            epsg: 4326,
+        };
+        let opts = GeoTiffWriteOptions {
+            tile_size: Some(16),
+            overviews,
+            ..GeoTiffWriteOptions::default()
+        };
+        write_geotiff_with_options(&spec, opts, |buf| buf.extend_from_slice(&pixels))
+    }
+
+    #[test]
+    fn ortho_options_is_explicitly_requested_truth_table() {
+        assert!(!OrthoOptions::default().is_explicitly_requested());
+        assert!(!OrthoOptions {
+            rpc_override: Some(false),
+            rpc_height_offset: 25.0,
+            ..OrthoOptions::default()
+        }
+        .is_explicitly_requested());
+        assert!(OrthoOptions {
+            rpc_override: Some(true),
+            ..OrthoOptions::default()
+        }
+        .is_explicitly_requested());
+        assert!(OrthoOptions {
+            rpc_height: Some(100.0),
+            ..OrthoOptions::default()
+        }
+        .is_explicitly_requested());
+        assert!(OrthoOptions {
+            dem_url: Some("mem://dem.tif".into()),
+            ..OrthoOptions::default()
+        }
+        .is_explicitly_requested());
+    }
+
+    #[test]
+    fn target_deg_res_wgs84_bounds_and_dst_xy_helpers() {
+        // Geographic target resolution clamps to >= 1e-9.
+        let (rx, ry) = target_deg_res_for_bbox(&CrsModel::Geographic, [0.0, 0.0, 10.0, 5.0], 100, 50);
+        assert!((rx - 0.1).abs() < 1e-12);
+        assert!((ry - 0.1).abs() < 1e-12);
+        let (rx_tiny, ry_tiny) = target_deg_res_for_bbox(&CrsModel::Geographic, [0.0, 0.0, 0.0, 0.0], 10, 10);
+        assert_eq!((rx_tiny, ry_tiny), (1e-9, 1e-9));
+
+        // WebMercator target resolution and WGS84 envelope.
+        let m_bbox = [-111_319.49, -111_325.14, 111_319.49, 111_325.14];
+        let (mrx, mry) = target_deg_res_for_bbox(&CrsModel::Epsg3857, m_bbox, 200, 200);
+        assert!(mrx > 0.005 && mrx < 0.02);
+        assert!(mry > 0.005 && mry < 0.02);
+
+        let wgs = wgs84_bounds_for_dst_bbox(&CrsModel::Epsg3857, m_bbox);
+        assert!((wgs[0] - (-1.0)).abs() < 0.01);
+        assert!((wgs[2] - 1.0).abs() < 0.01);
+        assert!((wgs[1] - (-1.0)).abs() < 0.01);
+        assert!((wgs[3] - 1.0).abs() < 0.01);
+
+        // Geographic passthrough and non-finite fallback.
+        assert_eq!(
+            wgs84_bounds_for_dst_bbox(&CrsModel::Geographic, [1.0, 2.0, 3.0, 4.0]),
+            [1.0, 2.0, 3.0, 4.0]
+        );
+        assert_eq!(
+            wgs84_bounds_for_dst_bbox(&CrsModel::Epsg3857, [f64::NAN, 0.0, 1.0, 1.0]),
+            [-180.0, -90.0, 180.0, 90.0]
+        );
+        assert_eq!(
+            target_deg_res_for_bbox(&CrsModel::Epsg3857, [f64::NAN, 0.0, 1.0, 1.0], 10, 10),
+            (1e-5, 1e-5)
+        );
+
+        // dst_xy_to_lonlat_deg wraps geographic longitudes > 180 / < -180.
+        assert_eq!(dst_xy_to_lonlat_deg(&CrsModel::Geographic, 190.0, 10.0), (-170.0, 10.0));
+        assert_eq!(dst_xy_to_lonlat_deg(&CrsModel::Geographic, -190.0, -10.0), (170.0, -10.0));
+        assert_eq!(dst_xy_to_lonlat_deg(&CrsModel::Geographic, 15.0, 45.0), (15.0, 45.0));
+        let (lon0, lat0) = dst_xy_to_lonlat_deg(&CrsModel::Epsg3857, 0.0, 0.0);
+        assert!(lon0.abs() < 1e-9 && lat0.abs() < 1e-9);
+    }
+
+    #[test]
+    fn tile_box_intersects_rpc_handles_overlap_disjoint_and_enclosing_tile() {
+        let model = RpcModel::new(sample_rpc()).expect("valid rpc model");
+        // Directly overlapping Geographic bbox.
+        assert!(tile_box_intersects_rpc(
+            &model,
+            100,
+            100,
+            250.0,
+            &CrsModel::Geographic,
+            [10.5, 44.5, 11.5, 45.5],
+        ));
+        // Completely disjoint Geographic bbox.
+        assert!(!tile_box_intersects_rpc(
+            &model,
+            100,
+            100,
+            250.0,
+            &CrsModel::Geographic,
+            [-50.0, -20.0, -40.0, -10.0],
+        ));
+        // Huge coarse Geographic tile completely enclosing the small RPC scene
+        // (exercises the image corners/center inverse-projection branch).
+        assert!(tile_box_intersects_rpc(
+            &model,
+            100,
+            100,
+            250.0,
+            &CrsModel::Geographic,
+            [-180.0, -85.0, 180.0, 85.0],
+        ));
+        // Overlapping WebMercator tile around (11.0, 45.0).
+        let (mx0, my0) = CrsModel::Epsg3857.from_lonlat_deg(10.5, 44.5);
+        let (mx1, my1) = CrsModel::Epsg3857.from_lonlat_deg(11.5, 45.5);
+        assert!(tile_box_intersects_rpc(
+            &model,
+            100,
+            100,
+            250.0,
+            &CrsModel::Epsg3857,
+            [mx0, my0, mx1, my1],
+        ));
+    }
+
+    #[test]
+    fn prefetched_dem_empty_and_debug() {
+        let empty = PrefetchedDem::empty();
+        assert!(!empty.may_have_subcell_relief());
+        assert_eq!(empty.sample_lonlat(10.0, 45.0), None);
+        assert_eq!(empty.sample_lonlat(f64::NAN, 45.0), None);
+        let dbg = format!("{empty:?}");
+        assert!(dbg.contains("PrefetchedDem"));
+        assert!(dbg.contains("tile_count: 0"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn resolve_cog_rpc_and_select_rpc_ifd_cover_all_modes() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://scene.tif", make_u8_scene_tif(64, 64, true));
+        let ctx = TilerContext::new(store.clone(), 1024 * 1024);
+        let geo_only = ctx.open_cog("mem://scene.tif").await.unwrap();
+
+        // 1. GeoTransform-only COG (no RPC).
+        assert!(resolve_cog_rpc(&geo_only, &OrthoOptions::default()).unwrap().is_none());
+        assert!(
+            resolve_cog_rpc(
+                &geo_only,
+                &OrthoOptions {
+                    rpc_override: Some(false),
+                    ..OrthoOptions::default()
+                }
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(matches!(
+            resolve_cog_rpc(
+                &geo_only,
+                &OrthoOptions {
+                    rpc_override: Some(true),
+                    ..OrthoOptions::default()
+                }
+            ),
+            Err(TilerError::BadRequest(_))
+        ));
+        assert!(matches!(
+            resolve_cog_rpc(
+                &geo_only,
+                &OrthoOptions {
+                    rpc_height: Some(100.0),
+                    ..OrthoOptions::default()
+                }
+            ),
+            Err(TilerError::BadRequest(_))
+        ));
+        assert!(matches!(
+            resolve_cog_rpc(
+                &geo_only,
+                &OrthoOptions {
+                    dem_url: Some("mem://dem.tif".into()),
+                    ..OrthoOptions::default()
+                }
+            ),
+            Err(TilerError::BadRequest(_))
+        ));
+
+        // 2. Dual GeoTransform + RPC COG.
+        let dual = store.with_rpc(&geo_only, sample_rpc());
+        assert!(resolve_cog_rpc(&dual, &OrthoOptions::default()).unwrap().is_none());
+        let forced = resolve_cog_rpc(
+            &dual,
+            &OrthoOptions {
+                rpc_override: Some(true),
+                ..OrthoOptions::default()
+            },
+        )
+        .unwrap()
+        .expect("rpc active");
+        assert_eq!(forced.base_height, 250.0);
+
+        let with_height = resolve_cog_rpc(
+            &dual,
+            &OrthoOptions {
+                rpc_height: Some(777.0),
+                ..OrthoOptions::default()
+            },
+        )
+        .unwrap()
+        .expect("rpc active via height");
+        assert_eq!(with_height.base_height, 777.0);
+
+        // select_rpc_ifd on dual multi-IFD COG.
+        assert!(dual.index.ifds.len() >= 2);
+        let (rx0, ry0) = forced.model.nominal_deg_per_px();
+        assert_eq!(select_rpc_ifd(&dual.index, &forced.model, rx0 * 0.5, ry0 * 0.5), 0);
+        assert!(select_rpc_ifd(&dual.index, &forced.model, rx0 * 2.5, ry0 * 2.5) >= 1);
+        assert_eq!(
+            select_rpc_ifd(&dual.index, &forced.model, f64::NAN, 1.0),
+            dual.index.ifds.len() - 1
+        );
+        assert_eq!(
+            select_rpc_ifd(&dual.index, &forced.model, -1.0, 1.0),
+            dual.index.ifds.len() - 1
+        );
+
+        // 3. RPC-only COG (has_geo_transform = false).
+        let mut rpc_only_index = dual.index.clone();
+        rpc_only_index.has_geo_transform = false;
+        let rpc_only = OpenedCog::from_index(9001, "mem://rpc_only.tif", rpc_only_index);
+        let auto_rpc = resolve_cog_rpc(&rpc_only, &OrthoOptions::default())
+            .unwrap()
+            .expect("rpc-only activates automatically");
+        assert_eq!(auto_rpc.base_height, 250.0);
+        assert!(matches!(
+            resolve_cog_rpc(
+                &rpc_only,
+                &OrthoOptions {
+                    rpc_override: Some(false),
+                    ..OrthoOptions::default()
+                }
+            ),
+            Err(TilerError::BadRequest(_))
+        ));
+        let _ = select_rpc_ifd(&rpc_only.index, &auto_rpc.model, rx0, ry0);
+
+        // 4. Degenerate/singular RPC coefficients return BadRequest.
+        let mut bad_rpc = sample_rpc();
+        bad_rpc.line_num_coeff = [0.0; 20];
+        bad_rpc.samp_num_coeff = [0.0; 20];
+        let mut bad_index = geo_only.index.clone();
+        bad_index.rpc = Some(Box::new(bad_rpc));
+        let bad_cog = OpenedCog::from_index(9002, "mem://bad_rpc.tif", bad_index);
+        assert!(matches!(
+            resolve_cog_rpc(
+                &bad_cog,
+                &OrthoOptions {
+                    rpc_override: Some(true),
+                    ..OrthoOptions::default()
+                }
+            ),
+            Err(TilerError::BadRequest(_))
+        ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn bounds_and_zoom_ranges_with_ortho_cover_geotransform_and_rpc() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://scene.tif", make_u8_scene_tif(100, 100, false));
+        let ctx = TilerContext::new(store.clone(), 1024 * 1024);
+        let cog = ctx.open_cog("mem://scene.tif").await.unwrap();
+        let dual = store.with_rpc(&cog, sample_rpc());
+
+        let geo_bounds = cog_wgs84_bounds_with_ortho(&ctx, &dual, &OrthoOptions::default()).unwrap();
+        assert!((geo_bounds[0] - 10.0).abs() < 1e-6);
+        assert!((geo_bounds[2] - 12.0).abs() < 1e-6);
+
+        let rpc_opts = OrthoOptions {
+            rpc_override: Some(true),
+            ..OrthoOptions::default()
+        };
+        let rpc_bounds = cog_wgs84_bounds_with_ortho(&ctx, &dual, &rpc_opts).unwrap();
+        assert!((rpc_bounds[0] - 10.0).abs() < 0.05);
+        assert!((rpc_bounds[2] - 12.0).abs() < 0.05);
+        assert!((rpc_bounds[1] - 44.0).abs() < 0.05);
+        assert!((rpc_bounds[3] - 46.0).abs() < 0.05);
+
+        let (zmin_geo, zmax_geo) =
+            cog_web_mercator_zoom_range_with_ortho(&ctx, &dual, &OrthoOptions::default()).unwrap();
+        assert!(zmin_geo <= zmax_geo);
+        let (zmin_rpc, zmax_rpc) =
+            cog_web_mercator_zoom_range_with_ortho(&ctx, &dual, &rpc_opts).unwrap();
+        assert!(zmin_rpc <= zmax_rpc);
+
+        let (cmin_rpc, cmax_rpc) =
+            cog_tms_zoom_range_with_ortho(&ctx, &dual, "WorldCRS84Quad", &rpc_opts).unwrap();
+        assert!(cmin_rpc <= cmax_rpc);
+        let (wmin_rpc, wmax_rpc) =
+            cog_tms_zoom_range_with_ortho(&ctx, &dual, "WebMercatorQuad", &rpc_opts).unwrap();
+        assert_eq!((wmin_rpc, wmax_rpc), (zmin_rpc, zmax_rpc));
+
+        let (cmin_geo, cmax_geo) =
+            cog_tms_zoom_range_with_ortho(&ctx, &dual, "WorldCRS84Quad", &OrthoOptions::default())
+                .unwrap();
+        assert!(cmin_geo <= cmax_geo);
+        let (unk_min, unk_max) =
+            cog_tms_zoom_range_with_ortho(&ctx, &dual, "UnknownTms", &OrthoOptions::default())
+                .unwrap();
+        assert_eq!((unk_min, unk_max), (zmin_geo, zmax_geo));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn prefetch_dem_bounds_and_points_bilinear_sampling_and_edge_cases() {
+        let store = MemoryByteStore::new();
+        // 16x16 DEM over lon [0.0, 16.0], lat [0.0, 16.0] (1 deg/pixel).
+        // Row 0 is top (lat 15.5), col 0 is left (lon 0.5).
+        // Value = 100.0 + col * 10.0 + row * 100.0, with one NaN pixel at (col=15, row=15).
+        let mut vals = vec![0.0f32; 16 * 16];
+        for r in 0..16 {
+            for c in 0..16 {
+                vals[r * 16 + c] = if r == 15 && c == 15 {
+                    f32::NAN
+                } else {
+                    100.0 + (c as f32) * 10.0 + (r as f32) * 100.0
+                };
+            }
+        }
+        store.insert("mem://dem.tif", make_f32_dem_tif(16, 16, [0.0, 0.0, 16.0, 16.0], &vals));
+        let ctx = TilerContext::new(store, 1024 * 1024);
+
+        let dem = prefetch_dem_for_wgs84_bounds(
+            &ctx,
+            "mem://dem.tif",
+            [1.0, 1.0, 15.0, 15.0],
+            (1.0, 1.0),
+            12.5, // height_offset N
+        )
+        .await
+        .unwrap();
+
+        // Exact pixel center (col=2, row=3) -> lon=2.5, lat=16.0 - 3.5 = 12.5
+        // Raw elevation = 100 + 20 + 300 = 420.0, plus height_offset 12.5 = 432.5.
+        let h_center = dem.sample_lonlat(2.5, 12.5).expect("center sample");
+        assert!((h_center - 432.5).abs() < 1e-4, "got {h_center}");
+
+        // Midpoint between (col=2,row=3)=420, (3,3)=430, (2,4)=520, (3,4)=530 -> avg 475 + 12.5 = 487.5.
+        let h_mid = dem.sample_lonlat(3.0, 12.0).expect("midpoint sample");
+        assert!((h_mid - 487.5).abs() < 1e-4, "got {h_mid}");
+
+        // Out-of-bounds and NaN coordinates return None.
+        assert_eq!(dem.sample_lonlat(-1.0, 8.0), None);
+        assert_eq!(dem.sample_lonlat(8.0, 20.0), None);
+        assert_eq!(dem.sample_lonlat(f64::NAN, 8.0), None);
+
+        // Inverted or disjoint bounds return empty DEM.
+        let inv = prefetch_dem_for_wgs84_bounds(&ctx, "mem://dem.tif", [10.0, 0.0, 5.0, 5.0], (1.0, 1.0), 0.0)
+            .await
+            .unwrap();
+        assert_eq!(inv.sample_lonlat(2.5, 12.5), None);
+
+        let disjoint =
+            prefetch_dem_for_wgs84_bounds(&ctx, "mem://dem.tif", [50.0, 50.0, 60.0, 60.0], (1.0, 1.0), 0.0)
+                .await
+                .unwrap();
+        assert_eq!(disjoint.sample_lonlat(55.0, 55.0), None);
+
+        // prefetch_dem_for_points: valid points vs all-NaN points.
+        let dem_pts = prefetch_dem_for_points(&ctx, "mem://dem.tif", &[(2.5, 12.5)], 5.0)
+            .await
+            .unwrap();
+        let h_pt = dem_pts.sample_lonlat(2.5, 12.5).expect("point sample");
+        assert!((h_pt - 425.0).abs() < 1e-4, "got {h_pt}");
+
+        let dem_nan = prefetch_dem_for_points(&ctx, "mem://dem.tif", &[(f64::NAN, 12.5), (2.5, 95.0)], 0.0)
+            .await
+            .unwrap();
+        assert_eq!(dem_nan.sample_lonlat(2.5, 12.5), None);
+    }
+}
