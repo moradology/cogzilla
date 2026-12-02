@@ -448,3 +448,294 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
     let val = block_in_place_if_multithread(win.n_px >= 65_536, compute_cpu);
     Ok(Some((val, used_assets)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_kernel::ExprProgram;
+    use cogzilla_raster::SampleType;
+    use cogzilla_tiff::geotiff::{GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+    use cogzilla_zonal::zones::{ZoneGeometry, ZoneValue};
+
+    fn make_cog(vals: &[f32], w: u32, h: u32, bbox: [f64; 4]) -> Vec<u8> {
+        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        write_geotiff_typed_f32_chw_with_options(
+            &raw,
+            SampleType::Float32,
+            None,
+            None,
+            |v| v,
+            GeoTiffGridSpec {
+                width: w,
+                height: h,
+                bbox,
+                epsg: 4326,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        )
+        .to_vec()
+    }
+
+    fn square_poly(x0: f64, y0: f64, x1: f64, y1: f64) -> ZoneGeometry {
+        ZoneGeometry::Polygon(vec![vec![
+            [x0, y0],
+            [x1, y0],
+            [x1, y1],
+            [x0, y1],
+            [x0, y0],
+        ]])
+    }
+
+    #[test]
+    fn burn_zones_to_geobox_rasterizes_polygon_labels() {
+        let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::Geographic, 8, 8).unwrap();
+        let feat = ZoneFeature {
+            id: Some(ZoneValue::Int(1)),
+            properties: BTreeMap::new(),
+            geometry: square_poly(-10.0, 40.0, -9.5, 41.0),
+            srid: None,
+        };
+        let burned = burn_zones_to_geobox(
+            &geobox,
+            &[feat],
+            &CrsModel::Geographic,
+            BurnMode::Constant {
+                fill_value: 1,
+                background: 0,
+                all_touched: false,
+            },
+        )
+        .unwrap();
+        match burned {
+            BurnedLabels::I32 { data, width, height } => {
+                assert_eq!((width, height), (8, 8));
+                assert_eq!(data.len(), 64);
+                let non_zero = data.iter().filter(|&&l| l != 0).count();
+                assert_eq!(non_zero, 32);
+            }
+            other => panic!("expected BurnedLabels::I32, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_native_exact_multi_cog_expr_stats_covers_ndvi_nodata_empty_and_errors() {
+        let bbox = [-10.0, 40.0, -9.0, 41.0];
+        let mut nir = vec![0.8f32; 64];
+        let red = vec![0.2f32; 64];
+        // Mark first 8 pixels as NaN (nodata)
+        for v in &mut nir[..8] {
+            *v = f32::NAN;
+        }
+        let store = MemoryByteStore::new();
+        store.insert("mem://nir.tif", make_cog(&nir, 8, 8, bbox));
+        store.insert("mem://red.tif", make_cog(&red, 8, 8, bbox));
+        store.insert("mem://other.tif", make_cog(&[1.0; 16], 4, 4, bbox));
+        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+        let c_nir = ctx.open_cog("mem://nir.tif").await.unwrap();
+        let c_red = ctx.open_cog("mem://red.tif").await.unwrap();
+        let c_other = ctx.open_cog("mem://other.tif").await.unwrap();
+
+        let (pm, _) = PolygonMask::from_zone_geometry_in_crs(&square_poly(-10.0, 40.0, -9.0, 41.0), None).unwrap();
+        let prog = ExprProgram::compile("(b1-b2)/(b1+b2)").unwrap();
+        let exprs = vec![("ndvi".to_string(), prog)];
+        let stats_opts = StatsOptions::default();
+
+        // Empty cogs -> BadRequest
+        let err_empty = compute_native_exact_multi_cog_expr_stats(
+            &ctx,
+            &[],
+            &MultiCogExprStatsParams {
+                slot_bands: None,
+                pm: &pm,
+                max_size: 64,
+                unscale: false,
+                nodata_override: None,
+                exprs: &exprs,
+                opts: &stats_opts,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_empty, TilerError::BadRequest(_)));
+
+        // 2-COG NDVI expression with nodata exclusion -> mean == 0.6
+        let res = compute_native_exact_multi_cog_expr_stats(
+            &ctx,
+            &[c_nir.clone(), c_red.clone()],
+            &MultiCogExprStatsParams {
+                slot_bands: None,
+                pm: &pm,
+                max_size: 64,
+                unscale: false,
+                nodata_override: None,
+                exprs: &exprs,
+                opts: &stats_opts,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!((res["b1"]["mean"].as_f64().unwrap() - 0.6).abs() < 1e-4);
+        assert!(res["b1"]["valid_percent"].as_f64().unwrap() < 95.0);
+
+        // Disjoint polygon -> empty stats (valid_pixels == 0)
+        let (pm_out, _) = PolygonMask::from_zone_geometry_in_crs(&square_poly(5.0, 5.0, 6.0, 6.0), None).unwrap();
+        let empty = compute_native_exact_multi_cog_expr_stats(
+            &ctx,
+            &[c_nir.clone(), c_red],
+            &MultiCogExprStatsParams {
+                slot_bands: None,
+                pm: &pm_out,
+                max_size: 64,
+                unscale: false,
+                nodata_override: None,
+                exprs: &exprs,
+                opts: &stats_opts,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(empty["b1"]["valid_pixels"].as_f64().unwrap_or(0.0), 0.0);
+
+        // Heterogeneous grids -> Ok(None) fallback
+        let hetero = compute_native_exact_multi_cog_expr_stats(
+            &ctx,
+            &[c_nir, c_other],
+            &MultiCogExprStatsParams {
+                slot_bands: None,
+                pm: &pm,
+                max_size: 64,
+                unscale: false,
+                nodata_override: None,
+                exprs: &exprs,
+                opts: &stats_opts,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(hetero.is_none());
+    }
+
+    #[cfg(feature = "mosaic")]
+    #[tokio::test]
+    async fn compute_native_exact_mosaic_fold_stats_covers_mean_count_errors_and_hetero() {
+        let bbox = [-10.0, 40.0, -9.0, 41.0];
+        let store = MemoryByteStore::new();
+        store.insert("mem://s1.tif", make_cog(&[10.0; 64], 8, 8, bbox));
+        store.insert("mem://s2.tif", make_cog(&[30.0; 64], 8, 8, bbox));
+        store.insert("mem://other.tif", make_cog(&[5.0; 16], 4, 4, bbox));
+        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+        let s1 = ctx.open_cog("mem://s1.tif").await.unwrap();
+        let s2 = ctx.open_cog("mem://s2.tif").await.unwrap();
+        let other = ctx.open_cog("mem://other.tif").await.unwrap();
+
+        let (pm, _) = PolygonMask::from_zone_geometry_in_crs(&square_poly(-10.0, 40.0, -9.0, 41.0), None).unwrap();
+        let stats_opts = StatsOptions::default();
+
+        // Empty assets -> Ok(None)
+        assert!(
+            compute_native_exact_mosaic_fold_stats(
+                &ctx,
+                &[],
+                &MosaicFoldStatsParams {
+                    pm: &pm,
+                    max_size: 64,
+                    unscale: false,
+                    nodata_override: None,
+                    method: Selection::Mean,
+                    quality_expr: None,
+                    max_fold_bytes: 16 * 1024 * 1024,
+                    opts: &stats_opts,
+                },
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+
+        // Two co-registered scenes with Mean -> 20.0
+        let (mean_val, used) = compute_native_exact_mosaic_fold_stats(
+            &ctx,
+            &[("mem://s1.tif".into(), s1.clone()), ("mem://s2.tif".into(), s2.clone())],
+            &MosaicFoldStatsParams {
+                pm: &pm,
+                max_size: 64,
+                unscale: false,
+                nodata_override: None,
+                method: Selection::Mean,
+                quality_expr: None,
+                max_fold_bytes: 16 * 1024 * 1024,
+                opts: &stats_opts,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!((mean_val["b1"]["mean"].as_f64().unwrap() - 20.0).abs() < 1e-4);
+        assert_eq!(used.len(), 2);
+
+        // Selection::Count -> 2.0
+        let (cnt_val, _) = compute_native_exact_mosaic_fold_stats(
+            &ctx,
+            &[("mem://s1.tif".into(), s1.clone()), ("mem://s2.tif".into(), s2.clone())],
+            &MosaicFoldStatsParams {
+                pm: &pm,
+                max_size: 64,
+                unscale: false,
+                nodata_override: None,
+                method: Selection::Count,
+                quality_expr: None,
+                max_fold_bytes: 16 * 1024 * 1024,
+                opts: &stats_opts,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!((cnt_val["b1"]["mean"].as_f64().unwrap() - 2.0).abs() < 1e-4);
+
+        // LastBandLow on 1-band scenes -> BadRequest
+        let err = compute_native_exact_mosaic_fold_stats(
+            &ctx,
+            &[("mem://s1.tif".into(), s1.clone()), ("mem://s2.tif".into(), s2)],
+            &MosaicFoldStatsParams {
+                pm: &pm,
+                max_size: 64,
+                unscale: false,
+                nodata_override: None,
+                method: Selection::LastBandLow,
+                quality_expr: None,
+                max_fold_bytes: 16 * 1024 * 1024,
+                opts: &stats_opts,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(_)));
+
+        // Heterogeneous grids -> Ok(None)
+        assert!(
+            compute_native_exact_mosaic_fold_stats(
+                &ctx,
+                &[("mem://s1.tif".into(), s1), ("mem://other.tif".into(), other)],
+                &MosaicFoldStatsParams {
+                    pm: &pm,
+                    max_size: 64,
+                    unscale: false,
+                    nodata_override: None,
+                    method: Selection::Mean,
+                    quality_expr: None,
+                    max_fold_bytes: 16 * 1024 * 1024,
+                    opts: &stats_opts,
+                },
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+    }
+}

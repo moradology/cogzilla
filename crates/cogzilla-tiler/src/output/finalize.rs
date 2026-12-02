@@ -68,3 +68,103 @@ pub fn finalize_image_output(
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geotiff_stage_options_resets_only_when_retyping_float_or_npy_geotiff() {
+        let custom = GeoTiffWriteOptions {
+            tile_size: Some(128),
+            overviews: true,
+            ..GeoTiffWriteOptions::default()
+        };
+
+        // Retyping a GeoTIFF from RawF32 / RawF64 / Npy drops intermediate tiling/overviews.
+        for fmt in [OutputFormat::RawF32, OutputFormat::RawF64, OutputFormat::Npy] {
+            let staged = geotiff_stage_options(custom, fmt, GEOTIFF_CONTENT_TYPE, true);
+            assert!(!staged.overviews, "expected default options for {fmt:?}");
+        }
+
+        // Without retype, or for visual formats / non-GeoTIFF content-type, base options persist.
+        assert!(geotiff_stage_options(custom, OutputFormat::RawF32, GEOTIFF_CONTENT_TYPE, false).overviews);
+        assert!(geotiff_stage_options(custom, OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE, true).overviews);
+        assert!(geotiff_stage_options(custom, OutputFormat::RawF32, "image/png", true).overviews);
+    }
+
+    #[test]
+    fn finalize_image_output_auto_fmt_picks_jpeg_when_opaque_and_png_when_transparent() {
+        let opaque_rgba = Bytes::from([200u8, 100, 50, 255].repeat(4));
+        let (jpeg_bytes, jpeg_ct) = finalize_image_output(
+            opaque_rgba,
+            "image/png",
+            OutputFormat::RawRgba,
+            true,
+            2,
+            2,
+            [0.0, 0.0, 1.0, 1.0],
+            4326,
+            85,
+            true,
+            GeoTiffWriteOptions::default(),
+        );
+        assert_eq!(jpeg_ct, "image/jpeg");
+        assert!(jpeg_bytes.starts_with(&[0xFF, 0xD8]));
+
+        let mut transparent_rgba = [200u8, 100, 50, 255].repeat(4);
+        transparent_rgba[3] = 0;
+        let (png_bytes, png_ct) = finalize_image_output(
+            Bytes::from(transparent_rgba),
+            "image/png",
+            OutputFormat::RawRgba,
+            true,
+            2,
+            2,
+            [0.0, 0.0, 1.0, 1.0],
+            4326,
+            85,
+            true,
+            GeoTiffWriteOptions::default(),
+        );
+        assert_eq!(png_ct, "image/png");
+        assert!(png_bytes.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn finalize_image_output_non_auto_wraps_geotiff_and_passes_through_png() {
+        let rgba = Bytes::from([10u8, 20, 30, 255].repeat(4));
+        let (tif, ct) = finalize_image_output(
+            rgba,
+            GEOTIFF_CONTENT_TYPE,
+            OutputFormat::RawRgba,
+            false,
+            2,
+            2,
+            [0.0, 0.0, 1.0, 1.0],
+            4326,
+            85,
+            true,
+            GeoTiffWriteOptions::default(),
+        );
+        assert_eq!(ct, GEOTIFF_CONTENT_TYPE);
+        assert!(tif.starts_with(b"II*\0"));
+
+        let fake_png = Bytes::from_static(b"\x89PNG\r\n\x1a\npayload");
+        let (passed, pass_ct) = finalize_image_output(
+            fake_png.clone(),
+            "image/png",
+            OutputFormat::Png,
+            false,
+            2,
+            2,
+            [0.0, 0.0, 1.0, 1.0],
+            4326,
+            85,
+            false,
+            GeoTiffWriteOptions::default(),
+        );
+        assert_eq!(pass_ct, "image/png");
+        assert_eq!(passed, fake_png);
+    }
+}
