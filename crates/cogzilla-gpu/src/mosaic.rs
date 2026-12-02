@@ -2024,27 +2024,15 @@ mod tests {
 
     #[test]
     fn pixel_selection_codes_match_mosaic_wgsl() {
-        let mut wgsl_codes: Vec<u32> = Vec::new();
-        let needle = "params.method == ";
-        let mut rest = crate::shaders::MOSAIC_WGSL;
-        while let Some(pos) = rest.find(needle) {
-            rest = &rest[pos + needle.len()..];
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if !digits.is_empty() {
-                wgsl_codes.push(digits.parse().expect("valid u32 method literal"));
-            }
-        }
-        wgsl_codes.sort_unstable();
-        wgsl_codes.dedup();
-
-        let rust_codes: Vec<u32> = GpuPixelSelection::ALL
+        let rust_codes: std::collections::BTreeSet<u32> = GpuPixelSelection::ALL
             .into_iter()
             .map(GpuPixelSelection::as_u32)
             .collect();
-
-        assert_eq!(
-            wgsl_codes, rust_codes,
-            "mosaic.wgsl params.method branches must match GpuPixelSelection::as_u32() exactly"
+        crate::wire_modes::assert_wire_modes(
+            crate::shaders::MOSAIC_WGSL,
+            "params.method == ",
+            &rust_codes,
+            "mosaic.wgsl vs GpuPixelSelection::as_u32()",
         );
     }
 }

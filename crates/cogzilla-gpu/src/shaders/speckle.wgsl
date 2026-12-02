@@ -161,7 +161,7 @@ fn eval_speckle_from_shared(lx: u32, ly: u32, r_u: u32) -> f32 {
                 w = clamp((variance - sig_noise2) / (variance * (1.0 + cu2)), 0.0, 1.0);
             }
             filtered = mu + w * (z - mu);
-        } else {
+        } else if (params.alg_mode == 1u) {
             // Gamma-MAP (Lopes et al. 1990)
             let ci2 = variance / (mu * mu);
             let cmax2 = 2.0 * cu2;

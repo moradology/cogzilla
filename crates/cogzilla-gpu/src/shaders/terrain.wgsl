@@ -29,7 +29,8 @@ struct TerrainParams {
     ambient_svf: f32,
     formula_flags: u32,
     saturation: f32,
-    _pad4: u32,
+    /// Algorithm sub-mode from DemAlgorithm::gpu_submode(): curvature kind (0..=4), openness kind (0/1), or normalize flag (0/1 for tri/roughness/tpi).
+    alg_submode: u32,
     _pad5: u32,
 }
 
@@ -245,7 +246,7 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
         let dot = eval_multidir_dot(gx, gy);
         return trunc(clamp(dot * 127.5 + 127.5, 0.0, 255.0));
     } else if (params.alg_mode == 7u) {
-        // Surface curvature (m^-1); sub-mode in _pad1: 0=mean, 1=profile, 2=planform, 3=tangential, 4=gaussian.
+        // Surface curvature (m^-1); alg_submode: 0=mean, 1=profile, 2=planform, 3=tangential, 4=gaussian.
         let nw = shared_elev[(cy - 1u) * 18u + cx - 1u];
         let ne = shared_elev[(cy - 1u) * 18u + cx + 1u];
         let sw = shared_elev[(cy + 1u) * 18u + cx - 1u];
@@ -273,26 +274,27 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
         }
         let s2 = p * p + q * q;
         let w1 = 1.0 + s2;
-        let sub = u32(round(params._pad1));
-        if (sub == 0u) {
+        if (params.alg_submode == 0u) {
             return ((1.0 + q * q) * z_xx - 2.0 * p * q * z_xy + (1.0 + p * p) * z_yy) / (2.0 * w1 * sqrt(w1));
-        } else if (sub == 1u) {
+        } else if (params.alg_submode == 1u) {
             if (s2 < 1e-18) {
                 return 0.0;
             }
             return (p * p * z_xx + 2.0 * p * q * z_xy + q * q * z_yy) / (s2 * w1 * sqrt(w1));
-        } else if (sub == 2u) {
+        } else if (params.alg_submode == 2u) {
             if (s2 < 1e-18) {
                 return 0.0;
             }
             return (q * q * z_xx - 2.0 * p * q * z_xy + p * p * z_yy) / (s2 * sqrt(s2));
-        } else if (sub == 3u) {
+        } else if (params.alg_submode == 3u) {
             if (s2 < 1e-18) {
                 return 0.0;
             }
             return (q * q * z_xx - 2.0 * p * q * z_xy + p * p * z_yy) / (s2 * sqrt(w1));
-        } else {
+        } else if (params.alg_submode == 4u) {
             return (z_xx * z_yy - z_xy * z_xy) / (w1 * w1);
+        } else {
+            return nan_f32();
         }
     } else if (params.alg_mode == 8u) {
         // Riley (1999) / gdaldem TRI: sqrt(sum_{i=1..8} (z_i - z_c)^2) with coastline scaling.
@@ -318,7 +320,7 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
         if (cnt != 8u) {
             raw = sqrt(sum_sq * (8.0 / f32(cnt)));
         }
-        if (params._pad1 > 0.5) {
+        if (params.alg_submode == 1u) {
             return raw * 0.5 * (params.inv_dx + params.inv_dy);
         }
         return raw;
@@ -339,7 +341,7 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
             }
         }
         let raw = hi - lo;
-        if (params._pad1 > 0.5) {
+        if (params.alg_submode == 1u) {
             return raw * 0.5 * (params.inv_dx + params.inv_dy);
         }
         return raw;
@@ -363,7 +365,7 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
             return 0.0;
         }
         let raw = z_c - sum / f32(cnt);
-        if (params._pad1 > 0.5) {
+        if (params.alg_submode == 1u) {
             return raw * 0.5 * (params.inv_dx + params.inv_dy);
         }
         return raw;
@@ -780,7 +782,7 @@ fn eval_tpi_from_vert(px: u32, py: u32, lx: u32, ly: u32, r: u32) -> f32 {
         return 0.0;
     }
     let raw = -(s + c) / f32(cnt - 1u);
-    if (params._pad1 > 0.5) {
+    if (params.alg_submode == 1u) {
         return raw * params._pad3;
     }
     return raw;
@@ -1011,8 +1013,12 @@ fn eval_horizon_pixel(px: u32, py: u32) -> f32 {
     if (params.alg_mode == 11u) {
         return eval_horizon_svf_at(px, py, z_c, params.horizon_dirs, params.horizon_radius);
     } else if (params.alg_mode == 12u) {
-        let is_neg = params._pad1 > 0.5;
-        return eval_horizon_openness_at(px, py, z_c, params.horizon_dirs, params.horizon_radius, is_neg);
+        if (params.alg_submode == 0u) {
+            return eval_horizon_openness_at(px, py, z_c, params.horizon_dirs, params.horizon_radius, false);
+        } else if (params.alg_submode == 1u) {
+            return eval_horizon_openness_at(px, py, z_c, params.horizon_dirs, params.horizon_radius, true);
+        }
+        return nan_f32();
     } else if (params.alg_mode == 13u) {
         return eval_horizon_shadow_at(
             px,

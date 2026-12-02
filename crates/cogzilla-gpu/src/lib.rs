@@ -82,6 +82,8 @@ pub(crate) mod wgpu_util;
 
 #[cfg(test)]
 mod layout_reflection_tests;
+#[cfg(test)]
+mod wire_modes;
 
 pub use batch::{GpuTileBatcher, TileCoordSlice};
 pub use cache::{GpuCacheStats, GpuMultiBandCache, GpuSlabCache, MultiBandSlabKey, SlabKey};

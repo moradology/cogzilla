@@ -282,7 +282,7 @@ macro_rules! private_layout_tests {
                 src_w, src_h, src_stride, dst_w, dst_h, resample_mode, alg_mode, coord_mode,
                 inv_dx, inv_dy, z_factor, sun_e, sun_n, sun_u, rescale_min, inv_range_255,
                 inv_range_254, _pad1, _pad2, _pad3, horizon_radius, horizon_dirs, penumbra_deg,
-                ambient_svf, formula_flags, saturation, _pad4, _pad5,
+                ambient_svf, formula_flags, saturation, alg_submode, _pad5,
             } => TERRAIN_WGSL(0, 0);
             layout_expr_params: ExprParams {
                 src_w, src_h, src_stride, band_stride, dst_w, dst_h, num_bands, num_instrs,

@@ -46,7 +46,16 @@ impl CurvatureKind {
         }
     }
 
-    /// Sub-mode integer written into `TerrainParams._pad1` for `alg_mode == 7`.
+    /// All [`CurvatureKind`] variants in declaration order.
+    pub const ALL: [Self; 5] = [
+        Self::Mean,
+        Self::Profile,
+        Self::Planform,
+        Self::Tangential,
+        Self::Gaussian,
+    ];
+
+    /// Sub-mode integer written into `TerrainParams.alg_submode` for `alg_mode == 7`.
     #[inline(always)]
     pub const fn gpu_submode(self) -> u32 {
         match self {
@@ -107,7 +116,10 @@ impl OpennessKind {
         }
     }
 
-    /// Sub-mode integer written into `TerrainParams._pad1` for `alg_mode == 12`.
+    /// All [`OpennessKind`] variants in declaration order.
+    pub const ALL: [Self; 2] = [Self::Positive, Self::Negative];
+
+    /// Sub-mode integer written into `TerrainParams.alg_submode` for `alg_mode == 12`.
     #[inline(always)]
     pub const fn gpu_submode(self) -> u32 {
         match self {
@@ -359,7 +371,7 @@ impl DemAlgorithm {
         self.output_channels() == 3
     }
 
-    /// Optional GPU sub-mode written into `TerrainParams._pad1`.
+    /// Optional GPU sub-mode written into `TerrainParams.alg_submode`.
     #[inline(always)]
     pub const fn gpu_submode(self) -> u32 {
         match self {

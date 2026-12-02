@@ -70,7 +70,8 @@ struct TerrainParams {
     ambient_svf: f32,
     formula_flags: u32,
     saturation: f32,
-    _pad4: u32,
+    /// Sub-mode for the algorithm in `alg_mode`; [`DemAlgorithm::gpu_submode`] is the only writer.
+    alg_submode: u32,
     _pad5: u32,
 }
 
@@ -1398,17 +1399,11 @@ impl TerrainAlgUniforms {
             DemAlgorithm::Slope { z_factor } => {
                 u.z_factor = z_factor;
             }
-            DemAlgorithm::Curvature { kind, z_factor } => {
+            DemAlgorithm::Curvature { z_factor, .. } => {
                 u.z_factor = z_factor;
-                u.pad1 = kind.gpu_submode() as f32;
             }
-            DemAlgorithm::Tri { normalize } | DemAlgorithm::Roughness { normalize } => {
-                u.pad1 = if normalize { 1.0 } else { 0.0 };
-            }
-            DemAlgorithm::Tpi {
-                radius, normalize, ..
-            } => {
-                u.pad1 = if normalize { 1.0 } else { 0.0 };
+            DemAlgorithm::Tri { .. } | DemAlgorithm::Roughness { .. } => {}
+            DemAlgorithm::Tpi { radius, .. } => {
                 u.pad2 = radius as f32;
             }
             DemAlgorithm::Contours {
@@ -1429,13 +1424,12 @@ impl TerrainAlgUniforms {
                 u.horizon_dirs = u32::from(directions.clamp(1, 32));
             }
             DemAlgorithm::Openness {
-                kind,
                 radius,
                 directions,
                 z_factor,
+                ..
             } => {
                 u.z_factor = z_factor;
-                u.pad1 = kind.gpu_submode() as f32;
                 u.horizon_radius = u32::from(radius.clamp(8, 64));
                 u.horizon_dirs = u32::from(directions.clamp(1, 32));
             }
@@ -2380,7 +2374,7 @@ impl WorkerGpu {
             ambient_svf: u.ambient_svf,
             formula_flags,
             saturation,
-            _pad4: 0,
+            alg_submode: alg.gpu_submode(),
             _pad5: 0,
         };
         self.queue
@@ -4504,14 +4498,6 @@ mod tests {
 
     #[test]
     fn dem_algorithm_gpu_modes_match_terrain_wgsl() {
-        let wgsl = include_str!("shaders/terrain.wgsl");
-        let mut shader_modes = std::collections::BTreeSet::new();
-        for part in wgsl.split("params.alg_mode == ").skip(1) {
-            let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(m) = digits.parse::<u32>() {
-                shader_modes.insert(m);
-            }
-        }
         let rust_cases: &[(&str, DemAlgorithm, Option<u32>)] = &[
             (
                 "Hillshade",
@@ -4601,9 +4587,11 @@ mod tests {
                 rust_modes.insert(m);
             }
         }
-        assert_eq!(
-            shader_modes, rust_modes,
-            "terrain.wgsl alg_mode literals must match DemAlgorithm::gpu_mode()"
+        crate::wire_modes::assert_wire_modes(
+            include_str!("shaders/terrain.wgsl"),
+            "params.alg_mode == ",
+            &rust_modes,
+            "terrain.wgsl vs DemAlgorithm::gpu_mode()",
         );
     }
 
