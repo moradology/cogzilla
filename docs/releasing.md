@@ -102,7 +102,50 @@ gh workflow run publish-crates.yml -f tag=v0.15.0 -f dry_run=true
 gh workflow run publish-crates.yml -f tag=v0.15.0 -f dry_run=false
 ```
 
-Optional `wave` (matching `[workspace.metadata.publish.waves.<name>]`) or `packages` (comma-separated allowlisted crate names) inputs can be supplied to verify or promote a subset of crates in topological order.
+Optional `wave` (matching `[workspace.metadata.publish.waves.<name>]`), `packages` (comma-separated allowlisted crate names), `semver_baseline_rev`, or `semver_baseline_version` inputs can be supplied to verify or promote a subset of crates in topological order and control the `cargo-semver-checks` baseline.
+
+## Semver compatibility checks (`cargo-semver-checks`)
+
+The `verify` job in [`.github/workflows/publish-crates.yml`](../.github/workflows/publish-crates.yml) runs [`scripts/check_semver.py`](../scripts/check_semver.py) using a pinned [`cargo-semver-checks`](https://github.com/obi1kenobi/cargo-semver-checks) release (`cargo-semver-checks@0.51.0`, compatible with Rust `>= 1.93` rustdoc) installed via `taiki-e/install-action@v2`. The pinned version in `scripts/check_semver.py` (`PINNED_CARGO_SEMVER_CHECKS_VERSION`) is checked by [`scripts/test_check_semver.py`](../scripts/test_check_semver.py) so the script and workflow stay in sync.
+
+### Checked crates and feature matrix
+
+`cargo-semver-checks` defaults to an all-non-unstable feature heuristic when no feature flags are passed, and uses `--default-features` / `--only-explicit-features` (rather than Cargo's `--no-default-features`) to lock exact feature sets. `scripts/check_semver.py` checks both advertised **default** and **slim** configurations for `cogzilla-tiler` and `cogzilla-api`:
+
+| Crate | Profile | Exact feature flags | Purpose |
+| :--- | :--- | :--- | :--- |
+| `cogzilla-tiler` | `default` | `--default-features` | Full default surface (`native`, `zarr`, `pmtiles`, `stac`, `mosaic`) |
+| `cogzilla-tiler` | `slim` | `--only-explicit-features` | Pure-Rust COG core (`--no-default-features`) |
+| `cogzilla-tiler` | `slim-native-io` | `--only-explicit-features --features native-io` | Async native COG reader without Zarr/PMTiles/STAC/mosaic |
+| `cogzilla-api` | `default` | `--default-features` | Full default HTTP surface (`gpu`, `pgstac`) |
+| `cogzilla-api` | `slim` | `--only-explicit-features` | CPU-only HTTP core (`--no-default-features`) |
+| `cogzilla-api` | `slim-tower` | `--only-explicit-features --features tower` | Slim HTTP core with the Axum/Tower adapter |
+
+### Baseline pinning and transition to crates.io
+
+1. **Before the first crates.io publish** (initial baseline): `scripts/check_semver.py` defaults to `--baseline-rev <DEFAULT_BASELINE_REV>`, a pinned Git commit SHA recording the agreed public surface for `cogzilla-tiler` and `cogzilla-api` (currently `21e81b8e415e74827135243e810b7e3ad7794dcb`). The `verify` job checks out with `fetch-depth: 0` so Git revision baselines resolve reliably.
+2. **After `cogzilla-tiler` and `cogzilla-api` are published to crates.io**: compare against the latest published registry version using `--baseline-version <X.Y.Z>` (or `semver_baseline_version` in `workflow_dispatch`), and update the default baseline when cutting a new minor/major release line.
+
+### Running locally and in GitHub Actions
+
+```bash
+# Preview the exact cargo-semver-checks commands without executing them:
+python3 scripts/check_semver.py --dry-run
+
+# Check against the pinned initial Git revision baseline (requires cargo-semver-checks 0.51.0):
+python3 scripts/check_semver.py
+
+# Check against a specific Git revision or tag:
+python3 scripts/check_semver.py --baseline-rev v0.14.0
+
+# Check against a published crates.io version (after first publish):
+python3 scripts/check_semver.py --baseline-version 0.14.0
+
+# Verify in GitHub Actions with an explicit crates.io baseline version (dry run):
+gh workflow run publish-crates.yml -f tag=v0.15.0 -f dry_run=true -f semver_baseline_version=0.14.0
+```
+
+To confirm breaking-change detection locally before a release, temporarily remove or change a `pub` item in `crates/cogzilla-tiler/src/lib.rs` or `crates/cogzilla-api/src/lib.rs` and run `python3 scripts/check_semver.py --baseline-rev HEAD`; `cargo-semver-checks` should report the violation and exit non-zero.
 
 ## Partial-release recovery
 

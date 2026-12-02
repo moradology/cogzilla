@@ -36,6 +36,16 @@ on:
         required: false
         default: ""
         type: string
+      semver_baseline_rev:
+        description: "Optional git revision baseline for cargo-semver-checks (defaults to pinned rev in scripts/check_semver.py)"
+        required: false
+        default: ""
+        type: string
+      semver_baseline_version:
+        description: "Optional published crates.io baseline version for cargo-semver-checks (e.g. 0.14.0)"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: crates-io-release
@@ -62,15 +72,46 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          # Full history is required so `cargo-semver-checks --baseline-rev` can resolve
+          # the pinned baseline revision or prior release tag.
+          fetch-depth: 0
 
-      - name: Install Rust stable (>= 1.90 for multi-package publish dry-run)
+      - name: Install Rust stable (>= 1.93 for multi-package publish dry-run and cargo-semver-checks)
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Install pinned cargo-semver-checks
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks@0.51.0
 
       - name: Install nasm (for mozjpeg SIMD)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nasm
 
-      - name: Run release script unit tests
-        run: python3 -m unittest scripts/test_crates_release.py -v
+      - name: Run release and semver script unit tests
+        run: |
+          python3 -m unittest scripts/test_crates_release.py -v
+          python3 -m unittest scripts/test_check_semver.py -v
+
+      - name: Check semver compatibility for cogzilla-tiler and cogzilla-api
+        env:
+          RELEASE_PACKAGES: ${{ github.event_name == 'workflow_dispatch' && inputs.packages || '' }}
+          SEMVER_BASELINE_REV: ${{ github.event_name == 'workflow_dispatch' && inputs.semver_baseline_rev || '' }}
+          SEMVER_BASELINE_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.semver_baseline_version || '' }}
+        run: |
+          args=()
+          if [[ -n "$SEMVER_BASELINE_VERSION" && -n "$SEMVER_BASELINE_REV" ]]; then
+            echo "error: set at most one of semver_baseline_version or semver_baseline_rev" >&2
+            exit 1
+          fi
+          if [[ -n "$SEMVER_BASELINE_VERSION" ]]; then
+            args+=(--baseline-version "$SEMVER_BASELINE_VERSION")
+          elif [[ -n "$SEMVER_BASELINE_REV" ]]; then
+            args+=(--baseline-rev "$SEMVER_BASELINE_REV")
+          fi
+          if [[ -n "$RELEASE_PACKAGES" ]]; then
+            args+=(--filter-packages "$RELEASE_PACKAGES")
+          fi
+          python3 scripts/check_semver.py "${args[@]}"
 
       - name: Verify tag/version coherence, topological order, and packaging dry-run
         env:
