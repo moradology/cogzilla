@@ -147,7 +147,7 @@ pub struct PmTilesRenderParams<'a> {
     pub max_ts: u32,
     pub buffer: f32,
     pub resample: ResampleMode,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     pub return_mask: bool,
     pub algorithm: Option<&'a str>,
     pub expr_raw: Option<&'a str>,

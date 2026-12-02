@@ -747,8 +747,8 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
 #[test] fn a_nodata_the_samples_cannot_hold_is_refused() {
     use cogzilla_tiler::deps::raster::SampleType as T;
     assert!(nodata_fits(1000.0, T::Uint16) && nodata_fits(1000.5, T::Uint16) && nodata_fits(-1.0, T::Int16));
-    for bad in [f32::NAN, f32::INFINITY, -1.0, 70000.0] { assert!(!nodata_fits(bad, T::Uint16)); }
-    assert!(!nodata_fits(256.0, T::Uint8) && nodata_fits(f32::NAN, T::Float32));
+    for bad in [f64::NAN, f64::INFINITY, -1.0, 70000.0] { assert!(!nodata_fits(bad, T::Uint16)); }
+    assert!(!nodata_fits(256.0, T::Uint8) && nodata_fits(f64::NAN, T::Float32));
 }
 #[test] fn item_pictures_say_where_they_lie() {
     let said = |sub: &[&str], q: &str| {

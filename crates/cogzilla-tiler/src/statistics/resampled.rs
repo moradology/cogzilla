@@ -18,7 +18,7 @@ pub(super) struct ResampledStatsParams<'a> {
     pub(super) out_w: usize,
     pub(super) out_h: usize,
     pub(super) unscale: bool,
-    pub(super) nodata_override: Option<f32>,
+    pub(super) nodata_override: Option<f64>,
     pub(super) opts: &'a StatsOptions,
 }
 
@@ -82,7 +82,7 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     }
     // An integer band's range, as GDAL holds a resampled value to it.
     let whole = crate::array_type::array_type_range(full.sample_type);
-    let nodata = nodata_override.map(f64::from).or(cog.index.nodata_f64).or(cog.index.nodata.map(f64::from));
+    let nodata = nodata_override.or(cog.index.nodata_f64).or(cog.index.nodata.map(f64::from));
     let opts = opts.clone();
     let sample_type = full.sample_type;
     let scales: Vec<(f64, f64)> = read_bands

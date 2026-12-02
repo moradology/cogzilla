@@ -41,7 +41,7 @@ pub async fn compute_statistics_with_options<S: CogBlockStore>(
     max_size: u32,
     poly_mask: Option<&PolygonMask>,
     unscale: bool,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     opts: &StatsOptions,
 ) -> Result<serde_json::Value, TilerError> {
     compute_statistics_with_options_and_ortho(
@@ -64,7 +64,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
     max_size: u32,
     poly_mask: Option<&PolygonMask>,
     unscale: bool,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     opts: &StatsOptions,
     ortho: &crate::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, TilerError> {

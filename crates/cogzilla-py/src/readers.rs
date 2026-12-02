@@ -245,7 +245,7 @@ impl DatasetReader for AnyReader {
                     default_nodata,
                 } => {
                     if plan.nodata_override.is_none() {
-                        plan.nodata_override = default_nodata.map(|v| v as f32);
+                        plan.nodata_override = default_nodata;
                     }
                     reader.render(&gbox, &plan).await
                 }
@@ -271,7 +271,7 @@ impl DatasetReader for AnyReader {
                     default_nodata,
                 } => {
                     if opts.nodata_override.is_none() {
-                        opts.nodata_override = default_nodata.map(|v| v as f32);
+                        opts.nodata_override = default_nodata;
                     }
                     reader.point(lon, lat, &opts).await
                 }
@@ -295,7 +295,7 @@ impl DatasetReader for AnyReader {
                     default_nodata,
                 } => {
                     if opts.nodata_override.is_none() {
-                        opts.nodata_override = default_nodata.map(|v| v as f32);
+                        opts.nodata_override = default_nodata;
                     }
                     reader.statistics(&opts).await
                 }
@@ -420,7 +420,7 @@ async fn open_reader_from_source(
                 uri,
                 assets,
                 expression.as_deref(),
-                nodata.map(|v| v as f32),
+                *nodata,
             )
             .await
             .map_err(ReopenError::Tiler)?;
@@ -441,7 +441,7 @@ async fn open_reader_from_source(
                 Arc::clone(item),
                 assets,
                 expression.as_deref(),
-                nodata.map(|v| v as f32),
+                *nodata,
             )
             .await
             .map_err(ReopenError::Tiler)?;
@@ -785,7 +785,7 @@ impl PyDatasetReader {
     ) -> PyResult<Bound<'py, PyDict>> {
         let opts = PointOpts {
             unscale,
-            nodata_override: nodata.map(|v| v as f32),
+            nodata_override: nodata,
             ortho: build_ortho_opts(ortho_dem),
         };
         let reader = self.current_reader(py)?;
@@ -839,7 +839,7 @@ impl PyDatasetReader {
         let opts = DatasetStatsOpts {
             max_size,
             unscale,
-            nodata_override: nodata.map(|v| v as f32),
+            nodata_override: nodata,
             stats: stats_opts,
             ortho: build_ortho_opts(ortho_dem),
         };

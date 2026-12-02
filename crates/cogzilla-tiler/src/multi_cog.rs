@@ -904,7 +904,11 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
             let w = geobox.width;
             let h = geobox.height;
             let pixels = (w as usize).saturating_mul(h as usize);
-            let nodata_f32 = opts.nodata_override.map(|v| v as f32);
+            let cogs: Vec<Arc<OpenedCog>> = cogs
+                .iter()
+                .map(|c| ctx.store.with_nodata(c, opts.nodata_override))
+                .collect();
+            let nodata_f32: Option<f64> = None;
 
             let (style, out_bands, band_meta) = match &opts.bands {
                 crate::plan::BandSelection::All => {
@@ -1102,6 +1106,10 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     "MultiCogReader requires at least one COG".into(),
                 ));
             }
+            let cogs: Vec<Arc<OpenedCog>> = cogs
+                .iter()
+                .map(|c| ctx.store.with_nodata(c, plan.nodata_override))
+                .collect();
             if let crate::plan::RenderStyle::Vector {
                 band_1based,
                 math,
@@ -1356,6 +1364,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 let cog = Arc::clone(cog);
                 let opts = opts.clone();
                 async move {
+                    let cog = ctx.store.with_nodata(&cog, opts.nodata_override);
                     crate::point_batch::sample_cog_points_at_ifd_with_ortho(
                         &ctx,
                         &cog,
@@ -1364,7 +1373,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                         Some(&[1]),
                         cogzilla_kernel::ResampleMode::Nearest,
                         opts.unscale,
-                        opts.nodata_override,
+                        None,
                         0,
                         &opts.ortho,
                     )
@@ -1422,13 +1431,14 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 let cog = Arc::clone(cog);
                 let opts = opts.clone();
                 async move {
+                    let cog = ctx.store.with_nodata(&cog, opts.nodata_override);
                     crate::statistics::compute_statistics_with_options_and_ortho(
                         &ctx,
                         &cog,
                         opts.max_size,
                         None,
                         opts.unscale,
-                        opts.nodata_override,
+                        None,
                         &opts.stats,
                         &opts.ortho,
                     )

@@ -121,7 +121,7 @@ pub(crate) struct StitchTileSpec {
     pub(crate) band_in_tile: usize,
     pub(crate) tile_w: usize,
     pub(crate) tile_h: usize,
-    pub(crate) eff_nodata: Option<f32>,
+    pub(crate) eff_nodata: Option<f64>,
     pub(crate) scale_off: Option<(f32, f32)>,
 }
 
@@ -171,7 +171,7 @@ impl TileWindow {
         band_in_tile: usize,
         tile_w: usize,
         tile_h: usize,
-        eff_nodata: Option<f32>,
+        eff_nodata: Option<f64>,
         scale_off: Option<(f32, f32)>,
     ) -> Vec<f32> {
         let mut pixels = vec![f32::NAN; self.n_px];
@@ -638,7 +638,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     pm: &PolygonMask,
     max_size: u32,
     unscale: bool,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     opts: &StatsOptions,
 ) -> Result<Option<serde_json::Value>, TilerError> {
     let full = cog.index.full_res();
@@ -699,7 +699,6 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     });
     let use_f64 = opts.expressions.is_none() && (ifd.sample_type.needs_f64() || has_f64_band);
     let eff_nodata_f64 = nodata_override
-        .map(f64::from)
         .or(cog.index.nodata_f64)
         .or_else(|| cog.index.nodata.map(f64::from));
     let eff_nodata = nodata_override.or_else(|| {
@@ -709,7 +708,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         {
             None
         } else {
-            cog.index.nodata
+            cog.index.nodata_f64.or_else(|| cog.index.nodata.map(f64::from))
         }
     });
 

@@ -121,7 +121,7 @@ pub(super) async fn part_image_of(
         let engine = ctx.engine;
         let made: (Bytes, &'static str) = async {
             let formula = pq.color_formula.as_deref().map(cogzilla_tiler::deps::kernel::ColorFormula::parse).transpose().map_err(EngineError::BadRequest)?;
-            let (first, alpha) = open_first_scene_cogs(&engine.tiler, &scenes[0], pq.nodata.map(|v| v as f32)).await?;
+            let (first, alpha) = open_first_scene_cogs(&engine.tiler, &scenes[0], pq.nodata).await?;
             if mercator && alpha && !planes_needed && mask.is_some() {
                 return Err(EngineError::BadRequest("dst_crs 'epsg:3857' is not supported for a posted shape over a raster with an alpha band, or of two bands or more than three asked for whole".into()));
             }
@@ -135,7 +135,7 @@ pub(super) async fn part_image_of(
                 let job = PlanesTile {
                     assets: query.assets.clone(), as_band: query.asset_as_band, expression: expression.clone(),
                     selection: query.selection.unwrap_or(Selection::First), quality_expr: query.quality_expr.clone(),
-                    resampling: query.resampling, reproject: query.reproject, nodata: pq.nodata.map(|v| v as f32), array,
+                    resampling: query.resampling, reproject: query.reproject, nodata: pq.nodata, array,
                     window: Window::Part {
                         bbox, mercator, width: w as u32, height: h as u32, size,
                         mask: mask.map(|m| (Arc::new(m.clone()), tokio::sync::OnceCell::new())),
@@ -155,7 +155,7 @@ pub(super) async fn part_image_of(
             let params = CrsMosaicParams {
                 scenes: &scenes, bbox, dst_crs: &drawn_crs, dst_epsg: drawn_epsg, fixed_dims: None, size, mask,
                 asset_as_band: query.asset_as_band, resampling: query.resampling, reproject: query.reproject,
-                selection: query.selection, quality_expr: query.quality_expr.as_deref(), nodata: pq.nodata.map(|v| v as f32),
+                selection: query.selection, quality_expr: query.quality_expr.as_deref(), nodata: pq.nodata,
                 unscale: pq.unscale, colormap_explicit: pq.colormap_explicit, custom_lut: None,
                 color_formula: pq.color_formula.as_deref(), has_rescale: !pq.rescale.is_empty(),
                 want_array: array, tiff, has_algorithm: pq.algorithm.is_some(), format,

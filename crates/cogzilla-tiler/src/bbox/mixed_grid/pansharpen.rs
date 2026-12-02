@@ -28,7 +28,7 @@ fn build_band_source<'a>(
     refs: &'a [Option<&'a cogzilla_codec::DecodedBand>],
     sc: f32,
     off: f32,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
 ) -> cogzilla_kernel::BandSource<'a> {
     cogzilla_kernel::BandSource::new(
         grid.ifd_width, grid.ifd_height, grid.ifd_tile_width, grid.ifd_tile_height,
@@ -53,7 +53,7 @@ pub(crate) struct PansharpenStripParams<'a> {
     pub rescale_min: [f32; 3],
     pub rescale_max: [f32; 3],
     pub format: OutputFormat,
-    pub nodata_override: Option<f32>,
+    pub nodata_override: Option<f64>,
     pub color_formula: Option<&'a ColorFormula>,
     pub return_mask: bool,
     pub unscale: bool,

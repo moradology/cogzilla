@@ -71,7 +71,7 @@ pub struct BandSource<'a> {
     no_nodata: bool,
     is_complex: bool,
     /// Optional runtime `?nodata=` override; when `Some(nd)`, values equal to `nd` become `NaN`.
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     /// Optional GDAL/CF `scale`/`offset` applied when `?unscale=true` (`v * scale + offset`).
     scale_offset: Option<(f32, f32)>,
     /// Double-precision `scale`/`offset` preserved for `sample_f64_checked`.
@@ -269,12 +269,13 @@ impl<'a> BandSource<'a> {
     }
 
     #[inline(always)]
-    pub fn with_nodata_override(mut self, nodata: Option<f32>) -> Self {
+    pub fn with_nodata_override(mut self, nodata: Option<f64>) -> Self {
         if let Some(nd) = nodata
-            && !nd.is_nan() {
-                self.nodata_override = Some(nd);
-                self.no_nodata = false;
-            }
+            && !nd.is_nan()
+        {
+            self.nodata_override = Some(nd);
+            self.no_nodata = false;
+        }
         self
     }
 
@@ -364,7 +365,7 @@ impl<'a> BandSource<'a> {
     }
 
     #[inline(always)]
-    pub fn nodata_override(&self) -> Option<f32> {
+    pub fn nodata_override(&self) -> Option<f64> {
         self.nodata_override
     }
 
@@ -383,7 +384,7 @@ impl<'a> BandSource<'a> {
     /// `dataset_mask()` semantics for multi-band RGB imagery). Returns `0.0` when no
     /// scalar nodata value is present.
     pub fn nodata_fill(&self) -> f32 {
-        let raw = self.nodata_override.or_else(|| {
+        let raw = self.nodata_override.map(|nd| nd as f32).or_else(|| {
             self.blocks.iter().flatten().find_map(|b| match b.data {
                 cogzilla_codec::BandData::U8 {
                     nodata: Some(nd), ..
@@ -495,8 +496,8 @@ impl<'a> BandSource<'a> {
             return (f32::NAN, f32::NAN);
         }
         if let Some(nd) = self.nodata_override
-            && re == nd
-            && (im == 0.0 || im == nd)
+            && f64::from(re) == nd
+            && (im == 0.0 || f64::from(im) == nd)
         {
             return (f32::NAN, f32::NAN);
         }
@@ -542,8 +543,8 @@ impl<'a> BandSource<'a> {
         }
         if let Some(nd) = self.nodata_override
             && !nd.is_nan()
-            && re == f64::from(nd)
-            && (im == 0.0 || im == f64::from(nd))
+            && re == nd
+            && (im == 0.0 || im == nd)
         {
             return (f64::NAN, f64::NAN);
         }
@@ -584,9 +585,10 @@ impl<'a> BandSource<'a> {
             _ => f32::NAN,
         };
         if let Some(nd) = self.nodata_override
-            && v == nd {
-                return f32::NAN;
-            }
+            && f64::from(v) == nd
+        {
+            return f32::NAN;
+        }
         if let Some((sc, off)) = self.scale_offset
             && !v.is_nan() {
                 return v * sc + off;
@@ -631,7 +633,7 @@ impl<'a> BandSource<'a> {
         };
         if let Some(nd) = self.nodata_override
             && !nd.is_nan()
-            && v == nd as f64
+            && v == nd
         {
             return f64::NAN;
         }
@@ -1168,7 +1170,7 @@ impl<'a> BandSource<'a> {
                                 // `ly < b.height` and `lx + k < b.width`, so `base + k < required <= b.data.len()`.
                                 let mut v = unsafe { b.data.get_f32_unchecked(base + k) };
                                 if let Some(nd) = self.nodata_override
-                                    && v == nd
+                                    && f64::from(v) == nd
                                 {
                                     v = f32::NAN;
                                 }
@@ -1249,7 +1251,7 @@ pub fn copy_band_data_rect_to_f32(
     dst_stride: usize,
     dst_x0: usize,
     dst_y0: usize,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     scale_offset: Option<(f32, f32)>,
     reject_non_finite: bool,
 ) {
@@ -1318,7 +1320,7 @@ pub fn copy_band_data_rect_to_f32(
                             continue;
                         }
                         if let Some(nd) = nd_ovr
-                            && v == nd
+                            && f64::from(v) == nd
                         {
                             *d = f32::NAN;
                             continue;
@@ -1332,7 +1334,6 @@ pub fn copy_band_data_rect_to_f32(
             }
         }
         BandData::F64(sdata) => {
-            let nd_ovr_f64 = nd_ovr.map(f64::from);
             for dy in 0..copy_h {
                 let s0 = (ly0 + dy) * src_stride + lx0;
                 let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
@@ -1343,7 +1344,7 @@ pub fn copy_band_data_rect_to_f32(
                         *d = f32::NAN;
                         continue;
                     }
-                    if let Some(nd) = nd_ovr_f64
+                    if let Some(nd) = nd_ovr
                         && v64 == nd
                     {
                         *d = f32::NAN;
@@ -1386,7 +1387,7 @@ pub fn copy_band_data_rect_to_f32(
                         }
                         let v = s as f32;
                         if let Some(nd) = nd_ovr
-                            && v == nd
+                            && f64::from(v) == nd
                         {
                             *d = f32::NAN;
                             continue;
@@ -1424,7 +1425,7 @@ pub fn copy_band_data_rect_to_f32(
                         }
                         let v = s as f32;
                         if let Some(nd) = nd_ovr
-                            && v == nd
+                            && f64::from(v) == nd
                         {
                             *d = f32::NAN;
                             continue;
@@ -1467,7 +1468,7 @@ pub fn copy_band_data_rect_to_f32(
                         }
                         let v = s as f32;
                         if let Some(nd) = nd_ovr
-                            && v == nd
+                            && f64::from(v) == nd
                         {
                             *d = f32::NAN;
                             continue;
@@ -1492,7 +1493,7 @@ pub fn copy_band_data_rect_to_f32(
                         continue;
                     }
                     if let Some(nd) = nd_ovr
-                        && v == nd
+                        && f64::from(v) == nd
                     {
                         *d = f32::NAN;
                         continue;
@@ -1777,7 +1778,7 @@ pub fn band_math_nan_to_num_f64(v: f64) -> f64 {
 /// result (`NaN`), as rio-tiler masks band math. Blocks missing in every band stay missing.
 pub fn band_math_blocks(
     prog: &crate::expr_vm::ExprProgram,
-    inputs: &[(&[Option<&DecodedBand>], Option<f32>, Option<(f32, f32)>)],
+    inputs: &[(&[Option<&DecodedBand>], Option<f64>, Option<(f32, f32)>)],
 ) -> Vec<Option<DecodedBand>> {
     use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats};
     let blocks = inputs.iter().map(|(b, _, _)| b.len()).max().unwrap_or(0);
@@ -2125,7 +2126,7 @@ mod tests {
             3,
             0,
             0,
-            Some(16_777_216.0_f32),
+            Some(16_777_216.0_f64),
             None,
             true,
         );

@@ -41,7 +41,7 @@ pub struct WebMercatorTileParams<'a> {
     pub quality_expr: Option<&'a str>,
     pub expression: Option<&'a str>,
     pub has_algorithm: bool,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     pub unscale: bool,
     pub return_mask: bool,
     pub jpeg_quality: u8,

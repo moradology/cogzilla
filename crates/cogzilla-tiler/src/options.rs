@@ -463,7 +463,7 @@ impl RenderOptions {
         let mut plan = RenderPlan::new(style, format);
         plan.resample = resample;
         plan.unscale = self.unscale;
-        plan.nodata_override = self.nodata.map(|v| v as f32);
+        plan.nodata_override = self.nodata;
         plan.return_mask = self.return_mask;
         plan.buffer_px = self.buffer_px;
         plan.color_formula = color_formula;

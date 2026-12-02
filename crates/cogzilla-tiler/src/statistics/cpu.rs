@@ -17,7 +17,7 @@ pub(super) struct CpuStatsParams<'a> {
     pub(super) ifd_idx: usize,
     pub(super) poly_mask: Option<&'a PolygonMask>,
     pub(super) unscale: bool,
-    pub(super) nodata_override: Option<f32>,
+    pub(super) nodata_override: Option<f64>,
     pub(super) step: usize,
     pub(super) sample_dims: Option<(usize, usize)>,
     pub(super) opts: &'a StatsOptions,

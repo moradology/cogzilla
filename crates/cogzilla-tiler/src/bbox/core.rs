@@ -39,7 +39,7 @@ pub struct BboxRenderRequest<'a> {
     /// Encoded output format.
     pub format: OutputFormat,
     /// Optional nodata override.
-    pub nodata_override: Option<f32>,
+    pub nodata_override: Option<f64>,
     /// Optional custom colormap lookup table.
     pub custom_lut: Option<&'a CustomColormap>,
     /// Optional color formula applied to RGBA output.

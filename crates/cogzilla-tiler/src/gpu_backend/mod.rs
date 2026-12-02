@@ -422,7 +422,7 @@ fn canonical_f64_bits(v: f64) -> u64 {
 fn hash_band_overrides(h: &mut impl std::hash::Hasher, src: &BandSource<'_>) {
     if let Some(nd) = src.nodata_override() {
         h.write_u8(1);
-        h.write_u32(canonical_f32_bits(nd));
+        h.write_u64(canonical_f64_bits(nd));
     } else {
         h.write_u8(0);
     }

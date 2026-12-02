@@ -394,7 +394,7 @@ pub async fn sample_zarr_plane<S: ZarrByteStore>(
     out_h: u32,
     poly_mask: Option<&PolygonMask>,
     resample: cogzilla_kernel::ResampleMode,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     unscale: bool,
     native_preview: bool,
 ) -> Result<Vec<f32>, TilerError> {
@@ -422,7 +422,7 @@ pub async fn sample_zarr_plane<S: ZarrByteStore>(
     );
     let (wx0, wy0, wx1, wy1) = plan.window_bounds();
 
-    let eff_nodata = effective_zarr_nodata(z.dtype, nodata_override.map(f64::from));
+    let eff_nodata = effective_zarr_nodata(z.dtype, nodata_override);
     let wb = cogzilla_zarr::ChunkWindowRequest::new(
         &z.store_prefix,
         &z.meta,
@@ -468,7 +468,7 @@ pub async fn query_zarr_point_value<S: ZarrByteStore>(
     orig_x: f64,
     orig_y: f64,
     unscale: bool,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
 ) -> Result<PointResult, TilerError> {
     let norm_lon = normalize_geographic_lon(lon)
         .ok_or_else(|| TilerError::NotFound(format!("longitude {lon} out of range")))?;
@@ -493,7 +493,7 @@ pub async fn query_zarr_point_value<S: ZarrByteStore>(
         )));
     }
 
-    let eff_nodata = effective_zarr_nodata(z.dtype, nodata_override.map(f64::from));
+    let eff_nodata = effective_zarr_nodata(z.dtype, nodata_override);
     let wb = cogzilla_zarr::ChunkWindowRequest::new(
         &z.store_prefix,
         &z.meta,
@@ -566,7 +566,7 @@ pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
 ) -> Result<Value, TilerError> {
     let ifd_w = z.meta.shape[z.dims.x_axis] as u32;
     let ifd_h = z.meta.shape[z.dims.y_axis] as u32;
-    let eff_nodata_f32 = effective_zarr_nodata(z.dtype, nodata_override).map(|v| v as f32);
+    let eff_nodata_f32 = effective_zarr_nodata(z.dtype, nodata_override);
     let downsample = max_size > 0 && (ifd_w > max_size || ifd_h > max_size);
     fn asset_band_source<'a>(
         wb: &'a cogzilla_zarr::ZarrWindowBlocks,
@@ -672,7 +672,7 @@ pub async fn compute_zarr_asset_stats_typed<S: ZarrByteStore>(
         z,
         opts.max_size,
         opts.unscale,
-        opts.nodata_override.map(f64::from),
+        opts.nodata_override,
         &opts.stats,
     )
     .await?;

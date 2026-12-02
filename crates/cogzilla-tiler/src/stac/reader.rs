@@ -294,7 +294,7 @@ impl<S: CogBlockStore + ZarrByteStore> StacReader<S, S> {
         item_uri: &str,
         requested_assets: &[String],
         expr_raw: Option<&str>,
-        nodata: Option<f32>,
+        nodata: Option<f64>,
     ) -> Result<Self, TilerError> {
         let item = load_stac_item(&ctx, item_uri).await?;
         Self::from_item(ctx, item, requested_assets, expr_raw, nodata).await
@@ -306,7 +306,7 @@ impl<S: CogBlockStore + ZarrByteStore> StacReader<S, S> {
         item: Arc<StacItem>,
         requested_assets: &[String],
         expr_raw: Option<&str>,
-        nodata: Option<f32>,
+        nodata: Option<f64>,
     ) -> Result<Self, TilerError> {
         Self::from_item_with_opts(
             ctx,
@@ -431,7 +431,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                     bands,
                     resample: plan.resample,
                     unscale: plan.unscale,
-                    nodata_override: plan.nodata_override.map(f64::from),
+                    nodata_override: plan.nodata_override,
                     return_mask: true,
                     ortho: plan.ortho.clone(),
                 };
@@ -663,7 +663,7 @@ pub struct StacMultiEpochOpenOpts<'a> {
     /// Top-level 1-based band index selection.
     pub top_bidx: &'a [u16],
     /// Optional nodata override.
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     /// Whether each asset acts as an individual band slot.
     pub asset_as_band: bool,
 }
@@ -817,7 +817,7 @@ impl<S: CogBlockStore + ZarrByteStore> DatasetReader for StacMultiEpochReader<S>
             let mut read_opts = ReadOpts {
                 bands: BandSelection::All,
                 unscale: opts.unscale,
-                nodata_override: opts.nodata_override.map(f64::from),
+                nodata_override: opts.nodata_override,
                 ortho: opts.ortho.clone(),
                 ..Default::default()
             };

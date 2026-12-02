@@ -437,7 +437,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: &TileRequest,
         resampling: ResampleMode,
         reproject: ResampleMode,
-        _nodata: Option<f32>,
+        _nodata: Option<f64>,
     ) -> Result<(Vec<Vec<f32>>, cogzilla_raster::SampleType), TilerError> {
         let cog = self.open_cog(uri).await?;
         let full = cog.index.full_res();

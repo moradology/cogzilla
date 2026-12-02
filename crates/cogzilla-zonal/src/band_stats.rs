@@ -11,7 +11,7 @@ pub struct TileTransformParams {
     pub unscale: bool,
     pub scale: f32,
     pub offset: f32,
-    pub nodata_override: Option<f32>,
+    pub nodata_override: Option<f64>,
 }
 
 impl Default for TileTransformParams {
@@ -180,7 +180,7 @@ impl BandStatsAcc {
         unscale: bool,
         scale: f32,
         offset: f32,
-        nodata_override: Option<f32>,
+        nodata_override: Option<f64>,
     ) -> Result<(), ZonalError> {
         use cogzilla_raster::BandData;
         if x_max == 0 || y_max == 0 {
@@ -262,7 +262,7 @@ impl BandStatsAcc {
                     for ly in 0..y_max {
                         let row = &slice[ly * tw..ly * tw + x_max];
                         for &v in row {
-                            if v.is_finite() && nd_ov != Some(v) {
+                            if v.is_finite() && nd_ov != Some(f64::from(v)) {
                                 vals.push(v * scale + offset);
                             }
                         }
@@ -271,7 +271,7 @@ impl BandStatsAcc {
                     for ly in 0..y_max {
                         let row = &slice[ly * tw..ly * tw + x_max];
                         for &v in row {
-                            if v.is_finite() && nd_ov != Some(v) {
+                            if v.is_finite() && nd_ov != Some(f64::from(v)) {
                                 vals.push(v);
                             }
                         }
@@ -279,7 +279,7 @@ impl BandStatsAcc {
                 }
             }
             (Self::Floats64(vals), other) => {
-                let nd_ov = nodata_override.filter(|v| !v.is_nan()).map(|v| v as f64);
+                let nd_ov = nodata_override.filter(|v| !v.is_nan());
                 let sc = scale as f64;
                 let off = offset as f64;
                 for ly in 0..y_max {
@@ -302,7 +302,7 @@ impl BandStatsAcc {
                     let base = ly * tw;
                     for lx in 0..x_max {
                         let mut v = other.get_f32(base + lx);
-                        if v.is_finite() && nd_ov != Some(v) {
+                        if v.is_finite() && nd_ov != Some(f64::from(v)) {
                             if unscale {
                                 v = v * scale + offset;
                             }
@@ -348,7 +348,7 @@ impl BandStatsAcc {
         unscale: bool,
         scale: f32,
         offset: f32,
-        nodata_override: Option<f32>,
+        nodata_override: Option<f64>,
     ) -> Result<(), ZonalError> {
         use cogzilla_raster::BandData;
         if x_max == 0 || y_max == 0 {
@@ -430,7 +430,7 @@ impl BandStatsAcc {
                     for lx in 0..x_max {
                         if mrow[lx] != 0 {
                             let mut v = row[lx];
-                            if v.is_finite() && nd_ov != Some(v) {
+                            if v.is_finite() && nd_ov != Some(f64::from(v)) {
                                 if unscale {
                                     v = v * scale + offset;
                                 }
@@ -441,7 +441,7 @@ impl BandStatsAcc {
                 }
             }
             (Self::Floats64(vals), other) => {
-                let nd_ov = nodata_override.filter(|v| !v.is_nan()).map(|v| v as f64);
+                let nd_ov = nodata_override.filter(|v| !v.is_nan());
                 let sc = scale as f64;
                 let off = offset as f64;
                 for ly in 0..y_max {
@@ -468,7 +468,7 @@ impl BandStatsAcc {
                     for lx in 0..x_max {
                         if mrow[lx] != 0 {
                             let v = other.get_f32(base + lx);
-                            if v.is_finite() && nd_ov != Some(v) {
+                            if v.is_finite() && nd_ov != Some(f64::from(v)) {
                                 hist[(v.clamp(0.0, 255.0)) as usize] += 1;
                             }
                         }
@@ -483,7 +483,7 @@ impl BandStatsAcc {
                     for lx in 0..x_max {
                         if mrow[lx] != 0 {
                             let v = other.get_f32(base + lx);
-                            if v.is_finite() && nd_ov != Some(v) {
+                            if v.is_finite() && nd_ov != Some(f64::from(v)) {
                                 hist[(v.clamp(0.0, 65535.0)) as usize] += 1;
                             }
                         }
@@ -498,7 +498,7 @@ impl BandStatsAcc {
                     for lx in 0..x_max {
                         if mrow[lx] != 0 {
                             let mut v = other.get_f32(base + lx);
-                            if v.is_finite() && nd_ov != Some(v) {
+                            if v.is_finite() && nd_ov != Some(f64::from(v)) {
                                 if unscale {
                                     v = v * scale + offset;
                                 }
@@ -535,12 +535,11 @@ impl BandStatsAcc {
         let nd_ov = params.nodata_override.filter(|v| !v.is_nan());
         match self {
             Self::Floats64(vals) => {
-                let nd_ov64 = nd_ov.map(|n| n as f64);
                 let sc = params.scale as f64;
                 let off = params.offset as f64;
                 for_each_strided_idx(window, mask_bits, |idx| {
                     let mut v = data.get_f64(idx);
-                    if v.is_finite() && nd_ov64 != Some(v) {
+                    if v.is_finite() && nd_ov != Some(v) {
                         if params.unscale {
                             v = v * sc + off;
                         }
@@ -551,7 +550,7 @@ impl BandStatsAcc {
             Self::HistU8(hist) => {
                 for_each_strided_idx(window, mask_bits, |idx| {
                     let v = data.get_f32(idx);
-                    if v.is_finite() && nd_ov != Some(v) {
+                    if v.is_finite() && nd_ov != Some(f64::from(v)) {
                         hist[(v.clamp(0.0, 255.0)) as usize] += 1;
                     }
                 });
@@ -559,7 +558,7 @@ impl BandStatsAcc {
             Self::HistU16(hist) => {
                 for_each_strided_idx(window, mask_bits, |idx| {
                     let v = data.get_f32(idx);
-                    if v.is_finite() && nd_ov != Some(v) {
+                    if v.is_finite() && nd_ov != Some(f64::from(v)) {
                         hist[(v.clamp(0.0, 65535.0)) as usize] += 1;
                     }
                 });
@@ -567,7 +566,7 @@ impl BandStatsAcc {
             Self::Floats(vals) => {
                 for_each_strided_idx(window, mask_bits, |idx| {
                     let mut v = data.get_f32(idx);
-                    if v.is_finite() && nd_ov != Some(v) {
+                    if v.is_finite() && nd_ov != Some(f64::from(v)) {
                         if params.unscale {
                             v = v * params.scale + params.offset;
                         }
@@ -595,7 +594,7 @@ impl BandStatsAcc {
         unscale: bool,
         scale: f32,
         offset: f32,
-        nodata_override: Option<f32>,
+        nodata_override: Option<f64>,
     ) -> Result<(), ZonalError> {
         self.push_tile_strided_with(
             data,
@@ -626,7 +625,7 @@ impl BandStatsAcc {
         unscale: bool,
         scale: f32,
         offset: f32,
-        nodata_override: Option<f32>,
+        nodata_override: Option<f64>,
     ) -> Result<(), ZonalError> {
         if xs.is_empty() || ys.is_empty() {
             return Ok(());
@@ -648,14 +647,13 @@ impl BandStatsAcc {
         let nd_ov = nodata_override.filter(|v| !v.is_nan());
         match self {
             Self::Floats64(vals) => {
-                let nd_ov64 = nd_ov.map(|n| n as f64);
                 let sc = scale as f64;
                 let off = offset as f64;
                 for &ly in ys {
                     let base = ly * tw;
                     for &lx in xs {
                         let mut v = data.get_f64(base + lx);
-                        if v.is_finite() && nd_ov64 != Some(v) {
+                        if v.is_finite() && nd_ov != Some(v) {
                             if unscale {
                                 v = v * sc + off;
                             }
@@ -669,7 +667,7 @@ impl BandStatsAcc {
                     let base = ly * tw;
                     for &lx in xs {
                         let v = data.get_f32(base + lx);
-                        if v.is_finite() && nd_ov != Some(v) {
+                        if v.is_finite() && nd_ov != Some(f64::from(v)) {
                             hist[(v.clamp(0.0, 255.0)) as usize] += 1;
                         }
                     }
@@ -680,7 +678,7 @@ impl BandStatsAcc {
                     let base = ly * tw;
                     for &lx in xs {
                         let v = data.get_f32(base + lx);
-                        if v.is_finite() && nd_ov != Some(v) {
+                        if v.is_finite() && nd_ov != Some(f64::from(v)) {
                             hist[(v.clamp(0.0, 65535.0)) as usize] += 1;
                         }
                     }
@@ -691,7 +689,7 @@ impl BandStatsAcc {
                     let base = ly * tw;
                     for &lx in xs {
                         let mut v = data.get_f32(base + lx);
-                        if v.is_finite() && nd_ov != Some(v) {
+                        if v.is_finite() && nd_ov != Some(f64::from(v)) {
                             if unscale {
                                 v = v * scale + offset;
                             }
@@ -1018,7 +1016,7 @@ pub struct BandStatsFinalize<'a> {
     pub unscale: bool,
     pub scale: f32,
     pub offset: f32,
-    pub nodata_override: Option<f32>,
+    pub nodata_override: Option<f64>,
     pub description: &'a str,
     pub opts: &'a StatsOptions,
     pub dtype: Option<HistDtype>,

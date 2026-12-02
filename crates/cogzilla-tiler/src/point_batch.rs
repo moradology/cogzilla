@@ -378,7 +378,7 @@ pub async fn sample_cog_points_at_ifd<S: CogBlockStore>(
     selected_bands_1based: Option<&[u16]>,
     resample: ResampleMode,
     unscale: bool,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     max_blocks: usize,
 ) -> Result<SampledPointMatrix, TilerError> {
     sample_cog_points_at_ifd_with_ortho(
@@ -406,7 +406,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
     selected_bands_1based: Option<&[u16]>,
     resample: ResampleMode,
     unscale: bool,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     max_blocks: usize,
     ortho: &crate::ortho::OrthoOptions,
 ) -> Result<SampledPointMatrix, TilerError> {
@@ -514,7 +514,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
     let maybe_unscale = |b: usize, v: f64| -> f64 {
         if let Some(nd) = nodata_override
             && !nd.is_nan()
-            && v == nd as f64
+            && v == nd
         {
             return f64::NAN;
         }
@@ -732,7 +732,7 @@ pub async fn sample_zarr_points(
     lonlat_pts: &[(f64, f64)],
     resample: ResampleMode,
     unscale: bool,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     max_blocks: usize,
 ) -> Result<SampledPointMatrix, cogzilla_zarr::ZarrError> {
     let single = [("b1".to_string(), band_idx)];
@@ -768,7 +768,7 @@ pub async fn sample_zarr_points_bands(
     lonlat_pts: &[(f64, f64)],
     resample: ResampleMode,
     unscale: bool,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     max_blocks: usize,
 ) -> Result<SampledPointMatrix, cogzilla_zarr::ZarrError> {
     let mode = PointResample::from_mode(resample).map_err(|e| ZarrError::InvalidSelection {
@@ -827,7 +827,7 @@ pub async fn sample_zarr_points_bands(
 
     let eff_nodata = crate::zarr::effective_zarr_nodata(
         meta.dtype,
-        nodata_override.map(f64::from),
+        nodata_override,
     );
     let mut out_rows: Vec<Vec<f64>> = (0..lonlat_pts.len())
         .map(|_| Vec::with_capacity(bands.len()))

@@ -78,7 +78,7 @@ pub struct SlotPlaneParams<'a> {
     /// Resampling kernel.
     pub resample: ResampleMode,
     /// Optional nodata override.
-    pub nodata_override: Option<f32>,
+    pub nodata_override: Option<f64>,
     /// Whether to preserve an alpha mask.
     pub return_mask: bool,
     /// Whether to apply band scale/offset unscaling.
@@ -389,7 +389,7 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: crate::stac::ZarrByte
     let (w, h) = (work_geobox.width as usize, work_geobox.height as usize);
     let n = w * h;
     let work_bbox = work_geobox.bounds();
-    let nodata_f32 = opts.nodata_override.map(|v| v as f32);
+    let nodata_f32 = opts.nodata_override;
 
     let mut needed_slots = Vec::new();
     let progs: Option<Vec<ExprProgram>> = match &opts.bands {

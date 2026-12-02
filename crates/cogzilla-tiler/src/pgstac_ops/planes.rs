@@ -70,7 +70,7 @@ pub struct PlanesTile {
     pub resampling: ResampleMode,
     pub reproject: ResampleMode,
     pub window: Window,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     pub array: bool,
     pub pool: bool,
     pub index: bool,
@@ -125,7 +125,7 @@ pub struct WindowReadParams<'a> {
     pub reproject: ResampleMode,
     pub max_values: usize,
     pub pool: bool,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
 }
 
 impl Window {
@@ -167,7 +167,7 @@ impl Window {
         } = *p;
         let (bbox, mercator, width, height, size, mask, burn_mask, unscale) = match self {
             Window::Tile(request) => {
-                let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))?;
+                let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?;
                 let crs = tiler.get_or_build_crs(&cog)?;
                 let resample = if matches!(crs, CrsModel::Epsg3857) { resampling } else { reproject };
                 let Some(res) = warped_resolution(&crs, &cog, true).filter(|_| resample == ResampleMode::Nearest) else {
@@ -251,7 +251,7 @@ impl Window {
                 (*bbox, *mercator, *width, *height, *size, mask, *burn_mask, *unscale)
             }
         };
-        let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))?;
+        let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?;
         let full = cog.index.full_res();
         let sample_type = full.sample_type;
         let wanted = wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
@@ -397,7 +397,7 @@ impl Window {
         } = *p;
         let (bbox, mercator, width, height, size, mask, burn_mask, unscale) = match self {
             Window::Tile(request) => {
-                let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))?;
+                let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?;
                 let crs = tiler.get_or_build_crs(&cog)?;
                 let resample = if matches!(crs, CrsModel::Epsg3857) { resampling } else { reproject };
                 let full = cog.index.full_res();
@@ -464,7 +464,7 @@ impl Window {
                 (*bbox, *mercator, *width, *height, *size, mask, *burn_mask, *unscale)
             }
         };
-        let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))?;
+        let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?;
         let full = cog.index.full_res();
         let sample_type = full.sample_type;
         let wanted = wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
@@ -698,7 +698,7 @@ impl PlanesTile {
                         item.integer,
                         true,
                     )?;
-                    fold.insert((new.absent_as(self.nodata.unwrap_or(0.0)), item.sample_type, item.widest))
+                    fold.insert((new.absent_as(self.nodata.map(|v| v as f32).unwrap_or(0.0)), item.sample_type, item.widest))
                 }
             };
             if item.bands.len() != fold.bands() {
@@ -903,7 +903,7 @@ impl PlanesTile {
                     height,
                     width,
                     kind,
-                    self.nodata.map(f64::from),
+                    self.nodata,
                     look.return_mask,
                 ),
                 content_type,
@@ -941,7 +941,7 @@ impl PlanesTile {
                 }
                 if let (Some((OutputFormat::Npy, content_type)), false) = (look.asked, shown) {
                     let kind = resolve_kind(widest, math);
-                    return Ok((npy_array(&selected.values, selected.bands, width, height, kind, look.return_mask, self.nodata), content_type));
+                    return Ok((npy_array(&selected.values, selected.bands, width, height, kind, look.return_mask, self.nodata.map(|v| v as f32)), content_type));
                 }
                 if matches!(look.asked, Some((OutputFormat::Npy, _))) && !look.mapped && look.custom.is_none() && look.formula.is_none() {
                     let range = |band: usize| match look.rescale {

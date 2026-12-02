@@ -68,7 +68,7 @@ pub async fn query_cog_point_json<S: CogBlockStore>(
     lon: f64,
     lat: f64,
     unscale: bool,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     ortho: &OrthoOptions,
 ) -> Result<Value, TilerError> {
     let Some(norm_lon) = normalize_geographic_lon(lon) else {
@@ -103,7 +103,7 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore + crate::stac::ZarrByteS
     (x, y): (f64, f64),
     (lon, lat): (f64, f64),
     unscale: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     ortho: &OrthoOptions,
     tolerate_not_found: Option<EpochFootprintMode>,
 ) -> Result<Vec<Option<Value>>, TilerError> {
@@ -318,7 +318,7 @@ pub async fn eval_compiled_expr_stats_native<S: CogBlockStore + crate::stac::Zar
     out_w: u32,
     out_h: u32,
     resample: ResampleMode,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     unscale: bool,
     stats_opts: &StatsOptions,
     apply_unscale: impl Fn(&mut RenderStyle),
@@ -413,7 +413,7 @@ pub struct PostDemPolygonStatsParams<'a> {
     /// Resampling kernel.
     pub resample: ResampleMode,
     /// Optional nodata override.
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     /// Whether to apply band scale/offset unscaling.
     pub unscale: bool,
     /// Statistics options.
@@ -526,7 +526,7 @@ pub struct PostExprPolygonStatsParams<'a> {
     /// Resampling kernel.
     pub resample: ResampleMode,
     /// Optional nodata override.
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     /// Whether to apply band scale/offset unscaling.
     pub unscale: bool,
     /// Statistics options.

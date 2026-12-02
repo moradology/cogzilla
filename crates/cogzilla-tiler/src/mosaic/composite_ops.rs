@@ -719,7 +719,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                 pm: mask,
                 max_size: opts.max_size,
                 unscale: opts.unscale,
-                nodata_override: opts.nodata.map(|v| v as f32),
+                nodata_override: None,
                 method,
                 quality_expr: opts.quality_expr,
                 max_fold_bytes: MAX_MEDIAN_BUFFER_BYTES,

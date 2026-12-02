@@ -30,7 +30,7 @@ pub(super) async fn handle_point(
         let assets = raw.resolved.as_polymorphic();
         let band_counts: Vec<usize> = assets.iter().map(|a| a.band_count() as usize).collect();
         let ordered = fanout_stac_point_queries(
-            &engine.tiler, assets.clone(), (x, y), (lon, lat), pq.unscale, pq.nodata.map(|v| v as f32),
+            &engine.tiler, assets.clone(), (x, y), (lon, lat), pq.unscale, pq.nodata,
             &cogzilla_tiler::ortho::OrthoOptions::default(), Some(plan.footprint_mode),
         ).await?;
         let (_, _, rewritten_expr, slot_descriptions) =
@@ -48,7 +48,7 @@ pub(super) async fn handle_point(
         engine, &raw.items[0], raw.names.clone(), &raw.resolved.as_polymorphic(),
         None, raw.rewritten_expr.clone(),
     );
-    let opts = cogzilla_tiler::PointOpts { unscale: pq.unscale, nodata_override: pq.nodata.map(|v| v as f32), ortho };
+    let opts = cogzilla_tiler::PointOpts { unscale: pq.unscale, nodata_override: pq.nodata, ortho };
     let ordered: Vec<Option<serde_json::Value>> = reader
         .point_per_asset(lon, lat, &opts)
         .await?

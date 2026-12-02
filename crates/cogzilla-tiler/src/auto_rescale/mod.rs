@@ -321,7 +321,7 @@ pub async fn resolve_zarr_rescale(
     algorithm: Option<&str>,
     threshold: f32,
     unscale: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     validator: &str,
 ) -> Result<(f32, f32, String), ZarrError> {
     let zarr_alg_id = if let Some(alg_name) = algorithm {
@@ -371,12 +371,12 @@ pub async fn resolve_zarr_rescale(
 
     let alg_key = algorithm.unwrap_or("");
     let key = format!(
-        "zarr:{validator}:{}:{}:b{}:u{}:nd{:08x}:ex{}:alg{alg_key}:th{:08x}",
+        "zarr:{validator}:{}:{}:b{}:u{}:nd{:016x}:ex{}:alg{alg_key}:th{:08x}",
         sample_group.as_deref().unwrap_or(""),
         target_var.name,
         band_idx.unwrap_or(0),
         u8::from(unscale),
-        nodata.map_or(0u32, f32::to_bits),
+        nodata.map_or(0u64, f64::to_bits),
         expression.unwrap_or(""),
         threshold.to_bits(),
     );
@@ -413,7 +413,7 @@ pub async fn resolve_zarr_rescale(
 
             let tile_w = sampled.tile_w as usize;
             let (sc, off) = sampled.scale_offset.unwrap_or((1.0, 0.0));
-            let nd_f64 = nodata.and_then(|v| if v.is_nan() { None } else { Some(v as f64) });
+            let nd_f64 = nodata.and_then(|v| if v.is_nan() { None } else { Some(v) });
             let mut total_px = 0usize;
             for b in sampled.blocks.iter().flatten() {
                 total_px += (b.width as usize) * (b.height as usize);

@@ -163,7 +163,7 @@ pub(crate) fn to_auto_channel_query(pq: &ParsedQuery) -> cogzilla_tiler::auto_re
         cast_dtype: pq.cast_dtype.clone(),
         threshold: pq.threshold,
         unscale: pq.unscale,
-        nodata: pq.nodata.map(|v| v as f32),
+        nodata: pq.nodata,
         band_math_type: pq.band_math_type,
     }
 }

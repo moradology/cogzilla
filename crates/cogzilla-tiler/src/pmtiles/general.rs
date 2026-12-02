@@ -19,7 +19,7 @@ use crate::error::TilerError;
 #[derive(Clone, Copy, Debug)]
 pub struct PmTilesGeneralOpts {
     pub resample: ResampleMode,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     pub return_mask: bool,
 }
 

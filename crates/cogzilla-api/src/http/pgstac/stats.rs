@@ -44,7 +44,7 @@ struct StatsRequest<'a> {
     pub(super) cover_scale: usize,
     pub(super) expression: Option<&'a str>,
     pub(super) unscale: bool,
-    pub(super) nodata: Option<f32>,
+    pub(super) nodata: Option<f64>,
     pub(super) mercator: bool,
     pub(super) single: bool,
     pub(super) algorithm: Option<BandAlgorithm>,
@@ -123,7 +123,7 @@ pub(super) async fn mosaic_statistics(
             query, size, opts, cover_scale,
             expression: index_math.or_else(|| query_value(pairs, "expression")),
             single: index_math.is_some() || algorithm.as_ref().is_some_and(BandAlgorithm::float32),
-            algorithm, unscale: pq.unscale, nodata: pq.nodata.map(|v| v as f32), mercator,
+            algorithm, unscale: pq.unscale, nodata: pq.nodata, mercator,
         };
         let posted = extract_posted_geometries(as_posted.map(Bytes::as_ref));
         let mut results: Vec<Option<(Value, Vec<String>)>> = Vec::with_capacity(features.len());

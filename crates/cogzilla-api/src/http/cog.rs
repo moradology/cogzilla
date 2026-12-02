@@ -48,7 +48,7 @@ fn cog_reader(engine: &TileEngine, cog: &Arc<cogzilla_tiler::deps::io::OpenedCog
 fn effective_nodata_override(
     cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>],
     nodata: Option<f64>,
-) -> Option<f32> {
+) -> Option<f64> {
     let nd = nodata?;
     let all_match = !cogs.is_empty()
         && cogs.iter().all(|c| {
@@ -57,7 +57,7 @@ fn effective_nodata_override(
                 None => nd.is_nan(),
             }
         });
-    if all_match { None } else { Some(nd as f32) }
+    if all_match { None } else { Some(nd) }
 }
 
 fn cog_bounds(engine: &TileEngine, cog: &Arc<cogzilla_tiler::deps::io::OpenedCog>, ortho: &cogzilla_tiler::OrthoOptions) -> Result<[f64; 4], EngineError> {

@@ -94,7 +94,7 @@ pub async fn sample_mosaic_points<S: crate::block_store::CogBlockStore>(
     as_band: bool,
     expression: Option<String>,
     unscale: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     concurrency: usize,
 ) -> Result<Vec<Value>, crate::error::TilerError> {
     use cogzilla_kernel::ResampleMode;
@@ -118,9 +118,9 @@ pub async fn sample_mosaic_points<S: crate::block_store::CogBlockStore>(
             let mut values = Vec::new();
             let mut descriptions = Vec::new();
             for (spec, href) in &hrefs {
-                let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))?;
+                let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?;
                 let sampled = match sample_cog_points_at_ifd_with_ortho(
-                    &tiler, &cog, 0, &[(norm_lon, lat)], None, ResampleMode::Nearest, unscale, nodata, 0, &ortho,
+                    &tiler, &cog, 0, &[(norm_lon, lat)], None, ResampleMode::Nearest, unscale, None, 0, &ortho,
                 )
                 .await
                 {

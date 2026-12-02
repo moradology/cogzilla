@@ -180,7 +180,7 @@ impl GpuBackend {
     pub fn try_reduce_f32_stats(
         &self,
         _pixels: &[f32],
-        _nodata: Option<f32>,
+        _nodata: Option<f64>,
         _num_bins: usize,
         _hist_range: Option<(f64, f64)>,
         _percentiles: &[f64],

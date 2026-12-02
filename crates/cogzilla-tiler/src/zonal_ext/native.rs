@@ -62,7 +62,7 @@ pub struct MultiCogExprStatsParams<'a> {
     /// Whether to apply band scale/offset unscaling.
     pub unscale: bool,
     /// Optional nodata override.
-    pub nodata_override: Option<f32>,
+    pub nodata_override: Option<f64>,
     /// Compiled expressions `(description, program)` to evaluate.
     pub exprs: &'a [(String, cogzilla_kernel::ExprProgram)],
     /// Statistics computation options.
@@ -166,7 +166,7 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
             if slot_bands.is_none() || matches!(asset_ifd.planar_config, PlanarConfig::Planar) { 0 } else { b0 };
         let px = win.stitch_tiles(
             tiles, in_block, asset_ifd.tile_width as usize, asset_ifd.tile_height as usize,
-            nodata_override.or(asset_cog.index.nodata), scale_offset(asset_cog, b0, unscale),
+            nodata_override.or_else(|| asset_cog.index.nodata_f64.or_else(|| asset_cog.index.nodata.map(f64::from))), scale_offset(asset_cog, b0, unscale),
         );
         (*b1, px)
     });
@@ -211,7 +211,7 @@ pub struct MosaicFoldStatsParams<'a> {
     /// Whether to apply band scale/offset unscaling.
     pub unscale: bool,
     /// Optional nodata override.
-    pub nodata_override: Option<f32>,
+    pub nodata_override: Option<f64>,
     /// Pixel-selection / compositing method.
     pub method: Selection,
     /// Optional quality expression for `QualityHigh` / `QualityLow` selection.
@@ -372,7 +372,7 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
             | cogzilla_raster::SampleType::Float32
             | cogzilla_raster::SampleType::Float64
     );
-    let absent = nodata_override.or(primary.index.nodata).unwrap_or(0.0);
+    let absent = nodata_override.map(|v| v as f32).or(primary.index.nodata).unwrap_or(0.0);
     let mut fold = Fold::<f32>::new(method, nb, win.n_px, integer)
         .absent_as(absent)
         .with_quality_expr(quality_expr)
@@ -396,7 +396,7 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         Fold::<f32>::check_held_limit(method, taken, nb, win.n_px, max_fold_bytes, "max_size or band count")
             .map_err(catalog_err_to_tiler)?;
         scene_buf.fill(f32::NAN);
-        let eff_nodata = nodata_override.or(asset_cog.index.nodata);
+        let eff_nodata = nodata_override.or_else(|| asset_cog.index.nodata_f64.or_else(|| asset_cog.index.nodata.map(f64::from)));
         let (all_tiles, is_planar) = win.fetch_cog_tiles(ctx, asset_cog, ifd_idx, &sel_bands).await?;
         let per_plane = win.blocks_x * win.blocks_y;
         for (plane_i, &b1) in sel_bands.iter().enumerate() {
