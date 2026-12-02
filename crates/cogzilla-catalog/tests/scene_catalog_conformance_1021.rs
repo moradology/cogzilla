@@ -129,7 +129,6 @@ fn shared_scenes() -> [SharedScene; 4] {
 struct BackendCapabilities {
     name: &'static str,
     supports_datetime: bool,
-    enforces_scan_limit: bool,
     supports_cql2_and_collections: bool,
     supports_named_assets: bool,
 }
@@ -269,7 +268,7 @@ async fn run_scene_catalog_conformance<C: SceneCatalog + ?Sized>(
         );
     }
 
-    // 4. Limit enforcement (`CatalogQuery::scan_limit`)
+    // 4. Limit enforcement (`CatalogQuery::scan_limit`) — must agree across all backends
     let q_limited = CatalogQuery {
         bbox_3857: west_probe,
         scan_limit: Some(2),
@@ -283,23 +282,14 @@ async fn run_scene_catalog_conformance<C: SceneCatalog + ?Sized>(
         .iter()
         .filter_map(|s| s.primary_href().map(str::to_string))
         .collect();
-    if caps.enforces_scan_limit {
-        assert_eq!(
-            limited_hrefs,
-            vec![
-                "https://cdn.example/1021/s3_sep_red.tif".to_string(),
-                "https://cdn.example/1021/s2_jun_red.tif".to_string(),
-            ],
-            "{name}: scan_limit=2 must return top 2 ordered scenes"
-        );
-    } else {
-        // Documented discrepancy: default `SceneCatalog::query_scenes_3857_async` ignores
-        // `scan_limit` on `InMemoryCatalog` and `MosaicJsonCatalog`.
-        assert_eq!(
-            limited_hrefs, expected_west,
-            "{name}: default query_scenes_3857_async currently ignores scan_limit"
-        );
-    }
+    assert_eq!(
+        limited_hrefs,
+        vec![
+            "https://cdn.example/1021/s3_sep_red.tif".to_string(),
+            "https://cdn.example/1021/s2_jun_red.tif".to_string(),
+        ],
+        "{name}: scan_limit=2 must return top 2 ordered scenes"
+    );
 
     // 5. CQL2 / collection filter support vs explicit BadRequest
     let q_cql = CatalogQuery {
@@ -708,7 +698,6 @@ async fn scene_catalog_conformance_in_memory_1021() {
         &BackendCapabilities {
             name: "InMemoryCatalog",
             supports_datetime: true,
-            enforces_scan_limit: false,
             supports_cql2_and_collections: false,
             supports_named_assets: false,
         },
@@ -726,7 +715,6 @@ async fn scene_catalog_conformance_mosaic_json_1021() {
         &BackendCapabilities {
             name: "MosaicJsonCatalog",
             supports_datetime: false,
-            enforces_scan_limit: false,
             supports_cql2_and_collections: false,
             supports_named_assets: false,
         },
@@ -745,7 +733,6 @@ async fn scene_catalog_conformance_geoparquet_1021() {
         &BackendCapabilities {
             name: "GeoparquetCatalog<MemoryByteStore>",
             supports_datetime: true,
-            enforces_scan_limit: true,
             supports_cql2_and_collections: true,
             supports_named_assets: true,
         },
@@ -766,7 +753,6 @@ async fn scene_catalog_cross_backend_agreement_1021() {
         &BackendCapabilities {
             name: "InMemoryCatalog",
             supports_datetime: true,
-            enforces_scan_limit: false,
             supports_cql2_and_collections: false,
             supports_named_assets: false,
         },
@@ -777,7 +763,6 @@ async fn scene_catalog_cross_backend_agreement_1021() {
         &BackendCapabilities {
             name: "MosaicJsonCatalog",
             supports_datetime: false,
-            enforces_scan_limit: false,
             supports_cql2_and_collections: false,
             supports_named_assets: false,
         },
@@ -788,7 +773,6 @@ async fn scene_catalog_cross_backend_agreement_1021() {
         &BackendCapabilities {
             name: "GeoparquetCatalog<MemoryByteStore>",
             supports_datetime: true,
-            enforces_scan_limit: true,
             supports_cql2_and_collections: true,
             supports_named_assets: true,
         },

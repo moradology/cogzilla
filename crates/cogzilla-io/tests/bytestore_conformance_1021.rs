@@ -6,8 +6,8 @@
 //! - Local file-backed [`CogStore`] (plain filesystem path, `file://` URI, and `Arc<CogStore>`)
 //! - Local file-backed [`CogSource`] (single-object `ByteStore`)
 //!
-//! Also pins known backend discrepancies (e.g. `get_size` on missing local files and `total_size`
-//! on zero-length range reads) so any future harmonization is deliberate.
+//! Also pins remaining intentional backend discrepancies (e.g. `total_size` on zero-length
+//! range reads) so any future harmonization is deliberate.
 
 #![cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 
@@ -62,15 +62,10 @@ fn is_not_found_error(err: &IoError) -> bool {
     }
 }
 
-/// Returns true when `err` represents a `get_bytes_capped` size-limit error across backends:
-/// `IoError::ResponseTooLarge` (`MemoryByteStore`, `CogSource`, remote HTTP) or
-/// `IoError::Fs(Other)` with `"exceeds limit"` (local `CogStore::fetch_uri_bytes`).
+/// Returns true when `err` is `IoError::ResponseTooLarge` (expected uniformly across all
+/// `ByteStore` backends when `get_bytes_capped` exceeds `max_bytes`).
 fn is_too_large_error(err: &IoError) -> bool {
-    match err.root() {
-        IoError::ResponseTooLarge { .. } => true,
-        IoError::Fs(io_err) => io_err.to_string().contains("exceeds limit"),
-        _ => false,
-    }
+    matches!(err.root(), IoError::ResponseTooLarge { .. })
 }
 
 /// Shared conformance harness for all existing-object `ByteStore` operations.
@@ -342,14 +337,15 @@ async fn run_bytestore_conformance<S: ByteStore>(
         "expected NotFound / 404 for get_bytes_capped(missing), got {missing_capped:?}"
     );
 
-    // Missing object get_size(): MemoryByteStore returns Ok(None) while local CogStore returns
-    // Err(IoError::Fs(NotFound)) during source open. Both are accepted here and pinned separately
-    // in `bytestore_backend_discrepancies_are_documented`.
-    match store.get_size(missing_uri).await {
-        Ok(None) => {}
-        Err(ref err) if is_not_found_error(err) => {}
-        other => panic!("unexpected get_size(missing) outcome: {other:?}"),
-    }
+    // Missing object get_size() must return Ok(None) uniformly across backends.
+    assert_eq!(
+        store
+            .get_size(missing_uri)
+            .await
+            .expect("get_size(missing) should return Ok(None)"),
+        None,
+        "get_size(missing) must return Ok(None)"
+    );
 }
 
 #[tokio::test]
@@ -461,25 +457,24 @@ async fn bytestore_backend_discrepancies_are_documented() {
     mem.insert("mem://obj.bin", payload.clone());
     let local = CogStore::builder().cache_mb(4).build();
 
-    // Discrepancy 1: get_size(missing) returns Ok(None) on MemoryByteStore, whereas local
-    // CogStore fails in cached_or_open_source with Err(IoError::Fs(NotFound)).
+    // Harmonized behavior 1: get_size(missing) returns Ok(None) across both MemoryByteStore
+    // and local CogStore (matching remote HTTP/S3/GCS/Azure 404 semantics).
     assert_eq!(
         mem.get_size("mem://missing.bin")
             .await
             .expect("mem get_size(missing)"),
         None
     );
-    let local_size_err = local
-        .get_size(missing_path.to_str().expect("utf8 path"))
-        .await
-        .expect_err("local CogStore get_size(missing) currently returns Fs(NotFound)");
-    assert!(
-        matches!(local_size_err.root(), IoError::Fs(e) if e.kind() == std::io::ErrorKind::NotFound),
-        "expected Fs(NotFound), got {local_size_err:?}"
+    assert_eq!(
+        local
+            .get_size(missing_path.to_str().expect("utf8 path"))
+            .await
+            .expect("local CogStore get_size(missing)"),
+        None
     );
 
-    // Discrepancy 2: zero-length get_range reports total_size=Some(len) on MemoryByteStore,
-    // whereas CogStore/CogSource short-circuits start >= end with total_size=None.
+    // Remaining intentional discrepancy: zero-length get_range reports total_size=Some(len) on
+    // MemoryByteStore, whereas CogStore/CogSource short-circuits start >= end with total_size=None.
     let mem_zero = mem
         .get_range("mem://obj.bin", 0, 0)
         .await
@@ -491,9 +486,8 @@ async fn bytestore_backend_discrepancies_are_documented() {
     assert_eq!(mem_zero.total_size, Some(payload.len() as u64));
     assert_eq!(local_zero.total_size, None);
 
-    // Discrepancy 3: get_bytes_capped over limit returns IoError::ResponseTooLarge on
-    // MemoryByteStore (and CogSource), whereas local CogStore::fetch_uri_bytes returns
-    // IoError::Fs(Other("local file ... exceeds limit of ...")).
+    // Harmonized behavior 2: get_bytes_capped over limit returns IoError::ResponseTooLarge
+    // uniformly across MemoryByteStore, CogSource, and local CogStore.
     let mem_too_big = mem
         .get_bytes_capped("mem://obj.bin", payload.len() - 1)
         .await
@@ -507,10 +501,16 @@ async fn bytestore_backend_discrepancies_are_documented() {
         .expect_err("local too large");
     assert!(matches!(
         mem_too_big.root(),
-        IoError::ResponseTooLarge { .. }
+        IoError::ResponseTooLarge {
+            limit,
+            actual: Some(actual),
+        } if *limit == payload.len() - 1 && *actual == payload.len() as u64
     ));
     assert!(matches!(
         local_too_big.root(),
-        IoError::Fs(e) if e.to_string().contains("exceeds limit")
+        IoError::ResponseTooLarge {
+            limit,
+            actual: Some(actual),
+        } if *limit == payload.len() - 1 && *actual == payload.len() as u64
     ));
 }

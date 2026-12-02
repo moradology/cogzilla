@@ -391,7 +391,7 @@ pub trait SceneCatalog: Send + Sync {
                     "catalog backend does not support CQL2 / collection filtering".into(),
                 ));
             }
-            let uris = if let Some(ref dt) = q.datetime {
+            let mut uris = if let Some(ref dt) = q.datetime {
                 let range = DatetimeRange::parse(dt)?;
                 self.query_bbox_3857_in_datetime_async(
                     q.bbox_3857[0],
@@ -412,6 +412,9 @@ pub trait SceneCatalog: Send + Sync {
                 )
                 .await?
             };
+            if let Some(limit) = q.scan_limit {
+                uris.truncate(limit);
+            }
             Ok(uris.into_iter().map(CatalogScene::from_single_uri).collect())
         })
     }

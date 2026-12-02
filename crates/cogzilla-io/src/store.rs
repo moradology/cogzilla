@@ -1892,7 +1892,18 @@ impl ByteStore for CogStore {
         let store = self.clone();
         let uri_owned = uri.to_string();
         async move {
-            let src = store.cached_or_open_source(&uri_owned)?;
+            let src = match store.cached_or_open_source(&uri_owned) {
+                Ok(src) => src,
+                Err(ref e)
+                    if matches!(
+                        e.root(),
+                        IoError::Fs(io_err) if io_err.kind() == std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
             src.fetch_size().await
         }
     }
@@ -4707,10 +4718,10 @@ impl CogStore {
             ))));
         }
         if meta.len() > max_bytes as u64 {
-            return Err(IoError::Fs(std::io::Error::other(format!(
-                "local file '{local}' size {} exceeds limit of {max_bytes} bytes",
-                meta.len()
-            ))));
+            return Err(IoError::ResponseTooLarge {
+                limit: max_bytes,
+                actual: Some(meta.len()),
+            });
         }
         use std::io::Read;
         let file = std::fs::File::open(local)?;
@@ -4718,9 +4729,10 @@ impl CogStore {
         file.take((max_bytes as u64).saturating_add(1))
             .read_to_end(&mut bytes)?;
         if bytes.len() > max_bytes {
-            return Err(IoError::Fs(std::io::Error::other(format!(
-                "local file '{local}' exceeds limit of {max_bytes} bytes"
-            ))));
+            return Err(IoError::ResponseTooLarge {
+                limit: max_bytes,
+                actual: None,
+            });
         }
         Ok(bytes::Bytes::from(bytes))
     }
