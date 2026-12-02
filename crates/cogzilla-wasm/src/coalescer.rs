@@ -6,7 +6,7 @@
 //! slices each caller's exact sub-range without altering block/chunk cache keys.
 
 #[cfg(target_arch = "wasm32")]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 #[cfg(target_arch = "wasm32")]
 use std::future::Future;
 #[cfg(target_arch = "wasm32")]
@@ -19,15 +19,20 @@ use std::task::{Context, Poll, Waker};
 /// Tunable policy for cross-tile WASM range coalescing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoalescerConfig {
-    /// Enable cross-tile range coalescing (when `false`, falls back to direct per-range fetch).
+    /// Enable cross-tile range coalescing (when `false`, falls back to per-tile coalescing only).
     pub enabled: bool,
-    /// Batching window in milliseconds:
-    /// - `0`: flush on the next microtask turn (zero timer wait on sparse single-tile loads,
-    ///   coalesces all ranges enqueued in the same JS event-loop tick / `Promise.all` burst).
-    /// - `> 0`: wait up to `window_ms` via `setTimeout`, flushing early if `early_flush_items`
-    ///   or `early_flush_bytes` is reached.
+    /// When `true` (default), flush on the next microtask (`0 ms`) whenever `<= 1` tile render is
+    /// in flight (zero timer wait on metadata opens and single-tile loads), and wait up to
+    /// `window_ms` via `setTimeout` when `> 1` renders are concurrently in flight (catching
+    /// staggered `postMessage` viewport bursts in Web Workers).
+    pub adaptive_window: bool,
+    /// Batching window in milliseconds when waiting for concurrent ranges:
+    /// - `0`: always flush on the next microtask turn.
+    /// - `> 0`: wait up to `window_ms` via `setTimeout` (when `adaptive_window` is `false` or
+    ///   multiple renders are in flight), flushing early if `early_flush_items` or
+    ///   `early_flush_bytes` is reached.
     pub window_ms: u32,
-    /// Maximum unrequested gap (bytes) bridged between two queued ranges (`0` = adjacent/overlapping only).
+    /// Maximum unrequested gap (bytes) bridged between two queued ranges.
     pub max_gap_bytes: u64,
     /// Maximum merged span length (bytes).
     pub max_span_bytes: u64,
@@ -41,7 +46,8 @@ impl Default for CoalescerConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            window_ms: 0,
+            adaptive_window: true,
+            window_ms: 1,
             // Matches `cogzilla_io::store::DEFAULT_RANGE_GAP_KB` (32 KiB): bridges COG
             // inter-tile alignment/leader padding (4B..32KiB) with 0% measured byte
             // amplification across dense/sparse COGs and sharded Zarr v3 while capping
@@ -51,6 +57,19 @@ impl Default for CoalescerConfig {
             early_flush_items: 32,
             early_flush_bytes: 2 * 1024 * 1024,
         }
+    }
+}
+
+/// Resolve the effective batching window (ms) given `cfg` and the number of in-flight renders.
+#[inline]
+pub fn effective_window_ms(cfg: CoalescerConfig, active_renders: u32) -> u32 {
+    if !cfg.enabled || cfg.window_ms == 0 {
+        return 0;
+    }
+    if cfg.adaptive_window && active_renders <= 1 {
+        0
+    } else {
+        cfg.window_ms
     }
 }
 
@@ -187,11 +206,26 @@ pub(crate) mod wasm_impl {
         let _ = JsFuture::from(promise).await;
     }
 
+    /// RAII guard tracking an in-flight tile render so the adaptive coalescer flushes on the
+    /// microtask (`0 ms`) when `<= 1` render is active and waits up to `window_ms` when multiple
+    /// renders are concurrently in flight.
+    pub struct RenderFlightGuard {
+        active_renders: Rc<Cell<u32>>,
+    }
+
+    impl Drop for RenderFlightGuard {
+        fn drop(&mut self) {
+            let cur = self.active_renders.get();
+            self.active_renders.set(cur.saturating_sub(1));
+        }
+    }
+
     /// Per-store cross-tile range coalescer shared by all clones of `WasmByteStore`.
     #[derive(Clone)]
     pub(crate) struct WasmRangeCoalescer {
         config: Rc<RefCell<CoalescerConfig>>,
         pending: Rc<RefCell<FxHashMap<BatchKey, Rc<RefCell<PendingBatch>>>>>,
+        active_renders: Rc<Cell<u32>>,
     }
 
     impl Default for WasmRangeCoalescer {
@@ -199,6 +233,7 @@ pub(crate) mod wasm_impl {
             Self {
                 config: Rc::new(RefCell::new(CoalescerConfig::default())),
                 pending: Rc::new(RefCell::new(FxHashMap::default())),
+                active_renders: Rc::new(Cell::new(0)),
             }
         }
     }
@@ -210,6 +245,14 @@ pub(crate) mod wasm_impl {
 
         pub(crate) fn set_config(&self, cfg: CoalescerConfig) {
             *self.config.borrow_mut() = cfg;
+        }
+
+        pub(crate) fn enter_render(&self) -> RenderFlightGuard {
+            let cur = self.active_renders.get();
+            self.active_renders.set(cur.saturating_add(1));
+            RenderFlightGuard {
+                active_renders: Rc::clone(&self.active_renders),
+            }
         }
 
         pub(crate) async fn fetch_range<F>(
@@ -275,7 +318,7 @@ pub(crate) mod wasm_impl {
                 self.flush_batch(key, batch_rc, inner, cfg, on_remote_bytes);
             } else if is_new {
                 let coalescer = self.clone();
-                let window_ms = cfg.window_ms;
+                let window_ms = effective_window_ms(cfg, self.active_renders.get());
                 spawn_local(async move {
                     sleep_ms(window_ms).await;
                     coalescer.flush_batch(key, batch_rc, inner, cfg, on_remote_bytes);
@@ -406,18 +449,38 @@ pub(crate) mod wasm_impl {
 
 #[cfg(test)]
 mod tests {
-    use super::CoalescerConfig;
+    use super::{CoalescerConfig, effective_window_ms};
     use cogzilla_tiler::{TileByteReq, coalesce_ranges};
 
     #[test]
-    fn default_config_uses_microtask_32k_gap_coalescing() {
+    fn default_config_uses_adaptive_1ms_and_32k_gap_coalescing() {
         let cfg = CoalescerConfig::default();
         assert!(cfg.enabled);
-        assert_eq!(cfg.window_ms, 0);
+        assert!(cfg.adaptive_window);
+        assert_eq!(cfg.window_ms, 1);
         assert_eq!(cfg.max_gap_bytes, 32 * 1024);
         assert_eq!(cfg.max_span_bytes, 2 * 1024 * 1024);
         assert!(cfg.early_flush_items >= 16);
         assert!(cfg.early_flush_bytes >= cfg.max_span_bytes);
+
+        // Adaptive: 0ms on metadata opens (0 renders) and single-tile loads (1 render);
+        // 1ms when >= 2 renders are concurrently in flight.
+        assert_eq!(effective_window_ms(cfg, 0), 0);
+        assert_eq!(effective_window_ms(cfg, 1), 0);
+        assert_eq!(effective_window_ms(cfg, 2), 1);
+        assert_eq!(effective_window_ms(cfg, 16), 1);
+
+        // Non-adaptive fixed 1ms uses 1ms even for single-tile loads
+        let mut fixed = cfg;
+        fixed.adaptive_window = false;
+        assert_eq!(effective_window_ms(fixed, 0), 1);
+        assert_eq!(effective_window_ms(fixed, 1), 1);
+        assert_eq!(effective_window_ms(fixed, 2), 1);
+
+        // Disabled always returns 0
+        let mut disabled = cfg;
+        disabled.enabled = false;
+        assert_eq!(effective_window_ms(disabled, 8), 0);
     }
 
     #[test]

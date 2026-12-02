@@ -74,7 +74,7 @@ mod imp {
     use wasm_bindgen::JsValue;
     use wasm_bindgen_futures::{JsFuture, future_to_promise};
 
-    use crate::coalescer::wasm_impl::WasmRangeCoalescer;
+    use crate::coalescer::wasm_impl::{RenderFlightGuard, WasmRangeCoalescer};
 
     #[derive(Clone)]
     enum ClonedIoError {
@@ -157,6 +157,12 @@ mod imp {
 
         pub fn set_coalescer_config(&self, cfg: CoalescerConfig) {
             self.coalescer.set_config(cfg);
+        }
+
+        /// Track an active tile render for adaptive coalescing (`0 ms` when `<= 1` render is in
+        /// flight, `window_ms` when multiple renders are concurrently in flight).
+        pub fn enter_render(&self) -> RenderFlightGuard {
+            self.coalescer.enter_render()
         }
 
         pub fn register_local(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
@@ -352,7 +358,8 @@ mod imp {
                         .map(|r| slice_local_range(&local, r.offset, u64::from(r.len)).bytes)
                         .collect());
                 }
-                if store.coalescer.config().enabled {
+                let cfg = store.coalescer.config();
+                if cfg.enabled {
                     let futs = indexed.into_iter().map(|r| {
                         let s = store.clone();
                         let u = uri_owned.clone();
@@ -363,9 +370,9 @@ mod imp {
                     });
                     return try_join_all(futs).await;
                 }
-                const DEFAULT_GAP: u64 = 64 * 1024;
-                const DEFAULT_SPAN: u64 = 2 * 1024 * 1024;
-                let spans = coalesce_ranges(indexed, DEFAULT_GAP, DEFAULT_SPAN);
+                // Use the same gap and span thresholds when cross-tile coalescing is disabled
+                // so enabled vs disabled compares cross-tile batching apples-to-apples.
+                let spans = coalesce_ranges(indexed, cfg.max_gap_bytes, cfg.max_span_bytes);
                 let mut results: Vec<Bytes> = vec![Bytes::new(); count];
                 let mut fetches = stream::iter(spans.into_iter().map(|span| {
                     let s = store.clone();
@@ -521,6 +528,8 @@ mod imp {
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = cfg;
         }
+
+        pub fn enter_render(&self) {}
 
         /// Seed a simulated remote object for native host tests.
         pub fn insert_remote(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
