@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Standalone zero-unsafe Rust GeoAI CLI for raster chip extraction and tensor export"
 readme = "README.md"
 keywords = ["geoai", "ml", "safetensors", "webdataset", "gis"]

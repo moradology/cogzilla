@@ -32,7 +32,6 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/moradology/cogzilla"
-homepage = "https://github.com/moradology/cogzilla"
 
 [workspace.metadata.publish]
 # Explicit crates.io publish allowlist in topological dependency order

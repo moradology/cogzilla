@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Zero-unsafe Cloud Optimized GeoTIFF (COG), BigTIFF, GeoKeys, GCP, RPC metadata parser, and GeoTIFF/COG writer"
 readme = "README.md"
 keywords = ["geotiff", "cog", "tiff", "bigtiff", "gis"]
