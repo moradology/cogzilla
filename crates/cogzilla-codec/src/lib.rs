@@ -3,14 +3,28 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 //! Tile/chunk decompression and general-purpose compression codecs (Deflate, Gzip, Zstd, Brotli,
-//! LZW, JPEG, PNG, WebP, LERC, JPEG-XL), TIFF predictor decoding, and protobuf varint helpers.
+//! LZW, PackBits, JPEG, PNG, WebP, LERC, JPEG-XL), TIFF predictor decoding, and protobuf varint
+//! helpers.
 //!
 //! Use [`CompressionCodec`] for a unified compress/decompress API with consistent argument order
 //! and [`CodecError`] reporting, [`decode_block`] for checked typed block decoding with
 //! [`BlockDecodeOptions`], or [`decode_tile`] with a [`BlockLayout`] to decode compressed
 //! raster tiles/strips without depending on a container parser.
 //!
-//! # Example
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Unified general-purpose compress/decompress | [`CompressionCodec`], [`CodecError`] |
+//! | Checked typed raster block decoding with nodata | [`decode_block`], [`BlockDecodeOptions`], [`DecodedBlock`], [`DecodedBlockBand`], [`BlockLayout`] |
+//! | Low-level raster tile/strip and mask decoding | [`decode_tile`], [`decode_tile_rows`], [`decode_mask_tile`], [`MaskBlockLayout`] |
+//! | Image and terrain tile decoding (PNG, JPEG, WebP) | [`decode_image`], [`decode_png_image`], [`decode_jpeg_image`], [`decode_webp_image`], [`decode_terrain_tile`] |
+//! | Raw stream decompression and reusable scratch buffers | [`inflate_into`], [`zstd_into`], [`brotli_to_vec`], [`with_codec_scratch`], [`DeflateWrapper`] |
+//! | TIFF predictors, float16 helpers, and varints | [`predictor`], [`f16_to_f32`], [`f32_to_f16_bits`], [`encode_varint_u64`], [`decode_varint_u64`] |
+//!
+//! # Examples
+//!
+//! Encode/decode varints and round-trip a zlib/deflate payload:
 //!
 //! ```
 //! use cogzilla_codec::{decode_varint_u64, encode_varint_u64};
@@ -28,6 +42,42 @@
 //! assert_eq!(restored, b"cogzilla-tile-payload");
 //! # }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! Decode a 2×2 `Uint16` raster block with a typed nodata sentinel via [`decode_block`]:
+//!
+//! ```
+//! use cogzilla_codec::{
+//!     BlockDecodeOptions, BlockLayout, ByteOrder, Compression, PlanarConfig, Predictor,
+//!     decode_block,
+//! };
+//! use cogzilla_raster::{BandIndex, SampleType, SampleValue};
+//!
+//! let layout = BlockLayout {
+//!     tile_width: 2,
+//!     tile_height: 2,
+//!     sample_type: SampleType::Uint16,
+//!     samples_per_pixel: 1,
+//!     planar_config: PlanarConfig::Chunky,
+//!     compression: Compression::None,
+//!     predictor: Predictor::None,
+//!     byte_order: ByteOrder::Little,
+//!     photometric: 1,
+//!     extra_samples: Vec::new(),
+//!     jpeg_tables: None,
+//!     is_stripped: false,
+//! };
+//! let raw: Vec<u8> = [10u16, 0, 30, 40]
+//!     .into_iter()
+//!     .flat_map(u16::to_le_bytes)
+//!     .collect();
+//! let opts = BlockDecodeOptions::new(2).with_nodata(SampleValue::U16(0));
+//!
+//! let block = decode_block(&raw, &layout, &opts)?;
+//! let band = block.band(BandIndex::new(1).unwrap()).expect("band 1");
+//! assert_eq!(band.sample(0).map(|s| (s.value, s.valid)), Some((SampleValue::U16(10), true)));
+//! assert_eq!(band.sample(1).map(|s| (s.value, s.valid)), Some((SampleValue::U16(0), false)));
+//! # Ok::<(), cogzilla_codec::CodecError>(())
 //! ```
 
 mod block;

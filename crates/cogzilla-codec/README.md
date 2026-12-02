@@ -7,8 +7,10 @@ Provides unified Deflate/Gzip, Zstd, Brotli, LZW, PackBits, JPEG, PNG, WebP, LER
 ## Main Public Entry Points
 
 - `CompressionCodec` (`compress`, `decompress`) — unified compression/decompression API with `CodecError` reporting.
-- `decode_block` & `BlockDecodeOptions` — checked typed raster block decoding with bounds and predictor handling.
-- `decode_tile` & `BlockLayout` — decode compressed TIFF/raster tiles or strips into typed band buffers.
+- `decode_block`, `BlockDecodeOptions`, `DecodedBlock`, `DecodedBlockBand` — checked typed raster block decoding with bounds, nodata, and predictor handling.
+- `decode_tile`, `decode_tile_rows`, `decode_mask_tile`, `BlockLayout`, `MaskBlockLayout` — decode compressed TIFF/raster tiles, strips, and internal masks into typed band buffers.
+- `decode_image`, `decode_png_image`, `decode_jpeg_image`, `decode_webp_image`, `decode_terrain_tile` — PNG, JPEG, WebP, and elevation-encoded terrain tile decoding.
+- `inflate_into`, `zstd_into`, `brotli_to_vec`, `with_codec_scratch` — low-level stream decompression and reusable thread-local scratch buffers.
 - `encode_varint_u64` / `decode_varint_u64` — protobuf-compatible varint encoding helpers.
 
 ## Installation

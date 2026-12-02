@@ -9,7 +9,7 @@ Parses Classic TIFF and BigTIFF headers, IFD chains, internal transparency masks
 - `parse_cog`, `parse_cog_sparse`, `CogIndex`, `IfdMeta`, `TiffError` — parse TIFF/BigTIFF/COG metadata from slices or sparse range fetches.
 - `CogIndex::block`, `TiffBlock`, `TiffBlock::decode_from_slice`, `DecodedTiffBand` — checked tile/strip lookup and typed sample decoding.
 - `CogIndex::epsg`, `GeoKeys`, `MaskIfdMeta`, `fit_gcps`, `RpcCoeffs` — CRS, mask IFD, GCP, and RPC metadata access.
-- `geotiff::try_write_geotiff`, `geotiff::try_write_geotiff_with_options`, `geotiff::GeoTiffWriteOptions` — write uncompressed, DEFLATE, or ZSTD GeoTIFFs/COGs.
+- `geotiff::try_write_geotiff`, `geotiff::try_write_geotiff_with_options`, `geotiff::try_write_geotiff_affine_with_options`, `geotiff::try_write_geotiff_tiled_with_options`, `geotiff::GeoTiffWriteOptions` — write uncompressed, DEFLATE, or ZSTD GeoTIFFs/COGs.
 - `geotiff::encode_geotiff_rgba`, `geotiff::encode_geotiff_f32` — convenience GeoTIFF encoders.
 
 ## Installation

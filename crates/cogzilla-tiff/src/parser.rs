@@ -1375,9 +1375,9 @@ fn parse_single_ifd(
     // GDAL exposes <=8-bit 1-band unsigned integer TIFFs with Photometric=MinIsWhite
     // (tag 262 = 0) and no explicit ColorMap as an inverted grayscale palette
     // (0 = white, max = black). Restricting to <=8-bit keeps the palette <=256 entries
-    // (zero HashMap allocation per tile and no /cog/info JSON blowup); Uint12/Uint16
-    // MinIsWhite TIFFs keep `color_map = None` (preserving raw numeric reads) and are
-    // inverted during visual grayscale rendering in `cogzilla-tiler`.
+    // (zero HashMap allocation per tile and bounded metadata size); Uint12/Uint16
+    // MinIsWhite TIFFs keep `color_map = None` (preserving raw numeric reads) so
+    // downstream renderers can invert grayscale values when displaying them.
     if state.ifds.is_empty()
         && raw.photometric == 0
         && raw.samples_per_pixel == 1

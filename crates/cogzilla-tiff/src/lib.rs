@@ -14,13 +14,13 @@
 //! | Parse a COG / BigTIFF from a contiguous buffer | [`parse_cog`], [`CogIndex`], [`TiffError`] |
 //! | Parse a COG / BigTIFF from sparse byte-range fetches | [`parse_cog_sparse`] |
 //! | Inspect IFD dimensions, bands, dtype, and geotransform | [`IfdMeta`], [`SampleType`], [`Affine2D`] |
-//! | Look up a checked tile/strip descriptor and decode typed samples | [`CogIndex::block`], [`TiffBlock`], [`DecodedTiffBand`] |
+//! | Look up a checked tile/strip descriptor and decode typed samples | [`CogIndex::block`], [`TiffBlock`], [`TiffBlock::decode_from_slice`], [`DecodedTiffBand`] |
 //! | Look up a compressed tile or strip byte range | [`IfdMeta::tile`], [`TileLocation`] |
 //! | Read CRS, EPSG code, and GeoKey directory metadata | [`CogIndex::epsg`], [`GeoKeys`] |
 //! | Access internal transparency mask IFDs | [`MaskIfdMeta`] |
 //! | Parse Ground Control Points (GCPs) from tiepoints | [`fit_gcps`], [`GcpPoly`], [`GcpFit`], [`gcp`] |
 //! | Parse Rational Polynomial Coefficients (RPC) metadata | [`RpcCoeffs`], [`rpc::parse_rpc_tag_50844`], [`rpc::parse_rpc_rpb`] |
-//! | Write uncompressed, DEFLATE, or ZSTD GeoTIFFs / COGs | [`geotiff::try_write_geotiff`], [`geotiff::try_write_geotiff_with_options`], [`geotiff::write_geotiff`], [`geotiff::write_geotiff_with_options`], [`geotiff::GeoTiffWriteOptions`] |
+//! | Write uncompressed, DEFLATE, or ZSTD GeoTIFFs / COGs | [`geotiff::try_write_geotiff`], [`geotiff::try_write_geotiff_with_options`], [`geotiff::try_write_geotiff_affine_with_options`], [`geotiff::try_write_geotiff_tiled_with_options`], [`geotiff::GeoTiffWriteOptions`] |
 //! | Encode RGBA, `f32`, or `.npy` arrays to GeoTIFF | [`geotiff::encode_geotiff_rgba`], [`geotiff::encode_geotiff_f32`], [`geotiff::encode_geotiff_from_f32_npy`] |
 //!
 //! # Example

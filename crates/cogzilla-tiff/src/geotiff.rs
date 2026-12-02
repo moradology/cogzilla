@@ -1823,8 +1823,8 @@ fn mean_u64_slice(vals: &[u64]) -> u64 {
 }
 
 /// Exact 4-sample `u64` mean in `u128`, rounding halves away from zero (matching `f64::round`).
+#[cfg(test)]
 #[inline]
-#[cfg_attr(not(test), allow(dead_code))]
 fn mean_u64_4(vals: [u64; 4]) -> u64 {
     mean_u64_slice(&vals)
 }
@@ -1844,8 +1844,8 @@ fn mean_i64_slice(vals: &[i64]) -> i64 {
 }
 
 /// Exact 4-sample `i64` mean in `i128`, rounding halves away from zero (matching `f64::round`).
+#[cfg(test)]
 #[inline]
-#[cfg_attr(not(test), allow(dead_code))]
 fn mean_i64_4(vals: [i64; 4]) -> i64 {
     mean_i64_slice(&vals)
 }
@@ -1881,8 +1881,8 @@ fn mean_f64_slice(slice: &[f64]) -> f64 {
 }
 
 /// NaN-skipping 4-sample `f64` mean that avoids intermediate overflow when the mean is finite.
+#[cfg(test)]
 #[inline]
-#[cfg_attr(not(test), allow(dead_code))]
 fn mean_f64_4(vals: [f64; 4]) -> f64 {
     let mut valid = [0.0f64; 4];
     let mut cnt = 0usize;
@@ -3000,8 +3000,8 @@ pub fn write_geotiff_typed_f64_with_options(
     )
 }
 
-/// Single-pass CHW `f32` encoder directly into `kind` with [`GeoTiffWriteOptions`] (replacing
-/// the intermediate uncompressed `f32` strip round-trip in `/cog`, `/stac`, `/mosaicjson`, `/zarr`).
+/// Single-pass CHW `f32` encoder directly into `kind` with [`GeoTiffWriteOptions`], avoiding an
+/// intermediate uncompressed `f32` strip round-trip.
 pub fn write_geotiff_typed_f32_chw_with_options(
     raw_f32_chw: &[u8],
     kind: cogzilla_raster::SampleType,
