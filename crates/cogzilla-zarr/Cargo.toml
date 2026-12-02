@@ -9,12 +9,13 @@ homepage.workspace = true
 description = "Pure-Rust Zarr v2 and v3 array metadata, chunk addressing, and codec pipeline support for cogzilla"
 
 [features]
-default = ["c-codecs", "native-io"]
+default = ["c-codecs", "native-io", "brotli"]
 c-codecs = ["cogzilla-codec/c-codecs"]
 native-io = ["dep:tokio"]
+brotli = ["cogzilla-codec/brotli"]
 
 [dependencies]
-cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd", "brotli"] }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd"] }
 cogzilla-proj = { path = "../cogzilla-proj" }
 cogzilla-raster = { path = "../cogzilla-raster" }
 thiserror.workspace = true

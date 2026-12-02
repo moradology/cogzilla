@@ -9,10 +9,12 @@ homepage.workspace = true
 description = "Minimal pure-Rust ranged Apache Parquet reader for Kerchunk reference stores and STAC-GeoParquet catalogs"
 
 [features]
+default = ["brotli"]
+brotli = ["cogzilla-codec/brotli"]
 test-util = []
 
 [dependencies]
-cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd", "brotli"] }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd"] }
 serde_json.workspace = true
 snap.workspace = true
 thiserror.workspace = true

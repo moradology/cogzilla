@@ -20,7 +20,7 @@ cogzilla-tiff = { path = "../cogzilla-tiff", default-features = false }
 cogzilla-proj = { path = "../cogzilla-proj" }
 cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
 cogzilla-io = { path = "../cogzilla-io", default-features = false }
-cogzilla-parquet = { path = "../cogzilla-parquet", optional = true }
+cogzilla-parquet = { path = "../cogzilla-parquet", default-features = false, optional = true }
 bytes.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -9,7 +9,8 @@ homepage.workspace = true
 description = "Async range-read storage backends (HTTP, S3, GCS, Azure, local), request coalescing, and byte/disk caching"
 
 [features]
-default = ["native-io"]
+default = ["native-io", "full-codecs"]
+full-codecs = ["cogzilla-codec/all-pure"]
 native-io = [
     "dep:tokio",
     "dep:reqwest",
@@ -30,7 +31,7 @@ native-io = [
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }
 cogzilla-tiff = { path = "../cogzilla-tiff", default-features = false }
-cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["all-pure"] }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd", "jpeg", "webp"] }
 serde_json.workspace = true
 thiserror.workspace = true
 bytes.workspace = true
