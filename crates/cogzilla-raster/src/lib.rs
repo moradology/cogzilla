@@ -15,7 +15,7 @@
 //! |---|---|
 //! | Represent and inspect pixel sample types | [`SampleType`], [`SampleType::from_numpy_name`], [`SampleType::bytes_per_sample`] |
 //! | Convert between pixel `(col, row)` and CRS `(x, y)` | [`Affine2D`], [`Affine2D::from_gdal`], [`Affine2D::forward`], [`Affine2D::invert`] |
-//! | Work with bounding boxes, sizes, ranges, bands, and CRS tags | [`Bounds`], [`Size`], [`ValueRange`], [`ByteRange`], [`BandIndex`], [`Crs`], [`bboxes_intersect`] |
+//! | Work with bounding boxes, sizes, windows, ranges, bands, and CRS tags | [`Bounds`], [`Size`], [`PixelWindow`], [`ValueRange`], [`ByteRange`], [`BandIndex`], [`Crs`], [`bboxes_intersect`] |
 //! | Convert Web Mercator (`EPSG:3857`) tiles & coordinates | [`TileCoord`], [`tile_bounds_3857`], [`lonlat_deg_to_mercator`], [`mercator_to_lonlat_deg`] |
 //! | Store 64-byte SIMD-aligned decoded raster tiles | [`AlignedF32Slab`], [`BandData`], [`DecodedBand`], [`DecodedTile`], [`BlockStats`] |
 //! | Carry GeoTIFF GeoKeys, GCP polynomials, and RPCs | [`GeoKeys`], [`GcpPoly`], [`fit_gcps`], [`RpcCoeffs`] |
@@ -64,7 +64,7 @@ pub use pansharpen::{PansharpenMethod, PansharpenParams};
 pub use slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
 pub use speckle::SpeckleAlgorithm;
 pub use temporal::TemporalOp;
-pub use vocab::{BandIndex, Bounds, ByteRange, Crs, Size, ValueRange};
+pub use vocab::{BandIndex, Bounds, ByteRange, Crs, PixelWindow, Size, ValueRange};
 
 /// Whether a floating-point validity mask sample represents a valid pixel.
 ///
@@ -475,6 +475,10 @@ impl std::str::FromStr for ComplexMode {
     }
 }
 
+/// Default subpixel tolerance (in pixels) used when comparing raster placement and linear pixel
+/// basis in pixel coordinates, independent of absolute CRS origin coordinates.
+pub const DEFAULT_SUBPIXEL_TOLERANCE: f64 = 1e-6;
+
 /// 2D affine transform mapping `(col, row)` -> `(x, y)` in source CRS:
 /// `x = a * col + b * row + c`
 /// `y = d * col + e * row + f`
@@ -560,6 +564,73 @@ impl Affine2D {
     #[inline(always)]
     pub fn is_axis_aligned(&self) -> bool {
         self.b == 0.0 && self.d == 0.0
+    }
+
+    /// Returns `true` when `self` and `other` share the same linear pixel basis `(a, b, d, e)` in
+    /// `self`'s pixel coordinates: `M_self⁻¹ * M_other ≈ I` with every matrix entry within `tol`
+    /// (dimensionless pixels per pixel).
+    ///
+    /// Works identically for north-up, south-up, and rotated/sheared grids and is independent of
+    /// absolute CRS origin coordinates `(c, f)`. Returns `false` if `self` is singular, if `tol`
+    /// is negative or non-finite, or if any basis coefficient is non-finite.
+    pub fn same_basis(&self, other: &Self, tol: f64) -> bool {
+        if !tol.is_finite() || tol < 0.0 {
+            return false;
+        }
+        if !other.a.is_finite()
+            || !other.b.is_finite()
+            || !other.d.is_finite()
+            || !other.e.is_finite()
+        {
+            return false;
+        }
+        let Some(inv) = self.invert() else {
+            return false;
+        };
+        let m00 = inv.a * other.a + inv.b * other.d;
+        let m01 = inv.a * other.b + inv.b * other.e;
+        let m10 = inv.d * other.a + inv.e * other.d;
+        let m11 = inv.d * other.b + inv.e * other.e;
+        m00.is_finite()
+            && m01.is_finite()
+            && m10.is_finite()
+            && m11.is_finite()
+            && (m00 - 1.0).abs() <= tol
+            && m01.abs() <= tol
+            && m10.abs() <= tol
+            && (m11 - 1.0).abs() <= tol
+    }
+
+    /// Express `other`'s upper-left origin `(other.c, other.f)` in `self`'s pixel coordinates
+    /// `(col, row)`.
+    ///
+    /// Subtracts `(other.c - self.c, other.f - self.f)` before applying `self`'s inverse linear
+    /// basis so precision is independent of large CRS origin coordinates (such as UTM eastings or
+    /// Web Mercator metres). Returns `None` if `self` is singular or if the result is non-finite.
+    pub fn pixel_offset_of(&self, other: &Self) -> Option<(f64, f64)> {
+        if !other.c.is_finite() || !other.f.is_finite() {
+            return None;
+        }
+        let inv = self.invert()?;
+        let dx = other.c - self.c;
+        let dy = other.f - self.f;
+        let col = inv.a * dx + inv.b * dy;
+        let row = inv.d * dx + inv.e * dy;
+        (col.is_finite() && row.is_finite()).then_some((col, row))
+    }
+
+    /// Returns `true` when `self` and `other` define the same pixel grid in pixel coordinates:
+    /// identical linear pixel basis (`same_basis(other, subpixel_tol)`) and coincident origin
+    /// (`|Δcol| <= subpixel_tol && |Δrow| <= subpixel_tol`), independent of absolute CRS
+    /// coordinates.
+    pub fn matches_grid(&self, other: &Self, subpixel_tol: f64) -> bool {
+        if !self.same_basis(other, subpixel_tol) {
+            return false;
+        }
+        let Some((dcol, drow)) = self.pixel_offset_of(other) else {
+            return false;
+        };
+        dcol.abs() <= subpixel_tol && drow.abs() <= subpixel_tol
     }
 }
 

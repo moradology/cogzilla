@@ -1,7 +1,11 @@
 use cogzilla_proj::{CrsModel, Ellipsoid, TransverseMercator, normalize_geographic_lon};
-use cogzilla_raster::Affine2D;
+use cogzilla_raster::{Affine2D, DEFAULT_SUBPIXEL_TOLERANCE, PixelWindow};
 
 use crate::{TmsDef, TmsError, auto_utm_epsg, tile_origin_span};
+
+/// Subpixel tolerance (in pixels) used by [`GeoBox::window_of`] when checking pixel-basis
+/// compatibility and integer lattice alignment, independent of absolute CRS origin coordinates.
+pub const SUBPIXEL_TOLERANCE: f64 = DEFAULT_SUBPIXEL_TOLERANCE;
 
 /// Default maximum pixel dimension per axis allowed by [`GeoBox::from_bbox_resolution`].
 ///
@@ -448,6 +452,148 @@ impl GeoBox {
     pub fn pixel_ul(&self, col: u32, row: u32) -> (f64, f64) {
         self.affine.forward(col as f64, row as f64)
     }
+
+    /// Crop this `GeoBox` to the half-open [`PixelWindow`]
+    /// `[col_start..col_end) × [row_start..row_end)`.
+    ///
+    /// Translates the full affine transform by `(window.col_start(), window.row_start())` so
+    /// north-up, south-up, and rotated/sheared grids keep their exact pixel lattice, preserves
+    /// CRS and EPSG identity, and sets dimensions to `(window.width(), window.height())`.
+    ///
+    /// Returns [`TmsError::InvalidGeoBox`] if `window` extends outside `0..self.width` or
+    /// `0..self.height`.
+    pub fn window(&self, window: PixelWindow) -> Result<Self, TmsError> {
+        if window.col_end() > self.width || window.row_end() > self.height {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "window cols={}..{}, rows={}..{} exceeds {}x{} GeoBox",
+                window.col_start(),
+                window.col_end(),
+                window.row_start(),
+                window.row_end(),
+                self.width,
+                self.height
+            )));
+        }
+        let (c, f) = self
+            .affine
+            .forward(f64::from(window.col_start()), f64::from(window.row_start()));
+        let affine = Affine2D {
+            c,
+            f,
+            ..self.affine
+        };
+        Self::new(self.crs.clone(), affine, window.width(), window.height()).map(|mut gb| {
+            gb.epsg = self.epsg;
+            gb
+        })
+    }
+
+    /// Checked inverse of [`Self::window`]: return the half-open [`PixelWindow`] locating
+    /// `child` inside `self`.
+    ///
+    /// Evaluates placement in `self`'s pixel coordinates via `self.affine.invert()` (supporting
+    /// north-up, south-up, and rotated/sheared grids). Both linear pixel basis compatibility
+    /// (`M_parent⁻¹ * M_child ≈ I`) and integer pixel origin / far-corner alignment are checked
+    /// against [`SUBPIXEL_TOLERANCE`] (`1e-6` pixels), independent of absolute CRS origin
+    /// coordinates.
+    ///
+    /// Returns [`TmsError::InvalidGeoBox`] if:
+    /// - `child` has an incompatible CRS (or conflicting EPSG tag),
+    /// - `child` has an incompatible linear pixel basis (`a, b, d, e`),
+    /// - `child`'s origin does not fall on an integer pixel offset within [`SUBPIXEL_TOLERANCE`],
+    ///   or
+    /// - `child` extends outside `0..self.width` or `0..self.height` (or has zero dimensions).
+    pub fn window_of(&self, child: &Self) -> Result<PixelWindow, TmsError> {
+        if self.crs != child.crs
+            || matches!((self.epsg(), child.epsg()), (Some(a), Some(b)) if a != b)
+        {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "incompatible CRS between parent (epsg={:?}) and child (epsg={:?}) GeoBox",
+                self.epsg(),
+                child.epsg()
+            )));
+        }
+        if child.width == 0 || child.height == 0 {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "child GeoBox dimensions must be non-zero (got {}x{})",
+                child.width, child.height
+            )));
+        }
+        let Some(inv) = self.affine.invert() else {
+            return Err(TmsError::InvalidGeoBox(
+                "parent GeoBox affine transform is singular".into(),
+            ));
+        };
+        if !self.affine.same_basis(&child.affine, SUBPIXEL_TOLERANCE) {
+            return Err(TmsError::InvalidGeoBox(
+                "child GeoBox has an incompatible pixel basis relative to parent".into(),
+            ));
+        }
+        let Some((col_f, row_f)) = self.affine.pixel_offset_of(&child.affine) else {
+            return Err(TmsError::InvalidGeoBox(
+                "child GeoBox origin is non-finite in parent pixel coordinates".into(),
+            ));
+        };
+        let col_rounded = col_f.round();
+        let row_rounded = row_f.round();
+        if (col_f - col_rounded).abs() > SUBPIXEL_TOLERANCE
+            || (row_f - row_rounded).abs() > SUBPIXEL_TOLERANCE
+        {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "child GeoBox has fractional pixel offset ({col_f}, {row_f}) relative to parent grid (tolerance {SUBPIXEL_TOLERANCE} px)"
+            )));
+        }
+        // Verify far corner alignment so slight basis drift over large extents cannot silently
+        // misregister pixels.
+        let cw = f64::from(child.width);
+        let ch = f64::from(child.height);
+        let dx_far = (child.affine.c - self.affine.c) + child.affine.a * cw + child.affine.b * ch;
+        let dy_far = (child.affine.f - self.affine.f) + child.affine.d * cw + child.affine.e * ch;
+        let far_col = inv.a * dx_far + inv.b * dy_far;
+        let far_row = inv.d * dx_far + inv.e * dy_far;
+        if !far_col.is_finite()
+            || !far_row.is_finite()
+            || (far_col - (col_rounded + cw)).abs() > SUBPIXEL_TOLERANCE
+            || (far_row - (row_rounded + ch)).abs() > SUBPIXEL_TOLERANCE
+        {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "child GeoBox pixel basis drifts beyond {SUBPIXEL_TOLERANCE} px across {}x{} extent",
+                child.width, child.height
+            )));
+        }
+        if col_rounded < 0.0
+            || row_rounded < 0.0
+            || col_rounded > f64::from(self.width)
+            || row_rounded > f64::from(self.height)
+        {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "child GeoBox starts at ({col_rounded}, {row_rounded}), outside {}x{} parent",
+                self.width, self.height
+            )));
+        }
+        let col_start = col_rounded as u32;
+        let row_start = row_rounded as u32;
+        let (Some(col_end), Some(row_end)) = (
+            col_start.checked_add(child.width),
+            row_start.checked_add(child.height),
+        ) else {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "child GeoBox window overflows u32 bounds relative to {}x{} parent",
+                self.width, self.height
+            )));
+        };
+        if col_end > self.width || row_end > self.height {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "child GeoBox window cols={col_start}..{col_end}, rows={row_start}..{row_end} extends outside {}x{} parent",
+                self.width, self.height
+            )));
+        }
+        PixelWindow::new(col_start..col_end, row_start..row_end).ok_or_else(|| {
+            TmsError::InvalidGeoBox(format!(
+                "child GeoBox produces empty window cols={col_start}..{col_end}, rows={row_start}..{row_end}"
+            ))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -823,5 +969,188 @@ mod tests {
             GeoBox::from_bbox([0.0, 0.0, 1000.0, 1000.0], custom_albers, 8, 8).unwrap();
         assert_eq!(gb_untagged.epsg(), None);
         assert_eq!(gb_untagged.with_epsg(5070).epsg(), Some(5070));
+    }
+
+    #[test]
+    fn window_of_round_trips_an_integer_window_on_a_rotated_grid() {
+        let crs = CrsModel::from_epsg(32610).unwrap();
+        let affine = Affine2D {
+            a: 10.0,
+            b: 3.0,
+            c: 500_000.0,
+            d: -2.0,
+            e: 8.0,
+            f: 4_100_000.0,
+        };
+        let parent = GeoBox::new(crs.clone(), affine, 10, 8).unwrap();
+        let window = PixelWindow::new(3..8, 2..6).unwrap();
+        let child = parent.window(window.clone()).unwrap();
+        assert_eq!(parent.window_of(&child).unwrap(), window);
+
+        let (c, f) = affine.forward(3.49, 2.0);
+        let fractional = GeoBox::new(crs, Affine2D { c, f, ..affine }, 5, 4).unwrap();
+        assert!(parent.window_of(&fractional).is_err());
+    }
+
+    #[test]
+    fn window_of_rejects_crs_basis_fractional_and_out_of_parent() {
+        let crs = CrsModel::from_epsg(32610).unwrap();
+        let affine = Affine2D {
+            a: 10.0,
+            b: 3.0,
+            c: 500_000.0,
+            d: -2.0,
+            e: 8.0,
+            f: 4_100_000.0,
+        };
+        let parent = GeoBox::new(crs.clone(), affine, 10, 8).unwrap();
+
+        // Full-parent identity window round-trips
+        assert_eq!(
+            parent.window_of(&parent).unwrap(),
+            PixelWindow::new(0..10, 0..8).unwrap()
+        );
+
+        // Numerical noise well within SUBPIXEL_TOLERANCE is accepted
+        let (c_jit, f_jit) = affine.forward(3.0 + 1e-9, 2.0 - 1e-9);
+        let jittered = GeoBox::new(
+            crs.clone(),
+            Affine2D {
+                c: c_jit,
+                f: f_jit,
+                ..affine
+            },
+            5,
+            4,
+        )
+        .unwrap();
+        assert_eq!(
+            parent.window_of(&jittered).unwrap(),
+            PixelWindow::new(3..8, 2..6).unwrap()
+        );
+
+        // Incompatible CRS
+        let other_crs = CrsModel::from_epsg(32611).unwrap();
+        let wrong_crs = GeoBox::new(other_crs, affine, 5, 4).unwrap();
+        assert!(matches!(
+            parent.window_of(&wrong_crs),
+            Err(TmsError::InvalidGeoBox(_))
+        ));
+
+        // Conflicting EPSG tag even with same CrsModel
+        let wrong_epsg = parent.window(PixelWindow::new(0..5, 0..4).unwrap()).unwrap().with_epsg(4326);
+        assert!(matches!(
+            parent.window_of(&wrong_epsg),
+            Err(TmsError::InvalidGeoBox(_))
+        ));
+
+        // Incompatible pixel basis (scale mismatch)
+        let wrong_scale = GeoBox::new(
+            crs.clone(),
+            Affine2D {
+                a: 10.1,
+                ..affine
+            },
+            5,
+            4,
+        )
+        .unwrap();
+        assert!(matches!(
+            parent.window_of(&wrong_scale),
+            Err(TmsError::InvalidGeoBox(_))
+        ));
+
+        // Incompatible pixel basis (rotation/shear mismatch)
+        let wrong_rot = GeoBox::new(
+            crs.clone(),
+            Affine2D {
+                b: 3.1,
+                ..affine
+            },
+            5,
+            4,
+        )
+        .unwrap();
+        assert!(matches!(
+            parent.window_of(&wrong_rot),
+            Err(TmsError::InvalidGeoBox(_))
+        ));
+
+        // Fractional row placement
+        let (c_fr, f_fr) = affine.forward(3.0, 2.01);
+        let frac_row = GeoBox::new(
+            crs.clone(),
+            Affine2D {
+                c: c_fr,
+                f: f_fr,
+                ..affine
+            },
+            5,
+            4,
+        )
+        .unwrap();
+        assert!(matches!(
+            parent.window_of(&frac_row),
+            Err(TmsError::InvalidGeoBox(_))
+        ));
+
+        // Negative start (outside parent on left/top)
+        let (c_neg, f_neg) = affine.forward(-1.0, 0.0);
+        let neg_start = GeoBox::new(
+            crs.clone(),
+            Affine2D {
+                c: c_neg,
+                f: f_neg,
+                ..affine
+            },
+            5,
+            4,
+        )
+        .unwrap();
+        assert!(matches!(
+            parent.window_of(&neg_start),
+            Err(TmsError::InvalidGeoBox(_))
+        ));
+
+        // End exceeding parent width / height
+        let (c_oob, f_oob) = affine.forward(6.0, 2.0);
+        let oob_col = GeoBox::new(
+            crs.clone(),
+            Affine2D {
+                c: c_oob,
+                f: f_oob,
+                ..affine
+            },
+            5,
+            4,
+        )
+        .unwrap();
+        assert!(matches!(
+            parent.window_of(&oob_col),
+            Err(TmsError::InvalidGeoBox(_))
+        ));
+
+        let (c_oob_r, f_oob_r) = affine.forward(0.0, 5.0);
+        let oob_row = GeoBox::new(
+            crs,
+            Affine2D {
+                c: c_oob_r,
+                f: f_oob_r,
+                ..affine
+            },
+            5,
+            4,
+        )
+        .unwrap();
+        assert!(matches!(
+            parent.window_of(&oob_row),
+            Err(TmsError::InvalidGeoBox(_))
+        ));
+
+        // GeoBox::window rejects out-of-bounds window
+        assert!(matches!(
+            parent.window(PixelWindow::new(3..11, 2..6).unwrap()),
+            Err(TmsError::InvalidGeoBox(_))
+        ));
     }
 }
