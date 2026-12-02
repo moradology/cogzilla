@@ -590,8 +590,8 @@ pub(crate) fn raw_f32_bytes_to_contiguous_slab(
     }
     let mut slab = AlignedF32Slab::new_uninit(expected_vals);
     let dst = slab.as_mut_slice();
-    for (i, chunk) in raw.chunks_exact(4).enumerate() {
-        dst[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (out, chunk) in dst.iter_mut().zip(raw.chunks_exact(4)) {
+        *out = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
     let mask = if !return_mask {
         RasterMask::AllValid

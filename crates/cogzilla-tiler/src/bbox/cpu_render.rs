@@ -66,9 +66,10 @@ fn paint_rgb_band_math(
 }
 
 fn write_f32_plane(out: &mut BytesMut, plane: &[f32]) {
-    out.reserve(plane.len() * 4);
-    for &v in plane {
-        out.put_slice(&v.to_le_bytes());
+    let start = out.len();
+    out.resize(start + plane.len() * 4, 0);
+    for (dst, &v) in out[start..].chunks_exact_mut(4).zip(plane) {
+        dst.copy_from_slice(&v.to_le_bytes());
     }
 }
 
