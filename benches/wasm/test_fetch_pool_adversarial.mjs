@@ -66,24 +66,26 @@ test('wrapFetchWithPersistentCache + SharedFetchPool: bounded 4 MiB cap holds on
   assert.ok(bytesPulled <= 5 * 1024 * 1024, `expected <= 5 MiB pulled, got ${bytesPulled}`);
 });
 
-test('SharedFetchPool + PersistentRangeCache: truncated or headerless 206 never poisons cache', async () => {
+test('SharedFetchPool + PersistentRangeCache: truncated 206 never poisons cache; CORS headerless 206 matching range length caches', async () => {
   let mode = 'truncated';
+  let originCalls = 0;
   const rawBaseFetch = async () => {
+    originCalls += 1;
     if (mode === 'truncated') {
       return new Response(new Uint8Array([1, 2]), {
         status: 206,
         headers: { 'content-range': 'bytes 0-3/100', etag: '"v1"' },
       });
     }
-    if (mode === 'missing-cr') {
-      return new Response(new Uint8Array([9, 9, 9, 9]), {
+    if (mode === 'truncated-headerless') {
+      return new Response(new Uint8Array([9, 9]), {
         status: 206,
         headers: { etag: '"v1"' },
       });
     }
     return new Response(new Uint8Array([10, 20, 30, 40]), {
       status: 206,
-      headers: { 'content-range': 'bytes 0-3/100', etag: '"v1"' },
+      headers: { etag: '"v1"' },
     });
   };
 
@@ -95,13 +97,18 @@ test('SharedFetchPool + PersistentRangeCache: truncated or headerless 206 never 
   const r1 = await pool.fetch('https://example.test/flaky.tif', { headers: { Range: 'bytes=0-3' } });
   assert.equal((await r1.arrayBuffer()).byteLength, 2);
 
-  mode = 'missing-cr';
+  mode = 'truncated-headerless';
   const r2 = await pool.fetch('https://example.test/flaky.tif', { headers: { Range: 'bytes=0-3' } });
-  assert.deepEqual(Array.from(new Uint8Array(await r2.arrayBuffer())), [9, 9, 9, 9]);
+  assert.equal((await r2.arrayBuffer()).byteLength, 2);
 
-  mode = 'healthy';
+  mode = 'cors-headerless';
   const r3 = await pool.fetch('https://example.test/flaky.tif', { headers: { Range: 'bytes=0-3' } });
   assert.deepEqual(Array.from(new Uint8Array(await r3.arrayBuffer())), [10, 20, 30, 40]);
+
+  const beforeHit = originCalls;
+  const r4 = await pool.fetch('https://example.test/flaky.tif', { headers: { Range: 'bytes=0-3' } });
+  assert.deepEqual(Array.from(new Uint8Array(await r4.arrayBuffer())), [10, 20, 30, 40]);
+  assert.equal(originCalls, beforeHit);
 });
 
 test('SharedFetchPool: If-Match precondition is enforced in cache and in-flight keys', async () => {

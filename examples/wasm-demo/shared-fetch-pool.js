@@ -117,7 +117,7 @@ function getValidator(headers) {
 
 function isNonReusable(headers) {
   const cc = headers?.get('cache-control');
-  return typeof cc === 'string' && /\b(no-store|no-cache)\b/i.test(cc);
+  return typeof cc === 'string' && /\bno-store\b/i.test(cc);
 }
 
 function normalizeRangeKey(rangeHeader) {
@@ -394,21 +394,36 @@ export class SharedFetchPool {
           if (!bypassLookup && this.persistentCache) {
             const rangeKey = normalizeRangeKey(rangeHeader);
             const requestedVersion = ifMatch && ifMatch !== '*' ? `etag:${ifMatch}` : null;
-            const hit = await this.persistentCache.get(url, rangeKey, requestedVersion);
+            let hit = null;
+            try {
+              hit = await this.persistentCache.get(url, rangeKey, requestedVersion);
+            } catch {
+              // Degrade gracefully to origin fetch if the L2 backend throws
+              hit = null;
+            }
             if (hit) {
               const cr = parseContentRange(hit.contentRange);
               const status = hit.status || (cr ? 206 : 200);
               const is200 = status === 200;
+              const spanStart = is200 ? 0 : cr ? cr.start : explicitRange ? explicitRange.start : null;
+              const spanEnd = is200
+                ? (hit.bytes.byteLength > 0 ? hit.bytes.byteLength - 1 : 0)
+                : cr
+                  ? cr.end
+                  : explicitRange
+                    ? explicitRange.end
+                    : null;
               const valid206 =
                 status === 206 &&
-                cr !== null &&
-                cr.end >= cr.start &&
-                hit.bytes.byteLength === cr.end - cr.start + 1;
+                spanStart !== null &&
+                spanEnd !== null &&
+                spanEnd >= spanStart &&
+                hit.bytes.byteLength === spanEnd - spanStart + 1;
               if (is200 || valid206) {
                 const record = {
                   url,
-                  start: is200 ? 0 : cr.start,
-                  end: is200 ? (hit.bytes.byteLength > 0 ? hit.bytes.byteLength - 1 : 0) : cr.end,
+                  start: spanStart,
+                  end: spanEnd,
                   total: cr ? cr.total : is200 ? hit.bytes.byteLength : null,
                   bytes: hit.bytes,
                   status,
@@ -444,22 +459,36 @@ export class SharedFetchPool {
           } else {
             buf = new Uint8Array(await resp.arrayBuffer());
           }
+          if (resp.status === 412 && ifMatch) {
+            this._invalidateUrl(url);
+            if (typeof this.persistentCache?.invalidateDataset === 'function') {
+              await this.persistentCache.invalidateDataset(url).catch(() => {});
+            }
+          }
           const cr = parseContentRange(resp.headers.get('content-range'));
           const is200 = resp.status === 200;
           const is206 = resp.status === 206;
           // A 200 OK body ALWAYS begins at byte 0, never at explicitRange.start.
-          // A 206 Partial Content body is only span-addressable and cacheable when it has a
-          // valid Content-Range whose declared byte length matches the received body length.
+          // A 206 Partial Content body is validated against Content-Range when exposed, or
+          // against explicitRange length when Content-Range is omitted by CORS.
+          const spanStart = is200 ? 0 : cr ? cr.start : explicitRange ? explicitRange.start : null;
+          const spanEnd = is200
+            ? (buf.byteLength > 0 ? buf.byteLength - 1 : 0)
+            : cr
+              ? cr.end
+              : explicitRange
+                ? explicitRange.end
+                : null;
           const valid206Span =
-            is206 && cr !== null && cr.end >= cr.start && buf.byteLength === cr.end - cr.start + 1;
+            is206 &&
+            spanStart !== null &&
+            spanEnd !== null &&
+            spanEnd >= spanStart &&
+            buf.byteLength === spanEnd - spanStart + 1;
           const record = {
             url,
-            start: is200 ? 0 : cr ? cr.start : null,
-            end: is200
-              ? (buf.byteLength > 0 ? buf.byteLength - 1 : 0)
-              : cr
-                ? cr.end
-                : null,
+            start: spanStart,
+            end: spanEnd,
             total: cr
               ? cr.total
               : is200

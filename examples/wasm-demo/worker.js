@@ -27,6 +27,7 @@ function installSharedFetchProxy() {
     hdrs.forEach((v, k) => {
       hdrObj[k] = v;
     });
+    const cache = init.cache ?? (isReq ? input.cache : undefined);
     const fetchId = nextFetchId++;
     return new Promise((resolve, reject) => {
       const onAbort = () => {
@@ -46,7 +47,7 @@ function installSharedFetchProxy() {
           reject(err);
         },
       });
-      self.postMessage({ type: 'proxy_fetch', fetchId, url, method, headers: hdrObj });
+      self.postMessage({ type: 'proxy_fetch', fetchId, url, method, headers: hdrObj, cache });
     });
   };
 }

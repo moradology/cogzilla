@@ -104,7 +104,7 @@ class WorkerClient {
   }
 
   async _handleProxyFetch(msg) {
-    const { fetchId, url, method, headers } = msg;
+    const { fetchId, url, method, headers, cache } = msg;
     const ac = new AbortController();
     this.fetchControllers.set(fetchId, ac);
     try {
@@ -112,6 +112,7 @@ class WorkerClient {
         method,
         headers,
         signal: ac.signal,
+        ...(cache ? { cache } : {}),
       });
       const body = await resp.arrayBuffer();
       const respHeaders = {};
