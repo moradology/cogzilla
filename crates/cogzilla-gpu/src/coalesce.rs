@@ -1161,6 +1161,7 @@ struct WorkerGpu {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     health: Arc<GpuHealth>,
+    readback_timeout: Duration,
     bgl: wgpu::BindGroupLayout,
     tr_bgl: wgpu::BindGroupLayout,
     expr_bgl: wgpu::BindGroupLayout,
@@ -1465,6 +1466,14 @@ impl WorkerGpu {
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
         let health = ctx.health_handle();
+        // Software Vulkan renderers (e.g. Mesa Lavapipe in CI) can take >30 s for heavy
+        // multi-direction horizon shaders; give CPU adapters extra headroom so in-flight
+        // staging buffers are never dropped mid-dispatch.
+        let readback_timeout = if ctx.info.device_type == wgpu::DeviceType::Cpu {
+            Duration::from_secs(120)
+        } else {
+            Duration::from_secs(30)
+        };
 
         let cm_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-coal-cm-wgsl"),
@@ -1660,6 +1669,7 @@ impl WorkerGpu {
             device,
             queue,
             health,
+            readback_timeout,
             bgl,
             tr_bgl,
             expr_bgl,
@@ -3736,7 +3746,7 @@ impl WorkerState {
                     &self.gpu.device,
                     frame,
                     batch,
-                    Duration::from_secs(30),
+                    self.gpu.readback_timeout,
                 );
             }
             self.free_frames.push_back(oldest_idx);
