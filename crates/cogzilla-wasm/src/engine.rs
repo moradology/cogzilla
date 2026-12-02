@@ -563,10 +563,17 @@ impl WasmEngine {
     /// Useful for multi-worker pools (`#1409`) to divide an aggregate memory budget across `N`
     /// workers (e.g. `64 MiB / 4 = 16 MiB` per worker) instead of multiplying the default 64 MiB
     /// budget by the pool size. Passing `0` restores [`DEFAULT_WASM_BLOCK_CACHE_BYTES`].
+    ///
+    /// On WASM32, linear memory cannot shrink once grown, and compressed HTTP byte ranges are
+    /// already cached once in JS `SharedFetchPool` (or the browser HTTP cache). To avoid
+    /// duplicating compressed bytes across every worker, raw COG (`RawBlockCache`) and raw Zarr
+    /// (`ZarrRemoteChunkCache`) retention are disabled (`0`), reserving WASM linear memory for
+    /// expensive-to-recompute decoded blocks/chunks (`budget`) and sharding footers
+    /// (`min(budget, 4 MiB)`).
     pub fn with_block_cache_bytes(store: WasmByteStore, block_cache_bytes: usize) -> Self {
         let budget = normalize_block_cache_bytes(block_cache_bytes);
         #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-        let ctx = Arc::new(TilerContext::new(store, budget));
+        let ctx = Arc::new(TilerContext::new_decoded_only(store, budget));
         #[cfg(target_arch = "wasm32")]
         let tables = std::cell::RefCell::new(EngineTables::default());
         #[cfg(not(target_arch = "wasm32"))]
@@ -1548,6 +1555,10 @@ mod tests {
 
         let e_split = WasmEngine::with_block_cache_bytes(WasmByteStore::new(), 16 * 1024 * 1024);
         assert_eq!(e_split.block_cache_bytes(), 16 * 1024 * 1024);
+        // Redundant per-worker raw COG and raw Zarr caches are disabled on WASM32;
+        // decoded caches receive the full per-worker budget without static partitioning cliffs.
+        assert!(!e_split.ctx.raw_block_cache.is_enabled());
+        assert_eq!(e_split.ctx.zarr_caches.stats().remote_chunk_cache_bytes, 0);
     }
 
     #[test]
