@@ -377,7 +377,8 @@ impl GpuBackend {
         }
         // The batch shares one zoom: the first tile's axes give its scale.
         let (u0, v0) = tile_uvs[0];
-        let gpu_mode = map_resample_on(style.resample, &BboxCoordSource::Separable { u: u0, v: v0 })?;
+        let gpu_mode =
+            map_resample_on_widened(style.resample, &BboxCoordSource::Separable { u: u0, v: v0 })?;
         let out_kind = match style.format {
             OutputFormat::Png => GpuPixelOutput::IndexedU8,
             OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {

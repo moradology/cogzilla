@@ -303,8 +303,8 @@ macro_rules! private_layout_tests {
     (batch) => {
         $crate::layout_reflection_tests::layout_tests! {
             layout_batch_params: BatchParams {
-                src_w, src_h, src_stride, tile_w, tile_h, batch_size, mode, _pad0, rescale_min,
-                inv_range_255, inv_range_254, _pad1,
+                src_w, src_h, src_stride, tile_w, tile_h, batch_size, mode, scale_x, rescale_min,
+                inv_range_255, inv_range_254, scale_y,
             } => BATCH_TILE_WGSL(0, 0);
         }
     };

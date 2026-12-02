@@ -7,11 +7,13 @@ struct BatchParams {
     batch_size: u32,
     /// 0 = Bilinear, 1 = Cubic, 2 = Lanczos3
     mode: u32,
-    _pad0: u32,
+    /// GDAL widened horizontal kernel scale (>= 1.0); values <= 1.0 take the fixed-tap fast path.
+    scale_x: f32,
     rescale_min: f32,
     inv_range_255: f32,
     inv_range_254: f32,
-    _pad1: f32,
+    /// GDAL widened vertical kernel scale (>= 1.0); values <= 1.0 take the fixed-tap fast path.
+    scale_y: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: BatchParams;
@@ -26,6 +28,9 @@ struct BatchParams {
 @group(0) @binding(5) var<storage, read_write> dst_words: array<u32>;
 
 fn sample_mode(u: f32, v: f32) -> f32 {
+    if (params.scale_x > 1.0 || params.scale_y > 1.0) {
+        return sample_widened_1band(params.mode, u, v, params.scale_x, params.scale_y);
+    }
     return sample_mode_1band(params.mode, u, v);
 }
 

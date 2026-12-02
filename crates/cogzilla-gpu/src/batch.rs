@@ -17,11 +17,11 @@ struct BatchParams {
     tile_h: u32,
     batch_size: u32,
     mode: u32,
-    _pad0: u32,
+    scale_x: f32,
     rescale_min: f32,
     inv_range_255: f32,
     inv_range_254: f32,
-    _pad1: f32,
+    scale_y: f32,
 }
 
 /// A single tile's separable 1D `(u_coords, v_coords)` inside a micro-batch.
@@ -308,6 +308,30 @@ impl GpuTileBatcher {
 
         let (inv_range_255, inv_range_254) =
             crate::wgpu_util::safe_inv_ranges(rescale_min, rescale_max);
+        let (scale_x, scale_y) = if matches!(mode, GpuColormapMode::Nearest) {
+            (1.0, 1.0)
+        } else {
+            let snap = |s: f32| -> f32 {
+                if !s.is_finite() || s <= 1.0 {
+                    return 1.0;
+                }
+                let r = s.round();
+                if (s - r).abs() < 0.05 { r } else { s }
+            };
+            let u0 = tiles[0].u_coords;
+            let v0 = tiles[0].v_coords;
+            let dx = if u0.len() >= 2 {
+                (u0[u0.len() - 1] - u0[0]).abs() / (u0.len() - 1) as f32
+            } else {
+                1.0
+            };
+            let dy = if v0.len() >= 2 {
+                (v0[v0.len() - 1] - v0[0]).abs() / (v0.len() - 1) as f32
+            } else {
+                1.0
+            };
+            (snap(dx), snap(dy))
+        };
         let params = BatchParams {
             src_w: slab.width,
             src_h: slab.height,
@@ -316,11 +340,11 @@ impl GpuTileBatcher {
             tile_h: tile_h as u32,
             batch_size: batch_size as u32,
             mode: mode.as_u32(),
-            _pad0: 0,
+            scale_x,
             rescale_min,
             inv_range_255,
             inv_range_254,
-            _pad1: 0.0,
+            scale_y,
         };
 
         self.queue

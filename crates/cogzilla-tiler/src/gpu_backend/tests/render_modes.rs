@@ -1180,4 +1180,298 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
     );
 }
 
+#[tokio::test]
+async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
+    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+        eprintln!("skipping GPU widened tile/batch/f32 parity test (no adapter)");
+        return;
+    };
+
+    let src_w = 256u32;
+    let src_h = 256u32;
+    let mk_band = |phase: f32, amp: f32| -> DecodedBand {
+        let mut slab = cogzilla_codec::AlignedF32Slab::filled((src_w * src_h) as usize, 0.0);
+        let vals = slab.as_mut_slice();
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let idx = (y * src_w + x) as usize;
+                if (28..40).contains(&x) && (28..40).contains(&y) {
+                    vals[idx] = f32::NAN;
+                } else {
+                    vals[idx] = 500.0
+                        + amp * (x as f32 * 0.09 + phase).sin()
+                        + (amp * 0.6) * (y as f32 * 0.11 - phase).cos()
+                        + 0.35 * ((x + y) as f32);
+                }
+            }
+        }
+        DecodedBand {
+            width: src_w,
+            height: src_h,
+            data: BandData::F32(slab),
+            stats: BlockStats {
+                all_nodata: false,
+                no_nodata: false,
+                min: 0.0,
+                max: 1000.0,
+            },
+        }
+    };
+
+    let b0 = mk_band(0.0, 200.0);
+    let b1 = mk_band(1.1, 180.0);
+    let b2 = mk_band(2.3, 160.0);
+    let bl0 = [Some(&b0)];
+    let bl1 = [Some(&b1)];
+    let bl2 = [Some(&b2)];
+    let rgb_srcs = [
+        BandSource::new(src_w, src_h, src_w, src_h, 0, 0, 1, 1, &bl0),
+        BandSource::new(src_w, src_h, src_w, src_h, 0, 0, 1, 1, &bl1),
+        BandSource::new(src_w, src_h, src_w, src_h, 0, 0, 1, 1, &bl2),
+    ];
+    let s0 = &rgb_srcs[0];
+    let s1 = &rgb_srcs[1];
+    let s2 = &rgb_srcs[2];
+
+    const N: usize = 64;
+    let scale = 2.0f32;
+    let eff_scale = cogzilla_kernel::render::gdal_kernel_scale(scale);
+    let u0: Vec<f32> = (0..N).map(|i| 8.0 + i as f32 * scale).collect();
+    let v0: Vec<f32> = (0..N).map(|i| 8.0 + i as f32 * scale).collect();
+    let u1: Vec<f32> = (0..N).map(|i| 96.0 + i as f32 * scale).collect();
+    let v1: Vec<f32> = (0..N).map(|i| 96.0 + i as f32 * scale).collect();
+    let coords = BboxCoordSource::Separable { u: &u0, v: &v0 };
+    let lut = ColormapName::Viridis.lut();
+    let expr_prog = ExprProgram::compile("b1 - b2").unwrap();
+    let lupton_params = LuptonParams {
+        minimum: [0.0; 3],
+        stretch: 200.0,
+        q: 8.0,
+    };
+
+    for mode in [ResampleMode::Bilinear, ResampleMode::Cubic, ResampleMode::Lanczos] {
+        // 1. tile.rs `try_render_single_band_batch` at scale=2.0 (widened batch_tile.wgsl)
+        let batch_style = SingleBandStyle {
+            rescale_min: 0.0,
+            rescale_max: 1000.0,
+            colormap: ColormapName::Viridis,
+            resample: mode,
+            format: OutputFormat::RawRgba,
+        };
+        let batch = gpu
+            .try_render_single_band_batch(
+                CogBandSourceId {
+                    cog_id: 9200,
+                    ifd_idx: 0,
+                    band0: 0,
+                },
+                N,
+                &[(&u0, &v0), (&u1, &v1)],
+                s0,
+                &batch_style,
+            )
+            .unwrap_or_else(|| panic!("expected GPU widened batch tile at mode={mode:?}"));
+        assert_eq!(batch.len(), 2);
+        let single0 = gpu
+            .try_render_bbox_single_band_with_lut(
+                GpuBackend::cog_slab_key(9200, 0, 0, s0),
+                coords,
+                s0,
+                StyledOutput {
+                    style: &batch_style,
+                    rgb_lut: &lut.rgb,
+                    return_mask: true,
+                },
+            )
+            .expect("single-band widened render must succeed");
+        assert_eq!(
+            batch[0], single0,
+            "widened batch tile 0 must match single-band widened render bit-identically ({mode:?})"
+        );
+        let mut batch_max_diff = 0i32;
+        for py in 0..N {
+            for px in 0..N {
+                let cv = cogzilla_kernel::sample_general_scaled(
+                    s0, u1[px], v1[py], eff_scale, eff_scale, mode,
+                );
+                let off = (py * N + px) * 4;
+                if !cv.is_finite() {
+                    assert_eq!(batch[1][off + 3], 0);
+                } else {
+                    assert_eq!(batch[1][off + 3], 255);
+                    let ci = (cv * (255.0 / 1000.0)).clamp(0.0, 255.0) as usize;
+                    for ch in 0..3 {
+                        batch_max_diff = batch_max_diff
+                            .max((lut.rgb[ci][ch] as i32 - batch[1][off + ch] as i32).abs());
+                    }
+                }
+            }
+        }
+        assert!(
+            batch_max_diff <= 4,
+            "widened batch tile 1 CPU parity failed ({mode:?}): max_diff={batch_max_diff}"
+        );
+
+        // 2. tile.rs `try_render_rgb` (plain RGB CoordPlan path) at scale=2.0
+        let plan = cogzilla_proj::CoordPlan::<N>::Separable1D {
+            u: Box::new(std::array::from_fn(|i| u0[i])),
+            v: Box::new(std::array::from_fn(|i| v0[i])),
+            src_min_col: 0,
+            src_max_col: (src_w - 1) as i32,
+            src_min_row: 0,
+            src_max_row: (src_h - 1) as i32,
+            all_in_bounds: true,
+        };
+        let rgb_style = RgbStyle {
+            rescale_min: [0.0; 3],
+            rescale_max: [1000.0; 3],
+            resample: mode,
+            format: OutputFormat::RawRgba,
+        };
+        let tile_rgb = gpu
+            .try_render_rgb(9201, 0, [1, 2, 3], &plan, &rgb_srcs, &rgb_style)
+            .await
+            .unwrap_or_else(|| panic!("expected GPU widened tile RGB at mode={mode:?}"));
+        assert_eq!(tile_rgb.len(), N * N * 4);
+        let mut rgb_max_diff = 0i32;
+        for py in 0..N {
+            for px in 0..N {
+                let off = (py * N + px) * 4;
+                let c = [
+                    cogzilla_kernel::sample_general_scaled(
+                        s0, u0[px], v0[py], eff_scale, eff_scale, mode,
+                    ),
+                    cogzilla_kernel::sample_general_scaled(
+                        s1, u0[px], v0[py], eff_scale, eff_scale, mode,
+                    ),
+                    cogzilla_kernel::sample_general_scaled(
+                        s2, u0[px], v0[py], eff_scale, eff_scale, mode,
+                    ),
+                ];
+                if c.iter().all(|v| !v.is_finite()) {
+                    assert_eq!(tile_rgb[off + 3], 0);
+                } else {
+                    assert_eq!(tile_rgb[off + 3], 255);
+                    for ch in 0..3 {
+                        let expected = if c[ch].is_finite() {
+                            (c[ch] * (255.0 / 1000.0)).clamp(0.0, 255.0) as i32
+                        } else {
+                            0
+                        };
+                        rgb_max_diff =
+                            rgb_max_diff.max((expected - tile_rgb[off + ch] as i32).abs());
+                    }
+                }
+            }
+        }
+        assert!(
+            rgb_max_diff <= 2,
+            "widened tile RGB parity failed ({mode:?}): max_diff={rgb_max_diff}"
+        );
+
+        // 3. bbox.rs `try_render_bbox_single_band_f32` at scale=2.0
+        let f32_single = gpu
+            .try_render_bbox_single_band_f32(
+                GpuBackend::cog_slab_key(9202, 0, 0, s0),
+                coords,
+                s0,
+                mode,
+            )
+            .unwrap_or_else(|| panic!("expected GPU widened single-band f32 at mode={mode:?}"));
+        assert_eq!(f32_single.len(), N * N * 4);
+        let mut f32_max_err = 0.0f32;
+        for py in 0..N {
+            for px in 0..N {
+                let off = (py * N + px) * 4;
+                let gv = f32::from_le_bytes(f32_single[off..off + 4].try_into().unwrap());
+                let cv = cogzilla_kernel::sample_general_scaled(
+                    s0, u0[px], v0[py], eff_scale, eff_scale, mode,
+                );
+                if cv.is_finite() {
+                    f32_max_err = f32_max_err.max((gv - cv).abs());
+                } else {
+                    assert!(gv.is_nan(), "f32 nodata mismatch at ({px},{py}) ({mode:?})");
+                }
+            }
+        }
+        assert!(
+            f32_max_err < 1e-2,
+            "widened single-band f32 parity failed ({mode:?}): max_err={f32_max_err}"
+        );
+
+        // 4. expr_translate.rs `try_render_bbox_expr_f32` at scale=2.0
+        let f32_expr = gpu
+            .try_render_bbox_expr_f32(
+                GpuBackend::multiband_key(9203, 0, &[1, 2], &rgb_srcs[..2]),
+                coords,
+                &rgb_srcs[..2],
+                &expr_prog,
+                mode,
+            )
+            .unwrap_or_else(|| panic!("expected GPU widened expr f32 at mode={mode:?}"));
+        assert_eq!(f32_expr.len(), N * N * 4);
+        let mut expr_max_err = 0.0f32;
+        for py in 0..N {
+            for px in 0..N {
+                let off = (py * N + px) * 4;
+                let gv = f32::from_le_bytes(f32_expr[off..off + 4].try_into().unwrap());
+                let c0 = cogzilla_kernel::sample_general_scaled(
+                    s0, u0[px], v0[py], eff_scale, eff_scale, mode,
+                );
+                let c1 = cogzilla_kernel::sample_general_scaled(
+                    s1, u0[px], v0[py], eff_scale, eff_scale, mode,
+                );
+                let cv = c0 - c1;
+                if cv.is_finite() {
+                    expr_max_err = expr_max_err.max((gv - cv).abs());
+                } else {
+                    assert!(gv.is_nan(), "expr f32 nodata mismatch at ({px},{py}) ({mode:?})");
+                }
+            }
+        }
+        assert!(
+            expr_max_err < 1e-2,
+            "widened expr f32 parity failed ({mode:?}): max_err={expr_max_err}"
+        );
+
+        // 5. speckle_rgb.rs `try_render_bbox_lupton_rgb_f32` at scale=2.0
+        let f32_lupton = gpu
+            .try_render_bbox_lupton_rgb_f32(
+                GpuBackend::multiband_key(9204, 0, &[1, 2, 3], &rgb_srcs),
+                coords,
+                &rgb_srcs,
+                &lupton_params,
+                mode,
+            )
+            .unwrap_or_else(|| panic!("expected GPU widened lupton f32 at mode={mode:?}"));
+        assert_eq!(f32_lupton.len(), N * N * 3 * 4);
+    }
+
+    // Scale > MAX_GPU_WIDEN_SCALE (4.0) must still return None for batch tiles.
+    let u_over: Vec<f32> = (0..32).map(|i| 8.0 + i as f32 * 5.0).collect();
+    let v_over: Vec<f32> = (0..32).map(|i| 8.0 + i as f32 * 5.0).collect();
+    let over_style = SingleBandStyle {
+        rescale_min: 0.0,
+        rescale_max: 1000.0,
+        colormap: ColormapName::Viridis,
+        resample: ResampleMode::Lanczos,
+        format: OutputFormat::RawRgba,
+    };
+    assert!(
+        gpu.try_render_single_band_batch(
+            CogBandSourceId {
+                cog_id: 9205,
+                ifd_idx: 0,
+                band0: 0,
+            },
+            32,
+            &[(&u_over, &v_over), (&u_over, &v_over)],
+            s0,
+            &over_style,
+        )
+        .is_none(),
+        "batch scale > 4.0 must return None to fall back to CPU"
+    );
+}
+
 

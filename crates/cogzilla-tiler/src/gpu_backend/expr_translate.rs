@@ -245,7 +245,7 @@ impl GpuBackend {
         instrs: &[GpuInstr],
         resample: ResampleMode,
     ) -> Option<Bytes> {
-        let gpu_mode = map_resample_on(resample, &coords)?;
+        let gpu_mode = map_resample_on_widened(resample, &coords)?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 || srcs.is_empty() || srcs.len() > 8 {
             return None;
