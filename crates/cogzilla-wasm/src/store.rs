@@ -426,23 +426,29 @@ mod imp {
                     async move {
                         let len = span.end.saturating_sub(span.start);
                         let resp = s.get_range(&u, span.start, len).await?;
-                        Ok::<_, IoError>((span, resp.bytes))
+                        Ok::<_, IoError>((span, resp.bytes, resp.total_size))
                     }
                 }))
                 .buffer_unordered(concurrency);
 
                 while let Some(res) = fetches.next().await {
-                    let (span, bytes) = res?;
+                    let (span, bytes, total_size) = res?;
                     for item in span.items {
                         let rel_start = usize::try_from(item.offset.saturating_sub(span.start))
                             .unwrap_or(usize::MAX);
-                        let rel_end = rel_start.saturating_add(item.len as usize);
+                        let expected_len = total_size
+                            .map_or(u64::from(item.len), |t| {
+                                u64::from(item.len).min(t.saturating_sub(item.offset))
+                            }) as usize;
+                        let rel_end = rel_start.saturating_add(expected_len);
                         if rel_start <= bytes.len() && rel_end <= bytes.len() {
                             results[item.slot] = bytes.slice(rel_start..rel_end);
-                        } else if rel_start < bytes.len() {
-                            results[item.slot] = bytes.slice(rel_start..bytes.len());
                         } else {
-                            results[item.slot] = Bytes::new();
+                            let received = bytes.len().saturating_sub(rel_start);
+                            return Err(IoError::Transport(format!(
+                                "truncated coalesced range at offset {}: expected {}, received {}",
+                                item.offset, expected_len, received
+                            )));
                         }
                     }
                 }

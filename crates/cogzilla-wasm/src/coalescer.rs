@@ -802,33 +802,44 @@ pub(crate) mod wasm_impl {
                     match fetch_res {
                         Ok(rr) => {
                             let fetched = rr.bytes.len() as u64;
+                            let expected_span_len = rr
+                                .total_size
+                                .map_or(span_len, |t| span_len.min(t.saturating_sub(span_start)));
                             if fetched > 0 {
                                 on_bytes_c(fetched);
-                                range_cache_c.borrow_mut().insert(&uri_c, span_start, &rr);
+                                if fetched >= expected_span_len {
+                                    range_cache_c.borrow_mut().insert(&uri_c, span_start, &rr);
+                                }
                             }
                             for (req, w) in span_waiters {
                                 let rel_start =
                                     usize::try_from(req.offset.saturating_sub(span_start))
                                         .unwrap_or(usize::MAX);
-                                let rel_end = rel_start.saturating_add(req.len as usize);
-                                let slice = if rel_start <= rr.bytes.len()
-                                    && rel_end <= rr.bytes.len()
-                                {
-                                    rr.bytes.slice(rel_start..rel_end)
-                                } else if rel_start < rr.bytes.len() {
-                                    rr.bytes.slice(rel_start..rr.bytes.len())
+                                let expected_len = rr.total_size.map_or(u64::from(req.len), |t| {
+                                    u64::from(req.len).min(t.saturating_sub(req.offset))
+                                }) as usize;
+                                let rel_end = rel_start.saturating_add(expected_len);
+                                if rel_start <= rr.bytes.len() && rel_end <= rr.bytes.len() {
+                                    let slice = rr.bytes.slice(rel_start..rel_end);
+                                    complete_waiter(
+                                        &w,
+                                        Ok(RangeResponse {
+                                            bytes: slice,
+                                            etag: rr.etag.clone(),
+                                            last_modified: rr.last_modified.clone(),
+                                            total_size: rr.total_size,
+                                        }),
+                                    );
                                 } else {
-                                    Bytes::new()
-                                };
-                                complete_waiter(
-                                    &w,
-                                    Ok(RangeResponse {
-                                        bytes: slice,
-                                        etag: rr.etag.clone(),
-                                        last_modified: rr.last_modified.clone(),
-                                        total_size: rr.total_size,
-                                    }),
-                                );
+                                    let received = rr.bytes.len().saturating_sub(rel_start);
+                                    complete_waiter(
+                                        &w,
+                                        Err(IoError::Transport(format!(
+                                            "truncated coalesced range at offset {}: expected {}, received {}",
+                                            req.offset, expected_len, received
+                                        ))),
+                                    );
+                                }
                             }
                         }
                         Err(err) => {
