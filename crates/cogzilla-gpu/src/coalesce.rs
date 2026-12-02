@@ -735,6 +735,27 @@ const MAX_RETAINED_STAGING_WORDS: usize = 16 * 1024 * 1024; // 64 MiB
 /// GPU buffers (avoids `vkAllocateMemory`/`vkFreeMemory` thrashing during active bursts).
 const OVERSIZED_IDLE_SHRINK_FRAMES: u32 = 64;
 
+/// Advance the hysteresis counter for an oversized GPU allocation.
+/// Returns `true` when the allocation has been oversized for `OVERSIZED_IDLE_SHRINK_FRAMES`
+/// consecutive frames without oversized demand and should be reclaimed.
+fn advance_oversized_idle_frames(
+    idle_frames: &mut u32,
+    is_oversized: bool,
+    used_oversized: bool,
+) -> bool {
+    if !is_oversized || used_oversized {
+        *idle_frames = 0;
+        return false;
+    }
+    *idle_frames = idle_frames.saturating_add(1);
+    if *idle_frames >= OVERSIZED_IDLE_SHRINK_FRAMES {
+        *idle_frames = 0;
+        true
+    } else {
+        false
+    }
+}
+
 struct JobSlot {
     cm_params_buf: wgpu::Buffer,
     tr_params_buf: wgpu::Buffer,
@@ -764,6 +785,7 @@ struct JobSlot {
     jpeg_out_cap_words: usize,
     stats_slot: Option<StatsSlotBuffers>,
     oversized_idle_frames: u32,
+    used_oversized_this_frame: bool,
 }
 
 impl JobSlot {
@@ -873,6 +895,7 @@ impl JobSlot {
                 jpeg_out_cap_words: 0,
                 stats_slot: None,
                 oversized_idle_frames: 0,
+                used_oversized_this_frame: false,
             }
         })
     }
@@ -926,6 +949,12 @@ impl JobSlot {
         v_len: usize,
         out_words: usize,
     ) -> Result<(), GpuError> {
+        if u_len > MAX_RETAINED_SLOT_COORD_WORDS
+            || v_len > MAX_RETAINED_SLOT_COORD_WORDS
+            || out_words > MAX_RETAINED_SLOT_OUT_WORDS
+        {
+            self.used_oversized_this_frame = true;
+        }
         let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
         if u_len > self.u_cap {
             let next_cap = u_len.next_power_of_two().min(max_words.max(u_len));
@@ -951,6 +980,9 @@ impl JobSlot {
         pan_u_len: usize,
         pan_v_len: usize,
     ) -> Result<(), GpuError> {
+        if pan_u_len > MAX_RETAINED_SLOT_COORD_WORDS || pan_v_len > MAX_RETAINED_SLOT_COORD_WORDS {
+            self.used_oversized_this_frame = true;
+        }
         let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
         if pan_u_len > self.pan_u_cap {
             let next_cap = pan_u_len.next_power_of_two().min(max_words.max(pan_u_len));
@@ -970,6 +1002,9 @@ impl JobSlot {
         device: &wgpu::Device,
         jpeg_words: usize,
     ) -> Result<(), GpuError> {
+        if jpeg_words > MAX_RETAINED_SLOT_JPEG_WORDS {
+            self.used_oversized_this_frame = true;
+        }
         let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
         if jpeg_words > self.jpeg_out_cap_words || self.jpeg_out_buf.is_none() {
             let next_cap = jpeg_words
@@ -1006,20 +1041,16 @@ impl JobSlot {
     /// Release oversized transient buffers (e.g. `2048x2048` crop outputs) back to the GPU
     /// allocator after `OVERSIZED_IDLE_SHRINK_FRAMES` consecutive frames without oversized
     /// demand, while keeping `<= 512x512` tile buffers hot.
-    fn maybe_shrink_oversized(&mut self, device: &wgpu::Device, used_oversized: bool) {
-        if used_oversized {
-            self.oversized_idle_frames = 0;
+    fn maybe_shrink_oversized(&mut self, device: &wgpu::Device) {
+        let used_oversized = std::mem::take(&mut self.used_oversized_this_frame);
+        let is_oversized = self.is_oversized();
+        if !advance_oversized_idle_frames(
+            &mut self.oversized_idle_frames,
+            is_oversized,
+            used_oversized,
+        ) {
             return;
         }
-        if !self.is_oversized() {
-            self.oversized_idle_frames = 0;
-            return;
-        }
-        self.oversized_idle_frames = self.oversized_idle_frames.saturating_add(1);
-        if self.oversized_idle_frames < OVERSIZED_IDLE_SHRINK_FRAMES {
-            return;
-        }
-        self.oversized_idle_frames = 0;
         if self.out_words_cap > MAX_RETAINED_SLOT_OUT_WORDS
             && let Ok(buf) = Self::alloc_out(device, MAX_RETAINED_SLOT_OUT_WORDS)
         {
@@ -1065,6 +1096,9 @@ impl JobSlot {
         device: &wgpu::Device,
         words: usize,
     ) -> Result<(), GpuError> {
+        if words > MAX_RETAINED_SLOT_OUT_WORDS {
+            self.used_oversized_this_frame = true;
+        }
         let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
         if words > self.scratch_slab_words_cap || self.scratch_slab_buf.is_none() {
             let next_cap = words.next_power_of_two().min(max_words.max(words));
@@ -3606,7 +3640,9 @@ impl WorkerState {
         // (e.g. `2048x2048`) reuse only slots `0..K` instead of ratcheting all 64 slots in every
         // ring frame to `16 MiB+` VRAM.
         if batch.len() > 1 {
-            batch.sort_by_key(|req| std::cmp::Reverse(req.job.estimated_staging_and_slot_bytes().1));
+            batch.sort_by_cached_key(|req| {
+                std::cmp::Reverse(req.job.estimated_staging_and_slot_bytes().1)
+            });
         }
         let gpu = &self.gpu;
         if let Err(e) = gpu.health.check() {
@@ -3771,11 +3807,7 @@ impl WorkerState {
                 };
                 let slice = staging_buf.slice(..batch.total_bytes);
                 let mapped = slice.get_mapped_range();
-                let mut oversized_slot_mask: u64 = 0;
                 for job in batch.prepared {
-                    if job.out_words > MAX_RETAINED_SLOT_OUT_WORDS && job.slot_idx < 64 {
-                        oversized_slot_mask |= 1u64 << job.slot_idx;
-                    }
                     let start = job.staging_byte_off as usize;
                     let len = job.out_words * 4;
                     let bytes = &mapped[start..start + len];
@@ -3792,21 +3824,18 @@ impl WorkerState {
                 }
                 drop(mapped);
                 staging_buf.unmap();
-                if batch.total_bytes <= (MAX_RETAINED_STAGING_WORDS as u64) * 4 {
-                    if frame.staging_words_cap > MAX_RETAINED_STAGING_WORDS {
-                        frame.staging_idle_frames = frame.staging_idle_frames.saturating_add(1);
-                        if frame.staging_idle_frames >= OVERSIZED_IDLE_SHRINK_FRAMES {
-                            frame.staging_buf = None;
-                            frame.staging_words_cap = 0;
-                            frame.staging_idle_frames = 0;
-                        }
-                    }
-                } else {
-                    frame.staging_idle_frames = 0;
+                let used_oversized_staging =
+                    batch.total_bytes > (MAX_RETAINED_STAGING_WORDS as u64) * 4;
+                if advance_oversized_idle_frames(
+                    &mut frame.staging_idle_frames,
+                    frame.staging_words_cap > MAX_RETAINED_STAGING_WORDS,
+                    used_oversized_staging,
+                ) {
+                    frame.staging_buf = None;
+                    frame.staging_words_cap = 0;
                 }
-                for (idx, slot) in frame.slots.iter_mut().enumerate() {
-                    let used_oversized = idx < 64 && ((oversized_slot_mask >> idx) & 1) != 0;
-                    slot.maybe_shrink_oversized(device, used_oversized);
+                for slot in &mut frame.slots {
+                    slot.maybe_shrink_oversized(device);
                 }
             }
         }
@@ -4877,5 +4906,32 @@ mod tests {
         let bytes4 = rx4.recv().unwrap().unwrap();
         assert_eq!(bytes4, bytes2);
         assert!(ctx.is_healthy());
+    }
+
+    #[test]
+    fn oversized_idle_decay_state_machine_resets_on_use_and_shrinks_after_threshold() {
+        let mut idle = 0u32;
+        // Non-oversized buffers never trigger shrink and keep counter at 0.
+        for _ in 0..100 {
+            assert!(!advance_oversized_idle_frames(&mut idle, false, false));
+            assert_eq!(idle, 0);
+        }
+
+        // Oversized buffer counts up to OVERSIZED_IDLE_SHRINK_FRAMES - 1 without shrinking.
+        for expected in 1..OVERSIZED_IDLE_SHRINK_FRAMES {
+            assert!(!advance_oversized_idle_frames(&mut idle, true, false));
+            assert_eq!(idle, expected);
+        }
+
+        // An oversized use resets the counter back to 0 without shrinking.
+        assert!(!advance_oversized_idle_frames(&mut idle, true, true));
+        assert_eq!(idle, 0);
+
+        // Full idle run of OVERSIZED_IDLE_SHRINK_FRAMES triggers shrink on the final frame and resets.
+        for _ in 1..OVERSIZED_IDLE_SHRINK_FRAMES {
+            assert!(!advance_oversized_idle_frames(&mut idle, true, false));
+        }
+        assert!(advance_oversized_idle_frames(&mut idle, true, false));
+        assert_eq!(idle, 0);
     }
 }
