@@ -588,6 +588,26 @@ def geotiff_array(body: bytes) -> tuple[bytes, str]:
     return out.getvalue(), decoded.said
 
 
+def read_with_validity_band(ds: Any) -> Any:
+    """Read a GeoTIFF's bands with its validity as a trailing band, however it is stored.
+
+    A trailing `alpha` band is returned as is (TiTiler, and cogzilla's uint8/uint16 outputs).
+    A per-dataset GDAL mask without an alpha band (cogzilla's internal mask IFD on signed,
+    wide and float outputs, #1404) is appended as a band of 255 (valid) / 0 in the data type,
+    so checks that read validity from the last band see both servers the same way.
+    """
+    import numpy as np
+
+    data = ds.read()
+    if ds.colorinterp and ds.colorinterp[-1].name == "alpha":
+        return data
+    flags = {f.name for f in ds.mask_flag_enums[0]}
+    if "per_dataset" not in flags or "alpha" in flags:
+        return data
+    valid = ds.dataset_mask() > 0
+    return np.concatenate([data, np.where(valid, 255, 0).astype(data.dtype)[None]])
+
+
 def compare_geotiffs(
     a_bytes: bytes,
     b_bytes: bytes,
@@ -890,10 +910,12 @@ def geometry_coverage_truth(path: str, feature: dict | None, stats: dict, label:
     cogzilla reports `count`, `masked_pixels` and `valid_percent` relative to the polygon (exact
     coverage, titiler-divergences.md 1.1); TiTiler relative to the polygon's bounding window, and
     with `max_size` the two servers count on different grids. What the file settles: a polygon
-    inside the raster whose bounding box holds no masked source pixel is 100% valid.
+    inside the raster whose bounding box holds no invalid source pixel (GDAL mask, any alpha
+    band, NaN) is 100% valid.
     """
     from urllib.parse import parse_qs, urlparse
 
+    import numpy as np
     import rasterio
     from rasterio.warp import transform_geom
 
@@ -941,9 +963,21 @@ def geometry_coverage_truth(path: str, feature: dict | None, stats: dict, label:
             return None
         from rasterio.windows import from_bounds as window_from_bounds
 
+        # Only where validity is unambiguous: a numeric nodata sentinel can differ from the
+        # stored value after packing (NBITS=16 stores -9999 as -10000, which GDAL then calls
+        # valid), so those sources have no exact expectation here.
+        if ds.nodata is not None and not math.isnan(ds.nodata):
+            return None
         window = window_from_bounds(min(xs), min(ys), max(xs), max(ys), ds.transform).round_offsets().round_lengths()
-        if not (ds.dataset_mask(window=window) > 0).all():
-            return None  # some source pixel near the polygon is nodata: no exact expectation
+        data = ds.read(window=window)
+        valid = ds.dataset_mask(window=window) > 0
+        alpha = [i for i, c in enumerate(ds.colorinterp) if c.name == "alpha"]
+        for i in alpha:  # GDAL ignores an alpha band that is not last on 2/4-band rasters
+            valid &= data[i] > 0
+        if data.dtype.kind == "f":
+            valid &= np.isfinite(np.delete(data, alpha, axis=0)).all(axis=0)
+        if not valid.all():
+            return None  # some source pixel near the polygon is invalid: no exact expectation
     for band, b in stats.items():
         if not isinstance(b, dict) or "valid_percent" not in b:
             continue
@@ -954,7 +988,12 @@ def geometry_coverage_truth(path: str, feature: dict | None, stats: dict, label:
 
 
 def check_stats_coverage(
-    a: Mapping[str, Any], b: Mapping[str, Any], path: str = "$", *, valid_percent_tol: float = 1.0
+    a: Mapping[str, Any],
+    b: Mapping[str, Any],
+    path: str = "$",
+    *,
+    valid_percent_tol: float = 1.0,
+    count_rel_tol: float = 0.03,
 ) -> str | None:
     """Compare `valid_percent`, `count`, `valid_pixels`, and `masked_pixels` when present."""
     if ("valid_percent" in a) != ("valid_percent" in b):
@@ -972,7 +1011,7 @@ def check_stats_coverage(
             if va is None and vb is None:
                 continue
             if not (_is_finite_number(va) and _is_finite_number(vb)) or abs(float(va) - float(vb)) > max(
-                2.0, 0.03 * abs(float(vb))
+                2.0, count_rel_tol * abs(float(vb))
             ):
                 return f"{path}.{key}: {va} vs {vb}"
     return None

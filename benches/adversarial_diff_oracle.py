@@ -76,6 +76,7 @@ from oracle_lib import (
     first_json_diff,
     geometry_coverage_truth,
     lonlat_to_tile,
+    read_with_validity_band,
     require_nonzero_cases,
     same_place,
     wait_ready,
@@ -3016,7 +3017,12 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
 
 
 def compare_stats_strict(
-    j_cw: dict, j_tt: dict, *, coverage: bool = True, valid_percent_tol: float = 1.0
+    j_cw: dict,
+    j_tt: dict,
+    *,
+    coverage: bool = True,
+    valid_percent_tol: float = 1.0,
+    count_rel_tol: float = 0.03,
 ) -> tuple[bool, str]:
     """Compare statistics field by field. `coverage=False` for geometry statistics, whose
     count / masked_pixels / valid_percent are geometry-relative in cogzilla and window-relative
@@ -3099,7 +3105,11 @@ def compare_stats_strict(
         ca, cb = a.get("count"), b.get("count")
         if (ca is None) != (cb is None):
             diffs.append(f"{k}.count: cw={ca} vs tt={cb}")
-        cov_diff = check_stats_coverage(a, b, k, valid_percent_tol=valid_percent_tol) if coverage else None
+        cov_diff = (
+            check_stats_coverage(a, b, k, valid_percent_tol=valid_percent_tol, count_rel_tol=count_rel_tol)
+            if coverage
+            else None
+        )
         if cov_diff is not None:
             diffs.append(cov_diff)
     if diffs:
@@ -5382,7 +5392,7 @@ def run_wave28_wms_and_mosaic_checks(
         r = client.get(cw_base + p)
         if r.status_code == 200:
             with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
-                d = ds.read()
+                d = read_with_validity_band(ds)
                 b = ds.bounds
                 max_diff = int(np.max(np.abs(d[:3, 10:30, 10:30].astype(int) - arr[:, 10:30, 10:30].astype(int))))
                 ok = (
@@ -5605,7 +5615,7 @@ def run_wave28_wms_and_mosaic_checks(
             with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
                 epsg = ds.crs.to_epsg() if ds.crs else None
                 berr = max(abs(a - b) for a, b in zip(ds.bounds, (-122.5, 37.5, -122.0, 38.0)))
-                arr = ds.read()
+                arr = read_with_validity_band(ds)
             rec(lb, epsg == 4326 and berr < 1e-5 and arr.shape[1:] == (128, 128), f"epsg={epsg} berr={berr:.6f} shape={arr.shape}", p)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
@@ -6068,7 +6078,7 @@ def run_wave28_wms_and_mosaic_checks(
                 ccrs = r.headers.get("content-crs", "")
                 x_assets = r.headers.get("x-assets", "")
                 with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
-                    a = ds.read()
+                    a = read_with_validity_band(ds)
                     epsg = ds.crs.to_epsg() if ds.crs else None
                 ok = epsg == 32610 and a.shape == (2, 64, 64) and int((a[1] > 0).sum()) > 3900 and "EPSG/0/32610" in ccrs and bool(x_assets)
                 rec(lb, ok, f"epsg={epsg} valid={int((a[1]>0).sum())} crs={ccrs}", p)
@@ -6177,7 +6187,7 @@ def run_wave28_wms_and_mosaic_checks(
             r = client.get(cw_base + p)
             if r.status_code == 200:
                 with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
-                    a = ds.read()
+                    a = read_with_validity_band(ds)
                 valid = a[0][a[1] > 0] if a.shape[0] >= 2 else a[0].ravel()
                 ok = a.shape[1:] == (64, 64) and len(valid) > 3500 and float(valid.max()) > 0.0
                 rec(lb, ok, f"shape={a.shape} valid={len(valid)} max_slope={float(valid.max()):.3f}", p)
@@ -6515,7 +6525,7 @@ def run_wave29_http_protocol_checks(
         r = client.get(cw_base + p)
         if r.status_code == 200:
             with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
-                arr = ds.read()
+                arr = read_with_validity_band(ds)
             m = arr[2] > 0
             frac0 = arr[0][m & np.isfinite(arr[0]) & (arr[0] > 1e8)] - 1_000_000_000.0
             frac1 = arr[1][m & np.isfinite(arr[1]) & (arr[1] > 1e8)] - 1_000_000_000.0
@@ -6552,7 +6562,7 @@ def run_wave29_http_protocol_checks(
         r = client.get(cw_base + p)
         if r.status_code == 200:
             with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
-                arr = ds.read()
+                arr = read_with_validity_band(ds)
             m = arr[1] > 0
             frac = arr[0][m] - 1_000_000_000.0
             has_a = int(((frac > 0.15) & (frac < 0.26)).sum())
@@ -6968,7 +6978,7 @@ def run_wave29_http_protocol_checks(
                 r = client.get(cw_base + p)
                 if r.status_code == 200:
                     with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
-                        a = ds.read()
+                        a = read_with_validity_band(ds)
                         epsg = ds.crs.to_epsg() if ds.crs else None
                     ok = epsg == 3857 and a.shape == (2, 64, 64) and int((a[1] > 0).sum()) > 3700
                     rec(lb, ok, f"epsg={epsg} valid={int((a[1]>0).sum())}", p)
@@ -8404,7 +8414,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 r = client.get(cw_base + p)
                 if r.status_code == 200:
                     with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
-                        a = ds.read()
+                        a = read_with_validity_band(ds)
                         ok = ds.crs is not None and ds.crs.to_epsg() == 3857 and a.shape == (2, 256, 256) and int((a[1] > 0).sum()) > 10000
                         rec(lb, ok, f"epsg={ds.crs.to_epsg() if ds.crs else None} shape={a.shape}", p)
                 else:
@@ -8416,7 +8426,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 r = client.get(cw_base + p)
                 if r.status_code == 200:
                     with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
-                        a = ds.read()
+                        a = read_with_validity_band(ds)
                         ok = ds.crs is not None and ds.crs.to_epsg() == 4326 and a.shape == (2, 64, 64) and int((a[1] > 0).sum()) > 3800
                         rec(lb, ok, f"epsg={ds.crs.to_epsg() if ds.crs else None} shape={a.shape} valid={int((a[1]>0).sum())}", p)
                 else:
@@ -8475,7 +8485,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                     ccrs = r.headers.get("content-crs", "")
                     cbbox = r.headers.get("content-bbox", "")
                     with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
-                        a = ds.read()
+                        a = read_with_validity_band(ds)
                         ok = (
                             ds.crs is not None and ds.crs.to_epsg() == 3857
                             and a.shape == (2, 64, 64) and int((a[1] > 0).sum()) > 3700
@@ -8491,7 +8501,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 r = client.get(cw_base + p)
                 if r.status_code == 200:
                     with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
-                        a = ds.read()
+                        a = read_with_validity_band(ds)
                         ok = ds.crs is not None and ds.crs.to_epsg() == 32610 and a.shape == (2, 64, 64) and int((a[1] > 0).sum()) > 3600
                         rec(lb, ok, f"epsg={ds.crs.to_epsg() if ds.crs else None} valid={int((a[1]>0).sum())}", p)
                 else:
@@ -8503,7 +8513,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 r = client.get(cw_base + p)
                 if r.status_code == 200:
                     with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
-                        a = ds.read()
+                        a = read_with_validity_band(ds)
                         ok = ds.crs is not None and ds.crs.to_epsg() == 4326 and a.shape == (2, 64, 64) and int((a[1] > 0).sum()) > 3600
                         rec(lb, ok, f"epsg={ds.crs.to_epsg() if ds.crs else None} valid={int((a[1]>0).sum())}", p)
                 else:
@@ -8542,7 +8552,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                     ccrs = r.headers.get("content-crs", "")
                     cbbox = r.headers.get("content-bbox", "")
                     with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
-                        a = ds.read()
+                        a = read_with_validity_band(ds)
                         vt = int((a[1] > 0).sum())
                         ok = (
                             ds.crs is not None and ds.crs.to_epsg() == 3857
@@ -12222,12 +12232,12 @@ def main() -> int:
                                 gd = f"f64 multi exact={gok} shape={ac.shape}"
                             elif kind == "geotiff_f64_multi_exact":
                                 with rasterio.MemoryFile(r_cw.content) as mfc, mfc.open() as dc, rasterio.MemoryFile(r_gpu.content) as mfg, mfg.open() as dg:
-                                    ac, ag = dc.read(), dg.read()
+                                    ac, ag = read_with_validity_band(dc), read_with_validity_band(dg)
                                     gok = ac.dtype == np.float64 and ag.dtype == np.float64 and ac.shape == ag.shape and bool(np.array_equal(ac, ag, equal_nan=True))
                                     gd = f"f64 multi tif exact={gok} shape={ac.shape}"
                             elif kind == "geotiff_f64_exact":
                                 with rasterio.MemoryFile(r_cw.content) as mfc, mfc.open() as dc, rasterio.MemoryFile(r_gpu.content) as mfg, mfg.open() as dg:
-                                    ac, ag = dc.read(), dg.read()
+                                    ac, ag = read_with_validity_band(dc), read_with_validity_band(dg)
                                     mc, mg = ac[1] > 0, ag[1] > 0
                                     both = mc & mg
                                     merr = float(np.max(np.abs(ac[0][both] - ag[0][both]))) if both.any() else 999.0
@@ -12732,12 +12742,8 @@ def main() -> int:
                             ok, detail = False, f"HTTP cw={r_cw.status_code} tt={r_tt.status_code}"
                         else:
                             with rasterio.MemoryFile(r_cw.content) as mfc, mfc.open() as dc, rasterio.MemoryFile(r_tt.content) as mft, mft.open() as dt:
-                                ac, at = dc.read(), dt.read()
-                                # Validity from a trailing alpha band when there is one (TiTiler's
-                                # float64 alpha, which GDAL ignores), else from GDAL's mask
-                                # (cogzilla's internal mask IFD, #1404).
-                                mc = ac[1] > 0 if ac.shape[0] > 1 else dc.dataset_mask() > 0
-                                mt = at[1] > 0 if at.shape[0] > 1 else dt.dataset_mask() > 0
+                                ac, at = read_with_validity_band(dc), read_with_validity_band(dt)
+                                mc, mt = ac[1] > 0, at[1] > 0
                                 both = mc & mt
                                 mask_eq = float((mc == mt).mean()) * 100.0
                                 merr = float(np.max(np.abs(ac[0][both] - at[0][both]))) if both.any() else 999.0
@@ -12775,7 +12781,7 @@ def main() -> int:
                             ok, detail = False, f"HTTP cw={r_cw.status_code} tt={r_tt.status_code}"
                         else:
                             with rasterio.MemoryFile(r_cw.content) as mfc, mfc.open() as dc, rasterio.MemoryFile(r_tt.content) as mft, mft.open() as dt:
-                                ac, at = dc.read(), dt.read()
+                                ac, at = read_with_validity_band(dc), read_with_validity_band(dt)
                                 mc, mt = ac[-1] > 0, at[-1] > 0
                                 mask_eq = float((mc == mt).mean()) * 100.0
                                 merr, mean_err = 0.0, 0.0
@@ -12944,10 +12950,13 @@ def main() -> int:
                     elif kind == "stats":
                         # Smoothing resamplers keep a pixel only where most of the kernel weight is
                         # valid (titiler-divergences.md, nodata boundary), so masks differ along
-                        # nodata edges: allow 2 points of valid_percent there.
+                        # nodata edges: allow 2 points of valid_percent and 6% of the pixel counts.
                         smoothing = "resampling=" in path and "resampling=nearest" not in path
                         ok, detail = compare_stats_strict(
-                            r_cw.json(), r_tt.json(), valid_percent_tol=2.0 if smoothing else 1.0
+                            r_cw.json(),
+                            r_tt.json(),
+                            valid_percent_tol=2.0 if smoothing else 1.0,
+                            count_rel_tol=0.06 if smoothing else 0.03,
                         )
                     elif kind == "stats_w23":
                         jc, jt = r_cw.json(), r_tt.json()
@@ -12981,7 +12990,7 @@ def main() -> int:
                             mae = float(np.abs(ac[:-1, both].astype(float) - at[:-1, both].astype(float)).mean()) if both.any() else 999.0
                         else:
                             with rasterio.MemoryFile(r_cw.content) as mfc, mfc.open() as dc, rasterio.MemoryFile(r_tt.content) as mft, mft.open() as dt:
-                                ac, at = dc.read(), dt.read()
+                                ac, at = read_with_validity_band(dc), read_with_validity_band(dt)
                             mc, mt = ac[-1] > 0, at[-1] > 0
                             both = mc & mt
                             mae = float(np.abs(ac[:-1, both].astype(float) - at[:-1, both].astype(float)).mean()) if both.any() else 999.0
@@ -13054,7 +13063,10 @@ def main() -> int:
                     elif kind == "w92_cat_areas":
                         sc = r_cw.json()["properties"]["statistics"]
                         st = r_tt.json()["properties"]["statistics"]
-                        ok, detail = compare_stats_strict(sc, st)
+                        ok, detail = compare_stats_strict(sc, st, coverage=False)
+                        truth = geometry_coverage_truth(path, body if isinstance(body, dict) else None, sc, "")
+                        if truth is not None:
+                            ok, detail = False, f"{detail} ({truth})"
                         b1 = sc["b1"]
                         area = b1.get("area")
                         cat_areas = b1.get("category_areas")
