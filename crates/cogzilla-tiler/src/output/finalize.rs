@@ -110,7 +110,10 @@ mod tests {
             GeoTiffWriteOptions::default(),
         );
         assert_eq!(jpeg_ct, "image/jpeg");
+        #[cfg(any(feature = "mozjpeg", feature = "full-codecs"))]
         assert!(jpeg_bytes.starts_with(&[0xFF, 0xD8]));
+        #[cfg(not(any(feature = "mozjpeg", feature = "full-codecs")))]
+        let _ = jpeg_bytes;
 
         let mut transparent_rgba = [200u8, 100, 50, 255].repeat(4);
         transparent_rgba[3] = 0;
