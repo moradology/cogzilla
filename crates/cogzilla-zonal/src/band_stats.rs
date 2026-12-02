@@ -74,6 +74,12 @@ fn validate_band_len(data: &cogzilla_raster::BandData, required: usize) -> Resul
     let ok = match data {
         BandData::F32(slab) => required <= slab.len(),
         BandData::F64(slice) => required <= slice.len(),
+        BandData::I64 { data: slice, valid, .. } => {
+            required <= valid.as_ref().map_or(slice.len(), |v| slice.len().min(v.len()))
+        }
+        BandData::U64 { data: slice, valid, .. } => {
+            required <= valid.as_ref().map_or(slice.len(), |v| slice.len().min(v.len()))
+        }
         BandData::U16 { data: slice, .. } => required <= slice.len(),
         BandData::U8 { data: slice, .. } => required <= slice.len(),
         BandData::RgbU8Channel { rgb, channel, .. } => {

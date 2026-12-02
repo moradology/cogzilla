@@ -13,7 +13,8 @@ pub use pred1::{
 };
 pub use pred2::{
     encode_predictor2_le, reconstruct_complex_int, reconstruct_i16, reconstruct_i8,
-    reconstruct_int32, reconstruct_int64, reconstruct_predictor2, reconstruct_u16, reconstruct_u8,
+    reconstruct_int32, reconstruct_int64, reconstruct_int64_exact, reconstruct_predictor2,
+    reconstruct_u16, reconstruct_u8,
 };
 pub use pred3::{
     encode_predictor3_f16, encode_predictor3_f32, encode_predictor3_f64, reconstruct_complex_float,

@@ -66,7 +66,8 @@ pub use self::speckle::{
     speckle_filter_plane_f64_cropped, speckle_filter_plane_into, speckle_filter_unpadded,
 };
 pub use self::npy::{
-    encode_npy_f32_header, encode_npy_header, encode_npy_typed, encode_npy_typed_f64,
+    encode_npy_exact_i64, encode_npy_exact_u64, encode_npy_f32_header, encode_npy_header,
+    encode_npy_typed, encode_npy_typed_f64,
     f32_npy_shape, is_valid_mask_sample, npy_descr, retype_f32_npy, retype_f32_npy_with,
     retype_value_with_mask, wrap_raw_f32_as_npy, wrap_raw_f32_as_npy_with_alpha_mask,
     wrap_raw_f32_as_npy_with_mask,

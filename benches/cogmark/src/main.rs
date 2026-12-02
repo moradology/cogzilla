@@ -1644,6 +1644,8 @@ mod tests {
             },
             nodata: None,
             nodata_f64: None,
+            nodata_i64: None,
+            nodata_u64: None,
             nodata_raw: None,
             scales: vec![1.0; 3],
             offsets: vec![0.0; 3],
