@@ -271,22 +271,50 @@ pub async fn build_zarr_info_json<Z: ZarrStore>(
             }
         }
         if let Some((t_dim, t_meta, cf)) = chosen_time {
-            if let CoordValues::Numeric(raw_vals) =
-                read_coord_1d_values(store, &group.child_prefix(&t_dim), t_meta).await?
-            {
-                if decode_times {
-                    let iso: Vec<String> = raw_vals.iter().map(|&v| cf.decode_to_iso(v)).collect();
-                    info["times"] = json!(iso);
-                } else {
-                    info["times"] = json!(raw_vals);
+            let vals = read_coord_1d_values(store, &group.child_prefix(&t_dim), t_meta).await?;
+            match vals {
+                CoordValues::Numeric(raw_vals) => {
+                    if decode_times {
+                        let iso: Vec<String> =
+                            raw_vals.iter().map(|&v| cf.decode_to_iso(v)).collect();
+                        info["times"] = json!(iso);
+                    } else {
+                        info["times"] = json!(raw_vals);
+                    }
                 }
+                CoordValues::Int64(raw_vals) => {
+                    if decode_times {
+                        let iso: Vec<String> = raw_vals
+                            .iter()
+                            .map(|&v| cf.decode_to_iso(v as f64))
+                            .collect();
+                        info["times"] = json!(iso);
+                    } else {
+                        info["times"] = json!(raw_vals);
+                    }
+                }
+                CoordValues::Uint64(raw_vals) => {
+                    if decode_times {
+                        let iso: Vec<String> = raw_vals
+                            .iter()
+                            .map(|&v| cf.decode_to_iso(v as f64))
+                            .collect();
+                        info["times"] = json!(iso);
+                    } else {
+                        info["times"] = json!(raw_vals);
+                    }
+                }
+                CoordValues::String(_) => {}
             }
         } else if let Some(extra_dim) = sel_var.dims.extra_name()
             && let Some(t_meta) = group.array(extra_dim)
-            && let CoordValues::Numeric(raw_vals) =
-                read_coord_1d_values(store, &group.child_prefix(extra_dim), t_meta).await?
         {
-            info["times"] = json!(raw_vals);
+            match read_coord_1d_values(store, &group.child_prefix(extra_dim), t_meta).await? {
+                CoordValues::Numeric(raw_vals) => info["times"] = json!(raw_vals),
+                CoordValues::Int64(raw_vals) => info["times"] = json!(raw_vals),
+                CoordValues::Uint64(raw_vals) => info["times"] = json!(raw_vals),
+                CoordValues::String(_) => {}
+            }
         }
     }
 
@@ -457,6 +485,32 @@ pub async fn build_zarr_coordinate_json<Z: ZarrStore>(
                     && let Some(cf) = CfTimeUnits::from_meta(meta)?
                 {
                     let iso: Vec<String> = raw_vals.iter().map(|&v| cf.decode_to_iso(v)).collect();
+                    json!(iso)
+                } else {
+                    json!(raw_vals)
+                }
+            }
+            CoordValues::Int64(raw_vals) => {
+                if decode_times
+                    && let Some(cf) = CfTimeUnits::from_meta(meta)?
+                {
+                    let iso: Vec<String> = raw_vals
+                        .iter()
+                        .map(|&v| cf.decode_to_iso(v as f64))
+                        .collect();
+                    json!(iso)
+                } else {
+                    json!(raw_vals)
+                }
+            }
+            CoordValues::Uint64(raw_vals) => {
+                if decode_times
+                    && let Some(cf) = CfTimeUnits::from_meta(meta)?
+                {
+                    let iso: Vec<String> = raw_vals
+                        .iter()
+                        .map(|&v| cf.decode_to_iso(v as f64))
+                        .collect();
                     json!(iso)
                 } else {
                     json!(raw_vals)

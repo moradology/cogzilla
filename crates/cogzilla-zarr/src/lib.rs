@@ -82,6 +82,7 @@
 //! assert!(caps.max_chunks_per_request > 0);
 //! ```
 
+pub mod array;
 pub mod blosc;
 mod codec_primitives;
 pub mod codecs;
@@ -110,6 +111,7 @@ use std::collections::BTreeMap;
 use base64::Engine as _;
 use serde_json::Value;
 
+pub use array::{SelectedDim, ZarrArray, ZarrWindow, ZarrWindowData};
 pub use codecs::{
     MAX_DECODED_CHUNK_BYTES, SUPPORTED_CODECS, decode_chunk_bytes, decode_string_chunk,
     hdf5_fletcher32,

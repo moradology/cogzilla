@@ -896,6 +896,50 @@ impl WasmEngine {
                         };
                         (formatted, nums.len())
                     }
+                    CoordValues::Int64(nums) => {
+                        let fnums: Vec<f64> = nums.iter().map(|&v| v as f64).collect();
+                        let idx = if is_latest {
+                            resolve_latest_numeric_index(dim, &fnums)?
+                        } else if nums.is_empty() {
+                            return Err(WasmError::bad_request(format!(
+                                "coordinate '{dim}' is empty"
+                            )));
+                        } else {
+                            0
+                        };
+                        let v = nums[idx];
+                        let formatted = match CfTimeUnits::from_meta(coord_meta).map_err(|e| {
+                            WasmError::bad_request(format!(
+                                "invalid CF time units for coordinate '{dim}': {e}"
+                            ))
+                        })? {
+                            Some(cf) => cf.decode_to_iso(v as f64),
+                            None => v.to_string(),
+                        };
+                        (formatted, nums.len())
+                    }
+                    CoordValues::Uint64(nums) => {
+                        let fnums: Vec<f64> = nums.iter().map(|&v| v as f64).collect();
+                        let idx = if is_latest {
+                            resolve_latest_numeric_index(dim, &fnums)?
+                        } else if nums.is_empty() {
+                            return Err(WasmError::bad_request(format!(
+                                "coordinate '{dim}' is empty"
+                            )));
+                        } else {
+                            0
+                        };
+                        let v = nums[idx];
+                        let formatted = match CfTimeUnits::from_meta(coord_meta).map_err(|e| {
+                            WasmError::bad_request(format!(
+                                "invalid CF time units for coordinate '{dim}': {e}"
+                            ))
+                        })? {
+                            Some(cf) => cf.decode_to_iso(v as f64),
+                            None => v.to_string(),
+                        };
+                        (formatted, nums.len())
+                    }
                     CoordValues::String(strs) => {
                         let idx = if is_latest {
                             resolve_latest_string_index(dim, strs)?

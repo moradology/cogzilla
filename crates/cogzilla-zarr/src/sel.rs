@@ -6,10 +6,17 @@ use serde_json::Value;
 
 use crate::{ArrayMeta, ZarrError};
 
-/// Values decoded from a 1-D Zarr coordinate array (either numeric or string labels).
+/// Values decoded from a 1-D Zarr coordinate array (floating-point, native 64-bit integer, or
+/// string labels).
 #[derive(Debug, Clone, PartialEq)]
 pub enum CoordValues {
+    /// Floating-point or sub-64-bit numeric coordinates (all exact in IEEE-754 `f64`).
     Numeric(Vec<f64>),
+    /// Exact native signed 64-bit integer coordinates (preserves precision beyond `±2^53`).
+    Int64(Vec<i64>),
+    /// Exact native unsigned 64-bit integer coordinates (preserves precision beyond `2^53`).
+    Uint64(Vec<u64>),
+    /// String coordinate labels.
     String(Vec<String>),
 }
 
@@ -17,12 +24,45 @@ impl CoordValues {
     pub fn len(&self) -> usize {
         match self {
             CoordValues::Numeric(v) => v.len(),
+            CoordValues::Int64(v) => v.len(),
+            CoordValues::Uint64(v) => v.len(),
             CoordValues::String(v) => v.len(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Convert numeric coordinate variants (`Numeric`, `Int64`, `Uint64`) to `Vec<f64>`.
+    /// Returns `None` for [`CoordValues::String`].
+    pub fn to_f64_vec(&self) -> Option<Vec<f64>> {
+        match self {
+            CoordValues::Numeric(v) => Some(v.clone()),
+            CoordValues::Int64(v) => Some(v.iter().map(|&x| x as f64).collect()),
+            CoordValues::Uint64(v) => Some(v.iter().map(|&x| x as f64).collect()),
+            CoordValues::String(_) => None,
+        }
+    }
+
+    /// Format the coordinate label at `index` in its native representation (or ISO-8601 when
+    /// `cf_time` is provided for numeric coordinates).
+    pub fn format_label(&self, index: usize, cf_time: Option<&CfTimeUnits>) -> Option<String> {
+        match self {
+            CoordValues::Numeric(v) => v.get(index).map(|&x| match cf_time {
+                Some(cf) => cf.decode_to_iso(x),
+                None => format!("{x}"),
+            }),
+            CoordValues::Int64(v) => v.get(index).map(|&x| match cf_time {
+                Some(cf) => cf.decode_to_iso(x as f64),
+                None => x.to_string(),
+            }),
+            CoordValues::Uint64(v) => v.get(index).map(|&x| match cf_time {
+                Some(cf) => cf.decode_to_iso(x as f64),
+                None => x.to_string(),
+            }),
+            CoordValues::String(v) => v.get(index).cloned(),
+        }
     }
 }
 
@@ -259,8 +299,11 @@ impl CfTimeUnits {
     }
 }
 
-/// Resolve a [`SelDimSpec`] against either numeric or string 1-D coordinate values.
+/// Resolve a [`SelDimSpec`] against floating-point, native 64-bit integer, or string 1-D
+/// coordinate values.
 ///
+/// Native `Int64` and `Uint64` coordinates preserve full 64-bit precision (including adjacent
+/// values above `2^53`) during parsing and matching when no CF time calendar conversion is active.
 /// Approximate methods (`nearest`, `pad`, `backfill`) are refused on string coordinates.
 pub fn resolve_sel_indices_values(
     spec: &SelDimSpec,
@@ -269,6 +312,22 @@ pub fn resolve_sel_indices_values(
 ) -> Result<Vec<usize>, ZarrError> {
     match coords {
         CoordValues::Numeric(vals) => resolve_sel_indices(spec, vals, cf_time),
+        CoordValues::Int64(vals) => {
+            if cf_time.is_some() {
+                let fvals: Vec<f64> = vals.iter().map(|&v| v as f64).collect();
+                resolve_sel_indices(spec, &fvals, cf_time)
+            } else {
+                resolve_sel_indices_i64(spec, vals)
+            }
+        }
+        CoordValues::Uint64(vals) => {
+            if cf_time.is_some() {
+                let fvals: Vec<f64> = vals.iter().map(|&v| v as f64).collect();
+                resolve_sel_indices(spec, &fvals, cf_time)
+            } else {
+                resolve_sel_indices_u64(spec, vals)
+            }
+        }
         CoordValues::String(strs) => {
             if strs.is_empty() {
                 return Err(ZarrError::InvalidSel {
@@ -300,6 +359,191 @@ pub fn resolve_sel_indices_values(
             Ok(indices)
         }
     }
+}
+
+fn resolve_sel_indices_i64(spec: &SelDimSpec, coords: &[i64]) -> Result<Vec<usize>, ZarrError> {
+    if coords.is_empty() {
+        return Err(ZarrError::InvalidSel {
+            detail: format!("coordinate array for dimension {:?} is empty", spec.dim),
+        });
+    }
+    let c_min = coords.iter().copied().min().unwrap_or(0);
+    let c_max = coords.iter().copied().max().unwrap_or(0);
+    let out_of_range = |raw_val: &str| ZarrError::SelOutOfRange {
+        dim: spec.dim.clone(),
+        requested: raw_val.to_string(),
+        min: c_min.to_string(),
+        max: c_max.to_string(),
+    };
+
+    let mut indices = Vec::with_capacity(spec.values.len());
+    for raw_val in &spec.values {
+        let trimmed = raw_val.trim();
+        let exact_target = if let Ok(v) = trimmed.parse::<i64>() {
+            Some(v)
+        } else if trimmed.parse::<i128>().is_ok() {
+            return Err(out_of_range(raw_val));
+        } else {
+            let parsed = trimmed.parse::<f64>().map_err(|_| ZarrError::InvalidSel {
+                detail: format!(
+                    "cannot parse sel value {raw_val:?} as integer for dimension {:?}",
+                    spec.dim
+                ),
+            })?;
+            if !parsed.is_finite() {
+                return Err(ZarrError::InvalidSel {
+                    detail: format!(
+                        "non-finite sel value {raw_val:?} for dimension {:?}",
+                        spec.dim
+                    ),
+                });
+            }
+            if parsed.abs() < 9_007_199_254_740_992.0 {
+                cogzilla_raster::exact_i64_from_f64(parsed)
+            } else {
+                None
+            }
+        };
+
+        if let Some(target) = exact_target {
+            if target < c_min || target > c_max {
+                return Err(out_of_range(raw_val));
+            }
+            let idx = match spec.method {
+                SelMethod::Exact => coords
+                    .iter()
+                    .position(|&v| v == target)
+                    .ok_or_else(|| out_of_range(raw_val))?,
+                SelMethod::Nearest => coords
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, &v)| v.abs_diff(target))
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| out_of_range(raw_val))?,
+                SelMethod::Pad => coords
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &v)| v <= target)
+                    .max_by_key(|&(_, &v)| v)
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| out_of_range(raw_val))?,
+                SelMethod::Backfill => coords
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &v)| v >= target)
+                    .min_by_key(|&(_, &v)| v)
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| out_of_range(raw_val))?,
+            };
+            indices.push(idx);
+        } else {
+            // Non-integer finite float string (e.g. "10.5"): exact cannot match an integer axis.
+            if spec.method == SelMethod::Exact {
+                return Err(out_of_range(raw_val));
+            }
+            let fcoords: Vec<f64> = coords.iter().map(|&v| v as f64).collect();
+            let sub = SelDimSpec {
+                dim: spec.dim.clone(),
+                method: spec.method,
+                values: vec![raw_val.clone()],
+            };
+            let resolved = resolve_sel_indices(&sub, &fcoords, None)?;
+            indices.extend(resolved);
+        }
+    }
+    Ok(indices)
+}
+
+fn resolve_sel_indices_u64(spec: &SelDimSpec, coords: &[u64]) -> Result<Vec<usize>, ZarrError> {
+    if coords.is_empty() {
+        return Err(ZarrError::InvalidSel {
+            detail: format!("coordinate array for dimension {:?} is empty", spec.dim),
+        });
+    }
+    let c_min = coords.iter().copied().min().unwrap_or(0);
+    let c_max = coords.iter().copied().max().unwrap_or(0);
+    let out_of_range = |raw_val: &str| ZarrError::SelOutOfRange {
+        dim: spec.dim.clone(),
+        requested: raw_val.to_string(),
+        min: c_min.to_string(),
+        max: c_max.to_string(),
+    };
+
+    let mut indices = Vec::with_capacity(spec.values.len());
+    for raw_val in &spec.values {
+        let trimmed = raw_val.trim();
+        let exact_target = if let Ok(v) = trimmed.parse::<u64>() {
+            Some(v)
+        } else if trimmed.parse::<i128>().is_ok() {
+            return Err(out_of_range(raw_val));
+        } else {
+            let parsed = trimmed.parse::<f64>().map_err(|_| ZarrError::InvalidSel {
+                detail: format!(
+                    "cannot parse sel value {raw_val:?} as unsigned integer for dimension {:?}",
+                    spec.dim
+                ),
+            })?;
+            if !parsed.is_finite() {
+                return Err(ZarrError::InvalidSel {
+                    detail: format!(
+                        "non-finite sel value {raw_val:?} for dimension {:?}",
+                        spec.dim
+                    ),
+                });
+            }
+            if (0.0..9_007_199_254_740_992.0).contains(&parsed) {
+                cogzilla_raster::exact_u64_from_f64(parsed)
+            } else {
+                None
+            }
+        };
+
+        if let Some(target) = exact_target {
+            if target < c_min || target > c_max {
+                return Err(out_of_range(raw_val));
+            }
+            let idx = match spec.method {
+                SelMethod::Exact => coords
+                    .iter()
+                    .position(|&v| v == target)
+                    .ok_or_else(|| out_of_range(raw_val))?,
+                SelMethod::Nearest => coords
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, &v)| v.abs_diff(target))
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| out_of_range(raw_val))?,
+                SelMethod::Pad => coords
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &v)| v <= target)
+                    .max_by_key(|&(_, &v)| v)
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| out_of_range(raw_val))?,
+                SelMethod::Backfill => coords
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &v)| v >= target)
+                    .min_by_key(|&(_, &v)| v)
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| out_of_range(raw_val))?,
+            };
+            indices.push(idx);
+        } else {
+            if spec.method == SelMethod::Exact {
+                return Err(out_of_range(raw_val));
+            }
+            let fcoords: Vec<f64> = coords.iter().map(|&v| v as f64).collect();
+            let sub = SelDimSpec {
+                dim: spec.dim.clone(),
+                method: spec.method,
+                values: vec![raw_val.clone()],
+            };
+            let resolved = resolve_sel_indices(&sub, &fcoords, None)?;
+            indices.extend(resolved);
+        }
+    }
+    Ok(indices)
 }
 
 /// Relative floating-point round-off tolerance for comparing two coordinate values.
