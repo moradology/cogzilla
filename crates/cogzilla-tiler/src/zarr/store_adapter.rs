@@ -802,6 +802,248 @@ impl<S: ZarrByteStore> ZarrStore for UncachedByteStoreZarrAdapter<'_, S> {
     }
 }
 
+/// Compute a local filesystem freshness stamp (`mtime_ns`, `len`, and Unix `ino`) for `path`.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) fn local_path_stamp(path: &std::path::Path) -> Option<String> {
+    let m = std::fs::metadata(path).ok()?;
+    let ns = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&m);
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    Some(format!("fs:{ns}:{}:{ino}", m.len()))
+}
+
+/// Owned backing adapter for [`super::kerchunk_parquet::ParquetRefStore`] that bypasses the
+/// URL-keyed `remote_chunks` and `shard_indexes` caches when reading mutable `refs.<N>.parq`
+/// partition files, while still using `remote_chunks` for external virtual-chunk targets.
+///
+/// Also implements [`super::kerchunk_parquet::ParquetKeyValidator`] so each cached partition file
+/// can be revalidated independently via local `stat` (`mtime`, `len`, `ino`) or remote `HEAD` /
+/// cloud metadata ETag probes.
+pub(crate) struct ParquetRefInnerAdapter<S: ByteStore>(pub(crate) ByteStoreZarrAdapter<S>);
+
+impl<S: ByteStore> Clone for ParquetRefInnerAdapter<S> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<S: ZarrByteStore> super::kerchunk_parquet::ParquetKeyValidator for ParquetRefInnerAdapter<S> {
+    fn probe_key<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Option<String>> {
+        let trimmed = key.trim_start_matches('/');
+        match &self.0 {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            ByteStoreZarrAdapter::Local { fs, .. } => {
+                let path = fs.root().join(trimmed);
+                Box::pin(async move { local_path_stamp(&path) })
+            }
+            ByteStoreZarrAdapter::ByteStore {
+                base_uri, store, ..
+            } => {
+                let uri = format!("{base_uri}/{trimmed}");
+                let store = store.clone();
+                Box::pin(async move { store.zarr_head_validator(&uri).await })
+            }
+            ByteStoreZarrAdapter::Virtual(_) => Box::pin(async { None }),
+        }
+    }
+}
+
+impl<S: ZarrByteStore> ZarrStore for ParquetRefInnerAdapter<S> {
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.0.get(key)
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        match &self.0 {
+            ByteStoreZarrAdapter::ByteStore {
+                base_uri, store, ..
+            } => {
+                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let store = store.clone();
+                let key_owned = key.to_string();
+                Box::pin(async move {
+                    if start >= end {
+                        return Ok(Some(Vec::new()));
+                    }
+                    match store.zarr_fetch_range(&uri, start, end).await {
+                        Ok(bytes) => Ok(Some(bytes.to_vec())),
+                        Err(err) => map_io_err(key_owned, err),
+                    }
+                })
+            }
+            other => other.get_range(key, start, end),
+        }
+    }
+
+    fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
+        match &self.0 {
+            ByteStoreZarrAdapter::ByteStore {
+                base_uri, store, ..
+            } => {
+                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let store = store.clone();
+                let key_owned = key.to_string();
+                Box::pin(async move {
+                    match store.zarr_fetch_size(&uri).await {
+                        Ok(size) => Ok(size),
+                        Err(err) => map_io_err(key_owned, err),
+                    }
+                })
+            }
+            other => other.size(key),
+        }
+    }
+
+    fn get_suffix_with_size<'a>(
+        &'a self,
+        key: &'a str,
+        suffix_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<(Vec<u8>, u64)>, ZarrError>> {
+        match &self.0 {
+            ByteStoreZarrAdapter::ByteStore {
+                base_uri, store, ..
+            } => {
+                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let store = store.clone();
+                let key_owned = key.to_string();
+                Box::pin(async move {
+                    match store.zarr_fetch_suffix_with_size(&uri, suffix_bytes).await {
+                        Ok(Some((bytes, total_size))) => {
+                            return Ok(Some((bytes.to_vec(), total_size)));
+                        }
+                        Ok(None) => {}
+                        Err(err) => return map_io_err(key_owned, err),
+                    }
+                    let total_size = match store.zarr_fetch_size(&uri).await {
+                        Ok(Some(sz)) => sz,
+                        Ok(None) => return Ok(None),
+                        Err(err) => return map_io_err(key_owned, err),
+                    };
+                    let start = total_size.saturating_sub(suffix_bytes);
+                    match store.zarr_fetch_range(&uri, start, total_size).await {
+                        Ok(bytes) => Ok(Some((bytes.to_vec(), total_size))),
+                        Err(err) => map_io_err(key_owned, err),
+                    }
+                })
+            }
+            other => other.get_suffix_with_size(key, suffix_bytes),
+        }
+    }
+
+    fn get_ranges_for_key<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [(u64, u64)],
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+        match &self.0 {
+            ByteStoreZarrAdapter::ByteStore {
+                base_uri, store, ..
+            } => {
+                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let store = store.clone();
+                let ranges_owned = ranges.to_vec();
+                Box::pin(async move {
+                    if ranges_owned.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let mut out: Vec<Option<Vec<u8>>> = vec![None; ranges_owned.len()];
+                    let mut reqs: Vec<(usize, u64, u64)> = Vec::new();
+                    for (idx, &(start, len)) in ranges_owned.iter().enumerate() {
+                        if len == 0 {
+                            out[idx] = Some(Vec::new());
+                            continue;
+                        }
+                        if start.checked_add(len).is_none() {
+                            return Err(ZarrError::Codec {
+                                codec: "byte_range".into(),
+                                chunk_key: cogzilla_io::redact_http_url(&uri),
+                                detail: format!("byte range {start}+{len} overflows u64"),
+                            });
+                        }
+                        reqs.push((idx, start, len));
+                    }
+                    if reqs.is_empty() {
+                        return Ok(out);
+                    }
+                    let fetch_reqs: Vec<(u64, u64)> =
+                        reqs.iter().map(|&(_, s, l)| (s, l)).collect();
+                    match store.zarr_fetch_ranges(&uri, &fetch_reqs).await {
+                        Ok(fetched) => {
+                            for ((idx, _, _), data) in reqs.into_iter().zip(fetched) {
+                                out[idx] = Some(data.to_vec());
+                            }
+                            Ok(out)
+                        }
+                        Err(err) => {
+                            match map_io_err::<Vec<u8>>(cogzilla_io::redact_http_url(&uri), err) {
+                                Ok(None) => Ok(vec![None; ranges_owned.len()]),
+                                Err(e) => Err(e),
+                                Ok(Some(_)) => unreachable!(),
+                            }
+                        }
+                    }
+                })
+            }
+            other => other.get_ranges_for_key(key, ranges),
+        }
+    }
+
+    fn list_dir<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
+        self.0.list_dir(prefix)
+    }
+
+    fn list_prefix_objects<'a>(
+        &'a self,
+        prefix: &'a str,
+        max_keys: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
+        self.0.list_prefix_objects(prefix, max_keys)
+    }
+
+    fn virtual_resolver(&self) -> Option<&dyn cogzilla_zarr::VirtualChunkResolver> {
+        self.0.virtual_resolver()
+    }
+
+    fn is_remote_store(&self) -> bool {
+        self.0.is_remote_store()
+    }
+
+    fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
+        self.0.check_external_uri(uri)
+    }
+
+    fn get_external_ranges<'a>(
+        &'a self,
+        uri: &'a str,
+        ranges: &'a [(u64, u64)],
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+        self.0.get_external_ranges(uri, ranges)
+    }
+
+    fn get_external_object<'a>(
+        &'a self,
+        uri: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.0.get_external_object(uri, max_bytes)
+    }
+}
+
 impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         match self {
