@@ -29,7 +29,7 @@ use crate::raster::PyRasterArray;
 use crate::store::PyByteStore;
 use crate::table::{PyTable, json_to_py, py_to_json};
 
-/// Parse a resampling algorithm name via the canonical [`ResampleMode::from_str`] parser.
+/// Parse a resampling algorithm name via the canonical `ResampleMode::from_str` parser.
 ///
 /// Accepts all 15 canonical names (`nearest`, `bilinear`, `cubic`, `cubic_spline`, `lanczos`,
 /// `average`, `mode`, `gauss`, `rms`, `min`, `max`, `med`, `q1`, `q3`, `sum`) and canonical
@@ -40,7 +40,7 @@ pub fn parse_resample(name: &str) -> PyResult<ResampleMode> {
         .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
-/// Parse an output format name via the canonical [`TilerOutputFormat::from_str`] parser.
+/// Parse an output format name via the canonical `TilerOutputFormat::from_str` parser.
 ///
 /// Accepts all canonical format names (`auto`, `png`, `webp`, `jpeg`, `raw_f32`, `raw_f64`,
 /// `npy`, `npy_f64`, `raw_rgba`, `geotiff`, `geojson`, `mvt`) plus Python/TiTiler aliases
@@ -50,13 +50,13 @@ pub fn parse_output_format(name: &str) -> PyResult<TilerOutputFormat> {
         .map_err(|e| BadRequestError::new_err(e.to_string()))
 }
 
-/// Parse a colormap name via the canonical [`ColormapName::from_str`] parser.
+/// Parse a colormap name via the canonical `ColormapName::from_str` parser.
 pub fn parse_colormap_name(name: &str) -> PyResult<ColormapName> {
     name.parse::<ColormapName>()
         .map_err(|e| BadRequestError::new_err(e.to_string()))
 }
 
-/// Parse a mosaic pixel-selection method via the canonical [`Selection::from_str`] parser.
+/// Parse a mosaic pixel-selection method via the canonical `Selection::from_str` parser.
 pub fn parse_pixel_selection(name: &str) -> PyResult<Selection> {
     name.parse::<Selection>()
         .map_err(|e| BadRequestError::new_err(e.to_string()))
