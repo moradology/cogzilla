@@ -1,0 +1,664 @@
+//! Tiler-level integration test suite for [`ZarrReader`] (`Part of #1021`).
+//!
+//! Exercises `ZarrReader` over self-contained in-memory [`MemoryByteStore`] Zarr v2 and v3
+//! fixtures (no external files or network):
+//! - `open`, `info`, `variables`, `dims`, `coordinates`
+//! - `read` (full extent, spatial sub-windowing, band selection, and expressions)
+//! - `render` (PNG, RawF32, Auto, and vector format error handling)
+//! - `point` (in-bounds finite, in-bounds nodata, and out-of-bounds)
+//! - `statistics` (nodata exclusion and `nodata_override`)
+//! - 3D temporal/coordinate slicing (`sel`, `bidx_0based`, `temporal_op`, `timeseries_at_points`)
+//! - Error handling (missing store, invalid variable, invalid group, invalid selector, OOB read)
+
+#![cfg(feature = "zarr")]
+
+use cogzilla_io::MemoryByteStore;
+use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat};
+use cogzilla_proj::CrsModel;
+use cogzilla_raster::SampleType;
+use cogzilla_tiler::{
+    BandSelection, DatasetReader, DatasetStatsOpts, PointOpts, RasterMask, ReadOpts, RenderPlan,
+    RenderStyle, TilerContext, TilerError, TilerOutputFormat, ZarrError, ZarrOpenOpts, ZarrReader,
+};
+use cogzilla_tms::GeoBox;
+use cogzilla_zonal::{StatCount, StatScalar};
+use serde_json::json;
+
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+fn f32_le_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn f64_le_bytes(vals: &[f64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 8);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn stat_scalar_to_f64(s: StatScalar) -> f64 {
+    match s {
+        StatScalar::F32(v) => f64::from(v),
+        StatScalar::F64(v) => v,
+    }
+}
+
+/// Insert a 2D `(y=4, x=4)` consolidated Zarr v2 Float32 store covering `[0, 0, 4, 4]` in EPSG:4326.
+fn insert_v2_2d_store(mem: &MemoryByteStore, base: &str, values: &[f32; 16]) {
+    let zmeta = json!({
+        "zarr_consolidated_format": 1,
+        "metadata": {
+            ".zgroup": { "zarr_format": 2 },
+            ".zattrs": {},
+            "x/.zarray": {
+                "zarr_format": 2, "shape": [4], "chunks": [4],
+                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+            },
+            "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
+            "y/.zarray": {
+                "zarr_format": 2, "shape": [4], "chunks": [4],
+                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+            },
+            "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
+            "temp/.zarray": {
+                "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
+                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+            },
+            "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
+        }
+    });
+    mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
+    mem.insert(format!("{base}/x/0"), f64_le_bytes(&[0.5, 1.5, 2.5, 3.5]));
+    mem.insert(format!("{base}/y/0"), f64_le_bytes(&[3.5, 2.5, 1.5, 0.5]));
+    mem.insert(format!("{base}/temp/0.0"), f32_le_bytes(values));
+}
+
+/// Insert a 2D `(y=4, x=4)` consolidated Zarr v3 (`zarr.json`) Float32 store covering
+/// `[-120.5, 31.5, -116.5, 35.5]` in EPSG:4326.
+fn insert_v3_2d_store(mem: &MemoryByteStore, base: &str, values: &[f32; 16]) {
+    let root = json!({
+        "zarr_format": 3,
+        "node_type": "group",
+        "attributes": {},
+        "consolidated_metadata": {
+            "kind": "inline",
+            "metadata": {
+                "x": {
+                    "zarr_format": 3, "node_type": "array", "shape": [4],
+                    "data_type": "float64",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "fill_value": "NaN",
+                    "dimension_names": ["x"],
+                    "attributes": {"standard_name": "longitude"}
+                },
+                "y": {
+                    "zarr_format": 3, "node_type": "array", "shape": [4],
+                    "data_type": "float64",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "fill_value": "NaN",
+                    "dimension_names": ["y"],
+                    "attributes": {"standard_name": "latitude"}
+                },
+                "temp": {
+                    "zarr_format": 3, "node_type": "array", "shape": [4, 4],
+                    "data_type": "float32",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "fill_value": "NaN",
+                    "dimension_names": ["y", "x"],
+                    "attributes": {}
+                }
+            }
+        }
+    });
+    mem.insert(format!("{base}/zarr.json"), root.to_string().into_bytes());
+    mem.insert(
+        format!("{base}/x/c/0"),
+        f64_le_bytes(&[-120.0, -119.0, -118.0, -117.0]),
+    );
+    mem.insert(
+        format!("{base}/y/c/0"),
+        f64_le_bytes(&[35.0, 34.0, 33.0, 32.0]),
+    );
+    mem.insert(format!("{base}/temp/c/0/0"), f32_le_bytes(values));
+}
+
+/// Insert a 3D `(time=4, y=4, x=4)` consolidated Zarr v2 store where slice `t` has constant
+/// value `10.0 * (t + 1)` and CF time units `"days since 2024-01-01"`.
+fn insert_v2_3d_temporal_store(mem: &MemoryByteStore, base: &str) {
+    let zmeta = json!({
+        "zarr_consolidated_format": 1,
+        "metadata": {
+            ".zgroup": { "zarr_format": 2 },
+            ".zattrs": {},
+            "time/.zarray": {
+                "zarr_format": 2, "shape": [4], "chunks": [4],
+                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+            },
+            "time/.zattrs": {
+                "_ARRAY_DIMENSIONS": ["time"],
+                "units": "days since 2024-01-01"
+            },
+            "x/.zarray": {
+                "zarr_format": 2, "shape": [4], "chunks": [4],
+                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+            },
+            "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
+            "y/.zarray": {
+                "zarr_format": 2, "shape": [4], "chunks": [4],
+                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+            },
+            "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
+            "temp/.zarray": {
+                "zarr_format": 2, "shape": [4, 4, 4], "chunks": [2, 4, 4],
+                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+            },
+            "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "y", "x"] }
+        }
+    });
+    mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
+    mem.insert(format!("{base}/time/0"), f64_le_bytes(&[0.0, 1.0, 2.0, 3.0]));
+    mem.insert(format!("{base}/x/0"), f64_le_bytes(&[0.5, 1.5, 2.5, 3.5]));
+    mem.insert(format!("{base}/y/0"), f64_le_bytes(&[3.5, 2.5, 1.5, 0.5]));
+
+    let mut c0 = Vec::with_capacity(32);
+    for t in 0..2 {
+        c0.extend(std::iter::repeat_n(10.0 * ((t + 1) as f32), 16));
+    }
+    mem.insert(format!("{base}/temp/0.0.0"), f32_le_bytes(&c0));
+
+    let mut c1 = Vec::with_capacity(32);
+    for t in 2..4 {
+        c1.extend(std::iter::repeat_n(10.0 * ((t + 1) as f32), 16));
+    }
+    mem.insert(format!("{base}/temp/1.0.0"), f32_le_bytes(&c1));
+}
+
+#[tokio::test]
+async fn zarr_v2_open_info_windowed_read_and_band_selection() {
+    let values: [f32; 16] = std::array::from_fn(|i| 10.0 + (i as f32) * 10.0);
+    let mem = MemoryByteStore::new();
+    insert_v2_2d_store(&mem, "mem://v2_read.zarr", &values);
+    let ctx = TilerContext::new(mem, 4 * 1024 * 1024);
+
+    // Open via ZarrReader::open directly with variable auto-detection (`None`).
+    let reader = ZarrReader::open(
+        &ctx.store,
+        &ctx.zarr_caches,
+        ctx.gpu.clone(),
+        Some(ctx.stats.clone()),
+        "mem://v2_read.zarr",
+        None,
+        None,
+        &ZarrOpenOpts::default_pinned(),
+    )
+    .await
+    .expect("open v2 zarr");
+
+    assert_eq!(reader.variables(), vec!["temp"]);
+    assert_eq!(reader.dims(), vec![("y".to_string(), 4), ("x".to_string(), 4)]);
+    let mut coords = reader.coordinates();
+    coords.sort();
+    assert_eq!(coords, vec!["x", "y"]);
+
+    let info = reader.info();
+    assert_eq!((info.width, info.height, info.band_count), (4, 4, 1));
+    assert_eq!(info.sample_type, SampleType::Float32);
+    assert_eq!(info.band_descriptions, vec!["temp"]);
+    assert_eq!(info.bounds_wgs84, [0.0, 0.0, 4.0, 4.0]);
+
+    // Full-extent read
+    let full_box = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4, 4)
+        .expect("full geobox");
+    let full_buf = reader
+        .read(&full_box, &ReadOpts::default())
+        .await
+        .expect("full read");
+    assert_eq!((full_buf.width(), full_buf.height(), full_buf.bands()), (4, 4, 1));
+    assert!(matches!(full_buf.mask, RasterMask::AllValid));
+    let full_vals = full_buf.band_f32_slice(0).expect("f32 band");
+    for (got, expected) in full_vals.iter().zip(values.iter()) {
+        assert!((got - expected).abs() < 1e-4, "got {got}, expected {expected}");
+    }
+
+    // Spatial sub-windowing: top-right 2x2 quadrant ([2.0, 2.0, 4.0, 4.0]) -> rows 0..2, cols 2..4
+    let sub_box = GeoBox::from_bbox([2.0, 2.0, 4.0, 4.0], CrsModel::Geographic, 2, 2)
+        .expect("sub geobox");
+    let sub_buf = reader
+        .read(
+            &sub_box,
+            &ReadOpts {
+                bands: BandSelection::Indices(vec![1]),
+                ..ReadOpts::default()
+            },
+        )
+        .await
+        .expect("sub-window read");
+    assert_eq!((sub_buf.width(), sub_buf.height(), sub_buf.bands()), (2, 2, 1));
+    let sub_vals = sub_buf.band_f32_slice(0).expect("f32 sub band");
+    // Row 0 cols 2,3 = [30, 40]; Row 1 cols 2,3 = [70, 80]
+    let expected_sub = [30.0f32, 40.0, 70.0, 80.0];
+    for (got, expected) in sub_vals.iter().zip(expected_sub.iter()) {
+        assert!((got - expected).abs() < 1e-4, "got {got}, expected {expected}");
+    }
+
+    // Band expression evaluation via BandSelection::Expr
+    let expr = ExprProgram::compile("b1 * 2.0 + 5.0").expect("compile expr");
+    let expr_buf = reader
+        .read(
+            &sub_box,
+            &ReadOpts {
+                bands: BandSelection::Expr(expr),
+                ..ReadOpts::default()
+            },
+        )
+        .await
+        .expect("expr read");
+    let expr_vals = expr_buf.band_f32_slice(0).expect("f32 expr band");
+    for (got, base) in expr_vals.iter().zip(expected_sub.iter()) {
+        let expected = base * 2.0 + 5.0;
+        assert!((got - expected).abs() < 1e-3, "got {got}, expected {expected}");
+    }
+}
+
+#[tokio::test]
+async fn zarr_v3_open_info_read_point_and_statistics() {
+    let values: [f32; 16] = std::array::from_fn(|i| 100.0 + (i as f32) * 5.0);
+    let mem = MemoryByteStore::new();
+    insert_v3_2d_store(&mem, "mem://v3_grid.zarr", &values);
+    let ctx = TilerContext::new(mem, 4 * 1024 * 1024);
+
+    let reader = ctx
+        .open_zarr(
+            "mem://v3_grid.zarr",
+            Some("temp"),
+            None,
+            &ZarrOpenOpts::default_pinned(),
+        )
+        .await
+        .expect("open v3 zarr");
+
+    let info = reader.info();
+    assert_eq!((info.width, info.height, info.band_count), (4, 4, 1));
+    assert_eq!(info.sample_type, SampleType::Float32);
+    assert_eq!(info.bounds_wgs84, [-120.5, 31.5, -116.5, 35.5]);
+
+    let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, 4, 4)
+        .expect("v3 geobox");
+    let buf = reader
+        .read(&geobox, &ReadOpts::default())
+        .await
+        .expect("v3 read");
+    let got = buf.band_f32_slice(0).expect("f32 band");
+    assert!((got[0] - 100.0).abs() < 1e-4);
+    assert!((got[15] - 175.0).abs() < 1e-4);
+
+    // Point query at top-left cell center (-120.0, 35.0)
+    let pt = reader
+        .point(-120.0, 35.0, &PointOpts::default())
+        .await
+        .expect("v3 point");
+    assert_eq!(pt.values.len(), 1);
+    assert!((pt.values[0].expect("finite v3 point") - 100.0).abs() < 1e-4);
+
+    // Whole-array statistics
+    let stats = reader
+        .statistics(&DatasetStatsOpts::default())
+        .await
+        .expect("v3 statistics");
+    let b1 = stats.bands.get("b1").expect("b1 stats");
+    assert!(matches!(b1.valid_pixels, StatCount::Int(16)));
+    assert!((stat_scalar_to_f64(b1.min.unwrap()) - 100.0).abs() < 1e-4);
+    assert!((stat_scalar_to_f64(b1.max.unwrap()) - 175.0).abs() < 1e-4);
+    assert!((b1.mean.unwrap() - 137.5).abs() < 1e-4);
+}
+
+#[tokio::test]
+async fn zarr_render_png_raw_f32_and_format_validation() {
+    let values: [f32; 16] = std::array::from_fn(|i| 10.0 + (i as f32) * 10.0);
+    let mem = MemoryByteStore::new();
+    insert_v2_2d_store(&mem, "mem://v2_render.zarr", &values);
+    let ctx = TilerContext::new(mem, 4 * 1024 * 1024);
+
+    let reader = ctx
+        .open_zarr(
+            "mem://v2_render.zarr",
+            Some("temp"),
+            None,
+            &ZarrOpenOpts::default_pinned(),
+        )
+        .await
+        .expect("open v2 zarr");
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4, 4)
+        .expect("geobox");
+
+    // 1. Render PNG
+    let png_plan = RenderPlan::new(
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 200.0),
+            colormap: ColormapName::Viridis,
+        },
+        TilerOutputFormat::Raster(OutputFormat::Png),
+    );
+    let png = reader.render(&geobox, &png_plan).await.expect("render png");
+    assert_eq!(png.content_type, "image/png");
+    assert!(png.bytes.starts_with(PNG_MAGIC));
+
+    // 2. Render RawF32 (Zarr renders RawF32 as an unstyled GeoTIFF payload)
+    let raw_plan = RenderPlan::new(
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 200.0),
+            colormap: ColormapName::Viridis,
+        },
+        TilerOutputFormat::Raster(OutputFormat::RawF32),
+    );
+    let raw = reader
+        .render(&geobox, &raw_plan)
+        .await
+        .expect("render raw f32");
+    assert_eq!(raw.content_type, "application/octet-stream");
+    assert!(
+        raw.bytes.starts_with(b"II*\0") || raw.bytes.starts_with(b"MM\0*"),
+        "RawF32 output should carry a valid TIFF header, got prefix {:?}",
+        &raw.bytes[..raw.bytes.len().min(8)]
+    );
+
+    // 2b. Render Npy (raw unstyled float32 NumPy array)
+    let npy_plan = RenderPlan::new(
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 200.0),
+            colormap: ColormapName::Viridis,
+        },
+        TilerOutputFormat::Raster(OutputFormat::Npy),
+    );
+    let npy = reader.render(&geobox, &npy_plan).await.expect("render npy");
+    assert_eq!(npy.content_type, "application/x-binary");
+    assert!(npy.bytes.starts_with(b"\x93NUMPY"));
+    assert!(npy.bytes.len() > 16 * 4);
+
+    // 3. Render Auto -> defaults to PNG
+    let auto_plan = RenderPlan::new(
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 200.0),
+            colormap: ColormapName::Viridis,
+        },
+        TilerOutputFormat::Auto,
+    );
+    let auto = reader
+        .render(&geobox, &auto_plan)
+        .await
+        .expect("render auto");
+    assert_eq!(auto.content_type, "image/png");
+    assert!(auto.bytes.starts_with(PNG_MAGIC));
+
+    // 4. Vector output format without RenderStyle::Vector is rejected as BadRequest
+    let bad_plan = RenderPlan::new(
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 200.0),
+            colormap: ColormapName::Viridis,
+        },
+        TilerOutputFormat::Mvt,
+    );
+    let err = reader.render(&geobox, &bad_plan).await.unwrap_err();
+    assert!(
+        matches!(err, TilerError::BadRequest(_)),
+        "expected BadRequest for MVT with SingleBand style, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn zarr_point_in_bounds_nodata_and_out_of_bounds_and_statistics_nodata() {
+    let mut values: [f32; 16] = std::array::from_fn(|i| 10.0 + (i as f32) * 10.0);
+    // Mark cell (row=0, col=1) -> (x=1.5, y=3.5) and (row=3, col=3) -> (x=3.5, y=0.5) as NaN nodata.
+    values[1] = f32::NAN;
+    values[15] = f32::NAN;
+
+    let mem = MemoryByteStore::new();
+    insert_v2_2d_store(&mem, "mem://v2_nodata.zarr", &values);
+    let ctx = TilerContext::new(mem, 4 * 1024 * 1024);
+
+    let reader = ctx
+        .open_zarr(
+            "mem://v2_nodata.zarr",
+            Some("temp"),
+            None,
+            &ZarrOpenOpts::default_pinned(),
+        )
+        .await
+        .expect("open v2 nodata zarr");
+
+    // In-bounds finite point at (0.5, 3.5) -> cell (row=0, col=0) = 10.0
+    let finite_pt = reader
+        .point(0.5, 3.5, &PointOpts::default())
+        .await
+        .expect("finite point");
+    assert_eq!(finite_pt.values.len(), 1);
+    assert!((finite_pt.values[0].expect("finite value") - 10.0).abs() < 1e-4);
+
+    // In-bounds nodata point at (1.5, 3.5) -> cell (row=0, col=1) = NaN -> None
+    let nodata_pt = reader
+        .point(1.5, 3.5, &PointOpts::default())
+        .await
+        .expect("nodata point");
+    assert_eq!(nodata_pt.values, vec![None]);
+
+    // Out-of-bounds point -> NotFound
+    let oob_res = reader.point(50.0, -20.0, &PointOpts::default()).await;
+    assert!(
+        matches!(
+            oob_res,
+            Err(TilerError::NotFound(_) | TilerError::Zarr(ZarrError::NotFound { .. }))
+        ),
+        "expected NotFound for OOB point, got {oob_res:?}"
+    );
+
+    // Statistics exclude the 2 NaN pixels (14 valid out of 16)
+    let stats = reader
+        .statistics(&DatasetStatsOpts::default())
+        .await
+        .expect("nodata stats");
+    let b1 = stats.bands.get("b1").expect("b1 stats");
+    assert!(matches!(b1.valid_pixels, StatCount::Int(14)));
+    assert!((stat_scalar_to_f64(b1.min.unwrap()) - 10.0).abs() < 1e-4);
+    assert!((stat_scalar_to_f64(b1.max.unwrap()) - 150.0).abs() < 1e-4);
+
+    // Explicit nodata_override excludes an additional pixel (value 10.0 -> 13 valid)
+    let stats_override = reader
+        .statistics(&DatasetStatsOpts {
+            nodata_override: Some(10.0),
+            ..DatasetStatsOpts::default()
+        })
+        .await
+        .expect("stats with nodata_override");
+    let b1_ov = stats_override.bands.get("b1").expect("b1 override stats");
+    assert!(matches!(b1_ov.valid_pixels, StatCount::Int(13)));
+    assert!((stat_scalar_to_f64(b1_ov.min.unwrap()) - 30.0).abs() < 1e-4);
+}
+
+#[tokio::test]
+async fn zarr_3d_temporal_and_coordinate_slicing() {
+    let mem = MemoryByteStore::new();
+    insert_v2_3d_temporal_store(&mem, "mem://v2_cube.zarr");
+    let ctx = TilerContext::new(mem, 4 * 1024 * 1024);
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4, 4)
+        .expect("geobox");
+
+    // 1. Coordinate slicing via ISO-8601 `sel` ("time=2024-01-03" -> t=2 -> value 30.0)
+    let sel_opts = ZarrOpenOpts {
+        sel: vec!["time=2024-01-03".into()],
+        decode_times: true,
+        require_pinned: true,
+        ..ZarrOpenOpts::default()
+    };
+    let sel_reader = ctx
+        .open_zarr("mem://v2_cube.zarr", Some("temp"), None, &sel_opts)
+        .await
+        .expect("open with sel");
+    let sel_buf = sel_reader
+        .read(&geobox, &ReadOpts::default())
+        .await
+        .expect("read sel slice");
+    assert!((sel_buf.band_f32_slice(0).unwrap()[0] - 30.0).abs() < 1e-3);
+
+    // 2. Index slicing via `bidx_0based` (t=1 -> value 20.0)
+    let bidx_opts = ZarrOpenOpts {
+        bidx_0based: Some(1),
+        decode_times: true,
+        require_pinned: true,
+        ..ZarrOpenOpts::default()
+    };
+    let bidx_reader = ctx
+        .open_zarr("mem://v2_cube.zarr", Some("temp"), None, &bidx_opts)
+        .await
+        .expect("open with bidx_0based");
+    let bidx_buf = bidx_reader
+        .read(&geobox, &ReadOpts::default())
+        .await
+        .expect("read bidx slice");
+    assert!((bidx_buf.band_f32_slice(0).unwrap()[0] - 20.0).abs() < 1e-3);
+
+    // 3. Temporal reduction across all 4 timesteps ("mean" of 10, 20, 30, 40 = 25.0)
+    let mean_opts = ZarrOpenOpts {
+        temporal_op: Some("mean".into()),
+        decode_times: true,
+        require_pinned: true,
+        ..ZarrOpenOpts::default()
+    };
+    let mean_reader = ctx
+        .open_zarr("mem://v2_cube.zarr", Some("temp"), None, &mean_opts)
+        .await
+        .expect("open temporal mean");
+    let mean_buf = mean_reader
+        .read(&geobox, &ReadOpts::default())
+        .await
+        .expect("read temporal mean");
+    assert!((mean_buf.band_f32_slice(0).unwrap()[0] - 25.0).abs() < 1e-3);
+
+    // 4. Point timeseries extraction across all timesteps
+    let base_reader = ctx
+        .open_zarr(
+            "mem://v2_cube.zarr",
+            Some("temp"),
+            None,
+            &ZarrOpenOpts::default_pinned(),
+        )
+        .await
+        .expect("open base 3d reader");
+    let ts = base_reader
+        .timeseries_at_points(&[], true, &[(0.5, 3.5)], None, false)
+        .await
+        .expect("timeseries_at_points");
+    assert_eq!(ts.times.len(), 4);
+    assert_eq!(ts.series.len(), 1);
+    assert_eq!(
+        ts.series[0].values,
+        vec![Some(10.0), Some(20.0), Some(30.0), Some(40.0)]
+    );
+}
+
+#[tokio::test]
+async fn zarr_error_handling_missing_store_invalid_variable_group_and_oob_read() {
+    let values: [f32; 16] = [42.0; 16];
+    let mem = MemoryByteStore::new();
+    insert_v2_2d_store(&mem, "mem://v2_err.zarr", &values);
+    let ctx = TilerContext::new(mem, 4 * 1024 * 1024);
+
+    // 1. Missing store URI
+    let missing_store = ctx
+        .open_zarr(
+            "mem://does-not-exist.zarr",
+            Some("temp"),
+            None,
+            &ZarrOpenOpts::default_pinned(),
+        )
+        .await;
+    assert!(
+        missing_store.is_err(),
+        "opening a nonexistent Zarr store must fail"
+    );
+
+    // 2. Invalid variable name
+    let bad_var = ctx
+        .open_zarr(
+            "mem://v2_err.zarr",
+            Some("no_such_variable"),
+            None,
+            &ZarrOpenOpts::default_pinned(),
+        )
+        .await;
+    assert!(
+        bad_var.is_err(),
+        "opening a nonexistent variable must fail"
+    );
+
+    // 3. Invalid group path
+    let bad_group = ctx
+        .open_zarr(
+            "mem://v2_err.zarr",
+            Some("temp"),
+            Some("missing_subgroup"),
+            &ZarrOpenOpts::default_pinned(),
+        )
+        .await;
+    assert!(bad_group.is_err(), "opening a nonexistent group must fail");
+
+    // 4. Invalid coordinate selector dimension
+    let bad_sel = ctx
+        .open_zarr(
+            "mem://v2_err.zarr",
+            Some("temp"),
+            None,
+            &ZarrOpenOpts {
+                sel: vec!["nonexistent_dim=0".into()],
+                require_pinned: true,
+                ..ZarrOpenOpts::default()
+            },
+        )
+        .await;
+    assert!(bad_sel.is_err(), "invalid selector dimension must fail");
+
+    // 5. Out-of-bounds read returns an all-invalid NaN buffer rather than panicking
+    let reader = ctx
+        .open_zarr(
+            "mem://v2_err.zarr",
+            Some("temp"),
+            None,
+            &ZarrOpenOpts::default_pinned(),
+        )
+        .await
+        .expect("open valid store");
+    let oob_box = GeoBox::from_bbox([100.0, 50.0, 104.0, 54.0], CrsModel::Geographic, 4, 4)
+        .expect("oob geobox");
+    let oob_buf = reader
+        .read(&oob_box, &ReadOpts::default())
+        .await
+        .expect("oob read should succeed with empty mask");
+    match &oob_buf.mask {
+        RasterMask::AlphaU8(alpha) => {
+            assert_eq!(alpha.len(), 16);
+            assert!(
+                alpha.iter().all(|&a| a == 0),
+                "OOB read mask must be all invalid (0)"
+            );
+        }
+        other => panic!("expected AlphaU8 all-zero mask for OOB read, got {other:?}"),
+    }
+    let oob_vals = oob_buf.band_f32_slice(0).expect("f32 band");
+    assert!(
+        oob_vals.iter().all(|v| v.is_nan()),
+        "OOB read values must all be NaN"
+    );
+}
