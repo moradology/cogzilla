@@ -66,6 +66,7 @@ pub struct GpuStatsReducer {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     health: Arc<GpuHealth>,
+    poller: Arc<crate::wgpu_util::GpuCompletionPoller>,
     bgl: wgpu::BindGroupLayout,
     pipe_pass1: wgpu::ComputePipeline,
     pipe_finalize1: wgpu::ComputePipeline,
@@ -93,6 +94,7 @@ impl GpuStatsReducer {
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
         let health = ctx.health_handle();
+        let poller = ctx.poller();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-stats-wgsl"),
@@ -185,6 +187,7 @@ impl GpuStatsReducer {
             device,
             queue,
             health,
+            poller,
             bgl,
             pipe_pass1,
             pipe_finalize1,
@@ -392,7 +395,7 @@ impl GpuStatsReducer {
         self.queue.submit(Some(encoder.finish()));
 
         crate::wgpu_util::readback_staging_sync(
-            &self.device,
+            &self.poller,
             &self.staging_buf,
             total_readback,
             |mapped| decode_stats_readback(mapped, len, n_bins as usize, hist_range, percentiles),

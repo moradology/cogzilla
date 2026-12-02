@@ -216,6 +216,7 @@ pub struct GpuMosaicCompositor {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     health: Arc<GpuHealth>,
+    poller: Arc<crate::wgpu_util::GpuCompletionPoller>,
     bind_group_layout: wgpu::BindGroupLayout,
     f32_pipeline: wgpu::ComputePipeline,
     rgba8_pipeline: wgpu::ComputePipeline,
@@ -247,6 +248,7 @@ impl GpuMosaicCompositor {
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
         let health = ctx.health_handle();
+        let poller = ctx.poller();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-mosaic-wgsl"),
@@ -338,6 +340,7 @@ impl GpuMosaicCompositor {
             device,
             queue,
             health,
+            poller,
             bind_group_layout,
             f32_pipeline,
             rgba8_pipeline,
@@ -1264,7 +1267,7 @@ impl GpuMosaicCompositor {
         self.queue.submit(Some(encoder.finish()));
 
         crate::wgpu_util::readback_staging_sync(
-            &self.device,
+            &self.poller,
             &self.staging_buf,
             total_bytes,
             |mapped| {
@@ -1337,7 +1340,7 @@ impl GpuMosaicCompositor {
         self.queue.submit(Some(encoder.finish()));
 
         crate::wgpu_util::readback_staging_sync(
-            &self.device,
+            &self.poller,
             &self.staging_buf,
             out_bytes as u64,
             |mapped| mapped.to_vec(),

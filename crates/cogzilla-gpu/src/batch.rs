@@ -45,10 +45,14 @@ pub struct BatchRenderOptions<'a> {
 ///
 /// Renders `K` tiles in a single command buffer + single readback, amortizing the synchronous
 /// Metal (1.5 ms) / Vulkan (50–240 µs) submission floor across the entire batch.
+///
+/// Note: Intentionally kept at depth 1 (see the deferred PR 2 multi-slot ring-scheduler note
+/// on [`crate::wgpu_util::GpuCompletionPoller`] before adding pipelined batch slots).
 pub struct GpuTileBatcher {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     health: Arc<GpuHealth>,
+    poller: Arc<crate::wgpu_util::GpuCompletionPoller>,
     bind_group_layout: wgpu::BindGroupLayout,
     rgba8_pipeline: wgpu::ComputePipeline,
     indexed_pipeline: wgpu::ComputePipeline,
@@ -80,6 +84,7 @@ impl GpuTileBatcher {
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
         let health = ctx.health_handle();
+        let poller = ctx.poller();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-batch-tile-wgsl"),
@@ -145,6 +150,7 @@ impl GpuTileBatcher {
             device,
             queue,
             health,
+            poller,
             bind_group_layout,
             rgba8_pipeline,
             indexed_pipeline,
@@ -390,7 +396,7 @@ impl GpuTileBatcher {
         self.queue.submit(Some(encoder.finish()));
 
         crate::wgpu_util::readback_staging_sync(
-            &self.device,
+            &self.poller,
             &self.staging_buf,
             out_bytes,
             |mapped| match output {

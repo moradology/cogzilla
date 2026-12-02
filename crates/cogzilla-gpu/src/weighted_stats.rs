@@ -4,7 +4,7 @@
 //! with exact analytical coverage-weighted & ellipsoidal area-weighted reductions in 1 GPU submit
 //! and 1 packed 12 KB readback.
 
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -173,6 +173,7 @@ pub struct GpuWeightedStatsReducer {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     health: Arc<GpuHealth>,
+    poller: Arc<crate::wgpu_util::GpuCompletionPoller>,
     bgl: wgpu::BindGroupLayout,
     pipe_pass1: wgpu::ComputePipeline,
     pipe_finalize1: wgpu::ComputePipeline,
@@ -209,6 +210,7 @@ impl GpuWeightedStatsReducer {
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
         let health = ctx.health_handle();
+        let poller = ctx.poller();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-weighted-stats-wgsl"),
@@ -326,6 +328,7 @@ impl GpuWeightedStatsReducer {
             device,
             queue,
             health,
+            poller,
             bgl,
             pipe_pass1,
             pipe_finalize1,
@@ -372,25 +375,9 @@ impl GpuWeightedStatsReducer {
         Ok(())
     }
 
-    fn wait_map_async(
-        device: &wgpu::Device,
-        slice: &wgpu::BufferSlice<'_>,
-        sub_idx: wgpu::SubmissionIndex,
-    ) -> Result<(), GpuError> {
-        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ready_cb = std::sync::Arc::clone(&ready);
-        let (tx, rx) = mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            ready_cb.store(true, std::sync::atomic::Ordering::Release);
-            let _ = tx.send(r);
-        });
-        device.poll(wgpu::Maintain::WaitForSubmissionIndex(sub_idx));
-        if !ready.load(std::sync::atomic::Ordering::Acquire) {
-            device.poll(wgpu::Maintain::Wait);
-        }
-        rx.recv()
-            .map_err(|_| GpuError::BufferMap("wstats channel dropped".into()))?
-            .map_err(|e| GpuError::BufferMap(format!("{e:?}")))
+    fn wait_map_async(&self, slice: &wgpu::BufferSlice<'_>) -> Result<(), GpuError> {
+        self.poller
+            .wait_map_async_with_timeout(slice, self.poller.timeout())
     }
 
     /// Reduce one or more aligned band buffers sharing the same coverage mask `covs` and
@@ -676,10 +663,10 @@ impl GpuWeightedStatsReducer {
             );
         }
 
-        let sub_idx = self.queue.submit(Some(enc.finish()));
+        let _sub_idx = self.queue.submit(Some(enc.finish()));
         let total_readback = per_band_bytes * (n_slots as u64);
         let slice = self.staging_buf.slice(0..total_readback);
-        if let Err(e) = Self::wait_map_async(&self.device, &slice, sub_idx) {
+        if let Err(e) = self.wait_map_async(&slice) {
             safe_unmap(&self.device, &self.staging_buf);
             return Err(e);
         }

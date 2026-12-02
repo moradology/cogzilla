@@ -1371,12 +1371,18 @@ struct PreparedJob {
     reply: ReplyFn,
 }
 
+enum CoalescerMsg {
+    Job(Box<PendingRequest>),
+    FrameDone,
+    Shutdown,
+}
+
 struct InFlightBatch {
     prepared: Vec<PreparedJob>,
     total_bytes: u64,
-    sub_idx: wgpu::SubmissionIndex,
     map_rx: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
     ready: Arc<AtomicBool>,
+    _poller_guard: Arc<crate::wgpu_util::PendingMapGuard>,
 }
 
 struct RingFrame {
@@ -1414,6 +1420,7 @@ struct WorkerGpu {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     health: Arc<GpuHealth>,
+    poller: Arc<crate::wgpu_util::GpuCompletionPoller>,
     readback_timeout: Duration,
     bgl: wgpu::BindGroupLayout,
     tr_bgl: wgpu::BindGroupLayout,
@@ -1466,6 +1473,7 @@ struct WorkerState {
     frames: Vec<RingFrame>,
     in_flight_order: VecDeque<usize>,
     free_frames: VecDeque<usize>,
+    wake_tx: Option<mpsc::Sender<CoalescerMsg>>,
 }
 
 enum TerrainSource {
@@ -1719,14 +1727,8 @@ impl WorkerGpu {
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
         let health = ctx.health_handle();
-        // Software Vulkan renderers (e.g. Mesa Lavapipe in CI) can take >30 s for heavy
-        // multi-direction horizon shaders; give CPU adapters extra headroom so in-flight
-        // staging buffers are never dropped mid-dispatch.
-        let readback_timeout = if ctx.info.device_type == wgpu::DeviceType::Cpu {
-            Duration::from_secs(120)
-        } else {
-            Duration::from_secs(30)
-        };
+        let poller = ctx.poller();
+        let readback_timeout = poller.timeout();
 
         let cm_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-coal-cm-wgsl"),
@@ -1922,6 +1924,7 @@ impl WorkerGpu {
             device,
             queue,
             health,
+            poller,
             readback_timeout,
             bgl,
             tr_bgl,
@@ -3786,6 +3789,7 @@ impl WorkerState {
             frames,
             in_flight_order: VecDeque::with_capacity(depth),
             free_frames,
+            wake_tx: None,
         }
     }
 
@@ -3918,41 +3922,47 @@ impl WorkerState {
 
         // Encode ALL heterogeneous jobs into ONE CommandEncoder -> ONE non-blocking submit!
         let cmd = gpu.encode_batch(&frame.slots, staging_buf, &prepared);
-        let sub_idx = gpu.queue.submit(Some(cmd));
+        let _sub_idx = gpu.queue.submit(Some(cmd));
 
         let total_bytes = (total_staging_words * 4) as u64;
         let slice = staging_buf.slice(..total_bytes);
         let (tx, map_rx) = mpsc::channel();
         let ready = Arc::new(AtomicBool::new(false));
         let ready_cb = Arc::clone(&ready);
+        let poller_guard = gpu.poller.register_pending();
+        let cb_guard = Arc::clone(&poller_guard);
+        let wake_cb = self.wake_tx.clone();
         slice.map_async(wgpu::MapMode::Read, move |res| {
+            cb_guard.release();
             let _ = tx.send(res);
             ready_cb.store(true, Ordering::Release);
+            if let Some(wtx) = wake_cb {
+                let _ = wtx.send(CoalescerMsg::FrameDone);
+            }
         });
         frame.in_flight = Some(InFlightBatch {
             prepared,
             total_bytes,
-            sub_idx,
             map_rx,
             ready,
+            _poller_guard: poller_guard,
         });
         true
     }
 
     /// Complete a single in-flight ring frame by waiting up to `timeout` for its `map_async`
-    /// callback. On timeout or map error, the staging buffer is best-effort unmapped and dropped
-    /// so the frame can never be reused while still mapped or pending-map.
+    /// callback (driven by the shared `GpuCompletionPoller`). On timeout, device loss, or map
+    /// error, the staging buffer is best-effort unmapped and dropped so the frame can never be
+    /// reused while still mapped or pending-map.
     fn finish_in_flight_frame(
         device: &wgpu::Device,
         frame: &mut RingFrame,
         batch: InFlightBatch,
         timeout: Duration,
+        health: &GpuHealth,
     ) {
-        let map_res = batch
-            .map_rx
-            .recv_timeout(timeout)
-            .map_err(|e| GpuError::BufferMap(format!("map callback failed: {e}")))
-            .and_then(|r| r.map_err(|e| GpuError::BufferMap(e.to_string())));
+        let map_res =
+            crate::wgpu_util::GpuCompletionPoller::wait_map_rx(&batch.map_rx, timeout, health);
         match map_res {
             Err(e) => {
                 // Unmap (best-effort) and drop the staging buffer so the next batch submitted
@@ -4013,8 +4023,8 @@ impl WorkerState {
     }
 
     /// Drain completed in-flight ring frames. When `wait_oldest` is true and no frame is ready yet,
-    /// blocks ONLY until the oldest in-flight submission completes (`WaitForSubmissionIndex`),
-    /// allowing newer ring frames to keep executing on the GPU without a pipeline bubble.
+    /// waits for the oldest in-flight frame's `map_async` callback (driven by `GpuCompletionPoller`)
+    /// without calling `device.poll(Maintain::Wait)`.
     fn drain_completed(&mut self, wait_oldest: bool) -> usize {
         if self.in_flight_order.is_empty() {
             return 0;
@@ -4027,29 +4037,8 @@ impl WorkerState {
                 .as_ref()
                 .map(|b| b.ready.load(Ordering::Acquire))
                 .unwrap_or(true);
-            if !is_ready {
-                if drained == 0 && wait_oldest {
-                    let sub_idx = self.frames[oldest_idx]
-                        .in_flight
-                        .as_ref()
-                        .map(|b| b.sub_idx.clone());
-                    if let Some(idx) = sub_idx {
-                        self.gpu
-                            .device
-                            .poll(wgpu::Maintain::WaitForSubmissionIndex(idx));
-                        // Ensure map_async callback has fired
-                        if !self.frames[oldest_idx]
-                            .in_flight
-                            .as_ref()
-                            .map(|b| b.ready.load(Ordering::Acquire))
-                            .unwrap_or(true)
-                        {
-                            self.gpu.device.poll(wgpu::Maintain::Wait);
-                        }
-                    }
-                } else {
-                    break;
-                }
+            if !is_ready && !(drained == 0 && wait_oldest) {
+                break;
             }
             self.in_flight_order.pop_front();
             let frame = &mut self.frames[oldest_idx];
@@ -4059,6 +4048,7 @@ impl WorkerState {
                     frame,
                     batch,
                     self.gpu.readback_timeout,
+                    &self.gpu.health,
                 );
             }
             self.free_frames.push_back(oldest_idx);
@@ -4074,7 +4064,7 @@ impl WorkerState {
 /// the background GPU worker packs whatever jobs arrive concurrently into a single command
 /// encoder, single `queue.submit()`, and single `device.poll(Wait)`.
 pub struct GpuCoalescer {
-    tx: Option<mpsc::Sender<PendingRequest>>,
+    tx: Option<mpsc::Sender<CoalescerMsg>>,
     worker: Option<JoinHandle<()>>,
     health: Arc<GpuHealth>,
     batches_submitted: Arc<AtomicU64>,
@@ -4129,7 +4119,7 @@ impl GpuCoalescer {
         // multiple large 4096² bboxes can never exceed `Device::limits().max_buffer_size`.
         let max_frame_staging_bytes = (limits.max_buffer_size / 2).min(256 * 1024 * 1024);
 
-        let (tx, rx) = mpsc::channel::<PendingRequest>();
+        let (tx, rx) = mpsc::channel::<CoalescerMsg>();
         let batches_submitted = Arc::new(AtomicU64::new(0));
         let jobs_executed = Arc::new(AtomicU64::new(0));
         let max_batch_seen = Arc::new(AtomicUsize::new(0));
@@ -4141,6 +4131,7 @@ impl GpuCoalescer {
         let p_stat = Arc::clone(&pending_count);
 
         let mut state = WorkerState::new(ctx, ring_depth);
+        state.wake_tx = Some(tx.clone());
         #[allow(clippy::expect_used)]
         let worker = std::thread::Builder::new()
             .name("cogzilla-gpu-coalescer".into())
@@ -4198,34 +4189,44 @@ impl GpuCoalescer {
                             break;
                         }
                         match rx.recv() {
-                            Ok(first) => {
+                            Ok(CoalescerMsg::Job(first)) => {
                                 let _ = try_push_if_live(
                                     &mut batch,
                                     &mut batch_staging_bytes,
                                     &mut deferred,
-                                    first,
+                                    *first,
                                 );
                             }
-                            Err(_) => break,
+                            Ok(CoalescerMsg::FrameDone) => continue,
+                            Ok(CoalescerMsg::Shutdown) | Err(_) => break,
                         }
                     } else {
-                        match rx.try_recv() {
-                            Ok(first) => {
+                        // A frame is in flight AND another ring frame is free: wake immediately
+                        // on EITHER a new job arrival OR a frame completion (no unnecessary stall
+                        // waiting for the oldest frame when new work arrives).
+                        match rx.recv_timeout(Duration::from_millis(50)) {
+                            Ok(CoalescerMsg::Job(first)) => {
                                 let _ = try_push_if_live(
                                     &mut batch,
                                     &mut batch_staging_bytes,
                                     &mut deferred,
-                                    first,
+                                    *first,
                                 );
                             }
-                            Err(mpsc::TryRecvError::Empty) => {
-                                // No new job ready yet; wait for oldest in-flight frame to finish.
+                            Ok(CoalescerMsg::FrameDone) => {
+                                state.drain_completed(false);
+                                continue;
+                            }
+                            Ok(CoalescerMsg::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                disconnected = true;
                                 state.drain_completed(true);
                                 continue;
                             }
-                            Err(mpsc::TryRecvError::Disconnected) => {
-                                disconnected = true;
-                                state.drain_completed(true);
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                state.drain_completed(false);
+                                if !state.gpu.health.is_healthy() {
+                                    state.drain_completed(true);
+                                }
                                 continue;
                             }
                         }
@@ -4235,21 +4236,24 @@ impl GpuCoalescer {
                     //    stopping if adding the next job would overflow `max_frame_staging_bytes`.
                     while batch.len() < max_batch && deferred.is_none() {
                         match rx.try_recv() {
-                            Ok(next) => {
+                            Ok(CoalescerMsg::Job(next)) => {
                                 if !try_push_if_live(
                                     &mut batch,
                                     &mut batch_staging_bytes,
                                     &mut deferred,
-                                    next,
+                                    *next,
                                 ) {
                                     break;
                                 }
                             }
-                            Err(mpsc::TryRecvError::Empty) => break,
-                            Err(mpsc::TryRecvError::Disconnected) => {
+                            Ok(CoalescerMsg::FrameDone) => {
+                                state.drain_completed(false);
+                            }
+                            Ok(CoalescerMsg::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
                                 disconnected = true;
                                 break;
                             }
+                            Err(mpsc::TryRecvError::Empty) => break,
                         }
                     }
 
@@ -4281,24 +4285,28 @@ impl GpuCoalescer {
                             }
                             let slice_wait = (deadline - now).min(Duration::from_micros(100));
                             match rx.recv_timeout(slice_wait) {
-                                Ok(next) => {
+                                Ok(CoalescerMsg::Job(next)) => {
                                     if !try_push_if_live(
                                         &mut batch,
                                         &mut batch_staging_bytes,
                                         &mut deferred,
-                                        next,
+                                        *next,
                                     ) {
                                         break;
                                     }
+                                }
+                                Ok(CoalescerMsg::FrameDone) => {
+                                    state.drain_completed(false);
+                                }
+                                Ok(CoalescerMsg::Shutdown)
+                                | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                    disconnected = true;
+                                    break;
                                 }
                                 Err(mpsc::RecvTimeoutError::Timeout) => {
                                     if Instant::now() >= deadline {
                                         break;
                                     }
-                                }
-                                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                    disconnected = true;
-                                    break;
                                 }
                             }
                         }
@@ -4393,14 +4401,14 @@ impl GpuCoalescer {
         }
         let pending = Arc::clone(&self.pending_count);
         pending.fetch_add(1, Ordering::AcqRel);
-        let send_res = tx.send(PendingRequest {
+        let send_res = tx.send(CoalescerMsg::Job(Box::new(PendingRequest {
             job,
             reply: Box::new(move |res| {
                 pending.fetch_sub(1, Ordering::AcqRel);
                 on_done(res);
             }),
             cancelled,
-        });
+        })));
         if send_res.is_err() {
             self.pending_count.fetch_sub(1, Ordering::AcqRel);
             return Err(GpuError::BufferMap("coalescer worker exited".into()));
@@ -4431,7 +4439,9 @@ impl GpuCoalescer {
 
 impl Drop for GpuCoalescer {
     fn drop(&mut self) {
-        drop(self.tx.take());
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(CoalescerMsg::Shutdown);
+        }
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
@@ -5026,6 +5036,7 @@ mod tests {
             &mut state.frames[0],
             in_flight,
             Duration::from_millis(5),
+            &state.gpu.health,
         );
         let err1 = rx1.recv().unwrap().unwrap_err();
         assert!(
@@ -5061,6 +5072,7 @@ mod tests {
             &mut state.frames[0],
             in_flight3,
             Duration::from_secs(1),
+            &state.gpu.health,
         );
         let err3 = rx3.recv().unwrap().unwrap_err();
         assert!(

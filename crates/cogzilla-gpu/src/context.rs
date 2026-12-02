@@ -161,6 +161,7 @@ pub struct GpuContext {
     pub queue: Arc<wgpu::Queue>,
     pub info: GpuAdapterInfo,
     health: Arc<GpuHealth>,
+    poller: Arc<crate::wgpu_util::GpuCompletionPoller>,
 }
 
 impl std::fmt::Debug for GpuContext {
@@ -268,12 +269,26 @@ impl GpuContext {
             });
         }
 
+        let device = Arc::new(device);
+        let poller = crate::wgpu_util::GpuCompletionPoller::new(
+            Arc::clone(&device),
+            Arc::clone(&health),
+            info.is_software(),
+        );
+
         Ok(Self {
-            device: Arc::new(device),
+            device,
             queue: Arc::new(queue),
             info,
             health,
+            poller,
         })
+    }
+
+    /// Shared per-device completion poller driving `Maintain::Poll` for in-flight `map_async`s.
+    #[inline]
+    pub(crate) fn poller(&self) -> Arc<crate::wgpu_util::GpuCompletionPoller> {
+        Arc::clone(&self.poller)
     }
 
     /// Convenience constructor using default options (`COGZILLA_GPU_INDEX` if set, else adapter 0).

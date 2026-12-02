@@ -80,6 +80,7 @@ pub struct GpuTemporalReducer {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     health: Arc<GpuHealth>,
+    poller: Arc<crate::wgpu_util::GpuCompletionPoller>,
     bgl: wgpu::BindGroupLayout,
     pipe_shift: wgpu::ComputePipeline,
     pipe_accum: wgpu::ComputePipeline,
@@ -115,6 +116,7 @@ impl GpuTemporalReducer {
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
         let health = ctx.health_handle();
+        let poller = ctx.poller();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-temporal-welford-wgsl"),
@@ -176,6 +178,7 @@ impl GpuTemporalReducer {
             device,
             queue,
             health,
+            poller,
             bgl,
             pipe_shift,
             pipe_accum,
@@ -679,7 +682,7 @@ impl GpuTemporalReducer {
         encoder.copy_buffer_to_buffer(out_buf, 0, staging_buf, 0, copy_bytes);
         self.queue.submit(Some(encoder.finish()));
 
-        readback_staging_sync(&self.device, staging_buf, copy_bytes, |raw| {
+        readback_staging_sync(&self.poller, staging_buf, copy_bytes, |raw| {
             raw.chunks_exact(4)
                 .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
                 .collect::<Vec<f32>>()
@@ -862,7 +865,7 @@ impl GpuTemporalReducer {
             encoder.copy_buffer_to_buffer(&self.out_buf, 0, &self.staging_buf, 0, copy_bytes);
             self.queue.submit(Some(encoder.finish()));
 
-            let out = readback_staging_sync(&self.device, &self.staging_buf, copy_bytes, |raw| {
+            let out = readback_staging_sync(&self.poller, &self.staging_buf, copy_bytes, |raw| {
                 raw.chunks_exact(4)
                     .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
                     .collect::<Vec<f32>>()
