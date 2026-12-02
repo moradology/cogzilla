@@ -962,3 +962,181 @@ async fn miniswhite_u8_control_fixture_maps_zero_white_and_255_black() {
     let npy_vals = decode_npy_f32_values(&npy);
     assert_eq!(npy_vals, vec![0.0, 255.0, 255.0, 0.0]);
 }
+
+fn build_two_page_geotiff_u8(
+    page0_dim: u32,
+    page0_val: u8,
+    page1_dim: u32,
+    page1_val: u8,
+    page1_subfile_type: Option<u32>,
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"II");
+    buf.extend_from_slice(&42u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+
+    let pages = [
+        (page0_dim, page0_val, None, true),
+        (page1_dim, page1_val, page1_subfile_type, false),
+    ];
+    let mut prev_next_pos: Option<usize> = None;
+
+    for (idx, (dim, val, subfile_type, write_geo)) in pages.into_iter().enumerate() {
+        if buf.len() % 2 == 1 {
+            buf.push(0);
+        }
+        let n_bytes = (dim as usize) * (dim as usize);
+        let data_off = buf.len() as u32;
+        buf.extend(std::iter::repeat_n(val, n_bytes));
+
+        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+            (256, 4, 1, dim),
+            (257, 4, 1, dim),
+            (258, 3, 1, 8),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1),
+            (277, 3, 1, 1),
+            (284, 3, 1, 1),
+            (322, 4, 1, dim),
+            (323, 4, 1, dim),
+            (324, 4, 1, data_off),
+            (325, 4, 1, n_bytes as u32),
+            (339, 3, 1, 1),
+        ];
+        if let Some(st) = subfile_type {
+            entries.push((254, 4, 1, st));
+        }
+        if write_geo {
+            let scale_off = buf.len() as u32;
+            let sx = 1.0 / (dim as f64);
+            for v in [sx, sx, 0.0_f64] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            let tie_off = buf.len() as u32;
+            for v in [0.0_f64, 0.0, 0.0, 0.0, 1.0, 0.0] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            let gk_off = buf.len() as u32;
+            let gk: [u16; 16] = [1, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326];
+            for v in gk {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            entries.push((33550, 12, 3, scale_off));
+            entries.push((33922, 12, 6, tie_off));
+            entries.push((34735, 3, gk.len() as u32, gk_off));
+        }
+        entries.sort_by_key(|e| e.0);
+
+        if buf.len() % 2 == 1 {
+            buf.push(0);
+        }
+        let ifd_off = buf.len() as u32;
+        if idx == 0 {
+            buf[4..8].copy_from_slice(&ifd_off.to_le_bytes());
+        } else if let Some(pos) = prev_next_pos {
+            buf[pos..pos + 4].copy_from_slice(&ifd_off.to_le_bytes());
+        }
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, ty, count, v) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        prev_next_pos = Some(buf.len());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+    }
+    buf
+}
+
+#[tokio::test]
+async fn multipage_tiff_preview_ignores_extra_page_and_uses_true_overview() {
+    let style = crate::plan::RenderStyle::SingleBand {
+        band_1based: 1,
+        rescale: (0.0, 255.0),
+        colormap: ColormapName::Grayscale,
+    };
+
+    // Case 1 & 2: Page 1 has NewSubfileType = 0 or absent -> ignored, 0 overviews,
+    // reduced 32x32 preview returns page 0's value (100.0).
+    for (label, st) in [("explicit_zero", Some(0)), ("absent", None)] {
+        let tif = build_two_page_geotiff_u8(256, 100, 64, 200, st);
+        let index = cogzilla_tiff::parse_cog(&tif).expect("parse multipage GeoTIFF");
+        assert_eq!(index.ifds.len(), 1, "{label}: expected 0 overviews");
+
+        let url = format!("mem://multipage_{label}.tif");
+        let store = cogzilla_io::MemoryByteStore::new();
+        store.insert(&url, tif);
+        let cog = Arc::new(OpenedCog::from_index(1185, &url, index));
+        let mut ctx = TilerContext::new(store, 8 * 1024 * 1024);
+        ctx.gpu = None;
+
+        let npy = crate::bbox::render_crs_bbox_style_with_ortho(
+            &ctx,
+            std::slice::from_ref(&cog),
+            [0.0, 0.0, 1.0, 1.0],
+            &CrsModel::Geographic,
+            32,
+            32,
+            None,
+            &style,
+            ResampleMode::Nearest,
+            OutputFormat::Npy,
+            None,
+            None,
+            None,
+            false,
+            false,
+            &crate::ortho::OrthoOptions::default(),
+        )
+        .await
+        .expect("render reduced preview");
+        let vals = decode_npy_f32_values(&npy);
+        assert_eq!(vals.len(), 32 * 32);
+        assert!(
+            vals.iter().all(|&v| v == 100.0),
+            "{label}: expected all 100.0 from page 0, got {:?}",
+            &vals[..4]
+        );
+    }
+
+    // Positive control: Page 1 has NewSubfileType = 1 (reduced-resolution overview) ->
+    // 1 overview reported, reduced 32x32 preview uses the overview and returns 200.0.
+    let tif_ovr = build_two_page_geotiff_u8(256, 100, 64, 200, Some(1));
+    let index_ovr = cogzilla_tiff::parse_cog(&tif_ovr).expect("parse COG with overview");
+    assert_eq!(index_ovr.ifds.len(), 2, "expected 1 overview");
+
+    let store = cogzilla_io::MemoryByteStore::new();
+    store.insert("mem://multipage_ovr.tif", tif_ovr);
+    let cog = Arc::new(OpenedCog::from_index(1186, "mem://multipage_ovr.tif", index_ovr));
+    let mut ctx = TilerContext::new(store, 8 * 1024 * 1024);
+    ctx.gpu = None;
+
+    let npy = crate::bbox::render_crs_bbox_style_with_ortho(
+        &ctx,
+        std::slice::from_ref(&cog),
+        [0.0, 0.0, 1.0, 1.0],
+        &CrsModel::Geographic,
+        32,
+        32,
+        None,
+        &style,
+        ResampleMode::Nearest,
+        OutputFormat::Npy,
+        None,
+        None,
+        None,
+        false,
+        false,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+    .expect("render overview preview");
+    let vals = decode_npy_f32_values(&npy);
+    assert_eq!(vals.len(), 32 * 32);
+    assert!(
+        vals.iter().all(|&v| v == 200.0),
+        "expected all 200.0 from true overview, got {:?}",
+        &vals[..4]
+    );
+}

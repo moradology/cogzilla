@@ -1262,6 +1262,14 @@ fn parse_single_ifd(
         return Ok(());
     }
 
+    // After the primary full-resolution image (IFD 0), only IFDs with the reduced-resolution
+    // bit set (`NewSubfileType & 1 != 0`, matching GDAL's rule) are overviews. Additional
+    // full-resolution pages (e.g. `NewSubfileType` absent/0 or page bit 2 in multi-page TIFFs
+    // or `APPEND_SUBDATASET=YES` GeoTIFFs) are separate pages and must be ignored.
+    if !state.ifds.is_empty() && (raw.subfile_type & 1) == 0 {
+        return Ok(());
+    }
+
     // Refuse photometric interpretations that the renderer does not convert (e.g. CIELab,
     // ICCLab, ITULab, CFA, LogL, LogLuv, CMYK) rather than serving raw color-space channels
     // mislabelled as RGB/gray. Mask IFDs (`NewSubfileType & 4 != 0`) return above so
@@ -1360,6 +1368,21 @@ fn parse_single_ifd(
         return Err(TiffError::Corrupt(
             "IFD has invalid width, height, or samples_per_pixel",
         ));
+    }
+
+    // Ignore reduced-resolution IFDs that are not strictly smaller than IFD 0 or that
+    // disagree with IFD 0's band count or sample type, so a later IFD can never replace
+    // IFD 0 or mismatch the primary image's pixel layout.
+    if let Some(main) = state.ifds.first() {
+        let is_smaller = raw.width <= main.width
+            && raw.height <= main.height
+            && (raw.width < main.width || raw.height < main.height);
+        if !is_smaller
+            || raw.samples_per_pixel != main.samples_per_pixel
+            || sample_type != main.sample_type
+        {
+            return Ok(());
+        }
     }
 
     let (tile_width, tile_height, tile_offsets, tile_byte_counts, is_stripped) =
@@ -1495,14 +1518,16 @@ fn finalize_cog_index(
         return Err(TiffError::Corrupt("no valid float32 image IFDs found"));
     }
 
-    // Sort IFDs from highest resolution (smallest pixel size) to coarsest overview,
-    // keeping `ifd_offsets` 1:1 aligned with `ifds`.
+    // Sort overview IFDs from highest resolution (smallest pixel size) to coarsest,
+    // keeping IFD 0 pinned as the full-resolution base image and `ifd_offsets` 1:1 aligned.
     let mut paired: Vec<(IfdMeta, u64)> = state.ifds.into_iter().zip(state.ifd_offsets).collect();
-    paired.sort_by(|(a, _), (b, _)| {
-        let ra = a.pixel_resolution().0;
-        let rb = b.pixel_resolution().0;
-        ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
-    });
+    if paired.len() > 1 {
+        paired[1..].sort_by(|(a, _), (b, _)| {
+            let ra = a.pixel_resolution().0;
+            let rb = b.pixel_resolution().0;
+            ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
     let (mut ifds, ifd_offsets): (Vec<IfdMeta>, Vec<u64>) = paired.into_iter().unzip();
 
     // Attach internal transparency mask IFDs to matching image IFDs by (width, height)
@@ -2213,5 +2238,245 @@ mod tests {
             });
             assert_eq!(idx.full_res().photometric, code);
         }
+    }
+
+    struct TestPageSpec {
+        width: u32,
+        height: u32,
+        subfile_type: Option<u32>,
+        spp: u16,
+        bps: u16,
+        sample_format: u16,
+        photometric: u16,
+        fill_byte: u8,
+    }
+
+    fn build_multipage_tiff(pages: &[TestPageSpec]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // patched to first IFD
+
+        let mut prev_next_ifd_pos: Option<usize> = None;
+
+        for (idx, p) in pages.iter().enumerate() {
+            if buf.len() % 2 == 1 {
+                buf.push(0);
+            }
+            let bytes_per_sample = (p.bps as usize) / 8;
+            let pixel_bytes = (p.width as usize)
+                * (p.height as usize)
+                * (p.spp as usize)
+                * bytes_per_sample;
+            let data_off = buf.len() as u32;
+            buf.extend(std::iter::repeat_n(p.fill_byte, pixel_bytes));
+
+            let bps_val = if p.spp == 1 {
+                p.bps as u32
+            } else {
+                let off = buf.len() as u32;
+                for _ in 0..p.spp {
+                    buf.extend_from_slice(&p.bps.to_le_bytes());
+                }
+                off
+            };
+            let sf_val = if p.spp == 1 {
+                p.sample_format as u32
+            } else {
+                let off = buf.len() as u32;
+                for _ in 0..p.spp {
+                    buf.extend_from_slice(&p.sample_format.to_le_bytes());
+                }
+                off
+            };
+
+            let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+                (TAG_IMAGE_WIDTH, TYPE_LONG, 1, p.width),
+                (TAG_IMAGE_LENGTH, TYPE_LONG, 1, p.height),
+                (TAG_BITS_PER_SAMPLE, TYPE_SHORT, p.spp as u32, bps_val),
+                (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
+                (TAG_PHOTOMETRIC, TYPE_SHORT, 1, p.photometric as u32),
+                (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, p.spp as u32),
+                (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
+                (TAG_TILE_WIDTH, TYPE_LONG, 1, p.width),
+                (TAG_TILE_LENGTH, TYPE_LONG, 1, p.height),
+                (TAG_TILE_OFFSETS, TYPE_LONG, 1, data_off),
+                (TAG_TILE_BYTE_COUNTS, TYPE_LONG, 1, pixel_bytes as u32),
+                (TAG_SAMPLE_FORMAT, TYPE_SHORT, p.spp as u32, sf_val),
+            ];
+            if let Some(st) = p.subfile_type {
+                entries.push((TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, st));
+            }
+            entries.sort_by_key(|e| e.0);
+
+            if buf.len() % 2 == 1 {
+                buf.push(0);
+            }
+            let ifd_off = buf.len() as u32;
+            if idx == 0 {
+                buf[4..8].copy_from_slice(&ifd_off.to_le_bytes());
+            } else if let Some(pos) = prev_next_ifd_pos {
+                buf[pos..pos + 4].copy_from_slice(&ifd_off.to_le_bytes());
+            }
+
+            buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (tag, ty, count, val) in entries {
+                buf.extend_from_slice(&tag.to_le_bytes());
+                buf.extend_from_slice(&ty.to_le_bytes());
+                buf.extend_from_slice(&count.to_le_bytes());
+                buf.extend_from_slice(&val.to_le_bytes());
+            }
+            prev_next_ifd_pos = Some(buf.len());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+        }
+
+        buf
+    }
+
+    fn u8_page(width: u32, height: u32, subfile_type: Option<u32>, fill_byte: u8) -> TestPageSpec {
+        TestPageSpec {
+            width,
+            height,
+            subfile_type,
+            spp: 1,
+            bps: 8,
+            sample_format: 1,
+            photometric: 1,
+            fill_byte,
+        }
+    }
+
+    #[test]
+    fn multipage_tiff_ignores_non_overview_pages_and_keeps_ifd0_pinned() {
+        // 1. Explicit NewSubfileType = 0 on smaller second page -> 0 overviews.
+        let tiff_explicit_zero = build_multipage_tiff(&[
+            u8_page(256, 256, Some(0), 100),
+            u8_page(64, 64, Some(0), 200),
+        ]);
+        let idx = parse_cog(&tiff_explicit_zero).unwrap();
+        assert_eq!(idx.ifds.len(), 1);
+        assert_eq!((idx.full_res().width, idx.full_res().height), (256, 256));
+
+        // 2. Omitted NewSubfileType (default 0, e.g. GDAL APPEND_SUBDATASET=YES / tifffile)
+        //    on a smaller second page -> 0 overviews.
+        let tiff_absent_smaller = build_multipage_tiff(&[
+            u8_page(256, 256, None, 100),
+            u8_page(64, 64, None, 200),
+        ]);
+        let idx = parse_cog(&tiff_absent_smaller).unwrap();
+        assert_eq!(idx.ifds.len(), 1);
+        assert_eq!((idx.full_res().width, idx.full_res().height), (256, 256));
+
+        // 3. Larger second page (omitted NewSubfileType) must never replace IFD 0.
+        let tiff_absent_larger = build_multipage_tiff(&[
+            u8_page(256, 256, None, 100),
+            u8_page(512, 512, None, 200),
+        ]);
+        let idx = parse_cog(&tiff_absent_larger).unwrap();
+        assert_eq!(idx.ifds.len(), 1);
+        assert_eq!((idx.full_res().width, idx.full_res().height), (256, 256));
+
+        // 4. Page bit (NewSubfileType = 2) and mismatched band count / sample type / aspect ratio
+        //    without reduced-resolution bit -> all ignored.
+        let tiff_misc_pages = build_multipage_tiff(&[
+            u8_page(256, 256, None, 100),
+            u8_page(64, 64, Some(2), 200),
+            TestPageSpec {
+                width: 64,
+                height: 64,
+                subfile_type: None,
+                spp: 3,
+                bps: 8,
+                sample_format: 1,
+                photometric: 2,
+                fill_byte: 200,
+            },
+            TestPageSpec {
+                width: 64,
+                height: 64,
+                subfile_type: None,
+                spp: 1,
+                bps: 16,
+                sample_format: 1,
+                photometric: 1,
+                fill_byte: 200,
+            },
+            u8_page(128, 32, None, 200),
+        ]);
+        let idx = parse_cog(&tiff_misc_pages).unwrap();
+        assert_eq!(idx.ifds.len(), 1);
+        assert_eq!((idx.full_res().width, idx.full_res().height), (256, 256));
+    }
+
+    #[test]
+    fn multipage_tiff_accepts_valid_reduced_resolution_overviews_and_masks() {
+        // Positive control: true reduced-resolution overviews (NewSubfileType = 1) are accepted
+        // and sorted coarsest-last, while unrelated pages (NewSubfileType = 0) are ignored, and
+        // both full-res (NewSubfileType = 4) and overview (NewSubfileType = 5) masks attach.
+        let tiff = build_multipage_tiff(&[
+            u8_page(256, 256, None, 100),
+            TestPageSpec {
+                width: 256,
+                height: 256,
+                subfile_type: Some(4),
+                spp: 1,
+                bps: 8,
+                sample_format: 1,
+                photometric: 4,
+                fill_byte: 255,
+            },
+            u8_page(64, 64, Some(0), 200), // separate page -> ignored
+            u8_page(64, 64, Some(1), 175), // coarser overview
+            u8_page(128, 128, Some(1), 150), // finer overview (out of order -> sorted after IFD 0)
+            TestPageSpec {
+                width: 128,
+                height: 128,
+                subfile_type: Some(5),
+                spp: 1,
+                bps: 8,
+                sample_format: 1,
+                photometric: 4,
+                fill_byte: 255,
+            },
+        ]);
+        let idx = parse_cog(&tiff).unwrap();
+        assert_eq!(idx.ifds.len(), 3);
+        assert_eq!((idx.ifds[0].width, idx.ifds[0].height), (256, 256));
+        assert_eq!((idx.ifds[1].width, idx.ifds[1].height), (128, 128));
+        assert_eq!((idx.ifds[2].width, idx.ifds[2].height), (64, 64));
+        assert!(idx.ifds[0].mask_ifd.is_some());
+        assert!(idx.ifds[1].mask_ifd.is_some());
+        assert!(idx.ifds[2].mask_ifd.is_none());
+
+        // Malformed NewSubfileType = 1 IFDs (larger/equal dims, mismatched bands or sample type)
+        // are ignored and never replace IFD 0.
+        let tiff_bad_ovrs = build_multipage_tiff(&[
+            u8_page(256, 256, None, 100),
+            u8_page(512, 512, Some(1), 200),
+            u8_page(256, 256, Some(1), 200),
+            TestPageSpec {
+                width: 64,
+                height: 64,
+                subfile_type: Some(1),
+                spp: 3,
+                bps: 8,
+                sample_format: 1,
+                photometric: 2,
+                fill_byte: 200,
+            },
+            TestPageSpec {
+                width: 64,
+                height: 64,
+                subfile_type: Some(1),
+                spp: 1,
+                bps: 16,
+                sample_format: 1,
+                photometric: 1,
+                fill_byte: 200,
+            },
+        ]);
+        let idx = parse_cog(&tiff_bad_ovrs).unwrap();
+        assert_eq!(idx.ifds.len(), 1);
+        assert_eq!((idx.full_res().width, idx.full_res().height), (256, 256));
     }
 }
