@@ -775,3 +775,255 @@ mod tests {
         assert!(crs.is_some(), "Projected EPSG:32610 must resolve to projected CrsModel");
     }
 }
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_raster::SampleType;
+    use cogzilla_tiff::geotiff::{GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+    use cogzilla_zonal::zones::{ZoneGeometry, ZoneValue};
+
+    use crate::cog::TilerContext;
+    use crate::cog_reader::CogReader;
+
+    fn square_poly(x0: f64, y0: f64, x1: f64, y1: f64) -> ZoneGeometry {
+        ZoneGeometry::Polygon(vec![vec![
+            [x0, y0],
+            [x1, y0],
+            [x1, y1],
+            [x0, y1],
+            [x0, y0],
+        ]])
+    }
+
+    #[test]
+    fn zone_stats_record_geojson_and_ndjson_formatting() {
+        let mut props = serde_json::Map::new();
+        props.insert("name".into(), serde_json::json!("parcel-1"));
+        let rec = ZoneStatsRecord {
+            id: serde_json::json!(42),
+            properties: props,
+            geometry: Some(serde_json::json!({"type": "Point", "coordinates": [0.0, 0.0]})),
+            statistics: serde_json::json!({"b1": {"mean": 12.5}}),
+        };
+
+        let mut ndjson = String::new();
+        rec.append_ndjson_line(&mut ndjson, false);
+        let parsed_nd: serde_json::Value = serde_json::from_str(ndjson.trim()).unwrap();
+        assert_eq!(parsed_nd["id"], 42);
+        assert!(parsed_nd.get("geometry").is_none());
+        assert_eq!(parsed_nd["statistics"]["b1"]["mean"], 12.5);
+
+        let feat_with_geom = rec.clone().into_geojson_feature(true);
+        assert_eq!(feat_with_geom["type"], "Feature");
+        assert_eq!(feat_with_geom["id"], 42);
+        assert_eq!(feat_with_geom["geometry"]["type"], "Point");
+        assert_eq!(feat_with_geom["properties"]["statistics"]["b1"]["mean"], 12.5);
+
+        let feat_no_geom = rec.into_geojson_feature(false);
+        assert!(feat_no_geom["geometry"].is_null());
+    }
+
+    #[test]
+    fn parse_crs_identifier_and_intersect_wgs84_bounds() {
+        assert!(parse_crs_identifier("EPSG:4326").unwrap().is_wgs84_degrees());
+        assert!(!parse_crs_identifier("EPSG:3857").unwrap().is_wgs84_degrees());
+        assert!(!parse_crs_identifier("3857").unwrap().is_wgs84_degrees());
+        assert!(matches!(parse_crs_identifier("NOT_A_CRS"), Err(TilerError::BadRequest(_))));
+
+        assert_eq!(intersect_wgs84_bounds(None, None), None);
+        assert_eq!(
+            intersect_wgs84_bounds(Some([-10.0, 40.0, -9.0, 41.0]), None),
+            Some([-10.0, 40.0, -9.0, 41.0])
+        );
+        assert_eq!(
+            intersect_wgs84_bounds(None, Some([-9.5, 40.2, -8.5, 40.8])),
+            Some([-9.5, 40.2, -8.5, 40.8])
+        );
+        assert_eq!(
+            intersect_wgs84_bounds(
+                Some([-10.0, 40.0, -9.0, 41.0]),
+                Some([-9.5, 40.2, -8.5, 40.8])
+            ),
+            Some([-9.5, 40.2, -9.0, 40.8])
+        );
+    }
+
+    #[test]
+    fn resolve_zone_crs_and_bbox_covers_fgb_meta_and_edge_bboxes() {
+        let bounds = Some([-10.0, 40.0, -9.0, 41.0]);
+
+        // OGC CRS84 FGB metadata -> None (WGS84)
+        let crs84 = ZoneCrsInfo::Fgb(ZoneCrsMeta {
+            org: Some("OGC".into()),
+            code: 84,
+            name: Some("WGS 84 (CRS84)".into()),
+            code_string: None,
+            wkt: None,
+        });
+        let (c, qb) = resolve_zone_crs_and_bbox(None, Some(&crs84), bounds, None).unwrap();
+        assert!(c.is_none());
+        assert!(qb.is_some());
+
+        // Projected EPSG:3857 FGB metadata -> projected CrsModel + projected query bbox
+        let epsg3857 = ZoneCrsInfo::Fgb(ZoneCrsMeta {
+            org: Some("EPSG".into()),
+            code: 3857,
+            name: None,
+            code_string: None,
+            wkt: None,
+        });
+        let (c2, qb2) = resolve_zone_crs_and_bbox(None, Some(&epsg3857), bounds, None).unwrap();
+        assert!(c2.is_some());
+        let qb2 = qb2.unwrap();
+        assert!(qb2[0] < -1_000_000.0 && qb2[2] > qb2[0]);
+
+        // Inverted bbox yields empty sentinel [inf, inf, -inf, -inf]
+        let (_, inv) = resolve_zone_crs_and_bbox(None, None, Some([10.0, 40.0, 5.0, 41.0]), None).unwrap();
+        assert!(inv.unwrap()[0].is_infinite());
+
+        // Global-width bbox (>= 359 deg) skips spatial pruning
+        let (_, wide) = resolve_zone_crs_and_bbox(None, None, Some([-180.0, -80.0, 180.0, 80.0]), None).unwrap();
+        assert!(wide.is_none());
+
+        // Projected file bbox with no CRS metadata skips pruning
+        let (_, proj_fb) = resolve_zone_crs_and_bbox(
+            None,
+            None,
+            bounds,
+            Some([-1_200_000.0, 4_800_000.0, -1_000_000.0, 5_000_000.0]),
+        )
+        .unwrap();
+        assert!(proj_fb.is_none());
+    }
+
+    #[tokio::test]
+    async fn process_zone_batch_evaluates_multiple_features_and_rejects_bad_srid() {
+        let mut props = BTreeMap::new();
+        props.insert("zone".into(), ZoneValue::String("A".into()));
+        let batch = vec![
+            ZoneFeature {
+                id: Some(ZoneValue::Int(1)),
+                properties: props.clone(),
+                geometry: square_poly(-9.8, 40.2, -9.2, 40.8),
+                srid: None,
+            },
+            ZoneFeature {
+                id: Some(ZoneValue::Int(2)),
+                properties: props,
+                geometry: square_poly(-9.6, 40.4, -9.4, 40.6),
+                srid: None,
+            },
+        ];
+        let compute = Arc::new(|_pm: Arc<PolygonMask>, bbox: [f64; 4]| async move {
+            Ok::<_, TilerError>((
+                serde_json::json!({"width": bbox[2] - bbox[0]}),
+                vec!["mem://a.tif".to_string()],
+            ))
+        });
+        let (records, assets) = process_zone_batch(batch, None, true, 2, &compute).await.unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].id, serde_json::json!(1));
+        assert_eq!(records[1].id, serde_json::json!(2));
+        assert!(records[0].geometry.is_some());
+        assert_eq!(assets, vec!["mem://a.tif".to_string()]);
+
+        // Unsupported EWKB SRID > u16::MAX returns BadRequest
+        let bad = vec![ZoneFeature {
+            id: None,
+            properties: BTreeMap::new(),
+            geometry: square_poly(0.0, 0.0, 1.0, 1.0),
+            srid: Some(999_999),
+        }];
+        let err = process_zone_batch(bad, None, false, 1, &compute).await.unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(msg) if msg.contains("SRID")));
+    }
+
+    #[tokio::test]
+    async fn compute_dataset_polygon_stats_covers_continuous_nodata_empty_and_categorical() {
+        // 16x16 raster on [-10, 40, -9, 41]: left half = 1.0, right half = 2.0, row 0 = NaN (nodata)
+        let (w, h) = (16u32, 16u32);
+        let mut raw = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let v: f32 = if y == 0 {
+                    f32::NAN
+                } else if x < w / 2 {
+                    1.0
+                } else {
+                    2.0
+                };
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let tif = write_geotiff_typed_f32_chw_with_options(
+            &raw,
+            SampleType::Float32,
+            None,
+            None,
+            |v| v,
+            GeoTiffGridSpec {
+                width: w,
+                height: h,
+                bbox: [-10.0, 40.0, -9.0, 41.0],
+                epsg: 4326,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        )
+        .to_vec();
+        let store = MemoryByteStore::new();
+        store.insert("mem://z.tif", tif);
+        let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+        let reader = CogReader::open(ctx, "mem://z.tif").await.unwrap();
+
+        // Continuous stats over full raster footprint (excludes NaN row)
+        let (pm_full, bbox_full) =
+            PolygonMask::from_zone_geometry_in_crs(&square_poly(-10.0, 40.0, -9.0, 41.0), None).unwrap();
+        let cont = compute_dataset_polygon_stats(
+            &reader,
+            &pm_full,
+            bbox_full,
+            16,
+            &ReadOpts::default(),
+            &StatsOptions::default(),
+        )
+        .await
+        .unwrap();
+        let mean = cont["b1"]["mean"].as_f64().unwrap();
+        assert!((mean - 1.5).abs() < 0.05, "expected mean ~1.5, got {mean}");
+        assert!(cont["b1"]["valid_percent"].as_f64().unwrap() < 99.0);
+
+        // Categorical stats count distinct classes 1 and 2
+        let cat_opts = StatsOptions { categorical: true, ..StatsOptions::default() };
+        let cat = compute_dataset_polygon_stats(
+            &reader,
+            &pm_full,
+            bbox_full,
+            16,
+            &ReadOpts::default(),
+            &cat_opts,
+        )
+        .await
+        .unwrap();
+        let cats = cat["b1"]["categories"].as_object().unwrap();
+        assert!(cats.contains_key("1") && cats.contains_key("2"));
+
+        // Disjoint polygon -> NotFound (outside dataset bounds)
+        let (pm_out, bbox_out) =
+            PolygonMask::from_zone_geometry_in_crs(&square_poly(10.0, 10.0, 11.0, 11.0), None).unwrap();
+        let empty_err = compute_dataset_polygon_stats(
+            &reader,
+            &pm_out,
+            bbox_out,
+            16,
+            &ReadOpts::default(),
+            &StatsOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(empty_err, TilerError::NotFound(_)));
+    }
+}
