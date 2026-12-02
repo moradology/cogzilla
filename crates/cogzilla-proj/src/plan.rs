@@ -243,37 +243,80 @@ pub fn fill_cell<F, G>(
                 {
                     let inv_w = 1.0f32 / (w as f32);
                     let inv_h = 1.0f32 / (h as f32);
-                    for py in y0..=y1 {
-                        let fy = (py - y0) as f32 * inv_h;
-                        let lu = c00.0 + (c01.0 - c00.0) * fy;
-                        let ru = c10.0 + (c11.0 - c10.0) * fy;
-                        let lv = c00.1 + (c01.1 - c00.1) * fy;
-                        let rv = c10.1 + (c11.1 - c10.1) * fy;
-                        let du = (ru - lu) * inv_w;
-                        let dv = (rv - lv) * inv_w;
-                        let row_off = py * cfg.grid_w;
-                        let row_in_interior = py >= interior_y0 && py < interior_y1;
-                        let u_row = &mut u[row_off + x0..=row_off + x1];
-                        let v_row = &mut v[row_off + x0..=row_off + x1];
-                        let mut uu = lu;
-                        let mut vv = lv;
-                        for (dx, (u_slot, v_slot)) in
-                            u_row.iter_mut().zip(v_row.iter_mut()).enumerate()
+                    // By convexity of bilinear interpolation, if all 4 corners lie inside
+                    // `[-1, fw] x [-1, fh]`, every interior pixel does too: update bounds ONCE
+                    // in O(1) and run a branchless auto-vectorizable inner fill loop.
+                    let c_min_u = c00.0.min(c10.0).min(c01.0).min(c11.0);
+                    let c_max_u = c00.0.max(c10.0).max(c01.0).max(c11.0);
+                    let c_min_v = c00.1.min(c10.1).min(c01.1).min(c11.1);
+                    let c_max_v = c00.1.max(c10.1).max(c01.1).max(c11.1);
+                    let all_in_src =
+                        c_min_u >= -1.0 && c_max_u <= fw && c_min_v >= -1.0 && c_max_v <= fh;
+
+                    if all_in_src {
+                        bounds.min_u = bounds.min_u.min(c_min_u);
+                        bounds.max_u = bounds.max_u.max(c_max_u);
+                        bounds.min_v = bounds.min_v.min(c_min_v);
+                        bounds.max_v = bounds.max_v.max(c_max_v);
+                        if x0 < interior_x1
+                            && x1 >= interior_x0
+                            && y0 < interior_y1
+                            && y1 >= interior_y0
                         {
-                            *u_slot = uu;
-                            *v_slot = vv;
-                            if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                                let px = x0 + dx;
-                                if row_in_interior && px >= interior_x0 && px < interior_x1 {
-                                    bounds.any_in = true;
-                                }
-                                bounds.min_u = bounds.min_u.min(uu);
-                                bounds.max_u = bounds.max_u.max(uu);
-                                bounds.min_v = bounds.min_v.min(vv);
-                                bounds.max_v = bounds.max_v.max(vv);
+                            bounds.any_in = true;
+                        }
+                        for py in y0..=y1 {
+                            let fy = (py - y0) as f32 * inv_h;
+                            let lu = c00.0 + (c01.0 - c00.0) * fy;
+                            let ru = c10.0 + (c11.0 - c10.0) * fy;
+                            let lv = c00.1 + (c01.1 - c00.1) * fy;
+                            let rv = c10.1 + (c11.1 - c10.1) * fy;
+                            let du = (ru - lu) * inv_w;
+                            let dv = (rv - lv) * inv_w;
+                            let row_off = py * cfg.grid_w;
+                            let u_row = &mut u[row_off + x0..=row_off + x1];
+                            let v_row = &mut v[row_off + x0..=row_off + x1];
+                            for (dx, (u_slot, v_slot)) in
+                                u_row.iter_mut().zip(v_row.iter_mut()).enumerate()
+                            {
+                                let dxf = dx as f32;
+                                *u_slot = lu + du * dxf;
+                                *v_slot = lv + dv * dxf;
                             }
-                            uu += du;
-                            vv += dv;
+                        }
+                    } else {
+                        for py in y0..=y1 {
+                            let fy = (py - y0) as f32 * inv_h;
+                            let lu = c00.0 + (c01.0 - c00.0) * fy;
+                            let ru = c10.0 + (c11.0 - c10.0) * fy;
+                            let lv = c00.1 + (c01.1 - c00.1) * fy;
+                            let rv = c10.1 + (c11.1 - c10.1) * fy;
+                            let du = (ru - lu) * inv_w;
+                            let dv = (rv - lv) * inv_w;
+                            let row_off = py * cfg.grid_w;
+                            let row_in_interior = py >= interior_y0 && py < interior_y1;
+                            let u_row = &mut u[row_off + x0..=row_off + x1];
+                            let v_row = &mut v[row_off + x0..=row_off + x1];
+                            let mut uu = lu;
+                            let mut vv = lv;
+                            for (dx, (u_slot, v_slot)) in
+                                u_row.iter_mut().zip(v_row.iter_mut()).enumerate()
+                            {
+                                *u_slot = uu;
+                                *v_slot = vv;
+                                if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
+                                    let px = x0 + dx;
+                                    if row_in_interior && px >= interior_x0 && px < interior_x1 {
+                                        bounds.any_in = true;
+                                    }
+                                    bounds.min_u = bounds.min_u.min(uu);
+                                    bounds.max_u = bounds.max_u.max(uu);
+                                    bounds.min_v = bounds.min_v.min(vv);
+                                    bounds.max_v = bounds.max_v.max(vv);
+                                }
+                                uu += du;
+                                vv += dv;
+                            }
                         }
                     }
                     return;
@@ -915,7 +958,11 @@ impl<const N: usize> CoordPlan<N> {
                 _ => false,
             };
             let lon_domain = crs.lon_domain_from_crs_to_pixel(crs_to_pixel, ifd_w);
-            let try_grid_2d = tile.z > 8
+            // Error-bounded `Grid2D` promotion: try the compact 17x17 bilinear control grid
+            // starting at `z >= 2` (not only `z > 8`), verifying `<= 0.05 px` midpoint accuracy
+            // for `z <= 8` (after `grid2d_has_seam_or_curvature`) so low-zoom smooth tiles avoid
+            // 512 KiB–2 MiB `Exact2D` allocations and GPU uploads while curved tiles fall back cleanly.
+            let try_grid_2d = tile.z >= 2
                 && ((tile.x as u64) + 1 < (1u64 << tile.z.min(30)))
                 && !straddles_branch_cut
                 && !near_singularity;
@@ -968,6 +1015,69 @@ impl<const N: usize> CoordPlan<N> {
                             {
                                 all_finite = false;
                                 break 'rot_check;
+                            }
+                        }
+                    }
+                }
+
+                // For low-zoom tiles (`z <= 8`), verify that bilinear interpolation across EVERY
+                // in-bounds 16x16 cell stays within `0.05` source pixels. Seam/branch-cut jumps
+                // across all 4 corners are already rejected by `grid2d_has_seam_or_curvature` above.
+                if all_finite && tile.z <= 8 {
+                    let fw = ifd_w as f32;
+                    let fh = ifd_h as f32;
+                    'low_z_check: for gy_i in 0..(GRID_DIM - 1) {
+                        for gx_i in 0..(GRID_DIM - 1) {
+                            let i00 = gy_i * GRID_DIM + gx_i;
+                            let u00 = grid_u[i00];
+                            let u10 = grid_u[i00 + 1];
+                            let u01 = grid_u[i00 + GRID_DIM];
+                            let u11 = grid_u[i00 + GRID_DIM + 1];
+                            let v00 = grid_v[i00];
+                            let v10 = grid_v[i00 + 1];
+                            let v01 = grid_v[i00 + GRID_DIM];
+                            let v11 = grid_v[i00 + GRID_DIM + 1];
+                            let cu_min = u00.min(u10).min(u01).min(u11);
+                            let cu_max = u00.max(u10).max(u01).max(u11);
+                            let cv_min = v00.min(v10).min(v01).min(v11);
+                            let cv_max = v00.max(v10).max(v01).max(v11);
+                            if cu_max < -4.0 || cu_min > fw + 4.0 || cv_max < -4.0 || cv_min > fh + 4.0
+                            {
+                                continue;
+                            }
+                            let check_pt = |fx: f64, fy: f64, bi_u: f32, bi_v: f32| -> bool {
+                                let mx = min_x + ((gx_i as f64 + fx) * cell_px + 0.5) * step_x;
+                                let my = max_y - ((gy_i as f64 + fy) * cell_px + 0.5) * step_y;
+                                let (sx, sy) = crs.from_3857(mx, my);
+                                let sx = lon_domain.wrap_lon_into_domain(sx);
+                                if !sx.is_finite() || !sy.is_finite() {
+                                    return false;
+                                }
+                                let (col, row) = crs_to_pixel.forward(sx, sy);
+                                let ex_u = (col - 0.5) as f32;
+                                let ex_v = (row - 0.5) as f32;
+                                ex_u.is_finite()
+                                    && ex_v.is_finite()
+                                    && (ex_u - bi_u).abs() <= 0.05
+                                    && (ex_v - bi_v).abs() <= 0.05
+                            };
+                            // Check center AND top/left edge midpoints (plus outer right/bottom
+                            // borders) so saddle curvature (where d2u/dx2 and d2u/dy2 cancel at
+                            // the center) is always caught on every edge.
+                            if !check_pt(
+                                0.5,
+                                0.5,
+                                0.25 * (u00 + u10 + u01 + u11),
+                                0.25 * (v00 + v10 + v01 + v11),
+                            ) || !check_pt(0.5, 0.0, 0.5 * (u00 + u10), 0.5 * (v00 + v10))
+                                || !check_pt(0.0, 0.5, 0.5 * (u00 + u01), 0.5 * (v00 + v01))
+                                || (gx_i == GRID_DIM - 2
+                                    && !check_pt(1.0, 0.5, 0.5 * (u10 + u11), 0.5 * (v10 + v11)))
+                                || (gy_i == GRID_DIM - 2
+                                    && !check_pt(0.5, 1.0, 0.5 * (u01 + u11), 0.5 * (v01 + v11)))
+                            {
+                                all_finite = false;
+                                break 'low_z_check;
                             }
                         }
                     }
