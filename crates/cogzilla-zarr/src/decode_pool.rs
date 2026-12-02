@@ -39,6 +39,29 @@ const PARALLEL_MIN_BYTES_ENTROPY_CODED: usize = 512 * 1024;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 const MIN_BYTES_PER_THREAD: usize = 256 * 1024;
 
+/// Decoded bytes below which a plain bytes-only chain decodes inline once multiple reads
+/// are already decoding (`callers > 2`), preserving single-reader parallelism on large raw
+/// windows while avoiding thread churn under concurrent load.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+const PARALLEL_MIN_BYTES_RAW_CONCURRENT: usize = 4 * 1024 * 1024;
+
+/// Coarse codec classification for helper-thread eligibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(all(feature = "native-io", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+pub(crate) enum DecodeClass {
+    /// No compression codecs (only `bytes`/`endian` or empty chain).
+    BytesOnly,
+    /// Standalone entropy codec (`zstd`, `gzip`, `zlib`).
+    EntropyCoded,
+    /// Blosc container wrapping a compressed sub-codec (e.g. `zstd`, `zlib`, `lz4`, `lz4hc`).
+    BloscCompressed,
+    /// Standalone fast codec (`lz4`) or other codec chains.
+    FastCodec,
+}
+
 /// The size of one read's decode: what decides whether helper threads are worth starting.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(
@@ -48,32 +71,70 @@ const MIN_BYTES_PER_THREAD: usize = 256 * 1024;
 pub(crate) struct DecodeWork {
     /// Decoded bytes of all the chunks together.
     pub(crate) bytes: usize,
-    /// Whether the chunks pass through zstd, gzip or zlib.
-    pub(crate) entropy_coded: bool,
+    /// Coarse codec class governing the inline-vs-helper threshold.
+    pub(crate) class: DecodeClass,
 }
 
 impl DecodeWork {
     /// `chunks` chunks of `chunk_bytes` decoded bytes each, stored through `codecs`.
     pub(crate) fn new(codecs: &[CodecSpec], chunks: usize, chunk_bytes: usize) -> Self {
+        let mut has_entropy = false;
+        let mut has_blosc = false;
+        let mut has_non_bytes = false;
+
+        for codec in codecs {
+            let name = crate::codecs::canonical_codec_name(&codec.name);
+            match name {
+                "bytes" | "endian" => {}
+                "zstd" | "gzip" | "zlib" => {
+                    has_entropy = true;
+                    has_non_bytes = true;
+                }
+                "blosc" => {
+                    has_non_bytes = true;
+                    let cname = codec
+                        .configuration
+                        .get("cname")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("lz4");
+                    if cname != "none" {
+                        has_blosc = true;
+                    }
+                }
+                _ => {
+                    has_non_bytes = true;
+                }
+            }
+        }
+
+        let class = if has_entropy {
+            DecodeClass::EntropyCoded
+        } else if has_blosc {
+            DecodeClass::BloscCompressed
+        } else if !has_non_bytes {
+            DecodeClass::BytesOnly
+        } else {
+            DecodeClass::FastCodec
+        };
+
         Self {
             bytes: chunks.saturating_mul(chunk_bytes),
-            entropy_coded: codecs.iter().any(|codec| {
-                matches!(
-                    crate::codecs::canonical_codec_name(&codec.name),
-                    "zstd" | "gzip" | "zlib"
-                )
-            }),
+            class,
         }
     }
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 /// Reads currently inside [`decode_parallel`], each decoding on its own thread.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-static DECODING: AtomicUsize = AtomicUsize::new(0);
+static DECODING: CachePadded<AtomicUsize> = CachePadded(AtomicUsize::new(0));
 
 /// Helper threads currently alive.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-static HELPERS: AtomicUsize = AtomicUsize::new(0);
+static HELPERS: CachePadded<AtomicUsize> = CachePadded(AtomicUsize::new(0));
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 static CPU_BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -87,7 +148,7 @@ fn budget() -> usize {
 pub fn decode_threads_in_use() -> usize {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     {
-        HELPERS.load(Ordering::Relaxed)
+        HELPERS.0.load(Ordering::Relaxed)
     }
     #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
     {
@@ -107,10 +168,11 @@ pub(crate) fn decode_parallel<T: Send, R: Send>(
     let _caller = Caller::enter();
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     {
-        let wanted = helpers_wanted(items.len(), work);
+        let callers = DECODING.0.load(Ordering::Relaxed).max(1);
+        let wanted = helpers_wanted(items.len(), work, callers, budget());
         if wanted > 0 {
             let helpers = acquire_helpers(wanted);
-            if helpers > 0 {
+            if helpers.remaining > 0 {
                 return decode_with_helpers(items, &f, helpers);
             }
         }
@@ -120,16 +182,48 @@ pub(crate) fn decode_parallel<T: Send, R: Send>(
     items.into_iter().map(f).collect()
 }
 
-/// How many helpers a read of `items` chunks can use: one per chunk beyond the caller's, and
-/// no more threads than leaves each [`MIN_BYTES_PER_THREAD`].
+/// How many helpers a read of `items` chunks can use given current decode pressure (`callers`)
+/// and CPU `budget`: one per chunk beyond the caller's, no more threads than leaves each
+/// [`MIN_BYTES_PER_THREAD`], and inline when the load-aware threshold is not met.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-fn helpers_wanted(items: usize, work: DecodeWork) -> usize {
-    let min_bytes = if work.entropy_coded {
-        PARALLEL_MIN_BYTES_ENTROPY_CODED
-    } else {
-        PARALLEL_MIN_BYTES
+fn helpers_wanted(items: usize, work: DecodeWork, callers: usize, cpu_budget: usize) -> usize {
+    if items < 2 {
+        return 0;
+    }
+    let high_pressure = callers >= (cpu_budget / 4).max(4);
+    let min_bytes = match work.class {
+        DecodeClass::BytesOnly => {
+            if callers > 2 {
+                PARALLEL_MIN_BYTES_RAW_CONCURRENT + 1
+            } else {
+                PARALLEL_MIN_BYTES
+            }
+        }
+        DecodeClass::EntropyCoded => {
+            if high_pressure {
+                PARALLEL_MIN_BYTES + 1
+            } else {
+                PARALLEL_MIN_BYTES_ENTROPY_CODED
+            }
+        }
+        DecodeClass::BloscCompressed => {
+            if high_pressure {
+                PARALLEL_MIN_BYTES + 1
+            } else if callers <= 4 {
+                PARALLEL_MIN_BYTES_ENTROPY_CODED
+            } else {
+                PARALLEL_MIN_BYTES
+            }
+        }
+        DecodeClass::FastCodec => {
+            if high_pressure {
+                PARALLEL_MIN_BYTES + 1
+            } else {
+                PARALLEL_MIN_BYTES
+            }
+        }
     };
-    if items < 2 || work.bytes < min_bytes {
+    if work.bytes < min_bytes {
         return 0;
     }
     (items - 1).min((work.bytes / MIN_BYTES_PER_THREAD).saturating_sub(1))
@@ -141,7 +235,7 @@ struct Caller;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl Caller {
     fn enter() -> Self {
-        DECODING.fetch_add(1, Ordering::Relaxed);
+        DECODING.0.fetch_add(1, Ordering::Relaxed);
         Self
     }
 }
@@ -149,26 +243,26 @@ impl Caller {
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl Drop for Caller {
     fn drop(&mut self) {
-        DECODING.fetch_sub(1, Ordering::Relaxed);
+        DECODING.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 /// Takes up to `limit` helpers from what the budget has left, without waiting.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-fn acquire_helpers(limit: usize) -> usize {
-    let mut lent = HELPERS.load(Ordering::Relaxed);
+fn acquire_helpers(limit: usize) -> HelperReservation {
+    let mut lent = HELPERS.0.load(Ordering::Relaxed);
     loop {
-        let helpers = helper_share(budget(), DECODING.load(Ordering::Relaxed), lent, limit);
+        let helpers = helper_share(budget(), DECODING.0.load(Ordering::Relaxed), lent, limit);
         if helpers == 0 {
-            return 0;
+            return HelperReservation { remaining: 0 };
         }
-        match HELPERS.compare_exchange_weak(
+        match HELPERS.0.compare_exchange_weak(
             lent,
             lent + helpers,
             Ordering::Relaxed,
             Ordering::Relaxed,
         ) {
-            Ok(_) => return helpers,
+            Ok(_) => return HelperReservation { remaining: helpers },
             Err(current) => lent = current,
         }
     }
@@ -184,6 +278,32 @@ fn helper_share(budget: usize, callers: usize, lent: usize, limit: usize) -> usi
     limit.min(idle / callers).min(idle.saturating_sub(lent))
 }
 
+/// Owns every reserved place in `HELPERS` until it is transferred to an individual [`Helper`].
+/// If setup unwinds before threads are spawned, any untransferred balance is returned on drop.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct HelperReservation {
+    remaining: usize,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl Iterator for HelperReservation {
+    type Item = Helper;
+
+    fn next(&mut self) -> Option<Helper> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        Some(Helper { retired: false })
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl Drop for HelperReservation {
+    fn drop(&mut self) {
+        if self.remaining > 0 {
+            HELPERS.0.fetch_sub(self.remaining, Ordering::Relaxed);
+        }
+    }
+}
+
 /// One helper thread's place in the budget, given back when the thread stops.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 struct Helper {
@@ -195,9 +315,9 @@ impl Helper {
     /// Gives this helper's place back if the reads decoding now, plus the helpers alive, are
     /// more than the budget. Only as many helpers retire as it takes to get back under it.
     fn retire_if_over_budget(&mut self) -> bool {
-        let mut lent = HELPERS.load(Ordering::Relaxed);
-        while DECODING.load(Ordering::Relaxed) + lent > budget() {
-            match HELPERS.compare_exchange_weak(
+        let mut lent = HELPERS.0.load(Ordering::Relaxed);
+        while lent > 0 && DECODING.0.load(Ordering::Relaxed) + lent > budget() {
+            match HELPERS.0.compare_exchange_weak(
                 lent,
                 lent - 1,
                 Ordering::Relaxed,
@@ -218,7 +338,7 @@ impl Helper {
 impl Drop for Helper {
     fn drop(&mut self) {
         if !self.retired {
-            HELPERS.fetch_sub(1, Ordering::Relaxed);
+            HELPERS.0.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -227,7 +347,7 @@ impl Drop for Helper {
 fn decode_with_helpers<T: Send, R: Send>(
     items: Vec<T>,
     f: &(impl Fn(T) -> R + Sync),
-    helpers: usize,
+    helpers: HelperReservation,
 ) -> Vec<R> {
     // One worker claims each slot. The mutex lets a slot hold values that are only Send.
     let slots: Vec<_> = items
@@ -260,12 +380,11 @@ fn decode_with_helpers<T: Send, R: Send>(
     // The calling thread works alongside its helpers and is not handed back to the async
     // runtime: that would let the runtime start more decodes than the budget counts.
     thread::scope(|scope| {
-        // Each place in the budget is owned by a guard before its thread exists, so a thread
-        // that panics, or that the OS refuses to start, still gives it back. A helper that
-        // does not start is simply absent: the caller decodes what it would have.
-        let places: Vec<_> = (0..helpers).map(|_| Helper { retired: false }).collect();
-        let handles: Vec<_> = places
-            .into_iter()
+        // Each place in the budget is owned by `HelperReservation` and transferred into a
+        // `Helper` guard before its thread exists, so a thread that panics, or that the OS
+        // refuses to start, still gives it back. A helper that does not start is simply absent:
+        // the caller decodes what it would have.
+        let handles: Vec<_> = helpers
             .filter_map(|helper| {
                 thread::Builder::new()
                     .spawn_scoped(scope, || work(Some(helper)))
@@ -306,17 +425,31 @@ mod tests {
         time::Duration,
     };
 
-    use super::{DecodeWork, TEST_LOCK, decode_parallel, decode_threads_in_use};
+    use super::{DecodeClass, DecodeWork, TEST_LOCK, decode_parallel, decode_threads_in_use};
 
     /// Work large enough for every helper the budget offers.
     const LARGE: DecodeWork = DecodeWork {
         bytes: usize::MAX,
-        entropy_coded: false,
+        class: DecodeClass::FastCodec,
     };
     const SMALL: DecodeWork = DecodeWork {
         bytes: 1,
-        entropy_coded: true,
+        class: DecodeClass::EntropyCoded,
     };
+
+    #[test]
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32"), panic = "unwind"))]
+    fn setup_unwind_returns_unassigned_helpers() {
+        let _test = TEST_LOCK.blocking_lock();
+        if super::budget() < 2 {
+            return;
+        }
+        // A zero-sized input fits. Allocating one mutex slot per element overflows.
+        let result =
+            std::panic::catch_unwind(|| decode_parallel(vec![(); usize::MAX], LARGE, |()| ()));
+        assert!(result.is_err());
+        assert_eq!(decode_threads_in_use(), 0);
+    }
 
     #[test]
     fn decode_parallel_preserves_order_and_runs_every_item() {
@@ -465,24 +598,52 @@ mod tests {
         };
         let plain = [codec("bytes")];
         let zstd = [codec("bytes"), codec("zstd")];
+        let lz4 = [codec("bytes"), codec("lz4")];
         let blosc = [codec("blosc")];
-        let wanted = |codecs: &[CodecSpec], chunks, chunk_bytes| {
-            helpers_wanted(chunks, DecodeWork::new(codecs, chunks, chunk_bytes))
+        let wanted = |codecs: &[CodecSpec], chunks, chunk_bytes, callers, cpu_budget| {
+            helpers_wanted(
+                chunks,
+                DecodeWork::new(codecs, chunks, chunk_bytes),
+                callers,
+                cpu_budget,
+            )
         };
 
-        assert_eq!(wanted(&zstd, 1, 64 * 1024 * KIB), 0, "one chunk decodes inline");
-        // 256x256 f32 chunks: the two- and four-chunk tile reads.
-        assert_eq!(wanted(&plain, 2, 256 * KIB), 0);
-        assert_eq!(wanted(&blosc, 2, 256 * KIB), 0);
-        assert_eq!(wanted(&zstd, 2, 256 * KIB), 1);
-        assert_eq!(wanted(&[codec("numcodecs.zlib")], 2, 256 * KIB), 1);
-        assert_eq!(wanted(&plain, 4, 256 * KIB), 3);
-        assert_eq!(wanted(&zstd, 4, 256 * KIB), 3);
-        assert_eq!(wanted(&zstd, 4, 128 * KIB - 1), 0, "under the threshold");
+        assert_eq!(
+            wanted(&zstd, 1, 64 * 1024 * KIB, 1, 48),
+            0,
+            "one chunk decodes inline"
+        );
+        // Low load (1 caller on 48 CPUs): 256x256 f32 chunks (two- and four-chunk tile reads).
+        assert_eq!(wanted(&plain, 2, 256 * KIB, 1, 48), 0);
+        assert_eq!(wanted(&lz4, 2, 256 * KIB, 1, 48), 0);
+        assert_eq!(wanted(&blosc, 2, 256 * KIB, 1, 48), 1);
+        assert_eq!(wanted(&zstd, 2, 256 * KIB, 1, 48), 1);
+        assert_eq!(wanted(&[codec("numcodecs.zlib")], 2, 256 * KIB, 1, 48), 1);
+        assert_eq!(wanted(&plain, 4, 256 * KIB, 1, 48), 3);
+        assert_eq!(wanted(&zstd, 4, 256 * KIB, 1, 48), 3);
+        assert_eq!(wanted(&zstd, 4, 128 * KIB - 1, 1, 48), 0, "under the threshold");
+
+        // Concurrent load-aware policy:
+        // - Plain bytes-only decodes <= 4 MiB inline once > 2 callers are decoding.
+        assert_eq!(wanted(&plain, 4, 256 * KIB, 3, 48), 0);
+        assert_eq!(wanted(&plain, 16, 256 * KIB, 3, 48), 0);
+        assert_eq!(wanted(&plain, 16, 256 * KIB, 1, 48), 15);
+        // - Blosc raises from 512 KiB to 1 MiB once > 4 callers are decoding.
+        assert_eq!(wanted(&blosc, 2, 256 * KIB, 5, 48), 0);
+        assert_eq!(wanted(&blosc, 4, 256 * KIB, 5, 48), 3);
+        // - Under high pressure (>= budget/4 = 12 callers on 48 CPUs), <= 1 MiB decodes inline.
+        assert_eq!(wanted(&zstd, 2, 256 * KIB, 12, 48), 0);
+        assert_eq!(wanted(&zstd, 4, 256 * KIB, 12, 48), 0);
+        assert_eq!(wanted(&zstd, 8, 256 * KIB, 12, 48), 7);
+
         // Many small chunks share the threads their bytes pay for.
-        assert_eq!(wanted(&zstd, 64, 16 * KIB), 3);
-        assert_eq!(wanted(&zstd, 64, 1024 * KIB), 63);
-        assert_eq!(wanted(&zstd, usize::MAX, usize::MAX), usize::MAX / (256 * KIB) - 1);
+        assert_eq!(wanted(&zstd, 64, 16 * KIB, 1, 48), 3);
+        assert_eq!(wanted(&zstd, 64, 1024 * KIB, 1, 48), 63);
+        assert_eq!(
+            wanted(&zstd, usize::MAX, usize::MAX, 1, 48),
+            usize::MAX / (256 * KIB) - 1
+        );
     }
 
     #[test]
