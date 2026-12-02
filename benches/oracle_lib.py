@@ -927,6 +927,10 @@ def geometry_coverage_truth(path: str, feature: dict | None, stats: dict, label:
             return f"{label}{band}.valid_percent out of range: {vp}"
         if masked is not None and not (_is_finite_number(masked) and float(masked) >= 0.0):
             return f"{label}{band}.masked_pixels negative or non-finite: {masked}"
+        for cnt_key in ("count", "valid_pixels"):
+            val = b.get(cnt_key)
+            if val is not None and not (_is_finite_number(val) and float(val) >= 0.0):
+                return f"{label}{band}.{cnt_key} negative or non-finite: {val}"
     if not feature:
         return None
     geom = feature.get("geometry", feature)
@@ -968,9 +972,18 @@ def geometry_coverage_truth(path: str, feature: dict | None, stats: dict, label:
         # valid), so those sources have no exact expectation here.
         if ds.nodata is not None and not math.isnan(ds.nodata):
             return None
-        window = window_from_bounds(min(xs), min(ys), max(xs), max(ys), ds.transform).round_offsets().round_lengths()
+        raw_win = window_from_bounds(min(xs), min(ys), max(xs), max(ys), ds.transform)
+        col_off = max(0, math.floor(raw_win.col_off))
+        row_off = max(0, math.floor(raw_win.row_off))
+        col_end = min(ds.width, math.ceil(raw_win.col_off + raw_win.width))
+        row_end = min(ds.height, math.ceil(raw_win.row_off + raw_win.height))
+        from rasterio.windows import Window
+
+        window = Window(col_off, row_off, max(1, col_end - col_off), max(1, row_end - row_off))
         data = ds.read(window=window)
         valid = ds.dataset_mask(window=window) > 0
+        for bidx in range(1, ds.count + 1):
+            valid &= ds.read_masks(bidx, window=window) > 0
         alpha = [i for i, c in enumerate(ds.colorinterp) if c.name == "alpha"]
         for i in alpha:  # GDAL ignores an alpha band that is not last on 2/4-band rasters
             valid &= data[i] > 0
@@ -994,6 +1007,8 @@ def check_stats_coverage(
     *,
     valid_percent_tol: float = 1.0,
     count_rel_tol: float = 0.03,
+    skip_masked_pixels: bool = False,
+    skip_pixel_counts: bool = False,
 ) -> str | None:
     """Compare `valid_percent`, `count`, `valid_pixels`, and `masked_pixels` when present."""
     if ("valid_percent" in a) != ("valid_percent" in b):
@@ -1003,7 +1018,12 @@ def check_stats_coverage(
         if not (va is None and vb is None):
             if not (_is_finite_number(va) and _is_finite_number(vb)) or abs(float(va) - float(vb)) > valid_percent_tol:
                 return f"{path}.valid_percent: {va} vs {vb}"
-    for key in ("count", "valid_pixels", "masked_pixels"):
+    keys = []
+    if not skip_pixel_counts:
+        keys.extend(["count", "valid_pixels"])
+    if not skip_masked_pixels:
+        keys.append("masked_pixels")
+    for key in keys:
         if (key in a) != (key in b):
             return f"{path}.{key}: missing on one side"
         if key in a and key in b:

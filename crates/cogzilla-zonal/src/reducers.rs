@@ -10,7 +10,7 @@ use crate::band_stats::{
 pub use crate::band_stats::sort_f32_radix;
 use crate::coverage::{
     COV_EPS, PIXEL_SET_EPS, PixelAreaModel, RingToPixelOpts, ZonalGeomKind,
-    densify_ring_lonlat_to_pixel, polygon_total_area_px,
+    densify_ring_lonlat_to_pixel, polygon_effective_area_px, polygon_total_area_px,
     rasterize_exact_coverage_with_overlap,
     rasterize_line_geodesic_lengths_m, ring_lon_shifts, snap_near_int,
 };
@@ -1197,8 +1197,8 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
     } else {
         PixelAreaModel::Constant(1.0)
     };
-    let total_poly_area_px =
-        (geom_kind == ZonalGeomKind::Polygon).then_some(total_poly_area_px_val - polygon_overlap);
+    let total_poly_area_px = (geom_kind == ZonalGeomKind::Polygon)
+        .then_some(polygon_effective_area_px(total_poly_area_px_val, polygon_overlap));
 
     let mut out = serde_json::Map::new();
     for &(key, desc, plane) in planes {

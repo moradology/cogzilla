@@ -307,9 +307,10 @@ def _compare_band_stats(
     *,
     rel_tol: float,
     prefix: str = "",
-    coverage_vs_reference: bool = True,
+    skip_masked_pixels: bool = False,
+    skip_pixel_counts: bool = False,
 ) -> tuple[bool, str]:
-    """Compare b1 mean/std and, unless disabled, the coverage fields against the reference."""
+    """Compare b1 mean/std and coverage fields against the reference."""
     b1_cw, b1_tt = j_cw["b1"], j_tt["b1"]
     m_err = _finite_err(b1_cw.get("mean"), b1_tt.get("mean"))
     s_err = _finite_err(b1_cw.get("std"), b1_tt.get("std"))
@@ -318,11 +319,15 @@ def _compare_band_stats(
     scale = max(1.0, abs(float(b1_tt["mean"])))
     ok = (m_err / scale) < rel_tol and (s_err / scale) < rel_tol
     parity = f"{prefix}b1.mean_err={m_err:.5f} b1.std_err={s_err:.5f}"
-    if not coverage_vs_reference:
-        return ok, parity
     for band in sorted(set(j_cw) & set(j_tt)):
         if isinstance(j_cw[band], dict) and isinstance(j_tt[band], dict):
-            cov_diff = check_stats_coverage(j_cw[band], j_tt[band], f"{prefix}{band}")
+            cov_diff = check_stats_coverage(
+                j_cw[band],
+                j_tt[band],
+                f"{prefix}{band}",
+                skip_masked_pixels=skip_masked_pixels,
+                skip_pixel_counts=skip_pixel_counts,
+            )
             if cov_diff is not None:
                 return False, f"{parity} ({cov_diff})"
     return ok, parity
@@ -452,7 +457,15 @@ def evaluate_response(kind: str, path: str, r_cw: object, r_tt: object) -> tuple
     if kind == "json_post_stats":
         j_cw = r_cw.json()["properties"]["statistics"]
         j_tt = r_tt.json()["properties"]["statistics"]
-        ok, note = _compare_band_stats(j_cw, j_tt, rel_tol=2e-2, prefix="poly ", coverage_vs_reference=False)
+        has_max_size = "max_size=" in path.lower()
+        ok, note = _compare_band_stats(
+            j_cw,
+            j_tt,
+            rel_tol=2e-2,
+            prefix="poly ",
+            skip_masked_pixels=True,
+            skip_pixel_counts=has_max_size,
+        )
         truth = geometry_coverage_truth(path, _request_feature(r_cw), j_cw, "poly ")
         return (False, f"{note} ({truth})") if truth else (ok, note)
     if kind == "json_post_stats_fc":
@@ -461,6 +474,7 @@ def evaluate_response(kind: str, path: str, r_cw: object, r_tt: object) -> tuple
         if len(f_cw) != len(f_tt) or len(f_cw) != 2:
             return False, f"features cw={len(f_cw)} vs tt={len(f_tt)}"
         errs = []
+        has_max_size = "max_size=" in path.lower()
         for idx, (a, b) in enumerate(zip(f_cw, f_tt)):
             sc = a["properties"]["statistics"]
             st = b["properties"]["statistics"]
@@ -468,6 +482,15 @@ def evaluate_response(kind: str, path: str, r_cw: object, r_tt: object) -> tuple
             if e is None:
                 return False, f"feature[{idx}] non-finite mean"
             errs.append(e)
+            cov_diff = check_stats_coverage(
+                sc["b1"],
+                st["b1"],
+                f"features[{idx}].b1",
+                skip_masked_pixels=True,
+                skip_pixel_counts=has_max_size,
+            )
+            if cov_diff is not None:
+                return False, f"features={len(f_cw)} ({cov_diff})"
             sent = _request_feature(r_cw)
             feats = sent.get("features") if isinstance(sent, dict) else None
             truth = geometry_coverage_truth(

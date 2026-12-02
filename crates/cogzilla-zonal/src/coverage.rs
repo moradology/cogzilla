@@ -819,7 +819,10 @@ pub fn rasterize_exact_coverage_with_overlap(
                         .collect();
                     handles
                         .into_iter()
-                        .map(|h| h.join().unwrap_or(0.0))
+                        .map(|h| match h.join() {
+                            Ok(v) => v,
+                            Err(payload) => std::panic::resume_unwind(payload),
+                        })
                         .sum::<f64>()
                 });
             } else {
@@ -1045,6 +1048,13 @@ pub fn ring_area_px(ring: &[(f64, f64)]) -> f64 {
 
 /// Total unclipped area (in squared native IFD pixels) of a polygon / MultiPolygon in IFD pixel
 /// coordinates, including any portion extending outside the raster extent.
+/// Effective polygon area in pixels after subtracting overlapping multi-polygon area
+/// (clamped to `>= 0.0` against floating-point rounding).
+#[inline]
+pub fn polygon_effective_area_px(raw_area_px: f64, polygon_overlap_px: f64) -> f64 {
+    (raw_area_px - polygon_overlap_px).max(0.0)
+}
+
 pub fn polygon_total_area_px(polys_px: &[Vec<Vec<(f64, f64)>>]) -> f64 {
     let mut total = 0.0_f64;
     for poly in polys_px {

@@ -12,8 +12,8 @@ use cogzilla_zonal::{
     COV_EPS, HistDtype, PIXEL_SET_EPS, PixelAreaModel, PolygonMask, RingToPixelOpts, StatsOptions,
     WeightedStatsParams, ZonalGeomKind, compute_weighted_band_stats_with_params,
     compute_weighted_f64_band_stats_with_params, densify_ring_lonlat_to_pixel,
-    densify_ring_lonlat_with, lonlat_to_dataset_crs, polygon_total_area_px,
-    rasterize_exact_coverage_with_overlap, ring_lon_shifts, wgs84_geographic_cell_area_m2,
+    densify_ring_lonlat_with, lonlat_to_dataset_crs, polygon_effective_area_px,
+    polygon_total_area_px, rasterize_exact_coverage_with_overlap, ring_lon_shifts, wgs84_geographic_cell_area_m2,
     wgs84_radii_and_cos,
 };
 use serde_json::Value;
@@ -157,9 +157,8 @@ impl PreparedZarrZone {
             ZonalGeomKind::Point
         };
         let area_model = build_zarr_pixel_area_model(geo, c0, r0, win_w, win_h);
-        let total_poly_area_px =
-            (geom_kind == ZonalGeomKind::Polygon)
-            .then(|| polygon_total_area_px(&px_polys) - polygon_overlap);
+        let total_poly_area_px = (geom_kind == ZonalGeomKind::Polygon)
+            .then(|| polygon_effective_area_px(polygon_total_area_px(&px_polys), polygon_overlap));
         Ok(Some(Self {
             c0,
             r0,
