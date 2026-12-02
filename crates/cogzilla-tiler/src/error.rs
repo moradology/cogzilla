@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+pub use cogzilla_io::ErrorKind;
 use cogzilla_io::IoError;
 use cogzilla_proj::ProjError;
 use cogzilla_tms::TmsError;
@@ -74,7 +75,80 @@ impl From<cogzilla_kernel::pixel_selection::PixelSelectionError> for TilerError 
     }
 }
 
+fn classify_proj_error(err: &ProjError) -> ErrorKind {
+    match err {
+        ProjError::UnsupportedCrs { .. } => ErrorKind::Unsupported,
+        ProjError::InvalidCrsString { .. } => ErrorKind::InvalidInput,
+        _ => ErrorKind::InvalidInput,
+    }
+}
+
+fn classify_tms_error(err: &TmsError) -> ErrorKind {
+    match err {
+        TmsError::UnknownTileMatrixSet(_) => ErrorKind::NotFound,
+        TmsError::UnsupportedCrs { .. } => ErrorKind::Unsupported,
+        TmsError::InvalidTileCoord { .. } => ErrorKind::OutOfBounds,
+        TmsError::InvalidGeoBox(_)
+        | TmsError::CrsMismatch { .. }
+        | TmsError::InvalidCoord { .. } => ErrorKind::InvalidInput,
+        TmsError::Proj(p) => classify_proj_error(p),
+        _ => ErrorKind::InvalidInput,
+    }
+}
+
+#[cfg(feature = "zarr")]
+fn classify_zarr_error(err: &ZarrError) -> ErrorKind {
+    match err {
+        ZarrError::NotFound { .. }
+        | ZarrError::GroupNotFound { .. }
+        | ZarrError::VariableNotFound { .. }
+        | ZarrError::MissingChunk { .. } => ErrorKind::NotFound,
+        ZarrError::OutOfBounds { .. } | ZarrError::SelOutOfRange { .. } => ErrorKind::OutOfBounds,
+        ZarrError::UpstreamRefused { .. } => ErrorKind::Forbidden,
+        ZarrError::UpstreamTimeout { .. } => ErrorKind::Timeout,
+        ZarrError::CapExceeded { .. } | ZarrError::ChunkTooLarge { .. } => ErrorKind::LimitExceeded,
+        ZarrError::UnsupportedVersion(_)
+        | ZarrError::UnsupportedSampleType(_)
+        | ZarrError::UnsupportedRank(_)
+        | ZarrError::UnsupportedCodec { .. }
+        | ZarrError::UnsupportedCrs { .. }
+        | ZarrError::IrregularGrid { .. }
+        | ZarrError::UnsupportedCalendar { .. }
+        | ZarrError::UnsupportedOperation { .. } => ErrorKind::Unsupported,
+        ZarrError::InvalidSelection { .. }
+        | ZarrError::InvalidSel { .. }
+        | ZarrError::AmbiguousVariable { .. }
+        | ZarrError::NotAZarrStore { .. } => ErrorKind::InvalidInput,
+        ZarrError::Json(_)
+        | ZarrError::MissingField { .. }
+        | ZarrError::BadField { .. }
+        | ZarrError::Codec { .. } => ErrorKind::Corrupt,
+        ZarrError::UpstreamError { .. } => ErrorKind::Upstream,
+        ZarrError::Io { .. } => ErrorKind::Io,
+        _ => ErrorKind::Internal,
+    }
+}
+
 impl TilerError {
+    /// Classify this error into a high-level [`ErrorKind`] cause.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Shared(inner) => inner.kind(),
+            Self::Io(io) => io.kind(),
+            Self::Proj(p) => classify_proj_error(p),
+            Self::Tms(t) => classify_tms_error(t),
+            #[cfg(feature = "zarr")]
+            Self::Zarr(z) => classify_zarr_error(z),
+            Self::BadRequest(_) => ErrorKind::InvalidInput,
+            Self::PayloadTooLarge(_) => ErrorKind::LimitExceeded,
+            Self::RequestTimeout(_) => ErrorKind::Timeout,
+            Self::NotFound(_) => ErrorKind::NotFound,
+            Self::NotImplemented(_) | Self::MethodNotAllowed(_) => ErrorKind::Unsupported,
+            Self::BadGateway(_) => ErrorKind::Upstream,
+            Self::NoContent => ErrorKind::OutOfBounds,
+        }
+    }
+
     /// True when this error must never be swallowed by a per-asset fallback
     /// (e.g. an allowlist / SSRF refusal).
     pub fn is_fatal(&self) -> bool {
@@ -89,16 +163,17 @@ impl TilerError {
 }
 
 /// Map a fetch/I/O error on an asset referenced by a STAC item or MosaicJSON document to
-/// `BadGateway` naming the asset (while preserving fatal allowlist rejections, unsupported
-/// TIFF features, and invalid URIs / malformed TIFFs).
+/// `BadGateway` naming the asset (while preserving fatal allowlist rejections, policy limits,
+/// unsupported TIFF features, and invalid URIs / malformed TIFFs).
 pub fn asset_fetch_error(asset_uri: &str, err: IoError) -> TilerError {
     if err.is_fatal() {
         return TilerError::Io(err);
     }
     match err.root() {
-        IoError::InvalidUri(_) | IoError::Tiff(_) | IoError::SourceChanged { .. } => {
-            TilerError::Io(err)
-        }
+        IoError::InvalidUri(_)
+        | IoError::Tiff(_)
+        | IoError::SourceChanged { .. }
+        | IoError::LimitExceeded { .. } => TilerError::Io(err),
         _ => {
             let safe = cogzilla_io::redact_http_url(asset_uri);
             TilerError::BadGateway(format!(
@@ -115,5 +190,184 @@ pub fn tolerate_asset_failure<T>(result: Result<T, TilerError>) -> Result<Option
         Ok(v) => Ok(Some(v)),
         Err(e) if e.is_fatal() => Err(e),
         Err(_) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiler_error_kind_classifies_every_variant() {
+        assert_eq!(TilerError::BadRequest("bad".into()).kind(), ErrorKind::InvalidInput);
+        assert_eq!(TilerError::PayloadTooLarge("big".into()).kind(), ErrorKind::LimitExceeded);
+        assert_eq!(TilerError::RequestTimeout("slow".into()).kind(), ErrorKind::Timeout);
+        assert_eq!(TilerError::NotFound("missing".into()).kind(), ErrorKind::NotFound);
+        assert_eq!(TilerError::NotImplemented("todo".into()).kind(), ErrorKind::Unsupported);
+        assert_eq!(TilerError::MethodNotAllowed("GET").kind(), ErrorKind::Unsupported);
+        assert_eq!(TilerError::BadGateway("502".into()).kind(), ErrorKind::Upstream);
+        assert_eq!(TilerError::NoContent.kind(), ErrorKind::OutOfBounds);
+
+        // Shared wrapper
+        assert_eq!(
+            TilerError::Shared(Arc::new(TilerError::PayloadTooLarge("cap".into()))).kind(),
+            ErrorKind::LimitExceeded
+        );
+
+        // Delegated IoError
+        assert_eq!(
+            TilerError::Io(IoError::LimitExceeded {
+                what: "source blocks per operation",
+                limit: 512,
+                actual: 600,
+            })
+            .kind(),
+            ErrorKind::LimitExceeded
+        );
+        assert_eq!(
+            TilerError::Io(IoError::Forbidden("https://evil".into())).kind(),
+            ErrorKind::Forbidden
+        );
+
+        // ProjError
+        assert_eq!(
+            TilerError::Proj(ProjError::UnsupportedCrs {
+                reason: "polar".into(),
+                projected: Some(9999),
+                geographic: None,
+                coord_trans: None,
+            })
+            .kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            TilerError::Proj(ProjError::InvalidCrsString {
+                input: "EPSG:nope".into(),
+                reason: "bad".into(),
+            })
+            .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // TmsError
+        assert_eq!(
+            TilerError::Tms(TmsError::UnknownTileMatrixSet("Foo".into())).kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            TilerError::Tms(TmsError::InvalidTileCoord {
+                tms: "WebMercatorQuad".into(),
+                z: 0,
+                x: 99,
+                y: 0,
+            })
+            .kind(),
+            ErrorKind::OutOfBounds
+        );
+        assert_eq!(
+            TilerError::Tms(TmsError::InvalidGeoBox("empty".into())).kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            TilerError::Tms(TmsError::CrsMismatch {
+                expected: Some(3857),
+                actual: 4326,
+            })
+            .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            TilerError::Tms(TmsError::InvalidCoord { lon: 999.0, lat: 0.0 }).kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            TilerError::Tms(TmsError::UnsupportedCrs {
+                epsg: 9999,
+                source: ProjError::UnsupportedCrs {
+                    reason: "nope".into(),
+                    projected: Some(9999),
+                    geographic: None,
+                    coord_trans: None,
+                },
+            })
+            .kind(),
+            ErrorKind::Unsupported
+        );
+
+        // ZarrError
+        #[cfg(feature = "zarr")]
+        {
+            assert_eq!(
+                TilerError::Zarr(ZarrError::NotFound { key: "k".into() }).kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                TilerError::Zarr(ZarrError::OutOfBounds { detail: "oob".into() }).kind(),
+                ErrorKind::OutOfBounds
+            );
+            assert_eq!(
+                TilerError::Zarr(ZarrError::UpstreamRefused { key: "k".into(), status: 403 }).kind(),
+                ErrorKind::Forbidden
+            );
+            assert_eq!(
+                TilerError::Zarr(ZarrError::UpstreamTimeout {
+                    key: "k".into(),
+                    detail: "5s".into(),
+                })
+                .kind(),
+                ErrorKind::Timeout
+            );
+            assert_eq!(
+                TilerError::Zarr(ZarrError::CapExceeded {
+                    kind: "chunks",
+                    computed: 100,
+                    cap: 50,
+                })
+                .kind(),
+                ErrorKind::LimitExceeded
+            );
+            assert_eq!(
+                TilerError::Zarr(ZarrError::UnsupportedVersion(4)).kind(),
+                ErrorKind::Unsupported
+            );
+            assert_eq!(
+                TilerError::Zarr(ZarrError::InvalidSel { detail: "bad".into() }).kind(),
+                ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                TilerError::Zarr(ZarrError::MissingField { field: "shape" }).kind(),
+                ErrorKind::Corrupt
+            );
+            assert_eq!(
+                TilerError::Zarr(ZarrError::UpstreamError {
+                    key: "k".into(),
+                    detail: "502".into(),
+                })
+                .kind(),
+                ErrorKind::Upstream
+            );
+            assert_eq!(
+                TilerError::Zarr(ZarrError::Io {
+                    key: "k".into(),
+                    message: "eof".into(),
+                })
+                .kind(),
+                ErrorKind::Io
+            );
+        }
+    }
+
+    #[test]
+    fn asset_fetch_error_preserves_limit_exceeded() {
+        let err = asset_fetch_error(
+            "https://example.com/asset.tif",
+            IoError::LimitExceeded {
+                what: "source blocks per operation",
+                limit: 512,
+                actual: 513,
+            },
+        );
+        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+        assert!(matches!(err, TilerError::Io(IoError::LimitExceeded { .. })));
     }
 }

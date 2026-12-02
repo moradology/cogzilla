@@ -186,9 +186,11 @@ fn validate_block_request_caps(
 ) -> Result<(), IoError> {
     let active_blocks = active_tile_indices.clone().count();
     if active_blocks > MAX_BLOCKS_PER_REQUEST {
-        return Err(IoError::Tiff(TiffError::Corrupt(
-            "request exceeds maximum 512 source blocks per operation",
-        )));
+        return Err(IoError::LimitExceeded {
+            what: "source blocks per operation",
+            limit: MAX_BLOCKS_PER_REQUEST as u64,
+            actual: active_blocks as u64,
+        });
     }
     let bands_per_block = match ifd.planar_config {
         PlanarConfig::Chunky => ifd.samples_per_pixel as usize,
@@ -199,10 +201,13 @@ fn validate_block_request_caps(
         .saturating_mul(ifd.tile_height as usize)
         .saturating_mul(bands_per_block)
         .saturating_mul(bytes_per_sample);
-    if active_blocks.saturating_mul(per_block_bytes) > MAX_DECODED_BYTES_PER_REQUEST {
-        return Err(IoError::Tiff(TiffError::Corrupt(
-            "request exceeds maximum 256 MiB decoded blocks per operation",
-        )));
+    let total_decoded = active_blocks.saturating_mul(per_block_bytes);
+    if total_decoded > MAX_DECODED_BYTES_PER_REQUEST {
+        return Err(IoError::LimitExceeded {
+            what: "decoded blocks per operation",
+            limit: MAX_DECODED_BYTES_PER_REQUEST as u64,
+            actual: total_decoded as u64,
+        });
     }
     let alpha_plane_cap = planar_alpha_plane(ifd);
     let per_plane = (ifd.tiles_across as usize)
@@ -216,9 +221,11 @@ fn validate_block_request_caps(
             .copied()
             .unwrap_or(0);
         if bc > MAX_COMPRESSED_TILE_BYTES {
-            return Err(IoError::Tiff(TiffError::Corrupt(
-                "compressed tile exceeds 64 MiB limit",
-            )));
+            return Err(IoError::LimitExceeded {
+                what: "compressed tile bytes",
+                limit: MAX_COMPRESSED_TILE_BYTES as u64,
+                actual: bc as u64,
+            });
         }
         total_compressed = total_compressed.saturating_add(bc as u64);
         if let Some(ref m) = ifd.mask_ifd {
@@ -228,9 +235,11 @@ fn validate_block_request_caps(
                 .copied()
                 .unwrap_or(0);
             if mbc > MAX_COMPRESSED_TILE_BYTES {
-                return Err(IoError::Tiff(TiffError::Corrupt(
-                    "compressed mask tile exceeds 64 MiB limit",
-                )));
+                return Err(IoError::LimitExceeded {
+                    what: "compressed mask tile bytes",
+                    limit: MAX_COMPRESSED_TILE_BYTES as u64,
+                    actual: mbc as u64,
+                });
             }
             total_compressed = total_compressed.saturating_add(mbc as u64);
         }
@@ -238,16 +247,20 @@ fn validate_block_request_caps(
             && let SidecarTileRange::Present(_, abc) = planar_alpha_tile_range(ifd, tidx, ap)
         {
             if abc > MAX_COMPRESSED_TILE_BYTES {
-                return Err(IoError::Tiff(TiffError::Corrupt(
-                    "compressed alpha tile exceeds 64 MiB limit",
-                )));
+                return Err(IoError::LimitExceeded {
+                    what: "compressed alpha tile bytes",
+                    limit: MAX_COMPRESSED_TILE_BYTES as u64,
+                    actual: abc as u64,
+                });
             }
             total_compressed = total_compressed.saturating_add(abc as u64);
         }
         if total_compressed > MAX_COMPRESSED_BYTES_PER_REQUEST {
-            return Err(IoError::Tiff(TiffError::Corrupt(
-                "request exceeds maximum 256 MiB compressed tiles per operation",
-            )));
+            return Err(IoError::LimitExceeded {
+                what: "compressed tiles per operation",
+                limit: MAX_COMPRESSED_BYTES_PER_REQUEST,
+                actual: total_compressed,
+            });
         }
     }
     Ok(())
@@ -872,15 +885,19 @@ fn parse_local_cog(source: &CogSource) -> Result<CogIndex, IoError> {
             Err(TiffError::NeedRange { offset, end }) => {
                 let needed_len = end.saturating_sub(offset);
                 if needed_len > MAX_HEADER_DISCOVERY_BYTES {
-                    return Err(IoError::Tiff(TiffError::Corrupt(
-                        "TIFF header/IFD exceeds 32 MiB limit",
-                    )));
+                    return Err(IoError::LimitExceeded {
+                        what: "TIFF header/IFD bytes",
+                        limit: MAX_HEADER_DISCOVERY_BYTES,
+                        actual: needed_len,
+                    });
                 }
                 header_fetches += 1;
                 if header_fetches > MAX_HEADER_DISCOVERY_ITERS {
-                    return Err(IoError::Tiff(TiffError::Corrupt(
-                        "TIFF header required too many incremental range fetches",
-                    )));
+                    return Err(IoError::LimitExceeded {
+                        what: "TIFF header incremental range fetches",
+                        limit: MAX_HEADER_DISCOVERY_ITERS as u64,
+                        actual: header_fetches as u64,
+                    });
                 }
                 let extend_idx = chunks.iter().position(|(base, data)| {
                     let cend = base.saturating_add(data.len() as u64);
@@ -899,10 +916,13 @@ fn parse_local_cog(source: &CogSource) -> Result<CogIndex, IoError> {
                     (offset, want_end)
                 };
                 let fetch_len = fetch_end.saturating_sub(fetch_start);
-                if total_fetched.saturating_add(fetch_len) > MAX_HEADER_DISCOVERY_BYTES {
-                    return Err(IoError::Tiff(TiffError::Corrupt(
-                        "TIFF header/IFD exceeds 32 MiB limit",
-                    )));
+                let next_total = total_fetched.saturating_add(fetch_len);
+                if next_total > MAX_HEADER_DISCOVERY_BYTES {
+                    return Err(IoError::LimitExceeded {
+                        what: "TIFF header/IFD bytes",
+                        limit: MAX_HEADER_DISCOVERY_BYTES,
+                        actual: next_total,
+                    });
                 }
                 let more = source
                     .read_local_up_to(fetch_start, fetch_len)?
@@ -947,15 +967,19 @@ where
             Err(TiffError::NeedRange { offset, end }) => {
                 let needed_len = end.saturating_sub(offset);
                 if needed_len > MAX_HEADER_DISCOVERY_BYTES {
-                    return Err(IoError::Tiff(TiffError::Corrupt(
-                        "TIFF header/IFD exceeds 32 MiB limit",
-                    )));
+                    return Err(IoError::LimitExceeded {
+                        what: "TIFF header/IFD bytes",
+                        limit: MAX_HEADER_DISCOVERY_BYTES,
+                        actual: needed_len,
+                    });
                 }
                 header_fetches += 1;
                 if header_fetches > MAX_HEADER_DISCOVERY_ITERS {
-                    return Err(IoError::Tiff(TiffError::Corrupt(
-                        "TIFF header required too many incremental range fetches",
-                    )));
+                    return Err(IoError::LimitExceeded {
+                        what: "TIFF header incremental range fetches",
+                        limit: MAX_HEADER_DISCOVERY_ITERS as u64,
+                        actual: header_fetches as u64,
+                    });
                 }
                 // If `offset` falls inside or right at the end of an existing chunk,
                 // extend that chunk from its end so we don't re-fetch the overlapping prefix.
@@ -978,10 +1002,13 @@ where
                     (offset, want_end)
                 };
                 let fetch_len = fetch_end.saturating_sub(fetch_start);
-                if total_fetched.saturating_add(fetch_len) > MAX_HEADER_DISCOVERY_BYTES {
-                    return Err(IoError::Tiff(TiffError::Corrupt(
-                        "TIFF header/IFD exceeds 32 MiB limit",
-                    )));
+                let next_total = total_fetched.saturating_add(fetch_len);
+                if next_total > MAX_HEADER_DISCOVERY_BYTES {
+                    return Err(IoError::LimitExceeded {
+                        what: "TIFF header/IFD bytes",
+                        limit: MAX_HEADER_DISCOVERY_BYTES,
+                        actual: next_total,
+                    });
                 }
                 let more = fetch_more(fetch_start, fetch_end).await?;
                 if more.is_empty() || fetch_start.saturating_add(more.len() as u64) < end {
@@ -4545,9 +4572,11 @@ impl CogStore {
     ) -> Result<bytes::Bytes, IoError> {
         const MAX_RAW_PASSTHROUGH_BYTES: u32 = 16 * 1024 * 1024;
         if byte_len > MAX_RAW_PASSTHROUGH_BYTES {
-            return Err(IoError::Tiff(TiffError::Corrupt(
-                "raw passthrough tile exceeds 16 MiB limit",
-            )));
+            return Err(IoError::LimitExceeded {
+                what: "raw passthrough tile bytes",
+                limit: MAX_RAW_PASSTHROUGH_BYTES as u64,
+                actual: byte_len as u64,
+            });
         }
         let want = byte_len as usize;
         let dc_uri = cog.disk_cache_uri();
@@ -5681,6 +5710,18 @@ mod tests {
         .await
         .expect_err("expected 512 source block cap error");
         assert!(
+            matches!(
+                err.root(),
+                IoError::LimitExceeded {
+                    limit: 512,
+                    actual: 513,
+                    ..
+                }
+            ),
+            "expected IoError::LimitExceeded for >512 blocks, got {err:?}"
+        );
+        assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
+        assert!(
             err.to_string().contains("512 source blocks"),
             "unexpected error for >512 blocks: {err}"
         );
@@ -5706,6 +5747,11 @@ mod tests {
         )
         .await
         .expect_err("expected 256 MiB decoded-bytes cap error");
+        assert!(
+            matches!(err.root(), IoError::LimitExceeded { .. }),
+            "expected IoError::LimitExceeded for >256 MiB decoded bytes, got {err:?}"
+        );
+        assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
         assert!(
             err.to_string().contains("256 MiB"),
             "unexpected error for >256 MiB decoded bytes: {err}"
