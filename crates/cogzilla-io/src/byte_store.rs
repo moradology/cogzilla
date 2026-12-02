@@ -18,6 +18,25 @@ use crate::backend::{IoError, RangeResponse, RemoteValidator, TileByteReq, coale
 pub const DEFAULT_RANGE_GAP_BYTES: u64 = 64 * 1024;
 /// Default maximum coalesced span length in [`ByteStore::get_ranges`].
 pub const DEFAULT_RANGE_MAX_SPAN_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum `200 OK` body buffered when an origin ignores a `Range` request (`#1383`).
+///
+/// Allows small COGs, Zarr shards, and metadata objects (`<= 4 MiB`) to succeed transparently
+/// on range-ignoring static hosts while failing fast and canceling the HTTP stream on large
+/// objects instead of downloading and buffering tens of megabytes.
+pub const DEFAULT_MAX_IGNORED_RANGE_200_BYTES: usize = 4 * 1024 * 1024;
+/// Hard ceiling for any single ignored-range `200 OK` fallback read.
+#[cfg(any(target_arch = "wasm32", test))]
+const HARD_MAX_IGNORED_RANGE_200_BYTES: usize = 64 * 1024 * 1024;
+
+/// Compute the byte cap for a `200 OK` response when the origin ignored a `Range` header (`#1383`).
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline]
+fn ignored_range_200_cap(requested_len: u64) -> usize {
+    usize::try_from(requested_len).unwrap_or(usize::MAX).clamp(
+        DEFAULT_MAX_IGNORED_RANGE_200_BYTES,
+        HARD_MAX_IGNORED_RANGE_200_BYTES,
+    )
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub trait MaybeSend: Send {}
@@ -832,6 +851,133 @@ impl FetchByteStore {
         Ok(Bytes::from(vec))
     }
 
+    /// Cancel an unconsumed `Response.body` `ReadableStream` (best-effort) so the browser
+    /// aborts the underlying HTTP transfer immediately instead of draining it.
+    async fn cancel_response_body(resp: &web_sys::Response) {
+        use wasm_bindgen::{JsCast, JsValue};
+        use wasm_bindgen_futures::JsFuture;
+
+        let Ok(body) = js_sys::Reflect::get(resp.as_ref(), &JsValue::from_str("body")) else {
+            return;
+        };
+        if body.is_null() || body.is_undefined() {
+            return;
+        }
+        let Ok(cancel_fn) = js_sys::Reflect::get(&body, &JsValue::from_str("cancel")) else {
+            return;
+        };
+        let Ok(cancel_fn) = cancel_fn.dyn_into::<js_sys::Function>() else {
+            return;
+        };
+        if let Ok(p) = cancel_fn.call0(&body)
+            && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
+        {
+            let _ = JsFuture::from(promise).await;
+        }
+    }
+
+    /// Stream `resp.body` up to `max_bytes`, canceling the `ReadableStream` immediately if
+    /// `Content-Length` or streamed bytes exceed `max_bytes` (`#1383`).
+    ///
+    /// Returns `Ok((bytes, true))` on complete read within `max_bytes`, or
+    /// `Err((bytes_transferred, known_content_length))` when the cap is exceeded.
+    async fn read_response_bytes_bounded(
+        resp: &web_sys::Response,
+        max_bytes: usize,
+    ) -> Result<Result<Bytes, (u64, Option<u64>)>, IoError> {
+        use wasm_bindgen::{JsCast, JsValue};
+        use wasm_bindgen_futures::JsFuture;
+
+        if let Some(cl) = resp
+            .headers()
+            .get("content-length")
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            && cl > max_bytes as u64
+        {
+            Self::cancel_response_body(resp).await;
+            return Ok(Err((0, Some(cl))));
+        }
+
+        let body = js_sys::Reflect::get(resp.as_ref(), &JsValue::from_str("body"))
+            .unwrap_or(JsValue::NULL);
+        if !body.is_null() && !body.is_undefined()
+            && let Ok(get_reader_val) =
+                js_sys::Reflect::get(&body, &JsValue::from_str("getReader"))
+            && let Ok(get_reader) = get_reader_val.dyn_into::<js_sys::Function>()
+            && let Ok(reader) = get_reader.call0(&body)
+            && let Ok(read_fn_val) = js_sys::Reflect::get(&reader, &JsValue::from_str("read"))
+            && let Ok(read_fn) = read_fn_val.dyn_into::<js_sys::Function>()
+        {
+            let cancel_fn = js_sys::Reflect::get(&reader, &JsValue::from_str("cancel"))
+                .ok()
+                .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+            let release_fn = js_sys::Reflect::get(&reader, &JsValue::from_str("releaseLock"))
+                .ok()
+                .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+
+            let mut out = Vec::new();
+            let mut total_read: u64 = 0;
+
+            loop {
+                let read_promise = read_fn
+                    .call0(&reader)
+                    .map_err(|e| IoError::Transport(format!("ReadableStream.read() failed: {e:?}")))?
+                    .dyn_into::<js_sys::Promise>()
+                    .map_err(|_| {
+                        IoError::Transport("ReadableStream.read() did not return Promise".into())
+                    })?;
+                let chunk_obj = JsFuture::from(read_promise)
+                    .await
+                    .map_err(|e| IoError::Transport(format!("ReadableStream.read() rejected: {e:?}")))?;
+                let done = js_sys::Reflect::get(&chunk_obj, &JsValue::from_str("done"))
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if done {
+                    break;
+                }
+                let val = js_sys::Reflect::get(&chunk_obj, &JsValue::from_str("value"))
+                    .unwrap_or(JsValue::UNDEFINED);
+                if val.is_null() || val.is_undefined() {
+                    continue;
+                }
+                let u8arr = js_sys::Uint8Array::new(&val);
+                let chunk_len = u8arr.length() as usize;
+                total_read = total_read.saturating_add(chunk_len as u64);
+                if out.len().saturating_add(chunk_len) > max_bytes {
+                    if let Some(cancel) = cancel_fn
+                        && let Ok(p) = cancel.call0(&reader)
+                        && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
+                    {
+                        let _ = JsFuture::from(promise).await;
+                    }
+                    if let Some(release) = release_fn {
+                        let _ = release.call0(&reader);
+                    }
+                    return Ok(Err((total_read, None)));
+                }
+                let prev_len = out.len();
+                out.resize(prev_len + chunk_len, 0);
+                u8arr.copy_to(&mut out[prev_len..]);
+            }
+
+            if let Some(release) = release_fn {
+                let _ = release.call0(&reader);
+            }
+            return Ok(Ok(Bytes::from(out)));
+        }
+
+        // Fallback when Response.body is unavailable
+        let bytes = Self::read_response_bytes(resp).await?;
+        if bytes.len() > max_bytes {
+            let n = bytes.len() as u64;
+            return Ok(Err((n, Some(n))));
+        }
+        Ok(Ok(bytes))
+    }
+
     fn build_request(
         uri: &str,
         method: &str,
@@ -976,11 +1122,21 @@ impl ByteStore for FetchByteStore {
 
             // 200 OK: only valid when offset == 0 and body is bounded; reject for offset > 0.
             if offset > 0 {
+                Self::cancel_response_body(&resp).await;
                 return Err(IoError::RangeNotSupported {
                     url: crate::backend::redact_http_url(&uri_owned),
                 });
             }
-            let bytes = Self::read_response_bytes(&resp).await?;
+            let cap = ignored_range_200_cap(len);
+            let bytes = match Self::read_response_bytes_bounded(&resp, cap).await? {
+                Ok(b) => b,
+                Err((transferred, _cl)) => {
+                    store.telemetry.borrow_mut().bytes_read += transferred;
+                    return Err(IoError::RangeNotSupported {
+                        url: crate::backend::redact_http_url(&uri_owned),
+                    });
+                }
+            };
             let total_size = Some(bytes.len() as u64);
             store.record_known_size(
                 &uri_owned,
@@ -988,13 +1144,14 @@ impl ByteStore for FetchByteStore {
                 etag.as_deref(),
                 last_modified.as_deref(),
             );
+            // Count ALL bytes transferred on the 200 OK response, not just the sliced prefix (#1383).
+            store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
             let max_len = usize::try_from(len).unwrap_or(usize::MAX);
             let out = if bytes.len() > max_len {
                 bytes.slice(..max_len)
             } else {
                 bytes
             };
-            store.telemetry.borrow_mut().bytes_read += out.len() as u64;
             Ok(RangeResponse {
                 bytes: out,
                 etag,
@@ -1126,10 +1283,10 @@ impl ByteStore for FetchByteStore {
             let cr = headers.get("content-range").ok().flatten();
             let etag = headers.get("etag").ok().flatten();
             let last_modified = headers.get("last-modified").ok().flatten();
-            let bytes = Self::read_response_bytes(&resp).await?;
-            store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
 
             if status == 206 {
+                let bytes = Self::read_response_bytes(&resp).await?;
+                store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
                 let Some(total_size) = cr
                     .as_deref()
                     .and_then(crate::backend::parse_content_range_total_str)
@@ -1150,7 +1307,17 @@ impl ByteStore for FetchByteStore {
                 }));
             }
 
-            // 200 OK full object returned
+            // 200 OK full object returned: bound buffered bytes and cancel stream if oversized (#1383).
+            let cap = ignored_range_200_cap(suffix_len);
+            let bytes = match Self::read_response_bytes_bounded(&resp, cap).await? {
+                Ok(b) => b,
+                Err((transferred, _cl)) => {
+                    store.telemetry.borrow_mut().bytes_read += transferred;
+                    return Err(IoError::RangeNotSupported {
+                        url: crate::backend::redact_http_url(&uri_owned),
+                    });
+                }
+            };
             let total_size = bytes.len() as u64;
             store.record_known_size(
                 &uri_owned,
@@ -1158,6 +1325,7 @@ impl ByteStore for FetchByteStore {
                 etag.as_deref(),
                 last_modified.as_deref(),
             );
+            store.telemetry.borrow_mut().bytes_read += total_size;
             let n = usize::try_from(suffix_len).unwrap_or(usize::MAX).min(bytes.len());
             let slice = bytes.slice(bytes.len() - n..);
             Ok(Some(RangeResponse {
@@ -1237,26 +1405,16 @@ impl ByteStore for FetchByteStore {
                     url: crate::backend::redact_http_url(&uri_owned),
                 });
             }
-            if let Some(cl) = resp
-                .headers()
-                .get("content-length")
-                .ok()
-                .flatten()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                && cl > max_bytes as u64
-            {
-                return Err(IoError::ResponseTooLarge {
-                    limit: max_bytes,
-                    actual: Some(cl),
-                });
-            }
-            let bytes = Self::read_response_bytes(&resp).await?;
-            if bytes.len() > max_bytes {
-                return Err(IoError::ResponseTooLarge {
-                    limit: max_bytes,
-                    actual: Some(bytes.len() as u64),
-                });
-            }
+            let bytes = match Self::read_response_bytes_bounded(&resp, max_bytes).await? {
+                Ok(b) => b,
+                Err((transferred, cl)) => {
+                    store.telemetry.borrow_mut().bytes_read += transferred;
+                    return Err(IoError::ResponseTooLarge {
+                        limit: max_bytes,
+                        actual: cl.or(Some(transferred)),
+                    });
+                }
+            };
             store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
             Ok(bytes)
         }
@@ -1838,5 +1996,13 @@ mod tests {
             None,
             Some("Tue, 02 Jan 2026 00:00:00 GMT")
         ));
+    }
+
+    #[test]
+    fn ignored_range_200_cap_bounds_small_and_large_requests_1383() {
+        assert_eq!(ignored_range_200_cap(0), DEFAULT_MAX_IGNORED_RANGE_200_BYTES);
+        assert_eq!(ignored_range_200_cap(128 * 1024), DEFAULT_MAX_IGNORED_RANGE_200_BYTES);
+        assert_eq!(ignored_range_200_cap(8 * 1024 * 1024), 8 * 1024 * 1024);
+        assert_eq!(ignored_range_200_cap(u64::MAX), HARD_MAX_IGNORED_RANGE_200_BYTES);
     }
 }
