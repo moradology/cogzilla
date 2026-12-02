@@ -133,7 +133,7 @@ pub struct ZoneHeader {
 pub enum ZoneCrsInfo {
     Fgb(ZoneCrsMeta),
     #[cfg(feature = "parquet")]
-    GeoParquet(cogzilla_parquet::GeoCrs),
+    GeoParquet(cogzilla_parquet::GeoCrsState),
 }
 
 fn is_fgb_uri(uri: &str) -> bool {
@@ -928,7 +928,7 @@ impl<S: ByteStore> ZoneSource<S> {
         match self {
             Self::Fgb(fgb) => fgb.header().crs.clone().map(ZoneCrsInfo::Fgb),
             #[cfg(feature = "parquet")]
-            Self::Geoparquet(pq) => pq.geo_crs().cloned().map(ZoneCrsInfo::GeoParquet),
+            Self::Geoparquet(pq) => pq.geo_crs_state().cloned().map(ZoneCrsInfo::GeoParquet),
         }
     }
 

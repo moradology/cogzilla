@@ -799,6 +799,94 @@ async fn catalog_handles_3d_bbox_and_rejects_projected_utm_crs_and_unsafe_rg_sta
         "expected BadRequest, got {err_str:?}"
     );
 
+    // 5. Omitted CRS (GeoParquet 1.1 default OGC:CRS84) is accepted
+    let geo_default = serde_json::json!({
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {
+            "geometry": {
+                "encoding": "WKB"
+            }
+        }
+    })
+    .to_string();
+    let path_default = tmp_dir.join("default_crs84.parquet");
+    std::fs::write(
+        &path_default,
+        build_minimal_geoparquet(Some(&geo_default), false, false),
+    )
+    .unwrap();
+    assert!(
+        GeoparquetCatalog::open(
+            Arc::clone(&io),
+            path_default.to_string_lossy().to_string(),
+            GeoparquetOptions::default(),
+        )
+        .await
+        .is_ok(),
+        "omitted CRS (default OGC:CRS84) must be accepted"
+    );
+
+    // 6. Explicit `"crs": null` (GeoParquet 1.1 unknown CRS) MUST be rejected
+    let geo_null = serde_json::json!({
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {
+            "geometry": {
+                "encoding": "WKB",
+                "crs": null
+            }
+        }
+    })
+    .to_string();
+    let path_null = tmp_dir.join("unknown_crs_null.parquet");
+    std::fs::write(
+        &path_null,
+        build_minimal_geoparquet(Some(&geo_null), false, false),
+    )
+    .unwrap();
+    let err_null = GeoparquetCatalog::open(
+        Arc::clone(&io),
+        path_null.to_string_lossy().to_string(),
+        GeoparquetOptions::default(),
+    )
+    .await
+    .expect_err("explicit '\"crs\": null' (unknown CRS) must be rejected");
+    assert!(
+        matches!(err_null, CatalogError::BadRequest(_)),
+        "expected BadRequest for unknown CRS, got {err_null:?}"
+    );
+
+    // 7. Invalid `"crs"` metadata type (e.g. number) MUST be rejected
+    let geo_invalid = serde_json::json!({
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {
+            "geometry": {
+                "encoding": "WKB",
+                "crs": 4326
+            }
+        }
+    })
+    .to_string();
+    let path_invalid = tmp_dir.join("invalid_crs.parquet");
+    std::fs::write(
+        &path_invalid,
+        build_minimal_geoparquet(Some(&geo_invalid), false, false),
+    )
+    .unwrap();
+    let err_invalid = GeoparquetCatalog::open(
+        Arc::clone(&io),
+        path_invalid.to_string_lossy().to_string(),
+        GeoparquetOptions::default(),
+    )
+    .await
+    .expect_err("invalid numeric 'crs' must be rejected");
+    assert!(
+        matches!(err_invalid, CatalogError::BadRequest(_)),
+        "expected BadRequest for invalid CRS, got {err_invalid:?}"
+    );
+
     // 5. Legacy min/max stats and all-null row groups must NOT produce RG bbox bounds
     let path_legacy = tmp_dir.join("legacy_stats.parquet");
     std::fs::write(&path_legacy, build_minimal_geoparquet(None, true, false)).unwrap();

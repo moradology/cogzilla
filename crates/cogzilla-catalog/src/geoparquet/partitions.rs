@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use cogzilla_io::{ByteStore, RangeResponse, is_local_or_non_remote_uri};
 use cogzilla_parquet::{
-    PhysicalType, RowGroupBboxStat, SPECULATIVE_FOOTER_BYTES, aggregate_rg_bounds,
+    GeoCrsState, PhysicalType, RowGroupBboxStat, SPECULATIVE_FOOTER_BYTES, aggregate_rg_bounds,
     extract_rg_bbox_stat_with_meta, find_bbox_cols, is_geoparquet_path, parse_footer_with_fetch,
     parse_geo_metadata,
 };
@@ -130,12 +130,21 @@ pub(super) async fn open_parquet_partition<S: ByteStore>(
         .map(|g| g.primary_column.clone())
         .unwrap_or_else(|| "geometry".to_string());
     let primary_geo = geo_meta.as_ref().and_then(|g| g.primary());
-    if let Some(crs) = primary_geo.and_then(|c| c.crs.as_ref())
-        && !crs.is_wgs84()
-    {
-        return Err(CatalogError::BadRequest(format!(
-            "GeoParquet column {geom_col_name:?} uses non-WGS84 CRS; reproject catalog to EPSG:4326 / OGC:CRS84"
-        )));
+    if let Some(col) = primary_geo {
+        match col.crs_state() {
+            GeoCrsState::DefaultCrs84 => {}
+            GeoCrsState::Unknown => {
+                return Err(CatalogError::BadRequest(format!(
+                    "GeoParquet column {geom_col_name:?} has unknown CRS (\"crs\": null); declare EPSG:4326 / OGC:CRS84 or omit \"crs\" for default OGC:CRS84"
+                )));
+            }
+            GeoCrsState::Declared(crs) if !crs.is_wgs84() => {
+                return Err(CatalogError::BadRequest(format!(
+                    "GeoParquet column {geom_col_name:?} uses non-WGS84 CRS; reproject catalog to EPSG:4326 / OGC:CRS84"
+                )));
+            }
+            GeoCrsState::Declared(_) => {}
+        }
     }
     let bounds_from_geo = primary_geo.and_then(|c| c.bbox);
     let covering_bbox = primary_geo.and_then(|c| c.covering_bbox.as_ref());
