@@ -347,3 +347,33 @@ async fn getmap_content_type_is_exactly_the_requested_format() {
         }
     }
 }
+
+// WMS 1.1.1 §7.1.3.3: "In WMS version 1.0.0, the value of this parameter was \"capabilities\".
+// That value is now deprecated, but for backwards compatibility a post-1.0.0 server shall
+// accept either form without issuing a Service Exception." §7.2.3.2: "In WMS version 1.0.0,
+// the value of this parameter was \"map\". That value is now deprecated, but for backwards
+// compatibility a post-1.0.0 server should accept either form without issuing a Service
+// Exception." §6.1.4: "If the client request is for a version lower than any of those known to
+// the server, then the server shall send the lowest version it knows."
+#[tokio::test]
+async fn wms_1_0_0_request_names_are_accepted() {
+    let (_temp, url) = fixture();
+    let engine = test_engine();
+    let named = wms(&engine, &url, "SERVICE=WMS&VERSION=1.1.1&REQUEST=GetCapabilities").await;
+    assert_eq!(named.status, StatusCode::OK, "{}", text(&named));
+    for query in ["WMTVER=1.0.0&REQUEST=capabilities", "SERVICE=WMS&VERSION=1.1.1&REQUEST=capabilities"] {
+        let response = wms(&engine, &url, query).await;
+        assert_eq!(response.status, StatusCode::OK, "{query}: {}", text(&response));
+        assert_eq!(response.content_type(), Some("application/vnd.ogc.wms_xml"), "{query}");
+        assert_eq!(attribute(&text(&response), "WMT_MS_Capabilities", "version").as_deref(), Some("1.1.1"), "{query}");
+    }
+
+    let map = format!("LAYERS=cog&STYLES=&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png");
+    let named = wms(&engine, &url, &format!("VERSION=1.1.1&REQUEST=GetMap&{map}")).await;
+    assert!(is_png(&named), "{}", text(&named));
+    for version in ["WMTVER=1.0.0", "VERSION=1.1.1"] {
+        let response = wms(&engine, &url, &format!("{version}&REQUEST=map&{map}")).await;
+        assert!(is_png(&response), "{version}: {}", text(&response));
+        assert_eq!(response.body, named.body, "{version}");
+    }
+}

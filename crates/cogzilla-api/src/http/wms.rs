@@ -125,9 +125,14 @@ async fn handle_cog_wms_inner(
         _ => WmsVersion::V1_3_0,
     };
     match wms_request.as_deref() {
-        Some("getcapabilities") => {
+        // WMS 1.1.1 §7.1.3.3: the WMS 1.0.0 value "capabilities" is deprecated, "but for
+        // backwards compatibility a post-1.0.0 server shall accept either form without issuing
+        // a Service Exception". §7.2.3.2 says "should" of the 1.0.0 value "map".
+        Some(request @ ("getcapabilities" | "capabilities")) => {
             // SERVICE=WMS is mandatory in GetCapabilities (WMS 1.3.0 Table 3, WMS 1.1.1 Table 4).
-            if wms_service.as_deref().map(str::trim) != Some("WMS") {
+            // The 1.0.0 request had no such parameter, so its form may leave it out.
+            let service = wms_service.as_deref().map(str::trim);
+            if service != Some("WMS") && !(request == "capabilities" && service.is_none()) {
                 return Ok(WmsFault::uncoded("WMS GetCapabilities requires SERVICE=WMS").report(report_as));
             }
             let version = match negotiate_wms_version(wms_version.as_deref()) {
@@ -163,7 +168,7 @@ async fn handle_cog_wms_inner(
             };
             Ok(WmsOutcome::Payload(Bytes::from(xml), content_type))
         }
-        Some("getmap") => {
+        Some("getmap" | "map") => {
             // VERSION is mandatory in GetMap (WMS 1.3.0 §6.2.4 and Table 8, WMS 1.1.1 Table 8).
             // Without it the report is written for 1.3.0, or for 1.1.1 when the request names
             // its reference system the 1.1.1 way (SRS and no CRS).
