@@ -16,6 +16,8 @@ pub enum IoError {
     Http(#[from] reqwest::Error),
     #[error("transport error: {0}")]
     Transport(String),
+    #[error("upstream timeout: {0}")]
+    UpstreamTimeout(String),
     #[error("HTTP status {status} fetching {url}")]
     HttpStatus { status: u16, url: String },
     #[error("origin does not support HTTP range requests: {url}")]

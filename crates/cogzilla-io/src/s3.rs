@@ -1267,6 +1267,10 @@ pub(crate) async fn revalidate_s3_object(
         .get(&region_key)
         .unwrap_or_else(|| cfg.region.clone());
 
+    let fetch_deadline = limiter
+        .map(|l| l.fetch_deadline())
+        .unwrap_or_else(|| Duration::from_secs(crate::limiter::DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS));
+    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
     let mut region_redirected = false;
     let mut attempt = 0u32;
 
@@ -1281,7 +1285,7 @@ pub(crate) async fn revalidate_s3_object(
         };
 
         let permit = match limiter {
-            Some(l) => Some(l.acquire().await),
+            Some(l) => Some(l.acquire_until(overall_deadline).await?),
             None => None,
         };
         if let Some(m) = metrics {
@@ -1332,23 +1336,37 @@ pub(crate) async fn revalidate_s3_object(
             req = req.header("x-amz-request-payer", "requester");
         }
 
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) if attempt < cfg.max_retries && is_retryable_transport_error(&e) => {
+        let resp = match tokio::time::timeout_at(overall_deadline, req.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                if let Some(p) = permit {
+                    if e.is_timeout() {
+                        p.on_throttle();
+                    } else {
+                        drop(p);
+                    }
+                }
+                if attempt < cfg.max_retries
+                    && is_retryable_transport_error(&e)
+                    && crate::retry::sleep_before_retry(
+                        retry_backoff_duration(attempt, None),
+                        overall_deadline,
+                    )
+                    .await
+                {
+                    attempt += 1;
+                    continue;
+                }
+                return Err(crate::error::io_error_from_reqwest(e));
+            }
+            Err(_) => {
                 if let Some(p) = permit {
                     p.on_throttle();
                 }
-                tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
-                attempt += 1;
-                continue;
-            }
-            Err(e) => {
-                if let Some(p) = permit
-                    && is_retryable_transport_error(&e)
-                {
-                    p.on_throttle();
-                }
-                return Err(crate::error::io_error_from_reqwest(e));
+                return Err(crate::retry::deadline_exceeded_error(
+                    fetch_deadline,
+                    &crate::error::redact_http_url(&url),
+                ));
             }
         };
 
@@ -1404,24 +1422,30 @@ pub(crate) async fn revalidate_s3_object(
             continue;
         }
 
-        if attempt < cfg.max_retries && is_retryable_status(status) {
+        if is_retryable_status(status) {
+            let has_retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
             let retry_after = resp
                 .headers()
-                .get("retry-after")
+                .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok());
             if let Some(p) = permit {
-                p.on_throttle();
+                if crate::retry::is_throttle_response(status, has_retry_after) {
+                    p.on_throttle();
+                } else {
+                    drop(p);
+                }
             }
-            tokio::time::sleep(retry_backoff_duration(attempt, retry_after)).await;
-            attempt += 1;
-            continue;
-        }
-
-        if let Some(p) = permit
-            && is_retryable_status(status)
-        {
-            p.on_throttle();
+            if attempt < cfg.max_retries
+                && crate::retry::sleep_before_retry(
+                    retry_backoff_duration(attempt, retry_after),
+                    overall_deadline,
+                )
+                .await
+            {
+                attempt += 1;
+                continue;
+            }
         }
         let cred_err = if !cfg.no_sign_request
             && !cfg.has_credentials()
@@ -1492,9 +1516,14 @@ async fn list_s3_page(
         None
     };
 
+    let fetch_deadline = limiter
+        .map(|l| l.fetch_deadline())
+        .unwrap_or_else(|| Duration::from_secs(crate::limiter::DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS));
+    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
+
     for attempt in 0..=cfg.max_retries {
         let permit = match limiter {
-            Some(l) => Some(l.acquire().await),
+            Some(l) => Some(l.acquire_until(overall_deadline).await?),
             None => None,
         };
         if let Some(m) = metrics {
@@ -1535,20 +1564,36 @@ async fn list_s3_page(
                 }
             }
         }
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) if is_retryable_transport_error(&e) && attempt < cfg.max_retries => {
-                if let Some(p) = permit
-                    && e.is_timeout()
+        let resp = match tokio::time::timeout_at(overall_deadline, req.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                if let Some(p) = permit {
+                    if e.is_timeout() {
+                        p.on_throttle();
+                    } else {
+                        drop(p);
+                    }
+                }
+                if is_retryable_transport_error(&e)
+                    && attempt < cfg.max_retries
+                    && crate::retry::sleep_before_retry(
+                        retry_backoff_duration(attempt, None),
+                        overall_deadline,
+                    )
+                    .await
                 {
+                    continue;
+                }
+                return Err(crate::error::io_error_from_reqwest(e));
+            }
+            Err(_) => {
+                if let Some(p) = permit {
                     p.on_throttle();
                 }
-                tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
-                continue;
-            }
-            Err(e) => {
-                drop(permit);
-                return Err(crate::error::io_error_from_reqwest(e));
+                return Err(crate::retry::deadline_exceeded_error(
+                    fetch_deadline,
+                    &crate::error::redact_http_url(&url),
+                ));
             }
         };
         let status = resp.status().as_u16();
@@ -1565,13 +1610,27 @@ async fn list_s3_page(
             continue;
         }
         if !resp.status().is_success() {
-            if let Some(p) = permit
-                && is_retryable_status(status)
-            {
-                p.on_throttle();
+            let has_retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            if let Some(p) = permit {
+                if crate::retry::is_throttle_response(status, has_retry_after) {
+                    p.on_throttle();
+                } else {
+                    drop(p);
+                }
             }
-            if is_retryable_status(status) && attempt < cfg.max_retries {
-                tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
+            if is_retryable_status(status)
+                && attempt < cfg.max_retries
+                && crate::retry::sleep_before_retry(
+                    retry_backoff_duration(attempt, retry_after),
+                    overall_deadline,
+                )
+                .await
+            {
                 continue;
             }
             let cred_err = if !cfg.no_sign_request
@@ -1590,7 +1649,24 @@ async fn list_s3_page(
                 cred_err,
             ));
         }
-        let body = crate::read_response_capped(resp, crate::xml::RESPONSE_CAP).await?;
+        let body = match tokio::time::timeout_at(
+            overall_deadline,
+            crate::read_response_capped(resp, crate::xml::RESPONSE_CAP),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                if let Some(p) = permit {
+                    p.on_throttle();
+                }
+                return Err(crate::retry::deadline_exceeded_error(
+                    fetch_deadline,
+                    &crate::error::redact_http_url(&url),
+                ));
+            }
+        };
         if let Some(p) = permit {
             p.on_success();
         }
@@ -1623,6 +1699,10 @@ async fn fetch_s3_inner(
         .and_then(|v| v.etag.as_deref())
         .filter(|e| !e.trim_start().starts_with("W/"));
 
+    let fetch_deadline = limiter
+        .map(|l| l.fetch_deadline())
+        .unwrap_or_else(|| Duration::from_secs(crate::limiter::DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS));
+    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
     let mut region_redirected = false;
     let mut attempt = 0u32;
 
@@ -1639,7 +1719,7 @@ async fn fetch_s3_inner(
         };
 
         let permit = match limiter {
-            Some(l) => Some(l.acquire().await),
+            Some(l) => Some(l.acquire_until(overall_deadline).await?),
             None => None,
         };
         if let Some(m) = metrics {
@@ -1691,22 +1771,37 @@ async fn fetch_s3_inner(
             req = req.header("x-amz-request-payer", "requester");
         }
 
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) if attempt < cfg.max_retries && is_retryable_transport_error(&e) => {
+        let resp = match tokio::time::timeout_at(overall_deadline, req.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                if let Some(p) = permit {
+                    if e.is_timeout() {
+                        p.on_throttle();
+                    } else {
+                        drop(p);
+                    }
+                }
+                if attempt < cfg.max_retries
+                    && is_retryable_transport_error(&e)
+                    && crate::retry::sleep_before_retry(
+                        retry_backoff_duration(attempt, None),
+                        overall_deadline,
+                    )
+                    .await
+                {
+                    attempt += 1;
+                    continue;
+                }
+                return Err(IoError::Http(e.without_url()));
+            }
+            Err(_) => {
                 if let Some(p) = permit {
                     p.on_throttle();
                 }
-                tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
-                attempt += 1;
-                continue;
-            }
-            Err(e) => {
-                if let Some(p) = permit
-                    && is_retryable_transport_error(&e) {
-                        p.on_throttle();
-                    }
-                return Err(IoError::Http(e.without_url()));
+                return Err(crate::retry::deadline_exceeded_error(
+                    fetch_deadline,
+                    &crate::error::redact_http_url(&url),
+                ));
             }
         };
 
@@ -1771,14 +1866,17 @@ async fn fetch_s3_inner(
             } else {
                 None
             };
-            // The body can still fail after a good status line (connection reset mid-transfer).
-            let body_res = if let Some(cap) = max_bytes {
-                crate::retry::read_response_capped(resp, cap).await
-            } else {
-                resp.bytes().await.map_err(IoError::Http)
+            // The body can still fail after a good status line (connection reset mid-transfer)
+            // or trickle past the total fetch deadline.
+            let body_future = async {
+                if let Some(cap) = max_bytes {
+                    crate::retry::read_response_capped(resp, cap).await
+                } else {
+                    resp.bytes().await.map_err(IoError::Http)
+                }
             };
-            match body_res {
-                Ok(body) => {
+            match tokio::time::timeout_at(overall_deadline, body_future).await {
+                Ok(Ok(body)) => {
                     if let Some(p) = permit {
                         p.on_success();
                     }
@@ -1798,29 +1896,44 @@ async fn fetch_s3_inner(
                         total_size,
                     });
                 }
-                Err(IoError::ResponseTooLarge { .. }) if status == 200 && range_header.is_some() => {
+                Ok(Err(IoError::ResponseTooLarge { .. }))
+                    if status == 200 && range_header.is_some() =>
+                {
                     return Err(IoError::RangeNotSupported {
                         url: crate::error::redact_http_url(&url),
                     });
                 }
-                Err(IoError::Http(e))
-                    if attempt < cfg.max_retries && is_retryable_transport_error(&e) =>
-                {
+                Ok(Err(IoError::Http(e))) => {
+                    if let Some(p) = permit {
+                        if e.is_timeout() {
+                            p.on_throttle();
+                        } else {
+                            drop(p);
+                        }
+                    }
+                    if attempt < cfg.max_retries
+                        && is_retryable_transport_error(&e)
+                        && crate::retry::sleep_before_retry(
+                            retry_backoff_duration(attempt, None),
+                            overall_deadline,
+                        )
+                        .await
+                    {
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(IoError::Http(e.without_url()));
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
                     if let Some(p) = permit {
                         p.on_throttle();
                     }
-                    tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
-                    attempt += 1;
-                    continue;
+                    return Err(crate::retry::deadline_exceeded_error(
+                        fetch_deadline,
+                        &crate::error::redact_http_url(&url),
+                    ));
                 }
-                Err(IoError::Http(e)) => {
-                    if let Some(p) = permit
-                        && is_retryable_transport_error(&e) {
-                            p.on_throttle();
-                        }
-                    return Err(IoError::Http(e.without_url()));
-                }
-                Err(e) => return Err(e),
             }
         }
 
@@ -1841,25 +1954,33 @@ async fn fetch_s3_inner(
                 continue;
             }
 
-        // Transient S3 retry (429 SlowDown, 500, 502, 503 ServiceUnavailable, 504)
-        if attempt < cfg.max_retries && is_retryable_status(status) {
+        // Transient S3 retry (429 SlowDown, 500, 502, 503 ServiceUnavailable, 504).
+        // Only explicit throttling (429 or 503 with Retry-After) shrinks the per-origin AIMD limit.
+        if is_retryable_status(status) {
+            let has_retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
             let retry_after = resp
                 .headers()
-                .get("retry-after")
+                .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok());
             if let Some(p) = permit {
-                p.on_throttle();
+                if crate::retry::is_throttle_response(status, has_retry_after) {
+                    p.on_throttle();
+                } else {
+                    drop(p);
+                }
             }
-            tokio::time::sleep(retry_backoff_duration(attempt, retry_after)).await;
-            attempt += 1;
-            continue;
+            if attempt < cfg.max_retries
+                && crate::retry::sleep_before_retry(
+                    retry_backoff_duration(attempt, retry_after),
+                    overall_deadline,
+                )
+                .await
+            {
+                attempt += 1;
+                continue;
+            }
         }
-
-        if let Some(p) = permit
-            && is_retryable_status(status) {
-                p.on_throttle();
-            }
         let cred_err = if !cfg.no_sign_request
             && !cfg.has_credentials()
             && resolved_dynamic.is_none()

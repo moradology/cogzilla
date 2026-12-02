@@ -1,7 +1,54 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
+
+use crate::error::IoError;
+
+/// Default per-origin maximum concurrent upstream fetches (`COGZILLA_MAX_UPSTREAM_FETCHES`).
+pub const DEFAULT_UPSTREAM_MAX_FETCHES: usize = 64;
+/// Default per-origin minimum concurrent upstream fetches (AIMD floor).
+pub const DEFAULT_UPSTREAM_MIN_FETCHES: usize = 4;
+/// Default maximum number of distinct upstream origins tracked in [`OriginLimiterPool`]
+/// (`COGZILLA_MAX_UPSTREAM_ORIGINS`).
+pub const DEFAULT_UPSTREAM_MAX_ORIGINS: usize = 1024;
+/// Default maximum seconds to wait for a per-origin concurrency permit
+/// (`COGZILLA_UPSTREAM_PERMIT_TIMEOUT_SECS`).
+pub const DEFAULT_UPSTREAM_PERMIT_TIMEOUT_SECS: u64 = 30;
+/// Default total wall-clock deadline in seconds for an upstream fetch including retries and body
+/// streaming (`COGZILLA_UPSTREAM_FETCH_DEADLINE_SECS`).
+pub const DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS: u64 = 60;
+
+fn parse_env_positive_usize(key: &str, default: usize) -> usize {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default)
+}
+
+fn parse_env_positive_u64(key: &str) -> Option<u64> {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+}
+
+pub(crate) fn env_permit_timeout() -> Duration {
+    Duration::from_secs(
+        parse_env_positive_u64("COGZILLA_UPSTREAM_PERMIT_TIMEOUT_SECS")
+            .unwrap_or(DEFAULT_UPSTREAM_PERMIT_TIMEOUT_SECS),
+    )
+}
+
+pub(crate) fn env_fetch_deadline(read_timeout: Duration) -> Duration {
+    if let Some(secs) = parse_env_positive_u64("COGZILLA_UPSTREAM_FETCH_DEADLINE_SECS") {
+        return Duration::from_secs(secs);
+    }
+    Duration::from_secs(DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS).max(read_timeout)
+}
 
 struct LimiterState {
     limit: f64,
@@ -11,20 +58,27 @@ struct LimiterState {
 }
 
 /// Throttle-only AIMD (Additive Increase, Multiplicative Decrease) concurrency limiter for
-/// upstream S3 / HTTP byte-range fetches.
+/// a single upstream origin (HTTP host, or S3/GCS/Azure bucket + endpoint).
 ///
 /// - Starts at `max_limit` (no cold-start penalty on healthy upstreams).
 /// - **Multiplicative decrease (`× 0.7`, floor `min_limit`)** only on explicit upstream distress
-///   (`429`, `503 SlowDown`, or retryable transport/timeout errors) — ignores RTT so variable
-///   byte-range sizes (8 KiB..4 MiB) and multi-region buckets never cause false throttling.
+///   (`429`, `503` with `Retry-After`, or request/fetch timeouts) — ignores RTT and generic origin
+///   errors (`500`/`502`/`504`/bare `503`) so variable byte-range sizes or broken URLs never cause
+///   spurious throttling.
 /// - **Additive increase (`+0.25` per clean response, i.e. `+1` every 4 successes)** back up to
 ///   `max_limit`.
 /// - Strictly FIFO waiter queue with direct permit handoff (zero thundering herd, zero spurious
 ///   wakeups during throttle drain, zero barging starvation).
-/// - RAII [`AimdPermit`] and cancellation guard guarantee `in_flight` never leaks on task abort.
+/// - Bounded permit-wait timeout ([`Self::acquire_timeout`] / [`Self::acquire_until`]) and total
+///   fetch deadline ([`Self::fetch_deadline`]) prevent saturated or trickle origins from stalling
+///   requests indefinitely.
+/// - RAII [`AimdPermit`] and cancellation guard guarantee `in_flight` and queued waiters never leak
+///   on task abort or timeout.
 pub struct AimdLimiter {
     min_limit: usize,
     max_limit: usize,
+    permit_timeout: Duration,
+    fetch_deadline: Duration,
     state: Mutex<LimiterState>,
 }
 
@@ -37,17 +91,35 @@ impl std::fmt::Debug for AimdLimiter {
             .field("current_limit", &self.effective_limit(st.limit))
             .field("in_flight", &st.in_flight)
             .field("throttles", &st.throttles)
+            .field("permit_timeout", &self.permit_timeout)
+            .field("fetch_deadline", &self.fetch_deadline)
             .finish_non_exhaustive()
     }
 }
 
 impl AimdLimiter {
     pub fn new(min_limit: usize, max_limit: usize) -> Self {
+        Self::with_deadlines(
+            min_limit,
+            max_limit,
+            Duration::from_secs(DEFAULT_UPSTREAM_PERMIT_TIMEOUT_SECS),
+            Duration::from_secs(DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS),
+        )
+    }
+
+    pub fn with_deadlines(
+        min_limit: usize,
+        max_limit: usize,
+        permit_timeout: Duration,
+        fetch_deadline: Duration,
+    ) -> Self {
         let max_limit = max_limit.max(1);
         let min_limit = min_limit.max(1).min(max_limit);
         Self {
             min_limit,
             max_limit,
+            permit_timeout,
+            fetch_deadline,
             state: Mutex::new(LimiterState {
                 limit: max_limit as f64,
                 in_flight: 0,
@@ -57,14 +129,53 @@ impl AimdLimiter {
         }
     }
 
-    /// Construct from `COGZILLA_MAX_UPSTREAM_FETCHES` (default `64`, floor `4`).
+    /// Override the maximum time a caller waits for a concurrency permit.
+    pub fn with_permit_timeout(mut self, timeout: Duration) -> Self {
+        self.permit_timeout = timeout;
+        self
+    }
+
+    /// Override the total wall-clock fetch deadline enforced across send, retries, and body read.
+    pub fn with_fetch_deadline(mut self, deadline: Duration) -> Self {
+        self.fetch_deadline = deadline;
+        self
+    }
+
+    /// Construct from `COGZILLA_MAX_UPSTREAM_FETCHES` (default `64`, floor `4`),
+    /// `COGZILLA_UPSTREAM_PERMIT_TIMEOUT_SECS` (default `30`), and
+    /// `COGZILLA_UPSTREAM_FETCH_DEADLINE_SECS` (default `60`).
     pub fn from_env() -> Self {
-        let max_limit = std::env::var("COGZILLA_MAX_UPSTREAM_FETCHES")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(64);
-        Self::new(4.min(max_limit), max_limit)
+        let max_limit = parse_env_positive_usize(
+            "COGZILLA_MAX_UPSTREAM_FETCHES",
+            DEFAULT_UPSTREAM_MAX_FETCHES,
+        );
+        let read_timeout = Duration::from_secs(parse_env_positive_u64("GDAL_HTTP_TIMEOUT").unwrap_or(30));
+        Self::with_deadlines(
+            DEFAULT_UPSTREAM_MIN_FETCHES.min(max_limit),
+            max_limit,
+            env_permit_timeout(),
+            env_fetch_deadline(read_timeout),
+        )
+    }
+
+    #[inline]
+    pub fn min_limit(&self) -> usize {
+        self.min_limit
+    }
+
+    #[inline]
+    pub fn max_limit(&self) -> usize {
+        self.max_limit
+    }
+
+    #[inline]
+    pub fn permit_timeout(&self) -> Duration {
+        self.permit_timeout
+    }
+
+    #[inline]
+    pub fn fetch_deadline(&self) -> Duration {
+        self.fetch_deadline
     }
 
     #[inline]
@@ -88,7 +199,7 @@ impl AimdLimiter {
 
     /// Acquire a concurrency permit, waiting asynchronously in FIFO order if
     /// `in_flight >= current_limit`.
-    /// Cancel-safe: dropping the returned future at any point never leaks a permit.
+    /// Cancel-safe: dropping the returned future at any point never leaks a permit or waiter.
     pub async fn acquire(&self) -> AimdPermit<'_> {
         let rx = {
             let mut st = self.state.lock();
@@ -116,6 +227,11 @@ impl AimdLimiter {
                     // If a permit was handed to us right as we were cancelled, release it.
                     if self.rx.try_recv().is_ok() {
                         self.limiter.release_neutral();
+                    } else {
+                        // Prune closed waiters so repeated timeouts on a saturated origin cannot
+                        // accumulate unbounded dead senders in `st.waiters`.
+                        let mut st = self.limiter.state.lock();
+                        st.waiters.retain(|tx| !tx.is_closed());
                     }
                 }
             }
@@ -134,6 +250,53 @@ impl AimdLimiter {
         }
     }
 
+    /// Acquire a concurrency permit, failing with [`IoError::UpstreamTimeout`] if no permit
+    /// becomes available within `timeout`.
+    pub async fn acquire_timeout(&self, timeout: Duration) -> Result<AimdPermit<'_>, IoError> {
+        if timeout.is_zero() {
+            let mut st = self.state.lock();
+            if st.waiters.is_empty() && st.in_flight < self.effective_limit(st.limit) {
+                st.in_flight += 1;
+                return Ok(AimdPermit {
+                    limiter: self,
+                    finished: false,
+                });
+            }
+            let limit = self.effective_limit(st.limit);
+            let in_flight = st.in_flight;
+            return Err(IoError::UpstreamTimeout(format!(
+                "timed out waiting for upstream concurrency permit (limit={limit}, in_flight={in_flight})"
+            )));
+        }
+
+        match tokio::time::timeout(timeout, self.acquire()).await {
+            Ok(permit) => Ok(permit),
+            Err(_) => Err(IoError::UpstreamTimeout(format!(
+                "timed out after {:.2}s waiting for upstream concurrency permit (limit={}, in_flight={})",
+                timeout.as_secs_f64(),
+                self.current_limit(),
+                self.in_flight(),
+            ))),
+        }
+    }
+
+    /// Acquire a concurrency permit, bounded by both `self.permit_timeout` and `overall_deadline`.
+    pub async fn acquire_until(
+        &self,
+        overall_deadline: tokio::time::Instant,
+    ) -> Result<AimdPermit<'_>, IoError> {
+        let now = tokio::time::Instant::now();
+        if now >= overall_deadline {
+            return Err(IoError::UpstreamTimeout(format!(
+                "upstream fetch exceeded total deadline of {:.2}s before acquiring permit",
+                self.fetch_deadline.as_secs_f64()
+            )));
+        }
+        let remaining = overall_deadline.saturating_duration_since(now);
+        let wait = self.permit_timeout.min(remaining);
+        self.acquire_timeout(wait).await
+    }
+
     pub fn current_limit(&self) -> usize {
         let st = self.state.lock();
         self.effective_limit(st.limit)
@@ -141,6 +304,15 @@ impl AimdLimiter {
 
     pub fn in_flight(&self) -> usize {
         self.state.lock().in_flight
+    }
+
+    pub fn waiter_count(&self) -> usize {
+        self.state
+            .lock()
+            .waiters
+            .iter()
+            .filter(|tx| !tx.is_closed())
+            .count()
     }
 
     pub fn throttle_events(&self) -> u64 {
@@ -186,13 +358,14 @@ impl std::fmt::Debug for AimdPermit<'_> {
 }
 
 impl AimdPermit<'_> {
-    /// Mark this attempt as clean (`200`/`206`), gently recovering the concurrency window.
+    /// Mark this attempt as clean (`200`/`206`/`304`), gently recovering the concurrency window.
     pub fn on_success(mut self) {
         self.finished = true;
         self.limiter.release_success();
     }
 
-    /// Mark this attempt as throttled/timed out (`429`, `503`, transport reset), backing off ×0.7.
+    /// Mark this attempt as throttled/timed out (`429`, `503` with `Retry-After`, or timeout),
+    /// backing off ×0.7 for this origin.
     pub fn on_throttle(mut self) {
         self.finished = true;
         self.limiter.release_throttle();
@@ -205,6 +378,286 @@ impl Drop for AimdPermit<'_> {
             self.limiter.release_neutral();
         }
     }
+}
+
+struct OriginPoolEntry {
+    limiter: Arc<AimdLimiter>,
+    last_used: u64,
+}
+
+struct OriginPoolState {
+    entries: HashMap<String, OriginPoolEntry>,
+    tick: u64,
+    evicted_throttles: u64,
+}
+
+/// Bounded per-origin pool of [`AimdLimiter`] instances.
+///
+/// Each distinct upstream origin (HTTP `scheme://host[:port]`, or S3/GCS/Azure bucket + endpoint)
+/// gets its own independent [`AimdLimiter`] so failures, throttling, or slow trickle responses on
+/// one origin can never reduce concurrency or stall requests to unrelated healthy origins.
+///
+/// When the number of tracked origins reaches `max_origins`, the least-recently-used idle origin
+/// (with `in_flight == 0` and no active waiters) is evicted so unbounded distinct client-chosen hosts
+/// cannot leak memory. Evicted origins' throttle counts are folded into a monotonic accumulator so
+/// aggregate telemetry never decreases.
+pub struct OriginLimiterPool {
+    min_limit: usize,
+    max_limit: usize,
+    max_origins: usize,
+    permit_timeout: Duration,
+    fetch_deadline: Duration,
+    state: Mutex<OriginPoolState>,
+}
+
+impl std::fmt::Debug for OriginLimiterPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let st = self.state.lock();
+        let origins = st.entries.len();
+        let in_flight: usize = st.entries.values().map(|e| e.limiter.in_flight()).sum();
+        let throttles = st.evicted_throttles
+            + st
+                .entries
+                .values()
+                .map(|e| e.limiter.throttle_events())
+                .sum::<u64>();
+        let current_limit = if st.entries.is_empty() {
+            self.max_limit
+        } else {
+            st.entries.values().map(|e| e.limiter.current_limit()).sum()
+        };
+        f.debug_struct("OriginLimiterPool")
+            .field("min_limit", &self.min_limit)
+            .field("max_limit", &self.max_limit)
+            .field("max_origins", &self.max_origins)
+            .field("origins", &origins)
+            .field("current_limit", &current_limit)
+            .field("in_flight", &in_flight)
+            .field("throttles", &throttles)
+            .field("permit_timeout", &self.permit_timeout)
+            .field("fetch_deadline", &self.fetch_deadline)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OriginLimiterPool {
+    pub fn new(min_limit: usize, max_limit: usize) -> Self {
+        Self::with_capacity(min_limit, max_limit, DEFAULT_UPSTREAM_MAX_ORIGINS)
+    }
+
+    pub fn with_capacity(min_limit: usize, max_limit: usize, max_origins: usize) -> Self {
+        let max_limit = max_limit.max(1);
+        let min_limit = min_limit.max(1).min(max_limit);
+        Self {
+            min_limit,
+            max_limit,
+            max_origins: max_origins.max(1),
+            permit_timeout: Duration::from_secs(DEFAULT_UPSTREAM_PERMIT_TIMEOUT_SECS),
+            fetch_deadline: Duration::from_secs(DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS),
+            state: Mutex::new(OriginPoolState {
+                entries: HashMap::new(),
+                tick: 0,
+                evicted_throttles: 0,
+            }),
+        }
+    }
+
+    pub fn with_permit_timeout(mut self, timeout: Duration) -> Self {
+        self.permit_timeout = timeout;
+        self
+    }
+
+    pub fn with_fetch_deadline(mut self, deadline: Duration) -> Self {
+        self.fetch_deadline = deadline;
+        self
+    }
+
+    /// Construct from `COGZILLA_MAX_UPSTREAM_FETCHES`, `COGZILLA_MAX_UPSTREAM_ORIGINS`,
+    /// `COGZILLA_UPSTREAM_PERMIT_TIMEOUT_SECS`, and `COGZILLA_UPSTREAM_FETCH_DEADLINE_SECS`.
+    pub fn from_env() -> Self {
+        let max_limit = parse_env_positive_usize(
+            "COGZILLA_MAX_UPSTREAM_FETCHES",
+            DEFAULT_UPSTREAM_MAX_FETCHES,
+        );
+        let max_origins = parse_env_positive_usize(
+            "COGZILLA_MAX_UPSTREAM_ORIGINS",
+            DEFAULT_UPSTREAM_MAX_ORIGINS,
+        );
+        let read_timeout =
+            Duration::from_secs(parse_env_positive_u64("GDAL_HTTP_TIMEOUT").unwrap_or(30));
+        Self::with_capacity(
+            DEFAULT_UPSTREAM_MIN_FETCHES.min(max_limit),
+            max_limit,
+            max_origins,
+        )
+        .with_permit_timeout(env_permit_timeout())
+        .with_fetch_deadline(env_fetch_deadline(read_timeout))
+    }
+
+    /// Return (or create) the [`AimdLimiter`] dedicated to `origin`.
+    pub fn for_origin(&self, origin: &str) -> Arc<AimdLimiter> {
+        let mut st = self.state.lock();
+        st.tick = st.tick.wrapping_add(1);
+        let tick = st.tick;
+
+        if let Some(entry) = st.entries.get_mut(origin) {
+            entry.last_used = tick;
+            return Arc::clone(&entry.limiter);
+        }
+
+        // Evict least-recently-used idle origins when at capacity.
+        while st.entries.len() >= self.max_origins {
+            let victim = st
+                .entries
+                .iter()
+                .filter(|(_, e)| e.limiter.in_flight() == 0 && e.limiter.waiter_count() == 0)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(key) = victim else {
+                // Every tracked origin has active in-flight requests; allow temporary overshoot
+                // rather than splitting an active origin across two limiters.
+                break;
+            };
+            if let Some(removed) = st.entries.remove(&key) {
+                st.evicted_throttles = st
+                    .evicted_throttles
+                    .saturating_add(removed.limiter.throttle_events());
+            }
+        }
+
+        let limiter = Arc::new(AimdLimiter::with_deadlines(
+            self.min_limit,
+            self.max_limit,
+            self.permit_timeout,
+            self.fetch_deadline,
+        ));
+        st.entries.insert(
+            origin.to_string(),
+            OriginPoolEntry {
+                limiter: Arc::clone(&limiter),
+                last_used: tick,
+            },
+        );
+        limiter
+    }
+
+    /// Look up an already-tracked origin limiter without inserting a new entry.
+    pub fn get_origin(&self, origin: &str) -> Option<Arc<AimdLimiter>> {
+        let st = self.state.lock();
+        st.entries.get(origin).map(|e| Arc::clone(&e.limiter))
+    }
+
+    /// Aggregate concurrency limit across tracked origins (or the configured per-origin `max_limit`
+    /// when no origins have been accessed yet).
+    pub fn current_limit(&self) -> usize {
+        let st = self.state.lock();
+        if st.entries.is_empty() {
+            self.max_limit
+        } else {
+            st.entries.values().map(|e| e.limiter.current_limit()).sum()
+        }
+    }
+
+    /// Total in-flight upstream requests across all tracked origins.
+    pub fn in_flight(&self) -> usize {
+        let st = self.state.lock();
+        st.entries.values().map(|e| e.limiter.in_flight()).sum()
+    }
+
+    /// Monotonic total throttle events across all tracked and previously evicted origins.
+    pub fn throttle_events(&self) -> u64 {
+        let st = self.state.lock();
+        st.evicted_throttles
+            .saturating_add(st.entries.values().map(|e| e.limiter.throttle_events()).sum())
+    }
+
+    /// Number of origins currently tracked in the pool.
+    pub fn origin_count(&self) -> usize {
+        self.state.lock().entries.len()
+    }
+
+    #[inline]
+    pub fn min_limit(&self) -> usize {
+        self.min_limit
+    }
+
+    #[inline]
+    pub fn max_limit(&self) -> usize {
+        self.max_limit
+    }
+
+    #[inline]
+    pub fn max_origins(&self) -> usize {
+        self.max_origins
+    }
+
+    #[inline]
+    pub fn permit_timeout(&self) -> Duration {
+        self.permit_timeout
+    }
+
+    #[inline]
+    pub fn fetch_deadline(&self) -> Duration {
+        self.fetch_deadline
+    }
+}
+
+fn normalize_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if let Ok(url) = reqwest::Url::parse(trimmed) {
+        let origin = url.origin().ascii_serialization();
+        if origin != "null" {
+            return origin;
+        }
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+/// Derive the canonical per-origin limiter key for any remote URI.
+///
+/// - HTTP(S) (including `/vsicurl/http(s)://...`): normalized `scheme://host[:port]` via RFC 6454
+///   origin serialization (default ports 80/443 stripped, host lowercased).
+/// - S3 (`s3://`, `/vsis3/`): `s3:<endpoint_or_aws>:<bucket>`.
+/// - GCS (`gs://`, `/vsigs/`): `gs:<endpoint_or_default>:<bucket>`.
+/// - Azure (`az://`, `abfs://`, `abfss://`, `/vsiaz/`):
+///   `az:<endpoint_or_azure>:<account>/<container>`.
+pub fn upstream_origin_key(
+    uri: &str,
+    s3_endpoint: Option<&str>,
+    gcs_endpoint: Option<&str>,
+    azure_endpoint: Option<&str>,
+) -> String {
+    if let Some((bucket, _)) = crate::s3::parse_s3_uri(uri) {
+        let ep = s3_endpoint
+            .filter(|s| !s.trim().is_empty())
+            .map(normalize_endpoint)
+            .unwrap_or_else(|| "aws".to_string());
+        return format!("s3:{ep}:{bucket}");
+    }
+    if let Some((bucket, _)) = crate::cloud::parse_gcs_uri(uri) {
+        let ep = gcs_endpoint
+            .filter(|s| !s.trim().is_empty())
+            .map(normalize_endpoint)
+            .unwrap_or_else(|| "gcs".to_string());
+        return format!("gs:{ep}:{bucket}");
+    }
+    if let Some(target) = crate::cloud::parse_azure_uri(uri, None) {
+        let ep = azure_endpoint
+            .filter(|s| !s.trim().is_empty())
+            .map(normalize_endpoint)
+            .unwrap_or_else(|| "azure".to_string());
+        return format!("az:{ep}:{}/{}", target.account, target.container);
+    }
+    let http_uri = uri.strip_prefix("/vsicurl/").unwrap_or(uri);
+    if (http_uri.starts_with("http://") || http_uri.starts_with("https://"))
+        && let Ok(url) = reqwest::Url::parse(http_uri)
+    {
+        let origin = url.origin().ascii_serialization();
+        if origin != "null" {
+            return origin;
+        }
+    }
+    "default".to_string()
 }
 
 #[cfg(test)]
@@ -243,7 +696,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropped_permit_never_leaks_and_wakes_waiter() {
-        let lim = std::sync::Arc::new(AimdLimiter::new(1, 1));
+        let lim = Arc::new(AimdLimiter::new(1, 1));
         let p = lim.acquire().await;
         assert_eq!(lim.in_flight(), 1);
 
@@ -254,10 +707,125 @@ mod tests {
         });
         tokio::task::yield_now().await;
         drop(p);
-        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+        tokio::time::timeout(Duration::from_secs(1), waiter)
             .await
             .expect("waiter deadlocked after permit drop")
             .unwrap();
         assert_eq!(lim.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn acquire_timeout_returns_upstream_timeout_and_prunes_waiters() {
+        let lim = Arc::new(AimdLimiter::new(1, 1));
+        let _held = lim.acquire().await;
+        assert_eq!(lim.in_flight(), 1);
+
+        for _ in 0..5 {
+            let err = lim
+                .acquire_timeout(Duration::from_millis(25))
+                .await
+                .expect_err("saturated limiter must time out");
+            assert!(
+                matches!(err, IoError::UpstreamTimeout(_)),
+                "expected UpstreamTimeout, got {err:?}"
+            );
+        }
+        assert_eq!(lim.waiter_count(), 0, "timed-out waiters must be pruned");
+        assert_eq!(lim.in_flight(), 1);
+
+        drop(_held);
+        assert_eq!(lim.in_flight(), 0);
+        let p = lim
+            .acquire_timeout(Duration::from_millis(50))
+            .await
+            .expect("permit should succeed after holder drops");
+        p.on_success();
+        assert_eq!(lim.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn origin_pool_isolates_origins_and_evicts_lru_idle() {
+        let pool = OriginLimiterPool::with_capacity(2, 16, 3);
+        let a = pool.for_origin("http://origin-a:8080");
+        let b = pool.for_origin("http://origin-b:8080");
+
+        // Throttle origin A all the way down to floor; origin B stays at full 16.
+        for _ in 0..10 {
+            a.acquire().await.on_throttle();
+        }
+        assert_eq!(a.current_limit(), 2);
+        assert_eq!(b.current_limit(), 16);
+        assert_eq!(pool.throttle_events(), 10);
+
+        // Hold a permit on origin A so it is active, touch B, insert C, then insert D:
+        // B is older than C and idle, while A is active, so B should be evicted first.
+        let _held_a = a.acquire().await;
+        let _c = pool.for_origin("http://origin-c:8080");
+        assert_eq!(pool.origin_count(), 3);
+
+        let _d = pool.for_origin("http://origin-d:8080");
+        assert_eq!(pool.origin_count(), 3);
+        assert!(pool.get_origin("http://origin-a:8080").is_some(), "active origin must not be evicted");
+        assert!(pool.get_origin("http://origin-b:8080").is_none(), "LRU idle origin must be evicted");
+
+        // Drop A's permit, touch C and D, then insert E -> A is evicted and its 10 throttles
+        // remain preserved in pool.throttle_events().
+        drop(_held_a);
+        let _ = pool.for_origin("http://origin-c:8080");
+        let _ = pool.for_origin("http://origin-d:8080");
+        let _ = pool.for_origin("http://origin-e:8080");
+        assert_eq!(pool.origin_count(), 3);
+        assert!(pool.get_origin("http://origin-a:8080").is_none());
+        assert_eq!(
+            pool.throttle_events(),
+            10,
+            "evicted throttle count must stay monotonic"
+        );
+    }
+
+    #[test]
+    fn origin_key_partitions_http_s3_gcs_azure() {
+        assert_eq!(
+            upstream_origin_key("http://Example.COM:80/path/a.tif", None, None, None),
+            "http://example.com"
+        );
+        assert_eq!(
+            upstream_origin_key("/vsicurl/https://cdn.example.org:443/x.tif?sig=1", None, None, None),
+            "https://cdn.example.org"
+        );
+        assert_eq!(
+            upstream_origin_key("http://127.0.0.1:9001/a.tif", None, None, None),
+            "http://127.0.0.1:9001"
+        );
+        assert_ne!(
+            upstream_origin_key("http://127.0.0.1:9001/a.tif", None, None, None),
+            upstream_origin_key("http://127.0.0.1:9002/a.tif", None, None, None)
+        );
+        assert_eq!(
+            upstream_origin_key("s3://bucket-a/dir/file.tif", None, None, None),
+            "s3:aws:bucket-a"
+        );
+        assert_eq!(
+            upstream_origin_key(
+                "s3://bucket-a/dir/file.tif",
+                Some("http://127.0.0.1:9000/"),
+                None,
+                None,
+            ),
+            "s3:http://127.0.0.1:9000:bucket-a"
+        );
+        assert_eq!(
+            upstream_origin_key("gs://my-gcs-bkt/a.tif", None, Some("https://storage.googleapis.com"), None),
+            "gs:https://storage.googleapis.com:my-gcs-bkt"
+        );
+        assert_eq!(
+            upstream_origin_key(
+                "az://acct/container/scene.tif",
+                None,
+                None,
+                Some("http://127.0.0.1:10000"),
+            ),
+            "az:http://127.0.0.1:10000:acct/container"
+        );
     }
 }
