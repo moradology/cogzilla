@@ -16,11 +16,9 @@ use bytes::Bytes;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::OpenedCog;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
+use cogzilla_kernel::{OutputFormat, ResampleMode};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_proj::CrsModel;
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use cogzilla_zonal::PolygonMask;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::bbox::{render_crs_bbox_style_with_ortho, render_native_preview_style};
@@ -316,118 +314,65 @@ pub fn describe_stac_stats_expr_parts(
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-#[allow(clippy::too_many_arguments)]
 pub async fn render_stac_raster_bbox_opt_with_ortho<S: CogBlockStore + crate::stac::ZarrByteStore>(
     tiler: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
     slot_bands: Option<&[u16]>,
-    bbox: [f64; 4],
-    dst_crs: &CrsModel,
-    native_preview: bool,
-    out_w: u32,
-    out_h: u32,
-    poly_mask: Option<&PolygonMask>,
-    bands: &RenderStyle,
-    resample: ResampleMode,
-    fmt: OutputFormat,
-    nodata: Option<f64>,
-    custom_lut: Option<&CustomColormap>,
-    cf: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
-    ortho: &OrthoOptions,
+    req: &crate::bbox::BboxRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
     if assets.iter().all(|a| matches!(a, NativeStacAsset::Cog(_))) {
         let cogs: Vec<Arc<OpenedCog>> = assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
-        return render_stac_bbox_opt_with_ortho(
-            tiler, &cogs, slot_bands, bbox, dst_crs, native_preview, out_w, out_h, poly_mask,
-            bands, resample, fmt, nodata, custom_lut, cf, return_mask, unscale, ortho,
-        )
-        .await;
+        return render_stac_bbox_opt_with_ortho(tiler, &cogs, slot_bands, req).await;
     }
     let tiler_assets: Vec<crate::stac::StacRasterAsset<Arc<S>>> =
         assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
-    render_mixed_raster_bbox_with_ortho(
-        tiler,
-        &tiler_assets,
-        &crate::bbox::BboxRenderRequest {
-            bbox,
-            dst_crs,
-            native_preview,
-            width: out_w,
-            height: out_h,
-            poly_mask,
-            style: bands,
-            resample,
-            format: fmt,
-            nodata_override: nodata,
-            custom_lut,
-            color_formula: cf,
-            return_mask,
-            unscale,
-            ortho,
-        },
-        slot_bands,
-    )
-    .await
+    render_mixed_raster_bbox_with_ortho(tiler, &tiler_assets, req, slot_bands).await
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-#[allow(clippy::too_many_arguments)]
 pub async fn render_stac_bbox_opt_with_ortho<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     slot_bands: Option<&[u16]>,
-    bbox: [f64; 4],
-    dst_crs: &CrsModel,
-    native_preview: bool,
-    out_w: u32,
-    out_h: u32,
-    poly_mask: Option<&PolygonMask>,
-    bands: &RenderStyle,
-    resample: ResampleMode,
-    fmt: OutputFormat,
-    nodata: Option<f64>,
-    custom_lut: Option<&CustomColormap>,
-    cf: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
-    ortho: &OrthoOptions,
+    req: &crate::bbox::BboxRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
     if let Some(ab) = slot_bands {
-        render_multi_asset_bbox_with_ortho(
+        render_multi_asset_bbox_with_ortho(tiler, cogs, ab, req).await
+    } else if req.native_preview {
+        render_native_preview_style(
             tiler,
             cogs,
-            ab,
-            &crate::bbox::BboxRenderRequest {
-                bbox,
-                dst_crs,
-                native_preview,
-                width: out_w,
-                height: out_h,
-                poly_mask,
-                style: bands,
-                resample,
-                format: fmt,
-                nodata_override: nodata,
-                custom_lut,
-                color_formula: cf,
-                return_mask,
-                unscale,
-                ortho,
-            },
-        )
-        .await
-    } else if native_preview {
-        render_native_preview_style(
-            tiler, cogs, bbox, out_w, out_h, bands, resample, fmt, nodata, custom_lut, cf,
-            return_mask, unscale,
+            req.bbox,
+            req.width,
+            req.height,
+            req.style,
+            req.resample,
+            req.format,
+            req.nodata_override,
+            req.custom_lut,
+            req.color_formula,
+            req.return_mask,
+            req.unscale,
         )
         .await
     } else {
         render_crs_bbox_style_with_ortho(
-            tiler, cogs, bbox, dst_crs, out_w, out_h, poly_mask, bands, resample, fmt, nodata,
-            custom_lut, cf, return_mask, unscale, ortho,
+            tiler,
+            cogs,
+            req.bbox,
+            req.dst_crs,
+            req.width,
+            req.height,
+            req.poly_mask,
+            req.style,
+            req.resample,
+            req.format,
+            req.nodata_override,
+            req.custom_lut,
+            req.color_formula,
+            req.return_mask,
+            req.unscale,
+            req.ortho,
         )
         .await
     }
@@ -477,9 +422,28 @@ pub async fn eval_single_epoch_spatial_alg_stats_native<S: CogBlockStore + crate
         .await?;
         return Ok(serde_json::json!({ "b1": stat }));
     }
+    let default_ortho = OrthoOptions::default();
     let raw = render_stac_raster_bbox_opt_with_ortho(
-        tiler, assets, dem_slots, bbox, &CrsModel::Geographic, true, out_w, out_h, None, bands,
-        resample, OutputFormat::RawF32, nodata, None, None, true, unscale, &OrthoOptions::default(),
+        tiler,
+        assets,
+        dem_slots,
+        &crate::bbox::BboxRenderRequest {
+            bbox,
+            dst_crs: &CrsModel::Geographic,
+            native_preview: true,
+            width: out_w,
+            height: out_h,
+            poly_mask: None,
+            style: bands,
+            resample,
+            format: OutputFormat::RawF32,
+            nodata_override: nodata,
+            custom_lut: None,
+            color_formula: None,
+            return_mask: true,
+            unscale,
+            ortho: &default_ortho,
+        },
     )
     .await?;
     Ok(crate::stac::server_helpers::raw_f32_planes_to_stats_map(

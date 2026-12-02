@@ -12,7 +12,7 @@ use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
 use crate::error::TilerError;
 
-use crate::exact_f64::render_exact_f64_array_with_ortho;
+use crate::exact_f64::{ExactF64RenderRequest, render_exact_f64_array_with_ortho};
 use super::geom::{BboxGridGeomParams, build_bbox_grid_geom};
 use super::grid::validate_multi_cog_grid;
 use super::render::{BboxRenderOutput, BboxResolvedRender, render_bbox_with_geom};
@@ -136,21 +136,23 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
                 return render_exact_f64_array_with_ortho(
                     engine,
                     &cogs[0],
-                    *bbox,
-                    dst_crs,
-                    native_preview,
-                    width,
-                    height,
-                    poly_mask,
-                    &b1,
-                    resample,
-                    nodata_override,
-                    unscale,
-                    kind,
-                    return_mask,
-                    matches!(*format, OutputFormat::RawF64),
-                    false,
-                    ortho,
+                    &ExactF64RenderRequest {
+                        bbox: *bbox,
+                        dst_crs,
+                        native_preview,
+                        width,
+                        height,
+                        poly_mask,
+                        bands_1based: &b1,
+                        resample,
+                        nodata_override,
+                        unscale,
+                        out_kind: kind,
+                        return_mask,
+                        as_raw_f64: matches!(*format, OutputFormat::RawF64),
+                        allow_empty: false,
+                        ortho,
+                    },
                 )
                 .await
                 .map(|b| BboxRenderOutput::Bytes(b, crate::plan::RenderPath::FusedCpu));
@@ -174,21 +176,23 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
                 let plane_bytes = render_exact_f64_array_with_ortho(
                     engine,
                     cog,
-                    *bbox,
-                    dst_crs,
-                    native_preview,
-                    width,
-                    height,
-                    poly_mask,
-                    &[1],
-                    resample,
-                    nodata_override,
-                    unscale,
-                    st,
-                    return_mask,
-                    true,
-                    false,
-                    ortho,
+                    &ExactF64RenderRequest {
+                        bbox: *bbox,
+                        dst_crs,
+                        native_preview,
+                        width,
+                        height,
+                        poly_mask,
+                        bands_1based: &[1],
+                        resample,
+                        nodata_override,
+                        unscale,
+                        out_kind: st,
+                        return_mask,
+                        as_raw_f64: true,
+                        allow_empty: false,
+                        ortho,
+                    },
                 )
                 .await?;
                 if plane_bytes.len() == n_px * 8 {

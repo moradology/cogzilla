@@ -117,7 +117,29 @@ async fn handle_get_statistics_multi_epoch(
         let db = if r.assets.len() > 1 { r.assets.len() as u16 } else { r.assets[0].band_count() };
         let mut bands = build_render_style(&pq_stac, db, widest_sample_type(&r.assets))?;
         if pq_stac.unscale { apply_unscale_cogs(&mut bands, &r.assets, r.slot_bands.as_deref()); }
-        let raw = render_stac_raster_bbox_opt_with_ortho(&engine.tiler, &r.assets, r.slot_bands.as_deref(), eval_bbox, &eval_crs, false, out_w, out_h, None, &bands, pq_stac.resample, OutputFormat::RawF32, pq_stac.nodata, None, None, true, pq_stac.unscale, &ortho_def).await?;
+        let raw = render_stac_raster_bbox_opt_with_ortho(
+            &engine.tiler,
+            &r.assets,
+            r.slot_bands.as_deref(),
+            &cogzilla_tiler::bbox::BboxRenderRequest {
+                bbox: eval_bbox,
+                dst_crs: &eval_crs,
+                native_preview: false,
+                width: out_w,
+                height: out_h,
+                poly_mask: None,
+                style: &bands,
+                resample: pq_stac.resample,
+                format: OutputFormat::RawF32,
+                nodata_override: pq_stac.nodata,
+                custom_lut: None,
+                color_formula: None,
+                return_mask: true,
+                unscale: pq_stac.unscale,
+                ortho: &ortho_def,
+            },
+        )
+        .await?;
         let val = raw_f32_planes_to_stats_map(&engine.tiler, &raw, (out_w as usize) * (out_h as usize), pq_stac.algorithm.as_deref().unwrap_or("algorithm"), &build_stats_options(&pq_stac, false)?);
         return Ok((Bytes::from(val.to_string()), "application/json"));
     }

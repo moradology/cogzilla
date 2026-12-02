@@ -27,31 +27,69 @@ pub(crate) async fn fetch_blocks_for_mask_mode<S: CogBlockStore>(
     }
 }
 
+/// Borrowed parameter bundle for [`render_exact_f64_array_with_ortho`].
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
+pub struct ExactF64RenderRequest<'a> {
+    /// Target bounding box in `dst_crs` (or native pixel space when `native_preview` is `true`).
+    pub bbox: [f64; 4],
+    /// Destination coordinate reference system.
+    pub dst_crs: &'a cogzilla_proj::CrsModel,
+    /// When `true`, render directly in native pixel space without CRS reprojection.
+    pub native_preview: bool,
+    /// Output width in pixels.
+    pub width: u32,
+    /// Output height in pixels.
+    pub height: u32,
+    /// Optional polygon/line/point mask in `dst_crs`.
+    pub poly_mask: Option<&'a PolygonMask>,
+    /// 1-based band indices to extract.
+    pub bands_1based: &'a [u16],
+    /// Resampling kernel.
+    pub resample: ResampleMode,
+    /// Optional nodata override.
+    pub nodata_override: Option<f64>,
+    /// Whether to apply scale/offset unscaling.
+    pub unscale: bool,
+    /// Output sample type used when encoding `.npy` output.
+    pub out_kind: cogzilla_raster::SampleType,
+    /// Whether to apply embedded alpha/mask bands.
+    pub return_mask: bool,
+    /// When `true`, emit raw little-endian `f64` planes; otherwise emit `.npy`.
+    pub as_raw_f64: bool,
+    /// When `true`, return an all-nodata buffer instead of `Empty` if no pixels intersect.
+    pub allow_empty: bool,
+    /// Orthorectification / RPC options.
+    pub ortho: &'a crate::ortho::OrthoOptions,
+}
+
 /// Full-precision `f64` data-array renderer for wide TIFF sample types (`Uint32`, `Int32`,
 /// `Uint64`, `Int64`, `Float64`) on unstyled `.npy` and `.tif` routes (`/cog/preview`,
 /// `/cog/bbox`, `/cog/feature`, `/cog/tiles`), bypassing `f32` quantization while leaving the
 /// hot 8-bit/f32 render path untouched.
-#[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
 pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
-    mut bbox: [f64; 4],
-    dst_crs: &cogzilla_proj::CrsModel,
-    native_preview: bool,
-    width: u32,
-    height: u32,
-    poly_mask: Option<&PolygonMask>,
-    bands_1based: &[u16],
-    resample: ResampleMode,
-    nodata_override: Option<f64>,
-    unscale: bool,
-    out_kind: cogzilla_raster::SampleType,
-    return_mask: bool,
-    as_raw_f64: bool,
-    allow_empty: bool,
-    ortho: &crate::ortho::OrthoOptions,
+    req: &ExactF64RenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
+    let ExactF64RenderRequest {
+        mut bbox,
+        dst_crs,
+        native_preview,
+        width,
+        height,
+        poly_mask,
+        bands_1based,
+        resample,
+        nodata_override,
+        unscale,
+        out_kind,
+        return_mask,
+        as_raw_f64,
+        allow_empty,
+        ortho,
+    } = *req;
     if !native_preview {
         bbox = crate::geo::normalize_render_bbox(bbox, dst_crs)?;
     }

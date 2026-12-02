@@ -131,10 +131,28 @@ pub(super) async fn render_stac_bbox_opt_with_ortho(
     spec: &StacBboxRenderSpec<'_>,
 ) -> Result<Bytes, EngineError> {
     tile_helpers::render_stac_bbox_opt_with_ortho(
-        &engine.tiler, cogs, spec.slot_bands, spec.bbox, spec.dst_crs, spec.native_preview,
-        spec.out_w, spec.out_h, spec.poly_mask, spec.bands, spec.resample, spec.fmt,
-        spec.nodata, spec.custom_lut, spec.cf, spec.return_mask, spec.unscale, spec.ortho,
-    ).await
+        &engine.tiler,
+        cogs,
+        spec.slot_bands,
+        &cogzilla_tiler::bbox::BboxRenderRequest {
+            bbox: spec.bbox,
+            dst_crs: spec.dst_crs,
+            native_preview: spec.native_preview,
+            width: spec.out_w,
+            height: spec.out_h,
+            poly_mask: spec.poly_mask,
+            style: spec.bands,
+            resample: spec.resample,
+            format: spec.fmt,
+            nodata_override: spec.nodata,
+            custom_lut: spec.custom_lut,
+            color_formula: spec.cf,
+            return_mask: spec.return_mask,
+            unscale: spec.unscale,
+            ortho: spec.ortho,
+        },
+    )
+    .await
 }
 
 pub(super) fn resolve_bbox_dst_crs(pq: &ParsedQuery) -> Option<(cogzilla_tiler::deps::proj::CrsModel, u16)> {

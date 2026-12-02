@@ -65,13 +65,15 @@ fn maybe_upgrade_multiband_default(
         style,
         fmt,
         ct,
-        pq.bidx.is_empty(),
-        pq.expr_raw.is_some(),
-        pq.algorithm.is_some(),
-        !pq.rescale.is_empty(),
-        pq.colormap_explicit,
-        pq.custom_colormap_json.is_some(),
-        pq.color_formula.is_some(),
+        core_tile::MultibandDefaultHints {
+            bidx_empty: pq.bidx.is_empty(),
+            has_expr: pq.expr_raw.is_some(),
+            has_algorithm: pq.algorithm.is_some(),
+            has_rescale: !pq.rescale.is_empty(),
+            colormap_explicit: pq.colormap_explicit,
+            has_custom_colormap: pq.custom_colormap_json.is_some(),
+            has_color_formula: pq.color_formula.is_some(),
+        },
         default_bands,
     )
 }
@@ -87,12 +89,14 @@ fn keep_algorithm_bands(
         style,
         fmt,
         ct,
-        &pq.bidx,
-        pq.algorithm.as_deref(),
-        pq.expr_raw.is_some(),
-        array_type::shown(pq),
-        !pq.asset_exprs.is_empty(),
-        default_bands,
+        &core_tile::AlgorithmBandHints {
+            bidx: &pq.bidx,
+            algorithm: pq.algorithm.as_deref(),
+            has_expr: pq.expr_raw.is_some(),
+            is_shown: array_type::shown(pq),
+            has_asset_exprs: !pq.asset_exprs.is_empty(),
+            default_bands,
+        },
     )
 }
 

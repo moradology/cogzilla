@@ -14,18 +14,33 @@ use crate::plan::RenderStyle;
 use crate::plan::dims::resolve_resample;
 use crate::style::resolve::{StyleInputs, build_render_style};
 
-#[allow(clippy::too_many_arguments)]
+/// Query-level flags controlling whether [`maybe_upgrade_multiband_default`]
+/// promotes an unstyled default selection to [`RenderStyle::MultiBand`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MultibandDefaultHints {
+    /// Whether the request omitted explicit `bidx` band indices.
+    pub bidx_empty: bool,
+    /// Whether an `expression` parameter was supplied.
+    pub has_expr: bool,
+    /// Whether an `algorithm` parameter was supplied.
+    pub has_algorithm: bool,
+    /// Whether any `rescale` range was supplied.
+    pub has_rescale: bool,
+    /// Whether a named colormap was explicitly requested.
+    pub colormap_explicit: bool,
+    /// Whether a custom JSON colormap was supplied.
+    pub has_custom_colormap: bool,
+    /// Whether a `color_formula` was supplied.
+    pub has_color_formula: bool,
+}
+
+/// Upgrade an unstyled 2-band or 4..=15-band default selection to
+/// [`RenderStyle::MultiBand`] for raw/array and unstyled GeoTIFF outputs.
 pub fn maybe_upgrade_multiband_default(
     bands: RenderStyle,
     fmt: OutputFormat,
     ct: &str,
-    bidx_empty: bool,
-    has_expr: bool,
-    has_algorithm: bool,
-    has_rescale: bool,
-    colormap_explicit: bool,
-    has_custom_colormap: bool,
-    has_color_formula: bool,
+    hints: MultibandDefaultHints,
     default_bands: u16,
 ) -> RenderStyle {
     if matches!(
@@ -34,16 +49,16 @@ pub fn maybe_upgrade_multiband_default(
     ) {
         return bands;
     }
-    if bidx_empty
-        && !has_expr
-        && !has_algorithm
+    if hints.bidx_empty
+        && !hints.has_expr
+        && !hints.has_algorithm
         && (default_bands == 2 || (4..=15).contains(&default_bands))
         && (matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
             || (ct == GEOTIFF_CONTENT_TYPE
-                && !has_rescale
-                && !colormap_explicit
-                && !has_custom_colormap
-                && !has_color_formula))
+                && !hints.has_rescale
+                && !hints.colormap_explicit
+                && !hints.has_custom_colormap
+                && !hints.has_color_formula))
     {
         return RenderStyle::MultiBand {
             bands_1based: (1..=default_bands).collect(),
@@ -52,35 +67,49 @@ pub fn maybe_upgrade_multiband_default(
     bands
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Query-level flags controlling whether [`keep_algorithm_bands`] preserves
+/// multi-band selections for band-preserving algorithms (`cast`, `ceil`, `floor`).
+#[derive(Debug, Clone, Copy)]
+pub struct AlgorithmBandHints<'a> {
+    /// Explicitly requested 1-based band indices (empty for default bands).
+    pub bidx: &'a [u16],
+    /// Requested algorithm name, if any.
+    pub algorithm: Option<&'a str>,
+    /// Whether an `expression` parameter was supplied.
+    pub has_expr: bool,
+    /// Whether the output is styled for visual display (`shown`).
+    pub is_shown: bool,
+    /// Whether per-asset expressions were supplied.
+    pub has_asset_exprs: bool,
+    /// Default band count of the source dataset.
+    pub default_bands: u16,
+}
+
+/// Preserve multi-band selections (2 or 4..=15 bands) when running
+/// band-preserving algorithms (`cast`, `ceil`, `floor`) into array/GeoTIFF outputs.
 pub fn keep_algorithm_bands(
     bands: RenderStyle,
     fmt: OutputFormat,
     ct: &str,
-    bidx: &[u16],
-    algorithm: Option<&str>,
-    has_expr: bool,
-    is_shown: bool,
-    has_asset_exprs: bool,
-    default_bands: u16,
+    hints: &AlgorithmBandHints<'_>,
 ) -> RenderStyle {
     let array = fmt == OutputFormat::Npy || ct == GEOTIFF_CONTENT_TYPE;
-    let asked = if bidx.is_empty() {
-        usize::from(default_bands)
+    let asked = if hints.bidx.is_empty() {
+        usize::from(hints.default_bands)
     } else {
-        bidx.len()
+        hints.bidx.len()
     };
-    if matches!(algorithm, Some("cast" | "ceil" | "floor"))
-        && !has_expr
+    if matches!(hints.algorithm, Some("cast" | "ceil" | "floor"))
+        && !hints.has_expr
         && array
-        && !is_shown
-        && !has_asset_exprs
+        && !hints.is_shown
+        && !hints.has_asset_exprs
         && (asked == 2 || (4..=15).contains(&asked))
     {
-        let bands_1based = if bidx.is_empty() {
-            (1..=default_bands).collect()
+        let bands_1based = if hints.bidx.is_empty() {
+            (1..=hints.default_bands).collect()
         } else {
-            bidx.to_vec()
+            hints.bidx.to_vec()
         };
         return RenderStyle::MultiBand { bands_1based };
     }
@@ -163,13 +192,15 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         style,
         format,
         content_type,
-        bq.bidx.is_empty(),
-        bq.expr_raw.is_some(),
-        bq.algorithm.is_some(),
-        bq.has_any_rescale,
-        bq.colormap_explicit,
-        bq.has_custom_colormap,
-        q.has_color_formula,
+        MultibandDefaultHints {
+            bidx_empty: bq.bidx.is_empty(),
+            has_expr: bq.expr_raw.is_some(),
+            has_algorithm: bq.algorithm.is_some(),
+            has_rescale: bq.has_any_rescale,
+            colormap_explicit: bq.colormap_explicit,
+            has_custom_colormap: bq.has_custom_colormap,
+            has_color_formula: q.has_color_formula,
+        },
         eff_default_bands,
     );
     let style = if typed_arrays {
@@ -177,12 +208,14 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
             style,
             format,
             content_type,
-            bq.bidx,
-            bq.algorithm,
-            bq.expr_raw.is_some(),
-            q.is_shown,
-            q.has_asset_exprs,
-            eff_default_bands,
+            &AlgorithmBandHints {
+                bidx: bq.bidx,
+                algorithm: bq.algorithm,
+                has_expr: bq.expr_raw.is_some(),
+                is_shown: q.is_shown,
+                has_asset_exprs: q.has_asset_exprs,
+                default_bands: eff_default_bands,
+            },
         )
     } else {
         style
@@ -277,4 +310,187 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         },
         content_type,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat};
+
+    use super::*;
+
+    fn single_band() -> RenderStyle {
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        }
+    }
+
+    #[test]
+    fn maybe_upgrade_multiband_default_covers_all_branches() {
+        let base_hints = MultibandDefaultHints {
+            bidx_empty: true,
+            ..Default::default()
+        };
+
+        // 1. Npy and RawF32 upgrade 2-band and 4..=15-band defaults even when styled flags are set.
+        for default_bands in [2u16, 4, 15] {
+            for fmt in [OutputFormat::Npy, OutputFormat::RawF32] {
+                let hints = MultibandDefaultHints {
+                    has_rescale: true,
+                    colormap_explicit: true,
+                    has_custom_colormap: true,
+                    has_color_formula: true,
+                    ..base_hints
+                };
+                let got = maybe_upgrade_multiband_default(
+                    single_band(),
+                    fmt,
+                    "application/octet-stream",
+                    hints,
+                    default_bands,
+                );
+                assert!(matches!(
+                    got,
+                    RenderStyle::MultiBand { ref bands_1based }
+                        if bands_1based == &(1..=default_bands).collect::<Vec<_>>()
+                ));
+            }
+        }
+
+        // 2. Band counts outside {2} U 4..=15 (e.g. 1, 3, 16) do not upgrade.
+        for default_bands in [1u16, 3, 16] {
+            let got = maybe_upgrade_multiband_default(
+                single_band(),
+                OutputFormat::Npy,
+                "application/x-npy",
+                base_hints,
+                default_bands,
+            );
+            assert!(matches!(got, RenderStyle::SingleBand { .. }));
+        }
+
+        // 3. GeoTIFF upgrades only when completely unstyled.
+        let got = maybe_upgrade_multiband_default(
+            single_band(),
+            OutputFormat::Png,
+            GEOTIFF_CONTENT_TYPE,
+            base_hints,
+            4,
+        );
+        assert!(matches!(
+            got,
+            RenderStyle::MultiBand { ref bands_1based } if bands_1based == &[1, 2, 3, 4]
+        ));
+
+        for blocked in [
+            MultibandDefaultHints { has_rescale: true, ..base_hints },
+            MultibandDefaultHints { colormap_explicit: true, ..base_hints },
+            MultibandDefaultHints { has_custom_colormap: true, ..base_hints },
+            MultibandDefaultHints { has_color_formula: true, ..base_hints },
+        ] {
+            let got = maybe_upgrade_multiband_default(
+                single_band(),
+                OutputFormat::Png,
+                GEOTIFF_CONTENT_TYPE,
+                blocked,
+                4,
+            );
+            assert!(matches!(got, RenderStyle::SingleBand { .. }));
+        }
+
+        // 4. Non-array visual PNG never upgrades.
+        let got = maybe_upgrade_multiband_default(
+            single_band(),
+            OutputFormat::Png,
+            "image/png",
+            base_hints,
+            4,
+        );
+        assert!(matches!(got, RenderStyle::SingleBand { .. }));
+
+        // 5. Explicit bidx, expr, or algorithm disables upgrade.
+        for blocked in [
+            MultibandDefaultHints { bidx_empty: false, ..base_hints },
+            MultibandDefaultHints { has_expr: true, ..base_hints },
+            MultibandDefaultHints { has_algorithm: true, ..base_hints },
+        ] {
+            let got = maybe_upgrade_multiband_default(
+                single_band(),
+                OutputFormat::Npy,
+                "application/x-npy",
+                blocked,
+                4,
+            );
+            assert!(matches!(got, RenderStyle::SingleBand { .. }));
+        }
+
+        // 6. Complex styles are returned untouched.
+        let complex = RenderStyle::Complex {
+            band_1based: 1,
+            mode: ComplexMode::Amplitude,
+            rescale: (0.0, 1.0),
+            colormap: ColormapName::Grayscale,
+        };
+        let got = maybe_upgrade_multiband_default(
+            complex,
+            OutputFormat::Npy,
+            "application/x-npy",
+            base_hints,
+            4,
+        );
+        assert!(matches!(got, RenderStyle::Complex { .. }));
+    }
+
+    #[test]
+    fn keep_algorithm_bands_covers_all_branches() {
+        let base = AlgorithmBandHints {
+            bidx: &[],
+            algorithm: Some("cast"),
+            has_expr: false,
+            is_shown: false,
+            has_asset_exprs: false,
+            default_bands: 4,
+        };
+
+        // 1. Default bands preserved for cast/ceil/floor into Npy or GeoTIFF.
+        for alg in ["cast", "ceil", "floor"] {
+            let hints = AlgorithmBandHints { algorithm: Some(alg), ..base };
+            let got = keep_algorithm_bands(single_band(), OutputFormat::Npy, "application/x-npy", &hints);
+            assert!(matches!(
+                got,
+                RenderStyle::MultiBand { ref bands_1based } if bands_1based == &[1, 2, 3, 4]
+            ));
+            let got_tif = keep_algorithm_bands(single_band(), OutputFormat::Png, GEOTIFF_CONTENT_TYPE, &hints);
+            assert!(matches!(
+                got_tif,
+                RenderStyle::MultiBand { ref bands_1based } if bands_1based == &[1, 2, 3, 4]
+            ));
+        }
+
+        // 2. Explicit bidx is preserved verbatim for 2 or 4..=15 bands.
+        let explicit = AlgorithmBandHints { bidx: &[3, 1], default_bands: 3, ..base };
+        let got = keep_algorithm_bands(single_band(), OutputFormat::Npy, "application/x-npy", &explicit);
+        assert!(matches!(
+            got,
+            RenderStyle::MultiBand { ref bands_1based } if bands_1based == &[3, 1]
+        ));
+
+        // 3. Disqualified by non-matching algorithm, expr, shown, asset_exprs, visual format, or band count.
+        for blocked in [
+            AlgorithmBandHints { algorithm: Some("hillshade"), ..base },
+            AlgorithmBandHints { algorithm: None, ..base },
+            AlgorithmBandHints { has_expr: true, ..base },
+            AlgorithmBandHints { is_shown: true, ..base },
+            AlgorithmBandHints { has_asset_exprs: true, ..base },
+            AlgorithmBandHints { default_bands: 3, ..base },
+            AlgorithmBandHints { bidx: &[1, 2, 3], ..base },
+        ] {
+            let got = keep_algorithm_bands(single_band(), OutputFormat::Npy, "application/x-npy", &blocked);
+            assert!(matches!(got, RenderStyle::SingleBand { .. }));
+        }
+
+        let got_png = keep_algorithm_bands(single_band(), OutputFormat::Png, "image/png", &base);
+        assert!(matches!(got_png, RenderStyle::SingleBand { .. }));
+    }
 }
