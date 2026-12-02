@@ -105,3 +105,35 @@ async fn getmap_without_version_is_a_service_exception() {
     assert_eq!(v130.body, wmtver.body);
     assert_eq!(v130.body, lat_first.body);
 }
+
+// WMS 1.3.0 §7.2.3.1: "Every server shall support the default text/xml format defined in
+// Annex A. Support for other formats is optional. ... If the request specifies a format not
+// supported by the server, the server shall respond with the default text/xml format."
+// §6.10: "the Content-type header of the response shall be exactly the MIME type given in
+// the valid request." WMS 1.1.1 has no FORMAT on GetCapabilities (Table 4) and one MIME
+// type for the document (§6.5.3 Table 3, §6.6).
+#[tokio::test]
+async fn getcapabilities_content_type_follows_format() {
+    let (_temp, url) = fixture();
+    let engine = test_engine();
+    for (query, content_type) in [
+        ("VERSION=1.3.0", "text/xml"),
+        ("", "text/xml"),
+        ("VERSION=1.3.0&FORMAT=text/xml", "text/xml"),
+        ("VERSION=1.3.0&FORMAT=application/xml", "application/xml"),
+        ("VERSION=1.3.0&format=application/xml", "application/xml"),
+        ("VERSION=1.3.0&FORMAT=text/html", "text/xml"),
+        ("VERSION=1.3.0&FORMAT=image/png", "text/xml"),
+        ("VERSION=1.1.1", "application/vnd.ogc.wms_xml"),
+        ("VERSION=1.1.1&FORMAT=text/xml", "application/vnd.ogc.wms_xml"),
+    ] {
+        let response = wms(&engine, &url, &format!("SERVICE=WMS&REQUEST=GetCapabilities&{query}")).await;
+        assert_eq!(response.status, StatusCode::OK, "{query}: {}", text(&response));
+        assert_eq!(response.content_type(), Some(content_type), "{query}");
+    }
+    // Every format the 1.3.0 document lists for GetCapabilities is one of those served.
+    let document = text(&wms(&engine, &url, "SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0").await);
+    let listed = document.split("<GetCapabilities>").nth(1).unwrap().split("</GetCapabilities>").next().unwrap();
+    let formats: Vec<&str> = listed.split("<Format>").skip(1).map(|rest| &rest[..rest.find('<').unwrap()]).collect();
+    assert_eq!(formats, ["text/xml", "application/xml"]);
+}

@@ -141,10 +141,12 @@ async fn handle_cog_wms_inner(
             });
             let xml = build_wms_capabilities(host, raw_query, bounds, native, version);
             // WMS 1.1.1 §6.5.3 gives its capabilities document a MIME type of its own, and §6.6
-            // has the server return it.
+            // has the server return it. WMS 1.3.0 §7.2.3.1: the default is text/xml, FORMAT may
+            // ask for another advertised format, and an unsupported one gets the default.
             let content_type = match version {
                 WmsVersion::V1_1_1 => "application/vnd.ogc.wms_xml",
-                WmsVersion::V1_3_0 => "application/xml",
+                WmsVersion::V1_3_0 if wms_format_raw.as_deref().map(str::trim) == Some("application/xml") => "application/xml",
+                WmsVersion::V1_3_0 => "text/xml",
             };
             Ok(WmsOutcome::Payload(Bytes::from(xml), content_type))
         }

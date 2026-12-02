@@ -790,7 +790,7 @@ async fn snap_cog_wms_capabilities_1_1_1() {
 async fn wms_getcapabilities_answers_in_the_negotiated_version() {
     let (_temp, url) = cog_fixture();
     let engine = test_engine();
-    let v130 = ("<WMS_Capabilities version=\"1.3.0\"", "application/xml");
+    let v130 = ("<WMS_Capabilities version=\"1.3.0\"", "text/xml");
     let v111 = ("<WMT_MS_Capabilities version=\"1.1.1\"", "application/vnd.ogc.wms_xml");
     for (version, (root, content_type)) in [
         ("", v130),
