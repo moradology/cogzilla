@@ -173,3 +173,205 @@ pub(super) fn parse_dims_and_ext<'a>(dims_ext_opt: Option<&'a str>, fallback_ext
         None => Ok((None, fallback_ext)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::query::{AssetEntry, parse_query};
+    use cogzilla_tiler::deps::raster::SampleType;
+
+    #[derive(Clone, Debug)]
+    struct MockAsset {
+        bands: u16,
+        sample_type: SampleType,
+    }
+
+    impl StacAssetLike for MockAsset {
+        fn asset_band_count(&self) -> u16 { self.bands }
+        fn asset_sample_type(&self) -> SampleType { self.sample_type }
+        fn asset_scale_offset(&self, _band_0based: usize) -> (f32, f32) { (1.0, 0.0) }
+        fn asset_nodata_f64(&self) -> Option<f64> { None }
+        fn asset_as_cog(&self) -> Option<&cogzilla_tiler::deps::io::OpenedCog> { None }
+    }
+
+    #[test]
+    fn stac_zarr_slot_opts_aligned_and_fallback_lookup() {
+        let mut pq = parse_query(None);
+        pq.asset_entries = vec![
+            AssetEntry {
+                name: "temp".into(),
+                variable: Some("t2m".into()),
+                group: Some("surface".into()),
+                sel: vec!["time=0".into()],
+                bands: Some(vec![3]),
+                ..Default::default()
+            },
+            AssetEntry {
+                name: "precip".into(),
+                variable: Some("tp".into()),
+                bands: Some(vec![1]),
+                ..Default::default()
+            },
+        ];
+
+        // Aligned names path.
+        let aligned = stac_zarr_slot_opts(&pq, &["temp".into(), "precip".into()]);
+        assert_eq!(aligned.len(), 2);
+        assert_eq!(aligned[0].variable.as_deref(), Some("t2m"));
+        assert_eq!(aligned[0].group.as_deref(), Some("surface"));
+        assert_eq!(aligned[0].sel, vec!["time=0"]);
+        assert_eq!(aligned[0].bidx_0based, Some(2));
+        assert_eq!(aligned[1].variable.as_deref(), Some("tp"));
+        assert_eq!(aligned[1].bidx_0based, Some(0));
+
+        // Unaligned names path (reordered + unknown asset falls back to Default).
+        let unaligned = stac_zarr_slot_opts(&pq, &["precip".into(), "missing".into()]);
+        assert_eq!(unaligned.len(), 2);
+        assert_eq!(unaligned[0].variable.as_deref(), Some("tp"));
+        assert_eq!(unaligned[1].variable, None);
+        assert_eq!(unaligned[1].bidx_0based, None);
+    }
+
+    #[test]
+    fn stac_asset_expr_nth_and_selected_bands_handle_duplicates_and_missing() {
+        let mut pq = parse_query(None);
+        pq.asset_exprs = vec![
+            ("visual".into(), "b1*2".into()),
+            ("visual".into(), "b2+1".into()),
+        ];
+        pq.asset_bidx = vec![("visual".into(), vec![1, 3])];
+
+        assert_eq!(stac_asset_expr_nth(&pq, "visual", 0), Some("b1*2"));
+        assert_eq!(stac_asset_expr_nth(&pq, "visual", 1), Some("b2+1"));
+        // Out-of-range occurrence falls back to last expression for that asset.
+        assert_eq!(stac_asset_expr_nth(&pq, "visual", 5), Some("b2+1"));
+        assert_eq!(stac_asset_expr_nth(&pq, "other", 0), None);
+
+        assert_eq!(stac_asset_selected_bands(&pq, "visual"), Some([1, 3].as_slice()));
+        assert_eq!(stac_asset_selected_bands(&pq, "other"), None);
+    }
+
+    #[test]
+    fn stac_entry_options_aligned_uses_named_bidx_fallback_and_unaligned_uses_occurrences() {
+        let mut pq = parse_query(None);
+        pq.asset_entries = vec![
+            AssetEntry {
+                name: "red".into(),
+                expression: Some("b1/10000".into()),
+                bands: None,
+                ..Default::default()
+            },
+            AssetEntry {
+                name: "nir".into(),
+                expression: None,
+                bands: Some(vec![2]),
+                ..Default::default()
+            },
+        ];
+        pq.asset_bidx_by_name = vec![("red".into(), vec![1])];
+
+        let aligned = stac_entry_options(&pq, &["red".into(), "nir".into()]);
+        assert_eq!(aligned[0], (Some("b1/10000".into()), Some(vec![1])));
+        assert_eq!(aligned[1], (None, Some(vec![2])));
+
+        // Fallback path when names do not match asset_entries.
+        pq.asset_exprs = vec![
+            ("b".into(), "b1".into()),
+            ("b".into(), "b2".into()),
+        ];
+        pq.asset_bidx = vec![("b".into(), vec![1, 2])];
+        let unaligned = stac_entry_options(&pq, &["b".into(), "b".into()]);
+        assert_eq!(unaligned[0], (Some("b1".into()), Some(vec![1, 2])));
+        assert_eq!(unaligned[1], (Some("b2".into()), Some(vec![1, 2])));
+    }
+
+    #[test]
+    fn expand_stac_asset_bidx_expands_multiband_asset_slots() {
+        // Single multi-band asset with asset_bidx overrides pq.bidx without duplicating the COG.
+        let mut pq_single = parse_query(Some("asset_bidx=visual|1,2"));
+        let (single_cogs, single_slots) = expand_stac_asset_bidx(
+            &mut pq_single,
+            &["visual".to_string()],
+            vec![MockAsset { bands: 3, sample_type: SampleType::Uint8 }],
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(single_cogs.len(), 1);
+        assert!(single_slots.is_none());
+        assert_eq!(pq_single.bidx, vec![1, 2]);
+
+        // Multi-asset stack with asset_bidx expands into per-band slots.
+        let mut pq_multi = parse_query(Some("asset_bidx=visual|1,2"));
+        let names = vec!["visual".to_string(), "nir".to_string()];
+        let cogs = vec![
+            MockAsset { bands: 3, sample_type: SampleType::Uint8 },
+            MockAsset { bands: 1, sample_type: SampleType::Uint8 },
+        ];
+        let (expanded, slot_bands) = expand_stac_asset_bidx(&mut pq_multi, &names, cogs, None, true).unwrap();
+        assert_eq!(expanded.len(), 3);
+        assert_eq!(slot_bands, Some(vec![1, 2, 1]));
+    }
+
+    #[test]
+    fn stac_stats_band_math_noop_without_expr_and_compiles_with_expr() {
+        let pq_plain = parse_query(None);
+        let names = vec!["red".to_string(), "nir".to_string()];
+        let cogs = vec![
+            MockAsset { bands: 1, sample_type: SampleType::Uint16 },
+            MockAsset { bands: 1, sample_type: SampleType::Uint16 },
+        ];
+        let (out_cogs, slots, compiled) =
+            stac_stats_band_math(&pq_plain, &names, cogs.clone(), None, true).unwrap();
+        assert_eq!(out_cogs.len(), 2);
+        assert!(slots.is_none());
+        assert!(compiled.is_none());
+
+        let pq_expr = parse_query(Some("expression=(nir-red)/(nir+red)"));
+        let (out_cogs2, slots2, compiled2) = stac_stats_band_math(
+            &pq_expr,
+            &names,
+            cogs,
+            Some("(b2-b1)/(b2+b1)".into()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(out_cogs2.len(), 2);
+        assert!(slots2.is_none());
+        assert!(compiled2.is_some());
+    }
+
+    #[test]
+    fn resolve_bbox_dst_crs_prefers_dst_crs_then_coord_crs() {
+        let pq_none = parse_query(None);
+        assert!(resolve_bbox_dst_crs(&pq_none).is_none());
+
+        let pq_coord = parse_query(Some("coord_crs=EPSG:4326"));
+        let (_, epsg_c) = resolve_bbox_dst_crs(&pq_coord).expect("falls back to coord_crs");
+        assert_eq!(epsg_c, 4326);
+
+        let pq_both = parse_query(Some("coord_crs=EPSG:4326&dst_crs=EPSG:3857"));
+        let (_, epsg_d) = resolve_bbox_dst_crs(&pq_both).expect("prefers dst_crs");
+        assert_eq!(epsg_d, 3857);
+    }
+
+    #[test]
+    fn parse_dims_and_ext_handles_valid_fallback_and_invalid_inputs() {
+        assert_eq!(
+            parse_dims_and_ext(Some("256x128.png"), Some("jpg")).unwrap(),
+            (Some((256, 128)), Some("png"))
+        );
+        assert_eq!(
+            parse_dims_and_ext(Some("512x512"), Some("jpg")).unwrap(),
+            (Some((512, 512)), None)
+        );
+        assert_eq!(
+            parse_dims_and_ext(None, Some("webp")).unwrap(),
+            (None, Some("webp"))
+        );
+        assert!(matches!(
+            parse_dims_and_ext(Some("badxdims"), None),
+            Err(EngineError::BadRequest(_))
+        ));
+    }
+}
