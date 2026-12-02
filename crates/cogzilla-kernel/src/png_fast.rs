@@ -74,8 +74,13 @@ fn encode_png_direct(
         out.extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T']);
         let data_start = out.len();
         {
-            let mut enc =
-                flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::fast());
+            // Browser/WASM tiles stay local in memory and never cross a network, so skip pure-Rust
+            // miniz_oxide LZ77/Huffman compression and emit RFC 1950/1951 stored blocks instead.
+            #[cfg(target_arch = "wasm32")]
+            let compression = flate2::Compression::none();
+            #[cfg(not(target_arch = "wasm32"))]
+            let compression = flate2::Compression::fast();
+            let mut enc = flate2::write::ZlibEncoder::new(&mut out, compression);
             #[allow(clippy::expect_used)] // invariant: io::Write for Vec<u8> is infallible
             enc.write_all(filtered)
                 .expect("invariant: flate2 write to Vec<u8> is infallible");

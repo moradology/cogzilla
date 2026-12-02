@@ -468,6 +468,9 @@ struct EngineTables {
     opened_cogs: HashSet<String>,
     opened_zarr: HashMap<(String, String, String), Arc<CachedZarr>>,
     zarr_latest_ttl: Duration,
+    next_handle: u32,
+    compiled_render_opts: HashMap<u32, Arc<RenderOptions>>,
+    compiled_zarr_opts: HashMap<u32, Arc<ZarrRenderOptions>>,
 }
 
 impl Default for EngineTables {
@@ -478,6 +481,9 @@ impl Default for EngineTables {
             opened_cogs: HashSet::new(),
             opened_zarr: HashMap::new(),
             zarr_latest_ttl: DEFAULT_ZARR_LATEST_TTL,
+            next_handle: 1,
+            compiled_render_opts: HashMap::new(),
+            compiled_zarr_opts: HashMap::new(),
         }
     }
 }
@@ -1009,6 +1015,76 @@ impl WasmEngine {
         Ok(out.bytes)
     }
 
+    /// Pre-validate and store [`RenderOptions`] under an integer handle so repeated tile renders
+    /// skip per-tile JSON parsing.
+    pub fn compile_render_options(&self, opts: RenderOptions) -> Result<u32, WasmError> {
+        let _ = parse_pixel_selection(opts.pixel_selection.as_deref())
+            .map_err(WasmError::bad_request)?;
+        let _ = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
+        let _ = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Grayscale)
+            .map_err(WasmError::bad_request)?;
+        Ok(self.with_tables_mut(|t| {
+            let h = t.next_handle;
+            t.next_handle = t.next_handle.wrapping_add(1).max(1);
+            t.compiled_render_opts.insert(h, Arc::new(opts));
+            h
+        }))
+    }
+
+    pub fn drop_render_options(&self, handle: u32) {
+        self.with_tables_mut(|t| {
+            t.compiled_render_opts.remove(&handle);
+        });
+    }
+
+    pub async fn render_tile_with_handle(
+        &self,
+        url: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<Bytes, WasmError> {
+        let opts = self
+            .with_tables(|t| t.compiled_render_opts.get(&handle).cloned())
+            .ok_or_else(|| WasmError::bad_request(format!("unknown render options handle {handle}")))?;
+        self.render_tile(url, z, x, y, &opts).await
+    }
+
+    /// Pre-validate and store [`ZarrRenderOptions`] under an integer handle so repeated Zarr tile
+    /// renders skip per-tile JSON parsing.
+    pub fn compile_zarr_options(&self, opts: ZarrRenderOptions) -> Result<u32, WasmError> {
+        let _ = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Viridis)
+            .map_err(WasmError::bad_request)?;
+        let _ = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
+        Ok(self.with_tables_mut(|t| {
+            let h = t.next_handle;
+            t.next_handle = t.next_handle.wrapping_add(1).max(1);
+            t.compiled_zarr_opts.insert(h, Arc::new(opts));
+            h
+        }))
+    }
+
+    pub fn drop_zarr_options(&self, handle: u32) {
+        self.with_tables_mut(|t| {
+            t.compiled_zarr_opts.remove(&handle);
+        });
+    }
+
+    pub async fn render_zarr_tile_with_handle(
+        &self,
+        url: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<Bytes, WasmError> {
+        let opts = self
+            .with_tables(|t| t.compiled_zarr_opts.get(&handle).cloned())
+            .ok_or_else(|| WasmError::bad_request(format!("unknown zarr options handle {handle}")))?;
+        self.render_zarr_tile(url, z, x, y, &opts).await
+    }
+
     /// Clear all registered in-memory `local://` COGs and opened-dataset caches.
     pub fn clear_caches(&self) {
         self.ctx.store.clear_local();
@@ -1017,6 +1093,8 @@ impl WasmEngine {
             t.local_aliases.clear();
             t.opened_cogs.clear();
             t.opened_zarr.clear();
+            t.compiled_render_opts.clear();
+            t.compiled_zarr_opts.clear();
         });
     }
 

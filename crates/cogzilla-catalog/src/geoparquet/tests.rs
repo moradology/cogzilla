@@ -2017,3 +2017,180 @@ async fn geoparquet_cql2_int64_precision_matches_with_and_without_row_group_stat
         }
     }
 }
+
+#[tokio::test]
+async fn geoparquet_coverage_pruning_opt_in_and_query_cache_isolation_1188() {
+    use cogzilla_io::MemoryByteStore;
+
+    let full_bbox = [-10.0, -10.0, 10.0, 10.0];
+    let scenes_spec: Vec<([f64; 4], &str)> = vec![
+        (full_bbox, "https://cdn.example/s0.tif"),
+        (full_bbox, "https://cdn.example/s1.tif"),
+        (full_bbox, "https://cdn.example/s2.tif"),
+        (full_bbox, "https://cdn.example/s3.tif"),
+        (full_bbox, "https://cdn.example/s4.tif"),
+        (full_bbox, "https://cdn.example/s5.tif"),
+    ];
+    let (pfile, _) = build_custom_stac_geoparquet(&scenes_spec);
+
+    let store = Arc::new(MemoryByteStore::new());
+    store.insert("mem://overlap/items.parquet", pfile);
+
+    let cat = GeoparquetCatalog::open(
+        Arc::clone(&store),
+        "mem://overlap/items.parquet",
+        GeoparquetOptions {
+            assets: vec!["visual".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let query_bbox_3857 = crate::catalog::wgs84_bbox_to_3857([-4.0, -4.0, 4.0, 4.0]);
+    let grid = SampleGrid::for_image(64, 64, true);
+
+    // 1. Pruned query (Selection::First) returns only the first covering scene.
+    let q_pruned = CatalogQuery {
+        bbox_3857: query_bbox_3857,
+        grid,
+        allow_coverage_pruning: true,
+        ..Default::default()
+    };
+    let pruned_hits: Vec<String> = cat
+        .query_scenes_3857_async(&q_pruned)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|s| s.primary_href().map(str::to_string))
+        .collect();
+    assert_eq!(pruned_hits, vec!["https://cdn.example/s0.tif"]);
+
+    // 2. Immediately querying the exact same bbox WITHOUT coverage pruning must NOT hit the
+    //    pruned cache entry and must return all 6 overlapping scenes in order.
+    let q_all = CatalogQuery {
+        bbox_3857: query_bbox_3857,
+        grid,
+        allow_coverage_pruning: false,
+        ..Default::default()
+    };
+    let all_hits: Vec<String> = cat
+        .query_scenes_3857_async(&q_all)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|s| s.primary_href().map(str::to_string))
+        .collect();
+    assert_eq!(
+        all_hits,
+        vec![
+            "https://cdn.example/s0.tif",
+            "https://cdn.example/s1.tif",
+            "https://cdn.example/s2.tif",
+            "https://cdn.example/s3.tif",
+            "https://cdn.example/s4.tif",
+            "https://cdn.example/s5.tif",
+        ]
+    );
+
+    // 3. Re-querying with pruning enabled must still return 1 scene (bidirectional cache isolation).
+    let pruned_again = cat.query_scenes_3857_async(&q_pruned).await.unwrap();
+    assert_eq!(pruned_again.len(), 1);
+    assert_eq!(
+        pruned_again[0].primary_href(),
+        Some("https://cdn.example/s0.tif")
+    );
+
+    // 4. Respects scan_limit when coverage pruning is disabled.
+    let q_limited = CatalogQuery {
+        scan_limit: Some(4),
+        ..q_all.clone()
+    };
+    let limited_hits = cat.query_scenes_3857_async(&q_limited).await.unwrap();
+    assert_eq!(limited_hits.len(), 4);
+
+    // 5. `query_wgs84` enables coverage pruning only when `grid` is `Some`.
+    let wgs_pruned = cat.query_wgs84([-4.0, -4.0, 4.0, 4.0], grid).await.unwrap();
+    assert_eq!(wgs_pruned.len(), 1);
+    let wgs_all = cat.query_wgs84([-4.0, -4.0, 4.0, 4.0], None).await.unwrap();
+    assert_eq!(wgs_all.len(), 6);
+
+    // 6. Sorted-by-datetime path: pruning returns 1 newest scene, non-pruning returns all 6
+    //    ordered newest-first without cache collision.
+    let owned_rows: Vec<(String, String, String)> = (0..6)
+        .map(|i| {
+            (
+                format!("d{i}"),
+                format!("2024-06-0{}T12:00:00Z", i + 1),
+                format!(r#"{{"visual":{{"href":"https://cdn.example/d{i}.tif"}}}}"#),
+            )
+        })
+        .collect();
+    let rg_sorted: Vec<ParityRow<'_>> = owned_rows
+        .iter()
+        .map(|(id, dt, assets_json)| ParityRow {
+            id,
+            bbox: full_bbox,
+            datetime: Some(dt.as_str()),
+            start_datetime: None,
+            end_datetime: None,
+            assets_json,
+        })
+        .collect();
+    store.insert(
+        "mem://overlap/sorted.parquet",
+        build_parity_stac_geoparquet(&[rg_sorted]),
+    );
+    let sorted_cat = GeoparquetCatalog::open(
+        Arc::clone(&store),
+        "mem://overlap/sorted.parquet",
+        GeoparquetOptions {
+            assets: vec!["visual".into()],
+            sort_by_datetime: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let sorted_pruned = sorted_cat
+        .query_scenes_3857_async(&CatalogQuery {
+            bbox_3857: query_bbox_3857,
+            grid,
+            sort_by_datetime: Some(true),
+            allow_coverage_pruning: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(sorted_pruned.len(), 1);
+    assert_eq!(
+        sorted_pruned[0].primary_href(),
+        Some("https://cdn.example/d5.tif")
+    );
+
+    let sorted_all: Vec<String> = sorted_cat
+        .query_scenes_3857_async(&CatalogQuery {
+            bbox_3857: query_bbox_3857,
+            grid,
+            sort_by_datetime: Some(true),
+            allow_coverage_pruning: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|s| s.primary_href().map(str::to_string))
+        .collect();
+    assert_eq!(
+        sorted_all,
+        vec![
+            "https://cdn.example/d5.tif",
+            "https://cdn.example/d4.tif",
+            "https://cdn.example/d3.tif",
+            "https://cdn.example/d2.tif",
+            "https://cdn.example/d1.tif",
+            "https://cdn.example/d0.tif",
+        ]
+    );
+}

@@ -406,6 +406,83 @@ thread_local! {
 
 /// Compute an entire output row of `N` bilinearly resampled `f32` values directly from a single
 /// flat source block using ARM64 NEON 4-wide FMA (hoisting `row0_ptr`, `row1_ptr`, and `fy`).
+/// WASM `simd128` 4-wide bilinear row sampler for flat single-block `Separable1D + CleanFastPath`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn bilinear_row_flat_wasm<const N: usize>(
+    u_coords: &[f32; N],
+    base_col: u32,
+    row0_ptr: *const f32,
+    row1_ptr: *const f32,
+    max_x: i32,
+    fy: f32,
+    out_row: &mut [f32],
+) {
+    use core::arch::wasm32::*;
+    let v_fy = f32x4_splat(fy);
+    let v_base = f32x4_splat(base_col as f32);
+    let v_zero = i32x4_splat(0);
+    let v_max_x = i32x4_splat(max_x);
+    let mut px = 0usize;
+
+    while px + 4 <= N {
+        unsafe {
+            let u = f32x4_sub(v128_load(u_coords.as_ptr().add(px) as *const v128), v_base);
+            let x0_f = f32x4_floor(u);
+            let fx = f32x4_sub(u, x0_f);
+            let x0_i = i32x4_min(i32x4_max(i32x4_trunc_sat_f32x4(x0_f), v_zero), v_max_x);
+
+            let c0 = i32x4_extract_lane::<0>(x0_i) as usize;
+            let c1 = i32x4_extract_lane::<1>(x0_i) as usize;
+            let c2 = i32x4_extract_lane::<2>(x0_i) as usize;
+            let c3 = i32x4_extract_lane::<3>(x0_i) as usize;
+
+            let t01 = v128_load64_lane::<1>(
+                v128_load64_zero(row0_ptr.add(c0) as *const u64),
+                row0_ptr.add(c1) as *const u64,
+            );
+            let t23 = v128_load64_lane::<1>(
+                v128_load64_zero(row0_ptr.add(c2) as *const u64),
+                row0_ptr.add(c3) as *const u64,
+            );
+            let v00 = u32x4_shuffle::<0, 2, 4, 6>(t01, t23);
+            let v10 = u32x4_shuffle::<1, 3, 5, 7>(t01, t23);
+
+            let b01 = v128_load64_lane::<1>(
+                v128_load64_zero(row1_ptr.add(c0) as *const u64),
+                row1_ptr.add(c1) as *const u64,
+            );
+            let b23 = v128_load64_lane::<1>(
+                v128_load64_zero(row1_ptr.add(c2) as *const u64),
+                row1_ptr.add(c3) as *const u64,
+            );
+            let v01 = u32x4_shuffle::<0, 2, 4, 6>(b01, b23);
+            let v11 = u32x4_shuffle::<1, 3, 5, 7>(b01, b23);
+
+            let top = f32x4_add(v00, f32x4_mul(f32x4_sub(v10, v00), fx));
+            let bot = f32x4_add(v01, f32x4_mul(f32x4_sub(v11, v01), fx));
+            let res = f32x4_add(top, f32x4_mul(f32x4_sub(bot, top), v_fy));
+            v128_store(out_row.as_mut_ptr().add(px) as *mut v128, res);
+        }
+        px += 4;
+    }
+    let bc_f = base_col as f32;
+    while px < N {
+        let (x0_raw, fx) = fast_floor_i32(u_coords[px] - bc_f);
+        let c = x0_raw.clamp(0, max_x) as usize;
+        unsafe {
+            let v00 = *row0_ptr.add(c);
+            let v10 = *row0_ptr.add(c + 1);
+            let v01 = *row1_ptr.add(c);
+            let v11 = *row1_ptr.add(c + 1);
+            let top = v00 + (v10 - v00) * fx;
+            let bot = v01 + (v11 - v01) * fx;
+            *out_row.get_unchecked_mut(px) = top + (bot - top) * fy;
+        }
+        px += 1;
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn bilinear_row_flat_neon<const N: usize>(
@@ -597,8 +674,27 @@ fn bilinear_row_flat_dispatch<const N: usize>(
     if row_len < 2 || out_row.len() < N {
         return;
     }
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
     let max_x = (row_len as i32) - 2;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe {
+            bilinear_row_flat_wasm::<N>(
+                u_coords,
+                base_col,
+                row0.as_ptr(),
+                row1.as_ptr(),
+                max_x,
+                fy,
+                out_row,
+            );
+        }
+        return;
+    }
     #[cfg(target_arch = "aarch64")]
     {
         unsafe {
@@ -630,7 +726,10 @@ fn bilinear_row_flat_dispatch<const N: usize>(
             return;
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     {
         let bc = base_col as f32;
         let max_x = row0.len().min(row1.len()).saturating_sub(2);
@@ -1184,7 +1283,28 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
             let shuf2 = _mm_shuffle_ps::<1>(sums, sums);
             return _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        unsafe {
+            use core::arch::wasm32::*;
+            let vwx = v128_load(wx.as_ptr() as *const v128);
+            let r0 = v128_load(base_ptr as *const v128);
+            let r1 = v128_load(base_ptr.add(stride) as *const v128);
+            let r2 = v128_load(base_ptr.add(stride * 2) as *const v128);
+            let r3 = v128_load(base_ptr.add(stride * 3) as *const v128);
+            let col = f32x4_add(
+                f32x4_add(f32x4_mul(r0, f32x4_splat(wy[0])), f32x4_mul(r1, f32x4_splat(wy[1]))),
+                f32x4_add(f32x4_mul(r2, f32x4_splat(wy[2])), f32x4_mul(r3, f32x4_splat(wy[3]))),
+            );
+            let prod = f32x4_mul(col, vwx);
+            let s1 = f32x4_add(prod, u32x4_shuffle::<2, 3, 0, 1>(prod, prod));
+            let s2 = f32x4_add(s1, u32x4_shuffle::<1, 0, 3, 2>(s1, s1));
+            return f32x4_extract_lane::<0>(s2);
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
         unsafe {
             let mut acc = 0.0f32;
             for j in 0..4 {

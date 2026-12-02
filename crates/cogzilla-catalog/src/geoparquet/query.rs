@@ -46,6 +46,7 @@ pub(super) struct QueryCacheKey {
     cols: u32,
     rows: u32,
     mercator: bool,
+    allow_coverage_pruning: bool,
     assets: Vec<String>,
     datetime: Option<DatetimeRange>,
     collections: Vec<String>,
@@ -127,8 +128,12 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         wgs84_bbox: [f64; 4],
         grid: Option<SampleGrid>,
     ) -> Result<Vec<String>, CatalogError> {
+        let q = CatalogQuery {
+            allow_coverage_pruning: grid.is_some(),
+            ..Default::default()
+        };
         let scenes = self
-            .query_scenes_wgs84_with_opts(wgs84_bbox, grid, &CatalogQuery::default())
+            .query_scenes_wgs84_with_opts(wgs84_bbox, grid, &q)
             .await?;
         let wanted = &self.opts.assets;
         Ok(scenes
@@ -188,20 +193,27 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             .map(|f| Cql2Filter::parse(f, q.filter_lang.as_deref()))
             .transpose()?;
 
+        let allow_coverage_pruning = q.allow_coverage_pruning;
         let grid_spec = grid.unwrap_or(SampleGrid {
             cols: 256,
             rows: 256,
             mercator_rows: true,
         });
+        let (cache_cols, cache_rows, cache_mercator) = if allow_coverage_pruning {
+            (grid_spec.cols, grid_spec.rows, grid_spec.mercator_rows)
+        } else {
+            (0, 0, false)
+        };
         let epoch = self.epoch.load(Ordering::Acquire);
         let cache_key = QueryCacheKey {
             min_x_mm: (west * 1_000_000.0).round() as i64,
             min_y_mm: (south * 1_000_000.0).round() as i64,
             max_x_mm: (east * 1_000_000.0).round() as i64,
             max_y_mm: (north * 1_000_000.0).round() as i64,
-            cols: grid_spec.cols,
-            rows: grid_spec.rows,
-            mercator: grid_spec.mercator_rows,
+            cols: cache_cols,
+            rows: cache_rows,
+            mercator: cache_mercator,
+            allow_coverage_pruning,
             assets: eff_assets.clone(),
             datetime: dt_range,
             collections: eff_collections.clone(),
@@ -242,15 +254,19 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             return Ok(Vec::new());
         }
 
-        let tile_poly: Polygon = vec![vec![
-            [west, south],
-            [east, south],
-            [east, north],
-            [west, north],
-            [west, south],
-        ]];
-        let mut cover = Coverage::new(&[tile_poly], grid_spec);
-        let use_early_exit = !eff_sort_by_datetime && cover.is_some();
+        let mut cover = if allow_coverage_pruning {
+            let tile_poly: Polygon = vec![vec![
+                [west, south],
+                [east, south],
+                [east, north],
+                [west, north],
+                [west, south],
+            ]];
+            Coverage::new(&[tile_poly], grid_spec)
+        } else {
+            None
+        };
+        let use_early_exit = allow_coverage_pruning && !eff_sort_by_datetime && cover.is_some();
 
         let mut collected: Vec<(Option<i128>, CatalogScene, Option<Vec<Polygon>>)> = Vec::new();
         let mut scenes_fast: Vec<CatalogScene> = Vec::new();

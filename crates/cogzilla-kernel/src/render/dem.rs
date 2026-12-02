@@ -1019,7 +1019,11 @@ pub(super) fn eval_hillshade_row_clean<const N: usize>(
         inv_range,
         min_val,
     } = params;
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
     let (sun_e, sun_n, sun_u, neg_z_scale, pos_z_scale) = {
         let zenith = (90.0 - altitude_deg).to_radians();
         let az = azimuth_deg.to_radians();
@@ -1102,7 +1106,62 @@ pub(super) fn eval_hillshade_row_clean<const N: usize>(
             }
         }
 
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        unsafe {
+            use core::arch::wasm32::*;
+            let v_one = f32x4_splat(1.0);
+            let v_zero = f32x4_splat(0.0);
+            let v_255 = f32x4_splat(255.0);
+            let v_half = f32x4_splat(0.5);
+            let v_half_255 = f32x4_splat(127.5);
+            let v_neg_zs = f32x4_splat(neg_z_scale);
+            let v_pos_zs = f32x4_splat(pos_z_scale);
+            let v_se = f32x4_splat(sun_e);
+            let v_sn = f32x4_splat(sun_n);
+            let v_su = f32x4_splat(sun_u);
+            let v_inv_r = f32x4_splat(inv_range);
+            let v_min = f32x4_splat(min_val);
+
+            let r0 = row0.as_ptr();
+            let r1 = row1.as_ptr();
+            let r2 = row2.as_ptr();
+            let out_ptr = out_idx.as_mut_ptr();
+            let mut px = 0usize;
+            while px + 4 <= N {
+                let n = v128_load(r0.add(px + 1) as *const v128);
+                let w = v128_load(r1.add(px) as *const v128);
+                let e = v128_load(r1.add(px + 2) as *const v128);
+                let s = v128_load(r2.add(px + 1) as *const v128);
+
+                let nx = f32x4_mul(f32x4_sub(e, w), v_neg_zs);
+                let ny = f32x4_mul(f32x4_sub(s, n), v_pos_zs);
+
+                let len_sq = f32x4_add(f32x4_add(v_one, f32x4_mul(nx, nx)), f32x4_mul(ny, ny));
+                let num = f32x4_add(f32x4_add(v_su, f32x4_mul(nx, v_se)), f32x4_mul(ny, v_sn));
+                let dot = f32x4_div(num, f32x4_sqrt(len_sq));
+                let hs_raw = f32x4_min(
+                    f32x4_max(f32x4_add(v_half_255, f32x4_mul(dot, v_half_255)), v_zero),
+                    v_255,
+                );
+                let hs = f32x4_floor(f32x4_add(hs_raw, v_half));
+                let scaled = f32x4_min(
+                    f32x4_max(f32x4_mul(f32x4_sub(hs, v_min), v_inv_r), v_zero),
+                    v_255,
+                );
+                let u32_v = u32x4_trunc_sat_f32x4(scaled);
+                let u16_v = u16x8_narrow_i32x4(u32_v, u32_v);
+                let u8_v = u8x16_narrow_i16x8(u16_v, u16_v);
+                v128_store32_lane::<0>(u8_v, out_ptr.add(px) as *mut u32);
+                px += 4;
+            }
+            px
+        }
+
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
         {
             0
         }

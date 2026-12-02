@@ -359,6 +359,81 @@ pub(super) unsafe fn prefix_sum_stride3_avx2(row: &mut [u8]) {
     }
 }
 
+/// 16-lane WASM SIMD128 Kogge-Stone prefix sum for stride-1 byte streams.
+///
+/// # Safety
+/// Must be called on `wasm32` with `simd128` enabled.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) unsafe fn prefix_sum_stride1_wasm(row: &mut [u8]) {
+    use core::arch::wasm32::*;
+    let len = row.len();
+    let ptr = row.as_mut_ptr();
+    let zero = u8x16_splat(0);
+    let mut carry = zero;
+    let mut i = 0usize;
+
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len` guarantees 16 readable/writable bytes at `ptr.add(i)`.
+        unsafe {
+            let mut v = v128_load(ptr.add(i) as *const v128);
+            v = u8x16_add(v, i8x16_shuffle::<15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30>(zero, v));
+            v = u8x16_add(v, i8x16_shuffle::<14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29>(zero, v));
+            v = u8x16_add(v, i8x16_shuffle::<12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27>(zero, v));
+            v = u8x16_add(v, i8x16_shuffle::<8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23>(zero, v));
+            v = u8x16_add(v, carry);
+            v128_store(ptr.add(i) as *mut v128, v);
+            carry = i8x16_shuffle::<15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15>(v, v);
+        }
+        i += 16;
+    }
+
+    if i < len {
+        let mut acc = if i > 0 { row[i - 1] } else { 0 };
+        for b in &mut row[i..] {
+            acc = acc.wrapping_add(*b);
+            *b = acc;
+        }
+    }
+}
+
+/// 12-byte WASM SIMD128 Kogge-Stone prefix sum for stride-3 interleaved byte streams.
+///
+/// # Safety
+/// Must be called on `wasm32` with `simd128` enabled.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) unsafe fn prefix_sum_stride3_wasm(row: &mut [u8]) {
+    use core::arch::wasm32::*;
+    let len = row.len();
+    let ptr = row.as_mut_ptr();
+    let zero = u8x16_splat(0);
+    let mut carry = zero;
+    let mut i = 0usize;
+
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len` guarantees 16 readable bytes and 12 writable bytes at `ptr.add(i)`.
+        unsafe {
+            let mut v = v128_load(ptr.add(i) as *const v128);
+            v = u8x16_add(v, i8x16_shuffle::<13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28>(zero, v));
+            v = u8x16_add(v, i8x16_shuffle::<10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25>(zero, v));
+            v = u8x16_add(v, carry);
+            v128_store64_lane::<0>(v, ptr.add(i) as *mut u64);
+            v128_store32_lane::<2>(v, ptr.add(i + 8) as *mut u32);
+            carry = i8x16_shuffle::<9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, 16, 16, 16, 16>(v, zero);
+        }
+        i += 12;
+    }
+
+    if i < len {
+        let mut idx = i.max(3);
+        while idx < len {
+            row[idx] = row[idx].wrapping_add(row[idx - 3]);
+            idx += 1;
+        }
+    }
+}
+
 #[inline(always)]
 pub(super) fn prefix_sum_scalar(row: &mut [u8], stride: usize) {
     if stride == 1 {

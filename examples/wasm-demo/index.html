@@ -140,9 +140,13 @@
 <script type="module">
 import init, {
   open_cog,
-  render_tile,
   open_zarr,
-  render_zarr_tile,
+  compile_render_options,
+  drop_render_options,
+  render_tile_with_handle,
+  compile_zarr_options,
+  drop_zarr_options,
+  render_zarr_tile_with_handle,
   cache_stats,
   register_local_cog,
 } from './pkg/cogzilla_wasm.js';
@@ -413,9 +417,12 @@ maplibregl.addProtocol('cogzilla', async (params) => {
   if (!cfg) throw new Error('unknown config');
   const z = Number(parts[1]), x = Number(parts[2]), y = Number(parts[3]);
   const u8 = cfg.kind === 'zarr'
-    ? await render_zarr_tile(cfg.url, z, x, y, cfg.optsJson)
-    : await render_tile(cfg.url, z, x, y, cfg.optsJson);
-  return { data: u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) };
+    ? await render_zarr_tile_with_handle(cfg.url, z, x, y, cfg.handle)
+    : await render_tile_with_handle(cfg.url, z, x, y, cfg.handle);
+  const data = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+    ? u8.buffer
+    : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+  return { data };
 });
 
 const baseStyle = () => ({
@@ -469,15 +476,30 @@ async function openLayerSpec(spec) {
   return await open_cog(spec.url);
 }
 
+const mapLayerCfgIds = new WeakMap();
+let activeDemCfgId = null;
+
+function releaseConfig(cfgId) {
+  if (!cfgId) return;
+  const prev = activeConfigs.get(cfgId);
+  if (!prev) return;
+  activeConfigs.delete(cfgId);
+  if (prev.kind === 'zarr') drop_zarr_options(prev.handle);
+  else drop_render_options(prev.handle);
+}
+
 function attachRasterLayer(targetMap, spec, meta) {
   if (targetMap.getLayer('cog')) targetMap.removeLayer('cog');
   if (targetMap.getSource('cog')) targetMap.removeSource('cog');
+  releaseConfig(mapLayerCfgIds.get(targetMap));
   const id = 'c' + (++cfgCounter);
-  activeConfigs.set(id, {
-    kind: spec.kind || 'cog',
-    url: spec.url,
-    optsJson: JSON.stringify(spec.opts || {}),
-  });
+  const kind = spec.kind || 'cog';
+  const optsJson = JSON.stringify(spec.opts || {});
+  const handle = kind === 'zarr'
+    ? compile_zarr_options(optsJson)
+    : compile_render_options(optsJson);
+  activeConfigs.set(id, { kind, url: spec.url, handle });
+  mapLayerCfgIds.set(targetMap, id);
   targetMap.addSource('cog', {
     type: 'raster',
     tiles: [`cogzilla://${id}/{z}/{x}/{y}`],
@@ -557,10 +579,13 @@ async function showDemo(d) {
     attachRasterLayer(map, d, meta);
 
     if (d.terrain) {
+      releaseConfig(activeDemCfgId);
       const demId = 'd' + (++cfgCounter);
       // `nodata_height` writes the pixels the DEM does not cover as 0 m. MapLibre decodes the
       // colour alone, so left masked they would read as the encoding's floor, -32,768 m.
-      activeConfigs.set(demId, { kind: 'cog', url: d.url, optsJson: JSON.stringify({ algorithm: 'terrarium', nodata_height: 0 }) });
+      const demHandle = compile_render_options(JSON.stringify({ algorithm: 'terrarium', nodata_height: 0 }));
+      activeConfigs.set(demId, { kind: 'cog', url: d.url, handle: demHandle });
+      activeDemCfgId = demId;
       map.addSource('dem', {
         type: 'raster-dem',
         tiles: [`cogzilla://${demId}/{z}/{x}/{y}`],
@@ -637,10 +662,14 @@ dz.addEventListener('drop', async (e) => {
 
 setInterval(() => {
   const s = cache_stats();
-  $('s-tiles').textContent = s.tiles_rendered.toLocaleString();
-  const total = s.cache_hits + s.cache_misses;
-  $('s-hit').textContent = total ? Math.round((100 * s.cache_hits) / total) + '%' : '–';
-  $('s-bytes').textContent = fmtBytes(s.remote_bytes_fetched);
+  try {
+    $('s-tiles').textContent = s.tiles_rendered.toLocaleString();
+    const total = s.cache_hits + s.cache_misses;
+    $('s-hit').textContent = total ? Math.round((100 * s.cache_hits) / total) + '%' : '–';
+    $('s-bytes').textContent = fmtBytes(s.remote_bytes_fetched);
+  } finally {
+    if (typeof s.free === 'function') s.free();
+  }
 }, 500);
 
 map.once('load', () => showDemo(DEMOS.find((d) => d.id === 'shaded-relief') || DEMOS[0]));
