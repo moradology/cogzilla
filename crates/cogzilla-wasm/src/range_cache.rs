@@ -142,8 +142,8 @@ impl CompressedRangeCache {
             return None;
         }
         let end = offset.checked_add(len)?;
-        let spans = self.by_uri.get(uri)?;
-        let found = spans.iter().find(|s| {
+        let spans = self.by_uri.get_mut(uri)?;
+        let found = spans.iter_mut().find(|s| {
             s.start <= offset && end <= s.end && s.matches_validator(validator)
         })?;
 
@@ -158,11 +158,15 @@ impl CompressedRangeCache {
             last_modified: found.last_modified.clone(),
             total_size: found.total_size,
         };
-        let hit_id = found.id;
+        // Advance `found.id` so earlier queue markers for this span become stale and are
+        // skipped by `evict_to_fit`, giving true LRU ordering.
+        let hit_id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        found.id = hit_id;
         let hit_uri = found.uri.clone();
         self.hits += 1;
-        // Refresh LRU position lazily by pushing a newer marker (stale markers are skipped on evict)
         self.lru.push_back((hit_id, hit_uri));
+        self.maybe_compact_lru();
         Some(resp)
     }
 
@@ -240,6 +244,24 @@ impl CompressedRangeCache {
                 self.by_uri.remove(&uri);
             }
         }
+    }
+
+    /// Prune stale queue markers when repeated `get()` hits cause `self.lru` to outgrow the live
+    /// span set, keeping queue memory O(live spans).
+    fn maybe_compact_lru(&mut self) {
+        if self.lru.len() <= 256 {
+            return;
+        }
+        let live: usize = self.by_uri.values().map(Vec::len).sum();
+        if self.lru.len() <= live.saturating_mul(4).max(256) {
+            return;
+        }
+        let by_uri = &self.by_uri;
+        self.lru.retain(|(id, uri)| {
+            by_uri
+                .get(uri)
+                .is_some_and(|spans| spans.iter().any(|s| s.id == *id))
+        });
     }
 }
 
@@ -460,19 +482,33 @@ mod tests {
         cache.insert("c", 0, &mk_resp(&[3u8; 30], None));
         assert_eq!(cache.used_bytes(), 90);
 
-        // Touch "a" twice to push lazy LRU markers; "b" is now least-recently-used.
-        // Note: lazy LRU still has the original "a" marker at the front of the queue,
-        // so inserting 20 bytes pops the front marker ("a"). Let's verify exact budget
-        // invariant and multi-entry eviction when inserting a 75-byte span.
-        let _ = cache.get("a", 0, 30, None);
-        cache.insert("d", 0, &mk_resp(&[4u8; 75], None));
-        assert!(cache.used_bytes() <= 100);
-        assert_eq!(cache.used_bytes(), 75);
-        assert_eq!(cache.evictions(), 3);
-        assert!(cache.get("d", 0, 75, None).is_some());
-        assert!(cache.get("a", 0, 30, None).is_none());
+        // Touch "a" so order from LRU -> MRU becomes: b, c, a.
+        assert!(cache.get("a", 0, 30, None).is_some());
+
+        // Inserting 30 bytes requires evicting 1 entry; true LRU must evict "b" (not "a").
+        cache.insert("d", 0, &mk_resp(&[4u8; 30], None));
+        assert_eq!(cache.used_bytes(), 90);
+        assert_eq!(cache.evictions(), 1);
         assert!(cache.get("b", 0, 30, None).is_none());
+        assert!(cache.get("c", 0, 30, None).is_some());
+        assert!(cache.get("a", 0, 30, None).is_some());
+        assert!(cache.get("d", 0, 30, None).is_some());
+
+        // Order from LRU -> MRU is now: c, a, d. Inserting 70 bytes must evict "c" and "a",
+        // leaving only "d" (30 B) + "e" (70 B) = 100 B.
+        cache.insert("e", 0, &mk_resp(&[5u8; 70], None));
+        assert_eq!(cache.used_bytes(), 100);
+        assert_eq!(cache.evictions(), 3);
         assert!(cache.get("c", 0, 30, None).is_none());
+        assert!(cache.get("a", 0, 30, None).is_none());
+        assert!(cache.get("d", 0, 30, None).is_some());
+        assert!(cache.get("e", 0, 70, None).is_some());
+
+        // Repeated hot reads must compact stale markers so the LRU queue stays bounded.
+        for _ in 0..500 {
+            assert!(cache.get("e", 0, 70, None).is_some());
+        }
+        assert!(cache.lru.len() <= 256, "stale LRU markers were not compacted: {}", cache.lru.len());
     }
 
     #[test]
