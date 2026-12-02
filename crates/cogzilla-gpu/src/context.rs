@@ -435,4 +435,136 @@ mod tests {
             "expected DeviceLost after device.destroy(), got {err:?}"
         );
     }
+
+    #[test]
+    fn gpu_health_initial_state_and_transitions() {
+        let health = GpuHealth::new();
+        assert!(health.is_healthy());
+        assert!(health.last_error().is_none());
+        assert!(health.check().is_ok());
+
+        health.mark_unhealthy("uncaptured validation error");
+        assert!(!health.is_healthy());
+        assert_eq!(
+            health.last_error().as_deref(),
+            Some("uncaptured validation error")
+        );
+
+        let err = health.check().unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::Internal);
+        assert!(
+            matches!(&err, GpuError::DeviceLost(msg) if msg == "uncaptured validation error"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_health_preserves_first_error_on_subsequent_marks() {
+        let health = GpuHealth::new();
+        health.mark_unhealthy("root cause");
+        health.mark_unhealthy("secondary failure");
+
+        assert!(!health.is_healthy());
+        assert_eq!(health.last_error().as_deref(), Some("root cause"));
+        let err = health.check().unwrap_err();
+        assert!(err.to_string().contains("root cause"));
+    }
+
+    #[test]
+    fn gpu_health_recovers_from_poisoned_mutex() {
+        let health = Arc::new(GpuHealth::new());
+        let h_clone = Arc::clone(&health);
+        let handle = std::thread::spawn(move || {
+            let _guard = h_clone.last_error.lock().unwrap();
+            panic!("intentional panic to poison last_error mutex");
+        });
+        assert!(handle.join().is_err());
+
+        // All GpuHealth operations must recover cleanly from the poisoned mutex.
+        assert!(health.is_healthy());
+        assert!(health.last_error().is_none());
+        assert!(health.check().is_ok());
+
+        health.mark_unhealthy("after poison");
+        assert!(!health.is_healthy());
+        assert_eq!(health.last_error().as_deref(), Some("after poison"));
+        let err = health.check().unwrap_err();
+        assert!(matches!(err, GpuError::DeviceLost(ref msg) if msg == "after poison"));
+    }
+
+    #[test]
+    fn gpu_options_default_and_custom_fields() {
+        let defaults = GpuOptions::default();
+        assert_eq!(defaults.adapter_index, None);
+        assert!(!defaults.allow_software);
+
+        let custom = GpuOptions {
+            adapter_index: Some(1),
+            allow_software: true,
+        };
+        let cloned = custom.clone();
+        assert_eq!(cloned.adapter_index, Some(1));
+        assert!(cloned.allow_software);
+        assert!(format!("{cloned:?}").contains("allow_software: true"));
+    }
+
+    #[test]
+    fn gpu_adapter_info_is_software_for_every_device_type() {
+        let make_info = |device_type| GpuAdapterInfo {
+            index: 0,
+            name: "test-adapter".into(),
+            backend: wgpu::Backend::Vulkan,
+            device_type,
+            driver: "test-driver".into(),
+            driver_info: "1.0".into(),
+            unified_memory: false,
+        };
+
+        assert!(make_info(wgpu::DeviceType::Cpu).is_software());
+        assert!(!make_info(wgpu::DeviceType::DiscreteGpu).is_software());
+        assert!(!make_info(wgpu::DeviceType::IntegratedGpu).is_software());
+        assert!(!make_info(wgpu::DeviceType::VirtualGpu).is_software());
+        assert!(!make_info(wgpu::DeviceType::Other).is_software());
+    }
+
+    #[test]
+    fn gpu_adapter_info_from_wgpu_sets_unified_memory_only_for_metal_integrated() {
+        let make_raw = |device_type, backend| wgpu::AdapterInfo {
+            name: "Adapter".into(),
+            vendor: 0x106B,
+            device: 1,
+            device_type,
+            driver: "drv".into(),
+            driver_info: "drv-info".into(),
+            backend,
+        };
+
+        let apple = GpuAdapterInfo::from_wgpu(
+            0,
+            &make_raw(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Metal),
+        );
+        assert!(apple.unified_memory);
+        assert!(!apple.is_software());
+        assert_eq!(apple.index, 0);
+        assert_eq!(apple.name, "Adapter");
+        assert_eq!(apple.driver, "drv");
+        assert_eq!(apple.driver_info, "drv-info");
+
+        let discrete_metal = GpuAdapterInfo::from_wgpu(
+            1,
+            &make_raw(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Metal),
+        );
+        assert!(!discrete_metal.unified_memory);
+
+        let igpu_vulkan = GpuAdapterInfo::from_wgpu(
+            2,
+            &make_raw(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Vulkan),
+        );
+        assert!(!igpu_vulkan.unified_memory);
+
+        let lavapipe =
+            GpuAdapterInfo::from_wgpu(3, &make_raw(wgpu::DeviceType::Cpu, wgpu::Backend::Vulkan));
+        assert!(!lavapipe.unified_memory);
+        assert!(lavapipe.is_software());
+    }
 }
