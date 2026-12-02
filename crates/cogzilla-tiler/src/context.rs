@@ -478,6 +478,11 @@ pub struct TilerContext<S: CogBlockStore> {
     pub catalog_caches: Arc<CatalogCaches>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     cpu_render_sem: Arc<tokio::sync::Semaphore>,
+    /// Bounded bulk-compute lane (`50%` of total CPU permits, `(total / 2).max(1)`) so heavy
+    /// analytics/zonal/bbox tasks (`run_heavy_cpu`) can never saturate all cores, head-of-line
+    /// block interactive tile renders (`run_cpu_render`), or starve Tokio async worker threads.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    heavy_lane_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl<S: CogBlockStore> std::fmt::Debug for TilerContext<S> {
@@ -493,12 +498,28 @@ impl<S: CogBlockStore> std::fmt::Debug for TilerContext<S> {
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl TilerContext<cogzilla_io::CogStore> {
-    /// Construct a `TilerContext<CogStore>` sharing `store`'s decoded-block and raw-block caches.
+    /// Construct a `TilerContext<CogStore>` sharing `store`'s decoded-block cache, raw-block
+    /// cache, and unified CPU compute semaphore (`store.heavy_cpu_sem`) so block decodes and
+    /// tile renders never oversubscribe 2× CPU cores.
     pub fn from_cog_store(store: cogzilla_io::CogStore) -> Self {
         let block_cache = Arc::clone(&store.cache);
         let raw_block_cache = Arc::clone(&store.raw_cache);
-        Self::with_caches(store, block_cache, raw_block_cache)
+        let shared_cpu_sem = Arc::clone(&store.heavy_cpu_sem);
+        let total = shared_cpu_sem.available_permits().max(1);
+        let mut ctx = Self::with_caches(store, block_cache, raw_block_cache);
+        ctx.cpu_render_sem = shared_cpu_sem;
+        ctx.heavy_lane_sem = Arc::new(tokio::sync::Semaphore::new(heavy_lane_permits(total)));
+        ctx
     }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[inline]
+fn heavy_lane_permits(total: usize) -> usize {
+    // Cap bulk heavy analytics (`run_heavy_cpu`) at 50% of total CPU permits (`(total / 2).max(1)`)
+    // so at least half the machine stays immediately available for interactive tile renders and
+    // Tokio I/O.
+    (total / 2).max(1)
 }
 
 impl<S: CogBlockStore> TilerContext<S> {
@@ -538,6 +559,10 @@ impl<S: CogBlockStore> TilerContext<S> {
             catalog_caches: Arc::new(CatalogCaches::new()),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             cpu_render_sem: Arc::new(tokio::sync::Semaphore::new(default_cpu_render_permits())),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            heavy_lane_sem: Arc::new(tokio::sync::Semaphore::new(heavy_lane_permits(
+                default_cpu_render_permits(),
+            ))),
         }
     }
 
@@ -545,7 +570,9 @@ impl<S: CogBlockStore> TilerContext<S> {
     /// Clamped to at least 1 permit.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub fn with_cpu_render_permits(mut self, permits: usize) -> Self {
-        self.cpu_render_sem = Arc::new(tokio::sync::Semaphore::new(permits.max(1)));
+        let total = permits.max(1);
+        self.cpu_render_sem = Arc::new(tokio::sync::Semaphore::new(total));
+        self.heavy_lane_sem = Arc::new(tokio::sync::Semaphore::new(heavy_lane_permits(total)));
         self
     }
 
@@ -698,10 +725,20 @@ impl<S: CogBlockStore> TilerContext<S> {
             .await
     }
 
-    /// Run a heavy synchronous CPU computation, offloading via `block_in_place` on native
-    /// multi-threaded Tokio runtimes and running inline on `wasm32`.
+    /// Run a heavy synchronous CPU computation on the bounded bulk-compute lane (`50%` of total
+    /// CPU permits, `(total / 2).max(1)`, gated by the unified `cpu_render_sem`), offloading via
+    /// `block_in_place` on native multi-threaded Tokio runtimes and running inline on `wasm32`.
     pub async fn run_heavy_cpu<R>(&self, f: impl FnOnce() -> R) -> R {
-        block_in_place_if_multithread(true, f)
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            let _heavy_permit = self.heavy_lane_sem.acquire().await.ok();
+            let _cpu_permit = self.cpu_render_sem.acquire().await.ok();
+            block_in_place_if_multithread(true, f)
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            f()
+        }
     }
 
     /// Returns the active GPU backend when the `gpu` feature is enabled and hardware initialized,
@@ -881,5 +918,33 @@ mod runtime_tests {
         assert!(!caches.mosaicjson_cache.contains_key("mosaic-1"));
         assert!(caches.mosaicjson_cache.contains_key("mosaic-2"));
         assert!(caches.mosaicjson_cache.contains_key(&extra));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unified_two_lane_compute_scheduling_shares_sem_and_caps_heavy_lane() {
+        let store = cogzilla_io::CogStore::builder().cache_mb(4).build();
+        let store_sem = Arc::clone(&store.heavy_cpu_sem);
+        let expected_total = store_sem.available_permits().max(1);
+        let ctx = TilerContext::from_cog_store(store);
+        assert!(Arc::ptr_eq(ctx.cpu_render_semaphore(), &store_sem));
+        assert_eq!(
+            ctx.heavy_lane_sem.available_permits(),
+            (expected_total / 2).max(1)
+        );
+
+        let bounded = Arc::new(
+            TilerContext::new(MemoryByteStore::new(), 1024 * 1024).with_cpu_render_permits(4),
+        );
+        assert_eq!(bounded.cpu_render_semaphore().available_permits(), 4);
+        assert_eq!(bounded.heavy_lane_sem.available_permits(), 2);
+
+        // Saturate the 2-permit heavy lane and verify 2 CPU permits remain free for interactive renders.
+        let _h1 = bounded.heavy_lane_sem.acquire().await.unwrap();
+        let _h2 = bounded.heavy_lane_sem.acquire().await.unwrap();
+        assert!(bounded.heavy_lane_sem.try_acquire().is_err());
+        let val = bounded
+            .run_cpu_render(512, ResampleMode::Cubic, || 99u32)
+            .await;
+        assert_eq!(val, 99);
     }
 }

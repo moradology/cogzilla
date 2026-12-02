@@ -1,9 +1,16 @@
-//! Lock-free AIMD (Additive-Increase / Multiplicative-Decrease) concurrency limiter for
-//! `cogzilla-server` HTTP admission control.
+//! Lock-free class-aware AIMD (Additive-Increase / Multiplicative-Decrease) concurrency limiter
+//! for `cogzilla-server` HTTP admission control.
 //!
-//! Automatically adapts concurrency limits to the underlying hardware (CPU-only 4-core containers,
-//! Apple Silicon unified-memory GPUs, or discrete Vulkan GPUs) and active workload mix without
-//! static `--max-concurrent` tuning:
+//! Isolates requests into three independent [`WorkloadClass`] lanes so a flood of heavy analytics
+//! (`/statistics`, `/zonal`, `/bbox`) cannot collapse the concurrency window for interactive map
+//! tiles (`/tiles`, `/point`) or fast metadata (`/info`, `/bounds`, `/tilejson.json`):
+//! - **`Metadata`**: lightweight metadata/discovery routes (fast local-work target, protected floor).
+//! - **`Tile`**: interactive tile/point/map renders (primary local-work target, full burst ceiling).
+//! - **`Heavy`**: CPU/memory-intensive statistics/zonal/bbox/preview/crop endpoints (tighter ceiling,
+//!   higher local-work tolerance so normal analytics don't self-throttle while floods shed cleanly
+//!   with 429).
+//!
+//! Within each class:
 //! - Feedback is driven by **local server work time** (wall-clock request duration minus
 //!   non-overlapping upstream origin I/O waits tracked via `UpstreamWaitTracker`), so slow remote
 //!   object-store origins do not falsely trip overload shedding while local CPUs are idle.
@@ -12,7 +19,7 @@
 //! - When local work time `> target_ms` with concurrent requests in flight (`prev_in_flight > 1`),
 //!   multiplicatively decreases `limit` (`× 0.85`, rate-limited by a 100 ms cooldown) down to
 //!   `min_limit`.
-//! - When the server is idle (`in_flight == 0`) with `limit < initial_limit`, gently recovers
+//! - When a class is idle (`in_flight == 0`) with `limit < initial_limit`, gently recovers
 //!   `limit` back toward `initial_limit` over idle windows instead of remaining pinned at the
 //!   floor indefinitely.
 //! - Excess requests beyond `limit` are immediately shed with HTTP `429 Too Many Requests`
@@ -28,6 +35,150 @@ use cogzilla_tiler::deps::io::UpstreamWaitTracker;
 /// Default idle window between gentle recovery steps toward `initial_limit` when `in_flight == 0`.
 const DEFAULT_IDLE_RECOVERY_INTERVAL_MS: i64 = 1_000;
 
+/// Request workload class for isolated AIMD admission control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorkloadClass {
+    /// Lightweight metadata/discovery routes (`/info`, `/bounds`, `/tilejson.json`, `/colorMaps`).
+    Metadata,
+    /// Interactive tile/point/map rendering routes (`/tiles/...`, `/point/...`, `/wms`, `/map`).
+    Tile,
+    /// Heavy analytics/extraction routes (`/statistics`, `/zonal`, `/bbox`, `/feature`, `/preview`).
+    Heavy,
+}
+
+impl WorkloadClass {
+    /// Zero-allocation segment-based route path classifier for HTTP admission control.
+    #[inline]
+    pub fn classify_path(path: &str) -> Self {
+        let trimmed = path.trim_matches('/');
+        if trimmed.is_empty() {
+            return Self::Metadata;
+        }
+        let mut segs = trimmed.split('/');
+        let first = segs.next().unwrap_or("");
+        let second = segs.next();
+        if matches!(
+            first,
+            "healthz"
+                | "readyz"
+                | "metrics"
+                | "stats"
+                | "index.html"
+                | "docs"
+                | "api.html"
+                | "conformance"
+                | "api"
+                | "openapi.json"
+                | "colorMaps"
+                | "tileMatrixSets"
+                | "algorithms"
+                | "admin"
+        ) {
+            return Self::Metadata;
+        }
+        let third = segs.next();
+        // Registered dataset XYZ tiles: `/tiles/{dataset}/{z}/{x}/{y}[.ext]` (even if dataset is
+        // named `statistics` or `zonal`!).
+        if first == "tiles" && second.is_some() && third.is_some() {
+            return Self::Tile;
+        }
+        // Suffix-based metadata routes across all families (including `/mosaic/{name}/bbox/.../assets`
+        // and `/{prefix}/{tms}/tilejson.json`).
+        let last = trimmed.rsplit('/').next().unwrap_or("");
+        if matches!(
+            last,
+            "info"
+                | "info.geojson"
+                | "bounds"
+                | "metadata"
+                | "tilejson.json"
+                | "WMTSCapabilities.xml"
+                | "map.html"
+                | "viewer"
+                | "assets"
+                | "variables"
+                | "datasets"
+                | "validate"
+                | "stac"
+                | "renders"
+        ) {
+            return Self::Metadata;
+        }
+        // Extract the family operation segment without allocating, accounting for named/scoped
+        // prefixes:
+        // - `/mosaic/{name}/{op}/...`
+        // - `/searches/{search_id}/{op}/...`
+        // - `/collections/{collection_id}/{op}/...`
+        // - `/collections/{collection_id}/items/{item_id}/{op}/...`
+        // - `/{cog|stac|zarr|pmtiles|mosaicjson}/{op}/...`
+        let op = match first {
+            "mosaic" => match second {
+                None | Some("register") => return Self::Metadata,
+                Some("tiles") => "tiles",
+                Some(_) => match third {
+                    Some(op) => op,
+                    None => return Self::Metadata,
+                },
+            },
+            "mosaicjson" => match second {
+                Some(op) => op,
+                None => return Self::Metadata,
+            },
+            "searches" => match second {
+                None | Some("list" | "register") => return Self::Metadata,
+                Some(_) => match third {
+                    Some(op) => op,
+                    None => return Self::Metadata,
+                },
+            },
+            "collections" => match (second, third) {
+                (None, _) | (Some(_), None) => return Self::Metadata,
+                (Some(_), Some("items")) => {
+                    let _item_id = segs.next();
+                    match segs.next() {
+                        Some(op) => op,
+                        None => return Self::Metadata,
+                    }
+                }
+                (Some(_), Some(op)) => op,
+            },
+            _ => second.unwrap_or(first),
+        };
+        if matches!(op, "dataset" | "renders") {
+            return Self::Metadata;
+        }
+        if matches!(
+            op,
+            "statistics"
+                | "asset_statistics"
+                | "zonal"
+                | "zonal-stats"
+                | "histogram"
+                | "bbox"
+                | "feature"
+                | "crop"
+                | "points"
+                | "timeseries"
+                | "profile"
+                | "contours"
+        ) || op.starts_with("preview")
+            || op.starts_with("feature.")
+        {
+            return Self::Heavy;
+        }
+        Self::Tile
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Metadata => "metadata",
+            Self::Tile => "tile",
+            Self::Heavy => "heavy",
+        }
+    }
+}
+
 /// Snapshot of AIMD limiter telemetry (exported via `/metrics`).
 #[derive(Debug, Clone, Copy)]
 pub struct AimdSnapshot {
@@ -38,10 +189,10 @@ pub struct AimdSnapshot {
     pub rejected_429: u64,
 }
 
-/// Lock-free adaptive AIMD concurrency limiter.
+/// Cache-line-aligned per-class AIMD state to eliminate cross-class false sharing under load.
+#[repr(align(64))]
 #[derive(Debug)]
-pub struct AimdLimiter {
-    enabled: bool,
+struct ClassWindow {
     in_flight: AtomicUsize,
     limit: AtomicUsize,
     initial_limit: usize,
@@ -52,17 +203,208 @@ pub struct AimdLimiter {
     last_dec_ms: AtomicI64,
     last_activity_ms: AtomicI64,
     idle_recovery_interval_ms: i64,
-    epoch: Instant,
     admitted: AtomicU64,
     rejected_429: AtomicU64,
 }
 
-/// RAII permit acquired from [`AimdLimiter::try_acquire`]. Releases the in-flight slot and
-/// updates the AIMD window on drop using the observed local server work time (wall-clock RTT
-/// minus recorded upstream origin I/O waits).
+impl ClassWindow {
+    fn new(initial_limit: usize, min_limit: usize, max_limit: usize, target_ms: u64) -> Self {
+        let min_limit = min_limit.max(1);
+        let max_limit = max_limit.max(min_limit);
+        let init = initial_limit.clamp(min_limit, max_limit);
+        Self {
+            in_flight: AtomicUsize::new(0),
+            limit: AtomicUsize::new(init),
+            initial_limit: init,
+            min_limit,
+            max_limit,
+            target_us: target_ms.max(1) * 1000,
+            last_inc_ms: AtomicI64::new(-1000),
+            last_dec_ms: AtomicI64::new(-1000),
+            last_activity_ms: AtomicI64::new(0),
+            idle_recovery_interval_ms: DEFAULT_IDLE_RECOVERY_INTERVAL_MS,
+            admitted: AtomicU64::new(0),
+            rejected_429: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn try_acquire(&self, epoch: Instant) -> bool {
+        self.maybe_recover_idle(epoch);
+        let cur = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+        if cur > self.limit.load(Ordering::Relaxed) {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            self.rejected_429.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let now_ms = epoch.elapsed().as_millis() as i64;
+        self.last_activity_ms.store(now_ms, Ordering::Release);
+        self.admitted.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn release(&self, epoch: Instant, local_work: Duration, record_rtt: bool) {
+        let now_ms = epoch.elapsed().as_millis() as i64;
+        self.last_activity_ms.store(now_ms, Ordering::Release);
+        let prev_in_flight = self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if !record_rtt {
+            return;
+        }
+        let work_us = local_work.as_micros() as u64;
+        if work_us > self.target_us {
+            // Only treat elevated local latency as concurrency contention when multiple requests
+            // were concurrently in flight. A single uncontended slow request (e.g. a heavy
+            // single-tile render) cannot be sped up by shrinking the concurrency limit, and
+            // decreasing on `prev_in_flight == 1` would ratchet `limit` down to `min_limit`
+            // under sequential traffic.
+            if prev_in_flight > 1 {
+                self.decrease_limit(epoch);
+            }
+        } else {
+            self.increase_limit(epoch, prev_in_flight);
+        }
+    }
+
+    fn maybe_recover_idle(&self, epoch: Instant) {
+        if self.limit.load(Ordering::Relaxed) >= self.initial_limit {
+            return;
+        }
+        if self.in_flight.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        let now_ms = epoch.elapsed().as_millis() as i64;
+        let last_act = self.last_activity_ms.load(Ordering::Acquire);
+        let idle_ms = now_ms.saturating_sub(last_act);
+        if idle_ms < self.idle_recovery_interval_ms {
+            return;
+        }
+        let steps = (idle_ms / self.idle_recovery_interval_ms) as usize;
+        let next_act =
+            last_act.saturating_add((steps as i64).saturating_mul(self.idle_recovery_interval_ms));
+        if self.in_flight.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        if self
+            .last_activity_ms
+            .compare_exchange(last_act, next_act, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let step_size = (self.initial_limit.saturating_sub(self.min_limit) / 4).max(2);
+            let delta = step_size.saturating_mul(steps);
+            self.cas_update_limit(|cur| {
+                if cur >= self.initial_limit {
+                    return None;
+                }
+                let next = cur.saturating_add(delta).min(self.initial_limit);
+                (next != cur).then_some(next)
+            });
+        }
+    }
+
+    fn increase_limit(&self, epoch: Instant, prev_in_flight: usize) {
+        let lim = self.limit.load(Ordering::Relaxed);
+        let recovering_baseline = lim < self.initial_limit;
+        let probing_under_load = prev_in_flight >= lim / 2 && lim < self.max_limit;
+        if recovering_baseline || probing_under_load {
+            let now_ms = epoch.elapsed().as_millis() as i64;
+            // Do not increase immediately after a recent multiplicative decrease.
+            let last_dec = self.last_dec_ms.load(Ordering::Relaxed);
+            let prev_inc = self.last_inc_ms.load(Ordering::Relaxed);
+            if now_ms - last_dec >= 100
+                && now_ms - prev_inc >= 50
+                && self
+                    .last_inc_ms
+                    .compare_exchange(prev_inc, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                // True additive increase (+2 per 50 ms window): recovers back up to
+                // `initial_limit` once overload subsides, or probes up to `max_limit`
+                // under >=50% load.
+                self.cas_update_limit(|cur| {
+                    let cap = if prev_in_flight >= cur / 2 && cur < self.max_limit {
+                        self.max_limit
+                    } else if cur < self.initial_limit {
+                        self.initial_limit
+                    } else {
+                        return None;
+                    };
+                    let next = cur.saturating_add(2).min(cap);
+                    (next != cur).then_some(next)
+                });
+            }
+        }
+    }
+
+    fn decrease_limit(&self, epoch: Instant) {
+        let now_ms = epoch.elapsed().as_millis() as i64;
+        self.last_activity_ms.store(now_ms, Ordering::Release);
+        let prev = self.last_dec_ms.load(Ordering::Relaxed);
+        if now_ms - prev >= 100
+            && self
+                .last_dec_ms
+                .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.cas_update_limit(|cur| {
+                let next = ((cur as f64 * 0.85) as usize).max(self.min_limit);
+                (next != cur).then_some(next)
+            });
+        }
+    }
+
+    fn cas_update_limit(&self, f: impl Fn(usize) -> Option<usize>) {
+        let mut cur = self.limit.load(Ordering::Acquire);
+        while let Some(next) = f(cur) {
+            match self
+                .limit
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn current_limit(&self, enabled: bool, epoch: Instant) -> usize {
+        if enabled {
+            self.maybe_recover_idle(epoch);
+        }
+        self.limit.load(Ordering::Relaxed)
+    }
+
+    fn snapshot(&self, enabled: bool, epoch: Instant) -> AimdSnapshot {
+        if enabled {
+            self.maybe_recover_idle(epoch);
+        }
+        AimdSnapshot {
+            enabled,
+            in_flight: self.in_flight.load(Ordering::Relaxed),
+            limit: self.limit.load(Ordering::Relaxed),
+            admitted: self.admitted.load(Ordering::Relaxed),
+            rejected_429: self.rejected_429.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Lock-free class-aware adaptive AIMD concurrency limiter.
+#[derive(Debug)]
+pub struct AimdLimiter {
+    enabled: bool,
+    epoch: Instant,
+    hard_max_limit: usize,
+    total_in_flight: AtomicUsize,
+    metadata: ClassWindow,
+    tile: ClassWindow,
+    heavy: ClassWindow,
+}
+
+/// RAII permit acquired from [`AimdLimiter::try_acquire`] or [`AimdLimiter::try_acquire_class`].
+/// Releases the in-flight slot and updates that class's AIMD window on drop using the observed
+/// local server work time (wall-clock RTT minus recorded upstream origin I/O waits).
 #[derive(Debug)]
 pub struct AimdPermit<'a> {
     limiter: &'a AimdLimiter,
+    class: WorkloadClass,
     started: Instant,
     record_rtt: bool,
     released: bool,
@@ -73,6 +415,7 @@ pub struct AimdPermit<'a> {
 /// `'static` RAII AIMD permit held by a streaming HTTP response body until completion or drop.
 pub(crate) struct OwnedAimdPermit {
     engine: Arc<crate::engine::TileEngine>,
+    class: WorkloadClass,
     started: Instant,
     record_rtt: bool,
     upstream_wait_tracker: Option<Arc<UpstreamWaitTracker>>,
@@ -94,7 +437,9 @@ impl Drop for OwnedAimdPermit {
                 .as_ref()
                 .map_or(Duration::ZERO, |t| t.elapsed());
         let local_work = rtt.saturating_sub(upstream_wait);
-        self.engine.aimd.release(local_work, self.record_rtt);
+        self.engine
+            .aimd
+            .release(self.class, local_work, self.record_rtt);
     }
 }
 
@@ -103,6 +448,11 @@ impl<'a> AimdPermit<'a> {
     /// requests whose sub-millisecond RTT does not reflect rendering capacity).
     pub fn ignore_rtt(&mut self) {
         self.record_rtt = false;
+    }
+
+    #[inline]
+    pub fn class(&self) -> WorkloadClass {
+        self.class
     }
 
     /// Attach a task-local [`UpstreamWaitTracker`] whose accumulated remote I/O wait time is
@@ -120,6 +470,7 @@ impl<'a> AimdPermit<'a> {
         self.released = true;
         OwnedAimdPermit {
             engine,
+            class: self.class,
             started: self.started,
             record_rtt: self.record_rtt,
             upstream_wait_tracker: self.upstream_wait_tracker.take(),
@@ -138,7 +489,8 @@ impl Drop for AimdPermit<'_> {
                     .as_ref()
                     .map_or(Duration::ZERO, |t| t.elapsed());
             let local_work = rtt.saturating_sub(upstream_wait);
-            self.limiter.release(local_work, self.record_rtt);
+            self.limiter
+                .release(self.class, local_work, self.record_rtt);
         }
     }
 }
@@ -193,38 +545,63 @@ impl AimdLimiter {
     ) -> Self {
         let min_limit = min_limit.max(1);
         let max_limit = max_limit.max(min_limit);
-        let init = initial_limit.clamp(min_limit, max_limit);
+        let tile = ClassWindow::new(initial_limit, min_limit, max_limit, target_ms);
+
+        let meta_min = (min_limit / 2).max(1);
+        let meta_init = initial_limit.clamp(meta_min, max_limit);
+        let meta_max = max_limit.max(meta_init);
+        let metadata = ClassWindow::new(meta_init, meta_min, meta_max, target_ms.clamp(1, 50));
+
+        let heavy_min = (min_limit / 4).max(1);
+        let heavy_init = (initial_limit / 4).clamp(heavy_min, max_limit);
+        let heavy_max = (max_limit / 4).clamp(heavy_init, max_limit);
+        let heavy_target = target_ms.saturating_mul(4).max(500);
+        let heavy = ClassWindow::new(heavy_init, heavy_min, heavy_max, heavy_target);
+
         Self {
             enabled,
-            in_flight: AtomicUsize::new(0),
-            limit: AtomicUsize::new(init),
-            initial_limit: init,
-            min_limit,
-            max_limit,
-            target_us: target_ms.max(1) * 1000,
-            last_inc_ms: AtomicI64::new(-1000),
-            last_dec_ms: AtomicI64::new(-1000),
-            last_activity_ms: AtomicI64::new(0),
-            idle_recovery_interval_ms: DEFAULT_IDLE_RECOVERY_INTERVAL_MS,
             epoch: Instant::now(),
-            admitted: AtomicU64::new(0),
-            rejected_429: AtomicU64::new(0),
+            hard_max_limit: max_limit,
+            total_in_flight: AtomicUsize::new(0),
+            metadata,
+            tile,
+            heavy,
         }
     }
 
-    /// Override the idle recovery step interval (default `1 s`).
+    /// Override the idle recovery step interval across all workload classes (default `1 s`).
     pub fn with_idle_recovery_interval(mut self, interval: Duration) -> Self {
-        self.idle_recovery_interval_ms = (interval.as_millis() as i64).max(1);
+        let ms = (interval.as_millis() as i64).max(1);
+        self.metadata.idle_recovery_interval_ms = ms;
+        self.tile.idle_recovery_interval_ms = ms;
+        self.heavy.idle_recovery_interval_ms = ms;
         self
     }
 
-    /// Attempt to admit a request. Returns `Some(AimdPermit)` if admitted, or `None` if the
-    /// server is currently at its adaptive concurrency limit (caller should return HTTP `429`).
+    #[inline]
+    fn window(&self, class: WorkloadClass) -> &ClassWindow {
+        match class {
+            WorkloadClass::Metadata => &self.metadata,
+            WorkloadClass::Tile => &self.tile,
+            WorkloadClass::Heavy => &self.heavy,
+        }
+    }
+
+    /// Attempt to admit a request in the default [`WorkloadClass::Tile`] lane.
     #[inline]
     pub fn try_acquire(&self) -> Option<AimdPermit<'_>> {
+        self.try_acquire_class(WorkloadClass::Tile)
+    }
+
+    /// Attempt to admit a request in a specific [`WorkloadClass`] lane. Returns `Some(AimdPermit)`
+    /// if admitted, or `None` if that class (or the hard aggregate ceiling) is at its adaptive
+    /// concurrency limit (caller should return HTTP `429`).
+    #[inline]
+    pub fn try_acquire_class(&self, class: WorkloadClass) -> Option<AimdPermit<'_>> {
         if !self.enabled {
             return Some(AimdPermit {
                 limiter: self,
+                class,
                 started: Instant::now(),
                 record_rtt: false,
                 released: false,
@@ -232,18 +609,23 @@ impl AimdLimiter {
                 upstream_wait_extra: Duration::ZERO,
             });
         }
-        self.maybe_recover_idle();
-        let cur = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
-        if cur > self.limit.load(Ordering::Relaxed) {
-            self.in_flight.fetch_sub(1, Ordering::AcqRel);
-            self.rejected_429.fetch_add(1, Ordering::Relaxed);
+        // Enforce hard aggregate ceiling across all classes (e.g. `max_limit == 1` admits at most
+        // 1 total request across Metadata + Tile + Heavy).
+        let total = self.total_in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+        if total > self.hard_max_limit {
+            self.total_in_flight.fetch_sub(1, Ordering::AcqRel);
+            self.window(class)
+                .rejected_429
+                .fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let now_ms = self.epoch.elapsed().as_millis() as i64;
-        self.last_activity_ms.store(now_ms, Ordering::Release);
-        self.admitted.fetch_add(1, Ordering::Relaxed);
+        if !self.window(class).try_acquire(self.epoch) {
+            self.total_in_flight.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
         Some(AimdPermit {
             limiter: self,
+            class,
             started: Instant::now(),
             record_rtt: true,
             released: false,
@@ -253,154 +635,56 @@ impl AimdLimiter {
     }
 
     /// Manually record an overload signal (e.g. GPU coalescer queue full) to trigger an
-    /// immediate multiplicative decrease.
+    /// immediate multiplicative decrease on rendering lanes (`Tile` and `Heavy`).
     pub fn record_overload(&self) {
         if !self.enabled {
             return;
         }
-        self.decrease_limit();
+        self.tile.decrease_limit(self.epoch);
+        self.heavy.decrease_limit(self.epoch);
     }
 
-    fn release(&self, local_work: Duration, record_rtt: bool) {
+    /// Record an overload signal for a specific [`WorkloadClass`].
+    pub fn record_overload_class(&self, class: WorkloadClass) {
         if !self.enabled {
             return;
         }
-        let now_ms = self.epoch.elapsed().as_millis() as i64;
-        self.last_activity_ms.store(now_ms, Ordering::Release);
-        let prev_in_flight = self.in_flight.fetch_sub(1, Ordering::AcqRel);
-        if !record_rtt {
-            return;
-        }
-        let work_us = local_work.as_micros() as u64;
-        if work_us > self.target_us {
-            // Only treat elevated local latency as concurrency contention when multiple requests
-            // were concurrently in flight. A single uncontended slow request (e.g. a heavy
-            // single-tile render) cannot be sped up by shrinking the concurrency limit, and
-            // decreasing on `prev_in_flight == 1` would ratchet `limit` down to `min_limit`
-            // under sequential traffic.
-            if prev_in_flight > 1 {
-                self.decrease_limit();
-            }
-        } else {
-            self.increase_limit(prev_in_flight);
-        }
+        self.window(class).decrease_limit(self.epoch);
     }
 
-    fn maybe_recover_idle(&self) {
+    fn release(&self, class: WorkloadClass, local_work: Duration, record_rtt: bool) {
         if !self.enabled {
             return;
         }
-        if self.limit.load(Ordering::Relaxed) >= self.initial_limit {
-            return;
-        }
-        if self.in_flight.load(Ordering::Acquire) != 0 {
-            return;
-        }
-        let now_ms = self.epoch.elapsed().as_millis() as i64;
-        let last_act = self.last_activity_ms.load(Ordering::Acquire);
-        let idle_ms = now_ms.saturating_sub(last_act);
-        if idle_ms < self.idle_recovery_interval_ms {
-            return;
-        }
-        let steps = (idle_ms / self.idle_recovery_interval_ms) as usize;
-        let next_act = last_act.saturating_add((steps as i64).saturating_mul(self.idle_recovery_interval_ms));
-        if self.in_flight.load(Ordering::Acquire) != 0 {
-            return;
-        }
-        if self
-            .last_activity_ms
-            .compare_exchange(last_act, next_act, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            let step_size = (self.initial_limit.saturating_sub(self.min_limit) / 4).max(2);
-            let delta = step_size.saturating_mul(steps);
-            self.cas_update_limit(|cur| {
-                if cur >= self.initial_limit {
-                    return None;
-                }
-                let next = cur.saturating_add(delta).min(self.initial_limit);
-                (next != cur).then_some(next)
-            });
-        }
-    }
-
-    fn increase_limit(&self, prev_in_flight: usize) {
-        let lim = self.limit.load(Ordering::Relaxed);
-        let recovering_baseline = lim < self.initial_limit;
-        let probing_under_load = prev_in_flight >= lim / 2 && lim < self.max_limit;
-        if recovering_baseline || probing_under_load {
-            let now_ms = self.epoch.elapsed().as_millis() as i64;
-            // Do not increase immediately after a recent multiplicative decrease.
-            let last_dec = self.last_dec_ms.load(Ordering::Relaxed);
-            let prev_inc = self.last_inc_ms.load(Ordering::Relaxed);
-            if now_ms - last_dec >= 100
-                && now_ms - prev_inc >= 50
-                && self
-                    .last_inc_ms
-                    .compare_exchange(prev_inc, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-            {
-                // True additive increase (+2 per 50 ms window): recovers back up to
-                // `initial_limit` once overload subsides, or probes up to `max_limit`
-                // under >=50% load.
-                self.cas_update_limit(|cur| {
-                    let cap = if prev_in_flight >= cur / 2 && cur < self.max_limit {
-                        self.max_limit
-                    } else if cur < self.initial_limit {
-                        self.initial_limit
-                    } else {
-                        return None;
-                    };
-                    let next = cur.saturating_add(2).min(cap);
-                    (next != cur).then_some(next)
-                });
-            }
-        }
-    }
-
-    fn decrease_limit(&self) {
-        let now_ms = self.epoch.elapsed().as_millis() as i64;
-        self.last_activity_ms.store(now_ms, Ordering::Release);
-        let prev = self.last_dec_ms.load(Ordering::Relaxed);
-        if now_ms - prev >= 100
-            && self
-                .last_dec_ms
-                .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            self.cas_update_limit(|cur| {
-                let next = ((cur as f64 * 0.85) as usize).max(self.min_limit);
-                (next != cur).then_some(next)
-            });
-        }
-    }
-
-    fn cas_update_limit(&self, f: impl Fn(usize) -> Option<usize>) {
-        let mut cur = self.limit.load(Ordering::Acquire);
-        while let Some(next) = f(cur) {
-            match self
-                .limit
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
+        self.total_in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.window(class)
+            .release(self.epoch, local_work, record_rtt);
     }
 
     pub fn current_limit(&self) -> usize {
-        self.maybe_recover_idle();
-        self.limit.load(Ordering::Relaxed)
+        self.tile.current_limit(self.enabled, self.epoch)
     }
 
+    pub fn current_limit_for(&self, class: WorkloadClass) -> usize {
+        self.window(class).current_limit(self.enabled, self.epoch)
+    }
+
+    pub fn snapshot_class(&self, class: WorkloadClass) -> AimdSnapshot {
+        self.window(class).snapshot(self.enabled, self.epoch)
+    }
+
+    /// Aggregate snapshot across all workload classes (reporting primary `Tile` limit for
+    /// backward-compatible `/metrics` gauges and summed in-flight/admitted/429 counters).
     pub fn snapshot(&self) -> AimdSnapshot {
-        self.maybe_recover_idle();
+        let m = self.metadata.snapshot(self.enabled, self.epoch);
+        let t = self.tile.snapshot(self.enabled, self.epoch);
+        let h = self.heavy.snapshot(self.enabled, self.epoch);
         AimdSnapshot {
             enabled: self.enabled,
-            in_flight: self.in_flight.load(Ordering::Relaxed),
-            limit: self.limit.load(Ordering::Relaxed),
-            admitted: self.admitted.load(Ordering::Relaxed),
-            rejected_429: self.rejected_429.load(Ordering::Relaxed),
+            in_flight: m.in_flight + t.in_flight + h.in_flight,
+            limit: t.limit,
+            admitted: m.admitted + t.admitted + h.admitted,
+            rejected_429: m.rejected_429 + t.rejected_429 + h.rejected_429,
         }
     }
 }
@@ -540,13 +824,13 @@ mod tests {
                         // Reset cooldown timestamps on alternating iterations to force heavy
                         // concurrent CAS contention between `increase_limit` and `decrease_limit`.
                         if i % 4 == 0 {
-                            lim.last_inc_ms.store(-1000, Ordering::Relaxed);
-                            lim.last_dec_ms.store(-1000, Ordering::Relaxed);
+                            lim.tile.last_inc_ms.store(-1000, Ordering::Relaxed);
+                            lim.tile.last_dec_ms.store(-1000, Ordering::Relaxed);
                         }
                         if (tid + i) % 2 == 0 {
-                            lim.increase_limit(lim.current_limit());
+                            lim.tile.increase_limit(lim.epoch, lim.current_limit());
                         } else {
-                            lim.decrease_limit();
+                            lim.tile.decrease_limit(lim.epoch);
                         }
                         let cur = lim.current_limit();
                         assert!(
@@ -569,18 +853,21 @@ mod tests {
     #[test]
     fn aimd_high_upstream_wait_with_low_cpu_work_does_not_shrink_limit() {
         let lim = AimdLimiter::new(true, 16, 4, 64, 15);
-        let mut p1 = lim.try_acquire().unwrap();
-        let mut p2 = lim.try_acquire().unwrap();
-        // Simulate 40 ms of upstream origin wait with ~0 ms of local CPU work.
-        std::thread::sleep(Duration::from_millis(40));
-        p1.record_upstream_wait(Duration::from_millis(40));
-        p2.record_upstream_wait(Duration::from_millis(40));
-        drop((p1, p2));
-        assert!(
-            lim.current_limit() >= 16,
-            "high upstream wait with low local CPU work must not shrink limit, got {}",
-            lim.current_limit()
-        );
+        for class in [WorkloadClass::Metadata, WorkloadClass::Tile, WorkloadClass::Heavy] {
+            let initial = lim.current_limit_for(class);
+            let mut p1 = lim.try_acquire_class(class).unwrap();
+            let mut p2 = lim.try_acquire_class(class).unwrap();
+            // Simulate 40 ms of upstream origin wait with ~0 ms of local CPU work.
+            std::thread::sleep(Duration::from_millis(40));
+            p1.record_upstream_wait(Duration::from_millis(40));
+            p2.record_upstream_wait(Duration::from_millis(40));
+            drop((p1, p2));
+            assert!(
+                lim.current_limit_for(class) >= initial,
+                "class {class:?}: high upstream wait with low local CPU work must not shrink limit, got {}",
+                lim.current_limit_for(class)
+            );
+        }
     }
 
     #[test]
@@ -604,28 +891,42 @@ mod tests {
     fn aimd_recovers_smoothly_over_idle_time() {
         let lim = AimdLimiter::new(true, 16, 4, 64, 50)
             .with_idle_recovery_interval(Duration::from_millis(25));
-        // Drive limit down toward floor via repeated overloads.
+        // Drive Tile and Heavy limits down toward floor via repeated overloads.
         for _ in 0..5 {
             lim.record_overload();
-            lim.last_dec_ms.store(-1000, Ordering::Relaxed);
+            lim.tile.last_dec_ms.store(-1000, Ordering::Relaxed);
+            lim.heavy.last_dec_ms.store(-1000, Ordering::Relaxed);
         }
-        let shrunk = lim.current_limit();
-        assert!(shrunk < 12, "expected shrunk limit < 12, got {shrunk}");
+        let shrunk_tile = lim.current_limit();
+        assert!(
+            shrunk_tile < 12,
+            "expected shrunk tile limit < 12, got {shrunk_tile}"
+        );
+        let shrunk_heavy = lim.current_limit_for(WorkloadClass::Heavy);
+        assert!(
+            shrunk_heavy < 4,
+            "expected shrunk heavy limit < 4, got {shrunk_heavy}"
+        );
 
         // Wait one idle interval -> partial smooth recovery.
         std::thread::sleep(Duration::from_millis(30));
         let mid = lim.current_limit();
         assert!(
-            mid > shrunk && mid <= 16,
-            "expected partial idle recovery above {shrunk}, got {mid}"
+            mid > shrunk_tile && mid <= 16,
+            "expected partial idle recovery above {shrunk_tile}, got {mid}"
         );
 
-        // Wait enough idle intervals -> full recovery back to initial_limit (16), never exceeding it.
+        // Wait enough idle intervals -> full recovery back to initial_limit without exceeding it.
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(
             lim.current_limit(),
             16,
-            "idle recovery must return limit to initial_limit (16) without exceeding it"
+            "idle recovery must return tile limit to initial_limit (16) without exceeding it"
+        );
+        assert_eq!(
+            lim.current_limit_for(WorkloadClass::Heavy),
+            4,
+            "idle recovery must return heavy limit to initial_limit (4) without exceeding it"
         );
     }
 
@@ -637,5 +938,86 @@ mod tests {
         assert_eq!(AimdLimiter::default_limits(false, 8), (64, 32));
         assert_eq!(AimdLimiter::default_limits(false, 16), (128, 64));
         assert_eq!(AimdLimiter::default_limits(false, 64), (256, 64));
+    }
+
+    #[test]
+    fn workload_class_path_classification() {
+        // Control plane / catalog / metadata
+        assert_eq!(WorkloadClass::classify_path("/"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/healthz"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/metrics"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/openapi.json"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/colorMaps/viridis"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/tileMatrixSets/WebMercatorQuad"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/algorithms/hillshade"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/cog/info"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/cog/bounds"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/cog/tilejson.json"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/cog/WebMercatorQuad/map.html"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/cog/WebMercatorQuad/WMTSCapabilities.xml"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/stac/assets"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/stac/renders/rgb"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/zarr/dataset/coordinates/time"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/pmtiles/info"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/mosaicjson/"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/mosaic/register"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/mosaic/mycat/info"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/mosaic/mycat/bbox/0,0,1,1/assets"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/searches/abc123/info"), WorkloadClass::Metadata);
+        assert_eq!(WorkloadClass::classify_path("/collections/c1/items/i1/info"), WorkloadClass::Metadata);
+
+        // Tile / point / map renders
+        assert_eq!(WorkloadClass::classify_path("/cog/tiles/WebMercatorQuad/10/512/341.png"), WorkloadClass::Tile);
+        assert_eq!(WorkloadClass::classify_path("/cog/point/-122.4,37.8"), WorkloadClass::Tile);
+        assert_eq!(WorkloadClass::classify_path("/cog/wms"), WorkloadClass::Tile);
+        assert_eq!(WorkloadClass::classify_path("/cog/map"), WorkloadClass::Tile);
+        assert_eq!(WorkloadClass::classify_path("/tiles/statistics/3/1/2.png"), WorkloadClass::Tile);
+        assert_eq!(WorkloadClass::classify_path("/zarr/tiles/WebMercatorQuad/5/10/12.png"), WorkloadClass::Tile);
+        assert_eq!(WorkloadClass::classify_path("/pmtiles/tiles/WebMercatorQuad/5/10/12.mvt"), WorkloadClass::Tile);
+        assert_eq!(WorkloadClass::classify_path("/stac/tiles/WebMercatorQuad/5/10/12.png"), WorkloadClass::Tile);
+        assert_eq!(WorkloadClass::classify_path("/mosaic/mycat/tiles/WebMercatorQuad/5/10/12.png"), WorkloadClass::Tile);
+        assert_eq!(WorkloadClass::classify_path("/collections/c1/items/i1/tiles/WebMercatorQuad/5/10/12.png"), WorkloadClass::Tile);
+
+        // Heavy analytics / extraction
+        assert_eq!(WorkloadClass::classify_path("/cog/statistics"), WorkloadClass::Heavy);
+        assert_eq!(WorkloadClass::classify_path("/cog/preview.png"), WorkloadClass::Heavy);
+        assert_eq!(WorkloadClass::classify_path("/cog/preview/512x512.png"), WorkloadClass::Heavy);
+        assert_eq!(WorkloadClass::classify_path("/cog/zonal"), WorkloadClass::Heavy);
+        assert_eq!(WorkloadClass::classify_path("/cog/bbox/-122,37,-121,38.png"), WorkloadClass::Heavy);
+        assert_eq!(WorkloadClass::classify_path("/cog/feature"), WorkloadClass::Heavy);
+        assert_eq!(WorkloadClass::classify_path("/cog/points"), WorkloadClass::Heavy);
+        assert_eq!(WorkloadClass::classify_path("/cog/profile"), WorkloadClass::Heavy);
+        assert_eq!(WorkloadClass::classify_path("/cog/contours"), WorkloadClass::Heavy);
+        assert_eq!(WorkloadClass::classify_path("/stac/asset_statistics"), WorkloadClass::Heavy);
+        assert_eq!(WorkloadClass::classify_path("/zarr/timeseries/-122,37"), WorkloadClass::Heavy);
+        assert_eq!(WorkloadClass::classify_path("/mosaic/mycat/statistics"), WorkloadClass::Heavy);
+        assert_eq!(WorkloadClass::classify_path("/mosaic/mycat/bbox/-122,37,-121,38.png"), WorkloadClass::Heavy);
+        assert_eq!(WorkloadClass::classify_path("/searches/abc123/statistics"), WorkloadClass::Heavy);
+        assert_eq!(WorkloadClass::classify_path("/collections/c1/items/i1/bbox/-122,37,-121,38.png"), WorkloadClass::Heavy);
+    }
+
+    #[test]
+    fn hard_aggregate_ceiling_never_exceeded_across_classes() {
+        let lim = AimdLimiter::new(true, 1, 1, 1, 150);
+        let p = lim.try_acquire_class(WorkloadClass::Tile).unwrap();
+        assert!(lim.try_acquire_class(WorkloadClass::Metadata).is_none());
+        assert!(lim.try_acquire_class(WorkloadClass::Heavy).is_none());
+        drop(p);
+        assert!(lim.try_acquire_class(WorkloadClass::Metadata).is_some());
+    }
+
+    #[test]
+    fn heavy_saturation_never_sheds_tile_or_metadata() {
+        let lim = AimdLimiter::new(true, 16, 4, 64, 100);
+        let heavy_cap = lim.current_limit_for(WorkloadClass::Heavy);
+        let held: Vec<_> = (0..heavy_cap)
+            .map(|_| lim.try_acquire_class(WorkloadClass::Heavy).unwrap())
+            .collect();
+        // Heavy lane is saturated and sheds excess Heavy requests...
+        assert!(lim.try_acquire_class(WorkloadClass::Heavy).is_none());
+        // ...while Tile and Metadata lanes remain 100% available!
+        assert!(lim.try_acquire_class(WorkloadClass::Tile).is_some());
+        assert!(lim.try_acquire_class(WorkloadClass::Metadata).is_some());
+        drop(held);
     }
 }

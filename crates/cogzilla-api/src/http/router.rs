@@ -197,18 +197,23 @@ where
     let is_health_or_metrics = matches!(req_uri.path(), "/healthz" | "/readyz" | "/metrics" | "/stats");
     let is_control_plane = is_health_or_metrics
         || matches!(req_uri.path(), "/admin/clear-cache" | "/searches" | "/searches/list" | "/searches/register");
+    let workload_class = crate::aimd::WorkloadClass::classify_path(req_uri.path());
     let mut aimd_permit = if is_control_plane || req_method == Method::OPTIONS {
         None
     } else {
-        match engine.aimd.try_acquire() {
+        match engine.aimd.try_acquire_class(workload_class) {
             Some(permit) => Some(permit),
             None => {
                 let body = if is_head { Bytes::new() } else { Bytes::from_static(br#"{"detail":"server overloaded; retry shortly"}"#) };
                 let mut resp = plain_resp(StatusCode::TOO_MANY_REQUESTS, body, "application/json");
                 resp.headers_mut().insert(hyper::header::RETRY_AFTER, HeaderValue::from_static("1"));
-                if let Ok(hv) = HeaderValue::from_str(&engine.aimd.current_limit().to_string()) {
+                if let Ok(hv) = HeaderValue::from_str(&engine.aimd.current_limit_for(workload_class).to_string()) {
                     resp.headers_mut().insert(HeaderName::from_static("x-cogzilla-aimd-limit"), hv);
                 }
+                resp.headers_mut().insert(
+                    HeaderName::from_static("x-cogzilla-aimd-class"),
+                    HeaderValue::from_static(workload_class.as_str()),
+                );
                 log_request(&req_id, &req_method, req_uri.path(), StatusCode::TOO_MANY_REQUESTS, t0.elapsed().as_secs_f64() * 1000.0);
                 resp.headers_mut().insert(X_REQUEST_ID, req_id);
                 resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("X-Request-Id"));
