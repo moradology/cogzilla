@@ -1770,19 +1770,33 @@ pub struct HotineObliqueMercator {
     pub unit: f64,
 }
 
+/// Parameters for constructing a [`HotineObliqueMercator`] projection.
+#[derive(Debug, Clone, Copy)]
+pub struct HotineObliqueMercatorParams {
+    pub ellip: Ellipsoid,
+    pub lat0_deg: f64,
+    pub lonc_deg: f64,
+    pub alpha_deg: f64,
+    pub gamma_deg: f64,
+    pub k0: f64,
+    pub false_easting: f64,
+    pub false_northing: f64,
+    pub no_uoff: bool,
+}
+
 impl HotineObliqueMercator {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        ellip: Ellipsoid,
-        lat0_deg: f64,
-        lonc_deg: f64,
-        alpha_deg: f64,
-        gamma_deg: f64,
-        k0: f64,
-        false_easting: f64,
-        false_northing: f64,
-        no_uoff: bool,
-    ) -> Self {
+    pub fn new(params: HotineObliqueMercatorParams) -> Self {
+        let HotineObliqueMercatorParams {
+            ellip,
+            lat0_deg,
+            lonc_deg,
+            alpha_deg,
+            gamma_deg,
+            k0,
+            false_easting,
+            false_northing,
+            no_uoff,
+        } = params;
         let phi0 = lat0_deg.to_radians();
         let lam_c = lonc_deg.to_radians();
         let alpha_c = alpha_deg.to_radians();
@@ -2007,19 +2021,33 @@ pub struct Krovak {
     pub unit: f64,
 }
 
+/// Parameters for constructing a [`Krovak`] projection.
+#[derive(Debug, Clone, Copy)]
+pub struct KrovakParams {
+    pub ellip: Ellipsoid,
+    pub lat0_deg: f64,
+    pub lon0_deg: f64,
+    pub azimuth_deg: f64,
+    pub pseudo_std_parallel_deg: f64,
+    pub k0: f64,
+    pub false_easting: f64,
+    pub false_northing: f64,
+    pub east_north: bool,
+}
+
 impl Krovak {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        ellip: Ellipsoid,
-        lat0_deg: f64,
-        lon0_deg: f64,
-        azimuth_deg: f64,
-        pseudo_std_parallel_deg: f64,
-        k0: f64,
-        false_easting: f64,
-        false_northing: f64,
-        east_north: bool,
-    ) -> Self {
+    pub fn new(params: KrovakParams) -> Self {
+        let KrovakParams {
+            ellip,
+            lat0_deg,
+            lon0_deg,
+            azimuth_deg,
+            pseudo_std_parallel_deg,
+            k0,
+            false_easting,
+            false_northing,
+            east_north,
+        } = params;
         let phi0 = lat0_deg.to_radians();
         let lon0 = lon0_deg.to_radians();
         let alpha_c = azimuth_deg.to_radians();
@@ -2054,17 +2082,17 @@ impl Krovak {
 
     /// Standard S-JTSK Krovak parameters on Bessel 1841 (`lat0=49.5°`, `lon0=24°50'E` of Greenwich).
     pub fn sjtsk(east_north: bool) -> Self {
-        Self::new(
-            Ellipsoid::BESSEL_1841,
-            49.5,
-            24.0 + 50.0 / 60.0,
-            30.288_139_752_777_78,
-            78.5,
-            0.9999,
-            0.0,
-            0.0,
+        Self::new(KrovakParams {
+            ellip: Ellipsoid::BESSEL_1841,
+            lat0_deg: 49.5,
+            lon0_deg: 24.0 + 50.0 / 60.0,
+            azimuth_deg: 30.288_139_752_777_78,
+            pseudo_std_parallel_deg: 78.5,
+            k0: 0.9999,
+            false_easting: 0.0,
+            false_northing: 0.0,
             east_north,
-        )
+        })
     }
 
     /// Forward Krovak pseudo-oblique conformal conic projection: geodetic `(lon, lat)` in
@@ -2170,25 +2198,24 @@ pub struct HelmertTransform {
 }
 
 impl HelmertTransform {
+    /// Construct a 7-parameter Helmert datum shift using the Position Vector convention
+    /// (`translation_m = [dx, dy, dz]` in metres, `rotation_arcsec = [rx, ry, rz]` in arc-seconds,
+    /// `ds_ppm` in parts per million).
     pub const fn position_vector(
         local_ellip: Ellipsoid,
-        dx: f64,
-        dy: f64,
-        dz: f64,
-        rx_arcsec: f64,
-        ry_arcsec: f64,
-        rz_arcsec: f64,
+        translation_m: [f64; 3],
+        rotation_arcsec: [f64; 3],
         ds_ppm: f64,
     ) -> Self {
         const ARCSEC_TO_RAD: f64 = std::f64::consts::PI / (180.0 * 3600.0);
         Self {
             local_ellip,
-            dx,
-            dy,
-            dz,
-            rx: rx_arcsec * ARCSEC_TO_RAD,
-            ry: ry_arcsec * ARCSEC_TO_RAD,
-            rz: rz_arcsec * ARCSEC_TO_RAD,
+            dx: translation_m[0],
+            dy: translation_m[1],
+            dz: translation_m[2],
+            rx: rotation_arcsec[0] * ARCSEC_TO_RAD,
+            ry: rotation_arcsec[1] * ARCSEC_TO_RAD,
+            rz: rotation_arcsec[2] * ARCSEC_TO_RAD,
             scale: 1.0 + ds_ppm * 1e-6,
         }
     }
@@ -2196,84 +2223,56 @@ impl HelmertTransform {
     /// OSGB36 (Airy 1830) → WGS84 (EPSG:1314, British National Grid `EPSG:27700`).
     pub const OSGB36_TO_WGS84: Self = Self::position_vector(
         Ellipsoid::AIRY_1830,
-        446.448,
-        -125.157,
-        542.060,
-        0.1502,
-        0.2470,
-        0.8421,
+        [446.448, -125.157, 542.060],
+        [0.1502, 0.2470, 0.8421],
         -20.4894,
     );
 
     /// Amersfoort (Bessel 1841) → WGS84 (EPSG:15934, Dutch RD New `EPSG:28992`).
     pub const AMERSFOORT_TO_WGS84: Self = Self::position_vector(
         Ellipsoid::BESSEL_1841,
-        565.4171,
-        50.3319,
-        465.5524,
-        -0.398957,
-        0.343988,
-        -1.87740,
+        [565.4171, 50.3319, 465.5524],
+        [-0.398957, 0.343988, -1.87740],
         4.0725,
     );
 
     /// CH1903 / CH1903+ (Bessel 1841) → WGS84 (EPSG:1676, Swiss LV95 `EPSG:2056` & LV03 `EPSG:21781`).
     pub const CH1903_TO_WGS84: Self = Self::position_vector(
         Ellipsoid::BESSEL_1841,
-        674.374,
-        15.056,
-        405.346,
-        0.0,
-        0.0,
-        0.0,
+        [674.374, 15.056, 405.346],
+        [0.0, 0.0, 0.0],
         0.0,
     );
 
     /// NAD27 CONUS (Clarke 1866) → WGS84 (EPSG:1173, `EPSG:4267` & NAD27 UTM `EPSG:26701..=26723`).
     pub const NAD27_TO_WGS84: Self = Self::position_vector(
         Ellipsoid::CLARKE_1866,
-        -8.0,
-        160.0,
-        176.0,
-        0.0,
-        0.0,
-        0.0,
+        [-8.0, 160.0, 176.0],
+        [0.0, 0.0, 0.0],
         0.0,
     );
 
     /// S-JTSK (Bessel 1841) → WGS84 (EPSG:1244 `S-JTSK to WGS 84 (3)`, `EPSG:5514`/`5513`/`2065`/`5221`).
     pub const SJTSK_TO_WGS84: Self = Self::position_vector(
         Ellipsoid::BESSEL_1841,
-        589.0,
-        76.0,
-        480.0,
-        0.0,
-        0.0,
-        0.0,
+        [589.0, 76.0, 480.0],
+        [0.0, 0.0, 0.0],
         0.0,
     );
 
     /// Kertau (RSO) (Everest 1830 RSO 1969) → WGS84 (EPSG:8659 / EPSG:1158, `EPSG:3168`).
     pub const KERTAU_TO_WGS84: Self = Self::position_vector(
         Ellipsoid::EVEREST_1830_RSO,
-        -11.0,
-        851.0,
-        5.0,
-        0.0,
-        0.0,
-        0.0,
+        [-11.0, 851.0, 5.0],
+        [0.0, 0.0, 0.0],
         0.0,
     );
 
     /// Tananarive 1925 (International 1924) → WGS84 (EPSG:1857 `Tananarive to WGS 84 (2)`, `EPSG:29702`).
     pub const TANANARIVE_TO_WGS84: Self = Self::position_vector(
         Ellipsoid::INTL_1924,
-        -198.383,
-        -240.517,
-        -107.909,
-        0.0,
-        0.0,
-        0.0,
+        [-198.383, -240.517, -107.909],
+        [0.0, 0.0, 0.0],
         0.0,
     );
 

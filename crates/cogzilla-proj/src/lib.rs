@@ -61,16 +61,17 @@ pub use geodesic::{
     geodesic_inverse, unwrap_lon_near,
 };
 pub use plan::{
-    AdaptiveCell, AdaptiveGridBounds, AdaptiveGridConfig, CoordPlan, GRID_DIM, fill_adaptive_grid,
-    fill_cell, grid2d_has_seam_or_curvature,
+    AdaptiveCell, AdaptiveGridBounds, AdaptiveGridConfig, CoordPlan, GRID_DIM, RpcPlanSpec,
+    fill_adaptive_grid, fill_cell, grid2d_has_seam_or_curvature,
 };
 pub use rpc::{ElevationSampler, RpcModel};
 pub use epsg::{EpsgDef, lookup as lookup_epsg};
 pub use ellipsoid::{
     AlbersEqualArea, CylindricalEqualArea, Ellipsoid, EqualEarth, Equirectangular, Geostationary,
-    HelmertTransform, HotineObliqueMercator, Krovak, LambertAzimuthalEqualArea,
-    LambertConformalConic, Mercator, ObliqueStereographic, PolarStereographic, RotatedPole,
-    Sinusoidal, SweepAxis, SwissObliqueMercator, TransverseMercator,
+    HelmertTransform, HotineObliqueMercator, HotineObliqueMercatorParams, Krovak, KrovakParams,
+    LambertAzimuthalEqualArea, LambertConformalConic, Mercator, ObliqueStereographic,
+    PolarStereographic, RotatedPole, Sinusoidal, SweepAxis, SwissObliqueMercator,
+    TransverseMercator,
 };
 pub use mercator::{
     ORIGIN_SHIFT, TileCoord, WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_R, lonlat_deg_to_mercator_checked,

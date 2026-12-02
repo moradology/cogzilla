@@ -2372,7 +2372,10 @@ async fn nodata_override_preserves_f64_precision_for_uint32_and_int32() {
     std::fs::write(
         &u32_path,
         cogzilla_tiff::geotiff::write_geotiff_typed_f64(
-            &u32_vals, 1, w, h, cogzilla_raster::SampleType::Uint32, bounds, 4326, false,
+            &u32_vals,
+            1,
+            cogzilla_raster::SampleType::Uint32,
+            cogzilla_tiff::geotiff::GeoTiffGridSpec::uncompressed(w, h, bounds, 4326, false),
         ),
     ).unwrap();
 
@@ -2387,7 +2390,10 @@ async fn nodata_override_preserves_f64_precision_for_uint32_and_int32() {
     std::fs::write(
         &i32_path,
         cogzilla_tiff::geotiff::write_geotiff_typed_f64(
-            &i32_vals, 1, w, h, cogzilla_raster::SampleType::Int32, bounds, 4326, false,
+            &i32_vals,
+            1,
+            cogzilla_raster::SampleType::Int32,
+            cogzilla_tiff::geotiff::GeoTiffGridSpec::uncompressed(w, h, bounds, 4326, false),
         ),
     ).unwrap();
 

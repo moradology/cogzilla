@@ -154,7 +154,6 @@ struct SingleColChunk {
 }
 
 /// Assemble a valid single-column Parquet file from pre-encoded row-group chunks.
-#[allow(clippy::too_many_arguments)]
 fn assemble_single_column_parquet(
     col_name: &str,
     physical_type: PhysicalType,

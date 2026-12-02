@@ -21,9 +21,9 @@ use std::collections::BTreeMap;
 
 use cogzilla_proj::{
     AlbersEqualArea, CrsModel, CylindricalEqualArea, DeclaredCrsParams, Ellipsoid, EqualEarth,
-    Geostationary, HelmertTransform, HotineObliqueMercator, Krovak, LambertAzimuthalEqualArea,
-    LambertConformalConic, Mercator, PolarStereographic, RotatedPole, Sinusoidal, SweepAxis,
-    TransverseMercator, validate_crs_params_against_epsg,
+    Geostationary, HelmertTransform, HotineObliqueMercator, HotineObliqueMercatorParams, Krovak,
+    KrovakParams, LambertAzimuthalEqualArea, LambertConformalConic, Mercator, PolarStereographic,
+    RotatedPole, Sinusoidal, SweepAxis, TransverseMercator, validate_crs_params_against_epsg,
 };
 use serde_json::Value;
 
@@ -448,9 +448,17 @@ fn crs_from_cf_grid_mapping(
             let gamma = attr_f64(attrs, "rectified_grid_angle").unwrap_or(alpha);
             let k0 = attr_f64(attrs, "scale_factor_at_projection_origin").unwrap_or(1.0);
             let no_uoff = attrs.get("no_uoff").and_then(Value::as_bool).unwrap_or(false);
-            let mut hom = HotineObliqueMercator::new(
-                ellip, lat0, lonc, alpha, gamma, k0, fe, fn_, no_uoff,
-            );
+            let mut hom = HotineObliqueMercator::new(HotineObliqueMercatorParams {
+                ellip,
+                lat0_deg: lat0,
+                lonc_deg: lonc,
+                alpha_deg: alpha,
+                gamma_deg: gamma,
+                k0,
+                false_easting: fe,
+                false_northing: fn_,
+                no_uoff,
+            });
             hom.unit = coord_unit;
             CrsModel::HotineObliqueMercator(hom)
         }
@@ -478,8 +486,17 @@ fn crs_from_cf_grid_mapping(
                 .get("east_north")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let mut kr =
-                Krovak::new(ellip, lat0, lon0, azimuth, pseudo_std, k0, fe, fn_, east_north);
+            let mut kr = Krovak::new(KrovakParams {
+                ellip,
+                lat0_deg: lat0,
+                lon0_deg: lon0,
+                azimuth_deg: azimuth,
+                pseudo_std_parallel_deg: pseudo_std,
+                k0,
+                false_easting: fe,
+                false_northing: fn_,
+                east_north,
+            });
             kr.unit = coord_unit;
             CrsModel::Krovak(kr)
         }
@@ -938,7 +955,10 @@ fn check_cf_datum_and_ellipsoid(
             return Ok(None);
         }
         return Ok(Some(HelmertTransform::position_vector(
-            ellip, dx, dy, dz, rx, ry, rz, ds,
+            ellip,
+            [dx, dy, dz],
+            [rx, ry, rz],
+            ds,
         )));
     }
 

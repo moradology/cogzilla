@@ -1265,10 +1265,7 @@ mod tests {
         }
     }
 
-    /// Build a minimal single-column Parquet file with custom `rg_num_rows`, `col_num_values`,
-    /// `page_num_values`, `repetition`, `physical_type`, `type_length`, `encoding`, and raw page payload.
-    #[allow(clippy::too_many_arguments)]
-    fn build_single_page_parquet(
+    struct SinglePageSpec {
         rg_num_rows: i64,
         col_num_values: i64,
         page_num_values: i32,
@@ -1276,8 +1273,20 @@ mod tests {
         physical_type: PhysicalType,
         type_length: Option<i32>,
         encoding: Encoding,
-        page_raw: &[u8],
-    ) -> Vec<u8> {
+    }
+
+    /// Build a minimal single-column Parquet file with custom row-group/column/page counts,
+    /// schema metadata, encoding, and raw page payload.
+    fn build_single_page_parquet(spec: SinglePageSpec, page_raw: &[u8]) -> Vec<u8> {
+        let SinglePageSpec {
+            rg_num_rows,
+            col_num_values,
+            page_num_values,
+            repetition,
+            physical_type,
+            type_length,
+            encoding,
+        } = spec;
         let mut file = Vec::from(*PARQUET_MAGIC);
         let data_off = file.len() as i64;
 
@@ -1373,13 +1382,15 @@ mod tests {
             page_raw.extend_from_slice(&rle);
 
             let file = build_single_page_parquet(
-                rg_rows,
-                col_vals,
-                page_vals,
-                Repetition::Optional,
-                PhysicalType::ByteArray,
-                None,
-                Encoding::Plain,
+                SinglePageSpec {
+                    rg_num_rows: rg_rows,
+                    col_num_values: col_vals,
+                    page_num_values: page_vals,
+                    repetition: Repetition::Optional,
+                    physical_type: PhysicalType::ByteArray,
+                    type_length: None,
+                    encoding: Encoding::Plain,
+                },
                 &page_raw,
             );
             assert!(file.len() < 300, "crafted file should stay tiny, got {}", file.len());
@@ -1404,13 +1415,15 @@ mod tests {
         // Required column (no definition levels): must fail before allocating `def_levels`.
         for page_vals in [1i32 << 20, 1i32 << 27, i32::MAX] {
             let file = build_single_page_parquet(
-                page_vals as i64,
-                page_vals as i64,
-                page_vals,
-                Repetition::Required,
-                PhysicalType::ByteArray,
-                None,
-                Encoding::Plain,
+                SinglePageSpec {
+                    rg_num_rows: page_vals as i64,
+                    col_num_values: page_vals as i64,
+                    page_num_values: page_vals,
+                    repetition: Repetition::Required,
+                    physical_type: PhysicalType::ByteArray,
+                    type_length: None,
+                    encoding: Encoding::Plain,
+                },
                 &[],
             );
             let FooterParse::Complete(meta) =
@@ -1448,13 +1461,15 @@ mod tests {
 
         // Same payload inside a tiny Parquet file must fail cleanly without allocating.
         let file = build_single_page_parquet(
-            10,
-            10,
-            10,
-            Repetition::Required,
-            PhysicalType::Int64,
-            None,
-            Encoding::DeltaBinaryPacked,
+            SinglePageSpec {
+                rg_num_rows: 10,
+                col_num_values: 10,
+                page_num_values: 10,
+                repetition: Repetition::Required,
+                physical_type: PhysicalType::Int64,
+                type_length: None,
+                encoding: Encoding::DeltaBinaryPacked,
+            },
             &delta,
         );
         let FooterParse::Complete(meta) =

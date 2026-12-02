@@ -773,18 +773,30 @@ fn write_tiff_header(buf: &mut BytesMut, is_bigtiff: bool) {
     }
 }
 
+/// Dimensions, band count, and sample format of a strip or tile chunk being encoded.
+#[derive(Clone, Copy)]
+struct ChunkLayout {
+    width: u32,
+    height: u32,
+    bands: usize,
+    sample: GeoTiffSample,
+}
+
 /// Apply forward TIFF Predictor 2/3 (if configured) and compress `tile_buf` into `out_buf`
 /// (appending to `out_buf`), reusing `comp_scratch`. Returns `(tile_offset, tile_byte_count)`.
 fn encode_and_append_chunk(
     tile_buf: &mut [u8],
-    tile_w: u32,
-    tile_h: u32,
-    bands_in_tile: usize,
-    sample: GeoTiffSample,
+    layout: ChunkLayout,
     options: GeoTiffWriteOptions,
     comp_scratch: &mut Vec<u8>,
     out_buf: &mut BytesMut,
 ) -> Result<(u64, u64), cogzilla_codec::CodecError> {
+    let ChunkLayout {
+        width: tile_w,
+        height: tile_h,
+        bands: bands_in_tile,
+        sample,
+    } = layout;
     let bw = sample.byte_width();
     if let Some(pred) = options.resolved_predictor(sample) {
         match pred {
@@ -1387,10 +1399,12 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
             stage.extend_from_slice(src);
             let (off, cnt) = encode_and_append_chunk(
                 stage,
-                spec.width,
-                spec.height,
-                bands_in_strip,
-                spec.sample,
+                ChunkLayout {
+                    width: spec.width,
+                    height: spec.height,
+                    bands: bands_in_strip,
+                    sample: spec.sample,
+                },
                 options,
                 comp,
                 &mut out,
@@ -1607,10 +1621,12 @@ where
                         fill_tile(level, tx, ty, band as u16, tile_buf);
                         let (off, cnt) = encode_and_append_chunk(
                             tile_buf,
-                            tile_size,
-                            tile_size,
-                            bands_in_tile,
-                            spec.sample,
+                            ChunkLayout {
+                                width: tile_size,
+                                height: tile_size,
+                                bands: bands_in_tile,
+                                sample: spec.sample,
+                            },
                             options,
                             comp_buf,
                             &mut out,
@@ -2388,22 +2404,36 @@ fn derive_photometric_and_extra(
     (photometric, extra)
 }
 
-/// Unified typed sample writer: converts `total_samples` float values (accessed via `read_sample` +
-/// optional `read_mask_for`) into `kind`'s little-endian representation and appends them to `buf`.
-#[allow(clippy::too_many_arguments)]
-fn write_typed_sample_stream(
-    buf: &mut BytesMut,
+/// Configuration for [`write_typed_sample_stream`].
+#[derive(Clone, Copy)]
+struct TypedSampleStreamConfig {
     total_samples: usize,
     kind: cogzilla_raster::SampleType,
     mask: bool,
     nodata_fill: Option<f64>,
     nan_to_zero_for_int: bool,
     continuous_mask: bool,
+}
+
+/// Unified typed sample writer: converts `cfg.total_samples` float values (accessed via
+/// `read_sample` + optional `read_mask_for`) into `cfg.kind`'s little-endian representation and
+/// appends them to `buf`.
+fn write_typed_sample_stream(
+    buf: &mut BytesMut,
+    cfg: TypedSampleStreamConfig,
     is_mask: impl Fn(usize) -> bool,
     read_mask_for: impl Fn(usize) -> f64,
     read_sample: impl Fn(usize) -> f64,
     prepare: impl Fn(f64) -> f64,
 ) {
+    let TypedSampleStreamConfig {
+        total_samples,
+        kind,
+        mask,
+        nodata_fill,
+        nan_to_zero_for_int,
+        continuous_mask,
+    } = cfg;
     macro_rules! put_binary_mask {
         ($t:ty, $cast:expr) => {{
             let cast = $cast;
@@ -2703,12 +2733,14 @@ pub fn retype_f32_geotiff_with_options(
             |buf| {
                 write_typed_sample_stream(
                     buf,
-                    total_out_samples,
-                    kind,
-                    mask,
-                    nodata_fill,
-                    false,
-                    true,
+                    TypedSampleStreamConfig {
+                        total_samples: total_out_samples,
+                        kind,
+                        mask,
+                        nodata_fill,
+                        nan_to_zero_for_int: false,
+                        continuous_mask: true,
+                    },
                     is_mask,
                     |i| read_mask_px(px_of_out(i)),
                     |i| {
@@ -2801,12 +2833,14 @@ pub fn retype_f32_geotiff_with_options(
         |buf| {
             write_typed_sample_stream(
                 buf,
-                total_out_samples,
-                kind,
-                mask,
-                nodata_fill,
-                false,
-                true,
+                TypedSampleStreamConfig {
+                    total_samples: total_out_samples,
+                    kind,
+                    mask,
+                    nodata_fill,
+                    nan_to_zero_for_int: false,
+                    continuous_mask: true,
+                },
                 is_mask,
                 |i| read_mask_px(px_of_out(i)),
                 |i| {
@@ -2842,30 +2876,41 @@ pub struct GeoTiffGridSpec {
     pub options: GeoTiffWriteOptions,
 }
 
-/// Write a band-major CHW `f64` array directly as an uncompressed GeoTIFF in `kind`
-/// (preserving exact `uint32`/`int32`/`int64` up to ±2^53 and 17-digit `float64` without `f32` quantization).
-#[allow(clippy::too_many_arguments)]
-pub fn write_geotiff_typed_f64(
-    values: &[f64],
-    bands: usize,
-    width: u32,
-    height: u32,
-    kind: cogzilla_raster::SampleType,
-    bbox: [f64; 4],
-    epsg: u16,
-    return_mask: bool,
-) -> Bytes {
-    write_geotiff_typed_f64_with_options(
-        values,
-        bands,
-        kind,
-        GeoTiffGridSpec {
+impl GeoTiffGridSpec {
+    /// Convenience constructor for an uncompressed GeoTIFF grid with default write options.
+    pub fn uncompressed(
+        width: u32,
+        height: u32,
+        bbox: [f64; 4],
+        epsg: u16,
+        return_mask: bool,
+    ) -> Self {
+        Self {
             width,
             height,
             bbox,
             epsg,
             return_mask,
             options: GeoTiffWriteOptions::default(),
+        }
+    }
+}
+
+/// Write a band-major CHW `f64` array directly as an uncompressed GeoTIFF in `kind`
+/// (preserving exact `uint32`/`int32`/`int64` up to ±2^53 and 17-digit `float64` without `f32` quantization).
+pub fn write_geotiff_typed_f64(
+    values: &[f64],
+    bands: usize,
+    kind: cogzilla_raster::SampleType,
+    grid: GeoTiffGridSpec,
+) -> Bytes {
+    write_geotiff_typed_f64_with_options(
+        values,
+        bands,
+        kind,
+        GeoTiffGridSpec {
+            options: GeoTiffWriteOptions::default(),
+            ..grid
         },
     )
 }
@@ -2931,12 +2976,14 @@ pub fn write_geotiff_typed_f64_with_options(
         |buf| {
             write_typed_sample_stream(
                 buf,
-                total_samples,
-                kind,
-                return_mask,
-                None,
-                true,
-                false,
+                TypedSampleStreamConfig {
+                    total_samples,
+                    kind,
+                    mask: return_mask,
+                    nodata_fill: None,
+                    nan_to_zero_for_int: true,
+                    continuous_mask: false,
+                },
                 |i| extra_alpha_band && i >= bands * pixels,
                 |i| if px_valid(i % pixels) { 255.0 } else { 0.0 },
                 |i| {
@@ -3060,12 +3107,14 @@ pub fn write_geotiff_typed_f32_chw_with_options(
         |buf| {
             write_typed_sample_stream(
                 buf,
-                total_samples,
-                kind,
-                return_mask,
-                nodata_fill,
-                false,
-                alpha_plane.is_some(),
+                TypedSampleStreamConfig {
+                    total_samples,
+                    kind,
+                    mask: return_mask,
+                    nodata_fill,
+                    nan_to_zero_for_int: false,
+                    continuous_mask: alpha_plane.is_some(),
+                },
                 |i| extra_alpha_band && (i % spp_us) + 1 == spp_us,
                 |i| read_px_mask(i / spp_us),
                 |i| {
@@ -4216,7 +4265,12 @@ mod writer_tests {
         assert_eq!(ifd.shorts(262), [1]);
         assert_eq!(ifd.shorts(338), [0, 0, 2]);
         // 3-band Float64 with mask -> MinIsBlack (1), ExtraSamples=[0, 0] + internal 1-bit mask IFD (#1158)
-        let f64_tif = write_geotiff_typed_f64(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 3, 2, 1, T::Float64, bbox, 4326, true);
+        let f64_tif = write_geotiff_typed_f64(
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            3,
+            T::Float64,
+            GeoTiffGridSpec::uncompressed(2, 1, bbox, 4326, true),
+        );
         let idx_f64 = crate::parse_cog(&f64_tif).unwrap();
         let ifd_f64 = idx_f64.full_res();
         assert_eq!(ifd_f64.photometric, 1);
@@ -5958,7 +6012,12 @@ mod cog_compressed_tests {
             T::Float32,
             T::Float64,
         ] {
-            let tif = write_geotiff_typed_f64(&vals_2x2, 1, 2, 2, kind, bbox, 4326, true);
+            let tif = write_geotiff_typed_f64(
+                &vals_2x2,
+                1,
+                kind,
+                GeoTiffGridSpec::uncompressed(2, 2, bbox, 4326, true),
+            );
             let (_, ifd_tags) = walk_ifd_tags_ascending(&tif);
             assert_eq!(ifd_tags.len(), 2, "{kind:?}: expected data IFD + mask IFD");
             let idx = parse_cog(&tif).expect("parse cog");
@@ -5995,7 +6054,12 @@ mod cog_compressed_tests {
 
         // 2. Positive controls: Uint8 and Uint16 keep ExtraSamples = 2 alpha band, no mask IFD.
         for kind in [T::Uint8, T::Uint16] {
-            let tif = write_geotiff_typed_f64(&vals_2x2, 1, 2, 2, kind, bbox, 4326, true);
+            let tif = write_geotiff_typed_f64(
+                &vals_2x2,
+                1,
+                kind,
+                GeoTiffGridSpec::uncompressed(2, 2, bbox, 4326, true),
+            );
             let idx = parse_cog(&tif).expect("parse u8/u16 cog");
             let ifd = idx.full_res();
             assert_eq!(ifd.samples_per_pixel, 2, "{kind:?}: data + alpha");

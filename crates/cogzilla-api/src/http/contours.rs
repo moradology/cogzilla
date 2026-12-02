@@ -480,12 +480,10 @@ mod tests {
         let tiff_bytes = cogzilla_tiler::deps::tiff::geotiff::write_geotiff_typed_f64(
             &grid_vals,
             1,
-            w,
-            h,
             cogzilla_tiler::deps::raster::SampleType::Float64,
-            bbox,
-            4326,
-            false,
+            cogzilla_tiler::deps::tiff::geotiff::GeoTiffGridSpec::uncompressed(
+                w, h, bbox, 4326, false,
+            ),
         );
         let dir = std::env::temp_dir().join(format!(
             "cogzilla_stac_f64_contours_{}_{}",
