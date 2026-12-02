@@ -136,14 +136,39 @@ mod imp {
     }
 
     /// Single-threaded `wasm32` byte store wrapping [`FetchByteStore`] with `local://`
-    /// drag-and-drop overlay, single-flight `Promise` coalescing, and cross-tile range coalescing.
+    /// drag-and-drop overlay (both in-memory `Bytes` and lazy `Blob`/`File.slice()` handles),
+    /// single-flight `Promise` coalescing, and cross-tile range coalescing.
     #[derive(Clone, Default)]
     pub struct WasmByteStore {
         inner: FetchByteStore,
         local: Rc<RefCell<FxHashMap<String, Bytes>>>,
+        local_blobs: Rc<RefCell<FxHashMap<String, web_sys::Blob>>>,
         in_flight: Rc<RefCell<InFlight>>,
         telemetry: Rc<RefCell<Telemetry>>,
         coalescer: WasmRangeCoalescer,
+    }
+
+    async fn read_blob_slice(
+        blob: &web_sys::Blob,
+        start: u64,
+        end: u64,
+    ) -> Result<Bytes, IoError> {
+        let total = blob.size().max(0.0) as u64;
+        let s = start.min(total);
+        let e = end.min(total);
+        if s >= e {
+            return Ok(Bytes::new());
+        }
+        let sliced = blob
+            .slice_with_f64_and_f64(s as f64, e as f64)
+            .map_err(|err| IoError::Transport(format!("Blob.slice() failed: {err:?}")))?;
+        let buf = JsFuture::from(sliced.array_buffer())
+            .await
+            .map_err(|err| IoError::Transport(format!("Blob.arrayBuffer() failed: {err:?}")))?;
+        let u8arr = js_sys::Uint8Array::new(&buf);
+        let mut vec = vec![0u8; u8arr.length() as usize];
+        u8arr.copy_to(&mut vec);
+        Ok(Bytes::from(vec))
     }
 
     impl WasmByteStore {
@@ -172,15 +197,25 @@ mod imp {
         }
 
         pub fn register_local(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
-            self.local.borrow_mut().insert(uri.into(), bytes.into());
+            let key = uri.into();
+            self.local_blobs.borrow_mut().remove(&key);
+            self.local.borrow_mut().insert(key, bytes.into());
+        }
+
+        pub fn register_local_blob(&self, uri: impl Into<String>, blob: web_sys::Blob) {
+            let key = uri.into();
+            self.local.borrow_mut().remove(&key);
+            self.local_blobs.borrow_mut().insert(key, blob);
         }
 
         pub fn remove_local(&self, uri: &str) -> Option<Bytes> {
+            self.local_blobs.borrow_mut().remove(uri);
             self.local.borrow_mut().remove(uri)
         }
 
         pub fn clear_local(&self) {
             self.local.borrow_mut().clear();
+            self.local_blobs.borrow_mut().clear();
         }
 
         pub fn snapshot_telemetry(&self) -> StoreTelemetrySnapshot {
@@ -194,6 +229,10 @@ mod imp {
 
         fn lookup_local(&self, uri: &str) -> Option<Bytes> {
             self.local.borrow().get(uri).cloned()
+        }
+
+        fn lookup_local_blob(&self, uri: &str) -> Option<web_sys::Blob> {
+            self.local_blobs.borrow().get(uri).cloned()
         }
 
         async fn singleflight<K, T, F, Fut, B>(
@@ -284,6 +323,16 @@ mod imp {
                 }
                 if let Some(local) = store.lookup_local(&uri_owned) {
                     return Ok(slice_local_range(&local, offset, len));
+                }
+                if let Some(blob) = store.lookup_local_blob(&uri_owned) {
+                    let total = blob.size().max(0.0) as u64;
+                    let bytes = read_blob_slice(&blob, offset, offset.saturating_add(len)).await?;
+                    return Ok(RangeResponse {
+                        bytes,
+                        etag: None,
+                        last_modified: None,
+                        total_size: Some(total),
+                    });
                 }
                 let inner = store.inner.clone();
                 let key = (uri_owned.clone(), offset, len);
@@ -421,6 +470,17 @@ mod imp {
                 if let Some(local) = store.lookup_local(&uri_owned) {
                     return Ok(Some(slice_local_suffix(&local, suffix_len)));
                 }
+                if let Some(blob) = store.lookup_local_blob(&uri_owned) {
+                    let total = blob.size().max(0.0) as u64;
+                    let start = total.saturating_sub(suffix_len);
+                    let bytes = read_blob_slice(&blob, start, total).await?;
+                    return Ok(Some(RangeResponse {
+                        bytes,
+                        etag: None,
+                        last_modified: None,
+                        total_size: Some(total),
+                    }));
+                }
                 let inner = store.inner.clone();
                 let key = (uri_owned.clone(), suffix_len);
                 store
@@ -444,6 +504,9 @@ mod imp {
             async move {
                 if let Some(local) = store.lookup_local(&uri_owned) {
                     return Ok(Some(local.len() as u64));
+                }
+                if let Some(blob) = store.lookup_local_blob(&uri_owned) {
+                    return Ok(Some(blob.size().max(0.0) as u64));
                 }
                 let inner = store.inner.clone();
                 let key = uri_owned.clone();
@@ -469,6 +532,16 @@ mod imp {
             async move {
                 if let Some(local) = store.lookup_local(&uri_owned) {
                     return check_local_capped(local, max_bytes);
+                }
+                if let Some(blob) = store.lookup_local_blob(&uri_owned) {
+                    let total = blob.size().max(0.0) as u64;
+                    if total > max_bytes as u64 {
+                        return Err(IoError::ResponseTooLarge {
+                            limit: max_bytes,
+                            actual: Some(total),
+                        });
+                    }
+                    return read_blob_slice(&blob, 0, total).await;
                 }
                 let inner = store.inner.clone();
                 let key = (uri_owned.clone(), max_bytes);

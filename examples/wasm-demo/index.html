@@ -641,10 +641,9 @@ dz.addEventListener('drop', async (e) => {
   dz.classList.remove('over');
   const file = e.dataTransfer.files[0];
   if (!file) return;
-  status(`Reading ${file.name}…`);
-  const buf = new Uint8Array(await file.arrayBuffer());
+  status(`Opening ${file.name}…`);
   const vurl = 'local://' + file.name;
-  await engine.registerLocalCog(vurl, buf);
+  await engine.registerLocalFile(vurl, file);
   await showDemo({ id: vurl, name: file.name, url: vurl, opts: { reproject: 'bilinear' } });
 });
 
