@@ -7,6 +7,8 @@ use crate::compact::{CompactReader, CompactType};
 
 pub const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 pub const MAX_FOOTER_METADATA_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum Parquet schema nesting depth below the root message element.
+pub const MAX_SCHEMA_DEPTH: usize = 128;
 pub const SPECULATIVE_FOOTER_BYTES: u64 = 65536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -944,64 +946,130 @@ fn read_statistics(r: &mut CompactReader<'_>) -> Result<ColumnStats, ParquetErro
     })
 }
 
-/// DFS traversal of `FileMetaData.schema` computing exact `(max_def_level, max_rep_level)` per leaf.
+/// Iterative DFS traversal of `FileMetaData.schema` computing exact `(max_def_level, max_rep_level)` per leaf.
 fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetError> {
     if schema.is_empty() {
         return Ok(Vec::new());
     }
-    let mut idx = 0usize;
-    let mut leaves = Vec::new();
-    let root_children = schema[0].num_children.unwrap_or(0).max(0) as usize;
-    idx += 1;
-    let mut path = Vec::new();
-    for _ in 0..root_children {
-        visit_schema_node(schema, &mut idx, 0, 0, &mut path, &mut leaves)?;
-    }
-    Ok(leaves)
-}
 
-fn visit_schema_node(
-    schema: &[SchemaElement],
-    idx: &mut usize,
-    def_depth: u16,
-    rep_depth: u16,
-    path: &mut Vec<String>,
-    leaves: &mut Vec<LeafColumn>,
-) -> Result<(), ParquetError> {
-    let elem = schema
-        .get(*idx)
-        .ok_or_else(|| ParquetError::Format("truncated Parquet schema tree".into()))?;
-    *idx += 1;
-
-    let (d, r) = match elem.repetition.unwrap_or(Repetition::Required) {
-        Repetition::Required => (def_depth, rep_depth),
-        Repetition::Optional => (def_depth + 1, rep_depth),
-        Repetition::Repeated => (def_depth + 1, rep_depth + 1),
-    };
-    path.push(elem.name.clone());
-
-    if let Some(n_kids) = elem.num_children
-        && n_kids > 0
-    {
-        for _ in 0..(n_kids as usize) {
-            visit_schema_node(schema, idx, d, r, path, leaves)?;
+    // Validate declared child counts before descending so truncated or overflowing trees fail upfront.
+    let mut total_children = 0usize;
+    for elem in schema {
+        if let Some(n_kids) = elem.num_children {
+            let n = usize::try_from(n_kids).map_err(|_| {
+                ParquetError::Format(format!("negative Parquet schema num_children: {n_kids}"))
+            })?;
+            total_children = total_children.checked_add(n).ok_or_else(|| {
+                ParquetError::Format("Parquet schema num_children total overflow".into())
+            })?;
         }
-    } else if let Some(ptype) = elem.physical_type {
-        let leaf_index = leaves.len();
-        leaves.push(LeafColumn {
-            leaf_index,
-            path: path.clone(),
-            physical_type: ptype,
-            type_length: elem.type_length,
-            max_def_level: d,
-            max_rep_level: r,
-            converted_type: elem.converted_type,
-            logical_type: elem.logical_type,
-        });
+    }
+    if total_children > schema.len() - 1 {
+        return Err(ParquetError::Format(format!(
+            "Parquet schema declares {total_children} children across {} elements",
+            schema.len()
+        )));
     }
 
-    path.pop();
-    Ok(())
+    let root_children = schema[0].num_children.unwrap_or(0) as usize;
+    if root_children == 0 {
+        return Ok(Vec::new());
+    }
+
+    struct SchemaFrame {
+        remaining_children: usize,
+        def_depth: u16,
+        rep_depth: u16,
+        pushed_name: bool,
+    }
+
+    let mut stack = Vec::with_capacity(16);
+    stack.push(SchemaFrame {
+        remaining_children: root_children,
+        def_depth: 0,
+        rep_depth: 0,
+        pushed_name: false,
+    });
+    let mut idx = 1usize;
+    let mut path: Vec<String> = Vec::new();
+    let mut leaves = Vec::new();
+
+    while let Some(top) = stack.last_mut() {
+        if top.remaining_children == 0 {
+            let pushed_name = top.pushed_name;
+            stack.pop();
+            if pushed_name {
+                path.pop();
+            }
+            continue;
+        }
+        top.remaining_children -= 1;
+        let parent_def = top.def_depth;
+        let parent_rep = top.rep_depth;
+
+        let depth = stack.len();
+        if depth > MAX_SCHEMA_DEPTH {
+            return Err(ParquetError::Format(format!(
+                "Parquet schema nesting depth exceeds limit {MAX_SCHEMA_DEPTH}"
+            )));
+        }
+
+        let elem = schema
+            .get(idx)
+            .ok_or_else(|| ParquetError::Format("truncated Parquet schema tree".into()))?;
+        idx += 1;
+
+        let (d, r) = match elem.repetition.unwrap_or(Repetition::Required) {
+            Repetition::Required => (parent_def, parent_rep),
+            Repetition::Optional => (
+                parent_def.checked_add(1).ok_or_else(|| {
+                    ParquetError::Format("Parquet schema definition level overflow".into())
+                })?,
+                parent_rep,
+            ),
+            Repetition::Repeated => (
+                parent_def.checked_add(1).ok_or_else(|| {
+                    ParquetError::Format("Parquet schema definition level overflow".into())
+                })?,
+                parent_rep.checked_add(1).ok_or_else(|| {
+                    ParquetError::Format("Parquet schema repetition level overflow".into())
+                })?,
+            ),
+        };
+
+        if let Some(n_kids) = elem.num_children
+            && n_kids > 0
+        {
+            if depth >= MAX_SCHEMA_DEPTH {
+                return Err(ParquetError::Format(format!(
+                    "Parquet schema nesting depth exceeds limit {MAX_SCHEMA_DEPTH}"
+                )));
+            }
+            path.push(elem.name.clone());
+            stack.push(SchemaFrame {
+                remaining_children: n_kids as usize,
+                def_depth: d,
+                rep_depth: r,
+                pushed_name: true,
+            });
+        } else if let Some(ptype) = elem.physical_type {
+            path.push(elem.name.clone());
+            let leaf_index = leaves.len();
+            leaves.push(LeafColumn {
+                leaf_index,
+                path: path.clone(),
+                physical_type: ptype,
+                type_length: elem.type_length,
+                max_def_level: d,
+                max_rep_level: r,
+                converted_type: elem.converted_type,
+                logical_type: elem.logical_type,
+            });
+            path.pop();
+        }
+    }
+
+    Ok(leaves)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1126,7 +1194,9 @@ fn read_v1_or_dict_page_header(r: &mut CompactReader<'_>) -> Result<(usize, Enco
             (_, w) => r.skip_value(w)?,
         }
     }
-    Ok((num_values.max(0) as usize, encoding))
+    let num_values = usize::try_from(num_values)
+        .map_err(|_| ParquetError::Format(format!("negative Parquet page num_values: {num_values}")))?;
+    Ok((num_values, encoding))
 }
 
 fn read_data_page_header_v2(r: &mut CompactReader<'_>) -> Result<PageHeaderKind, ParquetError> {
@@ -1147,11 +1217,24 @@ fn read_data_page_header_v2(r: &mut CompactReader<'_>) -> Result<PageHeaderKind,
             (_, w) => r.skip_value(w)?,
         }
     }
+    let num_values = usize::try_from(num_values).map_err(|_| {
+        ParquetError::Format(format!("negative Parquet DataPageV2 num_values: {num_values}"))
+    })?;
+    let def_levels_byte_len = usize::try_from(def_len).map_err(|_| {
+        ParquetError::Format(format!(
+            "negative Parquet DataPageV2 def_levels_byte_len: {def_len}"
+        ))
+    })?;
+    let rep_levels_byte_len = usize::try_from(rep_len).map_err(|_| {
+        ParquetError::Format(format!(
+            "negative Parquet DataPageV2 rep_levels_byte_len: {rep_len}"
+        ))
+    })?;
     Ok(PageHeaderKind::DataV2 {
-        num_values: num_values.max(0) as usize,
+        num_values,
         encoding,
-        def_levels_byte_len: def_len.max(0) as usize,
-        rep_levels_byte_len: rep_len.max(0) as usize,
+        def_levels_byte_len,
+        rep_levels_byte_len,
         is_compressed,
     })
 }
@@ -1174,5 +1257,130 @@ mod compression_codec_tests {
         assert_eq!("none".parse::<CompressionCodec>().unwrap(), CompressionCodec::Uncompressed);
         let err = "lz4".parse::<CompressionCodec>().unwrap_err();
         assert!(err.to_string().contains("zstd"));
+    }
+}
+
+#[cfg(test)]
+mod schema_depth_tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::compact::{CompactType, CompactWriter};
+
+    /// Build a minimal Parquet file whose schema is a chain of `chain_len` group elements
+    /// (including the root) each with `num_children = 1`, terminated by one INT64 leaf.
+    fn build_nested_schema_parquet(chain_len: usize) -> Vec<u8> {
+        let total_elems = chain_len + 1;
+        let mut fmd = CompactWriter::new();
+        let mut fl = 0i16;
+        fmd.write_i32_field(&mut fl, 1, 2); // version
+        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, total_elems);
+        for _ in 0..chain_len {
+            let mut sl = 0i16;
+            fmd.write_i32_field(&mut sl, 5, 1); // num_children = 1 (3 bytes per element)
+            fmd.write_stop();
+        }
+        // Terminal leaf
+        let mut sl = 0i16;
+        fmd.write_i32_field(&mut sl, 1, PhysicalType::Int64 as i32);
+        fmd.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
+        fmd.write_str_field(&mut sl, 4, "leaf");
+        fmd.write_stop();
+
+        fmd.write_i64_field(&mut fl, 3, 0); // num_rows
+        fmd.write_stop();
+
+        let meta_bytes = fmd.buf;
+        let mut file = Vec::with_capacity(12 + meta_bytes.len());
+        file.extend_from_slice(PARQUET_MAGIC);
+        file.extend_from_slice(&meta_bytes);
+        file.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+        file.extend_from_slice(PARQUET_MAGIC);
+        file
+    }
+
+    #[test]
+    fn rejects_deeply_nested_20000_schema_chain_on_2mib_stack() {
+        // Issue #1181: 20,000-element chain (~60 KB footer) must fail cleanly with Format error
+        // without overflowing a 2 MiB Tokio-sized worker thread stack.
+        let file = build_nested_schema_parquet(20_000);
+        assert!(file.len() < 128 * 1024);
+
+        let handle = std::thread::Builder::new()
+            .name("parquet-2mib-stack".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let start = Instant::now();
+                let err = parse_footer_from_tail(&file, file.len() as u64).unwrap_err();
+                assert!(
+                    matches!(err, ParquetError::Format(_)),
+                    "expected Format error, got {err:?}"
+                );
+                assert!(
+                    err.to_string().contains("depth"),
+                    "expected depth error, got {err}"
+                );
+                assert!(start.elapsed() < Duration::from_millis(200));
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn accepts_schema_at_max_depth_and_rejects_one_deeper() {
+        // chain_len = MAX_SCHEMA_DEPTH means root (level 0) + (MAX_SCHEMA_DEPTH - 1) groups + leaf at depth MAX_SCHEMA_DEPTH.
+        let ok_file = build_nested_schema_parquet(MAX_SCHEMA_DEPTH);
+        let FooterParse::Complete(meta) =
+            parse_footer_from_tail(&ok_file, ok_file.len() as u64).unwrap()
+        else {
+            panic!("expected complete footer");
+        };
+        assert_eq!(meta.leaves.len(), 1);
+        assert_eq!(meta.leaves[0].path.len(), MAX_SCHEMA_DEPTH);
+
+        // One level deeper (MAX_SCHEMA_DEPTH + 1) must be rejected.
+        let deep_file = build_nested_schema_parquet(MAX_SCHEMA_DEPTH + 1);
+        let err = parse_footer_from_tail(&deep_file, deep_file.len() as u64).unwrap_err();
+        assert!(matches!(err, ParquetError::Format(_)));
+        assert!(err.to_string().contains("depth"));
+    }
+
+    #[test]
+    fn rejects_schema_with_excess_or_negative_num_children() {
+        // Root declares 5 children when only 1 child element exists.
+        let mut fmd = CompactWriter::new();
+        let mut fl = 0i16;
+        fmd.write_i32_field(&mut fl, 1, 2);
+        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 2);
+        let mut sl = 0i16;
+        fmd.write_str_field(&mut sl, 4, "schema");
+        fmd.write_i32_field(&mut sl, 5, 5);
+        fmd.write_stop();
+        let mut sl = 0i16;
+        fmd.write_i32_field(&mut sl, 1, PhysicalType::Int64 as i32);
+        fmd.write_str_field(&mut sl, 4, "x");
+        fmd.write_stop();
+        fmd.write_stop();
+
+        let err = parse_file_metadata(&fmd.buf).unwrap_err();
+        assert!(matches!(err, ParquetError::Format(_)));
+        assert!(err.to_string().contains("children"));
+
+        // Negative num_children must also fail.
+        let mut fmd_neg = CompactWriter::new();
+        let mut fl = 0i16;
+        fmd_neg.write_i32_field(&mut fl, 1, 2);
+        fmd_neg.write_field_hdr(&mut fl, 2, CompactType::List);
+        fmd_neg.write_list_header(CompactType::Struct, 1);
+        let mut sl = 0i16;
+        fmd_neg.write_str_field(&mut sl, 4, "schema");
+        fmd_neg.write_i32_field(&mut sl, 5, -1);
+        fmd_neg.write_stop();
+        fmd_neg.write_stop();
+
+        let err = parse_file_metadata(&fmd_neg.buf).unwrap_err();
+        assert!(matches!(err, ParquetError::Format(_)));
     }
 }

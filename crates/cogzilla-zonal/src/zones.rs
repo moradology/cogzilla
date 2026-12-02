@@ -3037,4 +3037,94 @@ mod geojson_tests {
             Err(IoError::InvalidZone(_))
         ));
     }
+
+    #[cfg(feature = "parquet")]
+    #[tokio::test]
+    async fn geoparquet_zones_rejects_20000_deep_schema_with_invalid_zone_and_stays_alive() {
+        use cogzilla_io::MemoryByteStore;
+        use cogzilla_parquet::compact::{CompactType, CompactWriter};
+        use cogzilla_parquet::{CompressionCodec, PARQUET_MAGIC, PhysicalType, Repetition};
+
+        use crate::zones_parquet::test_parquet_builder::{
+            GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb,
+        };
+
+        // Issue #1181: build a ~60 KB Parquet footer with a 20,000-element deeply nested schema chain.
+        let chain_len = 20_000usize;
+        let mut fmd = CompactWriter::new();
+        let mut fl = 0i16;
+        fmd.write_i32_field(&mut fl, 1, 2);
+        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, chain_len + 1);
+        for _ in 0..chain_len {
+            let mut sl = 0i16;
+            fmd.write_i32_field(&mut sl, 5, 1);
+            fmd.write_stop();
+        }
+        let mut sl = 0i16;
+        fmd.write_i32_field(&mut sl, 1, PhysicalType::ByteArray as i32);
+        fmd.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
+        fmd.write_str_field(&mut sl, 4, "geometry");
+        fmd.write_stop();
+        fmd.write_i64_field(&mut fl, 3, 0);
+        fmd.write_stop();
+
+        let meta_bytes = fmd.buf;
+        let mut deep_pq = Vec::with_capacity(12 + meta_bytes.len());
+        deep_pq.extend_from_slice(PARQUET_MAGIC);
+        deep_pq.extend_from_slice(&meta_bytes);
+        deep_pq.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+        deep_pq.extend_from_slice(PARQUET_MAGIC);
+
+        let store = MemoryByteStore::new();
+        store.insert("mem://zones/deep_schema.parquet", deep_pq);
+
+        let err = ZoneSource::<MemoryByteStore>::open_with_store(
+            store.clone(),
+            "mem://zones/deep_schema.parquet",
+            1024 * 1024,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, IoError::InvalidZone(_)),
+            "expected IoError::InvalidZone (HTTP 400), got {err:?}"
+        );
+
+        // Verify a valid GeoParquet zone file still opens cleanly afterward.
+        let poly = ZoneGeometry::Polygon(vec![vec![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+            [0.0, 0.0],
+        ]]);
+        let (ok_pq, _) = build_geoparquet(
+            &[vec![RowSpec {
+                wkb: encode_wkb(&poly, true, None),
+                bbox: Some([0.0, 0.0, 1.0, 1.0]),
+                props: BTreeMap::from([("id".into(), ZoneValue::Int(1))]),
+            }]],
+            &[("id", TestColKind::Int32 { signed: true })],
+            &GeoParquetBuildConfig {
+                geom_col: "geometry",
+                geo_json: None,
+                include_bbox_cols: true,
+                codec: CompressionCodec::Uncompressed,
+                use_dict_v2_for_geom: false,
+                pad_between_row_groups: 0,
+            },
+        );
+        store.insert("mem://zones/ok.parquet", ok_pq);
+        let src = ZoneSource::<MemoryByteStore>::open_with_store(
+            store,
+            "mem://zones/ok.parquet",
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let mut stream = src.prepare_query(None, Some("id"), None, 10).await.unwrap();
+        let batch = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.len(), 1);
+    }
 }
