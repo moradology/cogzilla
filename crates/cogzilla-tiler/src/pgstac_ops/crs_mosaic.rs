@@ -102,6 +102,7 @@ where
         Vec::new()
     };
     let mut selecting: Option<(Fold, Option<BandRequest>, usize)> = None;
+    let mut selecting_f64: Option<(Fold<f64>, usize)> = None;
     let visual_array = p.colormap_explicit || formula.is_some() || p.has_rescale;
     let mut map_after: Option<MapAfterFormula> = None;
     let mut one_grey = false;
@@ -172,24 +173,90 @@ where
         };
         if let Some(method) = p.selection.or((exact || raw_values).then_some(Selection::First)) {
             let count = value_bands(&bands);
+            let use_f64 = raw_values
+                && !p.unscale
+                && raw_reads.iter().any(|st| st.needs_f64())
+                && matches!(resample, ResampleMode::Nearest | ResampleMode::Bilinear)
+                && matches!(
+                    bands,
+                    BandRequest::Single { .. } | BandRequest::Rgb { .. } | BandRequest::MultiBand { .. }
+                );
             if n == 0 {
-                let paint_bands = if raw_values {
-                    None
+                if use_f64 {
+                    selecting_f64 = Some((
+                        fold_within_limits::<f64>(
+                            method,
+                            p.quality_expr,
+                            p.scenes.len(),
+                            count,
+                            width * height,
+                            reads_whole,
+                            false,
+                        )?
+                        .absent_as(p.nodata.map_or(0.0, f64::from)),
+                        count,
+                    ));
                 } else {
-                    if (cb.paint_selected)(&bands, &Selected { bands: 0, values: Vec::new() }, 0).is_none() {
-                        return Err(TilerError::BadRequest(
-                            "pixel_selection other than 'first' cannot be used with a terrain encoding".into(),
-                        ));
-                    }
-                    Some(bands.clone())
-                };
-                selecting = Some((
-                    fold_within_limits(method, p.quality_expr, p.scenes.len(), count, width * height, reads_whole, false)?,
-                    paint_bands,
-                    count,
-                ));
+                    let paint_bands = if raw_values {
+                        None
+                    } else {
+                        if (cb.paint_selected)(&bands, &Selected { bands: 0, values: Vec::new() }, 0).is_none() {
+                            return Err(TilerError::BadRequest(
+                                "pixel_selection other than 'first' cannot be used with a terrain encoding".into(),
+                            ));
+                        }
+                        Some(bands.clone())
+                    };
+                    selecting = Some((
+                        fold_within_limits(method, p.quality_expr, p.scenes.len(), count, width * height, reads_whole, false)?,
+                        paint_bands,
+                        count,
+                    ));
+                }
             }
             let default_ortho = OrthoOptions::default();
+            if let Some((fold, expected_count)) = &mut selecting_f64 {
+                let values = render_crs_bbox_with_ortho(
+                    tiler,
+                    &cogs,
+                    &crate::bbox::BboxBandRenderRequest {
+                        bbox: p.bbox,
+                        dst_crs: p.dst_crs,
+                        native_preview: false,
+                        width: width as u32,
+                        height: height as u32,
+                        poly_mask: p.mask,
+                        bands: &bands,
+                        resample,
+                        format: OutputFormat::RawF64,
+                        nodata_override: None,
+                        custom_lut: p.custom_lut,
+                        color_formula: None,
+                        return_mask: true,
+                        unscale: p.unscale,
+                        ortho: &default_ortho,
+                    },
+                )
+                .await?;
+                if values.len() == *expected_count * width * height * 8 {
+                    fold.add(values.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)));
+                    if fold.is_done() {
+                        break;
+                    }
+                } else if values.len() == *expected_count * width * height * 4 {
+                    fold.add(
+                        values
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&c| f64::from(f32::from_le_bytes(c))),
+                    );
+                    if fold.is_done() {
+                        break;
+                    }
+                }
+                continue;
+            }
             let values = render_crs_bbox_with_ortho(
                 tiler,
                 &cogs,
@@ -271,6 +338,44 @@ where
     } else {
         p.want_array && !visual_array
     };
+    if let Some((fold, count)) = selecting_f64 {
+        let raw_st = (cb.resolve_raw_st)(&raw_reads);
+        if let Some(selected) = fold.finish() {
+            let npy = cogzilla_kernel::encode_npy_typed_f64(
+                &selected.values,
+                selected.bands,
+                height,
+                width,
+                raw_st,
+                None,
+                p.return_mask,
+            );
+            let made = (npy, "application/x-binary");
+            return Ok(if p.tiff_raw_values {
+                as_geotiff(made, p.tiff, p.bbox, p.dst_epsg, p.return_mask, p.geotiff_opts)
+            } else {
+                made
+            });
+        } else {
+            let empty = vec![f64::NAN; count.saturating_mul(width).saturating_mul(height)];
+            let st = if p.tiff_raw_values { raw_st } else { SampleType::Float32 };
+            let npy = cogzilla_kernel::encode_npy_typed_f64(
+                &empty,
+                count,
+                height,
+                width,
+                st,
+                None,
+                p.return_mask,
+            );
+            let made = (npy, "application/x-binary");
+            return Ok(if p.tiff_raw_values {
+                as_geotiff(made, p.tiff, p.bbox, p.dst_epsg, p.return_mask, p.geotiff_opts)
+            } else {
+                made
+            });
+        }
+    }
     if let Some((fold, paint_bands, count)) = selecting {
         let raw_st = (cb.resolve_raw_st)(&raw_reads);
         if let Some(selected) = fold.finish() {

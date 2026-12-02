@@ -1079,6 +1079,27 @@ pub fn compute_exact_grid_polygon_stats(
     )
 }
 
+/// [`compute_exact_grid_polygon_stats`] for `f64` band planes, preserving full precision for
+/// wide integer (`int32`, `uint32`, `int64`, `uint64`) and `float64` rasters.
+pub fn compute_exact_grid_polygon_stats_f64(
+    planes: &[(&str, &str, &[f64])],
+    wgs_bbox: [f64; 4],
+    win_w: usize,
+    win_h: usize,
+    pm: &PolygonMask,
+    opts: &StatsOptions,
+) -> serde_json::Value {
+    compute_exact_grid_polygon_stats_in_crs_f64(
+        planes,
+        wgs_bbox,
+        &CrsModel::Geographic,
+        win_w,
+        win_h,
+        pm,
+        opts,
+    )
+}
+
 /// [`compute_exact_grid_polygon_stats`] in an arbitrary evaluation CRS (`grid_crs` and `grid_bbox`),
 /// preserving metric pixels for cross-UTM / shifted-origin STAC statistics without degree distortion.
 pub fn compute_exact_grid_polygon_stats_in_crs(
@@ -1089,6 +1110,51 @@ pub fn compute_exact_grid_polygon_stats_in_crs(
     win_h: usize,
     pm: &PolygonMask,
     opts: &StatsOptions,
+) -> serde_json::Value {
+    exact_grid_polygon_stats_in_crs_with(
+        planes,
+        grid_bbox,
+        grid_crs,
+        win_w,
+        win_h,
+        pm,
+        opts,
+        compute_weighted_band_stats_with_params,
+    )
+}
+
+/// `f64` twin of [`compute_exact_grid_polygon_stats_in_crs`].
+pub fn compute_exact_grid_polygon_stats_in_crs_f64(
+    planes: &[(&str, &str, &[f64])],
+    grid_bbox: [f64; 4],
+    grid_crs: &CrsModel,
+    win_w: usize,
+    win_h: usize,
+    pm: &PolygonMask,
+    opts: &StatsOptions,
+) -> serde_json::Value {
+    exact_grid_polygon_stats_in_crs_with(
+        planes,
+        grid_bbox,
+        grid_crs,
+        win_w,
+        win_h,
+        pm,
+        opts,
+        compute_weighted_f64_band_stats_with_params,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exact_grid_polygon_stats_in_crs_with<T>(
+    planes: &[(&str, &str, &[T])],
+    grid_bbox: [f64; 4],
+    grid_crs: &CrsModel,
+    win_w: usize,
+    win_h: usize,
+    pm: &PolygonMask,
+    opts: &StatsOptions,
+    eval_plane: impl Fn(&[T], &WeightedStatsParams<'_>) -> serde_json::Value,
 ) -> serde_json::Value {
     let geom_kind = if !pm.polygons.is_empty() {
         ZonalGeomKind::Polygon
@@ -1209,7 +1275,7 @@ pub fn compute_exact_grid_polygon_stats_in_crs(
     for &(key, desc, plane) in planes {
         out.insert(
             key.to_string(),
-            compute_weighted_band_stats_with_params(
+            eval_plane(
                 plane,
                 &WeightedStatsParams {
                     cov: &cov,

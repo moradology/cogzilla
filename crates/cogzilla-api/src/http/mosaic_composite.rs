@@ -43,7 +43,7 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     composite_ops::render_mosaic_scenes_bbox_composite(
         &engine.tiler, scenes, bbox, dst_crs, out_w, out_h, poly_mask, &opts, fmt, ct,
         |db, st| build_style_for_output(pq, db, st, fmt, ct),
-        |cog, bands, st| render_output_format(fmt, ct, pq, Some(cog), bands, st, pq.pixel_selection == cogzilla_tiler::deps::kernel::pixel_selection::Selection::First),
+        |cog, bands, st| render_output_format(fmt, ct, pq, Some(cog), bands, st, true),
         |bands, cogs| apply_unscale_cogs(bands, cogs, None),
         |cog, bands| resolve_custom_lut(pq, cog, bands),
         |cog| resolve_resample(Some(engine), pq, Some(cog), epsg),

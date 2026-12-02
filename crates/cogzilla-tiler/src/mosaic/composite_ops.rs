@@ -10,7 +10,8 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::histogram::HistDtype;
 use cogzilla_zonal::{
-    PolygonMask, StatsOptions, compute_exact_grid_polygon_stats, compute_f32_band_stats,
+    PolygonMask, StatsOptions, compute_exact_grid_polygon_stats,
+    compute_exact_grid_polygon_stats_f64, compute_f32_band_stats, compute_f64_band_stats,
 };
 use serde_json::{Map, Value};
 
@@ -23,10 +24,10 @@ use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::engine::{composite_float_first, composite_rgba_first};
 use crate::mosaic::gpu::FoldGpuExt;
 use crate::mosaic::render_ops::{
-    MAX_MEDIAN_BUFFER_BYTES, SceneRenderStep, classify_scene_render_result, default_raw_band_count,
-    RawSceneFoldParams, SceneCrsBboxParams, push_raw_f32_scene_to_fold, reads_whole_numbers,
-    render_scene_crs_bbox,
-    scene_data_bands_and_dtype, try_open_scene_cogs,
+    MAX_MEDIAN_BUFFER_BYTES, RawSceneFoldF64Params, RawSceneFoldParams, SceneCrsBboxParams,
+    SceneRenderStep, classify_scene_render_result, default_raw_band_count,
+    push_raw_f32_scene_to_fold, push_raw_f64_scene_to_fold, reads_whole_numbers,
+    render_scene_crs_bbox, scene_data_bands_and_dtype, try_open_scene_cogs,
 };
 use crate::zonal_ext::compute_native_exact_mosaic_fold_stats;
 
@@ -106,6 +107,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     let mut acc_f64: Option<(usize, Vec<f64>)> = None;
     let mut out_kind_f64: Option<SampleType> = None;
     let mut filled_mask_f64: Vec<bool> = Vec::new();
+    let mut fold_f64: Option<Fold<f64>> = None;
     let mut fold: Option<Fold> = None;
     let mut taken = 0usize;
     let mut filled = 0usize;
@@ -292,6 +294,68 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             }
             continue;
         }
+        if matches!(scene_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64) {
+            out_kind_f64 = Some(match out_kind_f64 {
+                Some(prev) => wider_type(prev, sample_type),
+                None => sample_type,
+            });
+            let raw = match classify_scene_render_result(
+                render_scene_crs_bbox(
+                    tiler,
+                    &SceneCrsBboxParams {
+                        cogs: &cogs,
+                        bbox,
+                        dst_crs,
+                        out_w,
+                        out_h,
+                        poly_mask,
+                        bands: &bands,
+                        resample,
+                        fmt: OutputFormat::RawF64,
+                        nodata: None,
+                        custom_lut: None,
+                        cf: None,
+                        return_mask: opts.return_mask,
+                        unscale: opts.unscale,
+                    },
+                )
+                .await,
+                scene,
+                None,
+                &mut last_err,
+            )? {
+                SceneRenderStep::Rendered(b) => b,
+                SceneRenderStep::OutOfBounds | SceneRenderStep::Skipped => continue,
+            };
+            any_ok = true;
+            let integer = reads_whole_numbers(opts.unscale, &bands, sample_type);
+            let absent = opts
+                .nodata
+                .or(cogs[0].index.nodata_f64)
+                .or_else(|| cogs[0].index.nodata.map(f64::from))
+                .unwrap_or(0.0);
+            if !push_raw_f64_scene_to_fold(
+                &mut fold_f64,
+                &mut taken,
+                &RawSceneFoldF64Params {
+                    raw: &raw,
+                    expected_nb: default_raw_band_count(&bands, method),
+                    n_px: total_px,
+                    method,
+                    integer,
+                    absent,
+                    quality_expr: opts.quality_expr,
+                    limit_hint: "width, height, or band count",
+                },
+            )? {
+                continue;
+            }
+            used_assets.extend(scene.iter().cloned());
+            if fold_f64.as_ref().is_some_and(Fold::is_done) {
+                break;
+            }
+            continue;
+        }
         if is_float_out || method != Selection::First {
             let raw = match classify_scene_render_result(
                 render_scene_crs_bbox(
@@ -402,6 +466,59 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         });
         if matches!(final_fmt, OutputFormat::NpyF64) && ct != GEOTIFF_CONTENT_TYPE {
             let kind = out_kind_f64.unwrap_or(SampleType::Float64);
+            return Ok((
+                cogzilla_kernel::encode_npy_typed_f64(
+                    &vals_f64,
+                    out_nb,
+                    out_h as usize,
+                    out_w as usize,
+                    kind,
+                    None,
+                    opts.return_mask,
+                ),
+                used_assets,
+            ));
+        }
+        let mut raw_buf = BytesMut::with_capacity(vals_f64.len() * 8);
+        for v in vals_f64 {
+            raw_buf.extend_from_slice(&v.to_le_bytes());
+        }
+        return Ok((wrap_output(raw_buf.freeze(), final_fmt, true), used_assets));
+    }
+    if matches!(final_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64) {
+        let (out_nb, mut vals_f64): (usize, Vec<f64>) = match fold_f64.and_then(Fold::finish) {
+            Some(Selected { bands, values }) => (bands, values),
+            None => {
+                let nb = first_bands
+                    .as_ref()
+                    .map(|b| default_raw_band_count(b, method))
+                    .unwrap_or(1);
+                (nb, vec![f64::NAN; nb * total_px])
+            }
+        };
+        if method == Selection::Count
+            && let Some(mask) = poly_mask
+        {
+            let kept = mask.rasterize_all_touched(out_w as usize, out_h as usize, bbox, dst_crs);
+            for (v, &inside) in vals_f64.iter_mut().zip(&kept) {
+                if !inside {
+                    *v = f64::NAN;
+                }
+            }
+        }
+        if matches!(final_fmt, OutputFormat::NpyF64) && ct != GEOTIFF_CONTENT_TYPE {
+            let kind = match method {
+                Selection::Count => {
+                    if scenes.len() <= 255 {
+                        SampleType::Uint8
+                    } else {
+                        SampleType::Uint16
+                    }
+                }
+                Selection::Stdev => SampleType::Float64,
+                Selection::Iqr => SampleType::Float32,
+                _ => out_kind_f64.unwrap_or(SampleType::Float64),
+            };
             return Ok((
                 cogzilla_kernel::encode_npy_typed_f64(
                     &vals_f64,
@@ -621,6 +738,8 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     let mut selected_bidx: Vec<u16> = Vec::new();
     let mut band_descs: Vec<String> = Vec::new();
     let mut expr_bands_tmpl: Option<RenderStyle> = None;
+    let mut use_f64: Option<bool> = None;
+    let mut fold_f64: Option<Fold<f64>> = None;
     let mut fold: Option<Fold> = None;
     let mut taken = 0usize;
     let mut any_ok = false;
@@ -731,6 +850,12 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             .unwrap_or_else(|| RenderStyle::MultiBand {
                 bands_1based: selected_bidx.clone(),
             });
+        let scene_use_f64 = *use_f64.get_or_insert_with(|| {
+            sample_type.needs_f64()
+                && !opts.unscale
+                && opts.expr_raw.is_none()
+                && matches!(opts.resample, ResampleMode::Nearest | ResampleMode::Bilinear)
+        });
         let raw = match classify_scene_render_result(
             render_scene_crs_bbox(
                 tiler,
@@ -743,7 +868,11 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                     poly_mask: None,
                     bands: &bands,
                     resample: opts.resample,
-                    fmt: OutputFormat::RawF32,
+                    fmt: if scene_use_f64 {
+                        OutputFormat::RawF64
+                    } else {
+                        OutputFormat::RawF32
+                    },
                     nodata: None,
                     custom_lut: None,
                     cf: None,
@@ -761,6 +890,34 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         };
         any_ok = true;
         let integer = reads_whole_numbers(opts.unscale, &bands, sample_type);
+        if scene_use_f64 {
+            let absent = opts
+                .nodata
+                .or(cogs[0].index.nodata_f64)
+                .or_else(|| cogs[0].index.nodata.map(f64::from))
+                .unwrap_or(0.0);
+            if !push_raw_f64_scene_to_fold(
+                &mut fold_f64,
+                &mut taken,
+                &RawSceneFoldF64Params {
+                    raw: &raw,
+                    expected_nb: default_raw_band_count(&bands, method),
+                    n_px: total_px,
+                    method,
+                    integer,
+                    absent,
+                    quality_expr: opts.quality_expr,
+                    limit_hint: "max_size, width, height, or band count",
+                },
+            )? {
+                continue;
+            }
+            used_assets.extend(scene.iter().cloned());
+            if fold_f64.as_ref().is_some_and(Fold::is_done) {
+                break;
+            }
+            continue;
+        }
         let absent = opts.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
         if !push_raw_f32_scene_to_fold(
             &mut fold,
@@ -811,19 +968,6 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
 
     let (out_w, out_h) = out_dims.unwrap_or((1, 1));
     let total_px = (out_w as usize).saturating_mul(out_h as usize);
-    let (out_nb, combined): (usize, Vec<f32>) = match fold.and_then(Fold::finish) {
-        Some(Selected { bands, values }) => (bands, values),
-        None => {
-            let nb = if method == Selection::Count {
-                1
-            } else if method.by_last_band() {
-                selected_bidx.len().saturating_sub(1).max(1)
-            } else {
-                selected_bidx.len().max(1)
-            };
-            (nb, vec![f32::NAN; nb * total_px])
-        }
-    };
     let mut eff_opts = stats_opts.clone();
     if eff_opts.hist_dtype.is_none()
         && let Some(st) = first_sample_type
@@ -849,6 +993,64 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             band_descs.get(bi).cloned().unwrap_or_else(|| key.clone())
         };
         (key, desc)
+    };
+    if use_f64 == Some(true) {
+        let (out_nb, combined): (usize, Vec<f64>) = match fold_f64.and_then(Fold::finish) {
+            Some(Selected { bands, values }) => (bands, values),
+            None => {
+                let nb = if method == Selection::Count {
+                    1
+                } else if method.by_last_band() {
+                    selected_bidx.len().saturating_sub(1).max(1)
+                } else {
+                    selected_bidx.len().max(1)
+                };
+                (nb, vec![f64::NAN; nb * total_px])
+            }
+        };
+        if let Some(mask) = poly_mask {
+            let keys_descs: Vec<(String, String)> = (0..out_nb).map(key_desc).collect();
+            let plane_refs: Vec<(&str, &str, &[f64])> = keys_descs
+                .iter()
+                .enumerate()
+                .map(|(bi, (k, d))| {
+                    (
+                        k.as_str(),
+                        d.as_str(),
+                        &combined[bi * total_px..(bi + 1) * total_px],
+                    )
+                })
+                .collect();
+            let json = compute_exact_grid_polygon_stats_f64(
+                &plane_refs,
+                eff_bbox,
+                out_w as usize,
+                out_h as usize,
+                mask,
+                &eff_opts,
+            );
+            return Ok((json, used_assets));
+        }
+        let mut out = Map::new();
+        for bi in 0..out_nb {
+            let plane = &combined[bi * total_px..(bi + 1) * total_px];
+            let (key, desc) = key_desc(bi);
+            out.insert(key, compute_f64_band_stats(plane, &desc, &eff_opts));
+        }
+        return Ok((Value::Object(out), used_assets));
+    }
+    let (out_nb, combined): (usize, Vec<f32>) = match fold.and_then(Fold::finish) {
+        Some(Selected { bands, values }) => (bands, values),
+        None => {
+            let nb = if method == Selection::Count {
+                1
+            } else if method.by_last_band() {
+                selected_bidx.len().saturating_sub(1).max(1)
+            } else {
+                selected_bidx.len().max(1)
+            };
+            (nb, vec![f32::NAN; nb * total_px])
+        }
     };
     if let Some(mask) = poly_mask {
         let keys_descs: Vec<(String, String)> = (0..out_nb).map(key_desc).collect();

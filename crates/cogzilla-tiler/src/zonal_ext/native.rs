@@ -270,6 +270,7 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
 
     let cogs: Vec<Arc<OpenedCog>> = assets.iter().map(|(_, c)| c.clone()).collect();
     if cogs.iter().any(|c| c.index.full_res().gcp_poly.is_some())
+        || (!unscale && cogs.iter().any(|c| c.index.full_res().sample_type.needs_f64()))
         || validate_multi_cog_grid(&cogs, 0).is_err()
     {
         return Ok(None);

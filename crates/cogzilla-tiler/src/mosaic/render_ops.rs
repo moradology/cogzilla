@@ -277,6 +277,102 @@ pub(crate) fn push_raw_f32_scene_to_fold(
     Ok(true)
 }
 
+pub(crate) struct RawSceneFoldF64Params<'a> {
+    pub(crate) raw: &'a [u8],
+    pub(crate) expected_nb: usize,
+    pub(crate) n_px: usize,
+    pub(crate) method: Selection,
+    pub(crate) integer: bool,
+    pub(crate) absent: f64,
+    pub(crate) quality_expr: Option<&'a str>,
+    pub(crate) limit_hint: &'a str,
+}
+
+/// Validate, lazily initialize, check memory budgets, and fold one raw `f64` (or fallback `f32`)
+/// CHW scene into `fold`. Returns `Ok(true)` if the scene was added or `Ok(false)` if its shape
+/// did not match.
+pub(crate) fn push_raw_f64_scene_to_fold(
+    fold: &mut Option<Fold<f64>>,
+    taken: &mut usize,
+    p: &RawSceneFoldF64Params<'_>,
+) -> Result<bool, TilerError> {
+    let RawSceneFoldF64Params {
+        raw,
+        expected_nb,
+        n_px,
+        method,
+        integer,
+        absent,
+        quality_expr,
+        limit_hint,
+    } = *p;
+    if n_px == 0 {
+        return Ok(false);
+    }
+    let (nb, is_f64) = if expected_nb > 0 && raw.len() == expected_nb * n_px * 8 {
+        (expected_nb, true)
+    } else if expected_nb > 0 && raw.len() == expected_nb * n_px * 4 {
+        (expected_nb, false)
+    } else if raw.len() >= n_px * 8 && raw.len().is_multiple_of(n_px * 8) {
+        (raw.len() / (n_px * 8), true)
+    } else if raw.len() >= n_px * 4 && raw.len().is_multiple_of(n_px * 4) {
+        (raw.len() / (n_px * 4), false)
+    } else {
+        return Ok(false);
+    };
+    if nb == 0 {
+        return Ok(false);
+    }
+    let f = match fold {
+        Some(f) => f,
+        None => {
+            if method.by_last_band() && nb < 2 {
+                return Err(TilerError::BadRequest(
+                    "pixel_selection by the last band needs at least two bands".into(),
+                ));
+            }
+            Fold::<f64>::check_working_limit(
+                method,
+                nb,
+                n_px,
+                MAX_MEDIAN_BUFFER_BYTES,
+                limit_hint,
+            )
+            .map_err(catalog_err_to_tiler)?;
+            fold.insert(
+                Fold::<f64>::new(method, nb, n_px, integer)
+                    .absent_as(absent)
+                    .with_quality_expr(quality_expr)
+                    .map_err(catalog_err_to_tiler)?,
+            )
+        }
+    };
+    if f.bands() != nb {
+        return Ok(false);
+    }
+    *taken += 1;
+    Fold::<f64>::check_held_limit(
+        method,
+        *taken,
+        nb,
+        n_px,
+        MAX_MEDIAN_BUFFER_BYTES,
+        limit_hint,
+    )
+    .map_err(catalog_err_to_tiler)?;
+    if is_f64 {
+        f.add(raw.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)));
+    } else {
+        f.add(
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f64::from(f32::from_le_bytes(c))),
+        );
+    }
+    Ok(true)
+}
+
 /// Parameters for [`render_scene_crs_bbox`].
 #[derive(Debug)]
 pub struct SceneCrsBboxParams<'a> {
@@ -1635,5 +1731,44 @@ mod tests {
         assert_eq!(f_bot_b2, 16_777_227.25);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_raw_f64_scene_to_fold_preserves_wide_values_1281() {
+        let vals_a = [16_777_217.0_f64, 4_294_967_294.0, -1e300, 0.6];
+        let vals_b = [2_147_483_647.0_f64, 4_294_967_295.0, 1e300, 0.6];
+        let to_bytes = |xs: &[f64]| -> Vec<u8> {
+            xs.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let raw_a = to_bytes(&vals_a);
+        let raw_b = to_bytes(&vals_b);
+
+        let mut fold: Option<Fold<f64>> = None;
+        let mut taken = 0usize;
+        for raw in [&raw_a, &raw_b] {
+            assert!(
+                push_raw_f64_scene_to_fold(
+                    &mut fold,
+                    &mut taken,
+                    &RawSceneFoldF64Params {
+                        raw,
+                        expected_nb: 1,
+                        n_px: 4,
+                        method: Selection::Highest,
+                        integer: false,
+                        absent: 0.0,
+                        quality_expr: None,
+                        limit_hint: "test",
+                    },
+                )
+                .unwrap()
+            );
+        }
+        let sel = fold.unwrap().finish().unwrap();
+        assert_eq!(sel.bands, 1);
+        assert_eq!(sel.values[0], 2_147_483_647.0);
+        assert_eq!(sel.values[1], 4_294_967_295.0);
+        assert_eq!(sel.values[2].to_bits(), 1e300_f64.to_bits());
+        assert_eq!(sel.values[3].to_bits(), 0.6_f64.to_bits());
     }
 }

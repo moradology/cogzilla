@@ -138,6 +138,30 @@ impl AssetBands {
         }
     }
 
+    /// `f64` twin of [`Self::planes`], preserving full precision for wide rasters.
+    pub fn planes_f64(&self, bands: &[Vec<f64>]) -> Vec<Vec<f64>> {
+        match self {
+            AssetBands::Pick(picked) => picked.iter().map(|&i| bands[i].clone()).collect(),
+            AssetBands::Math(program) => {
+                let len = bands.first().map_or(0, Vec::len);
+                let mut out = vec![Vec::with_capacity(len); program.len()];
+                let mut pixel = vec![0f64; bands.len()];
+                for i in 0..len {
+                    let mut any = false;
+                    for (value, band) in pixel.iter_mut().zip(bands) {
+                        *value = band[i];
+                        any |= !band[i].is_nan();
+                    }
+                    for (part, plane) in out.iter_mut().enumerate() {
+                        let v = if any { program.eval(part, &pixel) } else { f64::NAN };
+                        plane.push(if v.is_finite() { v } else { f64::NAN });
+                    }
+                }
+                out
+            }
+        }
+    }
+
     /// The contribution for one pixel, given every band of the asset there.
     pub fn pixel(&self, bands: &[f64], out: &mut Vec<f64>) {
         match self {
@@ -174,6 +198,36 @@ pub fn band_math(expression: &str, bands: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, 
             let v = program.eval(part, &pixel);
             if v.is_finite() {
                 plane[i] = cogzilla_kernel::band_math_nan_to_num(v as f32);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `f64` twin of [`band_math`], preserving full double precision for wide rasters.
+pub fn band_math_f64(expression: &str, bands: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, TilerError> {
+    let program = Program::parse(expression, bands.len()).map_err(TilerError::BadRequest)?;
+    if !program.plain() {
+        return Err(TilerError::BadRequest(format!(
+            "expression '{expression}' is read on points and statistics; pictures and arrays take arithmetic and the functions of one argument"
+        )));
+    }
+    let len = bands.first().map_or(0, Vec::len);
+    let mut out = vec![vec![f64::NAN; len]; program.len()];
+    let mut pixel = vec![0f64; bands.len()];
+    for i in 0..len {
+        let mut any = false;
+        for (value, band) in pixel.iter_mut().zip(bands) {
+            *value = band[i];
+            any |= !band[i].is_nan();
+        }
+        if !any {
+            continue;
+        }
+        for (part, plane) in out.iter_mut().enumerate() {
+            let v = program.eval(part, &pixel);
+            if v.is_finite() {
+                plane[i] = v;
             }
         }
     }
@@ -468,6 +522,11 @@ pub fn f32s(raw: &[u8]) -> Vec<f32> {
     raw.chunks_exact(4).map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]])).collect()
 }
 
+/// Little-endian `f64` values as the renderer hands them over.
+pub fn f64s(raw: &[u8]) -> Vec<f64> {
+    raw.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)).collect()
+}
+
 /// Planes read with a resampling that makes values between the raster's own, clamped to the raster's type.
 pub fn in_raster_type(mut planes: Vec<Vec<f32>>, sample_type: SampleType, unscale: bool) -> Vec<Vec<f32>> {
     let range = sample_type.storable_range().map(|(lo, hi)| (lo as f32, hi as f32));
@@ -481,8 +540,20 @@ pub fn in_raster_type(mut planes: Vec<Vec<f32>>, sample_type: SampleType, unscal
     planes
 }
 
+/// `f64` twin of [`in_raster_type`], preserving full precision for wide integer rasters.
+pub fn in_raster_type_f64(mut planes: Vec<Vec<f64>>, sample_type: SampleType, unscale: bool) -> Vec<Vec<f64>> {
+    if let (false, Some((low, high))) = (unscale, sample_type.storable_range()) {
+        for plane in &mut planes {
+            for v in plane.iter_mut() {
+                *v = v.round().clamp(low, high);
+            }
+        }
+    }
+    planes
+}
+
 /// A plane brought to another size by taking, for each pixel, the one its centre falls in.
-pub fn resize_nearest(plane: Vec<f32>, (w, h): (usize, usize), (out_w, out_h): (usize, usize)) -> Vec<f32> {
+pub fn resize_nearest<T: Copy>(plane: Vec<T>, (w, h): (usize, usize), (out_w, out_h): (usize, usize)) -> Vec<T> {
     if (w, h) == (out_w, out_h) {
         return plane;
     }
@@ -525,4 +596,36 @@ pub fn posted_geojson_3857_to_4326(body: &[u8]) -> Option<Vec<u8>> {
         }
     }
     serde_json::to_vec(&doc).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f64_warp_math_preserves_uint32_int32_float64_precision_1281() {
+        let u32_plane = vec![0.0, 4_294_967_295.0, 16_777_217.0, 4_294_967_294.0, 2_147_483_647.0];
+        let clamped = in_raster_type_f64(vec![u32_plane.clone()], SampleType::Uint32, false);
+        assert_eq!(clamped[0], u32_plane);
+
+        let i32_plane = vec![16_777_217.0, 2_147_483_646.0, -16_777_217.0, -2_147_483_647.0];
+        let clamped_i32 = in_raster_type_f64(vec![i32_plane.clone()], SampleType::Int32, false);
+        assert_eq!(clamped_i32[0], i32_plane);
+
+        let f64_plane = vec![-1e300, 1e300, 0.6, 1.000_000_000_000_000_2];
+        let clamped_f64 = in_raster_type_f64(vec![f64_plane.clone()], SampleType::Float64, false);
+        assert_eq!(
+            clamped_f64[0].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            f64_plane.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        let resized = resize_nearest(f64_plane.clone(), (2, 2), (2, 2));
+        assert_eq!(
+            resized.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            f64_plane.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        let picked = AssetBands::Pick(vec![0]).planes_f64(std::slice::from_ref(&u32_plane));
+        assert_eq!(picked[0], u32_plane);
+    }
 }
