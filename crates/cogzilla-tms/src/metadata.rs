@@ -1,8 +1,8 @@
-//! Shared OGC WMTS 1.0.0 Capabilities XML, TileJSON 3.0.0, and HTTP origin builders.
+//! Shared OGC WMTS 1.0.0 Capabilities XML and TileJSON 3.0.0 document builders.
 //!
-//! Centralizing these builders in `cogzilla-tms` lets `cogzilla-tiler` (COG, STAC, Mosaic,
-//! Zarr) and `cogzilla-pgstac` share one consistent implementation for TMS zoom clamping,
-//! antimeridian-aware `TileMatrixSetLimits`, tile size scaling, media types, and XML escaping.
+//! Centralizes TMS zoom clamping, antimeridian-aware `TileMatrixSetLimits`, tile size
+//! scaling, media types, and XML escaping so downstream metadata producers share one
+//! consistent implementation.
 
 use cogzilla_raster::text::{python_float, xml_escape};
 use serde_json::{Map, Value, json};
