@@ -6,7 +6,7 @@ mod common;
 use std::sync::Arc;
 
 use cogzilla_server::TileEngine;
-use common::{GeoTiffBuilder, TempDir, TestResp, get, test_engine};
+use common::{GeoTiffBuilder, TempDir, TestResp, decode_png_rgba, get, test_engine};
 use hyper::StatusCode;
 
 /// A 512 x 512, 30 m, three-band float32 COG in EPSG:32610 with its corner at
@@ -375,5 +375,106 @@ async fn wms_1_0_0_request_names_are_accepted() {
         let response = wms(&engine, &url, &format!("{version}&REQUEST=map&{map}")).await;
         assert!(is_png(&response), "{version}: {}", text(&response));
         assert_eq!(response.body, named.body, "{version}");
+    }
+}
+
+/// A box whose west half lies outside the fixture and whose east half lies inside it.
+const HALF_OUTSIDE: &str = "-123.10,37.93,-122.90,38.03";
+
+/// `(x, y)` of an RGBA picture `width` pixels wide.
+fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let at = ((y * width + x) * 4) as usize;
+    rgba[at..at + 4].try_into().unwrap()
+}
+
+fn decode_jpeg_rgb(jpeg: &[u8]) -> Vec<u8> {
+    let options = zune_jpeg::zune_core::options::DecoderOptions::default()
+        .jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::RGB);
+    zune_jpeg::JpegDecoder::new_with_options(jpeg, options).decode().expect("a JPEG")
+}
+
+/// Whether a WebP file says it has an alpha channel (the VP8X flag, or the VP8L header bit).
+fn webp_has_alpha(webp: &[u8]) -> bool {
+    assert_eq!((&webp[..4], &webp[8..12]), (&b"RIFF"[..], &b"WEBP"[..]));
+    match &webp[12..16] {
+        b"VP8X" => webp[20] & 0x10 != 0,
+        b"VP8L" => webp[24] & 0x10 != 0,
+        _ => false,
+    }
+}
+
+// WMS 1.3.0 §7.3.3.9 (WMS 1.1.1 §7.2.3.9 has the same): "TRANSPARENT can take on two values,
+// \"TRUE\" or \"FALSE\". The default value is FALSE if this parameter is absent from the
+// request. ... When TRANSPARENT is set to TRUE and the FORMAT parameter contains a Picture
+// format (e.g. image/gif), then a WMS shall return (when permitted by the requested format) a
+// result where all of the pixels not representing features or data values in that Layer are set
+// to a transparent value. ... If the picture format does not support transparency, then the
+// server shall respond with a non-transparent image ... When TRANSPARENT is set to FALSE,
+// non-data pixels shall be set to the value of BGCOLOR (see 7.3.3.10)." §7.3.3.10: "The default
+// value is 0xFFFFFF (corresponding to the colour white)".
+#[tokio::test]
+async fn transparent_defaults_to_false_and_the_background_is_opaque() {
+    let (_temp, url) = fixture();
+    let engine = test_engine();
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    for (version, crs) in [("1.3.0", "CRS=CRS:84"), ("1.1.1", "SRS=EPSG:4326")] {
+        let map = |format: &str, more: &str| {
+            let query = format!(
+                "REQUEST=GetMap&VERSION={version}&LAYERS=cog&STYLES=&{crs}&BBOX={HALF_OUTSIDE}&WIDTH=64&HEIGHT=32&FORMAT={format}{more}"
+            );
+            let (engine, url) = (Arc::clone(&engine), url.clone());
+            async move {
+                let response = get(&engine, &format!("/cog/wms?url={url}&rescale=0,1&{query}")).await;
+                assert_eq!(response.status, StatusCode::OK, "{query}: {}", text(&response));
+                response.body
+            }
+        };
+
+        // PNG: opaque by default, white where the layer has no data, the data unchanged.
+        let default = map("image/png", "").await;
+        let opaque = map("image/png", "&TRANSPARENT=FALSE").await;
+        let clear = map("image/png", "&TRANSPARENT=TRUE").await;
+        assert_eq!(default, opaque, "{version}: the default is FALSE");
+        let (width, height, default) = decode_png_rgba(&default);
+        let (_, _, clear) = decode_png_rgba(&clear);
+        assert_eq!((width, height), (64, 32));
+        assert!(default.chunks_exact(4).all(|p| p[3] == 255), "{version}: opaque everywhere");
+        for y in [0, 16, 31] {
+            assert_eq!(pixel(&default, 64, 4, y), WHITE, "{version}: no data at (4, {y})");
+            assert_eq!(pixel(&clear, 64, 4, y)[3], 0, "{version}: transparent at (4, {y}) when asked");
+            let data = pixel(&clear, 64, 60, y);
+            assert_eq!(data[3], 255, "{version}: data at (60, {y})");
+            assert_ne!(data, WHITE);
+            assert_eq!(pixel(&default, 64, 60, y), data, "{version}: the data pixel is the same");
+        }
+
+        // JPEG has no transparency: TRANSPARENT=TRUE is not an error, and the default is white.
+        let default = decode_jpeg_rgb(&map("image/jpeg", "").await);
+        assert_eq!(default.len(), 64 * 32 * 3);
+        let at = (16 * 64 + 4) * 3;
+        assert!(default[at..at + 3].iter().all(|&v| v >= 250), "{version}: {:?}", &default[at..at + 3]);
+        assert_eq!(decode_jpeg_rgb(&map("image/jpeg", "&TRANSPARENT=TRUE").await).len(), 64 * 32 * 3);
+
+        // WebP: no alpha channel by default, one when asked.
+        assert!(!webp_has_alpha(&map("image/webp", "").await), "{version}");
+        assert!(webp_has_alpha(&map("image/webp", "&TRANSPARENT=TRUE").await), "{version}");
+    }
+}
+
+// A request that says TRANSPARENT=TRUE is drawn as `/cog/bbox` draws the same box with its
+// mask: the change of the default leaves it alone.
+#[tokio::test]
+async fn transparent_true_is_the_map_of_the_bbox_route() {
+    let (_temp, url) = fixture();
+    let engine = test_engine();
+    for bbox in [LON_LAT, HALF_OUTSIDE] {
+        for (format, extension) in [("image/png", "png"), ("image/webp", "webp"), ("image/jpeg", "jpg")] {
+            let map = get(&engine, &format!(
+                "/cog/wms?url={url}&rescale=0,1&REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX={bbox}&WIDTH=64&HEIGHT=32&FORMAT={format}&TRANSPARENT=TRUE"
+            )).await;
+            let part = get(&engine, &format!("/cog/bbox/{bbox}/64x32.{extension}?url={url}&rescale=0,1&return_mask=true")).await;
+            assert_eq!((map.status, part.status), (StatusCode::OK, StatusCode::OK), "{bbox} {format}");
+            assert_eq!(map.body, part.body, "{bbox} {format}");
+        }
     }
 }

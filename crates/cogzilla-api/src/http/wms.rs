@@ -5,6 +5,8 @@ use hyper::StatusCode;
 
 use crate::engine::{EngineError, TileEngine};
 use cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho;
+use cogzilla_tiler::deps::kernel::OutputFormat;
+use cogzilla_tiler::encode::encode_rgba_output;
 
 use super::{Resp, parse_coord_crs_with_epsg, query_key};
 use crate::http::geo::cog_native_epsg_and_bounds;
@@ -200,8 +202,6 @@ async fn handle_cog_wms_inner(
                 Err(fault) => return Ok(fault.report(wms_ver)),
             };
             let GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent: wms_transparent } = request;
-            // Default transparent nodata mask for COG overlays unless TRANSPARENT=FALSE is passed.
-            let return_mask = wms_transparent.unwrap_or(pq.return_mask);
             let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
             let full = cogs[0].index.full_res();
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
@@ -216,6 +216,20 @@ async fn handle_cog_wms_inner(
             .await?;
             let pq = &pq_wms;
             let fmt = geotiff_render_format(fmt, ct, pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
+            // "The default value is FALSE if this parameter is absent from the request. ... When
+            // TRANSPARENT is set to FALSE, non-data pixels shall be set to the value of BGCOLOR"
+            // (WMS 1.3.0 §7.3.3.9, WMS 1.1.1 §7.2.3.9). That is said of pictures (§6.6: "a
+            // rectangular pixel array", PNG, JPEG, TIFF and the like). A GeoTIFF of sample
+            // values has no colour to give a pixel, and keeps its nodata and mask as before.
+            let picture = matches!(
+                fmt,
+                OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba
+            );
+            let opaque = picture && !wms_transparent.unwrap_or(false);
+            let return_mask = if picture { !opaque } else { wms_transparent.unwrap_or(pq.return_mask) };
+            // An opaque map is drawn masked, so that the pixels without data are known, and
+            // laid on the background before it is encoded.
+            let (render_fmt, render_mask) = if opaque { (OutputFormat::RawRgba, true) } else { (fmt, return_mask) };
             if pq.unscale {
                 apply_unscale_cogs(&mut bands, &cogs, None);
             }
@@ -231,15 +245,28 @@ async fn handle_cog_wms_inner(
                 None,
                 &bands,
                 resample,
-                fmt,
+                render_fmt,
                 pq.nodata.map(|v| v as f32),
                 custom_lut.as_ref(),
                 cf.as_ref(),
-                return_mask,
+                render_mask,
                 pq.unscale,
                 &pq.ortho_options(),
             )
             .await?;
+            let (data, fmt) = if opaque {
+                let mut rgba = data.to_vec();
+                if rgba.len() != out_w as usize * out_h as usize * 4 {
+                    return Err(EngineError::NotImplemented("an opaque WMS map of this style (not an RGBA picture of the requested size)".into()));
+                }
+                lay_on_background(&mut rgba, WMS_DEFAULT_BGCOLOR);
+                match fmt {
+                    OutputFormat::RawRgba => (Bytes::from(rgba), fmt),
+                    _ => (encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, false), fmt),
+                }
+            } else {
+                (data, fmt)
+            };
             let (data, ct) = finalize_image_output(
                 data,
                 ct,
@@ -275,6 +302,29 @@ async fn handle_cog_wms_inner(
         ))
         .report(report_as)),
         None => Ok(WmsFault::uncoded("WMS requires REQUEST=GetCapabilities or REQUEST=GetMap").report(report_as)),
+    }
+}
+
+/// The background of a map when the request names none: "The default value is 0xFFFFFF
+/// (corresponding to the colour white) if this parameter is absent from the request." (WMS
+/// 1.3.0 §7.3.3.10, WMS 1.1.1 §7.2.3.10)
+const WMS_DEFAULT_BGCOLOR: [u8; 3] = [0xFF, 0xFF, 0xFF];
+
+/// Make an RGBA picture opaque on a background of `colour`: a clear pixel becomes the colour,
+/// a half-clear one is blended over it.
+fn lay_on_background(rgba: &mut [u8], colour: [u8; 3]) {
+    for p in rgba.chunks_exact_mut(4) {
+        match p[3] {
+            255 => {}
+            0 => p.copy_from_slice(&[colour[0], colour[1], colour[2], 255]),
+            a => {
+                let a = u32::from(a);
+                for (v, bg) in p.iter_mut().zip(colour) {
+                    *v = ((u32::from(*v) * a + u32::from(bg) * (255 - a) + 127) / 255) as u8;
+                }
+                p[3] = 255;
+            }
+        }
     }
 }
 
