@@ -2,7 +2,7 @@
 //! on-the-fly vector label burning, atomic `--resume`, DDP `--shard` partitioning, and
 //! zero-disk WebDataset `.tar` streaming to `stdout`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,7 +30,7 @@ use crate::MlError;
 use crate::manifest::{ManifestPatch, write_atomic};
 use crate::tensor::{
     SafeTensorDtype, TarWriter, TensorEntry, encode_safetensors, f32_slice_to_le_bytes,
-    i32_slice_to_le_bytes, u32_slice_to_le_bytes,
+    i32_slice_to_le_bytes, parse_tar_entries, u32_slice_to_le_bytes,
 };
 use crate::morton::{SplitMix64, belongs_to_shard, parse_shard_spec};
 use crate::recipe::{DatasetRecipe, LabelSpec, ModalityKind, ModalitySpec};
@@ -38,6 +38,24 @@ use crate::zones_loader::load_zone_features;
 
 /// Sidecar filename written to `out_dir` to detect changed inputs on `--resume`.
 pub const RESUME_FINGERPRINT_FILE: &str = ".cogzilla-ml-resume.json";
+
+/// Sidecar suffix written next to a WebDataset `.tar` shard when one or more assigned patches
+/// failed under `--continue-on-error`, marking the shard as incomplete for `--resume`.
+pub const INCOMPLETE_SHARD_SUFFIX: &str = ".incomplete.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct IncompleteShardState {
+    version: u32,
+    emitted_patch_ids: Vec<String>,
+    skipped_valid_patch_ids: Vec<String>,
+    failed_patch_ids: Vec<String>,
+}
+
+fn incomplete_shard_path(final_path: &Path) -> PathBuf {
+    let mut os = final_path.as_os_str().to_os_string();
+    os.push(INCOMPLETE_SHARD_SUFFIX);
+    PathBuf::from(os)
+}
 
 /// Output format for `cogzilla-ml chip`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -876,22 +894,122 @@ where
     match cfg.format {
         ChipFormat::WebDatasetTar => {
             let shard_size = cfg.shard_size.max(1);
+            let modality_names: Vec<&str> = cfg
+                .recipe
+                .modalities
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect();
+            let expect_label = cfg.recipe.labels.is_some();
+
             for (shard_idx, chunk) in ordered.chunks(shard_size).enumerate() {
                 let final_path = cfg.out_dir.join(format!("shard-{shard_idx:05}.tar"));
-                if cfg.resume && final_path.exists() {
+                let incomplete_path = incomplete_shard_path(&final_path);
+
+                if cfg.resume && final_path.exists() && !incomplete_path.exists() {
                     summary.patches_skipped_resume += chunk.len();
                     continue;
                 }
+
+                let mut kept_entries: Vec<(String, Vec<u8>)> = Vec::new();
+                let mut existing_entries_len = 0usize;
+                let mut kept_emitted_ids: Vec<String> = Vec::new();
+                let mut kept_skipped_valid_ids: Vec<String> = Vec::new();
+
+                let pending: Vec<ManifestPatch> = if cfg.resume && incomplete_path.exists() {
+                    let raw_state = std::fs::read_to_string(&incomplete_path)?;
+                    let state: IncompleteShardState =
+                        serde_json::from_str(&raw_state).map_err(|e| {
+                            MlError::InvalidArgument(format!(
+                                "corrupt incomplete shard marker {}: {e}",
+                                incomplete_path.display()
+                            ))
+                        })?;
+
+                    let existing_entries: Vec<(String, Vec<u8>)> = if final_path.exists() {
+                        let raw_tar = std::fs::read(&final_path)?;
+                        parse_tar_entries(&raw_tar)?
+                    } else {
+                        Vec::new()
+                    };
+                    existing_entries_len = existing_entries.len();
+                    let existing_names: HashSet<&str> =
+                        existing_entries.iter().map(|(n, _)| n.as_str()).collect();
+
+                    let recorded_emitted: HashSet<&str> =
+                        state.emitted_patch_ids.iter().map(String::as_str).collect();
+                    let recorded_skipped_valid: HashSet<&str> = state
+                        .skipped_valid_patch_ids
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+
+                    let mut allowed_entry_names: HashSet<String> = HashSet::new();
+                    let mut to_retry = Vec::new();
+
+                    for patch in chunk {
+                        let pid = patch.patch_id.as_str();
+                        if recorded_emitted.contains(pid) {
+                            let json_name = format!("{pid}.json");
+                            let has_all_modalities = modality_names.iter().all(|m| {
+                                existing_names.contains(format!("{pid}.{m}.safetensors").as_str())
+                            });
+                            let has_label = !expect_label
+                                || existing_names
+                                    .contains(format!("{pid}.mask.safetensors").as_str());
+                            if existing_names.contains(json_name.as_str())
+                                && has_all_modalities
+                                && has_label
+                            {
+                                kept_emitted_ids.push(patch.patch_id.clone());
+                                allowed_entry_names.insert(json_name);
+                                for m in &modality_names {
+                                    allowed_entry_names.insert(format!("{pid}.{m}.safetensors"));
+                                }
+                                if expect_label {
+                                    allowed_entry_names.insert(format!("{pid}.mask.safetensors"));
+                                }
+                                summary.patches_skipped_resume += 1;
+                                continue;
+                            }
+                        } else if recorded_skipped_valid.contains(pid) {
+                            kept_skipped_valid_ids.push(patch.patch_id.clone());
+                            summary.patches_skipped_resume += 1;
+                            continue;
+                        }
+                        to_retry.push(patch.clone());
+                    }
+
+                    let mut seen_entry_names: HashSet<String> = HashSet::new();
+                    for (name, data) in existing_entries {
+                        if allowed_entry_names.contains(&name)
+                            && seen_entry_names.insert(name.clone())
+                        {
+                            kept_entries.push((name, data));
+                        }
+                    }
+
+                    to_retry
+                } else {
+                    chunk.to_vec()
+                };
+
                 let part_path = cfg.out_dir.join(format!("shard-{shard_idx:05}.tar.part"));
                 let file = std::fs::File::create(&part_path)?;
                 let mut tw = TarWriter::new(std::io::BufWriter::new(file));
-                let mut emitted_in_shard = 0usize;
+                for (name, data) in &kept_entries {
+                    tw.write_entry(name, data)?;
+                }
+                let mut emitted_ids = kept_emitted_ids;
+                let mut skipped_valid_ids = kept_skipped_valid_ids;
+                let mut failed_ids: Vec<String> = Vec::new();
+                let mut newly_emitted_in_shard = 0usize;
 
                 let ctx_s = ctx.clone();
                 let zc_s = zarr_caches.clone();
                 let rec_s = recipe.clone();
                 let lbl_s = loaded_labels.clone();
-                let mut st = stream::iter(chunk.iter().cloned().map(move |patch| {
+                let mut st = stream::iter(pending.into_iter().map(move |patch| {
                     let ctx_c = ctx_s.clone();
                     let zc = zc_s.clone();
                     let rec_c = rec_s.clone();
@@ -917,15 +1035,18 @@ where
                     match res {
                         Ok(Some(ep)) => {
                             write_patch_to_tar(&mut tw, &ep)?;
-                            emitted_in_shard += 1;
+                            emitted_ids.push(patch_id);
+                            newly_emitted_in_shard += 1;
                             summary.patches_emitted += 1;
                         }
                         Ok(None) => {
+                            skipped_valid_ids.push(patch_id);
                             summary.patches_skipped_valid += 1;
                         }
                         Err(e) => {
                             if cfg.continue_on_error {
                                 tracing::warn!(patch_id = %patch_id, error = %e, "skipping failed patch");
+                                failed_ids.push(patch_id.clone());
                                 summary.patches_failed += 1;
                                 summary.failed_patches.push(FailedPatch {
                                     patch_id,
@@ -939,13 +1060,31 @@ where
                         }
                     }
                 }
-                if emitted_in_shard > 0 {
+
+                let need_write = !emitted_ids.is_empty()
+                    && (newly_emitted_in_shard > 0
+                        || !final_path.exists()
+                        || kept_entries.len() != existing_entries_len);
+                if need_write {
                     tw.finish()?;
                     std::fs::rename(&part_path, &final_path)?;
                     summary.shards_written += 1;
                 } else {
                     drop(tw);
                     let _ = std::fs::remove_file(&part_path);
+                }
+
+                if !failed_ids.is_empty() {
+                    let state = IncompleteShardState {
+                        version: 1,
+                        emitted_patch_ids: emitted_ids,
+                        skipped_valid_patch_ids: skipped_valid_ids,
+                        failed_patch_ids: failed_ids,
+                    };
+                    let bytes = serde_json::to_vec_pretty(&state)?;
+                    write_atomic(&incomplete_path, &bytes)?;
+                } else if incomplete_path.exists() {
+                    std::fs::remove_file(&incomplete_path)?;
                 }
             }
         }
