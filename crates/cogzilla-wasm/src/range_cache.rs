@@ -126,6 +126,7 @@ impl CompressedRangeCache {
                 self.used_bytes = self.used_bytes.saturating_sub(s.bytes.len());
                 self.invalidations += 1;
             }
+            self.lru.retain(|(_, u)| u != uri);
         }
         self.versions.remove(uri);
     }
@@ -177,15 +178,8 @@ impl CompressedRangeCache {
         start: u64,
         resp: &RangeResponse,
     ) {
-        let len = resp.bytes.len();
-        if self.max_bytes == 0 || len == 0 || len > self.max_bytes {
-            return;
-        }
-        let Some(end) = start.checked_add(len as u64) else {
-            return;
-        };
-
-        // Check validator change for this URI -> invalidate stale spans if changed
+        // Always check validator changes first so even an oversized response invalidates stale
+        // spans from an older generation of the same URI.
         let has_validator = resp.etag.is_some() || resp.last_modified.is_some();
         if has_validator {
             let incoming = (resp.etag.clone(), resp.last_modified.clone());
@@ -194,8 +188,21 @@ impl CompressedRangeCache {
             {
                 self.invalidate_uri(uri);
             }
+            let len = resp.bytes.len();
+            if self.max_bytes == 0 || len == 0 || len > self.max_bytes {
+                return;
+            }
             self.versions.insert(uri.to_string(), incoming);
+        } else {
+            let len = resp.bytes.len();
+            if self.max_bytes == 0 || len == 0 || len > self.max_bytes {
+                return;
+            }
         }
+        let len = resp.bytes.len();
+        let Some(end) = start.checked_add(len as u64) else {
+            return;
+        };
 
         // Avoid storing duplicate identical span
         if let Some(spans) = self.by_uri.get(uri)
@@ -242,6 +249,7 @@ impl CompressedRangeCache {
             }
             if remove_uri {
                 self.by_uri.remove(&uri);
+                self.versions.remove(&uri);
             }
         }
     }
@@ -573,5 +581,37 @@ mod tests {
         cache.clear();
         assert_eq!(cache.used_bytes(), 0);
         assert!(cache.get("u3", 0, 20, None).is_none());
+    }
+
+    #[test]
+    fn oversized_response_with_new_etag_invalidates_stale_spans() {
+        let mut cache = CompressedRangeCache::new(8);
+        cache.insert("https://ex/a.tif", 0, &mk_resp(&[1, 2, 3, 4], Some("\"v1\"")));
+        assert!(cache.get("https://ex/a.tif", 0, 4, None).is_some());
+
+        // 9-byte response exceeds 8-byte budget, but still carries ETag "v2" -> must invalidate "v1".
+        cache.insert("https://ex/a.tif", 0, &mk_resp(&[9u8; 9], Some("\"v2\"")));
+        assert!(cache.get("https://ex/a.tif", 0, 4, None).is_none());
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(cache.invalidations(), 1);
+    }
+
+    #[test]
+    fn etag_churn_and_eviction_keep_bookkeeping_bounded() {
+        let mut cache = CompressedRangeCache::new(1);
+        for i in 0..50 {
+            let tag = format!("\"v{i}\"");
+            cache.insert("https://ex/rot.tif", 0, &mk_resp(&[i as u8], Some(&tag)));
+        }
+        assert_eq!(cache.used_bytes(), 1);
+        assert_eq!(cache.lru.len(), 1);
+
+        for i in 0..50 {
+            let uri = format!("https://ex/{i}.tif");
+            cache.insert(&uri, 0, &mk_resp(&[i as u8], Some("\"v1\"")));
+        }
+        assert_eq!(cache.used_bytes(), 1);
+        assert_eq!(cache.versions.len(), 1);
+        assert_eq!(cache.by_uri.len(), 1);
     }
 }

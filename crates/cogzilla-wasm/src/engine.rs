@@ -402,6 +402,26 @@ fn parse_iso8601_timestamp(raw: &str) -> Result<ParsedIsoTimestamp, String> {
 
 /// Resolve the index of the most recent coordinate on a strictly monotonic ascending or descending
 /// numeric coordinate axis.
+fn resolve_latest_ord_index<T: Ord>(dim: &str, vals: &[T]) -> Result<usize, WasmError> {
+    if vals.is_empty() {
+        return Err(WasmError::bad_request(format!(
+            "coordinate '{dim}' is empty"
+        )));
+    }
+    if vals.len() == 1 {
+        return Ok(0);
+    }
+    if vals.windows(2).all(|w| w[0] < w[1]) {
+        return Ok(vals.len() - 1);
+    }
+    if vals.windows(2).all(|w| w[0] > w[1]) {
+        return Ok(0);
+    }
+    Err(WasmError::bad_request(format!(
+        "coordinate '{dim}' is not strictly monotonic; cannot resolve 'latest' unambiguously"
+    )))
+}
+
 fn resolve_latest_numeric_index(dim: &str, nums: &[f64]) -> Result<usize, WasmError> {
     if nums.is_empty() {
         return Err(WasmError::bad_request(format!(
@@ -946,9 +966,8 @@ impl WasmEngine {
                         (formatted, nums.len())
                     }
                     CoordValues::Int64(nums) => {
-                        let fnums: Vec<f64> = nums.iter().map(|&v| v as f64).collect();
                         let idx = if is_latest {
-                            resolve_latest_numeric_index(dim, &fnums)?
+                            resolve_latest_ord_index(dim, nums)?
                         } else if nums.is_empty() {
                             return Err(WasmError::bad_request(format!(
                                 "coordinate '{dim}' is empty"
@@ -968,9 +987,8 @@ impl WasmEngine {
                         (formatted, nums.len())
                     }
                     CoordValues::Uint64(nums) => {
-                        let fnums: Vec<f64> = nums.iter().map(|&v| v as f64).collect();
                         let idx = if is_latest {
-                            resolve_latest_numeric_index(dim, &fnums)?
+                            resolve_latest_ord_index(dim, nums)?
                         } else if nums.is_empty() {
                             return Err(WasmError::bad_request(format!(
                                 "coordinate '{dim}' is empty"
@@ -1002,7 +1020,7 @@ impl WasmEngine {
                         (strs[idx].clone(), strs.len())
                     }
                 };
-                if is_latest {
+                if is_dynamic {
                     resolved_fingerprint.push((dim.to_string(), coord_len, val_str.clone()));
                 }
                 resolved_sel.push(format!("{dim}={val_str}"));
@@ -1470,5 +1488,34 @@ mod tests {
 
         let e_split = WasmEngine::with_block_cache_bytes(WasmByteStore::new(), 16 * 1024 * 1024);
         assert_eq!(e_split.block_cache_bytes(), 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn resolve_latest_ord_index_preserves_64bit_integer_precision_above_2_pow_53() {
+        let base_i64: i64 = 1_i64 << 53;
+        assert_eq!(
+            resolve_latest_ord_index("time", &[base_i64, base_i64 + 1]).unwrap(),
+            1
+        );
+        assert_eq!(
+            resolve_latest_ord_index("time", &[base_i64 + 1, base_i64]).unwrap(),
+            0
+        );
+        assert_eq!(
+            resolve_latest_ord_index("time", &[base_i64, base_i64])
+                .unwrap_err()
+                .code,
+            WasmError::BAD_REQUEST
+        );
+
+        let base_u64: u64 = 1_u64 << 53;
+        assert_eq!(
+            resolve_latest_ord_index("time", &[base_u64, base_u64 + 1]).unwrap(),
+            1
+        );
+        assert_eq!(
+            resolve_latest_ord_index("time", &[base_u64 + 1, base_u64]).unwrap(),
+            0
+        );
     }
 }
