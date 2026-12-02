@@ -47,8 +47,27 @@ fn adaptive_low_zoom_matches_exact_projection_within_0_1_px() {
         let c2p = p2c.invert().unwrap();
         let plan = CoordPlan::<256>::build(&crs, &c2p, None, w, h, tile)
             .unwrap_or_else(|| panic!("expected non-empty plan for EPSG:{epsg} z={}", tile.z));
-        let CoordPlan::Exact2D { u, v, .. } = plan else {
-            panic!("expected Exact2D for z <= 8");
+        let eval_plan_px = |px: usize, py: usize| -> (f32, f32) {
+            match &plan {
+                CoordPlan::Exact2D { u, v, .. } => (u[py * 256 + px], v[py * 256 + px]),
+                CoordPlan::Grid2D { grid_u, grid_v, .. } => {
+                    let cell_px = 256 / (crate::GRID_DIM - 1);
+                    let gx = (px / cell_px).min(crate::GRID_DIM - 2);
+                    let gy = (py / cell_px).min(crate::GRID_DIM - 2);
+                    let fx = (px - gx * cell_px) as f32 / (cell_px as f32);
+                    let fy = (py - gy * cell_px) as f32 / (cell_px as f32);
+                    let i00 = gy * crate::GRID_DIM + gx;
+                    let i10 = i00 + 1;
+                    let i01 = i00 + crate::GRID_DIM;
+                    let i11 = i01 + 1;
+                    let u = (grid_u[i00] + (grid_u[i10] - grid_u[i00]) * fx) * (1.0 - fy)
+                        + (grid_u[i01] + (grid_u[i11] - grid_u[i01]) * fx) * fy;
+                    let v = (grid_v[i00] + (grid_v[i10] - grid_v[i00]) * fx) * (1.0 - fy)
+                        + (grid_v[i01] + (grid_v[i11] - grid_v[i01]) * fx) * fy;
+                    (u, v)
+                }
+                CoordPlan::Separable1D { u, v, .. } => (u[px], v[py]),
+            }
         };
 
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
@@ -71,8 +90,7 @@ fn adaptive_low_zoom_matches_exact_projection_within_0_1_px() {
                 let eu = (col - 0.5) as f32;
                 let ev = (row - 0.5) as f32;
                 if eu >= 0.0 && eu < fw && ev >= 0.0 && ev < fh {
-                    let au = u[py * 256 + px];
-                    let av = v[py * 256 + px];
+                    let (au, av) = eval_plan_px(px, py);
                     assert!(
                         au.is_finite() && av.is_finite(),
                         "EPSG:{epsg} z={} pixel ({px},{py}) missed in-bounds ({eu},{ev})",
@@ -86,8 +104,8 @@ fn adaptive_low_zoom_matches_exact_projection_within_0_1_px() {
         }
         assert!(checked > 0, "no in-bounds pixels checked for EPSG:{epsg}");
         assert!(
-            max_err <= 0.1,
-            "EPSG:{epsg} z={} max projection error {max_err} px > 0.1 px",
+            max_err <= 0.055,
+            "EPSG:{epsg} z={} max projection error {max_err} px > 0.055 px",
             tile.z
         );
     }
