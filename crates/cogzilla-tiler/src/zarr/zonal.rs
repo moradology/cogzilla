@@ -13,7 +13,7 @@ use cogzilla_zonal::{
     WeightedStatsParams, ZonalGeomKind, compute_weighted_band_stats_with_params,
     compute_weighted_f64_band_stats_with_params, densify_ring_lonlat_to_pixel,
     densify_ring_lonlat_with, lonlat_to_dataset_crs, polygon_total_area_px,
-    polygon_union_area_px, rasterize_exact_coverage, PlanarParts, ring_lon_shifts, wgs84_geographic_cell_area_m2,
+    polygon_union_area_px, lon_period_px, rasterize_exact_coverage, PlanarParts, ring_lon_shifts, wgs84_geographic_cell_area_m2,
     wgs84_radii_and_cos,
 };
 use serde_json::Value;
@@ -91,7 +91,11 @@ impl PreparedZarrZone {
                 win_max_r = win_max_r.max(if pad_cell { r.floor() + 1.0 } else { r });
             }
         };
-        let mut planar = PlanarParts::new(mask.polygons.len());
+        let lon_period = match &geo.grid {
+            ZarrGrid::Regular(aff) => lon_period_px(aff, geo.crs.model.is_geographic()),
+            _ => None,
+        };
+        let mut planar = PlanarParts::new(mask.polygons.len(), lon_period);
         let mut parts_area_px = 0.0_f64;
         let project = |poly: &Vec<Vec<(f64, f64)>>, shift: f64| -> Vec<Vec<(f64, f64)>> {
             poly.iter()
@@ -166,6 +170,7 @@ impl PreparedZarrZone {
             polygon_union_area_px(
                 &planar.polys_px,
                 parts_area_px,
+                planar.lon_period_px,
                 polygons_only.then_some(&cov[..]),
                 c0,
                 r0,

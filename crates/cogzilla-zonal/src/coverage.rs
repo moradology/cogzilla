@@ -1015,17 +1015,24 @@ const UNION_AREA_MAX_CELLS: f64 = 4_194_304.0;
 /// outside the raster, with overlapping parts counted once.
 ///
 /// `planar_polys_px` holds one copy of each part, all projected without an antimeridian shift (see
-/// [`PlanarParts`]), so the union is that of the geometry as given; it is empty for a single part.
-/// `parts_area_px` is the exact sum of the parts' own areas ([`polygon_total_area_px`] over one copy
-/// each); it is returned as is for a single part and bounds the result. For several parts the union
-/// is measured from clamped coverage: from `window_cov` when the caller rasterized it from exactly
-/// these polygons (no shifted copies) over `[c0, c0 + win_w) × [r0, r0 + win_h)` and every vertex
-/// lies in that window (no extra work), otherwise by rasterizing the parts again over their own
-/// extent, on a grid of at most [`UNION_AREA_MAX_CELLS`] cells. Overlaps that only partly cover a
-/// pixel are measured at that clamped-coverage precision.
+/// [`PlanarParts`]); it is empty for a single part. On a geographic grid whose columns are linear
+/// in longitude, `lon_period_px` is the width of one 360° turn in columns: the parts are then
+/// measured on the wrapped longitude axis, so parts written a turn apart (`[-20, -10]` and
+/// `[340, 350]`) count as the same ground, as they do when the raster is read. `parts_area_px` is
+/// the exact sum of the parts' own areas ([`polygon_total_area_px`] over one copy each); it is
+/// returned as is for a single part and bounds the result.
+///
+/// For several parts the union is measured from clamped coverage: from `window_cov` when the
+/// caller rasterized it from exactly these polygons (no shifted copies) over
+/// `[c0, c0 + win_w) × [r0, r0 + win_h)`, every vertex lies in that window and the window is no
+/// wider than one turn (no extra work); otherwise by rasterizing the parts again over their own
+/// extent (folded into one turn when it is wider), on a grid of at most [`UNION_AREA_MAX_CELLS`]
+/// cells. Overlaps that only partly cover a pixel are measured at that clamped-coverage precision.
+#[allow(clippy::too_many_arguments)]
 pub fn polygon_union_area_px(
     planar_polys_px: &[Vec<Vec<(f64, f64)>>],
     parts_area_px: f64,
+    lon_period_px: Option<f64>,
     window_cov: Option<&[f64]>,
     c0: usize,
     r0: usize,
@@ -1048,28 +1055,63 @@ pub fn polygon_union_area_px(
     if !x0.is_finite() {
         return parts_area_px;
     }
+    // Fold only a whole number of columns per turn, so folded columns line up with each other.
+    let period = lon_period_px
+        .filter(|p| p.is_finite() && *p >= 1.0 && (p - p.round()).abs() < 1e-6)
+        .map(f64::round);
     let in_window = x0 >= c0 as f64
         && y0 >= r0 as f64
         && x1 <= (c0 + win_w) as f64
-        && y1 <= (r0 + win_h) as f64;
+        && y1 <= (r0 + win_h) as f64
+        && period.is_none_or(|p| win_w as f64 <= p);
     let union = match window_cov {
         Some(cov) if in_window && cov.len() == win_w * win_h => cov.iter().sum::<f64>(),
         _ => {
             let (ox, oy) = (x0.floor(), y0.floor());
-            let (w, h) = ((x1 - ox).ceil().max(1.0), (y1 - oy).ceil().max(1.0));
-            // Coarsen by k until the rounded grid fits, also for extreme aspect ratios.
+            let h = (y1 - oy).ceil().max(1.0);
+            let fold = period.filter(|&p| x1 - ox > p);
+            let w = fold.unwrap_or_else(|| (x1 - ox).ceil().max(1.0));
+            // Coarsen by k until the rounded grid fits, also for extreme aspect ratios; a folded
+            // turn needs k to divide its width so the wrap lands on a cell edge.
+            let fits = |k: f64| (w / k).ceil() * (h / k).ceil() <= UNION_AREA_MAX_CELLS;
             let mut k = ((w * h) / UNION_AREA_MAX_CELLS).sqrt().ceil().max(1.0);
-            while (w / k).ceil() * (h / k).ceil() > UNION_AREA_MAX_CELLS {
-                k *= 2.0;
+            match fold {
+                Some(p) => {
+                    while !(fits(k) && p % k == 0.0) {
+                        k += 1.0;
+                    }
+                }
+                None => {
+                    while !fits(k) {
+                        k *= 2.0;
+                    }
+                }
             }
-            let scaled: Vec<Vec<Vec<(f64, f64)>>> = planar_polys_px
-                .iter()
-                .map(|poly| {
-                    poly.iter()
-                        .map(|ring| ring.iter().map(|&(x, y)| ((x - ox) / k, (y - oy) / k)).collect())
-                        .collect()
-                })
-                .collect();
+            let mut scaled: Vec<Vec<Vec<(f64, f64)>>> = Vec::new();
+            for poly in planar_polys_px {
+                // Each turn offset n at which the part reaches the window `[ox, ox + w)`.
+                let (lo, hi) = poly.first().map_or((0.0, 0.0), |outer| {
+                    outer.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(x, _)| {
+                        (lo.min(x), hi.max(x))
+                    })
+                });
+                let turns = match fold {
+                    Some(p) if lo.is_finite() => {
+                        ((lo - ox) / p).floor() as i64..=((hi - ox) / p).floor() as i64
+                    }
+                    _ => 0..=0,
+                };
+                for n in turns {
+                    let dx = ox + n as f64 * fold.unwrap_or(0.0);
+                    scaled.push(
+                        poly.iter()
+                            .map(|ring| {
+                                ring.iter().map(|&(x, y)| ((x - dx) / k, (y - oy) / k)).collect()
+                            })
+                            .collect(),
+                    );
+                }
+            }
             let (gw, gh) = ((w / k).ceil() as usize, (h / k).ceil() as usize);
             rasterize_exact_coverage(&scaled, &[], &[], 0, 0, gw, gh)
                 .iter()
@@ -1079,6 +1121,13 @@ pub fn polygon_union_area_px(
         }
     };
     union.min(parts_area_px)
+}
+
+/// Width of one 360° longitude turn in pixel columns for a geographic grid whose columns map
+/// linearly to longitude (no rotation), else `None`.
+pub fn lon_period_px(pixel_to_crs: &cogzilla_raster::Affine2D, is_geographic: bool) -> Option<f64> {
+    (is_geographic && pixel_to_crs.b == 0.0 && pixel_to_crs.d == 0.0 && pixel_to_crs.a != 0.0)
+        .then(|| 360.0 / pixel_to_crs.a.abs())
 }
 
 /// Total unclipped area (in squared native IFD pixels) of a polygon / MultiPolygon in IFD pixel
@@ -1106,11 +1155,13 @@ pub struct PlanarParts {
     multi: bool,
     shifted: bool,
     pub polys_px: Vec<Vec<Vec<(f64, f64)>>>,
+    /// The grid's [`lon_period_px`], passed on to [`polygon_union_area_px`].
+    pub lon_period_px: Option<f64>,
 }
 
 impl PlanarParts {
-    pub fn new(parts: usize) -> Self {
-        Self { multi: parts > 1, shifted: false, polys_px: Vec::new() }
+    pub fn new(parts: usize, lon_period_px: Option<f64>) -> Self {
+        Self { multi: parts > 1, shifted: false, polys_px: Vec::new(), lon_period_px }
     }
 
     /// Record one part, given its shifts and its projected copies in the same order; `project`
@@ -1223,7 +1274,10 @@ pub fn project_mask_to_ifd(
 
     let mut polys_px = Vec::with_capacity(pm.polygons.len());
     let mut poly_area_px = 0.0_f64;
-    let mut planar = PlanarParts::new(pm.polygons.len());
+    let mut planar = PlanarParts::new(
+        pm.polygons.len(),
+        if ifd.gcp_poly.is_some() { None } else { lon_period_px(&ifd.pixel_to_crs, is_geo) },
+    );
     let project = |poly: &Vec<Vec<(f64, f64)>>, shift: f64| -> Vec<Vec<(f64, f64)>> {
         poly.iter()
             .map(|ring| {
@@ -1678,10 +1732,10 @@ mod tests {
         let cov = rasterize_exact_coverage(&polys, &[], &[], 0, 0, 10, 10);
         let parts = polygon_total_area_px(&polys);
         assert_eq!(parts, 50.0);
-        let union = polygon_union_area_px(&polys, parts, Some(&cov), 0, 0, 10, 10);
+        let union = polygon_union_area_px(&polys, parts, None, Some(&cov), 0, 0, 10, 10);
         assert!((union - 46.0).abs() < 1e-9, "{union}");
         // Without the window coverage it rasterizes the extent itself and agrees.
-        let union = polygon_union_area_px(&polys, parts, None, 0, 0, 10, 10);
+        let union = polygon_union_area_px(&polys, parts, None, None, 0, 0, 10, 10);
         assert!((union - 46.0).abs() < 1e-9, "{union}");
     }
 
@@ -1691,7 +1745,7 @@ mod tests {
         let polys = vec![sq(0.0, 0.0, 20.0, 10.0), sq(0.0, 0.0, 20.0, 10.0)];
         let cov = rasterize_exact_coverage(&polys, &[], &[], 0, 0, 10, 10);
         let union =
-            polygon_union_area_px(&polys, polygon_total_area_px(&polys), Some(&cov), 0, 0, 10, 10);
+            polygon_union_area_px(&polys, polygon_total_area_px(&polys), None, Some(&cov), 0, 0, 10, 10);
         assert!((union - 200.0).abs() < 1e-9, "{union}");
     }
 
@@ -1700,15 +1754,15 @@ mod tests {
         // 6000x3000 extent exceeds the 2048² grid, so it is measured on 3x3-pixel cells; edges
         // on multiples of 3 keep the cells whole and the result exact.
         let polys = vec![sq(0.0, 0.0, 3000.0, 3000.0), sq(1500.0, 0.0, 6000.0, 3000.0)];
-        let union = polygon_union_area_px(&polys, polygon_total_area_px(&polys), None, 0, 0, 10, 10);
+        let union = polygon_union_area_px(&polys, polygon_total_area_px(&polys), None, None, 0, 0, 10, 10);
         assert!((union - 6000.0 * 3000.0).abs() < 1e-3, "{union}");
     }
 
     #[test]
     fn union_area_single_part_uses_the_parts_area() {
         let one = vec![sq(0.0, 0.0, 30.0, 10.0)];
-        assert_eq!(polygon_union_area_px(&one, 300.0, None, 0, 0, 10, 10), 300.0);
-        assert_eq!(polygon_union_area_px(&[], 300.0, None, 0, 0, 10, 10), 300.0);
+        assert_eq!(polygon_union_area_px(&one, 300.0, None, None, 0, 0, 10, 10), 300.0);
+        assert_eq!(polygon_union_area_px(&[], 300.0, None, None, 0, 0, 10, 10), 300.0);
     }
 
     #[test]
@@ -1717,8 +1771,51 @@ mod tests {
         // thinner than one coarse cell, so the overlap is below clamped-coverage precision and the
         // result only has to stay within one part's area and the parts' sum.
         let polys = vec![sq(0.0, 0.0, 1e9, 1.0), sq(0.0, 0.5, 1e9, 1.0)];
-        let union = polygon_union_area_px(&polys, 1.5e9, None, 0, 0, 10, 10);
+        let union = polygon_union_area_px(&polys, 1.5e9, None, None, 0, 0, 10, 10);
         assert!((1e9 - 1.0..=1.5e9 + 1.0).contains(&union), "{union}");
+    }
+
+    #[test]
+    fn union_area_folds_parts_a_turn_apart_on_a_periodic_grid() {
+        // One pixel per degree: a turn is 360 columns.
+        let p = Some(360.0);
+        // [-20, -10] and [340, 350] are the same ground: 100 px, not 200.
+        let same = vec![sq(-20.0, 10.0, -10.0, 20.0), sq(340.0, 10.0, 350.0, 20.0)];
+        let union = polygon_union_area_px(&same, 200.0, p, None, 0, 0, 360, 30);
+        assert!((union - 100.0).abs() < 1e-9, "{union}");
+        // [-10, 10] and [350, 355] overlap on [-10, -5]: 200 px.
+        let straddle = vec![sq(-10.0, 10.0, 10.0, 20.0), sq(350.0, 10.0, 355.0, 20.0)];
+        let union = polygon_union_area_px(&straddle, 250.0, p, None, 0, 0, 360, 30);
+        assert!((union - 200.0).abs() < 1e-9, "{union}");
+        // Disjoint parts more than a turn apart in total extent stay disjoint: 200 px.
+        let apart = vec![sq(-20.0, 10.0, -10.0, 20.0), sq(300.0, 10.0, 310.0, 20.0)];
+        let union = polygon_union_area_px(&apart, 200.0, p, None, 0, 0, 360, 30);
+        assert!((union - 200.0).abs() < 1e-9, "{union}");
+        // Without a period the parts are measured as written.
+        let union = polygon_union_area_px(&same, 200.0, None, None, 0, 0, 360, 30);
+        assert!((union - 200.0).abs() < 1e-9, "{union}");
+        // A fractional period is not folded.
+        let union = polygon_union_area_px(&same, 200.0, Some(359.5), None, 0, 0, 360, 30);
+        assert!((union - 200.0).abs() < 1e-9, "{union}");
+    }
+
+    #[test]
+    fn union_area_folds_on_a_coarsened_turn() {
+        // 0.01° pixels: a turn is 36,000 columns and the 36,000 x 200 grid is coarsened by a
+        // divisor of 36,000. Parts [-20, -10]° and [340, 350]° are the same ground.
+        let p = Some(36_000.0);
+        let same = vec![sq(-2000.0, 0.0, -1000.0, 200.0), sq(34_000.0, 0.0, 35_000.0, 200.0)];
+        let union = polygon_union_area_px(&same, 400_000.0, p, None, 0, 0, 36_000, 200);
+        assert!((union - 200_000.0).abs() < 1e-3, "{union}");
+    }
+
+    #[test]
+    fn lon_period_px_needs_a_geographic_unrotated_grid() {
+        let aff = |a: f64, b: f64| Affine2D { a, b, c: 0.0, d: 0.0, e: -1.0, f: 0.0 };
+        assert_eq!(lon_period_px(&aff(0.5, 0.0), true), Some(720.0));
+        assert_eq!(lon_period_px(&aff(-0.5, 0.0), true), Some(720.0));
+        assert_eq!(lon_period_px(&aff(0.5, 0.0), false), None);
+        assert_eq!(lon_period_px(&aff(0.5, 0.1), true), None);
     }
 
     #[test]
@@ -1726,7 +1823,7 @@ mod tests {
         let a = sq(-10.0, 0.0, 10.0, 10.0);
         let a360 = sq(350.0, 0.0, 370.0, 10.0);
         let w360 = sq(340.0, 0.0, 350.0, 10.0);
-        let mut planar = PlanarParts::new(3);
+        let mut planar = PlanarParts::new(3, None);
         // Straddling part: shifts [0, 360]; the unshifted copy is reused.
         planar.add(&[0.0, 360.0], &[a.clone(), a360.clone()], |_| unreachable!());
         // Same part again: an identical copy, so the union counts it once.
@@ -1738,10 +1835,10 @@ mod tests {
         });
         assert_eq!(planar.polys_px.len(), 3);
         assert!(!planar.coverage_matches());
-        let union = polygon_union_area_px(&planar.polys_px, 500.0, None, 0, 0, 10, 10);
+        let union = polygon_union_area_px(&planar.polys_px, 500.0, None, None, 0, 0, 10, 10);
         assert!((union - 300.0).abs() < 1e-9, "{union}");
 
-        let mut single = PlanarParts::new(1);
+        let mut single = PlanarParts::new(1, None);
         single.add(&[0.0], &[a], |_| unreachable!());
         assert!(single.polys_px.is_empty());
         assert!(single.coverage_matches());
@@ -1753,11 +1850,11 @@ mod tests {
         // [340,350]x[10,20] (unshifted) represent the exact same footprint. Their union must be
         // 100 px², not 200 px².
         let footprint = sq(340.0, 10.0, 350.0, 20.0);
-        let mut planar = PlanarParts::new(2);
-        planar.add(&[360.0], &[footprint.clone()], |_| sq(-20.0, 10.0, -10.0, 20.0));
+        let mut planar = PlanarParts::new(2, None);
+        planar.add(&[360.0], std::slice::from_ref(&footprint), |_| sq(-20.0, 10.0, -10.0, 20.0));
         planar.add(&[0.0], &[footprint], |_| unreachable!());
         assert_eq!(planar.polys_px.len(), 2);
-        let union = polygon_union_area_px(&planar.polys_px, 200.0, None, 340, 10, 350, 20);
+        let union = polygon_union_area_px(&planar.polys_px, 200.0, None, None, 340, 10, 350, 20);
         assert!((union - 100.0).abs() < 1e-9, "expected 100.0, got {union}");
     }
 

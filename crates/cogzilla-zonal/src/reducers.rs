@@ -10,7 +10,7 @@ use crate::band_stats::{
 pub use crate::band_stats::sort_f32_radix;
 use crate::coverage::{
     COV_EPS, PIXEL_SET_EPS, PixelAreaModel, RingToPixelOpts, ZonalGeomKind,
-    densify_ring_lonlat_to_pixel, polygon_total_area_px, polygon_union_area_px, PlanarParts,
+    densify_ring_lonlat_to_pixel, polygon_total_area_px, polygon_union_area_px, lon_period_px, PlanarParts,
     rasterize_exact_coverage,
     rasterize_line_geodesic_lengths_m, ring_lon_shifts, snap_near_int,
 };
@@ -1116,7 +1116,7 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
 
     let mut polys_px: Vec<Vec<Vec<(f64, f64)>>> = Vec::with_capacity(pm.polygons.len());
     let mut total_poly_area_px_val = 0.0_f64;
-    let mut planar = PlanarParts::new(pm.polygons.len());
+    let mut planar = PlanarParts::new(pm.polygons.len(), lon_period_px(&p2c, is_geo));
     let project = |poly: &Vec<Vec<(f64, f64)>>, shift: f64| -> Vec<Vec<(f64, f64)>> {
         poly.iter()
             .map(|ring| {
@@ -1206,6 +1206,7 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
         polygon_union_area_px(
             &planar.polys_px,
             total_poly_area_px_val,
+            planar.lon_period_px,
             polygons_only.then_some(&cov[..]),
             0,
             0,

@@ -109,8 +109,8 @@ async fn overlapping_parts_count_once_inside_and_outside_the_raster() {
     }
 }
 
-/// Two identical parts crossing the prime meridian on a 0–360° raster: each part is rasterized at
-/// both 0° and 360°, but the geometry's area is that of one part, 20 x 10 = 200 px, all valid.
+/// Parts on a 0–360° raster that cover the same ground, whether written identically, a turn apart,
+/// or one crossing 0° and one past 350°: overlapping ground counts once and everything is valid.
 #[tokio::test]
 async fn overlapping_parts_crossing_the_seam_of_a_0_360_raster_count_once() {
     let tmp = TempDir::new("geometry_union_coverage_0_360");
@@ -151,17 +151,30 @@ async fn overlapping_parts_crossing_the_seam_of_a_0_360_raster_count_once() {
     );
 
     let engine = test_engine();
-    let part = square(-10.0, 10.0, 10.0, 20.0)["coordinates"].clone();
-    let twice = feature(json!({"type": "MultiPolygon", "coordinates": [part.clone(), part]}));
+    let multi = |parts: [Value; 2]| {
+        let coords: Vec<Value> = parts.iter().map(|p| p["coordinates"].clone()).collect();
+        feature(json!({"type": "MultiPolygon", "coordinates": coords}))
+    };
+    let cases = [
+        // The same part twice, crossing 0°.
+        ("twice", multi([square(-10.0, 10.0, 10.0, 20.0), square(-10.0, 10.0, 10.0, 20.0)]), 200.0),
+        // Parts written a turn apart cover the same ground.
+        ("a turn apart", multi([square(-20.0, 10.0, -10.0, 20.0), square(340.0, 10.0, 350.0, 20.0)]), 100.0),
+        // A part crossing 0° overlaps a part written past 350°: union [-10, 10], 200 px.
+        ("mixed frames", multi([square(-10.0, 10.0, 10.0, 20.0), square(350.0, 10.0, 355.0, 20.0)]), 200.0),
+    ];
     for route in [
         format!("/cog/statistics?url={}", cog_path.display()),
         format!("/zarr/statistics?url={}&variable=v", zarr_dir.display()),
     ] {
-        let (st, resp) = post_json(&engine, &route, &twice).await;
-        assert_eq!(st, StatusCode::OK, "{route}: {resp}");
-        let s = b1(&resp);
-        assert_close(&s["count"], 200.0, "count", &route);
-        assert_close(&s["valid_percent"], 100.0, "valid_percent", &route);
-        assert_close(&s["masked_pixels"], 0.0, "masked_pixels", &route);
+        for (name, geom, count) in &cases {
+            let label = format!("{route} [{name}]");
+            let (st, resp) = post_json(&engine, &route, geom).await;
+            assert_eq!(st, StatusCode::OK, "{label}: {resp}");
+            let s = b1(&resp);
+            assert_close(&s["count"], *count, "count", &label);
+            assert_close(&s["valid_percent"], 100.0, "valid_percent", &label);
+            assert_close(&s["masked_pixels"], 0.0, "masked_pixels", &label);
+        }
     }
 }

@@ -408,6 +408,7 @@ impl ExactGeomContext {
             polygon_union_area_px(
                 &proj.planar.polys_px,
                 proj.poly_area_px,
+                proj.planar.lon_period_px,
                 polygons_only.then_some(&cov[..]),
                 proj.c0,
                 proj.r0,
