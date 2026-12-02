@@ -169,12 +169,20 @@ function check(cond, msg) {
   if (!cond) report.failures.push(msg);
 }
 
+function requireFixture(key) {
+  const f = FIXTURES.find((x) => x.key === key);
+  if (!f) {
+    throw new Error('Missing required fixture "' + key + '" (loaded: ' + FIXTURES.map((x) => x.key).join(', ') + ')');
+  }
+  return f;
+}
+
 try {
   // =========================================================================
   // SCENARIO 1: Sustained Rapid Pan/Zoom Storm (10 viewports x 16 tiles = 160)
   // =========================================================================
   {
-    const f = FIXTURES.find((x) => x.key === 'sat') || FIXTURES[0];
+    const f = requireFixture('sat');
     const url = origin + '/fixtures/' + f.key;
     const pool = await CogzillaWorkerPool.create({
       size: WORKER_COUNT,
@@ -272,6 +280,7 @@ try {
 
     const tileTimes = [];
     let failedTiles = 0;
+    const tileErrors = [];
     let peakMemMiB = 0;
     let totalRecycled = 0;
 
@@ -290,10 +299,18 @@ try {
         const t0 = performance.now();
         try {
           const buf = await pool.renderTile(url, z, x, y, h);
-          if (!(buf instanceof ArrayBuffer) || buf.byteLength < 8) failedTiles++;
+          if (!(buf instanceof ArrayBuffer) || buf.byteLength < 8) {
+            failedTiles++;
+            if (tileErrors.length < 5) {
+              tileErrors.push(f.key + ' ' + z + '/' + x + '/' + y + ': empty/short buffer');
+            }
+          }
           tileTimes.push(performance.now() - t0);
-        } catch {
+        } catch (err) {
           failedTiles++;
+          if (tileErrors.length < 5) {
+            tileErrors.push(f.key + ' ' + z + '/' + x + '/' + y + ': ' + (err?.message || String(err)));
+          }
         }
       });
 
@@ -310,12 +327,16 @@ try {
     const postRecycleMemMiB = miB(postSt.memory_bytes);
     pool.terminate();
 
-    check(failedTiles === 0, 'multi_cog_thrash_live_recycle failedTiles=' + failedTiles);
+    check(
+      failedTiles === 0,
+      'multi_cog_thrash_live_recycle failedTiles=' + failedTiles + (tileErrors.length ? ' (' + tileErrors.join('; ') + ')' : ''),
+    );
 
     report.scenarios.multi_cog_thrash_live_recycle = {
       cogsRendered: FIXTURES.length,
       totalTiles: FIXTURES.length * 16,
       failedTiles,
+      sampleErrors: tileErrors,
       p50TileMs: pct(tileTimes, 0.5),
       p95TileMs: pct(tileTimes, 0.95),
       peakWasmMemMiB: peakMemMiB,
@@ -329,8 +350,8 @@ try {
   // =========================================================================
   {
     await serverControl('/reset', { throttleMs: 0 });
-    const fRgb = FIXTURES.find((x) => x.key === 'sat') || FIXTURES[0];
-    const fDem = FIXTURES.find((x) => x.key === 'dem') || FIXTURES[0];
+    const fRgb = requireFixture('sat');
+    const fDem = requireFixture('dem');
     const urlRgb = origin + '/fixtures/' + fRgb.key;
     const urlDem = origin + '/fixtures/' + fDem.key;
 
@@ -400,8 +421,12 @@ try {
     const memDriftMiB = +(memPass2 - memPass1).toFixed(2);
     const warmCacheMisses = stPass2.cache_misses - stPass1.cache_misses;
     check(
-      warmCacheMisses > 0 || memDriftMiB <= 1.0,
-      'concurrent_heavy_compute_burst memory drifted +' + memDriftMiB + ' MiB with 0 cache misses',
+      memDriftMiB <= 1.0,
+      'concurrent_heavy_compute_burst memory drifted +' +
+        memDriftMiB +
+        ' MiB across 5 warm waves (warmCacheMisses=' +
+        warmCacheMisses +
+        ')',
     );
 
     report.scenarios.concurrent_heavy_compute_burst = {
@@ -420,7 +445,7 @@ try {
   // SCENARIO 4: Local 30 MiB Blob COG + Real IndexedDB Persistence Reload
   // =========================================================================
   {
-    const f = FIXTURES.find((x) => x.key === 'sat') || FIXTURES[0];
+    const f = requireFixture('sat');
     const url = origin + '/fixtures/' + f.key;
     const dbName = 'cogzilla_stress_idb_' + Date.now();
 
@@ -520,9 +545,28 @@ function serveFixture(req, res, buf) {
     res.end(buf);
     return;
   }
-  const m = /bytes=(\d+)-(\d*)/.exec(range);
-  const start = Number(m[1]);
-  const end = m[2] ? Math.min(buf.byteLength - 1, Number(m[2])) : buf.byteLength - 1;
+  const m = /bytes=(\d*)-(\d*)/.exec(range);
+  if (!m || (!m[1] && !m[2])) {
+    res.writeHead(416, { 'Content-Range': `bytes */${buf.byteLength}` });
+    res.end('Range Not Satisfiable');
+    return;
+  }
+  let start;
+  let end;
+  if (!m[1]) {
+    // Suffix range: bytes=-N
+    const suffix = Number(m[2]);
+    start = Math.max(0, buf.byteLength - suffix);
+    end = buf.byteLength - 1;
+  } else {
+    start = Number(m[1]);
+    end = m[2] ? Math.min(buf.byteLength - 1, Number(m[2])) : buf.byteLength - 1;
+  }
+  if (start > end || start >= buf.byteLength) {
+    res.writeHead(416, { 'Content-Range': `bytes */${buf.byteLength}` });
+    res.end('Range Not Satisfiable');
+    return;
+  }
   const slice = buf.subarray(start, end + 1);
   stats.rangeGets++;
 
@@ -640,14 +684,46 @@ const chrome = spawn(
     `--user-data-dir=${userDataDir}`,
     `http://127.0.0.1:${port}/stress.html`,
   ],
-  { stdio: 'ignore' },
+  { stdio: ['ignore', 'ignore', 'pipe'] },
 );
+
+const chromeStderr = [];
+chrome.stderr?.on('data', (chunk) => {
+  chromeStderr.push(chunk.toString('utf8'));
+  if (chromeStderr.length > 64) chromeStderr.shift();
+});
+
+const chromeExitPromise = new Promise((_, rej) => {
+  chrome.once('error', (err) => {
+    rej(new Error(`Failed to launch Chrome (${chromeBin}): ${err.message}`));
+  });
+  chrome.once('exit', (code, signal) => {
+    const tail = chromeStderr.join('').trim().slice(-2000);
+    rej(
+      new Error(
+        `Chrome exited prematurely (code=${code}, signal=${signal})` +
+          (tail ? `\nChrome stderr:\n${tail}` : ''),
+      ),
+    );
+  });
+});
 
 let report;
 try {
   report = await Promise.race([
     donePromise,
-    new Promise((_, rej) => setTimeout(() => rej(new Error(`Stress suite timed out after ${args.timeoutMs} ms`)), args.timeoutMs)),
+    chromeExitPromise,
+    new Promise((_, rej) =>
+      setTimeout(() => {
+        const tail = chromeStderr.join('').trim().slice(-2000);
+        rej(
+          new Error(
+            `Stress suite timed out after ${args.timeoutMs} ms` +
+              (tail ? `\nChrome stderr:\n${tail}` : ''),
+          ),
+        );
+      }, args.timeoutMs),
+    ),
   ]);
 } finally {
   chrome.kill('SIGKILL');
