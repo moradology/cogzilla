@@ -387,14 +387,26 @@ export class CogzillaWorkerPool {
   async compileOptions(kind, optsJson) {
     const handles = new Array(this.clients.length).fill(null);
     const poolHandle = { kind, optsJson, handles };
+    try {
+      await Promise.all(
+        this.clients.map(async (c, idx) => {
+          if (!c.ready || c.draining) return;
+          handles[idx] = await c.call({ op: 'compile_options', kind, optsJson });
+        }),
+      );
+    } catch (err) {
+      // Clean up any partial handles created on other workers before rethrowing.
+      await Promise.all(
+        this.clients.map((c, idx) => {
+          const h = handles[idx];
+          if (!c.ready || h == null) return Promise.resolve();
+          return c.call({ op: 'drop_options', kind, handle: h }).catch(() => {});
+        }),
+      );
+      throw err;
+    }
     this._compiledOptions.add(poolHandle);
     this._stateEpoch += 1;
-    await Promise.all(
-      this.clients.map(async (c, idx) => {
-        if (!c.ready || c.draining) return;
-        handles[idx] = await c.call({ op: 'compile_options', kind, optsJson });
-      }),
-    );
     return poolHandle;
   }
 
@@ -480,15 +492,19 @@ export class CogzillaWorkerPool {
    * reclaiming linear memory that WASM32 cannot shrink in-place.
    */
   async recycleIdleHighWaterWorkers(maxWorkerBytes = 48 * 1024 * 1024) {
+    // Never recycle in a size-1 pool so there is always at least one ready worker online.
+    if (this.clients.length <= 1) return 0;
     let recycled = 0;
     for (let i = 0; i < this.clients.length; i++) {
       const c = this.clients[i];
       if (!c.ready || c.draining || c.inFlightCount > 0) continue;
-      // Keep at least one ready worker online during recycling when poolSize > 1
-      if (this.clients.length > 1 && this.readyCount <= 1) break;
+      // Keep at least one ready worker online during recycling
+      if (this.readyCount <= 1) break;
       c.draining = true;
       const st = await c.call({ op: 'cache_stats' }).catch(() => null);
       if (!st || (st.memory_bytes || 0) <= maxWorkerBytes || c.inFlightCount > 0) {
+        // Reconcile any local sources or compiled options registered while this worker was draining
+        await this._reconcileWorker(c, i);
         c.draining = false;
         continue;
       }
