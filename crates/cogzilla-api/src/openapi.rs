@@ -336,19 +336,27 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
     let wmts_q = concat(&[&extra_render, &wmts_params()]);
     add_tilejson_map_wmts(paths, prefix, tag, TMS_DESC, "all TMS", &tj_q, &wmts_q);
     if prefix == "/cog" {
-        get(paths, "/cog/wms", tag, "COG OGC WMS 1.1.1 / 1.3.0 (GetCapabilities & GetMap)", concat(&[&extra_render, &ps(&[
-            P::ReqStr("REQUEST", "WMS request type (GetCapabilities or GetMap)"),
+        get(paths, "/cog/wms", tag, "COG OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)", concat(&[&extra_render, &ps(&[
+            P::ReqStr("REQUEST", "WMS request type (GetCapabilities, GetMap or GetFeatureInfo)"),
             P::Str("SERVICE", "WMS; required by GetCapabilities"),
-            P::Str("VERSION", "WMS version (1.3.0 or 1.1.1); required by GetMap"),
+            P::Str("VERSION", "WMS version (1.3.0 or 1.1.1); required by GetMap and GetFeatureInfo"),
             P::Str("LAYERS", "Layers for GetMap (required): cog"),
             P::Str("STYLES", "Styles for GetMap (required); empty for the default style, the only one"),
-            P::Str("CRS", "CRS for a 1.3.0 GetMap (required; e.g. EPSG:3857, CRS:84, EPSG:4326)"),
-            P::Str("SRS", "SRS for a 1.1.1 GetMap (required; e.g. EPSG:3857, EPSG:4326)"),
-            P::Str("BBOX", "Bounding box for GetMap (required): minx,miny,maxx,maxy in the axis order of the CRS"),
+            P::Str("CRS", "CRS for a 1.3.0 GetMap (required): one the layer lists, which are CRS:84, EPSG:4326, EPSG:3857 and the dataset's own"),
+            P::Str("SRS", "SRS for a 1.1.1 GetMap (required): one the layer lists, which are EPSG:4326, EPSG:3857 and the dataset's own"),
+            P::Str("BBOX", "Bounding box for GetMap (required): minx,miny,maxx,maxy in the axis order of the CRS; where it lies outside the layer the map is blank"),
             P::Int("WIDTH", "Output image width for GetMap (required; 1..4096)"),
             P::Int("HEIGHT", "Output image height for GetMap (required; 1..4096)"),
             P::Str("FORMAT", "Output format for GetMap (required: image/png, image/jpeg, image/webp, image/tiff); for a 1.3.0 GetCapabilities, text/xml or application/xml"),
-            P::Str("TRANSPARENT", "TRUE or FALSE"),
+            P::Str("TRANSPARENT", "TRUE or FALSE (default FALSE): whether pixels without data are transparent, in the formats that can be"),
+            P::Str("BGCOLOR", "Background of an opaque map as 0xRRGGBB (default 0xFFFFFF)"),
+            P::Str("QUERY_LAYERS", "Layers for GetFeatureInfo (required): cog"),
+            P::Str("INFO_FORMAT", "Format of a GetFeatureInfo answer: text/html (required in 1.3.0)"),
+            P::Int("I", "Pixel column of a 1.3.0 GetFeatureInfo (required; 0..WIDTH-1)"),
+            P::Int("J", "Pixel row of a 1.3.0 GetFeatureInfo (required; 0..HEIGHT-1)"),
+            P::Int("X", "Pixel column of a 1.1.1 GetFeatureInfo (required; 0..WIDTH-1)"),
+            P::Int("Y", "Pixel row of a 1.1.1 GetFeatureInfo (required; 0..HEIGHT-1)"),
+            P::Int("FEATURE_COUNT", "Accepted for GetFeatureInfo; the layer has one value set per point"),
         ])]), "image/png");
     }
 

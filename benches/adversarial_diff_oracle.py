@@ -5118,8 +5118,8 @@ def run_wave28_wms_and_mosaic_checks(
         "W28 WMS FORMAT=image/jpeg",
         "W28 WMS FORMAT=image/tiff georeferenced GeoTIFF",
         "W28 WMS invalid REQUEST=Bogus -> 400",
-        "W68 WMS 1.3.0 GetMap CRS=EPSG:32610 (projected UTM) vs GDAL",
-        "W68 WMS 1.3.0 GetMap CRS=EPSG:4258 (ETRS89 lat,lon swap) vs GDAL",
+        "W68 WMS 1.3.0 GetMap CRS=EPSG:32610 (not listed by the layer) -> InvalidCRS",
+        "W68 WMS 1.3.0 GetMap CRS=EPSG:4258 (not listed by the layer) -> InvalidCRS",
         "W68 WMS 1.3.0 GetMap COLORMAP_NAME=viridis + RESCALE + UNSCALE=true",
         "W90 WMS 1.3.0 GetMap expression=(b3-b1)/(b3+b1) + viridis",
         "W90 WMS 1.3.0 GetMap bidx=3,2,1 + color_formula",
@@ -5244,7 +5244,7 @@ def run_wave28_wms_and_mosaic_checks(
     lb = "W28 WMS 1.3.0 GetMap EPSG:4326 (lat,lon) vs GDAL"
     if wanted(lb):
         p = (
-            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap"
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&TRANSPARENT=TRUE"
             f"&LAYERS=cog&STYLES=&CRS=EPSG:4326&BBOX=37.5,-122.5,38.0,-122.0&WIDTH=128&HEIGHT=128&FORMAT=image/png"
         )
         r = client.get(cw_base + p)
@@ -5277,7 +5277,7 @@ def run_wave28_wms_and_mosaic_checks(
     lb = "W28 WMS 1.1.1 GetMap SRS=EPSG:4326 (lon,lat) vs GDAL"
     if wanted(lb):
         p = (
-            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS=cog&STYLES="
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&TRANSPARENT=TRUE&LAYERS=cog&STYLES="
             f"&SRS=EPSG:4326&BBOX=-122.5,37.5,-122.0,38.0&WIDTH=128&HEIGHT=128&FORMAT=image/png"
         )
         r = client.get(cw_base + p)
@@ -5294,7 +5294,7 @@ def run_wave28_wms_and_mosaic_checks(
     if wanted(lb):
         mb = transform_bounds("EPSG:4326", "EPSG:3857", -122.5, 37.5, -122.0, 38.0)
         p = (
-            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=cog&STYLES="
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&TRANSPARENT=TRUE&LAYERS=cog&STYLES="
             f"&CRS=EPSG:3857&BBOX={mb[0]},{mb[1]},{mb[2]},{mb[3]}&WIDTH=128&HEIGHT=128&FORMAT=image/png"
         )
         r = client.get(cw_base + p)
@@ -5328,7 +5328,7 @@ def run_wave28_wms_and_mosaic_checks(
         if r.status_code == 200:
             pil = Image.open(io.BytesIO(r.content))
             im = np.array(pil)
-            ok = pil.mode == "RGB" and im[64, 64].tolist() == [0, 0, 0] and im[10, 10].tolist() == gt_rgba[10, 10, :3].tolist()
+            ok = pil.mode == "RGB" and im[64, 64].tolist() == [255, 255, 255] and im[10, 10].tolist() == gt_rgba[10, 10, :3].tolist()
             rec(lb, ok, f"mode={pil.mode} hole={im[64,64].tolist()} valid={im[10,10].tolist()}", p)
             check_gpu_img(lb, p, r.content)
         else:
@@ -5337,7 +5337,7 @@ def run_wave28_wms_and_mosaic_checks(
     lb = "W28 WMS FORMAT=image/jpeg"
     if wanted(lb):
         p = (
-            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=cog&STYLES="
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&TRANSPARENT=TRUE&LAYERS=cog&STYLES="
             f"&CRS=CRS:84&BBOX=-122.5,37.5,-122.0,38.0&WIDTH=128&HEIGHT=128&FORMAT=image/jpeg"
         )
         r = client.get(cw_base + p)
@@ -5354,7 +5354,7 @@ def run_wave28_wms_and_mosaic_checks(
     lb = "W28 WMS FORMAT=image/tiff georeferenced GeoTIFF"
     if wanted(lb):
         p = (
-            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=cog&STYLES="
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&TRANSPARENT=TRUE&LAYERS=cog&STYLES="
             f"&CRS=EPSG:4326&BBOX=37.5,-122.5,38.0,-122.0&WIDTH=128&HEIGHT=128&FORMAT=image/tiff"
         )
         r = client.get(cw_base + p)
@@ -5387,60 +5387,27 @@ def run_wave28_wms_and_mosaic_checks(
         r = client.get(cw_base + p)
         rec(lb, r.status_code == 400, f"status={r.status_code}", p)
 
-    def _gdal_reproject(dst_crs: str, dst_bounds: tuple[float, float, float, float], width: int, height: int) -> np.ndarray:
-        from rasterio.warp import reproject as _warp_reproject, Resampling as _WarpResampling
-        dst = np.zeros((3, height, width), dtype=np.uint8)
-        dst_tf = from_bounds(*dst_bounds, width, height)
-        for bi in range(3):
-            _warp_reproject(
-                source=arr[bi], destination=dst[bi],
-                src_transform=tf, src_crs="EPSG:4326", src_nodata=0,
-                dst_transform=dst_tf, dst_crs=dst_crs, dst_nodata=0,
-                resampling=_WarpResampling.nearest,
-            )
-        rgba = np.zeros((height, width, 4), dtype=np.uint8)
-        rgba[:, :, :3] = np.transpose(dst, (1, 2, 0))
-        rgba[:, :, 3] = np.where((dst[0] == 0) & (dst[1] == 0) & (dst[2] == 0), 0, 255).astype(np.uint8)
-        return rgba
-
-    lb = "W68 WMS 1.3.0 GetMap CRS=EPSG:32610 (projected UTM) vs GDAL"
+    lb = "W68 WMS 1.3.0 GetMap CRS=EPSG:32610 (not listed by the layer) -> InvalidCRS"
     if wanted(lb):
         utm_b = transform_bounds("EPSG:4326", "EPSG:32610", -122.45, 37.55, -122.05, 37.95)
         p = (
-            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=cog&STYLES="
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&TRANSPARENT=TRUE&LAYERS=cog&STYLES="
             f"&CRS=EPSG:32610&BBOX={utm_b[0]:.2f},{utm_b[1]:.2f},{utm_b[2]:.2f},{utm_b[3]:.2f}"
             f"&WIDTH=128&HEIGHT=128&FORMAT=image/png"
         )
         r = client.get(cw_base + p)
-        if r.status_code == 200:
-            got = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
-            ref = _gdal_reproject("EPSG:32610", utm_b, 128, 128)
-            valid = (got[:, :, 3] == 255) & (ref[:, :, 3] == 255)
-            mae = float(np.abs(got[valid, :3].astype(float) - ref[valid, :3].astype(float)).mean()) if valid.any() else 999.0
-            ok = mae < 1.5 and int(valid.sum()) > 10000
-            rec(lb, ok, f"MAE={mae:.2f} valid_px={int(valid.sum())}", p)
-            check_gpu_img(lb, p, r.content)
-        else:
-            rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
+        ok = r.status_code == 400 and "<ServiceExceptionReport" in r.text and 'code="InvalidCRS"' in r.text
+        rec(lb, ok, f"status={r.status_code} {r.text[:120]!r}", p)
 
-    lb = "W68 WMS 1.3.0 GetMap CRS=EPSG:4258 (ETRS89 lat,lon swap) vs GDAL"
+    lb = "W68 WMS 1.3.0 GetMap CRS=EPSG:4258 (not listed by the layer) -> InvalidCRS"
     if wanted(lb):
         p = (
-            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=cog&STYLES="
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&TRANSPARENT=TRUE&LAYERS=cog&STYLES="
             f"&CRS=EPSG:4258&BBOX=37.5,-122.5,38.0,-122.0&WIDTH=128&HEIGHT=128&FORMAT=image/png"
         )
         r = client.get(cw_base + p)
-        if r.status_code == 200:
-            got = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
-            ref = _gdal_reproject("EPSG:4258", (-122.5, 37.5, -122.0, 38.0), 128, 128)
-            valid = (got[:, :, 3] == 255) & (ref[:, :, 3] == 255)
-            mae = float(np.abs(got[valid, :3].astype(float) - ref[valid, :3].astype(float)).mean()) if valid.any() else 999.0
-            hole_a = int(got[56, 56, 3])
-            ok = mae < 1.0 and hole_a == 0 and int(valid.sum()) > 14000
-            rec(lb, ok, f"MAE={mae:.2f} hole_a={hole_a} valid_px={int(valid.sum())}", p)
-            check_gpu_img(lb, p, r.content)
-        else:
-            rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
+        ok = r.status_code == 400 and "<ServiceExceptionReport" in r.text and 'code="InvalidCRS"' in r.text
+        rec(lb, ok, f"status={r.status_code} {r.text[:120]!r}", p)
 
     lb = "W68 WMS 1.3.0 GetMap COLORMAP_NAME=viridis + RESCALE + UNSCALE=true"
     if wanted(lb):
@@ -5457,7 +5424,7 @@ def run_wave28_wms_and_mosaic_checks(
             ds.scales = (0.001,)
             ds.offsets = (-0.5,)
         p = (
-            f"/cog/wms?url={q(wms_scaled)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=cog&STYLES="
+            f"/cog/wms?url={q(wms_scaled)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&TRANSPARENT=TRUE&LAYERS=cog&STYLES="
             f"&CRS=EPSG:4326&BBOX=37.5,-122.5,38.0,-122.0&WIDTH=128&HEIGHT=128&FORMAT=image/png"
             f"&unscale=true&rescale=0.5,5.0&colormap_name=viridis"
         )
@@ -5483,7 +5450,7 @@ def run_wave28_wms_and_mosaic_checks(
     lb = "W90 WMS 1.3.0 GetMap expression=(b3-b1)/(b3+b1) + viridis"
     if wanted(lb):
         p = (
-            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=cog&STYLES="
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&TRANSPARENT=TRUE&LAYERS=cog&STYLES="
             f"&CRS=CRS:84&BBOX=-122.5,37.5,-122.0,38.0&WIDTH=128&HEIGHT=128&FORMAT=image/png"
             f"&expression={qe('(b3-b1)/(b3+b1)')}&rescale=-1,1&colormap_name=viridis"
         )
@@ -5502,7 +5469,7 @@ def run_wave28_wms_and_mosaic_checks(
     if wanted(lb):
         cf_s = "Gamma RGB 1.5 Saturation 1.2"
         p = (
-            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=cog&STYLES="
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&TRANSPARENT=TRUE&LAYERS=cog&STYLES="
             f"&CRS=CRS:84&BBOX=-122.5,37.5,-122.0,38.0&WIDTH=128&HEIGHT=128&FORMAT=image/png"
             f"&bidx=3&bidx=2&bidx=1&color_formula={qe(cf_s)}"
         )
@@ -5520,7 +5487,7 @@ def run_wave28_wms_and_mosaic_checks(
     lb = "W90 WMS 1.3.0 GetMap resampling=cubic"
     if wanted(lb):
         p = (
-            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=cog&STYLES="
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&TRANSPARENT=TRUE&LAYERS=cog&STYLES="
             f"&CRS=CRS:84&BBOX=-122.45,37.55,-122.05,37.95&WIDTH=64&HEIGHT=64&FORMAT=image/png&resampling=cubic"
         )
         pb = f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.png?url={q(cog_p)}&resampling=cubic"
@@ -5545,7 +5512,7 @@ def run_wave28_wms_and_mosaic_checks(
         ) as ds:
             ds.write(dem_arr, 1)
         p = (
-            f"/cog/wms?url={q(wms_dem)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=cog&STYLES="
+            f"/cog/wms?url={q(wms_dem)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&TRANSPARENT=TRUE&LAYERS=cog&STYLES="
             f"&CRS=CRS:84&BBOX=-122.5,37.5,-122.0,38.0&WIDTH=128&HEIGHT=128&FORMAT=image/png&algorithm=hillshade"
         )
         pb = f"/cog/bbox/-122.5,37.5,-122.0,38.0/128x128.png?url={q(wms_dem)}&algorithm=hillshade"
@@ -5608,7 +5575,7 @@ def run_wave28_wms_and_mosaic_checks(
     lb = "W90 WMS 1.3.0 GetMap FORMAT=image/tiff"
     if wanted(lb):
         p = (
-            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=cog&STYLES="
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&TRANSPARENT=TRUE&LAYERS=cog&STYLES="
             f"&CRS=EPSG:4326&BBOX=37.5,-122.5,38.0,-122.0&WIDTH=128&HEIGHT=128&FORMAT=image/tiff"
         )
         r = client.get(cw_base + p)

@@ -1,10 +1,15 @@
-//! OGC WMS 1.1.1 / 1.3.0 (`GET /cog/wms`) `GetCapabilities` and `GetMap` handler.
+//! OGC WMS 1.1.1 / 1.3.0 (`GET /cog/wms`) `GetCapabilities`, `GetMap` and `GetFeatureInfo` handler.
+
+use std::sync::Arc;
 
 use bytes::Bytes;
 use hyper::StatusCode;
 
 use crate::engine::{EngineError, TileEngine};
 use cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho;
+use cogzilla_tiler::deps::kernel::OutputFormat;
+use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::encode::encode_rgba_output;
 
 use super::{Resp, parse_coord_crs_with_epsg, query_key};
 use crate::http::geo::cog_native_epsg_and_bounds;
@@ -19,7 +24,8 @@ use crate::http::responses::{attach_geo_headers, to_http_response};
 
 pub(super) use crate::api::wms::{
     WmsNativeCrs, WmsVersion, build_wms_capabilities, build_wms_service_exception,
-    negotiate_wms_version, parse_wms_format, validate_wms_layers,
+    WMS_COG_LAYER, WMS_INFO_FORMATS, negotiate_wms_version, parse_wms_format, validate_wms_layers,
+    wms_layer_crs,
 };
 
 enum WmsOutcome {
@@ -50,9 +56,10 @@ impl WmsFault {
     }
 }
 
-/// Handle OGC WMS 1.1.1 / 1.3.0 (`GET /cog/wms`) `GetCapabilities` and `GetMap` requests.
+/// Handle OGC WMS 1.1.1 / 1.3.0 (`GET /cog/wms`) `GetCapabilities`, `GetMap` and
+/// `GetFeatureInfo` requests.
 pub(super) async fn handle_cog_wms(
-    engine: &TileEngine,
+    engine: &Arc<TileEngine>,
     host: &str,
     raw_query: &str,
     pq: &ParsedQuery,
@@ -74,7 +81,7 @@ pub(super) async fn handle_cog_wms(
 }
 
 async fn handle_cog_wms_inner(
-    engine: &TileEngine,
+    engine: &Arc<TileEngine>,
     host: &str,
     raw_query: &str,
     pq: &ParsedQuery,
@@ -93,6 +100,11 @@ async fn handle_cog_wms_inner(
     let mut wms_height_raw: Option<String> = None;
     let mut wms_format_raw: Option<String> = None;
     let mut wms_transparent_raw: Option<String> = None;
+    let mut wms_bgcolor_raw: Option<String> = None;
+    let mut wms_query_layers: Option<String> = None;
+    let mut wms_info_format: Option<String> = None;
+    // The point of GetFeatureInfo: I and J in WMS 1.3.0, X and Y in WMS 1.1.1.
+    let (mut wms_i, mut wms_j, mut wms_x, mut wms_y) = (None, None, None, None);
     for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         match query_key(k).to_ascii_lowercase().as_str() {
@@ -109,6 +121,13 @@ async fn handle_cog_wms_inner(
             "height" => wms_height_raw = Some(percent_decode(v)),
             "format" | "f" => wms_format_raw = Some(percent_decode(v)),
             "transparent" => wms_transparent_raw = Some(percent_decode(v)),
+            "bgcolor" => wms_bgcolor_raw = Some(percent_decode(v)),
+            "query_layers" => wms_query_layers = Some(percent_decode(v)),
+            "info_format" => wms_info_format = Some(percent_decode(v)),
+            "i" => wms_i = Some(percent_decode(v)),
+            "j" => wms_j = Some(percent_decode(v)),
+            "x" => wms_x = Some(percent_decode(v)),
+            "y" => wms_y = Some(percent_decode(v)),
             _ => {}
         }
     }
@@ -148,15 +167,7 @@ async fn handle_cog_wms_inner(
                 full.width,
                 full.height,
             );
-            // The dataset's own CRS is listed only when GetMap accepts it and the dataset has
-            // an extent in it to state.
-            let (native_epsg, native_bounds) = cog_native_epsg_and_bounds(&cogs[0]);
-            let native = native_epsg.filter(|_| full.gcp_poly.is_none()).and_then(|epsg| {
-                let (model, _) = parse_coord_crs_with_epsg(&format!("EPSG:{epsg}")).ok()?;
-                let [x0, y0, x1, y1] = native_bounds;
-                let has_area = native_bounds.iter().all(|v| v.is_finite()) && x0 < x1 && y0 < y1;
-                has_area.then_some(WmsNativeCrs { epsg, bounds: native_bounds, latitude_first: model.is_geographic() })
-            });
+            let native = wms_native_crs(&cogs[0]);
             let xml = build_wms_capabilities(host, raw_query, bounds, native, version);
             // WMS 1.1.1 §6.5.3 gives its capabilities document a MIME type of its own, and §6.6
             // has the server return it. WMS 1.3.0 §7.2.3.1: the default is text/xml, FORMAT may
@@ -168,12 +179,14 @@ async fn handle_cog_wms_inner(
             };
             Ok(WmsOutcome::Payload(Bytes::from(xml), content_type))
         }
-        Some("getmap" | "map") => {
-            // VERSION is mandatory in GetMap (WMS 1.3.0 §6.2.4 and Table 8, WMS 1.1.1 Table 8).
-            // Without it the report is written for 1.3.0, or for 1.1.1 when the request names
-            // its reference system the 1.1.1 way (SRS and no CRS).
+        Some(request @ ("getmap" | "map" | "getfeatureinfo")) => {
+            let operation = if request == "getfeatureinfo" { "GetFeatureInfo" } else { "GetMap" };
+            // VERSION is mandatory in GetMap (WMS 1.3.0 §6.2.4 and Table 8, WMS 1.1.1 Table 8)
+            // and in GetFeatureInfo (Table 9 of both). Without it the report is written for
+            // 1.3.0, or for 1.1.1 when the request names its reference system the 1.1.1 way
+            // (SRS and no CRS).
             let Some(version) = wms_version.as_deref().filter(|v| !v.is_empty()) else {
-                return Ok(WmsFault::uncoded("WMS GetMap requires VERSION (1.3.0 or 1.1.1)").report(report_as));
+                return Ok(WmsFault::uncoded(format!("WMS {operation} requires VERSION (1.3.0 or 1.1.1)")).report(report_as));
             };
             let wms_ver = match negotiate_wms_version(Some(version)) {
                 Ok(v) => v,
@@ -193,16 +206,67 @@ async fn handle_cog_wms_inner(
                 height: wms_height_raw.as_deref(),
                 format: wms_format_raw.as_deref(),
                 transparent: wms_transparent_raw.as_deref(),
+                bgcolor: wms_bgcolor_raw.as_deref(),
                 webp_quality: pq.webp_quality,
                 jpeg_quality: pq.jpeg_quality,
             }) {
                 Ok(request) => request,
                 Err(fault) => return Ok(fault.report(wms_ver)),
             };
-            let GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent: wms_transparent } = request;
-            // Default transparent nodata mask for COG overlays unless TRANSPARENT=FALSE is passed.
-            let return_mask = wms_transparent.unwrap_or(pq.return_mask);
+            // GetFeatureInfo repeats the map request ("map request part", Table 9) and adds
+            // its own parameters; they too are checked before the dataset is opened.
+            let feature_info = if operation == "GetFeatureInfo" {
+                let (column, row) = if is_wms_130 { (("I", &wms_i), ("J", &wms_j)) } else { (("X", &wms_x), ("Y", &wms_y)) };
+                match parse_feature_info_request(&FeatureInfoParams {
+                    is_wms_130,
+                    query_layers: wms_query_layers.as_deref(),
+                    info_format: wms_info_format.as_deref(),
+                    column: (column.0, column.1.as_deref()),
+                    row: (row.0, row.1.as_deref()),
+                    width: request.out_w,
+                    height: request.out_h,
+                }) {
+                    Ok(point) => Some(point),
+                    Err(fault) => return Ok(fault.report(wms_ver)),
+                }
+            } else {
+                None
+            };
+            let GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent: wms_transparent, bgcolor, crs_name } = request;
             let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
+            if let Err(fault) = check_crs_is_offered(&crs_name, &cogs[0], wms_ver) {
+                return Ok(fault.report(wms_ver));
+            }
+            if let Some(FeatureInfoPoint { column, row, info_format }) = feature_info {
+                // "The point (I,J) represents the centre of the indicated pixel." (WMS 1.3.0
+                // §7.4.3.7) I grows to the right from the west edge, J downward from the north.
+                let x = bbox[0] + (f64::from(column) + 0.5) * (bbox[2] - bbox[0]) / f64::from(out_w);
+                let y = bbox[3] - (f64::from(row) + 0.5) * (bbox[3] - bbox[1]) / f64::from(out_h);
+                // The values are those of `/cog/point` at that coordinate, written as numbers
+                // of the dataset's type. Where the layer has nothing every band reads `nan`.
+                let kind = if pq.unscale || pq.expr_raw.is_some() {
+                    SampleType::Float64
+                } else {
+                    widest_sample_type(&cogs)
+                };
+                let bands = if let Some(expression) = pq.expr_raw.as_deref() {
+                    expression.split(';').count()
+                } else if !pq.bidx.is_empty() {
+                    pq.bidx.len()
+                } else if cogs.len() > 1 {
+                    cogs.len()
+                } else {
+                    usize::from(data_band_count(cogs[0].index.full_res()))
+                };
+                let body = match super::cog::cog_point_json(engine, pq, cogs, (x, y), Some(&dst_crs)).await {
+                    Ok(json) => feature_info_text(&json, kind),
+                    Err(EngineError::NotFound(why)) if why.contains("is outside dataset bounds") => {
+                        vec!["nan"; bands.max(1)].join(",")
+                    }
+                    Err(e) => return Err(e),
+                };
+                return Ok(WmsOutcome::Payload(Bytes::from(body), info_format));
+            }
             let full = cogs[0].index.full_res();
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
             let st = widest_sample_type(&cogs);
@@ -216,13 +280,27 @@ async fn handle_cog_wms_inner(
             .await?;
             let pq = &pq_wms;
             let fmt = geotiff_render_format(fmt, ct, pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
+            // "The default value is FALSE if this parameter is absent from the request. ... When
+            // TRANSPARENT is set to FALSE, non-data pixels shall be set to the value of BGCOLOR"
+            // (WMS 1.3.0 §7.3.3.9, WMS 1.1.1 §7.2.3.9). That is said of pictures (§6.6: "a
+            // rectangular pixel array", PNG, JPEG, TIFF and the like). A GeoTIFF of sample
+            // values has no colour to give a pixel, and keeps its nodata and mask as before.
+            let picture = matches!(
+                fmt,
+                OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba
+            );
+            let opaque = picture && !wms_transparent.unwrap_or(false);
+            let return_mask = if picture { !opaque } else { wms_transparent.unwrap_or(pq.return_mask) };
+            // An opaque map is drawn masked, so that the pixels without data are known, and
+            // laid on the background before it is encoded.
+            let (render_fmt, render_mask) = if opaque { (OutputFormat::RawRgba, true) } else { (fmt, return_mask) };
             if pq.unscale {
                 apply_unscale_cogs(&mut bands, &cogs, None);
             }
             let custom_lut = resolve_custom_lut(pq, &cogs[0], &bands)?;
             let cf = pq.parse_color_formula()?;
             let resample = resolve_resample(Some(engine), pq, Some(&cogs[0]), dst_epsg);
-            let data = render_crs_bbox_style_with_ortho(&engine.tiler,
+            let rendered = render_crs_bbox_style_with_ortho(&engine.tiler,
                 &cogs,
                 bbox,
                 &dst_crs,
@@ -231,15 +309,51 @@ async fn handle_cog_wms_inner(
                 None,
                 &bands,
                 resample,
-                fmt,
+                render_fmt,
                 pq.nodata.map(|v| v as f32),
                 custom_lut.as_ref(),
                 cf.as_ref(),
-                return_mask,
+                render_mask,
                 pq.unscale,
                 &pq.ortho_options(),
             )
-            .await?;
+            .await;
+            // "If a request contains a BBOX whose area does not overlap at all with the
+            // <BoundingBox> element in the service metadata for the requested layer, the server
+            // shall return empty content (that is, a blank map ...) for that map." (WMS 1.3.0
+            // §7.3.3.6; WMS 1.1.1 §6.5.6 says "should".) The renderer refuses such a box.
+            let rendered = match rendered {
+                Ok(data) => Some(data),
+                Err(EngineError::NotFound(why)) if why.contains("is outside dataset bounds") => None,
+                Err(e) => return Err(e),
+            };
+            let pixels = out_w as usize * out_h as usize;
+            let (data, fmt) = match rendered {
+                Some(data) if !opaque => (data, fmt),
+                // An opaque map, or a blank picture: RGBA pixels, clear where there is no data.
+                rendered if picture => {
+                    let mut rgba = rendered.map_or_else(|| vec![0u8; pixels * 4], Vec::from);
+                    if rgba.len() != pixels * 4 {
+                        return Err(EngineError::NotImplemented("an opaque WMS map of this style (not an RGBA picture of the requested size)".into()));
+                    }
+                    if opaque {
+                        lay_on_background(&mut rgba, bgcolor);
+                    }
+                    match fmt {
+                        OutputFormat::RawRgba => (Bytes::from(rgba), fmt),
+                        _ => (encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, !opaque), fmt),
+                    }
+                }
+                // A blank GeoTIFF of sample values: every sample is no data.
+                _ => {
+                    let samples = pixels * bands.output_bands().max(1);
+                    if matches!(fmt, OutputFormat::RawF64) {
+                        (Bytes::from(f64::NAN.to_le_bytes().repeat(samples)), fmt)
+                    } else {
+                        (Bytes::from(f32::NAN.to_le_bytes().repeat(samples)), OutputFormat::RawF32)
+                    }
+                }
+            };
             let (data, ct) = finalize_image_output(
                 data,
                 ct,
@@ -260,28 +374,169 @@ async fn handle_cog_wms_inner(
             let ct = if ct.starts_with("image/tiff") { "image/tiff" } else { ct };
             Ok(WmsOutcome::Payload(data, ct))
         }
-        // GetFeatureInfo is optional and not offered; WMS 1.3.0 Table E.1 has a code for that,
-        // the WMS 1.1.1 table (A.1) has none.
-        Some("getfeatureinfo") => {
-            let message = "WMS GetFeatureInfo is not supported (use GetCapabilities or GetMap)";
-            Ok(match report_as {
-                WmsVersion::V1_3_0 => WmsFault::coded("OperationNotSupported", message),
-                WmsVersion::V1_1_1 => WmsFault::uncoded(message),
-            }
-            .report(report_as))
-        }
         Some(other) => Ok(WmsFault::uncoded(format!(
-            "unsupported WMS REQUEST '{other}' (use GetCapabilities or GetMap)"
+            "unsupported WMS REQUEST '{other}' (use GetCapabilities, GetMap or GetFeatureInfo)"
         ))
         .report(report_as)),
-        None => Ok(WmsFault::uncoded("WMS requires REQUEST=GetCapabilities or REQUEST=GetMap").report(report_as)),
+        None => Ok(WmsFault::uncoded("WMS requires REQUEST=GetCapabilities, GetMap or GetFeatureInfo").report(report_as)),
     }
+}
+
+/// The background of a map when the request names none: "The default value is 0xFFFFFF
+/// (corresponding to the colour white) if this parameter is absent from the request." (WMS
+/// 1.3.0 §7.3.3.10, WMS 1.1.1 §7.2.3.10)
+const WMS_DEFAULT_BGCOLOR: [u8; 3] = [0xFF, 0xFF, 0xFF];
+
+/// "The format is 0xRRGGBB; either upper or lower case characters are allowed for RR, GG, and
+/// BB values. The "0x" prefix shall have a lower case "x"." (WMS 1.3.0 §7.3.3.10)
+fn parse_bgcolor(raw: &str) -> Option<[u8; 3]> {
+    let digits = raw.strip_prefix("0x")?;
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(digits, 16).ok()?;
+    Some([(value >> 16) as u8, (value >> 8) as u8, value as u8])
+}
+
+/// Make an RGBA picture opaque on a background of `colour`: a clear pixel becomes the colour,
+/// a half-clear one is blended over it.
+fn lay_on_background(rgba: &mut [u8], colour: [u8; 3]) {
+    // A map the layer covers has nothing to lay on anything; this pass has no branch in it.
+    if rgba.chunks_exact(4).fold(0xFF, |all, p| all & p[3]) == 0xFF {
+        return;
+    }
+    for p in rgba.chunks_exact_mut(4) {
+        match p[3] {
+            255 => {}
+            0 => p.copy_from_slice(&[colour[0], colour[1], colour[2], 255]),
+            a => {
+                let a = u32::from(a);
+                for (v, bg) in p.iter_mut().zip(colour) {
+                    *v = ((u32::from(*v) * a + u32::from(bg) * (255 - a) + 127) / 255) as u8;
+                }
+                p[3] = 255;
+            }
+        }
+    }
+}
+
+/// The dataset's own CRS as the layer offers it: only when GetMap can render in it and the
+/// dataset has an extent in it to state.
+fn wms_native_crs(cog: &cogzilla_tiler::deps::io::OpenedCog) -> Option<WmsNativeCrs> {
+    let (native_epsg, native_bounds) = cog_native_epsg_and_bounds(cog);
+    native_epsg.filter(|_| cog.index.full_res().gcp_poly.is_none()).and_then(|epsg| {
+        let (model, _) = parse_coord_crs_with_epsg(&format!("EPSG:{epsg}")).ok()?;
+        let [x0, y0, x1, y1] = native_bounds;
+        let has_area = native_bounds.iter().all(|v| v.is_finite()) && x0 < x1 && y0 < y1;
+        has_area.then_some(WmsNativeCrs { epsg, bounds: native_bounds, latitude_first: model.is_geographic() })
+    })
+}
+
+/// "If a request contains a CRS not offered by a particular server, the server shall throw a
+/// service exception (code = "InvalidCRS")." (WMS 1.3.0 §7.3.3.5) WMS 1.1.1 §6.5.5: "If a
+/// request contains an SRS not offered by a particular server, the server shall throw a Service
+/// Exception (code = "InvalidSRS")." What the layer offers is what its capabilities list.
+fn check_crs_is_offered(
+    requested: &str,
+    cog: &cogzilla_tiler::deps::io::OpenedCog,
+    version: WmsVersion,
+) -> Result<(), WmsFault> {
+    let offered = wms_layer_crs(wms_native_crs(cog), version);
+    if offered.iter().any(|crs| crs.eq_ignore_ascii_case(requested.trim())) {
+        return Ok(());
+    }
+    let (name, code) = match version {
+        WmsVersion::V1_3_0 => ("CRS", "InvalidCRS"),
+        WmsVersion::V1_1_1 => ("SRS", "InvalidSRS"),
+    };
+    Err(WmsFault::coded(
+        code,
+        format!("the layer does not offer {name} '{}' (it offers {})", requested.trim(), offered.join(", ")),
+    ))
 }
 
 /// An error's text for a service exception, without the prefix its type prints for JSON bodies.
 fn fault_text(error: &impl std::fmt::Display) -> String {
     let text = error.to_string();
     text.strip_prefix("invalid request: ").map(str::to_string).unwrap_or(text)
+}
+
+/// The parameters GetFeatureInfo adds to the map request, as sent.
+struct FeatureInfoParams<'a> {
+    is_wms_130: bool,
+    query_layers: Option<&'a str>,
+    info_format: Option<&'a str>,
+    /// The name and value of the pixel column: I in WMS 1.3.0, X in WMS 1.1.1.
+    column: (&'static str, Option<&'a str>),
+    /// The name and value of the pixel row: J in WMS 1.3.0, Y in WMS 1.1.1.
+    row: (&'static str, Option<&'a str>),
+    width: u32,
+    height: u32,
+}
+
+/// A valid GetFeatureInfo request's own part.
+struct FeatureInfoPoint {
+    column: u32,
+    row: u32,
+    info_format: &'static str,
+}
+
+/// Check the GetFeatureInfo parameters against WMS 1.3.0 §7.4.3 / WMS 1.1.1 §7.3.3.
+fn parse_feature_info_request(p: &FeatureInfoParams<'_>) -> Result<FeatureInfoPoint, WmsFault> {
+    // "This parameter shall contain at least one layer name ... If any layer in the
+    // QUERY_LAYERS parameter is not defined in the service metadata of the WMS, the server
+    // shall issue a service exception (code = LayerNotDefined)." (1.3.0 §7.4.3.4) The one
+    // layer is declared queryable, so LayerNotQueryable (§7.2.4.7.2) has no case to answer.
+    let query_layers = p
+        .query_layers
+        .filter(|layers| !layers.trim().is_empty())
+        .ok_or_else(|| WmsFault::uncoded(format!("WMS GetFeatureInfo requires QUERY_LAYERS (available layer: {WMS_COG_LAYER})")))?;
+    validate_wms_layers(Some(query_layers)).map_err(|msg| WmsFault::coded("LayerNotDefined", msg))?;
+    // INFO_FORMAT is mandatory in WMS 1.3.0 (Table 9) and optional in WMS 1.1.1 (Table 9),
+    // where its absence gets the format the capabilities list first. "If the request
+    // specifies a format not supported by the server, the server shall issue a service
+    // exception (code = InvalidFormat)." (1.3.0 §7.4.3.5)
+    let info_format = match p.info_format.map(str::trim).filter(|format| !format.is_empty()) {
+        Some(asked) => *WMS_INFO_FORMATS.iter().find(|offered| **offered == asked).ok_or_else(|| {
+            WmsFault::coded(
+                "InvalidFormat",
+                format!("unsupported WMS INFO_FORMAT '{asked}' (use {})", WMS_INFO_FORMATS.join(", ")),
+            )
+        })?,
+        None if p.is_wms_130 => return Err(WmsFault::uncoded("WMS GetFeatureInfo requires INFO_FORMAT")),
+        None => WMS_INFO_FORMATS[0],
+    };
+    // "the value of I shall be between 0 and the maximum value of the i axis; the value of J
+    // shall be between 0 and the maximum value of the j axis ... If the value of I or of J is
+    // invalid, the server shall issue a service exception (code = InvalidPoint)." (1.3.0
+    // §7.4.3.7) WMS 1.1.1 has X and Y "within the borders of the WIDTH and HEIGHT parameters"
+    // (§7.3.3.8) and no code for a point outside them.
+    let pixel = |(name, raw): (&str, Option<&str>), size: u32| -> Result<u32, WmsFault> {
+        let raw = raw.ok_or_else(|| WmsFault::uncoded(format!("WMS GetFeatureInfo requires {name}")))?;
+        raw.trim().parse::<u32>().ok().filter(|v| *v < size).ok_or_else(|| {
+            let message = format!("invalid WMS {name} '{raw}' (an integer from 0 to {})", size - 1);
+            if p.is_wms_130 { WmsFault::coded("InvalidPoint", message) } else { WmsFault::uncoded(message) }
+        })
+    };
+    Ok(FeatureInfoPoint { column: pixel(p.column, p.width)?, row: pixel(p.row, p.height)?, info_format })
+}
+
+/// The body of a GetFeatureInfo answer: the values of the point, one per band, separated by
+/// commas, as TiTiler's WMS writes them (`str` of each NumPy scalar): an integer for an
+/// integer dataset, the shortest text of the float otherwise, `nan` for a band without data.
+fn feature_info_text(point: &serde_json::Value, kind: SampleType) -> String {
+    let values = point.get("values").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or_default();
+    let text = |value: &serde_json::Value| -> String {
+        let Some(v) = value.as_f64() else { return "nan".to_string() };
+        let float = |text: String| if text.contains(['.', 'e', 'n', 'i']) { text } else { format!("{text}.0") };
+        match kind {
+            SampleType::Float16 | SampleType::Float32 | SampleType::CFloat32 => float((v as f32).to_string()),
+            SampleType::Float64 | SampleType::CFloat64 => float(v.to_string()),
+            _ if v.fract() == 0.0 && v.abs() < 9.0e15 => format!("{}", v as i64),
+            _ => float(v.to_string()),
+        }
+    };
+    values.iter().map(text).collect::<Vec<_>>().join(",")
 }
 
 /// The GetMap parameters the WMS standards define, as sent.
@@ -295,6 +550,7 @@ struct GetMapParams<'a> {
     height: Option<&'a str>,
     format: Option<&'a str>,
     transparent: Option<&'a str>,
+    bgcolor: Option<&'a str>,
     webp_quality: Option<f32>,
     jpeg_quality: u8,
 }
@@ -311,6 +567,10 @@ struct GetMapRequest {
     fmt: cogzilla_tiler::deps::kernel::OutputFormat,
     ct: &'static str,
     transparent: Option<bool>,
+    /// The background of an opaque map.
+    bgcolor: [u8; 3],
+    /// The reference system as the request names it.
+    crs_name: String,
 }
 
 /// Check a GetMap request against WMS 1.3.0 §7.3.3 / WMS 1.1.1 §7.2.3. An `Err` is a request
@@ -385,5 +645,11 @@ fn parse_getmap_request(p: &GetMapParams<'_>) -> Result<GetMapRequest, WmsFault>
             WmsFault::uncoded(format!("invalid WMS TRANSPARENT '{raw}' (expected TRUE or FALSE)"))
         })?),
     };
-    Ok(GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent })
+    let bgcolor = match p.bgcolor {
+        None => WMS_DEFAULT_BGCOLOR,
+        Some(raw) => parse_bgcolor(raw).ok_or_else(|| {
+            WmsFault::uncoded(format!("invalid WMS BGCOLOR '{raw}' (expected 0xRRGGBB)"))
+        })?,
+    };
+    Ok(GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent, bgcolor, crs_name: crs_str.to_string() })
 }
