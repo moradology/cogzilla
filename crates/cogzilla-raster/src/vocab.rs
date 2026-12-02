@@ -1,13 +1,14 @@
 //! Canonical plain-data geospatial vocabulary types shared across cogzilla crates.
 //!
-//! Provides [`Bounds`], [`Size`], [`ValueRange`], [`Crs`], [`ByteRange`], and [`BandIndex`]
-//! with zero external dependencies so foundation, I/O, kernel, projection, and server crates
-//! share one strongly typed vocabulary instead of bare `[f64; 4]`, `(u32, u32)`, `(f32, f32)`,
-//! loose CRS string/EPSG pairs, ambiguous `(start, end)` vs `(offset, len)` byte tuples,
-//! or untyped 0-based vs 1-based band indices.
+//! Provides [`Bounds`], [`Size`], [`PixelWindow`], [`ValueRange`], [`Crs`], [`ByteRange`], and
+//! [`BandIndex`] with zero external dependencies so foundation, I/O, kernel, projection, and
+//! server crates share one strongly typed vocabulary instead of bare `[f64; 4]`, `(u32, u32)`,
+//! `(f32, f32)`, loose CRS string/EPSG pairs, ambiguous `(start, end)` vs `(offset, len)` byte
+//! tuples, or untyped 0-based vs 1-based band indices.
 
 use std::fmt;
 use std::num::NonZeroU16;
+use std::ops::Range;
 use std::str::FromStr;
 
 use crate::ParseEnumError;
@@ -246,6 +247,78 @@ impl From<Size> for (u32, u32) {
     #[inline]
     fn from(size: Size) -> Self {
         (size.width, size.height)
+    }
+}
+
+/// Checked non-empty half-open 2D pixel window `[col_start..col_end) × [row_start..row_end)`.
+///
+/// Both column and row ranges are zero-based and guaranteed non-empty (`start < end`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PixelWindow {
+    cols: Range<u32>,
+    rows: Range<u32>,
+}
+
+impl PixelWindow {
+    /// Construct a validated half-open [`PixelWindow`], returning `None` if either range is
+    /// empty or reversed (`start >= end`).
+    #[inline]
+    pub fn new(cols: Range<u32>, rows: Range<u32>) -> Option<Self> {
+        (cols.start < cols.end && rows.start < rows.end).then_some(Self { cols, rows })
+    }
+
+    /// Half-open column range `col_start..col_end`.
+    #[inline]
+    pub fn cols(&self) -> Range<u32> {
+        self.cols.clone()
+    }
+
+    /// Half-open row range `row_start..row_end`.
+    #[inline]
+    pub fn rows(&self) -> Range<u32> {
+        self.rows.clone()
+    }
+
+    /// Inclusive start column index.
+    #[inline]
+    pub const fn col_start(&self) -> u32 {
+        self.cols.start
+    }
+
+    /// Exclusive end column index.
+    #[inline]
+    pub const fn col_end(&self) -> u32 {
+        self.cols.end
+    }
+
+    /// Inclusive start row index.
+    #[inline]
+    pub const fn row_start(&self) -> u32 {
+        self.rows.start
+    }
+
+    /// Exclusive end row index.
+    #[inline]
+    pub const fn row_end(&self) -> u32 {
+        self.rows.end
+    }
+
+    /// Window width in pixels (`col_end - col_start`), always `>= 1`.
+    #[inline]
+    pub const fn width(&self) -> u32 {
+        self.cols.end - self.cols.start
+    }
+
+    /// Window height in pixels (`row_end - row_start`), always `>= 1`.
+    #[inline]
+    pub const fn height(&self) -> u32 {
+        self.rows.end - self.rows.start
+    }
+
+    /// Window dimensions as a [`Size`].
+    #[inline]
+    pub const fn size(&self) -> Size {
+        Size::new(self.width(), self.height())
     }
 }
 
@@ -840,5 +913,25 @@ mod tests {
         let mut set = std::collections::HashSet::new();
         set.insert(b4);
         assert!(set.contains(&BandIndex::new(4).unwrap()));
+    }
+
+    #[test]
+    fn pixel_window_validates_half_open_bounds() {
+        let w = PixelWindow::new(3..8, 2..6).unwrap();
+        assert_eq!(w.cols(), 3..8);
+        assert_eq!(w.rows(), 2..6);
+        assert_eq!((w.col_start(), w.col_end()), (3, 8));
+        assert_eq!((w.row_start(), w.row_end()), (2, 6));
+        assert_eq!((w.width(), w.height()), (5, 4));
+        assert_eq!(w.size(), Size::new(5, 4));
+
+        // Empty and reversed ranges are rejected
+        assert!(PixelWindow::new(4..4, 0..1).is_none());
+        assert!(PixelWindow::new(0..1, 5..5).is_none());
+        #[allow(clippy::reversed_empty_ranges)]
+        {
+            assert!(PixelWindow::new(8..3, 0..2).is_none());
+            assert!(PixelWindow::new(0..2, 6..2).is_none());
+        }
     }
 }

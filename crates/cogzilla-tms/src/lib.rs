@@ -32,7 +32,7 @@ pub mod utm;
 pub use cogzilla_proj::CrsModel;
 pub use cogzilla_raster::Affine2D;
 pub use error::TmsError;
-pub use geobox::{DEFAULT_MAX_GEOBOX_DIM, GeoBox};
+pub use geobox::{DEFAULT_MAX_GEOBOX_DIM, GeoBox, SUBPIXEL_TOLERANCE};
 pub use metadata::{
     TileJsonSpec, WmtsCapabilitiesSpec, WmtsLayerSpec, build_tilejson_3,
     build_wmts_capabilities_xml, wmts_media_type,

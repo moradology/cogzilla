@@ -6,14 +6,17 @@ use cogzilla_io::OpenedCog;
 
 use crate::error::TilerError;
 
+/// Subpixel tolerance (in pixels) for multi-COG affine grid equivalence, independent of absolute
+/// CRS origin coordinates.
+pub(crate) const GRID_SUBPIXEL_TOLERANCE: f64 = cogzilla_raster::DEFAULT_SUBPIXEL_TOLERANCE;
+
+/// Check whether two affine geotransforms define the exact same pixel grid in pixel coordinates:
+/// identical linear pixel basis (`M_a⁻¹ * M_b ≈ I` within
+/// [`cogzilla_raster::DEFAULT_SUBPIXEL_TOLERANCE`]) and coincident origin
+/// (`|Δcol|, |Δrow| <= 1e-6` pixels), including rotated or sheared grids and independent of
+/// absolute CRS origin coordinates.
 pub fn affines_match(a: &cogzilla_raster::Affine2D, b: &cogzilla_raster::Affine2D) -> bool {
-    let close = |x: f64, y: f64| (x - y).abs() <= 1e-6 * (1.0 + x.abs().max(y.abs()));
-    close(a.a, b.a)
-        && close(a.b, b.b)
-        && close(a.c, b.c)
-        && close(a.d, b.d)
-        && close(a.e, b.e)
-        && close(a.f, b.f)
+    a.matches_grid(b, GRID_SUBPIXEL_TOLERANCE)
 }
 
 /// Check whether two `GeoKeys` describe the same CRS (falling back to full equality for
@@ -112,4 +115,67 @@ pub fn validate_multi_cog_grid(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use cogzilla_raster::Affine2D;
+
+    use super::affines_match;
+
+    #[test]
+    fn affines_match_uses_pixel_coordinates_on_large_origins_and_rotated_grids() {
+        let base = Affine2D {
+            a: 1.0,
+            b: 0.0,
+            c: 500_000.0,
+            d: 0.0,
+            e: -1.0,
+            f: 4_100_000.0,
+        };
+        assert!(affines_match(&base, &base));
+
+        // Subpixel noise within tolerance (1e-9 px) still matches
+        let tiny_jitter = Affine2D {
+            c: 500_000.0 + 1e-9,
+            f: 4_100_000.0 - 1e-9,
+            ..base
+        };
+        assert!(affines_match(&base, &tiny_jitter));
+
+        // Fractional-pixel displacement (0.49 px) at large UTM easting is rejected
+        let shifted = Affine2D {
+            c: 500_000.49,
+            ..base
+        };
+        assert!(!affines_match(&base, &shifted));
+
+        // Rotated / sheared grid: exact match passes, fractional pixel shift along rotated axis fails
+        let rotated = Affine2D {
+            a: 10.0,
+            b: 3.0,
+            c: 500_000.0,
+            d: -2.0,
+            e: 8.0,
+            f: 4_100_000.0,
+        };
+        assert!(affines_match(&rotated, &rotated));
+        let (c_shift, f_shift) = rotated.forward(0.01, 0.0);
+        assert!(!affines_match(
+            &rotated,
+            &Affine2D {
+                c: c_shift,
+                f: f_shift,
+                ..rotated
+            }
+        ));
+        // Basis mismatch on rotated grid is rejected
+        assert!(!affines_match(
+            &rotated,
+            &Affine2D {
+                b: 3.01,
+                ..rotated
+            }
+        ));
+    }
 }
