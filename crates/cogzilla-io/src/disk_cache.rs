@@ -411,6 +411,11 @@ impl DiskBlockCache {
         }
     }
 
+    /// Number of entries currently indexed in the disk cache.
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
     pub fn stats(&self) -> DiskCacheStats {
         DiskCacheStats {
             hits: self.hits.load(Ordering::Relaxed),
