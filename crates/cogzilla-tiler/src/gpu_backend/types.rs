@@ -367,6 +367,7 @@ pub struct ZarrGpuSourceKey<'a> {
     pub temporal_op: Option<cogzilla_zarr::TemporalOp>,
     pub temporal_slices: &'a [cogzilla_zarr::TemporalSlice],
     pub lon_wrap_shift: u32,
+    pub nodata_override: Option<f64>,
 }
 
 /// Band shape + resolved source planes for `GpuBackend::try_render_bbox`.

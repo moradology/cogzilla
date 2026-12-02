@@ -296,6 +296,7 @@ fn slab_key_folds_overrides_and_supports_large_grids() {
         temporal_op: None,
         temporal_slices: &[],
         lon_wrap_shift: 0,
+        nodata_override: None,
     };
     let z1 = ZarrGpuSourceKey {
         store_validator: "fs:file:100:2",
@@ -305,12 +306,18 @@ fn slab_key_folds_overrides_and_supports_large_grids() {
         lon_wrap_shift: 180,
         ..z0.clone()
     };
+    let z3 = ZarrGpuSourceKey {
+        nodata_override: Some(-7.0),
+        ..z0.clone()
+    };
     let kz0 = GpuBackend::zarr_slab_key(&z0, 0, &base).unwrap();
     let kz1 = GpuBackend::zarr_slab_key(&z1, 0, &base).unwrap();
     let kz2 = GpuBackend::zarr_slab_key(&z2, 0, &base).unwrap();
+    let kz3 = GpuBackend::zarr_slab_key(&z3, 0, &base).unwrap();
     let kz0_unscaled = GpuBackend::zarr_slab_key(&z0, 0, &with_unscale).unwrap();
     assert_ne!(kz0, kz1);
     assert_ne!(kz0, kz2);
+    assert_ne!(kz0, kz3);
     assert_ne!(kz0, kz0_unscaled);
     assert_ne!(kz0, k_base);
 }

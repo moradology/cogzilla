@@ -263,6 +263,7 @@ async fn render_zarr_tile_fast_256_with_path<Z: ZarrStore>(
             &sel_var.store_prefix,
             selection,
             lon_wrap_shift,
+            opts.nodata,
             &src,
         )
     });
@@ -771,6 +772,7 @@ pub async fn compute_zarr_whole_stats_bands_json<Z: ZarrStore>(
                     &sel_var.store_prefix,
                     selection,
                     false,
+                    nodata,
                     &src,
                 );
                 let hist_bins = opts.histogram_bins.clamp(1, 1000);

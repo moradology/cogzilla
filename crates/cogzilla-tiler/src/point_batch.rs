@@ -12,7 +12,7 @@ use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::{CrsModel, normalize_geographic_lon};
 use cogzilla_tiff::PlanarConfig;
 #[cfg(feature = "zarr")]
-use cogzilla_zarr::{ZarrCaps, ZarrError, ZarrGeo, ZarrSparseChunks, ZarrStore, read_sparse_chunks_for_band_with_caps};
+use cogzilla_zarr::{ZarrCaps, ZarrError, ZarrGeo, ZarrSparseChunks, ZarrStore};
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
@@ -718,7 +718,7 @@ impl ZarrPointProjection {
 }
 
 /// Sample a batch of WGS84 `(lon, lat)` points against a Zarr 2-D/3-D array using sparse
-/// Morton-sorted chunks via [`read_sparse_chunks_for_band_with_caps`].
+/// Morton-sorted chunks via [`cogzilla_zarr::SparseChunksRequest`].
 #[cfg(feature = "zarr")]
 #[allow(clippy::too_many_arguments)]
 pub async fn sample_zarr_points(
@@ -825,7 +825,10 @@ pub async fn sample_zarr_points_bands(
         caps.max_chunks_per_request = usize::MAX;
     }
 
-    let nodata_f64 = nodata_override.and_then(|v| (!v.is_nan()).then_some(v as f64));
+    let eff_nodata = crate::zarr::effective_zarr_nodata(
+        meta.dtype,
+        nodata_override.map(f64::from),
+    );
     let mut out_rows: Vec<Vec<f64>> = (0..lonlat_pts.len())
         .map(|_| Vec::with_capacity(bands.len()))
         .collect();
@@ -839,16 +842,13 @@ pub async fn sample_zarr_points_bands(
             tile_h,
             scale_offset,
             chunks,
-        } = read_sparse_chunks_for_band_with_caps(
-            store,
-            array_prefix,
-            meta,
-            band_idx,
-            &morton_chunks,
-            16,
-            &caps,
-        )
-        .await?;
+        } = cogzilla_zarr::SparseChunksRequest::new(array_prefix, meta, &morton_chunks)
+            .with_band(band_idx)
+            .with_concurrency(16)
+            .with_caps(caps)
+            .with_nodata_override(eff_nodata)
+            .read_sparse_chunks(store)
+            .await?;
         blocks_fetched += morton_chunks.len();
 
         let tw = tile_w as i64;
@@ -856,11 +856,6 @@ pub async fn sample_zarr_points_bands(
         let tw_usize = tile_w as usize;
         let read_band_val = |band: &DecodedBand, pidx: usize| -> f64 {
             let mut v = band.data.get_f64(pidx);
-            if let Some(nd) = nodata_f64
-                && v == nd
-            {
-                return f64::NAN;
-            }
             if unscale
                 && !v.is_nan()
                 && let Some((sc, off)) = scale_offset
