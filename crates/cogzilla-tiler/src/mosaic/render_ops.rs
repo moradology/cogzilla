@@ -544,11 +544,9 @@ where
     let mut any_ok = false;
     let mut last_err: Option<TilerError> = None;
 
-    // Non-`First` pixel selections never early-exit, so pipeline up to 4 scenes concurrently in
-    // `FuturesOrdered` while preserving 100% deterministic scene ordering for `first_lut`,
-    // `resolve_lut` error ordering, tie-breaking, `failed_out`, and `last_err`.
-    // Bounded at 4 to balance ~4x I/O latency hiding with transient peak RSS.
-    const PIPELINE_AHEAD: usize = 4;
+    // Non-`First` pixel selections never early-exit, so pipeline up to `MOSAIC_SCENES_AHEAD`
+    // scenes concurrently in `FuturesOrdered` while preserving 100% deterministic scene ordering
+    // for `first_lut`, `resolve_lut` error ordering, tie-breaking, `failed_out`, and `last_err`.
     struct OpenedSceneOutcome {
         lut_info: (Arc<OpenedCog>, RenderStyle),
         step: Result<SceneRenderStep, TilerError>,
@@ -652,13 +650,15 @@ where
 
     let mut in_flight = FuturesOrdered::new();
     let mut next_idx = 0usize;
-    let initial = scenes.len().min(PIPELINE_AHEAD);
+    let initial = scenes.len().min(super::MOSAIC_SCENES_AHEAD);
     while next_idx < initial {
         in_flight.push_back(make_scene_fut(next_idx));
         next_idx += 1;
     }
 
     while let Some(res) = in_flight.next().await {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        tokio::task::consume_budget().await;
         if next_idx < scenes.len() {
             in_flight.push_back(make_scene_fut(next_idx));
             next_idx += 1;
