@@ -127,7 +127,25 @@ pub struct DecodedColumn {
 }
 
 impl DecodedColumn {
+    /// Returns `true` when this column's schema has any repeated ancestor or leaf
+    /// (`max_rep_level > 0`).
+    #[inline]
+    pub const fn is_repeated(&self) -> bool {
+        self.max_rep_level > 0
+    }
+
+    fn ensure_scalar(&self, method: &str) -> Result<(), ParquetError> {
+        if self.max_rep_level > 0 {
+            return Err(ParquetError::Format(format!(
+                "{method} cannot be used on a repeated column (max_rep_level = {})",
+                self.max_rep_level
+            )));
+        }
+        Ok(())
+    }
+
     pub fn into_flat_strings(self) -> Result<Vec<Option<String>>, ParquetError> {
+        self.ensure_scalar("into_flat_strings")?;
         let TypedValues::ByteArray(raw) = self.values else {
             return Err(ParquetError::Format("expected BYTE_ARRAY column for strings".into()));
         };
@@ -149,6 +167,7 @@ impl DecodedColumn {
     /// Consume a `BYTE_ARRAY` / `FIXED_LEN_BYTE_ARRAY` column chunk, moving each value buffer out
     /// without cloning.
     pub fn take_flat_bytes(self) -> Result<Vec<Option<Vec<u8>>>, ParquetError> {
+        self.ensure_scalar("take_flat_bytes")?;
         let TypedValues::ByteArray(raw) = self.values else {
             return Err(ParquetError::Format("expected BYTE_ARRAY column".into()));
         };
@@ -167,6 +186,7 @@ impl DecodedColumn {
 
     /// Consume a `BOOLEAN` column chunk into a flat row-aligned `Vec<Option<bool>>`.
     pub fn into_flat_bool(self) -> Result<Vec<Option<bool>>, ParquetError> {
+        self.ensure_scalar("into_flat_bool")?;
         let TypedValues::Boolean(vals) = self.values else {
             return Err(ParquetError::Format("expected BOOLEAN column".into()));
         };
@@ -184,6 +204,7 @@ impl DecodedColumn {
     }
 
     pub fn into_flat_i64(self) -> Result<Vec<Option<i64>>, ParquetError> {
+        self.ensure_scalar("into_flat_i64")?;
         let mut out = Vec::with_capacity(self.def_levels.len());
         let mut vi = 0usize;
         match self.values {
@@ -213,6 +234,7 @@ impl DecodedColumn {
     }
 
     pub fn into_flat_f64(self) -> Result<Vec<Option<f64>>, ParquetError> {
+        self.ensure_scalar("into_flat_f64")?;
         let mut out = Vec::with_capacity(self.def_levels.len());
         let mut vi = 0usize;
         match self.values {

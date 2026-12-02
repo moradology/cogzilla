@@ -55,11 +55,14 @@ use std::future::Future;
 
 pub mod compact;
 pub mod encoding;
+pub mod file;
 pub mod geoparquet;
 pub mod metadata;
 pub mod writer;
 
+pub use cogzilla_raster::ByteRange;
 pub use encoding::{DecodedColumn, TypedValues, decode_column_chunk};
+pub use file::{ParquetFile, ProjectedColumn, RowGroupProjection};
 pub use geoparquet::{
     BboxCols, BboxCovering, GeoColumnMeta, GeoCrs, GeoCrsState, GeoParquetMeta, RowGroupBboxStat,
     aggregate_rg_bounds, extract_rg_bbox_stat, extract_rg_bbox_stat_with_meta, find_bbox_cols,
@@ -84,6 +87,8 @@ pub enum ParquetError {
     Codec(String),
     #[error("unsupported Parquet feature: {0}")]
     Unsupported(String),
+    #[error("unknown Parquet column: {}", path.join("."))]
+    UnknownColumn { path: Vec<String> },
 }
 
 /// Planned byte range for a single column chunk within a row group.
