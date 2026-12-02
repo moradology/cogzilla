@@ -74,9 +74,9 @@ excluded = [
 ]
 
 [workspace.lints.clippy]
-# SIMD kernels, raster resamplers, and multi-band tile helpers routinely take
-# >7 parameters, use index-based tight loops, or return nested tuple/future types.
-too_many_arguments = "allow"
+# `too_many_arguments` is enforced workspace-wide; keep targeted `#[allow]`
+# attributes only on SIMD/pixel kernels and FFI entrypoints.
+# Index-based tight loops and nested tuple/future types remain allowed.
 needless_range_loop = "allow"
 type_complexity = "allow"
 

@@ -174,6 +174,7 @@ enum HorizonOp<'a> {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_horizon_row_scalar(
     elev: &[f32],
     w: usize,
@@ -809,6 +810,7 @@ fn eval_horizon_op_plane(
 ///
 /// When `all_finite` is true (e.g. from `sample_halo_plane_into` when `halo_clean` is true),
 /// uses the branchless SIMD path; otherwise uses finite-checked coastline/`NaN` ray safety.
+#[allow(clippy::too_many_arguments)]
 pub fn eval_horizon_plane_with_clean(
     elev: &[f32],
     w: usize,

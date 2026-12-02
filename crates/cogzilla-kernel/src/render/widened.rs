@@ -1238,6 +1238,7 @@ pub fn widened_plane_separable(
     widened_plane_separable_with_tables(us, vs, src, mode, scale_x, scale_y, &cols, &rows)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn widened_plane_separable_with_tables(
     us: &[f32],
     vs: &[f32],
@@ -1479,6 +1480,7 @@ pub(super) fn widened_plane_separable_into_with_tables(
 
     /// Zero-copy slice of `len` contiguous `f32` pixels helper, dispatch horizontal pass for a
     /// clean band row into `hs_row`.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn h_pass_clean_dispatch(
     src: &BandSource<'_>,

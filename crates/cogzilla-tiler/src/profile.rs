@@ -912,34 +912,45 @@ pub fn select_cog_profile_ifd(cog: &OpenedCog, crs: &CrsModel, ds_m: f64) -> usi
         .select_ifd(rx0 * req_downsample, ry0 * req_downsample)
 }
 
+/// Inputs for [`select_zarr_profile_level`].
+#[cfg(feature = "zarr")]
+#[derive(Debug)]
+pub struct ZarrProfileLevelRequest<'a> {
+    /// Opened Zarr hierarchy containing candidate multiscale levels.
+    pub hierarchy: &'a ZarrHierarchy,
+    /// Optional explicit group path within the hierarchy.
+    pub group_path: Option<&'a str>,
+    /// Optional explicit variable name to resolve within the group.
+    pub variable: Option<&'a str>,
+    /// Store prefix of the full-resolution base array.
+    pub base_array_prefix: &'a str,
+    /// Georeferencing of the full-resolution base array.
+    pub base_geo: &'a ZarrGeo,
+    /// Target profile sampling interval in metres.
+    pub ds_m: f64,
+}
+
 /// Choose the coarsest Zarr multiscale level whose ground resolution stays `<= ds_m`.
 #[cfg(feature = "zarr")]
-pub fn select_zarr_profile_level(
-    hierarchy: &ZarrHierarchy,
-    group_path: Option<&str>,
-    variable: Option<&str>,
-    base_array_prefix: &str,
-    base_geo: &ZarrGeo,
-    _base_w: u32,
-    _base_h: u32,
-    ds_m: f64,
-) -> Option<MultiscaleLevel> {
-    if ds_m <= 0.0 {
+pub fn select_zarr_profile_level(req: &ZarrProfileLevelRequest<'_>) -> Option<MultiscaleLevel> {
+    if req.ds_m <= 0.0 {
         return None;
     }
-    let grp = hierarchy.group(group_path).ok()?;
-    let ms = MultiscalePyramid::discover(hierarchy, &grp, variable).ok().flatten()?;
-    let base_m = base_geo.estimate_ground_m_per_px();
+    let grp = req.hierarchy.group(req.group_path).ok()?;
+    let ms = MultiscalePyramid::discover(req.hierarchy, &grp, req.variable)
+        .ok()
+        .flatten()?;
+    let base_m = req.base_geo.estimate_ground_m_per_px();
     if base_m <= 0.0 {
         return None;
     }
-    let req_downsample = ds_m / base_m;
+    let req_downsample = req.ds_m / base_m;
     if req_downsample <= 1.0 {
         return None;
     }
     let lvl = ms.select_for_downsample(req_downsample);
     let clean = lvl.store_prefix.trim_matches('/');
-    if clean.is_empty() || clean == base_array_prefix.trim_matches('/') {
+    if clean.is_empty() || clean == req.base_array_prefix.trim_matches('/') {
         None
     } else {
         Some(lvl.clone())

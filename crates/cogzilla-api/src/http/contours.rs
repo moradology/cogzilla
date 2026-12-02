@@ -8,8 +8,9 @@ use cogzilla_tiler::deps::io::OpenedCog;
 use cogzilla_tiler::deps::kernel::{OutputFormat, ResampleMode};
 use cogzilla_tiler::deps::proj::{CrsModel, TileCoord};
 use cogzilla_tiler::contours::{
-    decode_scalar_f32_bytes, encode_pixel_center_contours, extract_cog_contours,
-    extract_cog_vector_tile, resolve_contour_wgs_and_dst_bbox, resolve_contours_route_format,
+    PixelCenterContourRequest, decode_scalar_f32_bytes, encode_pixel_center_contours,
+    extract_cog_contours, extract_cog_vector_tile, resolve_contour_wgs_and_dst_bbox,
+    resolve_contours_route_format,
 };
 use cogzilla_tiler::vector::{
     ContourExtractSpec, DEFAULT_CONTOUR_MAX_SIZE, VectorExtractMode, VectorTileFormat,
@@ -330,7 +331,16 @@ pub(super) async fn handle_stac_contours(
     let (dst_bbox, dst_crs, out_w, out_h) = resolve_contour_bbox_dims(engine, &stac.cogs[0], &stac.pq)?;
     let ortho = stac.pq.ortho_options();
     let values = render_stac_scalar_grid(engine, &stac, &ScalarGridSpec { bbox: dst_bbox, crs: &dst_crs, w: out_w, h: out_h, resample: vector_resample(&stac.pq, mode), ortho: &ortho, label: "STAC scalar contour" }).await?;
-    encode_pixel_center_contours(dst_bbox, &dst_crs, out_w, out_h, values, mode, &spec, fmt)
+    encode_pixel_center_contours(PixelCenterContourRequest {
+        dst_bbox,
+        dst_crs: &dst_crs,
+        out_w,
+        out_h,
+        values,
+        mode,
+        spec: &spec,
+        fmt,
+    })
 }
 
 /// `GET /cog/tiles/{tms}/{z}/{x}/{y}.{geojson,mvt,pbf}?algorithm=contours|isobands|polygonize`
@@ -529,16 +539,16 @@ mod tests {
         assert_eq!(values, grid_vals);
 
         let spec = ContourExtractSpec::from_opts(Some(step), None, None).unwrap();
-        let (gj_bytes, ct) = encode_pixel_center_contours(
-            bbox,
-            &CrsModel::Geographic,
-            w,
-            h,
+        let (gj_bytes, ct) = encode_pixel_center_contours(PixelCenterContourRequest {
+            dst_bbox: bbox,
+            dst_crs: &CrsModel::Geographic,
+            out_w: w,
+            out_h: h,
             values,
-            VectorExtractMode::Contours,
-            &spec,
-            VectorTileFormat::GeoJson,
-        )
+            mode: VectorExtractMode::Contours,
+            spec: &spec,
+            fmt: VectorTileFormat::GeoJson,
+        })
         .unwrap();
         assert_eq!(ct, "application/geo+json");
         let fc: serde_json::Value = serde_json::from_slice(&gj_bytes).unwrap();

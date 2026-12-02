@@ -365,10 +365,9 @@ impl SingleflightBlockCache {
             },
             || {
                 self.misses.fetch_add(1, Ordering::Relaxed);
-                (
-                    CacheEntry::InFlight(Arc::new(InFlightBlock::new())),
-                    LookupResult::Owner,
-                )
+                #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+                let flight = Arc::new(InFlightBlock::new());
+                (CacheEntry::InFlight(flight), LookupResult::Owner)
             },
         )
     }

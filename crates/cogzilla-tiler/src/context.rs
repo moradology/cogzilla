@@ -504,6 +504,7 @@ impl TilerContext<cogzilla_io::CogStore> {
 impl<S: CogBlockStore> TilerContext<S> {
     /// Create a new `TilerContext<S>` with a fresh decoded-block cache of `cache_max_bytes`
     /// and a 32 MiB raw-block cache.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
     pub fn new(store: S, cache_max_bytes: usize) -> Self {
         let block_cache = Arc::new(SingleflightBlockCache::new(cache_max_bytes));
         let raw_block_cache = Arc::new(RawBlockCache::new(32 * 1024 * 1024));
@@ -511,6 +512,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     }
 
     /// Create a `TilerContext<S>` reusing caller-supplied block caches.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
     pub fn with_caches(
         store: S,
         block_cache: Arc<SingleflightBlockCache>,

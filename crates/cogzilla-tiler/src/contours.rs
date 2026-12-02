@@ -199,24 +199,45 @@ pub fn encode_vector_tile_bytes(
     Ok((Bytes::from(bytes), fmt.content_type()))
 }
 
+/// Inputs for [`encode_pixel_center_contours`].
+#[derive(Debug)]
+pub struct PixelCenterContourRequest<'a> {
+    /// Destination bounding box in `dst_crs` coordinates (`[minx, miny, maxx, maxy]`).
+    pub dst_bbox: [f64; 4],
+    /// Destination CRS for the pixel-center scalar grid.
+    pub dst_crs: &'a CrsModel,
+    /// Grid width in pixels.
+    pub out_w: u32,
+    /// Grid height in pixels.
+    pub out_h: u32,
+    /// Row-major scalar grid values (`out_w * out_h`).
+    pub values: Vec<f64>,
+    /// Extraction mode (contours, isobands, or polygonize).
+    pub mode: VectorExtractMode,
+    /// Extraction level, smoothing, and simplification specification.
+    pub spec: &'a ContourExtractSpec,
+    /// Output vector format (GeoJSON or MVT).
+    pub fmt: VectorTileFormat,
+}
+
 /// Extract and encode contours, isobands, or polygonized features from a pixel-center scalar grid.
 pub fn encode_pixel_center_contours(
-    dst_bbox: [f64; 4],
-    dst_crs: &CrsModel,
-    out_w: u32,
-    out_h: u32,
-    values: Vec<f64>,
-    mode: VectorExtractMode,
-    spec: &ContourExtractSpec,
-    fmt: VectorTileFormat,
+    req: PixelCenterContourRequest<'_>,
 ) -> Result<(Bytes, &'static str), TilerError> {
-    let grid = ContourGrid::from_pixel_centers(dst_bbox, out_w as usize, out_h as usize, values)
-        .map_err(TilerError::BadRequest)?;
-    let bytes = match fmt {
-        VectorTileFormat::GeoJson => extract_vector_geojson(&grid, dst_crs, dst_crs, mode, spec)?,
-        VectorTileFormat::Mvt => extract_vector_mvt(&grid, dst_bbox, mode, spec, 0)?,
+    let grid = ContourGrid::from_pixel_centers(
+        req.dst_bbox,
+        req.out_w as usize,
+        req.out_h as usize,
+        req.values,
+    )
+    .map_err(TilerError::BadRequest)?;
+    let bytes = match req.fmt {
+        VectorTileFormat::GeoJson => {
+            extract_vector_geojson(&grid, req.dst_crs, req.dst_crs, req.mode, req.spec)?
+        }
+        VectorTileFormat::Mvt => extract_vector_mvt(&grid, req.dst_bbox, req.mode, req.spec, 0)?,
     };
-    Ok((Bytes::from(bytes), fmt.content_type()))
+    Ok((Bytes::from(bytes), req.fmt.content_type()))
 }
 
 /// Decode tightly packed little-endian `f32` raster bytes into an `f64` scalar grid.
@@ -309,7 +330,16 @@ pub async fn extract_cog_contours<S: CogBlockStore>(
         },
     )
     .await?;
-    encode_pixel_center_contours(dst_bbox, dst_crs, out_w, out_h, values, mode, spec, fmt)
+    encode_pixel_center_contours(PixelCenterContourRequest {
+        dst_bbox,
+        dst_crs,
+        out_w,
+        out_h,
+        values,
+        mode,
+        spec,
+        fmt,
+    })
 }
 
 /// Sample one or more COGs for a TMS tile and encode vector features according to `plan`.

@@ -25,6 +25,7 @@ thread_local! {
 /// Fused 3-band bilinear + rescale for a single-block raw typed slice (`u8`, `u16`, or `f32`).
 /// Computes floor/frac and `(p00, p01)` once per pixel across all 3 bands, with NEON 4-wide /
 /// AVX2 8-wide FMA bilinear + rescale.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn bilinear_rgb_single_block_row<const N: usize, T: Copy, F>(
     u_row: &[f32; N],
@@ -317,6 +318,7 @@ pub(super) fn bilinear_rgb_single_block_row<const N: usize, T: Copy, F>(
 
 // SAFETY: Caller checks AVX2+FMA and guarantees `stride >= 2`, `max_y >= 0`, `r_ptr`/`g_ptr`/`b_ptr` cover `(max_y + 2) * stride` elements, and `row_rgb.len() >= N * 3`.
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn bilinear_rgb_single_block_row_avx2<const N: usize, T: Copy, F: Fn(T) -> f32>(
     u_row: &[f32; N],
@@ -654,6 +656,7 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
 /// ARM NEON 4-wide bilinear row sampler for interleaved `RgbU8Channel` on `Separable1D`
 /// (hoisted `y0`/`fy` once per scanline, 1 cache-line load per sample pair).
 #[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn bilinear_row_rgb_u8_separable_neon<const N: usize>(
     u_coords: &[f32; N],
@@ -800,6 +803,7 @@ unsafe fn bilinear_row_rgb_u8_separable_neon<const N: usize>(
 /// WebAssembly `simd128` 4-wide bilinear row sampler for interleaved `RgbU8Channel` on
 /// `Separable1D` (hoisted `y0`/`fy` once per scanline).
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn bilinear_row_rgb_u8_separable_wasm<const N: usize>(
     u_coords: &[f32; N],
@@ -927,6 +931,7 @@ unsafe fn bilinear_row_rgb_u8_separable_wasm<const N: usize>(
 /// x86_64 AVX2+FMA 8-wide bilinear row sampler for interleaved `RgbU8Channel` on `Separable1D`.
 // SAFETY: Caller checks AVX2+FMA and guarantees `r0_ptr`/`r1_ptr` have `>= (max_x + 2) * 3` bytes and `row_rgb.len() >= N * 3`.
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn bilinear_row_rgb_u8_separable_avx2<const N: usize>(
     u_coords: &[f32; N],

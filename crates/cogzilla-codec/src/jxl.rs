@@ -330,6 +330,7 @@ fn grid_sample_f32(buf: &ImageBuffer, x: usize, y: usize, bd: BitDepth) -> f32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_band(
     buf: &ImageBuffer,
     bd: BitDepth,
