@@ -19,7 +19,7 @@ use crate::encode::encode_rgba_output;
 
 use super::grid_coords::ZarrExactInt64Plane;
 use super::selection::{
-    ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec, effective_zarr_nodata,
+    ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec,
 };
 
 /// Returns `Some(SampleType::Int64 | SampleType::Uint64)` when a Zarr render should take the
@@ -222,6 +222,11 @@ pub fn window_blocks_as_band_source<'a>(
     src
 }
 
+/// Wrap decoded Zarr window blocks in a [`BandSource`] with CF scale/offset configured.
+///
+/// Nodata masking (including any request-level `nodata` override) is applied at the Zarr chunk
+/// decode boundary by [`read_zarr_window`](super::selection::read_zarr_window), so `BandSource`
+/// does not re-mask post-decode (#1250).
 pub fn configure_band_source<'a>(
     wb: &'a ZarrWindowBlocks,
     refs: &'a [Option<&'a cogzilla_codec::DecodedBand>],
@@ -230,14 +235,10 @@ pub fn configure_band_source<'a>(
     nodata: Option<f64>,
     selection: &ZarrBandSelection,
 ) -> BandSource<'a> {
+    let _ = (dtype, nodata);
     let mut src = window_blocks_as_band_source(wb, refs);
-    if !selection.is_temporal() {
-        if !unscale {
-            src = src.without_scale_offset();
-        }
-        if let Some(nd) = effective_zarr_nodata(dtype, nodata) {
-            src = src.with_nodata_override(Some(nd as f32));
-        }
+    if !selection.is_temporal() && !unscale {
+        src = src.without_scale_offset();
     }
     src
 }

@@ -13,7 +13,7 @@ use cogzilla_zarr::{
     SelectedVariable, TemporalCubeGpu, TemporalOp, TemporalParams, TemporalSlice, TrendUnit,
     ZarrCaps, ZarrError, ZarrHierarchy, ZarrStore, ZarrWindowBlocks, harmonic_angular_freq,
     normalize_temporal_slices, parse_sel_params, parse_temporal_op,
-    read_chunk_window_with_slices_and_caps, read_coord_1d_values,
+    read_coord_1d_values,
     read_temporal_window_nd_with_caps_and_gpu, resolve_sel_indices, resolve_sel_indices_values,
     resolve_sel_range_indices, resolve_trend_unit,
 };
@@ -854,19 +854,19 @@ pub async fn read_zarr_window<Z: ZarrStore>(
     } = *params;
     let wb = match selection {
         ZarrBandSelection::Single(pinned) => {
-            read_chunk_window_with_slices_and_caps(
-                store,
+            cogzilla_zarr::ChunkWindowRequest::new(
                 &sel_var.store_prefix,
                 sel_var.meta,
-                &sel_var.dims,
-                pinned,
                 x0,
                 y0,
                 x1,
                 y1,
-                max_concurrency,
-                caps,
             )
+            .with_slices(&sel_var.dims, pinned)
+            .with_concurrency(max_concurrency)
+            .with_caps(*caps)
+            .with_nodata_override(effective_zarr_nodata(sel_var.meta.dtype, nodata))
+            .read_chunk_window(store)
             .await?
         }
         ZarrBandSelection::Temporal(plan) => {

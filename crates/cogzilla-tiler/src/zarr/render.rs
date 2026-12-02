@@ -45,6 +45,7 @@ fn build_gpu_source_key<'a>(
     array_path: &'a str,
     selection: &'a ZarrBandSelection,
     lon_wrap_shift: bool,
+    nodata_override: Option<f64>,
 ) -> ZarrGpuSourceKey<'a> {
     let (pinned_slices, temporal_op, temporal_slices) = match selection {
         ZarrBandSelection::Single(p) => (p.as_slice(), None, &[][..]),
@@ -58,6 +59,7 @@ fn build_gpu_source_key<'a>(
         temporal_op,
         temporal_slices,
         lon_wrap_shift: u32::from(lon_wrap_shift),
+        nodata_override,
     }
 }
 
@@ -67,9 +69,17 @@ pub fn make_zarr_slab_key(
     array_path: &str,
     selection: &ZarrBandSelection,
     lon_wrap_shift: bool,
+    nodata_override: Option<f64>,
     src: &BandSource<'_>,
 ) -> Option<SlabKey> {
-    let zkey = build_gpu_source_key(store_url, validator, array_path, selection, lon_wrap_shift);
+    let zkey = build_gpu_source_key(
+        store_url,
+        validator,
+        array_path,
+        selection,
+        lon_wrap_shift,
+        nodata_override,
+    );
     GpuBackend::zarr_slab_key(&zkey, 0, src)
 }
 
@@ -79,9 +89,17 @@ pub fn make_zarr_multiband_key(
     array_path: &str,
     selection: &ZarrBandSelection,
     lon_wrap_shift: bool,
+    nodata_override: Option<f64>,
     src: &BandSource<'_>,
 ) -> Option<MultiBandSlabKey> {
-    let zkey = build_gpu_source_key(store_url, validator, array_path, selection, lon_wrap_shift);
+    let zkey = build_gpu_source_key(
+        store_url,
+        validator,
+        array_path,
+        selection,
+        lon_wrap_shift,
+        nodata_override,
+    );
     GpuBackend::zarr_multiband_key(&zkey, &[1], std::slice::from_ref(src))
 }
 
@@ -161,6 +179,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
         array_path,
         selection,
         built.lon_wrap_shift,
+        opts.nodata,
         src,
     );
     let dem_params = |alg: DemAlgorithm| -> (DemAlgorithm, f32, f32) {
@@ -204,6 +223,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
                     array_path,
                     selection,
                     built.lon_wrap_shift,
+                    opts.nodata,
                     src,
                 );
                 gpu.try_render_bbox(
@@ -306,6 +326,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
                 array_path,
                 selection,
                 built.lon_wrap_shift,
+                opts.nodata,
                 src,
             );
             render_styled(

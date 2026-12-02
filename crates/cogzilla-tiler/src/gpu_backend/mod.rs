@@ -455,6 +455,12 @@ fn zarr_dataset_id(zarr: &ZarrGpuSourceKey<'_>, srcs: &[&BandSource<'_>]) -> u64
     h.write_usize(zarr.array_path.len());
     h.write(zarr.array_path.as_bytes());
     h.write_u32(zarr.lon_wrap_shift);
+    if let Some(nd) = zarr.nodata_override {
+        h.write_u8(1);
+        h.write_u64(canonical_f64_bits(nd));
+    } else {
+        h.write_u8(0);
+    }
     h.write_usize(zarr.pinned_slices.len());
     for &(axis, idx) in zarr.pinned_slices {
         h.write_usize(axis);
