@@ -413,6 +413,121 @@ pub fn discretize_geodesic_profile(
     })
 }
 
+struct NativeCellSubSegment {
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    len_m: f64,
+}
+
+struct ActiveNativeCellRun {
+    col: i64,
+    row: i64,
+    start_m: f64,
+    total_len_m: f64,
+    sub_segs: Vec<NativeCellSubSegment>,
+}
+
+impl ActiveNativeCellRun {
+    fn midpoint(&self) -> (f64, f64, f64) {
+        let d_mid = self.start_m + 0.5 * self.total_len_m;
+        let fallback_pt = self
+            .sub_segs
+            .last()
+            .map_or((self.col as f64 + 0.5, self.row as f64 + 0.5), |s| {
+                (s.bx, s.by)
+            });
+        let (mut mx, mut my) = if self.sub_segs.len() == 1 {
+            let s = &self.sub_segs[0];
+            (0.5 * (s.ax + s.bx), 0.5 * (s.ay + s.by))
+        } else if self.total_len_m > 0.0 {
+            let half_m = 0.5 * self.total_len_m;
+            let mut acc = 0.0;
+            let mut chosen = fallback_pt;
+            for s in &self.sub_segs {
+                if acc + s.len_m >= half_m {
+                    let u = if s.len_m > 0.0 {
+                        ((half_m - acc) / s.len_m).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    chosen = (s.ax + u * (s.bx - s.ax), s.ay + u * (s.by - s.ay));
+                    break;
+                }
+                acc += s.len_m;
+            }
+            chosen
+        } else {
+            let total_px: f64 = self
+                .sub_segs
+                .iter()
+                .map(|s| (s.bx - s.ax).hypot(s.by - s.ay))
+                .sum();
+            let half_px = 0.5 * total_px;
+            let mut acc_px = 0.0;
+            let mut chosen = fallback_pt;
+            for s in &self.sub_segs {
+                let px_len = (s.bx - s.ax).hypot(s.by - s.ay);
+                if acc_px + px_len >= half_px {
+                    let u = if px_len > 0.0 {
+                        ((half_px - acc_px) / px_len).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    chosen = (s.ax + u * (s.bx - s.ax), s.ay + u * (s.by - s.ay));
+                    break;
+                }
+                acc_px += px_len;
+            }
+            chosen
+        };
+
+        // Keep representative pixel coordinates inside [col, col + 1) x [row, row + 1)
+        // even if a path bounces off a cell boundary at its midpoint.
+        let c_lo = self.col as f64;
+        let c_hi = (self.col + 1) as f64;
+        if mx < c_lo {
+            mx = c_lo + 1e-9;
+        } else if mx >= c_hi {
+            mx = c_hi - 1e-9;
+        }
+        let r_lo = self.row as f64;
+        let r_hi = (self.row + 1) as f64;
+        if my < r_lo {
+            my = r_lo + 1e-9;
+        } else if my >= r_hi {
+            my = r_hi - 1e-9;
+        }
+
+        (mx, my, d_mid)
+    }
+    fn flush_into(
+        self,
+        crs: &CrsModel,
+        p2c: &Affine2D,
+        max_output_samples: usize,
+        distances_m: &mut Vec<f64>,
+        lonlat_pts: &mut Vec<(f64, f64)>,
+    ) -> Result<(), TilerError> {
+        if lonlat_pts.len() >= max_output_samples {
+            return Err(TilerError::BadRequest(format!(
+                "mode=native transect intersects > {max_output_samples} native cells; shorten transect or specify samples=/step_m="
+            )));
+        }
+        let (mx, my, d_mid) = self.midpoint();
+        let (sx, sy) = p2c.forward(mx, my);
+        let (plon, plat) = crs.to_lonlat_deg(sx, sy);
+        if let Some(nlon) = normalize_geographic_lon(plon)
+            && plat.is_finite()
+        {
+            distances_m.push(d_mid);
+            lonlat_pts.push((nlon, plat));
+        }
+        Ok(())
+    }
+}
+
 /// Discretize polyline parts strictly along intersected native pixel cells (`mode=native`).
 pub fn discretize_native_profile(
     parts_lonlat: &[Vec<(f64, f64)>],
@@ -449,6 +564,7 @@ pub fn discretize_native_profile(
         if is_multi {
             part_breaks.push(lonlat_pts.len());
         }
+        let mut active_run: Option<ActiveNativeCellRun> = None;
         for seg in part.windows(2) {
             let (lon0, lat0) = seg[0];
             let (lon1, lat1) = seg[1];
@@ -536,19 +652,45 @@ pub fn discretize_native_profile(
                         let c = mx.floor() as i64;
                         let r = my.floor() as i64;
                         if c >= 0 && c < w_i && r >= 0 && r < h_i {
-                            if lonlat_pts.len() >= max_output_samples {
-                                return Err(TilerError::BadRequest(format!(
-                                    "mode=native transect intersects > {max_output_samples} native cells; shorten transect or specify samples=/step_m="
-                                )));
-                            }
-                            let (sx, sy) = p2c.forward(mx, my);
-                            let (plon, plat) = crs.to_lonlat_deg(sx, sy);
-                            if let Some(nlon) = normalize_geographic_lon(plon)
-                                && plat.is_finite()
+                            let sub_seg = NativeCellSubSegment {
+                                ax: x0 + ta * dx,
+                                ay: y0 + ta * dy,
+                                bx: x0 + tb * dx,
+                                by: y0 + tb * dy,
+                                len_m: (tb - ta) * seg_len,
+                            };
+                            if let Some(run) = active_run.as_mut()
+                                && run.col == c
+                                && run.row == r
                             {
-                                distances_m.push(total_length_m + t_mid * seg_len);
-                                lonlat_pts.push((nlon, plat));
+                                run.total_len_m += sub_seg.len_m;
+                                run.sub_segs.push(sub_seg);
+                            } else {
+                                if let Some(run) = active_run.take() {
+                                    run.flush_into(
+                                        crs,
+                                        p2c,
+                                        max_output_samples,
+                                        &mut distances_m,
+                                        &mut lonlat_pts,
+                                    )?;
+                                }
+                                active_run = Some(ActiveNativeCellRun {
+                                    col: c,
+                                    row: r,
+                                    start_m: total_length_m + ta * seg_len,
+                                    total_len_m: sub_seg.len_m,
+                                    sub_segs: vec![sub_seg],
+                                });
                             }
+                        } else if let Some(run) = active_run.take() {
+                            run.flush_into(
+                                crs,
+                                p2c,
+                                max_output_samples,
+                                &mut distances_m,
+                                &mut lonlat_pts,
+                            )?;
                         }
                     }
                 } else {
@@ -560,6 +702,15 @@ pub fn discretize_native_profile(
                     }
                 }
             } else {
+                if let Some(run) = active_run.take() {
+                    run.flush_into(
+                        crs,
+                        p2c,
+                        max_output_samples,
+                        &mut distances_m,
+                        &mut lonlat_pts,
+                    )?;
+                }
                 candidate_cells = candidate_cells.saturating_add(1);
                 if candidate_cells > max_candidate_cells {
                     return Err(TilerError::BadRequest(format!(
@@ -568,6 +719,15 @@ pub fn discretize_native_profile(
                 }
             }
             total_length_m += seg_len;
+        }
+        if let Some(run) = active_run.take() {
+            run.flush_into(
+                crs,
+                p2c,
+                max_output_samples,
+                &mut distances_m,
+                &mut lonlat_pts,
+            )?;
         }
     }
 
@@ -934,5 +1094,192 @@ mod tests {
             matches!(err_zig, TilerError::BadRequest(_)),
             "expected BadRequest for 10k-vertex off-raster Zarr transect, got {err_zig:?}"
         );
+    }
+
+    fn four_by_one_grid() -> (CrsModel, Affine2D, [u8; 4]) {
+        // 4 x 1 EPSG:4326 raster covering [0, 0, 4, 1] with cell values [10, 20, 30, 40].
+        let p2c = Affine2D {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: -1.0,
+            f: 1.0,
+        };
+        (CrsModel::Geographic, p2c, [10, 20, 30, 40])
+    }
+
+    fn sample_nearest_4x1(p2c: &Affine2D, samples: &[u8; 4], pts: &[(f64, f64)]) -> Vec<u8> {
+        let inv = p2c.invert().unwrap();
+        pts.iter()
+            .map(|&(lon, lat)| {
+                let (px, py) = inv.forward(lon, lat);
+                let col = px.floor() as usize;
+                let row = py.floor() as usize;
+                assert_eq!(row, 0, "expected row 0 for ({lon}, {lat}), got {row}");
+                samples[col]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn native_profile_merges_collinear_vertices_inside_cell_1242() {
+        let (crs, p2c, raster) = four_by_one_grid();
+
+        let base = discretize_native_profile(
+            &[vec![(0.2, 0.5), (2.8, 0.5)]],
+            false,
+            &crs,
+            &p2c,
+            4,
+            1,
+            MAX_PROFILE_OUTPUT_SAMPLES,
+        )
+        .unwrap();
+        assert_eq!(sample_nearest_4x1(&p2c, &raster, &base.lonlat_pts), vec![10, 20, 30]);
+        assert!((base.lonlat_pts[0].0 - 0.6).abs() < 1e-9);
+        assert!((base.lonlat_pts[1].0 - 1.5).abs() < 1e-9);
+        assert!((base.lonlat_pts[2].0 - 2.4).abs() < 1e-9);
+
+        // Single intermediate collinear vertex inside cell 0.
+        let with_one = discretize_native_profile(
+            &[vec![(0.2, 0.5), (0.6, 0.5), (2.8, 0.5)]],
+            false,
+            &crs,
+            &p2c,
+            4,
+            1,
+            MAX_PROFILE_OUTPUT_SAMPLES,
+        )
+        .unwrap();
+        assert_eq!(sample_nearest_4x1(&p2c, &raster, &with_one.lonlat_pts), vec![10, 20, 30]);
+        assert_eq!(with_one.lonlat_pts.len(), base.lonlat_pts.len());
+        for i in 0..base.lonlat_pts.len() {
+            assert!(
+                (with_one.lonlat_pts[i].0 - base.lonlat_pts[i].0).abs() < 1e-9,
+                "lon mismatch at {i}: {} vs {}",
+                with_one.lonlat_pts[i].0,
+                base.lonlat_pts[i].0
+            );
+            assert!(
+                (with_one.lonlat_pts[i].1 - base.lonlat_pts[i].1).abs() < 1e-9,
+                "lat mismatch at {i}"
+            );
+            assert!(
+                (with_one.distances_m[i] - base.distances_m[i]).abs() < 0.1,
+                "distance mismatch at {i}: {} vs {}",
+                with_one.distances_m[i],
+                base.distances_m[i]
+            );
+        }
+
+        // Multiple intermediate collinear vertices inside cell 0.
+        let with_many = discretize_native_profile(
+            &[vec![
+                (0.2, 0.5),
+                (0.4, 0.5),
+                (0.6, 0.5),
+                (0.8, 0.5),
+                (2.8, 0.5),
+            ]],
+            false,
+            &crs,
+            &p2c,
+            4,
+            1,
+            MAX_PROFILE_OUTPUT_SAMPLES,
+        )
+        .unwrap();
+        assert_eq!(sample_nearest_4x1(&p2c, &raster, &with_many.lonlat_pts), vec![10, 20, 30]);
+        assert_eq!(with_many.lonlat_pts.len(), 3);
+        for i in 0..3 {
+            assert!((with_many.lonlat_pts[i].0 - base.lonlat_pts[i].0).abs() < 1e-9);
+            assert!(
+                (with_many.distances_m[i] - base.distances_m[i]).abs() < 0.1,
+                "distance mismatch at {i}: {} vs {}",
+                with_many.distances_m[i],
+                base.distances_m[i]
+            );
+        }
+
+        // Vertex landing exactly on the cell 0 / cell 1 boundary.
+        let on_boundary = discretize_native_profile(
+            &[vec![(0.2, 0.5), (1.0, 0.5), (2.8, 0.5)]],
+            false,
+            &crs,
+            &p2c,
+            4,
+            1,
+            MAX_PROFILE_OUTPUT_SAMPLES,
+        )
+        .unwrap();
+        assert_eq!(sample_nearest_4x1(&p2c, &raster, &on_boundary.lonlat_pts), vec![10, 20, 30]);
+        assert_eq!(on_boundary.lonlat_pts.len(), 3);
+        for i in 0..3 {
+            assert!((on_boundary.lonlat_pts[i].0 - base.lonlat_pts[i].0).abs() < 1e-9);
+            assert!(
+                (on_boundary.distances_m[i] - base.distances_m[i]).abs() < 0.1,
+                "distance mismatch at {i}: {} vs {}",
+                on_boundary.distances_m[i],
+                base.distances_m[i]
+            );
+        }
+    }
+
+    #[test]
+    fn native_profile_preserves_cell_reentry_and_multilinestring_parts_1242() {
+        let (crs, p2c, raster) = four_by_one_grid();
+
+        // 1. Path leaves cell 0 -> enters cell 1 -> returns to cell 0: must emit [10, 20, 10].
+        let uturn = discretize_native_profile(
+            &[vec![(0.2, 0.5), (1.5, 0.5), (0.2, 0.5)]],
+            false,
+            &crs,
+            &p2c,
+            4,
+            1,
+            MAX_PROFILE_OUTPUT_SAMPLES,
+        )
+        .unwrap();
+        assert_eq!(sample_nearest_4x1(&p2c, &raster, &uturn.lonlat_pts), vec![10, 20, 10]);
+        assert!(uturn.distances_m[0] < uturn.distances_m[1]);
+        assert!(uturn.distances_m[1] < uturn.distances_m[2]);
+        assert!(uturn.distances_m[2] < uturn.length_m);
+
+        // 2. Disconnected MultiLineString parts both touching cell 0: must NOT merge across parts.
+        let multi = discretize_native_profile(
+            &[
+                vec![(0.2, 0.5), (0.8, 0.5)],
+                vec![(0.3, 0.5), (1.6, 0.5)],
+            ],
+            true,
+            &crs,
+            &p2c,
+            4,
+            1,
+            MAX_PROFILE_OUTPUT_SAMPLES,
+        )
+        .unwrap();
+        assert_eq!(sample_nearest_4x1(&p2c, &raster, &multi.lonlat_pts), vec![10, 10, 20]);
+        assert_eq!(multi.part_breaks, Some(vec![0, 1]));
+        assert!(multi.distances_m[0] < multi.distances_m[1]);
+        assert!(multi.distances_m[1] < multi.distances_m[2]);
+
+        // 3. Path leaves raster bounds from cell 0 and re-enters cell 0: must emit [10, 10].
+        let leave_and_reenter = discretize_native_profile(
+            &[vec![(0.2, 0.5), (-0.5, 0.5), (0.2, 0.5)]],
+            false,
+            &crs,
+            &p2c,
+            4,
+            1,
+            MAX_PROFILE_OUTPUT_SAMPLES,
+        )
+        .unwrap();
+        assert_eq!(
+            sample_nearest_4x1(&p2c, &raster, &leave_and_reenter.lonlat_pts),
+            vec![10, 10]
+        );
+        assert!(leave_and_reenter.distances_m[0] < leave_and_reenter.distances_m[1]);
     }
 }
