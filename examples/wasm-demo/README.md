@@ -8,9 +8,9 @@ Runs `cogzilla`'s TIFF parser, codecs, pure-Rust projections, expression VM, DEM
 
 ```bash
 rustup target add wasm32-unknown-unknown
-cargo build --target wasm32-unknown-unknown --release -p cogzilla-wasm
-wasm-bindgen --target web --out-dir examples/wasm-demo/pkg \
-  target/wasm32-unknown-unknown/release/cogzilla_wasm.wasm
+# Build both +simd128 (pkg/) and portable scalar fallback (pkg-scalar/):
+bash scripts/build-wasm.sh dual
+# Or a single variant: scripts/build-wasm.sh [simd128|scalar|relaxed-simd|threads]
 
 # Serve static files locally (any static HTTP server works, e.g. GitHub Pages)
 python3 -m http.server 8090 --directory examples/wasm-demo
