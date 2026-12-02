@@ -1406,16 +1406,23 @@ pub fn sample_general_unwidened(
         ResampleMode::Gauss => {
             let cx = u.round() as i32;
             let cy = v.round() as i32;
+            let mut wx = [0.0f32; 3];
+            let mut wy = [0.0f32; 3];
+            for i in 0..3 {
+                let d = i as i32 - 1;
+                let xdiff = (cx + d) as f32 - u;
+                let ydiff = (cy + d) as f32 - v;
+                wx[i] = (-0.888_888_9 * xdiff * xdiff).exp();
+                wy[i] = (-0.888_888_9 * ydiff * ydiff).exp();
+            }
             let mut sum = 0.0f32;
             let mut wsum = 0.0f32;
             let mut wtot = 0.0f32;
-            for dy in -1..=1 {
-                let ry = cy + dy;
-                let ydiff = ry as f32 - v;
-                for dx in -1..=1 {
-                    let rx = cx + dx;
-                    let xdiff = rx as f32 - u;
-                    let w = (-0.888_888_9 * (xdiff * xdiff + ydiff * ydiff)).exp();
+            for (yi, &wy_i) in wy.iter().enumerate() {
+                let ry = cy + (yi as i32 - 1);
+                for (xi, &wx_i) in wx.iter().enumerate() {
+                    let rx = cx + (xi as i32 - 1);
+                    let w = wx_i * wy_i;
                     wtot += w;
                     let s = src.sample_checked(rx, ry);
                     if !s.is_nan() {

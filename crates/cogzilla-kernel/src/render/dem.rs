@@ -557,25 +557,69 @@ pub(super) fn hillshade_dot_from_grad(
     }
 }
 
+use std::sync::OnceLock;
+
+/// Exact 256-entry sRGB byte -> linear `f32` lookup table (1 KiB, lazily initialized once).
 #[inline(always)]
-fn srgb_to_linear_ch(u: u8) -> f32 {
-    let c = (u as f32) * (1.0 / 255.0);
-    if c <= 0.04045 {
-        c * (1.0 / 12.92)
-    } else {
-        ((c + 0.055) * (1.0 / 1.055)).powf(2.4)
+pub(super) fn srgb_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0f32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let c = (i as f32) * (1.0 / 255.0);
+            *slot = if c <= 0.04045 {
+                c * (1.0 / 12.92)
+            } else {
+                ((c + 0.055) * (1.0 / 1.055)).powf(2.4)
+            };
+        }
+        t
+    })
+}
+
+/// 4096-entry linear `[0, 1]` -> sRGB `u8` lookup table indexed by `c.sqrt()` (4 KiB, lazily
+/// initialized once). Indexing by `sqrt(c)` concentrates resolution near 0 where the sRGB curve
+/// has steep slope, giving `<= 1` LSB max error with a single hardware `f32.sqrt` and zero `powf`.
+const LIN_TO_SRGB_LUT_LEN: usize = 4096;
+
+#[inline(always)]
+pub(super) fn linear_to_srgb_lut() -> &'static [u8; LIN_TO_SRGB_LUT_LEN] {
+    static LUT: OnceLock<[u8; LIN_TO_SRGB_LUT_LEN]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0u8; LIN_TO_SRGB_LUT_LEN];
+        let denom = (LIN_TO_SRGB_LUT_LEN - 1) as f64;
+        for (i, slot) in t.iter_mut().enumerate() {
+            let u = (i as f64) / denom;
+            let c = u * u;
+            let s = if c <= 0.0031308 {
+                c * 12.92
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            };
+            *slot = (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+        t
+    })
+}
+
+/// Fast cube root for non-negative `f32` using IEEE-754 bit-level initial guess + 2 Halley
+/// iterations (cubic convergence -> ~1.75 ULP max error across positive `f32`, zero `libm::powf`).
+#[inline(always)]
+pub(super) fn fast_cbrt_nonneg_f32(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
     }
+    let mut y = f32::from_bits(x.to_bits() / 3 + 0x2a51_7d47);
+    let y3 = y * y * y;
+    y *= (y3 + 2.0 * x) / (2.0 * y3 + x);
+    let y3 = y * y * y;
+    y * ((y3 + 2.0 * x) / (2.0 * y3 + x))
 }
 
 #[inline(always)]
-fn linear_to_srgb_ch(c: f32) -> u8 {
-    let c = c.clamp(0.0, 1.0);
-    let s = if c <= 0.0031308 {
-        c * 12.92
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    };
-    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+pub(super) fn linear_to_srgb_with_lut(c: f32, lut: &[u8; LIN_TO_SRGB_LUT_LEN]) -> u8 {
+    let idx = (c.clamp(0.0, 1.0).sqrt() * ((LIN_TO_SRGB_LUT_LEN - 1) as f32) + 0.5) as usize;
+    lut[idx.min(LIN_TO_SRGB_LUT_LEN - 1)]
 }
 
 /// Perceptually modulate an sRGB triple's OKLab lightness `L` around flat-ground illumination
@@ -592,17 +636,18 @@ pub fn oklab_modulate_rgb(
     if blend <= 0.0 {
         return rgb;
     }
-    let lr = srgb_to_linear_ch(rgb[0]);
-    let lg = srgb_to_linear_ch(rgb[1]);
-    let lb = srgb_to_linear_ch(rgb[2]);
+    let s2l = srgb_to_linear_lut();
+    let lr = s2l[usize::from(rgb[0])];
+    let lg = s2l[usize::from(rgb[1])];
+    let lb = s2l[usize::from(rgb[2])];
 
     let l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
     let m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
     let s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
 
-    let l_ = l.max(0.0).powf(1.0 / 3.0);
-    let m_ = m.max(0.0).powf(1.0 / 3.0);
-    let s_ = s.max(0.0).powf(1.0 / 3.0);
+    let l_ = fast_cbrt_nonneg_f32(l);
+    let m_ = fast_cbrt_nonneg_f32(m);
+    let s_ = fast_cbrt_nonneg_f32(s);
 
     let l_ok = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
     let a_ok = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
@@ -654,10 +699,11 @@ pub fn oklab_modulate_rgb(
         ob = g_gray + t * (ob - g_gray);
     }
 
+    let l2s = linear_to_srgb_lut();
     [
-        linear_to_srgb_ch(or),
-        linear_to_srgb_ch(og),
-        linear_to_srgb_ch(ob),
+        linear_to_srgb_with_lut(or, l2s),
+        linear_to_srgb_with_lut(og, l2s),
+        linear_to_srgb_with_lut(ob, l2s),
     ]
 }
 
@@ -1810,4 +1856,58 @@ pub fn render_dem_algorithm<const N: usize>(
             )
         }
     })
+}
+
+#[cfg(test)]
+mod oklab_lut_tests {
+    use super::*;
+
+    fn ref_srgb_to_linear(u: u8) -> f32 {
+        let c = (u as f32) * (1.0 / 255.0);
+        if c <= 0.04045 {
+            c * (1.0 / 12.92)
+        } else {
+            ((c + 0.055) * (1.0 / 1.055)).powf(2.4)
+        }
+    }
+
+    fn ref_linear_to_srgb(c: f32) -> u8 {
+        let c = c.clamp(0.0, 1.0);
+        let s = if c <= 0.0031308 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+    }
+
+    #[test]
+    fn srgb_and_cbrt_luts_match_powf_reference() {
+        let s2l = srgb_to_linear_lut();
+        for u in 0..=255u8 {
+            assert_eq!(s2l[usize::from(u)].to_bits(), ref_srgb_to_linear(u).to_bits());
+        }
+
+        let l2s = linear_to_srgb_lut();
+        let mut max_lsb_err = 0u8;
+        for k in 0..=10_000u32 {
+            let c = (k as f32) / 10_000.0;
+            let got = linear_to_srgb_with_lut(c, l2s);
+            let exp = ref_linear_to_srgb(c);
+            max_lsb_err = max_lsb_err.max(got.abs_diff(exp));
+        }
+        assert!(max_lsb_err <= 1, "linear_to_srgb max LSB error {max_lsb_err} > 1");
+
+        assert_eq!(fast_cbrt_nonneg_f32(0.0), 0.0);
+        assert_eq!(fast_cbrt_nonneg_f32(-1.0), 0.0);
+        let mut max_rel = 0.0f32;
+        for k in 1..=20_000u32 {
+            let x = ((k as f32) / 20_000.0).powi(3);
+            let got = fast_cbrt_nonneg_f32(x);
+            let exp = x.powf(1.0 / 3.0);
+            let rel = (got - exp).abs() / exp.max(1e-30);
+            max_rel = max_rel.max(rel);
+        }
+        assert!(max_rel < 1e-6, "fast_cbrt max rel err {max_rel:e} >= 1e-6");
+    }
 }

@@ -11,7 +11,10 @@ use std::f32::consts::TAU;
 use cogzilla_raster::dem::{DemAlgorithm, OpennessKind};
 
 
-use super::dem::{dem_gradient, hillshade_dot_from_grad, oklab_modulate_rgb};
+use super::dem::{
+    dem_gradient, fast_cbrt_nonneg_f32, hillshade_dot_from_grad, linear_to_srgb_lut,
+    linear_to_srgb_with_lut, oklab_modulate_rgb, srgb_to_linear_lut,
+};
 use super::rescale_u8;
 
 const RAD_TO_DEG: f32 = 180.0 / std::f32::consts::PI;
@@ -807,35 +810,18 @@ pub fn oklab_modulate_rgb_horizon(rgb: [u8; 3], p: HorizonModulateParams) -> [u8
         dot
     };
 
-    let srgb_to_lin = |u: u8| -> f32 {
-        let c = (u as f32) * (1.0 / 255.0);
-        if c <= 0.04045 {
-            c * (1.0 / 12.92)
-        } else {
-            ((c + 0.055) * (1.0 / 1.055)).powf(2.4)
-        }
-    };
-    let lin_to_srgb = |c: f32| -> u8 {
-        let c = c.clamp(0.0, 1.0);
-        let s = if c <= 0.0031308 {
-            c * 12.92
-        } else {
-            1.055 * c.powf(1.0 / 2.4) - 0.055
-        };
-        (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
-    };
-
-    let lr = srgb_to_lin(rgb[0]);
-    let lg = srgb_to_lin(rgb[1]);
-    let lb = srgb_to_lin(rgb[2]);
+    let s2l = srgb_to_linear_lut();
+    let lr = s2l[usize::from(rgb[0])];
+    let lg = s2l[usize::from(rgb[1])];
+    let lb = s2l[usize::from(rgb[2])];
 
     let l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
     let m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
     let s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
 
-    let l_ = l.max(0.0).powf(1.0 / 3.0);
-    let m_ = m.max(0.0).powf(1.0 / 3.0);
-    let s_ = s.max(0.0).powf(1.0 / 3.0);
+    let l_ = fast_cbrt_nonneg_f32(l);
+    let m_ = fast_cbrt_nonneg_f32(m);
+    let s_ = fast_cbrt_nonneg_f32(s);
 
     let l_ok = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
     let a_ok = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
@@ -891,7 +877,12 @@ pub fn oklab_modulate_rgb_horizon(rgb: [u8; 3], p: HorizonModulateParams) -> [u8
         ob = g_gray + t * (ob - g_gray);
     }
 
-    [lin_to_srgb(or), lin_to_srgb(og), lin_to_srgb(ob)]
+    let l2s = linear_to_srgb_lut();
+    [
+        linear_to_srgb_with_lut(or, l2s),
+        linear_to_srgb_with_lut(og, l2s),
+        linear_to_srgb_with_lut(ob, l2s),
+    ]
 }
 
 /// Evaluate fused hypsometric `ShadedRelief` with optional horizon cast shadows and Sky-View Factor

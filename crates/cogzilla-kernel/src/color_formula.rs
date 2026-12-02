@@ -149,14 +149,15 @@ impl ColorFormula {
                     // color-operations' `sigmoidal`, term for term: positive contrast raises
                     // contrast, negative lowers it (the inverse curve).
                     let (alpha, beta) = (if bias == 0.0 { f64::EPSILON } else { bias }, contrast);
+                    let sig0 = 1.0 / (1.0 + (beta * alpha).exp());
+                    let sig1 = 1.0 / (1.0 + (beta * (alpha - 1.0)).exp());
                     let sig = |x: f64| -> f64 {
                         if beta > 0.0 {
-                            let numerator = 1.0 / (1.0 + (beta * (alpha - x)).exp()) - 1.0 / (1.0 + (beta * alpha).exp());
-                            let denominator = 1.0 / (1.0 + (beta * (alpha - 1.0)).exp()) - 1.0 / (1.0 + (beta * alpha).exp());
+                            let numerator = 1.0 / (1.0 + (beta * (alpha - x)).exp()) - sig0;
+                            let denominator = sig1 - sig0;
                             numerator / denominator
                         } else {
-                            let inner = (x / (1.0 + (beta * alpha - beta).exp())) - (x / (1.0 + (beta * alpha).exp()))
-                                + (1.0 / (1.0 + (beta * alpha).exp()));
+                            let inner = x * sig1 - x * sig0 + sig0;
                             ((beta * alpha) - ((1.0 / inner) - 1.0).ln()) / beta
                         }
                     };
