@@ -32,9 +32,10 @@ pub(crate) fn catalog_err_to_tiler(err: impl Into<TilerError>) -> TilerError {
 
 #[cfg(not(target_arch = "wasm32"))]
 type SceneRead<'a> =
-    Pin<Box<dyn Future<Output = Result<Bytes, SceneFailure>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<(Bytes, cogzilla_raster::SampleType), SceneFailure>> + Send + 'a>>;
 #[cfg(target_arch = "wasm32")]
-type SceneRead<'a> = Pin<Box<dyn Future<Output = Result<Bytes, SceneFailure>> + 'a>>;
+type SceneRead<'a> =
+    Pin<Box<dyn Future<Output = Result<(Bytes, cogzilla_raster::SampleType), SceneFailure>> + 'a>>;
 
 struct ScenesInOrder<'a, S: CogBlockStore> {
     ctx: &'a TilerContext<S>,
@@ -220,6 +221,7 @@ struct SceneFoldOutcome {
     opened_any: bool,
     last_err: Option<TilerError>,
     failed_assets: Vec<String>,
+    sample_type: Option<cogzilla_raster::SampleType>,
 }
 
 impl SceneFailure {
@@ -231,7 +233,7 @@ impl SceneFailure {
 }
 
 impl<'a, S: CogBlockStore> ScenesInOrder<'a, S> {
-    async fn next(&mut self) -> Option<Result<Bytes, SceneFailure>> {
+    async fn next(&mut self) -> Option<Result<(Bytes, cogzilla_raster::SampleType), SceneFailure>> {
         while self.reading.len() < self.window && self.next < self.scenes.len() {
             let scene = &self.scenes[self.next];
             self.reading.push_back(Box::pin(
@@ -380,11 +382,16 @@ impl<S: CogBlockStore> TilerContext<S> {
         scene: &[String],
         base: TileDispatch<'_>,
         unscale: bool,
-    ) -> Result<Bytes, SceneFailure> {
+    ) -> Result<(Bytes, cogzilla_raster::SampleType), SceneFailure> {
         let cogs = self
             .open_scene(scene)
             .await
             .map_err(SceneFailure::Unopened)?;
+        let sample_type = cogs
+            .iter()
+            .map(|c| c.index.full_res().sample_type)
+            .reduce(crate::array_type::wider_type)
+            .unwrap_or(cogzilla_raster::SampleType::Float64);
         let folded = if unscale && cogs.len() == 1 {
             fold_scene_unscale(&cogs[0], base.style, base.unscale)
         } else {
@@ -400,7 +407,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             &crate::ortho::OrthoOptions::default(),
         )
         .await
-        .map(|(b, _)| b)
+        .map(|(b, _)| (b, sample_type))
         .map_err(SceneFailure::Unread)
     }
 
@@ -515,7 +522,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 .all(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]).is_nan())
         };
         while let Some(scene) = reading.next().await {
-            let scene = scene.map_err(SceneFailure::into_error)?;
+            let (scene, _) = scene.map_err(SceneFailure::into_error)?;
             if scene.len() == len && !nothing(&scene) {
                 each(&scene);
             }
@@ -589,6 +596,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         let mut opened_any = false;
         let mut last_err: Option<TilerError> = None;
         let mut failed_assets: Vec<String> = Vec::new();
+        let mut sample_type: Option<cogzilla_raster::SampleType> = None;
         let mut scene_i = 0usize;
         let scene_style = scene_req.style.for_mosaic_scene();
         let scene_req = TileDispatch { style: &scene_style, ..scene_req };
@@ -600,10 +608,10 @@ impl<S: CogBlockStore> TilerContext<S> {
             let Some(src) = reading.next().await else {
                 break;
             };
-            let src = match src {
-                Ok(src) => {
+            let (src, st) = match src {
+                Ok(pair) => {
                     opened_any = true;
-                    src
+                    pair
                 }
                 Err(SceneFailure::Unread(TilerError::NotFound(_))) => {
                     opened_any = true;
@@ -624,6 +632,10 @@ impl<S: CogBlockStore> TilerContext<S> {
                 }
                 Err(failure) => return Err(failure.into_error()),
             };
+            sample_type = Some(match sample_type {
+                Some(prev) => crate::array_type::wider_type(prev, st),
+                None => st,
+            });
             on_scene(&src, &mut filled);
         }
 
@@ -632,6 +644,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             opened_any,
             last_err,
             failed_assets,
+            sample_type,
         })
     }
 
@@ -732,13 +745,16 @@ impl<S: CogBlockStore> TilerContext<S> {
             }
             if req.format == OutputFormat::NpyF64 {
                 let ts = req.tile_size as usize;
+                let kind = outcome
+                    .sample_type
+                    .unwrap_or(cogzilla_raster::SampleType::Float64);
                 return Ok((
                     cogzilla_kernel::encode_npy_typed_f64(
                         &canvas,
                         f32_bands,
                         ts,
                         ts,
-                        cogzilla_raster::SampleType::Float64,
+                        kind,
                         None,
                         true,
                     ),
