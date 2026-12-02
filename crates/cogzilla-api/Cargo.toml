@@ -15,8 +15,8 @@ pgstac = ["dep:cogzilla-pgstac"]
 tower = ["dep:tower-service"]
 
 [dependencies]
-cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false, features = ["native", "server-compat"] }
-cogzilla-pgstac = { path = "../cogzilla-pgstac", optional = true }
+cogzilla-tiler = { workspace = true, features = ["native", "server-compat"] }
+cogzilla-pgstac = { workspace = true, optional = true }
 tower-service = { version = "0.3", optional = true }
 thiserror.workspace = true
 bytes.workspace = true
@@ -30,7 +30,7 @@ tracing.workspace = true
 futures-util.workspace = true
 
 [dev-dependencies]
-cogzilla-parquet = { path = "../cogzilla-parquet" }
+cogzilla-parquet = { workspace = true, default-features = true }
 libdeflater.workspace = true
 
 [lints]

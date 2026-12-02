@@ -34,6 +34,46 @@ license = "MIT"
 repository = "https://github.com/moradology/cogzilla"
 homepage = "https://github.com/moradology/cogzilla"
 
+[workspace.metadata.publish]
+# Explicit crates.io publish allowlist in topological dependency order
+# (covering both normal and versioned dev-dependencies; issues #1173 / #1175).
+# Members excluded from crates.io set `publish = false` in their Cargo.toml.
+allowlist = [
+    # Layer 1: leaf crates (no internal dependencies)
+    "cogzilla-lz4",
+    "cogzilla-raster",
+    # Layer 2
+    "cogzilla-codec",
+    "cogzilla-proj",
+    # Layer 3
+    "cogzilla-kernel",
+    "cogzilla-parquet",
+    "cogzilla-pmtiles",
+    "cogzilla-tiff",
+    "cogzilla-tms",
+    # Layer 4
+    "cogzilla-gpu",
+    "cogzilla-io",
+    "cogzilla-zarr",
+    # Layer 5
+    "cogzilla-catalog",
+    "cogzilla-zonal",
+    # Layer 6
+    "cogzilla-pgstac",
+    "cogzilla-tiler",
+    # Layer 7
+    "cogzilla-api",
+    "cogzilla-ml",
+    # Layer 8
+    "cogzilla-server",
+]
+excluded = [
+    "cogzilla-lambda",
+    "cogzilla-py",
+    "cogzilla-wasm",
+    "cogmark",
+]
+
 [workspace.lints.clippy]
 # SIMD kernels, raster resamplers, and multi-band tile helpers routinely take
 # >7 parameters, use index-based tight loops, or return nested tuple/future types.
@@ -42,6 +82,30 @@ needless_range_loop = "allow"
 type_complexity = "allow"
 
 [workspace.dependencies]
+# Internal publishable workspace crates (lockstep version with [workspace.package]).
+# Crates with default features set `default-features = false` here so members can
+# opt into minimal/WASM feature sets cleanly under Rust 1.88 workspace inheritance
+# (members wanting defaults pass `default-features = true`).
+cogzilla-raster = { version = "0.14.0", path = "crates/cogzilla-raster" }
+cogzilla-lz4 = { version = "0.14.0", path = "crates/cogzilla-lz4" }
+cogzilla-codec = { version = "0.14.0", path = "crates/cogzilla-codec", default-features = false }
+cogzilla-proj = { version = "0.14.0", path = "crates/cogzilla-proj" }
+cogzilla-tiff = { version = "0.14.0", path = "crates/cogzilla-tiff", default-features = false }
+cogzilla-tms = { version = "0.14.0", path = "crates/cogzilla-tms" }
+cogzilla-kernel = { version = "0.14.0", path = "crates/cogzilla-kernel", default-features = false }
+cogzilla-gpu = { version = "0.14.0", path = "crates/cogzilla-gpu" }
+cogzilla-io = { version = "0.14.0", path = "crates/cogzilla-io", default-features = false }
+cogzilla-parquet = { version = "0.14.0", path = "crates/cogzilla-parquet", default-features = false }
+cogzilla-zarr = { version = "0.14.0", path = "crates/cogzilla-zarr", default-features = false }
+cogzilla-zonal = { version = "0.14.0", path = "crates/cogzilla-zonal", default-features = false }
+cogzilla-pmtiles = { version = "0.14.0", path = "crates/cogzilla-pmtiles", default-features = false }
+cogzilla-catalog = { version = "0.14.0", path = "crates/cogzilla-catalog", default-features = false }
+cogzilla-pgstac = { version = "0.14.0", path = "crates/cogzilla-pgstac" }
+cogzilla-tiler = { version = "0.14.0", path = "crates/cogzilla-tiler", default-features = false }
+cogzilla-api = { version = "0.14.0", path = "crates/cogzilla-api", default-features = false }
+cogzilla-server = { version = "0.14.0", path = "crates/cogzilla-server" }
+
+# External dependencies
 thiserror = "2"
 base64 = "0.22"
 bytes = "1"

@@ -15,8 +15,8 @@ full-codecs = ["cogzilla-codec/all-pure"]
 
 [dependencies]
 bytes.workspace = true
-cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd", "jpeg", "webp"] }
-cogzilla-raster = { path = "../cogzilla-raster" }
+cogzilla-codec = { workspace = true, features = ["deflate", "zstd", "jpeg", "webp"] }
+cogzilla-raster.workspace = true
 thiserror.workspace = true
 
 [lints]

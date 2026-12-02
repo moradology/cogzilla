@@ -21,7 +21,7 @@ jxl = ["dep:jxl-oxide", "dep:jxl-render"]
 lerc = ["dep:lerc-core", "dep:lerc-reader"]
 
 [dependencies]
-cogzilla-raster = { path = "../cogzilla-raster" }
+cogzilla-raster.workspace = true
 crc32fast.workspace = true
 thiserror.workspace = true
 brotli = { workspace = true, optional = true }

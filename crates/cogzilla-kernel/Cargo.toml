@@ -17,9 +17,9 @@ webp-encode = ["dep:image-webp"]
 full-codecs = ["cogzilla-codec/all-pure", "jpeg-encode", "webp-encode"]
 
 [dependencies]
-cogzilla-raster = { path = "../cogzilla-raster" }
-cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd", "jpeg", "webp"] }
-cogzilla-proj = { path = "../cogzilla-proj" }
+cogzilla-raster.workspace = true
+cogzilla-codec = { workspace = true, features = ["deflate", "zstd", "jpeg", "webp"] }
+cogzilla-proj.workspace = true
 thiserror.workspace = true
 bytes.workspace = true
 crc32fast.workspace = true
