@@ -61,3 +61,31 @@ deno run --allow-read benches/wasm/bench_wasm.mjs --pkg /tmp/cogzilla-wasm-bench
 - **Host–WASM interop**: `cache_stats()` latency (µs/call) and `register_local_cog()` throughput (MiB/s).
 - **Warm-cache tile render**: Resampling (`bilinear`, `cubic`), DEM `hillshade`, OKLab `shaded_relief` (`blend_intensity=0` vs `0.6` A/B pair), `horizon` cast shadows, Expression VM (`10*log10(b1)` vs `db` preset A/B pair), and 4-scene mosaic (`lowest`).
 - **Cold-decode tile render**: Deflate + Predictor 2/3 decode (plus Zstd/LZW P3 when `--fixtures-dir` is passed).
+
+### 3. Browser-to-Origin Viewport I/O Benchmark (`bench_wasm_io.mjs`)
+
+Replays cold 4×4 viewports, warm repeats, one-tile pan & return, and rapid pan/zoom bursts against a local counting HTTP origin with controllable latency (`--rtt-ms`) and browser-accurate CORS preflight (`OPTIONS`) simulation for both a COG (`mercator_4k_zstd_p3.tif`) and a self-contained sharded Zarr v3 fixture (`#1382`):
+
+```bash
+node benches/wasm/bench_wasm_io.mjs \
+  --pkg examples/wasm-demo/pkg \
+  --fixtures-dir benches/fixtures \
+  --rtt-ms 25 \
+  --cross-origin \
+  --json /tmp/wasm_io_baseline.json
+```
+
+Baseline (`main`, Node 24.15.0 / V8 13.6, `rtt=25ms`, `cross_origin=true`):
+
+| Dataset | Scenario | TTFT | Total / p95 | GET (meta / data) | OPTIONS | Origin Bytes | WASM Bytes |
+|---|---|---:|---:|---|---:|---:|---:|
+| COG (`mercator_4k_zstd_p3.tif`) | `cold_4x4` | 96.9 ms | 245.8 ms | 13 (1 / 12) | 0 | 10.35 MiB | 10.35 MiB |
+| COG | `warm_4x4` | 61.6 ms | 61.6 ms | 0 | 0 | 0 B | — |
+| COG | `pan_+1x` | 54.6 ms | 131.5 ms | 4 | 0 | 2.54 MiB | — |
+| COG | `pan_return` | 65.1 ms | 65.1 ms | 0 | 0 | 0 B | — |
+| COG | `rapid_pan_zoom` | — | p95 147.0 ms | 20 (0 / 20) | 0 | 15.37 MiB | 15.50 MiB |
+| Sharded Zarr v3 (`1024²`, 2×2 shards) | `cold_4x4` | 120.4 ms | 215.4 ms | 35 (9 / 26) | **4** | 1.56 MiB | 1.56 MiB |
+| Sharded Zarr v3 | `warm_4x4` | 80.8 ms | 80.8 ms | 0 | 0 | 0 B | — |
+| Sharded Zarr v3 | `pan_+1x` | 62.3 ms | 112.0 ms | 4 | 0 | 228.4 KiB | — |
+| Sharded Zarr v3 | `pan_return` | 92.2 ms | 92.2 ms | 0 | 0 | 0 B | — |
+| Sharded Zarr v3 | `rapid_pan_zoom` | — | p95 107.2 ms | 36 (6 / 30) | **4** | 1.77 MiB | 1.79 MiB |
