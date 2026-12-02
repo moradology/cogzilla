@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::io::{ByteBudget, EvictTarget};
+use cogzilla_tiler::deps::io::{ByteBudget, EvictTarget, SampledCandidates, SyncMap};
 use dashmap::DashMap;
 use hyper::header::{HeaderName, HeaderValue};
 use tokio::sync::Notify;
@@ -173,7 +173,7 @@ impl Drop for InFlightGuard<'_> {
 /// - **Opt-in (`max_bytes > 0`):** Also retains recently encoded tiles in a bounded LRU map so
 ///   repeated identical tile requests return in ~1 µs without resampling or re-encoding.
 pub struct TileCache {
-    ready: DashMap<Arc<str>, ReadyEntry, ahash::RandomState>,
+    ready: SyncMap<Arc<str>, ReadyEntry>,
     inflight: DashMap<Arc<str>, Arc<InFlightSlot>, ahash::RandomState>,
     budget: ByteBudget,
     clear_epoch: AtomicU64,
@@ -197,7 +197,7 @@ impl std::fmt::Debug for TileCache {
 impl TileCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
-            ready: DashMap::with_hasher(ahash::RandomState::new()),
+            ready: SyncMap::new(),
             inflight: DashMap::with_hasher(ahash::RandomState::new()),
             budget: ByteBudget::new(max_bytes as u64),
             clear_epoch: AtomicU64::new(0),
@@ -302,10 +302,12 @@ impl TileCache {
         if self.budget.max_bytes() == 0 {
             return None;
         }
-        let entry = self.ready.get(key)?;
-        self.budget.touch_hit(&entry.last_used);
+        let tile = self.ready.with_value(key, |entry| {
+            self.budget.touch_hit(&entry.last_used);
+            entry.tile.clone()
+        })?;
         self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(entry.tile.clone())
+        Some(tile)
     }
 
     /// Insert a rendered encoded tile directly into the ready micro-cache (test-only).
@@ -487,11 +489,14 @@ impl TileCache {
         // 1. Fast path: encoded tile micro-cache hit (zero Arc allocation on hit!)
         if cache_ready
             && self.max_bytes() > 0
-            && let Some(entry) = self.ready.get(key.as_str()) {
+            && let Some(tile) = self.ready.with_value(key.as_str(), |entry| {
                 self.budget.touch_hit(&entry.last_used);
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(entry.tile.clone());
-            }
+                entry.tile.clone()
+            })
+        {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(tile);
+        }
 
         let key: Arc<str> = Arc::from(key);
 
@@ -501,11 +506,14 @@ impl TileCache {
             // Re-check ready cache in case a previous owner just completed
             if cache_ready
                 && self.max_bytes() > 0
-                && let Some(entry) = self.ready.get(&key) {
+                && let Some(tile) = self.ready.with_value(&key, |entry| {
                     self.budget.touch_hit(&entry.last_used);
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(entry.tile.clone());
-                }
+                    entry.tile.clone()
+                })
+            {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(tile);
+            }
 
             let existing = {
                 use dashmap::mapref::entry::Entry;
@@ -615,9 +623,23 @@ impl EvictTarget for TileCache {
 
     fn candidates(&self) -> Vec<(u64, Arc<str>)> {
         self.ready
-            .iter()
-            .map(|r| (r.last_used.load(Ordering::Relaxed), r.key().clone()))
-            .collect()
+            .collect_candidates(|k, r| (r.last_used.load(Ordering::Relaxed), Arc::clone(k)))
+    }
+
+    fn sample_candidates(
+        &self,
+        start_shard: usize,
+        shard_count: usize,
+    ) -> Option<SampledCandidates<Arc<str>>> {
+        if self.ready.shard_count() <= 1 {
+            return None;
+        }
+        Some(
+            self.ready
+                .collect_candidates_in_shards(start_shard, shard_count, |k, r| {
+                    (r.last_used.load(Ordering::Relaxed), Arc::clone(k))
+                }),
+        )
     }
 
     fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
@@ -879,7 +901,8 @@ mod tests {
         for h in tasks {
             h.await.unwrap();
         }
-        let exact: usize = herd.ready.iter().map(|e| e.byte_len).sum();
+        let mut exact = 0usize;
+        herd.ready.for_each(|_, e| exact += e.byte_len);
         assert_eq!(herd.current_bytes(), exact, "byte accounting drifted under concurrent herd");
         assert!(
             herd.current_bytes() <= herd_cap,

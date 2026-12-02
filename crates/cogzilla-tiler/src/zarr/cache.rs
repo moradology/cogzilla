@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 pub(crate) use cogzilla_io::FlightLock;
-use cogzilla_io::{ByteBudget, EvictTarget, SingleflightLruCache, SyncMap, new_flight_lock};
+use cogzilla_io::{
+    ByteBudget, EvictTarget, SampledCandidates, SingleflightLruCache, SyncMap, new_flight_lock,
+};
 use cogzilla_zarr::{
     ArrayMeta, GroupView, MultiscalePyramid, TimeseriesTzSlab, ZarrError, ZarrGeo, ZarrHierarchy,
     ZarrStore, ZarrWindowBlocks, resolve_geo,
@@ -194,6 +196,22 @@ impl EvictTarget for ZarrGeoCache {
             .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), k.clone()))
     }
 
+    fn sample_candidates(
+        &self,
+        start_shard: usize,
+        shard_count: usize,
+    ) -> Option<SampledCandidates<Self::Key>> {
+        if self.map.shard_count() <= 1 {
+            return None;
+        }
+        Some(
+            self.map
+                .collect_candidates_in_shards(start_shard, shard_count, |k, v| {
+                    (v.last_used.load(Ordering::Relaxed), k.clone())
+                }),
+        )
+    }
+
     fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
         self.map
             .remove_if(key, |_, v| {
@@ -340,6 +358,22 @@ impl EvictTarget for ZarrRefCache {
             .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), k.clone()))
     }
 
+    fn sample_candidates(
+        &self,
+        start_shard: usize,
+        shard_count: usize,
+    ) -> Option<SampledCandidates<Self::Key>> {
+        if self.map.shard_count() <= 1 {
+            return None;
+        }
+        Some(
+            self.map
+                .collect_candidates_in_shards(start_shard, shard_count, |k, v| {
+                    (v.last_used.load(Ordering::Relaxed), k.clone())
+                }),
+        )
+    }
+
     fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
         self.map
             .remove_if(key, |_, v| {
@@ -477,6 +511,22 @@ impl EvictTarget for ZarrHierarchyCache {
     fn candidates(&self) -> Vec<(u64, Self::Key)> {
         self.map
             .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), k.clone()))
+    }
+
+    fn sample_candidates(
+        &self,
+        start_shard: usize,
+        shard_count: usize,
+    ) -> Option<SampledCandidates<Self::Key>> {
+        if self.map.shard_count() <= 1 {
+            return None;
+        }
+        Some(
+            self.map
+                .collect_candidates_in_shards(start_shard, shard_count, |k, v| {
+                    (v.last_used.load(Ordering::Relaxed), k.clone())
+                }),
+        )
     }
 
     fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
