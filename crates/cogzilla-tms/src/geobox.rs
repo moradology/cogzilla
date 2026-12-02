@@ -1,5 +1,5 @@
-use cogzilla_proj::{CrsModel, Ellipsoid, TransverseMercator, normalize_geographic_lon};
-use cogzilla_raster::{Affine2D, DEFAULT_SUBPIXEL_TOLERANCE, PixelWindow};
+use cogzilla_proj::{CrsModel, normalize_geographic_lon};
+use cogzilla_raster::{Affine2D, Bounds, DEFAULT_SUBPIXEL_TOLERANCE, PixelWindow, Size};
 
 use crate::{TmsDef, TmsError, auto_utm_epsg, tile_origin_span};
 
@@ -30,47 +30,24 @@ pub struct GeoBox {
     pub epsg: Option<u16>,
 }
 
-/// Infer an unambiguous EPSG code directly from a [`CrsModel`] when its parameters uniquely
-/// identify one (`EPSG:3857`, `EPSG:4326`, `EPSG:3395`, or WGS84 UTM `EPSG:32601..=32660` /
-/// `EPSG:32701..=32760`).
-fn infer_epsg_from_crs(crs: &CrsModel) -> Option<u16> {
-    match crs {
-        CrsModel::Epsg3857 => Some(3857),
-        CrsModel::Geographic => Some(4326),
-        CrsModel::WorldMercator => Some(3395),
-        CrsModel::TransverseMercator(tm) => {
-            if (tm.unit - 1.0).abs() > 1e-12
-                || (tm.k0 - 0.9996).abs() > 1e-12
-                || tm.m0.abs() > 1e-9
-                || (tm.false_easting - 500_000.0).abs() > 1e-6
-            {
-                return None;
-            }
-            let south = if tm.false_northing.abs() <= 1e-6 {
-                false
-            } else if (tm.false_northing - 10_000_000.0).abs() <= 1e-6 {
-                true
-            } else {
-                return None;
-            };
-            let lon0_deg = tm.lon0.to_degrees();
-            let zone_f = ((lon0_deg + 183.0) / 6.0).round();
-            if !(1.0..=60.0).contains(&zone_f) || (zone_f * 6.0 - 183.0 - lon0_deg).abs() > 1e-9 {
-                return None;
-            }
-            let zone = zone_f as u8;
-            let expected = TransverseMercator::utm(Ellipsoid::WGS84, zone, south);
-            if (tm.e - expected.e).abs() < 1e-11 && (tm.rect_a - expected.rect_a).abs() < 1e-6 {
-                Some(if south {
-                    32700 + u16::from(zone)
-                } else {
-                    32600 + u16::from(zone)
-                })
-            } else {
-                None
-            }
-        }
-        _ => None,
+/// Validate that `epsg` is compatible with `crs`.
+///
+/// Rejects any EPSG code that resolves to a different [`CrsModel`], as well as any unknown EPSG
+/// code when `crs` already has a known canonical EPSG identity.
+fn validate_epsg_for_crs(crs: &CrsModel, epsg: u16) -> Result<(), TmsError> {
+    match CrsModel::from_epsg(epsg) {
+        Ok(expected) if expected == *crs => Ok(()),
+        Ok(_) => Err(TmsError::CrsMismatch {
+            expected: crs.epsg(),
+            actual: epsg,
+        }),
+        Err(_) => match crs.epsg() {
+            Some(known) if known != epsg => Err(TmsError::CrsMismatch {
+                expected: Some(known),
+                actual: epsg,
+            }),
+            _ => Ok(()),
+        },
     }
 }
 
@@ -115,7 +92,7 @@ impl GeoBox {
                 "affine transform is singular (non-invertible)".into(),
             ));
         }
-        let epsg = infer_epsg_from_crs(&crs);
+        let epsg = crs.epsg();
         Ok(Self {
             crs,
             affine,
@@ -125,18 +102,48 @@ impl GeoBox {
         })
     }
 
-    /// Attach an explicit EPSG code to this `GeoBox` for lossless GeoTIFF GeoKey tagging.
-    #[must_use]
-    pub fn with_epsg(mut self, epsg: u16) -> Self {
-        self.epsg = Some(epsg);
-        self
+    /// Return the raster grid dimensions as a [`Size`].
+    #[inline]
+    pub const fn size(&self) -> Size {
+        Size::new(self.width, self.height)
     }
 
-    /// Return the EPSG code of this `GeoBox` if explicitly set or unambiguously inferable from
-    /// [`Self::crs`].
+    /// Validate that `epsg` is compatible with [`Self::crs`] and attach it to this `GeoBox` for
+    /// lossless GeoTIFF GeoKey tagging.
+    ///
+    /// Returns [`TmsError::CrsMismatch`] if `epsg` resolves to a different CRS than [`Self::crs`]
+    /// or conflicts with [`Self::crs`]'s known EPSG identity.
+    pub fn try_with_epsg(mut self, epsg: u16) -> Result<Self, TmsError> {
+        validate_epsg_for_crs(&self.crs, epsg)?;
+        self.epsg = Some(epsg);
+        Ok(self)
+    }
+
+    /// Return the EPSG code of this `GeoBox` after verifying that any explicit [`Self::epsg`]
+    /// tag is compatible with [`Self::crs`].
+    ///
+    /// Returns [`TmsError::CrsMismatch`] if [`Self::epsg`] conflicts with [`Self::crs`].
+    pub fn validated_epsg(&self) -> Result<Option<u16>, TmsError> {
+        if let Some(code) = self.epsg {
+            validate_epsg_for_crs(&self.crs, code)?;
+            Ok(Some(code))
+        } else {
+            Ok(self.crs.epsg())
+        }
+    }
+
+    /// Return the EPSG code of this `GeoBox` if explicitly set or known from [`Self::crs`].
     #[inline]
     pub fn epsg(&self) -> Option<u16> {
-        self.epsg.or_else(|| infer_epsg_from_crs(&self.crs))
+        self.epsg.or_else(|| self.crs.epsg())
+    }
+
+    /// Construct a north-up `GeoBox` spanning `bounds` in `crs` with pixel dimensions `size`.
+    ///
+    /// Geographic antimeridian-crossing bounds (`bounds.min_x > bounds.max_x`) are unwrapped
+    /// (`max_x += 360.0`).
+    pub fn from_bounds(bounds: Bounds, crs: CrsModel, size: Size) -> Result<Self, TmsError> {
+        Self::from_bbox(bounds.to_array(), crs, size.width, size.height)
     }
 
     /// Construct a north-up `GeoBox` spanning `bbox = [min_x, min_y, max_x, max_y]` in the CRS
@@ -149,7 +156,7 @@ impl GeoBox {
         height: u32,
     ) -> Result<Self, TmsError> {
         let crs = CrsModel::from_epsg(epsg)?;
-        Self::from_bbox(bbox, crs, width, height).map(|gb| gb.with_epsg(epsg))
+        Self::from_bbox(bbox, crs, width, height)?.try_with_epsg(epsg)
     }
 
     /// Construct a `GeoBox` for tile `(z, x, y)` in the given [`TmsDef`].
@@ -194,7 +201,7 @@ impl GeoBox {
             e: -span_y / (out_h as f64),
             f: max_y,
         };
-        Self::new(crs, affine, out_w, out_h).map(|gb| gb.with_epsg(tms.epsg))
+        Self::new(crs, affine, out_w, out_h)?.try_with_epsg(tms.epsg)
     }
 
     /// Construct a north-up `GeoBox` spanning `bbox = [min_x, min_y, max_x, max_y]` in `crs`
@@ -350,7 +357,7 @@ impl GeoBox {
             e: -resolution_m,
             f: origin_y,
         };
-        Self::new(crs, affine, width, height).map(|gb| gb.with_epsg(epsg))
+        Self::new(crs, affine, width, height)?.try_with_epsg(epsg)
     }
 
     /// Expand this `GeoBox` by `halo` pixels on all four sides.
@@ -377,7 +384,7 @@ impl GeoBox {
             ..self.affine
         };
         Self::new(self.crs.clone(), affine, width, height).map(|mut gb| {
-            gb.epsg = self.epsg;
+            gb.epsg = self.epsg.or(gb.epsg);
             gb
         })
     }
@@ -405,7 +412,7 @@ impl GeoBox {
             ..self.affine
         };
         Self::new(self.crs.clone(), affine, width, height).map(|mut gb| {
-            gb.epsg = self.epsg;
+            gb.epsg = self.epsg.or(gb.epsg);
             gb
         })
     }
@@ -483,7 +490,7 @@ impl GeoBox {
             ..self.affine
         };
         Self::new(self.crs.clone(), affine, window.width(), window.height()).map(|mut gb| {
-            gb.epsg = self.epsg;
+            gb.epsg = self.epsg.or(gb.epsg);
             gb
         })
     }
@@ -963,12 +970,43 @@ mod tests {
             Some(32755)
         );
 
-        // Unmarked non-UTM projected CRS (e.g. raw Albers) returns None rather than 4326
-        let custom_albers = CrsModel::from_epsg(5070).unwrap();
-        let gb_untagged =
-            GeoBox::from_bbox([0.0, 0.0, 1000.0, 1000.0], custom_albers, 8, 8).unwrap();
-        assert_eq!(gb_untagged.epsg(), None);
-        assert_eq!(gb_untagged.with_epsg(5070).epsg(), Some(5070));
+        // Resolved projected CRSes (e.g. Albers 5070, LAEA 3035) preserve their EPSG identity
+        let albers_5070 = CrsModel::from_epsg(5070).unwrap();
+        let gb_5070_from_model =
+            GeoBox::from_bbox([0.0, 0.0, 1000.0, 1000.0], albers_5070, 8, 8).unwrap();
+        assert_eq!(gb_5070_from_model.epsg(), Some(5070));
+        assert_eq!(gb_5070_from_model.clone().try_with_epsg(5070).unwrap().epsg(), Some(5070));
+        assert!(matches!(
+            gb_5070_from_model.try_with_epsg(4326),
+            Err(TmsError::CrsMismatch {
+                expected: Some(5070),
+                actual: 4326,
+            })
+        ));
+
+        let laea_3035 = CrsModel::from_epsg(3035).unwrap();
+        let gb_3035 = GeoBox::from_bbox([2_500_000.0, 1_500_000.0, 2_501_000.0, 1_501_000.0], laea_3035, 8, 8).unwrap();
+        assert_eq!(gb_3035.epsg(), Some(3035));
+
+        // Unregistered custom projection returns None rather than 4326, and rejects conflicting tags
+        let custom_crs = CrsModel::TransverseMercator(cogzilla_proj::TransverseMercator::new(
+            cogzilla_proj::Ellipsoid::WGS84,
+            12.345,
+            1.234,
+            0.9997,
+            123_456.0,
+            654_321.0,
+        ));
+        let gb_custom =
+            GeoBox::from_bbox([0.0, 0.0, 1000.0, 1000.0], custom_crs, 8, 8).unwrap();
+        assert_eq!(gb_custom.epsg(), None);
+        assert!(matches!(
+            gb_custom.try_with_epsg(4326),
+            Err(TmsError::CrsMismatch {
+                expected: None,
+                actual: 4326,
+            })
+        ));
     }
 
     #[test]
@@ -1037,8 +1075,9 @@ mod tests {
             Err(TmsError::InvalidGeoBox(_))
         ));
 
-        // Conflicting EPSG tag even with same CrsModel
-        let wrong_epsg = parent.window(PixelWindow::new(0..5, 0..4).unwrap()).unwrap().with_epsg(4326);
+        // Conflicting EPSG tag even with same CrsModel (e.g. direct field mutation)
+        let mut wrong_epsg = parent.window(PixelWindow::new(0..5, 0..4).unwrap()).unwrap();
+        wrong_epsg.epsg = Some(4326);
         assert!(matches!(
             parent.window_of(&wrong_epsg),
             Err(TmsError::InvalidGeoBox(_))

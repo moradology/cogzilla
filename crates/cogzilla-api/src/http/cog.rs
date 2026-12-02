@@ -429,7 +429,7 @@ async fn render_cog_raster_tile(
     } else {
         let bbox = tms_def.tile_bounds(z, x, y, pq.buffer, treq.tile_size).ok_or_else(oob)?;
         let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
-        (GeoBox::from_bbox(bbox, tms_def.crs_model()?, out_dim, out_dim)?.with_epsg(tms_def.epsg), 0, out_dim, bbox)
+        (GeoBox::from_bbox(bbox, tms_def.crs_model()?, out_dim, out_dim)?.try_with_epsg(tms_def.epsg)?, 0, out_dim, bbox)
     };
 
     let mut plan = RenderPlan {
