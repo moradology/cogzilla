@@ -686,10 +686,7 @@ async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
             &dims,
             op,
             &slices,
-            0,
-            0,
-            w as u32,
-            h as u32,
+            cogzilla_zarr::PixelWindow::new(0, 0, w as u32, h as u32),
         )
         .with_concurrency(4)
         .with_caps(caps);

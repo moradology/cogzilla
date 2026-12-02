@@ -16,7 +16,7 @@ use crate::crs::{ZarrCrs, resolve_crs, resolve_crs_with_units_inner};
 use crate::curvilinear::CurvilinearGrid2D;
 use crate::{
     ArrayMeta, ArrangedDims, GroupView, SampleType, ZarrCaps, ZarrError, ZarrStore, arrange_dims,
-    decode_chunk_bytes, decode_string_chunk, read_chunk_window_with_slices_and_caps,
+    ChunkWindowRequest, decode_chunk_bytes, decode_string_chunk,
 };
 
 const X_NAMES: &[&str] = &["x", "X", "lon", "LON", "longitude", "LONGITUDE", "long", "nav_lon", "xc"];
@@ -1269,20 +1269,12 @@ async fn read_coord_2d_with_dims(
         max_curvilinear_coord_bytes: usize::MAX,
         ..ZarrCaps::default()
     };
-    let mut wb = read_chunk_window_with_slices_and_caps(
-        store,
-        array_prefix,
-        meta,
-        dims,
-        &[],
-        0,
-        0,
-        w,
-        h,
-        16,
-        &coord_caps,
-    )
-    .await?;
+    let mut wb = ChunkWindowRequest::new(array_prefix, meta, 0, 0, w, h)
+        .with_slices(dims, &[])
+        .with_concurrency(16)
+        .with_caps(coord_caps)
+        .read_chunk_window(store)
+        .await?;
     // Apply CF scale_factor / add_offset in full f64 precision rather than WindowBlocks' f32.
     wb.scale_offset = None;
     let scale_offset = meta.scale_offset_f64();

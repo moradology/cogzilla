@@ -17,16 +17,17 @@ use crate::wgpu_util::{
 };
 use cogzilla_raster::TemporalOp;
 
+/// Contiguous `(batch_t, height, width)` temporal slice batch targeting a VRAM slot.
 #[derive(Debug, Clone, Copy)]
-struct SlotBatchParams<'a> {
-    state_base: u32,
-    state_row_stride: u32,
-    width: u32,
-    height: u32,
-    slices_f32: &'a [f32],
-    t_vals: &'a [f32],
-    is_last: &'a [bool],
-    merge: bool,
+pub struct TemporalSlotBatch<'a> {
+    pub state_base: u32,
+    pub state_row_stride: u32,
+    pub width: u32,
+    pub height: u32,
+    pub slices_f32: &'a [f32],
+    pub t_vals: &'a [f32],
+    pub is_last: &'a [bool],
+    pub merge: bool,
 }
 
 #[repr(C)]
@@ -494,9 +495,9 @@ impl GpuTemporalReducer {
         &mut self,
         state_buf: &wgpu::Buffer,
         out_buf: &wgpu::Buffer,
-        p: SlotBatchParams<'_>,
+        batch: TemporalSlotBatch<'_>,
     ) -> Result<(), GpuError> {
-        let SlotBatchParams {
+        let TemporalSlotBatch {
             state_base,
             state_row_stride,
             width,
@@ -505,7 +506,7 @@ impl GpuTemporalReducer {
             t_vals,
             is_last,
             merge,
-        } = p;
+        } = batch;
         let w = width as usize;
         let h = height as usize;
         let plane = w
@@ -597,75 +598,30 @@ impl GpuTemporalReducer {
     }
 
     /// Fold a contiguous `(batch_t, height, width)` slice batch into a per-request [`GpuTemporalGrid`].
-    #[allow(clippy::too_many_arguments)]
     pub fn push_grid_batch(
         &mut self,
         grid: &GpuTemporalGrid,
-        state_base: u32,
-        state_row_stride: u32,
-        width: u32,
-        height: u32,
-        slices_f32: &[f32],
-        t_vals: &[f32],
-        is_last: &[bool],
-        merge: bool,
+        batch: TemporalSlotBatch<'_>,
     ) -> Result<(), GpuError> {
         self.health.check()?;
-        let req_end = (state_base as usize)
-            + (height.saturating_sub(1) as usize) * (state_row_stride as usize)
-            + (width as usize);
+        let req_end = (batch.state_base as usize)
+            + (batch.height.saturating_sub(1) as usize) * (batch.state_row_stride as usize)
+            + (batch.width as usize);
         if req_end > grid.total_state_elems {
             return Err(GpuError::InvalidDimensions(
                 "temporal push_grid_batch out of grid bounds".into(),
             ));
         }
-        self.push_slot_batch_into(
-            &grid.state_buf,
-            &grid.out_buf,
-            SlotBatchParams {
-                state_base,
-                state_row_stride,
-                width,
-                height,
-                slices_f32,
-                t_vals,
-                is_last,
-                merge,
-            },
-        )
+        self.push_slot_batch_into(&grid.state_buf, &grid.out_buf, batch)
     }
 
     /// Fold a contiguous `(batch_t, height, width)` slice batch into slot `(state_base, state_row_stride)`
     /// inside persistent VRAM `state_buf` using anchor-shifted double-float Welford + Chan merge.
-    #[allow(clippy::too_many_arguments)]
-    pub fn push_slot_batch(
-        &mut self,
-        state_base: u32,
-        state_row_stride: u32,
-        width: u32,
-        height: u32,
-        slices_f32: &[f32],
-        t_vals: &[f32],
-        is_last: &[bool],
-        merge: bool,
-    ) -> Result<(), GpuError> {
+    pub fn push_slot_batch(&mut self, batch: TemporalSlotBatch<'_>) -> Result<(), GpuError> {
         self.health.check()?;
         let state_buf = self.state_buf.clone();
         let out_buf = self.out_buf.clone();
-        self.push_slot_batch_into(
-            &state_buf,
-            &out_buf,
-            SlotBatchParams {
-                state_base,
-                state_row_stride,
-                width,
-                height,
-                slices_f32,
-                t_vals,
-                is_last,
-                merge,
-            },
-        )
+        self.push_slot_batch_into(&state_buf, &out_buf, batch)
     }
 
     fn finish_grid_into(
@@ -924,16 +880,16 @@ impl GpuTemporalReducer {
             for s in &slices[t0..t0 + bt] {
                 flat.extend_from_slice(&s[..npix]);
             }
-            self.push_slot_batch(
-                0,
-                width,
+            self.push_slot_batch(TemporalSlotBatch {
+                state_base: 0,
+                state_row_stride: width,
                 width,
                 height,
-                &flat,
-                &t_vals[t0..t0 + bt],
-                &is_last[t0..t0 + bt],
-                t0 > 0,
-            )?;
+                slices_f32: &flat,
+                t_vals: &t_vals[t0..t0 + bt],
+                is_last: &is_last[t0..t0 + bt],
+                merge: t0 > 0,
+            })?;
             t0 += bt;
         }
         self.finish_grid(op, &[(0, width, width, height)], npix)
@@ -1126,7 +1082,16 @@ mod tests {
                     flat.extend_from_slice(sl);
                 }
                 reducer
-                    .push_slot_batch(0, w, w, h, &flat, &t_vals[s..e], &is_last[s..e], s > 0)
+                    .push_slot_batch(TemporalSlotBatch {
+                        state_base: 0,
+                        state_row_stride: w,
+                        width: w,
+                        height: h,
+                        slices_f32: &flat,
+                        t_vals: &t_vals[s..e],
+                        is_last: &is_last[s..e],
+                        merge: s > 0,
+                    })
                     .unwrap();
             }
             let got_stream = reducer.finish_grid(op, &[(0, w, w, h)], npix).unwrap();

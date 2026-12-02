@@ -388,14 +388,7 @@ struct ServerTemporalGpuSession {
 impl cogzilla_zarr::TemporalGpuSession for ServerTemporalGpuSession {
     fn push_slot_batch(
         &mut self,
-        state_base: u32,
-        state_row_stride: u32,
-        vw: u32,
-        vh: u32,
-        slices_f32: &[f32],
-        t_vals: &[f32],
-        is_last: &[bool],
-        merge: bool,
+        batch: cogzilla_zarr::TemporalGpuSlotBatch<'_>,
     ) -> Result<(), String> {
         let mut guard = self
             .reducer
@@ -404,14 +397,16 @@ impl cogzilla_zarr::TemporalGpuSession for ServerTemporalGpuSession {
         guard
             .push_grid_batch(
                 &self.grid,
-                state_base,
-                state_row_stride,
-                vw,
-                vh,
-                slices_f32,
-                t_vals,
-                is_last,
-                merge,
+                cogzilla_gpu::TemporalSlotBatch {
+                    state_base: batch.state_base,
+                    state_row_stride: batch.state_row_stride,
+                    width: batch.vw,
+                    height: batch.vh,
+                    slices_f32: batch.slices_f32,
+                    t_vals: batch.t_vals,
+                    is_last: batch.is_last,
+                    merge: batch.merge,
+                },
             )
             .map_err(|e| e.to_string())
     }

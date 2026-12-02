@@ -546,7 +546,7 @@ async fn v3_sharded_reads_identically_to_unsharded_via_ranged_reads() {
         return;
     };
 
-    use cogzilla_zarr::{MemoryStore, read_chunk_window_for_band};
+    use cogzilla_zarr::{ChunkWindowRequest, MemoryStore};
 
     // Read full 128x128 unsharded reference
     let u_store = FsStore::new(dir.join("v3_unsharded.zarr"));
@@ -575,7 +575,9 @@ async fn v3_sharded_reads_identically_to_unsharded_via_ranged_reads() {
     //    chunk populates the shard index cache and the remaining 3 reuse it:
     //    -> 0 whole-shard get()s (only the 1 zarr.json open GET), 1 index range + 4 chunk ranges!
     let gets_before = mem.get_count();
-    let shard0_wb = read_chunk_window_for_band(&mem, "data", s_meta, None, 0, 0, 64, 64, 1)
+    let shard0_wb = ChunkWindowRequest::new("data", s_meta, 0, 0, 64, 64)
+        .with_concurrency(1)
+        .read_chunk_window(&mem)
         .await
         .unwrap();
     assert_eq!(mem.get_count(), gets_before, "sharded reader must not issue whole-shard get()");
@@ -695,8 +697,8 @@ async fn time_3d_noleap_fixture_round_trips_sel_and_reads_slices() {
     };
 
     use cogzilla_zarr::{
-        CfTimeUnits, parse_sel_params, read_chunk_window_for_band, read_coord_1d,
-        resolve_sel_indices, select_variable,
+        CfTimeUnits, ChunkWindowRequest, parse_sel_params, read_coord_1d, resolve_sel_indices,
+        select_variable,
     };
 
     let store = FsStore::new(dir.join("time_3d_noleap.zarr"));
@@ -721,11 +723,17 @@ async fn time_3d_noleap_fixture_round_trips_sel_and_reads_slices() {
         assert_eq!(idxs, vec![expected_idx], "round-trip failed for {iso}");
     }
 
-    // Read slice 0 vs slice 5 through read_chunk_window_for_band (they have different seeds/offsets)
-    let wb0 = read_chunk_window_for_band(&store, "tas", sel_var.meta, Some(0), 0, 0, 64, 64, 4)
+    // Read slice 0 vs slice 5 through ChunkWindowRequest (they have different seeds/offsets)
+    let wb0 = ChunkWindowRequest::new("tas", sel_var.meta, 0, 0, 64, 64)
+        .with_band(Some(0))
+        .with_concurrency(4)
+        .read_chunk_window(&store)
         .await
         .unwrap();
-    let wb5 = read_chunk_window_for_band(&store, "tas", sel_var.meta, Some(5), 0, 0, 64, 64, 4)
+    let wb5 = ChunkWindowRequest::new("tas", sel_var.meta, 0, 0, 64, 64)
+        .with_band(Some(5))
+        .with_concurrency(4)
+        .read_chunk_window(&store)
         .await
         .unwrap();
     let r0 = wb0.block_refs();

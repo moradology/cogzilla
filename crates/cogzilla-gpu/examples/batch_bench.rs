@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
 use cogzilla_gpu::{
-    DispatchPolicy, DispatchRequest, GpuColormapMode, GpuContext, GpuPixelOutput, GpuSlabCache,
-    GpuTileBatcher, SlabKey, TileCoordSlice, pack_rgb_lut,
+    BatchRenderOptions, DispatchPolicy, DispatchRequest, GpuColormapMode, GpuContext,
+    GpuPixelOutput, GpuSlabCache, GpuTileBatcher, SlabKey, TileCoordSlice, pack_rgb_lut,
 };
 use cogzilla_kernel::{BandSource, ColormapName, ResampleMode, sample_cubic, sample_general};
 
@@ -149,34 +149,22 @@ fn main() {
                     })
                     .collect();
 
+                let render_opts = BatchRenderOptions {
+                    mode: gpu_mode,
+                    rescale_min: rmin,
+                    rescale_max: rmax,
+                    lut_rgba_u32: &lut_u32,
+                    output: GpuPixelOutput::IndexedU8,
+                };
+
                 // Warmup
-                let _ = batcher
-                    .render_batch(
-                        &gpu_slab,
-                        &slices,
-                        gpu_mode,
-                        rmin,
-                        rmax,
-                        &lut_u32,
-                        GpuPixelOutput::IndexedU8,
-                    )
-                    .unwrap();
+                let _ = batcher.render_batch(&gpu_slab, &slices, render_opts).unwrap();
 
                 let iters = if k <= 16 { 9 } else { 5 };
                 let mut times = Vec::with_capacity(iters);
                 for _ in 0..iters {
                     let t0 = Instant::now();
-                    let out = batcher
-                        .render_batch(
-                            &gpu_slab,
-                            &slices,
-                            gpu_mode,
-                            rmin,
-                            rmax,
-                            &lut_u32,
-                            GpuPixelOutput::IndexedU8,
-                        )
-                        .unwrap();
+                    let out = batcher.render_batch(&gpu_slab, &slices, render_opts).unwrap();
                     std::hint::black_box(out[0]);
                     times.push(t0.elapsed());
                 }

@@ -90,7 +90,7 @@ mod layout_reflection_tests;
 #[cfg(test)]
 mod wire_modes;
 
-pub use batch::{GpuTileBatcher, TileCoordSlice};
+pub use batch::{BatchRenderOptions, GpuTileBatcher, TileCoordSlice};
 pub use cache::{GpuCacheStats, GpuMultiBandCache, GpuSlabCache, MultiBandSlabKey, SlabKey};
 pub use coalesce::{
     CoalescedJob, CoalescedOutput, CoalescerStats, GpuCoalescer, GpuSpecklePost, OwnedCoordPlan,
@@ -112,5 +112,5 @@ pub use stats::{GpuBandStats, GpuStatsReducer, decode_stats_readback};
 pub use cogzilla_raster::{
     CurvatureKind, DemAlgorithm, PansharpenMethod, PansharpenParams, SpeckleAlgorithm, TemporalOp,
 };
-pub use temporal::{GpuTemporalGrid, GpuTemporalReducer};
-pub use weighted_stats::{GpuWeightedBandStats, GpuWeightedStatsReducer};
+pub use temporal::{GpuTemporalGrid, GpuTemporalReducer, TemporalSlotBatch};
+pub use weighted_stats::{GpuWeightedBandStats, GpuWeightedStatsReducer, WeightedStatsRequest};

@@ -4,8 +4,8 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use cogzilla_gpu::{
-    DispatchRequest, GpuPixelOutput,
-    MultiBandSlabKey, SlabKey, TileCoordSlice, pack_rgb_lut,
+    BatchRenderOptions, DispatchRequest, GpuPixelOutput, MultiBandSlabKey, SlabKey,
+    TileCoordSlice, pack_rgb_lut,
 };
 use cogzilla_kernel::{
     BandSource, ExprProgram, LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle,
@@ -438,11 +438,13 @@ impl GpuBackend {
             .render_batch(
                 &slab,
                 &slices,
-                gpu_mode,
-                style.rescale_min,
-                style.rescale_max,
-                &lut_u32,
-                out_kind,
+                BatchRenderOptions {
+                    mode: gpu_mode,
+                    rescale_min: style.rescale_min,
+                    rescale_max: style.rescale_max,
+                    lut_rgba_u32: &lut_u32,
+                    output: out_kind,
+                },
             )
             .ok()?;
 
