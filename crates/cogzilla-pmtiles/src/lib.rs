@@ -90,6 +90,34 @@ pub use hilbert::{tile_id_to_zxy, zoom_base_tile_id, zxy_to_tile_id};
 pub use metadata::{MAX_METADATA_BYTES, PmTilesMetadata};
 pub use writer::PmTilesBuilder;
 
+/// High-level cause classification for [`PmTilesError`] and [`LookupError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Malformed or invalid caller input.
+    InvalidInput,
+    /// Requested object or entry does not exist.
+    NotFound,
+    /// Tile coordinate or zoom level falls outside the PMTiles v3 range.
+    OutOfBounds,
+    /// Access refused by policy or authorization.
+    Forbidden,
+    /// Archive version or compression algorithm is not supported.
+    Unsupported,
+    /// Payload or directory exceeded a configured size cap.
+    LimitExceeded,
+    /// Remote origin or upstream service failed.
+    Upstream,
+    /// Request or upstream operation timed out.
+    Timeout,
+    /// Archive header, directory, metadata, or compressed stream is structurally corrupt or truncated.
+    Corrupt,
+    /// Underlying range-read or I/O callback failed.
+    Io,
+    /// Unexpected internal error.
+    Internal,
+}
+
 /// Errors produced when parsing, validating, or building a PMTiles v3 archive.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -110,6 +138,21 @@ pub enum PmTilesError {
     InvalidTileCoord(String),
     #[error("PMTiles payload exceeds limit ({actual} > {limit})")]
     SizeCapExceeded { limit: usize, actual: usize },
+}
+
+impl PmTilesError {
+    /// Classify this error into a high-level [`ErrorKind`] cause.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::InvalidHeader(_)
+            | Self::Decompress(_)
+            | Self::InvalidDirectory(_)
+            | Self::InvalidMetadata(_) => ErrorKind::Corrupt,
+            Self::UnsupportedVersion(_) | Self::UnsupportedCompression(_) => ErrorKind::Unsupported,
+            Self::InvalidTileCoord(_) => ErrorKind::OutOfBounds,
+            Self::SizeCapExceeded { .. } => ErrorKind::LimitExceeded,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -421,5 +464,75 @@ mod tests {
             resolve_tile(&hdr, &abs_end_overflow),
             Err(PmTilesError::InvalidDirectory(_))
         ));
+    }
+
+    #[test]
+    fn pmtiles_error_kind_classifies_every_variant() {
+        assert_eq!(
+            PmTilesError::InvalidHeader("bad magic".into()).kind(),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            PmTilesError::UnsupportedVersion(2).kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            PmTilesError::UnsupportedCompression(Compression::Other(99)).kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            PmTilesError::Decompress("truncated gzip".into()).kind(),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            PmTilesError::InvalidDirectory("varint overflow".into()).kind(),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            PmTilesError::InvalidMetadata("not JSON object".into()).kind(),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            PmTilesError::InvalidTileCoord("zoom 32 out of range".into()).kind(),
+            ErrorKind::OutOfBounds
+        );
+        assert_eq!(
+            PmTilesError::SizeCapExceeded {
+                limit: 1024,
+                actual: 2048,
+            }
+            .kind(),
+            ErrorKind::LimitExceeded
+        );
+    }
+
+    #[test]
+    fn lookup_error_kind_classifies_every_variant() {
+        let range = cogzilla_raster::ByteRange::from_start_end(127, 256).unwrap();
+        let fetch_err: LookupError<&'static str> = LookupError::Fetch {
+            range,
+            source: "connection reset",
+        };
+        assert_eq!(fetch_err.kind(), ErrorKind::Io);
+
+        let wrapped_corrupt: LookupError<&'static str> =
+            LookupError::PmTiles(PmTilesError::InvalidDirectory("bad dir".into()));
+        assert_eq!(wrapped_corrupt.kind(), ErrorKind::Corrupt);
+
+        let wrapped_unsupported: LookupError<&'static str> =
+            LookupError::PmTiles(PmTilesError::UnsupportedVersion(2));
+        assert_eq!(wrapped_unsupported.kind(), ErrorKind::Unsupported);
+
+        let wrapped_oob: LookupError<&'static str> =
+            LookupError::PmTiles(PmTilesError::InvalidTileCoord("z=32".into()));
+        assert_eq!(wrapped_oob.kind(), ErrorKind::OutOfBounds);
+
+        let wrapped_cap: LookupError<&'static str> = LookupError::PmTiles(
+            PmTilesError::SizeCapExceeded {
+                limit: 64,
+                actual: 128,
+            },
+        );
+        assert_eq!(wrapped_cap.kind(), ErrorKind::LimitExceeded);
     }
 }

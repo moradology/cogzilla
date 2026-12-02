@@ -171,6 +171,34 @@ pub enum Lookup {
     Reference,
 }
 
+/// High-level cause classification for [`PgStacError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Malformed or invalid caller input (bad connection configuration, invalid SQL filter/queryable).
+    InvalidInput,
+    /// Requested search, collection, or item does not exist.
+    NotFound,
+    /// Query falls outside the spatial, temporal, or zoom extent.
+    OutOfBounds,
+    /// Access refused by read-only mode, local-asset policy, or PostgreSQL authorization.
+    Forbidden,
+    /// Requested operation or feature is not supported.
+    Unsupported,
+    /// Request or payload exceeded a configured policy cap or size limit.
+    LimitExceeded,
+    /// PostgreSQL backend or connection pool failed or is unavailable.
+    Upstream,
+    /// Database query or operation timed out (e.g. `QUERY_CANCELED`).
+    Timeout,
+    /// PostgreSQL returned an unexpected or malformed result shape.
+    Corrupt,
+    /// Local filesystem or generic I/O failure.
+    Io,
+    /// Unexpected internal error.
+    Internal,
+}
+
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum PgStacError {
@@ -188,7 +216,36 @@ pub enum PgStacError {
     ForbiddenLocalAsset(String),
 }
 
+fn classify_sql_state(code: &tokio_postgres::error::SqlState) -> ErrorKind {
+    use tokio_postgres::error::SqlState;
+    match *code {
+        SqlState::QUERY_CANCELED => ErrorKind::Timeout,
+        SqlState::INSUFFICIENT_PRIVILEGE
+        | SqlState::INVALID_AUTHORIZATION_SPECIFICATION
+        | SqlState::INVALID_PASSWORD => ErrorKind::Forbidden,
+        _ => match code.code().get(..2) {
+            // Class 22: Data Exception, Class 42: Syntax Error or Access Rule Violation
+            Some("22" | "42") => ErrorKind::InvalidInput,
+            _ => ErrorKind::Upstream,
+        },
+    }
+}
+
 impl PgStacError {
+    /// Classify this error into a high-level [`ErrorKind`] cause.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Config(_) => ErrorKind::InvalidInput,
+            Self::Unavailable(_) => ErrorKind::Upstream,
+            Self::Db(e) => match e.as_db_error() {
+                Some(db) => classify_sql_state(db.code()),
+                None => ErrorKind::Upstream,
+            },
+            Self::ReadOnly | Self::ForbiddenLocalAsset(_) => ErrorKind::Forbidden,
+            Self::Shape(_) => ErrorKind::Corrupt,
+        }
+    }
+
     /// The message Postgres itself raised, when the failure came from the server (a bad
     /// filter, an unknown queryable). These describe the request, not the deployment.
     pub fn server_message(&self) -> Option<&str> {
@@ -1300,5 +1357,69 @@ mod tests {
         assert!(pg_disabled.collections.is_none());
         assert!(pg_disabled.item_docs.is_none());
         assert!(pg_disabled.plans.is_none());
+    }
+
+    #[test]
+    fn pgstac_error_kind_classifies_every_variant() {
+        assert_eq!(
+            PgStacError::Config("invalid connection string".into()).kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            PgStacError::Unavailable("pool closed".into()).kind(),
+            ErrorKind::Upstream
+        );
+        let db_err = "port=notanumber"
+            .parse::<tokio_postgres::Config>()
+            .unwrap_err();
+        assert_eq!(PgStacError::Db(db_err).kind(), ErrorKind::Upstream);
+        assert_eq!(PgStacError::ReadOnly.kind(), ErrorKind::Forbidden);
+        assert_eq!(
+            PgStacError::Shape("missing column".into()).kind(),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            PgStacError::ForbiddenLocalAsset("file:///etc/passwd".into()).kind(),
+            ErrorKind::Forbidden
+        );
+    }
+
+    #[test]
+    fn classify_sql_state_maps_postgres_codes() {
+        use tokio_postgres::error::SqlState;
+
+        assert_eq!(classify_sql_state(&SqlState::QUERY_CANCELED), ErrorKind::Timeout);
+        assert_eq!(
+            classify_sql_state(&SqlState::INSUFFICIENT_PRIVILEGE),
+            ErrorKind::Forbidden
+        );
+        assert_eq!(
+            classify_sql_state(&SqlState::INVALID_AUTHORIZATION_SPECIFICATION),
+            ErrorKind::Forbidden
+        );
+        assert_eq!(
+            classify_sql_state(&SqlState::INVALID_PASSWORD),
+            ErrorKind::Forbidden
+        );
+        assert_eq!(
+            classify_sql_state(&SqlState::INVALID_TEXT_REPRESENTATION),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            classify_sql_state(&SqlState::SYNTAX_ERROR),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            classify_sql_state(&SqlState::UNDEFINED_COLUMN),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            classify_sql_state(&SqlState::CONNECTION_FAILURE),
+            ErrorKind::Upstream
+        );
+        assert_eq!(
+            classify_sql_state(&SqlState::INTERNAL_ERROR),
+            ErrorKind::Upstream
+        );
     }
 }

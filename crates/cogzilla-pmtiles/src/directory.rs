@@ -443,6 +443,16 @@ pub enum LookupError<E> {
     PmTiles(#[from] PmTilesError),
 }
 
+impl<E> LookupError<E> {
+    /// Classify this error into a high-level [`crate::ErrorKind`] cause.
+    pub fn kind(&self) -> crate::ErrorKind {
+        match self {
+            Self::Fetch { .. } => crate::ErrorKind::Io,
+            Self::PmTiles(e) => e.kind(),
+        }
+    }
+}
+
 fn checked_dir_range(offset: u64, len: u64, label: &str) -> Result<ByteRange, PmTilesError> {
     if len == 0 {
         return Err(PmTilesError::InvalidDirectory(format!(
