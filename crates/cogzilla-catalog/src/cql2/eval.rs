@@ -122,6 +122,7 @@ impl Cql2Filter {
         } else {
             cql2_text::to_json_exact(filter)?
         };
+        validate_supported_ops(&ast)?;
         let canonical = ast.to_string();
         let mut props = BTreeSet::new();
         collect_properties(&ast, &mut props);
@@ -232,6 +233,79 @@ pub fn scale_ts_to_ns(v: i64, unit: TimeUnit) -> i128 {
         TimeUnit::Micros => (v as i128) * 1_000,
         TimeUnit::Nanos => v as i128,
     }
+}
+
+fn is_supported_geoparquet_op(op: &str) -> bool {
+    matches!(
+        op,
+        "and"
+            | "or"
+            | "not"
+            | "isNull"
+            | "="
+            | "<>"
+            | "<"
+            | "<="
+            | ">"
+            | ">="
+            | "between"
+            | "in"
+            | "like"
+            | "t_after"
+            | "t_before"
+            | "t_during"
+            | "t_intersects"
+            | "t_equals"
+            | "t_contains"
+            | "t_disjoint"
+            | "t_overlaps"
+            | "t_meets"
+            | "t_metBy"
+            | "t_starts"
+            | "t_startedBy"
+            | "t_finishes"
+            | "t_finishedBy"
+            | "t_overlappedBy"
+            | "+"
+            | "-"
+            | "*"
+            | "/"
+            | "%"
+            | "^"
+            | "div"
+            | "casei"
+            | "accenti"
+    )
+}
+
+fn validate_supported_ops(v: &Value) -> Result<(), CatalogError> {
+    match v {
+        Value::Object(map) => {
+            if let Some(op) = map.get("op").and_then(Value::as_str) {
+                if !is_supported_geoparquet_op(op) {
+                    return Err(CatalogError::InvalidCql2(format!(
+                        "unsupported CQL2 operator '{op}' for GeoParquet evaluation"
+                    )));
+                }
+                if let Some(args) = map.get("args").and_then(Value::as_array) {
+                    for arg in args {
+                        validate_supported_ops(arg)?;
+                    }
+                }
+            } else {
+                for val in map.values() {
+                    validate_supported_ops(val)?;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                validate_supported_ops(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn collect_properties(v: &Value, out: &mut BTreeSet<String>) {
@@ -931,18 +1005,21 @@ where
             acc
         }
         "like" if args.len() == 2 => {
-            let (Some((ls, l_ci)), Some((ps, p_ci))) = (
+            let (Some((mut ls, l_ci, l_ai)), Some((mut ps, p_ci, p_ai))) = (
                 eval_char_row(&args[0], lookup),
                 eval_char_row(&args[1], lookup),
             ) else {
                 return TriBool::Unknown;
             };
-            let ci = l_ci || p_ci;
-            let matched = if ci {
-                like_match(&ls.to_lowercase(), &ps.to_lowercase())
-            } else {
-                like_match(&ls, &ps)
-            };
+            if l_ai || p_ai {
+                ls = fold_accents(&ls);
+                ps = fold_accents(&ps);
+            }
+            if l_ci || p_ci {
+                ls = ls.to_lowercase();
+                ps = ps.to_lowercase();
+            }
+            let matched = like_match(&ls, &ps);
             if matched { TriBool::True } else { TriBool::False }
         }
         "t_after" | "t_before" | "t_during" | "t_intersects" | "t_equals" | "t_contains"
@@ -956,21 +1033,26 @@ where
     })
 }
 
-fn eval_char_row<F>(node: &Value, lookup: &F) -> Option<(String, bool)>
+fn eval_char_row<F>(node: &Value, lookup: &F) -> Option<(String, bool, bool)>
 where
     F: Fn(&str) -> Option<RowValue>,
 {
     if let Some(obj) = node.as_object()
         && let Some(op) = obj.get("op").and_then(Value::as_str)
-        && matches!(op, "casei" | "accenti")
         && let Some(args) = obj.get("args").and_then(Value::as_array)
         && args.len() == 1
     {
-        let (s, _) = eval_char_row(&args[0], lookup)?;
-        return Some((s, true));
+        if op == "casei" {
+            let (s, _, ai) = eval_char_row(&args[0], lookup)?;
+            return Some((s, true, ai));
+        }
+        if op == "accenti" {
+            let (s, ci, _) = eval_char_row(&args[0], lookup)?;
+            return Some((s, ci, true));
+        }
     }
     match eval_expr_row(node, lookup)? {
-        EvalValue::Str(s) => Some((s, false)),
+        EvalValue::Str(s) => Some((s, false, false)),
         _ => None,
     }
 }
@@ -1075,13 +1157,21 @@ where
                     };
                     return out.is_finite().then_some(EvalValue::Float(out));
                 }
-                if matches!(op, "casei" | "accenti") && args.len() == 1 {
+                if op == "casei" && args.len() == 1 {
                     let s = match eval_expr_row(&args[0], lookup)? {
                         EvalValue::Str(s) => s,
                         EvalValue::Null => return Some(EvalValue::Null),
                         _ => return None,
                     };
                     return Some(EvalValue::Str(s.to_lowercase()));
+                }
+                if op == "accenti" && args.len() == 1 {
+                    let s = match eval_expr_row(&args[0], lookup)? {
+                        EvalValue::Str(s) => s,
+                        EvalValue::Null => return Some(EvalValue::Null),
+                        _ => return None,
+                    };
+                    return Some(EvalValue::Str(fold_accents(&s)));
                 }
             }
             None
@@ -1153,7 +1243,7 @@ where
         }
     };
     let (Some((a0, a1)), Some((b0, b1))) = (parse_arg(left), parse_arg(right)) else {
-        return TriBool::False;
+        return TriBool::Unknown;
     };
     let matched = match op {
         "t_after" => matches!((a0, b1), (Some(s), Some(e)) if s > e),
@@ -1198,9 +1288,144 @@ where
             (a0, a1, b0, b1),
             (Some(as_), Some(ae), Some(bs), Some(be)) if bs < as_ && as_ < be && be < ae
         ),
-        _ => false,
+        _ => return TriBool::Unknown,
     };
     if matched { TriBool::True } else { TriBool::False }
+}
+
+/// Strip diacritical marks while preserving letter case (for OGC CQL2 `ACCENTI`).
+///
+/// Handles both precomposed Latin characters (Latin-1 Supplement, Latin Extended-A,
+/// common Latin Extended-B, and Latin Extended Additional) and decomposed Unicode
+/// combining diacritical marks (`Mn`), leaving ASCII and letter case untouched.
+fn fold_accents(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if is_combining_diacritic(c) {
+            continue;
+        }
+        out.push(strip_latin_diacritic(c));
+    }
+    out
+}
+
+#[inline]
+fn is_combining_diacritic(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+#[inline]
+fn strip_latin_diacritic(c: char) -> char {
+    match c {
+        // Latin-1 Supplement (U+00C0..=U+00FF)
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'A',
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+        'Ç' => 'C',
+        'ç' => 'c',
+        'È' | 'É' | 'Ê' | 'Ë' => 'E',
+        'è' | 'é' | 'ê' | 'ë' => 'e',
+        'Ì' | 'Í' | 'Î' | 'Ï' => 'I',
+        'ì' | 'í' | 'î' | 'ï' => 'i',
+        'Ñ' => 'N',
+        'ñ' => 'n',
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' => 'O',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => 'o',
+        'Ù' | 'Ú' | 'Û' | 'Ü' => 'U',
+        'ù' | 'ú' | 'û' | 'ü' => 'u',
+        'Ý' => 'Y',
+        'ý' | 'ÿ' => 'y',
+        // Latin Extended-A (U+0100..=U+017F)
+        'Ā' | 'Ă' | 'Ą' => 'A',
+        'ā' | 'ă' | 'ą' => 'a',
+        'Ć' | 'Ĉ' | 'Ċ' | 'Č' => 'C',
+        'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'Ď' | 'Đ' => 'D',
+        'ď' | 'đ' => 'd',
+        'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => 'E',
+        'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => 'G',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'Ĥ' | 'Ħ' => 'H',
+        'ĥ' | 'ħ' => 'h',
+        'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => 'I',
+        'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'Ĵ' => 'J',
+        'ĵ' => 'j',
+        'Ķ' => 'K',
+        'ķ' => 'k',
+        'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => 'L',
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
+        'Ń' | 'Ņ' | 'Ň' => 'N',
+        'ń' | 'ņ' | 'ň' => 'n',
+        'Ō' | 'Ŏ' | 'Ő' => 'O',
+        'ō' | 'ŏ' | 'ő' => 'o',
+        'Ŕ' | 'Ŗ' | 'Ř' => 'R',
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'Ś' | 'Ŝ' | 'Ş' | 'Š' => 'S',
+        'ś' | 'ŝ' | 'ş' | 'š' => 's',
+        'Ţ' | 'Ť' | 'Ŧ' => 'T',
+        'ţ' | 'ť' | 'ŧ' => 't',
+        'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => 'U',
+        'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'Ŵ' => 'W',
+        'ŵ' => 'w',
+        'Ŷ' | 'Ÿ' => 'Y',
+        'ŷ' => 'y',
+        'Ź' | 'Ż' | 'Ž' => 'Z',
+        'ź' | 'ż' | 'ž' => 'z',
+        // Common Latin Extended-B precomposed diacritics
+        'Ǎ' | 'Ǟ' | 'Ǡ' | 'Ǻ' | 'Ȁ' | 'Ȃ' | 'Ȧ' => 'A',
+        'ǎ' | 'ǟ' | 'ǡ' | 'ǻ' | 'ȁ' | 'ȃ' | 'ȧ' => 'a',
+        'Ǧ' | 'Ǵ' => 'G',
+        'ǧ' | 'ǵ' => 'g',
+        'Ǐ' | 'Ȉ' | 'Ȋ' => 'I',
+        'ǐ' | 'ȉ' | 'ȋ' => 'i',
+        'ǰ' => 'j',
+        'Ǩ' => 'K',
+        'ǩ' => 'k',
+        'Ǹ' => 'N',
+        'ǹ' => 'n',
+        'Ǒ' | 'Ǫ' | 'Ǭ' | 'Ǿ' | 'Ȍ' | 'Ȏ' | 'Ȫ' | 'Ȭ' | 'Ȯ' | 'Ȱ' => 'O',
+        'ǒ' | 'ǫ' | 'ǭ' | 'ǿ' | 'ȍ' | 'ȏ' | 'ȫ' | 'ȭ' | 'ȯ' | 'ȱ' => 'o',
+        'Ȑ' | 'Ȓ' => 'R',
+        'ȑ' | 'ȓ' => 'r',
+        'Ș' => 'S',
+        'ș' => 's',
+        'Ț' => 'T',
+        'ț' => 't',
+        'Ǔ' | 'Ǖ' | 'Ǘ' | 'Ǚ' | 'Ǜ' | 'Ȕ' | 'Ȗ' => 'U',
+        'ǔ' | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'ȕ' | 'ȗ' => 'u',
+        'Ȳ' => 'Y',
+        'ȳ' => 'y',
+        'Ȩ' | 'Ȅ' | 'Ȇ' => 'E',
+        'ȩ' | 'ȅ' | 'ȇ' => 'e',
+        'Ȟ' => 'H',
+        'ȟ' => 'h',
+        // Latin Extended Additional (Vietnamese & common European)
+        'Ạ' | 'Ả' | 'Ấ' | 'Ầ' | 'Ẩ' | 'Ẫ' | 'Ậ' | 'Ắ' | 'Ằ' | 'Ẳ' | 'Ẵ' | 'Ặ' => 'A',
+        'ạ' | 'ả' | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' => 'a',
+        'Ẹ' | 'Ẻ' | 'Ẽ' | 'Ế' | 'Ề' | 'Ể' | 'Ễ' | 'Ệ' => 'E',
+        'ẹ' | 'ẻ' | 'ẽ' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => 'e',
+        'Ỉ' | 'Ị' => 'I',
+        'ỉ' | 'ị' => 'i',
+        'Ọ' | 'Ỏ' | 'Ố' | 'Ồ' | 'Ổ' | 'Ỗ' | 'Ộ' | 'Ớ' | 'Ờ' | 'Ở' | 'Ỡ' | 'Ợ' => 'O',
+        'ọ' | 'ỏ' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' => 'o',
+        'Ụ' | 'Ủ' | 'Ứ' | 'Ừ' | 'Ử' | 'Ữ' | 'Ự' => 'U',
+        'ụ' | 'ủ' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' => 'u',
+        'Ỳ' | 'Ỵ' | 'Ỷ' | 'Ỹ' => 'Y',
+        'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
+        _ => c,
+    }
 }
 
 fn like_match(text: &str, pattern: &str) -> bool {
@@ -1218,14 +1443,14 @@ fn like_match(text: &str, pattern: &str) -> bool {
                 pi += 2;
                 continue;
             }
-        } else if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
-            ti += 1;
-            pi += 1;
-            continue;
         } else if pi < p.len() && p[pi] == '%' {
             star_pi = Some(pi);
             pi += 1;
             star_ti = ti;
+            continue;
+        } else if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
+            ti += 1;
+            pi += 1;
             continue;
         }
         if let Some(sp) = star_pi {
@@ -1574,5 +1799,368 @@ mod tests {
         assert!(!f_frac.eval_row(&|_| Some(RowValue::Float(10.5))));
         assert!(f_frac.eval_row(&|_| Some(RowValue::Int(10))));
         assert!(!f_frac.eval_row(&|_| Some(RowValue::Int(11))));
+    }
+
+    #[test]
+    fn cql2_rejects_unsupported_and_unknown_operators_1186() {
+        let unsupported: &[(&str, &str, &str)] = &[
+            (
+                "S_INTERSECTS(geometry, POLYGON((0 0, 1 0, 1 1, 0 1, 0 0)))",
+                "cql2-text",
+                "s_intersects",
+            ),
+            (
+                r#"{"op":"s_intersects","args":[{"property":"geometry"},{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,1],[0,0]]]}]}"#,
+                "cql2-json",
+                "s_intersects",
+            ),
+            (
+                "NOT S_INTERSECTS(geometry, POLYGON((0 0, 1 0, 1 1, 0 1, 0 0)))",
+                "cql2-text",
+                "s_intersects",
+            ),
+            (
+                "S_INTERSECTS(geometry, POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))) OR eo:cloud_cover <= 20",
+                "cql2-text",
+                "s_intersects",
+            ),
+            ("A_CONTAINS(keywords, ('a'))", "cql2-text", "a_contains"),
+            (
+                r#"{"op":"a_containedBy","args":[{"property":"keywords"},["a","b"]]}"#,
+                "cql2-json",
+                "a_containedBy",
+            ),
+            ("frobnicate(platform) = 'x'", "cql2-text", "frobnicate"),
+            (
+                r#"{"op":"frobnicate","args":[{"property":"platform"}]}"#,
+                "cql2-json",
+                "frobnicate",
+            ),
+        ];
+
+        for &(expr, lang, expected_op) in unsupported {
+            let err = Cql2Filter::parse(expr, Some(lang))
+                .expect_err(&format!("expected error for {lang}: {expr}"));
+            let msg = err.to_string();
+            assert!(
+                matches!(err, CatalogError::InvalidCql2(_)),
+                "expected InvalidCql2 for {expr}, got {err:?}"
+            );
+            assert!(
+                msg.contains(expected_op),
+                "error message for {expr} should name '{expected_op}', got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn cql2_camelcase_temporal_ops_match_text_and_json_1186() {
+        let t1 = parse_rfc3339_to_utc_ns("2024-06-01T00:00:00Z").unwrap().0;
+        let t2 = parse_rfc3339_to_utc_ns("2024-07-01T00:00:00Z").unwrap().0;
+        let t3 = parse_rfc3339_to_utc_ns("2024-08-01T00:00:00Z").unwrap().0;
+
+        // Instant meets interval end => t_metBy is true for t2 against [t1, t2]
+        let f_text = Cql2Filter::parse(
+            "T_METBY(datetime, INTERVAL('2024-06-01T00:00:00Z', '2024-07-01T00:00:00Z'))",
+            Some("cql2-text"),
+        )
+        .unwrap();
+        let f_json_camel = Cql2Filter::parse(
+            r#"{"op":"t_metBy","args":[{"property":"datetime"},{"interval":["2024-06-01T00:00:00Z","2024-07-01T00:00:00Z"]}]}"#,
+            Some("cql2-json"),
+        )
+        .unwrap();
+        let f_json_lower = Cql2Filter::parse(
+            r#"{"op":"t_metby","args":[{"property":"datetime"},{"interval":["2024-06-01T00:00:00Z","2024-07-01T00:00:00Z"]}]}"#,
+            Some("cql2-json"),
+        )
+        .unwrap();
+        assert_eq!(f_text.canonical_json(), f_json_camel.canonical_json());
+        assert_eq!(f_text.canonical_json(), f_json_lower.canonical_json());
+
+        for f in [&f_text, &f_json_camel, &f_json_lower] {
+            assert!(!f.eval_row(&|_| Some(RowValue::TimestampNs(t1))));
+            assert!(f.eval_row(&|_| Some(RowValue::TimestampNs(t2))));
+            assert!(!f.eval_row(&|_| Some(RowValue::TimestampNs(t3))));
+        }
+
+        // All four camelCase temporal operators canonicalize identically in JSON and text.
+        for (text_op, json_op) in [
+            ("T_METBY", "t_metBy"),
+            ("T_STARTEDBY", "t_startedBy"),
+            ("T_FINISHEDBY", "t_finishedBy"),
+            ("T_OVERLAPPEDBY", "t_overlappedBy"),
+        ] {
+            let text_expr = format!(
+                "{text_op}(INTERVAL('2024-06-01T00:00:00Z', '2024-08-01T00:00:00Z'), INTERVAL('2024-06-01T00:00:00Z', '2024-07-01T00:00:00Z'))"
+            );
+            let json_expr = format!(
+                r#"{{"op":"{json_op}","args":[{{"interval":["2024-06-01T00:00:00Z","2024-08-01T00:00:00Z"]}},{{"interval":["2024-06-01T00:00:00Z","2024-07-01T00:00:00Z"]}}]}}"#
+            );
+            let ft = Cql2Filter::parse(&text_expr, Some("cql2-text")).unwrap();
+            let fj = Cql2Filter::parse(&json_expr, Some("cql2-json")).unwrap();
+            assert_eq!(ft.canonical_json(), fj.canonical_json(), "{text_op} vs {json_op}");
+            assert_eq!(ft.eval_row(&|_| None), fj.eval_row(&|_| None));
+        }
+
+        // Interval vs interval positive checks for t_startedBy, t_finishedBy, t_overlappedBy
+        let started_by = Cql2Filter::parse(
+            r#"{"op":"t_startedBy","args":[{"interval":["2024-06-01T00:00:00Z","2024-08-01T00:00:00Z"]},{"interval":["2024-06-01T00:00:00Z","2024-07-01T00:00:00Z"]}]}"#,
+            Some("cql2-json"),
+        )
+        .unwrap();
+        assert!(started_by.eval_row(&|_| None));
+
+        let finished_by = Cql2Filter::parse(
+            r#"{"op":"t_finishedBy","args":[{"interval":["2024-06-01T00:00:00Z","2024-08-01T00:00:00Z"]},{"interval":["2024-07-01T00:00:00Z","2024-08-01T00:00:00Z"]}]}"#,
+            Some("cql2-json"),
+        )
+        .unwrap();
+        assert!(finished_by.eval_row(&|_| None));
+
+        let overlapped_by = Cql2Filter::parse(
+            r#"{"op":"t_overlappedBy","args":[{"interval":["2024-07-01T00:00:00Z","2024-09-01T00:00:00Z"]},{"interval":["2024-06-01T00:00:00Z","2024-08-01T00:00:00Z"]}]}"#,
+            Some("cql2-json"),
+        )
+        .unwrap();
+        assert!(overlapped_by.eval_row(&|_| None));
+    }
+
+    #[test]
+    fn cql2_eval_conformance_vectors_1187() {
+        let t_before = parse_rfc3339_to_utc_ns("2024-06-01T00:00:00Z").unwrap().0;
+        let t_after = parse_rfc3339_to_utc_ns("2024-08-01T00:00:00Z").unwrap().0;
+
+        // 1. NOT over temporal operators must exclude null and unparseable datetimes (3-valued logic).
+        let temporal_vectors: &[(&str, &str, Option<RowValue>, bool)] = &[
+            (
+                "T_AFTER(datetime, TIMESTAMP('2024-07-01T00:00:00Z'))",
+                r#"{"op":"t_after","args":[{"property":"datetime"},{"timestamp":"2024-07-01T00:00:00Z"}]}"#,
+                Some(RowValue::TimestampNs(t_after)),
+                true,
+            ),
+            (
+                "T_AFTER(datetime, TIMESTAMP('2024-07-01T00:00:00Z'))",
+                r#"{"op":"t_after","args":[{"property":"datetime"},{"timestamp":"2024-07-01T00:00:00Z"}]}"#,
+                Some(RowValue::Null),
+                false,
+            ),
+            (
+                "NOT T_AFTER(datetime, TIMESTAMP('2024-07-01T00:00:00Z'))",
+                r#"{"op":"not","args":[{"op":"t_after","args":[{"property":"datetime"},{"timestamp":"2024-07-01T00:00:00Z"}]}]}"#,
+                Some(RowValue::TimestampNs(t_before)),
+                true,
+            ),
+            (
+                "NOT T_AFTER(datetime, TIMESTAMP('2024-07-01T00:00:00Z'))",
+                r#"{"op":"not","args":[{"op":"t_after","args":[{"property":"datetime"},{"timestamp":"2024-07-01T00:00:00Z"}]}]}"#,
+                Some(RowValue::TimestampNs(t_after)),
+                false,
+            ),
+            (
+                "NOT T_AFTER(datetime, TIMESTAMP('2024-07-01T00:00:00Z'))",
+                r#"{"op":"not","args":[{"op":"t_after","args":[{"property":"datetime"},{"timestamp":"2024-07-01T00:00:00Z"}]}]}"#,
+                Some(RowValue::Null),
+                false,
+            ),
+            (
+                "NOT T_AFTER(datetime, TIMESTAMP('2024-07-01T00:00:00Z'))",
+                r#"{"op":"not","args":[{"op":"t_after","args":[{"property":"datetime"},{"timestamp":"2024-07-01T00:00:00Z"}]}]}"#,
+                None,
+                false,
+            ),
+            (
+                "NOT T_AFTER(datetime, TIMESTAMP('2024-07-01T00:00:00Z'))",
+                r#"{"op":"not","args":[{"op":"t_after","args":[{"property":"datetime"},{"timestamp":"2024-07-01T00:00:00Z"}]}]}"#,
+                Some(RowValue::Str("not-a-timestamp".into())),
+                false,
+            ),
+            (
+                "NOT T_BEFORE(datetime, TIMESTAMP('2024-07-01T00:00:00Z'))",
+                r#"{"op":"not","args":[{"op":"t_before","args":[{"property":"datetime"},{"timestamp":"2024-07-01T00:00:00Z"}]}]}"#,
+                Some(RowValue::Null),
+                false,
+            ),
+            (
+                "NOT T_BEFORE(datetime, TIMESTAMP('2024-07-01T00:00:00Z'))",
+                r#"{"op":"not","args":[{"op":"t_before","args":[{"property":"datetime"},{"timestamp":"2024-07-01T00:00:00Z"}]}]}"#,
+                Some(RowValue::TimestampNs(t_after)),
+                true,
+            ),
+        ];
+
+        for (text_expr, json_expr, val, expected) in temporal_vectors {
+            for (expr, lang) in [(*text_expr, "cql2-text"), (*json_expr, "cql2-json")] {
+                let f = Cql2Filter::parse(expr, Some(lang)).unwrap();
+                assert_eq!(
+                    f.eval_row(&|_| val.clone()),
+                    *expected,
+                    "temporal vector failed for {lang} '{expr}' with {val:?}"
+                );
+            }
+        }
+
+        // 2. LIKE % wildcard across literal '%' and escaped '\%'.
+        let like_vectors: &[(&str, &str, &str, bool)] = &[
+            (
+                "title LIKE '100%'",
+                r#"{"op":"like","args":[{"property":"title"},"100%"]}"#,
+                "100% cloud free",
+                true,
+            ),
+            (
+                "title LIKE '100%'",
+                r#"{"op":"like","args":[{"property":"title"},"100%"]}"#,
+                "100x cloud",
+                true,
+            ),
+            (
+                "title LIKE '100%'",
+                r#"{"op":"like","args":[{"property":"title"},"100%"]}"#,
+                "100%",
+                true,
+            ),
+            (
+                "title LIKE '100%'",
+                r#"{"op":"like","args":[{"property":"title"},"100%"]}"#,
+                "100",
+                true,
+            ),
+            (
+                r"title LIKE '100\% %'",
+                r#"{"op":"like","args":[{"property":"title"},"100\\% %"]}"#,
+                "100% cloud free",
+                true,
+            ),
+            (
+                r"title LIKE '100\% %'",
+                r#"{"op":"like","args":[{"property":"title"},"100\\% %"]}"#,
+                "100x cloud free",
+                false,
+            ),
+            (
+                "title LIKE 'a%c'",
+                r#"{"op":"like","args":[{"property":"title"},"a%c"]}"#,
+                "a%b%c",
+                true,
+            ),
+            (
+                r"title LIKE 'a\_b'",
+                r#"{"op":"like","args":[{"property":"title"},"a\\_b"]}"#,
+                "a_b",
+                true,
+            ),
+            (
+                r"title LIKE 'a\_b'",
+                r#"{"op":"like","args":[{"property":"title"},"a\\_b"]}"#,
+                "axb",
+                false,
+            ),
+        ];
+
+        for &(text_expr, json_expr, title, expected) in like_vectors {
+            for (expr, lang) in [(text_expr, "cql2-text"), (json_expr, "cql2-json")] {
+                let f = Cql2Filter::parse(expr, Some(lang)).unwrap();
+                assert_eq!(
+                    f.eval_row(&|_| Some(RowValue::Str(title.into()))),
+                    expected,
+                    "LIKE vector failed for {lang} '{expr}' on '{title}'"
+                );
+            }
+        }
+
+        // 3. ACCENTI folds diacritics while preserving case; CASEI folds case only;
+        //    CASEI(ACCENTI(x)) folds both.
+        let accenti_vectors: &[(&str, &str, &str, bool)] = &[
+            (
+                "ACCENTI(title) = ACCENTI('Cafe')",
+                r#"{"op":"=","args":[{"op":"accenti","args":[{"property":"title"}]},{"op":"accenti","args":["Cafe"]}]}"#,
+                "Café",
+                true,
+            ),
+            (
+                "ACCENTI(title) = ACCENTI('Cafe')",
+                r#"{"op":"=","args":[{"op":"accenti","args":[{"property":"title"}]},{"op":"accenti","args":["Cafe"]}]}"#,
+                "Cafe\u{0301}",
+                true,
+            ),
+            (
+                "ACCENTI(title) = ACCENTI('cafe')",
+                r#"{"op":"=","args":[{"op":"accenti","args":[{"property":"title"}]},{"op":"accenti","args":["cafe"]}]}"#,
+                "café",
+                true,
+            ),
+            (
+                "ACCENTI(title) = ACCENTI('cafe')",
+                r#"{"op":"=","args":[{"op":"accenti","args":[{"property":"title"}]},{"op":"accenti","args":["cafe"]}]}"#,
+                "Café",
+                false,
+            ),
+            (
+                "ACCENTI(title) = ACCENTI('cafe')",
+                r#"{"op":"=","args":[{"op":"accenti","args":[{"property":"title"}]},{"op":"accenti","args":["cafe"]}]}"#,
+                "CAFE",
+                false,
+            ),
+            (
+                "ACCENTI(title) = ACCENTI('cafe')",
+                r#"{"op":"=","args":[{"op":"accenti","args":[{"property":"title"}]},{"op":"accenti","args":["cafe"]}]}"#,
+                "cafe",
+                true,
+            ),
+            (
+                "CASEI(title) = CASEI('cafe')",
+                r#"{"op":"=","args":[{"op":"casei","args":[{"property":"title"}]},{"op":"casei","args":["cafe"]}]}"#,
+                "CAFE",
+                true,
+            ),
+            (
+                "CASEI(title) = CASEI('cafe')",
+                r#"{"op":"=","args":[{"op":"casei","args":[{"property":"title"}]},{"op":"casei","args":["cafe"]}]}"#,
+                "Café",
+                false,
+            ),
+            (
+                "CASEI(ACCENTI(title)) = CASEI(ACCENTI('cafe'))",
+                r#"{"op":"=","args":[{"op":"casei","args":[{"op":"accenti","args":[{"property":"title"}]}]},{"op":"casei","args":[{"op":"accenti","args":["cafe"]}]}]}"#,
+                "Café",
+                true,
+            ),
+            (
+                "CASEI(ACCENTI(title)) = CASEI(ACCENTI('cafe'))",
+                r#"{"op":"=","args":[{"op":"casei","args":[{"op":"accenti","args":[{"property":"title"}]}]},{"op":"casei","args":[{"op":"accenti","args":["cafe"]}]}]}"#,
+                "CAFE",
+                true,
+            ),
+            (
+                "ACCENTI(title) LIKE 'Cafe%'",
+                r#"{"op":"like","args":[{"op":"accenti","args":[{"property":"title"}]},"Cafe%"]}"#,
+                "Café Noir",
+                true,
+            ),
+            (
+                "ACCENTI(title) LIKE 'cafe%'",
+                r#"{"op":"like","args":[{"op":"accenti","args":[{"property":"title"}]},"cafe%"]}"#,
+                "Café Noir",
+                false,
+            ),
+            (
+                "CASEI(ACCENTI(title)) LIKE 'cafe%'",
+                r#"{"op":"like","args":[{"op":"casei","args":[{"op":"accenti","args":[{"property":"title"}]}]},"cafe%"]}"#,
+                "Café Noir",
+                true,
+            ),
+        ];
+
+        for &(text_expr, json_expr, title, expected) in accenti_vectors {
+            for (expr, lang) in [(text_expr, "cql2-text"), (json_expr, "cql2-json")] {
+                let f = Cql2Filter::parse(expr, Some(lang)).unwrap();
+                assert_eq!(
+                    f.eval_row(&|_| Some(RowValue::Str(title.into()))),
+                    expected,
+                    "ACCENTI/CASEI vector failed for {lang} '{expr}' on '{title}'"
+                );
+            }
+        }
     }
 }

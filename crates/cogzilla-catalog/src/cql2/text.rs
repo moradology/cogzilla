@@ -131,7 +131,7 @@ fn tidy(v: &Value, depth: usize, preserve_ints: bool) -> Result<Value, CatalogEr
                     return Err(CatalogError::InvalidCql2("an operation needs an `op` and a list of `args`".into()));
                 };
                 let lower = name.to_lowercase();
-                let name = if lower == "isnull" { "isNull" } else { lower.as_str() };
+                let name = canonical_op_name(&lower).unwrap_or(lower.as_str());
                 let args = args.iter().map(|a| tidy(a, depth + 1, preserve_ints)).collect::<Result<Vec<_>, _>>()?;
                 Ok(op(name, args))
             } else if let Some(name) = fields.get("property") {
@@ -203,6 +203,19 @@ const WKT_TYPES: [(&str, &str); 7] = [
     ("multipolygon", "MultiPolygon"),
     ("geometrycollection", "GeometryCollection"),
 ];
+
+fn canonical_op_name(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("isNull") {
+        return Some("isNull");
+    }
+    SPATIAL
+        .iter()
+        .chain(&TEMPORAL)
+        .chain(&ARRAY)
+        .chain(&["casei", "accenti"])
+        .copied()
+        .find(|canonical| canonical.eq_ignore_ascii_case(name))
+}
 
 fn op(name: &str, args: Vec<Value>) -> Value {
     json!({ "op": name, "args": args })
@@ -628,15 +641,7 @@ impl Parser<'_> {
                 Ok(json!({ "interval": ends }))
             }
             "bbox" => Ok(json!({ "bbox": args })),
-            _ => {
-                let canonical = SPATIAL
-                    .iter()
-                    .chain(&TEMPORAL)
-                    .chain(&ARRAY)
-                    .chain(&["casei", "accenti"])
-                    .find(|name| name.eq_ignore_ascii_case(&word));
-                Ok(op(canonical.copied().unwrap_or(&word), args))
-            }
+            _ => Ok(op(canonical_op_name(&word).unwrap_or(&word), args)),
         }
     }
 
@@ -1046,6 +1051,26 @@ mod tests {
             (
                 r#"{"op":"LIKE","args":[{"property":"platform"},"sen%"]}"#.to_string(),
                 r#"{"args":[{"property":"platform"},"sen%"],"op":"like"}"#.to_string(),
+            ),
+            (
+                r#"{"op":"t_metBy","args":[{"property":"datetime"},{"interval":["2024-01-01T00:00:00Z","2024-06-01T00:00:00Z"]}]}"#.to_string(),
+                r#"{"args":[{"property":"datetime"},{"interval":["2024-01-01T00:00:00Z","2024-06-01T00:00:00Z"]}],"op":"t_metBy"}"#.to_string(),
+            ),
+            (
+                r#"{"op":"T_STARTEDBY","args":[{"property":"datetime"},{"interval":["2024-01-01T00:00:00Z","2024-06-01T00:00:00Z"]}]}"#.to_string(),
+                r#"{"args":[{"property":"datetime"},{"interval":["2024-01-01T00:00:00Z","2024-06-01T00:00:00Z"]}],"op":"t_startedBy"}"#.to_string(),
+            ),
+            (
+                r#"{"op":"t_finishedby","args":[{"property":"datetime"},{"interval":["2024-01-01T00:00:00Z","2024-06-01T00:00:00Z"]}]}"#.to_string(),
+                r#"{"args":[{"property":"datetime"},{"interval":["2024-01-01T00:00:00Z","2024-06-01T00:00:00Z"]}],"op":"t_finishedBy"}"#.to_string(),
+            ),
+            (
+                r#"{"op":"t_overlappedBy","args":[{"property":"datetime"},{"interval":["2024-01-01T00:00:00Z","2024-06-01T00:00:00Z"]}]}"#.to_string(),
+                r#"{"args":[{"property":"datetime"},{"interval":["2024-01-01T00:00:00Z","2024-06-01T00:00:00Z"]}],"op":"t_overlappedBy"}"#.to_string(),
+            ),
+            (
+                r#"{"op":"A_CONTAINEDBY","args":[{"property":"tags"},["a","b"]]}"#.to_string(),
+                r#"{"args":[{"property":"tags"},["a","b"]],"op":"a_containedBy"}"#.to_string(),
             ),
         ] {
             assert_eq!(tidy(&given).unwrap().as_str(), written.as_str(), "{given}");
