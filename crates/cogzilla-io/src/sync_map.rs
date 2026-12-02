@@ -14,9 +14,25 @@ use std::borrow::Borrow;
 use std::hash::Hash;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-const NUM_SHARDS: usize = 64;
+const MIN_SHARDS: usize = 64;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-const SHARD_MASK: usize = NUM_SHARDS - 1;
+const MAX_SHARDS: usize = 512;
+
+/// Scale shard count with available CPU cores (`(4 * cores).next_power_of_two().clamp(64, 512)`),
+/// matching DashMap on 32–64+ core servers while staying at 64 shards on <=16-core hosts.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn default_num_shards() -> usize {
+    static SHARDS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SHARDS.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        cores
+            .saturating_mul(4)
+            .next_power_of_two()
+            .clamp(MIN_SHARDS, MAX_SHARDS)
+    })
+}
 
 /// Cache-line-aligned shard wrapper (`128B` covers both Apple Silicon 128B and x86_64 64B lines)
 /// preventing cross-core false sharing between adjacent shard locks.
@@ -30,6 +46,8 @@ struct Shard<K, V> {
 pub struct SyncMap<K, V> {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     shards: Box<[Shard<K, V>]>,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    shard_mask: usize,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     hasher: ahash::RandomState,
     #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
@@ -72,15 +90,17 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
     pub fn with_capacity(cap: usize) -> Self {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         {
-            let per_shard = if cap == 0 { 0 } else { cap.div_ceil(NUM_SHARDS) };
-            let mut shards = Vec::with_capacity(NUM_SHARDS);
-            for _ in 0..NUM_SHARDS {
+            let num_shards = default_num_shards();
+            let per_shard = if cap == 0 { 0 } else { cap.div_ceil(num_shards) };
+            let mut shards = Vec::with_capacity(num_shards);
+            for _ in 0..num_shards {
                 shards.push(Shard {
                     table: parking_lot::RwLock::new(hashbrown::HashTable::with_capacity(per_shard)),
                 });
             }
             Self {
                 shards: shards.into_boxed_slice(),
+                shard_mask: num_shards - 1,
                 hasher: ahash::RandomState::new(),
             }
         }
@@ -111,9 +131,9 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
     #[inline(always)]
     fn hash_and_shard<Q: Hash + ?Sized>(&self, key: &Q) -> (u64, &Shard<K, V>) {
         let hash = self.hasher.hash_one(key);
-        // Bits [51..57] are disjoint from both SwissTable's top-7 H2 tag bits [57..64]
-        // and its low bucket-index bits, avoiding any correlation with inner probing.
-        let idx = ((hash >> 51) as usize) & SHARD_MASK;
+        // Bits [48..57] provide up to 9 shard-index bits (512 shards), disjoint from both
+        // SwissTable's top-7 H2 tag bits [57..64] and its low bucket-index bits.
+        let idx = ((hash >> 48) as usize) & self.shard_mask;
         (hash, &self.shards[idx])
     }
 
@@ -578,7 +598,7 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
             let mut f = f;
             let n = count.min(self.shards.len());
             for offset in 0..n {
-                let idx = (start_shard.wrapping_add(offset)) & SHARD_MASK;
+                let idx = (start_shard.wrapping_add(offset)) & self.shard_mask;
                 let guard = self.shards[idx].table.read();
                 for (k, v) in guard.iter() {
                     f(k, v);
@@ -635,6 +655,16 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
         count: usize,
         mut f: impl FnMut(&K, &V) -> T,
     ) -> (Vec<T>, usize) {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        if count < self.shards.len() {
+            // O(1) small-cache fast bailout: if the first sampled shard holds < 8 entries
+            // (~< 512–1024 entries total across the map), skip building & discarding a partial
+            // sample so `ByteBudget` goes directly to a full sweep with zero wasted allocations.
+            let first_idx = start_shard & self.shard_mask;
+            if self.shards[first_idx].table.read().len() < 8 {
+                return (Vec::new(), self.shards.len());
+            }
+        }
         let mut out = Vec::new();
         self.for_each_in_shards(start_shard, count, |k, v| out.push(f(k, v)));
         (out, self.shard_count())

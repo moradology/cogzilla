@@ -184,11 +184,12 @@ impl ByteBudget {
                 }
                 let _reset = Reset(&self.evicting);
 
-                // Drain until within cap: prefer O(1) 4-shard rotating samples with 1.56%
-                // (`limit / 64`) hysteresis on large sharded caches, automatically falling back
+                // Drain until within cap: prefer O(1) 8-shard rotating samples with 0.78%
+                // (`limit / 128`) hysteresis on large sharded caches, automatically falling back
                 // to a full sweep (25% hysteresis) when a sample is sparse (< 64 entries) or
                 // yields zero evictions.
-                let mut sample_shards = 4usize;
+                let mut sample_shards = 8usize;
+                let mut total_shards_hint = 64usize;
                 let mut force_full_sweep = false;
                 loop {
                     let cur = usage();
@@ -205,6 +206,7 @@ impl ByteBudget {
                             .fetch_add(sample_shards, Ordering::Relaxed);
                         match target.sample_candidates(start_shard, sample_shards) {
                             Some((cands, total_shards)) => {
+                                total_shards_hint = total_shards.max(1);
                                 let full = sample_shards >= total_shards;
                                 if !full && cands.len() < 64 {
                                     (target.candidates(), true)
@@ -219,7 +221,7 @@ impl ByteBudget {
                     let hysteresis = if used_full_sweep {
                         limit / 4
                     } else {
-                        limit / 64
+                        limit / 128
                     };
                     let target_drop = excess.max(hysteresis).max(1);
 
@@ -295,7 +297,7 @@ impl ByteBudget {
                         force_full_sweep = true;
                     } else if total_dropped < target_drop && !used_full_sweep {
                         // Gently widen sample if one shard window wasn't enough to satisfy `target_drop`.
-                        sample_shards = (sample_shards * 2).min(64);
+                        sample_shards = (sample_shards * 2).min(total_shards_hint);
                     }
                 }
             }
@@ -1224,14 +1226,14 @@ mod tests {
                 },
             );
         }
-        // Pin every key in shards 0..4 (the exact first window `shard_cursor = 0` will sample).
+        // Pin every key in shards 0..8 (the exact first window `shard_cursor = 0` will sample).
         let mut pinned_keys = std::collections::HashSet::new();
-        map.for_each_in_shards(0, 4, |k, _| {
+        map.for_each_in_shards(0, 8, |k, _| {
             pinned_keys.insert(*k);
         });
         assert!(
             pinned_keys.len() >= 64,
-            "expected >= 64 keys in first 4 shards, got {}",
+            "expected >= 64 keys in first 8 shards, got {}",
             pinned_keys.len()
         );
 
