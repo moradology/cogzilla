@@ -34,7 +34,7 @@ pub const DEFAULT_WEBP_QUALITY: f32 = 85.0;
 
 /// Parse a resampling mode name (ASCII case-insensitive) into [`ResampleMode`].
 ///
-/// Delegates to [`ResampleMode::from_str`] and rejects unknown names with [`TilerError::BadRequest`].
+/// Delegates to [`std::str::FromStr`] on [`ResampleMode`] and rejects unknown names with [`TilerError::BadRequest`].
 pub fn parse_resample_mode(name: &str) -> Result<ResampleMode, TilerError> {
     name.parse::<ResampleMode>()
         .map_err(|e| TilerError::BadRequest(e.to_string()))
@@ -42,7 +42,7 @@ pub fn parse_resample_mode(name: &str) -> Result<ResampleMode, TilerError> {
 
 /// Parse a colormap name (ASCII case-insensitive) into [`ColormapName`].
 ///
-/// Delegates to [`ColormapName::from_str`] and rejects unknown names with [`TilerError::BadRequest`].
+/// Delegates to [`std::str::FromStr`] on [`ColormapName`] and rejects unknown names with [`TilerError::BadRequest`].
 pub fn parse_colormap(name: &str) -> Result<ColormapName, TilerError> {
     name.parse::<ColormapName>()
         .map_err(|e| TilerError::BadRequest(e.to_string()))
