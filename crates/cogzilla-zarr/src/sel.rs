@@ -226,8 +226,7 @@ impl CfTimeUnits {
         let cal_str = meta.attributes.get("calendar").and_then(Value::as_str);
         let calendar = CfCalendar::parse(cal_str)?;
         let dt = parse_iso_datetime(since_raw.trim())?;
-        let ref_days = date_to_days(dt.year, dt.month, dt.day, calendar)?;
-        let ref_sec_of_day = (dt.hour as i64) * 3600 + (dt.minute as i64) * 60 + (dt.second as i64);
+        let (ref_days, ref_sec_of_day) = dt.to_utc_days_and_secs(calendar)?;
 
         Ok(Some(Self {
             step_seconds,
@@ -252,10 +251,11 @@ impl CfTimeUnits {
     /// Encode an ISO-8601 date/datetime string back into numeric CF time units.
     pub fn encode_iso(&self, iso: &str) -> Result<f64, ZarrError> {
         let dt = parse_iso_datetime(iso)?;
-        let days = date_to_days(dt.year, dt.month, dt.day, self.calendar)?;
-        let sec_of_day = (dt.hour as i64) * 3600 + (dt.minute as i64) * 60 + (dt.second as i64);
-        let delta_secs = (days - self.ref_days) * 86400 + (sec_of_day - self.ref_sec_of_day);
-        Ok((delta_secs as f64) / self.step_seconds)
+        let (days, sec_of_day) = dt.to_utc_days_and_secs(self.calendar)?;
+        let delta_secs = ((days - self.ref_days) * 86400 + (sec_of_day - self.ref_sec_of_day))
+            as f64
+            + dt.frac_second;
+        Ok(delta_secs / self.step_seconds)
     }
 }
 
@@ -302,6 +302,16 @@ pub fn resolve_sel_indices_values(
     }
 }
 
+/// Relative floating-point round-off tolerance for comparing two coordinate values.
+///
+/// Scales purely with the magnitude of the two values being compared (never with total axis span)
+/// and has no large absolute floor, so both small-magnitude axes (e.g. `1e-7` wavelengths) and
+/// wide-span axes (e.g. `[0.0, 1.0, 1e9]`) resolve exact matches accurately.
+#[inline]
+fn coord_tol(a: f64, b: f64) -> f64 {
+    a.abs().max(b.abs()) * 1e-12
+}
+
 /// Resolve a [`SelDimSpec`] against a 1-D coordinate array's values (with optional CF time units).
 ///
 /// Out-of-range targets always return `ZarrError::SelOutOfRange` with the available `[min, max]`
@@ -328,16 +338,26 @@ pub fn resolve_sel_indices(
     for raw_val in &spec.values {
         let target = match cf_time {
             Some(cf) => cf.encode_iso(raw_val)?,
-            None => raw_val.parse::<f64>().map_err(|_| ZarrError::InvalidSel {
-                detail: format!(
-                    "cannot parse sel value {raw_val:?} as number for dimension {:?}",
-                    spec.dim
-                ),
-            })?,
+            None => {
+                let parsed = raw_val.parse::<f64>().map_err(|_| ZarrError::InvalidSel {
+                    detail: format!(
+                        "cannot parse sel value {raw_val:?} as number for dimension {:?}",
+                        spec.dim
+                    ),
+                })?;
+                if !parsed.is_finite() {
+                    return Err(ZarrError::InvalidSel {
+                        detail: format!(
+                            "non-finite sel value {raw_val:?} for dimension {:?}",
+                            spec.dim
+                        ),
+                    });
+                }
+                parsed
+            }
         };
 
-        let tol = (c_max - c_min).abs() * 1e-9 + 1e-6;
-        if target < c_min - tol || target > c_max + tol {
+        if target < c_min - coord_tol(c_min, target) || target > c_max + coord_tol(c_max, target) {
             return Err(ZarrError::SelOutOfRange {
                 dim: spec.dim.clone(),
                 requested: raw_val.clone(),
@@ -349,7 +369,14 @@ pub fn resolve_sel_indices(
         let idx = match spec.method {
             SelMethod::Exact => coords
                 .iter()
-                .position(|&v| (v - target).abs() <= tol)
+                .enumerate()
+                .filter(|&(_, &v)| (v - target).abs() <= coord_tol(v, target))
+                .min_by(|(_, a), (_, b)| {
+                    (*a - target)
+                        .abs()
+                        .total_cmp(&(*b - target).abs())
+                })
+                .map(|(i, _)| i)
                 .ok_or_else(|| ZarrError::SelOutOfRange {
                     dim: spec.dim.clone(),
                     requested: raw_val.clone(),
@@ -374,7 +401,7 @@ pub fn resolve_sel_indices(
             SelMethod::Pad => coords
                 .iter()
                 .enumerate()
-                .filter(|(_, v)| **v <= target + tol)
+                .filter(|(_, v)| **v <= target + coord_tol(**v, target))
                 .max_by(|(_, a), (_, b)| a.total_cmp(b))
                 .map(|(i, _)| i)
                 .ok_or_else(|| ZarrError::SelOutOfRange {
@@ -386,7 +413,7 @@ pub fn resolve_sel_indices(
             SelMethod::Backfill => coords
                 .iter()
                 .enumerate()
-                .filter(|(_, v)| **v >= target - tol)
+                .filter(|(_, v)| **v >= target - coord_tol(**v, target))
                 .min_by(|(_, a), (_, b)| a.total_cmp(b))
                 .map(|(i, _)| i)
                 .ok_or_else(|| ZarrError::SelOutOfRange {
@@ -452,12 +479,23 @@ pub fn resolve_sel_range_indices(
     let parse_bound = |s: &str| -> Result<f64, ZarrError> {
         match cf_time {
             Some(cf) => cf.encode_iso(s),
-            None => s.parse::<f64>().map_err(|_| ZarrError::InvalidSel {
-                detail: format!(
-                    "cannot parse range bound {s:?} as number for dimension {:?}",
-                    spec.dim
-                ),
-            }),
+            None => {
+                let parsed = s.parse::<f64>().map_err(|_| ZarrError::InvalidSel {
+                    detail: format!(
+                        "cannot parse range bound {s:?} as number for dimension {:?}",
+                        spec.dim
+                    ),
+                })?;
+                if !parsed.is_finite() {
+                    return Err(ZarrError::InvalidSel {
+                        detail: format!(
+                            "non-finite range bound {s:?} for dimension {:?}",
+                            spec.dim
+                        ),
+                    });
+                }
+                Ok(parsed)
+            }
         }
     };
 
@@ -471,13 +509,14 @@ pub fn resolve_sel_range_indices(
 
     let c_min = coords.iter().copied().fold(f64::INFINITY, f64::min);
     let c_max = coords.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let tol = (c_max - c_min).abs() * 1e-9 + 1e-6;
     let fmt_bound = |v: f64| match cf_time {
         Some(cf) => cf.decode_to_iso(v),
         None => format!("{v}"),
     };
 
-    if hi < c_min - tol || lo > c_max + tol {
+    let hi_below_min = hi.is_finite() && hi < c_min - coord_tol(c_min, hi);
+    let lo_above_max = lo.is_finite() && lo > c_max + coord_tol(c_max, lo);
+    if hi_below_min || lo_above_max {
         return Err(ZarrError::SelOutOfRange {
             dim: spec.dim.clone(),
             requested: raw.to_string(),
@@ -490,7 +529,10 @@ pub fn resolve_sel_range_indices(
         .iter()
         .copied()
         .enumerate()
-        .filter(|&(_, c)| c >= lo - tol && c <= hi + tol)
+        .filter(|&(_, c)| {
+            (!lo.is_finite() || c >= lo - coord_tol(c, lo))
+                && (!hi.is_finite() || c <= hi + coord_tol(c, hi))
+        })
         .collect();
     if matched.is_empty() {
         return Err(ZarrError::SelOutOfRange {
@@ -511,6 +553,22 @@ struct SimpleDateTime {
     hour: u32,
     minute: u32,
     second: u32,
+    frac_second: f64,
+    /// UTC offset in seconds (`local_time - utc_time`), e.g. `+05:30` -> `+19800`, `-06:00` -> `-21600`.
+    offset_seconds: i64,
+}
+
+impl SimpleDateTime {
+    /// Convert this parsed datetime into UTC `(days, sec_of_day)` in `calendar`, applying its UTC offset.
+    fn to_utc_days_and_secs(self, calendar: CfCalendar) -> Result<(i64, i64), ZarrError> {
+        let local_days = date_to_days(self.year, self.month, self.day, calendar)?;
+        let local_sec_of_day =
+            (self.hour as i64) * 3600 + (self.minute as i64) * 60 + (self.second as i64);
+        let utc_secs = local_sec_of_day - self.offset_seconds;
+        let delta_days = utc_secs.div_euclid(86400);
+        let sec_of_day = utc_secs.rem_euclid(86400);
+        Ok((local_days + delta_days, sec_of_day))
+    }
 }
 
 fn split_since(units: &str) -> Option<(&str, &str)> {
@@ -519,25 +577,118 @@ fn split_since(units: &str) -> Option<(&str, &str)> {
     Some((&units[..idx], &units[idx + 7..]))
 }
 
+fn parse_u32_digits(s: &str, min_len: usize, max_len: usize) -> Option<u32> {
+    if !(min_len..=max_len).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn parse_tz_offset(tz: &str, full_input: &str) -> Result<i64, ZarrError> {
+    let tz = tz.trim();
+    if tz.is_empty() || tz.eq_ignore_ascii_case("z") || tz.eq_ignore_ascii_case("utc") {
+        return Ok(0);
+    }
+    let (sign, rest) = match tz.as_bytes().first() {
+        Some(b'+') => (1_i64, &tz[1..]),
+        Some(b'-') => (-1_i64, &tz[1..]),
+        _ => {
+            return Err(ZarrError::InvalidSel {
+                detail: format!("invalid timezone suffix {tz:?} in {full_input:?}"),
+            });
+        }
+    };
+    let (hh, mm) = if let Some((hh_s, mm_s)) = rest.split_once(':') {
+        let Some(h) = parse_u32_digits(hh_s, 1, 2) else {
+            return Err(ZarrError::InvalidSel {
+                detail: format!("invalid timezone offset hours in {full_input:?}"),
+            });
+        };
+        let Some(m) = parse_u32_digits(mm_s, 2, 2) else {
+            return Err(ZarrError::InvalidSel {
+                detail: format!("invalid timezone offset minutes in {full_input:?}"),
+            });
+        };
+        (h, m)
+    } else if rest.len() == 4 {
+        let Some(h) = parse_u32_digits(&rest[..2], 2, 2) else {
+            return Err(ZarrError::InvalidSel {
+                detail: format!("invalid timezone offset hours in {full_input:?}"),
+            });
+        };
+        let Some(m) = parse_u32_digits(&rest[2..], 2, 2) else {
+            return Err(ZarrError::InvalidSel {
+                detail: format!("invalid timezone offset minutes in {full_input:?}"),
+            });
+        };
+        (h, m)
+    } else if (1..=2).contains(&rest.len()) {
+        let Some(h) = parse_u32_digits(rest, 1, 2) else {
+            return Err(ZarrError::InvalidSel {
+                detail: format!("invalid timezone offset hours in {full_input:?}"),
+            });
+        };
+        (h, 0)
+    } else {
+        return Err(ZarrError::InvalidSel {
+            detail: format!("invalid timezone offset {tz:?} in {full_input:?}"),
+        });
+    };
+
+    if hh > 23 || mm > 59 {
+        return Err(ZarrError::InvalidSel {
+            detail: format!("timezone offset out of range in {full_input:?}"),
+        });
+    }
+    Ok(sign * ((hh as i64) * 3600 + (mm as i64) * 60))
+}
+
 fn parse_iso_datetime(s: &str) -> Result<SimpleDateTime, ZarrError> {
-    let trimmed = s.trim().trim_end_matches('Z').trim_end_matches('z');
-    let (date_part, time_part) = match trimmed.split_once(['T', 't', ' ']) {
-        Some((d, t)) => (d, Some(t.trim())),
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(ZarrError::InvalidSel {
+            detail: format!("invalid ISO date {s:?} (expected YYYY-MM-DD[THH:MM:SS])"),
+        });
+    }
+    let (date_raw, time_part) = match trimmed.split_once(['T', 't', ' ']) {
+        Some((d, t)) => {
+            let t_trimmed = t.trim();
+            if t_trimmed.is_empty() {
+                return Err(ZarrError::InvalidSel {
+                    detail: format!("missing time component after separator in {s:?}"),
+                });
+            }
+            (d, Some(t_trimmed))
+        }
         None => (trimmed, None),
     };
+
+    // Allow a single trailing `Z`/`z` on date-only strings (e.g. `2000-01-01Z`).
+    let date_part = if time_part.is_none() {
+        date_raw
+            .strip_suffix('Z')
+            .or_else(|| date_raw.strip_suffix('z'))
+            .unwrap_or(date_raw)
+    } else {
+        date_raw
+    };
+
     let d_parts: Vec<&str> = date_part.split('-').collect();
     if d_parts.len() != 3 {
         return Err(ZarrError::InvalidSel {
             detail: format!("invalid ISO date {s:?} (expected YYYY-MM-DD[THH:MM:SS])"),
         });
     }
-    let year: i32 = d_parts[0].parse().map_err(|_| ZarrError::InvalidSel {
+    let year_u = parse_u32_digits(d_parts[0], 1, 6).ok_or_else(|| ZarrError::InvalidSel {
         detail: format!("invalid year in {s:?}"),
     })?;
-    let month: u32 = d_parts[1].parse().map_err(|_| ZarrError::InvalidSel {
+    let year = i32::try_from(year_u).map_err(|_| ZarrError::InvalidSel {
+        detail: format!("invalid year in {s:?}"),
+    })?;
+    let month = parse_u32_digits(d_parts[1], 1, 2).ok_or_else(|| ZarrError::InvalidSel {
         detail: format!("invalid month in {s:?}"),
     })?;
-    let day: u32 = d_parts[2].parse().map_err(|_| ZarrError::InvalidSel {
+    let day = parse_u32_digits(d_parts[2], 1, 2).ok_or_else(|| ZarrError::InvalidSel {
         detail: format!("invalid day in {s:?}"),
     })?;
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
@@ -546,27 +697,74 @@ fn parse_iso_datetime(s: &str) -> Result<SimpleDateTime, ZarrError> {
         });
     }
 
-    let (hour, minute, second) = if let Some(tp) = time_part {
-        // Strip timezone offset if present (+00:00)
-        let tp_no_tz = tp.split(['+', '-']).next().unwrap_or(tp);
-        let t_parts: Vec<&str> = tp_no_tz.split(':').collect();
-        let h: u32 = t_parts
-            .first()
-            .and_then(|v| v.parse().ok())
-            .ok_or_else(|| ZarrError::InvalidSel {
-                detail: format!("invalid hour in {s:?}"),
-            })?;
-        let m: u32 = t_parts
-            .get(1)
-            .map(|v| v.parse().unwrap_or(0))
-            .unwrap_or(0);
-        let sec: u32 = t_parts
-            .get(2)
-            .map(|v| v.split('.').next().unwrap_or("0").parse().unwrap_or(0))
-            .unwrap_or(0);
-        (h, m, sec)
+    let (hour, minute, second, frac_second, offset_seconds) = if let Some(tp) = time_part {
+        // Split clock fields (`HH[:MM[:SS[.fff]]]`) from optional timezone suffix
+        // (`Z`, `UTC`, `+HH:MM`, `-HH:MM`, `+HHMM`, `-HHMM`, `+HH`, `-HH`, with optional space).
+        let tz_start = tp
+            .bytes()
+            .position(|b| !b.is_ascii_digit() && b != b':' && b != b'.')
+            .unwrap_or(tp.len());
+        let (clock_str, tz_str) = tp.split_at(tz_start);
+        if clock_str.is_empty() {
+            return Err(ZarrError::InvalidSel {
+                detail: format!("invalid time component in {s:?}"),
+            });
+        }
+        let offset_seconds = parse_tz_offset(tz_str, s)?;
+
+        let t_parts: Vec<&str> = clock_str.split(':').collect();
+        if !(1..=3).contains(&t_parts.len()) {
+            return Err(ZarrError::InvalidSel {
+                detail: format!("invalid time component in {s:?}"),
+            });
+        }
+        let h = parse_u32_digits(t_parts[0], 1, 2).ok_or_else(|| ZarrError::InvalidSel {
+            detail: format!("invalid hour in {s:?}"),
+        })?;
+        let m = if let Some(m_str) = t_parts.get(1) {
+            parse_u32_digits(m_str, 1, 2).ok_or_else(|| ZarrError::InvalidSel {
+                detail: format!("invalid minute in {s:?}"),
+            })?
+        } else {
+            0
+        };
+        let (sec, frac) = if let Some(sec_str) = t_parts.get(2) {
+            if let Some((sec_int_s, frac_s)) = sec_str.split_once('.') {
+                let sec_int =
+                    parse_u32_digits(sec_int_s, 1, 2).ok_or_else(|| ZarrError::InvalidSel {
+                        detail: format!("invalid second in {s:?}"),
+                    })?;
+                if frac_s.is_empty() || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ZarrError::InvalidSel {
+                        detail: format!("invalid fractional second in {s:?}"),
+                    });
+                }
+                let frac_val: f64 =
+                    format!("0.{frac_s}")
+                        .parse()
+                        .map_err(|_| ZarrError::InvalidSel {
+                            detail: format!("invalid fractional second in {s:?}"),
+                        })?;
+                (sec_int, frac_val)
+            } else {
+                let sec_int =
+                    parse_u32_digits(sec_str, 1, 2).ok_or_else(|| ZarrError::InvalidSel {
+                        detail: format!("invalid second in {s:?}"),
+                    })?;
+                (sec_int, 0.0)
+            }
+        } else {
+            (0, 0.0)
+        };
+
+        if h > 23 || m > 59 || sec > 59 {
+            return Err(ZarrError::InvalidSel {
+                detail: format!("time out of range in {s:?}"),
+            });
+        }
+        (h, m, sec, frac, offset_seconds)
     } else {
-        (0, 0, 0)
+        (0, 0, 0, 0.0, 0)
     };
 
     Ok(SimpleDateTime {
@@ -576,6 +774,8 @@ fn parse_iso_datetime(s: &str) -> Result<SimpleDateTime, ZarrError> {
         hour,
         minute,
         second,
+        frac_second,
+        offset_seconds,
     })
 }
 
@@ -875,5 +1075,194 @@ mod tests {
         assert_eq!("ffill".parse::<SelMethod>().unwrap(), SelMethod::Pad);
         assert_eq!("bfill".parse::<SelMethod>().unwrap(), SelMethod::Backfill);
         assert!("bogus".parse::<SelMethod>().unwrap_err().to_string().contains("nearest"));
+    }
+
+    #[test]
+    fn exact_sel_handles_small_magnitude_and_wide_span_axes_1170() {
+        // Small-magnitude coordinates (e.g. optical wavelengths in meters)
+        let wavelengths = [4.5e-7, 5.5e-7, 6.5e-7];
+        let spec_mid = parse_sel_params(&["wavelength=5.5e-7".into()]).unwrap();
+        assert_eq!(resolve_sel_indices(&spec_mid[0], &wavelengths, None).unwrap(), vec![1]);
+        let spec_hi = parse_sel_params(&["wavelength=6.5e-7".into()]).unwrap();
+        assert_eq!(resolve_sel_indices(&spec_hi[0], &wavelengths, None).unwrap(), vec![2]);
+
+        // Absent in-range value must error on Exact, not match index 0
+        let spec_absent = parse_sel_params(&["wavelength=5.0e-7".into()]).unwrap();
+        assert!(matches!(
+            resolve_sel_indices(&spec_absent[0], &wavelengths, None),
+            Err(ZarrError::SelOutOfRange { .. })
+        ));
+        // Out-of-range small value must also error
+        let spec_zero = parse_sel_params(&["wavelength=0.0".into()]).unwrap();
+        assert!(matches!(
+            resolve_sel_indices(&spec_zero[0], &wavelengths, None),
+            Err(ZarrError::SelOutOfRange { .. })
+        ));
+        // Nearest, pad, backfill still work on small-magnitude coordinates
+        let spec_near = parse_sel_params(&["wavelength=nearest::5.4e-7".into()]).unwrap();
+        assert_eq!(resolve_sel_indices(&spec_near[0], &wavelengths, None).unwrap(), vec![1]);
+        let spec_pad = parse_sel_params(&["wavelength=pad::5.0e-7".into()]).unwrap();
+        assert_eq!(resolve_sel_indices(&spec_pad[0], &wavelengths, None).unwrap(), vec![0]);
+        let spec_bfill = parse_sel_params(&["wavelength=backfill::5.0e-7".into()]).unwrap();
+        assert_eq!(resolve_sel_indices(&spec_bfill[0], &wavelengths, None).unwrap(), vec![1]);
+
+        // Range selection on small-magnitude coordinates must not include neighbors via 1e-6 floor
+        let spec_range = parse_sel_params(&["wavelength=5.0e-7..6.0e-7".into()]).unwrap();
+        let ranged = resolve_sel_range_indices(&spec_range[0], &wavelengths, None).unwrap();
+        assert_eq!(ranged.iter().map(|&(i, _)| i).collect::<Vec<_>>(), vec![1]);
+
+        // Wide-span coordinate axis: span * 1e-9 must NOT pollute exact matching near 0..1
+        let wide = [0.0, 1.0, 1_000_000_000.0];
+        let spec_one = parse_sel_params(&["level=1".into()]).unwrap();
+        assert_eq!(resolve_sel_indices(&spec_one[0], &wide, None).unwrap(), vec![1]);
+        let spec_zero_w = parse_sel_params(&["level=0".into()]).unwrap();
+        assert_eq!(resolve_sel_indices(&spec_zero_w[0], &wide, None).unwrap(), vec![0]);
+        let spec_big = parse_sel_params(&["level=1000000000".into()]).unwrap();
+        assert_eq!(resolve_sel_indices(&spec_big[0], &wide, None).unwrap(), vec![2]);
+        let spec_half = parse_sel_params(&["level=0.5".into()]).unwrap();
+        assert!(matches!(
+            resolve_sel_indices(&spec_half[0], &wide, None),
+            Err(ZarrError::SelOutOfRange { .. })
+        ));
+
+        // Closest candidate wins when multiple values fall within relative round-off tolerance
+        let close = [1.0 - 5e-13, 1.0, 1.0 + 5e-13];
+        let spec_exact = parse_sel_params(&["x=1.0".into()]).unwrap();
+        assert_eq!(resolve_sel_indices(&spec_exact[0], &close, None).unwrap(), vec![1]);
+
+        // Non-finite sel values are rejected
+        let spec_nan = parse_sel_params(&["x=NaN".into()]).unwrap();
+        assert!(matches!(
+            resolve_sel_indices(&spec_nan[0], &wide, None),
+            Err(ZarrError::InvalidSel { .. })
+        ));
+    }
+
+    #[test]
+    fn cf_time_units_apply_utc_offsets_and_parse_strictly_1171() {
+        // 1. Space-separated negative offset: -06:00 -> +6h in UTC
+        let cf_minus6 = CfTimeUnits::from_meta(&time_meta(
+            "hours since 2000-01-01 00:00:00 -06:00",
+            Some("standard"),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(cf_minus6.decode_to_iso(0.0), "2000-01-01T06:00:00");
+        assert_eq!(cf_minus6.decode_to_iso(6.0), "2000-01-01T12:00:00");
+        assert_eq!(cf_minus6.decode_to_iso(12.0), "2000-01-01T18:00:00");
+        assert_eq!(cf_minus6.decode_to_iso(18.0), "2000-01-02T00:00:00");
+
+        // 2. ISO-T positive half-hour offset: +05:30 -> previous day 18:30 UTC
+        let cf_plus530 = CfTimeUnits::from_meta(&time_meta(
+            "hours since 2000-01-01T00:00:00+05:30",
+            Some("standard"),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(cf_plus530.decode_to_iso(0.0), "1999-12-31T18:30:00");
+        assert_eq!(cf_plus530.decode_to_iso(6.0), "2000-01-01T00:30:00");
+
+        // 3. Trailing "UTC" after HH:MM must preserve minutes (not turn "30 UTC" into 0!)
+        let cf_utc_hm = CfTimeUnits::from_meta(&time_meta(
+            "minutes since 2000-01-01 12:30 UTC",
+            Some("standard"),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(cf_utc_hm.decode_to_iso(0.0), "2000-01-01T12:30:00");
+        assert_eq!(cf_utc_hm.decode_to_iso(60.0), "2000-01-01T13:30:00");
+
+        // 4. Bare HH:MM without timezone
+        let cf_hm = CfTimeUnits::from_meta(&time_meta(
+            "minutes since 2000-01-01 12:30",
+            Some("standard"),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(cf_hm.decode_to_iso(0.0), "2000-01-01T12:30:00");
+
+        // 5. 360_day calendar with positive offset rolling back across year boundary
+        let cf_360 = CfTimeUnits::from_meta(&time_meta(
+            "hours since 2000-01-01 00:00:00 +02:00",
+            Some("360_day"),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(cf_360.decode_to_iso(0.0), "1999-12-30T22:00:00");
+
+        // Compact offsets (+HHMM, -HHMM, +HH, -HH)
+        let cf_compact = CfTimeUnits::from_meta(&time_meta(
+            "hours since 2000-01-01T00:00:00+0530",
+            Some("standard"),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(cf_compact.decode_to_iso(0.0), "1999-12-31T18:30:00");
+        let cf_short_off = CfTimeUnits::from_meta(&time_meta(
+            "hours since 2000-01-01T00:00:00-06",
+            Some("standard"),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(cf_short_off.decode_to_iso(0.0), "2000-01-01T06:00:00");
+
+        // sel=time= with UTC offsets against UTC axis [0, 6, 12, 18]
+        let cf_utc = CfTimeUnits::from_meta(&time_meta(
+            "hours since 2000-01-01 00:00:00",
+            Some("standard"),
+        ))
+        .unwrap()
+        .unwrap();
+        let steps = [0.0, 6.0, 12.0, 18.0];
+
+        let s1 = parse_sel_params(&["time=2000-01-01T11:00:00+05:00".into()]).unwrap();
+        assert_eq!(resolve_sel_indices(&s1[0], &steps, Some(&cf_utc)).unwrap(), vec![1]);
+
+        let s2 = parse_sel_params(&["time=2000-01-01T06:00:00+05:00".into()]).unwrap();
+        assert!(matches!(
+            resolve_sel_indices(&s2[0], &steps, Some(&cf_utc)),
+            Err(ZarrError::SelOutOfRange { .. })
+        ));
+
+        let s3 = parse_sel_params(&["time=2000-01-01T06:00:00-06:00".into()]).unwrap();
+        assert_eq!(resolve_sel_indices(&s3[0], &steps, Some(&cf_utc)).unwrap(), vec![2]);
+
+        let s4 = parse_sel_params(&["time=2000-01-01T06:xx:00".into()]).unwrap();
+        assert!(matches!(
+            resolve_sel_indices(&s4[0], &steps, Some(&cf_utc)),
+            Err(ZarrError::InvalidSel { .. })
+        ));
+
+        // Invalid timestamps and CF reference dates must error (never silently become 0)
+        for bad in [
+            "2000-01-01T06:xx:00",
+            "2000-01-01T06:00:xx",
+            "2000-01-01T06:00:00.",
+            "2000-01-01T06:00:00.abc",
+            "2000-01-01T24:00:00",
+            "2000-01-01T06:60:00",
+            "2000-01-01T06:00:60",
+            "2000-01-01T06:00:00+24:00",
+            "2000-01-01T06:00:00+05:60",
+            "2000-01-01T06:00:00+05:xx",
+            "2000-01-01T06:00:00 PST",
+            "2000-01-01T06:00:00+05:00Z",
+            "2000-01-01T",
+            "2000-01-01T06:",
+            "2000-01-01T06:00:00:00",
+        ] {
+            assert!(
+                matches!(cf_utc.encode_iso(bad), Err(ZarrError::InvalidSel { .. })),
+                "expected InvalidSel for {bad:?}"
+            );
+            let units = format!("hours since {bad}");
+            assert!(
+                matches!(
+                    CfTimeUnits::from_meta(&time_meta(&units, Some("standard"))),
+                    Err(ZarrError::InvalidSel { .. })
+                ),
+                "expected InvalidSel for CF units {units:?}"
+            );
+        }
     }
 }
