@@ -25,7 +25,6 @@
 
 pub mod error;
 pub mod geobox;
-pub mod metadata;
 pub mod tms;
 pub mod utm;
 
@@ -33,10 +32,6 @@ pub use cogzilla_proj::CrsModel;
 pub use cogzilla_raster::Affine2D;
 pub use error::{ErrorKind, TmsError};
 pub use geobox::{DEFAULT_MAX_GEOBOX_DIM, GeoBox, SUBPIXEL_TOLERANCE};
-pub use metadata::{
-    TileJsonSpec, WmtsCapabilitiesSpec, WmtsLayerSpec, build_tilejson_3,
-    build_wmts_capabilities_xml, wmts_media_type,
-};
 pub use tms::{
     ALL_TMS, TileMatrixDef, TileRangeIter, TmsDef, get_tms_def_json, lookup_tms,
     lookup_tms_or_err, tile_origin_span,

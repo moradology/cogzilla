@@ -403,7 +403,7 @@ pub fn render_wmts_xml(
         .iter()
         .map(|(name, _, _)| format!("{title}_{TMS}_{name}"))
         .collect();
-    let layer_specs: Vec<cogzilla_tiler::deps::tms::WmtsLayerSpec<'_>> = layers
+    let layer_specs: Vec<crate::api::ogc_docs::WmtsLayerSpec<'_>> = layers
         .iter()
         .zip(&layer_ids)
         .map(|((_, qs, (minzoom, maxzoom)), id)| {
@@ -412,7 +412,7 @@ pub fn render_wmts_xml(
             } else {
                 format!("{origin}{base}/tiles/{TMS}/{{TileMatrix}}/{{TileCol}}/{{TileRow}}.{tile_format}?{qs}")
             };
-            cogzilla_tiler::deps::tms::WmtsLayerSpec {
+            crate::api::ogc_docs::WmtsLayerSpec {
                 title: id.as_str(),
                 identifier: id.as_str(),
                 style_id: id.as_str(),
@@ -427,7 +427,7 @@ pub fn render_wmts_xml(
         })
         .collect();
 
-    cogzilla_tiler::deps::tms::build_wmts_capabilities_xml(&cogzilla_tiler::deps::tms::WmtsCapabilitiesSpec {
+    crate::api::ogc_docs::build_wmts_capabilities_xml(&crate::api::ogc_docs::WmtsCapabilitiesSpec {
         service_title: "Web Map Tile Service by TiTiler",
         capabilities_url: &this_url,
         tile_base_url: &this_url,

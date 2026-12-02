@@ -4,6 +4,7 @@ pub mod dataset;
 pub mod html;
 pub mod metadata;
 pub mod ogc;
+pub mod ogc_docs;
 pub mod parsing;
 pub mod statistics;
 pub mod wms;

@@ -1,10 +1,7 @@
 //! HTTP metadata document builders (WMTS 1.0.0, TileJSON 3.0.0, and Zarr OGC Tilesets).
 
 use cogzilla_tiler::deps::io::OpenedCog;
-use cogzilla_tiler::deps::tms::{
-    ALL_TMS, TileJsonSpec, TmsDef, WmtsCapabilitiesSpec, WmtsLayerSpec, build_tilejson_3,
-    build_wmts_capabilities_xml, wmts_media_type,
-};
+use cogzilla_tiler::deps::tms::{ALL_TMS, TmsDef};
 use cogzilla_tiler::deps::zarr::ZarrGeo;
 use cogzilla_tiler::ortho::{OrthoOptions, cog_tms_zoom_range_with_ortho, resolve_cog_rpc};
 use cogzilla_tiler::zarr::zoom_range_for_zarr_geo;
@@ -12,6 +9,10 @@ use cogzilla_tiler::{CogBlockStore, TilerContext, TilerError};
 use serde_json::{Value, json};
 
 use super::normalize_http_origin;
+pub use super::ogc_docs::{
+    TileJsonSpec, WmtsCapabilitiesSpec, WmtsLayerSpec, build_tilejson_3,
+    build_wmts_capabilities_xml, wmts_media_type,
+};
 use super::parsing::filter_tile_template_query;
 
 /// Shared parameters for building an OGC WMTS 1.0.0 `WMTSCapabilities.xml` document.
