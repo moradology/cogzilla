@@ -11,8 +11,8 @@ use crate::source::BandSource;
 use super::single_band::render_single_from_rows;
 use super::{
     OutputFormat, ResampleMode, RgbStyle, SCRATCH, SingleBandStyle, SingleBlockRef, WidenedSampler,
-    coord_plan_scale, empty_tile_bytes, encode_rgba_or_rgb_tail, for_each_pixel_in_row, index_plan,
-    plan_separable_conv_scale, plan_widened_scale, plane_at, rescale_u8, safe_rescale_denom,
+    coord_plan_scale, empty_tile_bytes, encode_rgba_or_rgb_tail, for_each_pixel_in_row,
+    plan_separable_conv_scale, plan_widened_scale, rescale_u8, safe_rescale_denom,
     sample_bilinear, sample_cubic, sample_general_unwidened, sample_nearest, widened_plane,
 };
 
@@ -48,7 +48,8 @@ pub(super) fn render_plane_single<const N: usize>(plane: &[f32], style: &SingleB
 }
 
 /// Shared const-generic N-band spectral evaluation dispatcher across all `ResampleMode`s,
-/// centralizing nodata short-circuit, `clean` in-bounds detection, and separable `widened_plane`.
+/// centralizing nodata short-circuit, `clean` in-bounds detection, AVX2/NEON `SingleBlockRef`
+/// row sampling, and separable `widened_plane`.
 fn render_nband_eval<const N: usize, const B: usize>(
     plan: &CoordPlan<N>,
     srcs: [&BandSource<'_>; B],
@@ -71,25 +72,84 @@ fn render_nband_eval<const N: usize, const B: usize>(
     match (style.resample, clean) {
         (
             mode @ (ResampleMode::Bilinear | ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Lanczos),
-            _,
+            is_clean,
         ) if plan_separable_conv_scale(plan, mode).is_some() => {
             let (sx, sy) = coord_plan_scale(plan);
             let planes: [Vec<f32>; B] =
                 std::array::from_fn(|i| widened_plane(plan, srcs[i], mode, sx, sy));
-            render_eval_fn(&index_plan::<N>(), style, |u, v| {
-                let vals = std::array::from_fn(|i| plane_at::<N>(&planes[i], u, v));
-                eval_checked(vals)
+            if is_clean {
+                render_single_from_rows::<N, false>(style, |py, row_f32| {
+                    let row_off = py * N;
+                    for px in 0..N {
+                        let vals = std::array::from_fn(|i| planes[i][row_off + px]);
+                        row_f32[px] = eval(vals);
+                    }
+                })
+            } else {
+                render_single_from_rows::<N, false>(style, |py, row_f32| {
+                    let row_off = py * N;
+                    for px in 0..N {
+                        let vals = std::array::from_fn(|i| planes[i][row_off + px]);
+                        row_f32[px] = eval_checked(vals);
+                    }
+                })
+            }
+        }
+        (ResampleMode::Bilinear, true) => {
+            if let CoordPlan::Separable1D { u, v, .. } = plan {
+                let singles: [Option<SingleBlockRef<'_>>; B] =
+                    std::array::from_fn(|i| SingleBlockRef::from_source(srcs[i]));
+                if singles.iter().all(Option::is_some) {
+                    let mut band_rows = [[0.0f32; N]; B];
+                    return render_single_from_rows::<N, false>(style, |py, row_f32| {
+                        let vy = v[py];
+                        for i in 0..B {
+                            if let Some(ref sb) = singles[i] {
+                                sb.sample_bilinear_row_f32(u, vy, &mut band_rows[i]);
+                            }
+                        }
+                        for px in 0..N {
+                            let vals = std::array::from_fn(|i| band_rows[i][px]);
+                            row_f32[px] = eval(vals);
+                        }
+                    });
+                }
+            }
+            render_eval_fn(plan, style, |u, v| {
+                eval(std::array::from_fn(|i| sample_bilinear::<true>(srcs[i], u, v)))
             })
         }
-        (ResampleMode::Bilinear, true) => render_eval_fn(plan, style, |u, v| {
-            eval(std::array::from_fn(|i| sample_bilinear::<true>(srcs[i], u, v)))
-        }),
         (ResampleMode::Bilinear, false) => render_eval_fn(plan, style, |u, v| {
             eval_checked(std::array::from_fn(|i| sample_bilinear::<false>(srcs[i], u, v)))
         }),
-        (ResampleMode::Nearest, true) => render_eval_fn(plan, style, |u, v| {
-            eval(std::array::from_fn(|i| sample_nearest::<true>(srcs[i], u, v)))
-        }),
+        (ResampleMode::Nearest, true) => {
+            if let CoordPlan::Separable1D { u, v, .. } = plan {
+                let singles: [Option<SingleBlockRef<'_>>; B] =
+                    std::array::from_fn(|i| SingleBlockRef::from_source(srcs[i]));
+                if singles.iter().all(Option::is_some) {
+                    let x_idxs: [[usize; N]; B] = std::array::from_fn(|i| match &singles[i] {
+                        Some(sb) => sb.precompute_nearest_x(u),
+                        None => [0; N],
+                    });
+                    let mut band_rows = [[0.0f32; N]; B];
+                    return render_single_from_rows::<N, false>(style, |py, row_f32| {
+                        let vy = v[py];
+                        for i in 0..B {
+                            if let Some(ref sb) = singles[i] {
+                                sb.sample_nearest_row_f32(&x_idxs[i], vy, &mut band_rows[i]);
+                            }
+                        }
+                        for px in 0..N {
+                            let vals = std::array::from_fn(|i| band_rows[i][px]);
+                            row_f32[px] = eval(vals);
+                        }
+                    });
+                }
+            }
+            render_eval_fn(plan, style, |u, v| {
+                eval(std::array::from_fn(|i| sample_nearest::<true>(srcs[i], u, v)))
+            })
+        }
         (ResampleMode::Nearest, false) => render_eval_fn(plan, style, |u, v| {
             eval_checked(std::array::from_fn(|i| sample_nearest::<false>(srcs[i], u, v)))
         }),

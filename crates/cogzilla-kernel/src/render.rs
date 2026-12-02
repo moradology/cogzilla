@@ -1455,29 +1455,6 @@ fn lanczos3_weight(x: f32) -> f32 {
     lanczos3_lut(x.abs())
 }
 
-/// Separable plan over output pixel indices (`u[px] = px`, `v[py] = py`), used to feed a
-/// precomputed `N x N` plane through the per-pixel encoders.
-fn index_plan<const N: usize>() -> CoordPlan<N> {
-    let mut u = Box::new([0.0f32; N]);
-    for (i, x) in u.iter_mut().enumerate() {
-        *x = i as f32;
-    }
-    CoordPlan::Separable1D {
-        v: u.clone(),
-        u,
-        src_min_col: 0,
-        src_max_col: N as i32 - 1,
-        src_min_row: 0,
-        src_max_row: N as i32 - 1,
-        all_in_bounds: true,
-    }
-}
-
-#[inline(always)]
-fn plane_at<const N: usize>(plane: &[f32], u: f32, v: f32) -> f32 {
-    plane[(v as usize) * N + (u as usize)]
-}
-
 /// General sampler supporting all 15 GDAL/TiTiler resampling methods at 1:1 source scale.
 #[inline]
 pub fn sample_general(src: &BandSource<'_>, u: f32, v: f32, mode: ResampleMode) -> f32 {
