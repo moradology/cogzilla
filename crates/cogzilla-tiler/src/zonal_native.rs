@@ -11,8 +11,8 @@ use cogzilla_tiff::{IfdMeta, PlanarConfig};
 use cogzilla_zonal::{
     COV_EPS, HistDtype, PixelAreaModel, PolygonMask, ProjectedMaskWindow, StatsOptions,
     ZonalGeomKind, compute_f32_band_stats, compute_weighted_band_stats_with_geom,
-    geom_kind_for_mask, insert_empty_geom_fields, project_mask_to_ifd, rasterize_exact_coverage,
-    rasterize_line_geodesic_lengths_m,
+    compute_weighted_f64_band_stats_with_geom, geom_kind_for_mask, insert_empty_geom_fields,
+    project_mask_to_ifd, rasterize_exact_coverage, rasterize_line_geodesic_lengths_m,
 };
 
 use crate::block_store::CogBlockStore;
@@ -125,6 +125,15 @@ pub(crate) struct StitchTileSpec {
     pub(crate) scale_off: Option<(f32, f32)>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StitchTileSpecF64 {
+    pub(crate) band_in_tile: usize,
+    pub(crate) tile_w: usize,
+    pub(crate) tile_h: usize,
+    pub(crate) eff_nodata: Option<f64>,
+    pub(crate) scale_off: Option<(f64, f64)>,
+}
+
 impl TileWindow {
     pub(crate) fn stitch_tiles_into(
         &self,
@@ -173,6 +182,54 @@ impl TileWindow {
         );
         pixels
     }
+
+    pub(crate) fn stitch_tiles_into_f64(
+        &self,
+        tiles: &[Option<Arc<DecodedTile>>],
+        spec: StitchTileSpecF64,
+        dst: &mut [f64],
+    ) {
+        let StitchTileSpecF64 {
+            band_in_tile,
+            tile_w,
+            tile_h,
+            eff_nodata,
+            scale_off,
+        } = spec;
+        for (bi, tile_opt) in tiles.iter().enumerate() {
+            let Some(band) = tile_opt.as_ref().and_then(|t| t.bands.get(band_in_tile)) else {
+                continue;
+            };
+            let tile_x0 = (self.tx0 + bi % self.blocks_x) * tile_w;
+            let tile_y0 = (self.ty0 + bi / self.blocks_x) * tile_h;
+            let (rx0, rx1) = (self.c0.max(tile_x0), self.c1.min(tile_x0 + tile_w));
+            let (ry0, ry1) = (self.r0.max(tile_y0), self.r1.min(tile_y0 + tile_h));
+            cogzilla_kernel::copy_band_data_rect_to_f64(
+                &band.data, tile_w, rx0 - tile_x0, ry0 - tile_y0,
+                rx1.saturating_sub(rx0), ry1.saturating_sub(ry0),
+                dst, self.win_w, rx0 - self.c0, ry0 - self.r0,
+                eff_nodata, scale_off, true,
+            );
+        }
+    }
+
+    pub(crate) fn stitch_tiles_f64(
+        &self,
+        tiles: &[Option<Arc<DecodedTile>>],
+        band_in_tile: usize,
+        tile_w: usize,
+        tile_h: usize,
+        eff_nodata: Option<f64>,
+        scale_off: Option<(f64, f64)>,
+    ) -> Vec<f64> {
+        let mut pixels = vec![f64::NAN; self.n_px];
+        self.stitch_tiles_into_f64(
+            tiles,
+            StitchTileSpecF64 { band_in_tile, tile_w, tile_h, eff_nodata, scale_off },
+            &mut pixels,
+        );
+        pixels
+    }
 }
 
 pub(crate) fn scale_offset(cog: &OpenedCog, b0: usize, unscale: bool) -> Option<(f32, f32)> {
@@ -182,6 +239,10 @@ pub(crate) fn scale_offset(cog: &OpenedCog, b0: usize, unscale: bool) -> Option<
             cog.index.offsets.get(b0).copied().unwrap_or(0.0),
         )
     })
+}
+
+pub(crate) fn scale_offset_f64(cog: &OpenedCog, b0: usize, unscale: bool) -> Option<(f64, f64)> {
+    scale_offset(cog, b0, unscale).map(|(sc, off)| (f64::from(sc), f64::from(off)))
 }
 
 pub(crate) fn band_description(cog: &OpenedCog, b1: u16) -> String {
@@ -361,6 +422,13 @@ impl ExactGeomContext {
 
     pub(crate) fn stats_for_plane(&self, pixels: &[f32], desc: &str, opts: &StatsOptions) -> serde_json::Value {
         compute_weighted_band_stats_with_geom(
+            pixels, &self.cov, self.win_w, self.win_h, &self.area_model, opts.area_weighted,
+            self.geom_kind, self.line_len_m.as_deref(), self.total_poly_area_px, desc, opts,
+        )
+    }
+
+    pub(crate) fn stats_for_plane_f64(&self, pixels: &[f64], desc: &str, opts: &StatsOptions) -> serde_json::Value {
+        compute_weighted_f64_band_stats_with_geom(
             pixels, &self.cov, self.win_w, self.win_h, &self.area_model, opts.area_weighted,
             self.geom_kind, self.line_len_m.as_deref(), self.total_poly_area_px, desc, opts,
         )
@@ -620,11 +688,57 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         }
     }
 
-    let eff_nodata = nodata_override.or(cog.index.nodata);
     let (all_tiles, is_planar) = win.fetch_cog_tiles(engine, cog, ifd_idx, &sel_bands).await?;
+    let has_f64_band = all_tiles.iter().flatten().any(|t| {
+        t.bands.iter().any(|b| {
+            matches!(
+                b.data,
+                cogzilla_codec::BandData::F64(_) | cogzilla_codec::BandData::ComplexF64 { .. }
+            )
+        })
+    });
+    let use_f64 = opts.expressions.is_none() && (ifd.sample_type.needs_f64() || has_f64_band);
+    let eff_nodata_f64 = nodata_override
+        .map(f64::from)
+        .or(cog.index.nodata_f64)
+        .or_else(|| cog.index.nodata.map(f64::from));
+    let eff_nodata = nodata_override.or_else(|| {
+        if let Some(nd64) = cog.index.nodata_f64
+            && !nd64.is_nan()
+            && f64::from(nd64 as f32) != nd64
+        {
+            None
+        } else {
+            cog.index.nodata
+        }
+    });
+
     let mut streamed_chunky_tiles = None;
+    let mut band_bufs_f64: Vec<(u16, Vec<f64>)> = Vec::new();
     let band_bufs: Vec<(u16, Vec<f32>)> = if stream_chunky && !is_planar {
         streamed_chunky_tiles = Some(all_tiles);
+        Vec::new()
+    } else if use_f64 {
+        let per_band = win.blocks_x * win.blocks_y;
+        band_bufs_f64 = stitch_parallel(&sel_bands, win.n_px, &|bi, &b1| {
+            let b0 = (b1 - 1) as usize;
+            let (slice, band_in_tile) = if is_planar {
+                (&all_tiles[bi * per_band..(bi + 1) * per_band], 0)
+            } else {
+                (&all_tiles[..], b0)
+            };
+            (
+                b1,
+                win.stitch_tiles_f64(
+                    slice,
+                    band_in_tile,
+                    win.tw,
+                    win.th,
+                    eff_nodata_f64,
+                    scale_offset_f64(cog, b0, unscale),
+                ),
+            )
+        });
         Vec::new()
     } else {
         let per_band = win.blocks_x * win.blocks_y;
@@ -647,8 +761,13 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         opts_owned.hist_dtype.get_or_insert(band_dtype);
     }
     let band_descs: Vec<String> = sel_bands.iter().map(|&b1| band_description(cog, b1)).collect();
-    let band_scale_offs: Vec<Option<(f32, f32)>> = if stream_chunky {
+    let band_scale_offs: Vec<Option<(f32, f32)>> = if stream_chunky && !use_f64 {
         sel_bands.iter().map(|&b1| scale_offset(cog, (b1 - 1) as usize, unscale)).collect()
+    } else {
+        Vec::new()
+    };
+    let band_scale_offs_f64: Vec<Option<(f64, f64)>> = if stream_chunky && use_f64 {
+        sel_bands.iter().map(|&b1| scale_offset_f64(cog, (b1 - 1) as usize, unscale)).collect()
     } else {
         Vec::new()
     };
@@ -663,23 +782,48 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         }
         let mut out = serde_json::Map::new();
         if let Some(ref tiles) = streamed_chunky_tiles {
-            let mut pixels = vec![f32::NAN; win.n_px];
-            for (bi_sel, (&b1, desc)) in sel_bands.iter().zip(band_descs.iter()).enumerate() {
-                if bi_sel > 0 {
-                    pixels.fill(f32::NAN);
+            if use_f64 {
+                let mut pixels = vec![f64::NAN; win.n_px];
+                for (bi_sel, (&b1, desc)) in sel_bands.iter().zip(band_descs.iter()).enumerate() {
+                    if bi_sel > 0 {
+                        pixels.fill(f64::NAN);
+                    }
+                    win.stitch_tiles_into_f64(
+                        tiles,
+                        StitchTileSpecF64 {
+                            band_in_tile: (b1 - 1) as usize,
+                            tile_w: win.tw,
+                            tile_h: win.th,
+                            eff_nodata: eff_nodata_f64,
+                            scale_off: band_scale_offs_f64[bi_sel],
+                        },
+                        &mut pixels,
+                    );
+                    out.insert(format!("b{b1}"), geom.stats_for_plane_f64(&pixels, desc, &opts_owned));
                 }
-                win.stitch_tiles_into(
-                    tiles,
-                    StitchTileSpec {
-                        band_in_tile: (b1 - 1) as usize,
-                        tile_w: win.tw,
-                        tile_h: win.th,
-                        eff_nodata,
-                        scale_off: band_scale_offs[bi_sel],
-                    },
-                    &mut pixels,
-                );
-                out.insert(format!("b{b1}"), geom.stats_for_plane(&pixels, desc, &opts_owned));
+            } else {
+                let mut pixels = vec![f32::NAN; win.n_px];
+                for (bi_sel, (&b1, desc)) in sel_bands.iter().zip(band_descs.iter()).enumerate() {
+                    if bi_sel > 0 {
+                        pixels.fill(f32::NAN);
+                    }
+                    win.stitch_tiles_into(
+                        tiles,
+                        StitchTileSpec {
+                            band_in_tile: (b1 - 1) as usize,
+                            tile_w: win.tw,
+                            tile_h: win.th,
+                            eff_nodata,
+                            scale_off: band_scale_offs[bi_sel],
+                        },
+                        &mut pixels,
+                    );
+                    out.insert(format!("b{b1}"), geom.stats_for_plane(&pixels, desc, &opts_owned));
+                }
+            }
+        } else if use_f64 {
+            for ((b1, pixels), desc) in band_bufs_f64.iter().zip(band_descs.iter()) {
+                out.insert(format!("b{b1}"), geom.stats_for_plane_f64(pixels, desc, &opts_owned));
             }
         } else {
             let pairs: Vec<(&str, &[f32])> = band_bufs
@@ -706,5 +850,99 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         Ok(Some(engine.run_heavy_cpu(compute_cpu).await))
     } else {
         Ok(Some(compute_cpu()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_codec::{BandData, BlockStats, DecodedBand};
+
+    fn make_f64_tile(width: u32, height: u32, values: &[f64]) -> Arc<DecodedTile> {
+        Arc::new(DecodedTile {
+            bands: vec![DecodedBand {
+                width,
+                height,
+                data: BandData::F64(values.to_vec().into_boxed_slice()),
+                stats: BlockStats {
+                    all_nodata: false,
+                    no_nodata: false,
+                    min: 0.0,
+                    max: 0.0,
+                },
+            }],
+        })
+    }
+
+    #[test]
+    fn stitch_tiles_f64_and_stats_preserve_wide_precision_and_nodata_1157() {
+        let win = TileWindow {
+            c0: 0,
+            c1: 3,
+            r0: 0,
+            r1: 2,
+            win_w: 3,
+            n_px: 6,
+            tw: 3,
+            th: 2,
+            tx0: 0,
+            ty0: 0,
+            blocks_x: 1,
+            blocks_y: 1,
+        };
+        let geom = ExactGeomContext {
+            geom_kind: ZonalGeomKind::Polygon,
+            total_poly_area_px: Some(6.0),
+            cov: vec![1.0; 6],
+            line_len_m: None,
+            area_model: PixelAreaModel::Constant(1.0),
+            win_w: 3,
+            win_h: 2,
+            n_px: 6,
+        };
+        let opts = StatsOptions {
+            area_weighted: false,
+            ..StatsOptions::default()
+        };
+
+        // 1. uint32 samples with nodata 16_777_216 (16_777_217 collides with 16_777_216 in f32).
+        let u32_vals = [16_777_217.0, 16_777_216.0, 16_777_219.0, 0.0, 17.0, 2_147_483_651.0];
+        let tiles = vec![Some(make_f64_tile(3, 2, &u32_vals))];
+        let stitched = win.stitch_tiles_f64(&tiles, 0, 3, 2, Some(16_777_216.0), None);
+        let stats = geom.stats_for_plane_f64(&stitched, "b1", &opts);
+        assert_eq!(stats["count"].as_f64(), Some(5.0));
+        assert_eq!(stats["masked_pixels"].as_f64(), Some(1.0));
+        assert_eq!(stats["min"].as_f64(), Some(0.0));
+        assert_eq!(stats["max"].as_f64(), Some(2_147_483_651.0));
+        assert_eq!(stats["sum"].as_f64(), Some(2_181_038_104.0));
+
+        // 2. int32 max 2_147_483_627 must not round up to 2_147_483_648.
+        let i32_vals = [-100.0, 0.0, 16_777_217.0, 16_777_219.0, 42.0, 2_147_483_627.0];
+        let tiles_i32 = vec![Some(make_f64_tile(3, 2, &i32_vals))];
+        let stitched_i32 = win.stitch_tiles_f64(&tiles_i32, 0, 3, 2, None, None);
+        let stats_i32 = geom.stats_for_plane_f64(&stitched_i32, "b1", &opts);
+        assert_eq!(stats_i32["count"].as_f64(), Some(6.0));
+        assert_eq!(stats_i32["masked_pixels"].as_f64(), Some(0.0));
+        assert_eq!(stats_i32["min"].as_f64(), Some(-100.0));
+        assert_eq!(stats_i32["max"].as_f64(), Some(2_147_483_627.0));
+        assert_eq!(stats_i32["sum"].as_f64(), Some(2_181_038_005.0));
+
+        // 3. float64 sub-f32 differences must be preserved.
+        let f64_vals = [
+            1_000_000.000_1,
+            1_000_000.000_2,
+            1_000_000.000_3,
+            1_000_000.000_4,
+            1_000_000.000_5,
+            1_000_000.000_6,
+        ];
+        let tiles_f64 = vec![Some(make_f64_tile(3, 2, &f64_vals))];
+        let stitched_f64 = win.stitch_tiles_f64(&tiles_f64, 0, 3, 2, None, None);
+        let stats_f64 = geom.stats_for_plane_f64(&stitched_f64, "b1", &opts);
+        assert_eq!(stats_f64["count"].as_f64(), Some(6.0));
+        assert_eq!(stats_f64["masked_pixels"].as_f64(), Some(0.0));
+        assert_eq!(stats_f64["min"].as_f64(), Some(1_000_000.000_1));
+        assert_eq!(stats_f64["max"].as_f64(), Some(1_000_000.000_6));
+        assert!((stats_f64["sum"].as_f64().unwrap() - 6_000_000.002_1).abs() < 1e-9);
     }
 }
