@@ -1,7 +1,10 @@
 //! PMTiles v3 varint-encoded directory parser, binary lookup, and bounded decompression.
 
 use crate::PmTilesError;
-use crate::header::{Compression, PmTilesHeader};
+use crate::header::{Compression, PmTilesHeader, TileType};
+use crate::hilbert::zxy_to_tile_id;
+use cogzilla_raster::{ByteRange, TileCoord};
+use thiserror::Error;
 
 /// Hard cap on decompressed directory payload size (16 MiB).
 pub const MAX_DECOMPRESSED_DIR_BYTES: usize = 16 * 1024 * 1024;
@@ -379,4 +382,176 @@ pub fn lookup_tile_step(
     tile_id: u64,
 ) -> Result<TileLookupStep, PmTilesError> {
     resolve_dir_lookup(header, lookup_entry(entries, tile_id))
+}
+
+/// Located PMTiles v3 tile payload descriptor returned by checked tile lookups.
+///
+/// Carries the exact absolute archive [`ByteRange`], payload [`Compression`], and stored
+/// [`TileType`], together with a bounded decompression helper ([`Self::decode_payload`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TileDescriptor {
+    range: ByteRange,
+    compression: Compression,
+    tile_type: TileType,
+}
+
+impl TileDescriptor {
+    /// Absolute archive byte range covering the stored (possibly compressed) tile payload.
+    #[inline]
+    pub const fn range(&self) -> ByteRange {
+        self.range
+    }
+
+    /// Compression applied to the stored tile payload bytes.
+    #[inline]
+    pub const fn compression(&self) -> Compression {
+        self.compression
+    }
+
+    /// Stored tile payload format declared by the archive header.
+    #[inline]
+    pub const fn tile_type(&self) -> TileType {
+        self.tile_type
+    }
+
+    /// Decompress `stored` tile bytes according to [`Self::compression`], enforcing a strict
+    /// `max_out_bytes` decoded size cap.
+    pub fn decode_payload(
+        &self,
+        stored: &[u8],
+        max_out_bytes: usize,
+    ) -> Result<Vec<u8>, PmTilesError> {
+        decompress_pmtiles_bytes(stored, self.compression, max_out_bytes)
+    }
+}
+
+/// Errors returned by [`PmTilesHeader::find_tile_async`] when resolving a tile coordinate.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum LookupError<E> {
+    /// The caller's range-read callback failed while fetching a directory slice.
+    #[error("PMTiles range fetch failed for {range}: {source}")]
+    Fetch {
+        /// Exact archive-relative byte range requested from the caller.
+        range: ByteRange,
+        /// Underlying transport or I/O error returned by the caller.
+        #[source]
+        source: E,
+    },
+    /// A PMTiles format, coordinate, directory, or decompression error occurred.
+    #[error(transparent)]
+    PmTiles(#[from] PmTilesError),
+}
+
+fn checked_dir_range(offset: u64, len: u64, label: &str) -> Result<ByteRange, PmTilesError> {
+    if len == 0 {
+        return Err(PmTilesError::InvalidDirectory(format!(
+            "PMTiles {label} has zero length"
+        )));
+    }
+    if len > MAX_DECOMPRESSED_DIR_BYTES as u64 {
+        return Err(PmTilesError::SizeCapExceeded {
+            limit: MAX_DECOMPRESSED_DIR_BYTES,
+            actual: usize::try_from(len).unwrap_or(usize::MAX),
+        });
+    }
+    ByteRange::from_offset_len(offset, len).ok_or_else(|| {
+        PmTilesError::InvalidDirectory(format!(
+            "PMTiles {label} byte range ({offset} + {len}) overflows u64"
+        ))
+    })
+}
+
+impl PmTilesHeader {
+    /// Resolve an XYZ [`TileCoord`] against this archive header using a caller-supplied async
+    /// range reader.
+    ///
+    /// This method is runtime- and transport-agnostic: it depends only on
+    /// [`core::future::Future`] and asks `fetch` for exact, overflow-checked archive
+    /// [`ByteRange`] slices starting from the root directory and following at most
+    /// [`MAX_LEAF_DEPTH`] leaf directories.
+    ///
+    /// - Returns `Ok(Some(tile))` with a [`TileDescriptor`] carrying the stored payload's
+    ///   absolute [`ByteRange`], [`Compression`], and [`TileType`] when the tile exists.
+    /// - Returns `Ok(None)` when `coord` is a valid XYZ coordinate that is absent from the
+    ///   archive.
+    /// - Returns `Err(LookupError::Fetch { range, source })` when `fetch` fails, preserving
+    ///   the exact requested [`ByteRange`] and underlying error `source`.
+    /// - Returns `Err(LookupError::PmTiles(_))` for invalid XYZ coordinates, malformed or
+    ///   truncated directories, decompression failures, size-cap violations, or excessive leaf
+    ///   directory nesting.
+    pub async fn find_tile_async<F, Fut, B, E>(
+        &self,
+        coord: TileCoord,
+        mut fetch: F,
+    ) -> Result<Option<TileDescriptor>, LookupError<E>>
+    where
+        F: FnMut(ByteRange) -> Fut,
+        Fut: core::future::Future<Output = Result<B, E>>,
+        B: AsRef<[u8]>,
+    {
+        let tile_id = zxy_to_tile_id(coord.z, coord.x, coord.y)?;
+        let mut dir_range =
+            checked_dir_range(self.root_dir_offset, self.root_dir_bytes, "root directory")?;
+
+        for depth in 0..=MAX_LEAF_DEPTH {
+            let expected_len = usize::try_from(dir_range.len()).map_err(|_| {
+                PmTilesError::InvalidDirectory(format!(
+                    "PMTiles directory range {dir_range} length exceeds usize"
+                ))
+            })?;
+            let fetched = fetch(dir_range)
+                .await
+                .map_err(|source| LookupError::Fetch {
+                    range: dir_range,
+                    source,
+                })?;
+            let raw = fetched.as_ref();
+            if raw.len() < expected_len {
+                return Err(LookupError::PmTiles(PmTilesError::InvalidDirectory(
+                    format!(
+                        "PMTiles directory read for {dir_range} truncated: expected {expected_len} bytes, got {}",
+                        raw.len()
+                    ),
+                )));
+            }
+            let entries = parse_directory(&raw[..expected_len], self.internal_compression)?;
+            match lookup_tile_step(self, &entries, tile_id)? {
+                TileLookupStep::Missing => return Ok(None),
+                TileLookupStep::Tile { start, end } => {
+                    let range = ByteRange::from_start_end(start, end).ok_or_else(|| {
+                        PmTilesError::InvalidDirectory(format!(
+                            "invalid tile byte range {start}..{end}"
+                        ))
+                    })?;
+                    return Ok(Some(TileDescriptor {
+                        range,
+                        compression: self.tile_compression,
+                        tile_type: self.tile_type,
+                    }));
+                }
+                TileLookupStep::Leaf { start, end } => {
+                    if depth == MAX_LEAF_DEPTH {
+                        return Err(LookupError::PmTiles(PmTilesError::InvalidDirectory(
+                            format!(
+                                "PMTiles leaf directory depth exceeded maximum allowed nesting ({MAX_LEAF_DEPTH})"
+                            ),
+                        )));
+                    }
+                    let len = end.checked_sub(start).ok_or_else(|| {
+                        PmTilesError::InvalidDirectory(format!(
+                            "invalid leaf directory byte range {start}..{end}"
+                        ))
+                    })?;
+                    dir_range = checked_dir_range(start, len, "leaf directory")?;
+                }
+            }
+        }
+
+        Err(LookupError::PmTiles(PmTilesError::InvalidDirectory(
+            format!(
+                "PMTiles leaf directory depth exceeded maximum allowed nesting ({MAX_LEAF_DEPTH})"
+            ),
+        )))
+    }
 }

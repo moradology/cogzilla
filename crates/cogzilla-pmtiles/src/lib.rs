@@ -43,10 +43,11 @@ use thiserror::Error;
 
 pub use cogzilla_codec::TerrainEncoding;
 pub use directory::{
-    DirEntry, DirLookup, MAX_DECOMPRESSED_DIR_BYTES, MAX_DIR_ENTRIES, MAX_LEAF_DEPTH,
-    TileLookupStep, compress_pmtiles_bytes, decompress_pmtiles_bytes, encode_directory,
-    encode_uncompressed_directory, lookup_entry, lookup_entry_byte_range, lookup_tile_step,
-    parse_directory, parse_uncompressed_directory, resolve_dir_lookup, resolve_tile,
+    DirEntry, DirLookup, LookupError, MAX_DECOMPRESSED_DIR_BYTES, MAX_DIR_ENTRIES, MAX_LEAF_DEPTH,
+    TileDescriptor, TileLookupStep, compress_pmtiles_bytes, decompress_pmtiles_bytes,
+    encode_directory, encode_uncompressed_directory, lookup_entry, lookup_entry_byte_range,
+    lookup_tile_step, parse_directory, parse_uncompressed_directory, resolve_dir_lookup,
+    resolve_tile,
 };
 pub use header::{
     Compression, PMTILES_HEADER_LEN, PmTilesHeader, SPECULATIVE_OPEN_BYTES, TileType,
