@@ -13,7 +13,7 @@ use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
 use futures_util::stream::{self, StreamExt};
 
 use crate::codecs::max_decoded_bytes_per_sample;
-use crate::decode_pool::decode_parallel;
+use crate::decode_pool::{DecodeWork, decode_parallel};
 use crate::sharding::{
     ShardIndexCache, ShardingConfig, decode_sharded_inner_chunk, fetch_sharded_inner_chunk_raw,
 };
@@ -1464,8 +1464,8 @@ where
 
         // Short-circuit on any fetch error before spending CPU decoding the rest of the window.
         let fetched: Vec<_> = fetched.into_iter().collect::<Result<Vec<_>, _>>()?;
-        let work_bytes = fetched.len().saturating_mul(decoded_chunk_bytes);
-        let results = decode_parallel(fetched, work_bytes, |(slot, tx, ty, key, raw)| {
+        let work = DecodeWork::new(&scfg.inner_codecs, fetched.len(), decoded_chunk_bytes);
+        let results = decode_parallel(fetched, work, |(slot, tx, ty, key, raw)| {
             let decoded_bytes = decode_sharded_inner_chunk(meta, scfg, &raw, &key)?;
             let plane_bytes = extract_2d_plane_nd(
                 effective_chunk_shape,
@@ -1508,8 +1508,8 @@ where
             .zip(payloads)
             .filter_map(|(((slot, tx, ty), key), raw)| raw.map(|raw| (slot, tx, ty, key, raw)))
             .collect();
-        let work_bytes = fetched.len().saturating_mul(decoded_chunk_bytes);
-        let results = decode_parallel(fetched, work_bytes, |(slot, tx, ty, key, raw)| {
+        let work = DecodeWork::new(&meta.codecs, fetched.len(), decoded_chunk_bytes);
+        let results = decode_parallel(fetched, work, |(slot, tx, ty, key, raw)| {
             let decoded_bytes = decode_chunk_bytes(meta, &raw, &key)?;
             let plane_bytes = extract_2d_plane_nd(
                 effective_chunk_shape,
@@ -1923,8 +1923,9 @@ pub async fn read_timeseries_tz_slab(
         .await;
 
     let fetched: Vec<_> = fetched.into_iter().collect::<Result<Vec<_>, _>>()?;
-    let work_bytes = fetched.len().saturating_mul(plan.chunk_bytes);
-    let results = decode_parallel(fetched, work_bytes, |(slot, raw, key)| {
+    let codecs = sharding.map_or(&meta.codecs, |scfg| &scfg.inner_codecs);
+    let work = DecodeWork::new(codecs, fetched.len(), plan.chunk_bytes);
+    let results = decode_parallel(fetched, work, |(slot, raw, key)| {
         let bytes = decode_nd_chunk_raw(meta, sharding, &raw, &key)?;
         if bytes.len() < plan.expected_bytes {
             return Err(ZarrError::Codec {
