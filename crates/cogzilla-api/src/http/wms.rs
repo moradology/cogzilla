@@ -332,7 +332,7 @@ async fn handle_cog_wms_inner(
                 Some(data) if !opaque => (data, fmt),
                 // An opaque map, or a blank picture: RGBA pixels, clear where there is no data.
                 rendered if picture => {
-                    let mut rgba = rendered.map_or_else(|| vec![0u8; pixels * 4], |data| data.to_vec());
+                    let mut rgba = rendered.map_or_else(|| vec![0u8; pixels * 4], Vec::from);
                     if rgba.len() != pixels * 4 {
                         return Err(EngineError::NotImplemented("an opaque WMS map of this style (not an RGBA picture of the requested size)".into()));
                     }
@@ -401,6 +401,10 @@ fn parse_bgcolor(raw: &str) -> Option<[u8; 3]> {
 /// Make an RGBA picture opaque on a background of `colour`: a clear pixel becomes the colour,
 /// a half-clear one is blended over it.
 fn lay_on_background(rgba: &mut [u8], colour: [u8; 3]) {
+    // A map the layer covers has nothing to lay on anything; this pass has no branch in it.
+    if rgba.chunks_exact(4).fold(0xFF, |all, p| all & p[3]) == 0xFF {
+        return;
+    }
     for p in rgba.chunks_exact_mut(4) {
         match p[3] {
             255 => {}
