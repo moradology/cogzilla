@@ -33,7 +33,7 @@ fn as_band_source<'a>(
         block_refs,
     );
     if let Some((scale, offset)) = wb.scale_offset {
-        src = src.with_scale_offset(scale, offset);
+        src = src.with_scale_offset_f64(scale, offset);
     }
     src
 }
@@ -468,7 +468,7 @@ async fn keystone_zarr_tile_is_byte_identical_to_geotiff_twin() {
         &zarr_refs,
     );
     if let Some((scale, offset)) = zarr_wb.scale_offset {
-        zarr_src = zarr_src.with_scale_offset(scale, offset);
+        zarr_src = zarr_src.with_scale_offset_f64(scale, offset);
     }
 
     // Build two 256x256 pixel plans:

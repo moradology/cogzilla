@@ -72,8 +72,10 @@ pub struct BandSource<'a> {
     is_complex: bool,
     /// Optional runtime `?nodata=` override; when `Some(nd)`, values equal to `nd` become `NaN`.
     nodata_override: Option<f32>,
-    /// Optional GDAL `scale`/`offset` applied when `?unscale=true` (`v * scale + offset`).
+    /// Optional GDAL/CF `scale`/`offset` applied when `?unscale=true` (`v * scale + offset`).
     scale_offset: Option<(f32, f32)>,
+    /// Double-precision `scale`/`offset` preserved for `sample_f64_checked`.
+    scale_offset_f64: Option<(f64, f64)>,
     /// Fast path when tile_w/tile_h are powers of two (e.g. 256 or 512).
     shift_x: Option<u32>,
     mask_x: u32,
@@ -236,6 +238,7 @@ impl<'a> BandSource<'a> {
             is_complex,
             nodata_override: None,
             scale_offset: None,
+            scale_offset_f64: None,
             shift_x: tile_w.is_power_of_two().then(|| tile_w.trailing_zeros()),
             mask_x: tile_w.wrapping_sub(1),
             shift_y: tile_h.is_power_of_two().then(|| tile_h.trailing_zeros()),
@@ -279,6 +282,20 @@ impl<'a> BandSource<'a> {
     pub fn with_scale_offset(mut self, scale: f32, offset: f32) -> Self {
         if scale != 1.0 || offset != 0.0 {
             self.scale_offset = Some((scale, offset));
+            self.scale_offset_f64 = Some((f64::from(scale), f64::from(offset)));
+            self.no_nodata = false;
+        }
+        self
+    }
+
+    /// Set double-precision `scale`/`offset` coefficients (`v * scale + offset`), preserving
+    /// full `f64` precision in [`Self::sample_f64_checked`] while exposing `f32` equivalents
+    /// for `f32` fast paths.
+    #[inline(always)]
+    pub fn with_scale_offset_f64(mut self, scale: f64, offset: f64) -> Self {
+        if scale != 1.0 || offset != 0.0 {
+            self.scale_offset = Some((scale as f32, offset as f32));
+            self.scale_offset_f64 = Some((scale, offset));
             self.no_nodata = false;
         }
         self
@@ -287,6 +304,7 @@ impl<'a> BandSource<'a> {
     #[inline(always)]
     pub fn without_scale_offset(mut self) -> Self {
         self.scale_offset = None;
+        self.scale_offset_f64 = None;
         self
     }
 
@@ -353,6 +371,11 @@ impl<'a> BandSource<'a> {
     #[inline(always)]
     pub fn scale_offset(&self) -> Option<(f32, f32)> {
         self.scale_offset
+    }
+
+    #[inline(always)]
+    pub fn scale_offset_f64(&self) -> Option<(f64, f64)> {
+        self.scale_offset_f64
     }
 
     /// The scaled scalar nodata value for this band, used to restore a single band's
@@ -612,10 +635,10 @@ impl<'a> BandSource<'a> {
         {
             return f64::NAN;
         }
-        if let Some((sc, off)) = self.scale_offset
+        if let Some((sc, off)) = self.scale_offset_f64
             && !v.is_nan()
         {
-            return v * (sc as f64) + (off as f64);
+            return v * sc + off;
         }
         v
     }

@@ -363,13 +363,13 @@ impl<S: ZarrByteStore> ZarrReader<S> {
     }
 
     pub(super) fn band_meta(&self) -> BandMeta {
-        let (scale, offset) = self.asset.meta.scale_offset().unwrap_or((1.0, 0.0));
+        let (scale, offset) = self.asset.meta.scale_offset_f64().unwrap_or((1.0, 0.0));
         BandMeta {
             name: self.asset.variable.clone(),
             source_sample_type: self.asset.dtype,
             nodata: self.asset.meta.effective_nodata(),
-            scale: f64::from(scale),
-            offset: f64::from(offset),
+            scale,
+            offset,
             description: Some(self.asset.variable.clone()),
             wavelength: None,
             colorinterp: None,
@@ -452,7 +452,10 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         );
 
         // Preserve f64 precision for wide dtypes when no Expr/Speckle/Complex transform is requested.
-        if self.asset.dtype.needs_f64()
+        if (self.asset.dtype.needs_f64()
+            || (opts.unscale
+                && !self.asset.dtype.is_complex()
+                && self.asset.meta.scale_offset_f64().is_some()))
             && !self.selection.is_temporal()
             && matches!(opts.bands, BandSelection::All | BandSelection::Indices(_))
             && halo == 0

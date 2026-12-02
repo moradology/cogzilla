@@ -403,9 +403,7 @@ pub async fn resolve_zarr_rescale(
             })?;
 
             let tile_w = sampled.tile_w as usize;
-            let (sc, off) = sampled
-                .scale_offset
-                .map_or((1.0, 0.0), |(s, o)| (s as f64, o as f64));
+            let (sc, off) = sampled.scale_offset.unwrap_or((1.0, 0.0));
             let nd_f64 = nodata.and_then(|v| if v.is_nan() { None } else { Some(v as f64) });
             let mut total_px = 0usize;
             for b in sampled.blocks.iter().flatten() {

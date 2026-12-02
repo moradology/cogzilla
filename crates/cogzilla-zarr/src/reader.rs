@@ -681,7 +681,7 @@ impl ZarrExactInt64Window {
 pub struct ZarrWindowBlocks {
     pub window: ChunkWindow,
     pub blocks: Vec<Option<DecodedBand>>,
-    pub scale_offset: Option<(f32, f32)>,
+    pub scale_offset: Option<(f64, f64)>,
 }
 
 impl ZarrWindowBlocks {
@@ -723,7 +723,7 @@ impl ZarrWindowBlocks {
         if let Some((sc, off)) = self.scale_offset
             && !v.is_nan()
         {
-            return v * (sc as f64) + (off as f64);
+            return v * sc + off;
         }
         v
     }
@@ -745,7 +745,7 @@ impl ZarrWindowBlocks {
             block_refs,
         );
         if let Some((scale, offset)) = self.scale_offset {
-            src = src.with_scale_offset(scale, offset);
+            src = src.with_scale_offset_f64(scale, offset);
         }
         src
     }
@@ -842,7 +842,7 @@ impl<'a> ChunkWindowRequest<'a> {
         let window =
             ChunkWindow::from_pixel_window_dims(self.meta, dims, self.x0, self.y0, self.x1, self.y1)?;
         window.check_caps(self.meta, &self.caps)?;
-        let scale_offset = self.meta.scale_offset();
+        let scale_offset = self.meta.scale_offset_f64();
         if window.chunk_count() == 0 {
             return Ok(ZarrWindowBlocks {
                 window,
@@ -1110,7 +1110,7 @@ pub async fn read_chunk_window_with_slices_and_caps(
 pub struct ZarrSampledBlocks {
     pub tile_w: u32,
     pub blocks: Vec<Option<DecodedBand>>,
-    pub scale_offset: Option<(f32, f32)>,
+    pub scale_offset: Option<(f64, f64)>,
 }
 
 /// Sample at most `max_chunks` (clamped to `1..=64`) evenly strided chunks across the entire
@@ -1184,7 +1184,7 @@ pub async fn read_strided_chunk_sample_for_band_with_caps(
     Ok(ZarrSampledBlocks {
         tile_w: probe.tile_w,
         blocks,
-        scale_offset: meta.scale_offset(),
+        scale_offset: meta.scale_offset_f64(),
     })
 }
 
@@ -1195,7 +1195,7 @@ pub struct ZarrSparseChunks {
     pub ifd_h: u32,
     pub tile_w: u32,
     pub tile_h: u32,
-    pub scale_offset: Option<(f32, f32)>,
+    pub scale_offset: Option<(f64, f64)>,
     pub chunks: HashMap<(u32, u32), Option<DecodedBand>>,
 }
 
@@ -1211,7 +1211,7 @@ pub async fn read_sparse_chunks_for_band_with_caps(
     caps: &ZarrCaps,
 ) -> Result<ZarrSparseChunks, ZarrError> {
     let probe = ChunkWindow::from_pixel_window(meta, 0, 0, 1, 1)?;
-    let scale_offset = meta.scale_offset();
+    let scale_offset = meta.scale_offset_f64();
     if chunks.is_empty() {
         return Ok(ZarrSparseChunks {
             ifd_w: probe.ifd_w,
@@ -1793,25 +1793,7 @@ impl TemporalChunkPlan {
             Vec::new()
         };
         let nd_f16 = nd_f16_values.first().copied();
-        let scale_offset_f64 = if unscale {
-            let scale = meta
-                .attributes
-                .get("scale_factor")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(1.0);
-            let offset = meta
-                .attributes
-                .get("add_offset")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(0.0);
-            if scale != 1.0 || offset != 0.0 {
-                Some((scale, offset))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let scale_offset_f64 = if unscale { meta.scale_offset_f64() } else { None };
 
         Ok(Self {
             rank,
