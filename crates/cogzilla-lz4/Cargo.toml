@@ -14,3 +14,6 @@ categories = ["compression", "no-std", "encoding"]
 
 [dev-dependencies]
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode"] }
+
+[lints]
+workspace = true

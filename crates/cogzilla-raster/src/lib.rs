@@ -13,31 +13,52 @@
 //!
 //! | Operation | Where to find it |
 //! |---|---|
-//! | Represent and inspect pixel sample types | [`SampleType`], [`SampleType::from_numpy_name`], [`SampleType::bytes_per_sample`] |
-//! | Convert between pixel `(col, row)` and CRS `(x, y)` | [`Affine2D`], [`Affine2D::from_gdal`], [`Affine2D::forward`], [`Affine2D::invert`] |
+//! | Represent and inspect pixel sample types | [`SampleType`], [`SampleType::from_numpy_name`], [`SampleType::bytes_per_sample`], [`ParseEnumError`] |
+//! | Convert between pixel `(col, row)` and CRS `(x, y)` | [`Affine2D`], [`Affine2D::from_gdal`], [`Affine2D::forward`], [`Affine2D::invert`], [`DEFAULT_SUBPIXEL_TOLERANCE`] |
 //! | Work with bounding boxes, sizes, windows, ranges, bands, and CRS tags | [`Bounds`], [`Size`], [`PixelWindow`], [`ValueRange`], [`ByteRange`], [`BandIndex`], [`Crs`], [`bboxes_intersect`] |
-//! | Convert Web Mercator (`EPSG:3857`) tiles & coordinates | [`TileCoord`], [`tile_bounds_3857`], [`lonlat_deg_to_mercator`], [`mercator_to_lonlat_deg`] |
-//! | Store 64-byte SIMD-aligned decoded raster tiles & checked samples | [`AlignedF32Slab`], [`BandData`], [`BandValidity`], [`Sample`], [`SampleValue`], [`DecodedBand`], [`DecodedTile`], [`BlockStats`] |
-//! | Carry GeoTIFF GeoKeys, GCP polynomials, and RPCs | [`GeoKeys`], [`GcpPoly`], [`fit_gcps`], [`RpcCoeffs`] |
+//! | Convert Web Mercator (`EPSG:3857`) tiles & coordinates | [`TileCoord`], [`tile_bounds_3857`], [`tile_ground_dxy_3857`], [`lonlat_deg_to_mercator`], [`lonlat_deg_to_mercator_checked`], [`mercator_to_lonlat_deg`] |
+//! | Store 64-byte SIMD-aligned decoded raster tiles & checked samples | [`AlignedF32Slab`], [`BandData`], [`BandData::sample`], [`BandValidity`], [`Sample`], [`SampleValue`], [`DecodedBand`], [`DecodedTile`], [`BlockStats`] |
+//! | Carry GeoTIFF GeoKeys, GCP polynomials, RPCs, and geographic EPSG checks | [`GeoKeys`], [`GcpPoly`], [`GcpFit`], [`fit_gcps`], [`RpcCoeffs`], [`is_geographic_epsg`], [`WGS84_LIKE_GCS`] |
 //! | Select DEM terrain, curvature, and openness modes | [`DemAlgorithm`], [`CurvatureKind`], [`OpennessKind`] |
-//! | Configure SAR, speckle, pansharpen, and temporal ops | [`ComplexMode`], [`SpeckleAlgorithm`], [`PansharpenMethod`], [`TemporalOp`] |
-//! | Normalize validity masks & inspect `.npy` headers | [`is_valid_mask_sample`], [`retype_value_with_mask`], [`f32_npy_shape`] |
+//! | Configure SAR, speckle, pansharpen, and temporal ops | [`ComplexMode`], [`SpeckleAlgorithm`], [`PansharpenMethod`], [`PansharpenParams`], [`TemporalOp`] |
+//! | Normalize validity masks, exact integer conversions, & inspect `.npy` headers | [`is_valid_mask_sample`], [`retype_value_with_mask`], [`exact_i64_from_f64`], [`exact_u64_from_f64`], [`f32_npy_shape`] |
+//! | Percent-encode URIs, escape XML, and normalize paths | [`text::percent_encode_component`], [`text::percent_encode_path`], [`text::percent_decode_utf8`], [`text::xml_escape`], [`text::normalize_path_segments`] |
 //! | Share GPU statistics & mosaic pixel-selection types | [`GpuBandStats`], [`GpuWeightedBandStats`], [`GpuPixelSelection`] |
 //!
 //! # Example
 //!
+//! Construct a 2D geotransform, parse a [`SampleType`], compute Web Mercator tile bounds, and
+//! perform checked sample reads on [`BandData`] (no external files or network required):
+//!
 //! ```
 //! use std::str::FromStr;
-//! use cogzilla_raster::{Affine2D, SampleType};
+//! use cogzilla_raster::{
+//!     Affine2D, BandData, SampleType, SampleValue, TileCoord, tile_bounds_3857,
+//! };
 //!
 //! let gt = [500_000.0, 10.0, 0.0, 4_500_000.0, 0.0, -10.0];
 //! let affine = Affine2D::from_gdal(gt);
 //! assert_eq!(affine.to_gdal(), gt);
 //! assert_eq!(affine.forward(0.5, 0.5), (500_005.0, 4_499_995.0));
+//! let inv = affine.invert().expect("non-singular transform");
+//! assert_eq!(inv.forward(500_005.0, 4_499_995.0), (0.5, 0.5));
 //!
 //! let dtype = SampleType::from_str("uint16")?;
 //! assert_eq!(dtype, SampleType::Uint16);
 //! assert_eq!(dtype.bytes_per_sample(), 2);
+//!
+//! let (min_x, min_y, max_x, max_y) = tile_bounds_3857(TileCoord { z: 0, x: 0, y: 0 });
+//! assert!(min_x < max_x && min_y < max_y);
+//!
+//! let band = BandData::U16 {
+//!     data: vec![10, 0, 25].into_boxed_slice(),
+//!     nodata: Some(0),
+//! };
+//! let s0 = band.sample(0).expect("index 0 in bounds");
+//! assert_eq!(s0.value, SampleValue::U16(10));
+//! assert!(s0.valid);
+//! let s1 = band.sample(1).expect("index 1 in bounds");
+//! assert!(!s1.valid);
 //! # Ok::<(), cogzilla_raster::ParseEnumError>(())
 //! ```
 

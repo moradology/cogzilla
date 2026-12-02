@@ -2,7 +2,7 @@
 //!
 //! Produces clustered, Hilbert-sorted, run-length-merged PMTiles v3 archives, automatically
 //! splitting into root + leaf directories whenever the compressed root directory exceeds
-//! `max_root_bytes` (default `15_360` bytes so open fits inside the 16 KiB speculative GET).
+//! `max_root_bytes` (default `14_336` bytes so open fits inside the 16 KiB speculative GET).
 
 use std::collections::HashMap;
 
