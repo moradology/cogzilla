@@ -747,22 +747,41 @@ async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
 
 #[tokio::test]
 async fn horizon_dem_cpu_gpu_parity() {
-    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
         eprintln!("skipping GPU horizon test (no adapter)");
         return;
     };
-    const N: usize = 256;
+    // wgpu-core 24.0.5 uses a hardcoded 60s CLEANUP_WAIT_MS in Device::maintain and
+    // ignores VK_TIMEOUT (`Ok(false)`), firing map_async early if a single compute
+    // dispatch exceeds 60s. On slow software adapters (e.g. Lavapipe on 2-vCPU CI),
+    // a 256x256 radius=24 horizon dispatch can cross 60s; run a 64x64 radius=12 tile
+    // there (32x fewer ray steps) while keeping full 256x256 radius=24 on hardware GPUs.
+    if gpu.ctx.info.is_software() {
+        run_horizon_dem_cpu_gpu_parity::<64>(&gpu, 12).await;
+    } else {
+        run_horizon_dem_cpu_gpu_parity::<256>(&gpu, 24).await;
+    }
+}
+
+async fn run_horizon_dem_cpu_gpu_parity<const N: usize>(gpu: &GpuBackend, radius: u8) {
+    let scale_n = 256.0 / N as f32;
+    let hole_lo = (24 * N) / 256;
+    let hole_hi = (36 * N) / 256;
+    let dirty_quad = (hole_hi + usize::from(radius) + 4).min(N / 2);
     let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(N * N);
     for y in 0..N {
         for x in 0..N {
-            if (24..36).contains(&x) && (24..36).contains(&y) {
+            if (hole_lo..hole_hi).contains(&x) && (hole_lo..hole_hi).contains(&y) {
                 slab.as_mut_slice()[y * N + x] = f32::NAN;
                 continue;
             }
-            let cx = x as f32 - 128.0;
-            let cy = y as f32 - 128.0;
+            let cx = x as f32 * scale_n - 128.0;
+            let cy = y as f32 * scale_n - 128.0;
             let ridge = 1800.0 * (-(cx * cx + cy * cy) / 2400.0).exp();
-            let secondary = 900.0 * (-((x as f32 - 180.0).powi(2) + (y as f32 - 84.0).powi(2)) / 960.0).exp();
+            let secondary = 900.0
+                * (-((x as f32 * scale_n - 180.0).powi(2) + (y as f32 * scale_n - 84.0).powi(2))
+                    / 960.0)
+                    .exp();
             slab.as_mut_slice()[y * N + x] = 400.0 + ridge + secondary;
         }
     }
@@ -796,30 +815,30 @@ async fn horizon_dem_cpu_gpu_parity() {
     };
 
     let horizon_algs = [
-        DemAlgorithm::Svf { radius: 24, directions: 8, z_factor: 1.5 },
+        DemAlgorithm::Svf { radius, directions: 8, z_factor: 1.5 },
         DemAlgorithm::Openness {
             kind: cogzilla_raster::OpennessKind::Positive,
-            radius: 24,
+            radius,
             directions: 8,
             z_factor: 1.0,
         },
         DemAlgorithm::Openness {
             kind: cogzilla_raster::OpennessKind::Negative,
-            radius: 24,
+            radius,
             directions: 16,
             z_factor: 1.0,
         },
         DemAlgorithm::Shadows {
             azimuth_deg: 315.0,
             altitude_deg: 20.0,
-            radius: 24,
+            radius,
             z_factor: 1.0,
             penumbra_deg: 0.0,
         },
         DemAlgorithm::Shadows {
             azimuth_deg: 135.0,
             altitude_deg: 25.0,
-            radius: 24,
+            radius,
             z_factor: 1.2,
             penumbra_deg: 0.53,
         },
@@ -831,7 +850,7 @@ async fn horizon_dem_cpu_gpu_parity() {
     let coords = BboxCoordSource::Separable { u: &u_vec, v: &v_vec };
     let dx_m = 20.0f32;
     let dy_m = 35.0f32;
-    let halo = 24usize;
+    let halo = usize::from(radius);
     let pad_w = N + 2 * halo;
     let mut padded_elev = vec![f32::NAN; pad_w * pad_w];
     for py in 0..N {
@@ -890,7 +909,7 @@ async fn horizon_dem_cpu_gpu_parity() {
                     valid_cnt += 1;
                     if (halo..(N - halo)).contains(&px)
                         && (halo..(N - halo)).contains(&py)
-                        && !(px < 64 && py < 64)
+                        && !(px < dirty_quad && py < dirty_quad)
                     {
                         max_err_clean = max_err_clean.max(d);
                     }
@@ -950,7 +969,7 @@ async fn horizon_dem_cpu_gpu_parity() {
                 multidirectional: multi,
                 cast_shadows: true,
                 ambient_svf: 0.4,
-                shadow_radius: 24,
+                shadow_radius: radius,
                 penumbra_deg: 0.53,
             },
             &style_terrain,
