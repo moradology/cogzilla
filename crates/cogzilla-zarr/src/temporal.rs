@@ -255,20 +255,35 @@ pub fn normalize_temporal_slices(
     Ok(out)
 }
 
+/// Accumulated normal-equation sums for a per-pixel $3 \times 3$ harmonic system.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HarmonicNormalSums {
+    pub(crate) n: u32,
+    pub(crate) sum_c: f64,
+    pub(crate) sum_s: f64,
+    pub(crate) sum_cc: f64,
+    pub(crate) sum_cs: f64,
+    pub(crate) sum_ss: f64,
+    pub(crate) sum_y: f64,
+    pub(crate) sum_cy: f64,
+    pub(crate) sum_sy: f64,
+}
+
 /// Solve the per-pixel $3 \times 3$ harmonic normal system
 /// $A [\hat{c}_0, \hat{c}_1, \hat{s}_1]^T = b$ via partial-pivoted Gaussian elimination in `f64`.
 /// Returns `None` when $n < 3$, $|\det(A)| < 10^{-12}$, or scaled pivot conditioning fails.
-pub(crate) fn solve_harmonic_3x3(
-    n: u32,
-    sum_c: f64,
-    sum_s: f64,
-    sum_cc: f64,
-    sum_cs: f64,
-    sum_ss: f64,
-    sum_y: f64,
-    sum_cy: f64,
-    sum_sy: f64,
-) -> Option<[f64; 3]> {
+pub(crate) fn solve_harmonic_3x3(sums: HarmonicNormalSums) -> Option<[f64; 3]> {
+    let HarmonicNormalSums {
+        n,
+        sum_c,
+        sum_s,
+        sum_cc,
+        sum_cs,
+        sum_ss,
+        sum_y,
+        sum_cy,
+        sum_sy,
+    } = sums;
     if n < 3 {
         return None;
     }
@@ -645,29 +660,29 @@ impl TileTemporalAccumulator {
                             self.c_ty[idx] / self.m2_t[idx]
                         }
                     }
-                    TemporalOp::HarmonicAmp => solve_harmonic_3x3(
+                    TemporalOp::HarmonicAmp => solve_harmonic_3x3(HarmonicNormalSums {
                         n,
-                        self.sum_c[idx],
-                        self.sum_s[idx],
-                        self.sum_cc[idx],
-                        self.sum_cs[idx],
-                        self.sum_ss[idx],
-                        self.sum_y[idx],
-                        self.sum_cy[idx],
-                        self.sum_sy[idx],
-                    )
+                        sum_c: self.sum_c[idx],
+                        sum_s: self.sum_s[idx],
+                        sum_cc: self.sum_cc[idx],
+                        sum_cs: self.sum_cs[idx],
+                        sum_ss: self.sum_ss[idx],
+                        sum_y: self.sum_y[idx],
+                        sum_cy: self.sum_cy[idx],
+                        sum_sy: self.sum_sy[idx],
+                    })
                     .map_or(f64::NAN, |[_, c1, s1]| c1.hypot(s1)),
-                    TemporalOp::HarmonicPhase => solve_harmonic_3x3(
+                    TemporalOp::HarmonicPhase => solve_harmonic_3x3(HarmonicNormalSums {
                         n,
-                        self.sum_c[idx],
-                        self.sum_s[idx],
-                        self.sum_cc[idx],
-                        self.sum_cs[idx],
-                        self.sum_ss[idx],
-                        self.sum_y[idx],
-                        self.sum_cy[idx],
-                        self.sum_sy[idx],
-                    )
+                        sum_c: self.sum_c[idx],
+                        sum_s: self.sum_s[idx],
+                        sum_cc: self.sum_cc[idx],
+                        sum_cs: self.sum_cs[idx],
+                        sum_ss: self.sum_ss[idx],
+                        sum_y: self.sum_y[idx],
+                        sum_cy: self.sum_cy[idx],
+                        sum_sy: self.sum_sy[idx],
+                    })
                     .map_or(f64::NAN, |[_, c1, s1]| {
                         if c1 == 0.0 && s1 == 0.0 {
                             0.0
@@ -681,17 +696,17 @@ impl TileTemporalAccumulator {
                         if !last_y.is_finite() || !last_t.is_finite() {
                             f64::NAN
                         } else {
-                            solve_harmonic_3x3(
+                            solve_harmonic_3x3(HarmonicNormalSums {
                                 n,
-                                self.sum_c[idx],
-                                self.sum_s[idx],
-                                self.sum_cc[idx],
-                                self.sum_cs[idx],
-                                self.sum_ss[idx],
-                                self.sum_y[idx],
-                                self.sum_cy[idx],
-                                self.sum_sy[idx],
-                            )
+                                sum_c: self.sum_c[idx],
+                                sum_s: self.sum_s[idx],
+                                sum_cc: self.sum_cc[idx],
+                                sum_cs: self.sum_cs[idx],
+                                sum_ss: self.sum_ss[idx],
+                                sum_y: self.sum_y[idx],
+                                sum_cy: self.sum_cy[idx],
+                                sum_sy: self.sum_sy[idx],
+                            })
                             .map_or(f64::NAN, |[c0, c1, s1]| {
                                 let (sin_l, cos_l) = (self.omega * last_t).sin_cos();
                                 last_y - (c0 + c1 * cos_l + s1 * sin_l)
@@ -1034,9 +1049,18 @@ mod tests {
                     scy += c * y;
                     ssy += s * y;
                 }
-                let [c0, c1, s1] =
-                    solve_harmonic_3x3(pts2.len() as u32, sc, ss, scc, scs, sss, sy, scy, ssy)
-                        .unwrap();
+                let [c0, c1, s1] = solve_harmonic_3x3(HarmonicNormalSums {
+                    n: pts2.len() as u32,
+                    sum_c: sc,
+                    sum_s: ss,
+                    sum_cc: scc,
+                    sum_cs: scs,
+                    sum_ss: sss,
+                    sum_y: sy,
+                    sum_cy: scy,
+                    sum_sy: ssy,
+                })
+                .unwrap();
                 let (lt, ly, _) = pts2.iter().copied().find(|p| p.2).unwrap();
                 let expected_anom2 = ly - (c0 + c1 * (omega * lt).cos() + s1 * (omega * lt).sin());
                 assert!(

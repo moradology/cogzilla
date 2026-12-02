@@ -13,6 +13,22 @@ use crate::expr::GpuInstr;
 use crate::wgpu_util::{create_buffer_checked, safe_unmap};
 use crate::stats::{CDF_BINS, MAX_WG};
 
+/// Shared coverage mask, per-row area weights, and histogram/percentile options for
+/// [`GpuWeightedStatsReducer::reduce_weighted_bands`] and
+/// [`GpuWeightedStatsReducer::reduce_weighted_exprs`].
+#[derive(Debug, Clone, Copy)]
+pub struct WeightedStatsRequest<'a> {
+    pub covs: &'a [f32],
+    pub win_w: usize,
+    pub row_areas: &'a [f32],
+    pub area_weighted: bool,
+    pub cov_eps: f32,
+    pub pixel_set_eps: f32,
+    pub num_bins: usize,
+    pub hist_range: Option<(f64, f64)>,
+    pub percentiles: &'a [f64],
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct WeightedExprParams {
@@ -379,20 +395,22 @@ impl GpuWeightedStatsReducer {
 
     /// Reduce one or more aligned band buffers sharing the same coverage mask `covs` and
     /// per-row areas `row_areas` (`covs` and `row_areas` are uploaded only ONCE).
-    #[allow(clippy::too_many_arguments)]
     pub fn reduce_weighted_bands(
         &mut self,
         bands: &[&[f32]],
-        covs: &[f32],
-        win_w: usize,
-        row_areas: &[f32],
-        area_weighted: bool,
-        cov_eps: f32,
-        pixel_set_eps: f32,
-        num_bins: usize,
-        hist_range: Option<(f64, f64)>,
-        percentiles: &[f64],
+        req: WeightedStatsRequest<'_>,
     ) -> Result<Vec<GpuWeightedBandStats>, GpuError> {
+        let WeightedStatsRequest {
+            covs,
+            win_w,
+            row_areas,
+            area_weighted,
+            cov_eps,
+            pixel_set_eps,
+            num_bins,
+            hist_range,
+            percentiles,
+        } = req;
         self.health.check()?;
         let len = covs.len();
         const MAX_HIST_PIXELS: usize = (u32::MAX / 64) as usize;
@@ -694,21 +712,23 @@ impl GpuWeightedStatsReducer {
     /// `raw_bands[slot]` (`0..raw_bands.len()`) and `band_mask` has bit `slot` set for every
     /// band referenced by that expression (so pixels where any referenced band is non-finite are
     /// masked out to match CPU `all_valid` semantics).
-    #[allow(clippy::too_many_arguments)]
     pub fn reduce_weighted_exprs(
         &mut self,
         raw_bands: &[&[f32]],
         exprs: &[(&[GpuInstr], u32)],
-        covs: &[f32],
-        win_w: usize,
-        row_areas: &[f32],
-        area_weighted: bool,
-        cov_eps: f32,
-        pixel_set_eps: f32,
-        num_bins: usize,
-        hist_range: Option<(f64, f64)>,
-        percentiles: &[f64],
+        req: WeightedStatsRequest<'_>,
     ) -> Result<Vec<GpuWeightedBandStats>, GpuError> {
+        let WeightedStatsRequest {
+            covs,
+            win_w,
+            row_areas,
+            area_weighted,
+            cov_eps,
+            pixel_set_eps,
+            num_bins,
+            hist_range,
+            percentiles,
+        } = req;
         self.health.check()?;
         let len = covs.len();
         const MAX_HIST_PIXELS: usize = (u32::MAX / 64) as usize;
@@ -1154,6 +1174,17 @@ mod tests {
             }
         }
 
+        let req = WeightedStatsRequest {
+            covs: &cov,
+            win_w: w,
+            row_areas: &row_areas,
+            area_weighted: true,
+            cov_eps: 1e-12,
+            pixel_set_eps: 1e-12,
+            num_bins: 10,
+            hist_range: None,
+            percentiles: &[2.0, 98.0],
+        };
         let fused = red
             .reduce_weighted_exprs(
                 &[&b0, &b1, &b2, &b3],
@@ -1162,30 +1193,11 @@ mod tests {
                     (&ndwi_ins, 0b1010),
                     (&evi_ins, 0b1101),
                 ],
-                &cov,
-                w,
-                &row_areas,
-                true,
-                1e-12,
-                1e-12,
-                10,
-                None,
-                &[2.0, 98.0],
+                req,
             )
             .unwrap();
         let ref_2pass = red
-            .reduce_weighted_bands(
-                &[&ndvi_cpu, &ndwi_cpu, &evi_cpu],
-                &cov,
-                w,
-                &row_areas,
-                true,
-                1e-12,
-                1e-12,
-                10,
-                None,
-                &[2.0, 98.0],
-            )
+            .reduce_weighted_bands(&[&ndvi_cpu, &ndwi_cpu, &evi_cpu], req)
             .unwrap();
 
         assert_eq!(fused.len(), 3);

@@ -978,10 +978,12 @@ impl<'a> ChunkWindowRequest<'a> {
                 bytes_to_exact_int64_block(
                     plane_bytes,
                     dtype,
-                    window.tile_w,
-                    window.tile_h,
-                    valid_w,
-                    valid_h,
+                    ChunkBlockDims {
+                        tile_w: window.tile_w,
+                        tile_h: window.tile_h,
+                        valid_w,
+                        valid_h,
+                    },
                     exact_nodata.as_ref(),
                     effective_override,
                 )
@@ -1007,29 +1009,6 @@ pub async fn read_chunk_window(
     y1: u32,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
     ChunkWindowRequest::new(array_prefix, meta, x0, y0, x1, y1)
-        .read_chunk_window(store)
-        .await
-}
-
-/// Read all covering chunks for pixel window `[x0..x1, y0..y1]` of a 2-D or 3-D array.
-///
-/// - For 2-D arrays, `band_idx` must be `None` (or `Some(0)`).
-/// - For 3-D arrays `(depth, height, width)`, `band_idx` selects the 0-based index along axis 0
-///   (defaulting to `0` if `None`).
-pub async fn read_chunk_window_for_band(
-    store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    band_idx: Option<u64>,
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
-    max_concurrency: usize,
-) -> Result<ZarrWindowBlocks, ZarrError> {
-    ChunkWindowRequest::new(array_prefix, meta, x0, y0, x1, y1)
-        .with_band(band_idx)
-        .with_concurrency(max_concurrency)
         .read_chunk_window(store)
         .await
 }
@@ -1065,72 +1044,6 @@ fn pin_band_dims(
         }
     };
     Ok((dims, pinned))
-}
-
-/// Read all covering chunks for pixel window `[x0..x1, y0..y1]` of a 2-D or 3-D array, enforcing
-/// `caps` on metadata before issuing any upstream GET (#386).
-pub async fn read_chunk_window_for_band_with_caps(
-    store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    band_idx: Option<u64>,
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
-    max_concurrency: usize,
-    caps: &ZarrCaps,
-) -> Result<ZarrWindowBlocks, ZarrError> {
-    ChunkWindowRequest::new(array_prefix, meta, x0, y0, x1, y1)
-        .with_band(band_idx)
-        .with_concurrency(max_concurrency)
-        .with_caps(*caps)
-        .read_chunk_window(store)
-        .await
-}
-
-/// Read all covering chunks for pixel window `[x0..x1, y0..y1]` of any N-D array (`rank >= 2`),
-/// with explicit `(axis, index)` pinning for every non-spatial axis.
-pub async fn read_chunk_window_with_slices(
-    store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    dims: &ArrangedDims,
-    pinned: &[(usize, u64)],
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
-    max_concurrency: usize,
-) -> Result<ZarrWindowBlocks, ZarrError> {
-    ChunkWindowRequest::new(array_prefix, meta, x0, y0, x1, y1)
-        .with_slices(dims, pinned)
-        .with_concurrency(max_concurrency)
-        .read_chunk_window(store)
-        .await
-}
-
-/// Read all covering chunks for pixel window `[x0..x1, y0..y1]` of any N-D array (`rank >= 2`),
-/// enforcing `caps` on metadata before issuing any upstream GET (#386, #709).
-pub async fn read_chunk_window_with_slices_and_caps(
-    store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    dims: &ArrangedDims,
-    pinned: &[(usize, u64)],
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
-    max_concurrency: usize,
-    caps: &ZarrCaps,
-) -> Result<ZarrWindowBlocks, ZarrError> {
-    ChunkWindowRequest::new(array_prefix, meta, x0, y0, x1, y1)
-        .with_slices(dims, pinned)
-        .with_concurrency(max_concurrency)
-        .with_caps(*caps)
-        .read_chunk_window(store)
-        .await
 }
 
 /// Decoded strided chunk sample across an array (at most `max_chunks`, e.g. 16), used for
@@ -1416,10 +1329,12 @@ async fn read_chunk_coords_with_slices_and_caps(
             bytes_to_decoded_band_with_exact_nodata(
                 plane_bytes,
                 dtype,
-                tile_w,
-                tile_h,
-                valid_w,
-                valid_h,
+                ChunkBlockDims {
+                    tile_w,
+                    tile_h,
+                    valid_w,
+                    valid_h,
+                },
                 &nodata_values,
                 exact_int64_nodata.as_ref(),
             )
@@ -1651,43 +1566,51 @@ where
     Ok(blocks)
 }
 
+/// Parameters for [`read_raw_chunk_planes_with_slices_and_caps`].
+pub(crate) struct RawChunkPlanesRequest<'a> {
+    pub(crate) array_prefix: &'a str,
+    pub(crate) meta: &'a ArrayMeta,
+    pub(crate) dims: &'a ArrangedDims,
+    pub(crate) pinned: &'a [(usize, u64)],
+    pub(crate) window: &'a ChunkWindow,
+    pub(crate) max_concurrency: usize,
+    pub(crate) caps: &'a ZarrCaps,
+}
+
 /// Fetch and decode raw native-endian 2-D chunk planes intersecting `window`, returning `None`
 /// for unwritten chunks without applying CF masking, nodata substitution, or scaling.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_raw_chunk_planes_with_slices_and_caps(
     store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    dims: &ArrangedDims,
-    pinned: &[(usize, u64)],
-    window: &ChunkWindow,
-    max_concurrency: usize,
-    caps: &ZarrCaps,
+    req: &RawChunkPlanesRequest<'_>,
 ) -> Result<Vec<Option<Vec<u8>>>, ZarrError> {
-    window.check_caps(meta, caps)?;
-    let mut coords = Vec::with_capacity(window.chunk_count());
-    for gy in 0..window.grid_h {
-        for gx in 0..window.grid_w {
-            coords.push((window.tx0 + gx, window.ty0 + gy));
+    req.window.check_caps(req.meta, req.caps)?;
+    let mut coords = Vec::with_capacity(req.window.chunk_count());
+    for gy in 0..req.window.grid_h {
+        for gx in 0..req.window.grid_w {
+            coords.push((req.window.tx0 + gx, req.window.ty0 + gy));
         }
     }
-    let req = ChunkCoordsReadRequest {
-        array_prefix,
-        meta,
+    let coords_req = ChunkCoordsReadRequest {
+        array_prefix: req.array_prefix,
+        meta: req.meta,
         grid: ChunkGridDims {
-            ifd_w: window.ifd_w,
-            ifd_h: window.ifd_h,
-            tile_w: window.tile_w,
-            tile_h: window.tile_h,
+            ifd_w: req.window.ifd_w,
+            ifd_h: req.window.ifd_h,
+            tile_w: req.window.tile_w,
+            tile_h: req.window.tile_h,
         },
         coords: &coords,
-        max_concurrency,
-        caps,
+        max_concurrency: req.max_concurrency,
+        caps: req.caps,
         nodata_override: None,
     };
-    read_chunk_coords_with_slices_and_caps_map(store, &req, dims, pinned, |plane_bytes, _, _| {
-        plane_bytes.to_vec()
-    })
+    read_chunk_coords_with_slices_and_caps_map(
+        store,
+        &coords_req,
+        req.dims,
+        req.pinned,
+        |plane_bytes, _, _| plane_bytes.to_vec(),
+    )
     .await
 }
 
@@ -2032,17 +1955,32 @@ impl TemporalChunkPlan {
     }
 }
 
+/// Parameters for [`read_timeseries_tz_slab`].
+#[derive(Debug, Clone, Copy)]
+pub struct TimeseriesTzSlabRequest<'a> {
+    pub array_prefix: &'a str,
+    pub meta: &'a ArrayMeta,
+    pub plan: &'a TemporalChunkPlan,
+    pub index_cache: &'a ShardIndexCache,
+    pub tz_pos: usize,
+    pub spatial_coords: &'a [(u32, u32)],
+    pub max_concurrency: usize,
+}
+
 /// Fetch and decode all active spatial chunks for a single temporal chunk group `tz_pos` (#797).
 pub async fn read_timeseries_tz_slab(
     store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    plan: &TemporalChunkPlan,
-    index_cache: &ShardIndexCache,
-    tz_pos: usize,
-    spatial_coords: &[(u32, u32)],
-    max_concurrency: usize,
+    req: &TimeseriesTzSlabRequest<'_>,
 ) -> Result<TimeseriesTzSlab, ZarrError> {
+    let TimeseriesTzSlabRequest {
+        array_prefix,
+        meta,
+        plan,
+        index_cache,
+        tz_pos,
+        spatial_coords,
+        max_concurrency,
+    } = *req;
     let (tz, ref slices) = plan.tz_groups[tz_pos];
     if spatial_coords.is_empty() {
         return Ok(TimeseriesTzSlab {
@@ -2149,13 +2087,15 @@ pub fn stream_timeseries_chunks(
             }
             let res = read_timeseries_tz_slab(
                 store.as_ref(),
-                &array_prefix,
-                &meta,
-                &plan,
-                &index_cache,
-                tz_pos,
-                &spatial_coords,
-                max_concurrency,
+                &TimeseriesTzSlabRequest {
+                    array_prefix: &array_prefix,
+                    meta: &meta,
+                    plan: &plan,
+                    index_cache: &index_cache,
+                    tz_pos,
+                    spatial_coords: &spatial_coords,
+                    max_concurrency,
+                },
             )
             .await;
             Some((res, tz_pos + 1))
@@ -2163,21 +2103,24 @@ pub fn stream_timeseries_chunks(
     })))
 }
 
+/// Contiguous `(batch_t, vh, vw)` temporal slice batch pushed into a [`TemporalGpuSession`].
+#[derive(Debug, Clone, Copy)]
+pub struct TemporalGpuSlotBatch<'a> {
+    pub state_base: u32,
+    pub state_row_stride: u32,
+    pub vw: u32,
+    pub vh: u32,
+    pub slices_f32: &'a [f32],
+    pub t_vals: &'a [f32],
+    pub is_last: &'a [bool],
+    pub merge: bool,
+}
+
 /// Stream-reduce a 3-D Zarr temporal window in `O(W * H)` pixel memory, fetching and decoding each
 /// unique `(tz, ty, tx)` chunk at most once after validating `caps` up front (#729).
 /// Per-request streaming GPU accumulator handle returned by [`TemporalCubeGpu::start_session`].
 pub trait TemporalGpuSession: crate::store::MaybeSend {
-    fn push_slot_batch(
-        &mut self,
-        state_base: u32,
-        state_row_stride: u32,
-        vw: u32,
-        vh: u32,
-        slices_f32: &[f32],
-        t_vals: &[f32],
-        is_last: &[bool],
-        merge: bool,
-    ) -> Result<(), String>;
+    fn push_slot_batch(&mut self, batch: TemporalGpuSlotBatch<'_>) -> Result<(), String>;
 
     fn finish_grid(self: Box<Self>, op: TemporalOp, tw: u32) -> Result<Vec<f32>, String>;
 }
@@ -2195,6 +2138,22 @@ pub trait TemporalCubeGpu: crate::store::MaybeSync {
 
     fn start_session(&self, total_state_elems: usize)
     -> Result<Box<dyn TemporalGpuSession>, String>;
+}
+
+/// Half-open pixel window `[x0..x1, y0..y1]` in array pixel coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelWindow {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+}
+
+impl PixelWindow {
+    /// Construct a half-open pixel window `[x0..x1, y0..y1]`.
+    pub const fn new(x0: u32, y0: u32, x1: u32, y1: u32) -> Self {
+        Self { x0, y0, x1, y1 }
+    }
 }
 
 /// Request parameters for streaming temporal reductions over a 3-D or N-D Zarr window.
@@ -2225,7 +2184,7 @@ pub struct TemporalWindowRequest<'a> {
 }
 
 impl<'a> TemporalWindowRequest<'a> {
-    /// Create a temporal reduction request for pixel window `[x0..x1, y0..y1]`.
+    /// Create a temporal reduction request for pixel window `window` (`[x0..x1, y0..y1]`).
     ///
     /// For 3-D arrays, `time_axis` defaults to [`ArrangedDims::extra_axis`]; for higher-rank
     /// N-D arrays, call [`with_time_axis`](Self::with_time_axis) and [`with_pinned`](Self::with_pinned).
@@ -2235,10 +2194,7 @@ impl<'a> TemporalWindowRequest<'a> {
         dims: &'a ArrangedDims,
         op: TemporalOp,
         slices: &'a [TemporalSlice],
-        x0: u32,
-        y0: u32,
-        x1: u32,
-        y1: u32,
+        window: PixelWindow,
     ) -> Self {
         Self {
             array_prefix,
@@ -2249,10 +2205,10 @@ impl<'a> TemporalWindowRequest<'a> {
             op,
             params: TemporalParams::default(),
             slices,
-            x0,
-            y0,
-            x1,
-            y1,
+            x0: window.x0,
+            y0: window.y0,
+            x1: window.x1,
+            y1: window.y1,
             max_concurrency: DEFAULT_CHUNK_CONCURRENCY,
             caps: ZarrCaps::default(),
             nodata_override: None,
@@ -2485,16 +2441,16 @@ impl<'a> TemporalWindowRequest<'a> {
                     }
                 }
                 session
-                    .push_slot_batch(
-                        (slot * slot_plane) as u32,
-                        tw as u32,
-                        vw as u32,
-                        vh as u32,
-                        &batch_f32,
-                        &t_vals_f32,
-                        &last_flags,
-                        slot_started[slot],
-                    )
+                    .push_slot_batch(TemporalGpuSlotBatch {
+                        state_base: (slot * slot_plane) as u32,
+                        state_row_stride: tw as u32,
+                        vw: vw as u32,
+                        vh: vh as u32,
+                        slices_f32: &batch_f32,
+                        t_vals: &t_vals_f32,
+                        is_last: &last_flags,
+                        merge: slot_started[slot],
+                    })
                     .map_err(|detail| ZarrError::Codec {
                         codec: "gpu-temporal".into(),
                         chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
@@ -2680,17 +2636,27 @@ pub(crate) fn extract_2d_plane_nd<'a>(
     Ok(Cow::Owned(out))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bytes_to_exact_int64_block(
-    bytes: &[u8],
-    dtype: SampleType,
+#[derive(Clone, Copy)]
+struct ChunkBlockDims {
     tile_w: u32,
     tile_h: u32,
     valid_w: u32,
     valid_h: u32,
+}
+
+fn bytes_to_exact_int64_block(
+    bytes: &[u8],
+    dtype: SampleType,
+    dims: ChunkBlockDims,
     exact_nodata: Option<&ExactInt64NodataList>,
     nodata_override: Option<f64>,
 ) -> ExactInt64Block {
+    let ChunkBlockDims {
+        tile_w,
+        tile_h,
+        valid_w,
+        valid_h,
+    } = dims;
     let total = (tile_w as usize) * (tile_h as usize);
     let data = match dtype {
         SampleType::Int64 => {
@@ -2761,10 +2727,12 @@ fn bytes_to_decoded_band(
     bytes_to_decoded_band_with_exact_nodata(
         bytes,
         dtype,
-        tile_w,
-        tile_h,
-        valid_w,
-        valid_h,
+        ChunkBlockDims {
+            tile_w,
+            tile_h,
+            valid_w,
+            valid_h,
+        },
         nodata_slice,
         None,
     )
@@ -2773,17 +2741,19 @@ fn bytes_to_decoded_band(
 /// Convert native-endian C-order 2-D chunk bytes (stride `tile_w`, rows `tile_h`) into a
 /// [`DecodedBand`] with exact edge dimensions `(valid_w, valid_h)` and accurate [`BlockStats`]
 /// computed strictly over `0..valid_h, 0..valid_w`.
-#[allow(clippy::too_many_arguments)]
 fn bytes_to_decoded_band_with_exact_nodata(
     bytes: &[u8],
     dtype: SampleType,
-    tile_w: u32,
-    tile_h: u32,
-    valid_w: u32,
-    valid_h: u32,
+    dims: ChunkBlockDims,
     nodata_values: &[f64],
     exact_int64_nodata: Option<&ExactInt64NodataList>,
 ) -> DecodedBand {
+    let ChunkBlockDims {
+        tile_w,
+        tile_h,
+        valid_w,
+        valid_h,
+    } = dims;
     let tw = tile_w as usize;
     let th = tile_h as usize;
     let vw = valid_w as usize;
@@ -3563,11 +3533,12 @@ mod tests {
             max_decoded_window_bytes: 1024 * 1024,
             ..ZarrCaps::default()
         };
-        let err = read_chunk_window_for_band_with_caps(
-            &store, "arr", &meta, None, 0, 0, 1024, 1024, 4, &caps,
-        )
-        .await
-        .expect_err("expected CapExceeded");
+        let err = ChunkWindowRequest::new("arr", &meta, 0, 0, 1024, 1024)
+            .with_concurrency(4)
+            .with_caps(caps)
+            .read_chunk_window(&store)
+            .await
+            .expect_err("expected CapExceeded");
         assert!(
             matches!(err, ZarrError::CapExceeded { computed: 4096, cap: 16, .. }),
             "{err}"
@@ -3675,10 +3646,17 @@ mod tests {
         };
         let err = read_temporal_window_with_caps(
             &store,
-            &TemporalWindowRequest::new("var", &meta, &dims, TemporalOp::TrendSlope, &slices, 0, 0, 4, 4)
-                .with_concurrency(4)
-                .with_caps(small_caps)
-                .with_unscale(true),
+            &TemporalWindowRequest::new(
+                "var",
+                &meta,
+                &dims,
+                TemporalOp::TrendSlope,
+                &slices,
+                PixelWindow::new(0, 0, 4, 4),
+            )
+            .with_concurrency(4)
+            .with_caps(small_caps)
+            .with_unscale(true),
         )
         .await
         .expect_err("3 time chunks exceed cap=2");
@@ -3688,9 +3666,16 @@ mod tests {
         // 2. Full 36-step temporal reduction reads ONLY 3 unique chunks total and yields F64 slope!
         let wb = read_temporal_window_with_caps(
             &store,
-            &TemporalWindowRequest::new("var", &meta, &dims, TemporalOp::TrendSlope, &slices, 0, 0, 4, 4)
-                .with_concurrency(4)
-                .with_unscale(true),
+            &TemporalWindowRequest::new(
+                "var",
+                &meta,
+                &dims,
+                TemporalOp::TrendSlope,
+                &slices,
+                PixelWindow::new(0, 0, 4, 4),
+            )
+            .with_concurrency(4)
+            .with_unscale(true),
         )
         .await
         .unwrap();
@@ -3763,20 +3748,12 @@ mod tests {
                 }
             }
         }
-        let wb4 = read_chunk_window_with_slices(
-            &store4,
-            "t",
-            &meta4,
-            &dims4,
-            &[(0, 2), (1, 1)],
-            0,
-            0,
-            6,
-            5,
-            4,
-        )
-        .await
-        .unwrap();
+        let wb4 = ChunkWindowRequest::new("t", &meta4, 0, 0, 6, 5)
+            .with_slices(&dims4, &[(0, 2), (1, 1)])
+            .with_concurrency(4)
+            .read_chunk_window(&store4)
+            .await
+            .unwrap();
         let refs4 = wb4.block_refs();
         let src4 = wb4.as_band_source(&refs4);
         assert_eq!(src4.sample_checked(5, 4), 2145.0);
@@ -3819,20 +3796,12 @@ mod tests {
             }
         }
         store_nc.insert("nc/0.0.0.0", nc_bytes);
-        let wb_nc = read_chunk_window_with_slices(
-            &store_nc,
-            "nc",
-            &meta_nc,
-            &dims_nc,
-            &[(0, 1), (3, 1)],
-            0,
-            0,
-            4,
-            3,
-            1,
-        )
-        .await
-        .unwrap();
+        let wb_nc = ChunkWindowRequest::new("nc", &meta_nc, 0, 0, 4, 3)
+            .with_slices(&dims_nc, &[(0, 1), (3, 1)])
+            .with_concurrency(1)
+            .read_chunk_window(&store_nc)
+            .await
+            .unwrap();
         let refs_nc = wb_nc.block_refs();
         let src_nc = wb_nc.as_band_source(&refs_nc);
         assert_eq!(src_nc.sample_f64_checked(3, 2), 10_000_001_123.0);
@@ -3890,20 +3859,12 @@ mod tests {
         }
         let mut store5 = MemoryStore::new();
         store5.insert("s5/c/1/0/0/0/0", shard_buf);
-        let wb5 = read_chunk_window_with_slices(
-            &store5,
-            "s5",
-            &meta5,
-            &dims5,
-            &[(0, 1), (1, 1), (2, 1)],
-            0,
-            0,
-            4,
-            4,
-            4,
-        )
-        .await
-        .unwrap();
+        let wb5 = ChunkWindowRequest::new("s5", &meta5, 0, 0, 4, 4)
+            .with_slices(&dims5, &[(0, 1), (1, 1), (2, 1)])
+            .with_concurrency(4)
+            .read_chunk_window(&store5)
+            .await
+            .unwrap();
         let refs5 = wb5.block_refs();
         let src5 = wb5.as_band_source(&refs5);
         assert_eq!(src5.sample_checked(3, 2), 11123.0);
@@ -3944,20 +3905,12 @@ mod tests {
                 store.insert(format!("a/c/{cx}/{cy}"), buf);
             }
         }
-        let wb = read_chunk_window_with_slices(
-            &store,
-            "a",
-            &meta,
-            &dims,
-            &[],
-            1,
-            1,
-            4,
-            3,
-            16,
-        )
-        .await
-        .unwrap();
+        let wb = ChunkWindowRequest::new("a", &meta, 1, 1, 4, 3)
+            .with_slices(&dims, &[])
+            .with_concurrency(16)
+            .read_chunk_window(&store)
+            .await
+            .unwrap();
         let refs = wb.block_refs();
         let src = wb.as_band_source(&refs);
         assert_eq!(src.sample_checked(1, 1), 101.0);
@@ -4099,10 +4052,7 @@ mod tests {
                 &dims,
                 TemporalOp::TheilSen,
                 &over_slices,
-                0,
-                0,
-                8,
-                8,
+                PixelWindow::new(0, 0, 8, 8),
             )
             .with_time_axis(0)
             .with_pinned(&[(1, 2)])
@@ -4216,20 +4166,12 @@ mod tests {
             ..ZarrCaps::default()
         };
         let empty_store = MemoryStore::new();
-        let err = read_chunk_window_for_band_with_caps(
-            &empty_store,
-            "w",
-            &wide_meta,
-            None,
-            0,
-            0,
-            1,
-            1,
-            1,
-            &cap_100,
-        )
-        .await
-        .expect_err("widening inner codec should exceed 100-byte ZarrCaps");
+        let err = ChunkWindowRequest::new("w", &wide_meta, 0, 0, 1, 1)
+            .with_concurrency(1)
+            .with_caps(cap_100)
+            .read_chunk_window(&empty_store)
+            .await
+            .expect_err("widening inner codec should exceed 100-byte ZarrCaps");
         assert!(matches!(err, ZarrError::CapExceeded { computed: 128, cap: 100, .. }), "{err}");
 
         // Sharded V3 inner chunks combining numcodecs.delta(i64 <- i32) + numcodecs.pcodec + zstd
@@ -4334,9 +4276,16 @@ mod tests {
                 is_last: true,
             },
         ];
-        let treq = TemporalWindowRequest::new("var", &meta, &dims, TemporalOp::Mean, &slices, 0, 0, 4, 4)
-            .with_concurrency(2)
-            .with_caps(ZarrCaps::default());
+        let treq = TemporalWindowRequest::new(
+            "var",
+            &meta,
+            &dims,
+            TemporalOp::Mean,
+            &slices,
+            PixelWindow::new(0, 0, 4, 4),
+        )
+        .with_concurrency(2)
+        .with_caps(ZarrCaps::default());
         let treq_clone = treq.clone();
         assert!(!format!("{treq_clone:?}").is_empty());
         let twb = treq.read_temporal_window(&store).await.unwrap();
@@ -4699,8 +4648,15 @@ mod tests {
         ];
         let wb_t = read_temporal_window_with_caps(
             &store,
-            &TemporalWindowRequest::new("t3d", &meta_t, &dims_t, TemporalOp::Mean, &slices, 0, 0, 1, 1)
-                .with_concurrency(4),
+            &TemporalWindowRequest::new(
+                "t3d",
+                &meta_t,
+                &dims_t,
+                TemporalOp::Mean,
+                &slices,
+                PixelWindow::new(0, 0, 1, 1),
+            )
+            .with_concurrency(4),
         )
         .await
         .unwrap();

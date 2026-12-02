@@ -2,9 +2,8 @@
 
 
 use cogzilla_gpu::{
-    CoalescedJob, CoalescedOutput, GpuBandStats, GpuInstr,
-    GpuWeightedBandStats,
-    MultiBandSlabKey, SlabKey,
+    CoalescedJob, CoalescedOutput, GpuBandStats, GpuInstr, GpuWeightedBandStats,
+    MultiBandSlabKey, SlabKey, WeightedStatsRequest,
 };
 use cogzilla_kernel::{BandSource, SpectralExpr};
 
@@ -95,15 +94,17 @@ impl GpuBackend {
         guard
             .reduce_weighted_bands(
                 bands,
-                cfg.covs,
-                cfg.win_w,
-                cfg.row_areas,
-                cfg.area_weighted,
-                cfg.cov_eps,
-                cfg.pixel_set_eps,
-                cfg.num_bins,
-                cfg.hist_range,
-                cfg.percentiles,
+                WeightedStatsRequest {
+                    covs: cfg.covs,
+                    win_w: cfg.win_w,
+                    row_areas: cfg.row_areas,
+                    area_weighted: cfg.area_weighted,
+                    cov_eps: cfg.cov_eps,
+                    pixel_set_eps: cfg.pixel_set_eps,
+                    num_bins: cfg.num_bins,
+                    hist_range: cfg.hist_range,
+                    percentiles: cfg.percentiles,
+                },
             )
             .ok()
     }
@@ -130,15 +131,17 @@ impl GpuBackend {
             .reduce_weighted_exprs(
                 raw_bands,
                 exprs,
-                cfg.covs,
-                cfg.win_w,
-                cfg.row_areas,
-                cfg.area_weighted,
-                cfg.cov_eps,
-                cfg.pixel_set_eps,
-                cfg.num_bins,
-                cfg.hist_range,
-                cfg.percentiles,
+                WeightedStatsRequest {
+                    covs: cfg.covs,
+                    win_w: cfg.win_w,
+                    row_areas: cfg.row_areas,
+                    area_weighted: cfg.area_weighted,
+                    cov_eps: cfg.cov_eps,
+                    pixel_set_eps: cfg.pixel_set_eps,
+                    num_bins: cfg.num_bins,
+                    hist_range: cfg.hist_range,
+                    percentiles: cfg.percentiles,
+                },
             )
             .ok()
     }

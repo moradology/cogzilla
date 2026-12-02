@@ -31,6 +31,16 @@ pub struct TileCoordSlice<'a> {
     pub v_coords: &'a [f32],
 }
 
+/// Colormap, rescale, LUT, and pixel-format options for [`GpuTileBatcher::render_batch`].
+#[derive(Debug, Clone, Copy)]
+pub struct BatchRenderOptions<'a> {
+    pub mode: GpuColormapMode,
+    pub rescale_min: f32,
+    pub rescale_max: f32,
+    pub lut_rgba_u32: &'a [u32; 256],
+    pub output: GpuPixelOutput,
+}
+
 /// Micro-batched 3D (`dispatch_workgroups(wg_x, wg_y, K)`) tile renderer.
 ///
 /// Renders `K` tiles in a single command buffer + single readback, amortizing the synchronous
@@ -243,17 +253,19 @@ impl GpuTileBatcher {
     /// Returns a contiguous byte buffer containing `tiles.len()` back-to-back tile images:
     /// - `Rgba8`: `tile_w * tile_h * 4` bytes per tile
     /// - `IndexedU8`: `tile_w * tile_h` bytes per tile (requires `tile_w % 4 == 0` for zero-unpack)
-    #[allow(clippy::too_many_arguments)]
     pub fn render_batch(
         &mut self,
         slab: &GpuSlab,
         tiles: &[TileCoordSlice<'_>],
-        mode: GpuColormapMode,
-        rescale_min: f32,
-        rescale_max: f32,
-        lut_rgba_u32: &[u32; 256],
-        output: GpuPixelOutput,
+        opts: BatchRenderOptions<'_>,
     ) -> Result<Vec<u8>, GpuError> {
+        let BatchRenderOptions {
+            mode,
+            rescale_min,
+            rescale_max,
+            lut_rgba_u32,
+            output,
+        } = opts;
         self.health.check()?;
         let batch_size = tiles.len();
         if batch_size == 0 {
@@ -472,11 +484,13 @@ mod tests {
             .render_batch(
                 &gpu_slab,
                 &slices,
-                GpuColormapMode::Cubic,
-                rmin,
-                rmax,
-                &lut_u32,
-                GpuPixelOutput::IndexedU8,
+                BatchRenderOptions {
+                    mode: GpuColormapMode::Cubic,
+                    rescale_min: rmin,
+                    rescale_max: rmax,
+                    lut_rgba_u32: &lut_u32,
+                    output: GpuPixelOutput::IndexedU8,
+                },
             )
             .unwrap();
         assert_eq!(batch_out.len(), 16 * tile_n * tile_n);

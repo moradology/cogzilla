@@ -965,10 +965,7 @@ pub async fn read_zarr_window<Z: ZarrStore>(
                 &sel_var.dims,
                 plan.op,
                 &plan.slices,
-                x0,
-                y0,
-                x1,
-                y1,
+                cogzilla_zarr::PixelWindow::new(x0, y0, x1, y1),
             )
             .with_time_axis(plan.time_axis)
             .with_pinned(&plan.pinned)

@@ -8,7 +8,8 @@ use cogzilla_raster::{PixelWindow, Sample, SampleType, SampleValue, Size};
 
 use crate::geo::read_coord_1d_values_with_caps;
 use crate::reader::{
-    ChunkWindow, ExactInt64NodataList, read_raw_chunk_planes_with_slices_and_caps,
+    ChunkWindow, ExactInt64NodataList, RawChunkPlanesRequest,
+    read_raw_chunk_planes_with_slices_and_caps,
     resolve_exact_int64_nodata,
 };
 use crate::sel::{CfTimeUnits, SelDimSpec, SelMethod, resolve_sel_indices_values};
@@ -610,13 +611,15 @@ impl<'a> ZarrArray<'a> {
 
         let planes = read_raw_chunk_planes_with_slices_and_caps(
             self.store,
-            &self.path,
-            &self.meta,
-            &self.dims,
-            &pinned,
-            &chunk_window,
-            16,
-            &self.caps,
+            &RawChunkPlanesRequest {
+                array_prefix: &self.path,
+                meta: &self.meta,
+                dims: &self.dims,
+                pinned: &pinned,
+                window: &chunk_window,
+                max_concurrency: 16,
+                caps: &self.caps,
+            },
         )
         .await?;
 
