@@ -17,7 +17,7 @@
 //! | Convert between pixel `(col, row)` and CRS `(x, y)` | [`Affine2D`], [`Affine2D::from_gdal`], [`Affine2D::forward`], [`Affine2D::invert`] |
 //! | Work with bounding boxes, sizes, windows, ranges, bands, and CRS tags | [`Bounds`], [`Size`], [`PixelWindow`], [`ValueRange`], [`ByteRange`], [`BandIndex`], [`Crs`], [`bboxes_intersect`] |
 //! | Convert Web Mercator (`EPSG:3857`) tiles & coordinates | [`TileCoord`], [`tile_bounds_3857`], [`lonlat_deg_to_mercator`], [`mercator_to_lonlat_deg`] |
-//! | Store 64-byte SIMD-aligned decoded raster tiles | [`AlignedF32Slab`], [`BandData`], [`DecodedBand`], [`DecodedTile`], [`BlockStats`] |
+//! | Store 64-byte SIMD-aligned decoded raster tiles & checked samples | [`AlignedF32Slab`], [`BandData`], [`BandValidity`], [`Sample`], [`SampleValue`], [`DecodedBand`], [`DecodedTile`], [`BlockStats`] |
 //! | Carry GeoTIFF GeoKeys, GCP polynomials, and RPCs | [`GeoKeys`], [`GcpPoly`], [`fit_gcps`], [`RpcCoeffs`] |
 //! | Select DEM terrain, curvature, and openness modes | [`DemAlgorithm`], [`CurvatureKind`], [`OpennessKind`] |
 //! | Configure SAR, speckle, pansharpen, and temporal ops | [`ComplexMode`], [`SpeckleAlgorithm`], [`PansharpenMethod`], [`TemporalOp`] |
@@ -61,7 +61,10 @@ pub use mercator::{
     mercator_to_lonlat_rad, tile_bounds_3857, tile_ground_dxy_3857,
 };
 pub use pansharpen::{PansharpenMethod, PansharpenParams};
-pub use slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
+pub use slab::{
+    AlignedF32Slab, BandData, BandValidity, BlockStats, DecodedBand, DecodedTile, Sample,
+    SampleValue,
+};
 pub use speckle::SpeckleAlgorithm;
 pub use temporal::TemporalOp;
 pub use vocab::{BandIndex, Bounds, ByteRange, Crs, PixelWindow, Size, ValueRange};
