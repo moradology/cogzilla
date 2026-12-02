@@ -4,24 +4,112 @@
 
 //! Pure async PostgreSQL/pgSTAC database client.
 //!
-//! `cogzilla-pgstac` owns only PostgreSQL connection pooling, TLS verification, TTL caching,
-//! and pgSTAC SQL queries; HTTP request/response shaping lives in `cogzilla-api`.
+//! `cogzilla-pgstac` owns PostgreSQL connection pooling (`deadpool-postgres` + `tokio-postgres`),
+//! `rustls` TLS verification, bounded in-memory TTL caching, mosaic item href validation, and
+//! pgSTAC SQL queries. HTTP routing and response shaping live outside this crate.
 //!
 //! # Architecture
 //!
 //! Exports the pooled database client and core domain types ([`PgStac`], [`PgStacConfig`],
-//! [`PgStacError`], [`SearchRecord`], [`SearchLimits`], [`MosaicItem`], [`Lookup`],
-//! [`LeanMode`], [`SampleGrid`], [`PgStacStats`]):
-//! - **Compatibility path** ([`PgStac::register_search`], [`PgStac::items_for_geometry`]):
-//!   runs pgSTAC's `search_query` and `geojsonsearch` SQL functions directly.
-//! - **Lean pixel-coverage path** ([`PgStac::items_for_pixels`]): lists only the items needed
-//!   to cover a [`SampleGrid`] with plain indexed queries, falling back automatically to
-//!   [`PgStac::items_for_geometry`] for any search shape it cannot plan directly.
-//! - Both paths require read access to the `pgstac` schema and install nothing in the database.
+//! [`TlsVerify`], [`PgStacError`], [`SearchRecord`], [`SearchLimits`], [`SearchOrder`],
+//! [`SearchField`], [`MosaicItem`], [`Lookup`], [`LeanMode`], [`SampleGrid`], [`PgStacStats`]):
+//! - **Compatibility path** ([`PgStac::register_search`], [`PgStac::compile_search`],
+//!   [`PgStac::items_for_geometry`], [`PgStac::items_for_search_geometry`]): runs pgSTAC's
+//!   `search_query` and `geojsonsearch` SQL functions directly.
+//! - **Lean pixel-coverage path** ([`PgStac::items_for_pixels`],
+//!   [`PgStac::items_for_search_pixels`]): lists only the items needed to cover a [`SampleGrid`]
+//!   with plain indexed queries, falling back automatically to the reference path for any search
+//!   shape it cannot plan directly.
+//! - Read-only queries require only read access to the `pgstac` schema and install nothing in the
+//!   database ([`PgStac::register_search`] additionally writes to `pgstac.searches`;
+//!   [`PgStac::compile_search`] evaluates read-only inside a transaction with
+//!   `pgstac.readonly = true`).
 //!
-//! # Example
+//! # Offline vs. Live Database Usage
 //!
-//! Configure a [`PgStac`] pool, register a search, and resolve the items covering a tile grid:
+//! The following entry points work **without a live PostgreSQL database**:
+//! - Parsing and validating connection strings, libpq environment variables, TLS modes
+//!   (`sslmode`, `sslrootcert`, [`TlsVerify`]), pool size, cache TTL/capacity, and [`LeanMode`]
+//!   via [`PgStacConfig::from_connection_string`], [`PgStacConfig::from_env`], and
+//!   [`PgStacConfig::from_lookup`].
+//! - Constructing a lazy [`PgStac`] pool via [`PgStac::new`] (no TCP or TLS connection is opened
+//!   until the first query), inspecting pool and cache occupancy via [`PgStac::stats`], and
+//!   clearing caches via [`PgStac::clear_caches`].
+//! - Building query parameters ([`SearchLimits`], [`SearchOrder`], [`SearchField`], [`Lookup`],
+//!   [`SampleGrid::for_image`]).
+//! - Resolving and validating mosaic item asset hrefs ([`MosaicItem::asset_href`],
+//!   [`MosaicItem::check_asset_href_remote_policy`], [`MosaicItem::to_json`]), checking remote
+//!   URI schemes ([`is_remote_uri`]), and ordering keys like Postgres `jsonb`
+//!   ([`jsonb_key_order`]).
+//!
+//! Executing queries ([`PgStac::version`], [`PgStac::register_search`],
+//! [`PgStac::compile_search`], [`PgStac::get_search`], [`PgStac::list_searches`],
+//! [`PgStac::get_collection`], [`PgStac::get_item`], [`PgStac::items_for_geometry`],
+//! [`PgStac::items_for_pixels`], and their `*_cached` / `items_for_search_*` variants) requires a
+//! live PostgreSQL instance with the `pgstac` schema.
+//!
+//! # Examples
+//!
+//! Configure a lazy [`PgStac`] pool, query limits, and mosaic item href policy **without a live
+//! database**:
+//!
+//! ```
+//! use std::collections::BTreeMap;
+//! use cogzilla_pgstac::{
+//!     LeanMode, MosaicItem, PgStac, PgStacConfig, SampleGrid, SearchField, SearchLimits,
+//!     SearchOrder, is_remote_uri, jsonb_key_order,
+//! };
+//!
+//! // Parse configuration from an explicit lookup without touching process env vars.
+//! let mut cfg = PgStacConfig::from_lookup(&|k| match k {
+//!     "DATABASE_URL" => Some("postgresql://reader@db.example:5432/postgis?sslmode=verify-full".into()),
+//!     "DB_MAX_CONN_SIZE" => Some("8".into()),
+//!     "TITILER_PGSTAC_CACHE_TTL" => Some("60".into()),
+//!     _ => None,
+//! })?
+//! .expect("DATABASE_URL is configured");
+//! cfg.lean = LeanMode::Auto;
+//! assert_eq!(cfg.max_connections, 8);
+//! assert_eq!(cfg.cache_ttl_secs, 60);
+//!
+//! // PgStac::new builds the pool lazily (no network I/O until the first query).
+//! let pgstac = PgStac::new(cfg)?;
+//! assert_eq!(pgstac.stats().total_cache_entries(), 0);
+//!
+//! // Build query limits, ordering, and pixel-coverage grid.
+//! let limits = SearchLimits::default();
+//! assert_eq!(limits.items_limit, 100);
+//! let _order = [SearchOrder { field: SearchField::LastUsed, descending: true }];
+//! let grid = SampleGrid::for_image(256, 256, true);
+//! assert!(grid.is_some());
+//!
+//! // Validate mosaic item asset hrefs against the remote-item policy.
+//! let mut assets = BTreeMap::new();
+//! assets.insert("visual".into(), serde_json::json!({ "href": "./TCI.tif" }));
+//! assets.insert("local".into(), serde_json::json!({ "href": "file:///etc/passwd" }));
+//! let item = MosaicItem {
+//!     id: "S2B_example".into(),
+//!     collection: Some("sentinel-2-l2a".into()),
+//!     bbox: Some([-122.5, 37.5, -122.0, 38.0]),
+//!     assets,
+//!     self_href: Some("https://stac.example/items/S2B_example.json".into()),
+//! };
+//! let resolved = item.asset_href("visual").expect("relative href resolves against self_href");
+//! assert_eq!(resolved, "https://stac.example/items/TCI.tif");
+//! assert!(is_remote_uri(&resolved));
+//! item.check_asset_href_remote_policy(&resolved)?;
+//!
+//! let local_href = item.asset_href("local").expect("local href present");
+//! assert!(item.check_asset_href_remote_policy(&local_href).is_err());
+//!
+//! // Match Postgres jsonb key ordering when hashing search payloads.
+//! let mut keys = vec!["visual".into(), "nir".into(), "blue".into()];
+//! jsonb_key_order(&mut keys);
+//! assert_eq!(keys, ["nir", "blue", "visual"]);
+//! # Ok::<(), cogzilla_pgstac::PgStacError>(())
+//! ```
+//!
+//! Register a search and resolve mosaic items against a **live PostgreSQL/pgSTAC database**:
 //!
 //! ```no_run
 //! use cogzilla_pgstac::{Lookup, PgStac, PgStacConfig, SampleGrid, SearchLimits};
@@ -126,13 +214,13 @@ pub struct SearchRecord {
     pub where_clause: Option<String>,
     /// pgSTAC's compiled `ORDER BY`. Stored only by some pgSTAC versions.
     pub orderby: Option<String>,
-    /// UTC, formatted as titiler-pgstac prints it (`2026-11-24T05:34:04.949443Z`).
+    /// UTC timestamp formatted as RFC 3339 with microseconds (e.g. `2026-11-24T05:34:04.949443Z`).
     pub lastused: Option<String>,
     pub usecount: Option<i64>,
     pub metadata: Value,
 }
 
-/// The limits `geojsonsearch` takes, with titiler-pgstac's defaults.
+/// Execution limits passed to pgSTAC's `geojsonsearch` and lean lookup paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SearchLimits {
     pub scan_limit: i32,
@@ -266,7 +354,8 @@ impl MosaicItem {
         Ok(())
     }
 
-    /// The item in the shape titiler-pgstac's `/assets` routes return.
+    /// Serialize the item to a JSON object containing `id`, `assets`, and optional `bbox` /
+    /// `collection` fields.
     pub fn to_json(&self) -> Value {
         let mut out = serde_json::Map::new();
         out.insert("id".into(), Value::String(self.id.clone()));
@@ -504,8 +593,8 @@ impl PgStac {
         }
     }
 
-    /// Register a search (or return the existing row for an identical one), as
-    /// titiler-pgstac's `POST /searches/register` does.
+    /// Register a STAC search in `pgstac.searches` via pgSTAC's `search_query` SQL function
+    /// (returning the existing row if an identical search is already registered).
     pub async fn register_search(
         &self,
         search: &Value,
@@ -528,8 +617,8 @@ impl PgStac {
 
     /// Compile a STAC search using pgSTAC's own SQL functions (`search_query`) inside a
     /// transaction with `pgstac.readonly = true`, so no row is inserted into or updated in
-    /// `pgstac.searches`. Used for ephemeral searches derived from read-only `GET` requests
-    /// (such as `/collections/{id}` mosaics and temporal window queries).
+    /// `pgstac.searches`. Used for ephemeral read-only searches (such as collection mosaics and
+    /// temporal window queries).
     pub async fn compile_search(
         &self,
         search: &Value,

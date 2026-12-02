@@ -3,10 +3,17 @@
 //!
 //! # Capabilities
 //!
-//! - **Band & polygon statistics** ([`BandStats`], [`StatsOptions`], [`compute_f64_band_stats`],
-//!   [`compute_f32_band_stats`], [`compute_exact_grid_polygon_stats`], [`PolygonMask`]):
-//!   unweighted and fractional-coverage / ellipsoidal-area-weighted reductions, percentiles
-//!   ([`quantile_linear_type7`]), and categorical counts.
+//! - **Band & tile statistics** ([`BandStats`], [`BandStatsAcc`], [`BandStatsFinalize`],
+//!   [`TileTransformParams`], [`TileStrideWindow`], [`StatsOptions`], [`compute_f64_band_stats`],
+//!   [`compute_f32_band_stats`], [`compute_weighted_step_band_stats`], [`quantile_linear_type7`]):
+//!   typed and JSON band summaries, O(1)-memory `U8`/`U16` counting accumulators, radix-sorted
+//!   float reductions, percentiles, and categorical counts.
+//! - **Exact polygon & coverage-weighted zonal statistics** ([`PolygonMask`],
+//!   [`WeightedStatsParams`], [`compute_weighted_band_stats_with_params`],
+//!   [`compute_weighted_f64_band_stats_with_params`], [`compute_exact_grid_polygon_stats`],
+//!   [`compute_exact_grid_polygon_stats_in_crs`], [`StreamingZonalAcc`]): sub-pixel
+//!   fractional-coverage and ellipsoidal-area-weighted reductions over geographic or projected
+//!   evaluation grids.
 //! - **Histograms** ([`BandHistogram`], [`Binner`], [`AscendingBins`]): deterministic linear and
 //!   custom-edge histogram binning for both unweighted and coverage-weighted samples.
 //! - **Streaming zone sources** ([`zones`], [`ZoneSource`], [`ZoneFeature`], [`ZoneGeometry`],
@@ -19,23 +26,33 @@
 //!
 //! # Example
 //!
-//! Compute band statistics and burn a [`ZoneFeature`] polygon onto a 2x2 raster grid:
+//! Compute typed [`BandStats`] over a tiny 2x2 synthetic raster and burn a [`ZoneFeature`]
+//! polygon onto a 2x2 raster grid (no external files or network required):
 //!
 //! ```
 //! use std::collections::BTreeMap;
 //! use cogzilla_proj::CrsModel;
 //! use cogzilla_raster::Affine2D;
 //! use cogzilla_zonal::{
-//!     BurnMode, BurnedLabels, StatsOptions, ZoneFeature, ZoneGeometry,
-//!     burn_zones_to_grid, compute_f64_band_stats, quantile_linear_type7,
+//!     BandStats, BurnMode, BurnedLabels, StatCount, StatScalar, StatsOptions, ZoneFeature,
+//!     ZoneGeometry, burn_zones_to_grid, compute_weighted_step_band_stats, quantile_linear_type7,
 //! };
+//!
+//! // Typed coverage-weighted BandStats over a 2x2 synthetic raster with one NaN pixel.
+//! let values = [10.0, 20.0, f64::NAN, 30.0];
+//! let coverage = [1.0_f32, 0.5, 1.0, 0.5];
+//! let stats: BandStats =
+//!     compute_weighted_step_band_stats(&values, &coverage, "b1", &StatsOptions::default());
+//! assert_eq!(stats.mean, Some(17.5));
+//! assert_eq!(stats.sum, 35.0);
+//! assert!(matches!(stats.min, Some(StatScalar::F64(10.0))));
+//! assert!(matches!(stats.max, Some(StatScalar::F64(30.0))));
+//! assert!(matches!(stats.valid_pixels, StatCount::Float(3.0)));
+//! assert!(matches!(stats.masked_pixels, StatCount::Float(1.0)));
+//! assert_eq!(stats.to_json()["description"], "b1");
 //!
 //! let sorted = [10.0, 20.0, 30.0, 40.0];
 //! assert_eq!(quantile_linear_type7(&sorted, 0.5), 25.0);
-//!
-//! let stats = compute_f64_band_stats(&[10.0, 20.0, f64::NAN, 30.0], "b1", &StatsOptions::default());
-//! assert_eq!(stats["mean"], 20.0);
-//! assert_eq!(stats["valid_pixels"], 3);
 //!
 //! let zone = ZoneFeature {
 //!     id: None,
