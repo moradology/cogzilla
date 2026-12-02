@@ -242,7 +242,7 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
     }
 
     /// Whether this store has an active decoded-chunk cache. Callers skip key formatting and
-    /// `Arc<[u8]>` conversion on cache misses when this returns `false`.
+    /// `Arc<Vec<u8>>` wrapping on cache misses when this returns `false`.
     fn has_decoded_chunk_cache(&self) -> bool {
         false
     }
@@ -250,12 +250,12 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
     /// Look up already-decoded native-endian N-D chunk bytes for a logical chunk key
     /// (covering 2D, 3D, 4D, 5D, and arbitrary N-D chunks — both sharded inner chunks and
     /// unsharded chunks). Returns `None` on miss or when decoded-chunk caching is disabled.
-    fn get_decoded_chunk(&self, _key: &str) -> Option<Arc<[u8]>> {
+    fn get_decoded_chunk(&self, _key: &str) -> Option<Arc<Vec<u8>>> {
         None
     }
 
     /// Cache decoded native-endian N-D chunk bytes for a logical chunk key.
-    fn put_decoded_chunk(&self, _key: &str, _bytes: Arc<[u8]>) {}
+    fn put_decoded_chunk(&self, _key: &str, _bytes: Arc<Vec<u8>>) {}
 
     /// Pre-flight SSRF & allowlist check for an external URI resolved from a virtual manifest.
     fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {

@@ -1201,12 +1201,12 @@ impl ZarrStore for IcechunkStore {
         self.backing.has_decoded_chunk_cache()
     }
 
-    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<[u8]>> {
+    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
         let scoped = format!("icechunk/{}/{key}", self.snapshot_id());
         self.backing.get_decoded_chunk(&scoped)
     }
 
-    fn put_decoded_chunk(&self, key: &str, bytes: Arc<[u8]>) {
+    fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
         let scoped = format!("icechunk/{}/{key}", self.snapshot_id());
         self.backing.put_decoded_chunk(&scoped, bytes);
     }

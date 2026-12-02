@@ -909,11 +909,11 @@ impl<S: ZarrByteStore> ZarrStore for ParquetRefInnerAdapter<S> {
         self.0.has_decoded_chunk_cache()
     }
 
-    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<[u8]>> {
+    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
         self.0.get_decoded_chunk(key)
     }
 
-    fn put_decoded_chunk(&self, key: &str, bytes: Arc<[u8]>) {
+    fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
         self.0.put_decoded_chunk(key, bytes);
     }
 
@@ -1115,7 +1115,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         }
     }
 
-    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<[u8]>> {
+    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
         match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             Self::Local { .. } => None,
@@ -1133,7 +1133,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         }
     }
 
-    fn put_decoded_chunk(&self, key: &str, bytes: Arc<[u8]>) {
+    fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
         match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             Self::Local { .. } => {}

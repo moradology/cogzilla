@@ -260,11 +260,11 @@ impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
         self.inner.has_decoded_chunk_cache()
     }
 
-    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<[u8]>> {
+    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
         self.inner.get_decoded_chunk(key)
     }
 
-    fn put_decoded_chunk(&self, key: &str, bytes: Arc<[u8]>) {
+    fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
         self.inner.put_decoded_chunk(key, bytes);
     }
 

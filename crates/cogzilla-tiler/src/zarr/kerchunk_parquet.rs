@@ -625,12 +625,12 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
         self.inner.has_decoded_chunk_cache()
     }
 
-    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<[u8]>> {
+    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
         let scoped = format!("parqgen/{}/{key}", self.refs_generation());
         self.inner.get_decoded_chunk(&scoped)
     }
 
-    fn put_decoded_chunk(&self, key: &str, bytes: Arc<[u8]>) {
+    fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
         let scoped = format!("parqgen/{}/{key}", self.refs_generation());
         self.inner.put_decoded_chunk(&scoped, bytes);
     }
