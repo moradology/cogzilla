@@ -158,10 +158,37 @@ def _compare_data_bands(
         return False, f"{data_a.dtype} {shape_label}, no data bands to compare"
     if data_a.dtype.kind == "f":
         va, vb = data_a[:, both].astype(np.float64), data_b[:, both].astype(np.float64)
-        # Halved first: FLT_MAX / DBL_MAX sentinel values overflow an unscaled sum.
-        ha, hb = float((va / 2.0).mean()), float((vb / 2.0).mean())
-        close = bool(ha == hb or abs(ha - hb) <= rtol * abs(hb) + atol)
-        mean_a, mean_b = float(va.mean()), float(vb.mean())
+        # Band by band: opposite-sign errors across bands cannot cancel out, and
+        # non-finite (NaN / +inf / -inf) masks must match before comparing finite means.
+        close = True
+        worst_pair = (0.0, 0.0)
+        worst_rel = -1.0
+        for i in range(va.shape[0]):
+            ba, bb = va[i], vb[i]
+            fin_a, fin_b = np.isfinite(ba), np.isfinite(bb)
+            if not (
+                np.array_equal(fin_a, fin_b)
+                and np.array_equal(np.isnan(ba), np.isnan(bb))
+                and np.array_equal(np.isposinf(ba), np.isposinf(bb))
+                and np.array_equal(np.isneginf(ba), np.isneginf(bb))
+            ):
+                return (
+                    False,
+                    f"{data_a.dtype} {shape_label}, mask {mask:.2f}%, band {i} non-finite mismatch",
+                )
+            fa, fb = ba[fin_a], bb[fin_b]
+            if fa.size == 0:
+                continue
+            # Halved first: FLT_MAX / DBL_MAX sentinel values overflow an unscaled sum.
+            ha, hb = float((fa / 2.0).mean()), float((fb / 2.0).mean())
+            band_close = bool(ha == hb or abs(ha - hb) <= rtol * abs(hb) + atol)
+            rel = abs(ha - hb) / max(abs(hb), atol)
+            if rel > worst_rel:
+                worst_rel = rel
+                worst_pair = (float(fa.mean()), float(fb.mean()))
+            if not band_close:
+                close = False
+        mean_a, mean_b = worst_pair
         return (
             bool(mask >= min_mask_pct and tops and close),
             f"{data_a.dtype} {shape_label}, mask {mask:.2f}%, mean {mean_a:.5g} vs {mean_b:.5g}",
@@ -412,6 +439,8 @@ def compare_geotiffs(
                 b_epsg = db.crs.to_epsg() if db.crs else None
                 if a_epsg != b_epsg:
                     return False, f"epsg cw={a_epsg} vs tt={b_epsg}"
+                if not all(math.isfinite(x) and math.isfinite(y) for x, y in zip(da.bounds, db.bounds)):
+                    return False, f"non-finite bounds cw={tuple(da.bounds)} vs tt={tuple(db.bounds)}"
                 b_err = max(abs(x - y) for x, y in zip(da.bounds, db.bounds))
                 scale = max(1.0, abs(db.bounds.right - db.bounds.left))
                 if b_err / scale > bounds_rel_tol:
@@ -568,13 +597,49 @@ def same_place(resp_a: Any, resp_b: Any, *, bbox_rel_tol: float = 1e-6) -> Diff:
     if box_a is None:
         return True, "neither placed"
     va, vb = [float(v) for v in box_a.split(",")], [float(v) for v in box_b.split(",")]
-    if len(va) != 4 or any(abs(x - y) > bbox_rel_tol * max(1.0, abs(y)) for x, y in zip(va, vb)):
+    if (
+        len(va) != 4
+        or len(vb) != 4
+        or not all(math.isfinite(x) and math.isfinite(y) for x, y in zip(va, vb))
+        or any(abs(x - y) > bbox_rel_tol * max(1.0, abs(y)) for x, y in zip(va, vb))
+    ):
         return False, f"content-bbox {box_a} vs {box_b}"
     return True, f"{crs_a.rsplit('/', 1)[-1]} {box_a}"
 
 
 def _is_number(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _is_finite_number(v: Any) -> bool:
+    return _is_number(v) and math.isfinite(float(v))
+
+
+def require_nonzero_cases(count: int, filter_desc: str = "") -> Diff:
+    """Refuse to treat a zero-case run (e.g. a typo in `--only` or `--families`) as a pass."""
+    if count <= 0:
+        note = f" for {filter_desc}" if filter_desc else ""
+        return False, f"0 checks matched{note}; refusing to pass an empty run."
+    return True, f"{count} checks matched"
+
+
+def check_stats_coverage(a: Mapping[str, Any], b: Mapping[str, Any], path: str = "$") -> str | None:
+    """Compare `valid_percent`, `count`, `valid_pixels`, and `masked_pixels` when present."""
+    if "valid_percent" in a and "valid_percent" in b:
+        va, vb = a["valid_percent"], b["valid_percent"]
+        if not (va is None and vb is None):
+            if not (_is_finite_number(va) and _is_finite_number(vb)) or abs(float(va) - float(vb)) > 1.0:
+                return f"{path}.valid_percent: {va} vs {vb}"
+    for key in ("count", "valid_pixels", "masked_pixels"):
+        if key in a and key in b:
+            va, vb = a[key], b[key]
+            if va is None and vb is None:
+                continue
+            if not (_is_finite_number(va) and _is_finite_number(vb)) or abs(float(va) - float(vb)) > max(
+                2.0, 0.03 * abs(float(vb))
+            ):
+                return f"{path}.{key}: {va} vs {vb}"
+    return None
 
 
 def _histogram_diff(ha: Any, hb: Any, path: str) -> str | None:
@@ -590,14 +655,14 @@ def _histogram_diff(ha: Any, hb: Any, path: str) -> str | None:
     if len(ca_h) != len(cb_h) or len(ea_h) != len(eb_h):
         return f"{path}: length mismatch cw=({len(ca_h)},{len(ea_h)}) vs tt=({len(cb_h)},{len(eb_h)})"
     if eb_h:
-        if not (all(_is_number(x) for x in ea_h) and all(_is_number(y) for y in eb_h)):
-            return f"{path}: non-numeric edges"
+        if not (all(_is_finite_number(x) for x in ea_h) and all(_is_finite_number(y) for y in eb_h)):
+            return f"{path}: non-numeric or non-finite edges"
         edge_err = max(abs(float(x) - float(y)) for x, y in zip(ea_h, eb_h))
         edge_scale = max(1.0, max(abs(float(y)) for y in eb_h))
         if edge_err / edge_scale > 2e-2:
             return f"{path}: edges err={edge_err:.4g} (scale={edge_scale:.4g})"
-    if not (all(_is_number(x) for x in ca_h) and all(_is_number(y) for y in cb_h)):
-        return f"{path}: non-numeric counts"
+    if not (all(_is_finite_number(x) for x in ca_h) and all(_is_finite_number(y) for y in cb_h)):
+        return f"{path}: non-numeric or non-finite counts"
     sa_h = sum(float(x) for x in ca_h)
     sb_h = sum(float(y) for y in cb_h)
     if sb_h > 0.0:
@@ -623,8 +688,11 @@ def stats_diff(a: Any, b: Any, path: str = "$") -> str | None:
     if isinstance(b, dict):
         if not isinstance(a, dict) or set(a) != set(b):
             return f"{path}: keys differ: {sorted(set(a) ^ set(b)) if isinstance(a, dict) else type(a).__name__}"
+        cov = check_stats_coverage(a, b, path)
+        if cov:
+            return cov
         for k in b:
-            if k in ("majority", "minority", "unique", "sum"):
+            if k in ("majority", "minority", "unique", "sum", "valid_percent", "count", "valid_pixels", "masked_pixels"):
                 continue
             va, vb = a[k], b[k]
             if k == "histogram":
@@ -632,24 +700,17 @@ def stats_diff(a: Any, b: Any, path: str = "$") -> str | None:
                 if d:
                     return d
                 continue
-            if k == "valid_percent":
-                if va is None and vb is None:
-                    continue
-                if not (_is_number(va) and _is_number(vb)) or abs(float(va) - float(vb)) > 1.0:
-                    return f"{path}.{k}: {va} vs {vb}"
-                continue
-            if k in ("count", "valid_pixels", "masked_pixels"):
-                if va is None and vb is None:
-                    continue
-                if not (_is_number(va) and _is_number(vb)) or abs(float(va) - float(vb)) > max(2.0, 0.03 * abs(float(vb))):
-                    return f"{path}.{k}: {va} vs {vb}"
-                continue
             d = stats_diff(va, vb, f"{path}.{k}")
             if d:
                 return d
         return None
     if _is_number(b):
-        if not _is_number(a) or abs(float(a) - float(b)) > max(2.0, 0.05 * abs(float(b))):
+        if not _is_number(a):
+            return f"{path}: {a} vs {b}"
+        fa, fb = float(a), float(b)
+        if not (math.isfinite(fa) and math.isfinite(fb)):
+            return None if fa == fb else f"{path}: {a} vs {b}"
+        if abs(fa - fb) > max(2.0, 0.05 * abs(fb)):
             return f"{path}: {a} vs {b}"
         return None
     return None if a == b else f"{path}: {a!r} vs {b!r}"
@@ -673,9 +734,14 @@ def zonal_diff(a: Any, b: Any, path: str = "$", key: str = "") -> str | None:
             if d:
                 return d
         return None
-    if isinstance(b, (int, float)) and not isinstance(b, bool):
+    if _is_number(b):
         tol = 1e-6 if key in ("mean", "count", "sum", "std") else 1e-9
-        if not isinstance(a, (int, float)) or abs(a - b) > tol * max(1.0, abs(b)):
+        if not _is_number(a):
+            return f"{path}: {a!r} vs {b!r}"
+        fa, fb = float(a), float(b)
+        if not (math.isfinite(fa) and math.isfinite(fb)):
+            return None if fa == fb else f"{path}: {a!r} vs {b!r}"
+        if abs(fa - fb) > tol * max(1.0, abs(fb)):
             return f"{path}: {a!r} vs {b!r}"
         return None
     return None if a == b else f"{path}: {a!r} vs {b!r}"

@@ -36,10 +36,12 @@ from rasterio.transform import from_bounds
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oracle_lib import (
+    check_stats_coverage,
     compare_geotiffs,
     compare_images,
     compare_npy,
     compare_wmts_xml,
+    require_nonzero_cases,
     time_request,
     wait_ready,
 )
@@ -283,6 +285,260 @@ def resolve_families(families_arg: str | None) -> set[str]:
     if not active_families:
         raise SystemExit("No active route families left to test after dependency checks")
     return active_families
+
+
+def _finite_err(a: object, b: object) -> float | None:
+    """Return `abs(float(a) - float(b))` if both are finite numbers, else `None`."""
+    if isinstance(a, bool) or isinstance(b, bool) or not isinstance(a, (int, float)) or not isinstance(b, (int, float)):
+        return None
+    fa, fb = float(a), float(b)
+    if not (math.isfinite(fa) and math.isfinite(fb)):
+        return None
+    return abs(fa - fb)
+
+
+def _compare_band_stats(
+    j_cw: dict,
+    j_tt: dict,
+    *,
+    rel_tol: float,
+    prefix: str = "",
+) -> tuple[bool, str]:
+    """Compare b1 mean/std and coverage fields (`valid_percent`, `count`, `valid_pixels`, `masked_pixels`)."""
+    b1_cw, b1_tt = j_cw["b1"], j_tt["b1"]
+    m_err = _finite_err(b1_cw.get("mean"), b1_tt.get("mean"))
+    s_err = _finite_err(b1_cw.get("std"), b1_tt.get("std"))
+    if m_err is None or s_err is None:
+        return False, f"{prefix}b1 non-finite mean/std cw=({b1_cw.get('mean')},{b1_cw.get('std')}) tt=({b1_tt.get('mean')},{b1_tt.get('std')})"
+    scale = max(1.0, abs(float(b1_tt["mean"])))
+    ok = (m_err / scale) < rel_tol and (s_err / scale) < rel_tol
+    parity = f"{prefix}b1.mean_err={m_err:.5f} b1.std_err={s_err:.5f}"
+    for band in sorted(set(j_cw) & set(j_tt)):
+        if isinstance(j_cw[band], dict) and isinstance(j_tt[band], dict):
+            cov_diff = check_stats_coverage(j_cw[band], j_tt[band], f"{prefix}{band}")
+            if cov_diff is not None:
+                return False, f"{parity} ({cov_diff})"
+    return ok, parity
+
+
+def evaluate_response(kind: str, path: str, r_cw: object, r_tt: object) -> tuple[bool, str]:
+    """Compare two HTTP 200 responses according to case `kind`; unknown kinds always fail."""
+    if kind == "png":
+        return compare_images(r_cw.content, r_tt.content)
+    if kind == "png_mask":
+        return compare_images(r_cw.content, r_tt.content, min_mask_pct=99.0, min_psnr=0.0)
+    if kind == "png_loose":
+        return compare_images(r_cw.content, r_tt.content, min_mask_pct=98.0, min_psnr=15.0)
+    if kind == "geotiff":
+        return compare_geotiffs(
+            r_cw.content,
+            r_tt.content,
+            compare_pixels=True,
+            masked="return_mask=false" not in path.lower(),
+        )
+    if kind == "npy":
+        return compare_npy(
+            r_cw.content,
+            r_tt.content,
+            check_values=True,
+            masked="return_mask=false" not in path.lower(),
+        )
+    if kind == "wmts_xml":
+        return compare_wmts_xml(r_cw.content, r_tt.content)
+    if kind == "json_bounds":
+        j_cw, j_tt = r_cw.json(), r_tt.json()
+        errs = [_finite_err(a, b) for a, b in zip(j_cw["bounds"], j_tt["bounds"])]
+        if len(j_cw["bounds"]) != len(j_tt["bounds"]) or not errs or any(e is None for e in errs):
+            return False, f"invalid/non-finite bounds cw={j_cw['bounds']} vs tt={j_tt['bounds']}"
+        b_err = max(errs)
+        scale = max(1.0, abs(float(j_tt["bounds"][2]) - float(j_tt["bounds"][0])))
+        return (b_err / scale) < 1e-3, f"bounds_err={b_err:.5f} rel={b_err / scale:.5f}"
+    if kind == "json_info":
+        j_cw, j_tt = r_cw.json(), r_tt.json()
+        errs = [_finite_err(a, b) for a, b in zip(j_cw["bounds"], j_tt["bounds"])]
+        if len(j_cw["bounds"]) != len(j_tt["bounds"]) or not errs or any(e is None for e in errs):
+            return False, f"invalid/non-finite bounds cw={j_cw['bounds']} vs tt={j_tt['bounds']}"
+        b_err = max(errs)
+        ok = j_cw["dtype"] == j_tt["dtype"] and j_cw["count"] == j_tt["count"] and b_err < 1e-3
+        return ok, f"dtype={j_cw['dtype']}=={j_tt['dtype']} count={j_cw['count']}=={j_tt['count']} bounds_err={b_err:.5f} deg"
+    if kind == "json_geojson":
+        j_cw, j_tt = r_cw.json(), r_tt.json()
+        ok = j_cw["type"] == j_tt["type"] and j_cw["geometry"]["type"] == j_tt["geometry"]["type"]
+        return ok, f"type={j_cw['type']}=={j_tt['type']} geom={j_cw['geometry']['type']}=={j_tt['geometry']['type']}"
+    if kind == "json_tj":
+        j_cw, j_tt = r_cw.json(), r_tt.json()
+        errs = [_finite_err(a, b) for a, b in zip(j_cw["bounds"], j_tt["bounds"])]
+        if len(j_cw["bounds"]) != len(j_tt["bounds"]) or not errs or any(e is None for e in errs):
+            return False, f"invalid/non-finite bounds cw={j_cw['bounds']} vs tt={j_tt['bounds']}"
+        b_err = max(errs)
+        ok = j_cw["tilejson"] == j_tt["tilejson"] and b_err < 1e-3
+        return ok, f"tilejson={j_cw['tilejson']}=={j_tt['tilejson']} zoom=({j_cw['minzoom']},{j_cw['maxzoom']}) vs ({j_tt['minzoom']},{j_tt['maxzoom']}) bounds_err={b_err:.5f}"
+    if kind == "json_point":
+        j_cw, j_tt = r_cw.json(), r_tt.json()
+        if len(j_cw["values"]) != len(j_tt["values"]) or not j_cw["values"]:
+            return False, f"values len cw={len(j_cw['values'])} vs tt={len(j_tt['values'])}"
+        errs = [_finite_err(a, b) for a, b in zip(j_cw["values"], j_tt["values"])]
+        if any(e is None for e in errs):
+            return False, f"non-finite point values cw={j_cw['values']} vs tt={j_tt['values']}"
+        v_err = max(errs)
+        return v_err < 1e-4, f"max_val_err={v_err:.7f} bands={j_cw['band_names']}"
+    if kind == "json_mosaic_point":
+        j_cw, j_tt = r_cw.json(), r_tt.json()
+        a_cw, a_tt = j_cw.get("assets", []), j_tt.get("assets", [])
+        if not a_cw or not a_tt:
+            return False, f"empty assets cw={len(a_cw)} tt={len(a_tt)}"
+        v_cw, v_tt = a_cw[0]["values"], a_tt[0]["values"]
+        if len(a_cw) != len(a_tt) or len(v_cw) != len(v_tt):
+            return False, f"assets={len(a_cw)} vs {len(a_tt)} values={len(v_cw)} vs {len(v_tt)}"
+        errs = [_finite_err(a, b) for a, b in zip(v_cw, v_tt)]
+        if any(e is None for e in errs):
+            return False, f"non-finite mosaic point values cw={v_cw} vs tt={v_tt}"
+        v_err = max(errs, default=0.0)
+        return v_err < 1e-4, f"assets={len(a_cw)}=={len(a_tt)} max_val_err={v_err:.7f}"
+    if kind == "json_stats":
+        return _compare_band_stats(r_cw.json(), r_tt.json(), rel_tol=1e-2)
+    if kind == "json_stats_ext":
+        j_cw, j_tt = r_cw.json()["b1"], r_tt.json()["b1"]
+        p10_err = _finite_err(j_cw.get("percentile_10"), j_tt.get("percentile_10"))
+        p90_err = _finite_err(j_cw.get("percentile_90"), j_tt.get("percentile_90"))
+        if p10_err is None or p90_err is None:
+            return False, f"non-finite percentiles cw={j_cw} vs tt={j_tt}"
+        bins_ok = len(j_cw["histogram"][0]) == len(j_tt["histogram"][0]) == 10
+        ok = bins_ok and p10_err < 0.05 and p90_err < 0.05
+        parity = f"p10_err={p10_err:.4f} p90_err={p90_err:.4f} bins={len(j_cw['histogram'][0])}"
+        cov_diff = check_stats_coverage(j_cw, j_tt, "b1")
+        if cov_diff is not None:
+            return False, f"{parity} ({cov_diff})"
+        return ok, parity
+    if kind == "json_stats_hist":
+        j_cw, j_tt = r_cw.json()["b1"], r_tt.json()["b1"]
+        edges_cw, edges_tt = j_cw["histogram"][1], j_tt["histogram"][1]
+        counts_cw, counts_tt = j_cw["histogram"][0], j_tt["histogram"][0]
+        edge_errs = [_finite_err(a, b) for a, b in zip(edges_cw, edges_tt)]
+        ok = (
+            len(edges_cw) == len(edges_tt)
+            and all(e is not None and e < 1e-6 for e in edge_errs)
+            and counts_cw == counts_tt
+        )
+        return ok, f"edges={edges_cw} counts cw={counts_cw} vs tt={counts_tt}"
+    if kind == "json_stats_keys":
+        j_cw, j_tt = r_cw.json(), r_tt.json()
+        ok = set(j_cw.keys()) == set(j_tt.keys())
+        return ok, f"keys cw={sorted(j_cw.keys())} vs tt={sorted(j_tt.keys())}"
+    if kind == "json_stats_cat":
+        h_cw, h_tt = r_cw.json()["b1"]["histogram"], r_tt.json()["b1"]["histogram"]
+        ok = len(h_cw) == 2 and len(h_tt) == 2 and h_cw[1] == h_tt[1] and len(h_cw[0]) == len(h_tt[0])
+        max_cnt_diff = max((abs(a - b) for a, b in zip(h_cw[0], h_tt[0])), default=0) if ok else -1
+        ok = ok and max_cnt_diff <= 2
+        return ok, f"cats={len(h_cw[1])}=={len(h_tt[1])} max_cnt_diff={max_cnt_diff}"
+    if kind == "json_post_stats":
+        j_cw = r_cw.json()["properties"]["statistics"]
+        j_tt = r_tt.json()["properties"]["statistics"]
+        return _compare_band_stats(j_cw, j_tt, rel_tol=2e-2, prefix="poly ")
+    if kind == "json_post_stats_fc":
+        f_cw = r_cw.json()["features"]
+        f_tt = r_tt.json()["features"]
+        if len(f_cw) != len(f_tt) or len(f_cw) != 2:
+            return False, f"features cw={len(f_cw)} vs tt={len(f_tt)}"
+        errs = []
+        for idx, (a, b) in enumerate(zip(f_cw, f_tt)):
+            sc = a["properties"]["statistics"]
+            st = b["properties"]["statistics"]
+            e = _finite_err(sc["b1"].get("mean"), st["b1"].get("mean"))
+            if e is None:
+                return False, f"feature[{idx}] non-finite mean"
+            errs.append(e)
+            cov_diff = check_stats_coverage(sc["b1"], st["b1"], f"features[{idx}].b1")
+            if cov_diff is not None:
+                return False, f"features={len(f_cw)} ({cov_diff})"
+        m_err = max(errs)
+        return m_err < 0.02, f"features={len(f_cw)} max_mean_err={m_err:.5f}"
+    if kind == "json_algs":
+        a_cw = set(r_cw.json().keys())
+        a_tt = set(r_tt.json().keys())
+        ok = a_tt.issubset(a_cw)
+        return ok, f"cw={len(a_cw)} tt={len(a_tt)} missing={sorted(a_tt - a_cw)}"
+    if kind == "json_alg_one":
+        j_cw, j_tt = r_cw.json(), r_tt.json()
+        ok = "title" in j_cw and "title" in j_tt
+        return ok, f"title cw={j_cw.get('title')!r} tt={j_tt.get('title')!r}"
+    if kind == "json_alg_schema":
+        j_cw, j_tt = r_cw.json(), r_tt.json()
+        ok = (
+            j_cw.get("title") == j_tt.get("title")
+            and j_cw.get("inputs") == j_tt.get("inputs")
+            and j_cw.get("outputs") == j_tt.get("outputs")
+            and set(j_cw.get("parameters", {}).keys()) == set(j_tt.get("parameters", {}).keys())
+        )
+        return ok, f"title={j_cw.get('title')!r} out={j_cw.get('outputs')} params={sorted(j_cw.get('parameters', {}).keys())}"
+    if kind == "json_cmaps":
+        j_cw = {c["id"] for c in r_cw.json()["colormaps"]}
+        j_tt = {c["id"] for c in r_tt.json()["colormaps"]}
+        overlap = len(j_cw & j_tt)
+        ok = overlap == len(j_tt)
+        return ok, f"cogzilla={len(j_cw)} titiler={len(j_tt)} overlap={overlap}/{len(j_cw)}"
+    if kind == "json_cmap_lut":
+        j_cw, j_tt = r_cw.json(), r_tt.json()
+        exact = sum(1 for k in j_cw if j_cw[k] == j_tt.get(k))
+        return exact == 256, f"exact_entries={exact}/256"
+    if kind == "json_tms_list":
+        ids_cw = {t["id"] for t in r_cw.json()["tileMatrixSets"]}
+        ids_tt = {t["id"] for t in r_tt.json()["tileMatrixSets"]}
+        ok = ids_cw.issubset(ids_tt)
+        return ok, f"count={len(ids_cw)} subset_of_tt={ok}"
+    if kind == "json_tms_one":
+        j_cw, j_tt = r_cw.json(), r_tt.json()
+        ok = j_cw["id"] == j_tt["id"] and len(j_cw["tileMatrices"]) == len(j_tt["tileMatrices"])
+        return ok, f"id={j_cw['id']}=={j_tt['id']} matrices={len(j_cw['tileMatrices'])}=={len(j_tt['tileMatrices'])}"
+    if kind == "json_stac_assets":
+        j_cw, j_tt = set(r_cw.json()), set(r_tt.json())
+        ok = j_cw == j_tt
+        return ok, f"assets={sorted(j_cw)} exact_match={ok}"
+    if kind == "auto_ct":
+        ct_cw = r_cw.headers.get("content-type", "").split(";")[0].strip().lower()
+        ct_tt = r_tt.headers.get("content-type", "").split(";")[0].strip().lower()
+        ok = ct_cw == ct_tt and ct_cw in ("image/jpeg", "image/png")
+        return ok, f"content-type cw={ct_cw} vs tt={ct_tt}"
+    if kind == "json_stac_info":
+        j_cw, j_tt = r_cw.json(), r_tt.json()
+        ok = sorted(j_cw.keys()) == sorted(j_tt.keys())
+        return ok, f"keys={sorted(j_cw.keys())}=={sorted(j_tt.keys())}"
+    if kind == "json_stac_asset_stats":
+        j_cw, j_tt = r_cw.json(), r_tt.json()
+        m_err = _finite_err(j_cw["red"]["b1"].get("mean"), j_tt["red"]["b1"].get("mean"))
+        if m_err is None:
+            return False, "non-finite red.b1.mean"
+        ok = sorted(j_cw.keys()) == sorted(j_tt.keys()) and m_err < 5.0
+        parity = f"keys={sorted(j_cw.keys())}=={sorted(j_tt.keys())} red.b1.mean_err={m_err:.2f}"
+        cov_diff = check_stats_coverage(j_cw["red"]["b1"], j_tt["red"]["b1"], "red.b1")
+        if cov_diff is not None:
+            return False, f"{parity} ({cov_diff})"
+        return ok, parity
+    if kind == "geo_headers":
+        crs_cw, crs_tt = r_cw.headers.get("content-crs"), r_tt.headers.get("content-crs")
+        bb_cw, bb_tt = r_cw.headers.get("content-bbox"), r_tt.headers.get("content-bbox")
+        crs_ok = bool(crs_cw) and crs_cw == crs_tt
+        bb_ok = False
+        max_rel = 1.0
+        if bb_cw and bb_tt:
+            v_cw = [float(x) for x in bb_cw.split(",")]
+            v_tt = [float(x) for x in bb_tt.split(",")]
+            if len(v_cw) == 4 and len(v_tt) == 4 and all(
+                math.isfinite(a) and math.isfinite(b) for a, b in zip(v_cw, v_tt)
+            ):
+                max_rel = max(abs(a - b) / max(1.0, abs(b)) for a, b in zip(v_cw, v_tt))
+                bb_ok = max_rel < 1e-4
+        ok = crs_ok and bb_ok
+        return ok, f"crs={crs_cw} vs {crs_tt} bbox_rel_err={max_rel:.2e}"
+    if kind in ("gray_png", "gray_png_l", "gray_jpg"):
+        im_cw = Image.open(io.BytesIO(r_cw.content))
+        im_tt = Image.open(io.BytesIO(r_tt.content))
+        if kind == "gray_png":
+            ok = im_cw.mode in ("L", "LA") and im_tt.mode in ("L", "LA")
+        else:
+            ok = im_cw.mode == "L" and im_tt.mode == "L"
+        return ok, f"mode cw={im_cw.mode} vs tt={im_tt.mode}"
+    return False, f"FAIL unknown kind {kind!r}"
 
 
 def main(argv: list[str] | None = None):
@@ -749,6 +1005,12 @@ def main(argv: list[str] | None = None):
                 )
             cases.extend(build_shared_zarr_cases(zarr_target))
 
+        nonzero_ok, nonzero_msg = require_nonzero_cases(
+            len(cases), f"--families {args.families!r}" if args.families else ""
+        )
+        if not nonzero_ok:
+            raise SystemExit(f"ERROR: {nonzero_msg}")
+
         print(f"\n=== Live HTTP Differential Oracle: cogzilla vs. TiTiler ({len(cases)} checks; families: {', '.join(sorted(active_families))}) ===")
         print(f"{'St':4s} | {'Endpoint':54s} | {'cogzilla':>9s} | {'TiTiler':>9s} | {'Speedup':>8s} | Parity vs TiTiler")
         print("-" * 145)
@@ -784,196 +1046,8 @@ def main(argv: list[str] | None = None):
                     elif r_cw.status_code != 200 or r_tt.status_code != 200:
                         ok = False
                         parity = f"HTTP status cw={r_cw.status_code} ({r_cw.text[:80]!r}) vs tt={r_tt.status_code} ({r_tt.text[:80]!r})"
-                    elif kind == "png":
-                        ok, parity = compare_images(r_cw.content, r_tt.content)
-                    elif kind == "png_mask":
-                        ok, parity = compare_images(r_cw.content, r_tt.content, min_mask_pct=99.0, min_psnr=0.0)
-                    elif kind == "png_loose":
-                        ok, parity = compare_images(r_cw.content, r_tt.content, min_mask_pct=98.0, min_psnr=15.0)
-                    elif kind == "geotiff":
-                        ok, parity = compare_geotiffs(
-                            r_cw.content,
-                            r_tt.content,
-                            compare_pixels=True,
-                            masked="return_mask=false" not in path.lower(),
-                        )
-                    elif kind == "npy":
-                        ok, parity = compare_npy(
-                            r_cw.content,
-                            r_tt.content,
-                            check_values=True,
-                            masked="return_mask=false" not in path.lower(),
-                        )
-                    elif kind == "wmts_xml":
-                        ok, parity = compare_wmts_xml(r_cw.content, r_tt.content)
-                    elif kind == "json_bounds":
-                        j_cw, j_tt = r_cw.json(), r_tt.json()
-                        b_err = max(abs(a - b) for a, b in zip(j_cw["bounds"], j_tt["bounds"]))
-                        scale = max(1.0, abs(j_tt["bounds"][2] - j_tt["bounds"][0]))
-                        ok = (b_err / scale) < 1e-3
-                        parity = f"bounds_err={b_err:.5f} rel={b_err/scale:.5f}"
-                    elif kind == "json_info":
-                        j_cw, j_tt = r_cw.json(), r_tt.json()
-                        b_err = max(abs(a - b) for a, b in zip(j_cw["bounds"], j_tt["bounds"]))
-                        ok = j_cw["dtype"] == j_tt["dtype"] and j_cw["count"] == j_tt["count"] and b_err < 1e-3
-                        parity = f"dtype={j_cw['dtype']}=={j_tt['dtype']} count={j_cw['count']}=={j_tt['count']} bounds_err={b_err:.5f} deg"
-                    elif kind == "json_geojson":
-                        j_cw, j_tt = r_cw.json(), r_tt.json()
-                        ok = j_cw["type"] == j_tt["type"] and j_cw["geometry"]["type"] == j_tt["geometry"]["type"]
-                        parity = f"type={j_cw['type']}=={j_tt['type']} geom={j_cw['geometry']['type']}=={j_tt['geometry']['type']}"
-                    elif kind == "json_tj":
-                        j_cw, j_tt = r_cw.json(), r_tt.json()
-                        b_err = max(abs(a - b) for a, b in zip(j_cw["bounds"], j_tt["bounds"]))
-                        ok = j_cw["tilejson"] == j_tt["tilejson"] and b_err < 1e-3
-                        parity = f"tilejson={j_cw['tilejson']}=={j_tt['tilejson']} zoom=({j_cw['minzoom']},{j_cw['maxzoom']}) vs ({j_tt['minzoom']},{j_tt['maxzoom']}) bounds_err={b_err:.5f}"
-                    elif kind == "json_point":
-                        j_cw, j_tt = r_cw.json(), r_tt.json()
-                        v_err = max(abs(a - b) for a, b in zip(j_cw["values"], j_tt["values"]))
-                        ok = len(j_cw["values"]) == len(j_tt["values"]) and v_err < 1e-4
-                        parity = f"max_val_err={v_err:.7f} bands={j_cw['band_names']}"
-                    elif kind == "json_mosaic_point":
-                        j_cw, j_tt = r_cw.json(), r_tt.json()
-                        a_cw, a_tt = j_cw.get("assets", []), j_tt.get("assets", [])
-                        if not a_cw or not a_tt:
-                            ok = False
-                            parity = f"empty assets cw={len(a_cw)} tt={len(a_tt)}"
-                        else:
-                            v_cw, v_tt = a_cw[0]["values"], a_tt[0]["values"]
-                            v_err = max((abs(a - b) for a, b in zip(v_cw, v_tt)), default=0.0)
-                            ok = len(a_cw) == len(a_tt) and len(v_cw) == len(v_tt) and v_err < 1e-4
-                            parity = f"assets={len(a_cw)}=={len(a_tt)} max_val_err={v_err:.7f}"
-                    elif kind == "json_stats":
-                        j_cw, j_tt = r_cw.json(), r_tt.json()
-                        m_err = abs(j_cw["b1"]["mean"] - j_tt["b1"]["mean"])
-                        s_err = abs(j_cw["b1"]["std"] - j_tt["b1"]["std"])
-                        scale = max(1.0, abs(j_tt["b1"]["mean"]))
-                        ok = (m_err / scale) < 1e-2 and (s_err / scale) < 1e-2
-                        parity = f"b1.mean_err={m_err:.5f} b1.std_err={s_err:.5f}"
-                    elif kind == "json_stats_ext":
-                        j_cw, j_tt = r_cw.json()["b1"], r_tt.json()["b1"]
-                        p10_err = abs(j_cw["percentile_10"] - j_tt["percentile_10"])
-                        p90_err = abs(j_cw["percentile_90"] - j_tt["percentile_90"])
-                        bins_ok = len(j_cw["histogram"][0]) == len(j_tt["histogram"][0]) == 10
-                        ok = bins_ok and p10_err < 0.05 and p90_err < 0.05
-                        parity = f"p10_err={p10_err:.4f} p90_err={p90_err:.4f} bins={len(j_cw['histogram'][0])}"
-                    elif kind == "json_stats_hist":
-                        j_cw, j_tt = r_cw.json()["b1"], r_tt.json()["b1"]
-                        edges_cw, edges_tt = j_cw["histogram"][1], j_tt["histogram"][1]
-                        counts_cw, counts_tt = j_cw["histogram"][0], j_tt["histogram"][0]
-                        ok = (
-                            len(edges_cw) == len(edges_tt)
-                            and all(abs(a - b) < 1e-6 for a, b in zip(edges_cw, edges_tt))
-                            and counts_cw == counts_tt
-                        )
-                        parity = f"edges={edges_cw} counts cw={counts_cw} vs tt={counts_tt}"
-                    elif kind == "json_stats_keys":
-                        j_cw, j_tt = r_cw.json(), r_tt.json()
-                        ok = set(j_cw.keys()) == set(j_tt.keys())
-                        parity = f"keys cw={sorted(j_cw.keys())} vs tt={sorted(j_tt.keys())}"
-                    elif kind == "json_stats_cat":
-                        h_cw, h_tt = r_cw.json()["b1"]["histogram"], r_tt.json()["b1"]["histogram"]
-                        ok = len(h_cw) == 2 and len(h_tt) == 2 and h_cw[1] == h_tt[1] and len(h_cw[0]) == len(h_tt[0])
-                        max_cnt_diff = max((abs(a - b) for a, b in zip(h_cw[0], h_tt[0])), default=0) if ok else -1
-                        ok = ok and max_cnt_diff <= 2
-                        parity = f"cats={len(h_cw[1])}=={len(h_tt[1])} max_cnt_diff={max_cnt_diff}"
-                    elif kind == "json_post_stats":
-                        j_cw = r_cw.json()["properties"]["statistics"]
-                        j_tt = r_tt.json()["properties"]["statistics"]
-                        m_err = abs(j_cw["b1"]["mean"] - j_tt["b1"]["mean"])
-                        s_err = abs(j_cw["b1"]["std"] - j_tt["b1"]["std"])
-                        scale = max(1.0, abs(j_tt["b1"]["mean"]))
-                        ok = (m_err / scale) < 2e-2 and (s_err / scale) < 2e-2
-                        parity = f"poly b1.mean_err={m_err:.5f} b1.std_err={s_err:.5f}"
-                    elif kind == "json_post_stats_fc":
-                        f_cw = r_cw.json()["features"]
-                        f_tt = r_tt.json()["features"]
-                        ok = len(f_cw) == len(f_tt) == 2
-                        m_err = max(
-                            abs(a["properties"]["statistics"]["b1"]["mean"] - b["properties"]["statistics"]["b1"]["mean"])
-                            for a, b in zip(f_cw, f_tt)
-                        )
-                        ok = ok and m_err < 0.02
-                        parity = f"features={len(f_cw)} max_mean_err={m_err:.5f}"
-                    elif kind == "json_algs":
-                        a_cw = set(r_cw.json().keys())
-                        a_tt = set(r_tt.json().keys())
-                        ok = a_tt.issubset(a_cw)
-                        parity = f"cw={len(a_cw)} tt={len(a_tt)} missing={sorted(a_tt - a_cw)}"
-                    elif kind == "json_alg_one":
-                        j_cw, j_tt = r_cw.json(), r_tt.json()
-                        ok = "title" in j_cw and "title" in j_tt
-                        parity = f"title cw={j_cw.get('title')!r} tt={j_tt.get('title')!r}"
-                    elif kind == "json_alg_schema":
-                        j_cw, j_tt = r_cw.json(), r_tt.json()
-                        ok = (
-                            j_cw.get("title") == j_tt.get("title")
-                            and j_cw.get("inputs") == j_tt.get("inputs")
-                            and j_cw.get("outputs") == j_tt.get("outputs")
-                            and set(j_cw.get("parameters", {}).keys()) == set(j_tt.get("parameters", {}).keys())
-                        )
-                        parity = f"title={j_cw.get('title')!r} out={j_cw.get('outputs')} params={sorted(j_cw.get('parameters', {}).keys())}"
-                    elif kind == "json_cmaps":
-                        j_cw = {c["id"] for c in r_cw.json()["colormaps"]}
-                        j_tt = {c["id"] for c in r_tt.json()["colormaps"]}
-                        overlap = len(j_cw & j_tt)
-                        ok = overlap == len(j_tt)
-                        parity = f"cogzilla={len(j_cw)} titiler={len(j_tt)} overlap={overlap}/{len(j_cw)}"
-                    elif kind == "json_cmap_lut":
-                        j_cw, j_tt = r_cw.json(), r_tt.json()
-                        exact = sum(1 for k in j_cw if j_cw[k] == j_tt.get(k))
-                        ok = exact == 256
-                        parity = f"exact_entries={exact}/256"
-                    elif kind == "json_tms_list":
-                        ids_cw = {t["id"] for t in r_cw.json()["tileMatrixSets"]}
-                        ids_tt = {t["id"] for t in r_tt.json()["tileMatrixSets"]}
-                        ok = ids_cw.issubset(ids_tt)
-                        parity = f"count={len(ids_cw)} subset_of_tt={ok}"
-                    elif kind == "json_tms_one":
-                        j_cw, j_tt = r_cw.json(), r_tt.json()
-                        ok = j_cw["id"] == j_tt["id"] and len(j_cw["tileMatrices"]) == len(j_tt["tileMatrices"])
-                        parity = f"id={j_cw['id']}=={j_tt['id']} matrices={len(j_cw['tileMatrices'])}=={len(j_tt['tileMatrices'])}"
-                    elif kind == "json_stac_assets":
-                        j_cw, j_tt = set(r_cw.json()), set(r_tt.json())
-                        ok = j_cw == j_tt
-                        parity = f"assets={sorted(j_cw)} exact_match={ok}"
-                    elif kind == "auto_ct":
-                        ct_cw = r_cw.headers.get("content-type", "").split(";")[0].strip().lower()
-                        ct_tt = r_tt.headers.get("content-type", "").split(";")[0].strip().lower()
-                        ok = ct_cw == ct_tt and ct_cw in ("image/jpeg", "image/png")
-                        parity = f"content-type cw={ct_cw} vs tt={ct_tt}"
-                    elif kind == "json_stac_info":
-                        j_cw, j_tt = r_cw.json(), r_tt.json()
-                        ok = sorted(j_cw.keys()) == sorted(j_tt.keys())
-                        parity = f"keys={sorted(j_cw.keys())}=={sorted(j_tt.keys())}"
-                    elif kind == "json_stac_asset_stats":
-                        j_cw, j_tt = r_cw.json(), r_tt.json()
-                        m_err = abs(j_cw["red"]["b1"]["mean"] - j_tt["red"]["b1"]["mean"])
-                        ok = sorted(j_cw.keys()) == sorted(j_tt.keys()) and m_err < 5.0
-                        parity = f"keys={sorted(j_cw.keys())}=={sorted(j_tt.keys())} red.b1.mean_err={m_err:.2f}"
-                    elif kind == "geo_headers":
-                        crs_cw, crs_tt = r_cw.headers.get("content-crs"), r_tt.headers.get("content-crs")
-                        bb_cw, bb_tt = r_cw.headers.get("content-bbox"), r_tt.headers.get("content-bbox")
-                        crs_ok = bool(crs_cw) and crs_cw == crs_tt
-                        bb_ok = False
-                        max_rel = 1.0
-                        if bb_cw and bb_tt:
-                            v_cw = [float(x) for x in bb_cw.split(",")]
-                            v_tt = [float(x) for x in bb_tt.split(",")]
-                            if len(v_cw) == 4 and len(v_tt) == 4:
-                                max_rel = max(abs(a - b) / max(1.0, abs(b)) for a, b in zip(v_cw, v_tt))
-                                bb_ok = max_rel < 1e-4
-                        ok = crs_ok and bb_ok
-                        parity = f"crs={crs_cw} vs {crs_tt} bbox_rel_err={max_rel:.2e}"
-                    elif kind in ("gray_png", "gray_png_l", "gray_jpg"):
-                        im_cw = Image.open(io.BytesIO(r_cw.content))
-                        im_tt = Image.open(io.BytesIO(r_tt.content))
-                        if kind == "gray_png":
-                            ok = im_cw.mode in ("L", "LA") and im_tt.mode in ("L", "LA")
-                        else:
-                            ok = im_cw.mode == "L" and im_tt.mode == "L"
-                        parity = f"mode cw={im_cw.mode} vs tt={im_tt.mode}"
                     else:
-                        ok, parity = False, f"FAIL unknown kind {kind!r}"
+                        ok, parity = evaluate_response(kind, path, r_cw, r_tt)
 
                 ok = bool(ok)
                 tag = "PASS" if ok else "FAIL"
