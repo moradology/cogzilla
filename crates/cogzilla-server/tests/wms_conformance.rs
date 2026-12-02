@@ -592,3 +592,60 @@ async fn a_geotiff_of_sample_values_keeps_its_nodata() {
     assert_eq!(default, map("&TRANSPARENT=TRUE").await);
     assert_eq!(default, map("&BGCOLOR=0xFF0000").await);
 }
+
+// WMS 1.3.0 §7.3.3.6: "If a request contains a BBOX whose area does not overlap at all with the
+// <BoundingBox> element in the service metadata for the requested layer, the server shall
+// return empty content (that is, a blank map or an graphic element file with no elements) for
+// that map. Any features that are partly or entirely contained in the Bounding Box shall be
+// returned in the appropriate format." WMS 1.1.1 §6.5.6 says the same with "should".
+#[tokio::test]
+async fn a_bbox_outside_the_layer_is_a_blank_map() {
+    let (_temp, url) = fixture();
+    let engine = test_engine();
+    const OUTSIDE: &str = "10,10,11,11";
+    for (version, crs) in [("1.3.0", "CRS=CRS:84"), ("1.1.1", "SRS=EPSG:4326")] {
+        let map = |style: &'static str, bbox: &'static str, format: &'static str, more: &'static str| {
+            let (engine, url) = (Arc::clone(&engine), url.clone());
+            async move {
+                let query = format!(
+                    "REQUEST=GetMap&VERSION={version}&LAYERS=cog&STYLES=&{crs}&BBOX={bbox}&WIDTH=64&HEIGHT=32&FORMAT={format}{more}"
+                );
+                let response = get(&engine, &format!("/cog/wms?url={url}&{style}&{query}")).await;
+                assert_eq!(response.status, StatusCode::OK, "{version} {format}{more}: {}", text(&response));
+                assert_eq!(response.content_type(), Some(format), "{version} {format}{more}");
+                response.body
+            }
+        };
+
+        // PNG: white, the BGCOLOR, or transparent, at the requested size.
+        for (more, colour) in [("", [255, 255, 255, 255]), ("&BGCOLOR=0x336699", [0x33, 0x66, 0x99, 255]), ("&TRANSPARENT=TRUE", [0, 0, 0, 0])] {
+            let (width, height, rgba) = decode_png_rgba(&map("rescale=0,1", OUTSIDE, "image/png", more).await);
+            assert_eq!((width, height), (64, 32), "{version}{more}");
+            assert!(rgba.chunks_exact(4).all(|p| p == colour), "{version}{more}: {:?}", &rgba[..4]);
+        }
+        // JPEG: the background colour, which a flat picture keeps exactly or nearly so.
+        let jpeg = decode_jpeg_rgb(&map("rescale=0,1", OUTSIDE, "image/jpeg", "&BGCOLOR=0x336699").await);
+        assert_eq!(jpeg.len(), 64 * 32 * 3);
+        assert!(jpeg.chunks_exact(3).all(|p| p.iter().zip([0x33u8, 0x66, 0x99]).all(|(got, want)| got.abs_diff(want) <= 3)));
+        // "If the picture format does not support transparency, then the server shall respond
+        // with a non-transparent image" (§7.3.3.9): a JPEG all the same, here a grey one.
+        let jpeg = decode_jpeg_rgb(&map("rescale=0,1", OUTSIDE, "image/jpeg", "&TRANSPARENT=TRUE").await);
+        assert!(jpeg.len() == 64 * 32 || jpeg.len() == 64 * 32 * 3, "{version}: {}", jpeg.len());
+        // WebP: opaque, or with an alpha channel.
+        assert!(!webp_has_alpha(&map("rescale=0,1", OUTSIDE, "image/webp", "").await));
+        assert!(webp_has_alpha(&map("rescale=0,1", OUTSIDE, "image/webp", "&TRANSPARENT=TRUE").await));
+        // The 8-bit GeoTIFF of a styled request: the colour in every pixel.
+        let tiff = map("rescale=0,1", OUTSIDE, "image/tiff", "&BGCOLOR=0x336699").await;
+        let (samples, bits, format, pixels) = tiff_pixels(&tiff);
+        assert_eq!((samples, bits, format, pixels.len()), (3, 8, 1, 64 * 32 * 3), "{version}");
+        assert!(pixels.chunks_exact(3).all(|p| p == [0x33, 0x66, 0x99]), "{version}");
+        // The GeoTIFF of sample values: laid out as the one of a box that overlaps, all no data.
+        let blank = map("bidx=1", OUTSIDE, "image/tiff", "").await;
+        let partly = map("bidx=1", HALF_OUTSIDE, "image/tiff", "").await;
+        let (samples, bits, format, pixels) = tiff_pixels(&blank);
+        let (partly_samples, partly_bits, partly_format, partly_pixels) = tiff_pixels(&partly);
+        assert_eq!((samples, bits, format, pixels.len()), (partly_samples, partly_bits, partly_format, partly_pixels.len()), "{version}");
+        assert_eq!((bits, format), (32, 3), "{version}: float32");
+        assert!(pixels.chunks_exact(4 * samples).all(|p| f32::from_le_bytes(p[..4].try_into().unwrap()).is_nan()), "{version}");
+    }
+}

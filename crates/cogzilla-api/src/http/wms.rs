@@ -239,7 +239,7 @@ async fn handle_cog_wms_inner(
             let custom_lut = resolve_custom_lut(pq, &cogs[0], &bands)?;
             let cf = pq.parse_color_formula()?;
             let resample = resolve_resample(Some(engine), pq, Some(&cogs[0]), dst_epsg);
-            let data = render_crs_bbox_style_with_ortho(&engine.tiler,
+            let rendered = render_crs_bbox_style_with_ortho(&engine.tiler,
                 &cogs,
                 bbox,
                 &dst_crs,
@@ -256,19 +256,42 @@ async fn handle_cog_wms_inner(
                 pq.unscale,
                 &pq.ortho_options(),
             )
-            .await?;
-            let (data, fmt) = if opaque {
-                let mut rgba = data.to_vec();
-                if rgba.len() != out_w as usize * out_h as usize * 4 {
-                    return Err(EngineError::NotImplemented("an opaque WMS map of this style (not an RGBA picture of the requested size)".into()));
+            .await;
+            // "If a request contains a BBOX whose area does not overlap at all with the
+            // <BoundingBox> element in the service metadata for the requested layer, the server
+            // shall return empty content (that is, a blank map ...) for that map." (WMS 1.3.0
+            // §7.3.3.6; WMS 1.1.1 §6.5.6 says "should".) The renderer refuses such a box.
+            let rendered = match rendered {
+                Ok(data) => Some(data),
+                Err(EngineError::NotFound(why)) if why.contains("is outside dataset bounds") => None,
+                Err(e) => return Err(e),
+            };
+            let pixels = out_w as usize * out_h as usize;
+            let (data, fmt) = match rendered {
+                Some(data) if !opaque => (data, fmt),
+                // An opaque map, or a blank picture: RGBA pixels, clear where there is no data.
+                rendered if picture => {
+                    let mut rgba = rendered.map_or_else(|| vec![0u8; pixels * 4], |data| data.to_vec());
+                    if rgba.len() != pixels * 4 {
+                        return Err(EngineError::NotImplemented("an opaque WMS map of this style (not an RGBA picture of the requested size)".into()));
+                    }
+                    if opaque {
+                        lay_on_background(&mut rgba, bgcolor);
+                    }
+                    match fmt {
+                        OutputFormat::RawRgba => (Bytes::from(rgba), fmt),
+                        _ => (encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, !opaque), fmt),
+                    }
                 }
-                lay_on_background(&mut rgba, bgcolor);
-                match fmt {
-                    OutputFormat::RawRgba => (Bytes::from(rgba), fmt),
-                    _ => (encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, false), fmt),
+                // A blank GeoTIFF of sample values: every sample is no data.
+                _ => {
+                    let samples = pixels * bands.output_bands().max(1);
+                    if matches!(fmt, OutputFormat::RawF64) {
+                        (Bytes::from(f64::NAN.to_le_bytes().repeat(samples)), fmt)
+                    } else {
+                        (Bytes::from(f32::NAN.to_le_bytes().repeat(samples)), OutputFormat::RawF32)
+                    }
                 }
-            } else {
-                (data, fmt)
             };
             let (data, ct) = finalize_image_output(
                 data,
