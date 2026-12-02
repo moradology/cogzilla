@@ -27,6 +27,29 @@ enum WmsOutcome {
     ServiceException(String, &'static str),
 }
 
+/// A request that is invalid by the WMS standard, which the server answers with a service
+/// exception report (WMS 1.3.0 §6.11, WMS 1.1.1 §6.7). `code` is one of the codes those
+/// standards define, or `None` where they define none.
+struct WmsFault {
+    code: Option<&'static str>,
+    message: String,
+}
+
+impl WmsFault {
+    fn uncoded(message: impl Into<String>) -> Self {
+        Self { code: None, message: message.into() }
+    }
+
+    fn coded(code: &'static str, message: impl Into<String>) -> Self {
+        Self { code: Some(code), message: message.into() }
+    }
+
+    fn report(&self, version: WmsVersion) -> WmsOutcome {
+        let (xml, ct) = build_wms_service_exception(self.code, &self.message, version);
+        WmsOutcome::ServiceException(xml, ct)
+    }
+}
+
 /// Handle OGC WMS 1.1.1 / 1.3.0 (`GET /cog/wms`) `GetCapabilities` and `GetMap` requests.
 pub(super) async fn handle_cog_wms(
     engine: &TileEngine,
@@ -59,44 +82,63 @@ async fn handle_cog_wms_inner(
 ) -> Result<WmsOutcome, EngineError> {
     let mut wms_request: Option<String> = None;
     let mut wms_version: Option<String> = None;
+    let mut wms_wmtver: Option<String> = None;
+    let mut wms_service: Option<String> = None;
     let mut wms_layers_raw: Option<String> = None;
+    let mut wms_styles_raw: Option<String> = None;
     let mut wms_srs: Option<String> = None;
     let mut wms_crs_raw: Option<String> = None;
     let mut wms_bbox_raw: Option<String> = None;
     let mut wms_width_raw: Option<String> = None;
     let mut wms_height_raw: Option<String> = None;
     let mut wms_format_raw: Option<String> = None;
-    let mut wms_transparent: Option<bool> = None;
+    let mut wms_transparent_raw: Option<String> = None;
     for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         match query_key(k).to_ascii_lowercase().as_str() {
             "request" => wms_request = Some(percent_decode(v).trim().to_ascii_lowercase()),
             "version" => wms_version = Some(percent_decode(v).trim().to_string()),
+            "wmtver" => wms_wmtver = Some(percent_decode(v).trim().to_string()),
+            "service" => wms_service = Some(percent_decode(v)),
             "layers" => wms_layers_raw = Some(percent_decode(v)),
+            "styles" => wms_styles_raw = Some(percent_decode(v)),
             "srs" => wms_srs = Some(percent_decode(v)),
             "crs" => wms_crs_raw = Some(percent_decode(v)),
             "bbox" => wms_bbox_raw = Some(percent_decode(v)),
             "width" => wms_width_raw = Some(percent_decode(v)),
             "height" => wms_height_raw = Some(percent_decode(v)),
             "format" | "f" => wms_format_raw = Some(percent_decode(v)),
-            "transparent" => {
-                let dec = percent_decode(v);
-                match parse_bool_param(dec.trim()) {
-                    Some(b) => wms_transparent = Some(b),
-                    None => {
-                        return Err(EngineError::BadRequest(format!(
-                            "invalid WMS TRANSPARENT '{dec}' (expected TRUE or FALSE)"
-                        )));
-                    }
-                }
-            }
+            "transparent" => wms_transparent_raw = Some(percent_decode(v)),
             _ => {}
         }
     }
 
+    // WMS 1.1.1 §7.1.3.1: WMS 1.0.0 named the parameter WMTVER, a later server accepts either
+    // form, and VERSION takes precedence when both are given.
+    let wms_version = wms_version.or(wms_wmtver);
+    // The version a report is written for when the request's own cannot be used: the one it
+    // names if that is a version number, else 1.1.1 for a request that names its reference
+    // system the 1.1.1 way (SRS and no CRS), else 1.3.0.
+    let report_as = match wms_version.as_deref().filter(|v| !v.is_empty()).map(|v| negotiate_wms_version(Some(v))) {
+        Some(Ok(version)) => version,
+        _ if wms_crs_raw.is_none() && wms_srs.is_some() => WmsVersion::V1_1_1,
+        _ => WmsVersion::V1_3_0,
+    };
     match wms_request.as_deref() {
-        Some("getcapabilities") => {
-            let version = negotiate_wms_version(wms_version.as_deref())?;
+        // WMS 1.1.1 §7.1.3.3: the WMS 1.0.0 value "capabilities" is deprecated, "but for
+        // backwards compatibility a post-1.0.0 server shall accept either form without issuing
+        // a Service Exception". §7.2.3.2 says "should" of the 1.0.0 value "map".
+        Some(request @ ("getcapabilities" | "capabilities")) => {
+            // SERVICE=WMS is mandatory in GetCapabilities (WMS 1.3.0 Table 3, WMS 1.1.1 Table 4).
+            // The 1.0.0 request had no such parameter, so its form may leave it out.
+            let service = wms_service.as_deref().map(str::trim);
+            if service != Some("WMS") && !(request == "capabilities" && service.is_none()) {
+                return Ok(WmsFault::uncoded("WMS GetCapabilities requires SERVICE=WMS").report(report_as));
+            }
+            let version = match negotiate_wms_version(wms_version.as_deref()) {
+                Ok(version) => version,
+                Err(e) => return Ok(WmsFault::uncoded(fault_text(&e)).report(report_as)),
+            };
             let cogs = open_query_urls(engine, &pq.urls, None).await?;
             let crs = engine.get_or_build_crs(&cogs[0])?;
             let full = cogs[0].index.full_res();
@@ -117,68 +159,47 @@ async fn handle_cog_wms_inner(
             });
             let xml = build_wms_capabilities(host, raw_query, bounds, native, version);
             // WMS 1.1.1 §6.5.3 gives its capabilities document a MIME type of its own, and §6.6
-            // has the server return it.
+            // has the server return it. WMS 1.3.0 §7.2.3.1: the default is text/xml, FORMAT may
+            // ask for another advertised format, and an unsupported one gets the default.
             let content_type = match version {
                 WmsVersion::V1_1_1 => "application/vnd.ogc.wms_xml",
-                WmsVersion::V1_3_0 => "application/xml",
+                WmsVersion::V1_3_0 if wms_format_raw.as_deref().map(str::trim) == Some("application/xml") => "application/xml",
+                WmsVersion::V1_3_0 => "text/xml",
             };
             Ok(WmsOutcome::Payload(Bytes::from(xml), content_type))
         }
-        Some("getmap") => {
-            // Default to WMS 1.3.0 unless VERSION explicitly says 1.1.x or client sent WMS 1.1.1 SRS= without CRS=.
-            let is_wms_130 = match wms_version.as_deref() {
-                Some(v) => v.starts_with("1.3"),
-                None => !(wms_crs_raw.is_none() && wms_srs.is_some()),
+        Some("getmap" | "map") => {
+            // VERSION is mandatory in GetMap (WMS 1.3.0 §6.2.4 and Table 8, WMS 1.1.1 Table 8).
+            // Without it the report is written for 1.3.0, or for 1.1.1 when the request names
+            // its reference system the 1.1.1 way (SRS and no CRS).
+            let Some(version) = wms_version.as_deref().filter(|v| !v.is_empty()) else {
+                return Ok(WmsFault::uncoded("WMS GetMap requires VERSION (1.3.0 or 1.1.1)").report(report_as));
             };
-            let wms_ver = if is_wms_130 { WmsVersion::V1_3_0 } else { WmsVersion::V1_1_1 };
-            if let Err(msg) = validate_wms_layers(wms_layers_raw.as_deref()) {
-                let (xml, ct) = build_wms_service_exception("LayerNotDefined", &msg, wms_ver);
-                return Ok(WmsOutcome::ServiceException(xml, ct));
-            }
-            let bbox_str = wms_bbox_raw
-                .as_deref()
-                .ok_or_else(|| EngineError::BadRequest("WMS GetMap requires BBOX=minx,miny,maxx,maxy".into()))?;
-            let (mut bbox, None) = parse_bbox4(bbox_str)
-                .ok_or_else(|| EngineError::BadRequest(format!("invalid WMS BBOX '{bbox_str}'")))?
-            else {
-                return Err(EngineError::BadRequest(format!("invalid WMS BBOX '{bbox_str}'")));
+            let wms_ver = match negotiate_wms_version(Some(version)) {
+                Ok(v) => v,
+                Err(e) => return Ok(WmsFault::uncoded(fault_text(&e)).report(report_as)),
             };
-            let parse_dim = |raw: Option<&str>, name: &str| -> Result<u32, EngineError> {
-                let s = raw.ok_or_else(|| EngineError::BadRequest(format!("WMS GetMap requires {name}")))?;
-                let n = s
-                    .trim()
-                    .parse::<u32>()
-                    .map_err(|_| EngineError::BadRequest(format!("invalid WMS {name} '{s}'")))?;
-                if !(1..=4096).contains(&n) {
-                    return Err(EngineError::BadRequest(format!(
-                        "WMS {name} must be between 1 and 4096 (got {n})"
-                    )));
-                }
-                Ok(n)
+            let is_wms_130 = wms_ver == WmsVersion::V1_3_0;
+            // Everything the standard makes invalid in the request itself is checked here, before
+            // the dataset is opened, and answered with a service exception report.
+            let request = match parse_getmap_request(&GetMapParams {
+                is_wms_130,
+                layers: wms_layers_raw.as_deref(),
+                styles: wms_styles_raw.as_deref(),
+                // The reference system is CRS in 1.3.0 (Table 8) and SRS in 1.1.1 (Table 8).
+                crs: if is_wms_130 { wms_crs_raw.as_deref() } else { wms_srs.as_deref() },
+                bbox: wms_bbox_raw.as_deref(),
+                width: wms_width_raw.as_deref(),
+                height: wms_height_raw.as_deref(),
+                format: wms_format_raw.as_deref(),
+                transparent: wms_transparent_raw.as_deref(),
+                webp_quality: pq.webp_quality,
+                jpeg_quality: pq.jpeg_quality,
+            }) {
+                Ok(request) => request,
+                Err(fault) => return Ok(fault.report(wms_ver)),
             };
-            let out_w = parse_dim(wms_width_raw.as_deref(), "WIDTH")?;
-            let out_h = parse_dim(wms_height_raw.as_deref(), "HEIGHT")?;
-            let crs_str = wms_crs_raw
-                .as_deref()
-                .or(wms_srs.as_deref())
-                .unwrap_or("EPSG:3857");
-            let (dst_crs, dst_epsg) =
-                parse_coord_crs_with_epsg(crs_str).map_err(EngineError::BadRequest)?;
-            let crs_lower = crs_str.trim().to_ascii_lowercase();
-            let is_crs84 = crs_lower == "crs:84"
-                || crs_lower == "crs84"
-                || crs_lower.ends_with(":crs84")
-                || crs_lower.ends_with("/crs84");
-            // OGC WMS 1.3.0 specifies (lat, lon) axis order for geographic EPSG CRSes (unlike CRS:84 and WMS 1.1.1).
-            if is_wms_130 && dst_crs.is_geographic() && !is_crs84 {
-                bbox = [bbox[1], bbox[0], bbox[3], bbox[2]];
-            }
-            let bbox = resolve_input_bbox(bbox, Some(&dst_crs))?;
-            let (fmt, ct) = parse_wms_format(
-                wms_format_raw.as_deref(),
-                pq.webp_quality,
-                pq.jpeg_quality,
-            )?;
+            let GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent: wms_transparent } = request;
             // Default transparent nodata mask for COG overlays unless TRANSPARENT=FALSE is passed.
             let return_mask = wms_transparent.unwrap_or(pq.return_mask);
             let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
@@ -233,13 +254,136 @@ async fn handle_cog_wms_inner(
                 geotiff_stage_options(pq, fmt, ct, false),
             );
             *geo_meta = Some((bbox, Some(dst_epsg), is_crs84));
+            // "the Content-type header of the response shall be exactly the MIME type given in
+            // the valid request" (WMS 1.3.0 §6.10, WMS 1.1.1 §6.6): the GeoTIFF the other routes
+            // label `image/tiff; application=geotiff` is the `image/tiff` this one advertises.
+            let ct = if ct.starts_with("image/tiff") { "image/tiff" } else { ct };
             Ok(WmsOutcome::Payload(data, ct))
         }
-        Some(other) => Err(EngineError::BadRequest(format!(
+        // GetFeatureInfo is optional and not offered; WMS 1.3.0 Table E.1 has a code for that,
+        // the WMS 1.1.1 table (A.1) has none.
+        Some("getfeatureinfo") => {
+            let message = "WMS GetFeatureInfo is not supported (use GetCapabilities or GetMap)";
+            Ok(match report_as {
+                WmsVersion::V1_3_0 => WmsFault::coded("OperationNotSupported", message),
+                WmsVersion::V1_1_1 => WmsFault::uncoded(message),
+            }
+            .report(report_as))
+        }
+        Some(other) => Ok(WmsFault::uncoded(format!(
             "unsupported WMS REQUEST '{other}' (use GetCapabilities or GetMap)"
-        ))),
-        None => Err(EngineError::BadRequest(
-            "WMS requires REQUEST=GetCapabilities or REQUEST=GetMap".into(),
-        )),
+        ))
+        .report(report_as)),
+        None => Ok(WmsFault::uncoded("WMS requires REQUEST=GetCapabilities or REQUEST=GetMap").report(report_as)),
     }
+}
+
+/// An error's text for a service exception, without the prefix its type prints for JSON bodies.
+fn fault_text(error: &impl std::fmt::Display) -> String {
+    let text = error.to_string();
+    text.strip_prefix("invalid request: ").map(str::to_string).unwrap_or(text)
+}
+
+/// The GetMap parameters the WMS standards define, as sent.
+struct GetMapParams<'a> {
+    is_wms_130: bool,
+    layers: Option<&'a str>,
+    styles: Option<&'a str>,
+    crs: Option<&'a str>,
+    bbox: Option<&'a str>,
+    width: Option<&'a str>,
+    height: Option<&'a str>,
+    format: Option<&'a str>,
+    transparent: Option<&'a str>,
+    webp_quality: Option<f32>,
+    jpeg_quality: u8,
+}
+
+/// A GetMap request that is valid by the standard.
+struct GetMapRequest {
+    /// The box in `dst_crs`, east or longitude first.
+    bbox: [f64; 4],
+    dst_crs: cogzilla_tiler::deps::proj::CrsModel,
+    dst_epsg: u16,
+    is_crs84: bool,
+    out_w: u32,
+    out_h: u32,
+    fmt: cogzilla_tiler::deps::kernel::OutputFormat,
+    ct: &'static str,
+    transparent: Option<bool>,
+}
+
+/// Check a GetMap request against WMS 1.3.0 §7.3.3 / WMS 1.1.1 §7.2.3. An `Err` is a request
+/// the standard calls invalid, with the exception code the standard gives that case, if any.
+fn parse_getmap_request(p: &GetMapParams<'_>) -> Result<GetMapRequest, WmsFault> {
+    validate_wms_layers(p.layers).map_err(|msg| WmsFault::coded("LayerNotDefined", msg))?;
+    // "A server shall throw a service exception (code = StyleNotDefined) if an unadvertised
+    // Style is requested. A client may request the default Style using a null value (as in
+    // "STYLES=")." (1.3.0 §7.3.3.4) The layer advertises no named style.
+    let styles = p.styles.ok_or_else(|| {
+        WmsFault::uncoded("WMS GetMap requires STYLES (STYLES= asks for the default style)")
+    })?;
+    if let Some(named) = styles.split(',').map(str::trim).find(|style| !style.is_empty()) {
+        return Err(WmsFault::coded(
+            "StyleNotDefined",
+            format!("unknown WMS style '{named}' (the layer has only its default style: STYLES=)"),
+        ));
+    }
+    let crs_name = if p.is_wms_130 { "CRS" } else { "SRS" };
+    let crs_str = p
+        .crs
+        .filter(|crs| !crs.trim().is_empty())
+        .ok_or_else(|| WmsFault::uncoded(format!("WMS GetMap requires {crs_name}")))?;
+    // "If a request contains a CRS not offered by a particular server, the server shall throw
+    // a service exception (code = "InvalidCRS")" (1.3.0 §7.3.3.5); InvalidSRS in 1.1.1 §6.5.5.
+    let (dst_crs, dst_epsg) = parse_coord_crs_with_epsg(crs_str)
+        .map_err(|e| WmsFault::coded(if p.is_wms_130 { "InvalidCRS" } else { "InvalidSRS" }, e))?;
+    let crs_lower = crs_str.trim().to_ascii_lowercase();
+    let is_crs84 = crs_lower == "crs:84"
+        || crs_lower == "crs84"
+        || crs_lower.ends_with(":crs84")
+        || crs_lower.ends_with("/crs84");
+    let bbox_str = p.bbox.ok_or_else(|| WmsFault::uncoded("WMS GetMap requires BBOX=minx,miny,maxx,maxy"))?;
+    let Some((mut bbox, None)) = parse_bbox4(bbox_str) else {
+        return Err(WmsFault::uncoded(format!("invalid WMS BBOX '{bbox_str}'")));
+    };
+    // "If a request contains an invalid BBOX (e.g. one whose minimum X is greater than or equal
+    // to the maximum X, or whose minimum Y is greater than or equal to the maximum Y) the
+    // server shall throw a service exception." (1.3.0 §7.3.3.6)
+    if !bbox.iter().all(|v| v.is_finite()) || bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
+        return Err(WmsFault::uncoded(format!(
+            "invalid WMS BBOX '{bbox_str}' (each minimum must be less than its maximum)"
+        )));
+    }
+    // OGC WMS 1.3.0 specifies (lat, lon) axis order for geographic EPSG CRSes (unlike CRS:84 and WMS 1.1.1).
+    if p.is_wms_130 && dst_crs.is_geographic() && !is_crs84 {
+        bbox = [bbox[1], bbox[0], bbox[3], bbox[2]];
+    }
+    let bbox = resolve_input_bbox(bbox, Some(&dst_crs)).map_err(|e| WmsFault::uncoded(fault_text(&e)))?;
+    let dim = |raw: Option<&str>, name: &str| -> Result<u32, WmsFault> {
+        let s = raw.ok_or_else(|| WmsFault::uncoded(format!("WMS GetMap requires {name}")))?;
+        let n = s.trim().parse::<u32>().map_err(|_| WmsFault::uncoded(format!("invalid WMS {name} '{s}'")))?;
+        if !(1..=4096).contains(&n) {
+            return Err(WmsFault::uncoded(format!("WMS {name} must be between 1 and 4096 (got {n})")));
+        }
+        Ok(n)
+    };
+    let (out_w, out_h) = (dim(p.width, "WIDTH")?, dim(p.height, "HEIGHT")?);
+    // "If the request specifies a format not supported by the server, the server shall issue a
+    // service exception (code = InvalidFormat)." (1.3.0 §7.3.3.7)
+    // "The mandatory FORMAT parameter states the desired format of the map. ... There is no
+    // default format." (1.3.0 §7.3.3.7)
+    let format = p
+        .format
+        .filter(|format| !format.trim().is_empty())
+        .ok_or_else(|| WmsFault::uncoded("WMS GetMap requires FORMAT"))?;
+    let (fmt, ct) = parse_wms_format(Some(format), p.webp_quality, p.jpeg_quality)
+        .map_err(|e| WmsFault::coded("InvalidFormat", fault_text(&e)))?;
+    let transparent = match p.transparent {
+        None => None,
+        Some(raw) => Some(parse_bool_param(raw.trim()).ok_or_else(|| {
+            WmsFault::uncoded(format!("invalid WMS TRANSPARENT '{raw}' (expected TRUE or FALSE)"))
+        })?),
+    };
+    Ok(GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent })
 }

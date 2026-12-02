@@ -790,7 +790,7 @@ async fn snap_cog_wms_capabilities_1_1_1() {
 async fn wms_getcapabilities_answers_in_the_negotiated_version() {
     let (_temp, url) = cog_fixture();
     let engine = test_engine();
-    let v130 = ("<WMS_Capabilities version=\"1.3.0\"", "application/xml");
+    let v130 = ("<WMS_Capabilities version=\"1.3.0\"", "text/xml");
     let v111 = ("<WMT_MS_Capabilities version=\"1.1.1\"", "application/vnd.ogc.wms_xml");
     for (version, (root, content_type)) in [
         ("", v130),
@@ -869,7 +869,7 @@ async fn wms_layer_has_a_bounding_box_for_every_crs_it_lists_and_serves_each() {
                 ["minx", "miny", "maxx", "maxy"].map(|name| xml_attribute(tag, name)).join(","),
             );
             let uri = format!(
-                "/cog/wms?SERVICE=WMS&REQUEST=GetMap&VERSION={version}&LAYERS=cog&{crs_attribute}={crs}&BBOX={bbox}&WIDTH=64&HEIGHT=64&FORMAT=image/tiff&url={url}&bidx=1"
+                "/cog/wms?SERVICE=WMS&REQUEST=GetMap&VERSION={version}&LAYERS=cog&STYLES=&{crs_attribute}={crs}&BBOX={bbox}&WIDTH=64&HEIGHT=64&FORMAT=image/tiff&url={url}&bidx=1"
             );
             let response = get_hdrs(&engine, &uri, &[]).await;
             assert_eq!(response.status, StatusCode::OK, "{version} {crs}: {}", String::from_utf8_lossy(&response.body));
@@ -916,7 +916,7 @@ async fn wms_getmap_reads_epsg_4326_bbox_in_the_axis_order_of_its_version() {
         let (engine, url) = (Arc::clone(&engine), url.clone());
         async move {
             let uri = format!(
-                "/cog/wms?SERVICE=WMS&REQUEST=GetMap&VERSION={version}&LAYERS=cog&{crs}&BBOX={bbox}&WIDTH=64&HEIGHT=32&FORMAT=image/tiff&url={url}&bidx=1"
+                "/cog/wms?SERVICE=WMS&REQUEST=GetMap&VERSION={version}&LAYERS=cog&STYLES=&{crs}&BBOX={bbox}&WIDTH=64&HEIGHT=32&FORMAT=image/tiff&url={url}&bidx=1"
             );
             get_hdrs(&engine, &uri, &[]).await
         }
@@ -929,7 +929,6 @@ async fn wms_getmap_reads_epsg_4326_bbox_in_the_axis_order_of_its_version() {
     for (version, crs, bbox) in [
         ("1.3.0", "CRS=EPSG:4326", lat_lon),
         ("1.1.1", "SRS=EPSG:4326", lon_lat),
-        ("1.1.1", "CRS=EPSG:4326", lon_lat),
         ("1.0.0", "SRS=EPSG:4326", lon_lat),
     ] {
         let response = map(version, crs, bbox).await;

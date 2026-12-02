@@ -103,6 +103,7 @@ pub fn build_wms_capabilities(
         };
         return format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE WMT_MS_Capabilities SYSTEM "http://schemas.opengis.net/wms/1.1.1/capabilities_1_1_1.dtd">
 <WMT_MS_Capabilities version="1.1.1">
   <Service>
     <Name>OGC:WMS</Name>
@@ -152,7 +153,7 @@ pub fn build_wms_capabilities(
     };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
-<WMS_Capabilities version="1.3.0" xmlns="http://www.opengis.net/wms" xmlns:xlink="http://www.w3.org/1999/xlink">
+<WMS_Capabilities version="1.3.0" xmlns="http://www.opengis.net/wms" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.opengis.net/wms http://schemas.opengis.net/wms/1.3.0/capabilities_1_3_0.xsd">
   <Service>
     <Name>WMS</Name>
     <Title>cogzilla COG WMS</Title>
@@ -226,18 +227,19 @@ pub fn validate_wms_layers(raw: Option<&str>) -> Result<(), String> {
 
 /// Build an OGC WMS `ServiceExceptionReport` XML document and its MIME content type.
 pub fn build_wms_service_exception(
-    code: &str,
+    code: Option<&str>,
     message: &str,
     version: WmsVersion,
 ) -> (String, &'static str) {
-    let code_esc = cogzilla_tiler::metadata::xml_escape(code);
+    let code_attr = code.map_or(String::new(), |c| format!(" code=\"{}\"", cogzilla_tiler::metadata::xml_escape(c)));
     let msg_esc = cogzilla_tiler::metadata::xml_escape(message);
     match version {
         WmsVersion::V1_1_1 => (
             format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE ServiceExceptionReport SYSTEM "http://schemas.opengis.net/wms/1.1.1/exception_1_1_1.dtd">
 <ServiceExceptionReport version="1.1.1">
-  <ServiceException code="{code_esc}">{msg_esc}</ServiceException>
+  <ServiceException{code_attr}>{msg_esc}</ServiceException>
 </ServiceExceptionReport>"#
             ),
             "application/vnd.ogc.se_xml",
@@ -245,11 +247,11 @@ pub fn build_wms_service_exception(
         WmsVersion::V1_3_0 => (
             format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
-<ServiceExceptionReport version="1.3.0" xmlns="http://www.opengis.net/ogc">
-  <ServiceException code="{code_esc}">{msg_esc}</ServiceException>
+<ServiceExceptionReport version="1.3.0" xmlns="http://www.opengis.net/ogc" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.opengis.net/ogc http://schemas.opengis.net/wms/1.3.0/exceptions_1_3_0.xsd">
+  <ServiceException{code_attr}>{msg_esc}</ServiceException>
 </ServiceExceptionReport>"#
             ),
-            "application/xml",
+            "text/xml",
         ),
     }
 }
