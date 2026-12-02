@@ -814,6 +814,29 @@ impl LambertAzimuthalEqualArea {
     }
 }
 
+/// Krüger 4th-order third-flattening series for meridian distance:
+/// returns `(rect_a, to_mu, from_mu)` where meridian arc length from the equator is
+/// `M(lat) = rect_a * mu(lat)` and `mu(lat) = lat + Σ to_mu[i] * sin(2*(i+1)*lat)`.
+/// On a sphere (`f == 0`), `rect_a == a` and both coefficient arrays are zero.
+fn meridional_arc_series(ellip: Ellipsoid) -> (f64, [f64; 4], [f64; 4]) {
+    let n = ellip.f / (2.0 - ellip.f);
+    let (n2, n3, n4) = (n * n, n * n * n, n * n * n * n);
+    let rect_a = (ellip.a / (1.0 + n)) * (1.0 + n2 / 4.0 + n4 / 64.0);
+    let to_mu = [
+        -1.5 * n + (9.0 / 16.0) * n3,
+        (15.0 / 16.0) * n2 - (15.0 / 32.0) * n4,
+        -(35.0 / 48.0) * n3,
+        (315.0 / 512.0) * n4,
+    ];
+    let from_mu = [
+        1.5 * n - (27.0 / 32.0) * n3,
+        (21.0 / 16.0) * n2 - (55.0 / 32.0) * n4,
+        (151.0 / 96.0) * n3,
+        (1097.0 / 512.0) * n4,
+    ];
+    (rect_a, to_mu, from_mu)
+}
+
 /// Sinusoidal (Sanson-Flamsteed), ellipsoidal or spherical. MODIS and VIIRS
 /// land products use the spherical form.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -834,25 +857,14 @@ pub struct Sinusoidal {
 
 impl Sinusoidal {
     pub fn new(ellip: Ellipsoid, lon0_deg: f64, false_easting: f64, false_northing: f64) -> Self {
-        let n = ellip.f / (2.0 - ellip.f);
-        let (n2, n3, n4) = (n * n, n * n * n, n * n * n * n);
+        let (rect_a, to_mu, from_mu) = meridional_arc_series(ellip);
         Self {
             a: ellip.a,
             e2: ellip.e2,
             lon0: lon0_deg.to_radians(),
-            rect_a: (ellip.a / (1.0 + n)) * (1.0 + n2 / 4.0 + n4 / 64.0),
-            to_mu: [
-                -1.5 * n + (9.0 / 16.0) * n3,
-                (15.0 / 16.0) * n2 - (15.0 / 32.0) * n4,
-                -(35.0 / 48.0) * n3,
-                (315.0 / 512.0) * n4,
-            ],
-            from_mu: [
-                1.5 * n - (27.0 / 32.0) * n3,
-                (21.0 / 16.0) * n2 - (55.0 / 32.0) * n4,
-                (151.0 / 96.0) * n3,
-                (1097.0 / 512.0) * n4,
-            ],
+            rect_a,
+            to_mu,
+            from_mu,
             false_easting,
             false_northing,
             unit: 1.0,
@@ -1144,16 +1156,29 @@ fn inverse_isometric_lat(psi: f64, e: f64) -> f64 {
     lat
 }
 
-/// Equirectangular / Equidistant Cylindrical projection (PROJ `+proj=eqc`, GeoTIFF `CT_Equirectangular = 17`).
+/// Equirectangular / Equidistant Cylindrical projection (PROJ `+proj=eqc`, EPSG method 1028,
+/// GeoTIFF `CT_Equirectangular = 17`).
 ///
 /// Covers `EPSG:32662` (Plate Carrée), `EPSG:32663`, `EPSG:4087` (World Equidistant Cylindrical),
-/// and user-defined Equirectangular CRSes.
+/// and user-defined Equirectangular CRSes. Uses the ellipsoidal equations (meridional arc length
+/// for northing and parallel radius `nu(lat_ts) * cos(lat_ts)` for easting) when `e^2 > 0`, and
+/// reduces to the spherical equations when `e^2 == 0`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Equirectangular {
     pub a: f64,
+    pub e2: f64,
     pub lon0: f64,
     pub lat0: f64,
     pub cos_lat_ts: f64,
+    /// Radius of the parallel at `lat_ts`: `a * cos(lat_ts) / sqrt(1 - e^2 * sin^2(lat_ts))` (m).
+    pub r_parallel: f64,
+    /// Rectifying radius: meridian distance from equator is `rect_a * mu` (m).
+    pub rect_a: f64,
+    /// Meridional arc distance at `lat0` (m).
+    pub m0: f64,
+    /// Series taking geodetic latitude to rectifying latitude, and back.
+    pub to_mu: [f64; 4],
+    pub from_mu: [f64; 4],
     pub false_easting: f64,
     pub false_northing: f64,
     pub unit: f64,
@@ -1168,27 +1193,61 @@ impl Equirectangular {
         false_easting: f64,
         false_northing: f64,
     ) -> Self {
+        let lat_ts = lat_ts_deg.to_radians();
+        let (sin_ts, cos_ts) = lat_ts.sin_cos();
+        let r_parallel = ellip.a * cos_ts / (1.0 - ellip.e2 * sin_ts * sin_ts).sqrt();
+        let lat0 = lat0_deg.to_radians();
+        let (rect_a, to_mu, from_mu) = meridional_arc_series(ellip);
+        let m0 = if ellip.e2 == 0.0 {
+            ellip.a * lat0
+        } else {
+            let mut mu0 = lat0;
+            for (i, k) in to_mu.iter().enumerate() {
+                mu0 += k * (2.0 * (i as f64 + 1.0) * lat0).sin();
+            }
+            rect_a * mu0
+        };
         Self {
             a: ellip.a,
+            e2: ellip.e2,
             lon0: lon0_deg.to_radians(),
-            lat0: lat0_deg.to_radians(),
-            cos_lat_ts: lat_ts_deg.to_radians().cos(),
+            lat0,
+            cos_lat_ts: cos_ts,
+            r_parallel,
+            rect_a,
+            m0,
+            to_mu,
+            from_mu,
             false_easting,
             false_northing,
             unit: 1.0,
         }
     }
 
+    #[inline(always)]
+    fn meridional_arc(&self, lat: f64) -> f64 {
+        let mut mu = lat;
+        for (i, k) in self.to_mu.iter().enumerate() {
+            mu += k * (2.0 * (i as f64 + 1.0) * lat).sin();
+        }
+        self.rect_a * mu
+    }
+
     /// Forward Equirectangular easting from longitude `lon` in **radians** -> CRS linear units.
     #[inline(always)]
     pub fn forward_x(&self, lon: f64) -> f64 {
-        (self.a * wrap_dlon(lon - self.lon0) * self.cos_lat_ts) / self.unit + self.false_easting
+        (self.r_parallel * wrap_dlon(lon - self.lon0)) / self.unit + self.false_easting
     }
 
     /// Forward Equirectangular northing from latitude `lat` in **radians** -> CRS linear units.
     #[inline(always)]
     pub fn forward_y(&self, lat: f64) -> f64 {
-        (self.a * (lat - self.lat0)) / self.unit + self.false_northing
+        let dy = if self.e2 == 0.0 {
+            self.a * (lat - self.lat0)
+        } else {
+            self.meridional_arc(lat) - self.m0
+        };
+        dy / self.unit + self.false_northing
     }
 
     /// Forward Equirectangular (Plate Carrée) projection: geodetic `(lon, lat)` in **radians** ->
@@ -1206,12 +1265,31 @@ impl Equirectangular {
     /// Returns `(f64::NAN, f64::NAN)` outside `|lat| <= π/2` or for non-finite inputs.
     #[inline(always)]
     pub fn inverse(&self, x: f64, y: f64) -> (f64, f64) {
-        let dlon = (x - self.false_easting) * self.unit / (self.a * self.cos_lat_ts);
-        let lat = self.lat0 + (y - self.false_northing) * self.unit / self.a;
-        if dlon.abs() > std::f64::consts::PI + 1e-9 || lat.abs() > std::f64::consts::FRAC_PI_2 + 1e-9 {
+        let dlon = (x - self.false_easting) * self.unit / self.r_parallel;
+        if !dlon.is_finite() || dlon.abs() > std::f64::consts::PI + 1e-9 {
             return (f64::NAN, f64::NAN);
         }
-        (self.lon0 + dlon, lat.clamp(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2))
+        let lat = if self.e2 == 0.0 {
+            let lat = self.lat0 + (y - self.false_northing) * self.unit / self.a;
+            if !lat.is_finite() || lat.abs() > std::f64::consts::FRAC_PI_2 + 1e-9 {
+                return (f64::NAN, f64::NAN);
+            }
+            lat
+        } else {
+            let mu = (self.m0 + (y - self.false_northing) * self.unit) / self.rect_a;
+            if !mu.is_finite() || mu.abs() > std::f64::consts::FRAC_PI_2 + 1e-9 {
+                return (f64::NAN, f64::NAN);
+            }
+            let mut lat = mu;
+            for (i, k) in self.from_mu.iter().enumerate() {
+                lat += k * (2.0 * (i as f64 + 1.0) * mu).sin();
+            }
+            lat
+        };
+        (
+            self.lon0 + dlon,
+            lat.clamp(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2),
+        )
     }
 }
 
@@ -2441,6 +2519,35 @@ mod tests {
         let (elo, ela) = eqc.inverse(ex, ey);
         assert!((elo.to_degrees() + 122.4).abs() < 1e-10);
         assert!((ela.to_degrees() - 37.8).abs() < 1e-10);
+
+        // EPSG:4087 at (25°E, 35°N) matches PROJ 9.8.1 ellipsoidal meridional arc (issue #1257).
+        let (x35, y35) = eqc.forward(25.0_f64.to_radians(), 35.0_f64.to_radians());
+        assert!((x35 - 2_782_987.269_832).abs() < 1e-3, "x35={x35}");
+        assert!((y35 - 3_874_592.901_695).abs() < 1e-3, "y35={y35}");
+
+        // Non-zero standard parallel + lat_0 + false origins on WGS84.
+        let eqc_ts = Equirectangular::new(Ellipsoid::WGS84, 40.0, 10.0, 20.0, 500_000.0, 100_000.0);
+        let (x_ts, y_ts) = eqc_ts.forward(30.0_f64.to_radians(), 45.0_f64.to_radians());
+        assert!((x_ts - 1_353_938.569_586).abs() < 1e-3, "x_ts={x_ts}");
+        assert!((y_ts - 3_979_089.544_743).abs() < 1e-3, "y_ts={y_ts}");
+        let (lo_ts, la_ts) = eqc_ts.inverse(x_ts, y_ts);
+        assert!((lo_ts.to_degrees() - 30.0).abs() < 1e-10);
+        assert!((la_ts.to_degrees() - 45.0).abs() < 1e-10);
+
+        // Spherical ellipsoid uses spherical equations.
+        let eqc_sph = Equirectangular::new(Ellipsoid::sphere(6_371_000.0), 40.0, 0.0, 20.0, 0.0, 0.0);
+        let (xs, ys) = eqc_sph.forward(25.0_f64.to_radians(), 35.0_f64.to_radians());
+        assert!((xs - 425_901.278_295).abs() < 1e-3, "xs={xs}");
+        assert!((ys - 3_891_822.432_560).abs() < 1e-3, "ys={ys}");
+        let (los, las) = eqc_sph.inverse(xs, ys);
+        assert!((los.to_degrees() - 25.0).abs() < 1e-10);
+        assert!((las.to_degrees() - 35.0).abs() < 1e-10);
+
+        // Out-of-domain and NaN inputs return (NaN, NaN).
+        let (nan_lo, nan_la) = eqc.inverse(f64::NAN, 0.0);
+        assert!(nan_lo.is_nan() && nan_la.is_nan());
+        let (oob_lo, oob_la) = eqc.inverse(0.0, 20_000_000.0);
+        assert!(oob_lo.is_nan() && oob_la.is_nan());
 
         let m2 = Mercator::new_2sp(Ellipsoid::WGS84, -41.0, 100.0, 0.0, 0.0);
         let (mx, my) = m2.forward(145.0_f64.to_radians(), (-37.8_f64).to_radians());

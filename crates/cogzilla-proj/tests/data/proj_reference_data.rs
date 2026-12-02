@@ -763,6 +763,67 @@ pub fn cases() -> Vec<Case> {
                 (17.11, 48.15, 1280187.860241149, 573496.4571232639),
             ],
         },
+        Case {
+            name: "EPSG:4087 WGS 84 / World Equidistant Cylindrical",
+            keys: GeoKeys { model_type: Some(1), projected_cs_type: Some(4087), ..Default::default() },
+            points: &[
+                (-122.4, -45.0, -13625505.673096687, -4984944.377977743),
+                (-10.0, -25.0, -1113194.9079327357, -2766054.169146023),
+                (0.0, 0.0, 0.0, 0.0),
+                (25.0, 35.0, 2782987.269831839, 3874592.9016949395),
+                (30.0, 45.0, 3339584.723798207, 4984944.377977743),
+                (135.0, 70.0, 15028131.257091932, 7768980.727770192),
+            ],
+        },
+        Case {
+            name: "EPSG:32662 WGS 84 / Plate Carree",
+            keys: GeoKeys { model_type: Some(1), projected_cs_type: Some(32662), ..Default::default() },
+            points: &[
+                (-122.4, -45.0, -13625505.673096687, -4984944.377977743),
+                (-10.0, -25.0, -1113194.9079327357, -2766054.169146023),
+                (25.0, 35.0, 2782987.269831839, 3874592.9016949395),
+                (135.0, 70.0, 15028131.257091932, 7768980.727770192),
+            ],
+        },
+        Case {
+            name: "EPSG:32663 WGS 84 / World Equidistant Cylindrical",
+            keys: GeoKeys { model_type: Some(1), projected_cs_type: Some(32663), ..Default::default() },
+            points: &[
+                (-122.4, -45.0, -13625505.673096687, -4984944.377977743),
+                (-10.0, -25.0, -1113194.9079327357, -2766054.169146023),
+                (25.0, 35.0, 2782987.269831839, 3874592.9016949395),
+                (135.0, 70.0, 15028131.257091932, 7768980.727770192),
+            ],
+        },
+        Case {
+            name: "custom Equirectangular on WGS84 (lat_ts=40, lon_0=20)",
+            keys: GeoKeys { model_type: Some(1), projected_cs_type: Some(32767), proj_coord_trans: Some(17), geographic_type: Some(4326), std_parallel_1: Some(40.0), center_lat: Some(0.0), center_long: Some(20.0), false_easting: Some(0.0), false_northing: Some(0.0), ..Default::default() },
+            points: &[
+                (-10.0, -25.0, -2561815.7087585526, -2766054.169146023),
+                (20.0, 0.0, 0.0, 0.0),
+                (25.0, 35.0, 426969.2847930922, 3874592.9016949395),
+                (30.0, 45.0, 853938.5695861841, 4984944.377977743),
+                (60.0, 65.0, 3415754.2783447364, 7211339.117308004),
+            ],
+        },
+        Case {
+            name: "custom Equirectangular on WGS84 with lat_0 and false origins",
+            keys: GeoKeys { model_type: Some(1), projected_cs_type: Some(32767), proj_coord_trans: Some(17), geographic_type: Some(4326), std_parallel_1: Some(40.0), center_lat: Some(10.0), center_long: Some(20.0), false_easting: Some(500000.0), false_northing: Some(100000.0), ..Default::default() },
+            points: &[
+                (-10.0, -25.0, -2061815.7087585526, -3771909.0023803953),
+                (25.0, 35.0, 926969.2847930922, 2868738.068460567),
+                (30.0, 45.0, 1353938.569586184, 3979089.5447433707),
+            ],
+        },
+        Case {
+            name: "custom Equirectangular on a sphere (lat_ts=40, lon_0=20)",
+            keys: GeoKeys { model_type: Some(1), projected_cs_type: Some(32767), proj_coord_trans: Some(17), semi_major_axis: Some(6371000.0), semi_minor_axis: Some(6371000.0), std_parallel_1: Some(40.0), center_lat: Some(0.0), center_long: Some(20.0), false_easting: Some(0.0), false_northing: Some(0.0), ..Default::default() },
+            points: &[
+                (-10.0, -25.0, -2555407.669772598, -2779873.1661139685),
+                (25.0, 35.0, 425901.2782954331, 3891822.4325595554),
+                (30.0, 45.0, 851802.5565908658, 5003771.699005143),
+            ],
+        },
     ]
 }
 
