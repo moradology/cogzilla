@@ -60,17 +60,22 @@ const BLOSC_PARALLEL_MIN_BYTES_FAST: usize = 2 * 1024 * 1024;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 const BLOSC_PARALLEL_MIN_BLOCKS: usize = 4;
 
-/// Maximum helper threads lent to a single Blosc chunk (1 caller + up to 3 helpers = 4 threads).
-/// Capped at 3 helpers because `std::thread::scope` spawn overhead dominates beyond 4–8 threads
-/// on 256 KiB Blosc blocks while 4 threads captures ~2.5x–2.7x on idle 4 MiB reads.
+/// Normal helper cap for multi-block chunks.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 const BLOSC_MAX_HELPERS: usize = 3;
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+const BLOSC_IDLE_LARGE_MAX_HELPERS: usize = 7;
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+const BLOSC_IDLE_LARGE_BYTES: usize = 8 * 1024 * 1024;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 thread_local! {
     /// True while running inside a helper thread spawned by [`decode_parallel`] or
     /// [`decode_blosc_blocks_parallel`], preventing nested helper fan-out.
     static IN_DECODE_HELPER: Cell<bool> = const { Cell::new(false) };
+    static IN_DECODE_CALLER: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -213,7 +218,7 @@ pub(crate) fn decode_parallel<T: Send, R: Send>(
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     let _caller = Caller::enter();
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    {
+    if !IN_DECODE_HELPER.with(Cell::get) {
         let callers = DECODING.0.load(Ordering::Relaxed).max(1);
         let wanted = helpers_wanted(items.len(), work, callers, budget());
         if wanted > 0 {
@@ -276,20 +281,27 @@ fn helpers_wanted(items: usize, work: DecodeWork, callers: usize, cpu_budget: us
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-struct Caller;
+pub(crate) struct Caller(bool);
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl Caller {
-    fn enter() -> Self {
-        DECODING.0.fetch_add(1, Ordering::Relaxed);
-        Self
+    pub(crate) fn enter() -> Self {
+        let register = !IN_DECODE_HELPER.with(Cell::get)
+            && !IN_DECODE_CALLER.with(|state| state.replace(true));
+        if register {
+            DECODING.0.fetch_add(1, Ordering::Relaxed);
+        }
+        Self(register)
     }
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl Drop for Caller {
     fn drop(&mut self) {
-        DECODING.0.fetch_sub(1, Ordering::Relaxed);
+        if self.0 {
+            DECODING.0.fetch_sub(1, Ordering::Relaxed);
+            IN_DECODE_CALLER.with(|state| state.set(false));
+        }
     }
 }
 
@@ -440,7 +452,11 @@ fn decode_with_helpers<T: Send, R: Send>(
                     .ok()
             })
             .collect();
-        work(None);
+        {
+            // A window already distributing chunks owns this parallel level on the caller too.
+            let _guard = (!handles.is_empty()).then(HelperThreadGuard::enter);
+            work(None);
+        }
         for handle in handles {
             if let Err(payload) = handle.join() {
                 std::panic::resume_unwind(payload);
@@ -463,14 +479,13 @@ fn decode_with_helpers<T: Send, R: Send>(
 /// `nbytes`, whether the sub-codec is entropy-coded (`zstd`/`zlib`), and current `callers`.
 ///
 /// Only fans out when the machine is lightly loaded (`callers <= 2`) and the chunk is large
-/// enough to amortize `std::thread::scope` spawn cost, capped at [`BLOSC_MAX_HELPERS`] (3 helpers
-/// = 4 total threads).
+/// enough to amortize scoped threads. A single root with a large chunk can use eight lanes.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 fn blosc_helpers_wanted(nblocks: usize, nbytes: usize, is_entropy: bool, callers: usize) -> usize {
     if nblocks < BLOSC_PARALLEL_MIN_BLOCKS || callers > 2 {
         return 0;
     }
-    let min_bytes = if is_entropy {
+    let min_bytes = if is_entropy || callers == 1 {
         BLOSC_PARALLEL_MIN_BYTES_ENTROPY
     } else {
         BLOSC_PARALLEL_MIN_BYTES_FAST
@@ -478,13 +493,22 @@ fn blosc_helpers_wanted(nblocks: usize, nbytes: usize, is_entropy: bool, callers
     if nbytes < min_bytes {
         return 0;
     }
+    // Give every lane at least two blocks in the eight-lane case.
+    let cap = if callers == 1
+        && nbytes >= BLOSC_IDLE_LARGE_BYTES
+        && nblocks >= 2 * (BLOSC_IDLE_LARGE_MAX_HELPERS + 1)
+    {
+        BLOSC_IDLE_LARGE_MAX_HELPERS
+    } else {
+        BLOSC_MAX_HELPERS
+    };
     (nblocks - 1)
         .min((nbytes / MIN_BYTES_PER_THREAD).saturating_sub(1))
-        .min(BLOSC_MAX_HELPERS)
+        .min(cap)
 }
 
 /// Decode independent Blosc blocks of a single chunk into disjoint `blocksize` slices of `out`,
-/// lending up to [`BLOSC_MAX_HELPERS`] threads from the process-wide decode budget when cores
+/// lending threads from the process-wide decode budget when cores
 /// are idle and running inline otherwise (including under high concurrency, nested helpers, or
 /// on `wasm32`).
 pub(crate) fn decode_blosc_blocks_parallel<S, E>(
@@ -498,11 +522,12 @@ where
     E: Send,
 {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    let _caller = Caller::enter();
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     {
         let in_helper = IN_DECODE_HELPER.with(Cell::get);
         let nblocks = out.len().div_ceil(blocksize);
         if !in_helper && nblocks >= BLOSC_PARALLEL_MIN_BLOCKS {
-            let _caller = Caller::enter();
             let callers = DECODING.0.load(Ordering::Relaxed).max(1);
             let wanted = blosc_helpers_wanted(nblocks, out.len(), is_entropy, callers);
             if wanted > 0 {
@@ -538,7 +563,7 @@ fn decode_blosc_blocks_with_helpers<S, E: Send>(
     helpers: HelperReservation,
 ) -> Result<(), E> {
     let queue = Mutex::new(out.chunks_mut(blocksize).enumerate());
-    let first_err: Mutex<Option<E>> = Mutex::new(None);
+    let first_err: Mutex<Option<(usize, E)>> = Mutex::new(None);
     let failed = AtomicBool::new(false);
 
     let work = |mut helper: Option<Helper>| {
@@ -562,8 +587,9 @@ fn decode_blosc_blocks_with_helpers<S, E: Send>(
             if let Err(err) = decode_block(j, out_block, &mut scratch) {
                 failed.store(true, Ordering::Relaxed);
                 let mut slot = first_err.lock().unwrap_or_else(PoisonError::into_inner);
-                if slot.is_none() {
-                    *slot = Some(err);
+                // The queue assigned every smaller index before this one.
+                if slot.as_ref().is_none_or(|(index, _)| j < *index) {
+                    *slot = Some((j, err));
                 }
                 return;
             }
@@ -589,7 +615,7 @@ fn decode_blosc_blocks_with_helpers<S, E: Send>(
         }
     });
 
-    if let Some(err) = first_err
+    if let Some((_, err)) = first_err
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner)
     {
@@ -915,7 +941,11 @@ mod tests {
         // Below block count or byte threshold -> inline.
         assert_eq!(blosc_helpers_wanted(3, 4 * 1024 * 1024, true, 1), 0);
         assert_eq!(blosc_helpers_wanted(4, 512 * 1024, true, 1), 0);
-        assert_eq!(blosc_helpers_wanted(4, 1024 * 1024, false, 1), 0);
+        assert_eq!(blosc_helpers_wanted(4, 1024 * 1024, false, 1), 3);
+        assert_eq!(blosc_helpers_wanted(4, 1024 * 1024, false, 2), 0);
+        assert_eq!(blosc_helpers_wanted(32, 8 * 1024 * 1024, false, 1), 7);
+        assert_eq!(blosc_helpers_wanted(32, 8 * 1024 * 1024, true, 2), 3);
+        assert_eq!(blosc_helpers_wanted(8, 8 * 1024 * 1024, true, 1), 3);
         // Entropy-coded 1 MiB (4 blocks) and fast-coded 2 MiB (8 blocks) fan out up to cap (3).
         assert_eq!(blosc_helpers_wanted(4, 1024 * 1024, true, 1), 3);
         assert_eq!(blosc_helpers_wanted(8, 2 * 1024 * 1024, false, 1), 3);
@@ -994,5 +1024,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decode_threads_in_use(), 0);
+    }
+
+    #[test]
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    fn caller_enter_is_reentrant_and_ignores_helpers() {
+        let _test = TEST_LOCK.blocking_lock();
+        assert_eq!(super::DECODING.0.load(Ordering::Relaxed), 0);
+        {
+            let _outer = super::Caller::enter();
+            assert_eq!(super::DECODING.0.load(Ordering::Relaxed), 1);
+            {
+                let _nested = super::Caller::enter();
+                assert_eq!(
+                    super::DECODING.0.load(Ordering::Relaxed),
+                    1,
+                    "nested Caller::enter must not double-count DECODING"
+                );
+            }
+            assert_eq!(super::DECODING.0.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(super::DECODING.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    fn decode_blosc_blocks_parallel_returns_lowest_block_error_deterministically() {
+        let _test = TEST_LOCK.blocking_lock();
+        if super::budget() < 2 {
+            return;
+        }
+        let bsize = 256 * 1024;
+        let mut out = vec![0u8; bsize * 8];
+        let block1_failed = std::sync::atomic::AtomicBool::new(false);
+        let err = decode_blosc_blocks_parallel(
+            &mut out,
+            bsize,
+            true,
+            || (),
+            |j, dst, _| -> Result<(), usize> {
+                if j == 0 {
+                    // Wait briefly so another worker can fail block 1 first.
+                    for _ in 0..200 {
+                        if block1_failed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    return Err(0);
+                }
+                if j == 1 {
+                    block1_failed.store(true, Ordering::Release);
+                    return Err(1);
+                }
+                dst.fill(1);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, 0, "must return lowest logical block index error");
+        assert_eq!(decode_threads_in_use(), 0);
+        assert_eq!(super::DECODING.0.load(Ordering::Relaxed), 0);
     }
 }

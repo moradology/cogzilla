@@ -105,6 +105,8 @@ pub fn decompress_blosc(
     expected: usize,
     chunk_key: &str,
 ) -> Result<Vec<u8>, ZarrError> {
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    let _caller = crate::decode_pool::Caller::enter();
     let hdr = BloscHeader::parse(src, chunk_key)?;
     if hdr.nbytes > expected || hdr.nbytes > MAX_DECODED_CHUNK_BYTES {
         return Err(blosc_err(
@@ -161,7 +163,7 @@ pub fn decompress_blosc(
         &mut out,
         hdr.blocksize,
         is_entropy,
-        || (Vec::with_capacity(hdr.blocksize), Vec::new()),
+        || (Vec::new(), Vec::new()),
         |j, out_block, (block_scratch, stream_scratch)| {
             let off_pos = BLOSC_MIN_HEADER_LEN + j * 4;
             let Some(&off_bytes) = src
@@ -263,19 +265,15 @@ pub fn decompress_blosc(
             }
 
             // Apply inverse filter(s) to the decoded block.
-            let filtered = if do_bitshuffle {
-                if blosc_block_is_bitshuffled(bsize, hdr.typesize) {
-                    unbitshuffle_bytes(block_scratch, hdr.typesize, chunk_key)?
-                } else {
-                    block_scratch.clone()
-                }
+            if do_bitshuffle && blosc_block_is_bitshuffled(bsize, hdr.typesize) {
+                let filtered = unbitshuffle_bytes(block_scratch, hdr.typesize, chunk_key)?;
+                out_block.copy_from_slice(&filtered);
             } else if do_shuffle {
-                unshuffle_bytes(block_scratch, hdr.typesize, chunk_key)?
+                let filtered = unshuffle_bytes(block_scratch, hdr.typesize, chunk_key)?;
+                out_block.copy_from_slice(&filtered);
             } else {
-                block_scratch.clone()
-            };
-
-            out_block.copy_from_slice(&filtered);
+                out_block.copy_from_slice(block_scratch);
+            }
             Ok(())
         },
     )?;
