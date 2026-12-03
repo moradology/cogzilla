@@ -1060,6 +1060,530 @@ mod tests {
     use super::*;
     use cogzilla_kernel::expr_vm::Op;
 
+    /// Pack `[WeightedResolved | hist_u32 (2048 u32) | var_partials (f32)]` into a 4-byte-aligned
+    /// `Vec<u32>` matching the layout copied from GPU staging buffers.
+    fn pack_weighted_readback(
+        resolved: WeightedResolved,
+        user_hist: &[u32],
+        cdf_hist: &[u32],
+        var_partials: &[f32],
+    ) -> Vec<u32> {
+        let mut words = Vec::with_capacity(
+            (RESOLVED_BYTES as usize) / 4 + 2 * CDF_BINS + var_partials.len(),
+        );
+        words.extend_from_slice(bytemuck::cast_slice(bytemuck::bytes_of(&resolved)));
+        let mut hist = vec![0u32; 2 * CDF_BINS];
+        for (i, &c) in user_hist.iter().enumerate() {
+            hist[i] = c;
+        }
+        for (i, &c) in cdf_hist.iter().enumerate() {
+            hist[CDF_BINS + i] = c;
+        }
+        words.extend_from_slice(&hist);
+        words.extend_from_slice(bytemuck::cast_slice(var_partials));
+        words
+    }
+
+    #[test]
+    fn weighted_expr_params_pod_layout() {
+        assert_eq!(std::mem::size_of::<WeightedExprParams>(), 32);
+        assert_eq!(std::mem::align_of::<WeightedExprParams>(), 4);
+        assert_eq!(std::mem::size_of::<WeightedExprParams>() % 16, 0);
+        let zeroed: WeightedExprParams = Zeroable::zeroed();
+        assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 32]);
+    }
+
+    #[test]
+    fn weighted_stats_params_pod_layout() {
+        assert_eq!(std::mem::size_of::<WeightedStatsParams>(), 48);
+        assert_eq!(std::mem::align_of::<WeightedStatsParams>(), 4);
+        assert_eq!(std::mem::size_of::<WeightedStatsParams>() % 16, 0);
+        let zeroed: WeightedStatsParams = Zeroable::zeroed();
+        assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 48]);
+    }
+
+    #[test]
+    fn weighted_partial_pod_layout() {
+        assert_eq!(std::mem::size_of::<WeightedPartial>(), 48);
+        assert_eq!(std::mem::align_of::<WeightedPartial>(), 4);
+        assert_eq!(std::mem::size_of::<WeightedPartial>() % 16, 0);
+        let zeroed: WeightedPartial = Zeroable::zeroed();
+        assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 48]);
+    }
+
+    #[test]
+    fn weighted_resolved_pod_layout() {
+        assert_eq!(std::mem::size_of::<WeightedResolved>(), 64);
+        assert_eq!(std::mem::align_of::<WeightedResolved>(), 4);
+        assert_eq!(std::mem::size_of::<WeightedResolved>() % 16, 0);
+        assert_eq!(RESOLVED_BYTES, 64);
+        assert_eq!(HIST_BYTES, 8192);
+        assert_eq!(VAR_BYTES, 4096);
+        assert_eq!(READBACK_BYTES, 12352);
+        let zeroed: WeightedResolved = Zeroable::zeroed();
+        assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 64]);
+    }
+
+    #[test]
+    fn decode_weighted_readback_empty_when_valid_px_zero() {
+        let res = WeightedResolved {
+            valid_px: 0,
+            masked_px: 17,
+            w_total: 10.0,
+            ..Zeroable::zeroed()
+        };
+        let words = pack_weighted_readback(res, &[], &[], &[0.0]);
+        let stats = decode_weighted_readback(
+            bytemuck::cast_slice(&words),
+            1,
+            4,
+            None,
+            &[10.0, 50.0, 90.0],
+        );
+        assert_eq!(stats.valid_pixels, 0);
+        assert_eq!(stats.masked_pixels, 17);
+        assert_eq!(stats.count_cov, 0.0);
+        assert_eq!(stats.sum_cov, 0.0);
+        assert_eq!(stats.w_total, 0.0);
+        assert_eq!(stats.area_valid_m2, 0.0);
+        assert_eq!(stats.min, 0.0);
+        assert_eq!(stats.max, 0.0);
+        assert_eq!(stats.mean, 0.0);
+        assert_eq!(stats.std, 0.0);
+        assert_eq!(stats.median, 0.0);
+        assert_eq!(stats.majority, 0.0);
+        assert_eq!(stats.minority, 0.0);
+        assert_eq!(stats.unique_bins, 0);
+        assert_eq!(stats.percentiles, vec![(10.0, 0.0), (50.0, 0.0), (90.0, 0.0)]);
+        assert_eq!(stats.hist_counts, vec![0.0; 4]);
+        assert_eq!(stats.hist_edges, vec![0.0; 5]);
+    }
+
+    #[test]
+    fn decode_weighted_readback_empty_when_w_total_non_positive() {
+        for bad_w in [0.0f32, -2.5f32] {
+            let res = WeightedResolved {
+                valid_px: 5,
+                masked_px: 3,
+                w_total: bad_w,
+                min_val: 1.0,
+                max_val: 9.0,
+                mean: 5.0,
+                ..Zeroable::zeroed()
+            };
+            let words = pack_weighted_readback(res, &[64], &[64], &[4.0]);
+            let stats = decode_weighted_readback(bytemuck::cast_slice(&words), 1, 2, None, &[50.0]);
+            assert_eq!(stats.valid_pixels, 0);
+            assert_eq!(stats.masked_pixels, 3);
+            assert_eq!(stats.w_total, 0.0);
+            assert_eq!(stats.mean, 0.0);
+            assert_eq!(stats.hist_counts, vec![0.0; 2]);
+            assert_eq!(stats.hist_edges, vec![0.0; 3]);
+        }
+    }
+
+    #[test]
+    fn decode_weighted_readback_preserves_scalar_accumulators() {
+        let res = WeightedResolved {
+            min_val: -12.5,
+            max_val: 87.5,
+            w_total: 120.5,
+            w_sum: 3615.0,
+            mean: 30.0,
+            c_total: 14.25,
+            c_sum: 427.5,
+            area_valid: 9876.5,
+            valid_px: 22,
+            masked_px: 8,
+            ..Zeroable::zeroed()
+        };
+        let words = pack_weighted_readback(res, &[64, 64], &[64], &[0.0]);
+        let stats = decode_weighted_readback(bytemuck::cast_slice(&words), 1, 2, None, &[]);
+        assert_eq!(stats.valid_pixels, 22);
+        assert_eq!(stats.masked_pixels, 8);
+        assert_eq!(stats.count_cov, 14.25);
+        assert_eq!(stats.sum_cov, 427.5);
+        assert_eq!(stats.w_total, 120.5);
+        assert_eq!(stats.area_valid_m2, 9876.5);
+        assert_eq!(stats.min, -12.5);
+        assert_eq!(stats.max, 87.5);
+        assert_eq!(stats.mean, 30.0);
+    }
+
+    #[test]
+    fn decode_weighted_readback_computes_weighted_std_from_partials() {
+        // var_sum = 3.0 + 5.0 + 8.0 = 16.0 over num_wg=3 (trailing 999.0 must be ignored);
+        // w_total = 4.0 => std = sqrt(16.0 / 4.0) = 2.0.
+        let res = WeightedResolved {
+            min_val: 0.0,
+            max_val: 10.0,
+            w_total: 4.0,
+            mean: 5.0,
+            valid_px: 4,
+            ..Zeroable::zeroed()
+        };
+        let words = pack_weighted_readback(res, &[64], &[64], &[3.0, 5.0, 8.0, 999.0]);
+        let stats = decode_weighted_readback(bytemuck::cast_slice(&words), 3, 1, None, &[]);
+        assert!((stats.std - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn decode_weighted_readback_clamps_negative_var_sum_to_zero() {
+        let res = WeightedResolved {
+            min_val: 1.0,
+            max_val: 2.0,
+            w_total: 10.0,
+            mean: 1.5,
+            valid_px: 2,
+            ..Zeroable::zeroed()
+        };
+        let words = pack_weighted_readback(res, &[64], &[64], &[-1e-5]);
+        let stats = decode_weighted_readback(bytemuck::cast_slice(&words), 1, 1, None, &[]);
+        assert_eq!(stats.std, 0.0);
+        assert!(!stats.std.is_nan());
+    }
+
+    #[test]
+    fn decode_weighted_readback_weighted_quantiles_match_analytical_cdf() {
+        // min=0, max=1024 => bin_w = 1.0; weight 100 in bin 0, weight 300 in bin 1023 (total=400).
+        let res = WeightedResolved {
+            min_val: 0.0,
+            max_val: 1024.0,
+            w_total: 4.0,
+            c_total: 4.0,
+            mean: 768.0,
+            valid_px: 4,
+            ..Zeroable::zeroed()
+        };
+        let mut cdf = vec![0u32; CDF_BINS];
+        cdf[0] = 100;
+        cdf[1023] = 300;
+        let words = pack_weighted_readback(res, &[256], &cdf, &[0.0]);
+        let stats = decode_weighted_readback(
+            bytemuck::cast_slice(&words),
+            1,
+            1,
+            None,
+            &[0.0, 25.0, 50.0, 100.0],
+        );
+        // p=0 => target=0 => bin 0, frac=0 => 0.0
+        assert!((stats.percentiles[0].1 - 0.0).abs() < 1e-12);
+        // p=25 => target=100 => bin 0 (0+100 >= 100), frac=1.0 => 1.0
+        assert!((stats.percentiles[1].1 - 1.0).abs() < 1e-12);
+        // p=50 => target=200 => bin 1023 (cum=100, cwf=300), frac=100/300 => 1023 + 1/3
+        let expected_median = 1023.0 + 1.0 / 3.0;
+        assert!((stats.median - expected_median).abs() < 1e-12);
+        assert!((stats.percentiles[2].1 - expected_median).abs() < 1e-12);
+        // p=100 => target=400 => bin 1023, frac=1.0 => 1024.0
+        assert!((stats.percentiles[3].1 - 1024.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn decode_weighted_readback_clamps_out_of_range_percentiles() {
+        let res = WeightedResolved {
+            min_val: 10.0,
+            max_val: 1034.0,
+            w_total: 2.0,
+            valid_px: 2,
+            ..Zeroable::zeroed()
+        };
+        let mut cdf = vec![0u32; CDF_BINS];
+        cdf[100] = 50;
+        cdf[900] = 50;
+        let words = pack_weighted_readback(res, &[100], &cdf, &[0.0]);
+        let stats = decode_weighted_readback(
+            bytemuck::cast_slice(&words),
+            1,
+            1,
+            None,
+            &[-15.0, 0.0, 100.0, 150.0],
+        );
+        assert_eq!(stats.percentiles[0].1, stats.percentiles[1].1);
+        assert_eq!(stats.percentiles[2].1, stats.percentiles[3].1);
+    }
+
+    #[test]
+    fn decode_weighted_readback_constant_span_returns_min() {
+        let res = WeightedResolved {
+            min_val: 12.5,
+            max_val: 12.5,
+            w_total: 3.0,
+            c_total: 3.0,
+            mean: 12.5,
+            valid_px: 3,
+            ..Zeroable::zeroed()
+        };
+        let words = pack_weighted_readback(res, &[192], &[192], &[0.0]);
+        let stats = decode_weighted_readback(
+            bytemuck::cast_slice(&words),
+            1,
+            2,
+            None,
+            &[5.0, 95.0],
+        );
+        assert_eq!(stats.median, 12.5);
+        assert_eq!(stats.majority, 12.5);
+        assert_eq!(stats.minority, 12.5);
+        assert_eq!(stats.unique_bins, 1);
+        assert_eq!(stats.percentiles, vec![(5.0, 12.5), (95.0, 12.5)]);
+    }
+
+    #[test]
+    fn decode_weighted_readback_zero_cdf_weights_returns_min() {
+        let res = WeightedResolved {
+            min_val: 5.0,
+            max_val: 15.0,
+            w_total: 4.0,
+            mean: 10.0,
+            valid_px: 4,
+            ..Zeroable::zeroed()
+        };
+        let words = pack_weighted_readback(res, &[], &[], &[0.0]);
+        let stats = decode_weighted_readback(
+            bytemuck::cast_slice(&words),
+            1,
+            2,
+            None,
+            &[25.0, 75.0],
+        );
+        assert_eq!(stats.median, 5.0);
+        assert_eq!(stats.percentiles, vec![(25.0, 5.0), (75.0, 5.0)]);
+        assert_eq!(stats.unique_bins, 0);
+    }
+
+    #[test]
+    fn decode_weighted_readback_majority_minority_bin_centers() {
+        // min=0, max=1024 => bin_w = 1.0, so bin i center is i + 0.5
+        let res = WeightedResolved {
+            min_val: 0.0,
+            max_val: 1024.0,
+            w_total: 10.0,
+            valid_px: 10,
+            ..Zeroable::zeroed()
+        };
+        let mut cdf = vec![0u32; CDF_BINS];
+        cdf[50] = 128;
+        cdf[400] = 512;
+        cdf[800] = 64;
+        let words = pack_weighted_readback(res, &[704], &cdf, &[0.0]);
+        let stats = decode_weighted_readback(bytemuck::cast_slice(&words), 1, 1, None, &[]);
+        assert_eq!(stats.unique_bins, 3);
+        assert_eq!(stats.majority, 400.5);
+        assert_eq!(stats.minority, 800.5);
+    }
+
+    #[test]
+    fn decode_weighted_readback_auto_hist_renormalizes_to_count_cov() {
+        let res = WeightedResolved {
+            min_val: 0.0,
+            max_val: 20.0,
+            w_total: 3.0,
+            c_total: 3.0,
+            mean: 10.0,
+            valid_px: 4,
+            ..Zeroable::zeroed()
+        };
+        // raw_hist_sum = 64 + 128 + 0 + 64 = 256 => scale = 3.0 / 256.0
+        let words = pack_weighted_readback(res, &[64, 128, 0, 64], &[256], &[0.0]);
+        let stats = decode_weighted_readback(bytemuck::cast_slice(&words), 1, 4, None, &[]);
+        assert_eq!(stats.hist_edges, vec![0.0, 5.0, 10.0, 15.0, 20.0]);
+        assert_eq!(stats.hist_counts, vec![0.75, 1.5, 0.0, 0.75]);
+        let total: f64 = stats.hist_counts.iter().sum();
+        assert!((total - stats.count_cov).abs() < 1e-12);
+    }
+
+    #[test]
+    fn decode_weighted_readback_explicit_hist_range_uses_fixed_point_scale() {
+        let res = WeightedResolved {
+            min_val: 10.0,
+            max_val: 90.0,
+            w_total: 10.0,
+            c_total: 10.0, // deliberately larger than in-range coverage (3.0)
+            mean: 50.0,
+            valid_px: 10,
+            ..Zeroable::zeroed()
+        };
+        // Explicit hist_range uses fixed-point 1/64 scaling without renormalizing to c_total.
+        let words = pack_weighted_readback(res, &[32, 64, 0, 96], &[192], &[0.0]);
+        let stats = decode_weighted_readback(
+            bytemuck::cast_slice(&words),
+            1,
+            4,
+            Some((0.0, 100.0)),
+            &[],
+        );
+        assert_eq!(stats.hist_edges, vec![0.0, 25.0, 50.0, 75.0, 100.0]);
+        assert_eq!(stats.hist_counts, vec![0.5, 1.0, 0.0, 1.5]);
+    }
+
+    #[test]
+    fn decode_weighted_readback_zero_raw_hist_produces_zero_counts() {
+        let res = WeightedResolved {
+            min_val: 0.0,
+            max_val: 10.0,
+            w_total: 2.0,
+            c_total: 2.0,
+            valid_px: 2,
+            ..Zeroable::zeroed()
+        };
+        let words = pack_weighted_readback(res, &[0, 0, 0, 0], &[128], &[0.0]);
+        let stats = decode_weighted_readback(bytemuck::cast_slice(&words), 1, 4, None, &[]);
+        assert_eq!(stats.hist_counts, vec![0.0; 4]);
+    }
+
+    #[test]
+    fn reduce_weighted_bands_rejects_empty_covs() {
+        let Some(ctx) = crate::context::test_gpu_context("reduce_weighted_bands_rejects_empty_covs")
+        else {
+            return;
+        };
+        let mut red = GpuWeightedStatsReducer::new(&ctx);
+        let req = WeightedStatsRequest {
+            covs: &[],
+            win_w: 1,
+            row_areas: &[1.0],
+            area_weighted: false,
+            cov_eps: 1e-12,
+            pixel_set_eps: 1e-12,
+            num_bins: 4,
+            hist_range: None,
+            percentiles: &[],
+        };
+        let err = red.reduce_weighted_bands(&[&[]], req).unwrap_err();
+        assert!(matches!(err, GpuError::InvalidDimensions(_)));
+    }
+
+    #[test]
+    fn reduce_weighted_bands_rejects_zero_win_w() {
+        let Some(ctx) = crate::context::test_gpu_context("reduce_weighted_bands_rejects_zero_win_w")
+        else {
+            return;
+        };
+        let mut red = GpuWeightedStatsReducer::new(&ctx);
+        let band = [1.0f32; 4];
+        let cov = [1.0f32; 4];
+        let req = WeightedStatsRequest {
+            covs: &cov,
+            win_w: 0,
+            row_areas: &[1.0, 1.0],
+            area_weighted: false,
+            cov_eps: 1e-12,
+            pixel_set_eps: 1e-12,
+            num_bins: 4,
+            hist_range: None,
+            percentiles: &[],
+        };
+        let err = red.reduce_weighted_bands(&[&band], req).unwrap_err();
+        assert!(matches!(err, GpuError::InvalidDimensions(_)));
+    }
+
+    #[test]
+    fn reduce_weighted_bands_rejects_short_row_areas() {
+        let Some(ctx) =
+            crate::context::test_gpu_context("reduce_weighted_bands_rejects_short_row_areas")
+        else {
+            return;
+        };
+        let mut red = GpuWeightedStatsReducer::new(&ctx);
+        let band = [1.0f32; 5];
+        let cov = [1.0f32; 5];
+        // 5 pixels with win_w = 2 needs ceil(5/2) = 3 row_areas; only 2 supplied.
+        let req = WeightedStatsRequest {
+            covs: &cov,
+            win_w: 2,
+            row_areas: &[1.0, 1.0],
+            area_weighted: true,
+            cov_eps: 1e-12,
+            pixel_set_eps: 1e-12,
+            num_bins: 4,
+            hist_range: None,
+            percentiles: &[],
+        };
+        let err = red.reduce_weighted_bands(&[&band], req).unwrap_err();
+        assert!(matches!(err, GpuError::InvalidDimensions(_)));
+    }
+
+    #[test]
+    fn reduce_weighted_bands_rejects_band_length_mismatch() {
+        let Some(ctx) =
+            crate::context::test_gpu_context("reduce_weighted_bands_rejects_band_length_mismatch")
+        else {
+            return;
+        };
+        let mut red = GpuWeightedStatsReducer::new(&ctx);
+        let band = [1.0f32; 3];
+        let cov = [1.0f32; 4];
+        let req = WeightedStatsRequest {
+            covs: &cov,
+            win_w: 2,
+            row_areas: &[1.0, 1.0],
+            area_weighted: false,
+            cov_eps: 1e-12,
+            pixel_set_eps: 1e-12,
+            num_bins: 4,
+            hist_range: None,
+            percentiles: &[],
+        };
+        let err = red.reduce_weighted_bands(&[&band], req).unwrap_err();
+        assert!(matches!(err, GpuError::InvalidDimensions(_)));
+    }
+
+    #[test]
+    fn reduce_weighted_exprs_rejects_more_than_eight_raw_bands() {
+        let Some(ctx) = crate::context::test_gpu_context(
+            "reduce_weighted_exprs_rejects_more_than_eight_raw_bands",
+        ) else {
+            return;
+        };
+        let mut red = GpuWeightedStatsReducer::new(&ctx);
+        let b = [1.0f32; 4];
+        let cov = [1.0f32; 4];
+        let nine_bands: [&[f32]; 9] = [&b; 9];
+        let ins = [GpuInstr::load_band(0)];
+        let req = WeightedStatsRequest {
+            covs: &cov,
+            win_w: 2,
+            row_areas: &[1.0, 1.0],
+            area_weighted: false,
+            cov_eps: 1e-12,
+            pixel_set_eps: 1e-12,
+            num_bins: 4,
+            hist_range: None,
+            percentiles: &[],
+        };
+        let err = red
+            .reduce_weighted_exprs(&nine_bands, &[(&ins, 0b1)], req)
+            .unwrap_err();
+        assert!(matches!(err, GpuError::InvalidDimensions(_)));
+    }
+
+    #[test]
+    fn reduce_weighted_exprs_rejects_empty_instructions() {
+        let Some(ctx) =
+            crate::context::test_gpu_context("reduce_weighted_exprs_rejects_empty_instructions")
+        else {
+            return;
+        };
+        let mut red = GpuWeightedStatsReducer::new(&ctx);
+        let b = [1.0f32; 4];
+        let cov = [1.0f32; 4];
+        let req = WeightedStatsRequest {
+            covs: &cov,
+            win_w: 2,
+            row_areas: &[1.0, 1.0],
+            area_weighted: false,
+            cov_eps: 1e-12,
+            pixel_set_eps: 1e-12,
+            num_bins: 4,
+            hist_range: None,
+            percentiles: &[],
+        };
+        let err = red
+            .reduce_weighted_exprs(&[&b], &[(&[], 0b1)], req)
+            .unwrap_err();
+        assert!(matches!(err, GpuError::InvalidDimensions(_)));
+    }
+
     #[test]
     fn gpu_weighted_expr_stats_matches_two_pass() {
         let Some(ctx) = crate::context::test_gpu_context("gpu_weighted_expr_stats_matches_two_pass") else {
