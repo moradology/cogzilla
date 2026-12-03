@@ -85,6 +85,7 @@ fn strip_fixture() -> (cogzilla_codec::BlockLayout, Vec<u8>) {
         extra_samples: vec![],
         jpeg_tables: None,
         is_stripped: true,
+        ycbcr: None,
     };
     let bytes = [16_777_216_u32, 16_777_217]
         .into_iter()

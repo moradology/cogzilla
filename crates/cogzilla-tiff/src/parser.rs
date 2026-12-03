@@ -51,6 +51,9 @@ fn is_recognized_tag(tag: u16) -> bool {
             | TAG_EXTRA_SAMPLES
             | TAG_SAMPLE_FORMAT
             | TAG_JPEG_TABLES
+            | TAG_YCBCR_COEFFICIENTS
+            | TAG_YCBCR_SUBSAMPLING
+            | TAG_REFERENCE_BLACK_WHITE
             | TAG_MODEL_PIXEL_SCALE
             | TAG_MODEL_TIEPOINT
             | TAG_MODEL_TRANSFORMATION
@@ -353,6 +356,33 @@ impl TagEntry {
         }
         let bytes = r.need(self.value_offset, self.count)?;
         Ok(bytes.to_vec().into_boxed_slice())
+    }
+
+    fn read_rationals(&self, r: &Reader<'_>) -> Result<Vec<(u32, u32)>, TiffError> {
+        if self.ty != TYPE_RATIONAL {
+            return Err(TiffError::Corrupt(
+                "unexpected TIFF field type for RATIONAL tag",
+            ));
+        }
+        let total = self
+            .count
+            .checked_mul(8)
+            .ok_or(TiffError::Corrupt("RATIONAL tag byte count overflow"))?;
+        if total > MAX_TAG_ARRAY_BYTES {
+            return Err(TiffError::Corrupt("RATIONAL tag exceeds max size"));
+        }
+        let bytes = r.need(self.value_offset, total)?;
+        let mut out = Vec::with_capacity(self.count as usize);
+        for chunk in bytes.chunks_exact(8) {
+            let num_bytes = [chunk[0], chunk[1], chunk[2], chunk[3]];
+            let den_bytes = [chunk[4], chunk[5], chunk[6], chunk[7]];
+            let (num, den) = match r.bo {
+                ByteOrder::Little => (u32::from_le_bytes(num_bytes), u32::from_le_bytes(den_bytes)),
+                ByteOrder::Big => (u32::from_be_bytes(num_bytes), u32::from_be_bytes(den_bytes)),
+            };
+            out.push((num, den));
+        }
+        Ok(out)
     }
 }
 
@@ -726,6 +756,12 @@ fn collect_missing_ifd_tag_ranges(
                     missing.push((offset, end));
                 }
             }
+            TAG_YCBCR_COEFFICIENTS if entry.ty == TYPE_RATIONAL && entry.count == 3 => {
+                probe_typed_array(entry, 8, 8, missing)?;
+            }
+            TAG_REFERENCE_BLACK_WHITE if entry.ty == TYPE_RATIONAL && entry.count == 6 => {
+                probe_typed_array(entry, 8, 8, missing)?;
+            }
             TAG_LERC_PARAMETERS if entry.count >= 2 && entry.count <= 16 => {
                 if let Ok(wire_sz) = u64::wire_size(entry.ty) {
                     let _ = probe_typed_array(entry, wire_sz, 8, missing);
@@ -929,6 +965,9 @@ struct RawIfdTags {
     predictor: Predictor,
     photometric: u16,
     ycbcr_subsampling: Option<[u16; 2]>,
+    ycbcr_coefficients: Option<[(u32, u32); 3]>,
+    reference_black_white: Option<[(u32, u32); 6]>,
+    ycbcr_tags_invalid: bool,
     extra_samples: Vec<u16>,
     jpeg_tables: Option<Box<[u8]>>,
     bits_per_sample: Option<Vec<u16>>,
@@ -963,6 +1002,9 @@ impl Default for RawIfdTags {
             predictor: Predictor::None,
             photometric: 1,
             ycbcr_subsampling: None,
+            ycbcr_coefficients: None,
+            reference_black_white: None,
+            ycbcr_tags_invalid: false,
             extra_samples: Vec::new(),
             jpeg_tables: None,
             bits_per_sample: None,
@@ -1120,10 +1162,27 @@ fn decode_ifd_tags(
                 };
             }
             TAG_PHOTOMETRIC => raw.photometric = to_u16(entry.read_u64_scalar(r)?)?,
+            TAG_YCBCR_COEFFICIENTS => {
+                if entry.ty == TYPE_RATIONAL && entry.count == 3 {
+                    let vals = entry.read_rationals(r)?;
+                    raw.ycbcr_coefficients = Some([vals[0], vals[1], vals[2]]);
+                } else {
+                    raw.ycbcr_tags_invalid = true;
+                }
+            }
             TAG_YCBCR_SUBSAMPLING if entry.count == 2 => {
                 let vals = entry.read_typed_vec::<u16>(r)?;
                 if vals.len() == 2 {
                     raw.ycbcr_subsampling = Some([vals[0], vals[1]]);
+                }
+            }
+            TAG_REFERENCE_BLACK_WHITE => {
+                if entry.ty == TYPE_RATIONAL && entry.count == 6 {
+                    let vals = entry.read_rationals(r)?;
+                    raw.reference_black_white =
+                        Some([vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]]);
+                } else {
+                    raw.ycbcr_tags_invalid = true;
                 }
             }
             TAG_COLOR_MAP
@@ -1771,11 +1830,12 @@ fn parse_single_ifd(
         (Compression::Lerc, 2) => Compression::LercZstd,
         (c, _) => c,
     };
-    if raw.photometric == 6 && compression != Compression::Jpeg {
+    let ycbcr = if raw.photometric == 6 && compression != Compression::Jpeg {
         // Per TIFF 6.0 Section 21, omitted YCbCrSubSampling defaults to [2, 2].
         // Non-JPEG YCbCr decoding converts 1x1 subsampled 8-bit chunky >=3-band samples to RGB
-        // via ITU-R BT.601; reject unsupported subsampling/layout/compression combinations rather
-        // than silently serving raw YCbCr bytes as RGB.
+        // using tags 529 (YCbCrCoefficients) and 532 (ReferenceBlackWhite) (defaulting to
+        // ITU-R BT.601 full-range when omitted); reject unsupported subsampling, layout,
+        // compression, or malformed YCbCr tag values rather than silently serving wrong pixels.
         let subsampling = raw.ycbcr_subsampling.unwrap_or([2, 2]);
         let supported_compression = matches!(
             compression,
@@ -1790,13 +1850,49 @@ fn parse_single_ifd(
             || sample_type != SampleType::Uint8
             || raw.planar_config != PlanarConfig::Chunky
             || raw.samples_per_pixel < 3
+            || raw.ycbcr_tags_invalid
         {
             return Err(TiffError::UnsupportedPhotometric {
                 code: raw.photometric,
                 name: photometric_name(raw.photometric),
             });
         }
-    }
+        if raw.ycbcr_coefficients.is_some() || raw.reference_black_white.is_some() {
+            let coeffs = raw
+                .ycbcr_coefficients
+                .unwrap_or(cogzilla_codec::YCbCrParams::DEFAULT_COEFFICIENTS);
+            let rbw = raw
+                .reference_black_white
+                .unwrap_or(cogzilla_codec::YCbCrParams::DEFAULT_REFERENCE_BLACK_WHITE);
+            let coeffs_ok = coeffs.iter().all(|&(_, den)| den > 0) && {
+                let lr = f64::from(coeffs[0].0) / f64::from(coeffs[0].1);
+                let lg = f64::from(coeffs[1].0) / f64::from(coeffs[1].1);
+                let lb = f64::from(coeffs[2].0) / f64::from(coeffs[2].1);
+                lr.is_finite() && lg.is_finite() && lb.is_finite() && lg > 0.0
+            };
+            let rbw_ok = rbw.iter().all(|&(_, den)| den > 0) && {
+                let v = |i: usize| f64::from(rbw[i].0) / f64::from(rbw[i].1);
+                (0..6).all(|i| v(i).is_finite())
+                    && v(1) > v(0)
+                    && v(3) > v(2)
+                    && v(5) > v(4)
+            };
+            if !coeffs_ok || !rbw_ok {
+                return Err(TiffError::UnsupportedPhotometric {
+                    code: raw.photometric,
+                    name: photometric_name(raw.photometric),
+                });
+            }
+            Some(cogzilla_codec::YCbCrParams {
+                coefficients: coeffs,
+                reference_black_white: rbw,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let jpeg_tables = if compression == Compression::Jpeg {
         if let Some(ref jt) = raw.jpeg_tables
             && jt.len() > MAX_JPEG_TABLES_BYTES
@@ -1823,6 +1919,7 @@ fn parse_single_ifd(
         extra_samples: raw.extra_samples.clone(),
         jpeg_tables: jpeg_tables.clone(),
         is_stripped,
+        ycbcr,
     };
     let ifd = IfdMeta {
         width: raw.width,
@@ -3320,6 +3417,122 @@ mod tests {
     }
 
     #[test]
+    fn uncompressed_ycbcr_1x1_respects_reference_black_white_and_coefficients_1698() {
+        use cogzilla_raster::{BandIndex, SampleValue};
+
+        fn build_ycbcr_with_tags(
+            pixels: &[u8],
+            coeffs: Option<[(u32, u32); 3]>,
+            rbw: Option<[(u32, u32); 6]>,
+        ) -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"II");
+            buf.extend_from_slice(&42u16.to_le_bytes());
+            buf.extend_from_slice(&8u32.to_le_bytes());
+
+            let n_entries: u16 =
+                13 + u16::from(coeffs.is_some()) + u16::from(rbw.is_some());
+            let ifd_end = 8 + 2 + (n_entries as usize) * 12 + 4;
+            let mut extra = Vec::new();
+            let bps_off = (ifd_end + extra.len()) as u32;
+            for _ in 0..3 {
+                extra.extend_from_slice(&8u16.to_le_bytes());
+            }
+            let tile_off = (ifd_end + extra.len()) as u32;
+            extra.extend_from_slice(pixels);
+
+            let coeffs_off = coeffs.map(|c| {
+                let off = (ifd_end + extra.len()) as u32;
+                for (num, den) in c {
+                    extra.extend_from_slice(&num.to_le_bytes());
+                    extra.extend_from_slice(&den.to_le_bytes());
+                }
+                off
+            });
+            let rbw_off = rbw.map(|r| {
+                let off = (ifd_end + extra.len()) as u32;
+                for (num, den) in r {
+                    extra.extend_from_slice(&num.to_le_bytes());
+                    extra.extend_from_slice(&den.to_le_bytes());
+                }
+                off
+            });
+
+            let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+                (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 2),
+                (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
+                (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 3, bps_off),
+                (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
+                (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 6),
+                (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 3),
+                (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
+                (TAG_TILE_WIDTH, TYPE_LONG, 1, 2),
+                (TAG_TILE_LENGTH, TYPE_LONG, 1, 1),
+                (TAG_TILE_OFFSETS, TYPE_LONG, 1, tile_off),
+                (TAG_TILE_BYTE_COUNTS, TYPE_LONG, 1, pixels.len() as u32),
+                (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 1),
+                (TAG_YCBCR_SUBSAMPLING, TYPE_SHORT, 2, 0x0001_0001),
+            ];
+            if let Some(off) = coeffs_off {
+                entries.push((TAG_YCBCR_COEFFICIENTS, TYPE_RATIONAL, 3, off));
+            }
+            if let Some(off) = rbw_off {
+                entries.push((TAG_REFERENCE_BLACK_WHITE, TYPE_RATIONAL, 6, off));
+            }
+            entries.sort_by_key(|e| e.0);
+            buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (tag, typ, cnt, val) in entries {
+                buf.extend_from_slice(&tag.to_le_bytes());
+                buf.extend_from_slice(&typ.to_le_bytes());
+                buf.extend_from_slice(&cnt.to_le_bytes());
+                buf.extend_from_slice(&val.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&extra);
+            buf
+        }
+
+        // Studio-swing ReferenceBlackWhite = [16, 235, 128, 240, 128, 240]:
+        // Pixel 0: [16, 128, 128] -> RGB [0, 0, 0]
+        // Pixel 1: [235, 128, 128] -> RGB [255, 255, 255]
+        let studio_rbw = [(16, 1), (235, 1), (128, 1), (240, 1), (128, 1), (240, 1)];
+        let tiff = build_ycbcr_with_tags(&[16, 128, 128, 235, 128, 128], None, Some(studio_rbw));
+        let idx = parse_cog(&tiff).expect("parse studio-swing YCbCr");
+        let r = idx
+            .block(0, (0, 0), BandIndex::new(1).unwrap())
+            .unwrap()
+            .unwrap()
+            .decode_from_slice(&tiff)
+            .unwrap();
+        let g = idx
+            .block(0, (0, 0), BandIndex::new(2).unwrap())
+            .unwrap()
+            .unwrap()
+            .decode_from_slice(&tiff)
+            .unwrap();
+        let b = idx
+            .block(0, (0, 0), BandIndex::new(3).unwrap())
+            .unwrap()
+            .unwrap()
+            .decode_from_slice(&tiff)
+            .unwrap();
+        assert_eq!(r.sample(0).unwrap().value, SampleValue::U8(0));
+        assert_eq!(g.sample(0).unwrap().value, SampleValue::U8(0));
+        assert_eq!(b.sample(0).unwrap().value, SampleValue::U8(0));
+        assert_eq!(r.sample(1).unwrap().value, SampleValue::U8(255));
+        assert_eq!(g.sample(1).unwrap().value, SampleValue::U8(255));
+        assert_eq!(b.sample(1).unwrap().value, SampleValue::U8(255));
+
+        // Degenerate ReferenceBlackWhite (refWhite <= refBlack) is cleanly rejected.
+        let bad_rbw = [(16, 1), (16, 1), (128, 1), (240, 1), (128, 1), (240, 1)];
+        let bad_tiff = build_ycbcr_with_tags(&[16, 128, 128, 235, 128, 128], None, Some(bad_rbw));
+        assert!(matches!(
+            parse_cog(&bad_tiff),
+            Err(TiffError::UnsupportedPhotometric { code: 6, .. })
+        ));
+    }
+
+    #[test]
     fn abbreviated_jpeg_tables_retained_bytes_match_metadata_budget_accounting_1698() {
         let mut buf = Vec::new();
         buf.extend_from_slice(b"II");
@@ -3375,5 +3588,28 @@ mod tests {
         assert_eq!(ifd.retained_meta_bytes(), expected_retained);
         assert_eq!(ifd.jpeg_tables.as_deref(), Some(fake_tables.as_slice()));
         assert_eq!(ifd.layout.jpeg_tables.as_deref(), Some(fake_tables.as_slice()));
+
+        // Seed CogParseState's metadata budget so one JPEG-table copy would fit, but retaining the
+        // second copy in BlockLayout crosses MAX_COG_METADATA_BYTES and fails cleanly.
+        let reader = Reader {
+            backing: Backing::Contiguous(&buf),
+            bo: ByteOrder::Little,
+        };
+        let (parsed_entries, _next_ifd) =
+            parse_ifd_entries(&reader, 8, false).expect("parse IFD entries");
+        let mut exact_state = CogParseState::new();
+        exact_state.total_meta_bytes = MAX_COG_METADATA_BYTES - expected_retained;
+        parse_single_ifd(&reader, 8, &parsed_entries, &mut exact_state)
+            .expect("exact retained_meta_bytes budget should succeed");
+
+        let mut over_state = CogParseState::new();
+        over_state.total_meta_bytes =
+            MAX_COG_METADATA_BYTES - (expected_retained - fake_tables.len());
+        let err = parse_single_ifd(&reader, 8, &parsed_entries, &mut over_state)
+            .expect_err("retaining the second JPEG-table copy must cross the metadata budget");
+        assert!(
+            matches!(err, TiffError::Corrupt(msg) if msg.contains("64 MiB limit")),
+            "expected metadata-budget error, got {err:?}"
+        );
     }
 }

@@ -329,6 +329,7 @@ mod tests {
             extra_samples: vec![],
             jpeg_tables: None,
             is_stripped: true,
+            ycbcr: None,
         }
     }
 

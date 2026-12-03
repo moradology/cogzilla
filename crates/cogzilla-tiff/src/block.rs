@@ -196,8 +196,12 @@ impl<'a> TiffBlock<'a> {
         self.range
     }
 
-    /// Half-open byte range of the governing validity sidecar tile or strip (internal transparency
-    /// mask IFD or paired planar alpha plane), if any bytes need to be fetched.
+    /// Half-open byte range of the paired internal transparency mask tile or strip
+    /// (`NewSubfileType & 4 != 0`), if present.
+    ///
+    /// Returns `None` for images without an internal transparency mask IFD (including
+    /// planar-alpha-only images, matching [`Self::mask_layout`]); use [`Self::sidecar_range`] for
+    /// the unified sidecar range across both internal mask IFDs and planar alpha planes.
     #[inline]
     pub const fn mask_range(&self) -> Option<ByteRange> {
         self.mask_range
@@ -256,11 +260,12 @@ impl<'a> TiffBlock<'a> {
     }
 
     /// Decode this block from externally fetched `sample_bytes` (for [`Self::range`]) and optional
-    /// `mask_bytes` (for [`Self::mask_range`], carrying either internal transparency mask bytes or
-    /// paired planar alpha-plane bytes).
+    /// `mask_bytes` (for [`Self::sidecar_range`], carrying either internal transparency mask bytes
+    /// from [`Self::mask_range`] or paired planar alpha-plane bytes).
     ///
     /// Returns [`CodecError::Unsupported`] if this block has a required validity sidecar range
-    /// (`self.mask_range().is_some()`) and `mask_bytes` is `None`.
+    /// (`matches!(self.sidecar_range(), SidecarTileRange::Present { .. })`) and `mask_bytes` is
+    /// `None`.
     pub fn decode(
         &self,
         sample_bytes: &[u8],
@@ -268,17 +273,17 @@ impl<'a> TiffBlock<'a> {
     ) -> Result<DecodedTiffBand, CodecError> {
         let opts = self.decode_options();
         let decoded = decode_block(sample_bytes, self.layout, &opts)?;
-        let mask = match (self.sidecar, self.mask_range, mask_bytes) {
-            (ValiditySidecar::Mask(mask_ifd), Some(_), Some(mbytes)) => {
+        let mask = match (self.sidecar, self.sidecar_range, mask_bytes) {
+            (ValiditySidecar::Mask(mask_ifd), SidecarTileRange::Present { .. }, Some(mbytes)) => {
                 Some(decode_mask_tile_rows(mbytes, &mask_ifd.layout, self.mask_rows)?)
             }
-            (ValiditySidecar::Mask(_), Some(_), None) => {
+            (ValiditySidecar::Mask(_), SidecarTileRange::Present { .. }, None) => {
                 return Err(CodecError::Unsupported(
                     "block has an internal transparency mask; pass mask bytes from mask_range()"
                         .into(),
                 ));
             }
-            (ValiditySidecar::PlanarAlpha(_), Some(_), Some(abytes)) => {
+            (ValiditySidecar::PlanarAlpha(_), SidecarTileRange::Present { .. }, Some(abytes)) => {
                 let alpha_tile = decode_tile_rows_unmasked_with_nodata(
                     abytes,
                     self.layout,
@@ -296,9 +301,9 @@ impl<'a> TiffBlock<'a> {
                 }
                 Some(validity)
             }
-            (ValiditySidecar::PlanarAlpha(_), Some(_), None) => {
+            (ValiditySidecar::PlanarAlpha(_), SidecarTileRange::Present { .. }, None) => {
                 return Err(CodecError::Unsupported(
-                    "block has a planar alpha validity sidecar; pass sidecar bytes from mask_range()"
+                    "block has a planar alpha validity sidecar; pass sidecar bytes from sidecar_range()"
                         .into(),
                 ));
             }
@@ -318,24 +323,29 @@ impl<'a> TiffBlock<'a> {
         })
     }
 
-    /// Resolve [`Self::range`] (and [`Self::mask_range`] when present) from a contiguous in-memory
-    /// TIFF buffer and decode via [`Self::decode`].
+    /// Resolve [`Self::range`] (and [`Self::sidecar_range`] when present) from a contiguous
+    /// in-memory TIFF buffer and decode via [`Self::decode`].
     ///
     /// Returns [`TiffError::NeedMoreBytes`] if `bytes` is truncated before the end of the sample
-    /// or mask byte range.
+    /// or sidecar byte range.
     pub fn decode_from_slice(&self, bytes: &[u8]) -> Result<DecodedTiffBand, TiffError> {
         let sample_bytes = self.range.slice(bytes).ok_or(TiffError::NeedMoreBytes {
             required: self.range.end,
             available: bytes.len() as u64,
         })?;
-        let mask_bytes = match self.mask_range {
-            Some(mrange) => Some(mrange.slice(bytes).ok_or(TiffError::NeedMoreBytes {
-                required: mrange.end,
-                available: bytes.len() as u64,
-            })?),
-            None => None,
+        let sidecar_bytes = match self.sidecar_range {
+            SidecarTileRange::Present { offset, len } => {
+                let srange = ByteRange::from_offset_len(offset, u64::from(len))
+                    .ok_or(TiffError::Corrupt("sidecar tile byte range overflows u64"))?;
+                Some(srange.slice(bytes).ok_or(TiffError::NeedMoreBytes {
+                    required: srange.end,
+                    available: bytes.len() as u64,
+                })?)
+            }
+            SidecarTileRange::SparseTransparent | SidecarTileRange::NotApplicable => None,
         };
-        self.decode(sample_bytes, mask_bytes).map_err(TiffError::from)
+        self.decode(sample_bytes, sidecar_bytes)
+            .map_err(TiffError::from)
     }
 }
 
@@ -529,14 +539,21 @@ impl CogIndex {
             ValiditySidecar::PlanarAlpha(_) => stored_rows,
             ValiditySidecar::None => 0,
         };
-        let (mask_range, sparse_mask) = match sidecar_range {
-            SidecarTileRange::Present { offset, len } => {
+        let (mask_range, sparse_mask) = match (sidecar, sidecar_range) {
+            (ValiditySidecar::Mask(_), SidecarTileRange::Present { offset, len }) => {
                 let mrange = ByteRange::from_offset_len(offset, u64::from(len))
                     .ok_or(TiffError::Corrupt("sidecar tile byte range overflows u64"))?;
                 (Some(mrange), false)
             }
-            SidecarTileRange::SparseTransparent => (None, true),
-            SidecarTileRange::NotApplicable => (None, false),
+            (_, SidecarTileRange::Present { offset, len }) => {
+                // Validate range arithmetic up front even though mask_range() is strictly for
+                // internal transparency mask IFDs.
+                let _ = ByteRange::from_offset_len(offset, u64::from(len))
+                    .ok_or(TiffError::Corrupt("sidecar tile byte range overflows u64"))?;
+                (None, false)
+            }
+            (_, SidecarTileRange::SparseTransparent) => (None, true),
+            (_, SidecarTileRange::NotApplicable) => (None, false),
         };
         let is_planar_alpha_band = ifd.planar_alpha_plane() == Some(band_zero as usize);
         let nodata = if is_planar_alpha_band {
@@ -835,7 +852,16 @@ mod tests {
             .unwrap()
             .expect("gray block");
         assert!(matches!(blk.validity_sidecar(), ValiditySidecar::PlanarAlpha(1)));
-        assert!(blk.mask_range().is_some(), "planar alpha sidecar exposes mask_range()");
+        assert_eq!(
+            blk.mask_range(),
+            None,
+            "mask_range() is strictly for internal mask IFDs (matches mask_layout())"
+        );
+        assert!(blk.mask_layout().is_none());
+        assert!(
+            matches!(blk.sidecar_range(), SidecarTileRange::Present { .. }),
+            "planar alpha sidecar exposes sidecar_range()"
+        );
         let dec = blk.decode_from_slice(&tiff_no_mask).unwrap();
         assert_eq!(
             dec.sample(0),
@@ -871,6 +897,8 @@ mod tests {
             .unwrap()
             .expect("gray block with mask");
         assert!(matches!(blk_m.validity_sidecar(), ValiditySidecar::Mask(_)));
+        assert!(blk_m.mask_range().is_some());
+        assert!(blk_m.mask_layout().is_some());
         let dec_m = blk_m.decode_from_slice(&tiff_with_mask).unwrap();
         assert_eq!(
             dec_m.sample(0),
@@ -881,6 +909,106 @@ mod tests {
             dec_m.sample(1),
             Some(Sample { value: SampleValue::U8(7), valid: true }),
             "mask=255 must keep pixel valid even when alpha=0"
+        );
+    }
+
+    #[cfg(feature = "full-codecs")]
+    #[test]
+    fn tiff_block_decode_preserves_uint8_lerc_intrinsic_validity_1698() {
+        use crate::tags::*;
+
+        // Build a minimal valid LERC2 v4 2x1 UInt8 blob where:
+        //   pixel 0 = genuine 0 (valid)
+        //   pixel 1 = LERC-masked (invalid)
+        let mut lerc = Vec::new();
+        lerc.extend_from_slice(b"Lerc2 ");
+        lerc.extend_from_slice(&4i32.to_le_bytes()); // version = 4
+        let csum_off = lerc.len();
+        lerc.extend_from_slice(&0u32.to_le_bytes()); // Fletcher32 checksum placeholder
+        lerc.extend_from_slice(&1i32.to_le_bytes()); // height = 1
+        lerc.extend_from_slice(&2i32.to_le_bytes()); // width = 2
+        lerc.extend_from_slice(&1i32.to_le_bytes()); // depth = 1
+        lerc.extend_from_slice(&1i32.to_le_bytes()); // num_valid_pixels = 1
+        lerc.extend_from_slice(&8i32.to_le_bytes()); // micro_block_size = 8
+        let blob_size_off = lerc.len();
+        lerc.extend_from_slice(&0i32.to_le_bytes()); // blob_size placeholder
+        lerc.extend_from_slice(&1i32.to_le_bytes()); // data_type = 1 (Byte / u8)
+        lerc.extend_from_slice(&0.0f64.to_le_bytes()); // max_z_error = 0.0
+        lerc.extend_from_slice(&0.0f64.to_le_bytes()); // z_min = 0.0
+        lerc.extend_from_slice(&0.0f64.to_le_bytes()); // z_max = 0.0
+        // RLE bitset mask: 1 literal byte 0x80 (bit7=1 valid, bit6=0 invalid), then EOF -32768.
+        let mask_rle: [u8; 5] = [1, 0, 0x80, 0x00, 0x80];
+        lerc.extend_from_slice(&(mask_rle.len() as i32).to_le_bytes());
+        lerc.extend_from_slice(&mask_rle);
+        // Patch blob_size and Fletcher32 checksum (over bytes after checksum field).
+        let total_len = lerc.len() as i32;
+        lerc[blob_size_off..blob_size_off + 4].copy_from_slice(&total_len.to_le_bytes());
+        let mut sum1: u32 = 0xffff;
+        let mut sum2: u32 = 0xffff;
+        let payload = &lerc[14..];
+        let mut chunks = payload.chunks_exact(2);
+        for pair in &mut chunks {
+            sum1 += u32::from(pair[0]) << 8;
+            sum1 += u32::from(pair[1]);
+            sum2 += sum1;
+        }
+        if let Some(&last) = chunks.remainder().first() {
+            sum1 += u32::from(last) << 8;
+            sum2 += sum1;
+        }
+        sum1 = (sum1 & 0xffff) + (sum1 >> 16);
+        sum2 = (sum2 & 0xffff) + (sum2 >> 16);
+        sum1 = (sum1 & 0xffff) + (sum1 >> 16);
+        sum2 = (sum2 & 0xffff) + (sum2 >> 16);
+        let checksum = (sum2 << 16) | sum1;
+        lerc[csum_off..csum_off + 4].copy_from_slice(&checksum.to_le_bytes());
+
+        // Wrap in a minimal 2x1 UInt8 LERC TIFF with no GDAL_NODATA.
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        let n_entries: u16 = 11;
+        let data_off = (8 + 2 + (n_entries as usize) * 12 + 4) as u32;
+        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 2),
+            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
+            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 8),
+            (TAG_COMPRESSION, TYPE_SHORT, 1, 34887), // LERC
+            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
+            (TAG_STRIP_OFFSETS, TYPE_LONG, 1, data_off),
+            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
+            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 1),
+            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, lerc.len() as u32),
+            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
+            (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 1),
+        ];
+        entries.sort_by_key(|e| e.0);
+        tiff.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, typ, cnt, val) in entries {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&typ.to_le_bytes());
+            tiff.extend_from_slice(&cnt.to_le_bytes());
+            tiff.extend_from_slice(&val.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(&lerc);
+
+        let idx = parse_cog(&tiff).expect("parse UInt8 LERC TIFF");
+        let blk = idx
+            .block(0, (0, 0), BandIndex::new(1).unwrap())
+            .unwrap()
+            .expect("populated LERC block");
+        let dec = blk.decode_from_slice(&tiff).expect("decode LERC block");
+        assert_eq!(
+            dec.sample(0),
+            Some(Sample { value: SampleValue::U8(0), valid: true }),
+            "genuine 0 in UInt8 LERC tile must remain valid"
+        );
+        assert_eq!(
+            dec.sample(1),
+            Some(Sample { value: SampleValue::U8(0), valid: false }),
+            "LERC-masked pixel in UInt8 LERC tile must be invalid"
         );
     }
 }

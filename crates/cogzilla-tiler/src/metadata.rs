@@ -598,6 +598,7 @@ mod tests {
                 extra_samples: vec![],
                 jpeg_tables: None,
                 is_stripped: false,
+                ycbcr: None,
             },
             tile_offsets: vec![256].into_boxed_slice(),
             tile_byte_counts: vec![256].into_boxed_slice(),

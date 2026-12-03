@@ -9,8 +9,8 @@ use crate::histogram::{AscendingBins, HistDtype, bin_of, sorted_bin_ranges};
 #[derive(Debug, Clone, Copy)]
 pub struct TileTransformParams {
     pub unscale: bool,
-    pub scale: f32,
-    pub offset: f32,
+    pub scale: f64,
+    pub offset: f64,
     pub nodata_override: Option<f64>,
 }
 
@@ -268,11 +268,13 @@ impl BandStatsAcc {
                 let slice = slab.as_slice();
                 let nd_ov = nodata_override.filter(|v| !v.is_nan());
                 if unscale {
+                    let sc = scale as f32;
+                    let off = offset as f32;
                     for ly in 0..y_max {
                         let row = &slice[ly * tw..ly * tw + x_max];
                         for &v in row {
                             if v.is_finite() && nd_ov != Some(f64::from(v)) {
-                                vals.push(v * scale + offset);
+                                vals.push(v * sc + off);
                             }
                         }
                     }
@@ -289,15 +291,13 @@ impl BandStatsAcc {
             }
             (Self::Floats64(vals), other) => {
                 let nd_ov = nodata_override.filter(|v| !v.is_nan());
-                let sc = scale as f64;
-                let off = offset as f64;
                 for ly in 0..y_max {
                     let base = ly * tw;
                     for lx in 0..x_max {
                         let mut v = other.get_f64(base + lx);
                         if v.is_finite() && nd_ov != Some(v) {
                             if unscale {
-                                v = v * sc + off;
+                                v = v * scale + offset;
                             }
                             vals.push(v);
                         }
@@ -307,13 +307,15 @@ impl BandStatsAcc {
             // Fallback if tile storage variant differs from IFD sample type
             (Self::Floats(vals), other) => {
                 let nd_ov = nodata_override.filter(|v| !v.is_nan());
+                let sc = scale as f32;
+                let off = offset as f32;
                 for ly in 0..y_max {
                     let base = ly * tw;
                     for lx in 0..x_max {
                         let mut v = other.get_f32(base + lx);
                         if v.is_finite() && nd_ov != Some(f64::from(v)) {
                             if unscale {
-                                v = v * scale + offset;
+                                v = v * sc + off;
                             }
                             vals.push(v);
                         }
@@ -436,6 +438,8 @@ impl BandStatsAcc {
             (Self::Floats(vals), BandData::F32(slab)) => {
                 let slice = slab.as_slice();
                 let nd_ov = nodata_override.filter(|v| !v.is_nan());
+                let sc = scale as f32;
+                let off = offset as f32;
                 for ly in 0..y_max {
                     let mrow = &mask_bits[ly * x_max..(ly + 1) * x_max];
                     let row = &slice[ly * tw..ly * tw + x_max];
@@ -444,7 +448,7 @@ impl BandStatsAcc {
                             let mut v = row[lx];
                             if v.is_finite() && nd_ov != Some(f64::from(v)) {
                                 if unscale {
-                                    v = v * scale + offset;
+                                    v = v * sc + off;
                                 }
                                 vals.push(v);
                             }
@@ -454,8 +458,6 @@ impl BandStatsAcc {
             }
             (Self::Floats64(vals), other) => {
                 let nd_ov = nodata_override.filter(|v| !v.is_nan());
-                let sc = scale as f64;
-                let off = offset as f64;
                 for ly in 0..y_max {
                     let mrow = &mask_bits[ly * x_max..(ly + 1) * x_max];
                     let base = ly * tw;
@@ -464,7 +466,7 @@ impl BandStatsAcc {
                             let mut v = other.get_f64(base + lx);
                             if v.is_finite() && nd_ov != Some(v) {
                                 if unscale {
-                                    v = v * sc + off;
+                                    v = v * scale + offset;
                                 }
                                 vals.push(v);
                             }
@@ -504,6 +506,8 @@ impl BandStatsAcc {
             }
             (Self::Floats(vals), other) => {
                 let nd_ov = nodata_override.filter(|v| !v.is_nan());
+                let sc = scale as f32;
+                let off = offset as f32;
                 for ly in 0..y_max {
                     let mrow = &mask_bits[ly * x_max..(ly + 1) * x_max];
                     let base = ly * tw;
@@ -512,7 +516,7 @@ impl BandStatsAcc {
                             let mut v = other.get_f32(base + lx);
                             if v.is_finite() && nd_ov != Some(f64::from(v)) {
                                 if unscale {
-                                    v = v * scale + offset;
+                                    v = v * sc + off;
                                 }
                                 vals.push(v);
                             }
@@ -547,13 +551,11 @@ impl BandStatsAcc {
         let nd_ov = params.nodata_override.filter(|v| !v.is_nan());
         match self {
             Self::Floats64(vals) => {
-                let sc = params.scale as f64;
-                let off = params.offset as f64;
                 for_each_strided_idx(window, mask_bits, |idx| {
                     let mut v = data.get_f64(idx);
                     if v.is_finite() && nd_ov != Some(v) {
                         if params.unscale {
-                            v = v * sc + off;
+                            v = v * params.scale + params.offset;
                         }
                         vals.push(v);
                     }
@@ -576,11 +578,13 @@ impl BandStatsAcc {
                 });
             }
             Self::Floats(vals) => {
+                let sc = params.scale as f32;
+                let off = params.offset as f32;
                 for_each_strided_idx(window, mask_bits, |idx| {
                     let mut v = data.get_f32(idx);
                     if v.is_finite() && nd_ov != Some(f64::from(v)) {
                         if params.unscale {
-                            v = v * params.scale + params.offset;
+                            v = v * sc + off;
                         }
                         vals.push(v);
                     }
@@ -624,15 +628,13 @@ impl BandStatsAcc {
         let nd_ov = nodata_override.filter(|v| !v.is_nan());
         match self {
             Self::Floats64(vals) => {
-                let sc = scale as f64;
-                let off = offset as f64;
                 for &ly in ys {
                     let base = ly * tw;
                     for &lx in xs {
                         let mut v = data.get_f64(base + lx);
                         if v.is_finite() && nd_ov != Some(v) {
                             if unscale {
-                                v = v * sc + off;
+                                v = v * scale + offset;
                             }
                             vals.push(v);
                         }
@@ -662,13 +664,15 @@ impl BandStatsAcc {
                 }
             }
             Self::Floats(vals) => {
+                let sc = scale as f32;
+                let off = offset as f32;
                 for &ly in ys {
                     let base = ly * tw;
                     for &lx in xs {
                         let mut v = data.get_f32(base + lx);
                         if v.is_finite() && nd_ov != Some(f64::from(v)) {
                             if unscale {
-                                v = v * scale + offset;
+                                v = v * sc + off;
                             }
                             vals.push(v);
                         }

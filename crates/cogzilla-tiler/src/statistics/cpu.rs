@@ -272,8 +272,8 @@ pub(super) fn compute_statistics_cpu(
                         }
                         let transform = TileTransformParams {
                             unscale,
-                            scale: cog.index.band_scale_f64(b) as f32,
-                            offset: cog.index.band_offset_f64(b) as f32,
+                            scale: cog.index.band_scale_f64(b),
+                            offset: cog.index.band_offset_f64(b),
                             nodata_override,
                         };
                         let _ = per_band[b].push_tile_coords(
@@ -313,8 +313,8 @@ pub(super) fn compute_statistics_cpu(
                         }
                         let transform = TileTransformParams {
                             unscale,
-                            scale: cog.index.band_scale_f64(b) as f32,
-                            offset: cog.index.band_offset_f64(b) as f32,
+                            scale: cog.index.band_scale_f64(b),
+                            offset: cog.index.band_offset_f64(b),
                             nodata_override,
                         };
                         let _ = per_band[b].push_tile_strided_with(
@@ -334,8 +334,8 @@ pub(super) fn compute_statistics_cpu(
                         }
                         let transform = TileTransformParams {
                             unscale,
-                            scale: cog.index.band_scale_f64(b) as f32,
-                            offset: cog.index.band_offset_f64(b) as f32,
+                            scale: cog.index.band_scale_f64(b),
+                            offset: cog.index.band_offset_f64(b),
                             nodata_override,
                         };
                         let _ = per_band[b].push_tile_masked(
@@ -354,8 +354,8 @@ pub(super) fn compute_statistics_cpu(
                         }
                         let transform = TileTransformParams {
                             unscale,
-                            scale: cog.index.band_scale_f64(b) as f32,
-                            offset: cog.index.band_offset_f64(b) as f32,
+                            scale: cog.index.band_scale_f64(b),
+                            offset: cog.index.band_offset_f64(b),
                             nodata_override,
                         };
                         let _ = per_band[b].push_tile_unmasked(
@@ -377,8 +377,8 @@ pub(super) fn compute_statistics_cpu(
             for (b, tiles) in band_tiles.iter().enumerate() {
                 let transform = TileTransformParams {
                     unscale,
-                    scale: cog.index.band_scale_f64(b) as f32,
-                    offset: cog.index.band_offset_f64(b) as f32,
+                    scale: cog.index.band_scale_f64(b),
+                    offset: cog.index.band_offset_f64(b),
                     nodata_override,
                 };
                 for (ti, tile_opt) in tiles.iter().enumerate() {

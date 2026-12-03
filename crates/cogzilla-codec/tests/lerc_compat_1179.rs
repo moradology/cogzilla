@@ -77,6 +77,7 @@ fn layout(width: u32, height: u32, compression: Compression) -> BlockLayout {
         extra_samples: Vec::new(),
         jpeg_tables: None,
         is_stripped: true,
+        ycbcr: None,
     }
 }
 

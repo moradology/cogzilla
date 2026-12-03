@@ -71,6 +71,7 @@ fn make_aligned_jpeg_cog(tile: TileCoord, uri: &str, payload: &[u8]) -> (MemoryB
             extra_samples: Vec::new(),
             jpeg_tables: None,
             is_stripped: false,
+            ycbcr: None,
         },
         extra_samples: Vec::new(),
         pixel_to_crs,

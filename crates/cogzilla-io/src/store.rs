@@ -39,14 +39,33 @@ fn decode_tile_rows_for_mode<const APPLY_MASK: bool>(
     ifd: &IfdMeta,
     _byte_order: cogzilla_tiff::ByteOrder,
     nodata: TileNodata,
+    tile_idx: Option<u32>,
     actual_rows: u32,
 ) -> Result<DecodedTile, cogzilla_codec::CodecError> {
+    // Never apply GDAL_NODATA when reading a planar ExtraSamples alpha plane directly
+    // (e.g. GDAL_NODATA=255 must keep opaque alpha=255 valid, matching TiffBlock).
+    let effective_nodata =
+        if let (Some(tidx), Some(alpha_plane)) = (tile_idx, ifd.planar_alpha_plane()) {
+            let per_plane = ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
+            if (tidx as usize) / per_plane == alpha_plane {
+                TileNodata::default()
+            } else {
+                nodata
+            }
+        } else {
+            nodata
+        };
     // When an internal transparency mask IFD governs validity, suppress chunky alpha masking
     // during tile decode so the internal mask has exclusive precedence over conflicting alpha.
     if APPLY_MASK && !matches!(ifd.validity_sidecar(true), ValiditySidecar::Mask(_)) {
-        decode_tile_rows_with_nodata(compressed, &ifd.layout, nodata, actual_rows)
+        decode_tile_rows_with_nodata(compressed, &ifd.layout, effective_nodata, actual_rows)
     } else {
-        decode_tile_rows_unmasked_with_nodata(compressed, &ifd.layout, nodata, actual_rows)
+        decode_tile_rows_unmasked_with_nodata(
+            compressed,
+            &ifd.layout,
+            effective_nodata,
+            actual_rows,
+        )
     }
 }
 #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
@@ -1538,6 +1557,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                 ifd,
                 cog.index.byte_order,
                 cog_tile_nodata(&cog.index),
+                Some(tile_idx),
                 actual_rows,
             )
             .map_err(IoError::Codec)
@@ -3453,10 +3473,12 @@ impl CogStore {
                                 available: 0,
                             }));
                         };
-                        let mut decoded = decode_tile_rows_with_nodata(
+                        let mut decoded = decode_tile_rows_for_mode::<true>(
                             &bytes,
-                            &ifd.layout,
+                            ifd,
+                            cog.index.byte_order,
                             cog_tile_nodata(&cog.index),
+                            Some(tile_idx),
                             rows,
                         )?;
                         apply_local_sidecar_to_tile(
@@ -3752,6 +3774,7 @@ impl CogStore {
 
         for item in owned.drain(..) {
             let rows = ctx.block_rows(item.slot);
+            let tidx = ctx.tile_indices.get(item.slot).and_then(|o| *o);
             let sem = self.heavy_cpu_sem.clone();
             let src = ctx.cog_source.clone();
             let meta = decode_meta.clone();
@@ -3771,7 +3794,7 @@ impl CogStore {
                             }));
                         };
                         Ok::<_, IoError>(decode_tile_rows_for_mode::<APPLY_MASK>(
-                            &bytes, &meta, byte_order, nodata, rows,
+                            &bytes, &meta, byte_order, nodata, tidx, rows,
                         )?)
                     })
                     .await
@@ -3845,6 +3868,7 @@ impl CogStore {
                 }
             }
             let rows = ctx.block_rows(item.slot);
+            let tidx = ctx.tile_indices.get(item.slot).and_then(|o| *o);
             let src = ctx.cog_source.clone();
             let meta = decode_meta.clone();
             decode_set.spawn(async move {
@@ -3856,7 +3880,7 @@ impl CogStore {
                         }));
                     };
                     Ok(decode_tile_rows_for_mode::<APPLY_MASK>(
-                        &bytes, &meta, byte_order, nodata, rows,
+                        &bytes, &meta, byte_order, nodata, tidx, rows,
                     )?)
                 })();
                 match res {
@@ -3916,8 +3940,9 @@ impl CogStore {
                     }));
                 };
                 let rows = ctx.block_rows(item.slot);
+                let tidx = ctx.tile_indices.get(item.slot).and_then(|o| *o);
                 let mut decoded = decode_tile_rows_for_mode::<APPLY_MASK>(
-                    &bytes, ctx.ifd, byte_order, nodata, rows,
+                    &bytes, ctx.ifd, byte_order, nodata, tidx, rows,
                 )?;
                 if APPLY_MASK && let Some(Some(tidx)) = ctx.tile_indices.get(item.slot) {
                     apply_local_sidecar_to_tile(
@@ -4002,6 +4027,7 @@ impl CogStore {
                         ctx.ifd,
                         ctx.cog.index.byte_order,
                         cog_tile_nodata(&ctx.cog.index),
+                        Some(*tidx),
                         rows,
                     ) {
                         let arc = Arc::new(decoded);
@@ -4060,6 +4086,7 @@ impl CogStore {
         let spawn_one = |disk_set: &mut tokio::task::JoinSet<_>,
                          (item, key, path): (OwnedBlockSlot, [u8; 16], std::path::PathBuf)| {
             let rows = ctx.block_rows(item.slot);
+            let tidx = ctx.tile_indices.get(item.slot).and_then(|o| *o);
             let dc_c = dc.clone();
             let m = meta.clone();
             let sem = if ctx.heavy_block {
@@ -4082,6 +4109,7 @@ impl CogStore {
                             &m,
                             byte_order,
                             nodata,
+                            tidx,
                             rows,
                         )
                     {
@@ -4203,6 +4231,7 @@ impl CogStore {
             match slice_res {
                 Ok(slice) => {
                     let rows = ctx.block_rows(item.slot);
+                    let tidx = ctx.tile_indices.get(item.slot).and_then(|o| *o);
                     let decode_res: Result<DecodedTile, IoError> = if ctx.heavy_block {
                         let permit = Arc::clone(&self.heavy_cpu_sem)
                             .acquire_owned()
@@ -4217,7 +4246,7 @@ impl CogStore {
                         tokio::task::spawn_blocking(move || {
                             let _permit = permit;
                             decode_tile_rows_for_mode::<APPLY_MASK>(
-                                &s_clone, &m, byte_order, nodata, rows,
+                                &s_clone, &m, byte_order, nodata, tidx, rows,
                             )
                         })
                         .await
@@ -4229,7 +4258,7 @@ impl CogStore {
                         .map_err(IoError::from)
                     } else {
                         decode_tile_rows_for_mode::<APPLY_MASK>(
-                            &slice, ctx.ifd, byte_order, nodata, rows,
+                            &slice, ctx.ifd, byte_order, nodata, tidx, rows,
                         )
                         .map_err(IoError::from)
                     };
@@ -4426,11 +4455,13 @@ impl CogStore {
                     break;
                 };
                 let rows = ctx.block_rows(orig_slot);
+                let tidx = ctx.tile_indices.get(orig_slot).and_then(|o| *o);
                 match decode_tile_rows_for_mode::<APPLY_MASK>(
                     raw_primary,
                     ctx.ifd,
                     byte_order,
                     nodata,
+                    tidx,
                     rows,
                 ) {
                     Ok(mut decoded) => {
@@ -4736,6 +4767,7 @@ impl CogStore {
                     .map(|tidx| (dc.clone(), dc_uri, ctx.ifd_idx as u16, tidx))
             });
             let rows = ctx.block_rows(orig_slot);
+            let tidx = ctx.tile_indices.get(orig_slot).and_then(|o| *o);
             let guard = owned_slot.guard.take();
             let m = meta.clone();
             let sem = if ctx.heavy_block {
@@ -4759,7 +4791,7 @@ impl CogStore {
                         let tile = tokio::task::spawn_blocking(move || {
                             let _permit = permit;
                             decode_tile_rows_for_mode::<APPLY_MASK>(
-                                &slice, &m, byte_order, nodata, rows,
+                                &slice, &m, byte_order, nodata, tidx, rows,
                             )
                         })
                         .await
@@ -4771,7 +4803,7 @@ impl CogStore {
                         Ok(tile)
                     } else {
                         Ok(decode_tile_rows_for_mode::<APPLY_MASK>(
-                            &slice, &m, byte_order, nodata, rows,
+                            &slice, &m, byte_order, nodata, tidx, rows,
                         )?)
                     }
                 }
@@ -4925,11 +4957,13 @@ impl CogStore {
                 continue;
             }
             let rows = ctx.block_rows(orig_slot);
+            let tidx = ctx.tile_indices.get(orig_slot).and_then(|o| *o);
             match decode_tile_rows_for_mode::<APPLY_MASK>(
                 &data[rel_start..rel_end],
                 ctx.ifd,
                 byte_order,
                 nodata,
+                tidx,
                 rows,
             ) {
                 Ok(mut decoded) => {
@@ -8028,6 +8062,217 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
         let b2 = &tiles2[0].as_ref().unwrap().bands[0];
         assert!(b2.data.get_f32(0).is_nan(), "mask=0 must invalidate pixel 0 in CogStore");
         assert_eq!(b2.data.get_f32(1), 7.0, "mask=255 must keep pixel 1 valid in CogStore");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_single_block_sync_preserves_internal_mask_over_chunky_alpha_and_caches_valid_1698() {
+        use cogzilla_tiff::tags::*;
+
+        // Chunky Gray+Alpha (1x1): color=7, alpha=0, internal mask=255.
+        // Internal mask must take exclusive precedence over alpha=0 on BOTH the cold
+        // single-block `try_get_blocks_sync` miss AND the subsequent cache hit.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+
+        let n_entries: u16 = 13;
+        let ifd0_end = 8 + 2 + (n_entries as usize) * 12 + 4;
+        let mut extra = Vec::new();
+        let bps_inline = u32::from_le_bytes([8, 0, 8, 0]);
+        let sf_inline = u32::from_le_bytes([1, 0, 1, 0]);
+        let data_off = (ifd0_end + extra.len()) as u32;
+        extra.extend_from_slice(&[7u8, 0u8]); // gray=7, alpha=0
+        let next_ifd_off = (ifd0_end + extra.len()) as u32;
+
+        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+            (TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, 0),
+            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 1),
+            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
+            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 2, bps_inline),
+            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
+            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
+            (TAG_STRIP_OFFSETS, TYPE_LONG, 1, data_off),
+            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 2),
+            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 1),
+            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, 2),
+            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1), // Chunky
+            (TAG_EXTRA_SAMPLES, TYPE_SHORT, 1, 2), // Unassociated alpha
+            (TAG_SAMPLE_FORMAT, TYPE_SHORT, 2, sf_inline),
+        ];
+        entries.sort_by_key(|e| e.0);
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, typ, cnt, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&next_ifd_off.to_le_bytes());
+        buf.extend_from_slice(&extra);
+
+        // Internal mask IFD: 1x1 byte = 255 (valid)
+        let mask_ifd_start = buf.len();
+        let mask_n_entries: u16 = 11;
+        let mask_data_off = (mask_ifd_start + 2 + (mask_n_entries as usize) * 12 + 4) as u32;
+        let mut m_entries: Vec<(u16, u16, u32, u32)> = vec![
+            (TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, 4),
+            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 1),
+            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
+            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 8),
+            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
+            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 4),
+            (TAG_STRIP_OFFSETS, TYPE_LONG, 1, mask_data_off),
+            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
+            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 1),
+            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, 1),
+            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
+        ];
+        m_entries.sort_by_key(|e| e.0);
+        buf.extend_from_slice(&(m_entries.len() as u16).to_le_bytes());
+        for (tag, typ, cnt, val) in m_entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.push(255u8);
+
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla_1698_sync_mask_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("chunky_ga_mask255.tif");
+        std::fs::write(&path, &buf).unwrap();
+
+        let store = CogStore::new(1024 * 1024);
+        let cog = store.open_uri(path.to_str().unwrap()).await.unwrap();
+
+        // Cold single-block sync path must preserve color=7 as valid.
+        let cold = store
+            .try_get_blocks_sync(&cog, 0, &[Some(0)])
+            .unwrap()
+            .expect("single local block must resolve synchronously");
+        assert_eq!(
+            cold[0].as_ref().unwrap().bands[0].data.get_f32(0),
+            7.0,
+            "cold try_get_blocks_sync must preserve color=7 when internal mask=255 overrides alpha=0"
+        );
+
+        // Subsequent cache hit must also return valid 7.
+        let warm = store
+            .try_get_blocks_sync(&cog, 0, &[Some(0)])
+            .unwrap()
+            .expect("cached block must resolve synchronously");
+        assert_eq!(
+            warm[0].as_ref().unwrap().bands[0].data.get_f32(0),
+            7.0,
+            "cached hit after try_get_blocks_sync must still preserve color=7 as valid"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn planar_alpha_direct_band_read_ignores_gdal_nodata_255_in_tiff_block_and_cog_store_1698() {
+        use cogzilla_raster::{BandIndex, Sample, SampleValue};
+        use cogzilla_tiff::tags::*;
+
+        // Planar Gray+Alpha (2x1) with GDAL_NODATA="255":
+        //   gray  = [7, 255]
+        //   alpha = [255, 0]
+        // Reading the planar alpha band (plane 1 / BandIndex 2) directly must keep 255 valid
+        // through BOTH TiffBlock and CogStore.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+
+        let nodata_str = b"255\0";
+        let n_entries: u16 = 14;
+        let ifd0_end = 8 + 2 + (n_entries as usize) * 12 + 4;
+        let mut extra = Vec::new();
+        let bps_inline = u32::from_le_bytes([8, 0, 8, 0]);
+        let sf_inline = u32::from_le_bytes([1, 0, 1, 0]);
+        let gray_off = (ifd0_end + extra.len()) as u32;
+        extra.extend_from_slice(&[7u8, 255u8]);
+        let alpha_off = (ifd0_end + extra.len()) as u32;
+        extra.extend_from_slice(&[255u8, 0u8]);
+        let offsets_off = (ifd0_end + extra.len()) as u32;
+        extra.extend_from_slice(&gray_off.to_le_bytes());
+        extra.extend_from_slice(&alpha_off.to_le_bytes());
+        let counts_off = (ifd0_end + extra.len()) as u32;
+        extra.extend_from_slice(&2u32.to_le_bytes());
+        extra.extend_from_slice(&2u32.to_le_bytes());
+        let nodata_inline = u32::from_le_bytes(*nodata_str);
+
+        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+            (TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, 0),
+            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 2),
+            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
+            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 2, bps_inline),
+            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
+            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
+            (TAG_STRIP_OFFSETS, TYPE_LONG, 2, offsets_off),
+            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 2),
+            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 1),
+            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 2, counts_off),
+            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 2), // Planar
+            (TAG_EXTRA_SAMPLES, TYPE_SHORT, 1, 2), // Unassociated alpha
+            (TAG_SAMPLE_FORMAT, TYPE_SHORT, 2, sf_inline),
+            (TAG_GDAL_NODATA, TYPE_ASCII, nodata_str.len() as u32, nodata_inline),
+        ];
+        entries.sort_by_key(|e| e.0);
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, typ, cnt, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&extra);
+
+        // 1. TiffBlock direct read of planar alpha band (BandIndex 2).
+        let idx = parse_cog(&buf).unwrap();
+        let alpha_tb = idx
+            .block(0, (0, 0), BandIndex::new(2).unwrap())
+            .unwrap()
+            .unwrap()
+            .decode_from_slice(&buf)
+            .unwrap();
+        assert_eq!(
+            alpha_tb.sample(0),
+            Some(Sample { value: SampleValue::U8(255), valid: true })
+        );
+        assert_eq!(
+            alpha_tb.sample(1),
+            Some(Sample { value: SampleValue::U8(0), valid: true })
+        );
+
+        // 2. CogStore direct read of planar alpha tile (tile_idx = 1) via both local & ByteStore paths.
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla_1698_planar_alpha_nd_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("planar_ga_nd255.tif");
+        std::fs::write(&path, &buf).unwrap();
+
+        let store = CogStore::new(1024 * 1024);
+        let cog = store.open_uri(path.to_str().unwrap()).await.unwrap();
+        let tiles = store.get_blocks(&cog, 0, &[Some(1)]).await.unwrap();
+        let alpha_band = &tiles[0].as_ref().unwrap().bands[0];
+        assert_eq!(
+            alpha_band.data.get_f32(0),
+            255.0,
+            "CogStore direct planar alpha read must keep alpha=255 valid even with GDAL_NODATA=255"
+        );
+        assert_eq!(alpha_band.data.get_f32(1), 0.0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

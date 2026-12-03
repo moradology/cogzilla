@@ -1948,6 +1948,7 @@ mod tests {
                 extra_samples: Vec::new(),
                 jpeg_tables: None,
                 is_stripped: false,
+                ycbcr: None,
             },
             pixel_to_crs: p2c,
             crs_to_pixel: p2c.invert().unwrap(),

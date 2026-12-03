@@ -1084,32 +1084,35 @@ mod tests {
 
         // 2. pgstac_ops::warp_io::warp_nearest_f64 preserves full f64 scale/offset precision
         //    both without post_nodata and with post_nodata.
-        let p_no_nd = crate::pgstac_ops::warp_io::WarpNearestParams {
-            cog: &cog,
-            crs: &CrsModel::Geographic,
-            bounds: [0.0, 0.0, 4.0, 4.0],
-            mercator: false,
-            size: (4, 4),
-            native: (4, 4),
-            path: crate::pgstac_ops::WarpPath::Direct,
-            unscale: true,
-            pool: false,
-            only: &[1],
-            every_pixel: true,
-            nodata: None,
-        };
-        let planes1 = crate::pgstac_ops::warp_io::warp_nearest_f64(&ctx, &p_no_nd)
-            .await
-            .unwrap();
-        assert_eq!(planes1[0][0], expected);
+        #[cfg(all(feature = "mosaic", feature = "native-io"))]
+        {
+            let p_no_nd = crate::pgstac_ops::warp_io::WarpNearestParams {
+                cog: &cog,
+                crs: &CrsModel::Geographic,
+                bounds: [0.0, 0.0, 4.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                native: (4, 4),
+                path: crate::pgstac_ops::WarpPath::Direct,
+                unscale: true,
+                pool: false,
+                only: &[1],
+                every_pixel: true,
+                nodata: None,
+            };
+            let planes1 = crate::pgstac_ops::warp_io::warp_nearest_f64(&ctx, &p_no_nd)
+                .await
+                .unwrap();
+            assert_eq!(planes1[0][0], expected);
 
-        let p_with_nd = crate::pgstac_ops::warp_io::WarpNearestParams {
-            nodata: Some(-9999.0),
-            ..p_no_nd
-        };
-        let planes2 = crate::pgstac_ops::warp_io::warp_nearest_f64(&ctx, &p_with_nd)
-            .await
-            .unwrap();
-        assert_eq!(planes2[0][0], expected);
+            let p_with_nd = crate::pgstac_ops::warp_io::WarpNearestParams {
+                nodata: Some(-9999.0),
+                ..p_no_nd
+            };
+            let planes2 = crate::pgstac_ops::warp_io::warp_nearest_f64(&ctx, &p_with_nd)
+                .await
+                .unwrap();
+            assert_eq!(planes2[0][0], expected);
+        }
     }
 }
