@@ -994,8 +994,34 @@ where
                     chunk.to_vec()
                 };
 
-                let part_path = cfg.out_dir.join(format!("shard-{shard_idx:05}.tar.part"));
-                let file = std::fs::File::create(&part_path)?;
+                struct PartFileGuard {
+                    path: std::path::PathBuf,
+                    committed: bool,
+                }
+                impl Drop for PartFileGuard {
+                    fn drop(&mut self) {
+                        if !self.committed {
+                            let _ = std::fs::remove_file(&self.path);
+                        }
+                    }
+                }
+                static PART_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let part_seq = PART_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let part_path = cfg.out_dir.join(format!(
+                    "shard-{shard_idx:05}.tar.part.{}.{part_seq}",
+                    std::process::id()
+                ));
+                // Declare `part_guard` BEFORE `tw` so Rust closes/drops `tw` before `PartFileGuard::drop`
+                // unlinks `part_path` on async cancellation or error (#1667).
+                let mut part_guard = PartFileGuard {
+                    path: part_path.clone(),
+                    committed: false,
+                };
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&part_path)?;
                 let mut tw = TarWriter::new(std::io::BufWriter::new(file));
                 for (name, data) in &kept_entries {
                     tw.write_entry(name, data)?;
@@ -1053,8 +1079,6 @@ where
                                     error: e.to_string(),
                                 });
                             } else {
-                                drop(tw);
-                                let _ = std::fs::remove_file(&part_path);
                                 return Err(e);
                             }
                         }
@@ -1068,10 +1092,10 @@ where
                 if need_write {
                     tw.finish()?;
                     std::fs::rename(&part_path, &final_path)?;
+                    part_guard.committed = true;
                     summary.shards_written += 1;
                 } else {
                     drop(tw);
-                    let _ = std::fs::remove_file(&part_path);
                 }
 
                 if !failed_ids.is_empty() {

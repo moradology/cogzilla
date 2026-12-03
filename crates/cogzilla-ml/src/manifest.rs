@@ -454,19 +454,51 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
     Ok(out)
 }
 
-/// Atomically write `bytes` to `path` via a sibling `.tmp` file + `rename`.
+/// Atomically write `bytes` to `path` via an exclusively created unique sibling `.tmp` file +
+/// `rename`, unlinking the temp file on any write/rename failure (#1667).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), MlError> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TmpGuard {
+        path: std::path::PathBuf,
+        committed: bool,
+    }
+    impl Drop for TmpGuard {
+        fn drop(&mut self) {
+            if !self.committed {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("part")
+        "{}.tmp.{}.{seq}",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("part"),
+        std::process::id(),
     ));
-    std::fs::write(&tmp, bytes)?;
+    let mut guard = TmpGuard {
+        path: tmp.clone(),
+        committed: false,
+    };
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+    }
     std::fs::rename(&tmp, path)?;
+    guard.committed = true;
     Ok(())
 }
 

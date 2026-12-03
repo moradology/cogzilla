@@ -1,12 +1,14 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use bytes::Bytes;
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
 use crate::budget::{ByteBudget, EvictTarget};
@@ -14,6 +16,51 @@ use crate::budget::{ByteBudget, EvictTarget};
 const MAGIC: [u8; 4] = *b"CGZ1";
 const HEADER_LEN: usize = 8;
 const WRITE_QUEUE_CAP: usize = 256;
+const KEY_LOCK_STRIPES: usize = 64;
+
+static GLOBAL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static INSTANCE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn live_instances() -> &'static Mutex<HashSet<u64>> {
+    static LIVE: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Returns `true` when `fname` is a `.tmp.<pid>.<inst>.<seq>` temp belonging to a currently
+/// live [`DiskBlockCache`] instance in this process (so a sibling `open()` must not unlink it).
+fn is_live_sibling_temp(fname: &str) -> bool {
+    let Some((_, tail)) = fname.split_once(".tmp.") else {
+        return false;
+    };
+    let mut parts = tail.split('.');
+    let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    if pid != std::process::id() {
+        return false;
+    }
+    let Some(inst) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+        return false;
+    };
+    // Require the third `<seq>` component so legacy `.tmp.<pid>.<seq>` crash files are still swept.
+    if parts.next().and_then(|s| s.parse::<u64>().ok()).is_none() {
+        return false;
+    }
+    live_instances().lock().contains(&inst)
+}
 
 struct DiskEntry {
     bytes: u64,
@@ -52,9 +99,12 @@ pub struct DiskCacheStats {
 /// - LRU eviction enforces `max_bytes`.
 pub struct DiskBlockCache {
     dir: PathBuf,
+    instance_id: u64,
     entries: DashMap<[u8; 16], DiskEntry, ahash::RandomState>,
+    /// Striped same-key write/remove lock serializing `rename + index insert` against
+    /// `index remove + unlink` without touching the warm `lookup_path` read path (#1667).
+    key_locks: Box<[Mutex<()>; KEY_LOCK_STRIPES]>,
     budget: ByteBudget,
-    tmp_seq: AtomicU64,
     clear_epoch: AtomicU64,
     tx: std::sync::mpsc::SyncSender<WriterMsg>,
     pub hits: AtomicU64,
@@ -62,6 +112,12 @@ pub struct DiskBlockCache {
     pub evictions: AtomicU64,
     pub write_errors: AtomicU64,
     pub read_errors: AtomicU64,
+}
+
+impl Drop for DiskBlockCache {
+    fn drop(&mut self) {
+        live_instances().lock().remove(&self.instance_id);
+    }
 }
 
 impl std::fmt::Debug for DiskBlockCache {
@@ -85,11 +141,16 @@ impl DiskBlockCache {
         fs::create_dir_all(&dir)?;
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<WriterMsg>(WRITE_QUEUE_CAP);
+        let instance_id = INSTANCE_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        live_instances().lock().insert(instance_id);
+        let key_locks: Box<[Mutex<()>; KEY_LOCK_STRIPES]> =
+            Box::new(std::array::from_fn(|_| Mutex::new(())));
         let cache = Arc::new(Self {
             dir: dir.clone(),
+            instance_id,
             entries: DashMap::with_hasher(ahash::RandomState::new()),
+            key_locks,
             budget: ByteBudget::new(max_bytes.max(1)),
-            tmp_seq: AtomicU64::new(0),
             clear_epoch: AtomicU64::new(0),
             tx,
             hits: AtomicU64::new(0),
@@ -151,6 +212,11 @@ impl DiskBlockCache {
     }
 
     #[inline(always)]
+    fn key_lock(&self, key: &[u8; 16]) -> parking_lot::MutexGuard<'_, ()> {
+        self.key_locks[(key[0] as usize) & (KEY_LOCK_STRIPES - 1)].lock()
+    }
+
+    #[inline(always)]
     fn tick(&self) -> u64 {
         self.budget.touch()
     }
@@ -174,7 +240,9 @@ impl DiskBlockCache {
                     continue;
                 };
                 if fname.contains(".tmp.") {
-                    let _ = fs::remove_file(&p);
+                    if !is_live_sibling_temp(fname) {
+                        let _ = fs::remove_file(&p);
+                    }
                     continue;
                 }
                 let Some(key_hex) = fname.strip_suffix(".cgz") else {
@@ -345,66 +413,76 @@ impl DiskBlockCache {
                 self.write_errors.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = path.with_extension(format!("cgz.tmp.{}.{seq}", std::process::id()));
+        let seq = GLOBAL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path.with_extension(format!(
+            "cgz.tmp.{}.{}.{seq}",
+            std::process::id(),
+            self.instance_id
+        ));
+        // Exclusive creation + RAII unlink-on-drop so concurrent writers can never collide on
+        // the same temp inode and any early return/error cleans up the temp file (#1667).
+        let mut tmp_guard = TempFileGuard {
+            path: tmp_path.clone(),
+            committed: false,
+        };
 
         let crc = crc32fast::hash(data);
-        let write_res = (|| -> std::io::Result<bool> {
-            let mut f = fs::File::create(&tmp_path)?;
+        let write_body_res = (|| -> std::io::Result<()> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
             f.write_all(&MAGIC)?;
             f.write_all(&crc.to_le_bytes())?;
             f.write_all(data)?;
             f.flush()?;
-            if stale() {
-                let _ = fs::remove_file(&tmp_path);
-                return Ok(false);
-            }
-            fs::rename(&tmp_path, &path)?;
-            Ok(true)
+            Ok(())
         })();
 
-        match write_res {
-            Ok(false) => return,
-            Err(_) => {
-                let _ = fs::remove_file(&tmp_path);
-                self.write_errors.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Ok(true) => {}
-        }
-
-        let new_sz = (HEADER_LEN + data.len()) as u64;
-        // Reserve `new_sz` before inserting into `self.entries` so concurrent eviction cannot
-        // subtract `new_sz` before `fetch_add` runs.
-        let mut now = self.budget.add(new_sz);
-        let old_sz = self
-            .entries
-            .insert(
-                key,
-                DiskEntry {
-                    bytes: new_sz,
-                    last_used: AtomicU64::new(self.tick()),
-                },
-            )
-            .map(|e| e.bytes)
-            .unwrap_or(0);
-
-        if old_sz > 0 {
-            now = self.budget.sub(old_sz);
-        }
-
-        // If `clear()` ran concurrently between rename and insert, immediately remove the stale entry.
-        if stale() {
-            self.remove_entry(key);
+        if write_body_res.is_err() {
+            self.write_errors.fetch_add(1, Ordering::Relaxed);
             return;
         }
 
-        if now > self.budget.max_bytes() {
+        // Serialize same-key rename + index/budget publication against `remove_entry` / eviction
+        // so an older removal can never unlink a newly renamed replacement file (#1667).
+        let now_after_publish = {
+            let _kguard = self.key_lock(&key);
+            if stale() {
+                return;
+            }
+            if fs::rename(&tmp_path, &path).is_err() {
+                self.write_errors.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            tmp_guard.committed = true;
+
+            let new_sz = (HEADER_LEN + data.len()) as u64;
+            let mut now = self.budget.add(new_sz);
+            let old_sz = self
+                .entries
+                .insert(
+                    key,
+                    DiskEntry {
+                        bytes: new_sz,
+                        last_used: AtomicU64::new(self.tick()),
+                    },
+                )
+                .map(|e| e.bytes)
+                .unwrap_or(0);
+            if old_sz > 0 {
+                now = self.budget.sub(old_sz);
+            }
+            now
+        };
+
+        if now_after_publish > self.budget.max_bytes() {
             self.budget.evict_to_budget(self);
         }
     }
 
     fn remove_entry(&self, key: [u8; 16]) {
+        let _kguard = self.key_lock(&key);
         if let Some((_, entry)) = self.entries.remove(&key) {
             let _ = fs::remove_file(self.entry_path(key));
             self.budget.sub(entry.bytes);
@@ -440,6 +518,7 @@ impl EvictTarget for DiskBlockCache {
     }
 
     fn remove_if_cold(&self, key: &[u8; 16], expected_stamp: u64) -> Option<u64> {
+        let _kguard = self.key_lock(key);
         let (_, entry) = self
             .entries
             .remove_if(key, |_, e| e.last_used.load(Ordering::Relaxed) == expected_stamp)?;
@@ -449,6 +528,7 @@ impl EvictTarget for DiskBlockCache {
     }
 
     fn remove_now(&self, key: &[u8; 16]) -> Option<u64> {
+        let _kguard = self.key_lock(key);
         let (_, entry) = self.entries.remove(key)?;
         let _ = fs::remove_file(self.entry_path(*key));
         self.evictions.fetch_add(1, Ordering::Relaxed);
@@ -699,6 +779,78 @@ mod tests {
         assert_eq!(got.as_ref(), b"async-tile-bytes");
         assert_eq!(c.stats().hits, 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sibling_open_preserves_live_temp_and_publish_remove_race_keeps_budget_exact_1667() {
+        let dir = temp_dir("race_1667");
+        let c1 = DiskBlockCache::open(&dir, 64 * 1024).unwrap();
+
+        // 1. A live sibling handle's `.tmp.<pid>.<inst>.<seq>` must NOT be unlinked by a second `open()`,
+        //    whereas a dead-instance temp file IS swept.
+        let sub = dir.join("ab");
+        fs::create_dir_all(&sub).unwrap();
+        let live_tmp = sub.join(format!(
+            "abcdef0123456789abcdef0123456789.cgz.tmp.{}.{}.999999",
+            std::process::id(),
+            c1.instance_id
+        ));
+        let stale_tmp = sub.join(format!(
+            "abcdef0123456789abcdef0123456789.cgz.tmp.{}.999999999.1",
+            std::process::id()
+        ));
+        fs::write(&live_tmp, b"in-progress").unwrap();
+        fs::write(&stale_tmp, b"abandoned").unwrap();
+
+        let c2 = DiskBlockCache::open(&dir, 64 * 1024).unwrap();
+        assert!(live_tmp.exists(), "live sibling temp file must not be unlinked on open");
+        assert!(!stale_tmp.exists(), "dead-instance temp file must be swept on open");
+        let _ = fs::remove_file(&live_tmp);
+        drop(c2);
+
+        // 2. Hammer concurrent same-key publish and invalidate/clear; when settled, every indexed
+        //    entry must exist on disk and `bytes_used` must equal the exact sum of on-disk `.cgz`
+        //    sizes BEFORE any read can repair discrepancies.
+        let key = DiskBlockCache::key_bytes("s3://b/race.tif", 0, 7);
+        let writer = {
+            let c = Arc::clone(&c1);
+            std::thread::spawn(move || {
+                for i in 0..100u8 {
+                    let payload = vec![i; 32 + (i as usize % 17)];
+                    c.put_sync("s3://b/race.tif", 0, 7, &payload);
+                }
+            })
+        };
+        let remover = {
+            let c = Arc::clone(&c1);
+            std::thread::spawn(move || {
+                for i in 0..100u8 {
+                    if i % 3 == 0 {
+                        c.clear();
+                    } else {
+                        c.invalidate(key);
+                    }
+                }
+            })
+        };
+        writer.join().unwrap();
+        remover.join().unwrap();
+
+        let path = c1.entry_path(key);
+        let stats = c1.stats();
+        if c1.entry_count() == 1 {
+            let disk_len = fs::metadata(&path)
+                .expect("indexed entry must exist on disk without read repair")
+                .len();
+            assert_eq!(stats.bytes_used, disk_len);
+        } else {
+            assert_eq!(c1.entry_count(), 0);
+            assert_eq!(stats.bytes_used, 0);
+            assert!(!path.exists(), "unindexed entry must not linger on disk");
+        }
+
+        drop(c1);
         let _ = fs::remove_dir_all(&dir);
     }
 }
