@@ -601,13 +601,14 @@ pub async fn compute_zarr_mask_stats_for_asset<Z: ZarrStore>(
         nodata,
         opts,
     } = *params;
+    let (valid_min, valid_max) = cogzilla_zarr::valid_min_max(meta);
     let sel_var = SelectedVariable {
         name: var_name.to_string(),
         store_prefix: store_prefix.to_string(),
         meta,
         dims: dims.clone(),
-        valid_min: None,
-        valid_max: None,
+        valid_min,
+        valid_max,
     };
     let selection = ZarrBandSelection::Single(pinned.to_vec());
     compute_zarr_mask_stats(&ZarrMaskStatsParams {

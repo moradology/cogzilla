@@ -1213,4 +1213,229 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn zarr_cf_valid_range_masks_tiles_point_stats_packed_and_timeseries_1857() {
+        let mem = MemoryByteStore::new();
+        let base = "mem://valid_range_1857.zarr";
+
+        // 1. Issue #1857 minimal reproducer: 16x16 float32 with valid_range=[10.0, 50.0]
+        //    cols 0..4 = -9999.0, cols 4..12 = 30.0, cols 12..16 = 9999.0.
+        //    Plus a packed int16 array (`packed`) with valid_range=[100, 500], scale_factor=0.1, add_offset=20.0.
+        //    Plus a 3D float32 array (`ts`) (time=3, y=4, x=4) with valid_range=[10.0, 50.0].
+        let root_json = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {},
+            "consolidated_metadata": {
+                "kind": "inline",
+                "must_understand": false,
+                "metadata": {
+                    "vr": {
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [16, 16],
+                        "data_type": "float32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [16, 16]}},
+                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                        "fill_value": "NaN",
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "dimension_names": ["lat", "lon"],
+                        "attributes": {"valid_range": [10.0, 50.0]}
+                    },
+                    "packed": {
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [16, 16],
+                        "data_type": "int16",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [16, 16]}},
+                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                        "fill_value": -32768,
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "dimension_names": ["lat", "lon"],
+                        "attributes": {
+                            "valid_range": [100, 500],
+                            "scale_factor": 0.1,
+                            "add_offset": 20.0
+                        }
+                    },
+                    "ts": {
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [3, 16, 16],
+                        "data_type": "float32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3, 16, 16]}},
+                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                        "fill_value": "NaN",
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "dimension_names": ["time", "lat", "lon"],
+                        "attributes": {"valid_range": [10.0, 50.0]}
+                    },
+                    "lat": {
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [16],
+                        "data_type": "float64",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [16]}},
+                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                        "fill_value": "NaN",
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "dimension_names": ["lat"],
+                        "attributes": {"standard_name": "latitude"}
+                    },
+                    "lon": {
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [16],
+                        "data_type": "float64",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [16]}},
+                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                        "fill_value": "NaN",
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "dimension_names": ["lon"],
+                        "attributes": {"standard_name": "longitude"}
+                    },
+                    "time": {
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [3],
+                        "data_type": "int64",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3]}},
+                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                        "fill_value": 0,
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "dimension_names": ["time"],
+                        "attributes": {"units": "days since 2026-01-01"}
+                    }
+                }
+            }
+        });
+        mem.insert(format!("{base}/zarr.json"), serde_json::to_vec(&root_json).unwrap());
+
+        // lat: 39.6875 down to 30.3125 (16 cells spanning 30..40)
+        // lon: -119.6875 up to -110.3125 (16 cells spanning -120..-110)
+        let mut lat_b = Vec::new();
+        let mut lon_b = Vec::new();
+        for i in 0..16 {
+            lat_b.extend_from_slice(&(40.0 - (i as f64 + 0.5) * (10.0 / 16.0)).to_le_bytes());
+            lon_b.extend_from_slice(&(-120.0 + (i as f64 + 0.5) * (10.0 / 16.0)).to_le_bytes());
+        }
+        mem.insert(format!("{base}/lat/c/0"), lat_b);
+        mem.insert(format!("{base}/lon/c/0"), lon_b);
+
+        let mut time_b = Vec::new();
+        for t in 0i64..3 {
+            time_b.extend_from_slice(&t.to_le_bytes());
+        }
+        mem.insert(format!("{base}/time/c/0"), time_b);
+
+        let mut vr_b = Vec::with_capacity(16 * 16 * 4);
+        let mut packed_b = Vec::with_capacity(16 * 16 * 2);
+        for _r in 0..16 {
+            for c in 0..16 {
+                let (vf, vp) = if c < 4 {
+                    (-9999.0_f32, 50_i16)
+                } else if c < 12 {
+                    (30.0_f32, 300_i16)
+                } else {
+                    (9999.0_f32, 600_i16)
+                };
+                vr_b.extend_from_slice(&vf.to_le_bytes());
+                packed_b.extend_from_slice(&vp.to_le_bytes());
+            }
+        }
+        mem.insert(format!("{base}/vr/c/0/0"), vr_b);
+        mem.insert(format!("{base}/packed/c/0/0"), packed_b);
+
+        // 3D temporal array: t=0 -> -9999.0 (masked), t=1 -> 30.0 (valid), t=2 -> 9999.0 (masked)
+        let mut ts_b = Vec::with_capacity(3 * 16 * 16 * 4);
+        for t_val in [-9999.0_f32, 30.0_f32, 9999.0_f32] {
+            for _ in 0..(16 * 16) {
+                ts_b.extend_from_slice(&t_val.to_le_bytes());
+            }
+        }
+        mem.insert(format!("{base}/ts/c/0/0/0"), ts_b);
+
+        let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
+
+        // A. `vr` point, bbox/read, and statistics
+        let vr_reader = ctx
+            .open_zarr(base, Some("vr"), None, &ZarrOpenOpts::default_pinned())
+            .await
+            .unwrap();
+        let lon_col1 = -120.0 + 1.5 * (10.0 / 16.0);
+        let lon_col8 = -120.0 + 8.5 * (10.0 / 16.0);
+        let lon_col14 = -120.0 + 14.5 * (10.0 / 16.0);
+        let lat_row8 = 40.0 - 8.5 * (10.0 / 16.0);
+
+        assert_eq!(
+            vr_reader.point(lon_col1, lat_row8, &PointOpts::default()).await.unwrap().values,
+            vec![None],
+            "col 1 (-9999.0 < valid_min 10.0) must be masked to None"
+        );
+        assert_eq!(
+            vr_reader.point(lon_col8, lat_row8, &PointOpts::default()).await.unwrap().values,
+            vec![Some(30.0)],
+            "col 8 (30.0 inside [10, 50]) must remain 30.0"
+        );
+        assert_eq!(
+            vr_reader.point(lon_col14, lat_row8, &PointOpts::default()).await.unwrap().values,
+            vec![None],
+            "col 14 (9999.0 > valid_max 50.0) must be masked to None"
+        );
+
+        let geobox = GeoBox::from_bbox([-120.0, 30.0, -110.0, 40.0], CrsModel::Geographic, 16, 16)
+            .unwrap();
+        let buf = vr_reader.read(&geobox, &ReadOpts::default()).await.unwrap();
+        let vals = buf.band_f32_slice(0).unwrap();
+        let valid_vals: Vec<f32> = vals.iter().copied().filter(|v| !v.is_nan()).collect();
+        assert_eq!(valid_vals.len(), 128, "exactly half (128/256) pixels must be valid");
+        assert!(valid_vals.iter().all(|&v| (v - 30.0).abs() < 1e-4));
+
+        let stats = vr_reader.statistics(&DatasetStatsOpts::default()).await.unwrap();
+        let b1 = stats.bands.get("b1").unwrap();
+        let scalar_f64 = |s: Option<cogzilla_zonal::StatScalar>| match s {
+            Some(cogzilla_zonal::StatScalar::F32(v)) => Some(f64::from(v)),
+            Some(cogzilla_zonal::StatScalar::F64(v)) => Some(v),
+            None => None,
+        };
+        assert_eq!(scalar_f64(b1.min), Some(30.0));
+        assert_eq!(scalar_f64(b1.max), Some(30.0));
+        assert_eq!(b1.mean, Some(30.0));
+        assert!((b1.valid_percent - 50.0).abs() < 1e-3);
+
+        // B. `packed` int16 evaluated in packed storage units [100, 500] BEFORE scale/offset
+        let packed_reader = ctx
+            .open_zarr(base, Some("packed"), None, &ZarrOpenOpts::default_pinned())
+            .await
+            .unwrap();
+        let unscale_pt = PointOpts {
+            unscale: true,
+            ..PointOpts::default()
+        };
+        assert_eq!(
+            packed_reader.point(lon_col1, lat_row8, &unscale_pt).await.unwrap().values,
+            vec![None],
+            "packed 50 < valid_min 100 must be masked before unscaling"
+        );
+        let mid_v = packed_reader.point(lon_col8, lat_row8, &unscale_pt).await.unwrap().values[0].unwrap();
+        assert!((mid_v - 50.0).abs() < 1e-4, "packed 300 * 0.1 + 20.0 = 50.0, got {mid_v}");
+        assert_eq!(
+            packed_reader.point(lon_col14, lat_row8, &unscale_pt).await.unwrap().values,
+            vec![None],
+            "packed 600 > valid_max 500 must be masked before unscaling"
+        );
+
+        // C. 3D temporal `ts`: temporal mean across [-9999, 30, 9999] must equal 30.0 (not 10.0)
+        let temp_opts = ZarrOpenOpts {
+            temporal_op: Some("mean".into()),
+            ..ZarrOpenOpts::default()
+        };
+        let ts_reader = ctx
+            .open_zarr(base, Some("ts"), None, &temp_opts)
+            .await
+            .unwrap();
+        let ts_pt = ts_reader.point(lon_col8, lat_row8, &PointOpts::default()).await.unwrap();
+        assert_eq!(ts_pt.values, vec![Some(30.0)]);
+    }
 }

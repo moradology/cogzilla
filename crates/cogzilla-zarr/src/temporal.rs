@@ -741,36 +741,57 @@ pub(crate) fn decode_sample_f64(
     nodata: &[f64],
     nd_f16: &[f32],
     scale_offset: Option<(f64, f64)>,
+    valid_range: crate::reader::ValidRangeFilter,
 ) -> f64 {
     let raw = match dtype {
         SampleType::Uint8 | SampleType::Bool => {
             let v = f64::from(bytes[elem_idx]);
-            if nodata.contains(&v) { f64::NAN } else { v }
+            if nodata.contains(&v) || valid_range.rejects_f64(v) {
+                f64::NAN
+            } else {
+                v
+            }
         }
         SampleType::Int8 => {
             let v = f64::from(bytes[elem_idx] as i8);
-            if nodata.contains(&v) { f64::NAN } else { v }
+            if nodata.contains(&v) || valid_range.rejects_f64(v) {
+                f64::NAN
+            } else {
+                v
+            }
         }
         SampleType::Uint16 => {
             let off = elem_idx * 2;
             let v = f64::from(u16::from_ne_bytes([bytes[off], bytes[off + 1]]));
-            if nodata.contains(&v) { f64::NAN } else { v }
+            if nodata.contains(&v) || valid_range.rejects_f64(v) {
+                f64::NAN
+            } else {
+                v
+            }
         }
         SampleType::Int16 => {
             let off = elem_idx * 2;
             let v = f64::from(i16::from_ne_bytes([bytes[off], bytes[off + 1]]));
-            if nodata.contains(&v) { f64::NAN } else { v }
+            if nodata.contains(&v) || valid_range.rejects_f64(v) {
+                f64::NAN
+            } else {
+                v
+            }
         }
         SampleType::Float16 => {
             let off = elem_idx * 2;
             let bits = u16::from_ne_bytes([bytes[off], bytes[off + 1]]);
             let v = half::f16::from_bits(bits).to_f32();
-            if nd_f16.contains(&v) { f64::NAN } else { f64::from(v) }
+            if nd_f16.contains(&v) || valid_range.rejects_f64(f64::from(v)) {
+                f64::NAN
+            } else {
+                f64::from(v)
+            }
         }
         SampleType::Float32 => {
             let off = elem_idx * 4;
             let v = f32::from_ne_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
-            if nodata.iter().any(|&nd| (nd as f32) == v) {
+            if nodata.iter().any(|&nd| (nd as f32) == v) || valid_range.rejects_f64(f64::from(v)) {
                 f64::NAN
             } else {
                 f64::from(v)
@@ -779,18 +800,27 @@ pub(crate) fn decode_sample_f64(
         SampleType::Int32 => {
             let off = elem_idx * 4;
             let v = f64::from(i32::from_ne_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]));
-            if nodata.contains(&v) { f64::NAN } else { v }
+            if nodata.contains(&v) || valid_range.rejects_f64(v) {
+                f64::NAN
+            } else {
+                v
+            }
         }
         SampleType::Uint32 => {
             let off = elem_idx * 4;
             let v = f64::from(u32::from_ne_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]));
-            if nodata.contains(&v) { f64::NAN } else { v }
+            if nodata.contains(&v) || valid_range.rejects_f64(v) {
+                f64::NAN
+            } else {
+                v
+            }
         }
         SampleType::Int64 => {
             let raw = i64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
             if nodata
                 .iter()
                 .any(|&nd| crate::reader::exact_i64_from_f64(nd) == Some(raw))
+                || valid_range.rejects_i64(raw)
             {
                 f64::NAN
             } else {
@@ -802,6 +832,7 @@ pub(crate) fn decode_sample_f64(
             if nodata
                 .iter()
                 .any(|&nd| crate::reader::exact_u64_from_f64(nd) == Some(raw))
+                || valid_range.rejects_u64(raw)
             {
                 f64::NAN
             } else {
@@ -810,7 +841,11 @@ pub(crate) fn decode_sample_f64(
         }
         SampleType::Float64 => {
             let v = f64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
-            if nodata.contains(&v) { f64::NAN } else { v }
+            if nodata.contains(&v) || valid_range.rejects_f64(v) {
+                f64::NAN
+            } else {
+                v
+            }
         }
         SampleType::CInt16 => {
             let off = elem_idx * 4;
