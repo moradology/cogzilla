@@ -612,7 +612,9 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore + crate::stac:
     let mut eval_bbox = if matches!(eval_crs, CrsModel::Geographic) {
         poly_bbox
     } else {
-        reproject_wgs84_bounds(poly_bbox, &eval_crs)?
+        let mut padded_wgs = poly_bbox;
+        crate::geo::pad_degenerate_wgs84_bbox(&mut padded_wgs);
+        reproject_wgs84_bounds(padded_wgs, &eval_crs)?
     };
     if eval_bbox[2] <= eval_bbox[0] || eval_bbox[3] <= eval_bbox[1] {
         let (px_dx, px_dy) = if matches!(eval_crs, CrsModel::Geographic) {

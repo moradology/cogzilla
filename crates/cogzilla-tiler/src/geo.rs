@@ -41,6 +41,11 @@ pub fn dataset_native_crs_and_bounds_with_ortho<S: CogBlockStore>(
 /// along the 4 edges plus an interior lattice so curved/limited-domain projections (e.g. UTM,
 /// NZTM, LAEA on global COGs) preserve their full projected envelope.
 pub fn reproject_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Result<[f64; 4], TilerError> {
+    if !wgs84.iter().all(|v| v.is_finite()) {
+        return Err(TilerError::BadRequest(
+            "bounds could not be projected to target CRS".into(),
+        ));
+    }
     if dst.is_wgs84_degrees() {
         return Ok(wgs84);
     }
