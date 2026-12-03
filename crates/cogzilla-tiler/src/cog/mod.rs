@@ -1,4 +1,4 @@
-//! Core COG tiler context, tile request types, and tile rendering pipeline.
+//! Core COG tile request types, band selection, and tile rendering helpers.
 
 mod context;
 mod passthrough;
@@ -13,11 +13,20 @@ use cogzilla_kernel::{
 };
 use cogzilla_proj::{CoordPlan, TileCoord};
 
-#[cfg(any(feature = "stac", feature = "mosaic"))]
-pub use crate::context::CatalogCaches;
-pub use crate::context::TilerContext;
+pub(crate) use crate::context::TilerContext;
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
 pub use crate::engine_stats::EngineStats;
+#[cfg(not(feature = "server-compat"))]
+pub(crate) use crate::engine_stats::EngineStats;
 
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
+pub use compat::block_in_place_if_multithread;
+#[cfg(not(feature = "server-compat"))]
+pub(crate) use compat::block_in_place_if_multithread;
+
+/// Band selection and styling specification for COG tile rendering.
 #[derive(Debug, Clone)]
 pub enum BandRequest {
     Single {
@@ -174,6 +183,7 @@ impl BandRequest {
     }
 }
 
+/// Parameters for rendering a single Web Mercator XYZ tile from an opened COG.
 #[derive(Debug, Clone)]
 pub struct TileRequest {
     pub tile: TileCoord,
@@ -195,9 +205,9 @@ pub(crate) struct TileDispatch<'a> {
     pub unscale: bool,
 }
 
-/// Returns `true` when `?unscale=true` must be applied per-sample in `BandSource` (rather than
-/// being zero-cost folded into `Single`/`Rgb` rescale bounds): raw float output (`.npy`), DEM
-/// algorithms, terrain encodings, spectral indices, SAR dB, and custom band-math expressions.
+/// Returns `true` when band unscaling (applying TIFF scale and offset) must be applied per-sample
+/// rather than folded into `Single`/`Rgb` rescale bounds: raw float output (`.npy`/`.f32`/`.f64`),
+/// DEM algorithms, terrain encodings, spectral indices, SAR dB, and custom band-math expressions.
 #[inline]
 pub fn needs_source_unscale(bands: &BandRequest, format: OutputFormat) -> bool {
     matches!(
@@ -264,43 +274,46 @@ pub fn format_float_tile(raw_f32: Bytes, bands: usize, tile_size: u32, fmt: Outp
     }
 }
 
-/// Run a synchronous CPU-heavy closure via `tokio::task::block_in_place` when `should_offload` is
-/// true and we are on a multi-threaded Tokio worker thread. Falls back to inline execution inside
-/// a `tokio::task::LocalSet`, non-worker threads, `wasm32`, or `!native-io`.
-#[inline]
-pub fn block_in_place_if_multithread<R>(should_offload: bool, f: impl FnOnce() -> R) -> R {
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    {
-        if should_offload
-            && tokio::runtime::Handle::try_current()
-                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+#[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
+mod compat {
+    /// Run a synchronous CPU-heavy closure via `tokio::task::block_in_place` when `should_offload` is
+    /// true and we are on a multi-threaded Tokio worker thread. Falls back to inline execution inside
+    /// a `tokio::task::LocalSet`, non-worker threads, `wasm32`, or `!native-io`.
+    #[inline]
+    pub fn block_in_place_if_multithread<R>(should_offload: bool, f: impl FnOnce() -> R) -> R {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         {
-            let mut f = Some(f);
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tokio::task::block_in_place(|| f.take().map(|func| func()))
-            }));
-            match res {
-                Ok(Some(val)) => return val,
-                Ok(None) => unreachable!("closure taken once inside block_in_place"),
-                Err(payload) => {
-                    if let Some(func) = f.take() {
-                        // `tokio::task::block_in_place` panicked before invoking `f`
-                        // (for example inside a `LocalSet` or `Handle::enter` on a non-worker
-                        // thread). Fall back to running `f` inline.
-                        return func();
+            if should_offload
+                && tokio::runtime::Handle::try_current()
+                    .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            {
+                let mut f = Some(f);
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    tokio::task::block_in_place(|| f.take().map(|func| func()))
+                }));
+                match res {
+                    Ok(Some(val)) => return val,
+                    Ok(None) => unreachable!("closure taken once inside block_in_place"),
+                    Err(payload) => {
+                        if let Some(func) = f.take() {
+                            // `tokio::task::block_in_place` panicked before invoking `f`
+                            // (for example inside a `LocalSet` or `Handle::enter` on a non-worker
+                            // thread). Fall back to running `f` inline.
+                            return func();
+                        }
+                        std::panic::resume_unwind(payload);
                     }
-                    std::panic::resume_unwind(payload);
                 }
             }
         }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        let _ = should_offload;
+        f()
     }
-    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-    let _ = should_offload;
-    f()
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub fn default_cpu_render_permits() -> usize {
+pub(crate) fn default_cpu_render_permits() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
@@ -309,7 +322,7 @@ pub fn default_cpu_render_permits() -> usize {
 /// Run a synchronous CPU tile render gated by `sem` on native multi-threaded Tokio runtimes.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[inline]
-pub async fn run_cpu_render_with_semaphore<R>(
+pub(crate) async fn run_cpu_render_with_semaphore<R>(
     sem: &tokio::sync::Semaphore,
     n: usize,
     resample: ResampleMode,
@@ -324,10 +337,10 @@ pub async fn run_cpu_render_with_semaphore<R>(
 
 /// Unconditionally gate and offload a potentially heavy synchronous CPU render (such as
 /// `expr_vm` tile evaluation) off Tokio async worker threads so unbounded per-pixel work
-/// at `256x256` cannot starve `/healthz` or fast warm tiles.
+/// at `256x256` cannot starve health checks or fast warm tiles.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[inline]
-pub async fn run_heavy_cpu_render_with_semaphore<R>(
+pub(crate) async fn run_heavy_cpu_render_with_semaphore<R>(
     sem: &tokio::sync::Semaphore,
     f: impl FnOnce() -> R,
 ) -> R {
@@ -358,7 +371,7 @@ pub fn resample_fetch_margin(resample: ResampleMode, halo_out_px: usize) -> (i32
 /// Compute the inclusive source tile range `(tx0, tx1, ty0, ty1)` required to sample `plan`
 /// under `resample` (using `coord_plan_scale` for footprint modes, widened kernels, and
 /// multi-pixel `halo_out_px` extrapolation across internal COG block boundaries).
-pub fn tile_fetch_range_for_plan<const N: usize>(
+pub(crate) fn tile_fetch_range_for_plan<const N: usize>(
     plan: &CoordPlan<N>,
     resample: ResampleMode,
     halo_out_px: usize,

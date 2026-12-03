@@ -476,7 +476,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     /// separable tiles that share the same `(ifd_idx, band, tile-block neighborhood, style)` are
     /// fused into a single 3D GPU micro-batch (`GpuTileBatcher`), amortizing the Metal/Vulkan
     /// dispatch floor across all `K` tiles. Any remaining tiles fall back transparently to
-    /// `render_tile`.
+    /// [`Self::render_tile_with_ortho`].
     pub async fn render_tiles_batch(
         &self,
         cog: &OpenedCog,
