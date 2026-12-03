@@ -584,7 +584,15 @@ fn eval_terrain_rgb_u32(elev: f32) -> u32 {
         // (-0.05 -> 99999) inputs.
         let et = trunc(elev);
         let base = (et + 10000.0) * 10.0;
-        let frac = floor((elev - et) * 10.0 + 0.5);
+        // Exact FastTwoSum for `10.0 * rem = 8.0 * rem + 2.0 * rem` so non-FMA backends
+        // (Lavapipe) match CPU f64 round-half-up identically on decimal half-steps (-0.05f32 -> 99999).
+        let rem = elev - et;
+        let r8 = 8.0 * rem;
+        let r2 = 2.0 * rem;
+        let r10 = r8 + r2;
+        let r10_err = r2 - (r10 - r8);
+        let r10_half = r10 + 0.5;
+        let frac = floor(r10_half) - select(0.0, 1.0, r10_half == floor(r10_half) && r10_err < 0.0);
         let enc = u32(clamp(base + frac, 0.0, 16777215.0));
         let r = (enc >> 16u) & 0xffu;
         let g = (enc >> 8u) & 0xffu;
