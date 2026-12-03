@@ -521,10 +521,11 @@ mod tests {
 
         // finalize_output auto-selects JPEG for fully opaque RGBA and PNG when transparent,
         // and sets geo_meta only when spec.set_geo_meta is true.
+        let pq_mask = parse_query(Some("return_mask=true"));
         let opaque_rgba = Bytes::from(vec![255u8; 2 * 2 * 4]);
         let mut geo_meta = None;
         let (_out_bytes, out_ct) = prepared.finalize_output(
-            &pq,
+            &pq_mask,
             opaque_rgba,
             FinalizeOutputSpec {
                 out_w: 2,
@@ -539,7 +540,6 @@ mod tests {
         assert_eq!(out_ct, "image/jpeg");
         assert!(geo_meta.is_none());
 
-        let pq_mask = parse_query(Some("return_mask=true"));
         let mut transparent_rgba = vec![255u8; 2 * 2 * 4];
         transparent_rgba[3] = 0;
         let (_out_bytes2, out_ct2) = prepared.finalize_output(

@@ -654,11 +654,11 @@ mod tests {
     async fn handle_request_overload_returns_429_with_aimd_headers_and_bypasses_control_plane() {
         use crate::aimd::WorkloadClass;
 
-        let engine = Arc::new(TileEngine::new(1024 * 1024));
+        let engine = Arc::new(
+            TileEngine::new(1024 * 1024).with_aimd(crate::AimdLimiter::new(true, 4, 1, 16, 500)),
+        );
         let limit = engine.aimd.current_limit_for(WorkloadClass::Metadata);
-        if limit == 0 {
-            return;
-        }
+        assert!(limit > 0);
         let mut held = Vec::with_capacity(limit);
         for _ in 0..limit {
             if let Some(p) = engine.aimd.try_acquire_class(WorkloadClass::Metadata) {
@@ -734,7 +734,16 @@ mod tests {
         assert!(html_resp.headers().get("content-security-policy").is_some());
         assert_eq!(html_resp.headers().get("x-content-type-options").unwrap(), "nosniff");
         assert_eq!(html_resp.headers().get("x-frame-options").unwrap(), "SAMEORIGIN");
-        assert!(html_resp.headers().get(VARY).unwrap().to_str().unwrap().to_ascii_lowercase().contains("accept"));
+        assert!(
+            html_resp
+                .headers()
+                .get(VARY)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("accept"))
+        );
 
         let disabled = Arc::new(TileEngine::new(1024 * 1024).with_disable_html_ui(true));
         let docs_resp = handle_bytes_request(
