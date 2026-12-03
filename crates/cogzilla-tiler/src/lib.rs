@@ -20,6 +20,7 @@
 //! | Operation | Where to find it |
 //! |---|---|
 //! | Open and read a single COG | [`CogReader`], [`DatasetReader::read`], [`ReadOpts`], [`RasterBuffer`] |
+//! | Inspect COG metadata & structural validity | [`metadata`], [`metadata::build_cog_info_with_ortho`], [`metadata::build_cog_validate`] |
 //! | Render a styled PNG/WebP/JPEG/NPY tile | [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
 //! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`], [`point_batch`] |
 //! | Discretize geodesic & native raster profiles | [`profile`], [`profile::ProfileParams`], [`profile::discretize_geodesic_profile`] |
@@ -158,6 +159,7 @@ pub mod algorithms;
 pub mod array_type;
 pub mod contours;
 pub mod geo;
+pub mod metadata;
 pub mod ortho;
 #[cfg(feature = "pmtiles")]
 pub mod pmtiles;
@@ -174,7 +176,6 @@ server_compat_mod!(
     bbox,
     cog,
     encode,
-    metadata,
     #[cfg(feature = "mosaic")]
     mosaic,
     multi_cog,

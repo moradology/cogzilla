@@ -1,10 +1,10 @@
-//! TiTiler metadata, validation, WMTS capabilities, and TileJSON builders.
+//! COG dataset metadata, GeoJSON feature, and structural validation builders.
 
 use cogzilla_io::OpenedCog;
 use cogzilla_tiff::PlanarConfig;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::TilerContext;
+use crate::context::TilerContext;
 use crate::error::TilerError;
 
 fn infer_colorinterp(full: &cogzilla_tiff::IfdMeta, has_color_map: bool) -> Vec<&'static str> {
@@ -399,7 +399,7 @@ pub fn build_cog_validate<S: CogBlockStore>(
     };
     // 2. Image block data must be stored after its IFD (plain GTiff writes data first, IFD at EOF).
     if let (Some(first_blk), Some(&main_ifd_off)) = (
-        first_block_offset(&cog.index.ifds[0]),
+        cog.index.ifds.first().and_then(first_block_offset),
         cog.index.ifd_offsets.first(),
     ) && first_blk < main_ifd_off
     {
@@ -549,7 +549,9 @@ pub fn build_cog_validate<S: CogBlockStore>(
     }))
 }
 
-/// Escape XML text and attribute special characters.
+/// Legacy re-export for `cogzilla-api` WMS XML builders (use `cogzilla_raster::text::xml_escape`).
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
 pub use cogzilla_raster::text::xml_escape;
 
 #[cfg(test)]
