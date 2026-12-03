@@ -116,6 +116,170 @@ fn keys(f: impl FnOnce(&mut GeoKeys)) -> GeoKeys {
     gk
 }
 
+/// North-up (or rotated and sheared) synthetic raster of `npx` x `npx` pixels over `extent_m`.
+fn grid2d_gate_raster(epsg: u16, ox: f64, oy: f64, extent_m: f64, npx: u32, rot_deg: f64) -> (CrsModel, Affine2D) {
+    let gk = GeoKeys {
+        projected_cs_type: Some(epsg),
+        ..Default::default()
+    };
+    let crs = CrsModel::from_geo_keys(&gk).unwrap();
+    let res = extent_m / npx as f64;
+    let (s, c) = rot_deg.to_radians().sin_cos();
+    let shear = if rot_deg != 0.0 { 0.2 } else { 0.0 };
+    let p2c = Affine2D { a: res * c, b: res * (s + shear), c: ox, d: res * s, e: -res * c, f: oy };
+    (crs, p2c.invert().unwrap())
+}
+
+/// Pixels of a `Grid2D` plan whose interpolated centre lies inside the raster sample extent.
+fn grid2d_pixels_in_raster(plan: &CoordPlan<256>, npx: u32) -> usize {
+    let CoordPlan::Grid2D { grid_u, grid_v, .. } = plan else {
+        panic!("expected Grid2D");
+    };
+    let hi = npx as f32 - 0.5;
+    let mut n = 0;
+    for py in 0..256usize {
+        for px in 0..256usize {
+            let i = (py / 16) * crate::GRID_DIM + px / 16;
+            let (fx, fy) = ((px % 16) as f32 / 16.0, (py % 16) as f32 / 16.0);
+            let at = |g: &[f32; crate::GRID_DIM * crate::GRID_DIM]| {
+                let l = g[i] + (g[i + crate::GRID_DIM] - g[i]) * fy;
+                let r = g[i + 1] + (g[i + crate::GRID_DIM + 1] - g[i + 1]) * fy;
+                l + (r - l) * fx
+            };
+            let (u, v) = (at(grid_u), at(grid_v));
+            if u >= -0.5 && u <= hi && v >= -0.5 && v <= hi {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+#[test]
+fn low_zoom_smooth_tiles_are_promoted_to_grid2d() {
+    // A 16 px CONUS Albers raster: the two z2 tiles that hold it are smooth enough for the grid.
+    let (crs, c2p) = grid2d_gate_raster(5070, -2_400_000.0, 3_200_000.0, 4_800_000.0, 16, 0.0);
+    for (x, y) in [(0u32, 1u32), (1, 1)] {
+        let tile = TileCoord { z: 2, x, y };
+        let plan = CoordPlan::<256>::build(&crs, &c2p, None, 16, 16, tile).expect("tile holds the raster");
+        assert!(matches!(plan, CoordPlan::Grid2D { .. }), "z2/{x}/{y} must use the 17x17 grid");
+        assert!(grid2d_pixels_in_raster(&plan, 16) > 0);
+    }
+}
+
+#[test]
+fn grid2d_tile_with_no_pixel_in_the_raster_is_none() {
+    // (epsg, origin, extent, npx, rotation, tile): in every case the bounding box of the 289
+    // knots overlaps the raster but no output pixel centre lands inside it.
+    let cases: &[(u16, f64, f64, f64, u32, f64, TileCoord)] = &[
+        // curved low-zoom footprint south of the raster
+        (5070, -2_400_000.0, 3_200_000.0, 4_800_000.0, 16, 0.0, TileCoord { z: 2, x: 0, y: 2 }),
+        (5070, -2_400_000.0, 3_200_000.0, 4_800_000.0, 16, 0.0, TileCoord { z: 2, x: 1, y: 2 }),
+        (5070, -2_400_000.0, 3_200_000.0, 4_800_000.0, 16, 0.0, TileCoord { z: 2, x: 0, y: 3 }),
+        // the same above z8, where the grid was already in use before low-zoom promotion
+        (5070, -2_400_000.0, 3_200_000.0, 4_800_000.0, 4096, 0.0, TileCoord { z: 9, x: 72, y: 177 }),
+        // rotated raster: one cell's own bounding box overlaps the raster corner, the cell does not
+        (32633, 200_000.0, 7_500_000.0, 600_000.0, 4096, 30.0, TileCoord { z: 7, x: 70, y: 35 }),
+        (3034, 2_000_000.0, 5_500_000.0, 4_000_000.0, 256, 30.0, TileCoord { z: 3, x: 2, y: 1 }),
+    ];
+    for &(epsg, ox, oy, extent, npx, rot, tile) in cases {
+        let (crs, c2p) = grid2d_gate_raster(epsg, ox, oy, extent, npx, rot);
+        let plan = CoordPlan::<256>::build(&crs, &c2p, None, npx, npx, tile);
+        assert!(
+            plan.is_none(),
+            "EPSG:{epsg} {npx}px rot={rot} {}/{}/{} has no pixel in the raster and must be None",
+            tile.z, tile.x, tile.y
+        );
+    }
+}
+
+#[test]
+fn grid2d_plans_always_hold_a_pixel_inside_the_raster() {
+    let (crs, c2p) = grid2d_gate_raster(5070, -2_400_000.0, 3_200_000.0, 4_800_000.0, 16, 30.0);
+    let mut grids = 0;
+    for z in 2u8..=5 {
+        for y in 0..(1u32 << z) {
+            for x in 0..(1u32 << z) {
+                let tile = TileCoord { z, x, y };
+                if let Some(plan @ CoordPlan::Grid2D { .. }) = CoordPlan::<256>::build(&crs, &c2p, None, 16, 16, tile) {
+                    grids += 1;
+                    assert!(grid2d_pixels_in_raster(&plan, 16) > 0, "{z}/{x}/{y} is Grid2D with no pixel in the raster");
+                }
+            }
+        }
+    }
+    assert!(grids > 20, "sweep must exercise the grid path ({grids} Grid2D plans)");
+}
+
+#[test]
+fn grid2d_raster_gate_leaves_source_bounds_pixel_exact() {
+    // The source window and `all_in_bounds` come from the pixels a tile samples (0..=255), not
+    // from the knot one pixel past its far edge: these tiles end within one output pixel of the
+    // raster's last column/row and must stay `all_in_bounds`.
+    let (crs, c2p) = grid2d_gate_raster(32610, 200_000.0, 5_000_000.0, 600_000.0, 4096, 30.0);
+    let plan = CoordPlan::<256>::build(&crs, &c2p, None, 4096, 4096, TileCoord { z: 13, x: 1290, y: 3037 }).unwrap();
+    assert!(matches!(plan, CoordPlan::Grid2D { .. }));
+    assert_eq!(plan.src_pixel_bounds(), (0, 36, 2654, 2686));
+    assert!(plan.all_in_bounds());
+
+    // A tile straddling the raster edge keeps the full window of the pixels it holds.
+    let (crs, c2p) = grid2d_gate_raster(32610, 200_000.0, 5_000_000.0, 600_000.0, 16, 0.0);
+    let plan = CoordPlan::<256>::build(&crs, &c2p, None, 16, 16, TileCoord { z: 9, x: 75, y: 192 }).unwrap();
+    assert_eq!(plan.src_pixel_bounds(), (0, 0, 11, 14));
+    assert!(!plan.all_in_bounds());
+}
+
+#[test]
+fn grid2d_touches_raster_is_exact_per_pixel() {
+    use crate::plan::grid2d_touches_raster;
+    const G: usize = crate::GRID_DIM;
+    // Affine grid `u = u0 + a*px + b*py`, `v = v0 + c*px + d*py` over a 256 px tile.
+    let grid = |u0: f32, v0: f32, a: f32, b: f32, c: f32, d: f32| {
+        let mut gu = [0.0f32; G * G];
+        let mut gv = [0.0f32; G * G];
+        for gy in 0..G {
+            for gx in 0..G {
+                let (px, py) = ((gx * 16) as f32, (gy * 16) as f32);
+                gu[gy * G + gx] = u0 + a * px + b * py;
+                gv[gy * G + gx] = v0 + c * px + d * py;
+            }
+        }
+        (gu, gv)
+    };
+    let hi = 99.5f32; // 100 x 100 raster
+
+    // wholly left of the raster
+    let (gu, gv) = grid(-300.0, 10.0, 1.0, 0.0, 0.0, 1.0);
+    assert!(!grid2d_touches_raster::<256>(&gu, &gv, hi, hi));
+
+    // only the last sampled pixel column (px 255) reaches the raster's left edge
+    let (gu, gv) = grid(-255.5, 10.0, 1.0, 0.0, 0.0, 0.25);
+    assert!(grid2d_touches_raster::<256>(&gu, &gv, hi, hi));
+    // one output pixel further left: the knot at px 256 is on the edge, no sampled pixel is
+    let (gu, gv) = grid(-256.5, 10.0, 1.0, 0.0, 0.0, 0.25);
+    assert!(!grid2d_touches_raster::<256>(&gu, &gv, hi, hi));
+
+    // 45-degree footprint (`v - v0 >= |u - u0|`) whose edge passes 0.7 px outside the raster's
+    // bottom-left corner `(-0.5, 99.5)`: cells along that edge have bounding boxes that overlap
+    // the raster, yet no pixel centre is inside it.
+    let k = std::f32::consts::FRAC_1_SQRT_2;
+    let (gu, gv) = grid(-60.0, 41.0, k, -k, k, k);
+    let cell_box_overlaps = (0..G - 1).any(|gy| {
+        (0..G - 1).any(|gx| {
+            let i = gy * G + gx;
+            let c = [i, i + 1, i + G, i + G + 1];
+            let (lo_u, hi_u) = c.iter().fold((f32::MAX, f32::MIN), |a, &j| (a.0.min(gu[j]), a.1.max(gu[j])));
+            let (lo_v, hi_v) = c.iter().fold((f32::MAX, f32::MIN), |a, &j| (a.0.min(gv[j]), a.1.max(gv[j])));
+            hi_u >= -0.5 && lo_u <= hi && hi_v >= -0.5 && lo_v <= hi
+        })
+    });
+    assert!(cell_box_overlaps, "case must defeat a bounding-box-only test");
+    assert!(!grid2d_touches_raster::<256>(&gu, &gv, hi, hi));
+    // three pixels closer: the edge now cuts the corner and pixels land inside
+    let (gu, gv) = grid(-60.0, 38.0, k, -k, k, k);
+    assert!(grid2d_touches_raster::<256>(&gu, &gv, hi, hi));
+}
+
 #[test]
 fn refuses_what_it_cannot_place() {
     let refused: Vec<(&str, GeoKeys)> = vec![

@@ -485,6 +485,57 @@ where
 /// Control grid dimension: `17x17` points = `16x16` bilinear cells across any tile.
 pub const GRID_DIM: usize = 17;
 
+/// True when at least one output pixel of an `N x N` tile interpolated from the `17x17` control
+/// grid has its centre inside the raster sample extent `[-0.5, max_u_in] x [-0.5, max_v_in]`.
+///
+/// A cell whose knot bounding box misses the raster cannot hold such a pixel (bilinear values
+/// are convex combinations of the four knots). A cell whose box overlaps is settled by its first
+/// knot, or failing that by walking its pixel rows, each of which is a straight segment.
+pub(crate) fn grid2d_touches_raster<const N: usize>(
+    grid_u: &[f32; GRID_DIM * GRID_DIM],
+    grid_v: &[f32; GRID_DIM * GRID_DIM],
+    max_u_in: f32,
+    max_v_in: f32,
+) -> bool {
+    let cell = N / (GRID_DIM - 1);
+    let inv = 1.0 / (cell as f32);
+    let inside = |u: f32, v: f32| u >= -0.5 && u <= max_u_in && v >= -0.5 && v <= max_v_in;
+    for gy in 0..GRID_DIM - 1 {
+        for gx in 0..GRID_DIM - 1 {
+            let i00 = gy * GRID_DIM + gx;
+            let (u00, u10, u01, u11) =
+                (grid_u[i00], grid_u[i00 + 1], grid_u[i00 + GRID_DIM], grid_u[i00 + GRID_DIM + 1]);
+            let (v00, v10, v01, v11) =
+                (grid_v[i00], grid_v[i00 + 1], grid_v[i00 + GRID_DIM], grid_v[i00 + GRID_DIM + 1]);
+            if u00.max(u10).max(u01).max(u11) < -0.5
+                || u00.min(u10).min(u01).min(u11) > max_u_in
+                || v00.max(v10).max(v01).max(v11) < -0.5
+                || v00.min(v10).min(v01).min(v11) > max_v_in
+            {
+                continue;
+            }
+            if inside(u00, v00) {
+                return true;
+            }
+            for py in 0..cell {
+                let fy = py as f32 * inv;
+                let (ul, ur) = (u00 + (u01 - u00) * fy, u10 + (u11 - u10) * fy);
+                let (vl, vr) = (v00 + (v01 - v00) * fy, v10 + (v11 - v10) * fy);
+                if ul.max(ur) < -0.5 || ul.min(ur) > max_u_in || vl.max(vr) < -0.5 || vl.min(vr) > max_v_in {
+                    continue;
+                }
+                for px in 0..cell {
+                    let fx = px as f32 * inv;
+                    if inside(ul + (ur - ul) * fx, vl + (vr - vl) * fx) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Returns `true` if any cell of a `GRID_DIM × GRID_DIM` (`17×17`) bilinear control grid
 /// exhibits a seam/branch-cut discontinuity (any cell corner span exceeding `35%` of the
 /// source raster extent) or excessive second-difference curvature (`> 0.4` px, corresponding
@@ -966,59 +1017,29 @@ impl<const N: usize> CoordPlan<N> {
                 && !straddles_branch_cut
                 && !near_singularity;
             if try_grid_2d {
-                let eval_knot = |px_f: f64, py_f: f64| -> (f32, f32) {
-                    let mx = min_x + (px_f + 0.5) * step_x;
-                    let my = max_y - (py_f + 0.5) * step_y;
-                    let (sx, sy) = crs.from_3857(mx, my);
-                    let sx = lon_domain.wrap_lon_into_domain(sx);
-                    if sx.is_finite() && sy.is_finite() {
-                        let (col, row) = crs_to_pixel.forward(sx, sy);
-                        ((col - 0.5) as f32, (row - 0.5) as f32)
-                    } else {
-                        (f32::NAN, f32::NAN)
-                    }
-                };
-
-                // Fast 5-point linearity pre-check for low-zoom tiles (`z <= 8`): bilinear error
-                // scales as O(h^2), so subdividing by 16 reduces error by ~256x. If the tile
-                // center deviates from the 4-corner bilinear average by > 16 source px (or any
-                // corner/center is non-finite), reject after 5 projections instead of 289.
-                let mut all_finite = true;
-                if tile.z <= 8 {
-                    let nf = N as f64;
-                    let (u00, v00) = eval_knot(0.0, 0.0);
-                    let (u10, v10) = eval_knot(nf, 0.0);
-                    let (u01, v01) = eval_knot(0.0, nf);
-                    let (u11, v11) = eval_knot(nf, nf);
-                    let (uc, vc) = eval_knot(0.5 * nf, 0.5 * nf);
-                    let avg_u = 0.25 * (u00 + u10 + u01 + u11);
-                    let avg_v = 0.25 * (v00 + v10 + v01 + v11);
-                    if !avg_u.is_finite()
-                        || !avg_v.is_finite()
-                        || !uc.is_finite()
-                        || !vc.is_finite()
-                        || (uc - avg_u).abs() > 16.0
-                        || (vc - avg_v).abs() > 16.0
-                    {
-                        all_finite = false;
-                    }
-                }
-
                 let mut grid_u = [0.0f32; GRID_DIM * GRID_DIM];
                 let mut grid_v = [0.0f32; GRID_DIM * GRID_DIM];
+                let mut all_finite = true;
 
                 let cell_px = (N as f64) / ((GRID_DIM - 1) as f64);
-                if all_finite {
-                    for gy in 0..GRID_DIM {
-                        let py_f = (gy as f64) * cell_px;
-                        for gx in 0..GRID_DIM {
-                            let px_f = (gx as f64) * cell_px;
-                            let (uu, vv) = eval_knot(px_f, py_f);
-                            grid_u[gy * GRID_DIM + gx] = uu;
-                            grid_v[gy * GRID_DIM + gx] = vv;
-                            if !uu.is_finite() || !vv.is_finite() {
-                                all_finite = false;
-                            }
+                for gy in 0..GRID_DIM {
+                    let py_f = (gy as f64) * cell_px;
+                    let my = max_y - (py_f + 0.5) * step_y;
+                    for gx in 0..GRID_DIM {
+                        let px_f = (gx as f64) * cell_px;
+                        let mx = min_x + (px_f + 0.5) * step_x;
+                        let (sx, sy) = crs.from_3857(mx, my);
+                        let sx = lon_domain.wrap_lon_into_domain(sx);
+                        let (uu, vv) = if sx.is_finite() && sy.is_finite() {
+                            let (col, row) = crs_to_pixel.forward(sx, sy);
+                            ((col - 0.5) as f32, (row - 0.5) as f32)
+                        } else {
+                            (f32::NAN, f32::NAN)
+                        };
+                        grid_u[gy * GRID_DIM + gx] = uu;
+                        grid_v[gy * GRID_DIM + gx] = vv;
+                        if !uu.is_finite() || !vv.is_finite() {
+                            all_finite = false;
                         }
                     }
                 }
@@ -1373,45 +1394,16 @@ impl<const N: usize> CoordPlan<N> {
             return None;
         }
 
-        // Per-cell convex-hull check: on curved low-zoom footprints, the global knot AABB can
-        // overlap the raster even when zero 16x16 cells intersect `[-0.5..w-0.5] x [-0.5..h-0.5]`.
-        // Reject empty curved tiles and tighten source bounds to overlapping cells only.
-        let max_u_bound = ifd_w as f32 - 0.5;
-        let max_v_bound = ifd_h as f32 - 0.5;
-        let mut hit_min_u = f32::INFINITY;
-        let mut hit_max_u = f32::NEG_INFINITY;
-        let mut hit_min_v = f32::INFINITY;
-        let mut hit_max_v = f32::NEG_INFINITY;
-        let mut any_cell_overlaps = false;
-        for gy in 0..last {
-            for gx in 0..last {
-                let i00 = gy * GRID_DIM + gx;
-                let u00 = grid_u[i00];
-                let u10 = grid_u[i00 + 1];
-                let u01 = grid_u[i00 + GRID_DIM];
-                let u11 = grid_u[i00 + GRID_DIM + 1];
-                let v00 = grid_v[i00];
-                let v10 = grid_v[i00 + 1];
-                let v01 = grid_v[i00 + GRID_DIM];
-                let v11 = grid_v[i00 + GRID_DIM + 1];
-                let cu_min = u00.min(u10).min(u01).min(u11);
-                let cu_max = u00.max(u10).max(u01).max(u11);
-                let cv_min = v00.min(v10).min(v01).min(v11);
-                let cv_max = v00.max(v10).max(v01).max(v11);
-                if cu_max >= -0.5 && cu_min <= max_u_bound && cv_max >= -0.5 && cv_min <= max_v_bound
-                {
-                    any_cell_overlaps = true;
-                    hit_min_u = hit_min_u.min(cu_min);
-                    hit_max_u = hit_max_u.max(cu_max);
-                    hit_min_v = hit_min_v.min(cv_min);
-                    hit_max_v = hit_max_v.max(cv_max);
-                }
-            }
-        }
-        if !any_cell_overlaps {
+        // The knot bounding box can overlap the raster while no output pixel lands in it (curved
+        // low-zoom footprints, rotated rasters). That can only happen when the box is not wholly
+        // inside the raster, so only those tiles pay for a per-cell look. The source bounds stay
+        // the pixel-exact `min/max` above: they decide `all_in_bounds` and the fetch window.
+        let max_u_in = ifd_w as f32 - 0.5;
+        let max_v_in = ifd_h as f32 - 0.5;
+        let box_inside = min_u >= -0.5 && max_u <= max_u_in && min_v >= -0.5 && max_v <= max_v_in;
+        if !box_inside && !grid2d_touches_raster::<N>(&grid_u, &grid_v, max_u_in, max_v_in) {
             return None;
         }
-        let (min_u, max_u, min_v, max_v) = (hit_min_u, hit_max_u, hit_min_v, hit_max_v);
 
         let src_min_col = (min_u.floor() as i32).max(0);
         let src_max_col = (max_u.floor() as i32).saturating_add(1).min(ifd_w as i32 - 1);
