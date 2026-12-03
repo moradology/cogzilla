@@ -1848,7 +1848,11 @@ mod tests {
         let store = MemoryByteStore::new();
         let bbox = [0.0, 0.0, 2.0, 2.0];
         let uri = "mem://composite_ops_single_fast.tif";
-        store.insert(uri, make_f32_cog(&[vec![42.5; 16]], 4, 4, bbox, None));
+        // Spatially varying 4x4 grid (distinct per (row, col)) so any flip or mirror fails.
+        let plane: Vec<f32> = (0..4)
+            .flat_map(|y| (0..4).map(move |x| (y * 10 + x) as f32 + 0.5))
+            .collect();
+        store.insert(uri, make_f32_cog(&[plane], 4, 4, bbox, None));
         let tiler = TilerContext::new(store, 4 * 1024 * 1024);
         let scenes = vec![vec![uri.to_string()]];
         let opts = default_bbox_opts(Selection::First);
@@ -1886,18 +1890,28 @@ mod tests {
         assert!(failed.is_empty());
         let vals = decode_f32_le(&bytes);
         assert_eq!(vals.len(), 16);
-        assert!(vals.iter().all(|&v| (v - 42.5).abs() < 1e-5));
+        for y in 0..4 {
+            for x in 0..4 {
+                let expected = (y * 10 + x) as f32 + 0.5;
+                assert!(
+                    (vals[y * 4 + x] - expected).abs() < 1e-5,
+                    "pixel ({x},{y}): got {}, expected {expected}",
+                    vals[y * 4 + x]
+                );
+            }
+        }
     }
 
     #[tokio::test]
     async fn bbox_composite_multi_scene_rgba_first_fills_holes_skips_failed_and_early_exits() {
         let store = MemoryByteStore::new();
         let bbox = [0.0, 0.0, 2.0, 2.0];
-        // 4x2 grid: left 2 cols valid (100), right 2 cols nodata (0)
-        let s1_plane = vec![100u8, 100, 0, 0, 100, 100, 0, 0];
-        // 4x2 grid: all valid (left=50, right=200) -> only right should fill holes
-        let s2_plane = vec![50u8, 50, 200, 200, 50, 50, 200, 200];
-        // 4x2 grid: all valid (250) -> should never be reached due to early exit
+        // Spatially varying 4x2 grids: distinct values per (row, col) so vertical flip or horizontal mirror fails.
+        // Scene 1: left 2 cols valid (row 0: 10, 11; row 1: 20, 21), right 2 cols nodata (0).
+        let s1_plane = vec![10u8, 11, 0, 0, 20, 21, 0, 0];
+        // Scene 2: all valid (row 0: 50, 51, 102, 103; row 1: 60, 61, 112, 113) -> only right cols fill holes.
+        let s2_plane = vec![50u8, 51, 102, 103, 60, 61, 112, 113];
+        // Scene 3: all valid (250) -> should never be reached due to early exit.
         let s3_plane = vec![250u8; 8];
 
         let u_missing = "mem://composite_ops_rgba_missing.tif";
@@ -1942,10 +1956,10 @@ mod tests {
         assert_eq!(failed, vec![u_missing.to_string()]);
         assert_eq!(used, vec![u1.to_string(), u2.to_string()]);
         assert_eq!(rgba.len(), 4 * 2 * 4);
-        for y in 0..2 {
-            for x in 0..4 {
+        let expected_grid: [[u8; 4]; 2] = [[10, 11, 102, 103], [20, 21, 112, 113]];
+        for (y, row) in expected_grid.iter().enumerate() {
+            for (x, &expected) in row.iter().enumerate() {
                 let idx = (y * 4 + x) * 4;
-                let expected = if x < 2 { 100 } else { 200 };
                 assert_eq!(rgba[idx], expected, "pixel ({x},{y}) R mismatch");
                 assert_eq!(rgba[idx + 3], 255, "pixel ({x},{y}) A mismatch");
             }
@@ -1956,12 +1970,30 @@ mod tests {
     async fn bbox_composite_multi_scene_f64_first_and_npy_f64() {
         let store = MemoryByteStore::new();
         let bbox = [0.0, 0.0, 2.0, 2.0];
-        let hi_a = 1_000_000_000.25_f64;
-        let hi_b = 1_000_000_000.75_f64;
-        // Scene 1: left half = hi_a, right half = NaN
-        let p1 = vec![hi_a, hi_a, f64::NAN, f64::NAN, hi_a, hi_a, f64::NAN, f64::NAN];
-        // Scene 2: all hi_b (fills right half only)
-        let p2 = vec![hi_b; 8];
+        let base = 1_000_000_000.0_f64;
+        // Spatially varying 4x2 grids with exact dyadic fractions above 1e9 (lost in f32):
+        // Scene 1: left half valid, right half NaN.
+        let p1 = vec![
+            base + 0.125,
+            base + 0.25,
+            f64::NAN,
+            f64::NAN,
+            base + 10.125,
+            base + 10.25,
+            f64::NAN,
+            f64::NAN,
+        ];
+        // Scene 2: all valid with distinct per-(row, col) values; fills right half only.
+        let p2 = vec![
+            base + 100.5,
+            base + 100.625,
+            base + 0.75,
+            base + 0.875,
+            base + 110.5,
+            base + 110.625,
+            base + 10.75,
+            base + 10.875,
+        ];
         let u1 = "mem://composite_ops_f64_first_1.tif";
         let u2 = "mem://composite_ops_f64_first_2.tif";
         store.insert(u1, make_f64_cog(&[p1], 4, 2, bbox, Some(-9999.0)));
@@ -1970,7 +2002,7 @@ mod tests {
         let scenes = vec![vec![u1.to_string()], vec![u2.to_string()]];
         let opts = default_bbox_opts(Selection::First);
 
-        // RawF64 preserves exact f64 precision.
+        // RawF64 preserves exact f64 precision and per-(row, col) orientation.
         let (raw, used, failed) = render_mosaic_scenes_bbox_composite(
             &tiler,
             &scenes,
@@ -1996,9 +2028,12 @@ mod tests {
         assert!(failed.is_empty());
         let vals = decode_f64_le(&raw);
         assert_eq!(vals.len(), 8);
-        for y in 0..2 {
-            for x in 0..4 {
-                let expected = if x < 2 { hi_a } else { hi_b };
+        let expected_grid: [[f64; 4]; 2] = [
+            [base + 0.125, base + 0.25, base + 0.75, base + 0.875],
+            [base + 10.125, base + 10.25, base + 10.75, base + 10.875],
+        ];
+        for (y, row) in expected_grid.iter().enumerate() {
+            for (x, &expected) in row.iter().enumerate() {
                 assert_eq!(vals[y * 4 + x], expected, "pixel ({x},{y})");
             }
         }
@@ -2037,12 +2072,19 @@ mod tests {
         let right_bbox = [1.0, 0.0, 2.0, 2.0];
         let u1 = "mem://composite_ops_f64_fold_1.tif";
         let u2 = "mem://composite_ops_f64_fold_2.tif";
-        store.insert(u1, make_f64_cog(&[vec![10.0; 16]], 4, 4, full_bbox, None));
-        store.insert(u2, make_f64_cog(&[vec![30.0; 8]], 2, 4, right_bbox, None));
+        // Spatially varying grids (distinct per (row, col)) so any flip or mirror fails.
+        let s1_plane: Vec<f64> = (0..4)
+            .flat_map(|y| (0..4).map(move |x| (y * 10 + x) as f64))
+            .collect();
+        let s2_plane: Vec<f64> = (0..4)
+            .flat_map(|y| (0..2).map(move |rx| (100 + y * 20 + rx * 2) as f64))
+            .collect();
+        store.insert(u1, make_f64_cog(&[s1_plane], 4, 4, full_bbox, None));
+        store.insert(u2, make_f64_cog(&[s2_plane], 2, 4, right_bbox, None));
         let tiler = TilerContext::new(store, 4 * 1024 * 1024);
         let scenes = vec![vec![u1.to_string()], vec![u2.to_string()]];
 
-        // Mean in RawF64: left half = 10.0, right half = (10 + 30)/2 = 20.0
+        // Mean in RawF64: left half = s1(y, x), right half = (s1(y, x) + s2(y, x - 2)) / 2
         let mean_opts = default_bbox_opts(Selection::Mean);
         let (raw_mean, _, _) = render_mosaic_scenes_bbox_composite(
             &tiler,
@@ -2069,7 +2111,13 @@ mod tests {
         assert_eq!(vals.len(), 16);
         for y in 0..4 {
             for x in 0..4 {
-                let expected = if x < 2 { 10.0 } else { 20.0 };
+                let s1 = (y * 10 + x) as f64;
+                let expected = if x < 2 {
+                    s1
+                } else {
+                    let s2 = (100 + y * 20 + (x - 2) * 2) as f64;
+                    (s1 + s2) / 2.0
+                };
                 assert!(
                     (vals[y * 4 + x] - expected).abs() < 1e-9,
                     "({x},{y}): got {}, expected {expected}",
@@ -2104,14 +2152,18 @@ mod tests {
         .expect("RawF64 count with poly_mask should succeed");
         let counts = decode_f64_le(&raw_count);
         assert_eq!(counts.len(), 16);
-        // Row 0 (y in [1.5, 2.0]) is strictly outside [0, 0, 2, 1] -> NaN.
-        for x in 0..4 {
-            assert!(counts[x].is_nan(), "top row col {x} should be NaN");
+        // Rows 0..2 (y in [1.0, 2.0]) are strictly outside [0, 0, 2, 1] -> NaN.
+        for y in 0..2 {
+            for x in 0..4 {
+                assert!(counts[y * 4 + x].is_nan(), "row {y} col {x} should be NaN");
+            }
         }
-        // Row 3 (y in [0.0, 0.5]) is strictly inside -> left=1.0, right=2.0.
-        for x in 0..4 {
-            let expected = if x < 2 { 1.0 } else { 2.0 };
-            assert_eq!(counts[3 * 4 + x], expected, "bottom row col {x}");
+        // Rows 2..4 (y in [0.0, 1.0]) are inside -> left=1.0, right=2.0.
+        for y in 2..4 {
+            for x in 0..4 {
+                let expected = if x < 2 { 1.0 } else { 2.0 };
+                assert_eq!(counts[y * 4 + x], expected, "row {y} col {x}");
+            }
         }
 
         // Count in NpyF64 uses Uint8 dtype when scenes.len() <= 255.
@@ -2148,8 +2200,15 @@ mod tests {
         let right_bbox = [1.0, 0.0, 2.0, 2.0];
         let u1 = "mem://composite_ops_f32_fold_1.tif";
         let u2 = "mem://composite_ops_f32_fold_2.tif";
-        store.insert(u1, make_f32_cog(&[vec![40.0; 16]], 4, 4, full_bbox, None));
-        store.insert(u2, make_f32_cog(&[vec![80.0; 8]], 2, 4, right_bbox, None));
+        // Spatially varying even integers (distinct per (row, col)) so means are exact integers for RGBA too.
+        let s1_plane: Vec<f32> = (0..4)
+            .flat_map(|y| (0..4).map(move |x| (10 + y * 20 + x * 2) as f32))
+            .collect();
+        let s2_plane: Vec<f32> = (0..4)
+            .flat_map(|y| (0..2).map(move |rx| (110 + y * 30 + rx * 4) as f32))
+            .collect();
+        store.insert(u1, make_f32_cog(&[s1_plane], 4, 4, full_bbox, None));
+        store.insert(u2, make_f32_cog(&[s2_plane], 2, 4, right_bbox, None));
         let tiler = TilerContext::new(store, 4 * 1024 * 1024);
         let scenes = vec![vec![u1.to_string()], vec![u2.to_string()]];
 
@@ -2179,8 +2238,18 @@ mod tests {
         let vals = decode_f32_le(&raw_mean);
         for y in 0..4 {
             for x in 0..4 {
-                let expected = if x < 2 { 40.0 } else { 60.0 };
-                assert!((vals[y * 4 + x] - expected).abs() < 1e-4);
+                let s1 = (10 + y * 20 + x * 2) as f32;
+                let expected = if x < 2 {
+                    s1
+                } else {
+                    let s2 = (110 + y * 30 + (x - 2) * 4) as f32;
+                    (s1 + s2) / 2.0
+                };
+                assert!(
+                    (vals[y * 4 + x] - expected).abs() < 1e-4,
+                    "({x},{y}): got {}, expected {expected}",
+                    vals[y * 4 + x]
+                );
             }
         }
 
@@ -2233,10 +2302,16 @@ mod tests {
         .await
         .expect("RawF32 count with poly_mask should succeed");
         let counts = decode_f32_le(&raw_count);
-        for x in 0..4 {
-            assert!(counts[x].is_nan(), "top row col {x} should be NaN");
-            let expected = if x < 2 { 1.0 } else { 2.0 };
-            assert_eq!(counts[3 * 4 + x], expected, "bottom row col {x}");
+        for y in 0..2 {
+            for x in 0..4 {
+                assert!(counts[y * 4 + x].is_nan(), "row {y} col {x} should be NaN");
+            }
+        }
+        for y in 2..4 {
+            for x in 0..4 {
+                let expected = if x < 2 { 1.0 } else { 2.0 };
+                assert_eq!(counts[y * 4 + x], expected, "row {y} col {x}");
+            }
         }
 
         // Mean in visual RawRgba goes through paint_fn + encode_mosaic_rgba_output
@@ -2265,9 +2340,15 @@ mod tests {
         for y in 0..4 {
             for x in 0..4 {
                 let idx = (y * 4 + x) * 4;
-                let expected = if x < 2 { 40 } else { 60 };
-                assert_eq!(rgba[idx], expected);
-                assert_eq!(rgba[idx + 3], 255);
+                let s1 = 10 + y * 20 + x * 2;
+                let expected = if x < 2 {
+                    s1 as u8
+                } else {
+                    let s2 = 110 + y * 30 + (x - 2) * 4;
+                    ((s1 + s2) / 2) as u8
+                };
+                assert_eq!(rgba[idx], expected, "pixel ({x},{y}) R mismatch");
+                assert_eq!(rgba[idx + 3], 255, "pixel ({x},{y}) A mismatch");
             }
         }
     }
@@ -2276,11 +2357,11 @@ mod tests {
     async fn bbox_composite_by_last_band_auto_promotes_and_selects_highest() {
         let store = MemoryByteStore::new();
         let bbox = [0.0, 0.0, 2.0, 2.0];
-        // 4x2, 2 bands: band 1 = data, band 2 = quality score
-        let s1_data = vec![10.0; 8];
-        let s1_qual = vec![0.3, 0.3, 0.9, 0.9, 0.3, 0.3, 0.9, 0.9];
-        let s2_data = vec![90.0; 8];
-        let s2_qual = vec![0.8, 0.8, 0.2, 0.2, 0.8, 0.8, 0.2, 0.2];
+        // 4x2, 2 bands: band 1 = spatially varying data, band 2 = asymmetric quality score
+        let s1_data = vec![10.0, 11.0, 12.0, 13.0, 20.0, 21.0, 22.0, 23.0];
+        let s1_qual = vec![0.3, 0.9, 0.3, 0.9, 0.9, 0.9, 0.2, 0.1];
+        let s2_data = vec![100.0, 101.0, 102.0, 103.0, 110.0, 111.0, 112.0, 113.0];
+        let s2_qual = vec![0.8, 0.2, 0.8, 0.2, 0.2, 0.1, 0.8, 0.7];
         let u1 = "mem://composite_ops_highest_1.tif";
         let u2 = "mem://composite_ops_highest_2.tif";
         store.insert(u1, make_f32_cog(&[s1_data, s1_qual], 4, 2, bbox, None));
@@ -2314,9 +2395,12 @@ mod tests {
 
         let vals = decode_f32_le(&raw);
         assert_eq!(vals.len(), 8, "quality band must be dropped from output");
-        for y in 0..2 {
-            for x in 0..4 {
-                let expected = if x < 2 { 90.0 } else { 10.0 };
+        let expected_grid: [[f32; 4]; 2] = [
+            [100.0, 11.0, 102.0, 13.0],
+            [20.0, 21.0, 112.0, 113.0],
+        ];
+        for (y, row) in expected_grid.iter().enumerate() {
+            for (x, &expected) in row.iter().enumerate() {
                 assert!(
                     (vals[y * 4 + x] - expected).abs() < 1e-4,
                     "({x},{y}): got {}, expected {expected}",
@@ -2593,17 +2677,25 @@ mod tests {
     async fn compute_stats_with_fold_f64_precision_and_grid_polygon_mask() {
         let store = MemoryByteStore::new();
         let bbox = [0.0, 0.0, 2.0, 2.0];
-        let hi_a = 1_000_000_000.25_f64;
-        let hi_b = 1_000_000_000.75_f64;
+        let base = 1_000_000_000.0_f64;
+        // Spatially varying 4x4 grids so bottom-left polygon mask distinguishes orientation
+        // while preserving sub-integer f64 precision above 1e9 (lost in f32).
+        let p1: Vec<f64> = (0..4)
+            .flat_map(|y| (0..4).map(move |x| base + (y * 10 + x) as f64 + 0.125))
+            .collect();
+        let p2: Vec<f64> = (0..4)
+            .flat_map(|y| (0..4).map(move |x| base + (y * 10 + x) as f64 + 0.375))
+            .collect();
         let u1 = "mem://composite_ops_stats_f64_1.tif";
         let u2 = "mem://composite_ops_stats_f64_2.tif";
-        store.insert(u1, make_f64_cog(&[vec![hi_a; 16]], 4, 4, bbox, None));
-        store.insert(u2, make_f64_cog(&[vec![hi_b; 16]], 4, 4, bbox, None));
+        store.insert(u1, make_f64_cog(&[p1], 4, 4, bbox, None));
+        store.insert(u2, make_f64_cog(&[p2], 4, 4, bbox, None));
         let tiler = TilerContext::new(store, 4 * 1024 * 1024);
         let scenes = vec![vec![u1.to_string()], vec![u2.to_string()]];
         let stats_opts = StatsOptions::default();
 
-        // Global f64 fold stats
+        // Global f64 fold stats: mean over all (y in 0..4, x in 0..4) of base + 10*y + x + 0.25
+        // = base + 15.0 + 1.5 + 0.25 = 1_000_000_016.75.
         let (v_global, _) = compute_mosaic_scenes_statistics_with_fold(
             &tiler,
             &scenes,
@@ -2618,11 +2710,12 @@ mod tests {
         .unwrap();
         let mean_global = v_global["b1"]["mean"].as_f64().unwrap();
         assert!(
-            (mean_global - 1_000_000_000.5).abs() < 1e-6,
-            "expected exact f64 mean, got {mean_global}"
+            (mean_global - 1_000_000_016.75).abs() < 1e-6,
+            "expected exact f64 global mean 1_000_000_016.75, got {mean_global}"
         );
 
-        // Grid polygon-masked f64 fold stats (width/height set so it skips native exact path)
+        // Grid polygon-masked f64 fold stats for bottom-left [0, 0, 1, 1] (rows 2..4, cols 0..2):
+        // mean = base + 25.0 + 0.5 + 0.25 = 1_000_000_025.75 (vertical flip would yield 1_000_000_005.75).
         let poly = rect_polygon_mask([0.0, 0.0, 1.0, 1.0]);
         let mut opts_poly = default_stats_opts(Selection::Mean);
         opts_poly.width = Some(4);
@@ -2641,8 +2734,8 @@ mod tests {
         .unwrap();
         let mean_poly = v_poly["b1"]["mean"].as_f64().unwrap();
         assert!(
-            (mean_poly - 1_000_000_000.5).abs() < 1e-6,
-            "expected exact f64 polygon mean, got {mean_poly}"
+            (mean_poly - 1_000_000_025.75).abs() < 1e-6,
+            "expected exact f64 polygon mean 1_000_000_025.75, got {mean_poly}"
         );
     }
 

@@ -747,6 +747,127 @@ mod tests {
         assert_eq!(global.remaining(), 68);
     }
 
+    fn wkb_multipolygon(polys: &[&[&[[f64; 2]]]]) -> Vec<u8> {
+        let mut out = vec![1u8];
+        out.extend(6u32.to_le_bytes());
+        out.extend((polys.len() as u32).to_le_bytes());
+        for rings in polys {
+            out.extend(wkb_polygon(3, 0, rings));
+        }
+        out
+    }
+
+    #[test]
+    fn antimeridian_split_footprint_covers_both_hemispheres_not_prime_meridian() {
+        // Real RFC 7946 antimeridian-crossing footprint spanning 170°E..170°W, 10°S..10°N,
+        // encoded as a WKB MultiPolygon split along ±180° and decoded back to polygons.
+        let east_ring: &[[f64; 2]] = &[
+            [170.0, -10.0],
+            [170.0, 10.0],
+            [180.0, 10.0],
+            [180.0, -10.0],
+            [170.0, -10.0],
+        ];
+        let west_ring: &[[f64; 2]] = &[
+            [-180.0, -10.0],
+            [-180.0, 10.0],
+            [-170.0, 10.0],
+            [-170.0, -10.0],
+            [-180.0, -10.0],
+        ];
+        let wkb = wkb_multipolygon(&[&[east_ring], &[west_ring]]);
+        let footprint = polygons_from_wkb(&wkb).expect("valid antimeridian MultiPolygon WKB");
+        assert_eq!(footprint.len(), 2);
+
+        // Tile on the eastern side of the antimeridian (172°E..178°E) is fully covered.
+        let mut east_tile = Coverage::new(&[square(172.0, -5.0, 178.0, 5.0)], grid(10)).unwrap();
+        assert_eq!(east_tile.add(&footprint), 100);
+        assert!(east_tile.is_full());
+
+        // Tile on the western side of the antimeridian (178°W..172°W) is fully covered.
+        let mut west_tile = Coverage::new(&[square(-178.0, -5.0, -172.0, 5.0)], grid(10)).unwrap();
+        assert_eq!(west_tile.add(&footprint), 100);
+        assert!(west_tile.is_full());
+
+        // Tiles straddling the 170°E and 170°W boundaries are each exactly half covered.
+        let mut partial_east = Coverage::new(&[square(165.0, -10.0, 175.0, 10.0)], grid(10)).unwrap();
+        assert_eq!(partial_east.add(&footprint), 50);
+        assert_eq!(partial_east.remaining(), 50);
+        assert!(!partial_east.is_full());
+
+        let mut partial_west = Coverage::new(&[square(-175.0, -10.0, -165.0, 10.0)], grid(10)).unwrap();
+        assert_eq!(partial_west.add(&footprint), 50);
+        assert_eq!(partial_west.remaining(), 50);
+        assert!(!partial_west.is_full());
+
+        // A tile at 0° longitude (prime meridian) must NOT falsely intersect the footprint.
+        let mut prime_meridian_tile = Coverage::new(&[square(-10.0, -10.0, 10.0, 10.0)], grid(10)).unwrap();
+        assert_eq!(prime_meridian_tile.add(&footprint), 0);
+        assert_eq!(prime_meridian_tile.remaining(), 100);
+        assert!(!prime_meridian_tile.is_full());
+
+        // Interior tiles well away from ±180° also must not intersect.
+        let mut mid_east = Coverage::new(&[square(150.0, -10.0, 160.0, 10.0)], grid(10)).unwrap();
+        assert_eq!(mid_east.add(&footprint), 0);
+        let mut mid_west = Coverage::new(&[square(-160.0, -10.0, -150.0, 10.0)], grid(10)).unwrap();
+        assert_eq!(mid_west.add(&footprint), 0);
+    }
+
+    #[test]
+    fn antimeridian_unwrapped_footprint_covers_170_to_190_not_prime_meridian() {
+        // Continuous/unwrapped longitude footprint spanning 170°E..190°E (170°W), 10°S..10°N.
+        let footprint = [square(170.0, -10.0, 190.0, 10.0)];
+
+        // Tile straddling 180° in continuous coordinates is fully covered.
+        let mut straddling = Coverage::new(&[square(175.0, -5.0, 185.0, 5.0)], grid(10)).unwrap();
+        assert_eq!(straddling.add(&footprint), 100);
+        assert!(straddling.is_full());
+
+        // Tiles on either side of 180° (170..180 and 180..190) are each fully covered.
+        let mut east_side = Coverage::new(&[square(170.0, -10.0, 180.0, 10.0)], grid(10)).unwrap();
+        assert_eq!(east_side.add(&footprint), 100);
+        assert!(east_side.is_full());
+
+        let mut west_side = Coverage::new(&[square(180.0, -10.0, 190.0, 10.0)], grid(10)).unwrap();
+        assert_eq!(west_side.add(&footprint), 100);
+        assert!(west_side.is_full());
+
+        // Prime meridian tile at 0° longitude does NOT falsely intersect.
+        let mut prime_meridian = Coverage::new(&[square(-10.0, -10.0, 10.0, 10.0)], grid(10)).unwrap();
+        assert_eq!(prime_meridian.add(&footprint), 0);
+        assert_eq!(prime_meridian.remaining(), 100);
+
+        // Request area spanning 170..190 is unaffected by a 0° footprint and filled by its two halves.
+        let mut request = Coverage::new(&footprint, grid(10)).unwrap();
+        assert_eq!(request.add(&[square(-10.0, -10.0, 10.0, 10.0)]), 0);
+        assert_eq!(request.add(&[square(170.0, -10.0, 180.0, 10.0)]), 50);
+        assert_eq!(request.add(&[square(180.0, -10.0, 190.0, 10.0)]), 50);
+        assert!(request.is_full());
+    }
+
+    #[test]
+    fn antimeridian_split_footprint_on_global_grid_leaves_prime_meridian_open() {
+        let mut global = Coverage::new(
+            &[square(-180.0, -10.0, 180.0, 10.0)],
+            SampleGrid { cols: 36, rows: 2, mercator_rows: false },
+        )
+        .unwrap();
+        assert_eq!(global.remaining(), 72);
+
+        // Antimeridian footprint covers only the 10° bands adjacent to ±180° (2 cols * 2 rows = 4).
+        let antimeridian = [square(-180.0, -10.0, -170.0, 10.0), square(170.0, -10.0, 180.0, 10.0)];
+        assert_eq!(global.add(&antimeridian), 4);
+        assert_eq!(global.remaining(), 68);
+
+        // Prime meridian columns (-10°..10°) must still be completely open (2 cols * 2 rows = 4).
+        assert_eq!(global.add(&[square(-10.0, -10.0, 10.0, 10.0)]), 4);
+        assert_eq!(global.remaining(), 64);
+
+        // The remaining interior (-170°..170° minus -10°..10°) fills the rest of the global grid.
+        assert_eq!(global.add(&[square(-170.0, -10.0, 170.0, 10.0)]), 64);
+        assert!(global.is_full());
+    }
+
     #[test]
     fn wkb_ewkb_srid_geometry_collection_and_error_cases() {
         let ring: &[[f64; 2]] = &[[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 0.0]];
