@@ -1608,7 +1608,9 @@ mod tests {
             .await
             .expect("render");
         assert_eq!(rendered.content_type, "image/png");
-        assert!(rendered.bytes.starts_with(b"\x89PNG"));
+        let rgba = decode_png_rgba_checked(&rendered.bytes, 8, 8);
+        assert_all_opaque(&rgba, "exercise_dataset_reader rgb");
+        assert_rgb_close(rgba_pixel(&rgba, 8, 4, 4), [26, 51, 77], 1, "exercise_dataset_reader rgb center");
 
         let pt = reader
             .point(-9.5, 40.5, &PointOpts::default())
@@ -1687,6 +1689,90 @@ mod tests {
     fn test_tile_bbox_3857() -> [f64; 4] {
         let (minx, miny, maxx, maxy) = tile_bounds_3857(test_tile());
         [minx, miny, maxx, maxy]
+    }
+
+    async fn make_3857_stack_fn<F>(
+        n_bands: usize,
+        val_fn: F,
+    ) -> (Arc<TilerContext<MemoryByteStore>>, Vec<Arc<OpenedCog>>)
+    where
+        F: Fn(usize, u32, u32) -> f32 + Copy,
+    {
+        let store = MemoryByteStore::new();
+        let bbox = test_tile_bbox_3857();
+        let mut uris = Vec::with_capacity(n_bands);
+        for i in 0..n_bands {
+            let uri = format!("mem://band_{i}.tif");
+            store.insert(
+                uri.clone(),
+                make_single_band_cog_with(
+                    16,
+                    16,
+                    bbox,
+                    3857,
+                    SampleType::Float32,
+                    None,
+                    move |x, y| val_fn(i, x, y),
+                ),
+            );
+            uris.push(uri);
+        }
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let mut cogs = Vec::with_capacity(uris.len());
+        for uri in uris {
+            cogs.push(ctx.open_cog(&uri).await.unwrap());
+        }
+        (ctx, cogs)
+    }
+
+    fn decode_png_rgba_checked(bytes: &[u8], expected_w: u32, expected_h: u32) -> Vec<u8> {
+        assert!(
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "expected PNG magic header"
+        );
+        let (w, h, rgba) = cogzilla_codec::png::decode_png_rgba(bytes)
+            .expect("PNG bytes should decode cleanly");
+        assert_eq!((w, h), (expected_w, expected_h), "unexpected PNG dimensions");
+        assert_eq!(rgba.len(), (expected_w as usize) * (expected_h as usize) * 4);
+        rgba
+    }
+
+    fn rgba_pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let off = ((y as usize) * (width as usize) + (x as usize)) * 4;
+        [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+    }
+
+    fn assert_all_opaque(rgba: &[u8], label: &str) {
+        assert!(
+            rgba.chunks_exact(4).all(|px| px[3] == 255),
+            "{label}: expected all pixels to be opaque (alpha == 255)"
+        );
+    }
+
+    fn assert_all_grayscale(rgba: &[u8], label: &str) {
+        assert!(
+            rgba.chunks_exact(4).all(|px| px[0] == px[1] && px[1] == px[2]),
+            "{label}: expected grayscale RGB (R == G == B)"
+        );
+    }
+
+    fn assert_rgb_close(got: [u8; 4], expected: [u8; 3], tol: u8, label: &str) {
+        assert_eq!(got[3], 255, "{label}: expected opaque alpha");
+        for c in 0..3 {
+            let diff = got[c].abs_diff(expected[c]);
+            assert!(
+                diff <= tol,
+                "{label}: channel {c} mismatch: got {got:?}, expected {expected:?} (tol {tol})"
+            );
+        }
+    }
+
+    fn rescale_to_u8(val: f32, min: f32, max: f32) -> u8 {
+        (((val - min) / (max - min)).clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+
+    fn decode_terrarium_elev(px: [u8; 4]) -> f64 {
+        (f64::from(px[0]) * 256.0 + f64::from(px[1]) + f64::from(px[2]) / 256.0) - 32768.0
     }
 
     async fn make_3857_stack(vals: &[f32]) -> (Arc<TilerContext<MemoryByteStore>>, Vec<Arc<OpenedCog>>) {
@@ -1962,7 +2048,15 @@ mod tests {
             unscale: false,
         };
         let single_png = single_reader.render_tile(&req).await.expect("single cog delegate");
-        assert!(single_png.starts_with(b"\x89PNG"));
+        let single_rgba = decode_png_rgba_checked(&single_png, 256, 256);
+        assert_all_opaque(&single_rgba, "single cog delegate");
+        assert_all_grayscale(&single_rgba, "single cog delegate");
+        assert_rgb_close(
+            rgba_pixel(&single_rgba, 256, 128, 128),
+            [26, 26, 26],
+            1,
+            "single cog delegate center",
+        );
 
         // Tile (4, 0, 0) is far outside tile (4, 7, 6) and should short-circuit to empty tile.
         let before = ctx.stats.empty_short_circuits.load(Ordering::Relaxed);
@@ -1987,7 +2081,11 @@ mod tests {
             .await
             .expect("empty short-circuit");
         assert_eq!(path, crate::plan::RenderPath::FusedCpu);
-        assert!(empty_bytes.starts_with(b"\x89PNG"));
+        let empty_rgba = decode_png_rgba_checked(&empty_bytes, 256, 256);
+        assert!(
+            empty_rgba.chunks_exact(4).all(|px| px[3] == 0),
+            "outside tile short-circuit should be fully transparent"
+        );
         assert_eq!(
             ctx.stats.empty_short_circuits.load(Ordering::Relaxed),
             before + 1
@@ -2171,62 +2269,198 @@ mod tests {
 
     #[tokio::test]
     async fn render_multi_cog_tile_single_rgb_sar_rgb_and_lupton_rgb() {
-        let (ctx, cogs) = make_3857_stack(&[10.0, 20.0, 30.0]).await;
+        // Spatially varying, X/Y-asymmetric 3-band fixture so flips, transposes,
+        // and channel swaps all fail pixel verification. Values stay in (0.004, 0.70)
+        // so SingleBand, Rgb, SarRgb (dB), and LuptonRgb all remain unsaturated.
+        let band_val = |b: usize, x: u32, y: u32| -> f32 {
+            let (xf, yf) = (x as f32, y as f32);
+            match b {
+                0 => 0.02 + 0.04 * xf + 0.005 * yf,
+                1 => 0.004 + 0.002 * xf + 0.006 * yf,
+                _ => 0.05 + 0.01 * xf + 0.03 * yf,
+            }
+        };
+        let (ctx, cogs) = make_3857_stack_fn(3, band_val).await;
         let ortho = crate::ortho::OrthoOptions::default();
+        // Asymmetric interior source pixel centers -> output pixel (sx*16+8, sy*16+8).
+        let probes: [(u32, u32); 4] = [(2, 3), (13, 3), (2, 12), (13, 12)];
 
-        let styles = vec![
-            RenderStyle::SingleBand {
-                band_1based: 2,
-                rescale: (0.0, 100.0),
-                colormap: cogzilla_kernel::ColormapName::Viridis,
-            },
-            RenderStyle::Rgb {
-                bands_1based: [1, 2, 3],
-                rescale_min: [0.0; 3],
-                rescale_max: [100.0; 3],
-            },
-            RenderStyle::SarRgb {
-                bands_1based: [1, 2],
-                rescale_min: [-25.0, -30.0, -5.0],
-                rescale_max: [0.0, -5.0, 15.0],
-            },
-            RenderStyle::LuptonRgb {
-                bands_1based: [1, 2, 3],
-                params: cogzilla_kernel::LuptonParams::default(),
-            },
-        ];
-
-        for style in styles {
-            let (bytes, path) = ctx
-                .render_multi_cog_tile_style_with_ortho_and_path(
-                    &cogs,
-                    tile_dispatch(
-                        test_tile(),
-                        256,
-                        &style,
-                        cogzilla_kernel::ResampleMode::Nearest,
-                        OutputFormat::Png,
-                        false,
+        let render_png = |style: RenderStyle| {
+            let ctx = Arc::clone(&ctx);
+            let cogs = cogs.clone();
+            let ortho = ortho.clone();
+            async move {
+                let (bytes, path) = ctx
+                    .render_multi_cog_tile_style_with_ortho_and_path(
+                        &cogs,
+                        tile_dispatch(
+                            test_tile(),
+                            256,
+                            &style,
+                            cogzilla_kernel::ResampleMode::Nearest,
+                            OutputFormat::Png,
+                            false,
+                        ),
+                        &ortho,
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("style {style:?} failed: {e:?}"));
+                assert!(
+                    matches!(
+                        path,
+                        crate::plan::RenderPath::FusedCpu | crate::plan::RenderPath::Gpu
                     ),
-                    &ortho,
-                )
-                .await
-                .unwrap_or_else(|e| panic!("style {style:?} failed: {e:?}"));
-            assert!(
-                matches!(
-                    path,
-                    crate::plan::RenderPath::FusedCpu | crate::plan::RenderPath::Gpu
-                ),
-                "unexpected render path: {path:?}"
+                    "unexpected render path: {path:?}"
+                );
+                decode_png_rgba_checked(&bytes, 256, 256)
+            }
+        };
+
+        // 1. SingleBand (Viridis colormap on band 2)
+        let viridis_rgba = render_png(RenderStyle::SingleBand {
+            band_1based: 2,
+            rescale: (0.0, 0.15),
+            colormap: cogzilla_kernel::ColormapName::Viridis,
+        })
+        .await;
+        assert_all_opaque(&viridis_rgba, "SingleBand Viridis");
+        assert!(
+            viridis_rgba
+                .chunks_exact(4)
+                .any(|px| px[0] != px[1] || px[1] != px[2]),
+            "SingleBand Viridis should produce non-grayscale RGB pixels"
+        );
+        let viridis_lut = cogzilla_kernel::ColormapName::Viridis.lut();
+        for (sx, sy) in probes {
+            let idx = rescale_to_u8(band_val(1, sx, sy), 0.0, 0.15) as usize;
+            let got = rgba_pixel(&viridis_rgba, 256, sx * 16 + 8, sy * 16 + 8);
+            assert_rgb_close(
+                got,
+                viridis_lut.rgb[idx],
+                2,
+                &format!("SingleBand Viridis at ({sx},{sy})"),
             );
-            assert!(bytes.starts_with(b"\x89PNG"));
+        }
+        assert_ne!(
+            rgba_pixel(&viridis_rgba, 256, 13 * 16 + 8, 3 * 16 + 8),
+            rgba_pixel(&viridis_rgba, 256, 2 * 16 + 8, 12 * 16 + 8),
+            "SingleBand Viridis must vary asymmetrically between (13,3) and (2,12)"
+        );
+
+        // 2. SingleBand (Grayscale on band 2) for colormap contrast
+        let gray_rgba = render_png(RenderStyle::SingleBand {
+            band_1based: 2,
+            rescale: (0.0, 0.15),
+            colormap: cogzilla_kernel::ColormapName::Grayscale,
+        })
+        .await;
+        assert_all_opaque(&gray_rgba, "SingleBand Grayscale");
+        assert_all_grayscale(&gray_rgba, "SingleBand Grayscale");
+        for (sx, sy) in probes {
+            let g = rescale_to_u8(band_val(1, sx, sy), 0.0, 0.15);
+            let got = rgba_pixel(&gray_rgba, 256, sx * 16 + 8, sy * 16 + 8);
+            assert_rgb_close(
+                got,
+                [g, g, g],
+                1,
+                &format!("SingleBand Grayscale at ({sx},{sy})"),
+            );
+        }
+
+        // 3. Rgb ([1, 2, 3])
+        let rgb_rgba = render_png(RenderStyle::Rgb {
+            bands_1based: [1, 2, 3],
+            rescale_min: [0.0; 3],
+            rescale_max: [1.0, 0.15, 0.8],
+        })
+        .await;
+        assert_all_opaque(&rgb_rgba, "Rgb");
+        for (sx, sy) in probes {
+            let expected = [
+                rescale_to_u8(band_val(0, sx, sy), 0.0, 1.0),
+                rescale_to_u8(band_val(1, sx, sy), 0.0, 0.15),
+                rescale_to_u8(band_val(2, sx, sy), 0.0, 0.8),
+            ];
+            let got = rgba_pixel(&rgb_rgba, 256, sx * 16 + 8, sy * 16 + 8);
+            assert_rgb_close(got, expected, 1, &format!("Rgb at ({sx},{sy})"));
+        }
+
+        // 4. SarRgb ([1, 2] -> VV dB, VH dB, VV_dB - VH_dB)
+        let sar_min = [-25.0, -30.0, -5.0];
+        let sar_max = [0.0, -5.0, 15.0];
+        let sar_rgba = render_png(RenderStyle::SarRgb {
+            bands_1based: [1, 2],
+            rescale_min: sar_min,
+            rescale_max: sar_max,
+        })
+        .await;
+        assert_all_opaque(&sar_rgba, "SarRgb");
+        for (sx, sy) in probes {
+            let vv_db = 10.0 * band_val(0, sx, sy).log10();
+            let vh_db = 10.0 * band_val(1, sx, sy).log10();
+            let expected = [
+                rescale_to_u8(vv_db, sar_min[0], sar_max[0]),
+                rescale_to_u8(vh_db, sar_min[1], sar_max[1]),
+                rescale_to_u8(vv_db - vh_db, sar_min[2], sar_max[2]),
+            ];
+            let got = rgba_pixel(&sar_rgba, 256, sx * 16 + 8, sy * 16 + 8);
+            assert!(
+                got[0] > 0 && got[0] < 255 && got[1] > 0 && got[1] < 255 && got[2] > 0 && got[2] < 255,
+                "SarRgb at ({sx},{sy}) should be unsaturated, got {got:?}"
+            );
+            assert_rgb_close(got, expected, 2, &format!("SarRgb at ({sx},{sy})"));
+        }
+
+        // 5. LuptonRgb ([1, 2, 3])
+        let lupton_params = cogzilla_kernel::LuptonParams::default();
+        let lupton_rgba = render_png(RenderStyle::LuptonRgb {
+            bands_1based: [1, 2, 3],
+            params: lupton_params,
+        })
+        .await;
+        assert_all_opaque(&lupton_rgba, "LuptonRgb");
+        for (sx, sy) in probes {
+            let expected = cogzilla_kernel::lupton_rgb_u8(
+                band_val(0, sx, sy),
+                band_val(1, sx, sy),
+                band_val(2, sx, sy),
+                &lupton_params,
+            );
+            let got = rgba_pixel(&lupton_rgba, 256, sx * 16 + 8, sy * 16 + 8);
+            assert_rgb_close(got, expected, 2, &format!("LuptonRgb at ({sx},{sy})"));
+        }
+
+        // All five styles must produce pairwise distinct decoded RGBA images.
+        let outputs: [(&str, &[u8]); 5] = [
+            ("SingleBand Viridis", &viridis_rgba),
+            ("SingleBand Grayscale", &gray_rgba),
+            ("Rgb", &rgb_rgba),
+            ("SarRgb", &sar_rgba),
+            ("LuptonRgb", &lupton_rgba),
+        ];
+        for i in 0..outputs.len() {
+            for j in (i + 1)..outputs.len() {
+                assert_ne!(
+                    outputs[i].1, outputs[j].1,
+                    "{} and {} should produce distinct rendered pixels",
+                    outputs[i].0, outputs[j].0
+                );
+            }
         }
     }
 
     #[tokio::test]
     async fn render_multi_cog_tile_spectral_and_expr_vm_math() {
-        let (ctx, cogs) = make_3857_stack(&[10.0, 30.0]).await;
+        let band_val = |b: usize, x: u32, y: u32| -> f32 {
+            let (xf, yf) = (x as f32, y as f32);
+            match b {
+                0 => 10.0 + 3.0 * xf + 1.0 * yf,
+                _ => 20.0 + 1.0 * xf + 4.0 * yf,
+            }
+        };
+        let (ctx, cogs) = make_3857_stack_fn(2, band_val).await;
         let ortho = crate::ortho::OrthoOptions::default();
+        let probes: [(u32, u32); 4] = [(2, 3), (13, 3), (2, 12), (13, 12)];
 
         let spectral = RenderStyle::Spectral {
             expr: cogzilla_kernel::SpectralExpr::NormalizedDiff,
@@ -2256,7 +2490,28 @@ mod tests {
             ),
             "unexpected render path: {path:?}"
         );
-        assert!(spec_png.starts_with(b"\x89PNG"));
+        let spec_rgba = decode_png_rgba_checked(&spec_png, 256, 256);
+        assert_all_opaque(&spec_rgba, "Spectral NormalizedDiff");
+        assert!(
+            spec_rgba
+                .chunks_exact(4)
+                .any(|px| px[0] != px[1] || px[1] != px[2]),
+            "Spectral Viridis should produce non-grayscale RGB"
+        );
+        let viridis_lut = cogzilla_kernel::ColormapName::Viridis.lut();
+        for (sx, sy) in probes {
+            let b1 = band_val(0, sx, sy);
+            let b2 = band_val(1, sx, sy);
+            let ndvi = (b2 - b1) / (b2 + b1);
+            let idx = rescale_to_u8(ndvi, -1.0, 1.0) as usize;
+            let got = rgba_pixel(&spec_rgba, 256, sx * 16 + 8, sy * 16 + 8);
+            assert_rgb_close(
+                got,
+                viridis_lut.rgb[idx],
+                2,
+                &format!("Spectral NormalizedDiff at ({sx},{sy})"),
+            );
+        }
 
         let prog = ExprProgram::compile("(b2 - b1) / (b2 + b1)").expect("compile expr");
         let expr_style = RenderStyle::ExprVm {
@@ -2280,26 +2535,68 @@ mod tests {
             .await
             .expect("expr vm raw f32");
         assert_eq!(raw.len(), 256 * 256 * 4);
-        let center_px = (128 * 256 + 128) * 4;
-        let v = f32::from_le_bytes(raw[center_px..center_px + 4].try_into().unwrap());
-        assert!((v - 0.5).abs() < 1e-4, "expected (30-10)/(30+10)=0.5, got {v}");
+        for (sx, sy) in probes {
+            let px = (sy * 16 + 8) as usize * 256 + (sx * 16 + 8) as usize;
+            let off = px * 4;
+            let v = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            let b1 = band_val(0, sx, sy);
+            let b2 = band_val(1, sx, sy);
+            let expected = (b2 - b1) / (b2 + b1);
+            assert!(
+                (v - expected).abs() < 1e-4,
+                "ExprVm RawF32 at ({sx},{sy}): expected {expected}, got {v}"
+            );
+        }
+
+        let (expr_png, _) = ctx
+            .render_multi_cog_tile_style_with_ortho_and_path(
+                &cogs,
+                tile_dispatch(
+                    test_tile(),
+                    256,
+                    &expr_style,
+                    cogzilla_kernel::ResampleMode::Nearest,
+                    OutputFormat::Png,
+                    false,
+                ),
+                &ortho,
+            )
+            .await
+            .expect("expr vm png");
+        let expr_rgba = decode_png_rgba_checked(&expr_png, 256, 256);
+        assert_all_opaque(&expr_rgba, "ExprVm Grayscale");
+        assert_all_grayscale(&expr_rgba, "ExprVm Grayscale");
+        assert_ne!(
+            expr_rgba, spec_rgba,
+            "Grayscale ExprVm and Viridis Spectral PNGs must differ"
+        );
+        for (sx, sy) in probes {
+            let b1 = band_val(0, sx, sy);
+            let b2 = band_val(1, sx, sy);
+            let g = rescale_to_u8((b2 - b1) / (b2 + b1), -1.0, 1.0);
+            let got = rgba_pixel(&expr_rgba, 256, sx * 16 + 8, sy * 16 + 8);
+            assert_rgb_close(
+                got,
+                [g, g, g],
+                1,
+                &format!("ExprVm Grayscale at ({sx},{sy})"),
+            );
+        }
     }
 
     #[tokio::test]
     async fn render_multi_cog_tile_dem_terrain_and_speckle_with_and_without_math() {
+        let dem1_val = |x: u32, y: u32| -> f32 { 100.0 + (x * 5 + y * 3) as f32 };
+        let dem2_val = |x: u32, y: u32| -> f32 { 50.0 + (x * 2 + y * 4) as f32 };
         let store = MemoryByteStore::new();
         let bbox = test_tile_bbox_3857();
         store.insert(
             "mem://dem1.tif",
-            make_single_band_cog_with(16, 16, bbox, 3857, SampleType::Float32, None, |x, y| {
-                100.0 + (x * 5 + y * 3) as f32
-            }),
+            make_single_band_cog_with(16, 16, bbox, 3857, SampleType::Float32, None, dem1_val),
         );
         store.insert(
             "mem://dem2.tif",
-            make_single_band_cog_with(16, 16, bbox, 3857, SampleType::Float32, None, |x, y| {
-                50.0 + (x * 2 + y * 4) as f32
-            }),
+            make_single_band_cog_with(16, 16, bbox, 3857, SampleType::Float32, None, dem2_val),
         );
         let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
         let cogs = vec![
@@ -2308,75 +2605,211 @@ mod tests {
         ];
         let ortho = crate::ortho::OrthoOptions::default();
         let add_prog = ExprProgram::compile("b1 + b2").expect("compile b1+b2");
+        // Scale z_factor so the linear ramps produce nontrivial (~35..55 deg) slopes at zoom 4.
+        let z_factor = 20_000.0_f32;
+        let probes: [(u32, u32); 4] = [(2, 3), (13, 3), (2, 12), (13, 12)];
 
-        let styles = vec![
-            RenderStyle::Dem {
-                band_1based: 1,
-                algorithm: cogzilla_kernel::DemAlgorithm::Hillshade {
-                    azimuth_deg: 315.0,
-                    altitude_deg: 45.0,
-                    z_factor: 1.0,
-                },
-                rescale: (0.0, 255.0),
-                colormap: cogzilla_kernel::ColormapName::Grayscale,
-                math: None,
-            },
-            RenderStyle::Dem {
-                band_1based: 1,
-                algorithm: cogzilla_kernel::DemAlgorithm::Slope { z_factor: 1.0 },
-                rescale: (0.0, 90.0),
-                colormap: cogzilla_kernel::ColormapName::Grayscale,
-                math: Some(add_prog.clone()),
-            },
-            RenderStyle::Terrain {
-                band_1based: 1,
-                algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: None },
-                math: None,
-            },
-            RenderStyle::Terrain {
-                band_1based: 1,
-                algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: None },
-                math: Some(add_prog),
-            },
-            RenderStyle::Speckle {
-                bands_1based: vec![1],
-                algorithm: cogzilla_kernel::SpeckleAlgorithm::Lee {
-                    window: 3,
-                    looks: 4.0,
-                    to_db: false,
-                },
-                post: None,
-                rescale_min: [0.0; 3],
-                rescale_max: [300.0; 3],
-                colormap: cogzilla_kernel::ColormapName::Grayscale,
-            },
-        ];
-
-        for style in styles {
-            let (bytes, path) = ctx
-                .render_multi_cog_tile_style_with_ortho_and_path(
-                    &cogs,
-                    tile_dispatch(
-                        test_tile(),
-                        256,
-                        &style,
-                        cogzilla_kernel::ResampleMode::Bilinear,
-                        OutputFormat::Png,
-                        false,
+        let render_png = |style: RenderStyle| {
+            let ctx = Arc::clone(&ctx);
+            let cogs = cogs.clone();
+            let ortho = ortho.clone();
+            async move {
+                let (bytes, path) = ctx
+                    .render_multi_cog_tile_style_with_ortho_and_path(
+                        &cogs,
+                        tile_dispatch(
+                            test_tile(),
+                            256,
+                            &style,
+                            cogzilla_kernel::ResampleMode::Bilinear,
+                            OutputFormat::Png,
+                            false,
+                        ),
+                        &ortho,
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("style {style:?} failed: {e:?}"));
+                assert!(
+                    matches!(
+                        path,
+                        crate::plan::RenderPath::FusedCpu | crate::plan::RenderPath::Gpu
                     ),
-                    &ortho,
-                )
-                .await
-                .unwrap_or_else(|e| panic!("style {style:?} failed: {e:?}"));
+                    "unexpected render path: {path:?}"
+                );
+                decode_png_rgba_checked(&bytes, 256, 256)
+            }
+        };
+
+        // 1. Dem::Hillshade (NW sun at 315 deg illuminates NW-facing slope z = 100 + 5x + 3y
+        //    more brightly than SE sun at 135 deg).
+        let hs_nw = render_png(RenderStyle::Dem {
+            band_1based: 1,
+            algorithm: cogzilla_kernel::DemAlgorithm::Hillshade {
+                azimuth_deg: 315.0,
+                altitude_deg: 45.0,
+                z_factor,
+            },
+            rescale: (0.0, 255.0),
+            colormap: cogzilla_kernel::ColormapName::Grayscale,
+            math: None,
+        })
+        .await;
+        let hs_se = render_png(RenderStyle::Dem {
+            band_1based: 1,
+            algorithm: cogzilla_kernel::DemAlgorithm::Hillshade {
+                azimuth_deg: 135.0,
+                altitude_deg: 45.0,
+                z_factor,
+            },
+            rescale: (0.0, 255.0),
+            colormap: cogzilla_kernel::ColormapName::Grayscale,
+            math: None,
+        })
+        .await;
+        assert_all_opaque(&hs_nw, "Dem::Hillshade NW");
+        assert_all_grayscale(&hs_nw, "Dem::Hillshade NW");
+        assert_all_opaque(&hs_se, "Dem::Hillshade SE");
+        assert_all_grayscale(&hs_se, "Dem::Hillshade SE");
+        let hs_nw_center = rgba_pixel(&hs_nw, 256, 128, 128)[0];
+        let hs_se_center = rgba_pixel(&hs_se, 256, 128, 128)[0];
+        assert!(
+            hs_nw_center > 200 && hs_se_center < 140 && hs_nw_center > hs_se_center + 80,
+            "expected NW sun ({hs_nw_center}) to strongly illuminate NW-facing slope vs SE sun ({hs_se_center})"
+        );
+
+        // 2. Dem::Slope with math: None vs math: Some(b1 + b2)
+        let slope_none = render_png(RenderStyle::Dem {
+            band_1based: 1,
+            algorithm: cogzilla_kernel::DemAlgorithm::Slope { z_factor },
+            rescale: (0.0, 90.0),
+            colormap: cogzilla_kernel::ColormapName::Grayscale,
+            math: None,
+        })
+        .await;
+        let slope_math = render_png(RenderStyle::Dem {
+            band_1based: 1,
+            algorithm: cogzilla_kernel::DemAlgorithm::Slope { z_factor },
+            rescale: (0.0, 90.0),
+            colormap: cogzilla_kernel::ColormapName::Grayscale,
+            math: Some(add_prog.clone()),
+        })
+        .await;
+        assert_all_opaque(&slope_none, "Dem::Slope math=None");
+        assert_all_grayscale(&slope_none, "Dem::Slope math=None");
+        assert_all_opaque(&slope_math, "Dem::Slope math=b1+b2");
+        assert_all_grayscale(&slope_math, "Dem::Slope math=b1+b2");
+        // Analytical slope on the linear plane at interior pixel (128, 128):
+        let src_px_m = (bbox[2] - bbox[0]) / 16.0;
+        let expected_slope_deg = |dx: f64, dy: f64| -> f32 {
+            let gx = (dx / src_px_m) * f64::from(z_factor);
+            let gy = (dy / src_px_m) * f64::from(z_factor);
+            gx.hypot(gy).atan().to_degrees() as f32
+        };
+        let exp_slope_none = rescale_to_u8(expected_slope_deg(5.0, 3.0), 0.0, 90.0);
+        let exp_slope_math = rescale_to_u8(expected_slope_deg(7.0, 7.0), 0.0, 90.0);
+        let got_slope_none = rgba_pixel(&slope_none, 256, 128, 128);
+        let got_slope_math = rgba_pixel(&slope_math, 256, 128, 128);
+        assert_rgb_close(
+            got_slope_none,
+            [exp_slope_none; 3],
+            3,
+            "Dem::Slope math=None center",
+        );
+        assert_rgb_close(
+            got_slope_math,
+            [exp_slope_math; 3],
+            3,
+            "Dem::Slope math=b1+b2 center",
+        );
+        assert!(
+            got_slope_math[0] > got_slope_none[0] + 20,
+            "b1+b2 slope ({}) should be steeper than b1 slope ({})",
+            got_slope_math[0],
+            got_slope_none[0]
+        );
+
+        // 3. Terrain::Terrarium (math: None) -> decoded elevation matches dem1(sx, sy)
+        let terr_none = render_png(RenderStyle::Terrain {
+            band_1based: 1,
+            algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: None },
+            math: None,
+        })
+        .await;
+        assert_all_opaque(&terr_none, "Terrain::Terrarium math=None");
+        for (sx, sy) in probes {
+            let px = rgba_pixel(&terr_none, 256, sx * 16 + 8, sy * 16 + 8);
+            let elev = decode_terrarium_elev(px);
+            let expected = f64::from(dem1_val(sx, sy));
             assert!(
-                matches!(
-                    path,
-                    crate::plan::RenderPath::FusedCpu | crate::plan::RenderPath::Gpu
-                ),
-                "unexpected render path: {path:?}"
+                (elev - expected).abs() < 0.5,
+                "Terrarium math=None at ({sx},{sy}): decoded {elev:.3}m, expected {expected:.3}m"
             );
-            assert!(bytes.starts_with(b"\x89PNG"));
         }
+        let e_tl = decode_terrarium_elev(rgba_pixel(&terr_none, 256, 2 * 16 + 8, 3 * 16 + 8));
+        let e_tr = decode_terrarium_elev(rgba_pixel(&terr_none, 256, 13 * 16 + 8, 3 * 16 + 8));
+        let e_bl = decode_terrarium_elev(rgba_pixel(&terr_none, 256, 2 * 16 + 8, 12 * 16 + 8));
+        assert!(
+            (e_tr - e_tl) > (e_bl - e_tl) + 20.0,
+            "Terrarium gradient must be steeper along X ({:.1}) than Y ({:.1})",
+            e_tr - e_tl,
+            e_bl - e_tl
+        );
+
+        // 4. Terrain::Terrarium (math: Some(b1 + b2)) -> decoded elevation matches dem1 + dem2
+        let terr_math = render_png(RenderStyle::Terrain {
+            band_1based: 1,
+            algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: None },
+            math: Some(add_prog),
+        })
+        .await;
+        assert_all_opaque(&terr_math, "Terrain::Terrarium math=b1+b2");
+        assert_ne!(
+            terr_math, terr_none,
+            "Terrarium with math=b1+b2 must differ from math=None"
+        );
+        for (sx, sy) in probes {
+            let px = rgba_pixel(&terr_math, 256, sx * 16 + 8, sy * 16 + 8);
+            let elev = decode_terrarium_elev(px);
+            let expected = f64::from(dem1_val(sx, sy) + dem2_val(sx, sy));
+            assert!(
+                (elev - expected).abs() < 0.5,
+                "Terrarium math=b1+b2 at ({sx},{sy}): decoded {elev:.3}m, expected {expected:.3}m"
+            );
+        }
+
+        // 5. Speckle::Lee on band 1 (smooth ramp -> Lee filter tracks local mean)
+        let speckle = render_png(RenderStyle::Speckle {
+            bands_1based: vec![1],
+            algorithm: cogzilla_kernel::SpeckleAlgorithm::Lee {
+                window: 3,
+                looks: 4.0,
+                to_db: false,
+            },
+            post: None,
+            rescale_min: [0.0; 3],
+            rescale_max: [300.0; 3],
+            colormap: cogzilla_kernel::ColormapName::Grayscale,
+        })
+        .await;
+        assert_all_opaque(&speckle, "Speckle::Lee");
+        assert_all_grayscale(&speckle, "Speckle::Lee");
+        for (sx, sy) in probes {
+            let expected = rescale_to_u8(dem1_val(sx, sy), 0.0, 300.0);
+            let got = rgba_pixel(&speckle, 256, sx * 16 + 8, sy * 16 + 8);
+            assert_rgb_close(
+                got,
+                [expected; 3],
+                4,
+                &format!("Speckle::Lee at ({sx},{sy})"),
+            );
+        }
+        let sp_tl = rgba_pixel(&speckle, 256, 2 * 16 + 8, 3 * 16 + 8)[0];
+        let sp_tr = rgba_pixel(&speckle, 256, 13 * 16 + 8, 3 * 16 + 8)[0];
+        let sp_bl = rgba_pixel(&speckle, 256, 2 * 16 + 8, 12 * 16 + 8)[0];
+        assert!(
+            sp_tr > sp_tl + 35 && sp_bl > sp_tl + 15 && sp_tr > sp_bl + 15,
+            "Speckle::Lee must preserve asymmetric X/Y ramp (tl={sp_tl}, tr={sp_tr}, bl={sp_bl})"
+        );
 
         // Up-front validation of out-of-range math band in Dem and Terrain.
         let bad_prog = ExprProgram::compile("b9").expect("compile b9");
@@ -2756,10 +3189,13 @@ mod tests {
         auto_plan.buffer_px = 4;
         let auto_out = reader.render(&small_box, &auto_plan).await.expect("auto+buffer render");
         assert_eq!(auto_out.content_type, "image/png");
-        assert!(auto_out.bytes.starts_with(b"\x89PNG"));
-        let png_w = u32::from_be_bytes(auto_out.bytes[16..20].try_into().unwrap());
-        let png_h = u32::from_be_bytes(auto_out.bytes[20..24].try_into().unwrap());
-        assert_eq!((png_w, png_h), (24, 24));
+        let auto_rgba = decode_png_rgba_checked(&auto_out.bytes, 24, 24);
+        assert_rgb_close(
+            rgba_pixel(&auto_rgba, 24, 12, 12),
+            [26, 51, 77],
+            1,
+            "auto+buffer interior pixel",
+        );
 
         // Exact 256x256 WebMercator XYZ tile GeoBox hits the XYZ fast path.
         let xyz_box = GeoBox::from_bbox(bbox, CrsModel::Epsg3857, 256, 256).unwrap();
@@ -2774,7 +3210,14 @@ mod tests {
         let served_before = ctx.stats.tiles_served.load(Ordering::Relaxed);
         let xyz_out = reader.render(&xyz_box, &xyz_plan).await.expect("xyz fast path render");
         assert_eq!(xyz_out.content_type, "image/png");
-        assert!(xyz_out.bytes.starts_with(b"\x89PNG"));
+        let xyz_rgba = decode_png_rgba_checked(&xyz_out.bytes, 256, 256);
+        assert_all_opaque(&xyz_rgba, "xyz fast path rgb");
+        assert_rgb_close(
+            rgba_pixel(&xyz_rgba, 256, 128, 128),
+            [26, 51, 77],
+            1,
+            "xyz fast path rgb center",
+        );
         assert_eq!(
             ctx.stats.tiles_served.load(Ordering::Relaxed),
             served_before + 1,
