@@ -299,9 +299,6 @@ pub(crate) mod wasm_impl {
         Some((ac, signal))
     }
 
-    /// Fetch a merged `206` span via `globalThis.fetch` + `AbortController` + `ReadableStream`,
-    /// delivering each completed waiter immediately as its sub-range finishes arriving (`#1402`).
-    ///
     /// Complete all waiters in a coalesced span from an already-buffered [`RangeResponse`],
     /// sharing the exact same EOF, truncation, and cache-publication rules between the streaming
     /// fallback and standard `FetchByteStore` paths.
@@ -382,6 +379,9 @@ pub(crate) mod wasm_impl {
         }
     }
 
+    /// Fetch a merged `206` span via `globalThis.fetch` + `AbortController` + `ReadableStream`,
+    /// delivering each completed waiter immediately as its sub-range finishes arriving (`#1402`).
+    ///
     /// Returns `Ok(true)` if handled via streaming (or reusing the fetched `Response`),
     /// `Ok(false)` if the caller should fall back to `FetchByteStore::get_range_validated`.
     #[allow(clippy::too_many_arguments)]
@@ -424,8 +424,10 @@ pub(crate) mod wasm_impl {
             &JsValue::from_str("Range"),
             &JsValue::from_str(&range_hdr),
         );
-        // RFC 9110 §13.1.1 / §13.1.4: send strong `If-Match` when available, otherwise
-        // `If-Unmodified-Since` when only `Last-Modified` is present.
+        // RFC 9110 §13.1.1: send strong `If-Match` when available. Avoid sending
+        // `If-Unmodified-Since` in browser `fetch()` because it is not CORS-safelisted and breaks
+        // static hosts that only allow `Range` in `Access-Control-Allow-Headers`; response
+        // `Last-Modified` is still verified via `RemoteValidator::check_response`.
         if let Some(etag) = validator
             .and_then(|v| v.etag.as_deref())
             .filter(|e| !e.trim_start().starts_with("W/"))
@@ -434,12 +436,6 @@ pub(crate) mod wasm_impl {
                 &headers,
                 &JsValue::from_str("If-Match"),
                 &JsValue::from_str(etag),
-            );
-        } else if let Some(lm) = validator.and_then(|v| v.last_modified.as_deref()) {
-            let _ = js_sys::Reflect::set(
-                &headers,
-                &JsValue::from_str("If-Unmodified-Since"),
-                &JsValue::from_str(lm),
             );
         }
         let _ = js_sys::Reflect::set(&init, &JsValue::from_str("headers"), &headers);

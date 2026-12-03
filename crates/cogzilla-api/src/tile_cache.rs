@@ -142,8 +142,10 @@ struct InFlightGuard<'a> {
 }
 
 impl<'a> InFlightGuard<'a> {
-    fn complete(mut self, res: Result<CachedTile, Arc<EngineError>>) {
-        self.completed = true;
+    /// Publish the result to all currently enrolled singleflight waiters immediately while
+    /// keeping the slot in `self.inflight` until [`Self::detach`] runs (so waiters never block
+    /// behind ready-cache LRU eviction while `evict_uris` still observes the flight).
+    fn deliver_and_notify(&self, res: Result<CachedTile, Arc<EngineError>>) {
         {
             let mut lock = self
                 .slot
@@ -152,9 +154,20 @@ impl<'a> InFlightGuard<'a> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *lock = Some(res);
         }
+        self.slot.notify.notify_waiters();
+    }
+
+    fn detach(mut self) {
+        self.completed = true;
         self.inflight
             .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.slot));
+        // Wake any waiter that enrolled between `deliver_and_notify` and `remove_if`.
         self.slot.notify.notify_waiters();
+    }
+
+    fn complete(self, res: Result<CachedTile, Arc<EngineError>>) {
+        self.deliver_and_notify(res);
+        self.detach();
     }
 }
 
@@ -627,6 +640,10 @@ impl TileCache {
                         has_failed_assets: has_failed,
                         extra_headers: Arc::from(extra_headers),
                     };
+                    // Wake all singleflight waiters immediately BEFORE any ready-cache LRU
+                    // eviction scan, while keeping the slot in `inflight` until ready-cache
+                    // publication finishes so concurrent `clear()`/`evict_uris()` cannot miss both.
+                    guard.deliver_and_notify(Ok(tile.clone()));
                     // Publish into `ready` under `publish_lock.read()` BEFORE detaching `inflight`
                     // so a concurrent `clear()` or scoped `evict_uris()` (write lock) cannot slip
                     // between the staleness check and `ready` insertion (#1626).
@@ -641,8 +658,7 @@ impl TileCache {
                             self.insert_ready(key, tile.clone());
                         }
                     }
-                    // Wake all singleflight waiters and remove the in-flight slot.
-                    guard.complete(Ok(tile.clone()));
+                    guard.detach();
                     Ok(tile)
                 }
                 Err(e) => {

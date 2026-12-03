@@ -569,10 +569,11 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                     } else {
                         1
                     };
-                    cogzilla_tiff::geotiff::write_geotiff_typed_f64_with_options(
+                    cogzilla_tiff::geotiff::write_geotiff_typed_f64_with_nodata_and_options(
                         &vals,
                         bands,
                         out_sample_type,
+                        nodata,
                         grid_spec,
                     )
                 } else {

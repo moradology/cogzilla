@@ -1170,11 +1170,6 @@ impl ByteStore for FetchByteStore {
             let end_incl = offset.saturating_add(len).saturating_sub(1);
             let range_hdr = format!("bytes={offset}-{end_incl}");
             let req = Self::build_request(&uri_owned, "GET", Some(&range_hdr), etag_cond.as_deref())?;
-            if etag_cond.is_none()
-                && let Some(lm) = val_owned.as_ref().and_then(|v| v.last_modified.as_deref())
-            {
-                let _ = req.headers().set("If-Unmodified-Since", lm);
-            }
             let resp = Self::fetch_request(&req).await?;
             let status = resp.status();
 

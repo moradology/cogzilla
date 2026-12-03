@@ -1985,15 +1985,9 @@ impl crate::budget::EvictTarget for CogStore {
             matches!(v, OpenSlot::Ready { last_used, .. }
                 if last_used.load(Ordering::Relaxed) == expected_stamp)
         });
-        if let Some((uri, OpenSlot::Ready { cog, .. })) = removed {
-            self.record_invalidation(Some(InvalidatedSource {
-                uri,
-                dataset_id: cog.id,
-                source_id: cog.source_id,
-            }));
-            return Some(1);
-        }
-        None
+        // Routine LRU capacity eviction is NOT a source mutation — do not bump
+        // `invalidation_epoch` or flush tile/rescale/GPU caches for unchanged sources.
+        removed.map(|_| 1)
     }
 
     fn remove_now(&self, key: &Self::Key) -> Option<u64> {
@@ -2001,15 +1995,7 @@ impl crate::budget::EvictTarget for CogStore {
             .inner
             .datasets_by_uri
             .remove_if(key, |_, v| matches!(v, OpenSlot::Ready { .. }));
-        if let Some((uri, OpenSlot::Ready { cog, .. })) = removed {
-            self.record_invalidation(Some(InvalidatedSource {
-                uri,
-                dataset_id: cog.id,
-                source_id: cog.source_id,
-            }));
-            return Some(1);
-        }
-        None
+        removed.map(|_| 1)
     }
 }
 
@@ -2606,14 +2592,13 @@ impl CogStore {
         );
         let cloud_client =
             Self::build_cloud_http_client(connect_timeout, read_timeout, &custom_ca_certs);
-        // Two-lane fairness: cap slow-lane heavy offloads (>512^2 crops, large stats, >2 MiB
         // Cap heavy background CPU work (large block decodes, full-dataset statistics, bbox
-        // crops, pgSTAC warps) at 75% of available cores (`(cores * 3 / 4).max(1)`) so interactive
-        // map tiles always retain guaranteed CPU headroom under mixed-load bursts (#1625).
+        // crops, pgSTAC warps) at 75% of available cores (keeping 2 permits on 2-core hosts so
+        // an interactive decode isn't serialized behind a single stats/bbox job) (#1625).
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let heavy_permits = (cores.saturating_mul(3) / 4).max(1);
+        let heavy_permits = (cores.saturating_mul(3) / 4).max(cores.min(2));
         let remote_cache_ttl = match std::env::var("COGZILLA_CACHE_TTL_SECS") {
             Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
                 Ok(secs) => Duration::from_secs(secs),

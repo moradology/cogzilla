@@ -898,10 +898,10 @@ fn compute_max_depth(ops: &[Op]) -> Result<u8, String> {
 }
 
 /// Maximum aggregate retained byte capacity for thread-local `STAGE_SCRATCH` across all stage
-/// planes, `in_buf`, `row_stack`, and the outer `stage_planes` vector (4 MiB). Keeps typical
-/// `256×256` and `512×512` focal evaluations zero-allocation while releasing oversized buffers
-/// from large focal requests on exit (`#1629`).
-const MAX_STAGE_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+/// planes, `in_buf`, `row_stack`, and the outer `stage_planes` vector (8 MiB). Keeps typical
+/// `256×256` and `512×512` multi-stage focal evaluations zero-allocation while releasing
+/// oversized buffers from large focal requests on exit (`#1629`).
+const MAX_STAGE_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
 
 struct StageEvalScratch {
     stage_planes: Vec<Vec<f32>>,

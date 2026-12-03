@@ -273,8 +273,8 @@ pub(super) async fn handle_stac_profile(
 fn mosaic_sample_opts(pq: &ParsedQuery) -> MosaicSampleOpts<'_> {
     MosaicSampleOpts {
         assets: &pq.assets, bidx: &pq.bidx, expr_raw: pq.expr_raw.as_deref(),
-        pixel_selection: pq.pixel_selection, coord_crs_3857: pq.coord_crs_3857,
-        unscale: pq.unscale, nodata: pq.nodata,
+        pixel_selection: pq.pixel_selection, quality_expr: pq.quality_expr.as_deref(),
+        coord_crs_3857: pq.coord_crs_3857, unscale: pq.unscale, nodata: pq.nodata,
         max_batch_blocks: crate::config::Config::global().max_batch_blocks, ortho: pq.ortho_options(),
     }
 }
