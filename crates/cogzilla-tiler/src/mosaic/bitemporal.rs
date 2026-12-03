@@ -42,6 +42,7 @@ pub struct TemporalComposite {
 pub struct TemporalRasterOpts<'a> {
     pub expr_raw: &'a str,
     pub bidx: &'a [u16],
+    pub assets: &'a [String],
     pub unscale: bool,
     pub nodata: Option<f64>,
     pub quality_expr: Option<&'a str>,
@@ -71,61 +72,76 @@ pub fn cache_key_for_windows(
     format!("{base_key}|twin=[{}]", win_part.join(";"))
 }
 
+pub(crate) fn validate_temporal_assets(assets: &[String]) -> Result<(), TilerError> {
+    if assets.len() > 1 {
+        return Err(TilerError::BadRequest(
+            "multi-asset selection (?assets=a&assets=b) is not supported on temporal catalog mosaics; specify a single asset".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn query_catalog_window_with_assets(
+    catalog: &dyn SceneCatalog,
+    window: &TemporalWindow,
+    bbox_3857: [f64; 4],
+    grid: Option<SampleGrid>,
+    assets: &[String],
+) -> Result<Vec<String>, TilerError> {
+    validate_temporal_assets(assets)?;
+    let win_grid = (window.selection == Selection::First).then_some(grid).flatten();
+    if assets.is_empty() {
+        catalog
+            .query_bbox_3857_in_datetime_async(
+                bbox_3857[0],
+                bbox_3857[1],
+                bbox_3857[2],
+                bbox_3857[3],
+                &window.range,
+                win_grid,
+            )
+            .await
+            .map_err(crate::mosaic::engine::catalog_err_to_tiler)
+    } else {
+        let q = cogzilla_catalog::CatalogQuery {
+            bbox_3857,
+            grid: win_grid,
+            datetime: Some(window.datetime.clone()),
+            assets: assets.to_vec(),
+            allow_coverage_pruning: win_grid.is_some(),
+            ..Default::default()
+        };
+        let scenes = catalog
+            .query_scenes_3857_async(&q)
+            .await
+            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+        Ok(scenes
+            .into_iter()
+            .filter_map(|s| s.resolve_hrefs(assets, true)?.into_iter().next())
+            .collect())
+    }
+}
+
 pub async fn query_catalog_windows(
     catalog: &dyn SceneCatalog,
     windows: &[TemporalWindow],
     bbox_3857: [f64; 4],
     grid: Option<SampleGrid>,
 ) -> Result<Vec<Vec<String>>, TilerError> {
-    query_catalog_windows_with_assets(catalog, windows, &[], bbox_3857, grid, &[]).await
+    query_catalog_windows_with_assets(catalog, windows, bbox_3857, grid, &[]).await
 }
 
 pub async fn query_catalog_windows_with_assets(
     catalog: &dyn SceneCatalog,
     windows: &[TemporalWindow],
-    window_datetimes: &[String],
     bbox_3857: [f64; 4],
     grid: Option<SampleGrid>,
     assets: &[String],
 ) -> Result<Vec<Vec<String>>, TilerError> {
-    if assets.len() > 1 {
-        return Err(TilerError::BadRequest(
-            "multi-asset selection (?assets=a&assets=b) is not supported on temporal catalog mosaics; specify a single asset".into(),
-        ));
-    }
+    validate_temporal_assets(assets)?;
     let mut out = Vec::with_capacity(windows.len());
-    for (idx, w) in windows.iter().enumerate() {
-        let win_grid = (w.selection == Selection::First).then_some(grid).flatten();
-        let urls = if assets.is_empty() || idx >= window_datetimes.len() {
-            catalog
-                .query_bbox_3857_in_datetime_async(
-                    bbox_3857[0],
-                    bbox_3857[1],
-                    bbox_3857[2],
-                    bbox_3857[3],
-                    &w.range,
-                    win_grid,
-                )
-                .await
-                .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
-        } else {
-            let q = cogzilla_catalog::CatalogQuery {
-                bbox_3857,
-                grid: win_grid,
-                datetime: Some(window_datetimes[idx].clone()),
-                assets: assets.to_vec(),
-                allow_coverage_pruning: win_grid.is_some(),
-                ..Default::default()
-            };
-            let scenes = catalog
-                .query_scenes_3857_async(&q)
-                .await
-                .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
-            scenes
-                .into_iter()
-                .filter_map(|s| s.resolve_hrefs(assets, true)?.into_iter().next())
-                .collect()
-        };
+    for w in windows {
+        let urls = query_catalog_window_with_assets(catalog, w, bbox_3857, grid, assets).await?;
         out.push(urls);
     }
     Ok(out)
@@ -426,6 +442,7 @@ pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
     apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<(Value, Vec<String>), TilerError> {
+    validate_temporal_assets(opts.assets)?;
     if mask.is_empty() {
         return Ok((
             crate::zonal_native::empty_single_band_stats_json("b1", stats_opts),
@@ -434,7 +451,8 @@ pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
     }
     crate::geo::pad_degenerate_wgs84_bbox(&mut bbox);
     let bbox_3857 = wgs84_bbox_to_3857(bbox);
-    let window_urls = query_catalog_windows(catalog, windows, bbox_3857, None).await?;
+    let window_urls =
+        query_catalog_windows_with_assets(catalog, windows, bbox_3857, None, opts.assets).await?;
     let (def_w, def_h) = aspect_preserving_dims(bbox, max_size);
     let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
     let comp = composite_temporal_windows_raster(
@@ -480,7 +498,8 @@ pub async fn compute_temporal_global_stats_native<S: CogBlockStore>(
     apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<(Value, Vec<String>), TilerError> {
     let bbox_3857 = wgs84_bbox_to_3857(wgs_bbox);
-    let window_urls = query_catalog_windows(catalog, windows, bbox_3857, None).await?;
+    let window_urls =
+        query_catalog_windows_with_assets(catalog, windows, bbox_3857, None, opts.assets).await?;
     let (def_w, def_h) = aspect_preserving_dims(wgs_bbox, max_size);
     let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
     let comp = composite_temporal_windows_raster(
@@ -585,6 +604,7 @@ pub struct TemporalTilePlan {
 pub async fn prepare_temporal_tile_plan(
     catalog: &dyn SceneCatalog,
     windows: &[TemporalWindow],
+    assets: &[String],
     tms: &str,
     z: u8,
     x: u32,
@@ -593,6 +613,7 @@ pub async fn prepare_temporal_tile_plan(
     tile_size: u32,
     buffer: f32,
 ) -> Result<TemporalTilePlan, TilerError> {
+    validate_temporal_assets(assets)?;
     if z > 30 {
         return Err(TilerError::BadRequest(format!(
             "invalid zoom level z={z} (expected 0..=30)"
@@ -617,7 +638,8 @@ pub async fn prepare_temporal_tile_plan(
         wgs84_bbox_to_3857(crate::geo::bbox_to_wgs84(buf_bbox, Some(&dst_crs))?)
     };
     let grid = SampleGrid::for_image(out_dim, out_dim, tms_def.epsg == 3857);
-    let window_urls = query_catalog_windows(catalog, windows, bbox_3857, grid).await?;
+    let window_urls =
+        query_catalog_windows_with_assets(catalog, windows, bbox_3857, grid, assets).await?;
     let all_urls = window_urls.iter().flatten().cloned().collect();
     Ok(TemporalTilePlan {
         buf_bbox,
@@ -742,6 +764,7 @@ mod tests {
 
     fn make_window(raw_dt: &str, selection: Selection) -> TemporalWindow {
         TemporalWindow {
+            datetime: raw_dt.to_string(),
             range: DatetimeRange::parse(raw_dt).expect("valid datetime range"),
             selection,
         }
@@ -789,6 +812,7 @@ mod tests {
         TemporalRasterOpts {
             expr_raw,
             bidx: &[],
+            assets: &[],
             unscale: false,
             nodata: None,
             quality_expr: None,
@@ -1056,6 +1080,7 @@ mod tests {
         let err = prepare_temporal_tile_plan(
             &cat,
             &windows,
+            &[],
             "WebMercatorQuad",
             31,
             0,
@@ -1072,6 +1097,7 @@ mod tests {
         let err = prepare_temporal_tile_plan(
             &cat,
             &windows,
+            &[],
             "NoSuchTms",
             0,
             0,
@@ -1088,6 +1114,7 @@ mod tests {
         let err = prepare_temporal_tile_plan(
             &cat,
             &windows,
+            &[],
             "WebMercatorQuad",
             0,
             5,
@@ -1104,6 +1131,7 @@ mod tests {
         let plan = prepare_temporal_tile_plan(
             &cat,
             &windows,
+            &[],
             "WebMercatorQuad",
             0,
             0,
@@ -1123,6 +1151,7 @@ mod tests {
         let plan_fallback = prepare_temporal_tile_plan(
             &cat,
             &windows,
+            &[],
             "WebMercatorQuad",
             0,
             0,
@@ -1139,6 +1168,7 @@ mod tests {
         let plan_4326 = prepare_temporal_tile_plan(
             &cat,
             &windows,
+            &[],
             "WorldCRS84Quad",
             0,
             0,

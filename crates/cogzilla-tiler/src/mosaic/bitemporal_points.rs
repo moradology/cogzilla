@@ -13,7 +13,8 @@ use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::bitemporal::{
-    TemporalWindow, check_windows_availability, query_catalog_windows,
+    TemporalWindow, check_windows_availability, query_catalog_window_with_assets,
+    query_catalog_windows_with_assets, validate_temporal_assets,
 };
 use crate::ortho::OrthoOptions;
 use crate::point_batch::{SampledPointMatrix, sample_cog_points_at_ifd};
@@ -33,6 +34,7 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     catalog: &dyn SceneCatalog,
     windows: &[TemporalWindow],
+    assets: &[String],
     expr_raw: &str,
     (x, y): (f64, f64),
     (lon, lat): (f64, f64),
@@ -42,11 +44,17 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
     nodata: Option<f64>,
     quality_expr: Option<&str>,
 ) -> Result<(Value, Vec<String>), TilerError> {
+    validate_temporal_assets(assets)?;
     let (mode, referenced_epochs) = inspect_temporal_window_expr(expr_raw, windows.len())?;
     let eps = 1e-6;
-    let window_urls =
-        query_catalog_windows(catalog, windows, [mx - eps, my - eps, mx + eps, my + eps], None)
-            .await?;
+    let window_urls = query_catalog_windows_with_assets(
+        catalog,
+        windows,
+        [mx - eps, my - eps, mx + eps, my + eps],
+        None,
+        assets,
+    )
+    .await?;
     check_windows_availability(&window_urls, &referenced_epochs, mode, || TilerError::NoContent)?;
 
     let mut per_win_vals: Vec<Option<Vec<f64>>> = Vec::with_capacity(windows.len());
@@ -197,6 +205,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     catalog: &dyn SceneCatalog,
     windows: &[TemporalWindow],
+    assets: &[String],
     expr_raw: &str,
     lonlat_pts: &[(f64, f64)],
     bidx: &[u16],
@@ -207,6 +216,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
     max_batch_blocks: usize,
     ds_m: Option<f64>,
 ) -> Result<(SampledPointMatrix, String, Vec<String>), TilerError> {
+    validate_temporal_assets(assets)?;
     let (mode, referenced_epochs) = inspect_temporal_window_expr(expr_raw, windows.len())?;
     let n_pts = lonlat_pts.len();
     let eps = 1e-6;
@@ -225,10 +235,14 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
 
         for (pt_i, &(lon, lat)) in lonlat_pts.iter().enumerate() {
             let (mx, my) = lonlat_deg_to_mercator(lon, lat);
-            let urls = catalog
-                .query_bbox_3857_in_datetime_async(mx - eps, my - eps, mx + eps, my + eps, &win.range, None)
-                .await
-                .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+            let urls = query_catalog_window_with_assets(
+                catalog,
+                win,
+                [mx - eps, my - eps, mx + eps, my + eps],
+                None,
+                assets,
+            )
+            .await?;
             let capped: Vec<String> = urls.into_iter().take(64).collect();
             for url in &capped {
                 if seen_assets.insert(url.clone()) {
@@ -399,10 +413,12 @@ pub async fn discretize_temporal_profile_native<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     catalog: &dyn SceneCatalog,
     first_window: &TemporalWindow,
+    assets: &[String],
     norm_parts: &[Vec<(f64, f64)>],
     is_multi: bool,
     sampling: ProfileSampling,
 ) -> Result<(DiscretizedProfile, Option<f64>), TilerError> {
+    validate_temporal_assets(assets)?;
     match sampling {
         ProfileSampling::NativeGrid => {
             let mut mx_min = f64::INFINITY;
@@ -421,17 +437,14 @@ pub async fn discretize_temporal_profile_native<S: CogBlockStore>(
                 }
             }
             let candidates = if mx_min.is_finite() {
-                catalog
-                    .query_bbox_3857_in_datetime_async(
-                        mx_min,
-                        my_min,
-                        mx_max,
-                        my_max,
-                        &first_window.range,
-                        None,
-                    )
-                    .await
-                    .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
+                query_catalog_window_with_assets(
+                    catalog,
+                    first_window,
+                    [mx_min, my_min, mx_max, my_max],
+                    None,
+                    assets,
+                )
+                .await?
             } else {
                 Vec::new()
             };
@@ -547,6 +560,7 @@ mod tests {
 
     fn make_window(raw_dt: &str, selection: Selection) -> TemporalWindow {
         TemporalWindow {
+            datetime: raw_dt.to_string(),
             range: DatetimeRange::parse(raw_dt).expect("valid datetime range"),
             selection,
         }
@@ -624,6 +638,7 @@ mod tests {
             &ctx,
             &cat,
             &windows,
+            &[],
             "t2_b1 - t1_b1; t2_b2 - t1_b2",
             (lon, lat),
             (lon, lat),
@@ -650,6 +665,7 @@ mod tests {
             &ctx,
             &cat,
             &windows,
+            &[],
             "t2_b1 - t1_b1",
             (lon, lat),
             (lon, lat),
@@ -668,6 +684,7 @@ mod tests {
             &ctx,
             &cat,
             &windows,
+            &[],
             "t2_b1 - t1_b1",
             (lon, lat),
             (lon, lat),
@@ -720,6 +737,7 @@ mod tests {
             &ctx,
             &cat_t1_only,
             &windows_mean,
+            &[],
             "t2_b1 - t1_b1",
             (lon, lat),
             (lon, lat),
@@ -738,6 +756,7 @@ mod tests {
             &ctx,
             &cat_t1_only,
             &windows_mean,
+            &[],
             "where(isfinite(t2_b1), t2_b1, t1_b1)",
             (lon, lat),
             (lon, lat),
@@ -760,6 +779,7 @@ mod tests {
             &ctx,
             &cat_t1_only,
             &windows_last,
+            &[],
             "where(isfinite(t2_b1), t2_b1, t1_b1)",
             (lon, lat),
             (lon, lat),
@@ -794,6 +814,7 @@ mod tests {
             &ctx,
             &cat_with_nd,
             &windows_first,
+            &[],
             "t2_b1 - t1_b1",
             (lon, lat),
             (lon, lat),
@@ -858,6 +879,7 @@ mod tests {
             &ctx,
             &cat,
             &windows,
+            &[],
             "t2_b1 - t1_b1",
             &pts,
             &[],
@@ -890,6 +912,7 @@ mod tests {
             &ctx,
             &cat,
             &windows_count,
+            &[],
             "t2_b1 + t1_b1",
             &pts,
             &[1],
@@ -912,6 +935,7 @@ mod tests {
             &ctx,
             &cat,
             &windows,
+            &[],
             "t2_b1 - t1_b1",
             &pts,
             &[1],
@@ -940,6 +964,7 @@ mod tests {
             &ctx,
             &cat_t1_only,
             &windows_first,
+            &[],
             "t2_b1 - t1_b1",
             &pts,
             &[1],
@@ -958,6 +983,7 @@ mod tests {
             &ctx,
             &cat_t1_only,
             &windows_first,
+            &[],
             "where(isfinite(t2_b1), t2_b1, t1_b1)",
             &pts,
             &[1],
@@ -999,6 +1025,7 @@ mod tests {
             &ctx,
             &cat,
             &first_win,
+            &[],
             &in_bounds,
             false,
             ProfileSampling::NativeGrid,
@@ -1014,6 +1041,7 @@ mod tests {
             &ctx,
             &cat,
             &first_win,
+            &[],
             &out_bounds,
             false,
             ProfileSampling::NativeGrid,
@@ -1032,6 +1060,7 @@ mod tests {
             &ctx,
             &broken_cat,
             &first_win,
+            &[],
             &in_bounds,
             false,
             ProfileSampling::NativeGrid,
@@ -1045,6 +1074,7 @@ mod tests {
             &ctx,
             &empty_cat,
             &first_win,
+            &[],
             &in_bounds,
             false,
             ProfileSampling::FixedSamples(10),
