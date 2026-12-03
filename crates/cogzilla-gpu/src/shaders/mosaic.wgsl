@@ -86,17 +86,18 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
     }
 
     if (params.method == 3u) {
-        // Mean
-        var sum = 0.0;
+        // Mean: Welford online mean with per-term scaling so 4+ scenes near ±3.4e38 never overflow to Inf.
+        var mean = 0.0;
         var count: u32 = 0u;
         for (var s: u32 = 0u; s < n; s = s + 1u) {
             let v = scene_planes[base_off + s * params.plane_stride + px_idx];
             if (is_finite_f32(v)) {
-                sum += v;
                 count += 1u;
+                let inv_c = 1.0 / f32(count);
+                mean = mean + (v * inv_c - mean * inv_c);
             }
         }
-        return select(nan_f32(), sum / f32(count), count > 0u);
+        return select(nan_f32(), mean, count > 0u);
     }
 
     if (params.method == 4u || params.method == 7u || params.method == 8u || params.method == 9u) {
@@ -123,7 +124,14 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
             if ((count & 1u) == 1u) {
                 return vals[mid];
             }
-            return 0.5 * vals[mid - 1u] + 0.5 * vals[mid];
+            let a = vals[mid - 1u];
+            let b = vals[mid];
+            // Same-sign: `a + 0.5 * (b - a)` avoids Metal fast-math factoring `0.5*a + 0.5*b` into `0.5*(a+b)`.
+            // Opposite-sign: `a + b` cannot overflow.
+            if ((a < 0.0) == (b < 0.0)) {
+                return a + 0.5 * (b - a);
+            }
+            return (a + b) * 0.5;
         }
         if (params.method == 7u) {
             return interp_sorted_quantile(&vals, count, params.quantile);
