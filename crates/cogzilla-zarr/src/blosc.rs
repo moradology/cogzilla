@@ -96,72 +96,208 @@ fn blosc_err(chunk_key: &str, detail: impl Into<String>) -> ZarrError {
     }
 }
 
-/// Decompress a Blosc 1.x buffer, enforcing `expected` and `MAX_DECODED_CHUNK_BYTES` before
-/// allocating.
-pub fn decompress_blosc(
-    src: &[u8],
-    expected: usize,
-    chunk_key: &str,
-) -> Result<Vec<u8>, ZarrError> {
-    let hdr = BloscHeader::parse(src, chunk_key)?;
-    if hdr.nbytes > expected || hdr.nbytes > MAX_DECODED_CHUNK_BYTES {
-        return Err(blosc_err(
-            chunk_key,
-            format!(
-                "blosc header declares {} bytes, exceeding cap {expected}",
-                hdr.nbytes
-            ),
-        ));
-    }
-    if hdr.nbytes == 0 {
-        return Ok(Vec::new());
-    }
+/// Reusable scratch buffers for [`BloscBlockDecoder::decode_block_into`], allocated lazily on
+/// the first filtered block and reused across blocks without per-block heap churn.
+#[derive(Default)]
+pub(crate) struct BloscScratch {
+    block_scratch: Vec<u8>,
+    bit_scratch: Vec<u8>,
+}
 
-    // Fast path: raw uncompressed memcpy'd payload right after the 16-byte header.
-    if (hdr.flags & BLOSC_MEMCPYED) != 0 {
-        let end = BLOSC_MIN_HEADER_LEN + hdr.nbytes;
-        if end > src.len() {
+/// Parsed, validated Blosc 1.x chunk handle capable of decoding arbitrary individual blocks
+/// in place (for selective N-D slice pushdown and L2-resident block-streaming scatter).
+pub(crate) struct BloscBlockDecoder<'a> {
+    src: &'a [u8],
+    hdr: BloscHeader,
+    nblocks: usize,
+    bstarts_end: usize,
+    compcode: u8,
+    do_shuffle: bool,
+    do_bitshuffle: bool,
+    do_delta: bool,
+    split: bool,
+}
+
+impl<'a> BloscBlockDecoder<'a> {
+    pub(crate) fn open(
+        src: &'a [u8],
+        expected: usize,
+        chunk_key: &str,
+    ) -> Result<Self, ZarrError> {
+        let hdr = BloscHeader::parse(src, chunk_key)?;
+        if hdr.nbytes > expected || hdr.nbytes > MAX_DECODED_CHUNK_BYTES {
             return Err(blosc_err(
                 chunk_key,
-                format!("truncated blosc memcpy payload (need {end}, have {})", src.len()),
+                format!(
+                    "blosc header declares {} bytes, exceeding cap {expected}",
+                    hdr.nbytes
+                ),
             ));
         }
-        return Ok(src[BLOSC_MIN_HEADER_LEN..end].to_vec());
+        if (hdr.flags & BLOSC_DODELTA) != 0 {
+            // Blosc 1.x reserves bit 0x08 and c-blosc rejects it; reject consistently across
+            // both full and block-level decoding rather than silently applying incompatible math.
+            return Err(blosc_err(
+                chunk_key,
+                "unsupported blosc delta filter flag (0x08) in Blosc 1.x stream",
+            ));
+        }
+        if hdr.nbytes == 0 || (hdr.flags & BLOSC_MEMCPYED) != 0 {
+            if (hdr.flags & BLOSC_MEMCPYED) != 0 {
+                let end = BLOSC_MIN_HEADER_LEN
+                    .checked_add(hdr.nbytes)
+                    .ok_or_else(|| blosc_err(chunk_key, "blosc memcpy length overflow"))?;
+                if hdr.cbytes != end || end > src.len() {
+                    return Err(blosc_err(
+                        chunk_key,
+                        format!(
+                            "inconsistent blosc memcpy payload (need cbytes={end}, got cbytes={}, src_len={})",
+                            hdr.cbytes,
+                            src.len()
+                        ),
+                    ));
+                }
+            }
+            return Ok(Self {
+                src,
+                hdr,
+                nblocks: 0,
+                bstarts_end: BLOSC_MIN_HEADER_LEN,
+                compcode: hdr.compcode(),
+                do_shuffle: false,
+                do_bitshuffle: false,
+                do_delta: false,
+                split: false,
+            });
+        }
+
+        if hdr.blocksize == 0 {
+            return Err(blosc_err(chunk_key, "blosc header has blocksize 0"));
+        }
+
+        let nblocks = hdr.nbytes.div_ceil(hdr.blocksize);
+        let bstarts_end = BLOSC_MIN_HEADER_LEN
+            .checked_add(
+                nblocks
+                    .checked_mul(4)
+                    .ok_or_else(|| blosc_err(chunk_key, "nblocks overflow"))?,
+            )
+            .ok_or_else(|| blosc_err(chunk_key, "bstarts overflow"))?;
+        if bstarts_end > hdr.cbytes {
+            return Err(blosc_err(
+                chunk_key,
+                format!(
+                    "truncated blosc block index (need {bstarts_end}, cbytes {})",
+                    hdr.cbytes
+                ),
+            ));
+        }
+
+        let compcode = hdr.compcode();
+        // c-blosc applies one filter: byte-shuffle when its flag is set and typesize > 1,
+        // otherwise bitshuffle when that flag is set.
+        let do_shuffle = (hdr.flags & BLOSC_DOSHUFFLE) != 0 && hdr.typesize > 1;
+        let do_bitshuffle = !do_shuffle && (hdr.flags & BLOSC_DOBITSHUFFLE) != 0;
+        let do_delta = (hdr.flags & BLOSC_DODELTA) != 0;
+        let split = (hdr.flags & BLOSC_NON_SPLIT) == 0;
+
+        Ok(Self {
+            src,
+            hdr,
+            nblocks,
+            bstarts_end,
+            compcode,
+            do_shuffle,
+            do_bitshuffle,
+            do_delta,
+            split,
+        })
     }
 
-    if hdr.blocksize == 0 {
-        return Err(blosc_err(chunk_key, "blosc header has blocksize 0"));
+    #[inline]
+    pub(crate) fn nbytes(&self) -> usize {
+        self.hdr.nbytes
     }
 
-    let nblocks = hdr.nbytes.div_ceil(hdr.blocksize);
-    let bstarts_end = BLOSC_MIN_HEADER_LEN
-        .checked_add(nblocks.checked_mul(4).ok_or_else(|| blosc_err(chunk_key, "nblocks overflow"))?)
-        .ok_or_else(|| blosc_err(chunk_key, "bstarts overflow"))?;
-    if bstarts_end > hdr.cbytes {
-        return Err(blosc_err(
-            chunk_key,
-            format!("truncated blosc block index (need {bstarts_end}, cbytes {})", hdr.cbytes),
-        ));
+    #[inline]
+    pub(crate) fn blocksize(&self) -> usize {
+        self.hdr.blocksize
     }
 
-    let compcode = hdr.compcode();
-    // c-blosc applies one filter: byte-shuffle when its flag is set and typesize > 1, otherwise
-    // bitshuffle when that flag is set.
-    let do_shuffle = (hdr.flags & BLOSC_DOSHUFFLE) != 0 && hdr.typesize > 1;
-    let do_bitshuffle = !do_shuffle && (hdr.flags & BLOSC_DOBITSHUFFLE) != 0;
-    let do_delta = (hdr.flags & BLOSC_DODELTA) != 0;
-    let split = (hdr.flags & BLOSC_NON_SPLIT) == 0;
+    /// Maximum *actual* decoded length of any block in this chunk (`min(blocksize, nbytes)`).
+    /// Always use this (never raw `blocksize()`) to size scratch buffers so a crafted header
+    /// declaring `blocksize >> nbytes` cannot trigger an oversized allocation.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn max_block_len(&self) -> usize {
+        if self.nblocks == 0 {
+            0
+        } else {
+            self.hdr.blocksize.min(self.hdr.nbytes)
+        }
+    }
 
-    let mut out = vec![0u8; hdr.nbytes];
-    // Allocated lazily on the first block that actually decompresses into a filtered layout.
-    let mut block_scratch: Vec<u8> = Vec::new();
-    // Second buffer for bitshuffle with typesize > 1, sized on first use and reused.
-    let mut bit_scratch = Vec::new();
+    #[inline]
+    pub(crate) fn nblocks(&self) -> usize {
+        self.nblocks
+    }
 
-    for j in 0..nblocks {
-        let off_pos = BLOSC_MIN_HEADER_LEN + j * 4;
-        let Some(&off_bytes) = src
-            .get(off_pos..hdr.cbytes)
+    #[inline]
+    pub(crate) fn do_delta(&self) -> bool {
+        self.do_delta
+    }
+
+    #[inline]
+    pub(crate) fn block_len(&self, j: usize) -> usize {
+        if j + 1 == self.nblocks {
+            self.hdr.nbytes - j * self.hdr.blocksize
+        } else {
+            self.hdr.blocksize
+        }
+    }
+
+    #[inline]
+    pub(crate) fn memcpy_slice(&self) -> Option<&'a [u8]> {
+        if self.hdr.nbytes == 0 {
+            Some(&[])
+        } else if (self.hdr.flags & BLOSC_MEMCPYED) != 0 {
+            Some(&self.src[BLOSC_MIN_HEADER_LEN..BLOSC_MIN_HEADER_LEN + self.hdr.nbytes])
+        } else {
+            None
+        }
+    }
+
+    /// Decode and unfilter block `j` directly into `&mut out_block[..bsize]` using in-place
+    /// decompression and `unshuffle_into` / `unbitshuffle_into`.
+    pub(crate) fn decode_block_into(
+        &self,
+        j: usize,
+        out_block: &mut [u8],
+        scratch: &mut BloscScratch,
+        chunk_key: &str,
+    ) -> Result<usize, ZarrError> {
+        if j >= self.nblocks {
+            return Err(blosc_err(
+                chunk_key,
+                format!("blosc block index {j} out of range (nblocks {})", self.nblocks),
+            ));
+        }
+        let bsize = self.block_len(j);
+        if out_block.len() < bsize {
+            return Err(blosc_err(
+                chunk_key,
+                format!(
+                    "blosc block {j} output buffer too small (need {bsize}, have {})",
+                    out_block.len()
+                ),
+            ));
+        }
+        let off_pos = BLOSC_MIN_HEADER_LEN
+            .checked_add(j.checked_mul(4).ok_or_else(|| blosc_err(chunk_key, "block offset overflow"))?)
+            .ok_or_else(|| blosc_err(chunk_key, "block offset overflow"))?;
+        let Some(&off_bytes) = self
+            .src
+            .get(off_pos..self.hdr.cbytes)
             .and_then(|s| s.first_chunk::<4>())
         else {
             return Err(blosc_err(
@@ -170,53 +306,52 @@ pub fn decompress_blosc(
             ));
         };
         let bstart = i32::from_le_bytes(off_bytes);
-        if bstart < 0 || (bstart as usize) < bstarts_end || (bstart as usize) > hdr.cbytes {
+        if bstart < 0 || (bstart as usize) < self.bstarts_end || (bstart as usize) > self.hdr.cbytes
+        {
             return Err(blosc_err(
                 chunk_key,
                 format!("invalid blosc block {j} offset {bstart}"),
             ));
         }
-        let bsize = if j + 1 == nblocks {
-            hdr.nbytes - j * hdr.blocksize
-        } else {
-            hdr.blocksize
-        };
+        let out_block = &mut out_block[..bsize];
 
         let mut pos = bstart as usize;
 
         // Blosc 1.x splits a full block into `typesize` independent streams when the no-split
         // bit is clear; the trailing partial block (`bsize < hdr.blocksize`) is never split.
-        let is_split_block = split
-            && hdr.typesize <= BLOSC_MAX_SPLITS
-            && bsize / hdr.typesize >= BLOSC_MIN_BUFFERSIZE
-            && bsize == hdr.blocksize;
-        if is_split_block && !bsize.is_multiple_of(hdr.typesize) {
+        let is_split_block = self.split
+            && self.hdr.typesize <= BLOSC_MAX_SPLITS
+            && bsize / self.hdr.typesize >= BLOSC_MIN_BUFFERSIZE
+            && bsize == self.hdr.blocksize;
+        if is_split_block && !bsize.is_multiple_of(self.hdr.typesize) {
             // c-blosc rejects this too: the streams would not cover the block.
             return Err(blosc_err(
                 chunk_key,
                 format!(
                     "split block {j} of {bsize} bytes is not a multiple of typesize {}",
-                    hdr.typesize
+                    self.hdr.typesize
                 ),
             ));
         }
-        let nstreams = if is_split_block { hdr.typesize } else { 1 };
+        let nstreams = if is_split_block { self.hdr.typesize } else { 1 };
         let stream_uncomp = bsize / nstreams;
 
-        let dst_start = j * hdr.blocksize;
-        let out_block = &mut out[dst_start..dst_start + bsize];
         // A bitshuffle block whose element count is not a multiple of 8 was stored as-is.
-        let filter_block =
-            do_shuffle || (do_bitshuffle && blosc_block_is_bitshuffled(bsize, hdr.typesize));
+        let filter_block = self.do_shuffle
+            || (self.do_bitshuffle && blosc_block_is_bitshuffled(bsize, self.hdr.typesize));
 
         // Fast path: unsplit verbatim filtered block — unshuffle/unbitshuffle directly from the
         // borrowed input slice into `out_block`, skipping `block_scratch` entirely.
         if filter_block && nstreams == 1 {
-            let Some(&ct_bytes) = src
-                .get(pos..hdr.cbytes)
+            let Some(&ct_bytes) = self
+                .src
+                .get(pos..self.hdr.cbytes)
                 .and_then(|s| s.first_chunk::<4>())
             else {
-                return Err(blosc_err(chunk_key, format!("truncated stream header in block {j}")));
+                return Err(blosc_err(
+                    chunk_key,
+                    format!("truncated stream header in block {j}"),
+                ));
             };
             let ctbytes_raw = i32::from_le_bytes(ct_bytes);
             if ctbytes_raw < 0 {
@@ -228,42 +363,53 @@ pub fn decompress_blosc(
             let ctbytes = ctbytes_raw as usize;
             if ctbytes == bsize {
                 pos += 4;
-                if pos + ctbytes > hdr.cbytes {
+                if pos + ctbytes > self.hdr.cbytes {
                     return Err(blosc_err(
                         chunk_key,
                         format!("truncated stream payload in block {j} (need {ctbytes})"),
                     ));
                 }
-                let comp_slice = &src[pos..pos + ctbytes];
-                if do_shuffle {
-                    unshuffle_into(comp_slice, out_block, hdr.typesize);
+                let comp_slice = &self.src[pos..pos + ctbytes];
+                if self.do_shuffle {
+                    unshuffle_into(comp_slice, out_block, self.hdr.typesize);
                 } else {
-                    unbitshuffle_into(comp_slice, out_block, hdr.typesize, &mut bit_scratch);
+                    unbitshuffle_into(
+                        comp_slice,
+                        out_block,
+                        self.hdr.typesize,
+                        &mut scratch.bit_scratch,
+                    );
                 }
-                continue;
+                return Ok(bsize);
             }
             if ctbytes == 0 {
                 // Zero-run optimization: filtering all zeros produces all zeros.
                 out_block.fill(0);
-                continue;
+                return Ok(bsize);
             }
         }
 
         let block_dst = if filter_block {
-            if block_scratch.len() < bsize {
-                block_scratch.resize(hdr.blocksize.min(hdr.nbytes).max(bsize), 0);
+            if scratch.block_scratch.len() < bsize {
+                scratch
+                    .block_scratch
+                    .resize(self.hdr.blocksize.min(self.hdr.nbytes).max(bsize), 0);
             }
-            &mut block_scratch[..bsize]
+            &mut scratch.block_scratch[..bsize]
         } else {
             &mut *out_block
         };
 
         for stream_dst in block_dst.chunks_exact_mut(stream_uncomp) {
-            let Some(&ct_bytes) = src
-                .get(pos..hdr.cbytes)
+            let Some(&ct_bytes) = self
+                .src
+                .get(pos..self.hdr.cbytes)
                 .and_then(|s| s.first_chunk::<4>())
             else {
-                return Err(blosc_err(chunk_key, format!("truncated stream header in block {j}")));
+                return Err(blosc_err(
+                    chunk_key,
+                    format!("truncated stream header in block {j}"),
+                ));
             };
             let ctbytes_raw = i32::from_le_bytes(ct_bytes);
             pos += 4;
@@ -279,41 +425,111 @@ pub fn decompress_blosc(
                 stream_dst.fill(0);
                 continue;
             }
-            if pos + ctbytes > hdr.cbytes {
+            if pos + ctbytes > self.hdr.cbytes {
                 return Err(blosc_err(
                     chunk_key,
                     format!("truncated stream payload in block {j} (need {ctbytes})"),
                 ));
             }
-            let comp_slice = &src[pos..pos + ctbytes];
+            let comp_slice = &self.src[pos..pos + ctbytes];
             pos += ctbytes;
 
             if ctbytes == stream_uncomp {
                 // Uncompressed stream (stored verbatim because compression did not shrink it).
                 stream_dst.copy_from_slice(comp_slice);
             } else {
-                decompress_blosc_stream(compcode, comp_slice, stream_dst, j, chunk_key)?;
+                decompress_blosc_stream(self.compcode, comp_slice, stream_dst, j, chunk_key)?;
             }
         }
 
         // Apply inverse filter(s) to the decoded block.
         if filter_block {
-            let block_src = &block_scratch[..bsize];
-            if do_shuffle {
-                unshuffle_into(block_src, out_block, hdr.typesize);
+            let block_src = &scratch.block_scratch[..bsize];
+            if self.do_shuffle {
+                unshuffle_into(block_src, out_block, self.hdr.typesize);
             } else {
-                unbitshuffle_into(block_src, out_block, hdr.typesize, &mut bit_scratch);
+                unbitshuffle_into(
+                    block_src,
+                    out_block,
+                    self.hdr.typesize,
+                    &mut scratch.bit_scratch,
+                );
             }
         }
+
+        Ok(bsize)
     }
 
-    if do_delta {
+    /// Decode contiguous block range `b_start..=b_end` into a compact `Vec<u8>` whose byte 0
+    /// corresponds to logical offset `b_start * self.blocksize()`.
+    #[allow(dead_code)]
+    pub(crate) fn decode_block_range(
+        &self,
+        b_start: usize,
+        b_end: usize,
+        chunk_key: &str,
+    ) -> Result<Vec<u8>, ZarrError> {
+        if self.nblocks == 0 || b_start > b_end || b_end >= self.nblocks {
+            return Err(blosc_err(
+                chunk_key,
+                format!(
+                    "invalid blosc block range {b_start}..={b_end} (nblocks {})",
+                    self.nblocks
+                ),
+            ));
+        }
+        let start_byte = b_start
+            .checked_mul(self.hdr.blocksize)
+            .ok_or_else(|| blosc_err(chunk_key, "block range start overflow"))?;
+        let end_byte = b_end
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(self.hdr.blocksize))
+            .map(|e| e.min(self.hdr.nbytes))
+            .unwrap_or(self.hdr.nbytes);
+        let mut out = vec![0u8; end_byte.saturating_sub(start_byte)];
+        let mut scratch = BloscScratch::default();
+        for j in b_start..=b_end {
+            let dst_off = j * self.hdr.blocksize - start_byte;
+            let bsize = self.block_len(j);
+            self.decode_block_into(j, &mut out[dst_off..dst_off + bsize], &mut scratch, chunk_key)?;
+        }
+        Ok(out)
+    }
+}
+
+/// Decompress a Blosc 1.x buffer, enforcing `expected` and `MAX_DECODED_CHUNK_BYTES` before
+/// allocating.
+pub fn decompress_blosc(
+    src: &[u8],
+    expected: usize,
+    chunk_key: &str,
+) -> Result<Vec<u8>, ZarrError> {
+    let dec = BloscBlockDecoder::open(src, expected, chunk_key)?;
+    if let Some(raw) = dec.memcpy_slice() {
+        return Ok(raw.to_vec());
+    }
+
+    let mut out = vec![0u8; dec.nbytes()];
+    let mut scratch = BloscScratch::default();
+
+    for j in 0..dec.nblocks() {
+        let dst_start = j * dec.blocksize();
+        let bsize = dec.block_len(j);
+        dec.decode_block_into(
+            j,
+            &mut out[dst_start..dst_start + bsize],
+            &mut scratch,
+            chunk_key,
+        )?;
+    }
+
+    if dec.do_delta() {
         // Blosc delta filter stores differences relative to the first block's reference bytes.
         // Undo per-block delta against the first block (if multiple blocks).
-        let ref_len = hdr.blocksize.min(hdr.nbytes);
-        for j in 1..nblocks {
-            let start = j * hdr.blocksize;
-            let len = (hdr.nbytes - start).min(ref_len);
+        let ref_len = dec.blocksize().min(dec.nbytes());
+        for j in 1..dec.nblocks() {
+            let start = j * dec.blocksize();
+            let len = (dec.nbytes() - start).min(ref_len);
             for k in 0..len {
                 out[start + k] = out[start + k].wrapping_add(out[k]);
             }
@@ -565,6 +781,54 @@ mod tests {
 
         let decoded = decompress_blosc(&buf, nbytes, "era5/0.0.0").unwrap();
         assert_eq!(decoded, expected);
+
+        // Verify BloscBlockDecoder partial range + bounded max_block_len on multi-block chunk.
+        let dec = BloscBlockDecoder::open(&buf, nbytes, "era5/0.0.0").unwrap();
+        assert_eq!(dec.nblocks(), 2);
+        assert_eq!(dec.max_block_len(), blocksize);
+        assert_eq!(dec.decode_block_range(1, 1, "era5/0.0.0").unwrap(), &expected[blocksize..]);
+        assert!(dec.decode_block_range(0, 2, "era5/0.0.0").is_err());
+    }
+
+    #[test]
+    fn blosc_block_decoder_bounds_oversized_blocksize_header() {
+        // Crafted header: nbytes=64, blocksize=1 GiB, valid pre-encoded Zstd RLE frame (pure-Rust).
+        let zstd_frame = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 64, 0x03, 0x02, 0, 77];
+        let nbytes = 64u32;
+        let huge_blocksize = 1u32 << 30;
+        let bstart = BLOSC_MIN_HEADER_LEN as u32 + 4;
+        let frame_size = zstd_frame.len() as u32;
+        let cbytes = bstart + 4 + frame_size;
+        let mut zstd = vec![2, 1, BLOSC_NON_SPLIT | (COMP_ZSTD << 5), 1];
+        for value in [nbytes, huge_blocksize, cbytes, bstart, frame_size] {
+            zstd.extend_from_slice(&value.to_le_bytes());
+        }
+        zstd.extend_from_slice(&zstd_frame);
+
+        let dec = BloscBlockDecoder::open(&zstd, 64, "c/0").unwrap();
+        assert_eq!(dec.nblocks(), 1);
+        assert_eq!(dec.max_block_len(), 64, "max_block_len must clamp to nbytes");
+        let mut out = vec![0u8; dec.max_block_len()];
+        let mut scratch = BloscScratch::default();
+        assert_eq!(dec.decode_block_into(0, &mut out, &mut scratch, "c/0").unwrap(), 64);
+        assert_eq!(out, [77u8; 64]);
+        assert!(dec.decode_block_into(1, &mut out, &mut scratch, "c/0").is_err());
+        assert!(dec.decode_block_into(0, &mut out[..16], &mut scratch, "c/0").is_err());
+
+        // Memcpy frame with inconsistent cbytes (smaller than 16 + nbytes) must be rejected
+        // rather than reading trailing buffer bytes past cbytes.
+        let mut bad_memcpy = vec![2, 1, BLOSC_MEMCPYED, 1];
+        for value in [8u32, 8, 20 /* != 16 + 8 */, 0] {
+            bad_memcpy.extend_from_slice(&value.to_le_bytes());
+        }
+        bad_memcpy.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(BloscBlockDecoder::open(&bad_memcpy, 8, "c/0").is_err());
+
+        // Blosc 1.x reserved delta flag (0x08) must be rejected consistently.
+        let mut delta_frame = zstd.clone();
+        delta_frame[2] |= BLOSC_DODELTA;
+        assert!(BloscBlockDecoder::open(&delta_frame, 64, "c/0").is_err());
+        assert!(decompress_blosc(&delta_frame, 64, "c/0").is_err());
     }
 
     #[test]
