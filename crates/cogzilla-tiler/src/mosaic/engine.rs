@@ -404,8 +404,10 @@ impl<S: CogBlockStore> TilerContext<S> {
             .map(|c| c.index.full_res().sample_type)
             .reduce(crate::array_type::wider_type)
             .unwrap_or(cogzilla_raster::SampleType::Float64);
-        let folded = if unscale && cogs.len() == 1 {
-            fold_scene_unscale(&cogs[0], base.style, base.unscale)
+        let folded = if unscale && !base.style.needs_source_unscale(base.format) {
+            let mut s = base.style.clone();
+            crate::plan::dims::apply_unscale_cogs(&mut s, &cogs, None);
+            Some(s)
         } else {
             None
         };
@@ -757,9 +759,13 @@ impl<S: CogBlockStore> TilerContext<S> {
             }
             if req.format == OutputFormat::NpyF64 {
                 let ts = req.tile_size as usize;
-                let kind = outcome
-                    .sample_type
-                    .unwrap_or(cogzilla_raster::SampleType::Float64);
+                let kind = if req.unscale {
+                    cogzilla_raster::SampleType::Float64
+                } else {
+                    outcome
+                        .sample_type
+                        .unwrap_or(cogzilla_raster::SampleType::Float64)
+                };
                 return Ok((
                     cogzilla_kernel::encode_npy_typed_f64(
                         &canvas,

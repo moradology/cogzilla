@@ -41,10 +41,19 @@ fn decode_tile_rows_for_mode<const APPLY_MASK: bool>(
     nodata: TileNodata,
     actual_rows: u32,
 ) -> Result<DecodedTile, cogzilla_codec::CodecError> {
-    if APPLY_MASK {
-        decode_tile_rows_with_nodata(compressed, &ifd.layout, nodata, actual_rows)
+    if !APPLY_MASK {
+        return decode_tile_rows_unmasked_with_nodata(compressed, &ifd.layout, nodata, actual_rows);
+    }
+    let has_authoritative_mask = matches!(
+        select_validity_sidecar(ifd, true, None),
+        ValiditySidecar::Mask(_)
+    );
+    if has_authoritative_mask && !ifd.layout.extra_samples.is_empty() {
+        let mut layout = ifd.layout.clone();
+        layout.extra_samples.clear();
+        decode_tile_rows_with_nodata(compressed, &layout, nodata, actual_rows)
     } else {
-        decode_tile_rows_unmasked_with_nodata(compressed, &ifd.layout, nodata, actual_rows)
+        decode_tile_rows_with_nodata(compressed, &ifd.layout, nodata, actual_rows)
     }
 }
 #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
@@ -1950,7 +1959,7 @@ struct CogStoreInner {
     datasets_by_name: DashMap<String, Arc<OpenedCog>, ahash::RandomState>,
     datasets_by_uri: DashMap<String, OpenSlot, ahash::RandomState>,
     /// `?nodata=` views keyed by `(parent OpenedCog::id, override bits)`; see [`CogStore::with_nodata`].
-    nodata_views: BoundedViewCache<(u64, u64)>,
+    nodata_views: BoundedViewCache<(u64, u64, Option<i64>, Option<u64>)>,
     /// External RPC views keyed by `(parent OpenedCog::id, canonical RpcCoeffs bits)`; see [`CogStore::with_rpc`].
     rpc_views: BoundedViewCache<RpcViewKey>,
     uri_budget: crate::budget::ByteBudget,
@@ -2848,12 +2857,25 @@ impl CogStore {
     /// it matches the file's nodata. The view has its own id, so its decoded blocks are cached
     /// apart from the file's; views are kept per `(cog, nodata)` in a bounded LRU cache.
     pub fn with_nodata(&self, cog: &Arc<OpenedCog>, nodata: Option<f64>) -> Arc<OpenedCog> {
+        self.with_nodata_exact(cog, nodata, None, None)
+    }
+
+    /// Like [`Self::with_nodata`], preserving exact `i64`/`u64` integer tokens above `2^53`
+    /// (parsed directly from the query string before `f64` conversion) so `Int64`/`UInt64`
+    /// nodata overrides never round to an adjacent integer ID (#1681).
+    pub fn with_nodata_exact(
+        &self,
+        cog: &Arc<OpenedCog>,
+        nodata: Option<f64>,
+        exact_i64: Option<i64>,
+        exact_u64: Option<u64>,
+    ) -> Arc<OpenedCog> {
         let Some(nd) = nodata else { return cog.clone() };
         // NaN is no data whatever the file says, so a NaN override over no nodata is no change.
-        // The file's value is compared at full f64 precision so large integer nodata overrides
-        // (> 2^24, e.g. UInt32 4294967295 or Int32 16777217) are never rounded to f32.
-        let nd_i64 = cogzilla_raster::exact_i64_from_f64(nd);
-        let nd_u64 = cogzilla_raster::exact_u64_from_f64(nd);
+        // The file's value is compared at full f64/64-bit integer precision so large integer
+        // nodata overrides (> 2^24 and > 2^53) are never rounded.
+        let nd_i64 = exact_i64.or_else(|| cogzilla_raster::exact_i64_from_f64(nd));
+        let nd_u64 = exact_u64.or_else(|| cogzilla_raster::exact_u64_from_f64(nd));
         let same = match cog.index.nodata_f64.or(cog.index.nodata.map(f64::from)) {
             Some(own) => {
                 (own == nd || (own.is_nan() && nd.is_nan()))
@@ -2865,7 +2887,12 @@ impl CogStore {
         if same {
             return cog.clone();
         }
-        let key = (cog.id, if nd.is_nan() { f64::NAN.to_bits() } else { nd.to_bits() });
+        let key = (
+            cog.id,
+            if nd.is_nan() { f64::NAN.to_bits() } else { nd.to_bits() },
+            nd_i64,
+            nd_u64,
+        );
         if let Some(v) = self.inner.nodata_views.get(&key) {
             return v;
         }
@@ -2877,7 +2904,18 @@ impl CogStore {
             ifd.mask_ifd.is_some()
                 || cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples).is_some()
         });
-        let sparse_fill = (!fill.is_nan() && fill != nd && !masked).then_some(fill);
+        let fill_i64 = cog
+            .index
+            .nodata_i64
+            .or_else(|| (cog.index.nodata_f64.is_none() && cog.index.nodata.is_none()).then_some(0));
+        let fill_u64 = cog
+            .index
+            .nodata_u64
+            .or_else(|| (cog.index.nodata_f64.is_none() && cog.index.nodata.is_none()).then_some(0));
+        let fill_matches_override = (fill == nd || (fill.is_nan() && nd.is_nan()))
+            && fill_i64 == nd_i64
+            && fill_u64 == nd_u64;
+        let sparse_fill = (!fill.is_nan() && !fill_matches_override && !masked).then_some(fill);
         let mut index = (*cog.index).clone();
         index.nodata = Some(nd as f32);
         index.nodata_f64 = Some(nd);
@@ -3581,9 +3619,10 @@ impl CogStore {
                                 available: 0,
                             }));
                         };
-                        let mut decoded = decode_tile_rows_with_nodata(
+                        let mut decoded = decode_tile_rows_for_mode::<true>(
                             &bytes,
-                            &ifd.layout,
+                            ifd,
+                            cog.index.byte_order,
                             cog_tile_nodata(&cog.index),
                             rows,
                         )?;

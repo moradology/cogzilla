@@ -36,8 +36,12 @@ impl GpuBackend {
             return None;
         }
         gpu_alg.gpu_mode()?;
-        let out_kind =
-            styled_pixel_output(style.format, out.styled.return_mask, gpu_alg.is_colorized_rgba())?;
+        let out_kind = styled_pixel_output_for_lut(
+            style.format,
+            out.styled.return_mask,
+            gpu_alg.is_colorized_rgba(),
+            out.styled.rgb_lut,
+        )?;
         let gpu_formula = if gpu_alg.is_colorized_rgba() && out.color_formula.is_some() {
             Some(Self::translate_color_formula(out.color_formula)?)
         } else {
@@ -103,8 +107,12 @@ impl GpuBackend {
         }
         gpu_alg.gpu_mode()?;
         let instrs = Self::compile_expr_to_gpu(expr.prog)?;
-        let out_kind =
-            styled_pixel_output(style.format, out.styled.return_mask, gpu_alg.is_colorized_rgba())?;
+        let out_kind = styled_pixel_output_for_lut(
+            style.format,
+            out.styled.return_mask,
+            gpu_alg.is_colorized_rgba(),
+            out.styled.rgb_lut,
+        )?;
         let gpu_formula = if gpu_alg.is_colorized_rgba() && out.color_formula.is_some() {
             Some(Self::translate_color_formula(out.color_formula)?)
         } else {

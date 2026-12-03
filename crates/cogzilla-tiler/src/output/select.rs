@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_kernel::OutputFormat;
+use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 
@@ -22,14 +22,40 @@ pub(crate) use crate::encode::GEOTIFF_CONTENT_TYPE;
 #[doc(hidden)]
 pub use compat::{
     OutputInputs, StacAssetLike, geotiff_render_format, parse_ext_format, reads_type,
-    render_output_format, wants_f32_geotiff, wants_u16_png, widest_sample_type, wrap_geotiff_fmt,
+    render_output_format, u16_png_render_format, wants_f32_geotiff, wants_u16_png,
+    widest_sample_type, wrap_geotiff_fmt,
 };
 #[cfg(not(feature = "server-compat"))]
 #[allow(unused_imports)]
 pub(crate) use compat::{
     OutputInputs, StacAssetLike, geotiff_render_format, parse_ext_format, reads_type,
-    render_output_format, wants_f32_geotiff, wants_u16_png, widest_sample_type, wrap_geotiff_fmt,
+    render_output_format, u16_png_render_format, wants_f32_geotiff, wants_u16_png,
+    widest_sample_type, wrap_geotiff_fmt,
 };
+
+/// Single source of truth for which [`ResampleMode`] variants are supported natively by the
+/// full-precision `f64` sampler (`sample_f64_scaled` / `sample_f64_general`).
+#[inline]
+pub fn supports_exact_f64_resample(mode: ResampleMode) -> bool {
+    matches!(
+        mode,
+        ResampleMode::Nearest
+            | ResampleMode::Bilinear
+            | ResampleMode::Cubic
+            | ResampleMode::CubicSpline
+            | ResampleMode::Lanczos
+            | ResampleMode::Gauss
+            | ResampleMode::Average
+            | ResampleMode::Mode
+            | ResampleMode::Rms
+            | ResampleMode::Min
+            | ResampleMode::Max
+            | ResampleMode::Med
+            | ResampleMode::Q1
+            | ResampleMode::Q3
+            | ResampleMode::Sum
+    )
+}
 
 /// Number of non-alpha data bands in a TIFF IFD.
 pub fn data_band_count(ifd: &cogzilla_tiff::IfdMeta) -> u16 {
@@ -202,7 +228,7 @@ mod compat {
         GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
     };
 
-    use super::{data_band_count, miniswhite_visual_max};
+    use super::{data_band_count, miniswhite_visual_max, supports_exact_f64_resample};
     use crate::array_type::wider_type;
     use crate::encode::{GEOTIFF_CONTENT_TYPE, png_of_16_bits};
     use crate::error::TilerError;
@@ -402,21 +428,8 @@ mod compat {
             && !q.is_shown
             && q.algorithm.is_none()
             && !q.has_expr_raw
-            && q.buffer == 0.0
-            && matches!(
-                q.resample,
-                ResampleMode::Nearest
-                    | ResampleMode::Bilinear
-                    | ResampleMode::Average
-                    | ResampleMode::Mode
-            )
-            && matches!(
-                q.reproject,
-                ResampleMode::Nearest
-                    | ResampleMode::Bilinear
-                    | ResampleMode::Average
-                    | ResampleMode::Mode
-            )
+            && supports_exact_f64_resample(q.resample)
+            && supports_exact_f64_resample(q.reproject)
             && matches!(
                 bands,
                 RenderStyle::SingleBand { .. }
@@ -478,6 +491,29 @@ mod compat {
             && (bands.output_bands() + usize::from(q.return_mask)) <= 4
     }
 
+    /// Intermediate render format for 16-bit PNG output: uses [`OutputFormat::Npy`] when
+    /// `return_mask` is enabled on a source with an alpha band so continuous 16-bit alpha
+    /// (`1..=65534`) is preserved instead of binarized, and [`OutputFormat::RawF32`] otherwise.
+    pub fn u16_png_render_format(
+        source_cog: Option<&cogzilla_io::OpenedCog>,
+        return_mask: bool,
+    ) -> OutputFormat {
+        let has_alpha = return_mask
+            && source_cog.is_some_and(|c| {
+                let full = c.index.full_res();
+                cogzilla_codec::alpha_channel_index(
+                    full.samples_per_pixel as usize,
+                    &full.extra_samples,
+                )
+                .is_some()
+            });
+        if has_alpha {
+            OutputFormat::Npy
+        } else {
+            OutputFormat::RawF32
+        }
+    }
+
     pub fn render_output_format(
         fmt: OutputFormat,
         ct: &str,
@@ -490,7 +526,7 @@ mod compat {
         if wants_u16_png(fmt, ct, q, bands, sample_type)
             && source_cog.is_none_or(|c| miniswhite_visual_max(c).is_none())
         {
-            OutputFormat::RawF32
+            u16_png_render_format(source_cog, q.return_mask)
         } else {
             geotiff_render_format(fmt, ct, q, source_cog, bands, sample_type, allow_f64)
         }
@@ -556,6 +592,38 @@ mod compat {
             } else {
                 encode_geotiff_rgba_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
             }
+        } else if ct == "image/png" && matches!(fmt, OutputFormat::Npy) {
+            if let Some((shape, start)) = cogzilla_raster::f32_npy_shape(&data)
+                && let [planes, nh, nw] = shape[..]
+                && nh == h as usize
+                && nw == w as usize
+                && planes >= 1
+            {
+                let n_px = nh * nw;
+                let body = &data[start..];
+                if body.len() == planes * n_px * 4 {
+                    let vals: Vec<f32> = body
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| f32::from_le_bytes(c))
+                        .collect();
+                    let has_alpha_plane = return_mask && planes > 1;
+                    let n_bands = planes - usize::from(has_alpha_plane);
+                    if n_bands >= 1 && (n_bands + usize::from(return_mask)) <= 4 {
+                        let alpha_plane = has_alpha_plane.then(|| &vals[n_bands * n_px..]);
+                        return crate::encode::png_of_16_bits_with_alpha(
+                            &vals[..n_bands * n_px],
+                            n_bands,
+                            nw,
+                            nh,
+                            alpha_plane,
+                            return_mask,
+                        );
+                    }
+                }
+            }
+            png_of_16_bits(&[], 1, w.max(1) as usize, h.max(1) as usize, return_mask)
         } else if ct == "image/png" && matches!(fmt, OutputFormat::RawF32) {
             if let Some(n_px) = (w as usize).checked_mul(h as usize).filter(|&n| n > 0)
                 && let Some(row_bytes) = n_px.checked_mul(4)
@@ -903,6 +971,26 @@ mod tests {
         let u16_f32: Vec<u8> = [0.0f32, 1000.0, 32768.0, 65535.0].iter().flat_map(|v| v.to_le_bytes()).collect();
         let png16 = wrap_geotiff_fmt(Bytes::from(u16_f32), "image/png", OutputFormat::RawF32, 2, 2, bbox, 4326, false, opts);
         assert!(png16.starts_with(b"\x89PNG"));
+
+        // Npy + image/png with continuous alpha preserves intermediate 16-bit alpha (#1675)
+        let raw_1px: Vec<u8> = [1234.0f32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let alpha_1px = [32768.0f32 * (255.0 / 65535.0)];
+        let npy_alpha = cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
+            Bytes::from(raw_1px),
+            1,
+            1,
+            1,
+            Some(&alpha_1px),
+            true,
+        );
+        let png16_alpha = wrap_geotiff_fmt(npy_alpha, "image/png", OutputFormat::Npy, 1, 1, bbox, 4326, true, opts);
+        let expected = crate::encode::png_of_16_bits_with_alpha(&[1234.0], 1, 1, 1, Some(&alpha_1px), true);
+        let binary = crate::encode::png_of_16_bits(&[1234.0], 1, 1, 1, true);
+        assert!(png16_alpha.starts_with(b"\x89PNG"));
+        assert_eq!(png16_alpha[24], 16, "16-bit PNG depth");
+        assert_eq!(png16_alpha[25], 4, "Grayscale+Alpha color type");
+        assert_eq!(png16_alpha, expected);
+        assert_ne!(png16_alpha, binary, "partial alpha must not binarize to 65535");
 
         // Non-GeoTIFF / non-RawF32 passes through untouched
         let raw_pass = Bytes::from_static(b"passthrough");

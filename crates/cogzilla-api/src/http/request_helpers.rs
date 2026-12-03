@@ -373,6 +373,16 @@ pub(super) async fn open_query_urls(
     urls: &[String],
     nodata: Option<f64>,
 ) -> Result<Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>>, EngineError> {
+    open_query_urls_exact(engine, urls, nodata, None, None).await
+}
+
+pub(super) async fn open_query_urls_exact(
+    engine: &TileEngine,
+    urls: &[String],
+    nodata: Option<f64>,
+    nodata_i64: Option<i64>,
+    nodata_u64: Option<u64>,
+) -> Result<Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>>, EngineError> {
     if urls.is_empty() {
         return Err(EngineError::BadRequest("missing ?url=... query parameter".to_string()));
     }
@@ -381,7 +391,7 @@ pub(super) async fn open_query_urls(
     }
     if urls.len() == 1 {
         let cog = engine.store.open_uri(&urls[0]).await?;
-        return Ok(vec![engine.store.with_nodata(&cog, nodata)]);
+        return Ok(vec![engine.store.with_nodata_exact(&cog, nodata, nodata_i64, nodata_u64)]);
     }
     let mut js = tokio::task::JoinSet::new();
     let tracker = cogzilla_tiler::deps::io::current_upstream_wait_tracker();
@@ -407,7 +417,7 @@ pub(super) async fn open_query_urls(
             let cog = s.ok_or_else(|| {
                 EngineError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other("missing opened COG slot")))
             })?;
-            Ok(engine.store.with_nodata(&cog, nodata))
+            Ok(engine.store.with_nodata_exact(&cog, nodata, nodata_i64, nodata_u64))
         })
         .collect()
 }

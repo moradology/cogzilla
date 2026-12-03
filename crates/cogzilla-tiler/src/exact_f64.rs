@@ -420,11 +420,16 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
             let r1 = ((((max_v + 0.5 + hy).ceil() as i32) - 1).clamp(0, max_r) as u32).max(r0);
             (c0, c1, r0, r1)
         } else {
+            let pad: i32 = match resample {
+                ResampleMode::Lanczos => 3,
+                ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Gauss => 2,
+                _ => 1,
+            };
             (
-                (min_u.floor() as i32).saturating_sub(1).clamp(0, max_c) as u32,
-                (max_u.ceil() as i32).saturating_add(1).clamp(0, max_c) as u32,
-                (min_v.floor() as i32).saturating_sub(1).clamp(0, max_r) as u32,
-                (max_v.ceil() as i32).saturating_add(1).clamp(0, max_r) as u32,
+                (min_u.floor() as i32).saturating_sub(pad).clamp(0, max_c) as u32,
+                (max_u.ceil() as i32).saturating_add(pad).clamp(0, max_c) as u32,
+                (min_v.floor() as i32).saturating_sub(pad).clamp(0, max_r) as u32,
+                (max_v.ceil() as i32).saturating_add(pad).clamp(0, max_r) as u32,
             )
         };
         let tx0 = c0 / ifd.tile_width;
@@ -455,9 +460,21 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
                     )
                     .with_nodata_override(nodata_override);
                     if unscale {
-                        let sc = cog.index.scales.get(b0).copied().unwrap_or(1.0);
-                        let off = cog.index.offsets.get(b0).copied().unwrap_or(0.0);
-                        src = src.with_scale_offset(sc, off);
+                        let sc = cog
+                            .index
+                            .scales_f64
+                            .get(b0)
+                            .copied()
+                            .or_else(|| cog.index.scales.get(b0).copied().map(f64::from))
+                            .unwrap_or(1.0);
+                        let off = cog
+                            .index
+                            .offsets_f64
+                            .get(b0)
+                            .copied()
+                            .or_else(|| cog.index.offsets.get(b0).copied().map(f64::from))
+                            .unwrap_or(0.0);
+                        src = src.with_scale_offset_f64(sc, off);
                     }
                     let dst = &mut out_f64[bi * pixels..(bi + 1) * pixels];
                     for i in 0..pixels {
@@ -489,9 +506,21 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
                     )
                     .with_nodata_override(nodata_override);
                     if unscale {
-                        let sc = cog.index.scales.get(b0).copied().unwrap_or(1.0);
-                        let off = cog.index.offsets.get(b0).copied().unwrap_or(0.0);
-                        src = src.with_scale_offset(sc, off);
+                        let sc = cog
+                            .index
+                            .scales_f64
+                            .get(b0)
+                            .copied()
+                            .or_else(|| cog.index.scales.get(b0).copied().map(f64::from))
+                            .unwrap_or(1.0);
+                        let off = cog
+                            .index
+                            .offsets_f64
+                            .get(b0)
+                            .copied()
+                            .or_else(|| cog.index.offsets.get(b0).copied().map(f64::from))
+                            .unwrap_or(0.0);
+                        src = src.with_scale_offset_f64(sc, off);
                     }
                     let dst = &mut out_f64[bi * pixels..(bi + 1) * pixels];
                     for i in 0..pixels {
@@ -513,8 +542,27 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
         }
         Bytes::from(raw)
     } else {
-        cogzilla_kernel::encode_npy_typed_f64(
-            &out_f64, n_bands, h, w, out_kind, None, return_mask,
+        let absent = if unscale || return_mask {
+            None
+        } else {
+            nodata_override
+                .or(cog.index.nodata_f64)
+                .or_else(|| cog.index.nodata.map(f64::from))
+        };
+        let round = crate::array_type::ArrayRule::Data {
+            unscale,
+            resampled: resample != ResampleMode::Nearest,
+        }
+        .rounding(out_kind);
+        cogzilla_kernel::encode_npy_typed_f64_with(
+            &out_f64,
+            n_bands,
+            h,
+            w,
+            out_kind,
+            absent,
+            return_mask,
+            |v| round.map_or(v, |f| f(v)),
         )
     };
     Ok(bytes)
@@ -652,6 +700,8 @@ mod tests {
         let mut scaled_index = (*cog.index).clone();
         scaled_index.scales = vec![2.0];
         scaled_index.offsets = vec![10.0];
+        scaled_index.scales_f64 = vec![2.0];
+        scaled_index.offsets_f64 = vec![10.0];
         let scaled_cog = OpenedCog::from_index(501, cog.uri.clone(), scaled_index);
         let req_unscale = ExactF64RenderRequest {
             unscale: true,

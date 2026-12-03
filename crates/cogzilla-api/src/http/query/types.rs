@@ -80,6 +80,8 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) jpeg_quality: u8,
     pub(crate) expr_raw: Option<String>,
     pub(crate) nodata: Option<f64>,
+    pub(crate) nodata_i64: Option<i64>,
+    pub(crate) nodata_u64: Option<u64>,
     pub(crate) unscale: bool,
     pub(in crate::http) strict: bool,
     pub(in crate::http) return_mask: bool,

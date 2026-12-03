@@ -854,15 +854,42 @@ async fn handle_rect_common(
     let reader = open_zarr_reader(engine, q, true, false).await?;
     let (q_res, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
     let (dst_crs, dst_epsg, dst_bounds, (out_w, out_h)) = match target {
-        Some((crs, epsg, bounds)) => (crs, epsg, bounds, dims.unwrap_or((256, 256))),
+        Some((crs, epsg, bounds)) => {
+            let wh = dims.unwrap_or_else(|| {
+                let (dw, dh) = if let Some(ms) = q_res.max_size().filter(|&m| m > 0) {
+                    crate::http::band_request::aspect_preserving_dims(bounds, ms)
+                } else if q_res.common.width.is_some() || q_res.common.height.is_some() {
+                    crate::http::band_request::aspect_preserving_dims(bounds, 256)
+                } else {
+                    (256, 256)
+                };
+                cogzilla_tiler::plan::dims::resolve_query_dims(
+                    dw,
+                    dh,
+                    q_res.common.width,
+                    q_res.common.height,
+                )
+            });
+            (crs, epsg, bounds, wh)
+        }
         None => {
             let info = reader.info();
-            let wh = cogzilla_tiler::zarr::compute_preview_dims(
+            let base = cogzilla_tiler::zarr::compute_preview_dims(
                 info.width,
                 info.height,
                 dims,
                 q_res.max_size(),
             );
+            let wh = if dims.is_some() {
+                base
+            } else {
+                cogzilla_tiler::plan::dims::resolve_query_dims(
+                    base.0,
+                    base.1,
+                    q_res.common.width,
+                    q_res.common.height,
+                )
+            };
             (
                 reader.asset.geo.crs.model.clone(),
                 reader.asset.geo.crs.epsg.unwrap_or(4326),

@@ -4,7 +4,7 @@ use bytes::Bytes;
 use cogzilla_tiff::geotiff::{
     GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_from_npy_with_options,
     encode_geotiff_rgba_with_options, write_geotiff_typed_f32_chw_with_options,
-    write_geotiff_typed_f64_with_options,
+    write_geotiff_typed_f64_with_nodata_and_options,
 };
 use cogzilla_kernel::{
     BandSource, ColormapName, DemAlgorithm, DemStencil3x3, OutputFormat, ResampleMode,
@@ -156,6 +156,7 @@ pub struct ZarrF64EncodeParams<'a> {
     pub dst_bounds: [f64; 4],
     pub dst_epsg: u16,
     pub out_dtype: SampleType,
+    pub nodata: Option<f64>,
     pub return_mask: bool,
     pub tiff_options: GeoTiffWriteOptions,
     pub fmt: OutputFormat,
@@ -169,6 +170,7 @@ pub fn encode_zarr_f64_plane(params: &ZarrF64EncodeParams<'_>) -> Bytes {
         dst_bounds,
         dst_epsg,
         out_dtype,
+        nodata,
         return_mask,
         tiff_options,
         fmt,
@@ -180,13 +182,14 @@ pub fn encode_zarr_f64_plane(params: &ZarrF64EncodeParams<'_>) -> Bytes {
             out_h as usize,
             out_w as usize,
             out_dtype,
-            None,
+            nodata,
             return_mask,
         ),
-        OutputFormat::RawF32 => write_geotiff_typed_f64_with_options(
+        OutputFormat::RawF32 => write_geotiff_typed_f64_with_nodata_and_options(
             vals,
             1,
             out_dtype,
+            nodata,
             cogzilla_tiff::geotiff::GeoTiffGridSpec {
                 width: out_w,
                 height: out_h,
@@ -329,7 +332,7 @@ pub fn encode_zarr_raw_tif(
         raw_f32_le,
         kind,
         opts.return_mask.then_some(alpha.as_slice()),
-        None,
+        opts.nodata,
         |v| v,
         cogzilla_tiff::geotiff::GeoTiffGridSpec {
             width: out_w,
@@ -1063,6 +1066,7 @@ mod tests {
             dst_bounds: [0.0, 0.0, 2.0, 2.0],
             dst_epsg: 4326,
             out_dtype: SampleType::Float64,
+            nodata: None,
             return_mask: true,
             tiff_options: GeoTiffWriteOptions::default(),
             fmt: OutputFormat::Npy,
@@ -1079,6 +1083,7 @@ mod tests {
             dst_bounds: [0.0, 0.0, 2.0, 2.0],
             dst_epsg: 4326,
             out_dtype: SampleType::Float64,
+            nodata: None,
             return_mask: false,
             tiff_options: GeoTiffWriteOptions::default(),
             fmt: OutputFormat::RawF32,
@@ -1092,6 +1097,7 @@ mod tests {
             dst_bounds: [0.0, 0.0, 2.0, 2.0],
             dst_epsg: 4326,
             out_dtype: SampleType::Float64,
+            nodata: None,
             return_mask: false,
             tiff_options: GeoTiffWriteOptions::default(),
             fmt: OutputFormat::Png,

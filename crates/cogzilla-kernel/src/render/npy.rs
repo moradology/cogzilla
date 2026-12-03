@@ -224,15 +224,20 @@ pub fn retype_f32_npy_with(
     let mask_slice = mask.then(|| &body[data_bytes..]);
     let data = body[..data_bytes].chunks_exact(4).enumerate().map(|(i, v)| {
         let x = f64::from(f32::from_le_bytes([v[0], v[1], v[2], v[3]]));
-        let mask_sample = if x.is_nan() {
-            mask_slice.map(|ms| {
-                let off = (i % pixels) * 4;
-                f64::from(f32::from_le_bytes([ms[off], ms[off + 1], ms[off + 2], ms[off + 3]]))
-            })
+        let val = if !mask && x.is_nan() {
+            nodata_fill.unwrap_or(x)
         } else {
-            None
+            let mask_sample = if x.is_nan() {
+                mask_slice.map(|ms| {
+                    let off = (i % pixels) * 4;
+                    f64::from(f32::from_le_bytes([ms[off], ms[off + 1], ms[off + 2], ms[off + 3]]))
+                })
+            } else {
+                None
+            };
+            retype_value_with_mask(x, mask_sample, nodata_fill)
         };
-        prepare(retype_value_with_mask(x, mask_sample, nodata_fill))
+        prepare(val)
     });
     if matches!(kind, SampleType::Uint8 | SampleType::Uint16)
         && let Some(ms) = mask_slice
@@ -288,6 +293,22 @@ pub fn encode_npy_typed_f64(
     absent: Option<f64>,
     mask: bool,
 ) -> Bytes {
+    encode_npy_typed_f64_with(values, bands, height, width, kind, absent, mask, |v| v)
+}
+
+/// Like [`encode_npy_typed_f64`], applying `prepare` (e.g. GDAL integer rounding) to each
+/// non-NaN value before casting into `kind`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_npy_typed_f64_with(
+    values: &[f64],
+    bands: usize,
+    height: usize,
+    width: usize,
+    kind: SampleType,
+    absent: Option<f64>,
+    mask: bool,
+    prepare: impl Fn(f64) -> f64,
+) -> Bytes {
     let pixels = width * height;
     let planes = bands + usize::from(mask);
     let hdr = encode_npy_header(npy_descr(kind), &[planes, height, width]);
@@ -299,7 +320,9 @@ pub fn encode_npy_typed_f64(
         0.0
     });
     let data = &values[..(bands * pixels).min(values.len())];
-    let vals = data.iter().map(|&v| if v.is_nan() { absent } else { v });
+    let vals = data
+        .iter()
+        .map(|&v| if v.is_nan() { absent } else { prepare(v) });
     let mask_bits = mask.then(|| {
         (0..pixels).map(|i| {
             (0..bands).any(|band| data.get(band * pixels + i).is_some_and(|v| !v.is_nan()))

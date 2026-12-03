@@ -91,6 +91,10 @@ async fn render_and_finalize(
         let plan = style.to_render_plan(pq, target.resample, pq.nodata, target.ortho.clone());
         render_stac_with_plan(engine, src.item, src.names, src.assets, src.slot_bands.map(<[u16]>::to_vec), &geobox, &plan).await?
     } else {
+        let mut eff_style = style.style.clone();
+        if pq.unscale && !eff_style.needs_source_unscale(style.fmt) {
+            crate::http::band_request::apply_unscale_cogs(&mut eff_style, src.assets, src.slot_bands);
+        }
         render_stac_raster_bbox_opt_with_ortho(
             &engine.tiler,
             src.assets,
@@ -102,7 +106,7 @@ async fn render_and_finalize(
                 width: target.out_w,
                 height: target.out_h,
                 poly_mask: target.mask,
-                style: &style.style,
+                style: &eff_style,
                 resample: target.resample,
                 format: style.fmt,
                 nodata_override: pq.nodata,

@@ -330,6 +330,11 @@ impl RenderOptions {
             }
             if parts.len() == 1 {
                 if parts[0].eq_ignore_ascii_case("sar_rgb") {
+                    if explicit_colormap.is_some() {
+                        return Err(TilerError::BadRequest(
+                            "colormap cannot be applied to multi-band or RGB output".into(),
+                        ));
+                    }
                     let bands_1based = match self.bands.as_deref() {
                         Some(b) if b.len() >= 2 => [b[0], b[1]],
                         _ => [1, 2],
@@ -349,6 +354,11 @@ impl RenderOptions {
                     rescale,
                     colormap,
                 });
+            }
+            if explicit_colormap.is_some() {
+                return Err(TilerError::BadRequest(
+                    "colormap cannot be applied to multi-band or RGB output".into(),
+                ));
             }
             let mut progs = Vec::with_capacity(parts.len());
             for part in parts {

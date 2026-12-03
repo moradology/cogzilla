@@ -550,6 +550,7 @@ where
         method != Selection::Count && matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64);
     let mut fold: Option<Fold> = None;
     let mut fold_f64: Option<Fold<f64>> = None;
+    let mut widest_sample_type: Option<SampleType> = None;
     let mut taken = 0usize;
     let mut any_ok = false;
     let mut last_err: Option<TilerError> = None;
@@ -560,6 +561,7 @@ where
     struct OpenedSceneOutcome {
         lut_info: (Arc<OpenedCog>, RenderStyle),
         step: Result<SceneRenderStep, TilerError>,
+        sample_type: SampleType,
         integer: bool,
         absent: f64,
     }
@@ -633,7 +635,7 @@ where
                         nodata: None,
                         custom_lut: None,
                         cf: None,
-                        return_mask: opts.return_mask,
+                        return_mask: opts.return_mask || scenes.len() > 1,
                         unscale: opts.unscale,
                     },
                 )
@@ -655,6 +657,7 @@ where
                 opened: Some(Box::new(OpenedSceneOutcome {
                     lut_info,
                     step,
+                    sample_type,
                     integer,
                     absent,
                 })),
@@ -692,9 +695,14 @@ where
         let OpenedSceneOutcome {
             lut_info: (first_cog, scene_bands),
             step,
+            sample_type,
             integer,
             absent,
         } = *opened;
+        widest_sample_type = Some(match widest_sample_type {
+            Some(prev) => crate::array_type::wider_type(prev, sample_type),
+            None => sample_type,
+        });
         if first_lut.is_none() && (opts.has_custom_colormap || !method.skips_custom_lut()) {
             first_lut = resolve_lut(&first_cog, &scene_bands)?;
         }
@@ -760,13 +768,26 @@ where
                 }
             });
             if matches!(treq.format, OutputFormat::NpyF64) {
+                let kind = match method {
+                    Selection::Count => {
+                        if scenes.len() <= 255 {
+                            SampleType::Uint8
+                        } else {
+                            SampleType::Uint16
+                        }
+                    }
+                    Selection::Stdev => SampleType::Float64,
+                    Selection::Iqr => SampleType::Float32,
+                    _ if opts.unscale => SampleType::Float64,
+                    _ => widest_sample_type.unwrap_or(SampleType::Float64),
+                };
                 return Ok(cogzilla_kernel::encode_npy_typed_f64(
                     &selected.values,
                     selected.bands,
                     out_dim as usize,
                     out_dim as usize,
-                    SampleType::Float64,
-                    None,
+                    kind,
+                    if opts.unscale { None } else { opts.nodata },
                     opts.return_mask,
                 ));
             }
@@ -803,13 +824,26 @@ where
             if matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
                 let vals_f64: Vec<f64> = selected.values.iter().map(|&v| f64::from(v)).collect();
                 if matches!(treq.format, OutputFormat::NpyF64) {
+                    let kind = match method {
+                        Selection::Count => {
+                            if scenes.len() <= 255 {
+                                SampleType::Uint8
+                            } else {
+                                SampleType::Uint16
+                            }
+                        }
+                        Selection::Stdev => SampleType::Float64,
+                        Selection::Iqr => SampleType::Float32,
+                        _ if opts.unscale => SampleType::Float64,
+                        _ => widest_sample_type.unwrap_or(SampleType::Float64),
+                    };
                     return Ok(cogzilla_kernel::encode_npy_typed_f64(
                         &vals_f64,
                         selected.bands,
                         out_dim as usize,
                         out_dim as usize,
-                        SampleType::Float64,
-                        None,
+                        kind,
+                        if opts.unscale { None } else { opts.nodata },
                         opts.return_mask,
                     ));
                 }
@@ -972,7 +1006,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                             nodata: None,
                             custom_lut: None,
                             cf: None,
-                            return_mask: opts.return_mask,
+                            return_mask: opts.return_mask || scenes.len() > 1,
                             unscale: opts.unscale,
                         },
                     )
@@ -1044,7 +1078,11 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
             let (nb, acc) =
                 acc_f64.unwrap_or_else(|| (default_nb, vec![f64::NAN; default_nb * n_px]));
             if matches!(treq.format, OutputFormat::NpyF64) {
-                let kind = out_kind.unwrap_or(SampleType::Float64);
+                let kind = if opts.unscale {
+                    SampleType::Float64
+                } else {
+                    out_kind.unwrap_or(SampleType::Float64)
+                };
                 return Ok(cogzilla_kernel::encode_npy_typed_f64(
                     &acc,
                     nb,
@@ -1104,7 +1142,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                             nodata: None,
                             custom_lut: None,
                             cf: None,
-                            return_mask: opts.return_mask,
+                            return_mask: opts.return_mask || scenes.len() > 1,
                             unscale: opts.unscale,
                         },
                     )
@@ -1212,7 +1250,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                         nodata: None,
                         custom_lut: scene_lut.as_ref(),
                         cf: opts.color_formula,
-                        return_mask: opts.return_mask,
+                        return_mask: opts.return_mask || scenes.len() > 1,
                         unscale: opts.unscale,
                     },
                 )

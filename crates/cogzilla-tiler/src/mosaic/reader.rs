@@ -19,7 +19,7 @@ use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cog_reader::{encode_vector_grid, vector_sample_geobox};
 use crate::cog_reader::{CogReader, raster_buffer_to_statistics};
-use crate::encode::{encode_mosaic_rgba_output, encode_npy_f32_planes, raster_content_type};
+use crate::encode::{encode_mosaic_rgba_output, raster_content_type};
 use crate::error::TilerError;
 use crate::mosaic::engine::{
     MOSAIC_SCENES_AHEAD, catalog_err_to_tiler, composite_rgba_first, is_skippable_scene_error,
@@ -920,6 +920,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     None => st,
                 });
             }
+            let folded_scene = (plan.unscale && !scene_style.needs_source_unscale(scene_fmt))
+                .then(|| {
+                    let mut s = Box::new(scene_style.as_ref().clone());
+                    crate::plan::dims::apply_unscale_cogs(&mut s, &cogs, None);
+                    s
+                });
+            let eff_scene_style: &RenderStyle = folded_scene.as_deref().unwrap_or(scene_style.as_ref());
             let render_res = if cogs.len() == 1 || on_one_grid(&cogs) {
                 render_crs_bbox_style_with_ortho(
                     &self.ctx,
@@ -929,7 +936,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     target_geobox.width,
                     target_geobox.height,
                     None,
-                    &scene_style,
+                    eff_scene_style,
                     plan.resample,
                     scene_fmt,
                     None,
@@ -1101,7 +1108,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         nb,
                         h,
                         w,
-                        out_kind_f64.unwrap_or(SampleType::Float64),
+                        if plan.unscale {
+                            SampleType::Float64
+                        } else {
+                            out_kind_f64.unwrap_or(SampleType::Float64)
+                        },
                         None,
                         plan.return_mask,
                     ),
@@ -1160,16 +1171,18 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         path: RenderPath::FusedCpu,
                     })
                 }
-                TilerOutputFormat::Raster(OutputFormat::Npy) => {
-                    let planes: Vec<&[f32]> = (0..nb)
-                        .map(|b| &vals[b * n_px..(b + 1) * n_px])
-                        .collect();
-                    Ok(EncodedOutput {
-                        bytes: encode_npy_f32_planes(&planes, w, h),
-                        content_type: raster_content_type(OutputFormat::Npy),
-                        path: RenderPath::FusedCpu,
-                    })
-                }
+                TilerOutputFormat::Raster(OutputFormat::Npy) => Ok(EncodedOutput {
+                    bytes: crate::encode::encode_raw_f32_or_npy(
+                        &vals,
+                        nb,
+                        w as u32,
+                        h as u32,
+                        true,
+                        plan.return_mask,
+                    ),
+                    content_type: raster_content_type(OutputFormat::Npy),
+                    path: RenderPath::FusedCpu,
+                }),
                 _ => {
                     let mut raw = Vec::with_capacity(vals.len() * 4);
                     for &v in &vals {
@@ -1433,7 +1446,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 resample: plan.resample,
                 unscale: plan.unscale,
                 nodata_override: plan.nodata_override,
-                return_mask: plan.return_mask,
+                return_mask: true,
                 ortho: plan.ortho.clone(),
             };
             let (buf, _, gpu_used) = self.composite_geobox(&target_geobox, &read_opts).await?;
@@ -2025,8 +2038,19 @@ fn encode_mosaic_composited_buffer(
             });
         }
         TilerOutputFormat::Raster(OutputFormat::Npy) => {
+            let mut vals = Vec::with_capacity(raw_planes.len() * n);
+            for p in &raw_planes {
+                vals.extend_from_slice(p);
+            }
             return Ok(EncodedOutput {
-                bytes: encode_npy_f32_planes(&raw_planes, w, h),
+                bytes: crate::encode::encode_raw_f32_or_npy(
+                    &vals,
+                    raw_planes.len(),
+                    w as u32,
+                    h as u32,
+                    true,
+                    plan.return_mask,
+                ),
                 content_type: raster_content_type(OutputFormat::Npy),
                 path: RenderPath::Generic,
             });

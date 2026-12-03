@@ -121,7 +121,7 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
     if !cogs.is_empty()
         && !unscale
         && color_formula.is_none()
-        && matches!(resample, ResampleMode::Nearest | ResampleMode::Bilinear | ResampleMode::Average | ResampleMode::Mode)
+        && crate::output::select::supports_exact_f64_resample(resample)
         && matches!(*format, OutputFormat::RawF64 | OutputFormat::NpyF64)
     {
         let bands_1based: Option<Vec<u16>> = match bands {
@@ -213,15 +213,28 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
                     crate::plan::RenderPath::FusedCpu,
                 ));
             }
+            let absent = if unscale || return_mask {
+                None
+            } else {
+                nodata_override
+                    .or(cogs[0].index.nodata_f64)
+                    .or_else(|| cogs[0].index.nodata.map(f64::from))
+            };
+            let round = crate::array_type::ArrayRule::Data {
+                unscale,
+                resampled: resample != ResampleMode::Nearest,
+            }
+            .rounding(kind);
             return Ok(BboxRenderOutput::Bytes(
-                cogzilla_kernel::encode_npy_typed_f64(
+                cogzilla_kernel::encode_npy_typed_f64_with(
                     &vals,
                     b1.len(),
                     h_us,
                     w_us,
                     kind,
-                    None,
+                    absent,
                     return_mask,
+                    |v| round.map_or(v, |f| f(v)),
                 ),
                 crate::plan::RenderPath::FusedCpu,
             ));

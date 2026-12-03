@@ -28,7 +28,7 @@ pub(crate) fn names_in_expression(expr: &str, names: &[String]) -> bool {
     found.get()
 }
 
-fn expand_batch_spectral_presets(expr: &str, n_bands: usize) -> Result<String, TilerError> {
+pub(super) fn expand_batch_spectral_presets(expr: &str, n_bands: usize) -> Result<String, TilerError> {
     let mut out = Vec::new();
     for part in expression_parts(expr) {
         if let Some(preset) = SpectralExpr::from_str_opt(part) {

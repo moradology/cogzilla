@@ -92,13 +92,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
         if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
             && !req.unscale
-            && matches!(
-                req.resample,
-                cogzilla_kernel::ResampleMode::Nearest
-                    | cogzilla_kernel::ResampleMode::Bilinear
-                    | cogzilla_kernel::ResampleMode::Average
-                    | cogzilla_kernel::ResampleMode::Mode
-            )
+            && crate::output::select::supports_exact_f64_resample(req.resample)
         {
             let bands_1based: Option<Vec<u16>> = match req.style {
                 RenderStyle::SingleBand { band_1based, .. } => Some(vec![*band_1based]),
@@ -120,8 +114,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                     if first_kind {
                         kind = st;
                         first_kind = false;
-                    } else if kind != st {
-                        kind = cogzilla_raster::SampleType::Float64;
+                    } else {
+                        kind = crate::array_type::wider_type(kind, st);
                     }
                     let plane_bytes = Box::pin(crate::bbox::render_exact_f64_array_with_ortho(
                         self,
@@ -1309,7 +1303,13 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     &raw,
                     cogzilla_raster::SampleType::Float32,
                     None,
-                    cogs[0].index.nodata.map(f64::from),
+                    if plan.unscale {
+                        None
+                    } else {
+                        plan.nodata_override
+                            .or(cogs[0].index.nodata_f64)
+                            .or_else(|| cogs[0].index.nodata.map(f64::from))
+                    },
                     |v| v,
                     cogzilla_tiff::geotiff::GeoTiffGridSpec {
                         width: geobox.width,
@@ -1349,6 +1349,13 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 return_mask: plan.return_mask,
                 mosaic_mode: false,
             };
+            let folded_style = crate::cog_reader::fold_plan_unscale_for_cogs(
+                &plan.style,
+                plan.unscale,
+                raster_fmt,
+                &cogs,
+            );
+            let eff_style: &RenderStyle = folded_style.as_deref().unwrap_or(&plan.style);
             if fast_check.can_use_fast_path()
                 && cogs_share_base_grid(&cogs)
                 && let Some(tile) = crate::cog_reader::match_webmercator_xyz_tile(&geobox)
@@ -1356,7 +1363,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 let dispatch = TileDispatch {
                     tile,
                     tile_size: geobox.width,
-                    style: &plan.style,
+                    style: eff_style,
                     resample: plan.resample,
                     format: raster_fmt,
                     unscale: plan.unscale,
@@ -1381,7 +1388,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     width: geobox.width,
                     height: geobox.height,
                     poly_mask: None,
-                    style: &plan.style,
+                    style: eff_style,
                     resample: plan.resample,
                     format: raster_fmt,
                     nodata_override: plan.nodata_override,
@@ -2090,7 +2097,8 @@ mod tests {
             .expect("npy f64 hetero");
         assert!(npy_hetero.starts_with(b"\x93NUMPY"));
         let hdr_hetero = String::from_utf8_lossy(&npy_hetero[..128.min(npy_hetero.len())]);
-        assert!(hdr_hetero.contains("<f8"), "expected <f8 header, got: {hdr_hetero}");
+        // Heterogeneous Uint8 + Float32 stack widens via wider_type -> <f4 (#1678)
+        assert!(hdr_hetero.contains("<f4"), "expected <f4 header, got: {hdr_hetero}");
 
         // Homogeneous UInt8 stack -> NpyF64 keeps |u1 dtype
         let homo = vec![u8_a, u8_b];

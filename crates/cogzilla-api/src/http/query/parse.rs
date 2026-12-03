@@ -69,7 +69,7 @@ fn new_parsed_query() -> ParsedQuery {
         height: None, orientation_vertical: false, pixel_selection: Selection::First,
         quality_expr: None, use_epsg: false, percentiles: vec![], histogram_bins: None,
         histogram_edges: None, histogram_range: None, categorical: false, categories: vec![],
-        area_weighted: true, webp_quality: None, jpeg_quality: 85, expr_raw: None, nodata: None,
+        area_weighted: true, webp_quality: None, jpeg_quality: 85, expr_raw: None, nodata: None, nodata_i64: None, nodata_u64: None,
         unscale: false, strict: false, return_mask: true, return_geometry: true, zones_url: None,
         id_field: None, columns: None, shape_mask: true, buffer: 0.0, alg_buffer: None,
         coord_crs_3857: false, coord_crs: None, coord_crs_epsg: None, dst_crs: None,

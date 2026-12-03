@@ -213,6 +213,23 @@ pub(crate) fn normalize_nodata_override(
 
 /// Detect whether `geobox` exactly matches a WebMercator (`EPSG:3857`) XYZ tile of size `256` or `512`
 /// so [`CogReader::render`] can take the zero-decode JPEG/WebP passthrough + fused XYZ tile fast path.
+/// Fold GDAL scale/offset into `SingleBand`/`Rgb` rescale bounds off-stack so async `render`
+/// futures stay compact.
+#[inline(never)]
+pub(crate) fn fold_plan_unscale_for_cogs(
+    style: &RenderStyle,
+    unscale: bool,
+    fmt: OutputFormat,
+    cogs: &[Arc<OpenedCog>],
+) -> Option<Box<RenderStyle>> {
+    if !unscale || style.needs_source_unscale(fmt) {
+        return None;
+    }
+    let mut s = Box::new(style.clone());
+    crate::plan::dims::apply_unscale_cogs(&mut s, cogs, None);
+    Some(s)
+}
+
 pub(crate) fn match_webmercator_xyz_tile(geobox: &GeoBox) -> Option<TileCoord> {
     if !matches!(geobox.crs, CrsModel::Epsg3857) {
         return None;
@@ -1207,7 +1224,13 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     &raw,
                     SampleType::Float32,
                     None,
-                    cog.index.nodata.map(f64::from),
+                    if plan.unscale {
+                        None
+                    } else {
+                        plan.nodata_override
+                            .or(cog.index.nodata_f64)
+                            .or_else(|| cog.index.nodata.map(f64::from))
+                    },
                     |v| v,
                     cogzilla_tiff::geotiff::GeoTiffGridSpec {
                         width: geobox.width,
@@ -1255,13 +1278,15 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 return_mask: plan.return_mask,
                 mosaic_mode: false,
             };
+            let folded_style = fold_plan_unscale_for_cogs(&plan.style, plan.unscale, raster_fmt, std::slice::from_ref(&cog));
+            let eff_style: &RenderStyle = folded_style.as_deref().unwrap_or(&plan.style);
             if fast_check.can_use_fast_path()
                 && let Some(tile) = match_webmercator_xyz_tile(&geobox)
             {
                 let dispatch = TileDispatch {
                     tile,
                     tile_size: geobox.width,
-                    style: &plan.style,
+                    style: eff_style,
                     resample: plan.resample,
                     format: raster_fmt,
                     unscale: plan.unscale,
@@ -1287,7 +1312,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     width: geobox.width,
                     height: geobox.height,
                     poly_mask: None,
-                    style: &plan.style,
+                    style: eff_style,
                     resample: plan.resample,
                     format: raster_fmt,
                     nodata_override: effective_nodata,

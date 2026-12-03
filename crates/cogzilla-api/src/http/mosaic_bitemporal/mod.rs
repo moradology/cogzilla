@@ -15,7 +15,7 @@ use cogzilla_tiler::deps::catalog::coverage::SampleGrid;
 use cogzilla_tiler::deps::raster::SampleType;
 use cogzilla_tiler::mosaic::bitemporal::{
     TemporalRasterOpts, TemporalWindow, cache_key_for_windows, composite_temporal_windows_raster,
-    encode_temporal_raw_f32_or_npy, prepare_temporal_tile_plan, query_catalog_windows,
+    encode_temporal_raw_f32_or_npy, prepare_temporal_tile_plan,
 };
 use cogzilla_tiler::mosaic::catalog_ops::{
     resolve_catalog_from_uri, resolve_mosaic_bbox_grid, resolve_mosaic_feature_grid,
@@ -195,7 +195,19 @@ async fn render_temporal_mosaic_bbox(
     let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
     let eff_fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { fmt };
     let grid = SampleGrid::for_image(out_w.max(1), out_h.max(1), dst_epsg == 3857);
-    let window_urls = query_catalog_windows(catalog, &windows, wgs84_bbox_to_3857(wgs_bbox), grid).await?;
+    let win_dts: Vec<String> = pq
+        .temporal_windows()
+        .map(|ws| ws.into_iter().map(|w| w.datetime).collect())
+        .unwrap_or_default();
+    let window_urls = cogzilla_tiler::mosaic::bitemporal::query_catalog_windows_with_assets(
+        catalog,
+        &windows,
+        &win_dts,
+        wgs84_bbox_to_3857(wgs_bbox),
+        grid,
+        &pq.assets,
+    )
+    .await?;
     let opts = temporal_raster_opts(pq)?;
     let comp = composite_temporal_windows_raster(
         &engine.tiler, &opts, &windows, &window_urls, out_bbox, dst_crs, out_w, out_h, poly_mask,
