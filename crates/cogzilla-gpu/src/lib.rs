@@ -98,7 +98,7 @@ pub use coalesce::{
 pub use colormap::{GpuColormapMode, GpuPixelOutput, pack_rgb_lut};
 pub use context::{GpuAdapterInfo, GpuContext, GpuError, GpuOptions, gpu_required_by_env};
 pub use expr::{GpuColorFormula, GpuInstr, GpuMultiBandSlab};
-pub use jpeg::{GpuJpegEncoder, huffman_encode_coeffs};
+pub use jpeg::{GpuJpegEncoder, JpegReadbackTicket, huffman_encode_coeffs};
 pub use mosaic::{
     GpuMosaicCompositor, GpuPixelSelection, GpuSceneStack, MosaicCompositeResult, MosaicOutput,
     MosaicUpload,

@@ -1302,7 +1302,7 @@ impl GpuMosaicCompositor {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
         }
-        let jpeg_out_bytes = jpeg.record_encode_rgba8_from_buffer(
+        let jpeg_ticket = jpeg.record_encode_rgba8_from_buffer(
             &mut encoder,
             &self.out_buf,
             width,
@@ -1310,7 +1310,7 @@ impl GpuMosaicCompositor {
             quality,
         )?;
         self.queue.submit(Some(encoder.finish()));
-        jpeg.readback_jpeg(jpeg_out_bytes, width, height, quality)
+        jpeg.readback_jpeg(jpeg_ticket)
     }
 
     fn run_pipeline_binding(
