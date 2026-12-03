@@ -480,7 +480,7 @@ pub struct TilerContext<S: CogBlockStore> {
     pub catalog_caches: Arc<CatalogCaches>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     cpu_render_sem: Arc<tokio::sync::Semaphore>,
-    /// Bounded bulk-compute lane (`75%` of total CPU permits, `(total * 3 / 4).max(1)`) so heavy
+    /// Bounded bulk-compute lane (sized via [`cogzilla_io::heavy_lane_permits`]) so heavy
     /// analytics/zonal/bbox tasks (`run_heavy_cpu`) can never saturate all cores, head-of-line
     /// block interactive tile renders (`run_cpu_render`), or starve Tokio async worker threads.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -787,8 +787,8 @@ impl<S: CogBlockStore> TilerContext<S> {
             .await
     }
 
-    /// Run a heavy synchronous CPU computation on the bounded bulk-compute lane (`75%` of total
-    /// CPU permits, `(total * 3 / 4).max(1)`, gated by the unified `cpu_render_sem`), offloading via
+    /// Run a heavy synchronous CPU computation on the bounded bulk-compute lane (sized via
+    /// [`cogzilla_io::heavy_lane_permits`], gated by the unified `cpu_render_sem`), offloading via
     /// `block_in_place` on native multi-threaded Tokio runtimes and running inline on `wasm32`.
     pub async fn run_heavy_cpu<R>(&self, f: impl FnOnce() -> R) -> R {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
