@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   CogzillaWorkerPool,
+  WorkerClient,
   defaultPoolSize,
   pickWorkerIndex,
 } from '../../examples/wasm-demo/worker-pool.js';
@@ -137,4 +138,414 @@ test('CogzillaWorkerPool routes, aggregates stats, and supports AbortSignal', as
 
   pool.terminate();
   assert.ok(clients.every((c) => c.terminated));
+});
+
+test('WorkerClient onerror aborts proxy fetches and pool automatically replaces crashed worker', async () => {
+  let abortedFetches = 0;
+  const fakeFetchPool = {
+    fetch(_url, { signal }) {
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => {
+          abortedFetches++;
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    },
+  };
+
+  let nextHandle = 10;
+  let spawnCount = 0;
+  const spawnedWorkers = [];
+
+  function makeFakeWorker() {
+    const id = spawnCount++;
+    const w = {
+      id,
+      terminated: false,
+      onmessage: null,
+      onerror: null,
+      postMessage(msg) {
+        if (this.terminated) return;
+        if (msg.type === 'proxy_fetch_response') return;
+        queueMicrotask(() => {
+          if (this.terminated) return;
+          if (msg.op === 'init') {
+            this.onmessage?.({ data: { id: msg.id, ok: true, result: null } });
+          } else if (msg.op === 'compile_options') {
+            this.onmessage?.({ data: { id: msg.id, ok: true, result: nextHandle++ } });
+          } else if (msg.op === 'hang') {
+            // Stay pending until crash
+          }
+        });
+      },
+      terminate() {
+        this.terminated = true;
+      },
+    };
+    spawnedWorkers.push(w);
+    return w;
+  }
+
+  const clients = [];
+  const pool = new CogzillaWorkerPool({
+    clients,
+    fetchPool: fakeFetchPool,
+    createClient: (onCrash) => new WorkerClient(makeFakeWorker(), fakeFetchPool, onCrash),
+  });
+  clients.push(pool._spawnClient(0), pool._spawnClient(1));
+  await Promise.all(clients.map((c, idx) => pool._initAndSyncClient(c, idx)));
+  assert.equal(pool.readyCount, 2);
+
+  const handle = await pool.compileOptions('cog', '{}');
+  assert.deepEqual(handle.handles, [10, 11]);
+
+  // Trigger an in-flight proxy fetch + pending RPC on worker 0, then crash it.
+  spawnedWorkers[0].onmessage({
+    data: { type: 'proxy_fetch', fetchId: 99, url: 'https://example.com/a.tif', method: 'GET', headers: {} },
+  });
+  const hungRpc = pool.clients[0].call({ op: 'hang' });
+  spawnedWorkers[0].onerror({ message: 'OOM trap' });
+
+  await assert.rejects(hungRpc, /OOM trap/);
+  assert.equal(abortedFetches, 1, 'active proxy fetch must be aborted on crash');
+  assert.equal(spawnedWorkers[0].terminated, true);
+
+  // Wait for automatic replacement + state sync to settle.
+  for (let i = 0; i < 20 && pool.readyCount < 2; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(pool.readyCount, 2, 'crashed worker must be replaced automatically');
+  assert.equal(spawnCount, 3);
+  assert.equal(handle.handles[0], 12, 'replacement worker must replay compiled options');
+  assert.equal(handle.handles[1], 11);
+
+  pool.terminate();
+});
+
+test('compileOptions racing with late worker readiness leaves no null handles', async () => {
+  let nextHandle = 50;
+  let releaseWorker1Init;
+  const worker1InitGate = new Promise((r) => {
+    releaseWorker1Init = r;
+  });
+
+  function makeControlledClient(idx) {
+    const compileCalls = [];
+    const client = {
+      idx,
+      ready: false,
+      draining: false,
+      inFlightCount: 0,
+      terminated: false,
+      compileCalls,
+      async call(payload) {
+        if (payload.op === 'init') {
+          if (idx === 1) await worker1InitGate;
+          return null;
+        }
+        if (payload.op === 'compile_options') {
+          compileCalls.push(payload);
+          await new Promise((r) => setTimeout(r, 5));
+          return nextHandle++;
+        }
+        return null;
+      },
+      terminate() {
+        this.terminated = true;
+      },
+    };
+    return client;
+  }
+
+  const c0 = makeControlledClient(0);
+  const c1 = makeControlledClient(1);
+  const pool = new CogzillaWorkerPool({ clients: [c0, c1] });
+
+  const init0 = pool._initAndSyncClient(c0, 0);
+  const init1 = pool._initAndSyncClient(c1, 1);
+  await init0;
+  assert.equal(pool.readyCount, 1);
+
+  // Start compileOptions while worker 1 is still initializing, then let worker 1 finish mid-flight.
+  const compilePromise = pool.compileOptions('cog', '{"algorithm":"hillshade"}');
+  releaseWorker1Init();
+  const [poolHandle] = await Promise.all([compilePromise, init1]);
+
+  assert.equal(pool.readyCount, 2);
+  assert.ok(poolHandle.handles[0] != null, 'worker 0 must have handle');
+  assert.ok(poolHandle.handles[1] != null, 'worker 1 must have handle');
+  assert.equal(c0.compileCalls.length, 1);
+  assert.equal(c1.compileCalls.length, 1);
+
+  pool.terminate();
+});
+
+test('throwing replay during recycle never leaves draining stuck true', async () => {
+  let spawnIdx = 0;
+  const makeClient = (shouldFailSync) => ({
+    ready: !shouldFailSync,
+    draining: false,
+    inFlightCount: 0,
+    terminated: false,
+    async call(payload) {
+      if (payload.op === 'cache_stats') {
+        return { memory_bytes: 100 * 1024 * 1024 };
+      }
+      if (payload.op === 'init') return null;
+      if (payload.op === 'compile_options') {
+        if (shouldFailSync) throw new Error('sync boom');
+        return 7;
+      }
+      return null;
+    },
+    terminate() {
+      this.terminated = true;
+    },
+  });
+
+  const c0 = makeClient(false);
+  const c1 = makeClient(false);
+  const pool = new CogzillaWorkerPool({
+    clients: [c0, c1],
+    createClient: () => {
+      spawnIdx++;
+      return makeClient(true);
+    },
+  });
+  await pool.compileOptions('cog', '{}');
+
+  const recycled = await pool.recycleIdleHighWaterWorkers(48 * 1024 * 1024);
+  assert.equal(recycled, 0);
+  assert.equal(spawnIdx, 1);
+  assert.equal(pool.clients[0].draining, false, 'failed replacement must not leave draining=true');
+  assert.equal(pool.clients[0].ready, false, 'failed replacement must be cleanly retired');
+  assert.equal(pool.clients[0].terminated, true);
+  assert.equal(pool.clients[1].ready, true, 'healthy peer must remain ready');
+  assert.equal(pool.clients[1].draining, false);
+
+  pool.terminate();
+});
+
+test('startup succeeds when worker 0 fails init as long as another worker succeeds', async () => {
+  const c0 = {
+    ready: false,
+    draining: false,
+    terminated: false,
+    async call() {
+      throw new Error('worker 0 init failed');
+    },
+    terminate() {
+      this.terminated = true;
+    },
+  };
+  const c1 = {
+    ready: false,
+    draining: false,
+    terminated: false,
+    async call(payload) {
+      if (payload.op === 'init') return null;
+      if (payload.op === 'open_cog') return { maxzoom: 14 };
+      return null;
+    },
+    terminate() {
+      this.terminated = true;
+    },
+  };
+  const pool = new CogzillaWorkerPool({ clients: [c0, c1] });
+  const initPromises = pool.clients.map((c, idx) => pool._initAndSyncClient(c, idx));
+  await Promise.any(initPromises);
+  await Promise.allSettled(initPromises);
+
+  assert.equal(c0.ready, false);
+  assert.equal(c0.terminated, true);
+  assert.equal(c1.ready, true);
+  assert.equal(pool.readyCount, 1);
+  const meta = await pool.openCog('https://example.com/a.tif');
+  assert.equal(meta.maxzoom, 14);
+
+  pool.terminate();
+});
+
+test('terminated worker does not hang registerLocalFile and renderTile rejects promptly when no eligible worker exists', async () => {
+  const deadWorker = {
+    terminated: false,
+    onmessage: null,
+    onerror: null,
+    postMessage() {},
+    terminate() {
+      this.terminated = true;
+    },
+  };
+  const c0 = new WorkerClient(deadWorker, null);
+  c0.terminate();
+  const c1 = {
+    ready: true,
+    draining: false,
+    inFlightCount: 0,
+    terminated: false,
+    registered: [],
+    async call(payload) {
+      if (payload.op === 'register_local_file') this.registered.push(payload.vurl);
+      return null;
+    },
+    terminate() {
+      this.terminated = true;
+    },
+  };
+  const pool = new CogzillaWorkerPool({ clients: [c0, c1] });
+  await pool.registerLocalFile('local://ok.tif', new Blob([new Uint8Array([1, 2])]));
+  assert.deepEqual(c1.registered, ['local://ok.tif']);
+
+  await assert.rejects(c0.call({ op: 'ping' }), /Worker terminated/);
+  await assert.rejects(
+    pool.renderTile('local://ok.tif', 0, 0, 0, { kind: 'cog', optsJson: '{}', handles: [null, null] }),
+    /No ready workers available/,
+  );
+
+  pool.terminate();
+});
+
+test('recurring post-init crashes stop at per-slot retry budget instead of respawning forever', async () => {
+  let spawned = 0;
+  const workers = [];
+  function makeWorker() {
+    const w = {
+      id: spawned++,
+      terminated: false,
+      onmessage: null,
+      onerror: null,
+      postMessage(msg) {
+        if (this.terminated) return;
+        queueMicrotask(() => {
+          if (this.terminated) return;
+          if (msg.op === 'init') {
+            this.onmessage?.({ data: { id: msg.id, ok: true, result: null } });
+          }
+        });
+      },
+      terminate() {
+        this.terminated = true;
+      },
+    };
+    workers.push(w);
+    return w;
+  }
+
+  const clients = [];
+  const pool = new CogzillaWorkerPool({
+    clients,
+    createClient: (onCrash) => new WorkerClient(makeWorker(), null, onCrash),
+  });
+  clients.push(pool._spawnClient(0));
+  await pool._initAndSyncClient(clients[0], 0);
+  assert.equal(spawned, 1);
+
+  for (let i = 0; i < 5; i++) {
+    const cur = workers[workers.length - 1];
+    cur.onerror?.({ message: `crash #${i}` });
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  assert.equal(spawned, 4, 'must cap automatic respawns at 3 replacements per slot');
+  assert.equal(pool.readyCount, 0, 'exhausted slot must stay cleanly retired');
+
+  pool.terminate();
+});
+
+test('stateEpoch loop catches options compiled mid-replay and clearCaches invalidates handles', async () => {
+  let nextHandle = 100;
+  let releaseReplayA;
+  const replayAGate = new Promise((r) => {
+    releaseReplayA = r;
+  });
+
+  const c0 = {
+    ready: true,
+    draining: false,
+    inFlightCount: 0,
+    terminated: false,
+    async call(payload) {
+      if (payload.op === 'compile_options') return nextHandle++;
+      return null;
+    },
+    terminate() {
+      this.terminated = true;
+    },
+  };
+  const c1 = {
+    ready: false,
+    draining: false,
+    inFlightCount: 0,
+    terminated: false,
+    compiled: [],
+    async call(payload) {
+      if (payload.op === 'init') return null;
+      if (payload.op === 'compile_options') {
+        if (payload.optsJson === '{"a":1}') await replayAGate;
+        this.compiled.push(payload.optsJson);
+        return nextHandle++;
+      }
+      return null;
+    },
+    terminate() {
+      this.terminated = true;
+    },
+  };
+
+  const pool = new CogzillaWorkerPool({ clients: [c0, c1] });
+  const hA = await pool.compileOptions('cog', '{"a":1}');
+  const init1 = pool._initAndSyncClient(c1, 1);
+  await new Promise((r) => setTimeout(r, 5));
+  const hB = await pool.compileOptions('cog', '{"b":2}');
+  releaseReplayA();
+  await init1;
+
+  assert.ok(hA.handles[1] != null, 'c1 must have hA');
+  assert.ok(hB.handles[1] != null, 'c1 must have hB compiled mid-replay');
+
+  await pool.clearCaches();
+  assert.deepEqual(hB.handles, [null, null]);
+
+  pool.terminate();
+});
+
+test('compileOptions rejects if only compiled worker is draining when peer crashes', async () => {
+  let resolvePeerCompile;
+  const peerCompileStarted = new Promise((r) => {
+    resolvePeerCompile = r;
+  });
+  let finishProbe;
+  function makeClient(i) {
+    const worker = {
+      onmessage: null,
+      onerror: null,
+      terminate() {},
+      postMessage(m) {
+        const reply = (result) =>
+          queueMicrotask(() => this.onmessage?.({ data: { id: m.id, ok: true, result } }));
+        if (m.op === 'compile_options' && i === 1) {
+          resolvePeerCompile();
+          return;
+        }
+        if (m.op === 'cache_stats') {
+          finishProbe = () => reply({ memory_bytes: 0 });
+          return;
+        }
+        reply(41);
+      },
+    };
+    const client = new WorkerClient(worker, null);
+    client.ready = true;
+    return client;
+  }
+  const clients = [makeClient(0), makeClient(1)];
+  const pool = new CogzillaWorkerPool({ clients });
+  const compiling = pool.compileOptions('cog', '{}');
+  await peerCompileStarted;
+  const recycling = pool.recycleIdleHighWaterWorkers();
+  assert.equal(clients[0].draining, true);
+  clients[1].worker.onerror({ message: 'peer crashed' });
+  await assert.rejects(compiling, /No ready workers remained/);
+  finishProbe();
+  await recycling;
+  pool.terminate();
 });
