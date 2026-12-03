@@ -21,7 +21,7 @@
 //! |---|---|
 //! | Open and read a single COG | [`CogReader`], [`DatasetReader::read`], [`ReadOpts`], [`RasterBuffer`] |
 //! | Inspect COG metadata & structural validity | [`metadata`], [`metadata::build_cog_info_with_ortho`], [`metadata::build_cog_validate`] |
-//! | Render a styled PNG/WebP/JPEG/NPY tile | [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
+//! | Render a styled PNG/WebP/JPEG/NPY tile | [`plan`], [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
 //! | Render arbitrary-CRS bboxes, previews & exact f64 arrays | [`bbox`], [`BboxRenderRequest`], [`bbox::render_crs_bbox_style_with_ortho`], [`bbox::render_native_preview_style`] |
 //! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`], [`point_batch`] |
 //! | Discretize geodesic & native raster profiles | [`profile`], [`profile::ProfileParams`], [`profile::discretize_geodesic_profile`] |
@@ -170,6 +170,7 @@ pub mod geo;
 pub mod metadata;
 pub mod multi_cog;
 pub mod ortho;
+pub mod plan;
 #[cfg(feature = "pmtiles")]
 pub mod pmtiles;
 pub mod point_batch;
@@ -190,7 +191,6 @@ server_compat_mod!(
     output,
     #[cfg(feature = "mosaic")]
     pgstac_ops,
-    plan,
     #[cfg(feature = "stac")]
     stac,
     style,

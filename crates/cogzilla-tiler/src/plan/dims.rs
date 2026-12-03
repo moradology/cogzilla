@@ -3,7 +3,7 @@
 use cogzilla_kernel::ResampleMode;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::TilerContext;
+use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::geo::{native_bbox_dims_in_crs, native_bbox_dims_in_crs_f64};
 use crate::ortho::OrthoOptions;
@@ -25,7 +25,27 @@ pub fn aspect_preserving_dims(bbox: [f64; 4], max_size: u32) -> (u32, u32) {
 }
 
 /// Fold GDAL `scale`/`offset` into rescale bounds when `?unscale=true` (zero per-pixel cost!).
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
 pub fn apply_unscale_cogs<A: StacAssetLike>(
+    bands: &mut RenderStyle,
+    cogs: &[A],
+    slot_bands: Option<&[u16]>,
+) {
+    apply_unscale_cogs_inner(bands, cogs, slot_bands);
+}
+
+#[cfg(not(feature = "server-compat"))]
+#[allow(dead_code)]
+pub(crate) fn apply_unscale_cogs<A: StacAssetLike>(
+    bands: &mut RenderStyle,
+    cogs: &[A],
+    slot_bands: Option<&[u16]>,
+) {
+    apply_unscale_cogs_inner(bands, cogs, slot_bands);
+}
+
+fn apply_unscale_cogs_inner<A: StacAssetLike>(
     bands: &mut RenderStyle,
     cogs: &[A],
     slot_bands: Option<&[u16]>,

@@ -3,7 +3,12 @@
 pub mod dims;
 #[cfg(feature = "mosaic")]
 pub mod temporal;
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
 pub mod tile;
+#[cfg(not(feature = "server-compat"))]
+#[allow(unused_imports, dead_code, unreachable_pub)]
+pub(crate) mod tile;
 
 #[cfg(feature = "mosaic")]
 pub use self::temporal::TemporalWindow;
@@ -23,7 +28,7 @@ use crate::ortho::OrthoOptions;
 
 pub use crate::vector::MAX_CONTOUR_LEVELS;
 
-/// Band or derived-band selection for [`crate::reader::DatasetReader::read`].
+/// Band or derived-band selection for [`crate::DatasetReader::read`].
 #[derive(Debug, Clone, Default)]
 pub enum BandSelection {
     /// Explicit list of 1-based band indices to read in order.
@@ -90,7 +95,7 @@ impl BandSelection {
     }
 }
 
-/// Options controlling [`crate::reader::DatasetReader::read`].
+/// Options controlling [`crate::DatasetReader::read`].
 #[derive(Debug, Clone)]
 pub struct ReadOpts {
     /// Band or derived-band selection (default: [`BandSelection::All`]).
@@ -105,7 +110,7 @@ pub struct ReadOpts {
     /// (default: `None`).
     pub nodata_override: Option<f64>,
     /// When `true`, populate the pixel validity/alpha mask in the returned
-    /// [`crate::buffer::RasterBuffer`] (default: `true`).
+    /// [`crate::RasterBuffer`] (default: `true`).
     pub return_mask: bool,
     /// RPC orthorectification options (default: [`OrthoOptions::default`]).
     pub ortho: OrthoOptions,
@@ -194,7 +199,7 @@ impl Default for ContourExtractSpec {
     }
 }
 
-/// Styling / algorithmic pipeline for [`crate::reader::DatasetReader::render`].
+/// Styling / algorithmic pipeline for [`crate::DatasetReader::render`].
 #[derive(Debug, Clone)]
 pub enum RenderStyle {
     /// Single-band grayscale or colormapped rendering (default: band 1, rescale `(0.0, 255.0)`,
@@ -588,27 +593,27 @@ impl RenderStyle {
 /// (including files with alpha/internal masks), `RenderStyle::Speckle`, `RawF64`, and
 /// `NpyF64` (#930).
 #[derive(Debug, Clone, Copy)]
-pub struct XyzFastPathCheck<'a> {
-    pub style: &'a RenderStyle,
-    pub format: OutputFormat,
-    pub resample: ResampleMode,
-    pub unscale: bool,
-    pub tile_size: u32,
-    pub has_buffer: bool,
-    pub has_nodata_override: bool,
-    pub has_custom_colormap: bool,
-    pub has_color_formula: bool,
-    pub return_mask: bool,
+pub(crate) struct XyzFastPathCheck<'a> {
+    pub(crate) style: &'a RenderStyle,
+    pub(crate) format: OutputFormat,
+    pub(crate) resample: ResampleMode,
+    pub(crate) unscale: bool,
+    pub(crate) tile_size: u32,
+    pub(crate) has_buffer: bool,
+    pub(crate) has_nodata_override: bool,
+    pub(crate) has_custom_colormap: bool,
+    pub(crate) has_color_formula: bool,
+    pub(crate) return_mask: bool,
     /// `true` for mosaic routes (which support RGB-family `color_formula` RGBA
     /// post-processing and multi-scene `RawF64`/`NpyF64` folding, while routing
     /// `OutputFormat::Npy` through the general bbox mosaic path).
-    pub mosaic_mode: bool,
+    pub(crate) mosaic_mode: bool,
 }
 
 impl XyzFastPathCheck<'_> {
     /// Returns `true` when the fused WebMercator XYZ tile fast path can render this
     /// request with bit-for-bit parity against the general CRS bbox path.
-    pub fn can_use_fast_path(&self) -> bool {
+    pub(crate) fn can_use_fast_path(&self) -> bool {
         if (self.tile_size != 256 && self.tile_size != 512)
             || self.has_buffer
             || self.has_nodata_override
@@ -727,7 +732,7 @@ impl std::str::FromStr for TilerOutputFormat {
     }
 }
 
-/// Complete rendering plan for [`crate::reader::DatasetReader::render`].
+/// Complete rendering plan for [`crate::DatasetReader::render`].
 #[derive(Debug, Clone)]
 pub struct RenderPlan {
     /// Band selection and visual/algorithmic rendering pipeline (default: [`RenderStyle::default`]).
@@ -793,7 +798,7 @@ impl Default for RenderPlan {
     }
 }
 
-/// Execution path actually taken by [`crate::reader::DatasetReader::render`].
+/// Execution path actually taken by [`crate::DatasetReader::render`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RenderPath {
     /// Zero-decode JPEG/WebP passthrough directly from source tile bytes.
@@ -851,7 +856,7 @@ pub struct EncodedOutput {
     pub path: RenderPath,
 }
 
-/// Options for [`crate::reader::DatasetReader::point`].
+/// Options for [`crate::DatasetReader::point`].
 #[derive(Debug, Clone, Default)]
 pub struct PointOpts {
     /// When `true`, apply dataset `scale` and `offset` metadata to sampled values (default: `false`).
@@ -874,7 +879,7 @@ pub struct PointResult {
     pub band_names: Vec<String>,
 }
 
-/// Options for [`crate::reader::DatasetReader::statistics`].
+/// Options for [`crate::DatasetReader::statistics`].
 #[derive(Debug, Clone)]
 pub struct DatasetStatsOpts {
     /// Maximum pixel dimension along the longest axis when downsampling large datasets for
@@ -904,7 +909,7 @@ impl Default for DatasetStatsOpts {
     }
 }
 
-/// Typed per-band statistics returned by [`crate::reader::DatasetReader::statistics`],
+/// Typed per-band statistics returned by [`crate::DatasetReader::statistics`],
 /// consumable directly by `cogzilla-ml` and `cogzilla-py` without JSON round-tripping.
 #[derive(Debug, Clone)]
 pub struct DatasetStatistics {
@@ -936,7 +941,7 @@ impl Default for DatasetStatistics {
     }
 }
 
-/// Summary metadata returned by [`crate::reader::DatasetReader::info`].
+/// Summary metadata returned by [`crate::DatasetReader::info`].
 #[derive(Debug, Clone)]
 pub struct DatasetInfo {
     /// Dataset spatial extent `[min_lon, min_lat, max_lon, max_lat]` in WGS84 degrees (`EPSG:4326`).
