@@ -633,7 +633,7 @@ where
                         nodata: None,
                         custom_lut: None,
                         cf: None,
-                        return_mask: opts.return_mask,
+                        return_mask: true,
                         unscale: opts.unscale,
                     },
                 )
@@ -972,7 +972,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                             nodata: None,
                             custom_lut: None,
                             cf: None,
-                            return_mask: opts.return_mask,
+                            return_mask: true,
                             unscale: opts.unscale,
                         },
                     )
@@ -1044,7 +1044,11 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
             let (nb, acc) =
                 acc_f64.unwrap_or_else(|| (default_nb, vec![f64::NAN; default_nb * n_px]));
             if matches!(treq.format, OutputFormat::NpyF64) {
-                let kind = out_kind.unwrap_or(SampleType::Float64);
+                let kind = if opts.unscale {
+                    SampleType::Float64
+                } else {
+                    out_kind.unwrap_or(SampleType::Float64)
+                };
                 return Ok(cogzilla_kernel::encode_npy_typed_f64(
                     &acc,
                     nb,
@@ -1104,7 +1108,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                             nodata: None,
                             custom_lut: None,
                             cf: None,
-                            return_mask: opts.return_mask,
+                            return_mask: true,
                             unscale: opts.unscale,
                         },
                     )
@@ -1212,7 +1216,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                         nodata: None,
                         custom_lut: scene_lut.as_ref(),
                         cf: opts.color_formula,
-                        return_mask: opts.return_mask,
+                        return_mask: true,
                         unscale: opts.unscale,
                     },
                 )

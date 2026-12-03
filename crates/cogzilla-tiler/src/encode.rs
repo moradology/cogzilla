@@ -30,7 +30,7 @@ pub fn encode_raw_f32_or_npy(
     }
     let raw = out.freeze();
     if is_npy {
-        cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(raw, bands, w, h, return_mask)
+        cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(raw, bands, h, w, return_mask)
     } else {
         raw
     }
@@ -331,6 +331,19 @@ pub fn encode_picture(
 
 /// 16-bit PNG encoder for 1..=4 band uint12/uint16 planes.
 pub fn png_of_16_bits(values: &[f32], bands: usize, width: usize, height: usize, alpha: bool) -> Bytes {
+    png_of_16_bits_with_alpha(values, bands, width, height, None, alpha)
+}
+
+/// 16-bit PNG encoder for 1..=4 band uint12/uint16 planes, optionally preserving a continuous
+/// `0.0..=255.0` alpha plane instead of binarizing alpha to `0` / `65535`.
+pub fn png_of_16_bits_with_alpha(
+    values: &[f32],
+    bands: usize,
+    width: usize,
+    height: usize,
+    alpha_plane: Option<&[f32]>,
+    alpha: bool,
+) -> Bytes {
     let pixels = width * height;
     let samples = bands + usize::from(alpha);
     let mut rows = Vec::with_capacity(height * (1 + width * samples * 2));
@@ -345,7 +358,21 @@ pub fn png_of_16_bits(values: &[f32], bands: usize, width: usize, height: usize,
                 rows.extend_from_slice(&sample.to_be_bytes());
             }
             if alpha {
-                rows.extend_from_slice(&(if there { u16::MAX } else { 0 }).to_be_bytes());
+                let a = if !there {
+                    0u16
+                } else if let Some(ap) = alpha_plane {
+                    let av = ap.get(i).copied().unwrap_or(0.0);
+                    if !av.is_finite() || av <= 0.0 {
+                        0u16
+                    } else if av >= 255.0 {
+                        u16::MAX
+                    } else {
+                        (f64::from(av) * (f64::from(u16::MAX) / 255.0)).round() as u16
+                    }
+                } else {
+                    u16::MAX
+                };
+                rows.extend_from_slice(&a.to_be_bytes());
             }
         }
     }
@@ -513,6 +540,14 @@ mod tests {
             as_geotiff((png.clone(), "image/png"), true, bounds, 4326, true, opts),
             (png, "image/png")
         );
+    }
+
+    #[test]
+    fn encode_raw_f32_or_npy_preserves_rectangular_height_width_1670() {
+        let values = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let npy = encode_raw_f32_or_npy(&values, 1, 3, 2, true, false);
+        let (shape, _) = cogzilla_raster::f32_npy_shape(&npy).expect("valid f32 npy");
+        assert_eq!(shape, vec![1, 2, 3]);
     }
 
     #[cfg(feature = "mosaic")]

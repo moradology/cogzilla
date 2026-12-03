@@ -18,7 +18,7 @@ use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
 use crate::cog_reader::{
     CogReader, encode_vector_grid, raster_buffer_to_statistics, vector_sample_geobox,
 };
-use crate::encode::{encode_mosaic_rgba_output, encode_npy_f32_planes, raster_content_type};
+use crate::encode::{encode_mosaic_rgba_output, raster_content_type};
 use crate::error::TilerError;
 use crate::mosaic::engine::{
     MOSAIC_SCENES_AHEAD, catalog_err_to_tiler, composite_rgba_first, is_skippable_scene_error,
@@ -1098,7 +1098,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         nb,
                         h,
                         w,
-                        out_kind_f64.unwrap_or(SampleType::Float64),
+                        if plan.unscale {
+                            SampleType::Float64
+                        } else {
+                            out_kind_f64.unwrap_or(SampleType::Float64)
+                        },
                         None,
                         plan.return_mask,
                     ),
@@ -1157,16 +1161,18 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         path: RenderPath::FusedCpu,
                     })
                 }
-                TilerOutputFormat::Raster(OutputFormat::Npy) => {
-                    let planes: Vec<&[f32]> = (0..nb)
-                        .map(|b| &vals[b * n_px..(b + 1) * n_px])
-                        .collect();
-                    Ok(EncodedOutput {
-                        bytes: encode_npy_f32_planes(&planes, w, h),
-                        content_type: raster_content_type(OutputFormat::Npy),
-                        path: RenderPath::FusedCpu,
-                    })
-                }
+                TilerOutputFormat::Raster(OutputFormat::Npy) => Ok(EncodedOutput {
+                    bytes: crate::encode::encode_raw_f32_or_npy(
+                        &vals,
+                        nb,
+                        w as u32,
+                        h as u32,
+                        true,
+                        plan.return_mask,
+                    ),
+                    content_type: raster_content_type(OutputFormat::Npy),
+                    path: RenderPath::FusedCpu,
+                }),
                 _ => {
                     let mut raw = Vec::with_capacity(vals.len() * 4);
                     for &v in &vals {
@@ -2022,8 +2028,19 @@ fn encode_mosaic_composited_buffer(
             });
         }
         TilerOutputFormat::Raster(OutputFormat::Npy) => {
+            let mut vals = Vec::with_capacity(raw_planes.len() * n);
+            for p in &raw_planes {
+                vals.extend_from_slice(p);
+            }
             return Ok(EncodedOutput {
-                bytes: encode_npy_f32_planes(&raw_planes, w, h),
+                bytes: crate::encode::encode_raw_f32_or_npy(
+                    &vals,
+                    raw_planes.len(),
+                    w as u32,
+                    h as u32,
+                    true,
+                    plan.return_mask,
+                ),
                 content_type: raster_content_type(OutputFormat::Npy),
                 path: RenderPath::Generic,
             });

@@ -909,6 +909,34 @@ mod npy_typed_tests {
     }
 
     #[test]
+    fn retype_f32_npy_return_mask_false_fills_nodata_1670() {
+        let raw: Vec<u8> = [0.0f32, f32::NAN, 7.0f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let f32_npy = crate::render::npy::wrap_raw_f32_as_npy_with_mask(
+            bytes::Bytes::from(raw),
+            1,
+            1,
+            3,
+            false,
+        );
+        let retyped = crate::render::npy::retype_f32_npy_with(
+            &f32_npy,
+            SampleType::Int16,
+            false,
+            Some(-9999.0),
+            |v| v,
+        )
+        .unwrap();
+        let (_, _, _, data_start) = super::super::tests::npy_typed_tests::parse(&retyped);
+        assert_eq!(
+            &retyped[data_start..],
+            [0i16.to_le_bytes(), (-9999i16).to_le_bytes(), 7i16.to_le_bytes()].concat().as_slice()
+        );
+    }
+
+    #[test]
     fn floats_hold_infinities_to_the_largest_finite_number() {
         let values = [f32::INFINITY, f32::NEG_INFINITY];
         assert_eq!(body(&values, SampleType::Float32, None, false), [f32::MAX.to_le_bytes(), f32::MIN.to_le_bytes()].concat());

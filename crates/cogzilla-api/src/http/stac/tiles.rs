@@ -136,7 +136,6 @@ pub(super) async fn handle_tile(
                 (tr, ct, None)
             };
             let ct = if item_route && ext == Some("jpg") { "image/jpg" } else { ct };
-            if pq_stac.unscale { apply_unscale_cogs(&mut treq.style, &r.assets, slot_bands.as_deref()); }
             if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
                 treq.format = geotiff_render_format(treq.format, ct, &pq_stac, first_cog, &treq.style, st, all_cog);
             }
@@ -145,7 +144,7 @@ pub(super) async fn handle_tile(
                 r.footprint_mode, tms, coord, pq_stac.buffer, treq.tile_size, &ortho,
             )?;
             if auto_fmt { treq.format = OutputFormat::RawRgba; }
-            else if wants_u16_png(treq.format, ct, &pq_stac, first_cog, &treq.style, st) { treq.format = OutputFormat::RawF32; }
+            else if wants_u16_png(treq.format, ct, &pq_stac, first_cog, &treq.style, st) { treq.format = cogzilla_tiler::output::select::u16_png_render_format(first_cog, pq_stac.return_mask); }
             let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &treq.style)?;
             let cf = pq_stac.parse_color_formula()?;
             let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)

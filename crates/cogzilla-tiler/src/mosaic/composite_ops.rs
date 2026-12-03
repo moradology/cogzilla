@@ -233,7 +233,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                         nodata: None,
                         custom_lut: None,
                         cf: None,
-                        return_mask: opts.return_mask,
+                        return_mask: true,
                         unscale: opts.unscale,
                     },
                 )
@@ -322,7 +322,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                         nodata: None,
                         custom_lut: None,
                         cf: None,
-                        return_mask: opts.return_mask,
+                        return_mask: true,
                         unscale: opts.unscale,
                     },
                 )
@@ -380,7 +380,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                         nodata: None,
                         custom_lut: None,
                         cf: None,
-                        return_mask: opts.return_mask,
+                        return_mask: true,
                         unscale: opts.unscale,
                     },
                 )
@@ -432,7 +432,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                     nodata: None,
                     custom_lut: custom_lut.as_ref(),
                     cf: opts.color_formula,
-                    return_mask: opts.return_mask,
+                    return_mask: true,
                     unscale: opts.unscale,
                 },
             )
@@ -518,7 +518,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 }
             }
         }
-        if matches!(final_fmt, OutputFormat::NpyF64) && ct != GEOTIFF_CONTENT_TYPE {
+        if matches!(final_fmt, OutputFormat::NpyF64) {
             let kind = match method {
                 Selection::Count => {
                     if scenes.len() <= 255 {
@@ -531,19 +531,21 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 Selection::Iqr => SampleType::Float32,
                 _ => out_kind_f64.unwrap_or(SampleType::Float64),
             };
-            return Ok((
-                cogzilla_kernel::encode_npy_typed_f64(
-                    &vals_f64,
-                    out_nb,
-                    out_h as usize,
-                    out_w as usize,
-                    kind,
-                    None,
-                    opts.return_mask,
-                ),
-                used_assets,
-                failed_assets,
-            ));
+            let npy = cogzilla_kernel::encode_npy_typed_f64(
+                &vals_f64,
+                out_nb,
+                out_h as usize,
+                out_w as usize,
+                kind,
+                opts.nodata,
+                opts.return_mask,
+            );
+            let out = if ct == GEOTIFF_CONTENT_TYPE {
+                wrap_output(npy, final_fmt, true)
+            } else {
+                npy
+            };
+            return Ok((out, used_assets, failed_assets));
         }
         let mut raw_buf = BytesMut::with_capacity(vals_f64.len() * 8);
         for v in vals_f64 {

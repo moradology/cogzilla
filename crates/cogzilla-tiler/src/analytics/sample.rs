@@ -542,23 +542,36 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
         scene_local_pos.insert(url.clone(), m);
     }
 
+    let expr_prog = if let Some(expr) = opts.expr_raw {
+        let expanded = super::parse::expand_batch_spectral_presets(expr, raw_nb)?;
+        let prog = cogzilla_kernel::point_expr::Program::parse(&expanded, raw_nb)
+            .map_err(TilerError::BadRequest)?;
+        let out_len = prog.len();
+        band_descriptions = prog.describe(&band_descriptions);
+        band_names = (1..=out_len).map(|i| format!("b{i}")).collect();
+        Some(prog)
+    } else {
+        None
+    };
+    let fold_nb = expr_prog.as_ref().map_or(raw_nb, cogzilla_kernel::point_expr::Program::len);
     let out_nb = if opts.pixel_selection == Selection::Count {
         band_names = vec!["count".into()];
         band_descriptions = vec!["count".into()];
         1
     } else if opts.pixel_selection.by_last_band() {
-        band_names.truncate(raw_nb - 1);
-        band_descriptions.truncate(raw_nb - 1);
-        raw_nb - 1
+        band_names.truncate(fold_nb.saturating_sub(1));
+        band_descriptions.truncate(fold_nb.saturating_sub(1));
+        fold_nb.saturating_sub(1)
     } else {
-        raw_nb
+        fold_nb
     };
 
     let mut out_rows: Vec<Vec<f64>> = Vec::with_capacity(n_pts);
+    let mut expr_row: Vec<f64> = Vec::with_capacity(fold_nb);
     for (pt_i, scenes) in point_scene_order.iter().enumerate() {
         let mut fold = Fold::<f64>::try_new(
             opts.pixel_selection,
-            raw_nb,
+            fold_nb,
             1,
             false,
             opts.quality_expr,
@@ -575,7 +588,15 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                 {
                     let row = &mat.rows[local_i];
                     if row.len() == raw_nb {
-                        fold.add(row.iter().copied());
+                        if let Some(prog) = &expr_prog {
+                            expr_row.clear();
+                            for part in 0..prog.len() {
+                                expr_row.push(prog.eval(part, row));
+                            }
+                            fold.add(expr_row.iter().copied());
+                        } else {
+                            fold.add(row.iter().copied());
+                        }
                         if fold.is_done() {
                             break;
                         }
@@ -597,7 +618,15 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                     }
                 }
                 if ok && stacked.len() == raw_nb {
-                    fold.add(stacked.into_iter());
+                    if let Some(prog) = &expr_prog {
+                        expr_row.clear();
+                        for part in 0..prog.len() {
+                            expr_row.push(prog.eval(part, &stacked));
+                        }
+                        fold.add(expr_row.iter().copied());
+                    } else {
+                        fold.add(stacked.into_iter());
+                    }
                     if fold.is_done() {
                         break;
                     }
@@ -617,16 +646,13 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
         out_rows.push(folded);
     }
 
-    let mut matrix = SampledPointMatrix {
+    let matrix = SampledPointMatrix {
         band_names,
         band_descriptions,
         rows: out_rows,
         blocks_fetched: total_blocks,
         in_bounds_points: max_in_bounds,
     };
-    if opts.expr_raw.is_some() {
-        matrix = apply_batch_expression(matrix, opts.expr_raw)?;
-    }
     Ok(matrix)
 }
 

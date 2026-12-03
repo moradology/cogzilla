@@ -41,7 +41,11 @@ fn decode_tile_rows_for_mode<const APPLY_MASK: bool>(
     nodata: TileNodata,
     actual_rows: u32,
 ) -> Result<DecodedTile, cogzilla_codec::CodecError> {
-    if APPLY_MASK {
+    let has_authoritative_mask = matches!(
+        select_validity_sidecar(ifd, APPLY_MASK, None),
+        ValiditySidecar::Mask(_)
+    );
+    if APPLY_MASK && !has_authoritative_mask {
         decode_tile_rows_with_nodata(compressed, &ifd.layout, nodata, actual_rows)
     } else {
         decode_tile_rows_unmasked_with_nodata(compressed, &ifd.layout, nodata, actual_rows)
@@ -3581,9 +3585,10 @@ impl CogStore {
                                 available: 0,
                             }));
                         };
-                        let mut decoded = decode_tile_rows_with_nodata(
+                        let mut decoded = decode_tile_rows_for_mode::<true>(
                             &bytes,
-                            &ifd.layout,
+                            ifd,
+                            cog.index.byte_order,
                             cog_tile_nodata(&cog.index),
                             rows,
                         )?;

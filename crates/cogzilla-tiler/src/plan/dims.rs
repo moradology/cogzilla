@@ -57,12 +57,14 @@ fn apply_unscale_cogs_inner<A: StacAssetLike>(
     }
     bands.fold_unscale(|b1| {
         let i = b1.saturating_sub(1) as usize;
-        if cogs.len() > 1 {
+        if let Some(sb) = slot_bands {
             let slot = i.min(cogs.len() - 1);
-            let band = slot_bands
-                .and_then(|s| s.get(slot))
+            let band = sb
+                .get(slot)
                 .map_or(0, |b| usize::from(b.saturating_sub(1)));
             cogs[slot].asset_scale_offset(band)
+        } else if cogs.len() > 1 {
+            cogs[i.min(cogs.len() - 1)].asset_scale_offset(0)
         } else {
             cogs[0].asset_scale_offset(i)
         }
@@ -571,6 +573,36 @@ mod tests {
                 assert!((rescale_max[2] - 4.0).abs() < 1e-6);
             }
             _ => panic!("expected Rgb"),
+        }
+
+        // Single-COG with explicit slot_bands (STAC `assets=data|bidx=2`, #1673)
+        let mut single_slot2 = RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (10.0, 100.0),
+            colormap: ColormapName::Grayscale,
+        };
+        apply_unscale_cogs(&mut single_slot2, &single, Some(&[2]));
+        match single_slot2 {
+            RenderStyle::SingleBand { rescale, .. } => {
+                // Band 2 of single has scale=10.0, offset=0.0 -> (10/10, 100/10) = (1.0, 10.0)
+                assert!((rescale.0 - 1.0).abs() < 1e-6, "got {:?}", rescale);
+                assert!((rescale.1 - 10.0).abs() < 1e-6, "got {:?}", rescale);
+            }
+            _ => panic!("expected SingleBand"),
+        }
+
+        // Small nonzero scale (1e-13) with offset=100 must not be skipped (#1673)
+        let mut small_sc = RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        };
+        small_sc.fold_unscale(|_| (1e-13_f32, 100.0_f32));
+        match small_sc {
+            RenderStyle::SingleBand { rescale, .. } => {
+                assert!(rescale.0 < -1e14 && rescale.1 > 1e14, "got {:?}", rescale);
+            }
+            _ => panic!("expected SingleBand"),
         }
     }
 

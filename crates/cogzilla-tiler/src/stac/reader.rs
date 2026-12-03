@@ -538,14 +538,16 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                     slot_bands.as_deref(),
                 )
                 .await?;
-                let nodata = poly.first().and_then(|a| match a {
-                    StacRasterAsset::Cog(c) => {
-                        c.index.nodata_f64.or_else(|| c.index.nodata.map(f64::from))
-                    }
-                    #[cfg(feature = "zarr")]
-                    StacRasterAsset::Zarr(_) => None,
-                    #[cfg(not(feature = "zarr"))]
-                    StacRasterAsset::_Phantom(_, never) => match *never {},
+                let nodata = plan.nodata_override.or_else(|| {
+                    poly.first().and_then(|a| match a {
+                        StacRasterAsset::Cog(c) => {
+                            c.index.nodata_f64.or_else(|| c.index.nodata.map(f64::from))
+                        }
+                        #[cfg(feature = "zarr")]
+                        StacRasterAsset::Zarr(z) => z.meta.fill_value,
+                        #[cfg(not(feature = "zarr"))]
+                        StacRasterAsset::_Phantom(_, never) => match *never {},
+                    })
                 });
                 let grid_spec = cogzilla_tiff::geotiff::GeoTiffGridSpec {
                     width: target_geobox.width,
@@ -604,6 +606,37 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                     ));
                 }
             };
+            let folded_style = (plan.unscale
+                && !plan.style.needs_source_unscale(out_fmt)
+                && !poly.is_empty())
+            .then(|| {
+                let mut s = Box::new(plan.style.clone());
+                let sb = slot_bands.as_deref();
+                s.fold_unscale(|b1| {
+                    let i = b1.saturating_sub(1) as usize;
+                    let (slot, band) = if let Some(sb) = sb {
+                        let slot = i.min(poly.len() - 1);
+                        let band = sb.get(slot).map_or(0, |b| usize::from(b.saturating_sub(1)));
+                        (slot, band)
+                    } else if poly.len() > 1 {
+                        (i.min(poly.len() - 1), 0)
+                    } else {
+                        (0, i)
+                    };
+                    match &poly[slot] {
+                        StacRasterAsset::Cog(c) => (
+                            c.index.scales.get(band).copied().unwrap_or(1.0),
+                            c.index.offsets.get(band).copied().unwrap_or(0.0),
+                        ),
+                        #[cfg(feature = "zarr")]
+                        StacRasterAsset::Zarr(z) => z.meta.scale_offset().unwrap_or((1.0, 0.0)),
+                        #[cfg(not(feature = "zarr"))]
+                        StacRasterAsset::_Phantom(_, never) => match *never {},
+                    }
+                });
+                s
+            });
+            let eff_style: &RenderStyle = folded_style.as_deref().unwrap_or(&plan.style);
             let bytes = render_mixed_raster_bbox_with_ortho(
                 &ctx,
                 &poly,
@@ -614,7 +647,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                     width: target_geobox.width,
                     height: target_geobox.height,
                     poly_mask: None,
-                    style: &plan.style,
+                    style: eff_style,
                     resample: plan.resample,
                     format: out_fmt,
                     nodata_override: plan.nodata_override,

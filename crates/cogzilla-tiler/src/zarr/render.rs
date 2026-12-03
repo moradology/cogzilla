@@ -697,6 +697,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
         && let Some(out_dtype) = zarr_wide_f64_dtype(sel_var.meta, opts, selection)
     {
         let vals = built.sample_plane_cpu_f64(&src, opts.resample);
+        let eff_nodata = opts.nodata.or(sel_var.meta.fill_value);
         return Ok((
             encode_zarr_f64_plane(&ZarrF64EncodeParams {
                 vals: &vals,
@@ -705,6 +706,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
                 dst_bounds,
                 dst_epsg,
                 out_dtype,
+                nodata: eff_nodata,
                 return_mask: opts.return_mask,
                 tiff_options: opts.tiff_options,
                 fmt,

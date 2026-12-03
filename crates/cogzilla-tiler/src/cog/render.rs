@@ -900,7 +900,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     .await?;
                 let refs = fetched.band_refs();
                 let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
-                let src = fetched.make_source(0, grid, &refs[0], false);
+                let src = fetched.make_source(0, grid, &refs[0], req.unscale);
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,
@@ -928,8 +928,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                     .await?;
                 let refs = fetched.band_refs();
                 let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
-                let src0 = fetched.make_source(0, grid, &refs[0], false);
-                let src1 = fetched.make_source(1, grid, &refs[1], false);
+                let src0 = fetched.make_source(0, grid, &refs[0], req.unscale);
+                let src1 = fetched.make_source(1, grid, &refs[1], req.unscale);
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,

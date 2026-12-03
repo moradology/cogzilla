@@ -455,9 +455,9 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
                     )
                     .with_nodata_override(nodata_override);
                     if unscale {
-                        let sc = cog.index.scales.get(b0).copied().unwrap_or(1.0);
-                        let off = cog.index.offsets.get(b0).copied().unwrap_or(0.0);
-                        src = src.with_scale_offset(sc, off);
+                        let sc = cog.index.scales_f64.get(b0).copied().unwrap_or(1.0);
+                        let off = cog.index.offsets_f64.get(b0).copied().unwrap_or(0.0);
+                        src = src.with_scale_offset_f64(sc, off);
                     }
                     let dst = &mut out_f64[bi * pixels..(bi + 1) * pixels];
                     for i in 0..pixels {
@@ -489,9 +489,9 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
                     )
                     .with_nodata_override(nodata_override);
                     if unscale {
-                        let sc = cog.index.scales.get(b0).copied().unwrap_or(1.0);
-                        let off = cog.index.offsets.get(b0).copied().unwrap_or(0.0);
-                        src = src.with_scale_offset(sc, off);
+                        let sc = cog.index.scales_f64.get(b0).copied().unwrap_or(1.0);
+                        let off = cog.index.offsets_f64.get(b0).copied().unwrap_or(0.0);
+                        src = src.with_scale_offset_f64(sc, off);
                     }
                     let dst = &mut out_f64[bi * pixels..(bi + 1) * pixels];
                     for i in 0..pixels {
@@ -513,8 +513,11 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
         }
         Bytes::from(raw)
     } else {
+        let absent = nodata_override
+            .or(cog.index.nodata_f64)
+            .or_else(|| cog.index.nodata.map(f64::from));
         cogzilla_kernel::encode_npy_typed_f64(
-            &out_f64, n_bands, h, w, out_kind, None, return_mask,
+            &out_f64, n_bands, h, w, out_kind, absent, return_mask,
         )
     };
     Ok(bytes)

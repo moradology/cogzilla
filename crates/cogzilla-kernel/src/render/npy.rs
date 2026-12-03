@@ -224,15 +224,20 @@ pub fn retype_f32_npy_with(
     let mask_slice = mask.then(|| &body[data_bytes..]);
     let data = body[..data_bytes].chunks_exact(4).enumerate().map(|(i, v)| {
         let x = f64::from(f32::from_le_bytes([v[0], v[1], v[2], v[3]]));
-        let mask_sample = if x.is_nan() {
-            mask_slice.map(|ms| {
-                let off = (i % pixels) * 4;
-                f64::from(f32::from_le_bytes([ms[off], ms[off + 1], ms[off + 2], ms[off + 3]]))
-            })
+        let val = if !mask && x.is_nan() {
+            nodata_fill.unwrap_or(x)
         } else {
-            None
+            let mask_sample = if x.is_nan() {
+                mask_slice.map(|ms| {
+                    let off = (i % pixels) * 4;
+                    f64::from(f32::from_le_bytes([ms[off], ms[off + 1], ms[off + 2], ms[off + 3]]))
+                })
+            } else {
+                None
+            };
+            retype_value_with_mask(x, mask_sample, nodata_fill)
         };
-        prepare(retype_value_with_mask(x, mask_sample, nodata_fill))
+        prepare(val)
     });
     if matches!(kind, SampleType::Uint8 | SampleType::Uint16)
         && let Some(ms) = mask_slice

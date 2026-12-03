@@ -1309,7 +1309,9 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     &raw,
                     cogzilla_raster::SampleType::Float32,
                     None,
-                    cogs[0].index.nodata.map(f64::from),
+                    plan.nodata_override
+                        .or(cogs[0].index.nodata_f64)
+                        .or_else(|| cogs[0].index.nodata.map(f64::from)),
                     |v| v,
                     cogzilla_tiff::geotiff::GeoTiffGridSpec {
                         width: geobox.width,
@@ -1349,6 +1351,13 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 return_mask: plan.return_mask,
                 mosaic_mode: false,
             };
+            let folded_style = crate::cog_reader::fold_plan_unscale_for_cogs(
+                &plan.style,
+                plan.unscale,
+                raster_fmt,
+                &cogs,
+            );
+            let eff_style: &RenderStyle = folded_style.as_deref().unwrap_or(&plan.style);
             if fast_check.can_use_fast_path()
                 && cogs_share_base_grid(&cogs)
                 && let Some(tile) = crate::cog_reader::match_webmercator_xyz_tile(&geobox)
@@ -1356,7 +1365,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 let dispatch = TileDispatch {
                     tile,
                     tile_size: geobox.width,
-                    style: &plan.style,
+                    style: eff_style,
                     resample: plan.resample,
                     format: raster_fmt,
                     unscale: plan.unscale,
@@ -1381,7 +1390,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     width: geobox.width,
                     height: geobox.height,
                     poly_mask: None,
-                    style: &plan.style,
+                    style: eff_style,
                     resample: plan.resample,
                     format: raster_fmt,
                     nodata_override: plan.nodata_override,

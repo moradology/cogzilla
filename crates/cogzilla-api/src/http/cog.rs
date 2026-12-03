@@ -404,9 +404,6 @@ async fn render_cog_raster_tile(
         &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st },
         tms, true,
     ).await?;
-    if pq.unscale {
-        apply_unscale_cogs(&mut treq.style, &cogs, None);
-    }
     if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
         treq.format = geotiff_render_format(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st, true);
     }
@@ -427,7 +424,7 @@ async fn render_cog_raster_tile(
     if auto_fmt {
         treq.format = OutputFormat::RawRgba;
     } else if wants_u16_png(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st) {
-        treq.format = OutputFormat::RawF32;
+        treq.format = cogzilla_tiler::output::select::u16_png_render_format(Some(&cogs[0]), pq.return_mask);
     }
     let custom_lut = resolve_custom_lut(&pq, &cogs[0], &treq.style)?;
     let cf = pq.parse_color_formula()?;
