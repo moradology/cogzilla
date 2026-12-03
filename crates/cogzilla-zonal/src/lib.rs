@@ -127,8 +127,8 @@ pub use self::polygon::{
     PolygonMask, extract_geojson_crs, zone_geometry_to_geojson, zone_value_to_json,
 };
 pub use self::reducers::{
-    PreparedZonalGeom, StreamingZonalAcc, TypedWeightedStatsParams, WeightedGeom,
-    WeightedStatsParams, compute_exact_grid_polygon_stats, compute_exact_grid_polygon_stats_f64,
+    PreparedZonalGeom, StreamingZonalAcc, WeightedGeom, WeightedStatsParams,
+    compute_exact_grid_polygon_stats, compute_exact_grid_polygon_stats_f64,
     compute_exact_grid_polygon_stats_in_crs, compute_exact_grid_polygon_stats_in_crs_f64,
     compute_typed_weighted_band_stats, compute_typed_weighted_f64_band_stats,
     compute_weighted_band_stats_with_params, compute_weighted_f64_band_stats_with_params,

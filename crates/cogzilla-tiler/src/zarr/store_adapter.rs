@@ -2152,31 +2152,9 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         total_inner_chunks: usize,
         uncompressed_shard_bytes: u64,
     ) -> BoxFuture<'a, Result<Option<cogzilla_zarr::ShardIndexTail>, ZarrError>> {
-        Box::pin(async move {
-            Ok(self
-                .get_shard_index_tail_validated(
-                    key,
-                    index_bytes,
-                    demanded_chunks,
-                    total_inner_chunks,
-                    uncompressed_shard_bytes,
-                )
-                .await?
-                .map(|vt| vt.tail))
-        })
-    }
-
-    fn get_shard_index_tail_validated<'a>(
-        &'a self,
-        key: &'a str,
-        index_bytes: u64,
-        demanded_chunks: usize,
-        total_inner_chunks: usize,
-        uncompressed_shard_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<cogzilla_zarr::ValidatedShardIndexTail>, ZarrError>> {
         match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            Self::Local { fs, .. } => fs.get_shard_index_tail_validated(
+            Self::Local { fs, .. } => fs.get_shard_index_tail(
                 key,
                 index_bytes,
                 demanded_chunks,
@@ -2291,22 +2269,18 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                 if let Some((tail, start, tail_val)) =
                                     cached_speculative_tail(total_size, validator.as_deref())
                                 {
-                                    return Ok(Some(cogzilla_zarr::ValidatedShardIndexTail {
-                                        tail: cogzilla_zarr::ShardIndexTail {
-                                            raw: tail.to_vec(),
-                                            start,
-                                            total_size,
-                                        },
+                                    return Ok(Some(cogzilla_zarr::ShardIndexTail {
+                                        raw: tail.to_vec(),
+                                        start,
+                                        total_size,
                                         validator: tail_val,
                                     }));
                                 }
                                 let start = total_size.saturating_sub(footer.len() as u64);
-                                return Ok(Some(cogzilla_zarr::ValidatedShardIndexTail {
-                                    tail: cogzilla_zarr::ShardIndexTail {
-                                        raw: footer.to_vec(),
-                                        start,
-                                        total_size,
-                                    },
+                                return Ok(Some(cogzilla_zarr::ShardIndexTail {
+                                    raw: footer.to_vec(),
+                                    start,
+                                    total_size,
                                     validator,
                                 }));
                             }
@@ -2330,16 +2304,12 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                                 total_size,
                                                 tail_val.clone(),
                                             ))));
-                                            return Ok(Some(
-                                                cogzilla_zarr::ValidatedShardIndexTail {
-                                                    tail: cogzilla_zarr::ShardIndexTail {
-                                                        raw,
-                                                        start,
-                                                        total_size,
-                                                    },
-                                                    validator: tail_val,
-                                                },
-                                            ));
+                                            return Ok(Some(cogzilla_zarr::ShardIndexTail {
+                                                raw,
+                                                start,
+                                                total_size,
+                                                validator: tail_val,
+                                            }));
                                         }
                                         let start =
                                             total_size.saturating_sub(footer.len() as u64);
@@ -2349,12 +2319,10 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                             total_size,
                                             validator.clone(),
                                         ))));
-                                        return Ok(Some(cogzilla_zarr::ValidatedShardIndexTail {
-                                            tail: cogzilla_zarr::ShardIndexTail {
-                                                raw: footer.to_vec(),
-                                                start,
-                                                total_size,
-                                            },
+                                        return Ok(Some(cogzilla_zarr::ShardIndexTail {
+                                            raw: footer.to_vec(),
+                                            start,
+                                            total_size,
                                             validator,
                                         }));
                                     }
@@ -2489,16 +2457,12 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                                 total_size,
                                                 validator.clone(),
                                             ))));
-                                            return Ok(Some(
-                                                cogzilla_zarr::ValidatedShardIndexTail {
-                                                    tail: cogzilla_zarr::ShardIndexTail {
-                                                        raw,
-                                                        start: tail_start,
-                                                        total_size,
-                                                    },
-                                                    validator,
-                                                },
-                                            ));
+                                            return Ok(Some(cogzilla_zarr::ShardIndexTail {
+                                                raw,
+                                                start: tail_start,
+                                                total_size,
+                                                validator,
+                                            }));
                                         }
                                         Ok(_) => {
                                             // Origin lacks suffix-range support: fall back to size + range
@@ -2577,12 +2541,10 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                                         validator.clone(),
                                                     ))));
                                                     return Ok(Some(
-                                                        cogzilla_zarr::ValidatedShardIndexTail {
-                                                            tail: cogzilla_zarr::ShardIndexTail {
-                                                                raw,
-                                                                start,
-                                                                total_size,
-                                                            },
+                                                        cogzilla_zarr::ShardIndexTail {
+                                                            raw,
+                                                            start,
+                                                            total_size,
                                                             validator,
                                                         },
                                                     ));
@@ -2630,16 +2592,12 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                     };
                                     match outcome {
                                         Some(Ok(Some((bytes, start, total_size, validator)))) => {
-                                            return Ok(Some(
-                                                cogzilla_zarr::ValidatedShardIndexTail {
-                                                    tail: cogzilla_zarr::ShardIndexTail {
-                                                        raw: bytes.to_vec(),
-                                                        start,
-                                                        total_size,
-                                                    },
-                                                    validator,
-                                                },
-                                            ));
+                                            return Ok(Some(cogzilla_zarr::ShardIndexTail {
+                                                raw: bytes.to_vec(),
+                                                start,
+                                                total_size,
+                                                validator,
+                                            }));
                                         }
                                         Some(Ok(None)) => return Ok(None),
                                         Some(Err(shared)) => {
@@ -2661,18 +2619,16 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                             return Ok(None);
                         };
                         let start = total_size.saturating_sub(raw.len() as u64);
-                        Ok(Some(cogzilla_zarr::ValidatedShardIndexTail {
-                            tail: cogzilla_zarr::ShardIndexTail {
-                                raw,
-                                start,
-                                total_size,
-                            },
+                        Ok(Some(cogzilla_zarr::ShardIndexTail {
+                            raw,
+                            start,
+                            total_size,
                             validator,
                         }))
                     }
                 })
             }
-            Self::Virtual(vs) => vs.get_shard_index_tail_validated(
+            Self::Virtual(vs) => vs.get_shard_index_tail(
                 key,
                 index_bytes,
                 demanded_chunks,
@@ -3765,7 +3721,7 @@ mod tests {
         let a_adapter = adapter.clone();
         let task_a = tokio::spawn(async move {
             a_adapter
-                .get_shard_index_tail_validated("c/0", 4, 2, 4, 16)
+                .get_shard_index_tail("c/0", 4, 2, 4, 16)
                 .await
                 .unwrap()
                 .expect("tail A")
@@ -3775,27 +3731,27 @@ mod tests {
         // Clear caches while A is in flight, then run B to completion FIRST.
         caches.clear();
         let tail_b = adapter
-            .get_shard_index_tail_validated("c/0", 4, 2, 4, 16)
+            .get_shard_index_tail("c/0", 4, 2, 4, 16)
             .await
             .unwrap()
             .expect("tail B");
-        assert_eq!(tail_b.tail.raw, b"BBBB_PAYLOAD_IDX");
+        assert_eq!(tail_b.raw, b"BBBB_PAYLOAD_IDX");
         assert_eq!(tail_b.validator.as_deref(), Some("e:\"rev-B\""));
 
         // Now let stale equal-sized flight A finish LAST.
         store.release_a.notify_one();
         let tail_a = task_a.await.unwrap();
-        assert_eq!(tail_a.tail.raw, b"AAAA_PAYLOAD_IDX");
+        assert_eq!(tail_a.raw, b"AAAA_PAYLOAD_IDX");
 
         // Subsequent reader MUST see B's payload + B's validator, NEVER A's tail paired with B's validator!
         let calls_before = store.calls.load(Ordering::SeqCst);
         let warm = adapter
-            .get_shard_index_tail_validated("c/0", 4, 2, 4, 16)
+            .get_shard_index_tail("c/0", 4, 2, 4, 16)
             .await
             .unwrap()
             .expect("warm tail");
         assert_eq!(store.calls.load(Ordering::SeqCst), calls_before);
-        assert_eq!(warm.tail.raw, b"BBBB_PAYLOAD_IDX");
+        assert_eq!(warm.raw, b"BBBB_PAYLOAD_IDX");
         assert_eq!(warm.validator.as_deref(), Some("e:\"rev-B\""));
     }
 
@@ -3984,15 +3940,15 @@ mod tests {
         )
         .unwrap();
 
-        let vtail = adapter
-            .get_shard_index_tail_validated("c/0", 4, 1, 4, 20)
+        let tail = adapter
+            .get_shard_index_tail("c/0", 4, 1, 4, 20)
             .await
             .expect("retry should succeed on consistent second attempt")
             .expect("tail present");
         assert_eq!(store.size_calls.load(Ordering::SeqCst), 2);
         assert_eq!(store.range_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(vtail.tail.total_size, 20);
-        assert_eq!(vtail.tail.raw, b"OK20");
-        assert_eq!(vtail.validator.as_deref(), Some("e:\"v2\""));
+        assert_eq!(tail.total_size, 20);
+        assert_eq!(tail.raw, b"OK20");
+        assert_eq!(tail.validator.as_deref(), Some("e:\"v2\""));
     }
 }

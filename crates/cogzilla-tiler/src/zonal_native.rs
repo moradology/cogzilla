@@ -10,7 +10,7 @@ use cogzilla_raster::Affine2D;
 use cogzilla_tiff::{GcpPoly, IfdMeta, PlanarConfig};
 use cogzilla_zonal::{
     COV_EPS, HistDtype, PixelAreaModel, PolygonMask, PreparedZonalGeom, ProjectedMaskWindow,
-    StatsOptions, TypedWeightedStatsParams, ZonalError, ZonalGeomKind, compute_f32_band_stats,
+    StatsOptions, WeightedStatsParams, ZonalError, ZonalGeomKind, compute_f32_band_stats,
     compute_typed_weighted_band_stats, compute_typed_weighted_f64_band_stats, geom_kind_for_mask,
     insert_empty_geom_fields, polygon_union_area_px, project_mask_to_ifd, rasterize_exact_coverage,
     rasterize_line_geodesic_lengths_m, rasterize_line_geodesic_lengths_m_with,
@@ -452,8 +452,8 @@ impl ExactGeomContext {
         })
     }
 
-    fn weighted_params<'a>(&'a self, desc: &'a str, opts: &'a StatsOptions) -> TypedWeightedStatsParams<'a> {
-        TypedWeightedStatsParams {
+    fn weighted_params<'a>(&'a self, desc: &'a str, opts: &'a StatsOptions) -> WeightedStatsParams<'a> {
+        WeightedStatsParams {
             cov: &self.cov,
             win_w: self.win_w,
             win_h: self.win_h,

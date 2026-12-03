@@ -230,10 +230,14 @@ impl PreparedZonalGeom {
     }
 }
 
-/// Typed-geometry, weighting, and statistics configuration for weighted zonal band reducers
-/// ([`compute_typed_weighted_band_stats`] and [`compute_typed_weighted_f64_band_stats`]).
+/// Geometry, weighting, and statistics configuration for weighted zonal band reducers
+/// ([`compute_weighted_band_stats_with_params`] and [`compute_weighted_f64_band_stats_with_params`]).
+///
+/// Geometry-specific metadata (polygon [`PixelAreaModel`] or line physical lengths in metres) is
+/// carried by [`WeightedGeom`] so a `Line` request can never omit `line_len_m` and silently
+/// publish pixel coverage as metres.
 #[derive(Debug, Clone, Copy)]
-pub struct TypedWeightedStatsParams<'a> {
+pub struct WeightedStatsParams<'a> {
     pub cov: &'a [f64],
     pub win_w: usize,
     pub win_h: usize,
@@ -243,27 +247,19 @@ pub struct TypedWeightedStatsParams<'a> {
     pub opts: &'a StatsOptions,
 }
 
-/// Geometry, weighting, and statistics configuration for weighted zonal band reducers
-/// ([`compute_weighted_band_stats_with_params`] and [`compute_weighted_f64_band_stats_with_params`]).
-///
-/// Alias of [`TypedWeightedStatsParams`]: geometry-specific metadata (polygon [`PixelAreaModel`]
-/// or line physical lengths in metres) is carried by [`WeightedGeom`] so a `Line` request can
-/// never omit `line_len_m` and silently publish pixel coverage as metres.
-pub type WeightedStatsParams<'a> = TypedWeightedStatsParams<'a>;
-
-/// Compute weighted zonal statistics for `f32` pixels using a [`TypedWeightedStatsParams`] bundle.
+/// Compute weighted zonal statistics for `f32` pixels using a [`WeightedStatsParams`] bundle.
 pub fn compute_typed_weighted_band_stats(
     pixels: &[f32],
-    params: &TypedWeightedStatsParams<'_>,
+    params: &WeightedStatsParams<'_>,
 ) -> serde_json::Value {
     compute_weighted_band_stats_inner(pixels, params)
 }
 
-/// Compute weighted zonal statistics for `f64` pixels using a [`TypedWeightedStatsParams`] bundle,
+/// Compute weighted zonal statistics for `f64` pixels using a [`WeightedStatsParams`] bundle,
 /// preserving full 64-bit precision for `Int32`/`Uint32`/`Int64`/`Uint64`/`Float64` rasters.
 pub fn compute_typed_weighted_f64_band_stats(
     pixels: &[f64],
-    params: &TypedWeightedStatsParams<'_>,
+    params: &WeightedStatsParams<'_>,
 ) -> serde_json::Value {
     compute_weighted_band_stats_inner(pixels, params)
 }
@@ -297,9 +293,9 @@ pub fn compute_weighted_f64_band_stats_with_params(
 
 fn compute_weighted_band_stats_inner<T: ZonalSample>(
     pixels: &[T],
-    params: &TypedWeightedStatsParams<'_>,
+    params: &WeightedStatsParams<'_>,
 ) -> serde_json::Value {
-    let &TypedWeightedStatsParams {
+    let &WeightedStatsParams {
         cov,
         win_w,
         win_h,
@@ -1225,7 +1221,7 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
     grid: ExactGridSpec<'_>,
     pm: &PolygonMask,
     opts: &StatsOptions,
-    eval_plane: impl Fn(&[T], &TypedWeightedStatsParams<'_>) -> serde_json::Value,
+    eval_plane: impl Fn(&[T], &WeightedStatsParams<'_>) -> serde_json::Value,
 ) -> Result<serde_json::Value, crate::ZonalError> {
     let ExactGridSpec {
         bbox: grid_bbox,
@@ -1376,7 +1372,7 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
             key.to_string(),
             eval_plane(
                 plane,
-                &TypedWeightedStatsParams {
+                &WeightedStatsParams {
                     cov: &cov,
                     win_w,
                     win_h,
@@ -1494,7 +1490,7 @@ mod tests {
         assert!((ct[0] - 0.06).abs() < 1e-12);
         let st = compute_typed_weighted_band_stats(
             &[42.5_f32],
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &ct,
                 win_w: 1,
                 win_h: 1,
@@ -1553,7 +1549,7 @@ mod tests {
         let default_opts = StatsOptions::default();
         let st_weighted = compute_typed_weighted_band_stats(
             &pixels,
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &cov,
                 win_w,
                 win_h,
@@ -1568,7 +1564,7 @@ mod tests {
         );
         let st_unweighted = compute_typed_weighted_band_stats(
             &pixels,
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &cov,
                 win_w,
                 win_h,
@@ -1647,7 +1643,7 @@ mod tests {
         let opts = StatsOptions::default();
         let st = compute_typed_weighted_band_stats(
             &pixels,
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &cov,
                 win_w: win,
                 win_h: win,
@@ -1674,7 +1670,7 @@ mod tests {
         };
         let st_cat = compute_typed_weighted_band_stats(
             &cat_px,
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &cat_cov,
                 win_w: 40,
                 win_h: 40,
@@ -1697,7 +1693,7 @@ mod tests {
         };
         let st_cat2 = compute_typed_weighted_band_stats(
             &cat_px,
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &cat_cov,
                 win_w: 40,
                 win_h: 40,
@@ -1725,7 +1721,7 @@ mod tests {
         let pt_cov = rasterize_exact_coverage(&[], &[], &[(2.5, 2.5)], 0, 0, 5, 5);
         let st_pt = compute_typed_weighted_band_stats(
             &[42.0f32; 25],
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &pt_cov,
                 win_w: 5,
                 win_h: 5,
@@ -1745,7 +1741,7 @@ mod tests {
             rasterize_line_geodesic_lengths_m(&[diag], &utm, &p2c, 0, 0, 100, 100).unwrap();
         let st_line = compute_typed_weighted_band_stats(
             &vec![5.0f32; 10_000],
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &line_cov,
                 win_w: 100,
                 win_h: 100,
@@ -1801,7 +1797,7 @@ mod tests {
         // (same constant value per row via RowArea -> exercises Path 3).
         let st_unit = compute_typed_weighted_band_stats(
             &pixels,
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &cov_unit,
                 win_w: 50,
                 win_h: 50,
@@ -1816,7 +1812,7 @@ mod tests {
         );
         let st_general = compute_typed_weighted_band_stats(
             &pixels,
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &cov_unit,
                 win_w: 50,
                 win_h: 50,
@@ -1853,7 +1849,7 @@ mod tests {
         // Fractional-coverage Path 2 vs Path 3
         let st_cov = compute_typed_weighted_band_stats(
             &pixels,
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &cov_frac,
                 win_w: 50,
                 win_h: 50,
@@ -1868,7 +1864,7 @@ mod tests {
         );
         let st_cov_gen = compute_typed_weighted_band_stats(
             &pixels,
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &cov_frac,
                 win_w: 50,
                 win_h: 50,
@@ -1896,7 +1892,7 @@ mod tests {
         };
         let st_h1 = compute_typed_weighted_band_stats(
             &[0.3f32, 0.5, 1.0, 1.0],
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &[1.0; 4],
                 win_w: 4,
                 win_h: 1,
@@ -1919,7 +1915,7 @@ mod tests {
 
         let st_h2 = compute_typed_weighted_band_stats(
             &[-4.440528e-8_f32, 27.136889_f32],
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &[1.0; 2],
                 win_w: 2,
                 win_h: 1,
@@ -1985,7 +1981,7 @@ mod tests {
         let full_cov = [1.0; 4];
         let poly_nan = compute_typed_weighted_band_stats(
             &nan_px,
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &full_cov,
                 win_w: 2,
                 win_h: 2,
@@ -2006,7 +2002,7 @@ mod tests {
 
         let line_nan = compute_typed_weighted_band_stats(
             &nan_px,
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &full_cov,
                 win_w: 2,
                 win_h: 2,
@@ -2024,7 +2020,7 @@ mod tests {
         // 2. All-zero coverage weights -> empty stats even with finite pixels.
         let zero_cov = compute_typed_weighted_band_stats(
             &[10.0f32, 20.0, 30.0, 40.0],
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &[0.0; 4],
                 win_w: 2,
                 win_h: 2,
@@ -2044,7 +2040,7 @@ mod tests {
         // 3. Single-pixel f64 raster with fractional coverage.
         let single_f64 = compute_typed_weighted_f64_band_stats(
             &[1_000_000_000_001.0f64],
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &[0.25],
                 win_w: 1,
                 win_h: 1,
@@ -2071,7 +2067,7 @@ mod tests {
         };
         let cat_f64 = compute_typed_weighted_f64_band_stats(
             &[1_000_000_000_001.0, 1_000_000_000_003.0],
-            &TypedWeightedStatsParams {
+            &WeightedStatsParams {
                 cov: &[0.5, 1.0],
                 win_w: 2,
                 win_h: 1,

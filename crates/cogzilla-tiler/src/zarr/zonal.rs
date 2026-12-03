@@ -10,7 +10,7 @@ use cogzilla_zarr::{
 };
 use cogzilla_zonal::{
     COV_EPS, HistDtype, PIXEL_SET_EPS, PixelAreaModel, PlanarParts, PolygonMask, PreparedZonalGeom,
-    RingToPixelOpts, StatsOptions, TypedWeightedStatsParams, ZonalGeomKind,
+    RingToPixelOpts, StatsOptions, WeightedStatsParams, ZonalGeomKind,
     compute_typed_weighted_band_stats, compute_typed_weighted_f64_band_stats,
     densify_ring_lonlat_to_pixel, densify_ring_lonlat_with, lon_period_px, lonlat_to_dataset_crs,
     polygon_total_area_px, polygon_union_area_px, rasterize_exact_coverage,
@@ -206,8 +206,8 @@ impl PreparedZarrZone {
         area_weighted: bool,
         description: &'a str,
         opts: &'a StatsOptions,
-    ) -> TypedWeightedStatsParams<'a> {
-        TypedWeightedStatsParams {
+    ) -> WeightedStatsParams<'a> {
+        WeightedStatsParams {
             cov: &self.cov,
             win_w: self.win_w,
             win_h: self.win_h,

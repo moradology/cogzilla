@@ -234,17 +234,11 @@ impl ShardingConfig {
     }
 }
 
-/// Parsed shard index: `(offset, nbytes)` per inner chunk (`None` for empty sentinel holes).
+/// Parsed shard index: `(offset, nbytes)` per inner chunk (`None` for empty sentinel holes),
+/// paired with the optional shard object revision validator captured when the index was read.
 #[derive(Debug, Clone)]
 pub struct ShardIndex {
     pub entries: Vec<Option<(u64, u64)>>,
-}
-
-/// A parsed [`ShardIndex`] paired with the optional shard object revision validator captured
-/// when the index was read.
-#[derive(Debug, Clone)]
-pub struct ValidatedShardIndex {
-    pub index: ShardIndex,
     pub validator: Option<String>,
 }
 
@@ -326,16 +320,17 @@ impl ShardIndex {
                 entries.push(Some((off, len)));
             }
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            validator: None,
+        })
     }
 }
-
-type CachedShardIndex = (Arc<ShardIndex>, Option<String>);
 
 /// Thread-safe cache of parsed shard indices keyed by shard store key.
 #[derive(Debug, Default)]
 pub struct ShardIndexCache {
-    indices: RwLock<HashMap<String, Option<CachedShardIndex>>>,
+    indices: RwLock<HashMap<String, Option<Arc<ShardIndex>>>>,
 }
 
 impl ShardIndexCache {
@@ -350,27 +345,14 @@ impl ShardIndexCache {
         }
     }
 
-    /// Fetch (or return cached) parsed shard index for `shard_key`.
-    /// Returns `Ok(None)` if the entire shard object does not exist in `store`.
+    /// Fetch (or return cached) parsed shard index for `shard_key` together with its optional
+    /// revision validator. Returns `Ok(None)` if the entire shard object does not exist in `store`.
     pub async fn get_or_fetch(
         &self,
         store: &dyn ZarrStore,
         shard_key: &str,
         cfg: &ShardingConfig,
     ) -> Result<Option<Arc<ShardIndex>>, ZarrError> {
-        Ok(self
-            .get_or_fetch_validated(store, shard_key, cfg)
-            .await?
-            .map(|(idx, _)| idx))
-    }
-
-    /// Fetch (or return cached) parsed shard index together with its optional revision validator.
-    pub(crate) async fn get_or_fetch_validated(
-        &self,
-        store: &dyn ZarrStore,
-        shard_key: &str,
-        cfg: &ShardingConfig,
-    ) -> Result<Option<(Arc<ShardIndex>, Option<String>)>, ZarrError> {
         if let Ok(guard) = self.indices.read()
             && let Some(cached) = guard.get(shard_key)
         {
@@ -415,7 +397,9 @@ impl ShardIndexCache {
             return Ok(None);
         };
 
-        let parsed = Arc::new(ShardIndex::parse(cfg, &raw, shard_key)?);
+        let mut parsed_idx = ShardIndex::parse(cfg, &raw, shard_key)?;
+        parsed_idx.validator = validator;
+        let parsed = Arc::new(parsed_idx);
         // Bounds-check every inner chunk range against the shard object size before caching (#386).
         let total_size_opt = match known_total_size {
             Some(sz) => Some(sz),
@@ -441,11 +425,10 @@ impl ShardIndexCache {
                 }
             }
         }
-        let pair = (Arc::clone(&parsed), validator);
         if let Ok(mut guard) = self.indices.write() {
-            guard.insert(shard_key.to_string(), Some(pair.clone()));
+            guard.insert(shard_key.to_string(), Some(Arc::clone(&parsed)));
         }
-        Ok(Some(pair))
+        Ok(Some(parsed))
     }
 }
 
@@ -514,8 +497,8 @@ pub(crate) async fn fetch_sharded_inner_chunk_raw(
     }
 
     for attempt in 0..2 {
-        let Some((shard_index, shard_validator)) = index_cache
-            .get_or_fetch_validated(store, &shard_key, cfg)
+        let Some(shard_index) = index_cache
+            .get_or_fetch(store, &shard_key, cfg)
             .await?
         else {
             return if meta.has_fill_value() {
@@ -526,6 +509,7 @@ pub(crate) async fn fetch_sharded_inner_chunk_raw(
                 })
             };
         };
+        let shard_validator = shard_index.validator.as_deref();
 
         let Some((offset, nbytes)) = shard_index.entries.get(flat).copied().flatten() else {
             return if meta.has_fill_value() {
@@ -550,7 +534,7 @@ pub(crate) async fn fetch_sharded_inner_chunk_raw(
             detail: "inner chunk byte range overflow".into(),
         })?;
         match store
-            .get_range_validated(&shard_key, offset, end, shard_validator.as_deref())
+            .get_range_validated(&shard_key, offset, end, shard_validator)
             .await
         {
             Ok(Some(raw_inner)) => {
@@ -725,7 +709,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
             .map(|group| async move {
                 for attempt in 0..2 {
                     let mut tail_buf: Option<crate::ShardIndexTail> = None;
-                    let shard_pair = if cfg.index_location == IndexLocation::End {
+                    let shard_index_opt = if cfg.index_location == IndexLocation::End {
                         if let Ok(guard) = index_cache.indices.read()
                             && let Some(cached) = guard.get(&group.shard_key)
                         {
@@ -733,7 +717,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                         } else {
                             let index_bytes = cfg.index_encoded_bytes(&group.shard_key)?;
                             match store
-                                .get_shard_index_tail_validated(
+                                .get_shard_index_tail(
                                     &group.shard_key,
                                     index_bytes,
                                     group.items.len(),
@@ -748,9 +732,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                                     }
                                     None
                                 }
-                                Some(vtail) => {
-                                    let tail = vtail.tail;
-                                    let validator = vtail.validator;
+                                Some(tail) => {
                                     if tail.total_size < index_bytes
                                         || (tail.raw.len() as u64) < index_bytes
                                     {
@@ -765,11 +747,13 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                                         });
                                     }
                                     let idx_start = tail.raw.len() - index_bytes as usize;
-                                    let parsed = Arc::new(ShardIndex::parse(
+                                    let mut parsed_idx = ShardIndex::parse(
                                         cfg,
                                         &tail.raw[idx_start..],
                                         &group.shard_key,
-                                    )?);
+                                    )?;
+                                    parsed_idx.validator = tail.validator.clone();
+                                    let parsed = Arc::new(parsed_idx);
                                     for (i, entry) in parsed.entries.iter().enumerate() {
                                         if let Some((off, len)) = entry {
                                             let end = off.checked_add(*len).ok_or_else(|| {
@@ -793,27 +777,26 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                                             }
                                         }
                                     }
-                                    let pair = (Arc::clone(&parsed), validator);
                                     if let Ok(mut guard) = index_cache.indices.write() {
                                         guard.insert(
                                             group.shard_key.clone(),
-                                            Some(pair.clone()),
+                                            Some(Arc::clone(&parsed)),
                                         );
                                     }
                                     if (tail.raw.len() as u64) > index_bytes {
                                         tail_buf = Some(tail);
                                     }
-                                    Some(pair)
+                                    Some(parsed)
                                 }
                             }
                         }
                     } else {
                         index_cache
-                            .get_or_fetch_validated(store, &group.shard_key, cfg)
+                            .get_or_fetch(store, &group.shard_key, cfg)
                             .await?
                     };
 
-                    let Some((shard_index, shard_validator)) = shard_pair else {
+                    let Some(shard_index) = shard_index_opt else {
                         return if has_fill {
                             Ok((
                                 group.shard_key,
@@ -829,6 +812,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                             })
                         };
                     };
+                    let shard_validator = shard_index.validator.clone();
 
                     let mut delivered = Vec::with_capacity(group.items.len());
                     let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -1155,14 +1139,14 @@ mod tests {
                 })
             }
 
-            fn get_shard_index_tail_validated<'a>(
+            fn get_shard_index_tail<'a>(
                 &'a self,
                 key: &'a str,
                 index_bytes: u64,
                 _demanded_chunks: usize,
                 _total_inner_chunks: usize,
                 _uncompressed_shard_bytes: u64,
-            ) -> BoxFuture<'a, Result<Option<crate::store::ValidatedShardIndexTail>, ZarrError>> {
+            ) -> BoxFuture<'a, Result<Option<crate::store::ShardIndexTail>, ZarrError>> {
                 Box::pin(async move {
                     let Some((raw, total_size, validator)) = self
                         .get_suffix_with_size_and_validator(key, index_bytes)
@@ -1171,12 +1155,10 @@ mod tests {
                         return Ok(None);
                     };
                     let start = total_size.saturating_sub(raw.len() as u64);
-                    Ok(Some(crate::store::ValidatedShardIndexTail {
-                        tail: crate::store::ShardIndexTail {
-                            raw,
-                            start,
-                            total_size,
-                        },
+                    Ok(Some(crate::store::ShardIndexTail {
+                        raw,
+                        start,
+                        total_size,
                         validator,
                     }))
                 })
@@ -1333,57 +1315,4 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn backwards_compatible_shard_index_and_tail_struct_literals_1703() {
-        // Compile fixture: previous public struct literal shapes for `ShardIndex` and
-        // `ShardIndexTail` plus a custom `ZarrStore` overriding only `get_shard_index_tail`.
-        let idx = ShardIndex {
-            entries: vec![Some((0, 8)), None],
-        };
-        assert_eq!(idx.entries.len(), 2);
-
-        let tail = crate::ShardIndexTail {
-            raw: vec![1, 2, 3, 4],
-            start: 4,
-            total_size: 8,
-        };
-        assert_eq!(tail.total_size, 8);
-
-        struct LegacyTailStore;
-        impl ZarrStore for LegacyTailStore {
-            fn get<'a>(
-                &'a self,
-                _key: &'a str,
-            ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-                Box::pin(async { Ok(None) })
-            }
-
-            fn get_shard_index_tail<'a>(
-                &'a self,
-                _key: &'a str,
-                _index_bytes: u64,
-                _demanded_chunks: usize,
-                _total_inner_chunks: usize,
-                _uncompressed_shard_bytes: u64,
-            ) -> crate::BoxFuture<'a, Result<Option<crate::ShardIndexTail>, ZarrError>> {
-                Box::pin(async {
-                    Ok(Some(crate::ShardIndexTail {
-                        raw: vec![0xAA; 16],
-                        start: 0,
-                        total_size: 16,
-                    }))
-                })
-            }
-        }
-
-        let store = LegacyTailStore;
-        let vtail = store
-            .get_shard_index_tail_validated("c/0", 16, 1, 1, 16)
-            .await
-            .unwrap()
-            .expect("delegated tail");
-        assert_eq!(vtail.tail.raw, vec![0xAA; 16]);
-        assert_eq!(vtail.tail.total_size, 16);
-        assert!(vtail.validator.is_none());
-    }
 }
