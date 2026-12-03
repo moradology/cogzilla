@@ -546,7 +546,8 @@ where
     let mut first_lut: Option<CustomColormap> = None;
 
     let method = opts.pixel_selection;
-    let wide_f64 = matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64);
+    let wide_f64 =
+        method != Selection::Count && matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64);
     let mut fold: Option<Fold> = None;
     let mut fold_f64: Option<Fold<f64>> = None;
     let mut taken = 0usize;

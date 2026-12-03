@@ -224,17 +224,6 @@ impl CompressedRangeCache {
 
         let len = resp.bytes.len();
         if self.max_bytes == 0 || len == 0 || len > self.max_bytes {
-            // Even when the newer response is too large to retain, record its generation epoch
-            // so a late-completing older fetch (`fetch_epoch < version_epoch`) cannot insert
-            // stale bytes for `uri` (#1626).
-            if self.max_bytes > 0 {
-                let entry = self.by_uri.entry(uri.to_string()).or_insert_with(|| UriEntry {
-                    version: incoming,
-                    version_epoch: fetch_epoch,
-                    spans: Vec::new(),
-                });
-                entry.version_epoch = entry.version_epoch.max(fetch_epoch);
-            }
             return;
         }
         let Some(end) = start.checked_add(len as u64) else {
