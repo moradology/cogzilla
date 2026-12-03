@@ -1499,8 +1499,8 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
             LookupResult::Hit(hit) => {
                 results[slot] = Some(hit);
             }
-            LookupResult::Owner => {
-                owned.push((slot, Some(cache.guard(key)), offset, count));
+            LookupResult::Owner(flight) => {
+                owned.push((slot, Some(cache.guard(key, flight)), offset, count));
             }
             LookupResult::Wait(flight) => {
                 waiting.push((slot, key, flight));
@@ -1754,6 +1754,16 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                         }
                     }
                     None => {
+                        if let Some(outcome) = flight.take_outcome() {
+                            match outcome {
+                                Ok(hit) => {
+                                    results[slot] = Some(hit);
+                                    break;
+                                }
+                                Err(err) => return Err(IoError::Shared(err)),
+                            }
+                        }
+                        drop(fut);
                         let retry = Box::pin(fetch_cog_blocks_with_store::<S, APPLY_MASK>(
                             store,
                             cache,
@@ -3619,8 +3629,8 @@ impl CogStore {
             };
             match self.cache.acquire(key) {
                 LookupResult::Hit(hit) => out[slot] = Some(hit),
-                LookupResult::Owner => {
-                    let guard = self.cache.guard(key);
+                LookupResult::Owner(flight) => {
+                    let guard = self.cache.guard(key, flight);
                     let rows = ifd.block_height(tile_idx);
                     let decode_res: Result<DecodedTile, IoError> = (|| {
                         let Some(bytes) = cog_src.read_local_exact(offset, count)? else {
@@ -3840,6 +3850,11 @@ impl CogStore {
                 results[slot] = self.sparse_tile(cog, ifd_idx);
                 continue;
             }
+            let offset = ifd
+                .tile_offsets
+                .get(tile_idx as usize)
+                .copied()
+                .ok_or_else(|| IoError::Tiff(TiffError::Corrupt("tile index out of bounds")))?;
             if seen_owned.contains_key(&tile_idx) {
                 continue;
             }
@@ -3856,18 +3871,11 @@ impl CogStore {
                 LookupResult::Hit(tile) => {
                     results[slot] = Some(tile);
                 }
-                LookupResult::Owner => {
-                    let offset = ifd
-                        .tile_offsets
-                        .get(tile_idx as usize)
-                        .copied()
-                        .ok_or_else(|| {
-                            IoError::Tiff(TiffError::Corrupt("tile index out of bounds"))
-                        })?;
+                LookupResult::Owner(flight) => {
                     seen_owned.insert(tile_idx, slot);
                     owned.push(OwnedBlockSlot {
                         slot,
-                        guard: Some(self.cache.guard(key)),
+                        guard: Some(self.cache.guard(key, flight)),
                         offset,
                         count,
                     });
@@ -8084,5 +8092,30 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
         ));
         // Clear to avoid unused mut warning on `idx`.
         let _ = &mut idx;
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn probe_block_cache_missing_tile_offset_leaves_zero_inflight_1662() {
+        let store = CogStore::new(1024 * 1024);
+        let mut idx = parse_cog(&build_sparse_tiled_tiff(16, 8, 1)).unwrap();
+        // Mismatched tables: nonzero byte count at index 0, but empty tile_offsets.
+        let mut ifd = idx.ifds[0].clone();
+        ifd.tile_byte_counts = vec![16].into_boxed_slice();
+        ifd.tile_offsets = vec![].into_boxed_slice();
+        idx.ifds = Arc::from([ifd]);
+        let cog = OpenedCog::from_index(42, "mem://corrupt-1662.tif", idx);
+
+        // Both calls must fail immediately with bounds error and leave in_flight_count() == 0.
+        for attempt in 0..2 {
+            let res = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                store.get_blocks_unmasked(&cog, 0, &[Some(0)]),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("attempt {attempt} must not hang on abandoned InFlight slot"));
+            assert!(res.is_err(), "attempt {attempt} must return bounds error");
+            assert_eq!(store.cache.in_flight_count(), 0);
+        }
     }
 }
