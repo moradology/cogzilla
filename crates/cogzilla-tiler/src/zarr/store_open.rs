@@ -372,9 +372,7 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
         return Ok(hit);
     }
 
-    let open_lock = caches.hierarchies.acquire_lock(&hkey);
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    let _guard = open_lock.lock().await;
+    let _guard = caches.hierarchies.lock_inflight(&hkey).await;
     if let Some(hit) = caches.hierarchies.get_if(&hkey, |entry| {
         let vs = entry.virtual_store.as_ref()?;
         caches.hierarchies.touch(entry);
@@ -384,22 +382,11 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
             entry.validator.clone(),
         ))
     }) {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        drop(_guard);
-        caches.hierarchies.release_lock(&hkey, &open_lock);
         return Ok(hit);
     }
 
     let backing_arc: Arc<dyn ZarrStore> = Arc::new(backing);
-    let ice = match IcechunkStore::open_snapshot(backing_arc, &snapshot_id).await {
-        Ok(i) => i,
-        Err(e) => {
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            drop(_guard);
-            caches.hierarchies.release_lock(&hkey, &open_lock);
-            return Err(e);
-        }
-    };
+    let ice = IcechunkStore::open_snapshot(backing_arc, &snapshot_id).await?;
     let hierarchy = ice.hierarchy();
     let vstore: Arc<dyn ZarrStore> = ice;
     let validator = format!("icechunk:{snapshot_id}");
@@ -420,9 +407,6 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
         },
         store.zarr_max_open_uris(),
     );
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    drop(_guard);
-    caches.hierarchies.release_lock(&hkey, &open_lock);
     Ok((ByteStoreZarrAdapter::Virtual(vstore), hierarchy, validator))
 }
 
@@ -615,9 +599,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                 return Ok(hit);
             }
 
-            let open_lock = caches.hierarchies.acquire_lock(url);
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            let _guard = open_lock.lock().await;
+            let _guard = caches.hierarchies.lock_inflight(url).await;
 
             if (!*is_remote || ttl > Duration::ZERO)
                 && let Some(hit) = caches.hierarchies.get_if(url, |entry| {
@@ -636,9 +618,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     ))
                 })
             {
-                #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-                drop(_guard);
-                caches.hierarchies.release_lock(url, &open_lock);
                 return Ok(hit);
             }
 
@@ -693,9 +672,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                         };
                         Some((out_store, Arc::clone(&entry.hierarchy), validator.clone()))
                     }) {
-                        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-                        drop(_guard);
-                        caches.hierarchies.release_lock(url, &open_lock);
                         return Ok(hit);
                     }
                 } else if let Some(hit) = caches.hierarchies.get_mut_if(url, |entry| {
@@ -714,9 +690,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                         entry.validator.clone(),
                     ))
                 }) {
-                    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-                    drop(_guard);
-                    caches.hierarchies.release_lock(url, &open_lock);
                     return Ok(hit);
                 }
             }
@@ -740,9 +713,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                         .await =>
                 {
                     let backing_clone = adapter.clone();
-                    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
                     drop(_guard);
-                    caches.hierarchies.release_lock(url, &open_lock);
                     return Box::pin(open_icechunk_store(
                         store,
                         caches,
@@ -753,9 +724,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     .await;
                 }
                 Err(e) => {
-                    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-                    drop(_guard);
-                    caches.hierarchies.release_lock(url, &open_lock);
                     return Err(e);
                 }
             };
@@ -782,9 +750,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                 },
                 max_open,
             );
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            drop(_guard);
-            caches.hierarchies.release_lock(url, &open_lock);
             Ok((out_store, hierarchy, validator))
         }
     }

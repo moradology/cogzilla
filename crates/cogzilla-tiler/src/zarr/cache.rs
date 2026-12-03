@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-pub(crate) use cogzilla_io::FlightLock;
 use cogzilla_io::{
-    ByteBudget, EvictTarget, SampledCandidates, SingleflightLruCache, SyncMap, new_flight_lock,
+    ByteBudget, EvictTarget, FlightLockGuard, FlightLockRegistry, SampledCandidates,
+    SingleflightLruCache, SyncMap,
 };
 use cogzilla_zarr::{
     ArrayMeta, GroupView, MultiscalePyramid, TimeseriesTzSlab, ZarrError, ZarrGeo, ZarrHierarchy,
@@ -116,7 +116,7 @@ struct ZarrGeoEntry {
 /// and 2D curvilinear 16x16-patch BVH spatial indexes, #820) keyed by `(group_path, variable)`.
 pub struct ZarrGeoCache {
     map: SyncMap<(String, String), ZarrGeoEntry>,
-    inflight: SyncMap<(String, String), FlightLock>,
+    inflight: FlightLockRegistry<(String, String)>,
     /// Per-store-validator cache of discovered [`MultiscalePyramid`] keyed by `variable.unwrap_or("")` (#956).
     multiscales: SyncMap<String, Option<Arc<MultiscalePyramid>>>,
     budget: ByteBudget,
@@ -144,10 +144,15 @@ impl ZarrGeoCache {
     pub(crate) fn with_capacity(max_entries: usize) -> Self {
         Self {
             map: SyncMap::new(),
-            inflight: SyncMap::new(),
+            inflight: FlightLockRegistry::new(),
             multiscales: SyncMap::new(),
             budget: ByteBudget::new(max_entries.max(1) as u64),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inflight_len(&self) -> usize {
+        self.inflight.len()
     }
 
     pub fn len(&self) -> usize {
@@ -392,7 +397,7 @@ impl EvictTarget for ZarrRefCache {
 /// `ByteBudget`/`EvictTarget`-bounded + singleflight-deduplicated Zarr hierarchy cache.
 pub struct ZarrHierarchyCache {
     map: SyncMap<String, CachedZarrStore>,
-    inflight: SyncMap<String, FlightLock>,
+    inflight: FlightLockRegistry<String>,
     budget: ByteBudget,
 }
 
@@ -414,7 +419,7 @@ impl ZarrHierarchyCache {
     pub fn new() -> Self {
         Self {
             map: SyncMap::new(),
-            inflight: SyncMap::new(),
+            inflight: FlightLockRegistry::new(),
             budget: ByteBudget::new(1024),
         }
     }
@@ -430,19 +435,18 @@ impl ZarrHierarchyCache {
     }
 
     #[inline(always)]
+    pub fn inflight_len(&self) -> usize {
+        self.inflight.len()
+    }
+
+    #[inline(always)]
     pub fn clear(&self) {
         self.map.clear();
         self.inflight.clear();
     }
 
-    pub(crate) fn acquire_lock(&self, url: &str) -> FlightLock {
-        self.inflight
-            .get_or_insert_with(url.to_string(), new_flight_lock)
-    }
-
-    pub(crate) fn release_lock(&self, url: &str, lock: &FlightLock) {
-        self.inflight
-            .remove_if(url, |_, v| Arc::ptr_eq(v, lock) && Arc::strong_count(v) <= 2);
+    pub(crate) async fn lock_inflight(&self, url: &str) -> FlightLockGuard<'_, String> {
+        self.inflight.lock(url.to_string()).await
     }
 
     #[inline(always)]
@@ -1264,16 +1268,8 @@ impl ZarrCaches {
             self.metrics.geo_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
-        let lock = gc
-            .inflight
-            .get_or_insert_with(key.clone(), new_flight_lock);
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        let _guard = lock.lock().await;
+        let _guard = gc.inflight.lock(key.clone()).await;
         if let Some(hit) = gc.get(&key) {
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            drop(_guard);
-            gc.inflight
-                .remove_if(&key, |_, v| Arc::ptr_eq(v, &lock) && Arc::strong_count(v) <= 2);
             self.metrics.geo_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
@@ -1281,19 +1277,14 @@ impl ZarrCaches {
             .geo_cache_misses
             .fetch_add(1, Ordering::Relaxed);
         let resolved = resolve_geo(store, group, meta).await;
-        let out = match resolved {
+        match resolved {
             Ok(geo) => {
                 let arc = Arc::new(geo);
                 gc.insert(key.clone(), Arc::clone(&arc));
                 Ok(arc)
             }
             Err(e) => Err(e),
-        };
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        drop(_guard);
-        gc.inflight
-            .remove_if(&key, |_, v| Arc::ptr_eq(v, &lock) && Arc::strong_count(v) <= 2);
-        out
+        }
     }
 }
 
@@ -1538,5 +1529,42 @@ mod tests {
         assert_eq!(cache.current_bytes(), 0);
         assert_eq!(cache.len(), 0);
         assert!(cache.is_empty());
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn zarr_hierarchy_and_geo_inflight_drop_prunes_registry_1661() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct NoopWake;
+        impl Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+
+        // 1. ZarrHierarchyCache: leader + unpolled follower drop prunes inflight to 0.
+        let hc = ZarrHierarchyCache::new();
+        let g1 = hc.lock_inflight("https://example.com/a.zarr").await;
+        assert_eq!(hc.inflight_len(), 1);
+        let mut f2 = Box::pin(hc.lock_inflight("https://example.com/a.zarr"));
+        assert!(matches!(f2.as_mut().poll(&mut cx), Poll::Pending));
+        drop(g1);
+        assert_eq!(hc.inflight_len(), 1);
+        drop(f2);
+        assert_eq!(hc.inflight_len(), 0);
+
+        // 2. ZarrGeoCache: leader + unpolled follower drop prunes inflight to 0.
+        let gc = ZarrGeoCache::new();
+        let g_geo = gc.inflight.lock(("".into(), "temp".into())).await;
+        assert_eq!(gc.inflight_len(), 1);
+        let mut f_geo = Box::pin(gc.inflight.lock(("".into(), "temp".into())));
+        assert!(matches!(f_geo.as_mut().poll(&mut cx), Poll::Pending));
+        drop(g_geo);
+        assert_eq!(gc.inflight_len(), 1);
+        drop(f_geo);
+        assert_eq!(gc.inflight_len(), 0);
     }
 }

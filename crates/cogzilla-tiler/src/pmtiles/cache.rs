@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use cogzilla_codec::{DecodedBand, DecodedTile};
 use cogzilla_io::{
-    ByteBudget, CogSource, EvictTarget, IoError, RangeResponse, RemoteValidator,
-    SingleflightLruCache,
+    ByteBudget, CogSource, EvictTarget, FlightLockGuard, FlightLockRegistry, IoError,
+    RangeResponse, RemoteValidator, SingleflightLruCache,
 };
 use cogzilla_pmtiles::{DirEntry, MAX_METADATA_BYTES, PmTilesHeader, PmTilesMetadata};
 use dashmap::DashMap;
@@ -184,7 +184,7 @@ impl OpenedPmTiles {
 
 pub struct PmTilesArchiveCache {
     pub map: DashMap<String, Arc<OpenedPmTiles>, ahash::RandomState>,
-    inflight: DashMap<String, Arc<tokio::sync::Mutex<()>>, ahash::RandomState>,
+    inflight: FlightLockRegistry<String>,
     pub(crate) budget: ByteBudget,
 }
 
@@ -210,7 +210,7 @@ impl PmTilesArchiveCache {
     pub fn new() -> Self {
         Self {
             map: DashMap::with_hasher(ahash::RandomState::new()),
-            inflight: DashMap::with_hasher(ahash::RandomState::new()),
+            inflight: FlightLockRegistry::new(),
             budget: ByteBudget::new(1024),
         }
     }
@@ -221,6 +221,11 @@ impl PmTilesArchiveCache {
 
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
+    }
+
+    #[inline(always)]
+    pub fn inflight_len(&self) -> usize {
+        self.inflight.len()
     }
 
     pub fn clear(&self) {
@@ -238,22 +243,12 @@ impl PmTilesArchiveCache {
         self.map.remove(&key);
     }
 
-    pub(crate) fn acquire_lock(&self, store_id: u64, url: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.inflight
-            .entry(archive_cache_key(store_id, url))
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    }
-
-    pub(crate) fn release_lock(
+    pub(crate) async fn lock_inflight(
         &self,
         store_id: u64,
         url: &str,
-        lock: &Arc<tokio::sync::Mutex<()>>,
-    ) {
-        let key = archive_cache_key(store_id, url);
-        self.inflight
-            .remove_if(&key, |_, v| Arc::ptr_eq(v, lock) && Arc::strong_count(v) <= 2);
+    ) -> FlightLockGuard<'_, String> {
+        self.inflight.lock(archive_cache_key(store_id, url)).await
     }
 
     pub(crate) fn touch(&self, entry: &OpenedPmTiles) {

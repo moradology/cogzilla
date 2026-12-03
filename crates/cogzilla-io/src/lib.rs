@@ -156,7 +156,8 @@ pub use backend::{
 };
 pub use error::UriFreshness;
 pub use budget::{
-    ByteBudget, EvictTarget, FlightLock, SampledCandidates, SingleflightLruCache, new_flight_lock,
+    ByteBudget, EvictTarget, FlightLockGuard, FlightLockRegistry, SampledCandidates,
+    SingleflightLruCache,
 };
 #[cfg(target_arch = "wasm32")]
 pub use byte_store::FetchByteStore;
