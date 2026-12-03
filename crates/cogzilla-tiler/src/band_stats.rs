@@ -1,5 +1,5 @@
-//! Re-export shim for band statistics from [`cogzilla_zonal::band_stats`],
-//! plus [`TilerContext`] and [`crate::gpu::GpuBackend`] convenience wrappers.
+//! Band statistics re-exported from [`cogzilla_zonal::band_stats`], plus
+//! [`TilerContext`]-aware convenience wrappers with optional GPU acceleration.
 
 pub use cogzilla_zonal::band_stats::{
     BandHistogram, BandStats, BandStatsAcc, BandStatsFinalize, StatCount, StatScalar, StatsOptions,
@@ -9,7 +9,7 @@ pub use cogzilla_zonal::band_stats::{
 use cogzilla_zonal::histogram::HistDtype;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::TilerContext;
+use crate::context::TilerContext;
 
 /// Compute band statistics on an f32 raster slice, using the context's GPU reducer when available
 /// and beneficial, and formats the identical TiTiler JSON object.
@@ -22,9 +22,7 @@ pub fn compute_f32_band_stats_with_context<S: CogBlockStore>(
     compute_f32_band_stats_with_gpu(ctx.gpu.as_deref(), pixels, description, opts)
 }
 
-/// Compute band statistics on an f32 raster slice, using an optional [`crate::gpu::GpuBackend`]
-/// reducer when available and beneficial.
-pub fn compute_f32_band_stats_with_gpu(
+fn compute_f32_band_stats_with_gpu_impl(
     gpu: Option<&crate::gpu::GpuBackend>,
     pixels: &[f32],
     description: &str,
@@ -49,8 +47,30 @@ pub fn compute_f32_band_stats_with_gpu(
     compute_f32_band_stats(pixels, description, opts)
 }
 
-/// Format GPU band statistics into the identical TiTiler JSON object.
-pub fn gpu_band_stats_to_json(
+/// Compute band statistics on an f32 raster slice, using an optional GPU
+/// reducer when available and beneficial.
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
+pub fn compute_f32_band_stats_with_gpu(
+    gpu: Option<&crate::gpu::GpuBackend>,
+    pixels: &[f32],
+    description: &str,
+    opts: &StatsOptions,
+) -> serde_json::Value {
+    compute_f32_band_stats_with_gpu_impl(gpu, pixels, description, opts)
+}
+
+#[cfg(not(feature = "server-compat"))]
+pub(crate) fn compute_f32_band_stats_with_gpu(
+    gpu: Option<&crate::gpu::GpuBackend>,
+    pixels: &[f32],
+    description: &str,
+    opts: &StatsOptions,
+) -> serde_json::Value {
+    compute_f32_band_stats_with_gpu_impl(gpu, pixels, description, opts)
+}
+
+fn gpu_band_stats_to_json_impl(
     gs: &crate::gpu::GpuBandStats,
     denom_pixels: usize,
     description: &str,
@@ -108,6 +128,32 @@ pub fn gpu_band_stats_to_json(
         description: Some(description.to_string()),
     }
     .to_json()
+}
+
+/// Format GPU band statistics into the identical TiTiler JSON object.
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
+pub fn gpu_band_stats_to_json(
+    gs: &crate::gpu::GpuBandStats,
+    denom_pixels: usize,
+    description: &str,
+    opts: &StatsOptions,
+    dtype: HistDtype,
+    values: Option<&[f32]>,
+) -> serde_json::Value {
+    gpu_band_stats_to_json_impl(gs, denom_pixels, description, opts, dtype, values)
+}
+
+#[cfg(not(feature = "server-compat"))]
+pub(crate) fn gpu_band_stats_to_json(
+    gs: &crate::gpu::GpuBandStats,
+    denom_pixels: usize,
+    description: &str,
+    opts: &StatsOptions,
+    dtype: HistDtype,
+    values: Option<&[f32]>,
+) -> serde_json::Value {
+    gpu_band_stats_to_json_impl(gs, denom_pixels, description, opts, dtype, values)
 }
 
 #[cfg(test)]
