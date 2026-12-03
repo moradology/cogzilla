@@ -142,9 +142,14 @@ pub struct ShardIndexTail {
     pub raw: Vec<u8>,
     pub start: u64,
     pub total_size: u64,
-    /// Optional object revision validator (e.g. HTTP `ETag`/`Last-Modified` or local `fs:` stamp)
-    /// captured atomically with the shard index so subsequent inner-chunk range reads can verify
-    /// they still target the same shard revision.
+}
+
+/// A [`ShardIndexTail`] paired with an optional object revision validator (e.g. HTTP
+/// `ETag`/`Last-Modified` or local `fs:` stamp) captured atomically with the shard index so
+/// subsequent inner-chunk range reads can verify they still target the same shard revision.
+#[derive(Debug, Clone)]
+pub struct ValidatedShardIndexTail {
+    pub tail: ShardIndexTail,
     pub validator: Option<String>,
 }
 
@@ -248,7 +253,7 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
     /// Fetch the trailing shard index (`index_bytes`) and optionally a bounded speculative tail of
     /// payload bytes in a single round-trip when `demanded_chunks` / `total_inner_chunks` /
     /// `uncompressed_shard_bytes` warrants it. Default delegates to
-    /// [`Self::get_suffix_with_size_and_validator`] for the exact `index_bytes`.
+    /// [`Self::get_suffix_with_size`] for the exact `index_bytes`.
     fn get_shard_index_tail<'a>(
         &'a self,
         key: &'a str,
@@ -258,10 +263,7 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         _uncompressed_shard_bytes: u64,
     ) -> BoxFuture<'a, Result<Option<ShardIndexTail>, ZarrError>> {
         Box::pin(async move {
-            let Some((raw, total_size, validator)) = self
-                .get_suffix_with_size_and_validator(key, index_bytes)
-                .await?
-            else {
+            let Some((raw, total_size)) = self.get_suffix_with_size(key, index_bytes).await? else {
                 return Ok(None);
             };
             let start = total_size.saturating_sub(raw.len() as u64);
@@ -269,8 +271,35 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
                 raw,
                 start,
                 total_size,
-                validator,
             }))
+        })
+    }
+
+    /// Like [`Self::get_shard_index_tail`], also returning an optional object revision validator
+    /// captured atomically with the shard index. Default delegates to
+    /// [`Self::get_shard_index_tail`] with `validator: None`.
+    fn get_shard_index_tail_validated<'a>(
+        &'a self,
+        key: &'a str,
+        index_bytes: u64,
+        demanded_chunks: usize,
+        total_inner_chunks: usize,
+        uncompressed_shard_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<ValidatedShardIndexTail>, ZarrError>> {
+        Box::pin(async move {
+            Ok(self
+                .get_shard_index_tail(
+                    key,
+                    index_bytes,
+                    demanded_chunks,
+                    total_inner_chunks,
+                    uncompressed_shard_bytes,
+                )
+                .await?
+                .map(|tail| ValidatedShardIndexTail {
+                    tail,
+                    validator: None,
+                }))
         })
     }
 

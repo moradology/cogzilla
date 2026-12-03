@@ -1381,6 +1381,16 @@ impl<S: ZarrByteStore> ZarrStore for ParquetRefInnerAdapter<S> {
         start: u64,
         end: u64,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.get_range_validated(key, start, end, None)
+    }
+
+    fn get_range_validated<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+        validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         match &self.0 {
             ByteStoreZarrAdapter::ByteStore {
                 base_uri, store, ..
@@ -1388,17 +1398,21 @@ impl<S: ZarrByteStore> ZarrStore for ParquetRefInnerAdapter<S> {
                 let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
                 let store = store.clone();
                 let key_owned = key.to_string();
+                let remote_val = validator.and_then(decode_remote_validator);
                 Box::pin(async move {
                     if start >= end {
                         return Ok(Some(Vec::new()));
                     }
-                    match store.zarr_fetch_range(&uri, start, end).await {
-                        Ok(bytes) => Ok(Some(bytes.to_vec())),
+                    match store
+                        .zarr_fetch_range_with_meta(&uri, start, end, remote_val.as_ref())
+                        .await
+                    {
+                        Ok(rr) => Ok(Some(rr.bytes.to_vec())),
                         Err(err) => map_io_err(key_owned, err),
                     }
                 })
             }
-            other => other.get_range(key, start, end),
+            other => other.get_range_validated(key, start, end, validator),
         }
     }
 
@@ -1426,6 +1440,19 @@ impl<S: ZarrByteStore> ZarrStore for ParquetRefInnerAdapter<S> {
         key: &'a str,
         suffix_bytes: u64,
     ) -> BoxFuture<'a, Result<Option<(Vec<u8>, u64)>, ZarrError>> {
+        Box::pin(async move {
+            Ok(self
+                .get_suffix_with_size_and_validator(key, suffix_bytes)
+                .await?
+                .map(|(b, sz, _)| (b, sz)))
+        })
+    }
+
+    fn get_suffix_with_size_and_validator<'a>(
+        &'a self,
+        key: &'a str,
+        suffix_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<cogzilla_zarr::store::SuffixWithSizeAndValidator>, ZarrError>> {
         match &self.0 {
             ByteStoreZarrAdapter::ByteStore {
                 base_uri, store, ..
@@ -1434,26 +1461,54 @@ impl<S: ZarrByteStore> ZarrStore for ParquetRefInnerAdapter<S> {
                 let store = store.clone();
                 let key_owned = key.to_string();
                 Box::pin(async move {
-                    match store.zarr_fetch_suffix_with_size(&uri, suffix_bytes).await {
-                        Ok(Some((bytes, total_size))) => {
-                            return Ok(Some((bytes.to_vec(), total_size)));
+                    match store.zarr_fetch_suffix_with_meta(&uri, suffix_bytes).await {
+                        Ok(Some(rr)) => {
+                            if let Some(total_size) = rr.total_size {
+                                let val = encode_remote_validator(
+                                    rr.etag.as_deref(),
+                                    rr.last_modified.as_deref(),
+                                );
+                                return Ok(Some((rr.bytes.to_vec(), total_size, val)));
+                            }
                         }
                         Ok(None) => {}
                         Err(err) => return map_io_err(key_owned, err),
                     }
-                    let total_size = match store.zarr_fetch_size(&uri).await {
-                        Ok(Some(sz)) => sz,
-                        Ok(None) => return Ok(None),
-                        Err(err) => return map_io_err(key_owned, err),
-                    };
-                    let start = total_size.saturating_sub(suffix_bytes);
-                    match store.zarr_fetch_range(&uri, start, total_size).await {
-                        Ok(bytes) => Ok(Some((bytes.to_vec(), total_size))),
-                        Err(err) => map_io_err(key_owned, err),
+                    for attempt in 0..2 {
+                        let total_size = match store.zarr_fetch_size(&uri).await {
+                            Ok(Some(sz)) => sz,
+                            Ok(None) => return Ok(None),
+                            Err(err) => return map_io_err(key_owned, err),
+                        };
+                        let start = total_size.saturating_sub(suffix_bytes);
+                        let expected_len = total_size.saturating_sub(start);
+                        match store
+                            .zarr_fetch_range_with_meta(&uri, start, total_size, None)
+                            .await
+                        {
+                            Ok(rr) => {
+                                let total_ok =
+                                    rr.total_size.is_none_or(|actual| actual == total_size);
+                                let len_ok = rr.bytes.len() as u64 == expected_len;
+                                if !total_ok || !len_ok {
+                                    if attempt == 0 {
+                                        continue;
+                                    }
+                                    return Err(ZarrError::SourceChanged { key: key_owned });
+                                }
+                                let val = encode_remote_validator(
+                                    rr.etag.as_deref(),
+                                    rr.last_modified.as_deref(),
+                                );
+                                return Ok(Some((rr.bytes.to_vec(), total_size, val)));
+                            }
+                            Err(err) => return map_io_err(key_owned, err),
+                        }
                     }
+                    Err(ZarrError::SourceChanged { key: key_owned })
                 })
             }
-            other => other.get_suffix_with_size(key, suffix_bytes),
+            other => other.get_suffix_with_size_and_validator(key, suffix_bytes),
         }
     }
 
@@ -1462,6 +1517,15 @@ impl<S: ZarrByteStore> ZarrStore for ParquetRefInnerAdapter<S> {
         key: &'a str,
         ranges: &'a [(u64, u64)],
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+        self.get_ranges_for_key_validated(key, ranges, None)
+    }
+
+    fn get_ranges_for_key_validated<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [(u64, u64)],
+        validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
         match &self.0 {
             ByteStoreZarrAdapter::ByteStore {
                 base_uri, store, ..
@@ -1469,6 +1533,7 @@ impl<S: ZarrByteStore> ZarrStore for ParquetRefInnerAdapter<S> {
                 let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
                 let store = store.clone();
                 let ranges_owned = ranges.to_vec();
+                let remote_val = validator.and_then(decode_remote_validator);
                 Box::pin(async move {
                     if ranges_owned.is_empty() {
                         return Ok(Vec::new());
@@ -1494,7 +1559,10 @@ impl<S: ZarrByteStore> ZarrStore for ParquetRefInnerAdapter<S> {
                     }
                     let fetch_reqs: Vec<(u64, u64)> =
                         reqs.iter().map(|&(_, s, l)| (s, l)).collect();
-                    match store.zarr_fetch_ranges(&uri, &fetch_reqs).await {
+                    match store
+                        .zarr_fetch_ranges_validated(&uri, &fetch_reqs, remote_val.as_ref())
+                        .await
+                    {
                         Ok(fetched) => {
                             for ((idx, _, _), data) in reqs.into_iter().zip(fetched) {
                                 out[idx] = Some(data.to_vec());
@@ -1511,7 +1579,7 @@ impl<S: ZarrByteStore> ZarrStore for ParquetRefInnerAdapter<S> {
                     }
                 })
             }
-            other => other.get_ranges_for_key(key, ranges),
+            other => other.get_ranges_for_key_validated(key, ranges, validator),
         }
     }
 
@@ -1571,8 +1639,10 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
 
     fn decoded_chunk_generation(&self) -> u64 {
         match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { .. } => 0,
+            Self::ByteStore { caches, .. } => caches.decoded_chunks.clear_epoch(),
             Self::Virtual(vs) => vs.decoded_chunk_generation(),
-            _ => 0,
         }
     }
 
@@ -1596,8 +1666,15 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
 
     fn get_decoded_chunk_at(&self, key: &str, generation: u64) -> Option<Arc<Vec<u8>>> {
         match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { .. } => None,
+            Self::ByteStore { caches, .. } => {
+                if caches.decoded_chunks.clear_epoch() != generation {
+                    return None;
+                }
+                self.get_decoded_chunk(key)
+            }
             Self::Virtual(vs) => vs.get_decoded_chunk_at(key, generation),
-            _ => self.get_decoded_chunk(key),
         }
     }
 
@@ -1621,8 +1698,21 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
 
     fn put_decoded_chunk_at(&self, key: &str, generation: u64, bytes: Arc<Vec<u8>>) {
         match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { .. } => {}
+            Self::ByteStore {
+                base_uri,
+                caches,
+                cache_scope,
+                ..
+            } => {
+                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let cache_key = scoped_cache_key(&uri, cache_scope.as_deref());
+                caches
+                    .decoded_chunks
+                    .put_if_epoch(Arc::from(cache_key), bytes, generation);
+            }
             Self::Virtual(vs) => vs.put_decoded_chunk_at(key, generation, bytes),
-            _ => self.put_decoded_chunk(key, bytes),
         }
     }
 
@@ -1869,6 +1959,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                         ))));
                                         return Ok(Some((out, total_size, validator)));
                                     }
+                                    let size_epoch = caches.remote_chunks.size_clear_epoch();
                                     let fetched: Result<
                                         Option<(Bytes, u64, Option<String>)>,
                                         cogzilla_io::IoError,
@@ -1879,9 +1970,11 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                         {
                                             Ok(Some(rr)) => {
                                                 if let Some(total_size) = rr.total_size {
-                                                    caches
-                                                        .remote_chunks
-                                                        .record_size(&size_key, Some(total_size));
+                                                    caches.remote_chunks.record_size_if_epoch(
+                                                        &size_key,
+                                                        Some(total_size),
+                                                        size_epoch,
+                                                    );
                                                     let val = encode_remote_validator(
                                                         rr.etag.as_deref(),
                                                         rr.last_modified.as_deref(),
@@ -1892,25 +1985,45 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                             Ok(None) => {}
                                             Err(err) => return Err(err),
                                         }
-                                        let total_size_opt = match store.zarr_fetch_size(&uri).await {
-                                            Ok(sz) => {
-                                                caches.remote_chunks.record_size(&size_key, sz);
-                                                sz
+                                        for attempt in 0..2 {
+                                            let Some(total_size) =
+                                                store.zarr_fetch_size(&uri).await?
+                                            else {
+                                                return Ok(None);
+                                            };
+                                            let start = total_size.saturating_sub(suffix_bytes);
+                                            let expected_len = total_size.saturating_sub(start);
+                                            let rr = store
+                                                .zarr_fetch_range_with_meta(
+                                                    &uri, start, total_size, None,
+                                                )
+                                                .await?;
+                                            let total_ok = rr
+                                                .total_size
+                                                .is_none_or(|actual| actual == total_size);
+                                            let len_ok = rr.bytes.len() as u64 == expected_len;
+                                            if !total_ok || !len_ok {
+                                                if attempt == 0 {
+                                                    continue;
+                                                }
+                                                return Err(cogzilla_io::IoError::SourceChanged {
+                                                    url: uri.clone(),
+                                                });
                                             }
-                                            Err(err) => return Err(err),
-                                        };
-                                        let Some(total_size) = total_size_opt else {
-                                            return Ok(None);
-                                        };
-                                        let start = total_size.saturating_sub(suffix_bytes);
-                                        let rr = store
-                                            .zarr_fetch_range_with_meta(&uri, start, total_size, None)
-                                            .await?;
-                                        let val = encode_remote_validator(
-                                            rr.etag.as_deref(),
-                                            rr.last_modified.as_deref(),
-                                        );
-                                        Ok(Some((rr.bytes, total_size, val)))
+                                            caches.remote_chunks.record_size_if_epoch(
+                                                &size_key,
+                                                Some(total_size),
+                                                size_epoch,
+                                            );
+                                            let val = encode_remote_validator(
+                                                rr.etag.as_deref(),
+                                                rr.last_modified.as_deref(),
+                                            );
+                                            return Ok(Some((rr.bytes, total_size, val)));
+                                        }
+                                        Err(cogzilla_io::IoError::SourceChanged {
+                                            url: uri.clone(),
+                                        })
                                     }
                                     .await;
                                     match fetched {
@@ -2038,9 +2151,31 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         total_inner_chunks: usize,
         uncompressed_shard_bytes: u64,
     ) -> BoxFuture<'a, Result<Option<cogzilla_zarr::ShardIndexTail>, ZarrError>> {
+        Box::pin(async move {
+            Ok(self
+                .get_shard_index_tail_validated(
+                    key,
+                    index_bytes,
+                    demanded_chunks,
+                    total_inner_chunks,
+                    uncompressed_shard_bytes,
+                )
+                .await?
+                .map(|vt| vt.tail))
+        })
+    }
+
+    fn get_shard_index_tail_validated<'a>(
+        &'a self,
+        key: &'a str,
+        index_bytes: u64,
+        demanded_chunks: usize,
+        total_inner_chunks: usize,
+        uncompressed_shard_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<cogzilla_zarr::ValidatedShardIndexTail>, ZarrError>> {
         match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            Self::Local { fs, .. } => fs.get_shard_index_tail(
+            Self::Local { fs, .. } => fs.get_shard_index_tail_validated(
                 key,
                 index_bytes,
                 demanded_chunks,
@@ -2085,39 +2220,92 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                         const SPECULATIVE_INFLIGHT_BUDGET: u64 = 1024 * 1024;
                         const SMALL_UNCOMPRESSED_SHARD_CAP: u64 = 2 * 1024 * 1024;
 
-                        let cached_speculative_tail = |total_size: u64| -> Option<(Bytes, u64)> {
-                            let packed = caches.remote_chunks.get(&whole_shard_key)?;
-                            if packed.len() < 8 {
-                                return None;
-                            }
-                            let start = u64::from_le_bytes(packed[..8].try_into().ok()?);
-                            let payload = packed.slice(8..);
-                            if start.checked_add(payload.len() as u64) == Some(total_size)
-                                && (payload.len() as u64) >= index_bytes
-                            {
-                                Some((payload, start))
-                            } else {
-                                None
-                            }
-                        };
+                        // Pack (total_size, start, validator, tail_bytes) as ONE revision-owned
+                        // record so speculative tails can never be paired with a different
+                        // revision's validator (#1703).
+                        let pack_speculative_tail =
+                            |tail: &[u8], start: u64, total_size: u64, validator: Option<&str>| {
+                                let val_bytes = validator.map(str::as_bytes);
+                                let val_len_u32 = val_bytes
+                                    .and_then(|b| u32::try_from(b.len()).ok())
+                                    .filter(|&n| n < u32::MAX);
+                                let extra = val_len_u32.map_or(0, |n| n as usize);
+                                let mut packed = Vec::with_capacity(20 + extra + tail.len());
+                                packed.extend_from_slice(&total_size.to_le_bytes());
+                                packed.extend_from_slice(&start.to_le_bytes());
+                                match (val_bytes, val_len_u32) {
+                                    (Some(vb), Some(n)) => {
+                                        packed.extend_from_slice(&n.to_le_bytes());
+                                        packed.extend_from_slice(vb);
+                                    }
+                                    _ => {
+                                        packed.extend_from_slice(&u32::MAX.to_le_bytes());
+                                    }
+                                }
+                                packed.extend_from_slice(tail);
+                                Bytes::from(packed)
+                            };
+
+                        let cached_speculative_tail =
+                            |expected_total_size: u64,
+                             expected_validator: Option<&str>|
+                             -> Option<(Bytes, u64, Option<String>)> {
+                                let packed = caches.remote_chunks.get(&whole_shard_key)?;
+                                if packed.len() < 20 {
+                                    return None;
+                                }
+                                let rec_total = u64::from_le_bytes(packed[0..8].try_into().ok()?);
+                                let start = u64::from_le_bytes(packed[8..16].try_into().ok()?);
+                                let val_tag = u32::from_le_bytes(packed[16..20].try_into().ok()?);
+                                let (rec_validator, payload_offset) = if val_tag == u32::MAX {
+                                    (None, 20usize)
+                                } else {
+                                    let vlen = usize::try_from(val_tag).ok()?;
+                                    let vend = 20usize.checked_add(vlen)?;
+                                    if vend > packed.len() {
+                                        return None;
+                                    }
+                                    let vstr = std::str::from_utf8(&packed[20..vend]).ok()?;
+                                    (Some(vstr.to_string()), vend)
+                                };
+                                if rec_total != expected_total_size
+                                    || rec_validator.as_deref() != expected_validator
+                                {
+                                    return None;
+                                }
+                                let payload = packed.slice(payload_offset..);
+                                if start.checked_add(payload.len() as u64) == Some(rec_total)
+                                    && (payload.len() as u64) >= index_bytes
+                                {
+                                    Some((payload, start, rec_validator))
+                                } else {
+                                    None
+                                }
+                            };
 
                         loop {
                             if let Some((footer, total_size, validator)) =
                                 caches.shard_indexes.get_with_validator(&canonical_key)
                             {
-                                if let Some((tail, start)) = cached_speculative_tail(total_size) {
-                                    return Ok(Some(cogzilla_zarr::ShardIndexTail {
-                                        raw: tail.to_vec(),
-                                        start,
-                                        total_size,
-                                        validator,
+                                if let Some((tail, start, tail_val)) =
+                                    cached_speculative_tail(total_size, validator.as_deref())
+                                {
+                                    return Ok(Some(cogzilla_zarr::ValidatedShardIndexTail {
+                                        tail: cogzilla_zarr::ShardIndexTail {
+                                            raw: tail.to_vec(),
+                                            start,
+                                            total_size,
+                                        },
+                                        validator: tail_val,
                                     }));
                                 }
                                 let start = total_size.saturating_sub(footer.len() as u64);
-                                return Ok(Some(cogzilla_zarr::ShardIndexTail {
-                                    raw: footer.to_vec(),
-                                    start,
-                                    total_size,
+                                return Ok(Some(cogzilla_zarr::ValidatedShardIndexTail {
+                                    tail: cogzilla_zarr::ShardIndexTail {
+                                        raw: footer.to_vec(),
+                                        start,
+                                        total_size,
+                                    },
                                     validator,
                                 }));
                             }
@@ -2128,22 +2316,29 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                     if let Some((footer, total_size, validator)) =
                                         caches.shard_indexes.get_with_validator(&canonical_key)
                                     {
-                                        if let Some((tail, start)) =
-                                            cached_speculative_tail(total_size)
+                                        if let Some((tail, start, tail_val)) =
+                                            cached_speculative_tail(
+                                                total_size,
+                                                validator.as_deref(),
+                                            )
                                         {
                                             let raw = tail.to_vec();
                                             flight.finish(Ok(Some((
                                                 tail,
                                                 start,
                                                 total_size,
-                                                validator.clone(),
+                                                tail_val.clone(),
                                             ))));
-                                            return Ok(Some(cogzilla_zarr::ShardIndexTail {
-                                                raw,
-                                                start,
-                                                total_size,
-                                                validator,
-                                            }));
+                                            return Ok(Some(
+                                                cogzilla_zarr::ValidatedShardIndexTail {
+                                                    tail: cogzilla_zarr::ShardIndexTail {
+                                                        raw,
+                                                        start,
+                                                        total_size,
+                                                    },
+                                                    validator: tail_val,
+                                                },
+                                            ));
                                         }
                                         let start =
                                             total_size.saturating_sub(footer.len() as u64);
@@ -2153,13 +2348,18 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                             total_size,
                                             validator.clone(),
                                         ))));
-                                        return Ok(Some(cogzilla_zarr::ShardIndexTail {
-                                            raw: footer.to_vec(),
-                                            start,
-                                            total_size,
+                                        return Ok(Some(cogzilla_zarr::ValidatedShardIndexTail {
+                                            tail: cogzilla_zarr::ShardIndexTail {
+                                                raw: footer.to_vec(),
+                                                start,
+                                                total_size,
+                                            },
                                             validator,
                                         }));
                                     }
+
+                                    let remote_epoch = caches.remote_chunks.clear_epoch();
+                                    let size_epoch = caches.remote_chunks.size_clear_epoch();
 
                                     // Per-array prefix (strip trailing chunk coordinates after `/c/`,
                                     // or fall back to stripping the final path segment for `.`-separated
@@ -2229,47 +2429,57 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                                 rr.last_modified.as_deref(),
                                             );
                                             let bytes = rr.bytes;
-                                            caches
-                                                .remote_chunks
-                                                .record_size(&size_key, Some(total_size));
-                                            if let Some(ref hint_key) = array_size_hint_key {
-                                                caches
-                                                    .remote_chunks
-                                                    .record_size(hint_key, Some(total_size));
-                                            }
                                             let tail_start =
                                                 total_size.saturating_sub(bytes.len() as u64);
-                                            // Publish speculative tail (whole small shard or
-                                            // partial tail up to SPECULATIVE_MAX_BYTES + index_bytes)
-                                            // into byte-accounted remote_chunks BEFORE publishing
-                                            // the footer so sibling/repeat reads hit cache with 0 GETs.
-                                            if (bytes.len() as u64) > index_bytes
-                                                && (bytes.len() as u64)
-                                                    <= SPECULATIVE_MAX_BYTES
-                                                        .saturating_add(index_bytes)
-                                            {
-                                                let mut packed =
-                                                    Vec::with_capacity(8 + bytes.len());
-                                                packed.extend_from_slice(&tail_start.to_le_bytes());
-                                                packed.extend_from_slice(&bytes);
-                                                caches.remote_chunks.put(
-                                                    Arc::clone(&whole_shard_key),
-                                                    Bytes::from(packed),
+                                            if flight.is_fresh() {
+                                                caches.remote_chunks.record_size_if_epoch(
+                                                    &size_key,
+                                                    Some(total_size),
+                                                    size_epoch,
                                                 );
-                                            }
-                                            // Retain ONLY the compact footer in durable shard_indexes
-                                            // so speculative payload bytes are never pinned there.
-                                            if (bytes.len() as u64) >= index_bytes {
-                                                let footer_start =
-                                                    bytes.len() - index_bytes as usize;
-                                                let compact_footer =
-                                                    Bytes::copy_from_slice(&bytes[footer_start..]);
-                                                flight.put_index_if_fresh(
-                                                    Arc::clone(&canonical_key),
-                                                    compact_footer,
-                                                    total_size,
-                                                    validator.clone(),
-                                                );
+                                                if let Some(ref hint_key) = array_size_hint_key {
+                                                    caches.remote_chunks.record_size_if_epoch(
+                                                        hint_key,
+                                                        Some(total_size),
+                                                        size_epoch,
+                                                    );
+                                                }
+                                                // Publish speculative tail (whole small shard or
+                                                // partial tail up to SPECULATIVE_MAX_BYTES + index_bytes)
+                                                // as ONE revision-owned record gated on flight epoch
+                                                // BEFORE publishing the footer.
+                                                if (bytes.len() as u64) > index_bytes
+                                                    && (bytes.len() as u64)
+                                                        <= SPECULATIVE_MAX_BYTES
+                                                            .saturating_add(index_bytes)
+                                                {
+                                                    let packed = pack_speculative_tail(
+                                                        &bytes,
+                                                        tail_start,
+                                                        total_size,
+                                                        validator.as_deref(),
+                                                    );
+                                                    caches.remote_chunks.put_if_epoch(
+                                                        Arc::clone(&whole_shard_key),
+                                                        packed,
+                                                        remote_epoch,
+                                                    );
+                                                }
+                                                // Retain ONLY the compact footer in durable shard_indexes
+                                                // so speculative payload bytes are never pinned there.
+                                                if (bytes.len() as u64) >= index_bytes {
+                                                    let footer_start =
+                                                        bytes.len() - index_bytes as usize;
+                                                    let compact_footer = Bytes::copy_from_slice(
+                                                        &bytes[footer_start..],
+                                                    );
+                                                    flight.put_index_if_fresh(
+                                                        Arc::clone(&canonical_key),
+                                                        compact_footer,
+                                                        total_size,
+                                                        validator.clone(),
+                                                    );
+                                                }
                                             }
                                             let raw = bytes.to_vec();
                                             flight.finish(Ok(Some((
@@ -2278,67 +2488,103 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                                 total_size,
                                                 validator.clone(),
                                             ))));
-                                            return Ok(Some(cogzilla_zarr::ShardIndexTail {
-                                                raw,
-                                                start: tail_start,
-                                                total_size,
-                                                validator,
-                                            }));
+                                            return Ok(Some(
+                                                cogzilla_zarr::ValidatedShardIndexTail {
+                                                    tail: cogzilla_zarr::ShardIndexTail {
+                                                        raw,
+                                                        start: tail_start,
+                                                        total_size,
+                                                    },
+                                                    validator,
+                                                },
+                                            ));
                                         }
                                         Ok(_) => {
-                                            // Origin lacks suffix-range support: fall back to size + range.
-                                            let sz_res = store.zarr_fetch_size(&uri).await;
-                                            match sz_res {
-                                                Ok(Some(total_size)) => {
-                                                    caches
-                                                        .remote_chunks
-                                                        .record_size(&size_key, Some(total_size));
+                                            // Origin lacks suffix-range support: fall back to size + range
+                                            // with total_size + range-length consistency check.
+                                            type FallbackTailResult =
+                                                Result<Option<(Bytes, u64, u64, Option<String>)>, IoError>;
+                                            let fallback_res: FallbackTailResult = async {
+                                                for attempt in 0..2 {
+                                                    let Some(total_size) =
+                                                        store.zarr_fetch_size(&uri).await?
+                                                    else {
+                                                        return Ok(None);
+                                                    };
                                                     let start =
                                                         total_size.saturating_sub(index_bytes);
-                                                    match store
+                                                    let expected_len =
+                                                        total_size.saturating_sub(start);
+                                                    let rr = store
                                                         .zarr_fetch_range_with_meta(
                                                             &uri, start, total_size, None,
                                                         )
-                                                        .await
-                                                    {
-                                                        Ok(rr) => {
-                                                            let validator = encode_remote_validator(
-                                                                rr.etag.as_deref(),
-                                                                rr.last_modified.as_deref(),
+                                                        .await?;
+                                                    let total_ok = rr.total_size.is_none_or(
+                                                        |actual| actual == total_size,
+                                                    );
+                                                    let len_ok =
+                                                        rr.bytes.len() as u64 == expected_len;
+                                                    if !total_ok || !len_ok {
+                                                        if attempt == 0 {
+                                                            continue;
+                                                        }
+                                                        return Err(IoError::SourceChanged {
+                                                            url: uri.clone(),
+                                                        });
+                                                    }
+                                                    let validator = encode_remote_validator(
+                                                        rr.etag.as_deref(),
+                                                        rr.last_modified.as_deref(),
+                                                    );
+                                                    let compact =
+                                                        Bytes::copy_from_slice(&rr.bytes);
+                                                    return Ok(Some((
+                                                        compact, start, total_size, validator,
+                                                    )));
+                                                }
+                                                Err(IoError::SourceChanged { url: uri.clone() })
+                                            }
+                                            .await;
+                                            match fallback_res {
+                                                Ok(Some((
+                                                    compact,
+                                                    start,
+                                                    total_size,
+                                                    validator,
+                                                ))) => {
+                                                    if flight.is_fresh() {
+                                                        caches
+                                                            .remote_chunks
+                                                            .record_size_if_epoch(
+                                                                &size_key,
+                                                                Some(total_size),
+                                                                size_epoch,
                                                             );
-                                                            let compact =
-                                                                Bytes::copy_from_slice(&rr.bytes);
-                                                            flight.put_index_if_fresh(
-                                                                Arc::clone(&canonical_key),
-                                                                compact.clone(),
-                                                                total_size,
-                                                                validator.clone(),
-                                                            );
-                                                            let raw = compact.to_vec();
-                                                            flight.finish(Ok(Some((
-                                                                compact,
+                                                        flight.put_index_if_fresh(
+                                                            Arc::clone(&canonical_key),
+                                                            compact.clone(),
+                                                            total_size,
+                                                            validator.clone(),
+                                                        );
+                                                    }
+                                                    let raw = compact.to_vec();
+                                                    flight.finish(Ok(Some((
+                                                        compact,
+                                                        start,
+                                                        total_size,
+                                                        validator.clone(),
+                                                    ))));
+                                                    return Ok(Some(
+                                                        cogzilla_zarr::ValidatedShardIndexTail {
+                                                            tail: cogzilla_zarr::ShardIndexTail {
+                                                                raw,
                                                                 start,
                                                                 total_size,
-                                                                validator.clone(),
-                                                            ))));
-                                                            return Ok(Some(
-                                                                cogzilla_zarr::ShardIndexTail {
-                                                                    raw,
-                                                                    start,
-                                                                    total_size,
-                                                                    validator,
-                                                                },
-                                                            ));
-                                                        }
-                                                        Err(err) => {
-                                                            let shared = Arc::new(err);
-                                                            flight.finish(Err(Arc::clone(&shared)));
-                                                            return map_io_err(
-                                                                key_owned,
-                                                                IoError::Shared(shared),
-                                                            );
-                                                        }
-                                                    }
+                                                            },
+                                                            validator,
+                                                        },
+                                                    ));
                                                 }
                                                 Ok(None) => {
                                                     flight.finish(Ok(None));
@@ -2383,12 +2629,16 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                                     };
                                     match outcome {
                                         Some(Ok(Some((bytes, start, total_size, validator)))) => {
-                                            return Ok(Some(cogzilla_zarr::ShardIndexTail {
-                                                raw: bytes.to_vec(),
-                                                start,
-                                                total_size,
-                                                validator,
-                                            }));
+                                            return Ok(Some(
+                                                cogzilla_zarr::ValidatedShardIndexTail {
+                                                    tail: cogzilla_zarr::ShardIndexTail {
+                                                        raw: bytes.to_vec(),
+                                                        start,
+                                                        total_size,
+                                                    },
+                                                    validator,
+                                                },
+                                            ));
                                         }
                                         Some(Ok(None)) => return Ok(None),
                                         Some(Err(shared)) => {
@@ -2410,16 +2660,18 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                             return Ok(None);
                         };
                         let start = total_size.saturating_sub(raw.len() as u64);
-                        Ok(Some(cogzilla_zarr::ShardIndexTail {
-                            raw,
-                            start,
-                            total_size,
+                        Ok(Some(cogzilla_zarr::ValidatedShardIndexTail {
+                            tail: cogzilla_zarr::ShardIndexTail {
+                                raw,
+                                start,
+                                total_size,
+                            },
                             validator,
                         }))
                     }
                 })
             }
-            Self::Virtual(vs) => vs.get_shard_index_tail(
+            Self::Virtual(vs) => vs.get_shard_index_tail_validated(
                 key,
                 index_bytes,
                 demanded_chunks,
@@ -3429,5 +3681,317 @@ mod tests {
         let res = follower.await.unwrap().expect("follower must recover after owner abort");
         assert_eq!(res.len(), 4);
         assert_eq!(store2.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn speculative_tail_clear_epoch_does_not_pair_stale_tail_with_fresh_validator_1703() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        #[derive(Clone)]
+        struct TwoRevTailStore {
+            calls: Arc<AtomicUsize>,
+            entered_a: Arc<Notify>,
+            release_a: Arc<Notify>,
+        }
+        impl ByteStore for TwoRevTailStore {
+            async fn get_range(
+                &self,
+                _uri: &str,
+                _offset: u64,
+                _len: u64,
+            ) -> Result<cogzilla_io::RangeResponse, IoError> {
+                unreachable!()
+            }
+            async fn get_suffix(
+                &self,
+                _uri: &str,
+                _suffix_len: u64,
+            ) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Revision A (equal size 16 bytes, distinct payload & validator).
+                    self.entered_a.notify_one();
+                    self.release_a.notified().await;
+                    Ok(Some(cogzilla_io::RangeResponse {
+                        bytes: Bytes::from_static(b"AAAA_PAYLOAD_IDX"),
+                        total_size: Some(16),
+                        etag: Some("\"rev-A\"".to_string()),
+                        last_modified: None,
+                    }))
+                } else {
+                    // Revision B (equal size 16 bytes, distinct payload & validator).
+                    Ok(Some(cogzilla_io::RangeResponse {
+                        bytes: Bytes::from_static(b"BBBB_PAYLOAD_IDX"),
+                        total_size: Some(16),
+                        etag: Some("\"rev-B\"".to_string()),
+                        last_modified: None,
+                    }))
+                }
+            }
+            async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
+                Ok(Some(16))
+            }
+            async fn get_ranges(
+                &self,
+                _uri: &str,
+                _reqs: &[TileByteReq],
+                _max_concurrency: usize,
+            ) -> Result<Vec<Bytes>, IoError> {
+                unreachable!()
+            }
+            async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
+                unreachable!()
+            }
+        }
+        impl ZarrByteStore for TwoRevTailStore {}
+
+        let store = TwoRevTailStore {
+            calls: Arc::new(AtomicUsize::new(0)),
+            entered_a: Arc::new(Notify::new()),
+            release_a: Arc::new(Notify::new()),
+        };
+        let caches = Arc::new(ZarrCaches::new());
+        let adapter = ByteStoreZarrAdapter::from_url(
+            "https://example.com/sharded",
+            store.clone(),
+            Arc::clone(&caches),
+        )
+        .unwrap();
+
+        // Start flight A and pause before it returns.
+        let a_adapter = adapter.clone();
+        let task_a = tokio::spawn(async move {
+            a_adapter
+                .get_shard_index_tail_validated("c/0", 4, 2, 4, 16)
+                .await
+                .unwrap()
+                .expect("tail A")
+        });
+        store.entered_a.notified().await;
+
+        // Clear caches while A is in flight, then run B to completion FIRST.
+        caches.clear();
+        let tail_b = adapter
+            .get_shard_index_tail_validated("c/0", 4, 2, 4, 16)
+            .await
+            .unwrap()
+            .expect("tail B");
+        assert_eq!(tail_b.tail.raw, b"BBBB_PAYLOAD_IDX");
+        assert_eq!(tail_b.validator.as_deref(), Some("e:\"rev-B\""));
+
+        // Now let stale equal-sized flight A finish LAST.
+        store.release_a.notify_one();
+        let tail_a = task_a.await.unwrap();
+        assert_eq!(tail_a.tail.raw, b"AAAA_PAYLOAD_IDX");
+
+        // Subsequent reader MUST see B's payload + B's validator, NEVER A's tail paired with B's validator!
+        let calls_before = store.calls.load(Ordering::SeqCst);
+        let warm = adapter
+            .get_shard_index_tail_validated("c/0", 4, 2, 4, 16)
+            .await
+            .unwrap()
+            .expect("warm tail");
+        assert_eq!(store.calls.load(Ordering::SeqCst), calls_before);
+        assert_eq!(warm.tail.raw, b"BBBB_PAYLOAD_IDX");
+        assert_eq!(warm.validator.as_deref(), Some("e:\"rev-B\""));
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn clear_epoch_gates_full_object_get_size_and_decoded_writes_1703() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        #[derive(Clone)]
+        struct PausedFullObjStore {
+            calls: Arc<AtomicUsize>,
+            entered_a: Arc<Notify>,
+            release_a: Arc<Notify>,
+        }
+        impl ByteStore for PausedFullObjStore {
+            async fn get_range(
+                &self,
+                _uri: &str,
+                _offset: u64,
+                _len: u64,
+            ) -> Result<cogzilla_io::RangeResponse, IoError> {
+                unreachable!()
+            }
+            async fn get_suffix(
+                &self,
+                _uri: &str,
+                _suffix_len: u64,
+            ) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
+                Ok(None)
+            }
+            async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
+                Ok(Some(8))
+            }
+            async fn get_ranges(
+                &self,
+                _uri: &str,
+                _reqs: &[TileByteReq],
+                _max_concurrency: usize,
+            ) -> Result<Vec<Bytes>, IoError> {
+                unreachable!()
+            }
+            async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    self.entered_a.notify_one();
+                    self.release_a.notified().await;
+                    Ok(Bytes::from_static(b"OLD_FULL"))
+                } else {
+                    Ok(Bytes::from_static(b"NEW_FULL"))
+                }
+            }
+        }
+        impl ZarrByteStore for PausedFullObjStore {}
+
+        let store = PausedFullObjStore {
+            calls: Arc::new(AtomicUsize::new(0)),
+            entered_a: Arc::new(Notify::new()),
+            release_a: Arc::new(Notify::new()),
+        };
+        let caches = Arc::new(ZarrCaches::new());
+        let adapter = ByteStoreZarrAdapter::from_url(
+            "https://example.com/unsharded",
+            store.clone(),
+            Arc::clone(&caches),
+        )
+        .unwrap();
+
+        let pre_clear_decoded_gen = adapter.decoded_chunk_generation();
+
+        // Pause loader A inside ZarrStore::get across caches.clear().
+        let a_adapter = adapter.clone();
+        let task_a = tokio::spawn(async move { a_adapter.get("c/0/0").await.unwrap() });
+        store.entered_a.notified().await;
+
+        caches.clear();
+
+        // Loader B runs after clear() without waiting on detached A and populates NEW_FULL.
+        let got_b = adapter.get("c/0/0").await.unwrap();
+        assert_eq!(got_b.as_deref(), Some(b"NEW_FULL".as_slice()));
+
+        // Release stale loader A; it must NOT overwrite NEW_FULL in remote_chunks.
+        store.release_a.notify_one();
+        let got_a = task_a.await.unwrap();
+        assert_eq!(got_a.as_deref(), Some(b"OLD_FULL".as_slice()));
+
+        let calls_before = store.calls.load(Ordering::SeqCst);
+        let warm = adapter.get("c/0/0").await.unwrap();
+        assert_eq!(store.calls.load(Ordering::SeqCst), calls_before);
+        assert_eq!(warm.as_deref(), Some(b"NEW_FULL".as_slice()));
+
+        // Pre-clear decoded write on ZarrStoreAdapter must be dropped after clear().
+        adapter.put_decoded_chunk_at(
+            "c/0/0",
+            pre_clear_decoded_gen,
+            Arc::new(b"STALE_DECODED".to_vec()),
+        );
+        assert!(adapter.get_decoded_chunk("c/0/0").is_none());
+        let post_clear_gen = adapter.decoded_chunk_generation();
+        assert_ne!(pre_clear_decoded_gen, post_clear_gen);
+        adapter.put_decoded_chunk_at(
+            "c/0/0",
+            post_clear_gen,
+            Arc::new(b"FRESH_DECODED".to_vec()),
+        );
+        assert_eq!(
+            adapter
+                .get_decoded_chunk_at("c/0/0", post_clear_gen)
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(b"FRESH_DECODED".as_slice())
+        );
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn size_plus_range_fallback_retries_on_total_size_or_length_disagreement_1703() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct FallbackResizeStore {
+            size_calls: Arc<AtomicUsize>,
+            range_calls: Arc<AtomicUsize>,
+        }
+        impl ByteStore for FallbackResizeStore {
+            async fn get_range(
+                &self,
+                _uri: &str,
+                _offset: u64,
+                _len: u64,
+            ) -> Result<cogzilla_io::RangeResponse, IoError> {
+                let n = self.range_calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // First attempt: total_size disagrees (20 != 16 from get_size).
+                    Ok(cogzilla_io::RangeResponse {
+                        bytes: Bytes::from_static(b"BAD1"),
+                        total_size: Some(20),
+                        etag: Some("\"v1\"".to_string()),
+                        last_modified: None,
+                    })
+                } else {
+                    // Retry attempt: total_size agrees (20 == 20) and length matches (4).
+                    Ok(cogzilla_io::RangeResponse {
+                        bytes: Bytes::from_static(b"OK20"),
+                        total_size: Some(20),
+                        etag: Some("\"v2\"".to_string()),
+                        last_modified: None,
+                    })
+                }
+            }
+            async fn get_suffix(
+                &self,
+                _uri: &str,
+                _suffix_len: u64,
+            ) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
+                // Simulate origin without suffix-range support.
+                Ok(None)
+            }
+            async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
+                let n = self.size_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(if n == 0 { 16 } else { 20 }))
+            }
+            async fn get_ranges(
+                &self,
+                _uri: &str,
+                _reqs: &[TileByteReq],
+                _max_concurrency: usize,
+            ) -> Result<Vec<Bytes>, IoError> {
+                unreachable!()
+            }
+            async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
+                unreachable!()
+            }
+        }
+        impl ZarrByteStore for FallbackResizeStore {}
+
+        let store = FallbackResizeStore {
+            size_calls: Arc::new(AtomicUsize::new(0)),
+            range_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let caches = Arc::new(ZarrCaches::new());
+        let adapter = ByteStoreZarrAdapter::from_url(
+            "https://example.com/fallback",
+            store.clone(),
+            Arc::clone(&caches),
+        )
+        .unwrap();
+
+        let vtail = adapter
+            .get_shard_index_tail_validated("c/0", 4, 1, 4, 20)
+            .await
+            .expect("retry should succeed on consistent second attempt")
+            .expect("tail present");
+        assert_eq!(store.size_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store.range_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(vtail.tail.total_size, 20);
+        assert_eq!(vtail.tail.raw, b"OK20");
+        assert_eq!(vtail.validator.as_deref(), Some("e:\"v2\""));
     }
 }

@@ -53,6 +53,7 @@ struct VarGrid {
 struct CachedFooter {
     parq_key: String,
     file_size: u64,
+    validator: Option<String>,
     meta: Arc<cogzilla_parquet::FileMetaData>,
     rg_row_starts: Vec<u64>,
 }
@@ -110,7 +111,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
 }
 
 type CachedRowGroupEntries = Arc<Vec<Option<ChunkLocation>>>;
-type RowGroupCache = BoundedCache<(String, usize), CachedRowGroupEntries>;
+type RowGroupCache = BoundedCache<(String, Option<String>, usize), CachedRowGroupEntries>;
 
 /// Virtual Zarr v2 store backed by Kerchunk Parquet partition files (`refs.<N>.parq`).
 pub struct ParquetRefStore<S> {
@@ -259,7 +260,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         self.row_groups
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain_keys(|(k, _)| !stale.contains(k));
+            .retain_keys(|(k, _, _)| !stale.contains(k));
         self.generation.fetch_add(1, Ordering::AcqRel);
         true
     }
@@ -317,16 +318,16 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         }
 
         for cand in misses {
-            let pre_validator = if let Some(kv) = &self.key_validator {
-                kv.probe_key(&cand).await
-            } else {
-                None
-            };
-            let Some((tail, file_size)) = self
+            let Some((tail, file_size, suffix_validator)) = self
                 .inner
-                .get_suffix_with_size(&cand, SPECULATIVE_FOOTER_BYTES)
+                .get_suffix_with_size_and_validator(&cand, SPECULATIVE_FOOTER_BYTES)
                 .await?
             else {
+                let miss_validator = if let Some(kv) = &self.key_validator {
+                    kv.probe_key(&cand).await
+                } else {
+                    None
+                };
                 let _publish_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
                 if self.refs_generation() == pinned_gen {
                     self.footers
@@ -335,13 +336,24 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                         .insert(
                             cand,
                             CachedFooterEntry {
-                                validator: pre_validator,
+                                validator: miss_validator,
                                 footer: None,
                             },
                         );
                 }
                 continue;
             };
+            let footer_validator = match suffix_validator {
+                Some(v) => Some(v),
+                None => {
+                    if let Some(kv) = &self.key_validator {
+                        kv.probe_key(&cand).await
+                    } else {
+                        None
+                    }
+                }
+            };
+            let footer_validator_ref = footer_validator.as_deref();
             let meta = parse_footer_with_fetch(
                 &tail,
                 file_size,
@@ -349,7 +361,12 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                     let cand_ref = &cand;
                     async move {
                         self.inner
-                            .get_range(cand_ref, offset, offset + length)
+                            .get_range_validated(
+                                cand_ref,
+                                offset,
+                                offset + length,
+                                footer_validator_ref,
+                            )
                             .await?
                             .ok_or_else(|| ZarrError::Io {
                                 key: cand_ref.clone(),
@@ -372,6 +389,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             let entry = Arc::new(CachedFooter {
                 parq_key: cand.clone(),
                 file_size,
+                validator: footer_validator.clone(),
                 meta: Arc::new(meta),
                 rg_row_starts,
             });
@@ -384,7 +402,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                         .insert(
                             cand,
                             CachedFooterEntry {
-                                validator: pre_validator,
+                                validator: footer_validator,
                                 footer: Some(Arc::clone(&entry)),
                             },
                         );
@@ -402,7 +420,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         rg_idx: usize,
         pinned_gen: u64,
     ) -> Result<Arc<Vec<Option<ChunkLocation>>>, ZarrError> {
-        let cache_key = (footer.parq_key.clone(), rg_idx);
+        let cache_key = (footer.parq_key.clone(), footer.validator.clone(), rg_idx);
         if let Some(hit) = self
             .row_groups
             .lock()
@@ -444,9 +462,32 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         let fetched = if ranges.is_empty() {
             Vec::new()
         } else {
-            self.inner
-                .get_ranges_for_key(&footer.parq_key, &ranges)
-                .await?
+            match self
+                .inner
+                .get_ranges_for_key_validated(
+                    &footer.parq_key,
+                    &ranges,
+                    footer.validator.as_deref(),
+                )
+                .await
+            {
+                Ok(f) => f,
+                Err(ZarrError::SourceChanged { key }) => {
+                    let _publish_guard =
+                        self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
+                    self.footers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain_keys(|k| k != &footer.parq_key);
+                    self.row_groups
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain_keys(|(k, _, _)| k != &footer.parq_key);
+                    self.generation.fetch_add(1, Ordering::AcqRel);
+                    return Err(ZarrError::SourceChanged { key });
+                }
+                Err(err) => return Err(err),
+            }
         };
         let raw_chunks: Vec<&[u8]> = planned
             .iter()
@@ -924,6 +965,15 @@ mod tests {
             self.range_calls.fetch_add(1, Ordering::Relaxed);
             self.inner.get_ranges_for_key(key, ranges)
         }
+        fn get_ranges_for_key_validated<'a>(
+            &'a self,
+            key: &'a str,
+            ranges: &'a [(u64, u64)],
+            _validator: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+            self.get_ranges_for_key(key, ranges)
+        }
+
         fn is_remote_store(&self) -> bool {
             self.remote
         }
@@ -1162,6 +1212,15 @@ mod tests {
             })
         }
 
+        fn get_ranges_for_key_validated<'a>(
+            &'a self,
+            key: &'a str,
+            ranges: &'a [(u64, u64)],
+            _validator: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+            self.get_ranges_for_key(key, ranges)
+        }
+
         fn is_remote_store(&self) -> bool {
             true
         }
@@ -1338,6 +1397,15 @@ mod tests {
                     Ok(out)
                 })
             }
+
+            fn get_ranges_for_key_validated<'a>(
+                &'a self,
+                key: &'a str,
+                ranges: &'a [(u64, u64)],
+                _validator: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+                self.get_ranges_for_key(key, ranges)
+            }
         }
 
         let chunk_v1: Vec<u8> = [1.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -1431,6 +1499,124 @@ mod tests {
         assert!(
             matches!(loc_v2, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/c2.bin"),
             "gen-1 resolve must see c2.bin, not stale gen-0 row group: {loc_v2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn parquet_ref_store_detects_replacement_between_footer_and_row_group_io_1703() {
+        use std::sync::atomic::AtomicBool;
+
+        struct SwapAfterFooterStore {
+            state: Mutex<(String, Vec<u8>)>,
+            next_state: Mutex<Option<(String, Vec<u8>)>>,
+            swapped: AtomicBool,
+        }
+
+        impl ZarrStore for SwapAfterFooterStore {
+            fn get<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn get_suffix_with_size_and_validator<'a>(
+                &'a self,
+                _key: &'a str,
+                suffix_bytes: u64,
+            ) -> BoxFuture<
+                'a,
+                Result<Option<cogzilla_zarr::store::SuffixWithSizeAndValidator>, ZarrError>,
+            > {
+                Box::pin(async move {
+                    let (rev, bytes) = self.state.lock().unwrap().clone();
+                    let total = bytes.len() as u64;
+                    let start = total.saturating_sub(suffix_bytes) as usize;
+                    Ok(Some((bytes[start..].to_vec(), total, Some(rev))))
+                })
+            }
+
+            fn get_range_validated<'a>(
+                &'a self,
+                key: &'a str,
+                start: u64,
+                end: u64,
+                validator: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                let key = key.to_string();
+                let expected = validator.map(str::to_string);
+                Box::pin(async move {
+                    // Replace Parquet file between footer read and row-group I/O without any
+                    // manual generation bump or `revalidate_refs()` call.
+                    if let Some(next) = self.next_state.lock().unwrap().take() {
+                        *self.state.lock().unwrap() = next;
+                        self.swapped.store(true, Ordering::SeqCst);
+                    }
+                    let (rev, bytes) = self.state.lock().unwrap().clone();
+                    if let Some(ref exp) = expected
+                        && *exp != rev
+                    {
+                        return Err(ZarrError::SourceChanged { key });
+                    }
+                    Ok(Some(bytes[start as usize..end as usize].to_vec()))
+                })
+            }
+        }
+
+        let parq_v1 = build_two_rg_parquet(&[
+            ("https://cdn.example/c1.bin", 0, 16, None),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+        ]);
+        let parq_v2 = build_two_rg_parquet(&[
+            ("https://cdn.example/c2.bin", 0, 16, None),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+        ]);
+        let zmeta = serde_json::json!({
+            "zarr_consolidated_format": 1,
+            "record_size": 10,
+            "metadata": {
+                ".zgroup": { "zarr_format": 2 },
+                "v/.zarray": {
+                    "zarr_format": 2,
+                    "shape": [2, 2],
+                    "chunks": [2, 2],
+                    "dtype": "<f4",
+                    "compressor": null,
+                    "fill_value": "NaN",
+                    "order": "C",
+                    "filters": null
+                }
+            }
+        });
+        let zmeta_bytes = serde_json::to_vec(&zmeta).unwrap();
+
+        let store = SwapAfterFooterStore {
+            state: Mutex::new(("parq-v1".to_string(), parq_v1)),
+            next_state: Mutex::new(Some(("parq-v2".to_string(), parq_v2))),
+            swapped: AtomicBool::new(false),
+        };
+        let pstore = ParquetRefStore::from_zmetadata_bytes(
+            store,
+            "https://cdn.example/store.parq",
+            &zmeta_bytes,
+        )
+        .unwrap();
+
+        // First resolve reads v1 footer, then v1->v2 swap happens right before row-group I/O:
+        // must detect revision change cleanly via `ZarrError::SourceChanged`!
+        let err = pstore
+            .resolve_chunk("v/0.0")
+            .await
+            .expect_err("replacement between footer and row-group I/O must return SourceChanged");
+        assert!(matches!(err, ZarrError::SourceChanged { .. }), "got {err:?}");
+        assert_eq!(pstore.refs_generation(), 1);
+
+        // Next resolve re-reads v2 footer + v2 row-group cleanly.
+        let loc_v2 = pstore.resolve_chunk("v/0.0").await.unwrap().expect("v2 loc");
+        assert!(
+            matches!(loc_v2, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/c2.bin"),
+            "expected v2 target after SourceChanged eviction, got {loc_v2:?}"
         );
     }
 }

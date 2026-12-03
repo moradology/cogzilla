@@ -332,36 +332,14 @@ async fn open_byte_store_hierarchy<S: ZarrByteStore>(
     maybe_upgrade_kerchunk_parquet(adapter, base_uri, hierarchy).await
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
-}
-
-/// Compute a freshness fingerprint for an Icechunk repository's mutable `config.yaml` without
-/// touching the URL-keyed `remote_chunks` cache.
-async fn icechunk_config_validator<S: ZarrByteStore>(
-    store: &S,
+/// Fetch an Icechunk repository's mutable `config.yaml` bytes (uncached) and derive its
+/// deterministic fingerprint from those exact bytes so policy parsing and cache keys stay atomic.
+async fn fetch_icechunk_config_bytes_and_validator<S: ZarrByteStore>(
     backing: &ByteStoreZarrAdapter<S>,
-) -> Result<String, ZarrError> {
-    if let ByteStoreZarrAdapter::ByteStore {
-        base_uri,
-        is_remote: true,
-        ..
-    } = backing
-        && let Some(v) = store
-            .zarr_head_validator(&format!("{base_uri}/config.yaml"))
-            .await
-    {
-        return Ok(format!("cfg:head:{v}"));
-    }
-    match backing.uncached().get("config.yaml").await? {
-        Some(bytes) => Ok(format!("cfg:{}:{:016x}", bytes.len(), fnv1a64(&bytes))),
-        None => Ok("cfg:none".to_string()),
-    }
+) -> Result<(Option<Vec<u8>>, String), ZarrError> {
+    let bytes = backing.uncached().get("config.yaml").await?;
+    let fp = IcechunkStore::config_yaml_fingerprint(bytes.as_deref());
+    Ok((bytes, fp))
 }
 
 /// Open an Icechunk repository at `ice_ref`, caching both ref resolution (`ZarrRefCache`) and
@@ -415,7 +393,7 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
         return Ok(hit);
     }
 
-    let cfg_validator = icechunk_config_validator(store, &backing).await?;
+    let (cfg_bytes, cfg_validator) = fetch_icechunk_config_bytes_and_validator(&backing).await?;
     let expected_validator = format!("icechunk:{snapshot_id}|{cfg_validator}");
     if let Some(hit) = caches.hierarchies.get_mut_if(&hkey, |entry| {
         if entry.base_validator != expected_validator {
@@ -456,7 +434,13 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
     }
 
     let backing_arc: Arc<dyn ZarrStore> = Arc::new(backing);
-    let ice = match IcechunkStore::open_snapshot(backing_arc, &snapshot_id).await {
+    let ice = match IcechunkStore::open_snapshot_with_config_bytes(
+        backing_arc,
+        &snapshot_id,
+        cfg_bytes.as_deref(),
+    )
+    .await
+    {
         Ok(i) => i,
         Err(e) => {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -772,14 +756,21 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     entry.fetched_at = Timestamp::now();
                     caches.hierarchies.touch(entry);
                     // On ordinary mutable Zarr stores, root metadata ETag validates the
-                    // hierarchy but does NOT freeze individual chunks or shards (#1703).
-                    // Advance a fresh chunk-cache scope after TTL expiry while still reusing
-                    // the parsed hierarchy.
+                    // hierarchy but does NOT freeze individual chunks, shards, or coordinate
+                    // arrays (#1703). Advance a fresh data generation AND rotate the coordinate
+                    // cache after TTL expiry while still reusing the parsed hierarchy.
                     if entry.virtual_store.is_none()
                         && entry.freshness == StoreFreshness::MutableStore
                     {
                         let seq = STORE_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed);
                         entry.validator = format!("{remote_validator}#mgen:{seq}");
+                        #[cfg_attr(
+                            target_arch = "wasm32",
+                            allow(clippy::arc_with_non_send_sync)
+                        )]
+                        {
+                            entry.geo_cache = Arc::new(ZarrGeoCache::default());
+                        }
                     }
                     let out_store = match &entry.virtual_store {
                         Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
@@ -807,7 +798,9 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                 let seq = STORE_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed);
                 format!("mem:gen:{seq}")
             };
-            let scoped_adapter = adapter.with_cache_scope(&base_validator);
+            let cold_mgen = STORE_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mutable_data_validator = format!("{base_validator}#mgen:{cold_mgen}");
+            let scoped_adapter = adapter.with_cache_scope(&mutable_data_validator);
             let open_res =
                 Box::pin(open_byte_store_hierarchy(&scoped_adapter, base_uri, inner_store)).await;
             let (hierarchy, virtual_store, parquet_revalidator) = match open_res {
@@ -837,7 +830,11 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                 }
             };
             caches.metrics.stores_opened.fetch_add(1, Ordering::Relaxed);
-            let validator = effective_validator(&base_validator, parquet_revalidator.as_ref());
+            let validator = if virtual_store.is_none() {
+                mutable_data_validator
+            } else {
+                effective_validator(&base_validator, parquet_revalidator.as_ref())
+            };
             let max_open = inner_store.zarr_max_open_uris();
             let out_store = match &virtual_store {
                 Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
@@ -1352,6 +1349,146 @@ mod tests {
             caches.metrics.stores_opened.load(Ordering::Relaxed),
             1,
             "unchanged root metadata ETag should still reuse cached hierarchy"
+        );
+
+        srv.abort();
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn mutable_zarr_rotates_data_gen_and_geo_cache_on_cold_open_and_ttl_renewal_1703() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let zmeta = serde_json::json!({
+            "zarr_consolidated_format": 1,
+            "metadata": {
+                ".zgroup": { "zarr_format": 2 },
+                "lat/.zarray": {
+                    "zarr_format": 2, "shape": [2], "chunks": [2],
+                    "dtype": "<f8", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+                },
+                "lat/.zattrs": { "_ARRAY_DIMENSIONS": ["lat"], "standard_name": "latitude" },
+                "lon/.zarray": {
+                    "zarr_format": 2, "shape": [2], "chunks": [2],
+                    "dtype": "<f8", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+                },
+                "lon/.zattrs": { "_ARRAY_DIMENSIONS": ["lon"], "standard_name": "longitude" },
+                "temp/.zarray": {
+                    "zarr_format": 2, "shape": [2, 2], "chunks": [2, 2],
+                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+                },
+                "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["lat", "lon"] }
+            }
+        });
+        let zmeta_bytes = serde_json::to_vec(&zmeta).unwrap();
+        let lon_bytes: Vec<u8> = [0.0f64, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let lat_v1: Vec<u8> = [10.0f64, 20.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let lat_v2: Vec<u8> = [50.0f64, 60.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let lat_state = Arc::new(Mutex::new(lat_v1));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let lat_srv = Arc::clone(&lat_state);
+        let zmeta_srv = zmeta_bytes.clone();
+        let lon_srv = lon_bytes.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let lat_c = Arc::clone(&lat_srv);
+                let zmeta_c = zmeta_srv.clone();
+                let lon_c = lon_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+
+                    let reply: Option<(Vec<u8>, &str)> = match path {
+                        "/store/.zmetadata" => Some((zmeta_c, "\"fixed-zmeta\"")),
+                        "/store/lat/0" => Some((lat_c.lock().unwrap().clone(), "\"lat-tag\"")),
+                        "/store/lon/0" => Some((lon_c, "\"lon-tag\"")),
+                        _ => None,
+                    };
+                    if let Some((body, etag)) = reply {
+                        let send_body = if method == "HEAD" { &[][..] } else { &body[..] };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(send_body).await;
+                        return;
+                    }
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let mut cog_store = cogzilla_io::CogStore::new(1024 * 1024);
+        cog_store.remote_cache_ttl = Duration::ZERO;
+        let caches = Arc::new(ZarrCaches::default());
+        let url = format!("http://{addr}/store");
+
+        // 1. Cold open gets a fresh `#mgen:` data generation and resolves lat=[10, 20].
+        let (adapter1, h1, val1) = open_store_and_hierarchy_url(&cog_store, &caches, &url)
+            .await
+            .expect("cold open");
+        assert!(val1.contains("#mgen:"), "cold open must allocate data gen: {val1}");
+        let g1 = h1.group(None).unwrap();
+        let meta1 = h1.array("temp").unwrap();
+        let geo1 = caches
+            .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
+                url: Some(&url),
+                validator: &val1,
+                store: &adapter1,
+                group: &g1,
+                group_path: None,
+                variable: "temp",
+                meta: meta1,
+            })
+            .await
+            .expect("geo1");
+        assert!(
+            (geo1.bounds[1] - 5.0).abs() < 1e-6 && (geo1.bounds[3] - 25.0).abs() < 1e-6,
+            "expected v1 lat bounds [5, 25], got {:?}",
+            geo1.bounds
+        );
+
+        // 2. Rewrite lat chunk in place while keeping `.zmetadata` ETag fixed.
+        *lat_state.lock().unwrap() = lat_v2;
+
+        // 3. TTL renewal advances data generation AND rotates geo_cache so new lat=[50, 60] is read!
+        let (adapter2, h2, val2) = open_store_and_hierarchy_url(&cog_store, &caches, &url)
+            .await
+            .expect("ttl renewal open");
+        assert_ne!(val1, val2);
+        let g2 = h2.group(None).unwrap();
+        let meta2 = h2.array("temp").unwrap();
+        let geo2 = caches
+            .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
+                url: Some(&url),
+                validator: &val2,
+                store: &adapter2,
+                group: &g2,
+                group_path: None,
+                variable: "temp",
+                meta: meta2,
+            })
+            .await
+            .expect("geo2");
+        assert!(
+            (geo2.bounds[1] - 45.0).abs() < 1e-6 && (geo2.bounds[3] - 65.0).abs() < 1e-6,
+            "coordinate cache must rotate on mutable Zarr TTL renewal; expected [45, 65], got {:?}",
+            geo2.bounds
         );
 
         srv.abort();

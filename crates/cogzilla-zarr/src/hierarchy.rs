@@ -762,6 +762,33 @@ impl ZarrStore for MemoryStore {
         Box::pin(async move { res })
     }
 
+    fn get_shard_index_tail_validated<'a>(
+        &'a self,
+        key: &'a str,
+        index_bytes: u64,
+        _demanded_chunks: usize,
+        _total_inner_chunks: usize,
+        _uncompressed_shard_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::store::ValidatedShardIndexTail>, ZarrError>> {
+        Box::pin(async move {
+            let Some((raw, total_size, validator)) = self
+                .get_suffix_with_size_and_validator(key, index_bytes)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let start = total_size.saturating_sub(raw.len() as u64);
+            Ok(Some(crate::store::ValidatedShardIndexTail {
+                tail: crate::store::ShardIndexTail {
+                    raw,
+                    start,
+                    total_size,
+                },
+                validator,
+            }))
+        })
+    }
+
     fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
         let norm = normalize_path(key);
         let sz = self.entries.get(&norm).map(|v| v.len() as u64);
@@ -1234,6 +1261,33 @@ impl ZarrStore for FsStore {
                 Ok(Some((buf, total_size, Some(val))))
             })
             .await
+        })
+    }
+
+    fn get_shard_index_tail_validated<'a>(
+        &'a self,
+        key: &'a str,
+        index_bytes: u64,
+        _demanded_chunks: usize,
+        _total_inner_chunks: usize,
+        _uncompressed_shard_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::store::ValidatedShardIndexTail>, ZarrError>> {
+        Box::pin(async move {
+            let Some((raw, total_size, validator)) = self
+                .get_suffix_with_size_and_validator(key, index_bytes)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let start = total_size.saturating_sub(raw.len() as u64);
+            Ok(Some(crate::store::ValidatedShardIndexTail {
+                tail: crate::store::ShardIndexTail {
+                    raw,
+                    start,
+                    total_size,
+                },
+                validator,
+            }))
         })
     }
 

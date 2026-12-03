@@ -768,6 +768,24 @@ impl ZarrRemoteChunkCache {
         self.size_cache.put(Arc::from(uri), sz, 1);
     }
 
+    pub(crate) fn record_size_if_epoch(&self, uri: &str, sz: Option<u64>, expected_epoch: u64) {
+        self.size_cache
+            .put_if_epoch(Arc::from(uri), sz, 1, expected_epoch);
+    }
+
+    pub fn clear_epoch(&self) -> u64 {
+        self.inner.clear_epoch()
+    }
+
+    pub fn size_clear_epoch(&self) -> u64 {
+        self.size_cache.clear_epoch()
+    }
+
+    pub fn put_if_epoch(&self, uri: Arc<str>, bytes: Bytes, expected_epoch: u64) {
+        let len = bytes.len() as u64;
+        self.inner.put_if_epoch(uri, bytes, len, expected_epoch);
+    }
+
     pub fn cached_size(&self, uri: &str) -> Option<u64> {
         self.size_cache.get(uri).flatten()
     }
@@ -863,6 +881,10 @@ impl OwnedTailFlight<'_> {
         {
             self.cache.tail_flights_inflight.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn is_fresh(&self) -> bool {
+        self.cache.clear_epoch.load(Ordering::Acquire) == self.start_epoch
     }
 
     pub(crate) fn put_index_if_fresh(
@@ -1192,6 +1214,15 @@ impl ZarrDecodedChunkCache {
     pub fn put(&self, key: Arc<str>, bytes: Arc<Vec<u8>>) {
         let len = bytes.len() as u64;
         self.inner.put(key, bytes, len);
+    }
+
+    pub fn clear_epoch(&self) -> u64 {
+        self.inner.clear_epoch()
+    }
+
+    pub fn put_if_epoch(&self, key: Arc<str>, bytes: Arc<Vec<u8>>, expected_epoch: u64) {
+        let len = bytes.len() as u64;
+        self.inner.put_if_epoch(key, bytes, len, expected_epoch);
     }
 
     pub fn clear(&self) {

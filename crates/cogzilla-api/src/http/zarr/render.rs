@@ -601,9 +601,14 @@ pub(super) async fn handle_tile(
             mode_rs, q.buffer_explicit(), q.common.buffer, vfmt,
         )
         .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
+        let cache_policy = if cache_ready {
+            crate::tile_cache::CachePolicy::CacheAndCoalesce
+        } else {
+            crate::tile_cache::CachePolicy::Bypass
+        };
         let rendered = engine
             .tile_cache
-            .get_or_render_maybe_cached(cache_key, cache_ready, || async {
+            .get_or_render_with_policy(cache_key, cache_policy, || async {
                 let render_spec = zarr_render_spec_from_query(q)?;
                 let (plane, render_spec, _) = reader
                     .render_scalar_plane(
@@ -631,9 +636,14 @@ pub(super) async fn handle_tile(
         Some(pair) => pair,
         None => parse_output_format(ext_opt, q)?,
     };
+    let cache_policy = if cache_ready {
+        crate::tile_cache::CachePolicy::CacheAndCoalesce
+    } else {
+        crate::tile_cache::CachePolicy::Bypass
+    };
     let rendered = engine
         .tile_cache
-        .get_or_render_with_etag_maybe_cached(cache_key, cache_ready, || async {
+        .get_or_render_with_etag_policy(cache_key, cache_policy, || async {
             let (q_res, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
             let opts = q_res.to_render_opts();
             let spec = zarr_render_spec_from_query(&q_res)?;
