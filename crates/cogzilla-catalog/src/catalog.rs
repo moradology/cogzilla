@@ -463,8 +463,8 @@ pub trait SceneCatalog: Send + Sync {
         "1.0.0"
     }
 
-    /// Monotonic generation / instance identity folded into tile-cache keys so reopened catalogs
-    /// never collide with stale cached tiles even if heap addresses are reused.
+    /// Unique opaque monotonic generation folded into tile-cache keys so reopened or
+    /// invalidated catalogs never collide with stale cached tiles or with other catalog instances.
     fn cache_generation(&self) -> u64 {
         0
     }
@@ -609,11 +609,12 @@ impl FlatGrid {
 /// `0..len` directly encodes priority order. Small/medium scenes go into a `256×256` fine
 /// CSR grid, larger scenes into a `32×32` coarse CSR grid, and global scenes into an
 /// overflow list. Typical tile queries touch 1 fine cell + 1 coarse cell in `< 1 µs`.
-static NEXT_CATALOG_INSTANCE_ID: std::sync::atomic::AtomicU64 =
+static NEXT_CACHE_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
-fn next_catalog_instance_id() -> u64 {
-    NEXT_CATALOG_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+/// Allocate a process-wide unique opaque monotonic cache generation (`>= 1`).
+pub(crate) fn next_cache_generation() -> u64 {
+    NEXT_CACHE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 pub struct InMemoryCatalog {
@@ -699,7 +700,7 @@ impl InMemoryCatalog {
             fine,
             coarse,
             overflow,
-            instance_id: next_catalog_instance_id(),
+            instance_id: next_cache_generation(),
         }
     }
 
@@ -1309,7 +1310,7 @@ impl MosaicJsonCatalog {
             bounds,
             raw_json: val,
             tiles,
-            instance_id: next_catalog_instance_id(),
+            instance_id: next_cache_generation(),
         })
     }
 

@@ -913,12 +913,22 @@ impl BoundedManifestCache {
     }
 }
 
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 /// [`ZarrStore`] + [`VirtualChunkResolver`] backed by a pinned snapshot of an Icechunk repo.
 pub struct IcechunkStore {
     backing: Arc<dyn ZarrStore>,
     snapshot: ParsedSnapshot,
     hierarchy: Arc<ZarrHierarchy>,
     allowed_vcc_prefixes: Vec<String>,
+    config_fingerprint: String,
     manifests: Mutex<BoundedManifestCache>,
 }
 
@@ -927,15 +937,36 @@ impl std::fmt::Debug for IcechunkStore {
         f.debug_struct("IcechunkStore")
             .field("snapshot_id", &self.snapshot.snapshot_id)
             .field("allowed_vcc_prefixes", &self.allowed_vcc_prefixes)
+            .field("config_fingerprint", &self.config_fingerprint)
             .finish_non_exhaustive()
     }
 }
 
 impl IcechunkStore {
+    /// Compute a deterministic fingerprint for raw `config.yaml` bytes (or `None` when absent).
+    pub fn config_yaml_fingerprint(config_yaml: Option<&[u8]>) -> String {
+        match config_yaml {
+            Some(bytes) => format!("cfg:{}:{:016x}", bytes.len(), fnv1a64(bytes)),
+            None => "cfg:none".to_string(),
+        }
+    }
+
     /// Open a resolved `snapshot_id` (fetching `snapshots/<snapshot_id>` and optional `config.yaml`).
     pub async fn open_snapshot(
         backing: Arc<dyn ZarrStore>,
         snapshot_id: &str,
+    ) -> Result<Arc<Self>, ZarrError> {
+        let cfg_bytes = backing.get("config.yaml").await?;
+        Self::open_snapshot_with_config_bytes(backing, snapshot_id, cfg_bytes.as_deref()).await
+    }
+
+    /// Open a resolved `snapshot_id` using caller-fetched `config.yaml` bytes so the config
+    /// fingerprint and parsed virtual-chunk container policy are guaranteed to derive from the
+    /// exact same bytes (#1703).
+    pub async fn open_snapshot_with_config_bytes(
+        backing: Arc<dyn ZarrStore>,
+        snapshot_id: &str,
+        config_yaml: Option<&[u8]>,
     ) -> Result<Arc<Self>, ZarrError> {
         validate_ref_token("snapshot", snapshot_id)?;
         let snap_key = format!("snapshots/{snapshot_id}");
@@ -945,9 +976,10 @@ impl IcechunkStore {
             .ok_or(ZarrError::NotFound { key: snap_key })?;
         let snapshot = parse_snapshot_bytes(&snap_raw)?;
         let hierarchy = Arc::new(ZarrHierarchy::from_v3_nodes(snapshot.nodes.clone()));
-        let allowed_vcc_prefixes = match backing.get("config.yaml").await? {
+        let config_fingerprint = Self::config_yaml_fingerprint(config_yaml);
+        let allowed_vcc_prefixes = match config_yaml {
             Some(cfg_bytes) => {
-                let text = String::from_utf8_lossy(&cfg_bytes);
+                let text = String::from_utf8_lossy(cfg_bytes);
                 parse_vcc_prefixes_from_config_yaml(&text)
             }
             None => Vec::new(),
@@ -958,6 +990,7 @@ impl IcechunkStore {
             snapshot,
             hierarchy,
             allowed_vcc_prefixes,
+            config_fingerprint,
             manifests: Mutex::new(BoundedManifestCache::new()),
         });
         Ok(store)
@@ -1201,14 +1234,45 @@ impl ZarrStore for IcechunkStore {
         self.backing.has_decoded_chunk_cache()
     }
 
+    fn decoded_chunk_generation(&self) -> u64 {
+        self.backing.decoded_chunk_generation()
+    }
+
     fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
-        let scoped = format!("icechunk/{}/{key}", self.snapshot_id());
+        let scoped = format!(
+            "icechunk/{}/{}/{key}",
+            self.snapshot_id(),
+            self.config_fingerprint
+        );
         self.backing.get_decoded_chunk(&scoped)
     }
 
+    fn get_decoded_chunk_at(&self, key: &str, generation: u64) -> Option<Arc<Vec<u8>>> {
+        let scoped = format!(
+            "icechunk/{}/{}/{key}",
+            self.snapshot_id(),
+            self.config_fingerprint
+        );
+        self.backing.get_decoded_chunk_at(&scoped, generation)
+    }
+
     fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
-        let scoped = format!("icechunk/{}/{key}", self.snapshot_id());
+        let scoped = format!(
+            "icechunk/{}/{}/{key}",
+            self.snapshot_id(),
+            self.config_fingerprint
+        );
         self.backing.put_decoded_chunk(&scoped, bytes);
+    }
+
+    fn put_decoded_chunk_at(&self, key: &str, generation: u64, bytes: Arc<Vec<u8>>) {
+        let scoped = format!(
+            "icechunk/{}/{}/{key}",
+            self.snapshot_id(),
+            self.config_fingerprint
+        );
+        self.backing
+            .put_decoded_chunk_at(&scoped, generation, bytes);
     }
 
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {

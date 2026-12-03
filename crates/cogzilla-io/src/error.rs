@@ -216,23 +216,90 @@ impl RemoteValidator {
         self.etag.is_some() || self.last_modified.is_some()
     }
 
-    /// Validate a [`RangeResponse`] against this pinned validator, returning
-    /// [`IoError::SourceChanged`] if an observed `ETag` or `Last-Modified` disagrees.
-    pub fn check_response(&self, uri: &str, resp: &RangeResponse) -> Result<(), IoError> {
-        let etag_changed = matches!(
-            (&self.etag, &resp.etag),
-            (Some(exp), Some(got)) if exp != got
-        );
-        let lm_changed = matches!(
-            (&self.last_modified, &resp.last_modified),
-            (Some(exp), Some(got)) if exp != got
-        );
-        if etag_changed || lm_changed {
+    /// Extract a [`RemoteValidator`] from a [`RangeResponse`] when at least one validator
+    /// token (`ETag` or `Last-Modified`) is present.
+    #[inline]
+    pub fn from_response(resp: &RangeResponse) -> Option<Self> {
+        let v = Self {
+            etag: resp.etag.clone(),
+            last_modified: resp.last_modified.clone(),
+        };
+        v.is_present().then_some(v)
+    }
+
+    /// Return the pinned `ETag` if it is a strong entity-tag suitable for HTTP `If-Match`
+    /// (RFC 9110 §13.1.1 forbids weak `W/` tags in `If-Match`).
+    #[inline]
+    pub fn strong_etag(&self) -> Option<&str> {
+        self.etag
+            .as_deref()
+            .filter(|e| !e.trim_start().starts_with("W/"))
+    }
+
+    /// Validate response `ETag` / `Last-Modified` headers against this pinned validator.
+    ///
+    /// When `if_match_sent` is `true` (the request sent a strong `If-Match` header and the origin
+    /// returned 200/206 rather than 412), omitting `ETag` on a 206 response does not spuriously
+    /// fail; any echoed validator that disagrees still returns [`IoError::SourceChanged`].
+    /// When `if_match_sent` is `false` (weak `ETag`, `Last-Modified`-only, or non-conditional
+    /// read), missing validators fail closed with [`IoError::SourceChanged`].
+    pub fn check_headers(
+        &self,
+        uri: &str,
+        resp_etag: Option<&str>,
+        resp_lm: Option<&str>,
+        if_match_sent: bool,
+    ) -> Result<(), IoError> {
+        let etag_bad = match (self.etag.as_deref(), resp_etag) {
+            (Some(exp), Some(got)) => exp != got,
+            (Some(_), None) => !if_match_sent,
+            (None, _) => false,
+        };
+        let lm_bad = match (self.last_modified.as_deref(), resp_lm) {
+            (Some(exp), Some(got)) => exp != got,
+            (Some(_), None) => !if_match_sent && self.etag.is_none(),
+            (None, _) => false,
+        };
+        if etag_bad || lm_bad {
             return Err(IoError::SourceChanged {
                 url: redact_http_url(uri),
             });
         }
         Ok(())
+    }
+
+    /// Validate a [`RangeResponse`] against this pinned validator, accounting for whether the
+    /// request sent a conditional `If-Match` header with a strong ETag.
+    ///
+    /// Empty-body responses (e.g. zero-length range or 416) with no returned validators do not
+    /// spuriously fail because no bytes from a mismatched revision were delivered.
+    pub fn check_response_with_if_match(
+        &self,
+        uri: &str,
+        resp: &RangeResponse,
+        if_match_sent: bool,
+    ) -> Result<(), IoError> {
+        if resp.bytes.is_empty()
+            && resp.total_size.is_none()
+            && resp.etag.is_none()
+            && resp.last_modified.is_none()
+        {
+            return Ok(());
+        }
+        self.check_headers(
+            uri,
+            resp.etag.as_deref(),
+            resp.last_modified.as_deref(),
+            if_match_sent,
+        )
+    }
+
+    /// Validate a [`RangeResponse`] against this pinned validator for a non-conditional read
+    /// (`if_match_sent = false`), returning [`IoError::SourceChanged`] if an observed `ETag` or
+    /// `Last-Modified` disagrees or if a previously supplied validator disappears on a non-empty
+    /// response so revision consistency cannot be confirmed.
+    pub fn check_response(&self, uri: &str, resp: &RangeResponse) -> Result<(), IoError> {
+        self.check_response_with_if_match(uri, resp, false)
     }
 }
 
@@ -705,5 +772,80 @@ mod tests {
         assert_eq!(parse_range_header_start("bytes=abc-500"), None);
         assert_eq!(parse_range_header_start("bytes=100"), None);
         assert_eq!(parse_range_header_start(""), None);
+    }
+
+    #[test]
+    fn remote_validator_check_response_fails_closed_when_validator_disappears() {
+        let mk_resp = |etag: Option<&str>, lm: Option<&str>| RangeResponse {
+            bytes: Bytes::new(),
+            etag: etag.map(String::from),
+            last_modified: lm.map(String::from),
+            total_size: Some(100),
+        };
+
+        // ETag pinned -> missing ETag on follow-up fails closed with SourceChanged.
+        let v_etag = RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+        assert!(v_etag.check_response("https://ex/a", &mk_resp(Some("\"v1\""), None)).is_ok());
+        assert!(matches!(
+            v_etag.check_response("https://ex/a", &mk_resp(None, None)),
+            Err(IoError::SourceChanged { .. })
+        ));
+        assert!(matches!(
+            v_etag.check_response("https://ex/a", &mk_resp(Some("\"v2\""), None)),
+            Err(IoError::SourceChanged { .. })
+        ));
+
+        // Last-Modified only pinned -> missing Last-Modified fails closed.
+        let v_lm = RemoteValidator {
+            etag: None,
+            last_modified: Some("Mon, 01 Jan 2025 00:00:00 GMT".into()),
+        };
+        assert!(
+            v_lm.check_response("https://ex/a", &mk_resp(None, Some("Mon, 01 Jan 2025 00:00:00 GMT")))
+                .is_ok()
+        );
+        assert!(matches!(
+            v_lm.check_response("https://ex/a", &mk_resp(None, None)),
+            Err(IoError::SourceChanged { .. })
+        ));
+
+        // Both pinned -> matching ETag still passes even if Last-Modified omitted,
+        // but missing ETag fails closed.
+        let v_both = RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: Some("Mon, 01 Jan 2025 00:00:00 GMT".into()),
+        };
+        assert!(v_both.check_response("https://ex/a", &mk_resp(Some("\"v1\""), None)).is_ok());
+        assert!(matches!(
+            v_both.check_response(
+                "https://ex/a",
+                &mk_resp(None, Some("Mon, 01 Jan 2025 00:00:00 GMT"))
+            ),
+            Err(IoError::SourceChanged { .. })
+        ));
+
+        // When If-Match was sent (strong ETag) and origin returned 206 without echoing ETag,
+        // do not spuriously fail; an echoed mismatching ETag still fails.
+        assert!(
+            v_etag
+                .check_response_with_if_match("https://ex/a", &mk_resp(None, None), true)
+                .is_ok()
+        );
+        assert!(matches!(
+            v_etag.check_response_with_if_match("https://ex/a", &mk_resp(Some("\"v2\""), None), true),
+            Err(IoError::SourceChanged { .. })
+        ));
+
+        // Empty-body / 416 response with no validators and unknown total_size does not fail.
+        let empty_416 = RangeResponse {
+            bytes: Bytes::new(),
+            etag: None,
+            last_modified: None,
+            total_size: None,
+        };
+        assert!(v_etag.check_response("https://ex/a", &empty_416).is_ok());
     }
 }

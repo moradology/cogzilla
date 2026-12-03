@@ -486,7 +486,7 @@ jobs:
       - name: Set up shared Python test environment
         run: |
           uv venv --python 3.12 .venv
-          uv pip install --python .venv/bin/python maturin pytest numpy pyarrow pillow rasterio httpx
+          uv pip install --python .venv/bin/python maturin pytest numpy pyarrow pillow rasterio httpx xarray
       - name: Run differential oracle library unit tests
         run: .venv/bin/python -m unittest -v benches/test_oracle_lib.py
       - name: Build cogzilla-py wheel and run pytest

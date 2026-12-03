@@ -870,6 +870,7 @@ mod tests {
             extra_samples,
             jpeg_tables: None,
             is_stripped: false,
+            ycbcr: None,
         }
     }
 

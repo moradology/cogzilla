@@ -162,8 +162,8 @@ pub(super) fn compute_statistics_cpu(
                     let blocks = stats_band_blocks(&fetched, n_tiles, b);
                     let (sc, off) = if unscale {
                         (
-                            cog.index.scales.get(b).copied().unwrap_or(1.0),
-                            cog.index.offsets.get(b).copied().unwrap_or(0.0),
+                            cog.index.band_scale_f64(b) as f32,
+                            cog.index.band_offset_f64(b) as f32,
                         )
                     } else {
                         (1.0, 0.0)
@@ -272,8 +272,8 @@ pub(super) fn compute_statistics_cpu(
                         }
                         let transform = TileTransformParams {
                             unscale,
-                            scale: cog.index.scales.get(b).copied().unwrap_or(1.0),
-                            offset: cog.index.offsets.get(b).copied().unwrap_or(0.0),
+                            scale: cog.index.band_scale_f64(b),
+                            offset: cog.index.band_offset_f64(b),
                             nodata_override,
                         };
                         let _ = per_band[b].push_tile_coords(
@@ -313,8 +313,8 @@ pub(super) fn compute_statistics_cpu(
                         }
                         let transform = TileTransformParams {
                             unscale,
-                            scale: cog.index.scales.get(b).copied().unwrap_or(1.0),
-                            offset: cog.index.offsets.get(b).copied().unwrap_or(0.0),
+                            scale: cog.index.band_scale_f64(b),
+                            offset: cog.index.band_offset_f64(b),
                             nodata_override,
                         };
                         let _ = per_band[b].push_tile_strided_with(
@@ -334,8 +334,8 @@ pub(super) fn compute_statistics_cpu(
                         }
                         let transform = TileTransformParams {
                             unscale,
-                            scale: cog.index.scales.get(b).copied().unwrap_or(1.0),
-                            offset: cog.index.offsets.get(b).copied().unwrap_or(0.0),
+                            scale: cog.index.band_scale_f64(b),
+                            offset: cog.index.band_offset_f64(b),
                             nodata_override,
                         };
                         let _ = per_band[b].push_tile_masked(
@@ -354,8 +354,8 @@ pub(super) fn compute_statistics_cpu(
                         }
                         let transform = TileTransformParams {
                             unscale,
-                            scale: cog.index.scales.get(b).copied().unwrap_or(1.0),
-                            offset: cog.index.offsets.get(b).copied().unwrap_or(0.0),
+                            scale: cog.index.band_scale_f64(b),
+                            offset: cog.index.band_offset_f64(b),
                             nodata_override,
                         };
                         let _ = per_band[b].push_tile_unmasked(
@@ -377,8 +377,8 @@ pub(super) fn compute_statistics_cpu(
             for (b, tiles) in band_tiles.iter().enumerate() {
                 let transform = TileTransformParams {
                     unscale,
-                    scale: cog.index.scales.get(b).copied().unwrap_or(1.0),
-                    offset: cog.index.offsets.get(b).copied().unwrap_or(0.0),
+                    scale: cog.index.band_scale_f64(b),
+                    offset: cog.index.band_offset_f64(b),
                     nodata_override,
                 };
                 for (ti, tile_opt) in tiles.iter().enumerate() {
@@ -470,8 +470,8 @@ pub(super) fn compute_statistics_cpu(
         } else if Some(b) == alpha_idx {
             continue;
         }
-        let scale = cog.index.scales.get(b).copied().unwrap_or(1.0);
-        let offset = cog.index.offsets.get(b).copied().unwrap_or(0.0);
+        let scale = cog.index.band_scale_f64(b) as f32;
+        let offset = cog.index.band_offset_f64(b) as f32;
         let bname = format!("b{band_1based}");
         if let BandStatsAcc::Floats(ref vals) = acc
             && !opts.categorical
@@ -581,6 +581,7 @@ mod tests {
             extra_samples: extra_samples.clone(),
             jpeg_tables: None,
             is_stripped: false,
+            ycbcr: Default::default(),
         };
         let identity = Affine2D::from_gdal([0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
         let ifd = IfdMeta {

@@ -166,9 +166,9 @@ pub fn resolve_zone_crs_and_bbox(
                 f64::NEG_INFINITY,
             ]);
         }
-        if effective_crs.is_none()
+        if explicit_coord_crs.is_none()
             && zone_crs.is_none()
-            && zone_file_bbox.is_some_and(|fb| {
+            && zone_file_bbox.is_none_or(|fb| {
                 fb[0] < -360.0 || fb[2] > 360.0 || fb[1] < -90.0 || fb[3] > 90.0
             })
         {
@@ -466,12 +466,12 @@ where
             effective_crs
         } else if let Some(srid) = zf.srid.filter(|&s| s > 0 && s != 4326) {
             if let std::collections::hash_map::Entry::Vacant(e) = srid_cache.entry(srid) {
-                let code = u16::try_from(srid).map_err(|_| {
+                let model = CrsModel::from_crs(&cogzilla_proj::Crs::Epsg(srid)).map_err(|err| {
                     TilerError::BadRequest(format!(
-                        "unsupported zone EWKB SRID {srid} (specify coord_crs)"
+                        "unsupported zone EWKB SRID {srid}: {err} (specify coord_crs)"
                     ))
                 })?;
-                e.insert(non_wgs84_epsg(code, "zone EWKB SRID")?);
+                e.insert((!model.is_wgs84_degrees()).then_some(model));
             }
             srid_cache.get(&srid).and_then(|o| o.as_ref())
         } else {
@@ -684,7 +684,7 @@ pub async fn compute_dataset_polygon_stats<R: DatasetReader>(
         .enumerate()
         .map(|(i, p)| (keys[i].as_str(), names[i].as_str(), p.as_slice()))
         .collect();
-    Ok(compute_exact_grid_polygon_stats(&band_slices, bbox_wgs84, w as usize, h as usize, pm, stats_opts))
+    Ok(compute_exact_grid_polygon_stats(&band_slices, bbox_wgs84, w as usize, h as usize, pm, stats_opts)?)
 }
 
 /// Stream zonal statistics from a cloud-native `zones_url` (`FlatGeobuf` / `GeoParquet`) against

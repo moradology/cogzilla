@@ -829,6 +829,7 @@ mod tests {
                 extra_samples,
                 jpeg_tables: None,
                 is_stripped: false,
+                ycbcr: None,
             },
             pixel_to_crs,
             crs_to_pixel,

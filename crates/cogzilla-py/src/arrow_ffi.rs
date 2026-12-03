@@ -151,33 +151,55 @@ unsafe extern "C" fn drop_stream_capsule(capsule: *mut pyo3::ffi::PyObject) {
     }
 }
 
-/// Consume a Python object's `__arrow_c_stream__` and extract WKB geometry and an optional
-/// integer, string, dictionary or null attribute. Geometry comes from the last field named
-/// `geometry` or `wkb_geometry` with type Binary, LargeBinary or BinaryView, or the first
-/// field with one of those types if neither name matches. String attributes can be Utf8,
-/// LargeUtf8 or Utf8View. Selected columns are validated with `validate_full()` before use.
-pub fn read_arrow_c_stream_wkb(
-    obj: &Bound<'_, PyAny>,
-    attribute: Option<&str>,
-) -> PyResult<Vec<ArrowWkbRow>> {
+/// Acquire ownership of a Python object's `FFI_ArrowArrayStream` while holding the GIL,
+/// marking the source capsule's stream struct as released per the Arrow PyCapsule Interface.
+fn take_arrow_c_stream(obj: &Bound<'_, PyAny>) -> PyResult<FFI_ArrowArrayStream> {
     let capsule = obj.call_method0("__arrow_c_stream__")?;
     let invalid_capsule = || {
         PyValueError::new_err(
             "__arrow_c_stream__ did not return a valid 'arrow_array_stream' PyCapsule",
         )
     };
-    let stream = capsule
+    let stream_ptr = capsule
         .cast::<PyCapsule>()
         .map_err(|_| invalid_capsule())?
         .pointer_checked(Some(c"arrow_array_stream"))
         .map_err(|_| invalid_capsule())?;
-    // SAFETY: A conforming __arrow_c_stream__ producer supplies a valid stream in the capsule.
-    // The capsule stays alive while the reader takes ownership of the stream contents.
-    let reader =
-        unsafe { RecordBatchStreamReader::from_raw(stream.cast().as_ptr()) }.map_err(|err| {
-            PyValueError::new_err(format!("Could not read Arrow stream struct schema: {err}"))
-        })?;
-    read_arrow_stream_wkb(reader, attribute).map_err(PyValueError::new_err)
+    // SAFETY: A conforming `__arrow_c_stream__` producer supplies a valid, properly aligned
+    // `FFI_ArrowArrayStream` in the capsule. Replacing it with `FFI_ArrowArrayStream::empty()`
+    // moves ownership into Rust and marks the capsule's struct as released so its destructor
+    // will not double-release it.
+    let owned = unsafe {
+        std::ptr::replace(
+            stream_ptr.cast::<FFI_ArrowArrayStream>().as_ptr(),
+            FFI_ArrowArrayStream::empty(),
+        )
+    };
+    Ok(owned)
+}
+
+/// Consume a Python object's `__arrow_c_stream__` and extract WKB geometry and an optional
+/// integer, string, dictionary or null attribute. Geometry comes from the last field named
+/// `geometry` or `wkb_geometry` with type Binary, LargeBinary or BinaryView, or the first
+/// field with one of those types if neither name matches. String attributes can be Utf8,
+/// LargeUtf8 or Utf8View. Selected columns are validated with `validate_full()` before use.
+///
+/// Releases the Python GIL via `py.detach` before reading the stream schema, iterating batches
+/// (`get_next`), and releasing the stream so Python-backed or multi-threaded Arrow producers can
+/// acquire the GIL without deadlocking.
+pub fn read_arrow_c_stream_wkb(
+    obj: &Bound<'_, PyAny>,
+    attribute: Option<&str>,
+) -> PyResult<Vec<ArrowWkbRow>> {
+    let py = obj.py();
+    let owned_stream = take_arrow_c_stream(obj)?;
+    let attr_owned = attribute.map(str::to_owned);
+    py.detach(move || {
+        let reader = RecordBatchStreamReader::try_new(owned_stream)
+            .map_err(|err| format!("Could not read Arrow stream struct schema: {err}"))?;
+        read_arrow_stream_wkb(reader, attr_owned.as_deref())
+    })
+    .map_err(PyValueError::new_err)
 }
 
 fn read_arrow_stream_wkb(

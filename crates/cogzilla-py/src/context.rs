@@ -1,15 +1,17 @@
-//! `os.fork()`-safe PID-keyed Tokio runtime and shared [`PyContext`] (zero `unsafe`).
+//! `os.fork()`-safe PID-keyed Tokio runtime and shared [`PyContext`].
 //!
 //! PyTorch `DataLoader(num_workers > 0)` forks Python processes on Linux/macOS by default.
 //! Dropping an inherited Tokio `Runtime` or `reqwest` HTTP pool in a child process would close
 //! the parent's shared kqueue/epoll descriptors or deadlock waiting on dead worker threads, and
 //! sharing a parent's [`DiskBlockCache`] directory across N forked children would cause races and
-//! N× disk amplification.
+//! N× disk amplification. Moreover, locking an inherited `Mutex` before checking the owning PID
+//! would deadlock permanently if another parent thread held that mutex across `fork()`.
 //!
-//! [`ForkSafeRuntime`] and [`ContextInner`] track the owning PID and, on mismatch after
-//! `os.fork()`, `std::mem::forget` the inherited pre-fork handles without dropping them, then
-//! lazily initialize a fresh child-local Tokio runtime, `CogStore`, HTTP connection pool, and
-//! `TilerContext` with the shared tier-2 [`DiskBlockCache`] disabled.
+//! `ForkSafe<T>` checks the owning PID atomically *before* touching any `Mutex`. On mismatch
+//! after `os.fork()`, it allocates a fresh child-owned slot with a brand-new unlocked `Mutex` and
+//! abandons (leaks) the inherited pre-fork slot without locking or dropping it. Dropping an
+//! inherited `ForkSafe<T>` in a child process likewise checks the owning PID atomically and
+//! abandons pre-fork handles without locking or dropping them.
 //!
 //! **Best practice for PyTorch `DataLoader`:** prefer `multiprocessing_context="spawn"` (or
 //! construct `Context` and open readers inside `worker_init_fn`) so each worker starts with a
@@ -17,6 +19,7 @@
 
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use cogzilla_tiler::{CogStore, DiskBlockCache, TilerContext};
@@ -28,24 +31,174 @@ use pyo3::prelude::*;
 use crate::error::CogzillaError;
 use crate::store::PyByteStore;
 
-struct RuntimeState {
-    pid: u32,
-    rt: Option<Arc<tokio::runtime::Runtime>>,
+struct PidSlot<T> {
+    pid: AtomicU32,
+    state: Mutex<Option<T>>,
+}
+
+/// Fork-safe PID-keyed state container.
+///
+/// Checks the owning PID atomically before acquiring any `Mutex`, and checks the owning PID in
+/// `Drop` before reclaiming the slot. Pre-fork slots inherited by a child process are never
+/// locked and never dropped (intentionally leaked), preventing deadlocks on parent-held locks
+/// and fd/thread corruption when dropping inherited Tokio runtimes or HTTP pools.
+pub(crate) struct ForkSafe<T> {
+    slot: AtomicPtr<PidSlot<T>>,
+}
+
+// SAFETY: `PidSlot<T>` holds an `AtomicU32` and a `Mutex<Option<T>>`, which are `Send + Sync`
+// whenever `T: Send`. `ForkSafe<T>` only shares `&PidSlot<T>` while alive and only frees a slot
+// in `Drop` when `&mut self` guarantees exclusive access and the slot belongs to the current PID.
+unsafe impl<T: Send> Send for ForkSafe<T> {}
+// SAFETY: See `Send` impl above.
+unsafe impl<T: Send> Sync for ForkSafe<T> {}
+
+impl<T> ForkSafe<T> {
+    pub(crate) fn new(value: T) -> Self {
+        let slot = Box::into_raw(Box::new(PidSlot {
+            pid: AtomicU32::new(std::process::id()),
+            state: Mutex::new(Some(value)),
+        }));
+        Self {
+            slot: AtomicPtr::new(slot),
+        }
+    }
+
+    /// Return the [`PidSlot`] owned by the current process.
+    ///
+    /// If `os.fork()` occurred since this container was created or last accessed, allocates a
+    /// fresh child-owned slot with a new unlocked `Mutex` and swaps it in without touching or
+    /// dropping the inherited slot.
+    fn current_slot(&self) -> &PidSlot<T> {
+        let current_pid = std::process::id();
+        loop {
+            let ptr = self.slot.load(Ordering::Acquire);
+            // SAFETY: `self.slot` is always initialized to a valid non-null `Box<PidSlot<T>>`.
+            // Slots are never freed while `self` is alive (pre-fork slots are leaked on swap, and
+            // the active slot is only freed in `Drop` under `&mut self`).
+            let slot = unsafe { &*ptr };
+            if slot.pid.load(Ordering::Relaxed) == current_pid {
+                return slot;
+            }
+            let fresh = Box::into_raw(Box::new(PidSlot {
+                pid: AtomicU32::new(current_pid),
+                state: Mutex::new(None),
+            }));
+            match self
+                .slot
+                .compare_exchange(ptr, fresh, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    // Inherited `ptr` is intentionally leaked (never locked, never dropped).
+                    // SAFETY: `fresh` was just allocated via `Box::into_raw` and published.
+                    return unsafe { &*fresh };
+                }
+                Err(_) => {
+                    // Another thread in this child process already installed a child-owned slot.
+                    // SAFETY: `fresh` was allocated in this process and never published.
+                    unsafe { drop(Box::from_raw(fresh)) };
+                }
+            }
+        }
+    }
+
+    /// Return the current process's value, lazily initializing it via `init` after `os.fork()`.
+    pub(crate) fn get_or_init<E>(&self, init: impl FnOnce() -> Result<T, E>) -> Result<T, E>
+    where
+        T: Clone,
+    {
+        let slot = self.current_slot();
+        let mut guard = slot.state.lock();
+        if let Some(ref val) = *guard {
+            return Ok(val.clone());
+        }
+        let fresh = init()?;
+        *guard = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    /// Return the current process's value without initializing or touching any inherited pre-fork
+    /// lock. Returns `None` if `os.fork()` occurred and no child value has been installed yet.
+    pub(crate) fn try_get_current(&self) -> Option<T>
+    where
+        T: Clone,
+    {
+        let current_pid = std::process::id();
+        let ptr = self.slot.load(Ordering::Acquire);
+        // SAFETY: See `current_slot`.
+        let slot = unsafe { &*ptr };
+        if slot.pid.load(Ordering::Relaxed) != current_pid {
+            return None;
+        }
+        slot.state.lock().clone()
+    }
+
+    /// Install a freshly built value for the current process (or return the value already
+    /// installed by a racing thread in the same process).
+    pub(crate) fn install_current(&self, value: T) -> T
+    where
+        T: Clone,
+    {
+        let slot = self.current_slot();
+        let mut guard = slot.state.lock();
+        if let Some(ref existing) = *guard {
+            return existing.clone();
+        }
+        *guard = Some(value.clone());
+        value
+    }
+
+    /// Current PID recorded by the active slot (lock-free; useful for diagnostics and tests).
+    pub(crate) fn owner_pid(&self) -> u32 {
+        let ptr = self.slot.load(Ordering::Acquire);
+        // SAFETY: See `current_slot`.
+        unsafe { (*ptr).pid.load(Ordering::Relaxed) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_fork_pid(&self) {
+        let ptr = self.slot.load(Ordering::Acquire);
+        // SAFETY: See `current_slot`.
+        unsafe { (*ptr).pid.fetch_add(1, Ordering::Relaxed) };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_active_slot_for_test(&self) -> parking_lot::MutexGuard<'_, Option<T>> {
+        let ptr = self.slot.load(Ordering::Acquire);
+        // SAFETY: See `current_slot`.
+        unsafe { (*ptr).state.lock() }
+    }
+}
+
+impl<T> Drop for ForkSafe<T> {
+    fn drop(&mut self) {
+        let ptr = *self.slot.get_mut();
+        if !ptr.is_null() {
+            // SAFETY: `&mut self` guarantees exclusive ownership of `self.slot`, and `ptr` was
+            // allocated via `Box::into_raw`.
+            let pid = unsafe { (*ptr).pid.load(Ordering::Relaxed) };
+            if pid == std::process::id() {
+                // Created in this process: safe to drop normally.
+                // SAFETY: `ptr` is uniquely owned by `self` and owned by the current process.
+                unsafe { drop(Box::from_raw(ptr)) };
+            }
+            // Otherwise `ptr` was inherited across `fork()` from a parent process: intentionally
+            // leak it without locking or dropping so the child cannot deadlock on parent-held
+            // mutexes or corrupt parent Tokio/reqwest/disk-cache file descriptors.
+        }
+    }
 }
 
 /// PID-keyed Tokio runtime wrapper that safely survives `os.fork()`.
 pub struct ForkSafeRuntime {
-    state: Mutex<RuntimeState>,
+    state: ForkSafe<Arc<tokio::runtime::Runtime>>,
 }
 
 impl ForkSafeRuntime {
     pub fn new() -> Result<Self, String> {
         let rt = Self::build_runtime()?;
         Ok(Self {
-            state: Mutex::new(RuntimeState {
-                pid: std::process::id(),
-                rt: Some(Arc::new(rt)),
-            }),
+            state: ForkSafe::new(Arc::new(rt)),
         })
     }
 
@@ -58,28 +211,10 @@ impl ForkSafeRuntime {
     }
 
     /// Return a handle to the current process's Tokio runtime.
-    /// If `os.fork()` occurred since creation, forgets the inherited handle without dropping it
-    /// and initializes a fresh runtime in the child process.
+    /// If `os.fork()` occurred since creation, abandons the inherited handle without locking or
+    /// dropping it and initializes a fresh runtime in the child process.
     pub fn handle(&self) -> Result<Arc<tokio::runtime::Runtime>, String> {
-        let current_pid = std::process::id();
-        let mut guard = self.state.lock();
-        if guard.pid != current_pid {
-            // Leak the inherited pre-fork `Arc<Runtime>` so the child never closes parent
-            // kqueue/epoll file descriptors or joins dead pre-fork threads.
-            if let Some(old_rt) = guard.rt.take() {
-                std::mem::forget(old_rt);
-            }
-            let fresh = Arc::new(Self::build_runtime()?);
-            guard.pid = current_pid;
-            guard.rt = Some(Arc::clone(&fresh));
-            return Ok(fresh);
-        }
-        if let Some(ref rt) = guard.rt {
-            return Ok(Arc::clone(rt));
-        }
-        let fresh = Arc::new(Self::build_runtime()?);
-        guard.rt = Some(Arc::clone(&fresh));
-        Ok(fresh)
+        self.state.get_or_init(|| Ok(Arc::new(Self::build_runtime()?)))
     }
 
     /// Run `fut` to completion on the current process's Tokio runtime.
@@ -90,11 +225,11 @@ impl ForkSafeRuntime {
 
     /// Current PID recorded by this runtime (useful for diagnostics and tests).
     pub fn owner_pid(&self) -> u32 {
-        self.state.lock().pid
+        self.state.owner_pid()
     }
 }
 
-type PidTilerState = (u32, Arc<CogStore>, Arc<TilerContext<PyByteStore>>);
+type PidTilerState = (Arc<CogStore>, Arc<TilerContext<PyByteStore>>);
 
 /// Shared execution context holding block caches, connection pools, optional tier-2 disk cache,
 /// and a `fork()`-safe Tokio runtime.
@@ -105,9 +240,9 @@ pub struct ContextInner {
     pub disk_cache_bytes: u64,
     pub gpu: bool,
     pub runtime: Arc<ForkSafeRuntime>,
-    /// PID-keyed `(pid, Arc<CogStore>, Arc<TilerContext<PyByteStore>>)` so forked children also
-    /// get a fresh HTTP connection pool / store rather than sharing pre-fork sockets.
-    tiler_state: Arc<Mutex<PidTilerState>>,
+    /// PID-keyed `(Arc<CogStore>, Arc<TilerContext<PyByteStore>>)` so forked children also
+    /// get a fresh HTTP connection pool / store rather than sharing pre-fork sockets or locks.
+    tiler_state: Arc<ForkSafe<PidTilerState>>,
 }
 
 impl ContextInner {
@@ -122,14 +257,13 @@ impl ContextInner {
         let runtime = Arc::new(ForkSafeRuntime::new()?);
         let (cog_store, tiler) =
             Self::build_tiler(cache_bytes, disk_cache_dir.as_deref(), disk_cache_bytes, gpu)?;
-        let pid = std::process::id();
         Ok(Self {
             cache_bytes,
             disk_cache_dir,
             disk_cache_bytes,
             gpu,
             runtime,
-            tiler_state: Arc::new(Mutex::new((pid, cog_store, tiler))),
+            tiler_state: Arc::new(ForkSafe::new((cog_store, tiler))),
         })
     }
 
@@ -179,28 +313,14 @@ impl ContextInner {
     /// workers (e.g. PyTorch `DataLoader`) never race on or delete each other's cache files or
     /// multiply disk usage by N.
     pub fn current_tiler(&self) -> Result<(Arc<CogStore>, Arc<TilerContext<PyByteStore>>), String> {
-        let pid = std::process::id();
-        let mut guard = self.tiler_state.lock();
-        if guard.0 != pid {
-            let (cog_store, tiler) = Self::build_tiler(self.cache_bytes, None, 0, self.gpu)?;
-            let old = std::mem::replace(&mut *guard, (pid, Arc::clone(&cog_store), Arc::clone(&tiler)));
-            // Avoid dropping pre-fork reqwest/tokio pools or DiskBlockCache handles in a forked child.
-            std::mem::forget(old);
-            return Ok((cog_store, tiler));
-        }
-        Ok((Arc::clone(&guard.1), Arc::clone(&guard.2)))
+        self.tiler_state
+            .get_or_init(|| Self::build_tiler(self.cache_bytes, None, 0, self.gpu))
     }
 
     #[cfg(test)]
     pub(crate) fn simulate_fork_pid(&self) {
-        {
-            let mut rt_guard = self.runtime.state.lock();
-            rt_guard.pid = rt_guard.pid.wrapping_add(1);
-        }
-        {
-            let mut tiler_guard = self.tiler_state.lock();
-            tiler_guard.0 = tiler_guard.0.wrapping_add(1);
-        }
+        self.runtime.state.simulate_fork_pid();
+        self.tiler_state.simulate_fork_pid();
     }
 
     pub fn tiler(&self) -> Result<Arc<TilerContext<PyByteStore>>, String> {
@@ -344,14 +464,59 @@ mod tests {
     #[test]
     fn fork_safe_runtime_rebuilds_on_simulated_pid_mismatch() {
         let rt = ForkSafeRuntime::new().expect("rt");
-        {
-            // Simulate a child process after os.fork() by mutating recorded PID.
-            let mut guard = rt.state.lock();
-            guard.pid = guard.pid.wrapping_add(1);
-        }
+        // Simulate a child process after os.fork() by mutating recorded PID.
+        rt.state.simulate_fork_pid();
         let val = rt.block_on(async { 99u32 }).expect("rebuild after fork");
         assert_eq!(val, 99);
         assert_eq!(rt.owner_pid(), std::process::id());
+    }
+
+    #[test]
+    fn fork_safe_survives_locked_parent_mutex_and_child_drop() {
+        use std::sync::atomic::AtomicBool;
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // 1. Even if a parent thread held the mutex at fork(), child access must not deadlock
+        //    and must rebuild fresh state without touching or dropping the inherited slot.
+        let rt = ForkSafeRuntime::new().expect("rt");
+        let leaked_guard = rt.state.lock_active_slot_for_test();
+        rt.state.simulate_fork_pid();
+        // Keep the old slot's mutex permanently locked (simulating a dead parent thread).
+        std::mem::forget(leaked_guard);
+
+        let val = rt
+            .block_on(async { 123u32 })
+            .expect("child runtime must not deadlock on parent-held mutex");
+        assert_eq!(val, 123);
+        assert_eq!(rt.owner_pid(), std::process::id());
+
+        // 2. Dropping an inherited ForkSafe<T> in a child process must never run T::drop
+        //    and must never touch a parent-held mutex.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let cell = ForkSafe::new(DropFlag(Arc::clone(&dropped)));
+        let cell_guard = cell.lock_active_slot_for_test();
+        cell.simulate_fork_pid();
+        std::mem::forget(cell_guard);
+        drop(cell);
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "dropping an inherited pre-fork slot in a child must not drop inner state"
+        );
+
+        // 3. Dropping a same-process ForkSafe<T> must drop inner state normally.
+        let dropped_same = Arc::new(AtomicBool::new(false));
+        let cell_same = ForkSafe::new(DropFlag(Arc::clone(&dropped_same)));
+        drop(cell_same);
+        assert!(
+            dropped_same.load(Ordering::SeqCst),
+            "dropping a same-process slot must drop inner state normally"
+        );
     }
 
     #[test]

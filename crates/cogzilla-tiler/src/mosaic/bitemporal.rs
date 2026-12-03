@@ -457,7 +457,7 @@ pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
         bbox,
         mask,
         stats_opts,
-    );
+    )?;
     Ok((stats, comp.used_assets))
 }
 
@@ -525,7 +525,7 @@ pub fn compute_temporal_feature_stats(
     wgs_b: [f64; 4],
     mask: &PolygonMask,
     stats_opts: &StatsOptions,
-) -> Value {
+) -> Result<Value, TilerError> {
     let n_px = (out_w as usize).saturating_mul(out_h as usize);
     let keys: Vec<String> = (0..selected.bands).map(|b| format!("b{}", b + 1)).collect();
     let plane_refs: Vec<(&str, &str, &[f32])> = (0..selected.bands)
@@ -537,7 +537,7 @@ pub fn compute_temporal_feature_stats(
             (keys[b].as_str(), desc, &selected.values[b * n_px..(b + 1) * n_px])
         })
         .collect();
-    cogzilla_zonal::compute_exact_grid_polygon_stats_in_crs(
+    Ok(cogzilla_zonal::compute_exact_grid_polygon_stats_in_crs(
         &plane_refs,
         wgs_b,
         &CrsModel::Geographic,
@@ -545,7 +545,7 @@ pub fn compute_temporal_feature_stats(
         out_h as usize,
         mask,
         stats_opts,
-    )
+    )?)
 }
 
 /// Encode raw f32 / NPY output bytes from a temporal [`Selected`] composite.
@@ -980,7 +980,8 @@ mod tests {
             bbox,
             &mask,
             &StatsOptions::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(stats["b1"]["min"].as_f64().unwrap(), 10.0);
         assert_eq!(stats["b1"]["max"].as_f64().unwrap(), 40.0);
         assert!((stats["b1"]["mean"].as_f64().unwrap() - 25.0).abs() < 1e-6);

@@ -295,16 +295,14 @@ where
         if (status == 200 || status == 206)
             && let Some(v) = spec.validator
         {
-            let etag_changed = matches!(
-                (&v.etag, &resp_etag),
-                (Some(exp), Some(got)) if exp != got
-            );
-            let lm_changed = matches!(
-                (&v.last_modified, &resp_lm),
-                (Some(exp), Some(got)) if exp != got
-            );
-            if etag_changed || lm_changed {
-                return Err(IoError::SourceChanged { url: redacted_url });
+            let empty_body = resp.content_length() == Some(0);
+            if !(empty_body && resp_etag.is_none() && resp_lm.is_none()) {
+                v.check_headers(
+                    &redacted_url,
+                    resp_etag.as_deref(),
+                    resp_lm.as_deref(),
+                    v.strong_etag().is_some(),
+                )?;
             }
         }
 

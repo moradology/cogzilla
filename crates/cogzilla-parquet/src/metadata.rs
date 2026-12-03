@@ -255,6 +255,9 @@ pub struct ColumnStats {
     pub min_value: Option<Vec<u8>>,
     pub max_value: Option<Vec<u8>>,
     pub null_count: Option<i64>,
+    /// Count of NaN values in the column chunk (Parquet Thrift `Statistics.nan_count`, field 9).
+    /// Only present for floating-point columns; per PARQUET-2249, `None` means NaNs may be present.
+    pub nan_count: Option<i64>,
     /// True when `min_value` or `max_value` fell back to deprecated v1 `Statistics.min`/`max`
     /// (Thrift fields 2/1) rather than v2 `min_value`/`max_value` (fields 6/5).
     pub is_legacy_min_max: bool,
@@ -369,26 +372,78 @@ pub struct ColumnMetaData {
 }
 
 impl ColumnMetaData {
-    /// Byte span `[start, end)` needed to read all pages (dictionary + data) of this column chunk.
-    pub fn byte_range(&self, file_size: u64) -> Result<(u64, u64), ParquetError> {
+    /// Validate and return the half-open [`crate::ByteRange`] needed to read all pages
+    /// (dictionary + data) of this column chunk within `file_size`.
+    ///
+    /// Rejects negative page offsets, negative compressed sizes, arithmetic overflow,
+    /// and byte ranges extending past `file_size`.
+    pub fn checked_byte_range(&self, file_size: u64) -> Result<crate::ByteRange, ParquetError> {
+        let col_label = || {
+            if self.path_in_schema.is_empty() {
+                String::new()
+            } else {
+                format!(" for '{}'", self.path_in_schema.join("."))
+            }
+        };
         if self.data_page_offset < 0 || self.total_compressed_size < 0 {
-            return Err(ParquetError::Format(
-                "negative Parquet column offset or compressed size".into(),
-            ));
+            return Err(ParquetError::Format(format!(
+                "negative Parquet column offset or compressed size{}",
+                col_label()
+            )));
         }
-        let mut start = self.data_page_offset as u64;
-        if let Some(dict_off) = self.dictionary_page_offset
-            && dict_off > 0
-            && (dict_off as u64) < start
-        {
-            start = dict_off as u64;
-        }
+        let data_off = self.data_page_offset as u64;
         let len = self.total_compressed_size as u64;
-        let end = start
-            .checked_add(len)
-            .ok_or_else(|| ParquetError::Format("Parquet column byte range overflow".into()))?
-            .min(file_size);
-        Ok((start, end))
+        let mut start = data_off;
+        if let Some(dict_off) = self.dictionary_page_offset {
+            if dict_off < 0 {
+                return Err(ParquetError::Format(format!(
+                    "negative Parquet dictionary page offset{}",
+                    col_label()
+                )));
+            }
+            let dict_u64 = dict_off as u64;
+            if len > 0 && dict_u64 >= data_off {
+                return Err(ParquetError::Format(format!(
+                    "Parquet dictionary page offset {dict_u64} does not precede data page offset {data_off}{}",
+                    col_label()
+                )));
+            }
+            if dict_off > 0 && dict_u64 < start {
+                start = dict_u64;
+            }
+        }
+        let range = crate::ByteRange::from_offset_len(start, len).ok_or_else(|| {
+            ParquetError::Format(format!(
+                "Parquet column byte range overflow{}",
+                col_label()
+            ))
+        })?;
+        if range.end > file_size {
+            return Err(ParquetError::Format(format!(
+                "Parquet column{} byte range {}..{} exceeds file length {file_size}",
+                col_label(),
+                range.start,
+                range.end
+            )));
+        }
+        if len > 0 && (data_off < range.start || data_off >= range.end) {
+            return Err(ParquetError::Format(format!(
+                "Parquet data page offset {data_off} outside column byte range {}..{}{}",
+                range.start,
+                range.end,
+                col_label()
+            )));
+        }
+        Ok(range)
+    }
+
+    /// Byte span `[start, end)` needed to read all pages (dictionary + data) of this column chunk.
+    ///
+    /// Delegates to [`Self::checked_byte_range`] so negative offsets, overflow, and out-of-bounds
+    /// ranges past `file_size` are rejected consistently.
+    pub fn byte_range(&self, file_size: u64) -> Result<(u64, u64), ParquetError> {
+        let range = self.checked_byte_range(file_size)?;
+        Ok((range.start, range.end))
     }
 }
 
@@ -925,6 +980,7 @@ fn read_statistics(r: &mut CompactReader<'_>) -> Result<ColumnStats, ParquetErro
     let mut max_value = None;
     let mut min_value = None;
     let mut null_count = None;
+    let mut nan_count = None;
 
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
@@ -933,6 +989,7 @@ fn read_statistics(r: &mut CompactReader<'_>) -> Result<ColumnStats, ParquetErro
             (3, CompactType::I64) => null_count = Some(r.read_i64()?),
             (5, CompactType::Binary) => max_value = Some(r.read_binary()?.to_vec()),
             (6, CompactType::Binary) => min_value = Some(r.read_binary()?.to_vec()),
+            (9, CompactType::I64) => nan_count = Some(r.read_i64()?),
             (_, w) => r.skip_value(w)?,
         }
     }
@@ -942,6 +999,7 @@ fn read_statistics(r: &mut CompactReader<'_>) -> Result<ColumnStats, ParquetErro
         min_value: min_value.or(old_min),
         max_value: max_value.or(old_max),
         null_count,
+        nan_count,
         is_legacy_min_max,
     })
 }

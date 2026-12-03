@@ -50,19 +50,39 @@ pub struct DeclaredCrsParams {
     pub linear_unit_m: Option<f64>,
 }
 
-/// Validate a WKT1/WKT2 CRS string's explicit parameters against `EPSG:<code>` and its resolved
-/// [`CrsModel`].
+/// Validate a WKT1/WKT2 CRS string's syntax and explicit parameters against `EPSG:<code>` and
+/// its resolved [`CrsModel`].
 ///
-/// Returns `Ok(())` when all explicitly declared parameters agree with `EPSG:<code>` (or when
-/// the WKT omits parameters and only names the CRS/code). Returns `Err(reason)` describing the
-/// contradiction when any explicit parameter (CRS kind, datum, ellipsoid, prime meridian,
-/// projection method, central meridian / origin / scale / false origins / parallels, or linear
-/// unit) contradicts `EPSG:<code>`.
+/// Returns `Ok(())` when the WKT parses cleanly with no trailing tokens and all explicitly
+/// declared parameters agree with `EPSG:<code>` (or when the WKT omits parameters and only names
+/// the CRS/code). Returns `Err(reason)` when the WKT is syntactically malformed or when any
+/// explicit parameter (CRS kind, datum, ellipsoid, prime meridian, projection method, central
+/// meridian / origin / scale / false origins / parallels, or linear unit) contradicts
+/// `EPSG:<code>`.
 pub fn validate_wkt_against_epsg(wkt: &str, code: u16, model: &CrsModel) -> Result<(), String> {
-    let Some(root) = parse_wkt_node(wkt) else {
-        return Ok(());
-    };
+    let root = parse_wkt(wkt)?;
+    validate_wkt_node_against_epsg(&root, code, model)
+}
+
+/// Validate a WKT1/WKT2 CRS string's syntax and explicit parameters against a resolved
+/// [`CrsModel`] that may not have an EPSG authority code (for example, a CF `grid_mapping`
+/// projection).
+pub fn validate_wkt_against_model(
+    wkt: &str,
+    label: &str,
+    model: &CrsModel,
+) -> Result<(), String> {
+    let root = parse_wkt(wkt)?;
     let params = extract_params_from_wkt_node(&root);
+    validate_crs_params_against_model(label, model, &params)
+}
+
+pub(crate) fn validate_wkt_node_against_epsg(
+    root: &WktNode<'_>,
+    code: u16,
+    model: &CrsModel,
+) -> Result<(), String> {
+    let params = extract_params_from_wkt_node(root);
     validate_crs_params_against_epsg(code, model, &params)
 }
 
@@ -74,15 +94,33 @@ pub fn validate_crs_params_against_epsg(
     params: &DeclaredCrsParams,
 ) -> Result<(), String> {
     let expected = ExpectedEpsgParams::from_epsg_and_model(code, model);
+    validate_crs_params_against_expected(&format!("EPSG:{code}"), &expected, params)
+}
 
+/// Validate explicit [`DeclaredCrsParams`] (extracted from WKT1, WKT2, or PROJJSON) against a
+/// resolved [`CrsModel`] identified by `label` (e.g. `"CF:transverse_mercator"`).
+pub fn validate_crs_params_against_model(
+    label: &str,
+    model: &CrsModel,
+    params: &DeclaredCrsParams,
+) -> Result<(), String> {
+    let expected = ExpectedEpsgParams::from_model(model);
+    validate_crs_params_against_expected(label, &expected, params)
+}
+
+fn validate_crs_params_against_expected(
+    target: &str,
+    expected: &ExpectedEpsgParams,
+    params: &DeclaredCrsParams,
+) -> Result<(), String> {
     // 1. Geographic vs Projected CRS kind
     if let Some(wkt_is_geo) = params.is_geographic
         && wkt_is_geo != expected.is_geographic
     {
         return Err(if wkt_is_geo {
-            format!("CRS defines a geographic CRS, but EPSG:{code} is projected")
+            format!("CRS defines a geographic CRS, but {target} is projected")
         } else {
-            format!("CRS defines a projected CRS, but EPSG:{code} is geographic")
+            format!("CRS defines a projected CRS, but {target} is geographic")
         });
     }
 
@@ -92,7 +130,7 @@ pub fn validate_crs_params_against_epsg(
         && !declared_datum.matches(expected.datum)
     {
         return Err(format!(
-            "datum '{}' ({}) contradicts EPSG:{code} ({})",
+            "datum '{}' ({}) contradicts {target} ({})",
             datum_name,
             declared_datum.label(),
             expected.datum.label()
@@ -102,7 +140,7 @@ pub fn validate_crs_params_against_epsg(
         if let Some(declared_datum) = classify_datum_epsg(datum_epsg) {
             if !declared_datum.matches(expected.datum) {
                 return Err(format!(
-                    "datum EPSG:{datum_epsg} ({}) contradicts EPSG:{code} ({})",
+                    "datum EPSG:{datum_epsg} ({}) contradicts {target} ({})",
                     declared_datum.label(),
                     expected.datum.label()
                 ));
@@ -112,7 +150,7 @@ pub fn validate_crs_params_against_epsg(
             && datum_epsg != exp_datum
         {
             return Err(format!(
-                "datum EPSG:{datum_epsg} contradicts EPSG:{code} (expected datum EPSG:{exp_datum})"
+                "datum EPSG:{datum_epsg} contradicts {target} (expected datum EPSG:{exp_datum})"
             ));
         }
     }
@@ -131,7 +169,7 @@ pub fn validate_crs_params_against_epsg(
             && !d.matches(expected.datum)
         {
             return Err(format!(
-                "base geographic CRS EPSG:{base_geog} ({}) contradicts EPSG:{code} ({})",
+                "base geographic CRS EPSG:{base_geog} ({}) contradicts {target} ({})",
                 d.label(),
                 expected.datum.label()
             ));
@@ -139,22 +177,21 @@ pub fn validate_crs_params_against_epsg(
     }
 
     // 4. Ellipsoid / Spheroid semi-major axis and inverse flattening
-    if let Some((wkt_a, wkt_rf)) = params.ellipsoid {
+    if let (Some((wkt_a, wkt_rf)), Some((exp_a, exp_rf))) = (params.ellipsoid, expected.ellipsoid) {
         let sphere_ok = expected.allow_sphere
             && wkt_rf == 0.0
-            && (wkt_a - expected.ellipsoid_a).abs() <= 1.0;
+            && (wkt_a - exp_a).abs() <= 1.0;
         if !sphere_ok {
-            let a_mismatch = (wkt_a - expected.ellipsoid_a).abs() > 1.0;
-            let rf_mismatch = if expected.ellipsoid_rf == 0.0 {
+            let a_mismatch = (wkt_a - exp_a).abs() > 1.0;
+            let rf_mismatch = if exp_rf == 0.0 {
                 wkt_rf != 0.0
             } else {
-                wkt_rf == 0.0 || (wkt_rf - expected.ellipsoid_rf).abs() > 0.01
+                wkt_rf == 0.0 || (wkt_rf - exp_rf).abs() > 0.01
             };
             if a_mismatch || rf_mismatch {
                 let ellip_label = params.ellipsoid_name.as_deref().unwrap_or("ellipsoid");
                 return Err(format!(
-                    "ellipsoid '{ellip_label}' (a={wkt_a}, 1/f={wkt_rf}) contradicts EPSG:{code} (expected a={}, 1/f={})",
-                    expected.ellipsoid_a, expected.ellipsoid_rf
+                    "ellipsoid '{ellip_label}' (a={wkt_a}, 1/f={wkt_rf}) contradicts {target} (expected a={exp_a}, 1/f={exp_rf})"
                 ));
             }
         }
@@ -166,7 +203,7 @@ pub fn validate_crs_params_against_epsg(
         && (dx.abs() > 10.0 || dy.abs() > 10.0 || dz.abs() > 10.0)
     {
         return Err(format!(
-            "non-zero TOWGS84[{dx}, {dy}, {dz}] datum shift contradicts WGS84-like EPSG:{code}"
+            "non-zero TOWGS84[{dx}, {dy}, {dz}] datum shift contradicts WGS84-like {target}"
         ));
     }
 
@@ -176,7 +213,7 @@ pub fn validate_crs_params_against_epsg(
         && pm_deg.abs() > 1e-6
     {
         return Err(format!(
-            "non-Greenwich prime meridian ({pm_deg}°) contradicts EPSG:{code}"
+            "non-Greenwich prime meridian ({pm_deg}°) contradicts {target}"
         ));
     }
 
@@ -187,7 +224,7 @@ pub fn validate_crs_params_against_epsg(
         let declared_method = classify_projection_method(method_name);
         if !expected_method.matches(&declared_method) {
             return Err(format!(
-                "projection method '{}' contradicts EPSG:{code} (expected {})",
+                "projection method '{}' contradicts {target} (expected {})",
                 method_name,
                 expected_method.label()
             ));
@@ -200,7 +237,7 @@ pub fn validate_crs_params_against_epsg(
         && (wkt_unit - exp_unit).abs() / exp_unit > 1e-6
     {
         return Err(format!(
-            "linear unit {wkt_unit} m contradicts EPSG:{code} (expected {exp_unit} m)"
+            "linear unit {wkt_unit} m contradicts {target} (expected {exp_unit} m)"
         ));
     }
 
@@ -212,7 +249,7 @@ pub fn validate_crs_params_against_epsg(
         && angular_diff_deg(wkt_lon0, exp_lon0) > 1e-3
     {
         return Err(format!(
-            "central meridian {wkt_lon0}° contradicts EPSG:{code} (expected {exp_lon0}°)"
+            "central meridian {wkt_lon0}° contradicts {target} (expected {exp_lon0}°)"
         ));
     }
 
@@ -223,13 +260,13 @@ pub fn validate_crs_params_against_epsg(
             // instead of ±90°; check hemisphere sign matches.
             if (wkt_lat0 >= 0.0) != (exp_lat0 >= 0.0) {
                 return Err(format!(
-                    "latitude of origin {wkt_lat0}° has wrong hemisphere for EPSG:{code} (expected {})",
+                    "latitude of origin {wkt_lat0}° has wrong hemisphere for {target} (expected {})",
                     if exp_lat0 >= 0.0 { "north" } else { "south" }
                 ));
             }
         } else if (wkt_lat0 - exp_lat0).abs() > 1e-3 {
             return Err(format!(
-                "latitude of origin {wkt_lat0}° contradicts EPSG:{code} (expected {exp_lat0}°)"
+                "latitude of origin {wkt_lat0}° contradicts {target} (expected {exp_lat0}°)"
             ));
         }
     }
@@ -239,7 +276,7 @@ pub fn validate_crs_params_against_epsg(
         && (wkt_k0 - exp_k0).abs() > 1e-5
     {
         return Err(format!(
-            "scale factor {wkt_k0} contradicts EPSG:{code} (expected {exp_k0})"
+            "scale factor {wkt_k0} contradicts {target} (expected {exp_k0})"
         ));
     }
 
@@ -251,21 +288,21 @@ pub fn validate_crs_params_against_epsg(
                 let swapped = (w1 - exp_p2).abs() <= 1e-3 && (w2 - exp_p1).abs() <= 1e-3;
                 if !direct && !swapped {
                     return Err(format!(
-                        "standard parallels ({w1}°, {w2}°) contradict EPSG:{code} (expected ({exp_p1}°, {exp_p2}°))"
+                        "standard parallels ({w1}°, {w2}°) contradict {target} (expected ({exp_p1}°, {exp_p2}°))"
                     ));
                 }
             }
             (Some(w1), None) => {
                 if (w1 - exp_p1).abs() > 1e-3 && (w1 - exp_p2).abs() > 1e-3 {
                     return Err(format!(
-                        "standard parallel {w1}° contradicts EPSG:{code} (expected ({exp_p1}°, {exp_p2}°))"
+                        "standard parallel {w1}° contradicts {target} (expected ({exp_p1}°, {exp_p2}°))"
                     ));
                 }
             }
             (None, Some(w2)) => {
                 if (w2 - exp_p1).abs() > 1e-3 && (w2 - exp_p2).abs() > 1e-3 {
                     return Err(format!(
-                        "standard parallel {w2}° contradicts EPSG:{code} (expected ({exp_p1}°, {exp_p2}°))"
+                        "standard parallel {w2}° contradicts {target} (expected ({exp_p1}°, {exp_p2}°))"
                     ));
                 }
             }
@@ -278,14 +315,14 @@ pub fn validate_crs_params_against_epsg(
         && (wkt_fe - exp_fe).abs() > 1.0
     {
         return Err(format!(
-            "false easting {wkt_fe} m contradicts EPSG:{code} (expected {exp_fe} m)"
+            "false easting {wkt_fe} m contradicts {target} (expected {exp_fe} m)"
         ));
     }
     if let (Some(wkt_fn), Some(exp_fn)) = (params.false_northing_m, expected.false_northing_m)
         && (wkt_fn - exp_fn).abs() > 1.0
     {
         return Err(format!(
-            "false northing {wkt_fn} m contradicts EPSG:{code} (expected {exp_fn} m)"
+            "false northing {wkt_fn} m contradicts {target} (expected {exp_fn} m)"
         ));
     }
 
@@ -474,8 +511,7 @@ enum DeclaredMethod {
 struct ExpectedEpsgParams {
     is_geographic: bool,
     datum: ExpectedDatum,
-    ellipsoid_a: f64,
-    ellipsoid_rf: f64,
+    ellipsoid: Option<(f64, f64)>,
     allow_sphere: bool,
     non_greenwich_pm_allowed: bool,
     method: Option<ExpectedMethod>,
@@ -616,8 +652,7 @@ impl ExpectedEpsgParams {
             return Self {
                 is_geographic,
                 datum,
-                ellipsoid_a: def.a,
-                ellipsoid_rf: def.rf,
+                ellipsoid: Some((def.a, def.rf)),
                 allow_sphere: false,
                 non_greenwich_pm_allowed,
                 method,
@@ -695,8 +730,7 @@ impl ExpectedEpsgParams {
             return Self {
                 is_geographic,
                 datum,
-                ellipsoid_a: a,
-                ellipsoid_rf: rf,
+                ellipsoid: Some((a, rf)),
                 allow_sphere: false,
                 non_greenwich_pm_allowed,
                 method,
@@ -710,10 +744,14 @@ impl ExpectedEpsgParams {
             };
         }
 
-        // Special & geographic EPSG codes.
-        let (ellipsoid_a, ellipsoid_rf) = match model {
-            CrsModel::DatumShifted { helmert, .. } => ellipsoid_to_a_rf(helmert.local_ellip),
-            _ => ellipsoid_to_a_rf(Ellipsoid::WGS84),
+        // Special & geographic EPSG codes (or non-EPSG models when `code == 0`).
+        let ellipsoid = match model {
+            CrsModel::DatumShifted { helmert, .. } => Some(ellipsoid_to_a_rf(helmert.local_ellip)),
+            CrsModel::Geographic | CrsModel::WorldMercator | CrsModel::Epsg3857 => {
+                Some(ellipsoid_to_a_rf(Ellipsoid::WGS84))
+            }
+            _ if code != 0 => Some(ellipsoid_to_a_rf(Ellipsoid::WGS84)),
+            _ => None,
         };
         let allow_sphere = matches!(model.unshifted(), CrsModel::Epsg3857);
 
@@ -769,8 +807,7 @@ impl ExpectedEpsgParams {
         Self {
             is_geographic,
             datum,
-            ellipsoid_a,
-            ellipsoid_rf,
+            ellipsoid,
             allow_sphere,
             non_greenwich_pm_allowed,
             method,
@@ -782,6 +819,10 @@ impl ExpectedEpsgParams {
             false_northing_m: fn_,
             linear_unit_m,
         }
+    }
+
+    fn from_model(model: &CrsModel) -> Self {
+        Self::from_epsg_and_model(0, model)
     }
 }
 
@@ -1066,7 +1107,7 @@ fn classify_projection_method(name: &str) -> DeclaredMethod {
 const MAX_WKT_DEPTH: usize = 64;
 
 #[derive(Debug)]
-struct WktNode<'a> {
+pub(crate) struct WktNode<'a> {
     keyword: &'a str,
     args: Vec<WktArg<'a>>,
 }
@@ -1111,7 +1152,9 @@ impl<'a> WktNode<'a> {
             if child.keyword.eq_ignore_ascii_case("AUTHORITY")
                 || child.keyword.eq_ignore_ascii_case("ID")
             {
-                let auth = child.first_str()?;
+                let Some(auth) = child.first_str() else {
+                    continue;
+                };
                 if !auth.eq_ignore_ascii_case("EPSG") {
                     continue;
                 }
@@ -1127,6 +1170,38 @@ impl<'a> WktNode<'a> {
         }
         last
     }
+
+    pub(crate) fn top_level_epsg_code(&self) -> Option<u16> {
+        let mut last = None;
+        for child in self.children() {
+            if child.keyword.eq_ignore_ascii_case("AUTHORITY")
+                || child.keyword.eq_ignore_ascii_case("ID")
+            {
+                let Some(auth) = child.first_str() else {
+                    continue;
+                };
+                if !auth.eq_ignore_ascii_case("EPSG") {
+                    continue;
+                }
+                let code = match child.args.get(1) {
+                    Some(WktArg::Str(s)) => s.trim().parse::<u16>().ok(),
+                    Some(WktArg::Atom(s)) => s.trim().parse::<u16>().ok(),
+                    _ => None,
+                };
+                if let Some(c) = code.filter(|&c| c > 0 && !is_inner_epsg_component(c)) {
+                    last = Some(c);
+                }
+            }
+        }
+        last
+    }
+}
+
+fn is_inner_epsg_component(code: u16) -> bool {
+    // Reject inner-only unit/ellipsoid/datum/prime-meridian codes if passed as a bare fragment
+    // (6326=WGS84 datum, 7030=WGS84 ellip, 8901=Greenwich, 9001=metre, 9002=foot,
+    // 9003=US survey foot, 9102=degree, 9122=degree).
+    matches!(code, 6326 | 7030 | 8901 | 9001 | 9002 | 9003 | 9102 | 9122)
 }
 
 struct WktParser<'a> {
@@ -1174,27 +1249,27 @@ impl<'a> WktParser<'a> {
         self.pos += 1;
 
         let mut args = Vec::new();
-        loop {
-            self.skip_ws();
-            if self.pos >= self.bytes.len() {
-                return None;
-            }
-            if self.bytes[self.pos] == close {
-                self.pos += 1;
-                break;
-            }
-            let arg = self.parse_arg(depth + 1)?;
-            args.push(arg);
-            self.skip_ws();
-            match self.bytes.get(self.pos).copied() {
-                Some(b',') => {
-                    self.pos += 1;
+        self.skip_ws();
+        if self.pos >= self.bytes.len() {
+            return None;
+        }
+        if self.bytes[self.pos] == close {
+            self.pos += 1;
+        } else {
+            loop {
+                let arg = self.parse_arg(depth + 1)?;
+                args.push(arg);
+                self.skip_ws();
+                match self.bytes.get(self.pos).copied() {
+                    Some(b',') => {
+                        self.pos += 1;
+                    }
+                    Some(b) if b == close => {
+                        self.pos += 1;
+                        break;
+                    }
+                    _ => return None,
                 }
-                Some(b) if b == close => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => return None,
             }
         }
 
@@ -1231,6 +1306,9 @@ impl<'a> WktParser<'a> {
         while self.pos < self.bytes.len()
             && !matches!(self.bytes[self.pos], b',' | b']' | b')')
         {
+            if matches!(self.bytes[self.pos], b'[' | b'(' | b'"') {
+                return None;
+            }
             self.pos += 1;
         }
         let atom = self.src.get(start..self.pos)?.trim();
@@ -1272,9 +1350,51 @@ impl<'a> WktParser<'a> {
     }
 }
 
-fn parse_wkt_node(wkt: &str) -> Option<WktNode<'_>> {
+fn is_valid_wkt_crs_root_keyword(kw: &str) -> bool {
+    const VALID_ROOTS: &[&str] = &[
+        // WKT1
+        "PROJCS",
+        "GEOGCS",
+        "GEOCCS",
+        "VERT_CS",
+        "COMPD_CS",
+        "LOCAL_CS",
+        "FITTED_CS",
+        // WKT2 (ISO 19162:2015 / 2019)
+        "PROJCRS",
+        "PROJECTEDCRS",
+        "GEOGCRS",
+        "GEOGRAPHICCRS",
+        "GEODCRS",
+        "GEODETICCRS",
+        "VERTCRS",
+        "VERTICALCRS",
+        "COMPOUNDCRS",
+        "BOUNDCRS",
+        "ENGCRS",
+        "ENGINEERINGCRS",
+        "PARAMETRICCRS",
+        "TIMECRS",
+    ];
+    VALID_ROOTS.iter().any(|&v| kw.eq_ignore_ascii_case(v))
+}
+
+pub(crate) fn parse_wkt(wkt: &str) -> Result<WktNode<'_>, String> {
     let mut parser = WktParser::new(wkt);
-    parser.parse_node(0)
+    let root = parser
+        .parse_node(0)
+        .ok_or_else(|| "malformed or incomplete WKT node".to_string())?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err("unexpected trailing characters after WKT root node".to_string());
+    }
+    if !is_valid_wkt_crs_root_keyword(root.keyword) {
+        return Err(format!(
+            "unsupported or unrecognized WKT root keyword '{}'",
+            root.keyword
+        ));
+    }
+    Ok(root)
 }
 
 fn extract_params_from_wkt_node(root: &WktNode<'_>) -> DeclaredCrsParams {

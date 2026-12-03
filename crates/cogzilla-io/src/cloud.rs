@@ -945,25 +945,25 @@ impl AzureConfig {
     }
 }
 
-/// Shared suffix-range fetch + tail-truncation helper used by both GCS and Azure.
-async fn fetch_suffix_with_size<F, Fut>(
+/// Shared suffix-range fetch + tail-truncation helper used by both GCS and Azure,
+/// preserving `etag`, `last_modified`, and `total_size`.
+async fn fetch_suffix_with_meta<F, Fut>(
     suffix_bytes: u64,
     fetch: F,
-) -> Result<(Bytes, Option<u64>), IoError>
+) -> Result<crate::error::RangeResponse, IoError>
 where
     F: FnOnce(String, Option<usize>) -> Fut,
     Fut: std::future::Future<Output = Result<crate::error::RangeResponse, IoError>>,
 {
     let range_hdr = format!("bytes=-{suffix_bytes}");
     let max_bytes = Some(usize::try_from(suffix_bytes).unwrap_or(usize::MAX));
-    let resp = fetch(range_hdr, max_bytes).await?;
-    let bytes = if resp.bytes.len() as u64 > suffix_bytes {
-        resp.bytes
-            .slice((resp.bytes.len() - suffix_bytes as usize)..)
-    } else {
-        resp.bytes
-    };
-    Ok((bytes, resp.total_size))
+    let mut resp = fetch(range_hdr, max_bytes).await?;
+    if resp.bytes.len() as u64 > suffix_bytes {
+        resp.bytes = resp
+            .bytes
+            .slice((resp.bytes.len() - suffix_bytes as usize)..);
+    }
+    Ok(resp)
 }
 
 fn map_size_probe(
@@ -1359,6 +1359,20 @@ pub(crate) async fn revalidate_gcs_object(
 }
 
 /// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Google Cloud Storage and return
+/// the [`crate::RangeResponse`] (including `etag`, `last_modified`, and `total_size`).
+pub async fn fetch_gcs_suffix_with_meta(
+    ctx: &GcsRequestContext<'_>,
+    bucket: &str,
+    key: &str,
+    suffix_bytes: u64,
+) -> Result<crate::error::RangeResponse, IoError> {
+    fetch_suffix_with_meta(suffix_bytes, |range_hdr, max_bytes| async move {
+        fetch_gcs_inner_with_header(ctx, bucket, key, None, Some(&range_hdr), max_bytes, None).await
+    })
+    .await
+}
+
+/// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Google Cloud Storage and return
 /// `(tail_bytes, total_size)` when `Content-Range` includes the object length.
 pub async fn fetch_gcs_suffix_with_size(
     ctx: &GcsRequestContext<'_>,
@@ -1366,10 +1380,8 @@ pub async fn fetch_gcs_suffix_with_size(
     key: &str,
     suffix_bytes: u64,
 ) -> Result<(Bytes, Option<u64>), IoError> {
-    fetch_suffix_with_size(suffix_bytes, |range_hdr, max_bytes| async move {
-        fetch_gcs_inner_with_header(ctx, bucket, key, None, Some(&range_hdr), max_bytes, None).await
-    })
-    .await
+    let rr = fetch_gcs_suffix_with_meta(ctx, bucket, key, suffix_bytes).await?;
+    Ok((rr.bytes, rr.total_size))
 }
 
 /// Fetch `[0, 1)` from Google Cloud Storage to obtain the total object size from `Content-Range`.
@@ -1714,6 +1726,28 @@ pub async fn fetch_azure_suffix_with_size(
     .await
 }
 
+pub async fn fetch_azure_suffix_with_meta_with_cache(
+    client: &reqwest::Client,
+    target: &AzureTarget,
+    cfg: &AzureConfig,
+    token_cache: &AzureTokenCache,
+    suffix_bytes: u64,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<crate::error::RangeResponse, IoError> {
+    let ctx = AzureRequestContext {
+        client,
+        cfg,
+        token_cache,
+        metrics,
+        limiter,
+    };
+    fetch_suffix_with_meta(suffix_bytes, |range_hdr, max_bytes| async move {
+        fetch_azure_inner_with_header(&ctx, target, None, Some(&range_hdr), max_bytes, None).await
+    })
+    .await
+}
+
 pub async fn fetch_azure_suffix_with_size_with_cache(
     client: &reqwest::Client,
     target: &AzureTarget,
@@ -1723,17 +1757,17 @@ pub async fn fetch_azure_suffix_with_size_with_cache(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<(Bytes, Option<u64>), IoError> {
-    let ctx = AzureRequestContext {
+    let rr = fetch_azure_suffix_with_meta_with_cache(
         client,
+        target,
         cfg,
         token_cache,
+        suffix_bytes,
         metrics,
         limiter,
-    };
-    fetch_suffix_with_size(suffix_bytes, |range_hdr, max_bytes| async move {
-        fetch_azure_inner_with_header(&ctx, target, None, Some(&range_hdr), max_bytes, None).await
-    })
-    .await
+    )
+    .await?;
+    Ok((rr.bytes, rr.total_size))
 }
 
 /// Fetch `[0, 1)` from Azure Blob Storage to obtain total blob size from `Content-Range`.

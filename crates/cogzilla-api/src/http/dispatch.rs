@@ -780,7 +780,7 @@ where
             Box::pin(zarr::handle(req_ctx, method, &segs[1..], pq, *zp, req)).await
         }
         (Some("pmtiles"), query::FamilyParams::PmTiles(pp)) => {
-            Box::pin(pmtiles::handle(req_ctx, method, &segs[1..], pq, pp, req)).await
+            Box::pin(pmtiles::handle(req_ctx, method, &segs[1..], pq, *pp, req)).await
         }
         (Some("cog"), _) => {
             Box::pin(cog::handle(req_ctx, method, &segs[1..], pq, req)).await

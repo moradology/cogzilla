@@ -667,7 +667,7 @@ fn audit91_native_bbox_dims_aspect_antimeridian_and_0_360() {
                 samples_per_pixel: 1, planar_config: cogzilla_tiler::deps::tiff::PlanarConfig::Chunky,
                 compression: cogzilla_tiler::deps::tiff::Compression::None, predictor: cogzilla_tiler::deps::tiff::Predictor::None,
                 byte_order: cogzilla_tiler::deps::tiff::ByteOrder::Little, photometric: 1,
-                extra_samples: Vec::new(), jpeg_tables: None, is_stripped: false,
+                extra_samples: Vec::new(), jpeg_tables: None, is_stripped: false, ycbcr: None,
             },
             pixel_to_crs: p2c, crs_to_pixel: p2c.invert().unwrap(), gcp_poly: None,
             tile_offsets: Box::default(), tile_byte_counts: Box::default(),

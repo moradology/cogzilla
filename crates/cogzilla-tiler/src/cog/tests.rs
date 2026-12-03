@@ -64,6 +64,7 @@ fn make_aligned_ifd(
             extra_samples: Vec::new(),
             jpeg_tables: None,
             is_stripped: false,
+            ycbcr: None,
         },
         pixel_to_crs,
         crs_to_pixel,

@@ -13,6 +13,10 @@ use crate::ZarrError;
 
 /// Suffix byte payload paired with the total object size in bytes.
 pub type SuffixWithSize = (Vec<u8>, u64);
+/// Byte range payload paired with an optional object revision validator.
+pub type RangeWithValidator = (Vec<u8>, Option<String>);
+/// Suffix byte payload paired with total object size and an optional object revision validator.
+pub type SuffixWithSizeAndValidator = (Vec<u8>, u64, Option<String>);
 
 /// Marker trait requiring `Send` on native targets and relaxed on single-threaded `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -132,12 +136,14 @@ pub(crate) fn local_path_from_uri(uri: &str) -> Result<&str, ZarrError> {
 
 /// Suffix slice returned by [`ZarrStore::get_shard_index_tail`], covering `[start..total_size)`
 /// where the last `index_bytes` hold the encoded shard index and any leading bytes are
-/// speculatively fetched shard payload bytes.
+/// speculatively fetched shard payload bytes, paired with an optional object revision validator
+/// (e.g. HTTP `ETag`/`Last-Modified` or local `fs:` stamp) captured atomically with the index.
 #[derive(Debug, Clone)]
 pub struct ShardIndexTail {
     pub raw: Vec<u8>,
     pub start: u64,
     pub total_size: u64,
+    pub validator: Option<String>,
 }
 
 /// Minimal async key-value store abstraction for Zarr metadata and chunk reads.
@@ -173,6 +179,29 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         })
     }
 
+    /// Fetch byte range `[start..end)` of `key`, optionally returning an object revision
+    /// validator captured alongside the bytes. Default delegates to [`Self::get_range`].
+    fn get_range_with_validator<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+    ) -> BoxFuture<'a, Result<Option<RangeWithValidator>, ZarrError>> {
+        Box::pin(async move { Ok(self.get_range(key, start, end).await?.map(|b| (b, None))) })
+    }
+
+    /// Fetch byte range `[start..end)` of `key`, verifying that the backing object still matches
+    /// `validator` when supported and returning [`ZarrError::SourceChanged`] on revision mismatch.
+    fn get_range_validated<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+        _validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.get_range(key, start, end)
+    }
+
     /// Return the byte length of `key`, or `Ok(None)` if missing.
     fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
         Box::pin(async move { Ok(self.get(key).await?.map(|b| b.len() as u64)) })
@@ -199,10 +228,26 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         })
     }
 
+    /// Fetch the last `suffix_bytes` of `key` together with `total_size` and an optional object
+    /// revision validator. Default delegates to [`Self::get_suffix_with_size`].
+    fn get_suffix_with_size_and_validator<'a>(
+        &'a self,
+        key: &'a str,
+        suffix_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<SuffixWithSizeAndValidator>, ZarrError>> {
+        Box::pin(async move {
+            Ok(self
+                .get_suffix_with_size(key, suffix_bytes)
+                .await?
+                .map(|(raw, total_size)| (raw, total_size, None)))
+        })
+    }
+
     /// Fetch the trailing shard index (`index_bytes`) and optionally a bounded speculative tail of
     /// payload bytes in a single round-trip when `demanded_chunks` / `total_inner_chunks` /
-    /// `uncompressed_shard_bytes` warrants it. Default delegates to [`Self::get_suffix_with_size`]
-    /// for the exact `index_bytes`.
+    /// `uncompressed_shard_bytes` warrants it, together with an optional object revision validator
+    /// captured atomically with the shard index. Default delegates to
+    /// [`Self::get_suffix_with_size_and_validator`] for the exact `index_bytes`.
     fn get_shard_index_tail<'a>(
         &'a self,
         key: &'a str,
@@ -212,7 +257,10 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         _uncompressed_shard_bytes: u64,
     ) -> BoxFuture<'a, Result<Option<ShardIndexTail>, ZarrError>> {
         Box::pin(async move {
-            let Some((raw, total_size)) = self.get_suffix_with_size(key, index_bytes).await? else {
+            let Some((raw, total_size, validator)) = self
+                .get_suffix_with_size_and_validator(key, index_bytes)
+                .await?
+            else {
                 return Ok(None);
             };
             let start = total_size.saturating_sub(raw.len() as u64);
@@ -220,6 +268,7 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
                 raw,
                 start,
                 total_size,
+                validator,
             }))
         })
     }
@@ -245,6 +294,42 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
             }
             let mut results = stream::iter(spans)
                 .map(|(offset, end)| self.get_range(key, offset, end))
+                .buffered(DEFAULT_RANGE_CONCURRENCY);
+            let mut out = Vec::with_capacity(ranges.len());
+            while let Some(res) = results.next().await {
+                out.push(res?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Validator-aware variant of [`Self::get_ranges_for_key`].
+    ///
+    /// When `validator` is `Some(_)`, backends that support revision validation verify the object
+    /// matches `validator` and return [`ZarrError::SourceChanged`] if it changed concurrently.
+    fn get_ranges_for_key_validated<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [(u64, u64)],
+        validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+        let Some(val) = validator else {
+            return self.get_ranges_for_key(key, ranges);
+        };
+        Box::pin(async move {
+            use futures_util::stream::{self, StreamExt};
+
+            const DEFAULT_RANGE_CONCURRENCY: usize = 4;
+            let mut spans = Vec::with_capacity(ranges.len());
+            for &(offset, len) in ranges {
+                let end = offset.checked_add(len).ok_or_else(|| ZarrError::Io {
+                    key: key.to_string(),
+                    message: format!("range {offset}+{len} overflows u64"),
+                })?;
+                spans.push((offset, end));
+            }
+            let mut results = stream::iter(spans)
+                .map(|(offset, end)| self.get_range_validated(key, offset, end, Some(val)))
                 .buffered(DEFAULT_RANGE_CONCURRENCY);
             let mut out = Vec::with_capacity(ranges.len());
             while let Some(res) = results.next().await {
@@ -292,6 +377,16 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         false
     }
 
+    /// Monotonic generation token for decoded-chunk cache lookups and inserts.
+    ///
+    /// Readers capture this token ONCE before lookup + fetch + decode, and pass it to
+    /// [`Self::get_decoded_chunk_at`] / [`Self::put_decoded_chunk_at`] so a concurrent
+    /// generation advance (e.g. `ParquetRefStore::revalidate_refs`) cannot publish
+    /// generation-N data under generation-(N+1)'s key.
+    fn decoded_chunk_generation(&self) -> u64 {
+        0
+    }
+
     /// Look up already-decoded native-endian N-D chunk bytes for a logical chunk key
     /// (covering 2D, 3D, 4D, 5D, and arbitrary N-D chunks — both sharded inner chunks and
     /// unsharded chunks). Returns `None` on miss or when decoded-chunk caching is disabled.
@@ -299,8 +394,23 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         None
     }
 
+    /// Look up already-decoded chunk bytes pinned to `generation` (obtained from
+    /// [`Self::decoded_chunk_generation`]).
+    fn get_decoded_chunk_at(&self, key: &str, _generation: u64) -> Option<Arc<Vec<u8>>> {
+        self.get_decoded_chunk(key)
+    }
+
     /// Cache decoded native-endian N-D chunk bytes for a logical chunk key.
     fn put_decoded_chunk(&self, _key: &str, _bytes: Arc<Vec<u8>>) {}
+
+    /// Cache decoded chunk bytes pinned to `generation` (obtained from
+    /// [`Self::decoded_chunk_generation`]). Skips publication if the store's generation has
+    /// advanced past `generation`.
+    fn put_decoded_chunk_at(&self, key: &str, generation: u64, bytes: Arc<Vec<u8>>) {
+        if self.decoded_chunk_generation() == generation {
+            self.put_decoded_chunk(key, bytes);
+        }
+    }
 
     /// Pre-flight SSRF & allowlist check for an external URI resolved from a virtual manifest.
     fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {

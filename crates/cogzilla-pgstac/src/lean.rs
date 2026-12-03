@@ -31,6 +31,18 @@ type Bound = Timestamp<SystemTime>;
 const HREFS: &str = "ARRAY(SELECT content->'assets'->u.k->>'href' \
                      FROM unnest($3::text[]) WITH ORDINALITY AS u(k, n) ORDER BY u.n)";
 
+/// The item's `self` link href, if present in `content->'links'`, evaluated only when at least
+/// one requested asset href in `$3` is relative (not an absolute URI scheme or `/vsi...` path).
+/// This avoids scanning `content->'links'` on the hot path where all asset hrefs are absolute.
+const SELF_HREF_WHEN_RELATIVE: &str = "CASE WHEN EXISTS ( \
+    SELECT 1 FROM unnest($3::text[]) AS u(k) \
+    WHERE content->'assets'->u.k->>'href' IS NOT NULL \
+      AND content->'assets'->u.k->>'href' !~* '^(https?|s3|gs|az|abfss?|file)://' \
+      AND content->'assets'->u.k->>'href' !~ '^/vsi' \
+) THEN (SELECT l->>'href' \
+        FROM jsonb_array_elements(COALESCE(content->'links', '[]'::jsonb)) AS l \
+        WHERE l->>'rel' = 'self' LIMIT 1) END";
+
 /// What a search compiles to, and the time chunks its items are walked in.
 pub(crate) struct Plan {
     sql: String,
@@ -108,7 +120,8 @@ pub(crate) async fn reference_items_for_search(
     let shape = |e: tokio_postgres::Error| PgStacError::Shape(e.to_string());
     let (where_clause, orderby) = resolve_where_orderby(client, search).await?;
     let geometry_text = geometry.to_string();
-    let fields = serde_json::json!({ "include": ["assets", "id", "bbox", "collection"] });
+    let fields =
+        serde_json::json!({ "include": ["assets", "id", "bbox", "collection", "links"] });
 
     let meta_row = client
         .query_one(
@@ -319,7 +332,8 @@ impl Plan {
         // costs more than everything else a row needs. The first query of a walk reads
         // hrefs ($7), because most walks end in it; later ones leave them for the few rows kept.
         let sql = format!(
-            "SELECT id, collection, st_asbinary(geometry), CASE WHEN $7 THEN {HREFS} END, tableoid::regclass::text \
+            "SELECT id, collection, st_asbinary(geometry), CASE WHEN $7 THEN {HREFS} END, \
+             tableoid::regclass::text, CASE WHEN $7 THEN {SELF_HREF_WHEN_RELATIVE} END \
              FROM items WHERE {bounds}({where_clause} AND st_intersects(geometry, st_geomfromgeojson($1::text))) \
              ORDER BY {orderby} LIMIT $2 OFFSET $4"
         );
@@ -571,7 +585,8 @@ impl Walk<'_> {
             };
             match row.try_get::<_, Option<Vec<Option<String>>>>(3).map_err(shape)? {
                 Some(hrefs) => {
-                    if !set_hrefs(&mut item, self.assets, hrefs) {
+                    let self_href: Option<String> = row.try_get(5).map_err(shape)?;
+                    if !set_hrefs(&mut item, self.assets, hrefs, self_href) {
                         return Ok(Step::Aside(Aside::Asset));
                     }
                 }
@@ -593,18 +608,38 @@ impl Walk<'_> {
     }
 }
 
-/// Give `item` the hrefs of `assets`. `false` when it lacks one.
-fn set_hrefs(item: &mut MosaicItem, assets: &[String], hrefs: Vec<Option<String>>) -> bool {
+/// Give `item` the hrefs of `assets` and preserve its `self` link when present so root-relative
+/// and relative hrefs resolve against the item's origin and respect remote-asset SSRF policy.
+/// Returns `false` when an asset is missing, a relative href has no valid `self_href` base,
+/// or a non-absolute href is paired with a malformed remote `self_href`.
+fn set_hrefs(
+    item: &mut MosaicItem,
+    assets: &[String],
+    hrefs: Vec<Option<String>>,
+    self_href: Option<String>,
+) -> bool {
     if hrefs.len() != assets.len() {
         return false;
     }
+    item.self_href = crate::parse_self_href(self_href.as_deref());
+    let self_state = crate::classify_self_href(item.self_href.as_deref());
     for (key, href) in assets.iter().zip(hrefs) {
-        // A relative href needs the item's `self` link, which is not read here: the
-        // reference path, which returns whole items, answers for it. A path from the root
-        // is a file of this machine unless that link says otherwise.
-        let Some(href) = href.filter(|h| crate::href_is_absolute(h) || h.starts_with('/')) else {
+        let Some(href) = href else {
             return false;
         };
+        if !crate::href_is_absolute(&href) {
+            match self_state {
+                crate::SelfHrefState::Valid(_) => {}
+                crate::SelfHrefState::Absent => {
+                    if !href.starts_with('/') || href.starts_with("//") {
+                        return false;
+                    }
+                }
+                crate::SelfHrefState::InvalidRemote(_) | crate::SelfHrefState::InvalidLocal => {
+                    return false;
+                }
+            }
+        }
         item.assets.insert(key.clone(), serde_json::json!({ "href": href }));
     }
     true
@@ -635,9 +670,13 @@ async fn owed_hrefs(
         if n > 0 {
             sql.push_str(" UNION ALL ");
         }
-        // `$3` in HREFS is the asset list; here it is the first parameter.
+        // `$3` in HREFS / SELF_HREF_WHEN_RELATIVE is the asset list; here it is the first parameter.
         let hrefs = HREFS.replace("$3", "$1");
-        sql.push_str(&format!("SELECT {n}::int4, id, {hrefs} FROM {table} WHERE id = ANY(${})", n + 2));
+        let self_href = SELF_HREF_WHEN_RELATIVE.replace("$3", "$1");
+        sql.push_str(&format!(
+            "SELECT {n}::int4, id, {hrefs}, {self_href} FROM {table} WHERE id = ANY(${})",
+            n + 2
+        ));
         params.push((ids, Type::TEXT_ARRAY));
     }
     let rows = client.query_typed(&sql, &params).await?;
@@ -647,13 +686,14 @@ async fn owed_hrefs(
         let table: i32 = row.try_get(0).map_err(shape)?;
         let id: &str = row.try_get(1).map_err(shape)?;
         let hrefs: Vec<Option<String>> = row.try_get(2).map_err(shape)?;
+        let self_href: Option<String> = row.try_get(3).map_err(shape)?;
         let Some((name, _)) = tables.get(table as usize) else {
             continue;
         };
         let Some((at, _)) = owed.iter().find(|(at, from)| from == name && kept[*at].id == id) else {
             continue;
         };
-        if !set_hrefs(&mut kept[*at], assets, hrefs) {
+        if !set_hrefs(&mut kept[*at], assets, hrefs, self_href) {
             return Ok(false);
         }
         filled += 1;
@@ -688,6 +728,7 @@ mod tests {
                 Some("https://example.test/v.tif".into()),
                 Some("/data/nir.tif".into()),
             ],
+            None,
         ));
         assert_eq!(item.asset_href("visual").as_deref(), Some("https://example.test/v.tif"));
         assert_eq!(item.asset_href("nir").as_deref(), Some("/data/nir.tif"));
@@ -704,28 +745,121 @@ mod tests {
             &mut vsi_item,
             &["b1".to_string()],
             vec![Some("/vsis3/bucket/b1.tif".into())],
+            None,
         ));
 
-        // Length mismatch, missing href, and relative href all return false.
-        assert!(!set_hrefs(&mut item, &assets, vec![Some("https://example.test/v.tif".into())]));
+        // Length mismatch, missing href, and relative href without self_href all return false.
+        assert!(!set_hrefs(
+            &mut item,
+            &assets,
+            vec![Some("https://example.test/v.tif".into())],
+            None,
+        ));
         assert!(!set_hrefs(
             &mut item,
             &assets,
             vec![Some("https://example.test/v.tif".into()), None],
+            None,
         ));
         assert!(!set_hrefs(
             &mut item,
             &assets,
             vec![Some("./relative.tif".into()), Some("https://example.test/n.tif".into())],
+            None,
         ));
         assert!(!set_hrefs(
             &mut item,
             &assets,
             vec![Some("relative.tif".into()), Some("https://example.test/n.tif".into())],
+            None,
         ));
 
         // Empty asset list with empty hrefs succeeds.
-        assert!(set_hrefs(&mut item, &[], vec![]));
+        assert!(set_hrefs(&mut item, &[], vec![], None));
+    }
+
+    #[test]
+    fn issue_1704_lean_item_with_root_relative_href_preserves_remote_self_href_and_ssrf_policy() {
+        let mut item = MosaicItem {
+            id: "remote-1".into(),
+            collection: Some("col".into()),
+            bbox: None,
+            assets: Default::default(),
+            self_href: None,
+        };
+        let assets = vec!["visual".to_string(), "local_evil".to_string()];
+        assert!(set_hrefs(
+            &mut item,
+            &assets,
+            vec![
+                Some("/tiles/1.tif".into()),
+                Some("file:///etc/passwd".into()),
+            ],
+            Some("https://remote.example/stac/col/items/remote-1.json".into()),
+        ));
+
+        // Remote self_href is preserved so root-relative href resolves to remote origin.
+        assert_eq!(
+            item.self_href.as_deref(),
+            Some("https://remote.example/stac/col/items/remote-1.json")
+        );
+        let resolved = item.asset_href("visual").unwrap();
+        assert_eq!(resolved, "https://remote.example/tiles/1.tif");
+        assert!(item.check_asset_href_remote_policy(&resolved).is_ok());
+
+        // Remote SSRF policy still blocks local file:// assets on the lean item.
+        let evil = item.asset_href("local_evil").unwrap();
+        assert_eq!(evil, "file:///etc/passwd");
+        assert!(matches!(
+            item.check_asset_href_remote_policy(&evil),
+            Err(PgStacError::ForbiddenLocalAsset(_))
+        ));
+    }
+
+    #[test]
+    fn issue_1704_w2_lean_malformed_remote_self_href_rejects_root_relative_asset() {
+        let mut item = MosaicItem {
+            id: "bad-remote".into(),
+            collection: Some("col".into()),
+            bbox: None,
+            assets: Default::default(),
+            self_href: None,
+        };
+        let assets = vec!["visual".to_string()];
+        // Malformed remote self_href + root-relative asset must fail closed (return false),
+        // NOT discard self_href as None and accept `/etc/passwd` as local.
+        assert!(!set_hrefs(
+            &mut item,
+            &assets,
+            vec![Some("/etc/passwd".into())],
+            Some("https:///bad/item.json".into()),
+        ));
+        assert_eq!(item.self_href.as_deref(), Some("https:///bad/item.json"));
+        assert!(matches!(
+            item.check_asset_href_remote_policy("/etc/passwd"),
+            Err(PgStacError::ForbiddenLocalAsset(_))
+        ));
+
+        // Mixed-case HTTP:// self_href enforces remote policy on lean items too.
+        let mut mixed = MosaicItem {
+            id: "mixed-remote".into(),
+            collection: Some("col".into()),
+            bbox: None,
+            assets: Default::default(),
+            self_href: None,
+        };
+        assert!(set_hrefs(
+            &mut mixed,
+            &["visual".to_string(), "evil".to_string()],
+            vec![Some("/tiles/1.tif".into()), Some("file:///etc/passwd".into())],
+            Some("HTTP://example.com/stac/items/mixed.json".into()),
+        ));
+        assert_eq!(mixed.asset_href("visual").as_deref(), Some("HTTP://example.com/tiles/1.tif"));
+        assert!(mixed.check_asset_href_remote_policy("HTTP://example.com/tiles/1.tif").is_ok());
+        assert!(matches!(
+            mixed.check_asset_href_remote_policy("file:///etc/passwd"),
+            Err(PgStacError::ForbiddenLocalAsset(_))
+        ));
     }
 
     #[test]

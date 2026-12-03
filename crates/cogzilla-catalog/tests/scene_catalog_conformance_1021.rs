@@ -642,6 +642,9 @@ mod geoparquet_fixture {
                 fmd.write_i64_field(&mut st, 3, 0);
                 fmd.write_binary_field(&mut st, 5, &c.max_v);
                 fmd.write_binary_field(&mut st, 6, &c.min_v);
+                if matches!(c.pt, PhysicalType::Float | PhysicalType::Double) {
+                    fmd.write_i64_field(&mut st, 9, 0);
+                }
                 fmd.write_stop();
                 fmd.write_stop();
                 fmd.write_stop();

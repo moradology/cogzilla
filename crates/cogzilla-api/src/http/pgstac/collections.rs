@@ -51,18 +51,37 @@ pub(super) fn collection_search_cache_key(
     key
 }
 
+/// Derive a canonical compiled-collection search identity from the collection's narrowing key,
+/// canonicalized STAC search payload, and canonicalized mosaic metadata (including collection
+/// spatial bounds, `item_assets`, and `renders` defaults).
+pub(super) fn collection_compiled_search_key(
+    collection_id: &str,
+    pairs: &[(String, String)],
+    search: &Value,
+    metadata: &Value,
+) -> String {
+    let base = collection_search_cache_key(collection_id, pairs);
+    let canonical_search = cogzilla_pgstac::canonical_json(search);
+    let canonical_metadata = cogzilla_pgstac::canonical_json(metadata);
+    format!(
+        "{base}search:{}:{canonical_search};meta:{}:{canonical_metadata};",
+        canonical_search.len(),
+        canonical_metadata.len()
+    )
+}
+
 pub(super) async fn collection_mosaic(
     pg: &PgStac,
     id: &str,
     pairs: &[(String, String)],
 ) -> Result<Arc<SearchRecord>, Resp> {
-    let key = collection_search_cache_key(id, pairs);
     let collection = match pg.get_collection_cached(id).await {
         Ok(Some(c)) => c,
         Ok(None) => return Err(detail(StatusCode::NOT_FOUND, format!("CollectionId `{id}` not found"))),
         Err(e) => return Err(db_error(&e)),
     };
     let (search, metadata) = collection_search(id, &collection, pairs)?;
+    let key = collection_compiled_search_key(id, pairs, &search, &metadata);
     pg.compile_search_cached(&key, &search, &metadata)
         .await
         .map_err(|e| db_error(&e))
@@ -180,7 +199,8 @@ pub(super) fn tilejson(
 
 #[cfg(test)]
 mod tests {
-    use super::collection_search_cache_key;
+    use super::{collection_compiled_search_key, collection_search, collection_search_cache_key};
+    use serde_json::json;
 
     fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
         items.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
@@ -234,5 +254,60 @@ mod tests {
         let omitted = collection_search_cache_key("sentinel-2", &[]);
         let empty = collection_search_cache_key("sentinel-2", &pairs(&[("ids", "")]));
         assert_ne!(omitted, empty);
+    }
+
+    #[test]
+    fn issue_1704_compiled_collection_identity_changes_on_bounds_assets_or_render_defaults() {
+        let base_col = json!({
+            "id": "sentinel-2",
+            "extent": { "spatial": { "bbox": [[-10.0, -10.0, 10.0, 10.0]] } },
+            "item_assets": { "visual": { "type": "image/tiff" } },
+            "renders": {
+                "rgb": { "assets": ["visual"], "rescale": [[0, 255]] }
+            }
+        });
+        let changed_bounds = json!({
+            "id": "sentinel-2",
+            "extent": { "spatial": { "bbox": [[-20.0, -10.0, 20.0, 10.0]] } },
+            "item_assets": { "visual": { "type": "image/tiff" } },
+            "renders": {
+                "rgb": { "assets": ["visual"], "rescale": [[0, 255]] }
+            }
+        });
+        let changed_renders = json!({
+            "id": "sentinel-2",
+            "extent": { "spatial": { "bbox": [[-10.0, -10.0, 10.0, 10.0]] } },
+            "item_assets": { "visual": { "type": "image/tiff" } },
+            "renders": {
+                "rgb": { "assets": ["visual"], "rescale": [[0, 1000]] }
+            }
+        });
+        let changed_assets = json!({
+            "id": "sentinel-2",
+            "extent": { "spatial": { "bbox": [[-10.0, -10.0, 10.0, 10.0]] } },
+            "item_assets": {
+                "visual": { "type": "image/tiff" },
+                "nir": { "type": "image/tiff" }
+            },
+            "renders": {
+                "rgb": { "assets": ["visual"], "rescale": [[0, 255]] }
+            }
+        });
+
+        let p: Vec<(String, String)> = Vec::new();
+        let (s_base, m_base) = collection_search("sentinel-2", &base_col, &p).unwrap();
+        let (s_bounds, m_bounds) = collection_search("sentinel-2", &changed_bounds, &p).unwrap();
+        let (s_renders, m_renders) = collection_search("sentinel-2", &changed_renders, &p).unwrap();
+        let (s_assets, m_assets) = collection_search("sentinel-2", &changed_assets, &p).unwrap();
+
+        let k_base = collection_compiled_search_key("sentinel-2", &p, &s_base, &m_base);
+        let k_bounds = collection_compiled_search_key("sentinel-2", &p, &s_bounds, &m_bounds);
+        let k_renders = collection_compiled_search_key("sentinel-2", &p, &s_renders, &m_renders);
+        let k_assets = collection_compiled_search_key("sentinel-2", &p, &s_assets, &m_assets);
+
+        assert_ne!(k_base, k_bounds, "changing only collection bounds must yield a new compiled key");
+        assert_ne!(k_base, k_renders, "changing only render defaults must yield a new compiled key");
+        assert_ne!(k_base, k_assets, "changing only item_assets must yield a new compiled key");
+        assert_ne!(k_bounds, k_renders);
     }
 }

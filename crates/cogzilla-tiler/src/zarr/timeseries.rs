@@ -86,6 +86,9 @@ pub fn slice_time_label(labels: &HashMap<usize, Value>, slice_idx: usize) -> Val
 #[derive(Debug)]
 pub struct PreparedFeatureSlots {
     pub geom_kind: ZonalGeomKind,
+    /// Total union polygon area in native pixels (from [`PreparedZarrZone`]) for
+    /// polygon-relative `valid_percent` and `masked_pixels`, matching single-slice stats.
+    pub total_poly_area_px: Option<f64>,
     /// `(slab_slot_idx, ZoneChunkSlot)`
     pub slots: Vec<(usize, ZoneChunkSlot)>,
     pub is_empty: bool,
@@ -126,12 +129,14 @@ pub fn prepare_mask_slots(
         .map_err(zarr_err_to_tiler_err)?
     else {
         return Ok(PreparedFeatureSlots {
-            geom_kind: ZonalGeomKind::Polygon,
+            geom_kind: cogzilla_zonal::geom_kind_for_mask(mask),
+            total_poly_area_px: None,
             slots: Vec::new(),
             is_empty: true,
         });
     };
-    let geom_kind = zone.geom_kind;
+    let geom_kind = zone.geom_kind();
+    let total_poly_area_px = zone.total_poly_area_px();
     let chunk_slots = zone.active_chunk_slots(tile_w, tile_h, area_weighted);
     let mut mapped = Vec::with_capacity(chunk_slots.len());
     for cs in chunk_slots {
@@ -148,6 +153,7 @@ pub fn prepare_mask_slots(
     }
     Ok(PreparedFeatureSlots {
         geom_kind,
+        total_poly_area_px,
         slots: mapped,
         is_empty: false,
     })
@@ -213,7 +219,7 @@ pub fn eval_zone_slice_stats(
 ) -> Value {
     acc.reset();
     if feat.is_empty {
-        return acc.finalize_json(feat.geom_kind, None, var_name);
+        return acc.finalize_json(feat.geom_kind, feat.total_poly_area_px, var_name);
     }
     for (slab_slot, slot) in &feat.slots {
         let Some(bytes) = slab.chunks[*slab_slot].as_deref() else {
@@ -222,10 +228,10 @@ pub fn eval_zone_slice_stats(
         };
         for px in &slot.pixels {
             let y = plan.decode_sample(bytes, lz, px.ly, px.lx);
-            acc.push(y, px.cov, px.weight, px.area_m2, px.in_pixel_set);
+            acc.push_with_length(y, px.cov, px.weight, px.area_m2, px.length_m, px.in_pixel_set);
         }
     }
-    acc.finalize_json(feat.geom_kind, None, var_name)
+    acc.finalize_json(feat.geom_kind, feat.total_poly_area_px, var_name)
 }
 
 /// Parameters for [`timeseries_at_points`].
@@ -273,8 +279,8 @@ pub async fn timeseries_at_points(
         .map_err(zarr_err_to_tiler_err)?;
     let ifd_w = meta.shape[dims.x_axis] as usize;
     let ifd_h = meta.shape[dims.y_axis] as usize;
-    let tile_w = (meta.chunk_shape[dims.x_axis] as usize).max(1);
-    let tile_h = (meta.chunk_shape[dims.y_axis] as usize).max(1);
+    let tile_w = (plan.effective_chunk_shape[dims.x_axis] as usize).max(1);
+    let tile_h = (plan.effective_chunk_shape[dims.y_axis] as usize).max(1);
 
     let mut active_map: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     let mut active_chunks: Vec<(u32, u32)> = Vec::new();
@@ -421,8 +427,8 @@ pub async fn timeseries_over_zones(
     } = params;
     let plan = build_timeseries_plan(&meta, dims, resolved, nodata, unscale)
         .map_err(zarr_err_to_tiler_err)?;
-    let tile_w = (meta.chunk_shape[dims.x_axis] as usize).max(1);
-    let tile_h = (meta.chunk_shape[dims.y_axis] as usize).max(1);
+    let tile_w = (plan.effective_chunk_shape[dims.x_axis] as usize).max(1);
+    let tile_h = (plan.effective_chunk_shape[dims.y_axis] as usize).max(1);
 
     let mut active_map: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     let mut active_chunks: Vec<(u32, u32)> = Vec::new();
@@ -455,7 +461,11 @@ pub async fn timeseries_over_zones(
             times.push(slice_time_label(&resolved.time_labels, slice_idx));
             for (zi, feat) in prepared.iter().enumerate() {
                 acc.reset();
-                out_zones[zi].push(acc.finalize_json(feat.geom_kind, None, var_name));
+                out_zones[zi].push(acc.finalize_json(
+                    feat.geom_kind,
+                    feat.total_poly_area_px,
+                    var_name,
+                ));
             }
         }
         return Ok(TimeseriesZonesOutput {

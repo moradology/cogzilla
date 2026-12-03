@@ -91,7 +91,7 @@ pub(super) async fn spawn_mock_http_server(
                             };
                             on_req_h(method, path, Some((s, e)));
                             (
-                                format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\n\r\n", blob.len(), e - s + 1),
+                                format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\n{etag_line}\r\n", blob.len(), e - s + 1),
                                 blob[s..=e].to_vec(),
                             )
                         } else {

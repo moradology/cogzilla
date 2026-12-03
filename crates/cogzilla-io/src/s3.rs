@@ -911,13 +911,28 @@ impl BucketRegionCache {
     pub fn clear(&self) {
         self.map.clear();
     }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_shard_write_lock_for_test(&self, key: &str, f: impl FnOnce()) {
+        #[allow(clippy::expect_used)]
+        let _guard = self
+            .map
+            .get_mut(key)
+            .expect("inserted test bucket entry must exist");
+        f();
+    }
 }
 
 /// Global bounded LRU cache mapping `(endpoint, bucket) -> discovered AWS region` (populated
 /// automatically whenever S3 returns `301`/`307`/`400`/`403` with `x-amz-bucket-region`).
+///
+/// Fork-safe: checks the owning process ID atomically before touching any internal `DashMap`
+/// shard lock. After `fork()`, a child process swaps in a fresh cache and intentionally leaks
+/// the inherited pre-fork cache without locking or dropping it.
 pub fn bucket_region_cache() -> &'static BucketRegionCache {
-    static CACHE: std::sync::OnceLock<BucketRegionCache> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| BucketRegionCache::new(MAX_BUCKET_REGION_CACHE_ENTRIES))
+    static ACTIVE_CACHE: crate::fork_safe::ForkSafeStatic<BucketRegionCache> =
+        crate::fork_safe::ForkSafeStatic::new();
+    ACTIVE_CACHE.get_or_init(|| BucketRegionCache::new(MAX_BUCKET_REGION_CACHE_ENTRIES))
 }
 
 fn bucket_region_cache_key(cfg: &S3Config, bucket: &str) -> String {
@@ -1211,6 +1226,18 @@ pub(crate) async fn fetch_s3_range_with_meta(
     fetch_s3_inner(ctx, bucket, key, Some(range_header), Some(max_bytes), validator).await
 }
 
+/// Fetch a suffix byte range (`Range: bytes=-N`) from S3 and return the full [`crate::RangeResponse`]
+/// (including `etag`, `last_modified`, and `total_size`).
+pub(crate) async fn fetch_s3_suffix_with_meta(
+    ctx: &S3RequestContext<'_>,
+    bucket: &str,
+    key: &str,
+    range_header: &str,
+    max_bytes: usize,
+) -> Result<crate::error::RangeResponse, IoError> {
+    fetch_s3_inner(ctx, bucket, key, Some(range_header), Some(max_bytes), None).await
+}
+
 /// Fetch a suffix byte range (`Range: bytes=-N`) from S3 and return `(bytes, total_size)` where
 /// `total_size` is parsed from `Content-Range` (on `206`) or the body length (on `200`).
 pub(crate) async fn fetch_s3_suffix_with_size(
@@ -1220,7 +1247,7 @@ pub(crate) async fn fetch_s3_suffix_with_size(
     range_header: &str,
     max_bytes: usize,
 ) -> Result<(bytes::Bytes, Option<u64>), IoError> {
-    let rr = fetch_s3_inner(ctx, bucket, key, Some(range_header), Some(max_bytes), None).await?;
+    let rr = fetch_s3_suffix_with_meta(ctx, bucket, key, range_header, max_bytes).await?;
     Ok((rr.bytes, rr.total_size))
 }
 
@@ -1870,18 +1897,14 @@ async fn fetch_s3_inner(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             if let Some(v) = validator {
-                let etag_changed = matches!(
-                    (&v.etag, &resp_etag),
-                    (Some(exp), Some(got)) if exp != got
-                );
-                let lm_changed = matches!(
-                    (&v.last_modified, &resp_lm),
-                    (Some(exp), Some(got)) if exp != got
-                );
-                if etag_changed || lm_changed {
-                    return Err(IoError::SourceChanged {
-                        url: crate::error::redact_http_url(&url),
-                    });
+                let empty_body = resp.content_length() == Some(0);
+                if !(empty_body && resp_etag.is_none() && resp_lm.is_none()) {
+                    v.check_headers(
+                        &url,
+                        resp_etag.as_deref(),
+                        resp_lm.as_deref(),
+                        strong_etag.is_some(),
+                    )?;
                 }
             }
             let content_range_total = if status == 206 {

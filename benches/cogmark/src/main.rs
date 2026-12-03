@@ -1617,6 +1617,7 @@ mod tests {
                 extra_samples: Vec::new(),
                 jpeg_tables: None,
                 is_stripped: false,
+                ycbcr: Default::default(),
             },
             extra_samples: Vec::new(),
             pixel_to_crs,

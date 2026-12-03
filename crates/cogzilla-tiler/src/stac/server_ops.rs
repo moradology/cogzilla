@@ -684,7 +684,7 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore + crate::stac:
         .collect();
     Ok(compute_exact_grid_polygon_stats_in_crs(
         &plane_refs, eval_bbox, &eval_crs, out_w as usize, out_h as usize, mask, stats_opts,
-    ))
+    )?)
 }
 
 /// Compute union WGS84 bounds across a slice of [`NativeStacAsset`]s.

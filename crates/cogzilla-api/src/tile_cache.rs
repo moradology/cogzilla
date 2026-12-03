@@ -215,6 +215,20 @@ impl std::fmt::Debug for TileCache {
     }
 }
 
+/// Controls warm-LRU retention and singleflight deduplication for a [`TileCache`] render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CachePolicy {
+    /// Read from / insert into the warm LRU ready map and coalesce concurrent identical renders.
+    CacheAndCoalesce,
+    /// Skip warm LRU ready-map lookup and insertion, but still coalesce concurrent identical
+    /// in-flight renders (and compute deterministic `ETag`s).
+    CoalesceOnly,
+    /// Bypass both warm LRU retention AND singleflight coalescing (used for mutable local
+    /// filesystem Zarr stores where in-place chunk rewrites can occur without changing metadata
+    /// validators).
+    Bypass,
+}
+
 impl TileCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
@@ -392,7 +406,27 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
     {
-        self.get_or_render_full(key, false, cache_ready, || async move {
+        let policy = if cache_ready {
+            CachePolicy::CacheAndCoalesce
+        } else {
+            CachePolicy::CoalesceOnly
+        };
+        self.get_or_render_with_policy(key, policy, render_fn).await
+    }
+
+    /// Like [`Self::get_or_render`], with an explicit [`CachePolicy`] controlling ready-map
+    /// retention and singleflight coalescing independently.
+    pub async fn get_or_render_with_policy<F, Fut>(
+        &self,
+        key: String,
+        policy: CachePolicy,
+        render_fn: F,
+    ) -> Result<CachedTile, EngineError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
+    {
+        self.get_or_render_full(key, false, policy, || async move {
             let (bytes, ct) = render_fn().await?;
             Ok((bytes, ct, None, Vec::new()))
         })
@@ -410,7 +444,7 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
     {
-        self.get_or_render_full(key, true, true, || async move {
+        self.get_or_render_full(key, true, CachePolicy::CacheAndCoalesce, || async move {
             let (bytes, ct) = render_fn().await?;
             Ok((bytes, ct, None, Vec::new()))
         })
@@ -429,7 +463,7 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str, Vec<(HeaderName, HeaderValue)>), EngineError>>,
     {
-        self.get_or_render_full(key, false, true, || async move {
+        self.get_or_render_full(key, false, CachePolicy::CacheAndCoalesce, || async move {
             let (bytes, ct, headers) = render_fn().await?;
             Ok((bytes, ct, None, headers))
         })
@@ -453,7 +487,7 @@ impl TileCache {
     }
 
     /// Like [`Self::get_or_render_with_etag`], but skips warm LRU ready-map lookup and insertion
-    /// when `cache_ready` is `false`.
+    /// when `cache_ready` is `false` (still coalescing concurrent identical renders).
     pub async fn get_or_render_with_etag_maybe_cached<F, Fut>(
         &self,
         key: String,
@@ -464,7 +498,27 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
     {
-        self.get_or_render_full(key, false, cache_ready, || async move {
+        let policy = if cache_ready {
+            CachePolicy::CacheAndCoalesce
+        } else {
+            CachePolicy::CoalesceOnly
+        };
+        self.get_or_render_with_etag_policy(key, policy, render_fn)
+            .await
+    }
+
+    /// Like [`Self::get_or_render_with_etag`], with an explicit [`CachePolicy`].
+    pub async fn get_or_render_with_etag_policy<F, Fut>(
+        &self,
+        key: String,
+        policy: CachePolicy,
+        render_fn: F,
+    ) -> Result<CachedTile, EngineError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
+    {
+        self.get_or_render_full(key, false, policy, || async move {
             let (bytes, ct, etag_extra) = render_fn().await?;
             Ok((bytes, ct, etag_extra, Vec::new()))
         })
@@ -487,11 +541,12 @@ impl TileCache {
             >,
         >,
     {
-        self.get_or_render_full(key, false, true, render_fn).await
+        self.get_or_render_full(key, false, CachePolicy::CacheAndCoalesce, render_fn)
+            .await
     }
 
     /// Like [`Self::get_or_render_with_etag_and_headers`], but skips warm LRU ready-map lookup
-    /// and insertion when `cache_ready` is `false`.
+    /// and insertion when `cache_ready` is `false` (still coalescing concurrent identical renders).
     pub async fn get_or_render_with_etag_and_headers_maybe_cached<F, Fut>(
         &self,
         key: String,
@@ -507,15 +562,20 @@ impl TileCache {
             >,
         >,
     {
-        self.get_or_render_full(key, false, cache_ready, render_fn)
+        let policy = if cache_ready {
+            CachePolicy::CacheAndCoalesce
+        } else {
+            CachePolicy::CoalesceOnly
+        };
+        self.get_or_render_with_etag_and_headers_policy(key, policy, render_fn)
             .await
     }
 
-    async fn get_or_render_full<F, Fut>(
+    /// Like [`Self::get_or_render_with_etag_and_headers`], with an explicit [`CachePolicy`].
+    pub async fn get_or_render_with_etag_and_headers_policy<F, Fut>(
         &self,
         key: String,
-        force_etag: bool,
-        cache_ready: bool,
+        policy: CachePolicy,
         render_fn: F,
     ) -> Result<CachedTile, EngineError>
     where
@@ -527,8 +587,30 @@ impl TileCache {
             >,
         >,
     {
+        self.get_or_render_full(key, false, policy, render_fn).await
+    }
+
+    async fn get_or_render_full<F, Fut>(
+        &self,
+        key: String,
+        force_etag: bool,
+        policy: CachePolicy,
+        render_fn: F,
+    ) -> Result<CachedTile, EngineError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<
+            Output = Result<
+                (Bytes, &'static str, Option<String>, Vec<(HeaderName, HeaderValue)>),
+                EngineError,
+            >,
+        >,
+    {
+        let use_ready = matches!(policy, CachePolicy::CacheAndCoalesce);
+        let use_coalesce = !matches!(policy, CachePolicy::Bypass);
+
         // 1. Fast path: encoded tile micro-cache hit (zero Arc allocation on hit!)
-        if cache_ready
+        if use_ready
             && self.max_bytes() > 0
             && let Some(tile) = self.ready.with_value(key.as_str(), |entry| {
                 self.budget.touch_hit(&entry.last_used);
@@ -541,25 +623,24 @@ impl TileCache {
 
         let key: Arc<str> = Arc::from(key);
 
-        // 2. Singleflight loop: either join an in-flight render or become the owner.
-        // Even when `cache_ready == false` (e.g. mutable local Zarr stores), concurrent identical
-        // requests still coalesce via `self.inflight`; `clear()` and `evict_uris()` detach stale
-        // in-flight slots so post-invalidation callers never join a pre-invalidation render.
-        let mut render_opt = Some(render_fn);
-        loop {
-            // Re-check ready cache in case a previous owner just completed
-            if cache_ready
-                && self.max_bytes() > 0
-                && let Some(tile) = self.ready.with_value(&key, |entry| {
-                    self.budget.touch_hit(&entry.last_used);
-                    entry.tile.clone()
-                })
-            {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(tile);
-            }
+        // 2. Acquire singleflight ownership unless the caller explicitly requested
+        // `CachePolicy::Bypass` (e.g. mutable local filesystem Zarr stores where chunks can be
+        // rewritten in place without changing metadata validators). Keeping a single
+        // `render_fn().await` site below avoids duplicating `Fut` in this async state machine.
+        let singleflight = if use_coalesce {
+            loop {
+                // Re-check ready cache in case a previous owner just completed
+                if use_ready
+                    && self.max_bytes() > 0
+                    && let Some(tile) = self.ready.with_value(&key, |entry| {
+                        self.budget.touch_hit(&entry.last_used);
+                        entry.tile.clone()
+                    })
+                {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(tile);
+                }
 
-            let (guard, slot_ref, start_epoch) = {
                 use dashmap::mapref::entry::Entry;
                 match self.inflight.entry(key.clone()) {
                     Entry::Occupied(occ) => {
@@ -615,31 +696,31 @@ impl TileCache {
                             completed: false,
                         };
                         let start_epoch = self.clear_epoch.load(Ordering::Acquire);
-                        (guard, slot_ref, start_epoch)
+                        break Some((guard, slot_ref, start_epoch));
                     }
                 }
-            };
+            }
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            None
+        };
 
-            let Some(f) = render_opt.take() else {
-                return Err(EngineError::Io(cogzilla_tiler::deps::io::IoError::Fs(
-                    std::io::Error::other("render_fn already consumed"),
-                )));
-            };
-            return match f().await {
-                Ok((bytes, content_type, etag_extra, extra_headers)) => {
-                    let has_failed = has_failed_assets(&extra_headers);
-                    let etag = (!has_failed && (force_etag || is_binary_content_type(content_type)))
-                        .then(|| match etag_extra {
-                            Some(extra) => compute_tile_etag(Some(&format!("{key}|{extra}")), &bytes),
-                            None => compute_tile_etag(Some(&key), &bytes),
-                        });
-                    let tile = CachedTile {
-                        bytes,
-                        content_type,
-                        etag,
-                        has_failed_assets: has_failed,
-                        extra_headers: Arc::from(extra_headers),
-                    };
+        match Box::pin(render_fn()).await {
+            Ok((bytes, content_type, etag_extra, extra_headers)) => {
+                let has_failed = has_failed_assets(&extra_headers);
+                let etag = (!has_failed && (force_etag || is_binary_content_type(content_type)))
+                    .then(|| match etag_extra {
+                        Some(extra) => compute_tile_etag(Some(&format!("{key}|{extra}")), &bytes),
+                        None => compute_tile_etag(Some(&key), &bytes),
+                    });
+                let tile = CachedTile {
+                    bytes,
+                    content_type,
+                    etag,
+                    has_failed_assets: has_failed,
+                    extra_headers: Arc::from(extra_headers),
+                };
+                if let Some((guard, slot_ref, start_epoch)) = singleflight {
                     // Wake all singleflight waiters immediately BEFORE any ready-cache LRU
                     // eviction scan, while keeping the slot in `inflight` until ready-cache
                     // publication finishes so concurrent `clear()`/`evict_uris()` cannot miss both.
@@ -647,7 +728,7 @@ impl TileCache {
                     // Publish into `ready` under `publish_lock.read()` BEFORE detaching `inflight`
                     // so a concurrent `clear()` or scoped `evict_uris()` (write lock) cannot slip
                     // between the staleness check and `ready` insertion (#1626).
-                    if cache_ready && !has_failed {
+                    if use_ready && !has_failed {
                         let _publish_guard = self
                             .publish_lock
                             .read()
@@ -659,14 +740,18 @@ impl TileCache {
                         }
                     }
                     guard.detach();
-                    Ok(tile)
                 }
-                Err(e) => {
+                Ok(tile)
+            }
+            Err(e) => {
+                if let Some((guard, _, _)) = singleflight {
                     let shared = Arc::new(e);
                     guard.complete(Err(shared.clone()));
                     Err(EngineError::Shared(shared))
+                } else {
+                    Err(e)
                 }
-            };
+            }
         }
     }
 }
@@ -1226,5 +1311,136 @@ mod tests {
         assert_eq!(warm.bytes.as_ref(), b"NEW_B");
         assert_eq!(warm.etag, tile_b.etag);
         assert_ne!(warm.etag, tile_a.etag);
+    }
+
+    #[tokio::test]
+    async fn uncached_local_render_bypasses_singleflight_on_inflight_chunk_rewrite_1703() {
+        use std::sync::atomic::AtomicU8;
+
+        let cache = Arc::new(TileCache::new(1024 * 1024));
+        let key = "/zarr/tiles/WebMercatorQuad/0/0/0.png?url=/tmp/local.zarr#fs:zarr.json:1:100:42"
+            .to_string();
+        let chunk_version = Arc::new(AtomicU8::new(1));
+
+        let entered_a = Arc::new(tokio::sync::Notify::new());
+        let release_a = Arc::new(tokio::sync::Notify::new());
+
+        // Start in-flight render A for a mutable local Zarr store (`CachePolicy::Bypass`).
+        let c_a = Arc::clone(&cache);
+        let k_a = key.clone();
+        let v_a = Arc::clone(&chunk_version);
+        let e_a = Arc::clone(&entered_a);
+        let r_a = Arc::clone(&release_a);
+        let task_a = tokio::spawn(async move {
+            c_a.get_or_render_with_policy(k_a, CachePolicy::Bypass, || async move {
+                let seen = v_a.load(Ordering::SeqCst);
+                e_a.notify_one();
+                r_a.notified().await;
+                Ok((Bytes::from(format!("CHUNK_V{seen}")), "image/png"))
+            })
+            .await
+            .unwrap()
+        });
+
+        entered_a.notified().await;
+
+        // Chunk-only rewrite happens in place while render A is still in flight (metadata
+        // validator / `key` is unchanged).
+        chunk_version.store(2, Ordering::SeqCst);
+
+        // Post-rewrite request B arrives while A is paused: must NOT coalesce onto stale A,
+        // and must complete immediately with CHUNK_V2.
+        let v_b = Arc::clone(&chunk_version);
+        let tile_b = cache
+            .get_or_render_with_policy(key, CachePolicy::Bypass, || async move {
+                let seen = v_b.load(Ordering::SeqCst);
+                Ok((Bytes::from(format!("CHUNK_V{seen}")), "image/png"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(tile_b.bytes.as_ref(), b"CHUNK_V2");
+        assert_eq!(
+            cache.coalesced.load(Ordering::Relaxed),
+            0,
+            "mutable local render must not coalesce onto pre-rewrite in-flight render"
+        );
+
+        release_a.notify_one();
+        let tile_a = task_a.await.unwrap();
+        assert_eq!(tile_a.bytes.as_ref(), b"CHUNK_V1");
+        assert_eq!(cache.ready.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn maybe_cached_false_coalesces_concurrent_renders_without_retaining_ready_1703() {
+        let cache = Arc::new(TileCache::new(1024 * 1024));
+        let key = "/tiles/coalesce-only/0/0/0.png".to_string();
+        let render_calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = Arc::clone(&cache);
+        let k1 = key.clone();
+        let calls1 = Arc::clone(&render_calls);
+        let e1 = Arc::clone(&entered);
+        let r1 = Arc::clone(&release);
+        let t1 = tokio::spawn(async move {
+            c1.get_or_render_maybe_cached(k1, false, || async move {
+                calls1.fetch_add(1, Ordering::SeqCst);
+                e1.notify_one();
+                r1.notified().await;
+                Ok((Bytes::from_static(b"COALESCED_V1"), "image/png"))
+            })
+            .await
+            .unwrap()
+        });
+
+        entered.notified().await;
+
+        let c2 = Arc::clone(&cache);
+        let k2 = key.clone();
+        let calls2 = Arc::clone(&render_calls);
+        let t2 = tokio::spawn(async move {
+            c2.get_or_render_maybe_cached(k2, false, || async move {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                Ok((Bytes::from_static(b"SHOULD_NOT_RUN"), "image/png"))
+            })
+            .await
+            .unwrap()
+        });
+
+        // Wait until t2 registers as a coalesced follower before releasing t1.
+        for _ in 0..100 {
+            if cache.coalesced.load(Ordering::Relaxed) >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        release.notify_one();
+
+        let res1 = t1.await.unwrap();
+        let res2 = t2.await.unwrap();
+        assert_eq!(res1.bytes.as_ref(), b"COALESCED_V1");
+        assert_eq!(res2.bytes.as_ref(), b"COALESCED_V1");
+        assert_eq!(render_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.coalesced.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            cache.ready.len(),
+            0,
+            "coalescing-only mode must not retain result in warm ready cache"
+        );
+
+        // Subsequent sequential call must re-render because ready map was not populated.
+        let calls3 = Arc::clone(&render_calls);
+        let res3 = cache
+            .get_or_render_maybe_cached(key, false, || async move {
+                calls3.fetch_add(1, Ordering::SeqCst);
+                Ok((Bytes::from_static(b"FRESH_V2"), "image/png"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(res3.bytes.as_ref(), b"FRESH_V2");
+        assert_eq!(render_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.ready.len(), 0);
     }
 }

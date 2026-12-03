@@ -69,8 +69,9 @@ pub use encoding::{DecodedColumn, TypedValues, decode_column_chunk};
 pub use file::{ParquetFile, ProjectedColumn, RowGroupProjection};
 pub use geoparquet::{
     BboxCols, BboxCovering, GeoColumnMeta, GeoCrs, GeoCrsState, GeoParquetMeta, RowGroupBboxStat,
-    aggregate_rg_bounds, extract_rg_bbox_stat, extract_rg_bbox_stat_with_meta, find_bbox_cols,
-    is_geoparquet_path, parse_geo_metadata,
+    SpatialBoundEvidence, aggregate_rg_bounds, aggregate_spatial_bounds, extract_rg_bbox_evidence,
+    extract_rg_bbox_evidence_with_meta, extract_rg_bbox_stat, extract_rg_bbox_stat_with_meta,
+    find_bbox_cols, is_geoparquet_path, parse_geo_metadata,
 };
 pub use metadata::{
     ColumnChunkMetaData, ColumnMetaData, ColumnOrder, ColumnStats, CompressionCodec, Encoding,
@@ -608,6 +609,7 @@ mod tests {
             min_value: Some((-86_400_000_000_000i64).to_le_bytes().to_vec()),
             max_value: Some(1_000_000_000i64.to_le_bytes().to_vec()),
             null_count: Some(0),
+            nan_count: None,
             is_legacy_min_max: false,
         };
         assert_eq!(
@@ -630,6 +632,7 @@ mod tests {
             min_value: Some(b"sentinel-2a".to_vec()),
             max_value: Some(b"sentinel-2b".to_vec()),
             null_count: Some(0),
+            nan_count: None,
             is_legacy_min_max: false,
         };
         assert_eq!(
@@ -646,6 +649,7 @@ mod tests {
             min_value: Some(f64::NAN.to_le_bytes().to_vec()),
             max_value: Some(15.0f64.to_le_bytes().to_vec()),
             null_count: Some(0),
+            nan_count: Some(1),
             is_legacy_min_max: false,
         };
         assert_eq!(
@@ -658,6 +662,7 @@ mod tests {
             min_value: Some(vec![0]),
             max_value: Some(vec![1]),
             null_count: Some(0),
+            nan_count: None,
             is_legacy_min_max: false,
         };
         assert_eq!(

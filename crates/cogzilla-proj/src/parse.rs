@@ -62,19 +62,27 @@ impl CrsModel {
         let model = Self::from_epsg(code).map_err(|e| invalid(e.to_string()))?;
         Ok((model, code))
     }
-    /// Parse a WKT1 or WKT2 CRS string into `(CrsModel, epsg_code)`, validating that any
-    /// explicit parameters in the WKT (CRS kind, datum/ellipsoid, prime meridian, projection
-    /// method, projection parameters, linear unit) agree with the EPSG code's known definition.
+    /// Parse a WKT1 or WKT2 CRS string into `(CrsModel, epsg_code)`, validating WKT syntax and
+    /// verifying that any explicit parameters in the WKT (CRS kind, datum/ellipsoid, prime
+    /// meridian, projection method, projection parameters, linear unit) agree with the EPSG
+    /// code's known definition.
     ///
-    /// Returns [`ProjError::InvalidCrsString`] when the WKT has no top-level EPSG authority
-    /// code or when its explicit parameters contradict the named EPSG code.
+    /// Returns [`ProjError::InvalidCrsString`] when the WKT is syntactically malformed (including
+    /// unclosed brackets or trailing unparsed tokens), has no top-level EPSG authority code, or
+    /// when its explicit parameters contradict the named EPSG code.
     pub fn from_wkt(wkt: &str) -> Result<(Self, u16), ProjError> {
-        let code = extract_epsg_from_wkt_raw(wkt).ok_or_else(|| ProjError::InvalidCrsString {
+        let root = crate::wkt::parse_wkt(wkt).map_err(|detail| ProjError::InvalidCrsString {
             input: wkt.to_string(),
-            reason: "WKT does not contain a top-level EPSG authority code".into(),
+            reason: format!("invalid WKT syntax: {detail}"),
         })?;
+        let code = root
+            .top_level_epsg_code()
+            .ok_or_else(|| ProjError::InvalidCrsString {
+                input: wkt.to_string(),
+                reason: "WKT does not contain a top-level EPSG authority code".into(),
+            })?;
         let model = Self::from_epsg(code)?;
-        crate::wkt::validate_wkt_against_epsg(wkt, code, &model).map_err(|detail| {
+        crate::wkt::validate_wkt_node_against_epsg(&root, code, &model).map_err(|detail| {
             ProjError::InvalidCrsString {
                 input: format!("EPSG:{code}"),
                 reason: format!("WKT parameters contradict EPSG:{code}: {detail}"),
@@ -115,6 +123,7 @@ fn parse_proj4(
     let mut ellps: Option<ProjEllps> = None;
     let mut has_zero_towgs84 = false;
     let mut nadgrids: Option<&str> = None;
+    let mut has_pm = false;
     let mut a: Option<f64> = None;
     let mut b: Option<f64> = None;
     let mut r: Option<f64> = None;
@@ -128,8 +137,15 @@ fn parse_proj4(
 
     for &tok in tokens {
         let Some((key, val)) = tok.split_once('=') else {
-            if tok == "south" {
-                is_south = true;
+            match tok {
+                "south" => is_south = true,
+                // Standard harmless metadata flags.
+                "no_defs" | "wktext" => {}
+                other => {
+                    return Err(invalid(format!(
+                        "unsupported PROJ flag '+{other}' in PROJ string"
+                    )));
+                }
             }
             continue;
         };
@@ -138,10 +154,24 @@ fn parse_proj4(
                 let digits = val
                     .strip_prefix("epsg:")
                     .ok_or_else(|| invalid(format!("unsupported '+init={val}' in PROJ string")))?;
+                if let Some(prev) = init_epsg
+                    && prev != digits
+                {
+                    return Err(invalid(
+                        "conflicting +init parameters in PROJ string".into(),
+                    ));
+                }
                 init_epsg = Some(digits);
             }
             "proj" => proj_name = Some(val),
             "zone" => zone = Some(val),
+            "type" => {
+                if val != "crs" {
+                    return Err(invalid(format!(
+                        "unsupported PROJ parameter '+type={val}' in PROJ string"
+                    )));
+                }
+            }
             "datum" => {
                 let parsed = match val {
                     "wgs84" => ProjDatum::Wgs84,
@@ -219,6 +249,7 @@ fn parse_proj4(
                         "unsupported prime meridian '+pm={val}' in PROJ string"
                     )));
                 }
+                has_pm = true;
             }
             "a" => {
                 let v = val
@@ -288,31 +319,75 @@ fn parse_proj4(
                     .ok_or_else(|| invalid(format!("invalid '+{key}={val}' in PROJ string")))?;
                 k = Some(v);
             }
-            _ => {}
+            other => {
+                return Err(invalid(format!(
+                    "unsupported PROJ parameter '+{other}={val}' in PROJ string"
+                )));
+            }
         }
     }
 
     if let Some(digits) = init_epsg {
-        if datum.is_some()
+        if proj_name.is_some()
+            || zone.is_some()
+            || is_south
+            || datum.is_some()
             || ellps.is_some()
             || has_zero_towgs84
             || nadgrids.is_some()
+            || has_pm
             || a.is_some()
             || b.is_some()
             || r.is_some()
             || has_custom_ellps_param
+            || lon_0.is_some()
+            || lat_ts.is_some()
+            || x_0.is_some()
+            || y_0.is_some()
+            || k.is_some()
         {
             return Err(invalid(
-                "+init=epsg: with datum/ellipsoid overrides is not supported".into(),
+                "+init=epsg: with semantic parameter overrides is not supported".into(),
             ));
         }
-        if digits == "900913" {
-            return Ok((CrsModel::Epsg3857, 3857));
+        let (model, code) = if digits == "900913" {
+            (CrsModel::Epsg3857, 3857)
+        } else {
+            let code = digits
+                .parse::<u16>()
+                .map_err(|_| invalid(format!("invalid EPSG code in '+init=epsg:{digits}'")))?;
+            let model = CrsModel::from_epsg(code).map_err(|e| invalid(e.to_string()))?;
+            (model, code)
+        };
+        if let Some(u) = units {
+            if model.is_geographic() || matches!(model.unshifted(), CrsModel::RotatedPole(_)) {
+                return Err(invalid(format!(
+                    "linear units '+units={u}' cannot be used with geographic EPSG:{code}"
+                )));
+            }
+            let unit_m = match u {
+                "m" | "metre" | "meter" => 1.0,
+                "km" | "kilometre" | "kilometer" => 1000.0,
+                "dm" => 0.1,
+                "cm" => 0.01,
+                "mm" => 0.001,
+                "ft" | "foot" => 0.3048,
+                "us-ft" => 1200.0 / 3937.0,
+                "yd" => 0.9144,
+                "mi" => 1609.344,
+                _ => {
+                    return Err(invalid(format!(
+                        "unsupported linear units '+units={u}' in PROJ string"
+                    )));
+                }
+            };
+            let expected_unit = model.linear_unit_metres();
+            if (unit_m - expected_unit).abs() / expected_unit.max(unit_m) > 1e-6 {
+                return Err(invalid(format!(
+                    "linear units '+units={u}' ({unit_m} m) contradict EPSG:{code} (expected {expected_unit} m)"
+                )));
+            }
         }
-        let code = digits
-            .parse::<u16>()
-            .map_err(|_| invalid(format!("invalid EPSG code in '+init=epsg:{digits}'")))?;
-        let model = CrsModel::from_epsg(code).map_err(|e| invalid(e.to_string()))?;
         return Ok((model, code));
     }
 
@@ -361,6 +436,19 @@ fn parse_proj4(
 
     match proj_name {
         Some("longlat" | "latlong") => {
+            if zone.is_some()
+                || is_south
+                || units.is_some()
+                || lon_0.is_some()
+                || lat_ts.is_some()
+                || x_0.is_some()
+                || y_0.is_some()
+                || k.is_some()
+            {
+                return Err(invalid(
+                    "projected/UTM parameters are not supported with '+proj=longlat'".into(),
+                ));
+            }
             let eff_datum = resolve_datum()?;
             let code = match eff_datum {
                 ProjDatum::Wgs84 => 4326,
@@ -372,6 +460,11 @@ fn parse_proj4(
         }
         Some("utm") => {
             check_metre_units()?;
+            if lon_0.is_some() || lat_ts.is_some() || x_0.is_some() || y_0.is_some() || k.is_some() {
+                return Err(invalid(
+                    "non-default projection overrides (+lon_0/+lat_ts/+x_0/+y_0/+k) are not supported with '+proj=utm'".into(),
+                ));
+            }
             let eff_datum = resolve_datum()?;
             let zone_num = zone
                 .and_then(|z| z.parse::<u16>().ok())
@@ -407,6 +500,11 @@ fn parse_proj4(
         }
         Some("merc") => {
             check_metre_units()?;
+            if zone.is_some() || is_south {
+                return Err(invalid(
+                    "UTM parameters (+zone/+south) are not supported with '+proj=merc'".into(),
+                ));
+            }
             if lon_0.is_some_and(|v| v != 0.0)
                 || lat_ts.is_some_and(|v| v != 0.0)
                 || x_0.is_some_and(|v| v != 0.0)
@@ -459,145 +557,25 @@ fn parse_proj4(
 }
 
 /// Extract the top-level EPSG code from a WKT1 (`AUTHORITY["EPSG","<code>"]`) or WKT2
-/// (`ID["EPSG",<code>]`) CRS string, returning `None` if no top-level EPSG code is present
-/// or if the WKT's explicit CRS parameters contradict the EPSG code's known definition.
+/// (`ID["EPSG",<code>]`) CRS string, returning `None` if the WKT is syntactically malformed,
+/// has trailing unparsed tokens, has no top-level EPSG code, or if the WKT's explicit CRS
+/// parameters contradict the EPSG code's known definition.
 ///
-/// Tracks bracket nesting depth outside double-quoted strings so only top-level (depth 1)
-/// `AUTHORITY` / `ID` clauses belonging to the outer CRS node are matched. Inner datum,
-/// ellipsoid, prime-meridian, base-CRS, and unit authorities (such as `9001` for metre) are
-/// ignored, even when they appear after the outer CRS authority or when the outer CRS has no
-/// authority clause of its own.
+/// Parses the WKT in a single pass so only top-level `AUTHORITY` / `ID` clauses belonging to the
+/// outer CRS node are matched. Inner datum, ellipsoid, prime-meridian, base-CRS, and unit
+/// authorities (such as `9001` for metre) are ignored, even when they appear after the outer CRS
+/// authority or when the outer CRS has no authority clause of its own.
 ///
-/// For a detailed mismatch error message, prefer [`CrsModel::from_wkt`].
+/// For a detailed syntax or mismatch error message, prefer [`CrsModel::from_wkt`].
 pub fn extract_epsg_from_wkt(wkt: &str) -> Option<u16> {
-    let code = extract_epsg_from_wkt_raw(wkt)?;
+    let root = crate::wkt::parse_wkt(wkt).ok()?;
+    let code = root.top_level_epsg_code()?;
     if let Ok(model) = CrsModel::from_epsg(code)
-        && crate::wkt::validate_wkt_against_epsg(wkt, code, &model).is_err()
+        && crate::wkt::validate_wkt_node_against_epsg(&root, code, &model).is_err()
     {
         return None;
     }
     Some(code)
-}
-
-fn extract_epsg_from_wkt_raw(wkt: &str) -> Option<u16> {
-    let bytes = wkt.as_bytes();
-    let mut depth: usize = 0;
-    let mut in_quotes = false;
-    let mut last_top_level: Option<u16> = None;
-    let mut i = 0;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_quotes {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_quotes = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' => {
-                in_quotes = true;
-                i += 1;
-            }
-            b'[' | b'(' => {
-                depth += 1;
-                i += 1;
-            }
-            b']' | b')' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            _ => {
-                if depth == 1
-                    && wkt.is_char_boundary(i)
-                    && is_wkt_ident_boundary(bytes, i)
-                    && let Some((code, next_i)) = try_parse_epsg_clause(wkt, i)
-                {
-                    if !is_inner_epsg_component(code) {
-                        last_top_level = Some(code);
-                    }
-                    i = next_i;
-                    continue;
-                }
-                i += 1;
-            }
-        }
-    }
-
-    last_top_level
-}
-
-fn is_wkt_ident_boundary(bytes: &[u8], pos: usize) -> bool {
-    pos == 0 || {
-        let prev = bytes[pos - 1];
-        !prev.is_ascii_alphanumeric() && prev != b'_'
-    }
-}
-
-fn is_inner_epsg_component(code: u16) -> bool {
-    // Reject inner-only unit/ellipsoid/datum/prime-meridian codes if passed as a bare fragment
-    // (6326=WGS84 datum, 7030=WGS84 ellip, 8901=Greenwich, 9001=metre, 9002=foot,
-    // 9003=US survey foot, 9102=degree, 9122=degree).
-    matches!(code, 6326 | 7030 | 8901 | 9001 | 9002 | 9003 | 9102 | 9122)
-}
-
-fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    let n = prefix.len();
-    let head = s.get(..n)?;
-    if head.eq_ignore_ascii_case(prefix) {
-        s.get(n..)
-    } else {
-        None
-    }
-}
-
-/// Try to parse `AUTHORITY["EPSG", "<code>"]` or `ID["EPSG", <code>]` starting at `pos`.
-/// Returns `(code, next_byte_index_after_keyword)` so the caller's main loop naturally tracks
-/// bracket depth across the clause.
-fn try_parse_epsg_clause(wkt: &str, pos: usize) -> Option<(u16, usize)> {
-    let rest = wkt.get(pos..)?;
-    let after_kw = strip_ascii_prefix_ignore_case(rest, "AUTHORITY")
-        .or_else(|| strip_ascii_prefix_ignore_case(rest, "ID"))?;
-    let after_ws = after_kw.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let after_open = after_ws
-        .strip_prefix('[')
-        .or_else(|| after_ws.strip_prefix('('))?;
-    let after_open_ws = after_open.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let after_quote1 = after_open_ws.strip_prefix('"')?;
-    let after_epsg = strip_ascii_prefix_ignore_case(after_quote1, "EPSG")?;
-    let after_quote2 = after_epsg.strip_prefix('"')?;
-    let after_comma = after_quote2
-        .trim_start_matches(|c: char| c.is_ascii_whitespace())
-        .strip_prefix(',')?;
-    let after_code_ws = after_comma.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let (digits_str, quoted) = match after_code_ws.strip_prefix('"') {
-        Some(s) => (s, true),
-        None => (after_code_ws, false),
-    };
-    let digits_len = digits_str
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
-    if digits_len == 0 {
-        return None;
-    }
-    let code = digits_str.get(..digits_len)?.parse::<u16>().ok()?;
-    let after_digits = digits_str.get(digits_len..)?;
-    let after_code = if quoted {
-        after_digits.strip_prefix('"')?
-    } else {
-        after_digits
-    };
-    let after_code_tail = after_code.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    if !after_code_tail.starts_with([',', ']', ')']) {
-        return None;
-    }
-    Some((code, pos + (rest.len() - after_kw.len())))
 }
 
 #[cfg(test)]
@@ -689,7 +667,6 @@ mod tests {
         // previously panicked when slicing `&wkt[pos..]` on a continuation byte.
         assert_eq!(extract_epsg_from_wkt("PROJCS[é]"), None);
         assert!(CrsModel::from_user_str("PROJCS[é]").is_err());
-        assert_eq!(try_parse_epsg_clause("PROJCS[é]", 8), None);
 
         // Real-world European WKT1 with accented names inside quotes
         let wkt1_french = r#"PROJCS["RGF93 / Île-de-France (Gauß-Krüger)",GEOGCS["RGF93",DATUM["Reseau_Geodesique_Francais_1993",SPHEROID["GRS 1980",6378137,298.257222101,AUTHORITY["EPSG","7019"]],AUTHORITY["EPSG","6171"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4171"]],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AUTHORITY["EPSG","2154"]]"#;
@@ -707,15 +684,14 @@ mod tests {
             Some(2154)
         );
 
+        // Malformed non-ASCII glued directly onto AUTHORITY/ID must never panic and is rejected
+        // by single-pass WKT syntax validation (#1700).
         let non_ascii_adjacent_authority =
             r#"PROJCS["RGF93 / Lambert-93",éAUTHORITY["EPSG","2154"]]"#;
-        assert_eq!(
-            extract_epsg_from_wkt(non_ascii_adjacent_authority),
-            Some(2154)
-        );
+        assert_eq!(extract_epsg_from_wkt(non_ascii_adjacent_authority), None);
 
         let non_ascii_adjacent_id = r#"PROJCRS["Gauß-Krüger",üID["EPSG",31467]]"#;
-        assert_eq!(extract_epsg_from_wkt(non_ascii_adjacent_id), Some(31467));
+        assert_eq!(extract_epsg_from_wkt(non_ascii_adjacent_id), None);
 
         // 4-byte emoji inside quotes, outside quotes, and around clauses
         let emoji_inside_quotes = r#"PROJCS["Earth 🌍 / UTM 🗺️",AUTHORITY["EPSG","32610"]]"#;
@@ -1219,5 +1195,116 @@ mod tests {
             Err(ProjError::InvalidCrsString { .. })
         ));
         assert!(CrsModel::from_wkt(r#"PROJCS["Unknown",AUTHORITY["EPSG","65534"]]"#).is_err());
+    }
+
+    #[test]
+    fn wkt_single_pass_rejects_malformed_syntax_and_trailing_garbage_issue_1700() {
+        // Missing outer closing bracket must be rejected even though ID["EPSG",4326] is present.
+        let missing_outer = r#"PROJCRS["broken",ID["EPSG",4326]"#;
+        assert!(matches!(
+            CrsModel::from_wkt(missing_outer),
+            Err(ProjError::InvalidCrsString { .. })
+        ));
+        assert_eq!(extract_epsg_from_wkt(missing_outer), None);
+        assert!(
+            crate::wkt::validate_wkt_against_epsg(missing_outer, 4326, &CrsModel::Geographic)
+                .is_err()
+        );
+
+        // Valid prefix followed by trailing unparsed garbage must be rejected.
+        let trailing_garbage = r#"PROJCRS["WGS 84 / Pseudo-Mercator",ID["EPSG",3857]] garbage"#;
+        assert!(matches!(
+            CrsModel::from_wkt(trailing_garbage),
+            Err(ProjError::InvalidCrsString { .. })
+        ));
+        assert_eq!(extract_epsg_from_wkt(trailing_garbage), None);
+        assert!(
+            crate::wkt::validate_wkt_against_epsg(trailing_garbage, 3857, &CrsModel::Epsg3857)
+                .is_err()
+        );
+
+        // Extra closing bracket is trailing garbage.
+        let extra_bracket = r#"PROJCRS["WGS 84 / Pseudo-Mercator",ID["EPSG",3857]]]"#;
+        assert!(CrsModel::from_wkt(extra_bracket).is_err());
+        assert_eq!(extract_epsg_from_wkt(extra_bracket), None);
+
+        // Mismatched delimiter is malformed syntax.
+        let mismatched = r#"PROJCRS["WGS 84 / Pseudo-Mercator",ID["EPSG",3857])"#;
+        assert!(CrsModel::from_wkt(mismatched).is_err());
+        assert_eq!(extract_epsg_from_wkt(mismatched), None);
+
+        // Trailing comma without a following argument is malformed syntax.
+        let trailing_comma = r#"PROJCRS["x",ID["EPSG",3857],]"#;
+        assert!(matches!(
+            CrsModel::from_wkt(trailing_comma),
+            Err(ProjError::InvalidCrsString { .. })
+        ));
+        assert_eq!(extract_epsg_from_wkt(trailing_comma), None);
+        assert!(
+            crate::wkt::validate_wkt_against_epsg(trailing_comma, 3857, &CrsModel::Epsg3857)
+                .is_err()
+        );
+
+        // Unrecognized root keyword must be rejected before resolving its authority.
+        let bad_root = r#"BANANA["x",ID["EPSG",4326]]"#;
+        assert!(matches!(
+            CrsModel::from_wkt(bad_root),
+            Err(ProjError::InvalidCrsString { .. })
+        ));
+        assert_eq!(extract_epsg_from_wkt(bad_root), None);
+        assert!(
+            crate::wkt::validate_wkt_against_epsg(bad_root, 4326, &CrsModel::Geographic).is_err()
+        );
+    }
+
+    #[test]
+    fn proj4_init_overrides_and_unknown_params_issue_1700() {
+        // Harmless metadata flags and agreeing explicit modifiers on +init=epsg:... succeed.
+        assert_eq!(
+            CrsModel::from_user_str("+init=epsg:3857 +wktext +no_defs").unwrap(),
+            (CrsModel::Epsg3857, 3857)
+        );
+        assert_eq!(
+            CrsModel::from_user_str("+init=epsg:3857 +no_defs +type=crs").unwrap(),
+            (CrsModel::Epsg3857, 3857)
+        );
+        assert_eq!(
+            CrsModel::from_user_str("+init=epsg:3857 +units=m").unwrap(),
+            (CrsModel::Epsg3857, 3857)
+        );
+        assert_eq!(
+            CrsModel::from_user_str("EPSG:3857").unwrap(),
+            (CrsModel::Epsg3857, 3857)
+        );
+
+        // Conflicting modifiers / semantic overrides on +init=epsg:... and unknown params fail.
+        let refused = [
+            "+init=epsg:3857 +units=ft",
+            "+init=epsg:3857 +units=us-ft",
+            "+init=epsg:4326 +units=m",
+            "+init=epsg:3857 +lon_0=10",
+            "+init=epsg:3857 +x_0=500000",
+            "+init=epsg:3857 +proj=utm +zone=10",
+            "+init=epsg:3857 +south",
+            "+init=epsg:3857 +init=epsg:4326",
+            "+init=epsg:3857 +foo=bar",
+            "+init=epsg:3857 +unknown_flag",
+            "+proj=utm +zone=10 +foo=bar",
+            "+proj=utm +zone=10 +to_meter=0.3048",
+            "+proj=utm +zone=10 +over",
+            "+proj=utm +zone=10 +x_0=100",
+            "+proj=longlat +lon_0=10",
+            "+proj=longlat +units=ft",
+            "+proj=merc +zone=10",
+        ];
+        for s in refused {
+            assert!(
+                matches!(
+                    CrsModel::from_user_str(s),
+                    Err(ProjError::InvalidCrsString { .. })
+                ),
+                "expected PROJ string to be rejected, but got Ok: {s}"
+            );
+        }
     }
 }

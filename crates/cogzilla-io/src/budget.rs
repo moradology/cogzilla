@@ -545,6 +545,8 @@ pub struct SingleflightLruCache<V> {
     inflight: FlightLockRegistry<Arc<str>>,
     budget: ByteBudget,
     max_entry_bytes: u64,
+    clear_epoch: AtomicU64,
+    publish_lock: std::sync::RwLock<()>,
 }
 
 impl<V> std::fmt::Debug for SingleflightLruCache<V> {
@@ -569,6 +571,27 @@ impl<V> SingleflightLruCache<V> {
             inflight: FlightLockRegistry::new(),
             budget: ByteBudget::new(max_bytes),
             max_entry_bytes,
+            clear_epoch: AtomicU64::new(0),
+            publish_lock: std::sync::RwLock::new(()),
+        }
+    }
+
+    /// Current clear epoch, incremented atomically on every [`Self::clear`].
+    #[inline(always)]
+    pub fn clear_epoch(&self) -> u64 {
+        self.clear_epoch.load(Ordering::Acquire)
+    }
+
+    /// Insert `value` only if `self.clear_epoch()` still matches `expected_epoch`, synchronized
+    /// against concurrent [`Self::clear`] calls so pre-clear writers cannot repopulate post-clear
+    /// state.
+    pub fn put_if_epoch(&self, key: Arc<str>, value: V, bytes: u64, expected_epoch: u64) {
+        let _publish_guard = self
+            .publish_lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.clear_epoch.load(Ordering::Acquire) == expected_epoch {
+            self.put(key, value, bytes);
         }
     }
 
@@ -629,10 +652,11 @@ impl<V> SingleflightLruCache<V> {
         if let Some(hit) = self.get(key) {
             return Ok(hit);
         }
+        let start_epoch = self.clear_epoch.load(Ordering::Acquire);
         let res = fetch().await;
         if let Ok(ref val) = res {
             let bytes = size_of(&arc_key, val);
-            self.put(arc_key, val.clone(), bytes);
+            self.put_if_epoch(arc_key, val.clone(), bytes, start_epoch);
         }
         res
     }
@@ -658,15 +682,48 @@ impl<V> SingleflightLruCache<V> {
         if let Some(hit) = self.get(key) {
             return Ok(Some(hit));
         }
+        let start_epoch = self.clear_epoch.load(Ordering::Acquire);
         let res = fetch().await;
         if let Ok(Some(ref val)) = res {
             let bytes = size_of(&arc_key, val);
-            self.put(arc_key, val.clone(), bytes);
+            self.put_if_epoch(arc_key, val.clone(), bytes, start_epoch);
         }
         res
     }
 
+    pub fn remove(&self, key: &str) -> bool {
+        if let Some((_, entry)) = self.map.remove(key) {
+            if entry.bytes > 0 {
+                self.budget.sub(entry.bytes);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn retain_keys(&self, mut keep: impl FnMut(&str) -> bool) {
+        let mut removed = 0u64;
+        self.map.retain(|k, entry| {
+            if keep(k) {
+                true
+            } else {
+                removed = removed.saturating_add(entry.bytes);
+                false
+            }
+        });
+        if removed > 0 {
+            self.budget.sub(removed);
+        }
+    }
+
     pub fn clear(&self) {
+        let _publish_guard = self
+            .publish_lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+        self.inflight.clear();
         let mut removed = 0u64;
         self.map.retain(|_, entry| {
             removed = removed.saturating_add(entry.bytes);

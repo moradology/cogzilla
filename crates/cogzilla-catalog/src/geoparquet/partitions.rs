@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cogzilla_io::{ByteStore, RangeResponse, is_local_or_non_remote_uri};
+use cogzilla_io::{ByteStore, RemoteValidator, is_local_or_non_remote_uri};
 use cogzilla_parquet::{
-    GeoCrsState, PhysicalType, RowGroupBboxStat, SPECULATIVE_FOOTER_BYTES, aggregate_rg_bounds,
-    extract_rg_bbox_stat_with_meta, find_bbox_cols, is_geoparquet_path, parse_footer_with_fetch,
-    parse_geo_metadata,
+    GeoCrsState, PhysicalType, SPECULATIVE_FOOTER_BYTES, SpatialBoundEvidence,
+    aggregate_spatial_bounds, extract_rg_bbox_evidence_with_meta, find_bbox_cols,
+    is_geoparquet_path, parse_footer_with_fetch, parse_geo_metadata,
 };
 use serde_json::Value;
 
@@ -77,12 +77,30 @@ pub(super) fn resolve_child_uri(base_uri: &str, child: &str) -> String {
         return trimmed.to_string();
     }
     let rel = trimmed.trim_start_matches("./");
-    if base_uri.ends_with('/') {
-        format!("{base_uri}{rel}")
-    } else if let Some(idx) = base_uri.rfind('/') {
-        format!("{}/{rel}", &base_uri[..idx])
+    if let Some(scheme_end) = base_uri.find("://") {
+        let base_no_qf = base_uri.split(['?', '#']).next().unwrap_or(base_uri);
+        if base_no_qf.ends_with('/') {
+            format!("{base_no_qf}{rel}")
+        } else {
+            let after_scheme = scheme_end + 3;
+            if let Some(rel_idx) = base_no_qf[after_scheme..].rfind('/') {
+                format!("{}/{rel}", &base_no_qf[..after_scheme + rel_idx])
+            } else {
+                format!("{base_no_qf}/{rel}")
+            }
+        }
     } else {
-        rel.to_string()
+        let base_path = std::path::Path::new(base_uri);
+        let dir = if base_uri.ends_with('/') || base_path.is_dir() {
+            base_path
+        } else {
+            base_path.parent().unwrap_or_else(|| std::path::Path::new(""))
+        };
+        if dir.as_os_str().is_empty() {
+            rel.to_string()
+        } else {
+            dir.join(rel).to_string_lossy().into_owned()
+        }
     }
 }
 
@@ -91,33 +109,57 @@ pub(super) async fn open_parquet_partition<S: ByteStore>(
     uri: &str,
 ) -> Result<Arc<OpenedPartition>, CatalogError> {
     cogzilla_io::check_uri_allowed(uri)?;
-    let (tail, file_size) = match io.get_suffix(uri, SPECULATIVE_FOOTER_BYTES).await? {
-        Some(RangeResponse {
-            bytes,
-            total_size: Some(total),
-            ..
-        }) => (bytes, total),
-        _ => {
-            let Some(size) = io.get_size(uri).await? else {
-                return Err(CatalogError::NotFound(format!(
-                    "GeoParquet catalog not found at {uri:?}"
-                )));
-            };
-            let start = size.saturating_sub(SPECULATIVE_FOOTER_BYTES);
-            let len = size.saturating_sub(start);
-            let resp = io.get_range(uri, start, len).await?;
-            (resp.bytes, size)
-        }
-    };
+    let (tail, file_size, tail_start, mut validator) =
+        match io.get_suffix(uri, SPECULATIVE_FOOTER_BYTES).await? {
+            Some(resp) if resp.total_size.is_some() => {
+                let total = resp.total_size.unwrap_or(0);
+                let tstart = total.saturating_sub(resp.bytes.len() as u64);
+                let val = RemoteValidator::from_response(&resp);
+                (resp.bytes, total, tstart, val)
+            }
+            _ => {
+                const MAX_FALLBACK_DISCOVERY_ATTEMPTS: usize = 3;
+                let mut attempt = 0usize;
+                loop {
+                    let Some(size) = io.get_size(uri).await? else {
+                        return Err(CatalogError::NotFound(format!(
+                            "GeoParquet catalog not found at {uri:?}"
+                        )));
+                    };
+                    let start = size.saturating_sub(SPECULATIVE_FOOTER_BYTES);
+                    let len = size.saturating_sub(start);
+                    let resp = io.get_range(uri, start, len).await?;
+                    let total_matches = resp.total_size.is_none_or(|t| t == size);
+                    let len_matches = resp.bytes.len() as u64 == len;
+                    if total_matches && len_matches {
+                        let val = RemoteValidator::from_response(&resp);
+                        break (resp.bytes, size, start, val);
+                    }
+                    attempt += 1;
+                    if attempt >= MAX_FALLBACK_DISCOVERY_ATTEMPTS {
+                        return Err(CatalogError::Io(cogzilla_io::IoError::SourceChanged {
+                            url: cogzilla_io::redact_http_url(uri),
+                        }));
+                    }
+                }
+            }
+        };
 
     let meta = parse_footer_with_fetch(
         &tail,
         file_size,
-        |offset, length| async move {
-            io.get_range(uri, offset, length)
-                .await
-                .map(|r| r.bytes)
-                .map_err(CatalogError::from)
+        |offset, length| {
+            let val_slot = &mut validator;
+            async move {
+                let resp = io
+                    .get_range_validated(uri, offset, length, val_slot.as_ref())
+                    .await
+                    .map_err(CatalogError::from)?;
+                if val_slot.is_none() {
+                    *val_slot = RemoteValidator::from_response(&resp);
+                }
+                Ok(resp.bytes)
+            }
         },
         |e| CatalogError::BadRequest(format!("invalid GeoParquet footer: {e}")),
     )
@@ -175,13 +217,16 @@ pub(super) async fn open_parquet_partition<S: ByteStore>(
         .map(|l| l.leaf_index);
     let asset_schema = detect_asset_schema(&meta)?;
 
-    let rg_stats: Vec<Option<RowGroupBboxStat>> = meta
+    let rg_bounds: Vec<SpatialBoundEvidence> = meta
         .row_groups
         .iter()
-        .map(|rg| extract_rg_bbox_stat_with_meta(rg, bbox_cols, &meta))
+        .map(|rg| extract_rg_bbox_evidence_with_meta(rg, bbox_cols, &meta))
         .collect();
 
-    let bounds_wgs84 = bounds_from_geo.or_else(|| aggregate_rg_bounds(&rg_stats));
+    let bounds_wgs84 = match bounds_from_geo {
+        Some(b) => SpatialBoundEvidence::KnownOuterBound(b),
+        None => aggregate_spatial_bounds(&rg_bounds),
+    };
     let mut prop_leaves = HashMap::new();
     for leaf in &meta.leaves {
         if leaf.path.len() == 1 {
@@ -198,9 +243,12 @@ pub(super) async fn open_parquet_partition<S: ByteStore>(
     Ok(Arc::new(OpenedPartition {
         uri: uri.to_string(),
         file_size,
+        validator,
+        tail,
+        tail_start,
         meta: Arc::new(meta),
         bbox_cols,
-        rg_stats,
+        rg_bounds,
         geometry_leaf,
         datetime_leaf,
         start_datetime_leaf,
@@ -445,9 +493,15 @@ pub(super) fn parse_json_manifest(
         let part_uri = resolve_child_uri(manifest_uri, raw_uri);
         check_child_uri_allowed(is_remote, &part_uri)?;
 
-        let bbox_wgs84 = obj.get("bbox").and_then(parse_bbox4_ordered);
-        let datetime_ns = extract_json_datetime_bounds(obj);
         let num_rows = obj.get("num_rows").and_then(Value::as_u64);
+        let bbox_wgs84 = if num_rows == Some(0) {
+            SpatialBoundEvidence::Empty
+        } else if let Some(b) = obj.get("bbox").and_then(parse_bbox4_ordered) {
+            SpatialBoundEvidence::KnownOuterBound(b)
+        } else {
+            SpatialBoundEvidence::Unknown
+        };
+        let datetime_ns = extract_json_datetime_bounds(obj);
         let collections = obj
             .get("collections")
             .and_then(Value::as_array)
@@ -477,7 +531,6 @@ pub(super) fn parse_json_manifest(
             collections,
             properties_bounds,
             num_rows,
-            opened: tokio::sync::OnceCell::new(),
         });
     }
     let bounds = val.get("bounds").and_then(parse_bbox4_ordered);
@@ -666,6 +719,7 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
         let mut dt_lo: Option<i128> = None;
         let mut dt_hi: Option<i128> = None;
         let mut bbox_mins = [None::<f64>; 4]; // xmin, ymin, xmax, ymax
+        let mut bbox_has_nulls = false;
 
         // Extract partition values
         let part_ctx = IcebergPartitionCtx {
@@ -691,6 +745,7 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
 
         // Extract column lower_bounds / upper_bounds
         let null_counts = df.get("null_value_counts").and_then(Value::as_object);
+        let nan_counts = df.get("nan_value_counts").and_then(Value::as_object);
         if let (Some(lbs), Some(ubs)) = (
             df.get("lower_bounds").and_then(Value::as_object),
             df.get("upper_bounds").and_then(Value::as_object),
@@ -710,27 +765,44 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
                 let nc = null_counts
                     .and_then(|m| m.get(key))
                     .and_then(Value::as_i64);
+                let nan_ok = if matches!(ftype, Some("int" | "long")) {
+                    true
+                } else {
+                    nan_counts
+                        .and_then(|m| m.get(key))
+                        .and_then(Value::as_i64)
+                        == Some(0)
+                };
+                let bbox_component_proven_clean = nc == Some(0) && nan_ok;
                 if let Some(sum) =
                     iceberg_bounds_to_summary(&prop_name, ftype, lb_val, ub_val, nc, nr_i64)
                 {
                     match prop_name.as_str() {
                         "bbox.xmin" | "xmin" => {
-                            if let Some(PropertyBound::Float(lo, _)) = sum.bound {
+                            if !bbox_component_proven_clean {
+                                bbox_has_nulls = true;
+                            } else if let Some(PropertyBound::Float(lo, _)) = sum.bound {
                                 bbox_mins[0] = Some(lo);
                             }
                         }
                         "bbox.ymin" | "ymin" => {
-                            if let Some(PropertyBound::Float(lo, _)) = sum.bound {
+                            if !bbox_component_proven_clean {
+                                bbox_has_nulls = true;
+                            } else if let Some(PropertyBound::Float(lo, _)) = sum.bound {
                                 bbox_mins[1] = Some(lo);
                             }
                         }
                         "bbox.xmax" | "xmax" => {
-                            if let Some(PropertyBound::Float(_, hi)) = sum.bound {
+                            if !bbox_component_proven_clean {
+                                bbox_has_nulls = true;
+                            } else if let Some(PropertyBound::Float(_, hi)) = sum.bound {
                                 bbox_mins[2] = Some(hi);
                             }
                         }
                         "bbox.ymax" | "ymax" => {
-                            if let Some(PropertyBound::Float(_, hi)) = sum.bound {
+                            if !bbox_component_proven_clean {
+                                bbox_has_nulls = true;
+                            } else if let Some(PropertyBound::Float(_, hi)) = sum.bound {
                                 bbox_mins[3] = Some(hi);
                             }
                         }
@@ -747,12 +819,19 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
             }
         }
 
-        let bbox_wgs84 = df.get("bbox").and_then(parse_bbox4_ordered).or(match bbox_mins {
-            [Some(x0), Some(y0), Some(x1), Some(y1)] if x0 <= x1 && y0 <= y1 => {
-                Some([x0, y0, x1, y1])
-            }
-            _ => None,
-        });
+        let bbox_wgs84 = if num_rows == Some(0) {
+            SpatialBoundEvidence::Empty
+        } else if let Some(b) = df.get("bbox").and_then(parse_bbox4_ordered) {
+            SpatialBoundEvidence::KnownOuterBound(b)
+        } else if !bbox_has_nulls
+            && let [Some(x0), Some(y0), Some(x1), Some(y1)] = bbox_mins
+            && x0 <= x1
+            && y0 <= y1
+        {
+            SpatialBoundEvidence::KnownOuterBound([x0, y0, x1, y1])
+        } else {
+            SpatialBoundEvidence::Unknown
+        };
         let datetime_ns = match (dt_lo, dt_hi) {
             (Some(a), Some(b)) => Some((a, b)),
             _ => None,
@@ -765,7 +844,6 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
             collections,
             properties_bounds,
             num_rows,
-            opened: tokio::sync::OnceCell::new(),
         });
     }
 
@@ -936,19 +1014,17 @@ fn iceberg_bounds_to_summary(
     parse_min_max_pair(prop, lb, ub, null_count, num_rows)
 }
 
-pub(super) fn union_partition_bounds(parts: &[PartitionSource]) -> Option<[f64; 4]> {
-    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    let mut any = false;
+pub(super) fn union_partition_bounds(parts: &[PartitionSource]) -> SpatialBoundEvidence {
+    let mut acc = SpatialBoundEvidence::Empty;
     for p in parts {
-        if let Some(pb) = p.bbox_wgs84 {
-            b[0] = b[0].min(pb[0]);
-            b[1] = b[1].min(pb[1]);
-            b[2] = b[2].max(pb[2]);
-            b[3] = b[3].max(pb[3]);
-            any = true;
-        }
+        let ev = if p.num_rows == Some(0) {
+            SpatialBoundEvidence::Empty
+        } else {
+            p.bbox_wgs84
+        };
+        acc = acc.merge(ev);
     }
-    any.then_some(b)
+    acc
 }
 
 pub(super) fn sum_partition_rows(parts: &[PartitionSource]) -> Option<usize> {
@@ -966,7 +1042,7 @@ pub(super) fn sum_partition_rows(parts: &[PartitionSource]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_io::{IoError, MemoryByteStore};
+    use cogzilla_io::{IoError, MemoryByteStore, RangeResponse};
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1030,7 +1106,7 @@ mod tests {
         }
     }
 
-    fn make_part(bbox: Option<[f64; 4]>, num_rows: Option<u64>) -> PartitionSource {
+    fn make_part(bbox: SpatialBoundEvidence, num_rows: Option<u64>) -> PartitionSource {
         PartitionSource {
             uri: "https://cdn.example/p.parquet".into(),
             bbox_wgs84: bbox,
@@ -1038,7 +1114,6 @@ mod tests {
             collections: None,
             properties_bounds: HashMap::new(),
             num_rows,
-            opened: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -1276,7 +1351,10 @@ mod tests {
         assert_eq!(assets, vec!["visual", "nir"]);
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].uri, "https://cdn.example/cat/part0.parquet");
-        assert_eq!(parts[0].bbox_wgs84, Some([-10.0, -5.0, 0.0, 5.0]));
+        assert_eq!(
+            parts[0].bbox_wgs84,
+            SpatialBoundEvidence::KnownOuterBound([-10.0, -5.0, 0.0, 5.0])
+        );
         assert!(parts[0].datetime_ns.is_some());
         assert_eq!(
             parts[0].collections,
@@ -1379,7 +1457,8 @@ mod tests {
                             "file_path": "data/p0.parquet",
                             "record_count": 25,
                             "partition": [54, "sentinel-2"],
-                            "null_value_counts": {"1": 0, "2": 1},
+                            "null_value_counts": {"1": 0, "2": 1, "10": 0, "11": 0, "12": 0, "13": 0},
+                            "nan_value_counts": {"10": 0, "11": 0, "12": 0, "13": 0},
                             "lower_bounds": {
                                 "1": 1_700_000_000_000_000i64,
                                 "2": 19723,
@@ -1418,7 +1497,10 @@ mod tests {
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].uri, "https://cdn.example/warehouse/stac/data/p0.parquet");
         assert_eq!(parts[0].num_rows, Some(25));
-        assert_eq!(parts[0].bbox_wgs84, Some([-5.0, 10.0, 4.0, 15.0]));
+        assert_eq!(
+            parts[0].bbox_wgs84,
+            SpatialBoundEvidence::KnownOuterBound([-5.0, 10.0, 4.0, 15.0])
+        );
         assert_eq!(
             parts[0].datetime_ns,
             Some((1_700_000_000_000_000_000, 1_700_000_100_000_000_000))
@@ -1516,24 +1598,41 @@ mod tests {
 
     #[test]
     fn union_partition_bounds_and_sum_partition_rows_edge_cases() {
-        assert_eq!(union_partition_bounds(&[]), None);
-        assert_eq!(union_partition_bounds(&[make_part(None, None)]), None);
+        assert_eq!(union_partition_bounds(&[]), SpatialBoundEvidence::Empty);
+        assert_eq!(
+            union_partition_bounds(&[make_part(SpatialBoundEvidence::Unknown, None)]),
+            SpatialBoundEvidence::Unknown
+        );
         assert_eq!(
             union_partition_bounds(&[
-                make_part(Some([-10.0, 2.0, 5.0, 8.0]), Some(10)),
-                make_part(None, Some(5)),
-                make_part(Some([-2.0, -4.0, 12.0, 6.0]), Some(20)),
+                make_part(SpatialBoundEvidence::KnownOuterBound([-10.0, 2.0, 5.0, 8.0]), Some(10)),
+                make_part(SpatialBoundEvidence::Unknown, Some(5)),
+                make_part(SpatialBoundEvidence::KnownOuterBound([-2.0, -4.0, 12.0, 6.0]), Some(20)),
             ]),
-            Some([-10.0, -4.0, 12.0, 8.0])
+            SpatialBoundEvidence::Unknown
+        );
+        assert_eq!(
+            union_partition_bounds(&[
+                make_part(SpatialBoundEvidence::KnownOuterBound([-10.0, 2.0, 5.0, 8.0]), Some(10)),
+                make_part(SpatialBoundEvidence::Empty, Some(0)),
+                make_part(SpatialBoundEvidence::KnownOuterBound([-2.0, -4.0, 12.0, 6.0]), Some(20)),
+            ]),
+            SpatialBoundEvidence::KnownOuterBound([-10.0, -4.0, 12.0, 8.0])
         );
 
         assert_eq!(sum_partition_rows(&[]), Some(0));
         assert_eq!(
-            sum_partition_rows(&[make_part(None, Some(10)), make_part(None, Some(25))]),
+            sum_partition_rows(&[
+                make_part(SpatialBoundEvidence::Unknown, Some(10)),
+                make_part(SpatialBoundEvidence::Unknown, Some(25)),
+            ]),
             Some(35)
         );
         assert_eq!(
-            sum_partition_rows(&[make_part(None, Some(10)), make_part(None, None)]),
+            sum_partition_rows(&[
+                make_part(SpatialBoundEvidence::Unknown, Some(10)),
+                make_part(SpatialBoundEvidence::Unknown, None),
+            ]),
             None
         );
     }
@@ -1560,7 +1659,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(opened.meta.num_rows, 1);
-        assert_eq!(opened.bounds_wgs84, Some([-10.0, -5.0, 10.0, 5.0]));
+        assert_eq!(
+            opened.bounds_wgs84,
+            SpatialBoundEvidence::KnownOuterBound([-10.0, -5.0, 10.0, 5.0])
+        );
         assert!(opened.bbox_cols.is_some());
     }
 }

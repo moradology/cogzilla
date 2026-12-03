@@ -32,6 +32,45 @@ fn geojson_value_to_zone_features_with_crs(
     Ok((out, crs))
 }
 
+/// Validate that a batch of features does not mix distinct embedded EWKB SRIDs and, when
+/// `resolve_crs` is true, resolve the shared `u32` SRID via [`CrsModel::from_crs`] (so codes like
+/// `900913` resolve identically to explicit `EPSG:900913`).
+fn resolve_batch_srid(
+    features: &[ZoneFeature],
+    resolve_crs: bool,
+    source_label: &str,
+) -> PyResult<Option<CrsModel>> {
+    let mut batch_srid: Option<u32> = None;
+    for (idx, feat) in features.iter().enumerate() {
+        if let Some(s) = feat.srid.filter(|&s| s > 0) {
+            if let Some(prev) = batch_srid {
+                if prev != s {
+                    return Err(PyValueError::new_err(format!(
+                        "mixed EWKB SRIDs in {source_label}: row {idx} has SRID {s}, expected {prev}"
+                    )));
+                }
+            } else {
+                batch_srid = Some(s);
+            }
+        }
+    }
+    if !resolve_crs {
+        return Ok(None);
+    }
+    match batch_srid {
+        Some(srid) => {
+            let crs = CrsModel::from_crs(&cogzilla_tiler::Crs::Epsg(srid)).map_err(|e| {
+                    PyValueError::new_err(format!(
+                        "unsupported EWKB SRID {srid} in {source_label}: {e} (specify source_crs)"
+                    ))
+                },
+            )?;
+            Ok(Some(crs))
+        }
+        None => Ok(None),
+    }
+}
+
 /// Burn vector zones onto a `GeoBox` grid, returning a read-only NumPy array backed by the
 /// Rust `BurnedLabels` buffer (`(H, W)` `int32`/`uint32` or `(K, H, W)` `float32`).
 #[pyfunction]
@@ -69,11 +108,10 @@ pub fn burn_zones(
             let wkb_rows = read_arrow_c_stream_wkb(zones, attribute.as_deref())?;
             let mut feats = Vec::with_capacity(wkb_rows.len());
             for (idx, row) in wkb_rows.into_iter().enumerate() {
-                let geom = match row.wkb {
+                let (geom, srid) = match row.wkb {
                     Some(bytes) if !bytes.is_empty() => wkb_to_zone_geometry(&bytes)
-                        .map_err(|e| PyValueError::new_err(format!("invalid WKB at row {idx}: {e}")))?
-                        .0,
-                    _ => ZoneGeometry::Null,
+                        .map_err(|e| PyValueError::new_err(format!("invalid WKB at row {idx}: {e}")))?,
+                    _ => (ZoneGeometry::Null, None),
                 };
                 let mut props = BTreeMap::new();
                 if let Some(ref attr_name) = attribute {
@@ -89,10 +127,11 @@ pub fn burn_zones(
                     id: Some(ZoneValue::UInt(idx as u64)),
                     geometry: geom,
                     properties: props,
-                    srid: None,
+                    srid,
                 });
             }
-            (feats, None)
+            let detected = resolve_batch_srid(&feats, explicit_crs.is_none(), "Arrow zone stream")?;
+            (feats, detected)
         } else if let Ok(s) = zones.extract::<String>() {
             let trimmed = s.trim();
             if trimmed.starts_with('{') {
@@ -119,7 +158,7 @@ pub fn burn_zones(
                     let cols = attribute.clone().map(|a| vec![a]);
                     let wgs84_bbox = Some(geobox.inner.bounds_wgs84());
                     let exp_crs = explicit_crs.clone();
-                    context.run_gil_free(
+                    let (feats, resolved_crs) = context.run_gil_free(
                         py,
                         async move {
                             let stream_opts = ZoneStreamOptions {
@@ -137,7 +176,14 @@ pub fn burn_zones(
                             Ok::<_, cogzilla_tiler::TilerError>((feats, resolved_crs))
                         },
                         tiler_err,
-                    )?
+                    )?;
+                    let srid_crs = resolve_batch_srid(
+                        &feats,
+                        resolved_crs.is_none() && explicit_crs.is_none(),
+                        "zone file",
+                    )?;
+                    let detected = resolved_crs.or(srid_crs);
+                    (feats, detected)
                 }
             }
         } else if let Ok(raw_bytes) = zones.extract::<Vec<u8>>() {

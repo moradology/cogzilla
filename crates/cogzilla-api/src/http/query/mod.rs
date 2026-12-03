@@ -79,6 +79,13 @@ pub(super) struct PmTilesParams {
     pub(super) terrain_encoding: Option<cogzilla_tiler::deps::pmtiles::TerrainEncoding>,
     pub(super) encoding_error: Option<String>,
     pub(super) z: Option<u8>,
+    pub(super) z_error: Option<String>,
+}
+
+impl PmTilesParams {
+    pub(super) fn first_error(&self) -> Option<&str> {
+        self.encoding_error.as_deref().or(self.z_error.as_deref())
+    }
 }
 
 #[derive(Clone)]
@@ -88,7 +95,7 @@ pub(super) enum FamilyParams {
     MosaicJson,
     Searches,
     Zarr(Box<ZarrParams>),
-    PmTiles(PmTilesParams),
+    PmTiles(Box<PmTilesParams>),
 }
 
 #[derive(Clone)]
@@ -154,14 +161,15 @@ pub(super) fn parse_pmtiles_request(raw_query: &str) -> FamilyRequestParams {
                 let dec = percent_decode(v);
                 if let Some(zv) = parse_u8_like(&dec) {
                     pp.z = Some(zv);
+                    pp.z_error = None;
                 } else {
-                    pp.encoding_error = Some(format!("invalid zoom parameter z='{dec}'"));
+                    pp.z_error = Some(format!("invalid zoom parameter z='{dec}'"));
                 }
             }
             _ => {}
         }
     }
-    FamilyRequestParams { common, family: FamilyParams::PmTiles(pp) }
+    FamilyRequestParams { common, family: FamilyParams::PmTiles(Box::new(pp)) }
 }
 
 pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {

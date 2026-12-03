@@ -358,9 +358,11 @@ pub async fn build_zarr_validate_json<Z: ZarrStore>(
     let open_mode = match hierarchy.open_mode {
         OpenMode::V3Consolidated => "v3_consolidated",
         OpenMode::V3Walked => "v3_walked",
+        OpenMode::V3Unlistable => "v3_unlistable",
         OpenMode::V3RootArray => "v3_root_array",
         OpenMode::V2Consolidated => "v2_consolidated",
         OpenMode::V2Walked => "v2_walked",
+        OpenMode::V2Unlistable => "v2_unlistable",
         OpenMode::V2RootArray => "v2_root_array",
     };
     let sharding = ShardingConfig::from_meta(sel_var.meta)?;
@@ -377,7 +379,11 @@ pub async fn build_zarr_validate_json<Z: ZarrStore>(
         })
         .await;
     let mut warnings = Vec::new();
-    if !hierarchy.is_consolidated() {
+    if hierarchy.is_unlistable() {
+        warnings.push(
+            "store has no consolidated metadata and does not support directory listing; child groups/arrays could not be enumerated",
+        );
+    } else if !hierarchy.is_consolidated() {
         warnings.push("store has no consolidated metadata; opening requires walking groups");
     }
 

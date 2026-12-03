@@ -66,6 +66,7 @@
 //!     extra_samples: Vec::new(),
 //!     jpeg_tables: None,
 //!     is_stripped: false,
+//!     ycbcr: None,
 //! };
 //! let raw: Vec<u8> = [10u16, 0, 30, 40]
 //!     .into_iter()
@@ -99,7 +100,7 @@ pub use block::{BlockDecodeOptions, DecodedBlock, DecodedBlockBand, decode_block
 pub use cogzilla_raster::slab;
 pub use cogzilla_raster::slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
 pub use layout::{
-    BlockLayout, ByteOrder, Compression, MaskBlockLayout, PlanarConfig, Predictor,
+    BlockLayout, ByteOrder, Compression, MaskBlockLayout, PlanarConfig, Predictor, YCbCrParams,
     sample_type_label,
 };
 pub use png::{decode_png_image, decode_png_rgba};
@@ -1986,6 +1987,31 @@ fn decode_tile_rows_exact_impl(
     let recon_nodata_u64 = if defer_color_nodata { None } else { tile_nodata.u64 };
     let deferred_nodata = if defer_color_nodata { nodata_f64 } else { None };
 
+    // Non-JPEG YCbCr (Photometric=6): only 1x1-subsampled 8-bit chunky >=3-band tiles with
+    // byte-oriented encodings are converted via ITU-R BT.601; JPEG keeps its own color-aware
+    // decoder path. Reject unsupported combinations rather than returning raw YCbCr bytes as RGB.
+    let convert_non_jpeg_ycbcr = ifd.photometric == 6 && ifd.compression != Compression::Jpeg;
+    if convert_non_jpeg_ycbcr {
+        let supported_compression = matches!(
+            ifd.compression,
+            Compression::None
+                | Compression::Deflate
+                | Compression::Lzw
+                | Compression::Zstd
+                | Compression::PackBits
+        );
+        if !supported_compression
+            || ifd.sample_type != SampleType::Uint8
+            || ifd.planar_config != PlanarConfig::Chunky
+            || bands_in_tile < 3
+        {
+            return Err(CodecError::Unsupported(format!(
+                "non-JPEG YCbCr decoding requires 8-bit chunky >=3-band layout with None/Deflate/LZW/Zstd/PackBits compression (got {:?}, {:?}, {:?}, {} bands)",
+                ifd.compression, ifd.sample_type, ifd.planar_config, bands_in_tile
+            )));
+        }
+    }
+
     if ifd.compression == Compression::Jxl {
         #[cfg(feature = "jxl")]
         {
@@ -2013,9 +2039,10 @@ fn decode_tile_rows_exact_impl(
         validate_predictor_for_sample_type(ifd.predictor, ifd.sample_type)?;
     }
 
-    // Fast path: Uncompressed + Predictor::None avoids touching thread-local scratch completely!
+    // Fast path: Uncompressed + Predictor::None (non-YCbCr) avoids touching thread-local scratch completely!
     if ifd.compression == Compression::None
         && ifd.predictor == Predictor::None
+        && !convert_non_jpeg_ycbcr
         && compressed.len() >= expected_bytes
     {
         let mut bands = reconstruct_bands(
@@ -2469,7 +2496,7 @@ fn decode_tile_rows_exact_impl(
             }
         }
 
-        let (eff_byte_order, eff_predictor) = if matches!(
+        let (eff_byte_order, mut eff_predictor) = if matches!(
             ifd.compression,
             Compression::Lerc | Compression::LercDeflate | Compression::LercZstd
         ) {
@@ -2477,6 +2504,19 @@ fn decode_tile_rows_exact_impl(
         } else {
             (byte_order, ifd.predictor)
         };
+
+        if convert_non_jpeg_ycbcr {
+            if eff_predictor == Predictor::HorizontalInt {
+                let row_bytes = (ifd.tile_width as usize) * bands_in_tile;
+                for row in raw_slice.chunks_exact_mut(row_bytes) {
+                    for i in bands_in_tile..row_bytes {
+                        row[i] = row[i].wrapping_add(row[i - bands_in_tile]);
+                    }
+                }
+                eff_predictor = Predictor::None;
+            }
+            ycbcr_to_rgb_u8_inplace(raw_slice, bands_in_tile, ifd.ycbcr);
+        }
 
         let mut bands = reconstruct_bands(
             RawTileBuf::Mut(raw_slice),
@@ -2498,12 +2538,95 @@ fn decode_tile_rows_exact_impl(
         let mut tile = DecodedTile { bands };
         #[cfg(not(feature = "lerc"))]
         let tile = DecodedTile { bands };
+        // LERC's per-pixel validity bitmap is intrinsic codec validity (just like Float32/Float64
+        // LERC NaN masking), not optional alpha masking, so always apply it even when chunky alpha
+        // masking is deferred or handled by a sidecar.
         #[cfg(feature = "lerc")]
         if apply_lerc_mask && let Some(ref m) = lerc_int_mask {
             apply_mask_to_tile(&mut tile, m);
         }
         Ok(tile)
     })
+}
+
+/// Convert interleaved 8-bit YCbCr (1x1 subsampling) into RGB in-place, preserving any trailing
+/// extra channels (e.g. alpha) untouched. Uses TIFF 6.0 Section 21 / libtiff defaults
+/// (`LumaRed=0.299`, `LumaGreen=0.587`, `LumaBlue=0.114`,
+/// `ReferenceBlackWhite=[0,255,128,255,128,255]`) when `params` is `None`, or applies explicit
+/// tags 529 (`YCbCrCoefficients`) and 532 (`ReferenceBlackWhite`) matching libtiff's
+/// `TIFFYCbCrToRGBInit` (`Code2V` coding ranges 255 for Y and 127 for Cb/Cr).
+#[inline]
+fn ycbcr_to_rgb_u8_inplace(raw: &mut [u8], bands_in_tile: usize, params: Option<YCbCrParams>) {
+    let Some(p) = params else {
+        for px in raw.chunks_exact_mut(bands_in_tile) {
+            let y = f64::from(px[0]);
+            let cb = f64::from(px[1]) - 128.0;
+            let cr = f64::from(px[2]) - 128.0;
+            let r = (y + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+            let g = (y - 0.344_136_286_201_022_14 * cb - 0.714_136_286_201_022_1 * cr)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let b = (y + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
+        }
+        return;
+    };
+
+    let rat = |(num, den): (u32, u32)| -> f64 {
+        if den == 0 {
+            0.0
+        } else {
+            f64::from(num) / f64::from(den)
+        }
+    };
+    let luma_r = rat(p.coefficients[0]);
+    let luma_g = rat(p.coefficients[1]);
+    let luma_b = rat(p.coefficients[2]);
+    let (d1, d2, d3, d4) = if luma_g > 0.0 {
+        let d1 = 2.0 - 2.0 * luma_r;
+        let d2 = d1 * luma_r / luma_g;
+        let d3 = 2.0 - 2.0 * luma_b;
+        let d4 = d3 * luma_b / luma_g;
+        (d1, d2, d3, d4)
+    } else {
+        (
+            1.402,
+            0.714_136_286_201_022_1,
+            1.772,
+            0.344_136_286_201_022_14,
+        )
+    };
+    let rb_y = rat(p.reference_black_white[0]);
+    let rw_y = rat(p.reference_black_white[1]);
+    let rb_cb = rat(p.reference_black_white[2]);
+    let rw_cb = rat(p.reference_black_white[3]);
+    let rb_cr = rat(p.reference_black_white[4]);
+    let rw_cr = rat(p.reference_black_white[5]);
+    let scale_y = if rw_y != rb_y { 255.0 / (rw_y - rb_y) } else { 1.0 };
+    let scale_cb = if rw_cb != rb_cb {
+        127.0 / (rw_cb - rb_cb)
+    } else {
+        1.0
+    };
+    let scale_cr = if rw_cr != rb_cr {
+        127.0 / (rw_cr - rb_cr)
+    } else {
+        1.0
+    };
+
+    for px in raw.chunks_exact_mut(bands_in_tile) {
+        let y = (f64::from(px[0]) - rb_y) * scale_y;
+        let cb = (f64::from(px[1]) - rb_cb) * scale_cb;
+        let cr = (f64::from(px[2]) - rb_cr) * scale_cr;
+        let r = (y + d1 * cr).round().clamp(0.0, 255.0) as u8;
+        let g = (y - d4 * cb - d2 * cr).round().clamp(0.0, 255.0) as u8;
+        let b = (y + d3 * cb).round().clamp(0.0, 255.0) as u8;
+        px[0] = r;
+        px[1] = g;
+        px[2] = b;
+    }
 }
 
 /// Return the 0-based alpha channel index from `ExtraSamples` (tag 338 = 1 or 2), supporting
@@ -3348,6 +3471,7 @@ mod tests {
             photometric: 1,
             extra_samples: Vec::new(),
             is_stripped: false,
+            ycbcr: None,
             jpeg_tables: None,
         };
         assert!(matches!(
@@ -3436,6 +3560,7 @@ mod tests {
             extra_samples: vec![2],
             jpeg_tables: None,
             is_stripped: true,
+            ycbcr: None,
         };
 
         let raw_last_strip = [100u8, 120, 140, 255, 200, 210, 220, 255];
@@ -3504,6 +3629,7 @@ mod tests {
             extra_samples: vec![2],
             jpeg_tables: None,
             is_stripped: false,
+            ycbcr: None,
         };
         // Pixel 0: opaque (R=10, G=20, B=30, A=255), Pixel 1: transparent (R=40, G=50, B=60, A=0)
         // With GDAL_NODATA = 255, opaque alpha=255 MUST NOT become NaN and blank pixel 0!
@@ -4124,6 +4250,7 @@ mod tests {
                 extra_samples: Vec::new(),
                 jpeg_tables: None,
                 is_stripped,
+                ycbcr: None,
             }
         };
 
@@ -4242,6 +4369,7 @@ mod tests {
             extra_samples: Vec::new(),
             jpeg_tables: None,
             is_stripped: true,
+            ycbcr: None,
         };
 
         let mut strip_cases: Vec<(Compression, Vec<u8>)> = vec![
@@ -4324,6 +4452,7 @@ mod tests {
             photometric: 1,
             extra_samples: Vec::new(),
             is_stripped: false,
+            ycbcr: None,
             jpeg_tables: None,
         };
 

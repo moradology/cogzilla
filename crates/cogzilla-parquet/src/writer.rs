@@ -257,6 +257,7 @@ struct WrittenChunk {
     total_compressed_size: i64,
     data_page_offset: i64,
     null_count: i64,
+    nan_count: Option<i64>,
     min_value: Option<Vec<u8>>,
     max_value: Option<Vec<u8>>,
 }
@@ -521,6 +522,7 @@ fn encode_def_levels_bitwidth1(present: &[bool], out: &mut Vec<u8>) {
 
 struct PageStats {
     null_count: i64,
+    nan_count: Option<i64>,
     min_value: Option<Vec<u8>>,
     max_value: Option<Vec<u8>>,
 }
@@ -548,6 +550,7 @@ fn emit_data_page(
         total_compressed_size: total_comp as i64,
         data_page_offset,
         null_count: stats.null_count,
+        nan_count: stats.nan_count,
         min_value: stats.min_value,
         max_value: stats.max_value,
     })
@@ -562,6 +565,7 @@ fn write_f64_chunk(
 ) -> Result<WrittenChunk, ParquetError> {
     let mut raw = Vec::new();
     let mut null_count = 0i64;
+    let mut nan_count = 0i64;
     let mut min_v: Option<f64> = None;
     let mut max_v: Option<f64> = None;
     let mut saw_non_finite = false;
@@ -578,6 +582,9 @@ fn write_f64_chunk(
                     min_v = Some(min_v.map_or(v, |m| m.min(v)));
                     max_v = Some(max_v.map_or(v, |m| m.max(v)));
                 } else {
+                    if v.is_nan() {
+                        nan_count += 1;
+                    }
                     saw_non_finite = true;
                 }
             }
@@ -607,6 +614,7 @@ fn write_f64_chunk(
         options,
         PageStats {
             null_count,
+            nan_count: Some(nan_count),
             min_value: min_b,
             max_value: max_b,
         },
@@ -671,6 +679,7 @@ fn write_scalar_chunk(
                 options,
                 PageStats {
                     null_count,
+                    nan_count: None,
                     min_value: min_v.map(|b| vec![u8::from(b)]),
                     max_value: max_v.map(|b| vec![u8::from(b)]),
                 },
@@ -709,6 +718,7 @@ fn write_scalar_chunk(
                 options,
                 PageStats {
                     null_count,
+                    nan_count: None,
                     min_value: min_v.map(|v| v.to_le_bytes().to_vec()),
                     max_value: max_v.map(|v| v.to_le_bytes().to_vec()),
                 },
@@ -747,6 +757,7 @@ fn write_scalar_chunk(
                 options,
                 PageStats {
                     null_count,
+                    nan_count: None,
                     min_value: min_v.map(|v| v.to_le_bytes().to_vec()),
                     max_value: max_v.map(|v| v.to_le_bytes().to_vec()),
                 },
@@ -760,6 +771,7 @@ fn write_scalar_chunk(
             }
             let mut min_v: Option<f32> = None;
             let mut max_v: Option<f32> = None;
+            let mut nan_count = 0i64;
             let mut saw_non_finite = false;
             for &opt in slice {
                 match opt {
@@ -769,6 +781,9 @@ fn write_scalar_chunk(
                             min_v = Some(min_v.map_or(v, |m| m.min(v)));
                             max_v = Some(max_v.map_or(v, |m| m.max(v)));
                         } else {
+                            if v.is_nan() {
+                                nan_count += 1;
+                            }
                             saw_non_finite = true;
                         }
                     }
@@ -798,6 +813,7 @@ fn write_scalar_chunk(
                 options,
                 PageStats {
                     null_count,
+                    nan_count: Some(nan_count),
                     min_value: min_b,
                     max_value: max_b,
                 },
@@ -841,6 +857,7 @@ fn write_scalar_chunk(
                 options,
                 PageStats {
                     null_count,
+                    nan_count: None,
                     min_value: min_v.map(|s| s.as_bytes().to_vec()),
                     max_value: max_v.map(|s| s.as_bytes().to_vec()),
                 },
@@ -880,6 +897,7 @@ fn write_scalar_chunk(
                 options,
                 PageStats {
                     null_count,
+                    nan_count: None,
                     min_value: min_v.map(|b| b.to_vec()),
                     max_value: max_v.map(|b| b.to_vec()),
                 },
@@ -984,6 +1002,9 @@ fn encode_file_metadata(
             }
             if let Some(ref min_b) = ch.min_value {
                 fmd.write_binary_field(&mut st, 6, min_b);
+            }
+            if let Some(nc) = ch.nan_count {
+                fmd.write_i64_field(&mut st, 9, nc);
             }
             fmd.write_stop(); // Statistics
             fmd.write_stop(); // ColumnMetaData

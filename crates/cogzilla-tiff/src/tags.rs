@@ -48,6 +48,12 @@ pub const TAG_EXTRA_SAMPLES: u16 = 338;
 pub const TAG_SAMPLE_FORMAT: u16 = 339;
 /// `JPEGTables` (tag 347): shared JPEG quantization/Huffman tables.
 pub const TAG_JPEG_TABLES: u16 = 347;
+/// `YCbCrCoefficients` (tag 529): `[LumaRed, LumaGreen, LumaBlue]` transformation coefficients.
+pub const TAG_YCBCR_COEFFICIENTS: u16 = 529;
+/// `YCbCrSubSampling` (tag 530): horizontal and vertical chroma subsampling factors `[horiz, vert]`.
+pub const TAG_YCBCR_SUBSAMPLING: u16 = 530;
+/// `ReferenceBlackWhite` (tag 532): 6 rationals `[refBlackY, refWhiteY, refBlackCb, refWhiteCb, refBlackCr, refWhiteCr]`.
+pub const TAG_REFERENCE_BLACK_WHITE: u16 = 532;
 
 // ---------------------------------------------------------------------------
 // GeoTIFF, GDAL, LERC & RPC Tag IDs

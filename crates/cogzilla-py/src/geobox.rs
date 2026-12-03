@@ -40,13 +40,26 @@ fn parse_crs_with_epsg(raw: &str) -> PyResult<(CrsModel, Option<u16>)> {
     Ok((model, None))
 }
 
-/// Format a [`CrsModel`] as a human-readable CRS string (`EPSG:3857`, `EPSG:4326`, or Debug).
+/// Format a [`CrsModel`] as a human-readable CRS string (`EPSG:3857`, `EPSG:4326`,
+/// `EPSG:32615`, etc., falling back to Debug when no EPSG code is known).
 pub fn format_crs(crs: &CrsModel) -> String {
+    if let Some(epsg) = crs.epsg() {
+        return format!("EPSG:{epsg}");
+    }
     match crs {
         CrsModel::Epsg3857 => "EPSG:3857".to_string(),
         CrsModel::Geographic => "EPSG:4326".to_string(),
         CrsModel::WorldMercator => "EPSG:3395".to_string(),
         other => format!("{other:?}"),
+    }
+}
+
+/// Format a [`GeoBox`]'s CRS using its explicit or inferred EPSG code when available.
+pub fn format_geobox_crs(geobox: &GeoBox) -> String {
+    if let Some(epsg) = geobox.epsg() {
+        format!("EPSG:{epsg}")
+    } else {
+        format_crs(&geobox.crs)
     }
 }
 
@@ -68,13 +81,9 @@ impl PyGeoBox {
     }
 
     pub fn crs_string(&self) -> String {
-        self.crs_label.clone().unwrap_or_else(|| {
-            if let Some(epsg) = self.inner.epsg() {
-                format!("EPSG:{epsg}")
-            } else {
-                format_crs(&self.inner.crs)
-            }
-        })
+        self.crs_label
+            .clone()
+            .unwrap_or_else(|| format_geobox_crs(&self.inner))
     }
 }
 

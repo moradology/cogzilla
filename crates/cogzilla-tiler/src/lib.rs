@@ -255,7 +255,7 @@ pub use cogzilla_catalog::{GeoparquetCatalog, GeoparquetOptions, is_geoparquet_c
 #[cfg(feature = "mosaic")]
 pub use cogzilla_catalog::{
     CatalogError, CatalogQuery, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, SceneEntry, cql2,
-    load_catalog_json_str, wgs84_bbox_to_3857,
+    load_catalog_json_str, wgs84_bbox_to_3857, wkb_envelope,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_io::{CogStore, DiskBlockCache};
@@ -277,7 +277,7 @@ pub use cogzilla_kernel::{
 };
 #[cfg(feature = "parquet")]
 pub use cogzilla_parquet as parquet;
-pub use cogzilla_proj::{CrsModel, ProjError, TileCoord, WEB_MERCATOR_MAX_LAT};
+pub use cogzilla_proj::{Crs, CrsModel, ProjError, TileCoord, WEB_MERCATOR_MAX_LAT};
 pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodedTile, OpennessKind,
     PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,

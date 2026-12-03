@@ -15,7 +15,7 @@ use cogzilla_tiler::parquet::{
 };
 use cogzilla_tiler::{
     Affine2D, BurnMode, BurnedLabels, ByteStore, CogBlockStore, CogReader, CrsModel, DatasetReader,
-    GeoBox, TileByteReq, TilerContext, auto_utm_epsg, burn_zones_to_grid,
+    GeoBox, TileByteReq, TilerContext, auto_utm_epsg, burn_zones_to_grid, wkb_envelope,
 };
 
 use crate::MlError;
@@ -404,11 +404,30 @@ async fn read_catalog_scenes<S: ByteStore>(
         }
     }
     let covering = primary_geo.and_then(|c| c.covering_bbox.as_ref());
-    let bbox_cols = find_bbox_cols(&meta, covering).ok_or_else(|| {
-        MlError::InvalidArgument(format!(
-            "GeoParquet catalog {uri:?} has no bbox covering columns"
-        ))
-    })?;
+    let bbox_cols = find_bbox_cols(&meta, covering);
+    let geom_leaf = {
+        let primary_name = geo
+            .as_ref()
+            .map(|g| g.primary_column.as_str())
+            .unwrap_or("geometry");
+        let wkb_ok = primary_geo
+            .is_none_or(|c| c.encoding.is_empty() || c.encoding.eq_ignore_ascii_case("WKB"));
+        if wkb_ok {
+            meta.leaf_by_path(&[primary_name])
+                .or_else(|| {
+                    let parts: Vec<&str> = primary_name.split('.').collect();
+                    meta.leaf_by_path(&parts)
+                })
+                .or_else(|| meta.leaf_by_path(&["geometry"]))
+        } else {
+            None
+        }
+    };
+    if bbox_cols.is_none() && geom_leaf.is_none() {
+        return Err(MlError::InvalidArgument(format!(
+            "GeoParquet catalog {uri:?} has no bbox covering columns or WKB geometry column"
+        )));
+    }
 
     let id_leaf = meta
         .leaf_by_path(&["id"])
@@ -458,9 +477,12 @@ async fn read_catalog_scenes<S: ByteStore>(
     for (rg_idx, rg) in meta.row_groups.iter().enumerate() {
         // Row-group bbox pruning!
         if let Some(qb) = query_bbox
-            && let Some(stat) =
-                cogzilla_tiler::parquet::extract_rg_bbox_stat(rg, Some(bbox_cols), &meta.leaves)
-            && !bboxes_intersect([stat.xmin, stat.ymin, stat.xmax, stat.ymax], qb)
+            && cogzilla_tiler::parquet::extract_rg_bbox_evidence_with_meta(
+                rg,
+                bbox_cols,
+                &meta,
+            )
+            .can_prune_for_query(qb)
         {
             continue;
         }
@@ -474,15 +496,16 @@ async fn read_catalog_scenes<S: ByteStore>(
 
         let mut leaf_set = HashSet::new();
         let mut leaves = Vec::new();
-        for li in [
-            bbox_cols.xmin,
-            bbox_cols.ymin,
-            bbox_cols.xmax,
-            bbox_cols.ymax,
-        ] {
-            if leaf_set.insert(li) {
-                leaves.push(li);
+        if let Some(bb) = bbox_cols {
+            for li in [bb.xmin, bb.ymin, bb.xmax, bb.ymax] {
+                if leaf_set.insert(li) {
+                    leaves.push(li);
+                }
             }
+        } else if let Some(gl) = geom_leaf
+            && leaf_set.insert(gl.leaf_index)
+        {
+            leaves.push(gl.leaf_index);
         }
         if let Some(l) = id_leaf
             && leaf_set.insert(l.leaf_index)
@@ -548,15 +571,83 @@ async fn read_catalog_scenes<S: ByteStore>(
                 .ok_or_else(|| MlError::InvalidArgument("missing column metadata".into()))?;
             Ok(dc.into_flat_f64()?)
         };
-        let xmins = take_f64(bbox_cols.xmin, &mut cols)?;
-        let ymins = take_f64(bbox_cols.ymin, &mut cols)?;
-        let xmaxs = take_f64(bbox_cols.xmax, &mut cols)?;
-        let ymaxs = take_f64(bbox_cols.ymax, &mut cols)?;
-        let n_rows = xmins.len();
-        if ymins.len() != n_rows || xmaxs.len() != n_rows || ymaxs.len() != n_rows {
-            return Err(MlError::InvalidArgument(format!(
-                "catalog {uri:?} row group {rg_idx} has mismatched bbox column lengths"
-            )));
+        let (row_bboxes, mut wkbs, n_rows) = if let Some(bb) = bbox_cols {
+            let xmins = take_f64(bb.xmin, &mut cols)?;
+            let ymins = take_f64(bb.ymin, &mut cols)?;
+            let xmaxs = take_f64(bb.xmax, &mut cols)?;
+            let ymaxs = take_f64(bb.ymax, &mut cols)?;
+            let n_rows = xmins.len();
+            if ymins.len() != n_rows || xmaxs.len() != n_rows || ymaxs.len() != n_rows {
+                return Err(MlError::InvalidArgument(format!(
+                    "catalog {uri:?} row group {rg_idx} has mismatched bbox column lengths"
+                )));
+            }
+            let row_bboxes: Vec<Option<[f64; 4]>> = (0..n_rows)
+                .map(|i| match (xmins[i], ymins[i], xmaxs[i], ymaxs[i]) {
+                    (Some(x0), Some(y0), Some(x1), Some(y1))
+                        if x0.is_finite()
+                            && y0.is_finite()
+                            && x1.is_finite()
+                            && y1.is_finite() =>
+                    {
+                        Some([x0, y0, x1, y1])
+                    }
+                    _ => None,
+                })
+                .collect();
+            (row_bboxes, None::<Vec<Option<Vec<u8>>>>, n_rows)
+        } else {
+            let gl = geom_leaf.ok_or_else(|| {
+                MlError::InvalidArgument("missing geometry column metadata".into())
+            })?;
+            let dc = cols.remove(&gl.leaf_index).ok_or_else(|| {
+                MlError::InvalidArgument("missing geometry column metadata".into())
+            })?;
+            let geom_bytes = dc.take_flat_bytes()?;
+            let n_rows = geom_bytes.len();
+            (vec![None; n_rows], Some(geom_bytes), n_rows)
+        };
+        // Lazily fetch the geometry column when any row has a null or non-finite bbox.
+        if wkbs.is_none()
+            && row_bboxes.iter().any(Option::is_none)
+            && let Some(gl) = geom_leaf
+        {
+            if gl.leaf_index >= rg.columns.len() {
+                return Err(MlError::InvalidArgument(format!(
+                    "catalog {uri:?} row group {rg_idx} missing geometry column {} (only {} columns)",
+                    gl.leaf_index,
+                    rg.columns.len()
+                )));
+            }
+            let geom_planned =
+                plan_row_group_leaves(&meta, rg_idx, total_size, &[gl.leaf_index])?;
+            let geom_reqs: Vec<TileByteReq> = geom_planned
+                .iter()
+                .enumerate()
+                .map(|(slot, p)| {
+                    let len = u32::try_from(p.length).map_err(|_| {
+                        MlError::InvalidArgument("Parquet column chunk exceeds 4 GiB span".into())
+                    })?;
+                    Ok(TileByteReq {
+                        slot,
+                        offset: p.offset,
+                        len,
+                    })
+                })
+                .collect::<Result<_, MlError>>()?;
+            let geom_fetched = store.get_ranges(uri, &geom_reqs, 4).await?;
+            let mut geom_cols =
+                decode_row_group_leaves(&meta, rg_idx, &geom_planned, &geom_fetched)?;
+            if let Some(dc) = geom_cols.remove(&gl.leaf_index) {
+                let geom_bytes = dc.take_flat_bytes()?;
+                if geom_bytes.len() != n_rows {
+                    return Err(MlError::InvalidArgument(format!(
+                        "catalog {uri:?} row group {rg_idx} geometry column length {} != {n_rows}",
+                        geom_bytes.len()
+                    )));
+                }
+                wkbs = Some(geom_bytes);
+            }
         }
         let ids = match id_leaf.and_then(|l| cols.remove(&l.leaf_index)) {
             Some(dc) => dc.into_flat_strings()?,
@@ -588,11 +679,21 @@ async fn read_catalog_scenes<S: ByteStore>(
         }
 
         for i in 0..n_rows {
-            let (Some(x0), Some(y0), Some(x1), Some(y1)) = (xmins[i], ymins[i], xmaxs[i], ymaxs[i])
-            else {
+            let bb = if let Some(bb) = row_bboxes[i] {
+                bb
+            } else if let Some(wkb) = wkbs.as_ref().and_then(|v| v.get(i)).and_then(Option::as_deref) {
+                let env = wkb_envelope(wkb).map_err(|reason| {
+                    MlError::InvalidArgument(format!(
+                        "invalid WKB geometry in {uri:?} row group {rg_idx} row {i}: {reason}"
+                    ))
+                })?;
+                let Some(eb) = env else {
+                    continue;
+                };
+                eb
+            } else {
                 continue;
             };
-            let bb = [x0, y0, x1, y1];
             if let Some(qb) = query_bbox
                 && !bboxes_intersect(bb, qb)
             {
@@ -1102,5 +1203,115 @@ mod tests {
         let pt_wgs = bbox_to_wgs84(&utm, [500_000.0, 4_200_000.0, 500_000.0, 4_200_000.0]).unwrap();
         assert!((pt_wgs[0] - pt_wgs[2]).abs() < 1e-12);
         assert!((pt_wgs[1] - pt_wgs[3]).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn read_catalog_scenes_recovers_null_bbox_row_from_wkb_geometry() {
+        use cogzilla_tiler::parquet::writer::{
+            ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,
+        };
+
+        // Build a WKB Polygon covering [-122.50, 37.70, -122.49, 37.71].
+        let mut wkb = Vec::new();
+        wkb.push(1u8); // little-endian
+        wkb.extend_from_slice(&3u32.to_le_bytes()); // Polygon
+        wkb.extend_from_slice(&1u32.to_le_bytes()); // 1 ring
+        wkb.extend_from_slice(&5u32.to_le_bytes()); // 5 vertices
+        for [x, y] in [
+            [-122.50f64, 37.70],
+            [-122.49, 37.70],
+            [-122.49, 37.71],
+            [-122.50, 37.71],
+            [-122.50, 37.70],
+        ] {
+            wkb.extend_from_slice(&x.to_le_bytes());
+            wkb.extend_from_slice(&y.to_le_bytes());
+        }
+
+        // Row 0: distant non-null bbox [100.0, 10.0, 101.0, 11.0].
+        // Row 1: NULL bbox, but valid WKB intersecting the query bbox.
+        let cols = vec![
+            WriteColumn {
+                name: "id".into(),
+                nullable: false,
+                data: WriteColumnData::Utf8(vec![
+                    Some("scene-distant".into()),
+                    Some("scene-null-bbox-matching-wkb".into()),
+                ]),
+            },
+            WriteColumn {
+                name: "xmin".into(),
+                nullable: true,
+                data: WriteColumnData::Float64(vec![Some(100.0), None]),
+            },
+            WriteColumn {
+                name: "ymin".into(),
+                nullable: true,
+                data: WriteColumnData::Float64(vec![Some(10.0), None]),
+            },
+            WriteColumn {
+                name: "xmax".into(),
+                nullable: true,
+                data: WriteColumnData::Float64(vec![Some(101.0), None]),
+            },
+            WriteColumn {
+                name: "ymax".into(),
+                nullable: true,
+                data: WriteColumnData::Float64(vec![Some(11.0), None]),
+            },
+            WriteColumn {
+                name: "geometry".into(),
+                nullable: true,
+                data: WriteColumnData::Binary(vec![None, Some(wkb)]),
+            },
+        ];
+        let geo_meta = serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geometry",
+            "columns": {
+                "geometry": {
+                    "encoding": "WKB",
+                    "covering": {
+                        "bbox": {
+                            "xmin": ["xmin"],
+                            "ymin": ["ymin"],
+                            "xmax": ["xmax"],
+                            "ymax": ["ymax"]
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+        let mut opts = ParquetWriterOptions::default();
+        opts.key_value_metadata.insert("geo".into(), geo_meta);
+        let pq_bytes = write_parquet(&cols, &opts).unwrap();
+
+        let store = MemoryByteStore::new();
+        store.insert("mem://partly_null.parquet", pq_bytes);
+
+        let query_bbox = [-122.50, 37.70, -122.49, 37.71];
+        let scenes = read_catalog_scenes(&store, "mem://partly_null.parquet", Some(query_bbox), None)
+            .await
+            .unwrap();
+        assert_eq!(scenes.len(), 1);
+        assert_eq!(scenes[0].id, "scene-null-bbox-matching-wkb");
+        assert_eq!(scenes[0].bbox, query_bbox);
+
+        // Also run through full sample_patches_with_store to verify end-to-end ML selection.
+        let cfg = SampleConfig {
+            catalog: "mem://partly_null.parquet".into(),
+            bbox: Some(query_bbox),
+            patch_size: 32,
+            resolution: 50.0,
+            stride: 32,
+            crs: "EPSG:32610".into(),
+            ..Default::default()
+        };
+        let patches = sample_patches_with_store(store, &cfg).await.unwrap();
+        assert!(!patches.is_empty());
+        assert!(patches
+            .iter()
+            .all(|p| p.scene_ids == vec!["scene-null-bbox-matching-wkb".to_string()]));
     }
 }

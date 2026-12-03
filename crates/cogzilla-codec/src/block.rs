@@ -4,14 +4,16 @@ use cogzilla_raster::{BandIndex, Sample, SampleType, SampleValue, Size};
 
 use crate::{
     BlockLayout, CodecError, DecodedBand, DecodedTile, PlanarConfig, TileNodata,
-    alpha_channel_index, decode_tile_rows_with_nodata,
+    alpha_channel_index, decode_tile_rows_ignoring_alpha_with_nodata,
 };
 
-/// Options for [`decode_block`], carrying the actual stored row count and optional typed nodata.
+/// Options for [`decode_block`], carrying the actual stored row count, optional typed nodata,
+/// and whether chunky `ExtraSamples` alpha masking should be applied to color bands.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BlockDecodeOptions {
     actual_rows: u32,
     nodata: Option<SampleValue>,
+    apply_alpha_mask: bool,
 }
 
 impl BlockDecodeOptions {
@@ -24,6 +26,7 @@ impl BlockDecodeOptions {
         Self {
             actual_rows,
             nodata: None,
+            apply_alpha_mask: true,
         }
     }
 
@@ -31,6 +34,15 @@ impl BlockDecodeOptions {
     #[inline]
     pub const fn with_nodata(mut self, nodata: SampleValue) -> Self {
         self.nodata = Some(nodata);
+        self
+    }
+
+    /// Control whether a chunky `ExtraSamples` alpha band masks color bands (`alpha <= 0` or
+    /// `NaN` -> `valid: false`). Defaults to `true`; set to `false` when an internal transparency
+    /// mask IFD has precedence over alpha.
+    #[inline]
+    pub const fn with_apply_alpha_mask(mut self, apply_alpha_mask: bool) -> Self {
+        self.apply_alpha_mask = apply_alpha_mask;
         self
     }
 
@@ -45,6 +57,12 @@ impl BlockDecodeOptions {
     pub const fn nodata(&self) -> Option<SampleValue> {
         self.nodata
     }
+
+    /// Return whether chunky `ExtraSamples` alpha masking is enabled.
+    #[inline]
+    pub const fn apply_alpha_mask(&self) -> bool {
+        self.apply_alpha_mask
+    }
 }
 
 /// Decoded raster tile or strip returned by [`decode_block`], providing block-local 1-based
@@ -55,6 +73,7 @@ pub struct DecodedBlock {
     sample_type: SampleType,
     nodata: Option<SampleValue>,
     alpha_band: Option<usize>,
+    apply_alpha_mask: bool,
 }
 
 impl DecodedBlock {
@@ -75,13 +94,16 @@ impl DecodedBlock {
     pub fn band(&self, index: BandIndex) -> Option<DecodedBlockBand<'_>> {
         let zero_idx = usize::from(index.zero_based());
         let band = self.tile.bands.get(zero_idx)?;
-        let nodata = if self.alpha_band == Some(zero_idx) {
-            None
+        let is_alpha_band = self.alpha_band == Some(zero_idx);
+        let nodata = if is_alpha_band { None } else { self.nodata };
+        let alpha = if self.apply_alpha_mask && !is_alpha_band {
+            self.alpha_band.and_then(|ai| self.tile.bands.get(ai))
         } else {
-            self.nodata
+            None
         };
         Some(DecodedBlockBand {
             band,
+            alpha,
             sample_type: self.sample_type,
             nodata,
         })
@@ -93,6 +115,7 @@ impl DecodedBlock {
 #[derive(Debug, Clone, Copy)]
 pub struct DecodedBlockBand<'a> {
     band: &'a DecodedBand,
+    alpha: Option<&'a DecodedBand>,
     sample_type: SampleType,
     nodata: Option<SampleValue>,
 }
@@ -125,13 +148,22 @@ impl<'a> DecodedBlockBand<'a> {
     /// Checked native typed read of pixel `index`, returning its [`SampleValue`] and separate
     /// validity flag, or `None` if `index` is out of bounds.
     ///
-    /// Samples matching the configured typed nodata sentinel preserve their exact underlying
-    /// [`SampleValue`] with `valid: false`.
+    /// Samples matching the configured typed nodata sentinel or masked by an active chunky alpha
+    /// channel preserve their exact underlying [`SampleValue`] with `valid: false`.
     #[inline]
     pub fn sample(&self, index: usize) -> Option<Sample> {
         let raw = self.band.data.sample(index)?;
         let (value, base_valid) = to_native_sample(self.sample_type, raw);
-        let valid = base_valid && !self.nodata.is_some_and(|nd| sample_matches_nodata(value, nd));
+        let alpha_valid = match self.alpha {
+            Some(alpha_band) => {
+                let a = alpha_band.data.get_f32(index);
+                !a.is_nan() && a > 0.0
+            }
+            None => true,
+        };
+        let valid = base_valid
+            && alpha_valid
+            && !self.nodata.is_some_and(|nd| sample_matches_nodata(value, nd));
         Some(Sample { value, valid })
     }
 
@@ -147,9 +179,9 @@ impl<'a> DecodedBlockBand<'a> {
 /// [`BlockDecodeOptions`].
 ///
 /// Unlike [`crate::decode_tile_rows`], this API preserves the exact native [`SampleValue`] for
-/// every sample type (including values on either side of the `f32` precision boundary and the
-/// configured typed nodata sentinel) and returns a [`DecodedBlock`] with 1-based [`BandIndex`]
-/// access.
+/// every sample type (including values on either side of the `f32` precision boundary, transparent
+/// alpha pixels, and the configured typed nodata sentinel) and returns a [`DecodedBlock`] with
+/// 1-based [`BandIndex`] access.
 pub fn decode_block(
     bytes: &[u8],
     layout: &BlockLayout,
@@ -167,9 +199,15 @@ pub fn decode_block(
         });
     }
 
-    // Decode without substituting nodata values with NaN so `DecodedBlockBand::sample` preserves
-    // the exact typed nodata sentinel while reporting `valid: false`.
-    let tile = decode_tile_rows_with_nodata(bytes, layout, TileNodata::default(), opts.actual_rows)?;
+    // Decode without substituting nodata or zero-alpha values with NaN so
+    // `DecodedBlockBand::sample` preserves the exact native SampleValue while reporting
+    // `valid: false` separately, while preserving intrinsic LERC validity bitmaps.
+    let tile = decode_tile_rows_ignoring_alpha_with_nodata(
+        bytes,
+        layout,
+        TileNodata::default(),
+        opts.actual_rows,
+    )?;
     let alpha_band = if layout.planar_config == PlanarConfig::Chunky {
         alpha_channel_index(tile.bands.len(), &layout.extra_samples)
     } else {
@@ -181,6 +219,7 @@ pub fn decode_block(
         sample_type: layout.sample_type,
         nodata: opts.nodata,
         alpha_band,
+        apply_alpha_mask: opts.apply_alpha_mask,
     })
 }
 
@@ -290,6 +329,7 @@ mod tests {
             extra_samples: vec![],
             jpeg_tables: None,
             is_stripped: true,
+            ycbcr: None,
         }
     }
 

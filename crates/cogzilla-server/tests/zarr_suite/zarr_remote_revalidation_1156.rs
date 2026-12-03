@@ -206,7 +206,8 @@ async fn remote_zarr_v3_revalidation_refetches_metadata_and_chunks_on_root_etag_
         "root metadata change must re-fetch data/c/0/0 from origin"
     );
 
-    // 3. Subsequent unchanged request returns cached 99.0 with ETag2 without re-fetching chunk.
+    // 3. Subsequent unchanged request returns 99.0 with the same response ETag2 without
+    //    re-fetching zarr.json (hierarchy is reused on HEAD ETag match).
     let r3 = get(&engine, &preview_uri).await;
     assert_eq!(r3.status, StatusCode::OK);
     assert_eq!(
@@ -217,7 +218,7 @@ async fn remote_zarr_v3_revalidation_refetches_metadata_and_chunks_on_root_etag_
     let vals3 = decode_npy_f32(&r3.body);
     assert!(
         vals3[..16].iter().all(|&v| (v - 99.0).abs() < 1e-4),
-        "expected cached pixels 99.0, got {:?}",
+        "expected pixels 99.0, got {:?}",
         &vals3[..16]
     );
     assert_eq!(
@@ -225,29 +226,32 @@ async fn remote_zarr_v3_revalidation_refetches_metadata_and_chunks_on_root_etag_
         meta_gets_2,
         "unchanged root ETag must not re-GET zarr.json"
     );
-    assert_eq!(
-        count_get_requests(&srv.stats, "/store.zarr/data/c/0/0"),
-        chunk_gets_2,
-        "unchanged root ETag must serve data/c/0/0 from cache without re-fetching"
-    );
 
-    // 4. Contract check: chunk-only overwrite without changing root metadata keeps serving the
-    //    cached generation (immutable chunks within a root validator) until root metadata updates.
+    // 4. Contract check (#1703): on an ordinary mutable Zarr store whose TTL has expired
+    //    (remote_cache_ttl = 0), a chunk-only overwrite without changing root metadata MUST
+    //    be observed on the next request (fresh data generation) and produce a new response ETag.
     put_with_content_etag(&srv, "/store.zarr/data/c/0/0", f32_le(&[123.0; 16])).await;
     let r4 = get(&engine, &preview_uri).await;
     assert_eq!(r4.status, StatusCode::OK);
-    assert_eq!(r4.etag(), Some(etag2));
+    assert_ne!(
+        r4.etag(),
+        Some(etag2),
+        "chunk-only overwrite after TTL expiry must update response ETag"
+    );
     let vals4 = decode_npy_f32(&r4.body);
     assert!(
-        vals4[..16].iter().all(|&v| (v - 99.0).abs() < 1e-4),
-        "chunk-only write without root metadata change stays on cached generation"
+        vals4[..16].iter().all(|&v| (v - 123.0).abs() < 1e-4),
+        "chunk-only overwrite after TTL expiry must observe updated pixels 123.0, got {:?}",
+        &vals4[..16]
     );
     assert_eq!(
-        count_get_requests(&srv.stats, "/store.zarr/data/c/0/0"),
-        chunk_gets_2
+        count_get_requests(&srv.stats, "/store.zarr/zarr.json"),
+        meta_gets_2,
+        "chunk-only overwrite with unchanged root ETag still reuses parsed hierarchy"
     );
+    let chunk_gets_4 = count_get_requests(&srv.stats, "/store.zarr/data/c/0/0");
 
-    // Updating root metadata publishes the new generation and fetches 123.0.
+    // Updating root metadata publishes the new generation and re-fetches metadata + chunks.
     put_with_content_etag(&srv, "/store.zarr/zarr.json", build_v3_consolidated_root_json(3)).await;
     let r5 = get(&engine, &preview_uri).await;
     assert_eq!(r5.status, StatusCode::OK);
@@ -260,8 +264,12 @@ async fn remote_zarr_v3_revalidation_refetches_metadata_and_chunks_on_root_etag_
         &vals5[..16]
     );
     assert_eq!(
+        count_get_requests(&srv.stats, "/store.zarr/zarr.json"),
+        meta_gets_2 + 1
+    );
+    assert_eq!(
         count_get_requests(&srv.stats, "/store.zarr/data/c/0/0"),
-        chunk_gets_2 + 1
+        chunk_gets_4 + 1
     );
 
     srv.abort();

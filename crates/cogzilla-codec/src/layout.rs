@@ -137,6 +137,42 @@ pub enum PlanarConfig {
     Planar,
 }
 
+/// Optional YCbCr-to-RGB conversion parameters from TIFF tags 529 (`YCbCrCoefficients`) and 532
+/// (`ReferenceBlackWhite`), stored as exact TIFF `RATIONAL` `(numerator, denominator)` pairs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YCbCrParams {
+    /// `YCbCrCoefficients` (tag 529): `[LumaRed, LumaGreen, LumaBlue]`.
+    /// Defaults to `[299/1000, 587/1000, 114/1000]` (ITU-R BT.601).
+    pub coefficients: [(u32, u32); 3],
+    /// `ReferenceBlackWhite` (tag 532):
+    /// `[refBlackY, refWhiteY, refBlackCb, refWhiteCb, refBlackCr, refWhiteCr]`.
+    /// Defaults to `[0/1, 255/1, 128/1, 255/1, 128/1, 255/1]` (8-bit full-range YCbCr).
+    pub reference_black_white: [(u32, u32); 6],
+}
+
+impl YCbCrParams {
+    /// TIFF 6.0 default `YCbCrCoefficients` (ITU-R BT.601: 0.299, 0.587, 0.114).
+    pub const DEFAULT_COEFFICIENTS: [(u32, u32); 3] = [(299, 1000), (587, 1000), (114, 1000)];
+    /// TIFF 6.0 default 8-bit YCbCr `ReferenceBlackWhite` (`[0, 255, 128, 255, 128, 255]`).
+    pub const DEFAULT_REFERENCE_BLACK_WHITE: [(u32, u32); 6] = [
+        (0, 1),
+        (255, 1),
+        (128, 1),
+        (255, 1),
+        (128, 1),
+        (255, 1),
+    ];
+}
+
+impl Default for YCbCrParams {
+    fn default() -> Self {
+        Self {
+            coefficients: Self::DEFAULT_COEFFICIENTS,
+            reference_black_white: Self::DEFAULT_REFERENCE_BLACK_WHITE,
+        }
+    }
+}
+
 /// Self-contained block layout parameters read by [`crate::decode_tile`] and its row-bounded
 /// variants. Built once per IFD at parse time and borrowed with zero per-block copies.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +193,9 @@ pub struct BlockLayout {
     pub jpeg_tables: Option<Box<[u8]>>,
     /// True if this block comes from a strip-organized layout rather than tiled.
     pub is_stripped: bool,
+    /// Optional non-default YCbCr conversion parameters from tags 529 (`YCbCrCoefficients`)
+    /// and 532 (`ReferenceBlackWhite`) for non-JPEG YCbCr rasters.
+    pub ycbcr: Option<YCbCrParams>,
 }
 
 /// Self-contained block layout parameters for an internal transparency mask block

@@ -29,9 +29,15 @@ pub enum ZarrNode {
 pub enum OpenMode {
     V3Consolidated,
     V3Walked,
+    /// Unconsolidated v3 group on a store whose [`ZarrStore::list_dir`] returned `None`,
+    /// so child nodes could not be enumerated.
+    V3Unlistable,
     V3RootArray,
     V2Consolidated,
     V2Walked,
+    /// Unconsolidated v2 group on a store whose [`ZarrStore::list_dir`] returned `None`,
+    /// so child nodes could not be enumerated.
+    V2Unlistable,
     V2RootArray,
 }
 
@@ -42,6 +48,9 @@ pub struct ZarrHierarchy {
     pub open_mode: OpenMode,
     /// Map from normalized node path (`""` for root, `"temp"`, `"0/elevation"`, ...) to node.
     pub nodes: BTreeMap<String, ZarrNode>,
+    /// Normalized paths of groups whose children could not be enumerated because
+    /// [`ZarrStore::list_dir`] returned `Ok(None)`.
+    pub unlistable_groups: BTreeSet<String>,
 }
 
 impl ZarrHierarchy {
@@ -52,6 +61,7 @@ impl ZarrHierarchy {
             version: ZarrVersion::V3,
             open_mode: OpenMode::V3Consolidated,
             nodes,
+            unlistable_groups: BTreeSet::new(),
         }
     }
 
@@ -89,15 +99,23 @@ impl ZarrHierarchy {
             let attrs = fetch_v2_attrs(store, "").await?;
             let mut nodes = BTreeMap::new();
             nodes.insert(String::new(), ZarrNode::Group(GroupMeta { attributes: attrs }));
-            walk_v2_group(store, "", &mut nodes).await?;
+            let unlistable_groups = walk_v2_group(store, "", &mut nodes).await?;
+            let open_mode = if unlistable_groups.is_empty() {
+                OpenMode::V2Walked
+            } else {
+                OpenMode::V2Unlistable
+            };
             tracing::debug!(
                 nodes = nodes.len(),
+                unlistable = unlistable_groups.len(),
+                ?open_mode,
                 "opened Zarr v2 hierarchy by walking unconsolidated groups"
             );
             return Ok(ZarrHierarchy {
                 version: ZarrVersion::V2,
-                open_mode: OpenMode::V2Walked,
+                open_mode,
                 nodes,
+                unlistable_groups,
             });
         }
 
@@ -112,6 +130,7 @@ impl ZarrHierarchy {
                 version: ZarrVersion::V2,
                 open_mode: OpenMode::V2RootArray,
                 nodes,
+                unlistable_groups: BTreeSet::new(),
             });
         }
 
@@ -139,6 +158,7 @@ impl ZarrHierarchy {
                 version: ZarrVersion::V3,
                 open_mode: OpenMode::V3RootArray,
                 nodes,
+                unlistable_groups: BTreeSet::new(),
             });
         }
 
@@ -197,19 +217,28 @@ impl ZarrHierarchy {
                 version: ZarrVersion::V3,
                 open_mode: OpenMode::V3Consolidated,
                 nodes,
+                unlistable_groups: BTreeSet::new(),
             });
         }
 
         // Unconsolidated v3: walk child directories
-        walk_v3_group(store, "", &mut nodes).await?;
+        let unlistable_groups = walk_v3_group(store, "", &mut nodes).await?;
+        let open_mode = if unlistable_groups.is_empty() {
+            OpenMode::V3Walked
+        } else {
+            OpenMode::V3Unlistable
+        };
         tracing::debug!(
             nodes = nodes.len(),
+            unlistable = unlistable_groups.len(),
+            ?open_mode,
             "opened Zarr v3 hierarchy by walking unconsolidated groups"
         );
         Ok(ZarrHierarchy {
             version: ZarrVersion::V3,
-            open_mode: OpenMode::V3Walked,
+            open_mode,
             nodes,
+            unlistable_groups,
         })
     }
 
@@ -271,6 +300,7 @@ impl ZarrHierarchy {
             version: ZarrVersion::V2,
             open_mode: OpenMode::V2Consolidated,
             nodes,
+            unlistable_groups: BTreeSet::new(),
         })
     }
 
@@ -280,6 +310,50 @@ impl ZarrHierarchy {
             self.open_mode,
             OpenMode::V2Consolidated | OpenMode::V3Consolidated
         )
+    }
+
+    /// True if any group in the hierarchy could not be enumerated because the store has no
+    /// consolidated metadata and [`ZarrStore::list_dir`] returned `Ok(None)`.
+    ///
+    /// A genuinely empty group on a listing-capable store returns `false` (its `open_mode` is
+    /// [`OpenMode::V2Walked`] or [`OpenMode::V3Walked`]).
+    pub fn is_unlistable(&self) -> bool {
+        !self.unlistable_groups.is_empty()
+            || matches!(
+                self.open_mode,
+                OpenMode::V2Unlistable | OpenMode::V3Unlistable
+            )
+    }
+
+    /// True if the specific group at `group_path` (`None` or `""` for root) could not be listed.
+    pub fn is_group_unlistable(&self, group_path: Option<&str>) -> bool {
+        let norm = group_path.map(normalize_path).unwrap_or_default();
+        self.unlistable_groups.contains(&norm)
+    }
+
+    /// True if `path` or any enclosing ancestor group (including root `""`) is in
+    /// [`Self::unlistable_groups`].
+    pub fn has_unlistable_ancestor(&self, path: &str) -> bool {
+        if self.unlistable_groups.is_empty() {
+            return false;
+        }
+        if self.unlistable_groups.contains("") {
+            return true;
+        }
+        let norm = normalize_path(path);
+        if norm.is_empty() {
+            return false;
+        }
+        let mut cur = norm.as_str();
+        loop {
+            if self.unlistable_groups.contains(cur) {
+                return true;
+            }
+            match cur.rsplit_once('/') {
+                Some((parent, _)) => cur = parent,
+                None => return false,
+            }
+        }
     }
 
     /// If the store is a bare root array (no enclosing group), returns its metadata.
@@ -310,6 +384,9 @@ impl ZarrHierarchy {
                 path: norm,
                 meta,
             }),
+            _ if self.has_unlistable_ancestor(&norm) => Err(ZarrError::UnsupportedOperation {
+                detail: "Zarr store has no consolidated metadata and does not support directory listing; cannot enumerate group children".into(),
+            }),
             _ => Err(ZarrError::GroupNotFound {
                 path: group_path.unwrap_or("").to_string(),
             }),
@@ -329,6 +406,12 @@ impl<'a> GroupView<'a> {
     /// Normalized path of this group (`""` for root).
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// True if this group's children could not be enumerated because [`ZarrStore::list_dir`]
+    /// returned `Ok(None)`.
+    pub fn is_unlistable(&self) -> bool {
+        self.hierarchy.unlistable_groups.contains(&self.path)
     }
 
     /// Group-level attributes.
@@ -474,7 +557,7 @@ async fn walk_v3_group(
     store: &dyn ZarrStore,
     prefix: &str,
     nodes: &mut BTreeMap<String, ZarrNode>,
-) -> Result<(), ZarrError> {
+) -> Result<BTreeSet<String>, ZarrError> {
     walk_v3_group_bounded(
         store,
         prefix,
@@ -491,11 +574,13 @@ async fn walk_v3_group_bounded(
     nodes: &mut BTreeMap<String, ZarrNode>,
     max_nodes: usize,
     max_meta_bytes: usize,
-) -> Result<(), ZarrError> {
+) -> Result<BTreeSet<String>, ZarrError> {
+    let mut unlistable_groups = BTreeSet::new();
     let mut stack = vec![prefix.to_string()];
     let mut meta_bytes = 0usize;
     while let Some(dir) = stack.pop() {
         let Some(children) = store.list_dir(&dir).await? else {
+            unlistable_groups.insert(normalize_path(&dir));
             continue;
         };
         for child in children {
@@ -543,14 +628,14 @@ async fn walk_v3_group_bounded(
             }
         }
     }
-    Ok(())
+    Ok(unlistable_groups)
 }
 
 async fn walk_v2_group(
     store: &dyn ZarrStore,
     prefix: &str,
     nodes: &mut BTreeMap<String, ZarrNode>,
-) -> Result<(), ZarrError> {
+) -> Result<BTreeSet<String>, ZarrError> {
     walk_v2_group_bounded(
         store,
         prefix,
@@ -567,11 +652,13 @@ async fn walk_v2_group_bounded(
     nodes: &mut BTreeMap<String, ZarrNode>,
     max_nodes: usize,
     max_meta_bytes: usize,
-) -> Result<(), ZarrError> {
+) -> Result<BTreeSet<String>, ZarrError> {
+    let mut unlistable_groups = BTreeSet::new();
     let mut stack = vec![prefix.to_string()];
     let mut meta_bytes = 0usize;
     while let Some(dir) = stack.pop() {
         let Some(children) = store.list_dir(&dir).await? else {
+            unlistable_groups.insert(normalize_path(&dir));
             continue;
         };
         for child in children {
@@ -628,7 +715,7 @@ async fn walk_v2_group_bounded(
             }
         }
     }
-    Ok(())
+    Ok(unlistable_groups)
 }
 
 fn validate_v2_group(raw: &[u8]) -> Result<(), ZarrError> {
@@ -761,6 +848,31 @@ impl ZarrStore for MemoryStore {
             }
         };
         Box::pin(async move { res })
+    }
+
+    fn get_shard_index_tail<'a>(
+        &'a self,
+        key: &'a str,
+        index_bytes: u64,
+        _demanded_chunks: usize,
+        _total_inner_chunks: usize,
+        _uncompressed_shard_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::store::ShardIndexTail>, ZarrError>> {
+        Box::pin(async move {
+            let Some((raw, total_size, validator)) = self
+                .get_suffix_with_size_and_validator(key, index_bytes)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let start = total_size.saturating_sub(raw.len() as u64);
+            Ok(Some(crate::store::ShardIndexTail {
+                raw,
+                start,
+                total_size,
+                validator,
+            }))
+        })
     }
 
     fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
@@ -899,6 +1011,20 @@ where
     }
 }
 
+fn fs_meta_validator(m: &std::fs::Metadata) -> String {
+    let ns = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(m);
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    format!("fs:{ns}:{}:{ino}", m.len())
+}
+
 impl ZarrStore for FsStore {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         use std::io::Read;
@@ -1013,6 +1139,239 @@ impl ZarrStore for FsStore {
                 Ok(Some(buf))
             })
             .await
+        })
+    }
+
+    fn get_range_with_validator<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::store::RangeWithValidator>, ZarrError>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let resolved = self.resolve_key(key);
+        Box::pin(async move {
+            let (norm, path) = resolved?;
+            if start > end {
+                return Err(ZarrError::Io {
+                    key: norm,
+                    message: format!("invalid byte range {start}..{end}"),
+                });
+            }
+            let range_len = end - start;
+            if range_len > MAX_DECODED_CHUNK_BYTES as u64 {
+                return Err(ZarrError::ChunkTooLarge {
+                    chunk_key: norm,
+                    bytes: usize::try_from(range_len).unwrap_or(usize::MAX),
+                    cap: MAX_DECODED_CHUNK_BYTES,
+                });
+            }
+            let len = usize::try_from(range_len).map_err(|_| ZarrError::ChunkTooLarge {
+                chunk_key: norm.clone(),
+                bytes: usize::MAX,
+                cap: MAX_DECODED_CHUNK_BYTES,
+            })?;
+            run_fs_blocking(norm.clone(), move || {
+                let mut f = match std::fs::File::open(&path) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => {
+                        return Err(ZarrError::Io {
+                            key: norm,
+                            message: e.to_string(),
+                        });
+                    }
+                };
+                let meta = f.metadata().map_err(|e| ZarrError::Io {
+                    key: norm.clone(),
+                    message: e.to_string(),
+                })?;
+                let val = fs_meta_validator(&meta);
+                f.seek(SeekFrom::Start(start)).map_err(|e| ZarrError::Io {
+                    key: norm.clone(),
+                    message: e.to_string(),
+                })?;
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(len)
+                    .map_err(|_| ZarrError::ChunkTooLarge {
+                        chunk_key: norm.clone(),
+                        bytes: len,
+                        cap: MAX_DECODED_CHUNK_BYTES,
+                    })?;
+                buf.resize(len, 0);
+                f.read_exact(&mut buf).map_err(|e| ZarrError::Io {
+                    key: norm,
+                    message: e.to_string(),
+                })?;
+                Ok(Some((buf, Some(val))))
+            })
+            .await
+        })
+    }
+
+    fn get_range_validated<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+        validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        let Some(expected) = validator else {
+            return self.get_range(key, start, end);
+        };
+        use std::io::{Read, Seek, SeekFrom};
+        let resolved = self.resolve_key(key);
+        let expected = expected.to_string();
+        Box::pin(async move {
+            let (norm, path) = resolved?;
+            if start > end {
+                return Err(ZarrError::Io {
+                    key: norm,
+                    message: format!("invalid byte range {start}..{end}"),
+                });
+            }
+            let range_len = end - start;
+            if range_len > MAX_DECODED_CHUNK_BYTES as u64 {
+                return Err(ZarrError::ChunkTooLarge {
+                    chunk_key: norm,
+                    bytes: usize::try_from(range_len).unwrap_or(usize::MAX),
+                    cap: MAX_DECODED_CHUNK_BYTES,
+                });
+            }
+            let len = usize::try_from(range_len).map_err(|_| ZarrError::ChunkTooLarge {
+                chunk_key: norm.clone(),
+                bytes: usize::MAX,
+                cap: MAX_DECODED_CHUNK_BYTES,
+            })?;
+            run_fs_blocking(norm.clone(), move || {
+                let mut f = match std::fs::File::open(&path) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => {
+                        return Err(ZarrError::Io {
+                            key: norm,
+                            message: e.to_string(),
+                        });
+                    }
+                };
+                let meta = f.metadata().map_err(|e| ZarrError::Io {
+                    key: norm.clone(),
+                    message: e.to_string(),
+                })?;
+                if fs_meta_validator(&meta) != expected {
+                    return Err(ZarrError::SourceChanged { key: norm });
+                }
+                f.seek(SeekFrom::Start(start)).map_err(|e| ZarrError::Io {
+                    key: norm.clone(),
+                    message: e.to_string(),
+                })?;
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(len)
+                    .map_err(|_| ZarrError::ChunkTooLarge {
+                        chunk_key: norm.clone(),
+                        bytes: len,
+                        cap: MAX_DECODED_CHUNK_BYTES,
+                    })?;
+                buf.resize(len, 0);
+                f.read_exact(&mut buf).map_err(|e| ZarrError::Io {
+                    key: norm.clone(),
+                    message: e.to_string(),
+                })?;
+                if let Ok(post_meta) = f.metadata()
+                    && fs_meta_validator(&post_meta) != expected
+                {
+                    return Err(ZarrError::SourceChanged { key: norm });
+                }
+                Ok(Some(buf))
+            })
+            .await
+        })
+    }
+
+    fn get_suffix_with_size_and_validator<'a>(
+        &'a self,
+        key: &'a str,
+        suffix_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let resolved = self.resolve_key(key);
+        Box::pin(async move {
+            let (norm, path) = resolved?;
+            run_fs_blocking(norm.clone(), move || {
+                let mut f = match std::fs::File::open(&path) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => {
+                        return Err(ZarrError::Io {
+                            key: norm,
+                            message: e.to_string(),
+                        });
+                    }
+                };
+                let meta = f.metadata().map_err(|e| ZarrError::Io {
+                    key: norm.clone(),
+                    message: e.to_string(),
+                })?;
+                let total_size = meta.len();
+                let val = fs_meta_validator(&meta);
+                let n = suffix_bytes.min(total_size);
+                if n > MAX_DECODED_CHUNK_BYTES as u64 {
+                    return Err(ZarrError::ChunkTooLarge {
+                        chunk_key: norm,
+                        bytes: usize::try_from(n).unwrap_or(usize::MAX),
+                        cap: MAX_DECODED_CHUNK_BYTES,
+                    });
+                }
+                let len = usize::try_from(n).map_err(|_| ZarrError::ChunkTooLarge {
+                    chunk_key: norm.clone(),
+                    bytes: usize::MAX,
+                    cap: MAX_DECODED_CHUNK_BYTES,
+                })?;
+                let start = total_size - n;
+                f.seek(SeekFrom::Start(start)).map_err(|e| ZarrError::Io {
+                    key: norm.clone(),
+                    message: e.to_string(),
+                })?;
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(len)
+                    .map_err(|_| ZarrError::ChunkTooLarge {
+                        chunk_key: norm.clone(),
+                        bytes: len,
+                        cap: MAX_DECODED_CHUNK_BYTES,
+                    })?;
+                buf.resize(len, 0);
+                f.read_exact(&mut buf).map_err(|e| ZarrError::Io {
+                    key: norm,
+                    message: e.to_string(),
+                })?;
+                Ok(Some((buf, total_size, Some(val))))
+            })
+            .await
+        })
+    }
+
+    fn get_shard_index_tail<'a>(
+        &'a self,
+        key: &'a str,
+        index_bytes: u64,
+        _demanded_chunks: usize,
+        _total_inner_chunks: usize,
+        _uncompressed_shard_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<crate::store::ShardIndexTail>, ZarrError>> {
+        Box::pin(async move {
+            let Some((raw, total_size, validator)) = self
+                .get_suffix_with_size_and_validator(key, index_bytes)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let start = total_size.saturating_sub(raw.len() as u64);
+            Ok(Some(crate::store::ShardIndexTail {
+                raw,
+                start,
+                total_size,
+                validator,
+            }))
         })
     }
 
