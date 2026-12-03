@@ -387,6 +387,7 @@ impl RenderStyle {
     /// has no elevation the pixel then stays clear, and the next scene can fill it. The
     /// mosaic writes the height into what no scene filled, which is where TiTiler applies it
     /// (to the merged picture).
+    #[cfg(feature = "mosaic")]
     pub(crate) fn drop_terrain_nodata_height(&mut self) {
         if let Self::Terrain { algorithm, .. } = self {
             *algorithm = algorithm.without_nodata_height();
@@ -394,6 +395,7 @@ impl RenderStyle {
     }
 
     /// This style as one scene of a mosaic is drawn in it ([`Self::drop_terrain_nodata_height`]).
+    #[cfg(feature = "mosaic")]
     pub(crate) fn for_mosaic_scene(&self) -> std::borrow::Cow<'_, Self> {
         if self.terrain_nodata_fill().is_some() {
             let mut scene = self.clone();
@@ -552,7 +554,7 @@ impl RenderStyle {
         }
     }
 
-    /// Returns `true` when `?unscale=true` must be applied per-sample in `BandSource` (rather than
+    /// Returns `true` when `unscale` must be applied per-sample in `BandSource` (rather than
     /// being zero-cost folded into `SingleBand`/`Rgb` rescale bounds): raw float output (`.npy`),
     /// DEM algorithms, terrain encodings, spectral indices, SAR dB, and custom band-math expressions.
     #[inline]

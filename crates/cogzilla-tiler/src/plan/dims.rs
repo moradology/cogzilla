@@ -10,6 +10,8 @@ use crate::ortho::OrthoOptions;
 use crate::output::select::StacAssetLike;
 use crate::plan::RenderStyle;
 
+/// Compute aspect-preserving `(width, height)` pixel dimensions for `bbox`, with the longest
+/// side set to `max_size` clamped to `1..=4096` (and degenerate bboxes returning a square).
 pub fn aspect_preserving_dims(bbox: [f64; 4], max_size: u32) -> (u32, u32) {
     let dx = (bbox[2] - bbox[0]).abs();
     let dy = (bbox[3] - bbox[1]).abs();
@@ -24,7 +26,7 @@ pub fn aspect_preserving_dims(bbox: [f64; 4], max_size: u32) -> (u32, u32) {
     }
 }
 
-/// Fold GDAL `scale`/`offset` into rescale bounds when `?unscale=true` (zero per-pixel cost!).
+/// Fold GDAL `scale`/`offset` into rescale bounds when unscaling is enabled (zero per-pixel cost!).
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub fn apply_unscale_cogs<A: StacAssetLike>(
@@ -98,7 +100,8 @@ fn capped_native_bbox_dims<S: CogBlockStore>(
     }
 }
 
-/// Resolve output `(width, height)` for a `/bbox`, `/feature`, or `/preview?dst_crs=` request.
+/// Resolve output `(width, height)` for a target `dst_bbox` in `dst_crs` capped at `max_dim`,
+/// applying optional `q_w` / `q_h` overrides and RPC orthorectification options (`ortho`).
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_bbox_query_dims_with_ortho<S: CogBlockStore>(
     tiler: &TilerContext<S>,
@@ -280,7 +283,7 @@ pub fn reads_whole_numbers(
         )
 }
 
-/// Apply optional `?width=` / `?height=` overrides onto aspect-preserving float dimensions,
+/// Apply optional `q_w` / `q_h` dimension overrides onto aspect-preserving float dimensions,
 /// preserving exact unrounded aspect ratio when only one axis is specified (matching `rio-tiler`).
 pub fn resolve_query_dims_f64(
     default_w: f64,
@@ -309,7 +312,7 @@ pub fn resolve_query_dims_f64(
     }
 }
 
-/// Apply optional `?width=` / `?height=` overrides onto aspect-preserving default dimensions.
+/// Apply optional `q_w` / `q_h` dimension overrides onto aspect-preserving default dimensions.
 pub fn resolve_query_dims(
     default_w: u32,
     default_h: u32,
@@ -319,6 +322,11 @@ pub fn resolve_query_dims(
     resolve_query_dims_f64(default_w as f64, default_h as f64, q_w, q_h)
 }
 
+/// Resolve an inclusive `(min_zoom, max_zoom)` range from defaults and optional overrides.
+///
+/// Reversed bounds are clamped so `max_zoom >= min_zoom`: when `req_min` exceeds the upper bound,
+/// `max_zoom` is raised to `req_min`; when only `req_max` is below `def_min`, `min_zoom` is
+/// lowered to `req_max`.
 pub fn resolve_zoom_range(
     def_min: u8,
     def_max: u8,
