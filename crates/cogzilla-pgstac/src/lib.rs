@@ -617,6 +617,7 @@ impl<V: Clone, E: ShareableError> TtlCache<V, E> {
         st.entries.insert(key, TtlEntry { inserted_at: now, last_used_seq: seq, value });
     }
 
+    #[cfg(test)]
     fn put(&self, key: String, value: V) {
         let mut st = self.state.lock();
         self.put_locked(&mut st, key, value);

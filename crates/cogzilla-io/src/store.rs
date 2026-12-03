@@ -4271,7 +4271,10 @@ impl CogStore {
             };
             disk_set.spawn(async move {
                 let permit = match sem {
-                    Some(s) => s.acquire_owned().await.ok(),
+                    Some(s) => match s.acquire_owned().await {
+                        Ok(p) => Some(p),
+                        Err(_) => return Err(item),
+                    },
                     None => None,
                 };
                 let count = item.count;

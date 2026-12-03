@@ -448,12 +448,13 @@ impl OwnedAimdPermit {
 impl Drop for OwnedAimdPermit {
     fn drop(&mut self) {
         let rtt = self.started.elapsed();
-        let upstream_wait = self.upstream_wait_extra
-            + self
-                .upstream_wait_tracker
-                .as_ref()
-                .map_or(Duration::ZERO, |t| t.elapsed());
-        let local_work = rtt.saturating_sub(upstream_wait);
+        let tracked = self
+            .upstream_wait_tracker
+            .as_ref()
+            .map_or(Duration::ZERO, |t| t.elapsed());
+        let local_work = rtt
+            .saturating_sub(self.upstream_wait_extra)
+            .saturating_sub(tracked);
         self.engine
             .aimd
             .release(self.class, local_work, self.record_rtt);
@@ -480,7 +481,7 @@ impl<'a> AimdPermit<'a> {
 
     /// Record an explicit upstream origin wait duration to exclude from local server work time.
     pub fn record_upstream_wait(&mut self, wait: Duration) {
-        self.upstream_wait_extra += wait;
+        self.upstream_wait_extra = self.upstream_wait_extra.saturating_add(wait);
     }
 
     pub(crate) fn into_owned(mut self, engine: Arc<crate::engine::TileEngine>) -> OwnedAimdPermit {
@@ -500,12 +501,13 @@ impl Drop for AimdPermit<'_> {
     fn drop(&mut self) {
         if !self.released {
             let rtt = self.started.elapsed();
-            let upstream_wait = self.upstream_wait_extra
-                + self
-                    .upstream_wait_tracker
-                    .as_ref()
-                    .map_or(Duration::ZERO, |t| t.elapsed());
-            let local_work = rtt.saturating_sub(upstream_wait);
+            let tracked = self
+                .upstream_wait_tracker
+                .as_ref()
+                .map_or(Duration::ZERO, |t| t.elapsed());
+            let local_work = rtt
+                .saturating_sub(self.upstream_wait_extra)
+                .saturating_sub(tracked);
             self.limiter
                 .release(self.class, local_work, self.record_rtt);
         }
@@ -1109,5 +1111,47 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(lim.snapshot().in_flight, 1);
+    }
+
+    #[test]
+    fn aimd_permit_drop_saturates_max_upstream_wait_without_panicking_1666() {
+        let engine = Arc::new(crate::engine::TileEngine::with_store(Arc::new(
+            cogzilla_tiler::deps::io::CogStore::new(1024 * 1024),
+        )));
+        let tracker = Arc::new(UpstreamWaitTracker::new());
+        tracker.enter();
+        std::thread::sleep(Duration::from_millis(1));
+        tracker.exit();
+        assert!(tracker.elapsed() > Duration::ZERO);
+
+        // 1. Borrowed AimdPermit with Duration::MAX + positive tracker must not panic on drop.
+        {
+            let mut p = engine
+                .aimd
+                .try_acquire_class(WorkloadClass::Tile)
+                .expect("acquire Tile permit");
+            p.set_upstream_wait_tracker(Arc::clone(&tracker));
+            p.record_upstream_wait(Duration::MAX);
+            p.record_upstream_wait(Duration::from_secs(10));
+        }
+        assert_eq!(engine.aimd.snapshot().in_flight, 0);
+
+        // 2. OwnedAimdPermit with Duration::MAX + positive tracker must not panic on drop.
+        {
+            let mut p = engine
+                .aimd
+                .try_acquire_class(WorkloadClass::Tile)
+                .expect("re-acquire Tile permit");
+            p.set_upstream_wait_tracker(Arc::clone(&tracker));
+            p.record_upstream_wait(Duration::MAX);
+            let _owned = p.into_owned(Arc::clone(&engine));
+        }
+        assert_eq!(engine.aimd.snapshot().in_flight, 0);
+
+        // 3. Immediate re-admission succeeds cleanly.
+        let _re = engine
+            .aimd
+            .try_acquire_class(WorkloadClass::Tile)
+            .expect("immediate re-admission after saturating drops");
     }
 }

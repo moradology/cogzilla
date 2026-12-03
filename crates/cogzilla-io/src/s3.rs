@@ -1395,9 +1395,6 @@ pub(crate) async fn revalidate_s3_object(
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            if let Some(p) = permit {
-                p.on_success();
-            }
             if region_redirected {
                 bucket_region_cache().insert(region_key.clone(), region.clone());
             }
@@ -1408,8 +1405,23 @@ pub(crate) async fn revalidate_s3_object(
                     _ => false,
                 },
             };
-            if status == 206 && resp.content_length().is_some_and(|n| n <= 64) {
-                let _ = resp.bytes().await;
+            // Keep the origin `AimdPermit` across the bounded 206 body drain so a stalled body
+            // or cancelled caller never overshoots origin concurrency (#1666).
+            let drained_ok = if status == 206 && resp.content_length().is_some_and(|n| n <= 64) {
+                matches!(
+                    tokio::time::timeout_at(overall_deadline, resp.bytes()).await,
+                    Ok(Ok(_))
+                )
+            } else {
+                drop(resp);
+                true
+            };
+            if let Some(p) = permit {
+                if drained_ok {
+                    p.on_success();
+                } else {
+                    drop(p);
+                }
             }
             return Ok(unchanged);
         }
