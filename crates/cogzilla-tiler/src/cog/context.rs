@@ -749,3 +749,479 @@ impl<S: CogBlockStore> TilerContext<S> {
         final_out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use cogzilla_codec::{DecodedBand, DecodedTile};
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_proj::TileCoord;
+    use cogzilla_raster::{Affine2D, AlignedF32Slab, BandData, BlockStats, SampleType};
+    use cogzilla_tiff::{
+        BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, Predictor,
+    };
+
+    fn make_const_band(w: u32, h: u32, val: f32) -> DecodedBand {
+        DecodedBand {
+            data: BandData::F32(AlignedF32Slab::filled((w * h) as usize, val)),
+            width: w,
+            height: h,
+            stats: BlockStats {
+                all_nodata: false,
+                no_nodata: true,
+                min: val,
+                max: val,
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_uncompressed_cog(
+        uri: &str,
+        tile: TileCoord,
+        samples_per_pixel: u16,
+        planar_config: PlanarConfig,
+        extra_samples: Vec<u16>,
+        tile_offsets: Vec<u64>,
+        tile_byte_counts: Vec<u32>,
+        scales: Vec<f32>,
+        offsets: Vec<f32>,
+    ) -> OpenedCog {
+        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+        let tile_size = 256u32;
+        let res_x = (max_x - min_x) / tile_size as f64;
+        let res_y = (max_y - min_y) / tile_size as f64;
+        let pixel_to_crs = Affine2D {
+            a: res_x,
+            b: 0.0,
+            c: min_x,
+            d: 0.0,
+            e: -res_y,
+            f: max_y,
+        };
+        let crs_to_pixel = pixel_to_crs.invert().expect("invertible affine");
+        let ifd = IfdMeta {
+            width: tile_size,
+            height: tile_size,
+            tile_width: tile_size,
+            tile_height: tile_size,
+            tiles_across: 1,
+            tiles_down: 1,
+            sample_type: SampleType::Uint8,
+            samples_per_pixel,
+            planar_config,
+            compression: Compression::None,
+            predictor: Predictor::None,
+            photometric: if samples_per_pixel >= 3 { 2 } else { 1 },
+            extra_samples: extra_samples.clone(),
+            jpeg_tables: None,
+            mask_ifd: None,
+            is_stripped: false,
+            layout: BlockLayout {
+                tile_width: tile_size,
+                tile_height: tile_size,
+                sample_type: SampleType::Uint8,
+                samples_per_pixel,
+                planar_config,
+                compression: Compression::None,
+                predictor: Predictor::None,
+                byte_order: ByteOrder::Little,
+                photometric: if samples_per_pixel >= 3 { 2 } else { 1 },
+                extra_samples,
+                jpeg_tables: None,
+                is_stripped: false,
+            },
+            pixel_to_crs,
+            crs_to_pixel,
+            gcp_poly: None,
+            tile_offsets: tile_offsets.into_boxed_slice(),
+            tile_byte_counts: tile_byte_counts.into_boxed_slice(),
+        };
+        let n_bands = samples_per_pixel as usize;
+        let index = CogIndex {
+            byte_order: ByteOrder::Little,
+            is_bigtiff: false,
+            is_georeferenced: true,
+            has_geo_transform: true,
+            has_rpc: false,
+            rpc: None,
+            main_ifd_offset: 8,
+            ifd_offsets: vec![8],
+            gcp_residual_px: None,
+            geo_keys: GeoKeys {
+                model_type: Some(1),
+                projected_cs_type: Some(3857),
+                ..GeoKeys::default()
+            },
+            nodata: None,
+            nodata_f64: None,
+            nodata_i64: None,
+            nodata_u64: None,
+            nodata_raw: None,
+            scales: scales.clone(),
+            offsets: offsets.clone(),
+            scales_f64: scales.iter().map(|&v| f64::from(v)).collect(),
+            offsets_f64: offsets.iter().map(|&v| f64::from(v)).collect(),
+            band_metadata: vec![Vec::new(); n_bands],
+            band_descriptions: vec![String::new(); n_bands],
+            color_map: None,
+            ifds: vec![ifd].into(),
+        };
+        OpenedCog::from_index(101, uri, index)
+    }
+
+    #[test]
+    fn band_scale_offset_handles_valid_zero_and_out_of_range_bands() {
+        let tile = TileCoord { z: 4, x: 5, y: 6 };
+        let cog = make_uncompressed_cog(
+            "mem://scales.tif",
+            tile,
+            2,
+            PlanarConfig::Chunky,
+            Vec::new(),
+            vec![0],
+            vec![0],
+            vec![0.5, 2.5],
+            vec![10.0, -4.0],
+        );
+
+        assert_eq!(band_scale_offset(&cog, 1), (0.5, 10.0));
+        assert_eq!(band_scale_offset(&cog, 2), (2.5, -4.0));
+        // Band 0 saturates to index 0
+        assert_eq!(band_scale_offset(&cog, 0), (0.5, 10.0));
+        // Out-of-range band falls back to identity (1.0, 0.0)
+        assert_eq!(band_scale_offset(&cog, 3), (1.0, 0.0));
+        assert_eq!(band_scale_offset(&cog, 99), (1.0, 0.0));
+    }
+
+    #[test]
+    fn terrain_blocks_chunky_planar_and_compute_math_with_and_without_unscale() {
+        let tile = TileCoord { z: 4, x: 5, y: 6 };
+        let cog = make_uncompressed_cog(
+            "mem://math.tif",
+            tile,
+            2,
+            PlanarConfig::Chunky,
+            Vec::new(),
+            vec![0],
+            vec![0],
+            vec![2.0, 0.5],
+            vec![1.0, 10.0],
+        );
+
+        // Chunky layout with one present tile and one sparse (None) tile
+        let t0 = Arc::new(DecodedTile {
+            bands: vec![make_const_band(2, 2, 3.0), make_const_band(2, 2, 4.0)],
+        });
+        let mut chunky = TerrainBlocks {
+            tiles: vec![Some(t0), None],
+            planar: false,
+            planes: vec![0],
+            per_plane: 2,
+            math: None,
+        };
+        let b1 = chunky.band(1);
+        assert_eq!(b1.len(), 2);
+        assert_eq!(b1[0].unwrap().data.get_f32(0), 3.0);
+        assert!(b1[1].is_none());
+        assert_eq!(chunky.refs(2)[0].unwrap().data.get_f32(0), 4.0);
+
+        // Compute math without unscale: b1 + b2 * 2 = 3 + 4 * 2 = 11
+        let prog = ExprProgram::compile("b1 + b2 * 2").expect("valid expr");
+        chunky.compute_math(&cog, &prog, false);
+        let refs = chunky.refs(1);
+        assert_eq!(refs.len(), 2);
+        assert!((refs[0].unwrap().data.get_f32(0) - 11.0).abs() < 1e-5);
+        assert!(refs[1].is_none());
+
+        // Calling compute_math a second time is a no-op (keeps first computed result)
+        let other_prog = ExprProgram::compile("b1 * 100").expect("valid expr");
+        chunky.compute_math(&cog, &other_prog, false);
+        assert!((chunky.refs(1)[0].unwrap().data.get_f32(0) - 11.0).abs() < 1e-5);
+
+        // Planar layout with unscale = true:
+        // b1_phys = 3*2 + 1 = 7, b2_phys = 4*0.5 + 10 = 12 => b1 + b2 * 2 = 31
+        let p0 = Arc::new(DecodedTile {
+            bands: vec![make_const_band(2, 2, 3.0)],
+        });
+        let p1 = Arc::new(DecodedTile {
+            bands: vec![make_const_band(2, 2, 4.0)],
+        });
+        let mut planar = TerrainBlocks {
+            tiles: vec![Some(p0), Some(p1)],
+            planar: true,
+            planes: vec![0, 1],
+            per_plane: 1,
+            math: None,
+        };
+        assert_eq!(planar.band(1)[0].unwrap().data.get_f32(0), 3.0);
+        assert_eq!(planar.band(2)[0].unwrap().data.get_f32(0), 4.0);
+        planar.compute_math(&cog, &prog, true);
+        assert!((planar.refs(1)[0].unwrap().data.get_f32(0) - 31.0).abs() < 1e-5);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn read_terrain_blocks_validates_band_bounds_and_reads_chunky_and_planar() {
+        let tile = TileCoord { z: 4, x: 5, y: 6 };
+        let px_count = 256 * 256;
+
+        // Chunky 2-band uncompressed tile: band 1 = 10, band 2 = 20
+        let mut chunky_bytes = Vec::with_capacity(px_count * 2);
+        for _ in 0..px_count {
+            chunky_bytes.push(10u8);
+            chunky_bytes.push(20u8);
+        }
+        let store = MemoryByteStore::new();
+        store.insert("mem://chunky.tif", chunky_bytes.clone());
+        let cog = make_uncompressed_cog(
+            "mem://chunky.tif",
+            tile,
+            2,
+            PlanarConfig::Chunky,
+            Vec::new(),
+            vec![0],
+            vec![chunky_bytes.len() as u32],
+            vec![1.0, 1.0],
+            vec![0.0, 0.0],
+        );
+        let ctx = TilerContext::new(store.clone(), 4 * 1024 * 1024);
+
+        // Band 0 rejected
+        let err_zero = ctx
+            .read_terrain_blocks(
+                &cog,
+                0,
+                TerrainBlockRead {
+                    tile_range: (0, 0, 0, 0),
+                    band_1based: 0,
+                    math: None,
+                    unscale: false,
+                    defer_math: false,
+                },
+            )
+            .await;
+        assert!(matches!(err_zero, Err(TilerError::BadRequest(_))));
+
+        // Band > samples_per_pixel rejected
+        let err_oob = ctx
+            .read_terrain_blocks(
+                &cog,
+                0,
+                TerrainBlockRead {
+                    tile_range: (0, 0, 0, 0),
+                    band_1based: 3,
+                    math: None,
+                    unscale: false,
+                    defer_math: false,
+                },
+            )
+            .await;
+        assert!(matches!(err_oob, Err(TilerError::BadRequest(_))));
+
+        // Expression referencing out-of-range band rejected
+        let bad_prog = ExprProgram::compile("b1 + b4").expect("valid expr");
+        let err_expr = ctx
+            .read_terrain_blocks(
+                &cog,
+                0,
+                TerrainBlockRead {
+                    tile_range: (0, 0, 0, 0),
+                    band_1based: 1,
+                    math: Some(&bad_prog),
+                    unscale: false,
+                    defer_math: false,
+                },
+            )
+            .await;
+        assert!(matches!(err_expr, Err(TilerError::BadRequest(_))));
+
+        // Valid chunky read with defer_math = true leaves math=None until compute_math is called
+        let prog = ExprProgram::compile("b1 + b2").expect("valid expr");
+        let mut deferred = ctx
+            .read_terrain_blocks(
+                &cog,
+                0,
+                TerrainBlockRead {
+                    tile_range: (0, 0, 0, 0),
+                    band_1based: 1,
+                    math: Some(&prog),
+                    unscale: false,
+                    defer_math: true,
+                },
+            )
+            .await
+            .expect("deferred read ok");
+        assert!(deferred.math.is_none());
+        assert_eq!(deferred.refs(1)[0].unwrap().data.get_f32(0), 10.0);
+        deferred.compute_math(&cog, &prog, false);
+        assert_eq!(deferred.refs(1)[0].unwrap().data.get_f32(0), 30.0);
+
+        // Valid planar read with defer_math = false evaluates immediately
+        let mut planar_bytes = vec![7u8; px_count];
+        planar_bytes.extend(vec![13u8; px_count]);
+        store.insert("mem://planar.tif", planar_bytes);
+        let mut planar_cog = make_uncompressed_cog(
+            "mem://planar.tif",
+            tile,
+            2,
+            PlanarConfig::Planar,
+            Vec::new(),
+            vec![0, px_count as u64],
+            vec![px_count as u32, px_count as u32],
+            vec![1.0, 1.0],
+            vec![0.0, 0.0],
+        );
+        planar_cog.id = 102;
+        let eager = ctx
+            .read_terrain_blocks(
+                &planar_cog,
+                0,
+                TerrainBlockRead {
+                    tile_range: (0, 0, 0, 0),
+                    band_1based: 1,
+                    math: Some(&prog),
+                    unscale: false,
+                    defer_math: false,
+                },
+            )
+            .await
+            .expect("planar eager read ok");
+        assert!(eager.math.is_some());
+        assert_eq!(eager.refs(1)[0].unwrap().data.get_f32(0), 20.0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn render_tile_rejects_unsupported_sizes_and_handles_rgba_alpha_and_batch() {
+        let tile = TileCoord { z: 6, x: 10, y: 20 };
+        let oob_tile = TileCoord { z: 6, x: 40, y: 40 };
+        let px_count = 256 * 256;
+
+        // RGBA COG with intermediate translucency (alpha = 128)
+        let mut rgba_bytes = Vec::with_capacity(px_count * 4);
+        for _ in 0..px_count {
+            rgba_bytes.extend_from_slice(&[200, 100, 50, 128]);
+        }
+        let store = MemoryByteStore::new();
+        store.insert("mem://rgba.tif", rgba_bytes.clone());
+        let cog = make_uncompressed_cog(
+            "mem://rgba.tif",
+            tile,
+            4,
+            PlanarConfig::Chunky,
+            vec![2], // unassociated alpha
+            vec![0],
+            vec![rgba_bytes.len() as u32],
+            vec![1.0; 4],
+            vec![0.0; 4],
+        );
+        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+        let ortho = crate::ortho::OrthoOptions::default();
+
+        // build_tile_plan_with_ortho: in-bounds returns Some, out-of-bounds returns None
+        assert!(
+            ctx.build_tile_plan_with_ortho::<256>(&cog, tile, &ortho)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            ctx.build_tile_plan_with_ortho::<256>(&cog, oob_tile, &ortho)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Unsupported tile_size rejected across RawRgba, Npy, and RawF32
+        let style = RenderStyle::Rgb {
+            bands_1based: [1, 2, 3],
+            rescale_min: [0.0; 3],
+            rescale_max: [255.0; 3],
+        };
+        for fmt in [OutputFormat::RawRgba, OutputFormat::Npy, OutputFormat::RawF32] {
+            let bad_req = TileDispatch {
+                tile,
+                tile_size: 128,
+                style: &style,
+                resample: ResampleMode::Nearest,
+                format: fmt,
+                unscale: false,
+            };
+            let res = ctx
+                .render_tile_style_with_ortho_and_path(&cog, bad_req, &ortho)
+                .await;
+            assert!(
+                matches!(res, Err(TilerError::BadRequest(_))),
+                "expected BadRequest for tile_size=128 with format {fmt:?}"
+            );
+        }
+
+        // Out-of-bounds tile on RGBA COG short-circuits and increments empty_short_circuits
+        let oob_req = TileDispatch {
+            tile: oob_tile,
+            tile_size: 256,
+            style: &style,
+            resample: ResampleMode::Nearest,
+            format: OutputFormat::RawRgba,
+            unscale: false,
+        };
+        let (empty_bytes, _) = ctx
+            .render_tile_style_with_ortho_and_path(&cog, oob_req, &ortho)
+            .await
+            .expect("oob rgba ok");
+        assert_eq!(empty_bytes.len(), px_count * 4);
+        assert!(empty_bytes.iter().all(|&b| b == 0));
+        assert_eq!(ctx.stats.empty_short_circuits.load(Ordering::Relaxed), 1);
+
+        // In-bounds tile preserves continuous intermediate alpha (128) in RawRgba output
+        let in_req = TileDispatch {
+            tile,
+            tile_size: 256,
+            style: &style,
+            resample: ResampleMode::Nearest,
+            format: OutputFormat::RawRgba,
+            unscale: false,
+        };
+        let (rgba_out, _) = ctx
+            .render_tile_style_with_ortho_and_path(&cog, in_req, &ortho)
+            .await
+            .expect("in-bounds rgba ok");
+        assert_eq!(rgba_out.len(), px_count * 4);
+        assert_eq!(&rgba_out[0..4], &[200, 100, 50, 128]);
+
+        // render_tiles_batch: empty slice returns empty vec; 2-tile batch returns ordered results
+        assert!(ctx.render_tiles_batch(&cog, &[]).await.is_empty());
+        let batch_reqs = vec![
+            TileRequest {
+                tile,
+                tile_size: 256,
+                bands: BandRequest::Rgb {
+                    bands_1based: [1, 2, 3],
+                    rescale_min: [0.0; 3],
+                    rescale_max: [255.0; 3],
+                },
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::RawRgba,
+                unscale: false,
+            },
+            TileRequest {
+                tile: oob_tile,
+                tile_size: 256,
+                bands: BandRequest::Rgb {
+                    bands_1based: [1, 2, 3],
+                    rescale_min: [0.0; 3],
+                    rescale_max: [255.0; 3],
+                },
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::RawRgba,
+                unscale: false,
+            },
+        ];
+        let batch_out = ctx.render_tiles_batch(&cog, &batch_reqs).await;
+        assert_eq!(batch_out.len(), 2);
+        assert_eq!(&batch_out[0].as_ref().unwrap()[0..4], &[200, 100, 50, 128]);
+        assert_eq!(&batch_out[1].as_ref().unwrap()[0..4], &[0, 0, 0, 0]);
+    }
+}
