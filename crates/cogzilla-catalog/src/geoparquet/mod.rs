@@ -703,13 +703,6 @@ mod unit_tests {
         // Sync stub always returns empty vec
         assert!(cat_high.query_bbox_3857(0.0, 0.0, 100.0, 100.0).is_empty());
 
-        // Distinct instances have distinct cache generations; invalidate increments epoch
-        let g_low = cat_low.cache_generation();
-        let g_high = cat_high.cache_generation();
-        assert_ne!(g_low, g_high);
-        cat_high.invalidate();
-        assert_eq!(cat_high.cache_generation(), g_high.wrapping_add(1));
-
         // info_json reflects single-file backend, bounds, partitions, scenes, and assets
         let info = cat_high.info_json();
         assert_eq!(info["backend"], "geoparquet");
@@ -717,6 +710,14 @@ mod unit_tests {
         assert_eq!(info["scenes"], 2);
         assert_eq!(info["assets"], serde_json::json!(["red", "nir"]));
         assert_eq!(info["bounds"], serde_json::json!([-10.0, -5.0, 30.0, 20.0]));
+
+        // Distinct instances have distinct cache generations; invalidate allocates a fresh generation
+        let g_low = cat_low.cache_generation();
+        let g_high = cat_high.cache_generation();
+        assert_ne!(g_low, g_high);
+        cat_high.invalidate();
+        assert_ne!(cat_high.cache_generation(), g_high);
+        assert_ne!(cat_high.cache_generation(), g_low);
 
         // Debug representation includes struct name and key fields
         let dbg = format!("{cat_high:?}");

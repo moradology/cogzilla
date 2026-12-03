@@ -1036,10 +1036,10 @@ mod tests {
 
     fn cache_key_with_id(id: i64) -> QueryCacheKey {
         QueryCacheKey {
-            min_x_mm: id,
-            min_y_mm: 0,
-            max_x_mm: id + 1,
-            max_y_mm: 1,
+            min_x_bits: (id as f64).to_bits(),
+            min_y_bits: 0.0f64.to_bits(),
+            max_x_bits: ((id + 1) as f64).to_bits(),
+            max_y_bits: 1.0f64.to_bits(),
             cols: 0,
             rows: 0,
             mercator: false,
@@ -1050,19 +1050,18 @@ mod tests {
             filter_canonical: None,
             scan_limit: 200,
             sort_by_datetime: false,
-            epoch: 0,
+            generation: 0,
         }
     }
 
     fn empty_partition_source() -> PartitionSource {
         PartitionSource {
             uri: "mem://p.parquet".to_string(),
-            bbox_wgs84: None,
+            bbox_wgs84: cogzilla_parquet::SpatialBoundEvidence::Unknown,
             datetime_ns: None,
             collections: None,
             properties_bounds: HashMap::new(),
             num_rows: None,
-            opened: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -1160,7 +1159,8 @@ mod tests {
         assert!(partition_matches(&part, [0.0, 0.0, 10.0, 10.0], None, &[], None));
 
         // Bbox pruning (all 4 disjoint directions + touching edge)
-        part.bbox_wgs84 = Some([10.0, 20.0, 30.0, 40.0]);
+        part.bbox_wgs84 =
+            cogzilla_parquet::SpatialBoundEvidence::KnownOuterBound([10.0, 20.0, 30.0, 40.0]);
         assert!(!partition_matches(&part, [31.0, 20.0, 40.0, 40.0], None, &[], None)); // east
         assert!(!partition_matches(&part, [0.0, 20.0, 9.0, 40.0], None, &[], None)); // west
         assert!(!partition_matches(&part, [10.0, 41.0, 30.0, 50.0], None, &[], None)); // north
@@ -1308,7 +1308,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let opened = cat.partitions[0].opened.get().unwrap();
+        let epoch = cat.current_epoch();
+        let opened = epoch.opened_partitions[0]
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone();
+        let opened = opened.as_ref();
 
         // Collection stat pruning
         assert_eq!(
@@ -1348,9 +1355,12 @@ mod tests {
         let opened_with_fallback = OpenedPartition {
             uri: opened.uri.clone(),
             file_size: opened.file_size,
+            validator: opened.validator.clone(),
+            tail: opened.tail.clone(),
+            tail_start: opened.tail_start,
             meta: Arc::new(meta_with_nulls),
             bbox_cols: opened.bbox_cols,
-            rg_stats: opened.rg_stats.clone(),
+            rg_bounds: opened.rg_bounds.clone(),
             geometry_leaf: opened.geometry_leaf,
             datetime_leaf: opened.datetime_leaf,
             start_datetime_leaf: Some(dl),
