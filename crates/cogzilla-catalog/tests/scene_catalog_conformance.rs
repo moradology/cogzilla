@@ -2,12 +2,17 @@
 //! - [`InMemoryCatalog`]
 //! - [`MosaicJsonCatalog`]
 //! - [`GeoparquetCatalog<MemoryByteStore>`] (under `native-io` on non-WASM targets)
+//!
+//! Covers per-backend metadata/bounds invariants, spatial bbox queries (sync & async),
+//! deterministic scene ordering, `scan_limit` enforcement, temporal range filtering,
+//! CQL2 property filtering, named-asset resolution, and cross-backend agreement over a
+//! canonical shared 4-scene fixture.
 
 use cogzilla_catalog::{
     CatalogError, CatalogQuery, DatetimeRange, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog,
-    tile_to_quadkey, wgs84_bbox_to_3857,
+    SceneEntry, parse_iso_datetime_bounds_ns, tile_to_quadkey, wgs84_bbox_to_3857,
 };
-use cogzilla_proj::{TileCoord, tile_bounds_3857};
+use cogzilla_proj::{TileCoord, WEB_MERCATOR_R, tile_bounds_3857};
 
 struct DatetimeConformance<'a> {
     matching_range: &'a str,
@@ -30,11 +35,12 @@ struct ConformanceSpec<'a> {
     inside_bbox_3857: [f64; 4],
     expected_inside_uris: &'a [&'a str],
     disjoint_bbox_3857: [f64; 4],
+    scan_limit: Option<(usize, &'a [&'a str])>,
     datetime: Option<DatetimeConformance<'a>>,
     cql2: Option<Cql2Conformance<'a>>,
 }
 
-async fn assert_scene_catalog_conformance<C: SceneCatalog>(
+async fn assert_scene_catalog_conformance<C: SceneCatalog + ?Sized>(
     catalog: &C,
     spec: &ConformanceSpec<'_>,
 ) {
@@ -80,7 +86,10 @@ async fn assert_scene_catalog_conformance<C: SceneCatalog>(
     );
 
     let info = catalog.info_json();
-    assert!(info.is_object(), "{name}: info_json() must be a JSON object");
+    assert!(
+        info.is_object(),
+        "{name}: info_json() must be a JSON object"
+    );
     assert_eq!(
         info.get("bounds").and_then(|v| v.as_array()).map(Vec::len),
         Some(4),
@@ -106,7 +115,7 @@ async fn assert_scene_catalog_conformance<C: SceneCatalog>(
         "{name}: info_json().crs must be present"
     );
 
-    // 2. Spatial query inside scene footprint
+    // 2. Spatial query inside scene footprint + deterministic ordering across repeated queries
     let expected_inside: Vec<String> = spec
         .expected_inside_uris
         .iter()
@@ -129,22 +138,26 @@ async fn assert_scene_catalog_conformance<C: SceneCatalog>(
         "{name}: query_bbox_3857_async inside footprint mismatch"
     );
 
-    let q_inside = CatalogQuery {
-        bbox_3857: in_bb,
-        ..Default::default()
-    };
-    let scenes_inside = catalog
-        .query_scenes_3857_async(&q_inside)
-        .await
-        .unwrap_or_else(|e| panic!("{name}: query_scenes_3857_async inside failed: {e}"));
-    let scene_hrefs: Vec<String> = scenes_inside
-        .iter()
-        .filter_map(|s| s.primary_href().map(str::to_string))
-        .collect();
-    assert_eq!(
-        scene_hrefs, expected_inside,
-        "{name}: query_scenes_3857_async primary_hrefs mismatch"
-    );
+    for round in 0..3 {
+        let q_inside = CatalogQuery {
+            bbox_3857: in_bb,
+            ..Default::default()
+        };
+        let scenes_inside = catalog
+            .query_scenes_3857_async(&q_inside)
+            .await
+            .unwrap_or_else(|e| {
+                panic!("{name}: query_scenes_3857_async inside round {round} failed: {e}")
+            });
+        let scene_hrefs: Vec<String> = scenes_inside
+            .iter()
+            .filter_map(|s| s.primary_href().map(str::to_string))
+            .collect();
+        assert_eq!(
+            scene_hrefs, expected_inside,
+            "{name}: query_scenes_3857_async primary_hrefs mismatch on round {round}"
+        );
+    }
 
     // 3. Spatial query disjoint / outside footprint returns empty
     let out_bb = spec.disjoint_bbox_3857;
@@ -176,7 +189,32 @@ async fn assert_scene_catalog_conformance<C: SceneCatalog>(
         "{name}: query_scenes_3857_async outside footprint must be empty, got {scenes_disjoint:?}"
     );
 
-    // 4. Temporal range filtering (`query_bbox_3857_in_datetime_async` & `CatalogQuery::datetime`)
+    // 4. Limit enforcement (`CatalogQuery::scan_limit`)
+    if let Some((limit, expected_limited_uris)) = spec.scan_limit {
+        let expected_limited: Vec<String> = expected_limited_uris
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let q_limited = CatalogQuery {
+            bbox_3857: in_bb,
+            scan_limit: Some(limit),
+            ..Default::default()
+        };
+        let limited_scenes = catalog
+            .query_scenes_3857_async(&q_limited)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: scan_limit={limit} query failed: {e}"));
+        let limited_hrefs: Vec<String> = limited_scenes
+            .iter()
+            .filter_map(|s| s.primary_href().map(str::to_string))
+            .collect();
+        assert_eq!(
+            limited_hrefs, expected_limited,
+            "{name}: scan_limit={limit} must return top {limit} ordered scenes"
+        );
+    }
+
+    // 5. Temporal range filtering (`query_bbox_3857_in_datetime_async` & `CatalogQuery::datetime`)
     if let Some(dt) = &spec.datetime {
         let expected_dt: Vec<String> = dt
             .expected_matching_uris
@@ -307,7 +345,7 @@ async fn assert_scene_catalog_conformance<C: SceneCatalog>(
         );
     }
 
-    // 5. CQL2 property filtering
+    // 6. CQL2 property filtering
     if let Some(cql2) = &spec.cql2 {
         let expected_cql2: Vec<String> = cql2
             .expected_matching_uris
@@ -373,9 +411,7 @@ async fn assert_scene_catalog_conformance<C: SceneCatalog>(
         let invalid_err = catalog
             .query_scenes_3857_async(&q_invalid)
             .await
-            .expect_err(&format!(
-                "{name}: malformed CQL2 filter must fail loudly"
-            ));
+            .expect_err(&format!("{name}: malformed CQL2 filter must fail loudly"));
         assert!(
             matches!(
                 invalid_err,
@@ -436,6 +472,7 @@ async fn in_memory_catalog_conformance() {
             "https://cdn.example/june.tif",
         ],
         disjoint_bbox_3857: wgs84_bbox_to_3857([10.0, 10.0, 11.0, 11.0]),
+        scan_limit: Some((1, &["https://cdn.example/sept.tif"])),
         datetime: Some(DatetimeConformance {
             matching_range: "2024-06-01/2024-06-30",
             expected_matching_uris: &["https://cdn.example/june.tif"],
@@ -488,6 +525,7 @@ async fn mosaic_json_catalog_conformance() {
             "https://cdn.example/back.tif",
         ],
         disjoint_bbox_3857: [ox0, oy0, ox1, oy1],
+        scan_limit: Some((1, &["https://cdn.example/front.tif"])),
         datetime: None,
         cql2: None,
     };
@@ -495,14 +533,300 @@ async fn mosaic_json_catalog_conformance() {
     assert_scene_catalog_conformance(&catalog, &spec).await;
 }
 
+// ── Cross-backend shared 4-scene fixture & agreement checks ────────────────
+
+/// Canonical 4-scene fixture shared verbatim across all `SceneCatalog` backends.
+#[derive(Clone, Copy)]
+struct SharedScene {
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    id: &'static str,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    collection: &'static str,
+    bbox_wgs84: [f64; 4],
+    datetime_iso: &'static str,
+    priority: i64,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    cloud_cover: f64,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    platform: &'static str,
+    red_href: &'static str,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    nir_href: &'static str,
+}
+
+fn tile_bbox_3857(tc: TileCoord) -> [f64; 4] {
+    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tc);
+    [min_x, min_y, max_x, max_y]
+}
+
+fn epsg3857_to_wgs84_bbox(b: [f64; 4]) -> [f64; 4] {
+    let x_to_lon = |x: f64| (x / WEB_MERCATOR_R).to_degrees();
+    let y_to_lat = |y: f64| {
+        (2.0 * (y / WEB_MERCATOR_R).exp().atan() - std::f64::consts::FRAC_PI_2).to_degrees()
+    };
+    [
+        x_to_lon(b[0]),
+        y_to_lat(b[1]),
+        x_to_lon(b[2]),
+        y_to_lat(b[3]),
+    ]
+}
+
+fn shrink_bbox(b: [f64; 4], frac: f64) -> [f64; 4] {
+    let dx = (b[2] - b[0]) * frac;
+    let dy = (b[3] - b[1]) * frac;
+    [b[0] + dx, b[1] + dy, b[2] - dx, b[3] - dy]
+}
+
+/// Tile A (West region: 3 overlapping scenes at distinct datetimes) and Tile B (East region: 1 scene),
+/// plus a disjoint probe tile C.
+const TILE_WEST: TileCoord = TileCoord { z: 6, x: 10, y: 24 };
+const TILE_EAST: TileCoord = TileCoord { z: 6, x: 35, y: 22 };
+const TILE_DISJOINT: TileCoord = TileCoord { z: 6, x: 50, y: 45 };
+
+fn shared_scenes() -> [SharedScene; 4] {
+    let west_wgs84 = epsg3857_to_wgs84_bbox(tile_bbox_3857(TILE_WEST));
+    let east_wgs84 = epsg3857_to_wgs84_bbox(tile_bbox_3857(TILE_EAST));
+
+    // Three scenes in the West region with distinct sub-bboxes that all cover the West tile center,
+    // plus one disjoint scene in the East region.
+    let w_dx = (west_wgs84[2] - west_wgs84[0]) * 0.05;
+    let w_dy = (west_wgs84[3] - west_wgs84[1]) * 0.05;
+
+    [
+        SharedScene {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            id: "scene_mar",
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            collection: "sentinel-2-l2a",
+            bbox_wgs84: [
+                west_wgs84[0] + w_dx,
+                west_wgs84[1] + w_dy,
+                west_wgs84[2] - w_dx * 0.5,
+                west_wgs84[3] - w_dy * 0.5,
+            ],
+            datetime_iso: "2024-03-15T12:00:00Z",
+            priority: 10,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            cloud_cover: 5.0,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            platform: "sentinel-2a",
+            red_href: "https://cdn.example/shared/s1_mar_red.tif",
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            nir_href: "https://cdn.example/shared/s1_mar_nir.tif",
+        },
+        SharedScene {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            id: "scene_jun",
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            collection: "sentinel-2-l2a",
+            bbox_wgs84: [
+                west_wgs84[0] + w_dx * 0.5,
+                west_wgs84[1] + w_dy,
+                west_wgs84[2] - w_dx,
+                west_wgs84[3] - w_dy,
+            ],
+            datetime_iso: "2024-06-15T12:00:00Z",
+            priority: 20,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            cloud_cover: 15.0,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            platform: "sentinel-2b",
+            red_href: "https://cdn.example/shared/s2_jun_red.tif",
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            nir_href: "https://cdn.example/shared/s2_jun_nir.tif",
+        },
+        SharedScene {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            id: "scene_sep",
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            collection: "sentinel-2-l2a",
+            bbox_wgs84: [
+                west_wgs84[0] + w_dx,
+                west_wgs84[1] + w_dy * 0.5,
+                west_wgs84[2] - w_dx,
+                west_wgs84[3] - w_dy * 0.5,
+            ],
+            datetime_iso: "2024-09-15T12:00:00Z",
+            priority: 30,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            cloud_cover: 40.0,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            platform: "sentinel-2a",
+            red_href: "https://cdn.example/shared/s3_sep_red.tif",
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            nir_href: "https://cdn.example/shared/s3_sep_nir.tif",
+        },
+        SharedScene {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            id: "scene_dec",
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            collection: "landsat-c2-l2",
+            bbox_wgs84: shrink_bbox(east_wgs84, 0.05),
+            datetime_iso: "2024-12-15T12:00:00Z",
+            priority: 40,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            cloud_cover: 2.0,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            platform: "landsat-8",
+            red_href: "https://cdn.example/shared/s4_dec_red.tif",
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            nir_href: "https://cdn.example/shared/s4_dec_nir.tif",
+        },
+    ]
+}
+
+fn build_shared_in_memory_catalog(scenes: &[SharedScene; 4]) -> InMemoryCatalog {
+    let entries = scenes
+        .iter()
+        .map(|s| {
+            let dt = parse_iso_datetime_bounds_ns(s.datetime_iso).expect("valid ISO datetime");
+            (
+                SceneEntry {
+                    uri: s.red_href.to_string(),
+                    bbox_3857: wgs84_bbox_to_3857(s.bbox_wgs84),
+                    priority: s.priority,
+                },
+                Some(dt),
+            )
+        })
+        .collect();
+    InMemoryCatalog::new_with_datetimes(entries)
+}
+
+fn build_shared_mosaic_json_catalog(scenes: &[SharedScene; 4]) -> MosaicJsonCatalog {
+    let qk_west = tile_to_quadkey(TILE_WEST.z, TILE_WEST.x, TILE_WEST.y);
+    let qk_east = tile_to_quadkey(TILE_EAST.z, TILE_EAST.x, TILE_EAST.y);
+    let west_wgs84 = epsg3857_to_wgs84_bbox(tile_bbox_3857(TILE_WEST));
+    let east_wgs84 = epsg3857_to_wgs84_bbox(tile_bbox_3857(TILE_EAST));
+    let bounds = [
+        west_wgs84[0].min(east_wgs84[0]),
+        west_wgs84[1].min(east_wgs84[1]),
+        west_wgs84[2].max(east_wgs84[2]),
+        west_wgs84[3].max(east_wgs84[3]),
+    ];
+
+    let doc = serde_json::json!({
+        "mosaicjson": "0.0.3",
+        "minzoom": 6,
+        "maxzoom": 14,
+        "quadkey_zoom": 6,
+        "bounds": bounds,
+        "tiles": {
+            qk_west: [scenes[2].red_href, scenes[1].red_href, scenes[0].red_href],
+            qk_east: [scenes[3].red_href],
+        }
+    });
+    MosaicJsonCatalog::from_json_str(&doc.to_string()).expect("valid MosaicJsonCatalog")
+}
+
+/// Run the full conformance suite + East-tile spatial check against a backend built from
+/// `shared_scenes()`, returning the ordered West-tile URIs for cross-backend equality checks.
+async fn verify_shared_fixture_backend<C: SceneCatalog + ?Sized>(
+    catalog: &C,
+    backend: &str,
+    expected_len: usize,
+    supports_sync_query: bool,
+    supports_datetime: bool,
+    supports_cql2: bool,
+    supports_named_assets: bool,
+) -> Vec<String> {
+    let west_probe = shrink_bbox(tile_bbox_3857(TILE_WEST), 0.25);
+    let east_probe = shrink_bbox(tile_bbox_3857(TILE_EAST), 0.25);
+    let disjoint_probe = shrink_bbox(tile_bbox_3857(TILE_DISJOINT), 0.25);
+
+    let spec = ConformanceSpec {
+        backend,
+        expected_len,
+        supports_sync_query,
+        supports_named_assets,
+        inside_bbox_3857: west_probe,
+        expected_inside_uris: &[
+            "https://cdn.example/shared/s3_sep_red.tif",
+            "https://cdn.example/shared/s2_jun_red.tif",
+            "https://cdn.example/shared/s1_mar_red.tif",
+        ],
+        disjoint_bbox_3857: disjoint_probe,
+        scan_limit: Some((
+            2,
+            &[
+                "https://cdn.example/shared/s3_sep_red.tif",
+                "https://cdn.example/shared/s2_jun_red.tif",
+            ],
+        )),
+        datetime: supports_datetime.then_some(DatetimeConformance {
+            matching_range: "2024-06-01T00:00:00Z/2024-09-30T23:59:59Z",
+            expected_matching_uris: &[
+                "https://cdn.example/shared/s3_sep_red.tif",
+                "https://cdn.example/shared/s2_jun_red.tif",
+            ],
+            disjoint_range: "2023-01-01T00:00:00Z/2023-12-31T23:59:59Z",
+        }),
+        cql2: supports_cql2.then_some(Cql2Conformance {
+            matching_filter: "eo:cloud_cover <= 20",
+            expected_matching_uris: &[
+                "https://cdn.example/shared/s2_jun_red.tif",
+                "https://cdn.example/shared/s1_mar_red.tif",
+            ],
+            non_matching_filter: "eo:cloud_cover < 1",
+            invalid_filter: "(eo:cloud_cover <= 20",
+        }),
+    };
+
+    assert_scene_catalog_conformance(catalog, &spec).await;
+
+    let east_hits = catalog
+        .query_bbox_3857_async(
+            east_probe[0],
+            east_probe[1],
+            east_probe[2],
+            east_probe[3],
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{backend}: east bbox query failed: {e}"));
+    assert_eq!(
+        east_hits,
+        vec!["https://cdn.example/shared/s4_dec_red.tif".to_string()],
+        "{backend}: east bbox hits mismatch"
+    );
+
+    catalog
+        .query_bbox_3857_async(
+            west_probe[0],
+            west_probe[1],
+            west_probe[2],
+            west_probe[3],
+            None,
+        )
+        .await
+        .expect("west bbox query")
+}
+
+#[tokio::test]
+async fn scene_catalog_cross_backend_in_memory_and_mosaic_agreement() {
+    let scenes = shared_scenes();
+    let inmem = build_shared_in_memory_catalog(&scenes);
+    let mosaic = build_shared_mosaic_json_catalog(&scenes);
+
+    let inmem_west =
+        verify_shared_fixture_backend(&inmem, "InMemoryCatalog", 4, true, true, false, false).await;
+    let mosaic_west =
+        verify_shared_fixture_backend(&mosaic, "MosaicJsonCatalog", 2, true, false, false, false)
+            .await;
+
+    assert_eq!(
+        inmem_west, mosaic_west,
+        "InMemoryCatalog and MosaicJsonCatalog must return identical ordered URIs"
+    );
+}
+
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 mod geoparquet_conformance {
     use super::*;
     use std::sync::Arc;
 
-    use cogzilla_catalog::{
-        GeoparquetCatalog, GeoparquetOptions, parse_iso_datetime_bounds_ns,
-    };
+    use cogzilla_catalog::{GeoparquetCatalog, GeoparquetOptions, parse_iso_datetime_bounds_ns};
     use cogzilla_io::MemoryByteStore;
     use cogzilla_parquet::compact::{CompactType, CompactWriter};
     use cogzilla_parquet::{CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition};
@@ -722,7 +1046,12 @@ mod geoparquet_conformance {
         write_leaf(&mut fmd, "ymin", PhysicalType::Double, Repetition::Required);
         write_leaf(&mut fmd, "xmax", PhysicalType::Double, Repetition::Required);
         write_leaf(&mut fmd, "ymax", PhysicalType::Double, Repetition::Required);
-        write_leaf(&mut fmd, "id", PhysicalType::ByteArray, Repetition::Required);
+        write_leaf(
+            &mut fmd,
+            "id",
+            PhysicalType::ByteArray,
+            Repetition::Required,
+        );
         write_leaf(
             &mut fmd,
             "collection",
@@ -744,9 +1073,19 @@ mod geoparquet_conformance {
         );
         write_group(&mut fmd, "assets", Repetition::Required, 2);
         write_group(&mut fmd, "red", Repetition::Required, 1);
-        write_leaf(&mut fmd, "href", PhysicalType::ByteArray, Repetition::Required);
+        write_leaf(
+            &mut fmd,
+            "href",
+            PhysicalType::ByteArray,
+            Repetition::Required,
+        );
         write_group(&mut fmd, "nir", Repetition::Required, 1);
-        write_leaf(&mut fmd, "href", PhysicalType::ByteArray, Repetition::Required);
+        write_leaf(
+            &mut fmd,
+            "href",
+            PhysicalType::ByteArray,
+            Repetition::Required,
+        );
 
         fmd.write_i64_field(&mut fl, 3, total_rows);
         fmd.write_field_hdr(&mut fl, 4, CompactType::List);
@@ -832,6 +1171,24 @@ mod geoparquet_conformance {
         pfile
     }
 
+    async fn open_geoparquet_from_rows(
+        uri: &str,
+        rg_rows: &[Vec<StacRow<'_>>],
+    ) -> Arc<GeoparquetCatalog<MemoryByteStore>> {
+        let store = Arc::new(MemoryByteStore::new());
+        store.insert(uri, build_stac_geoparquet_bytes(rg_rows));
+        GeoparquetCatalog::open(
+            store,
+            uri,
+            GeoparquetOptions {
+                sort_by_datetime: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("open GeoparquetCatalog<MemoryByteStore>")
+    }
+
     #[tokio::test]
     async fn geoparquet_memory_store_catalog_conformance() {
         let ts_june_ms = (parse_iso_datetime_bounds_ns("2024-06-15T12:00:00Z")
@@ -843,43 +1200,32 @@ mod geoparquet_conformance {
             .0
             / 1_000_000) as i64;
 
-        let parquet_bytes = build_stac_geoparquet_bytes(&[
-            vec![StacRow {
-                id: "item_june_clear",
-                collection: "sentinel-2-l2a",
-                bbox: [-122.6, 37.6, -122.35, 37.9],
-                datetime_ms: ts_june_ms,
-                cloud_cover: 8.0,
-                platform: "sentinel-2b",
-                red_href: "https://cdn.example/june_red.tif",
-                nir_href: "https://cdn.example/june_nir.tif",
-            }],
-            vec![StacRow {
-                id: "item_sept_cloudy",
-                collection: "sentinel-2-l2a",
-                bbox: [-122.45, 37.6, -122.2, 37.9],
-                datetime_ms: ts_sept_ms,
-                cloud_cover: 45.0,
-                platform: "sentinel-2a",
-                red_href: "https://cdn.example/sept_red.tif",
-                nir_href: "https://cdn.example/sept_nir.tif",
-            }],
-        ]);
-
-        let store = Arc::new(MemoryByteStore::new());
-        let uri = "https://cdn.example/conformance_items.parquet";
-        store.insert(uri, parquet_bytes);
-
-        let catalog: Arc<GeoparquetCatalog<MemoryByteStore>> = GeoparquetCatalog::open(
-            store,
-            uri,
-            GeoparquetOptions {
-                sort_by_datetime: true,
-                ..Default::default()
-            },
+        let catalog = open_geoparquet_from_rows(
+            "https://cdn.example/conformance_items.parquet",
+            &[
+                vec![StacRow {
+                    id: "item_june_clear",
+                    collection: "sentinel-2-l2a",
+                    bbox: [-122.6, 37.6, -122.35, 37.9],
+                    datetime_ms: ts_june_ms,
+                    cloud_cover: 8.0,
+                    platform: "sentinel-2b",
+                    red_href: "https://cdn.example/june_red.tif",
+                    nir_href: "https://cdn.example/june_nir.tif",
+                }],
+                vec![StacRow {
+                    id: "item_sept_cloudy",
+                    collection: "sentinel-2-l2a",
+                    bbox: [-122.45, 37.6, -122.2, 37.9],
+                    datetime_ms: ts_sept_ms,
+                    cloud_cover: 45.0,
+                    platform: "sentinel-2a",
+                    red_href: "https://cdn.example/sept_red.tif",
+                    nir_href: "https://cdn.example/sept_nir.tif",
+                }],
+            ],
         )
-        .await
-        .expect("open GeoparquetCatalog<MemoryByteStore>");
+        .await;
 
         let spec = ConformanceSpec {
             backend: "GeoparquetCatalog<MemoryByteStore>",
@@ -892,6 +1238,7 @@ mod geoparquet_conformance {
                 "https://cdn.example/june_red.tif",
             ],
             disjoint_bbox_3857: wgs84_bbox_to_3857([10.0, 10.0, 11.0, 11.0]),
+            scan_limit: Some((1, &["https://cdn.example/sept_red.tif"])),
             datetime: Some(DatetimeConformance {
                 matching_range: "2024-06-01/2024-06-30",
                 expected_matching_uris: &["https://cdn.example/june_red.tif"],
@@ -906,5 +1253,85 @@ mod geoparquet_conformance {
         };
 
         assert_scene_catalog_conformance(catalog.as_ref(), &spec).await;
+    }
+
+    #[tokio::test]
+    async fn scene_catalog_cross_backend_agreement() {
+        let scenes = shared_scenes();
+        let inmem = build_shared_in_memory_catalog(&scenes);
+        let mosaic = build_shared_mosaic_json_catalog(&scenes);
+        let rows: Vec<StacRow<'_>> = scenes
+            .iter()
+            .map(|s| StacRow {
+                id: s.id,
+                collection: s.collection,
+                bbox: s.bbox_wgs84,
+                datetime_ms: (parse_iso_datetime_bounds_ns(s.datetime_iso).unwrap().0 / 1_000_000)
+                    as i64,
+                cloud_cover: s.cloud_cover,
+                platform: s.platform,
+                red_href: s.red_href,
+                nir_href: s.nir_href,
+            })
+            .collect();
+        let geoparquet =
+            open_geoparquet_from_rows("https://cdn.example/shared/scenes.parquet", &[rows]).await;
+
+        let inmem_west =
+            verify_shared_fixture_backend(&inmem, "InMemoryCatalog", 4, true, true, false, false)
+                .await;
+        let mosaic_west = verify_shared_fixture_backend(
+            &mosaic,
+            "MosaicJsonCatalog",
+            2,
+            true,
+            false,
+            false,
+            false,
+        )
+        .await;
+        let geoparquet_west = verify_shared_fixture_backend(
+            geoparquet.as_ref(),
+            "GeoparquetCatalog<MemoryByteStore>",
+            4,
+            false,
+            true,
+            true,
+            true,
+        )
+        .await;
+
+        assert_eq!(
+            inmem_west, mosaic_west,
+            "InMemoryCatalog and MosaicJsonCatalog must return identical ordered URIs"
+        );
+        assert_eq!(
+            inmem_west, geoparquet_west,
+            "InMemoryCatalog and GeoparquetCatalog must return identical ordered URIs"
+        );
+
+        // Cross-backend named-asset check on GeoParquet: requesting `nir` resolves nir_hrefs.
+        let west_probe = shrink_bbox(tile_bbox_3857(TILE_WEST), 0.25);
+        let q_nir = CatalogQuery {
+            bbox_3857: west_probe,
+            assets: vec!["nir".to_string()],
+            ..Default::default()
+        };
+        let nir_scenes = geoparquet
+            .query_scenes_3857_async(&q_nir)
+            .await
+            .expect("geoparquet nir query");
+        let nir_hrefs: Vec<&str> = nir_scenes
+            .iter()
+            .filter_map(|s| s.assets.get("nir").map(String::as_str))
+            .collect();
+        assert_eq!(
+            nir_hrefs,
+            vec![
+                "https://cdn.example/shared/s3_sep_nir.tif",
+                "https://cdn.example/shared/s2_jun_nir.tif",
+                "https://cdn.example/shared/s1_mar_nir.tif",
+            ]
+        );
     }
 }
