@@ -307,6 +307,24 @@ impl ExactValidBound {
             }
         }
     }
+    /// Reinterpret a signed integer bound as unsigned at `effective_dtype`'s storage width
+    /// for CF `_Unsigned = "true"` arrays (#1857).
+    pub(crate) fn reinterpret_cf_unsigned(self, effective_dtype: cogzilla_raster::SampleType) -> Self {
+        use cogzilla_raster::SampleType;
+        match self {
+            Self::Int(v) if v < 0 => match effective_dtype {
+                SampleType::Uint8 => Self::Int(i128::from((v as i8) as u8)),
+                SampleType::Uint16 => Self::Int(i128::from((v as i16) as u16)),
+                SampleType::Uint32 => Self::Int(i128::from((v as i32) as u32)),
+                SampleType::Uint64 => Self::Int(i128::from((v as i64) as u64)),
+                _ => self,
+            },
+            Self::Float(f) if f < 0.0 => {
+                Self::Float(crate::reinterpret_unsigned_f64(f, effective_dtype))
+            }
+            other => other,
+        }
+    }
 }
 
 pub(crate) fn exact_valid_min_max(
@@ -330,6 +348,10 @@ pub(crate) fn exact_valid_min_max(
         if vmax.is_none() {
             vmax = ExactValidBound::from_json(&range[1]);
         }
+    }
+    if meta.cf_unsigned {
+        vmin = vmin.map(|b| b.reinterpret_cf_unsigned(meta.dtype));
+        vmax = vmax.map(|b| b.reinterpret_cf_unsigned(meta.dtype));
     }
     (vmin, vmax)
 }

@@ -306,7 +306,13 @@ impl ChunkWindow {
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))
             .unwrap_or(usize::MAX);
-        let max_bps = max_decoded_bytes_per_sample(meta)?;
+        let mut max_bps = max_decoded_bytes_per_sample(meta)?;
+        if ValidRangeFilter::from_meta(meta).is_active()
+            && matches!(meta.dtype, SampleType::Uint8 | SampleType::Bool | SampleType::Uint16)
+        {
+            // Active CF valid_min/valid_max promotes U8/U16 blocks to BandData::F32 (4 bytes/sample).
+            max_bps = max_bps.max(4);
+        }
         let chunk_bytes = chunk_elems.saturating_mul(max_bps);
         let window_bytes = count.saturating_mul(chunk_bytes);
         if window_bytes > caps.max_decoded_window_bytes {
@@ -560,9 +566,24 @@ pub struct ZarrExactInt64Window {
     pub window: ChunkWindow,
     pub dtype: SampleType,
     pub blocks: Vec<Option<ExactInt64Block>>,
+    pub(crate) valid_range: ValidRangeFilter,
 }
 
 impl ZarrExactInt64Window {
+    /// Construct a [`ZarrExactInt64Window`] with no CF `valid_min`/`valid_max` filter.
+    pub fn new(
+        window: ChunkWindow,
+        dtype: SampleType,
+        blocks: Vec<Option<ExactInt64Block>>,
+    ) -> Self {
+        Self {
+            window,
+            dtype,
+            blocks,
+            valid_range: ValidRangeFilter::default(),
+        }
+    }
+
     /// Whether 2-D sample coordinate `(u, v)` lies inside the raster's
     /// `[-0.5, ifd_w - 0.5] × [-0.5, ifd_h - 0.5]` sample extent.
     #[inline]
@@ -612,7 +633,10 @@ impl ZarrExactInt64Window {
                 nodata_override,
             } => {
                 let v = *data.get(pidx)?;
-                if nodata.contains(&v) || *nodata_override == Some(v) {
+                if nodata.contains(&v)
+                    || *nodata_override == Some(v)
+                    || self.valid_range.rejects_i64(v)
+                {
                     None
                 } else {
                     Some(v)
@@ -659,7 +683,10 @@ impl ZarrExactInt64Window {
                 nodata_override,
             } => {
                 let v = *data.get(pidx)?;
-                if nodata.contains(&v) || *nodata_override == Some(v) {
+                if nodata.contains(&v)
+                    || *nodata_override == Some(v)
+                    || self.valid_range.rejects_u64(v)
+                {
                     None
                 } else {
                     Some(v)
@@ -951,11 +978,13 @@ impl<'a> ChunkWindowRequest<'a> {
         let window =
             ChunkWindow::from_pixel_window_dims(self.meta, dims, self.x0, self.y0, self.x1, self.y1)?;
         window.check_caps(self.meta, &self.caps)?;
+        let valid_range = ValidRangeFilter::from_meta(self.meta);
         if window.chunk_count() == 0 {
             return Ok(ZarrExactInt64Window {
                 window,
                 dtype,
                 blocks: Vec::new(),
+                valid_range,
             });
         }
         let mut coords = Vec::with_capacity(window.chunk_count());
@@ -1007,6 +1036,7 @@ impl<'a> ChunkWindowRequest<'a> {
             window,
             dtype,
             blocks,
+            valid_range,
         })
     }
 }
@@ -3095,7 +3125,33 @@ pub(crate) struct ValidRangeFilter {
 
 impl ValidRangeFilter {
     pub(crate) fn from_meta(meta: &ArrayMeta) -> Self {
-        let (min, max) = crate::select::exact_valid_min_max(meta);
+        let (mut min, mut max) = crate::select::exact_valid_min_max(meta);
+        // Quantize floating-point bounds to the packed sample precision so inclusive
+        // endpoints (e.g. `0.1f32` widening to `0.10000000149_f64` against `valid_max: 0.1`)
+        // are accepted while the next representable value is rejected (#1857).
+        let quantize = |b: crate::select::ExactValidBound| match meta.dtype {
+            SampleType::Float32 => {
+                let f = b.as_f64();
+                if f.is_finite() {
+                    crate::select::ExactValidBound::Float(f64::from(f as f32))
+                } else {
+                    b
+                }
+            }
+            SampleType::Float16 => {
+                let f = b.as_f64();
+                if f.is_finite() {
+                    crate::select::ExactValidBound::Float(f64::from(
+                        half::f16::from_f64(f).to_f32(),
+                    ))
+                } else {
+                    b
+                }
+            }
+            _ => b,
+        };
+        min = min.map(quantize);
+        max = max.map(quantize);
         Self { min, max }
     }
 
@@ -6742,5 +6798,64 @@ mod tests {
         .unwrap();
         let err = win.check_caps(&meta, &ZarrCaps::default()).unwrap_err();
         assert!(matches!(err, ZarrError::CapExceeded { kind: "covering chunk count", .. }));
+    }
+
+    #[tokio::test]
+    async fn valid_range_handles_exact_int64_cf_unsigned_f32_endpoint_and_cap_1857() {
+        // 1. Exact int64 window export applies valid_max without f64 conversion.
+        let i64_meta = ArrayMeta::from_v3(
+            br#"{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"int64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{"valid_max":100}}"#,
+        )
+        .unwrap();
+        let mut i64_store = MemoryStore::new();
+        let mut i64_bytes = Vec::new();
+        for v in [99_i64, 100, 101, 102] {
+            i64_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        i64_store.insert("c/0/0", i64_bytes);
+        let exact_win = ChunkWindowRequest::new("", &i64_meta, 0, 0, 2, 2)
+            .read_chunk_window_exact_int64(&i64_store, None)
+            .await
+            .unwrap();
+        assert_eq!(exact_win.sample_i64_checked(0, 0), Some(99));
+        assert_eq!(exact_win.sample_i64_checked(1, 0), Some(100));
+        assert_eq!(exact_win.sample_i64_checked(0, 1), None);
+        assert_eq!(exact_win.sample_i64_checked(1, 1), None);
+
+        // 2. CF `_Unsigned: "true"` int16 with valid_range [0, -2] -> [0, 65534].
+        let u16_meta = ArrayMeta::from_v3(
+            br#"{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"int16","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{"_Unsigned":"true","valid_range":[0,-2]}}"#,
+        )
+        .unwrap();
+        let vr_u16 = ValidRangeFilter::from_meta(&u16_meta);
+        assert!(!vr_u16.rejects_f64(0.0));
+        assert!(!vr_u16.rejects_f64(65534.0));
+        assert!(vr_u16.rejects_f64(65535.0));
+
+        // 3. Float32 inclusive endpoint `valid_max: 0.1` accepts `0.1f32` and rejects next representable f32.
+        let f32_meta = ArrayMeta::from_v3(
+            br#"{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{"valid_max":0.1}}"#,
+        )
+        .unwrap();
+        let vr_f32 = ValidRangeFilter::from_meta(&f32_meta);
+        let endpoint = 0.1_f32;
+        let next_up = f32::from_bits(endpoint.to_bits() + 1);
+        assert!(!vr_f32.rejects_f64(f64::from(endpoint)), "inclusive 0.1f32 endpoint must be accepted");
+        assert!(vr_f32.rejects_f64(f64::from(next_up)), "next f32 above 0.1 must be rejected");
+
+        // 4. `check_caps` accounts for U8 -> F32 promotion (4 bytes/sample) when valid_range is active.
+        let u8_meta = ArrayMeta::from_v3(
+            br#"{"zarr_format":3,"node_type":"array","shape":[4,4],"data_type":"uint8","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4,4]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{"valid_range":[1,250]}}"#,
+        )
+        .unwrap();
+        let win = ChunkWindow::from_pixel_window(&u8_meta, 0, 0, 4, 4).unwrap();
+        let tight_caps = ZarrCaps {
+            max_decoded_window_bytes: 32, // fits 16*1B u8, must reject 16*4B=64B promoted f32
+            ..ZarrCaps::default()
+        };
+        assert!(matches!(
+            win.check_caps(&u8_meta, &tight_caps),
+            Err(ZarrError::CapExceeded { kind: "decoded window bytes", computed: 64, cap: 32 })
+        ));
     }
 }
