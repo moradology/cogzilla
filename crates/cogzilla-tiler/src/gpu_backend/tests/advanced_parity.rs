@@ -5,7 +5,7 @@ use cogzilla_proj::CoordPlan;
 
 #[tokio::test]
 async fn commit2_tpi_windowed_and_speckle_parity() {
-    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_always_async(64 * 1024 * 1024).await else {
         return;
     };
     const N: usize = 128;
@@ -594,7 +594,7 @@ fn commit3_pansharpen_dual_coord_parity() {
 #[cfg(feature = "zarr")]
 #[tokio::test]
 async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
-    let Some(gpu) = GpuBackend::try_init_always(16 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_always_async(16 * 1024 * 1024).await else {
         return;
     };
     let t_len = 32usize;
@@ -727,7 +727,7 @@ async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
 
 #[tokio::test]
 async fn horizon_dem_cpu_gpu_parity() {
-    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_always_async(64 * 1024 * 1024).await else {
         eprintln!("skipping GPU horizon test (no adapter)");
         return;
     };
