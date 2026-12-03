@@ -687,6 +687,7 @@ dependencies = [
  "base64 0.22.1",
  "cogzilla-catalog",
  "cogzilla-raster",
+ "deadpool",
  "deadpool-postgres",
  "parking_lot",
  "rustls",

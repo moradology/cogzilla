@@ -141,6 +141,10 @@ impl std::fmt::Debug for DiskBlockCache {
 impl DiskBlockCache {
     /// Open (or create) a persistent compressed-block cache in `dir` capped at `max_bytes`.
     /// Scans existing `*.cgz` files so restarts immediately reuse previously cached blocks.
+    ///
+    /// **Single-owner invariant:** `dir` must be owned by one live `DiskBlockCache` instance at a
+    /// time (share the returned `Arc<DiskBlockCache>` across tasks/threads rather than opening
+    /// multiple independent handles or processes against the same directory).
     pub fn open(dir: impl AsRef<Path>, max_bytes: u64) -> std::io::Result<Arc<Self>> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;

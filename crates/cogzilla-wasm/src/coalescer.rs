@@ -173,11 +173,8 @@ pub(crate) mod wasm_impl {
             let next = prev - 1;
             self.live_waiters.set(next);
             if next == 0 && cancelled && !self.aborted.replace(true) {
-                if let Some(ref ac) = self.abort_controller
-                    && let Ok(abort_fn) = js_sys::Reflect::get(ac, &JsValue::from_str("abort"))
-                    && let Ok(f) = abort_fn.dyn_into::<js_sys::Function>()
-                {
-                    let _ = f.call0(ac);
+                if let Some(ref ac) = self.abort_controller {
+                    abort_controller(ac);
                 }
             }
         }
@@ -287,7 +284,7 @@ pub(crate) mod wasm_impl {
         let _ = JsFuture::from(promise).await;
     }
 
-    fn create_abort_controller() -> Option<(JsValue, JsValue)> {
+    pub(crate) fn create_abort_controller() -> Option<(JsValue, JsValue)> {
         let global = js_sys::global();
         let ctor = js_sys::Reflect::get(&global, &JsValue::from_str("AbortController"))
             .ok()?
@@ -296,6 +293,14 @@ pub(crate) mod wasm_impl {
         let ac = js_sys::Reflect::construct(&ctor, &js_sys::Array::new()).ok()?;
         let signal = js_sys::Reflect::get(&ac, &JsValue::from_str("signal")).ok()?;
         Some((ac, signal))
+    }
+
+    pub(crate) fn abort_controller(ac: &JsValue) {
+        if let Ok(abort_fn) = js_sys::Reflect::get(ac, &JsValue::from_str("abort"))
+            && let Ok(f) = abort_fn.dyn_into::<js_sys::Function>()
+        {
+            let _ = f.call0(ac);
+        }
     }
 
     /// Complete all waiters in a coalesced span from an already-buffered [`RangeResponse`],

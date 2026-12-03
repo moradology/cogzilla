@@ -74,7 +74,9 @@ mod imp {
     use wasm_bindgen::JsValue;
     use wasm_bindgen_futures::{JsFuture, future_to_promise};
 
-    use crate::coalescer::wasm_impl::WasmRangeCoalescer;
+    use crate::coalescer::wasm_impl::{
+        WasmRangeCoalescer, abort_controller, create_abort_controller,
+    };
 
     #[derive(Clone)]
     enum ClonedIoError {
@@ -122,6 +124,7 @@ mod imp {
         promise: js_sys::Promise,
         outcome: Rc<RefCell<Option<Result<T, ClonedIoError>>>>,
         subscribers: std::cell::Cell<usize>,
+        abort_controller: Option<JsValue>,
     }
 
     type FlightSlot<T> = Rc<FlightEntry<T>>;
@@ -254,7 +257,7 @@ mod imp {
         where
             K: Eq + std::hash::Hash + Clone + 'static,
             T: Clone + 'static,
-            F: FnOnce() -> Fut + 'static,
+            F: FnOnce(Option<JsValue>) -> Fut + 'static,
             Fut: Future<Output = Result<T, IoError>> + 'static,
             B: FnOnce(&T) -> u64 + 'static,
         {
@@ -271,13 +274,20 @@ mod imp {
                         self.entry.subscribers.set(prev - 1);
                     }
                     // When the last subscriber drops while the flight is still in progress,
-                    // detach it by identity so a fresh same-key request does not join a stalled
-                    // zero-subscriber promise (#1665).
+                    // detach it by identity and abort its underlying `fetch()` transfer so a
+                    // fresh same-key request does not join a stalled zero-subscriber promise
+                    // and cancelled requests do not continue downloading (#1665).
                     if self.entry.subscribers.get() == 0 {
                         let mut guard = self.in_flight.borrow_mut();
                         let map = (self.map_of)(&mut guard);
                         if map.get(&self.key).is_some_and(|cur| Rc::ptr_eq(cur, &self.entry)) {
                             map.remove(&self.key);
+                        }
+                        drop(guard);
+                        if self.entry.outcome.borrow().is_none()
+                            && let Some(ref ac) = self.entry.abort_controller
+                        {
+                            abort_controller(ac);
                         }
                     }
                 }
@@ -290,6 +300,10 @@ mod imp {
                 hit
             } else {
                 self.telemetry.borrow_mut().cache_misses += 1;
+                let (ac, sig) = match create_abort_controller() {
+                    Some((a, s)) => (Some(a), Some(s)),
+                    None => (None, None),
+                };
                 let outcome: Rc<RefCell<Option<Result<T, ClonedIoError>>>> =
                     Rc::new(RefCell::new(None));
                 let outcome_w = Rc::clone(&outcome);
@@ -299,7 +313,7 @@ mod imp {
                 let entry_ref: Rc<RefCell<Option<FlightSlot<T>>>> = Rc::new(RefCell::new(None));
                 let entry_ref_w = Rc::clone(&entry_ref);
                 let p = future_to_promise(async move {
-                    let stored = match fetch().await {
+                    let stored = match fetch(sig).await {
                         Ok(val) => {
                             let n = remote_bytes(&val);
                             if n > 0 {
@@ -323,6 +337,7 @@ mod imp {
                     promise: p,
                     outcome,
                     subscribers: std::cell::Cell::new(1),
+                    abort_controller: ac,
                 });
                 *entry_ref.borrow_mut() = Some(Rc::clone(&created));
                 map_of(&mut self.in_flight.borrow_mut()).insert(key.clone(), Rc::clone(&created));
@@ -423,13 +438,14 @@ mod imp {
                             key,
                             "range",
                             |rr| rr.bytes.len() as u64,
-                            move || async move {
+                            move |signal| async move {
                                 inner
-                                    .get_range_validated(
+                                    .get_range_validated_with_signal(
                                         &uri_owned,
                                         offset,
                                         len,
                                         validator_owned.as_ref(),
+                                        signal.as_ref(),
                                     )
                                     .await
                             },
@@ -581,7 +597,11 @@ mod imp {
                         key,
                         "suffix",
                         |res| res.as_ref().map_or(0, |rr| rr.bytes.len() as u64),
-                        move || async move { inner.get_suffix(&uri_owned, suffix_len).await },
+                        move |signal| async move {
+                            inner
+                                .get_suffix_with_signal(&uri_owned, suffix_len, signal.as_ref())
+                                .await
+                        },
                     )
                     .await
             }
@@ -608,7 +628,9 @@ mod imp {
                         key,
                         "size",
                         |_| 0,
-                        move || async move { inner.get_size(&uri_owned).await },
+                        move |signal| async move {
+                            inner.get_size_with_signal(&uri_owned, signal.as_ref()).await
+                        },
                     )
                     .await
             }
@@ -643,7 +665,11 @@ mod imp {
                         key,
                         "capped-get",
                         |bytes| bytes.len() as u64,
-                        move || async move { inner.get_bytes_capped(&uri_owned, max_bytes).await },
+                        move |signal| async move {
+                            inner
+                                .get_bytes_capped_with_signal(&uri_owned, max_bytes, signal.as_ref())
+                                .await
+                        },
                     )
                     .await
             }
