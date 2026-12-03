@@ -63,8 +63,8 @@ fn is_live_sibling_temp(fname: &str) -> bool {
 }
 
 struct DiskEntry {
-    bytes: u64,
-    generation: u64,
+    bytes: u32,
+    generation: u32,
     last_used: AtomicU64,
 }
 
@@ -278,12 +278,15 @@ impl DiskBlockCache {
         found.sort_unstable_by_key(|(mtime, _, _)| *mtime);
         let mut total = 0u64;
         for (_, key, sz) in found {
+            let Ok(sz_u32) = u32::try_from(sz) else {
+                continue;
+            };
             let stamp = self.tick();
-            let generation = self.entry_gen_seq.fetch_add(1, Ordering::Relaxed);
+            let generation = (self.entry_gen_seq.fetch_add(1, Ordering::Relaxed) as u32).max(1);
             self.entries.insert(
                 key,
                 DiskEntry {
-                    bytes: sz,
+                    bytes: sz_u32,
                     generation,
                     last_used: AtomicU64::new(stamp),
                 },
@@ -388,7 +391,9 @@ impl DiskBlockCache {
     /// Queue a non-blocking background write of raw compressed block bytes.
     /// Never blocks or fails the caller; drops and increments `write_errors` if queue is full.
     pub fn put_async(&self, uri: &str, ifd_idx: u16, tile_idx: u32, data: Bytes) {
-        if (data.len() + HEADER_LEN) as u64 > self.budget.max_bytes() {
+        if (data.len() + HEADER_LEN) as u64 > self.budget.max_bytes()
+            || data.len() + HEADER_LEN > u32::MAX as usize
+        {
             return;
         }
         let key = Self::key_bytes(uri, ifd_idx, tile_idx);
@@ -414,7 +419,9 @@ impl DiskBlockCache {
 
     /// Synchronous atomic write (also used directly in unit tests).
     pub fn put_sync(&self, uri: &str, ifd_idx: u16, tile_idx: u32, data: &[u8]) {
-        if (data.len() + HEADER_LEN) as u64 > self.budget.max_bytes() {
+        if (data.len() + HEADER_LEN) as u64 > self.budget.max_bytes()
+            || data.len() + HEADER_LEN > u32::MAX as usize
+        {
             return;
         }
         let key = Self::key_bytes(uri, ifd_idx, tile_idx);
@@ -492,20 +499,23 @@ impl DiskBlockCache {
             }
             tmp_guard.committed = true;
 
-            let new_sz = (HEADER_LEN + data.len()) as u64;
-            let generation = self.entry_gen_seq.fetch_add(1, Ordering::Relaxed);
+            let Ok(new_sz_u32) = u32::try_from(HEADER_LEN + data.len()) else {
+                return;
+            };
+            let new_sz = u64::from(new_sz_u32);
+            let generation = (self.entry_gen_seq.fetch_add(1, Ordering::Relaxed) as u32).max(1);
             let mut now = self.budget.add(new_sz);
             let old_sz = self
                 .entries
                 .insert(
                     key,
                     DiskEntry {
-                        bytes: new_sz,
+                        bytes: new_sz_u32,
                         generation,
                         last_used: AtomicU64::new(self.tick()),
                     },
                 )
-                .map(|e| e.bytes)
+                .map(|e| u64::from(e.bytes))
                 .unwrap_or(0);
             if old_sz > 0 {
                 now = self.budget.sub(old_sz);
@@ -522,18 +532,18 @@ impl DiskBlockCache {
         let _kguard = self.key_lock(&key);
         if let Some((_, entry)) = self.entries.remove(&key) {
             let _ = fs::remove_file(self.entry_path(key));
-            self.budget.sub(entry.bytes);
+            self.budget.sub(u64::from(entry.bytes));
         }
     }
 
-    fn remove_entry_if_gen(&self, key: [u8; 16], expected_gen: u64) {
+    fn remove_entry_if_gen(&self, key: [u8; 16], expected_gen: u32) {
         let _kguard = self.key_lock(&key);
         if let Some((_, entry)) = self
             .entries
             .remove_if(&key, |_, e| e.generation == expected_gen)
         {
             let _ = fs::remove_file(self.entry_path(key));
-            self.budget.sub(entry.bytes);
+            self.budget.sub(u64::from(entry.bytes));
         }
     }
 
@@ -572,7 +582,7 @@ impl EvictTarget for DiskBlockCache {
             .remove_if(key, |_, e| e.last_used.load(Ordering::Relaxed) == expected_stamp)?;
         let _ = fs::remove_file(self.entry_path(*key));
         self.evictions.fetch_add(1, Ordering::Relaxed);
-        Some(entry.bytes)
+        Some(u64::from(entry.bytes))
     }
 
     fn remove_now(&self, key: &[u8; 16]) -> Option<u64> {
@@ -580,7 +590,7 @@ impl EvictTarget for DiskBlockCache {
         let (_, entry) = self.entries.remove(key)?;
         let _ = fs::remove_file(self.entry_path(*key));
         self.evictions.fetch_add(1, Ordering::Relaxed);
-        Some(entry.bytes)
+        Some(u64::from(entry.bytes))
     }
 }
 
