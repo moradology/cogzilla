@@ -2,10 +2,11 @@
 
 /// Interactive MapLibre HTML viewer (`/cog/{tms}/map.html`), matching TiTiler's built-in viewer.
 pub fn build_map_html(tilejson_url: &str) -> String {
-    // Escape `</` so an untrusted query string can never break out of the inline `<script>` tag.
+    // Escape `<` so an untrusted query string can never break out of the inline `<script>` tag
+    // (covers both `</script>` and `<!--<script>` per the WHATWG HTML spec).
     let safe_url_js = serde_json::to_string(tilejson_url)
         .unwrap_or_else(|_| "\"\"".to_string())
-        .replace("</", "<\\/");
+        .replace('<', "\\u003c");
     format!(
         r#"<!DOCTYPE html>
 <html>
@@ -59,11 +60,15 @@ mod tests {
 
     #[test]
     fn escapes_script_close_and_quotes_against_xss() {
-        let malicious = r#"https://example.com/tilejson.json?q=")</script><script>alert(1)</script>"#;
+        let malicious =
+            r#"https://example.com/tilejson.json?q=")</script><!--<script>alert(1)</script>"#;
         let html = build_map_html(malicious);
 
-        // Must not contain a raw `</script>` injected from the URL (only the two template script tags).
+        // Must not contain a raw `</script>` or `<!--<script>` injected from the URL (only the two template script tags).
         assert_eq!(html.matches("</script>").count(), 2);
-        assert!(html.contains(r#"fetch("https://example.com/tilejson.json?q=\")<\/script><script>alert(1)<\/script>")"#));
+        assert!(!html.contains("<!--<script>"));
+        assert!(html.contains(
+            r#"fetch("https://example.com/tilejson.json?q=\")\u003c/script>\u003c!--\u003cscript>alert(1)\u003c/script>")"#
+        ));
     }
 }

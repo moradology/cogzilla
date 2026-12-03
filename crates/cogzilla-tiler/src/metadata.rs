@@ -1,4 +1,4 @@
-//! TiTiler metadata, validation, WMTS capabilities, TileJSON, and map viewer builders.
+//! TiTiler metadata, validation, WMTS capabilities, and TileJSON builders.
 
 use cogzilla_io::OpenedCog;
 use cogzilla_tiff::PlanarConfig;
