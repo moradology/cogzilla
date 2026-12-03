@@ -655,36 +655,6 @@ impl EvictTarget for TileCache {
     }
 }
 
-/// Percent-decode a single query parameter value (`%XX` and `+` -> space).
-fn percent_decode_query_val(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-#[inline]
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Returns `true` if `key` may have been derived from any URI in `uris`.
 ///
 /// Single-COG routes (`/cog/...` or `GET:/cog/...`) carry all of their source URIs in `*url=`
@@ -712,7 +682,7 @@ fn tile_key_affected_by_uris(key: &str, uris: &[&str]) -> bool {
                 return true;
             }
             if v.contains('%') || v.contains('+') {
-                let decoded = percent_decode_query_val(v);
+                let decoded = crate::api::parsing::percent_decode(v);
                 if uris.iter().any(|u| *u == decoded) {
                     return true;
                 }
@@ -1113,5 +1083,40 @@ mod tests {
                 .unwrap();
             assert!(rendered, "{evicted_key} must be evicted on A invalidation");
         }
+    }
+
+    #[test]
+    fn tile_key_affected_by_uris_decodes_plus_percent_utf8_and_malformed() {
+        // `+` and `%20` both decode to ASCII space in query values.
+        assert!(tile_key_affected_by_uris(
+            "/cog/tiles/WebMercatorQuad/0/0/0.png?url=http://origin-a/my+scene%20v1.tif",
+            &["http://origin-a/my scene v1.tif"],
+        ));
+        assert!(!tile_key_affected_by_uris(
+            "/cog/tiles/WebMercatorQuad/0/0/0.png?url=http://origin-a/my+scene%20v1.tif",
+            &["http://origin-a/other.tif"],
+        ));
+
+        // Multi-byte UTF-8 percent-encoded sequences decode losslessly.
+        assert!(tile_key_affected_by_uris(
+            "/cog/tiles/WebMercatorQuad/0/0/0.png?url=http%3A%2F%2Forigin-a%2Fcaf%C3%A9.tif",
+            &["http://origin-a/café.tif"],
+        ));
+
+        // Malformed `%ZZ` and truncated `%2` sequences pass through literally without panicking.
+        assert!(tile_key_affected_by_uris(
+            "/cog/tiles/WebMercatorQuad/0/0/0.png?url=http%3A%2F%2Forigin-a%2Fbad%ZZ%2",
+            &["http://origin-a/bad%ZZ%2"],
+        ));
+        assert!(!tile_key_affected_by_uris(
+            "/cog/tiles/WebMercatorQuad/0/0/0.png?url=http%3A%2F%2Forigin-a%2Fbad%ZZ%2",
+            &["http://origin-a/other.tif"],
+        ));
+
+        // Invalid UTF-8 bytes are decoded lossily to U+FFFD.
+        assert!(tile_key_affected_by_uris(
+            "/cog/tiles/WebMercatorQuad/0/0/0.png?url=http%3A%2F%2Forigin-a%2F%FF.tif",
+            &["http://origin-a/\u{FFFD}.tif"],
+        ));
     }
 }
