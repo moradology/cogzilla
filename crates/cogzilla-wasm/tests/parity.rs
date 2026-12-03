@@ -1256,3 +1256,29 @@ async fn compiled_render_options_handle_lifecycle_and_parity() {
         .unwrap_err();
     assert_eq!(bad.code, WasmError::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn wasm_object_replaced_mid_session_returns_source_changed_1626() {
+    let store = WasmByteStore::new();
+    let uri = "https://example.test/replaced_mid_session_1626.tif";
+    store.insert_remote(uri, make_synthetic_geotiff(32, 32, 1, 10.0));
+
+    let engine = WasmEngine::new(store.clone());
+    // Open object A, pinning its ETag validator in the cached OpenedCog.
+    let meta = engine.open_cog(uri).await.unwrap();
+    assert_eq!((meta.width, meta.height, meta.bands), (32, 32, 1));
+
+    // Replace object A with object B at the same URI (mints a new ETag).
+    store.insert_remote(uri, make_synthetic_geotiff(32, 32, 1, 200.0));
+
+    // Block fetch under A's pinned validator must fail with SourceChanged rather than
+    // decoding B's pixels under A's TIFF index.
+    let err = engine
+        .render_tile(uri, 0, 0, 0, &RenderOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.to_ascii_lowercase().contains("changed"),
+        "expected SourceChanged error when object A is replaced by B mid-session, got: {err:?}"
+    );
+}

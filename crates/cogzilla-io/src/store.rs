@@ -8081,6 +8081,38 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
     }
 
     #[test]
+    fn local_source_metadata_reads_open_fd_across_atomic_rename_1626() {
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("cogzilla_fd_fp_1626_{pid}_{nanos}.bin"));
+        let tmp = std::env::temp_dir().join(format!("cogzilla_fd_fp_1626_{pid}_{nanos}.tmp"));
+
+        // Write file A (128 bytes) and open its file descriptor.
+        std::fs::write(&path, vec![0xAAu8; 128]).unwrap();
+        let meta_a = std::fs::metadata(&path).unwrap();
+        let source = CogSource::open_local(&path).unwrap();
+
+        // Atomically replace path with file B (256 bytes, new inode).
+        std::fs::write(&tmp, vec![0xBBu8; 256]).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        let meta_b = std::fs::metadata(&path).unwrap();
+
+        // local_metadata() must fstat the open FD (file A), not stat(path) (file B).
+        let fd_meta = source.local_metadata().unwrap().expect("local source has fd metadata");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(fd_meta.len(), meta_a.len());
+        assert_ne!(fd_meta.len(), meta_b.len());
+        #[cfg(unix)]
+        {
+            assert_eq!(file_inode(&fd_meta), file_inode(&meta_a));
+            assert_ne!(file_inode(&fd_meta), file_inode(&meta_b));
+        }
+    }
+
+    #[test]
     fn select_validity_sidecar_prefers_internal_mask_exclusively_over_planar_alpha_1628() {
         let mut idx = parse_cog(&build_sparse_tiled_tiff(16, 8, 1)).unwrap();
         let mut ifd = idx.ifds[0].clone();
