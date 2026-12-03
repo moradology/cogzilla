@@ -178,31 +178,6 @@ pub enum CrsModel {
 /// Swiss Oblique Mercator (LV95/LV03), British National Grid (OSGB36), and NAD27 UTM.
 fn well_known_special_projected_epsg(code: u16) -> Option<CrsModel> {
     match code {
-        // Equirectangular / Plate Carrée (WGS84)
-        32662 | 32663 | 4087 => Some(CrsModel::Equirectangular(Equirectangular::new(
-            Ellipsoid::WGS84,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-        ))),
-        // WGS84 / PDC Mercator (lon0 = 150°E)
-        3832 => Some(CrsModel::Mercator(Mercator::new_1sp(
-            Ellipsoid::WGS84,
-            150.0,
-            1.0,
-            0.0,
-            0.0,
-        ))),
-        // WGS84 / Mercator 41 (lat_ts = -41°, lon0 = 100°E)
-        3994 => Some(CrsModel::Mercator(Mercator::new_2sp(
-            Ellipsoid::WGS84,
-            -41.0,
-            100.0,
-            0.0,
-            0.0,
-        ))),
         // OSGB36 / British National Grid (Airy 1830 TM + EPSG:1314 Helmert)
         27700 => Some(CrsModel::DatumShifted {
             inner: Box::new(CrsModel::TransverseMercator(TransverseMercator::new(
@@ -396,13 +371,12 @@ impl CrsModel {
             | Self::EqualEarth(_)
             | Self::HotineObliqueMercator(_) => lookup_epsg_table(self),
             Self::Equirectangular(_) | Self::Mercator(_) | Self::DatumShifted { .. } => {
-                lookup_special_epsg(self)
+                lookup_special_epsg(self).or_else(|| crate::epsg_extended::reverse_lookup(self))
             }
-            Self::ObliqueStereographic(_)
-            | Self::SwissObliqueMercator(_)
-            | Self::Geostationary(_)
-            | Self::RotatedPole(_)
-            | Self::Krovak(_) => None,
+            Self::ObliqueStereographic(_) | Self::SwissObliqueMercator(_) => {
+                crate::epsg_extended::reverse_lookup(self)
+            }
+            Self::Geostationary(_) | Self::RotatedPole(_) | Self::Krovak(_) => None,
         }
     }
 
@@ -458,6 +432,12 @@ impl CrsModel {
         }
         if let Some(def) = crate::epsg::lookup(code) {
             return Ok(def.to_model());
+        }
+        if let Some((model, _unit)) = crate::epsg_extended::lookup_projected(code) {
+            return Ok(model);
+        }
+        if let Some(model) = crate::epsg_extended::lookup_geographic(code) {
+            return Ok(model);
         }
         Err(ProjError::UnsupportedCrs {
             reason: format!("EPSG:{code} is not in the supported list"),
@@ -561,25 +541,38 @@ impl CrsModel {
                     }
                     return Ok(model);
                 }
-                return match crate::epsg::lookup(code) {
-                    Some(def) => {
-                        let expected_unit = match def.unit {
-                            0 => 9001,
-                            1 => 9002,
-                            2 => 9003,
-                            _ => 0,
-                        };
-                        if matches!(gk.proj_linear_units, Some(u) if u != expected_unit && u != 32767)
-                        {
-                            return Err(unsupported(
-                                "projected CRS linear units override conflicts with EPSG definition",
-                            ));
-                        }
-                        Ok(def.to_model())
+                if let Some(def) = crate::epsg::lookup(code) {
+                    let expected_unit = match def.unit {
+                        0 => 9001,
+                        1 => 9002,
+                        2 => 9003,
+                        _ => 0,
+                    };
+                    if matches!(gk.proj_linear_units, Some(u) if u != expected_unit && u != 32767)
+                    {
+                        return Err(unsupported(
+                            "projected CRS linear units override conflicts with EPSG definition",
+                        ));
                     }
-                    // Parameter keys beside an unknown code cannot vouch for its datum.
-                    None => Err(unsupported("projected CRS code is not in the supported list")),
-                };
+                    return Ok(def.to_model());
+                }
+                if let Some((model, unit_id)) = crate::epsg_extended::lookup_projected(code) {
+                    let expected_unit = match unit_id {
+                        0 => 9001,
+                        1 => 9002,
+                        2 => 9003,
+                        _ => 0,
+                    };
+                    if matches!(gk.proj_linear_units, Some(u) if u != expected_unit && u != 32767)
+                    {
+                        return Err(unsupported(
+                            "projected CRS linear units override conflicts with EPSG definition",
+                        ));
+                    }
+                    return Ok(model);
+                }
+                // Parameter keys beside an unknown code cannot vouch for its datum.
+                return Err(unsupported("projected CRS code is not in the supported list"));
             }
         }
 
@@ -587,10 +580,14 @@ impl CrsModel {
         if gk.proj_coord_trans.is_none()
             && (gk.model_type == Some(2) || (gk.model_type.is_none() && gk.geographic_type.is_some()))
             && let Some(gcs) = gk.geographic_type
-                && let Some(model) = well_known_special_geographic_epsg(gcs)
-            {
+        {
+            if let Some(model) = well_known_special_geographic_epsg(gcs) {
                 return Ok(model);
             }
+            if let Some(model) = crate::epsg_extended::lookup_geographic(gcs) {
+                return Ok(model);
+            }
+        }
 
         let sphere_ok = matches!(gk.proj_coord_trans, Some(7 | 10 | 17 | 24 | 28));
         let ellip = Self::wgs84_compatible_ellipsoid(gk, sphere_ok).map_err(unsupported)?;
