@@ -747,6 +747,20 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
     }
 
+    /// Evict the cached [`OpenedCog`], its CRS model, and GPU slabs for `uri` if currently cached.
+    /// Returns `true` when an entry was removed.
+    pub fn evict_cog_by_uri(&self, uri: &str) -> bool {
+        let Some(cog) = self.cog_cache.remove(uri) else {
+            return false;
+        };
+        self.crs_cache.remove(&cog.id);
+        if let Some(gpu) = &self.gpu {
+            gpu.slab_cache.evict_dataset(cog.id);
+            gpu.multi_slab_cache.evict_dataset(cog.id);
+        }
+        true
+    }
+
     /// Open a [`crate::cog_reader::CogReader`] handle for `uri`.
     pub async fn open_cog_reader(
         self: &Arc<Self>,

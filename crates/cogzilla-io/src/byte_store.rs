@@ -959,7 +959,7 @@ impl FetchByteStore {
         );
     }
 
-    fn invalidate_known_size(&self, uri: &str) {
+    pub fn invalidate_known_size(&self, uri: &str) {
         let floor = self.next_size_epoch();
         self.min_size_epoch.set(floor);
         self.known_sizes.borrow_mut().remove(uri);

@@ -1281,27 +1281,116 @@ async fn compiled_render_options_handle_lifecycle_and_parity() {
 }
 
 #[tokio::test]
-async fn wasm_object_replaced_mid_session_returns_source_changed_1626() {
+async fn wasm_object_replaced_mid_session_self_heals_1626_1820() {
     let store = WasmByteStore::new();
     let uri = "https://example.test/replaced_mid_session_1626.tif";
-    store.insert_remote(uri, make_synthetic_geotiff(32, 32, 1, 10.0));
+    store.insert_remote(uri, make_synthetic_geotiff(32, 32, 1, 20.0));
 
     let engine = WasmEngine::new(store.clone());
     // Open object A, pinning its ETag validator in the cached OpenedCog.
     let meta = engine.open_cog(uri).await.unwrap();
     assert_eq!((meta.width, meta.height, meta.bands), (32, 32, 1));
 
-    // Replace object A with object B at the same URI (mints a new ETag).
+    // Confirm a pinned CogReader directly refuses to decode B under A's IFD (#1626 invariant).
+    use cogzilla_tiler::DatasetReader as _;
+    let ctx = std::sync::Arc::new(cogzilla_tiler::TilerContext::new(
+        store.clone(),
+        4 * 1024 * 1024,
+    ));
+    let pinned_reader = cogzilla_tiler::CogReader::open(std::sync::Arc::clone(&ctx), uri)
+        .await
+        .unwrap();
+
+    // Replace object A (val ~20) with object B (val ~200) at the same URI (mints a new ETag).
     store.insert_remote(uri, make_synthetic_geotiff(32, 32, 1, 200.0));
 
-    // Block fetch under A's pinned validator must fail with SourceChanged rather than
-    // decoding B's pixels under A's TIFF index.
-    let err = engine
-        .render_tile(uri, 0, 0, 0, &RenderOptions::default())
-        .await
-        .unwrap_err();
+    let plan = cogzilla_tiler::RenderPlan::default();
+    let geobox = resolve_tile_geobox(None, 0, 0, 0, 256).unwrap();
+    let pinned_err = pinned_reader.render(&geobox, &plan).await.unwrap_err();
     assert!(
-        err.message.to_ascii_lowercase().contains("changed"),
-        "expected SourceChanged error when object A is replaced by B mid-session, got: {err:?}"
+        pinned_err.is_source_changed(),
+        "pinned CogReader must fail with SourceChanged rather than decoding B under A's IFD, got: {pinned_err:?}"
+    );
+
+    // High-level WasmEngine catches SourceChanged, evicts A from cog_cache, reopens B,
+    // and transparently renders B's pixels on the first call (#1820).
+    let opts = RenderOptions {
+        rescale: Some([0.0, 255.0]),
+        ..Default::default()
+    };
+    let rgba = engine
+        .render_tile_rgba(uri, 0, 0, 0, &opts)
+        .await
+        .expect("WasmEngine should self-heal on SourceChanged and render gen-B");
+    assert_eq!(rgba.len(), 256 * 256 * 4);
+    // Center pixel in RGBA grayscale should reflect gen-B (~200..216), not gen-A (~20..36).
+    let center = (128 * 256 + 128) * 4;
+    assert_eq!(rgba[center + 3], 255, "center pixel must be opaque");
+    assert!(
+        rgba[center] >= 180,
+        "expected gen-B pixel >= 180 after ETag rotation self-heal, got {}",
+        rgba[center]
+    );
+}
+
+#[tokio::test]
+async fn wasm_multi_cog_and_mosaic_self_heal_on_etag_rotation_1820() {
+    let store = WasmByteStore::new();
+    let uri_a = "https://example.test/rot_a.tif";
+    let uri_b = "https://example.test/rot_b.tif";
+    store.insert_remote(uri_a, make_synthetic_geotiff(32, 32, 1, 20.0));
+    store.insert_remote(uri_b, make_synthetic_geotiff(32, 32, 1, 30.0));
+
+    let engine = WasmEngine::new(store.clone());
+    engine.open_cog(uri_a).await.unwrap();
+    engine.open_cog(uri_b).await.unwrap();
+
+    // Rotate uri_b in place from ~30 to ~210.
+    store.insert_remote(uri_b, make_synthetic_geotiff(32, 32, 1, 210.0));
+
+    // Multi-COG expression selecting b2 must self-heal and render ~210.
+    let multi_opts = RenderOptions {
+        extra_urls: vec![uri_b.to_string()],
+        expression: Some("b2".into()),
+        rescale: Some([0.0, 255.0]),
+        ..Default::default()
+    };
+    let multi_rgba = engine
+        .render_tile_rgba(uri_a, 0, 0, 0, &multi_opts)
+        .await
+        .expect("MultiCogReader path should self-heal on SourceChanged");
+    let center = (128 * 256 + 128) * 4;
+    assert_eq!(multi_rgba[center + 3], 255);
+    assert!(
+        multi_rgba[center] >= 190,
+        "expected rotated b2 >= 190, got {}",
+        multi_rgba[center]
+    );
+
+    // Separate mosaic test: open uri_c & uri_d (headers cached, blocks not yet cached),
+    // rotate uri_c from ~20 to ~230, and verify MosaicReader (`highest`) self-heals.
+    let uri_c = "https://example.test/rot_c.tif";
+    let uri_d = "https://example.test/rot_d.tif";
+    store.insert_remote(uri_c, make_synthetic_geotiff(32, 32, 1, 20.0));
+    store.insert_remote(uri_d, make_synthetic_geotiff(32, 32, 1, 100.0));
+    engine.open_cog(uri_c).await.unwrap();
+    engine.open_cog(uri_d).await.unwrap();
+
+    store.insert_remote(uri_c, make_synthetic_geotiff(32, 32, 1, 230.0));
+    let mosaic_opts = RenderOptions {
+        extra_urls: vec![uri_d.to_string()],
+        pixel_selection: Some("highest".into()),
+        rescale: Some([0.0, 255.0]),
+        ..Default::default()
+    };
+    let mosaic_rgba = engine
+        .render_tile_rgba(uri_c, 0, 0, 0, &mosaic_opts)
+        .await
+        .expect("MosaicReader path should self-heal on SourceChanged");
+    assert_eq!(mosaic_rgba[center + 3], 255);
+    assert!(
+        mosaic_rgba[center] >= 220,
+        "expected rotated highest mosaic >= 220, got {}",
+        mosaic_rgba[center]
     );
 }

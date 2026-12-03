@@ -222,6 +222,13 @@ mod imp {
             self.coalescer.range_cache().borrow_mut().clear();
         }
 
+        /// Evict cached compressed ranges and known total size for a single URI
+        /// (e.g. after `IoError::SourceChanged` on mid-flight ETag rotation).
+        pub fn invalidate_uri(&self, uri: &str) {
+            self.coalescer.range_cache().borrow_mut().invalidate_uri(uri);
+            self.inner.invalidate_known_size(uri);
+        }
+
         pub fn register_local(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
             let key = uri.into();
             self.local_blobs.borrow_mut().remove(&key);
@@ -461,10 +468,10 @@ mod imp {
                         return Ok(hit);
                     }
                     telemetry.borrow_mut().cache_misses += 1;
-                    coalescer
+                    let res = coalescer
                         .fetch_range(
                             inner,
-                            uri_owned,
+                            uri_owned.clone(),
                             offset,
                             len,
                             validator_owned,
@@ -472,9 +479,16 @@ mod imp {
                                 telemetry.borrow_mut().remote_bytes_fetched += n;
                             },
                         )
-                        .await
+                        .await;
+                    if let Err(ref err) = res
+                        && matches!(err.root(), IoError::SourceChanged { .. })
+                    {
+                        store.invalidate_uri(&uri_owned);
+                    }
+                    res
                 } else {
-                    store
+                    let uri_for_err = uri_owned.clone();
+                    let res = store
                         .singleflight(
                             |f| &mut f.ranges,
                             key,
@@ -492,7 +506,13 @@ mod imp {
                                     .await
                             },
                         )
-                        .await
+                        .await;
+                    if let Err(ref err) = res
+                        && matches!(err.root(), IoError::SourceChanged { .. })
+                    {
+                        store.invalidate_uri(&uri_for_err);
+                    }
+                    res
                 }
             }
         }
@@ -839,6 +859,9 @@ mod imp {
         pub fn set_compressed_range_cache_bytes(&self, _max_bytes: usize) {}
 
         pub fn clear_compressed_range_cache(&self) {}
+
+        /// Evict cached compressed ranges and known total size for a single URI.
+        pub fn invalidate_uri(&self, _uri: &str) {}
 
         /// Seed a simulated remote object for native host tests.
         pub fn insert_remote(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
