@@ -260,9 +260,21 @@ pub async fn open_zarr_asset<S: ZarrByteStore>(
         cube_vars_hint,
         require_pinned,
     } = *opts;
-    let (adapter, hierarchy, validator) = open_store_and_hierarchy_url(store, caches, href)
+    let (adapter, mut hierarchy, validator) = open_store_and_hierarchy_url(store, caches, href)
         .await
         .map_err(zarr_err_to_tiler_err)?;
+    if hierarchy.is_unlistable()
+        && let Some(var_name) = variable_hint.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let mut probed = (*hierarchy).clone();
+        if probed
+            .probe_variable(&adapter, group_hint, var_name)
+            .await
+            .map_err(zarr_err_to_tiler_err)?
+        {
+            hierarchy = Arc::new(probed);
+        }
+    }
     let group = hierarchy
         .group(group_hint)
         .map_err(zarr_err_to_tiler_err)?;

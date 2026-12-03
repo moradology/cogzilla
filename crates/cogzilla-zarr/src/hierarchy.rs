@@ -392,6 +392,264 @@ impl ZarrHierarchy {
             }),
         }
     }
+
+    /// Directly probe a named variable (plus its enclosing group, declared coordinate
+    /// dimensions, `coordinates`, and `grid_mapping` / `spatial_ref` sibling arrays) into
+    /// an unconsolidated, unlistable hierarchy (#1830).
+    ///
+    /// Returns `Ok(false)` without issuing any store reads when this hierarchy is not
+    /// unlistable or the target variable is already loaded.
+    pub async fn probe_variable(
+        &mut self,
+        store: &dyn ZarrStore,
+        group_path: Option<&str>,
+        variable: &str,
+    ) -> Result<bool, ZarrError> {
+        let var_name = variable.trim();
+        if var_name.is_empty() {
+            return Ok(false);
+        }
+        let group_norm = group_path.map(normalize_path).unwrap_or_default();
+        if !self.has_unlistable_ancestor(&group_norm) {
+            return Ok(false);
+        }
+        if !is_safe_relative_name(var_name) {
+            return Err(ZarrError::VariableNotFound {
+                requested: var_name.to_string(),
+                available: Vec::new(),
+            });
+        }
+        if !group_norm.is_empty() && !is_safe_relative_path(&group_norm) {
+            return Err(ZarrError::GroupNotFound {
+                path: group_path.unwrap_or("").to_string(),
+            });
+        }
+        let var_path = join_group_child(&group_norm, var_name);
+        if matches!(self.nodes.get(&var_path), Some(ZarrNode::Array(_))) {
+            return Ok(false);
+        }
+
+        let mut total_meta_bytes: usize = 0;
+
+        // 1. If a non-root subgroup was requested and isn't in `nodes` yet, probe it directly.
+        if !group_norm.is_empty() && !self.nodes.contains_key(&group_norm) {
+            match self.version {
+                ZarrVersion::V3 => {
+                    let key = format!("{group_norm}/zarr.json");
+                    let Some(raw) = store.get(&key).await? else {
+                        return Err(ZarrError::GroupNotFound {
+                            path: group_path.unwrap_or("").to_string(),
+                        });
+                    };
+                    charge_hierarchy_meta_bytes(&mut total_meta_bytes, raw.len())?;
+                    let val: Value = serde_json::from_slice(&raw)?;
+                    let nt = val
+                        .get("node_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("group");
+                    if nt != "group" {
+                        return Err(ZarrError::GroupNotFound {
+                            path: group_path.unwrap_or("").to_string(),
+                        });
+                    }
+                    let attrs = val.get("attributes").map(object_map).unwrap_or_default();
+                    self.nodes
+                        .insert(group_norm.clone(), ZarrNode::Group(GroupMeta { attributes: attrs }));
+                    self.unlistable_groups.insert(group_norm.clone());
+                }
+                ZarrVersion::V2 => {
+                    let key = format!("{group_norm}/.zgroup");
+                    let Some(raw) = store.get(&key).await? else {
+                        return Err(ZarrError::GroupNotFound {
+                            path: group_path.unwrap_or("").to_string(),
+                        });
+                    };
+                    charge_hierarchy_meta_bytes(&mut total_meta_bytes, raw.len())?;
+                    validate_v2_group(&raw)?;
+                    let attrs = fetch_v2_attrs(store, &group_norm).await?;
+                    self.nodes
+                        .insert(group_norm.clone(), ZarrNode::Group(GroupMeta { attributes: attrs }));
+                    self.unlistable_groups.insert(group_norm.clone());
+                }
+            }
+        }
+
+        // 2. Probe the target variable array directly by path.
+        let Some((var_meta, var_bytes)) = probe_array_meta(store, self.version, &var_path).await?
+        else {
+            return Err(ZarrError::VariableNotFound {
+                requested: var_name.to_string(),
+                available: Vec::new(),
+            });
+        };
+        charge_hierarchy_meta_bytes(&mut total_meta_bytes, var_bytes)?;
+
+        // 3. Collect sibling coordinate & grid_mapping candidate names referenced by the variable.
+        let mut candidates = BTreeSet::new();
+        if let Some(ref dims) = var_meta.dimension_names {
+            for dim in dims.iter().flatten() {
+                if is_safe_relative_name(dim) {
+                    candidates.insert(dim.clone());
+                }
+            }
+        }
+        match var_meta.attributes.get("coordinates") {
+            Some(Value::String(coords_str)) => {
+                for tok in coords_str.split_whitespace() {
+                    if is_safe_relative_name(tok) {
+                        candidates.insert(tok.to_string());
+                    }
+                }
+            }
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(tok) = item.as_str()
+                        && is_safe_relative_name(tok)
+                    {
+                        candidates.insert(tok.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(gm_str) = var_meta.attributes.get("grid_mapping").and_then(Value::as_str) {
+            for gm_name in parse_grid_mapping_names(gm_str) {
+                if is_safe_relative_name(gm_name) {
+                    candidates.insert(gm_name.to_string());
+                }
+            }
+        }
+        // Implicit CRS sibling fallback order matching `crs::resolve_crs_with_units_inner`.
+        candidates.insert("spatial_ref".to_string());
+        candidates.insert("crs".to_string());
+        candidates.remove(var_name);
+
+        let version = self.version;
+        let max_siblings = MAX_PROBE_SIBLINGS.min(
+            MAX_HIERARCHY_NODES.saturating_sub(self.nodes.len().saturating_add(1)),
+        );
+        let sibling_paths: Vec<String> = candidates
+            .into_iter()
+            .map(|name| join_group_child(&group_norm, &name))
+            .filter(|path| !self.nodes.contains_key(path))
+            .take(max_siblings)
+            .collect();
+
+        // 4. Probe candidate sibling arrays with bounded concurrency and cumulative metadata cap.
+        use futures_util::stream::{self, StreamExt};
+        let mut probed_siblings = Vec::with_capacity(sibling_paths.len());
+        let mut fetches = stream::iter(sibling_paths.into_iter().map(|path| async move {
+            let res = probe_array_meta(store, version, &path).await?;
+            Ok::<_, ZarrError>((path, res))
+        }))
+        .buffer_unordered(MAX_PROBE_CONCURRENCY);
+
+        while let Some(res) = fetches.next().await {
+            let (path, meta_opt) = res?;
+            if let Some((meta, meta_bytes)) = meta_opt {
+                charge_hierarchy_meta_bytes(&mut total_meta_bytes, meta_bytes)?;
+                probed_siblings.push((path, meta));
+            }
+        }
+
+        self.nodes.insert(var_path, ZarrNode::Array(var_meta));
+        for (path, meta) in probed_siblings {
+            self.nodes.insert(path, ZarrNode::Array(meta));
+        }
+
+        tracing::debug!(
+            group = %group_norm,
+            variable = %var_name,
+            nodes = self.nodes.len(),
+            "directly probed variable and sibling coordinates in unconsolidated Zarr store"
+        );
+        Ok(true)
+    }
+}
+
+const MAX_PROBE_SIBLINGS: usize = 64;
+const MAX_PROBE_CONCURRENCY: usize = 8;
+
+fn charge_hierarchy_meta_bytes(total: &mut usize, add: usize) -> Result<(), ZarrError> {
+    *total = total.saturating_add(add);
+    if *total > MAX_HIERARCHY_METADATA_BYTES {
+        return Err(ZarrError::CapExceeded {
+            kind: "hierarchy metadata bytes",
+            computed: *total,
+            cap: MAX_HIERARCHY_METADATA_BYTES,
+        });
+    }
+    Ok(())
+}
+
+fn is_safe_relative_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.chars().any(|c| {
+            matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_control()
+        })
+}
+
+fn is_safe_relative_path(path: &str) -> bool {
+    !path.is_empty() && path.split('/').all(is_safe_relative_name)
+}
+
+fn join_group_child(group_norm: &str, child: &str) -> String {
+    if group_norm.is_empty() {
+        child.to_string()
+    } else {
+        format!("{group_norm}/{child}")
+    }
+}
+
+/// Extract grid-mapping variable name(s) from a CF `grid_mapping` attribute
+/// (supports `"spatial_ref"`, `"crs: x y"`, `"crs:x y"`, and `"crs1: x y crs2: lat lon"`).
+fn parse_grid_mapping_names(raw: &str) -> Vec<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.contains(':') {
+        trimmed
+            .split_whitespace()
+            .filter_map(|tok| tok.split_once(':').map(|(left, _)| left))
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        trimmed.split_whitespace().take(1).collect()
+    }
+}
+
+async fn probe_array_meta(
+    store: &dyn ZarrStore,
+    version: ZarrVersion,
+    array_path: &str,
+) -> Result<Option<(ArrayMeta, usize)>, ZarrError> {
+    match version {
+        ZarrVersion::V3 => {
+            let key = format!("{array_path}/zarr.json");
+            let Some(raw) = store.get(&key).await? else {
+                return Ok(None);
+            };
+            let bytes = raw.len();
+            let val: Value = serde_json::from_slice(&raw)?;
+            if val.get("node_type").and_then(Value::as_str) != Some("array") {
+                return Ok(None);
+            }
+            Ok(Some((ArrayMeta::from_v3_value_listed(&val)?, bytes)))
+        }
+        ZarrVersion::V2 => {
+            let key = format!("{array_path}/.zarray");
+            let Some(raw) = store.get(&key).await? else {
+                return Ok(None);
+            };
+            let zattrs_key = format!("{array_path}/.zattrs");
+            let zattrs = store.get(&zattrs_key).await?;
+            let bytes = raw.len().saturating_add(zattrs.as_ref().map_or(0, Vec::len));
+            Ok(Some((ArrayMeta::from_v2_listed(&raw, zattrs.as_deref())?, bytes)))
+        }
+    }
 }
 
 /// View over a single group inside a [`ZarrHierarchy`] (root or `?group=` subtree).
@@ -2286,5 +2544,123 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err2, ZarrError::CapExceeded { kind: "hierarchy metadata bytes", .. }));
+    }
+
+    #[tokio::test]
+    async fn probe_variable_discovers_v3_and_v2_arrays_in_unlistable_stores_1830() {
+        /// Wrapper around `MemoryStore` that returns `Ok(None)` from `list_dir` (like HTTP/WASM).
+        struct UnlistableStore(MemoryStore);
+        impl ZarrStore for UnlistableStore {
+            fn get<'a>(
+                &'a self,
+                key: &'a str,
+            ) -> crate::store::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                self.0.get(key)
+            }
+            fn list_dir<'a>(
+                &'a self,
+                _prefix: &'a str,
+            ) -> crate::store::BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+
+        // 1. Unconsolidated Zarr v3 store (root group + temp + coords + grid_mapping + spatial_ref).
+        let mut mem_v3 = MemoryStore::new();
+        mem_v3.insert("zarr.json", r#"{"zarr_format":3,"node_type":"group","attributes":{}}"#);
+        mem_v3.insert(
+            "temp/zarr.json",
+            r#"{
+                "zarr_format":3,"node_type":"array","shape":[2,4,4],"data_type":"float32",
+                "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,4,4]}},
+                "chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},
+                "fill_value":"NaN",
+                "codecs":[{"name":"bytes","configuration":{"endian":"little"}}],
+                "dimension_names":["time","latitude","longitude"],
+                "attributes":{"coordinates":["extra_coord"],"grid_mapping":"crs:latitude longitude"}
+            }"#,
+        );
+        for (name, shape) in [
+            ("time", "[2]"),
+            ("latitude", "[4]"),
+            ("longitude", "[4]"),
+            ("extra_coord", "[4]"),
+            ("crs", "[1]"),
+            ("spatial_ref", "[1]"),
+        ] {
+            mem_v3.insert(
+                format!("{name}/zarr.json"),
+                format!(
+                    r#"{{
+                        "zarr_format":3,"node_type":"array","shape":{shape},"data_type":"float64",
+                        "chunk_grid":{{"name":"regular","configuration":{{"chunk_shape":{shape}}}}},
+                        "chunk_key_encoding":{{"name":"default","configuration":{{"separator":"/"}}}},
+                        "fill_value":"NaN",
+                        "codecs":[{{"name":"bytes","configuration":{{"endian":"little"}}}}],
+                        "dimension_names":["{name}"],
+                        "attributes":{{}}
+                    }}"#
+                ),
+            );
+        }
+        let store_v3 = UnlistableStore(mem_v3);
+        let mut h3 = ZarrHierarchy::open(&store_v3).await.unwrap();
+        assert_eq!(h3.open_mode, OpenMode::V3Unlistable);
+        assert!(h3.probe_variable(&store_v3, None, "temp").await.unwrap());
+        for expected in ["temp", "time", "latitude", "longitude", "extra_coord", "crs", "spatial_ref"] {
+            assert!(h3.array(expected).is_some(), "expected {expected} to be probed");
+        }
+        // Second probe of the same variable is a no-op (Ok(false)).
+        assert!(!h3.probe_variable(&store_v3, None, "temp").await.unwrap());
+        // Missing variable returns VariableNotFound; path traversal returns VariableNotFound.
+        assert!(matches!(
+            h3.probe_variable(&store_v3, None, "nonexistent").await,
+            Err(ZarrError::VariableNotFound { .. })
+        ));
+        assert!(matches!(
+            h3.probe_variable(&store_v3, None, "../temp").await,
+            Err(ZarrError::VariableNotFound { .. })
+        ));
+        for bad in ["temp?sig=1", "temp#frag", "%2e%2e"] {
+            assert!(matches!(
+                h3.probe_variable(&store_v3, None, bad).await,
+                Err(ZarrError::VariableNotFound { .. })
+            ));
+        }
+
+        // 2. Unconsolidated Zarr v2 store with nested subgroup `sub`.
+        let mut mem_v2 = MemoryStore::new();
+        mem_v2.insert(".zgroup", r#"{"zarr_format":2}"#);
+        mem_v2.insert("sub/.zgroup", r#"{"zarr_format":2}"#);
+        mem_v2.insert(
+            "sub/sst/.zarray",
+            r#"{"zarr_format":2,"shape":[4,4],"chunks":[4,4],"dtype":"<f4","compressor":null,"fill_value":"NaN","order":"C","filters":null}"#,
+        );
+        mem_v2.insert(
+            "sub/sst/.zattrs",
+            r#"{"_ARRAY_DIMENSIONS":["y","x"],"grid_mapping":"spatial_ref"}"#,
+        );
+        for name in ["y", "x", "spatial_ref"] {
+            mem_v2.insert(
+                format!("sub/{name}/.zarray"),
+                r#"{"zarr_format":2,"shape":[4],"chunks":[4],"dtype":"<f8","compressor":null,"fill_value":"NaN","order":"C","filters":null}"#,
+            );
+            mem_v2.insert(
+                format!("sub/{name}/.zattrs"),
+                format!(r#"{{"_ARRAY_DIMENSIONS":["{name}"]}}"#),
+            );
+        }
+        let store_v2 = UnlistableStore(mem_v2);
+        let mut h2 = ZarrHierarchy::open(&store_v2).await.unwrap();
+        assert_eq!(h2.open_mode, OpenMode::V2Unlistable);
+        assert!(h2.probe_variable(&store_v2, Some("sub"), "sst").await.unwrap());
+        assert!(h2.group(Some("sub")).is_ok());
+        for expected in ["sub/sst", "sub/y", "sub/x", "sub/spatial_ref"] {
+            assert!(h2.array(expected).is_some(), "expected {expected} to be probed");
+        }
+        assert!(matches!(
+            h2.probe_variable(&store_v2, Some("missing_grp"), "sst").await,
+            Err(ZarrError::GroupNotFound { .. })
+        ));
     }
 }
