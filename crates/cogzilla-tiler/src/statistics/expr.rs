@@ -184,6 +184,7 @@ pub(super) fn compute_expression_statistics_cpu(
                 let cache_key = crate::gpu::GpuBackend::multiband_key(
                     cog.id,
                     ifd_idx,
+                    cogzilla_raster::DecodeMask::Apply,
                     &prog.used_bands,
                     &srcs,
                 );

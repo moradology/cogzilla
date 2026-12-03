@@ -178,16 +178,26 @@ async fn try_render_pansharpen_gpu<S: CogBlockStore>(
     let (pan_refs, pan_sc, pan_off) = pan_grid.band_source_refs(0, nodata_override, unscale);
     let pan_src = build_band_source(&pan_grid, &pan_refs, pan_sc, pan_off, nodata_override);
 
-    let ms_cache_key = ms_grid.single_cog.then(|| {
-        GpuBackend::multiband_key(ms_grid.primary_id, ms_grid.gpu_ifd_idx, &ms_src_bands, &ms_srcs)
-    }).flatten();
+    let ms_cache_key = ms_grid
+        .single_cog
+        .then(|| {
+            GpuBackend::multiband_key(
+                ms_grid.primary_id,
+                ms_grid.ifd_idx,
+                ms_grid.decode_mask,
+                &ms_src_bands,
+                &ms_srcs,
+            )
+        })
+        .flatten();
 
     let Some(bytes) = gpu.try_render_pansharpen_dual(&crate::gpu_types::PansharpenDualRequest {
         ms_cache_key,
         ms_coords: ms_grid.coord_map.as_gpu_source(w, h),
         ms_srcs: &ms_srcs,
         pan_cog_id: pan_grid.primary_id,
-        pan_ifd_idx: pan_grid.gpu_ifd_idx,
+        pan_ifd_idx: pan_grid.ifd_idx,
+        pan_decode_mask: pan_grid.decode_mask,
         pan_band0: pan_src_band[0].saturating_sub(1),
         pan_coords: pan_grid.coord_map.as_gpu_source(w, h),
         pan_src: &pan_src,

@@ -99,6 +99,7 @@ fn main() {
         domain: SlabKey::DOMAIN_COG,
         dataset_id: 42,
         ifd_idx: 0,
+        decode_mask: cogzilla_gpu::DecodeMask::Apply,
         band: 0,
         tx: 0,
         ty: 0,

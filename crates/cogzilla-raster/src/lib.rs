@@ -95,6 +95,33 @@ pub use work::{
     checked_working_bytes,
 };
 
+/// Whether per-pixel alpha/nodata mask application is active when decoding source blocks.
+///
+/// Distinguishes masked decodes ([`DecodeMask::Apply`], the default) from unmasked decodes
+/// ([`DecodeMask::Bypass`], used when `return_mask = false` on a dataset with an alpha or mask
+/// band) so GPU slab caches never alias masked and unmasked slabs for the same IFD.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DecodeMask {
+    /// Apply alpha/mask bands during block decode (default).
+    #[default]
+    Apply,
+    /// Bypass alpha/mask application during block decode (preserving raw values under alpha=0).
+    Bypass,
+}
+
+impl DecodeMask {
+    /// Resolve the decode mask mode given whether the source IFD has an alpha/mask band
+    /// and whether the caller requested mask application (`return_mask`).
+    #[inline]
+    pub const fn from_mask_mode(has_alpha_or_mask: bool, return_mask: bool) -> Self {
+        if !return_mask && has_alpha_or_mask {
+            Self::Bypass
+        } else {
+            Self::Apply
+        }
+    }
+}
+
 /// Whether a floating-point validity mask sample represents a valid pixel.
 ///
 /// Works uniformly across both mask conventions used in cogzilla:

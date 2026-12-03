@@ -39,64 +39,101 @@ pub use super::selection::{
     resolve_temporal_axis_and_slices, resolve_zarr_selection,
 };
 
+/// Returns `true` iff `validator` proves immutable snapshot / chunk-level freshness
+/// (matching [`crate::zarr::cache::StoreFreshness::ImmutableSnapshot`], currently Icechunk
+/// content-addressed snapshots prefixed with `"icechunk:"`).
+///
+/// Mutable Zarr stores (local filesystem, HTTP/S3, Kerchunk) only stamp hierarchy metadata or
+/// a TTL generation, so individual chunks may be rewritten independently of `validator`;
+/// returning `false` causes [`make_zarr_slab_key`] / [`make_zarr_multiband_key`] to return
+/// `None` so requests still run on GPU without caching stale slabs.
+pub(crate) fn zarr_validator_is_chunk_immutable(validator: &str) -> bool {
+    validator
+        .strip_prefix("icechunk:")
+        .is_some_and(|rest| !rest.split('|').next().unwrap_or("").is_empty())
+}
+
 fn build_gpu_source_key<'a>(
     store_url: &'a str,
     validator: &'a str,
     array_path: &'a str,
     selection: &'a ZarrBandSelection,
+    unscale: bool,
     lon_wrap_shift: bool,
     nodata_override: Option<f64>,
 ) -> ZarrGpuSourceKey<'a> {
-    let (pinned_slices, temporal_op, temporal_slices) = match selection {
-        ZarrBandSelection::Single(p) => (p.as_slice(), None, &[][..]),
-        ZarrBandSelection::Temporal(plan) => (&[][..], Some(plan.op), plan.slices.as_slice()),
-    };
+    let (pinned_slices, temporal_axis, temporal_op, temporal_params, temporal_slices) =
+        match selection {
+            ZarrBandSelection::Single(p) => (p.as_slice(), None, None, None, &[][..]),
+            ZarrBandSelection::Temporal(plan) => (
+                plan.pinned.as_slice(),
+                Some(plan.time_axis),
+                Some(plan.op),
+                Some(plan.params),
+                plan.slices.as_slice(),
+            ),
+        };
     ZarrGpuSourceKey {
         store_url,
         store_validator: validator,
         array_path,
         pinned_slices,
+        temporal_axis,
         temporal_op,
+        temporal_params,
         temporal_slices,
+        unscale,
         lon_wrap_shift: u32::from(lon_wrap_shift),
         nodata_override,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn make_zarr_slab_key(
     store_url: &str,
     validator: &str,
     array_path: &str,
     selection: &ZarrBandSelection,
+    unscale: bool,
     lon_wrap_shift: bool,
     nodata_override: Option<f64>,
     src: &BandSource<'_>,
 ) -> Option<SlabKey> {
+    if !zarr_validator_is_chunk_immutable(validator) {
+        return None;
+    }
     let zkey = build_gpu_source_key(
         store_url,
         validator,
         array_path,
         selection,
+        unscale,
         lon_wrap_shift,
         nodata_override,
     );
     GpuBackend::zarr_slab_key(&zkey, 0, src)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn make_zarr_multiband_key(
     store_url: &str,
     validator: &str,
     array_path: &str,
     selection: &ZarrBandSelection,
+    unscale: bool,
     lon_wrap_shift: bool,
     nodata_override: Option<f64>,
     src: &BandSource<'_>,
 ) -> Option<MultiBandSlabKey> {
+    if !zarr_validator_is_chunk_immutable(validator) {
+        return None;
+    }
     let zkey = build_gpu_source_key(
         store_url,
         validator,
         array_path,
         selection,
+        unscale,
         lon_wrap_shift,
         nodata_override,
     );
@@ -179,6 +216,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
         validator,
         array_path,
         selection,
+        opts.unscale,
         built.lon_wrap_shift,
         opts.nodata,
         src,
@@ -223,6 +261,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
                     validator,
                     array_path,
                     selection,
+                    opts.unscale,
                     built.lon_wrap_shift,
                     opts.nodata,
                     src,
@@ -326,6 +365,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
                 validator,
                 array_path,
                 selection,
+                opts.unscale,
                 built.lon_wrap_shift,
                 opts.nodata,
                 src,
@@ -1195,5 +1235,220 @@ mod tests {
             ..ZarrRenderOpts::default()
         };
         assert_eq!(zarr_exact_int64_dtype(&meta, &styled, &spec, &sel), None);
+    }
+
+    #[test]
+    fn zarr_gpu_source_key_preserves_temporal_pinned_params_and_freshness_guard() {
+        use cogzilla_raster::TemporalOp;
+        use cogzilla_zarr::{TemporalParams, TemporalSlice};
+
+        let slices = vec![
+            TemporalSlice {
+                slice_idx: 0,
+                t_val: 0.0,
+                is_last: false,
+            },
+            TemporalSlice {
+                slice_idx: 1,
+                t_val: 1.0,
+                is_last: true,
+            },
+        ];
+        let plan_a = TemporalPlan {
+            op: TemporalOp::Mean,
+            params: TemporalParams::default(),
+            time_axis: 0,
+            pinned: vec![(1, 0)],
+            slices: slices.clone(),
+        };
+        let plan_b = TemporalPlan {
+            pinned: vec![(1, 2)],
+            ..plan_a.clone()
+        };
+        let sel_a = ZarrBandSelection::Temporal(plan_a);
+        let sel_b = ZarrBandSelection::Temporal(plan_b);
+
+        let key_a = build_gpu_source_key(
+            "s3://bucket/cube.zarr",
+            "icechunk:snap-001|cfg-v1",
+            "temp",
+            &sel_a,
+            true,
+            false,
+            None,
+        );
+        let key_b = build_gpu_source_key(
+            "s3://bucket/cube.zarr",
+            "icechunk:snap-001|cfg-v1",
+            "temp",
+            &sel_b,
+            true,
+            false,
+            None,
+        );
+        assert_eq!(key_a.pinned_slices, &[(1, 0)]);
+        assert_eq!(key_b.pinned_slices, &[(1, 2)]);
+        assert_eq!(key_a.temporal_axis, Some(0));
+        assert_eq!(key_a.temporal_op, Some(TemporalOp::Mean));
+        assert_eq!(key_a.temporal_params, Some(TemporalParams::default()));
+        assert!(key_a.unscale);
+
+        let blocks: Vec<Option<&cogzilla_codec::DecodedBand>> = vec![None];
+        let src = BandSource::new(16, 16, 16, 16, 0, 0, 1, 1, &blocks);
+
+        // Mutable Zarr stores lacking immutable snapshot / chunk-level freshness evidence
+        // must return None so GPU renders bypass the persistent slab cache.
+        for mutable_validator in [
+            "",
+            "fs:none",
+            "fs:zarr.json:100:1",
+            "e:\"abc\"#mgen:1",
+            "icechunk:",
+            "icechunk:|cfg-v1",
+        ] {
+            assert!(
+                make_zarr_slab_key(
+                    "file:///tmp/mutable.zarr",
+                    mutable_validator,
+                    "temp",
+                    &sel_a,
+                    false,
+                    false,
+                    None,
+                    &src,
+                )
+                .is_none(),
+                "mutable validator {mutable_validator:?} must not produce a SlabKey"
+            );
+            assert!(
+                make_zarr_multiband_key(
+                    "file:///tmp/mutable.zarr",
+                    mutable_validator,
+                    "temp",
+                    &sel_a,
+                    false,
+                    false,
+                    None,
+                    &src,
+                )
+                .is_none(),
+                "mutable validator {mutable_validator:?} must not produce a MultiBandSlabKey"
+            );
+        }
+
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+        {
+            let imm = "icechunk:snap-001|cfg-v1";
+            let k_a = make_zarr_slab_key(
+                "s3://bucket/cube.zarr",
+                imm,
+                "temp",
+                &sel_a,
+                true,
+                false,
+                None,
+                &src,
+            )
+            .expect("immutable snapshot produces SlabKey");
+            let k_b = make_zarr_slab_key(
+                "s3://bucket/cube.zarr",
+                imm,
+                "temp",
+                &sel_b,
+                true,
+                false,
+                None,
+                &src,
+            )
+            .expect("immutable snapshot produces SlabKey");
+            assert_ne!(
+                k_a, k_b,
+                "temporal reductions with different plan.pinned must have distinct GPU SlabKeys"
+            );
+
+            let mb_a = make_zarr_multiband_key(
+                "s3://bucket/cube.zarr",
+                imm,
+                "temp",
+                &sel_a,
+                true,
+                false,
+                None,
+                &src,
+            )
+            .expect("immutable snapshot produces MultiBandSlabKey");
+            let mb_b = make_zarr_multiband_key(
+                "s3://bucket/cube.zarr",
+                imm,
+                "temp",
+                &sel_b,
+                true,
+                false,
+                None,
+                &src,
+            )
+            .expect("immutable snapshot produces MultiBandSlabKey");
+            assert_ne!(
+                mb_a, mb_b,
+                "temporal reductions with different plan.pinned must have distinct MultiBandSlabKeys"
+            );
+
+            // Different unscale / time_axis / reduction params also produce distinct keys.
+            let k_no_unscale = make_zarr_slab_key(
+                "s3://bucket/cube.zarr",
+                imm,
+                "temp",
+                &sel_a,
+                false,
+                false,
+                None,
+                &src,
+            )
+            .unwrap();
+            assert_ne!(k_a, k_no_unscale);
+
+            let sel_axis1 = ZarrBandSelection::Temporal(TemporalPlan {
+                op: TemporalOp::Mean,
+                params: TemporalParams::default(),
+                time_axis: 1,
+                pinned: vec![(1, 0)],
+                slices: slices.clone(),
+            });
+            let k_axis1 = make_zarr_slab_key(
+                "s3://bucket/cube.zarr",
+                imm,
+                "temp",
+                &sel_axis1,
+                true,
+                false,
+                None,
+                &src,
+            )
+            .unwrap();
+            assert_ne!(k_a, k_axis1);
+
+            let sel_thresh = ZarrBandSelection::Temporal(TemporalPlan {
+                op: TemporalOp::Mean,
+                params: TemporalParams {
+                    threshold: Some(25.0),
+                    ..TemporalParams::default()
+                },
+                time_axis: 0,
+                pinned: vec![(1, 0)],
+                slices,
+            });
+            let k_thresh = make_zarr_slab_key(
+                "s3://bucket/cube.zarr",
+                imm,
+                "temp",
+                &sel_thresh,
+                true,
+                false,
+                None,
+                &src,
+            )
+            .unwrap();
+            assert_ne!(k_a, k_thresh);
+        }
     }
 }

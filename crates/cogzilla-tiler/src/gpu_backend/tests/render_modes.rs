@@ -53,7 +53,7 @@ fn raw_f32_single_dem_and_expr_match_cpu() {
 
     // 1. Single-band RawF32 Lanczos
     if let Some(raw) = gpu.try_render_bbox_single_band_f32(
-        GpuBackend::cog_slab_key(500, 0, 0, &s0),
+        GpuBackend::cog_slab_key(500, 0, DecodeMask::Apply, 0, &s0),
         coords,
         &s0,
         ResampleMode::Lanczos,
@@ -160,7 +160,7 @@ fn raw_f32_single_dem_and_expr_match_cpu() {
     ];
     for &(alg, dx, dy, tol) in dem_cases {
         if let Some(raw) = gpu.try_render_bbox_dem_f32(
-            GpuBackend::cog_slab_key(500, 0, 0, &s0),
+            GpuBackend::cog_slab_key(500, 0, DecodeMask::Apply, 0, &s0),
             BboxCoordSource::Separable {
                 u: &u_coords,
                 v: &v_coords,
@@ -222,7 +222,7 @@ fn raw_f32_single_dem_and_expr_match_cpu() {
     // Multi-scale TPI (radius = 2..=32) now executes via 2-pass separable shared-memory WGSL on GPU.
     let tpi16_gpu = gpu
         .try_render_bbox_dem_f32(
-            GpuBackend::cog_slab_key(500, 0, 0, &s0),
+            GpuBackend::cog_slab_key(500, 0, DecodeMask::Apply, 0, &s0),
             coords,
             &s0,
             DemTileParams::isotropic(
@@ -241,7 +241,7 @@ fn raw_f32_single_dem_and_expr_match_cpu() {
     // 3. Expr NDVI RawF32 Lanczos
     let ndvi = ExprProgram::compile("(b1-b2)/(b1+b2)").unwrap();
     let srcs = [s0, s1];
-    let key = GpuBackend::multiband_key(500, 0, &ndvi.used_bands, &srcs);
+    let key = GpuBackend::multiband_key(500, 0, DecodeMask::Apply, &ndvi.used_bands, &srcs);
     if let Some(raw) = gpu.try_render_bbox_expr_f32(
         key,
         BboxCoordSource::Separable {
@@ -341,7 +341,7 @@ fn spectral_indices_match_cpu() {
     ] {
         let srcs = &all_srcs[..expr.required_bands()];
         let bands_1based: Vec<u16> = (1..=srcs.len() as u16).collect();
-        let key = GpuBackend::multiband_key(888, 0, &bands_1based, srcs);
+        let key = GpuBackend::multiband_key(888, 0, DecodeMask::Apply, &bands_1based, srcs);
         if let Some(raw) = gpu.try_render_bbox_spectral_f32(
             key,
             BboxCoordSource::Separable {
@@ -436,7 +436,7 @@ fn lupton_rgb_matches_cpu() {
     let u_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
     let v_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
     let cf = ColorFormula::parse("Saturation 1.25").unwrap();
-    let key = GpuBackend::multiband_key(889, 0, &[1, 2, 3], &srcs);
+    let key = GpuBackend::multiband_key(889, 0, DecodeMask::Apply, &[1, 2, 3], &srcs);
     if let Some(gpu_rgba) = gpu.try_render_bbox_lupton_rgb(
         key,
         BboxCoordSource::Separable {
@@ -554,7 +554,7 @@ fn batched_single_band_tiles_match_single_render() {
         for idx in [0usize, 5, 10, 15] {
             let single = gpu
                 .try_render_bbox_single_band_with_lut(
-                    GpuBackend::cog_slab_key(4242, 0, 0, &src),
+                    GpuBackend::cog_slab_key(4242, 0, DecodeMask::Apply, 0, &src),
                     BboxCoordSource::Separable {
                         u: &u_vecs[idx],
                         v: &v_vecs[idx],
@@ -625,7 +625,7 @@ fn sar_rgb_and_color_formula_match_cpu() {
         format: OutputFormat::RawRgba,
     };
     let cf = ColorFormula::parse("Gamma RGB 1.3 Saturation 1.15").unwrap();
-    let key = GpuBackend::multiband_key(5555, 0, &[1, 2], &srcs);
+    let key = GpuBackend::multiband_key(5555, 0, DecodeMask::Apply, &[1, 2], &srcs);
 
     if let Some(rgba) = gpu.try_render_bbox_sar_rgb(
         key,
@@ -741,7 +741,7 @@ fn color_formula_and_custom_lut_folding_match_cpu() {
         format: OutputFormat::RawRgba,
     };
     if let Some(rgba) = gpu.try_render_bbox_single_band_with_lut(
-        GpuBackend::cog_slab_key(9090, 0, 0, &src),
+        GpuBackend::cog_slab_key(9090, 0, DecodeMask::Apply, 0, &src),
         BboxCoordSource::Separable {
             u: &u_coords,
             v: &v_coords,
@@ -982,7 +982,7 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
             };
             let cm_rgba = gpu
                 .try_render_bbox_single_band_with_lut(
-                    GpuBackend::cog_slab_key(9100, 0, 0, s0),
+                    GpuBackend::cog_slab_key(9100, 0, DecodeMask::Apply, 0, s0),
                     coords,
                     s0,
                     StyledOutput {
@@ -1039,7 +1039,7 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
             };
             let rgb_rgba = gpu
                 .try_render_bbox_rgb(
-                    GpuBackend::multiband_key(9101, 0, &[1, 2, 3], &rgb_srcs),
+                    GpuBackend::multiband_key(9101, 0, DecodeMask::Apply, &[1, 2, 3], &rgb_srcs),
                     coords,
                     &rgb_srcs,
                     RgbRenderOpts {
@@ -1103,7 +1103,7 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
                     ExprBands {
                         cache_key: GpuBackend::multiband_key(
                             9102,
-                            0,
+                            0, DecodeMask::Apply,
                             &[1, 2],
                             &rgb_srcs[..2],
                         ),
@@ -1162,7 +1162,7 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
     };
     assert!(
         gpu.try_render_bbox_single_band_with_lut(
-            GpuBackend::cog_slab_key(9103, 0, 0, s0),
+            GpuBackend::cog_slab_key(9103, 0, DecodeMask::Apply, 0, s0),
             BboxCoordSource::Separable {
                 u: &u_over,
                 v: &v_over,
@@ -1273,7 +1273,7 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
         assert_eq!(batch.len(), 2);
         let single0 = gpu
             .try_render_bbox_single_band_with_lut(
-                GpuBackend::cog_slab_key(9200, 0, 0, s0),
+                GpuBackend::cog_slab_key(9200, 0, DecodeMask::Apply, 0, s0),
                 coords,
                 s0,
                 StyledOutput {
@@ -1371,7 +1371,7 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
         // 3. bbox.rs `try_render_bbox_single_band_f32` at scale=2.0
         let f32_single = gpu
             .try_render_bbox_single_band_f32(
-                GpuBackend::cog_slab_key(9202, 0, 0, s0),
+                GpuBackend::cog_slab_key(9202, 0, DecodeMask::Apply, 0, s0),
                 coords,
                 s0,
                 mode,
@@ -1401,7 +1401,7 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
         // 4. expr_translate.rs `try_render_bbox_expr_f32` at scale=2.0
         let f32_expr = gpu
             .try_render_bbox_expr_f32(
-                GpuBackend::multiband_key(9203, 0, &[1, 2], &rgb_srcs[..2]),
+                GpuBackend::multiband_key(9203, 0, DecodeMask::Apply, &[1, 2], &rgb_srcs[..2]),
                 coords,
                 &rgb_srcs[..2],
                 &expr_prog,
@@ -1436,7 +1436,7 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
         // 5. speckle_rgb.rs `try_render_bbox_lupton_rgb_f32` at scale=2.0
         let f32_lupton = gpu
             .try_render_bbox_lupton_rgb_f32(
-                GpuBackend::multiband_key(9204, 0, &[1, 2, 3], &rgb_srcs),
+                GpuBackend::multiband_key(9204, 0, DecodeMask::Apply, &[1, 2, 3], &rgb_srcs),
                 coords,
                 &rgb_srcs,
                 &lupton_params,

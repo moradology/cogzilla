@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 
+use cogzilla_raster::DecodeMask;
+
 use crate::context::GpuError;
 use crate::expr::GpuMultiBandSlab;
 use crate::resample::GpuSlab;
@@ -12,13 +14,15 @@ use crate::resample::GpuSlab;
 /// values can never collide across backends. `dataset_id` is a collision-free 64-bit
 /// dataset + freshness/epoch + slice + override identity hash (e.g. a COG `cog_id`, or a
 /// Zarr hash over store URL/validator, array path, slice selection, `lon_wrap_shift`, and
-/// `scale_offset` / `nodata_override`). `tx` / `ty` hold full 32-bit block origins and
-/// `grid_w` / `grid_h` hold full 32-bit block-grid extents.
+/// `scale_offset` / `nodata_override`). `decode_mask` separates masked (`DecodeMask::Apply`)
+/// and unmasked (`DecodeMask::Bypass`) decodes of the same IFD. `tx` / `ty` hold full 32-bit
+/// block origins and `grid_w` / `grid_h` hold full 32-bit block-grid extents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SlabKey {
     pub domain: u8,
     pub dataset_id: u64,
     pub ifd_idx: u16,
+    pub decode_mask: DecodeMask,
     pub band: u16,
     pub tx: u32,
     pub ty: u32,
@@ -232,6 +236,7 @@ pub struct MultiBandSlabKey {
     pub domain: u8,
     pub dataset_id: u64,
     pub ifd_idx: u16,
+    pub decode_mask: DecodeMask,
     pub num_bands: u8,
     pub bands: [u16; 8],
     pub tx: u32,
@@ -301,9 +306,9 @@ mod tests {
         let cache = GpuSlabCache::new(2 * 1024 * 1024);
         let data = vec![1.0f32; 512 * 512];
 
-        let k0 = SlabKey { domain: SlabKey::DOMAIN_COG, dataset_id: 1, ifd_idx: 0, band: 0, tx: 0, ty: 0, grid_w: 1, grid_h: 1 };
-        let k1 = SlabKey { domain: SlabKey::DOMAIN_COG, dataset_id: 1, ifd_idx: 0, band: 0, tx: 1, ty: 0, grid_w: 1, grid_h: 1 };
-        let k2 = SlabKey { domain: SlabKey::DOMAIN_COG, dataset_id: 1, ifd_idx: 0, band: 0, tx: 2, ty: 0, grid_w: 1, grid_h: 1 };
+        let k0 = SlabKey { domain: SlabKey::DOMAIN_COG, dataset_id: 1, ifd_idx: 0, decode_mask: DecodeMask::Apply, band: 0, tx: 0, ty: 0, grid_w: 1, grid_h: 1 };
+        let k1 = SlabKey { domain: SlabKey::DOMAIN_COG, dataset_id: 1, ifd_idx: 0, decode_mask: DecodeMask::Apply, band: 0, tx: 1, ty: 0, grid_w: 1, grid_h: 1 };
+        let k2 = SlabKey { domain: SlabKey::DOMAIN_COG, dataset_id: 1, ifd_idx: 0, decode_mask: DecodeMask::Apply, band: 0, tx: 2, ty: 0, grid_w: 1, grid_h: 1 };
 
         let _ = cache.get_or_upload(k0, &data, 512, 512, 512, &ctx.device).unwrap();
         let _ = cache.get_or_upload(k1, &data, 512, 512, 512, &ctx.device).unwrap();
@@ -331,6 +336,7 @@ mod tests {
             domain: SlabKey::DOMAIN_COG,
             dataset_id: 42,
             ifd_idx: 1,
+            decode_mask: DecodeMask::Apply,
             band: 2,
             tx: 10,
             ty: 20,
@@ -349,6 +355,10 @@ mod tests {
             },
             SlabKey {
                 ifd_idx: u16::MAX,
+                ..base
+            },
+            SlabKey {
+                decode_mask: DecodeMask::Bypass,
                 ..base
             },
             SlabKey {
@@ -385,6 +395,7 @@ mod tests {
             domain: SlabKey::DOMAIN_COG,
             dataset_id: 7,
             ifd_idx: 0,
+            decode_mask: DecodeMask::Apply,
             num_bands: 3,
             bands: [1, 2, 3, 0, 0, 0, 0, 0],
             tx: 0,
@@ -404,12 +415,21 @@ mod tests {
             domain: SlabKey::DOMAIN_ZARR,
             ..base
         };
+        let different_mask = MultiBandSlabKey {
+            decode_mask: DecodeMask::Bypass,
+            ..base
+        };
 
-        let set: HashSet<MultiBandSlabKey> =
-            [base, reordered_bands, different_count, different_domain]
-                .into_iter()
-                .collect();
-        assert_eq!(set.len(), 4);
+        let set: HashSet<MultiBandSlabKey> = [
+            base,
+            reordered_bands,
+            different_count,
+            different_domain,
+            different_mask,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(set.len(), 5);
     }
 
     #[test]
@@ -430,6 +450,7 @@ mod tests {
             domain: SlabKey::DOMAIN_COG,
             dataset_id: 1,
             ifd_idx: 0,
+            decode_mask: DecodeMask::Apply,
             band: 0,
             tx: 0,
             ty: 0,
@@ -459,6 +480,7 @@ mod tests {
             domain: SlabKey::DOMAIN_COG,
             dataset_id,
             ifd_idx: 0,
+            decode_mask: DecodeMask::Apply,
             band: 0,
             tx,
             ty: 0,

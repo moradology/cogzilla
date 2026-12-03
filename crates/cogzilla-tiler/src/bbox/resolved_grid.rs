@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
+use cogzilla_raster::DecodeMask;
 use cogzilla_tiff::PlanarConfig;
 use cogzilla_zonal::PolygonMask;
 
@@ -12,14 +13,15 @@ use crate::cog::TilerContext;
 use crate::error::TilerError;
 
 use super::coord_map::BboxCoordMap;
-use crate::exact_f64::fetch_blocks_for_mask_mode;
+use crate::exact_f64::{decode_mask_for_ifd, fetch_blocks_for_mask_mode};
 use super::geom::{BboxGridGeomParams, build_bbox_grid_geom, select_ifd_for_bbox};
 use super::grid::validate_multi_cog_grid;
 
 #[derive(Debug)]
 pub struct ResolvedCogGrid {
     pub primary_id: u64,
-    pub gpu_ifd_idx: usize,
+    pub ifd_idx: usize,
+    pub decode_mask: DecodeMask,
     pub ifd_width: u32,
     pub ifd_height: u32,
     pub ifd_tile_width: u32,
@@ -236,11 +238,7 @@ pub async fn resolve_cog_grid_for_bbox<S: CogBlockStore>(
         ))
         .await?
     };
-    let gpu_ifd_idx = if !return_mask && cogzilla_io::ifd_has_alpha_or_mask(ifd) {
-        ifd_idx | 0x8000
-    } else {
-        ifd_idx
-    };
+    let decode_mask = decode_mask_for_ifd(ifd, return_mask);
     let band_scale_offsets: Vec<(f32, f32)> = if cogs.len() > 1 {
         cogs.iter()
             .enumerate()
@@ -265,7 +263,8 @@ pub async fn resolve_cog_grid_for_bbox<S: CogBlockStore>(
     };
     Ok(Some(ResolvedCogGrid {
         primary_id: primary.id,
-        gpu_ifd_idx,
+        ifd_idx,
+        decode_mask,
         ifd_width: ifd.width,
         ifd_height: ifd.height,
         ifd_tile_width: ifd.tile_width,
@@ -293,7 +292,7 @@ mod tests {
     use cogzilla_io::{MAX_BLOCKS_PER_REQUEST, MemoryByteStore, OpenedCog};
     use cogzilla_kernel::ResampleMode;
     use cogzilla_proj::CrsModel;
-    use cogzilla_raster::SampleType;
+    use cogzilla_raster::{DecodeMask, SampleType};
     use cogzilla_tiff::geotiff::{
         GeoTiffGridSpec, GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
         GeoTiffWriteOptions, write_geotiff, write_geotiff_typed_f32_chw_with_options,
@@ -455,7 +454,8 @@ mod tests {
         });
         let grid = ResolvedCogGrid {
             primary_id: 1,
-            gpu_ifd_idx: 0,
+            ifd_idx: 0,
+            decode_mask: DecodeMask::Apply,
             ifd_width: 4,
             ifd_height: 2,
             ifd_tile_width: 2,
@@ -513,7 +513,8 @@ mod tests {
         // Intentionally truncate second plane to 1 tile (instead of grid_len=2) to exercise `.min(len)`
         let grid = ResolvedCogGrid {
             primary_id: 2,
-            gpu_ifd_idx: 0,
+            ifd_idx: 0,
+            decode_mask: DecodeMask::Apply,
             ifd_width: 4,
             ifd_height: 2,
             ifd_tile_width: 2,
@@ -573,7 +574,8 @@ mod tests {
         });
         let grid = ResolvedCogGrid {
             primary_id: 10,
-            gpu_ifd_idx: 0,
+            ifd_idx: 0,
+            decode_mask: DecodeMask::Apply,
             ifd_width: 4,
             ifd_height: 2,
             ifd_tile_width: 2,
@@ -641,7 +643,8 @@ mod tests {
             .expect("full res resolve")
             .expect("Some(grid)");
         assert_eq!(grid.primary_id, cog.id);
-        assert_eq!(grid.gpu_ifd_idx, 0);
+        assert_eq!(grid.ifd_idx, 0);
+        assert_eq!(grid.decode_mask, DecodeMask::Apply);
         assert_eq!((grid.ifd_width, grid.ifd_height), (64, 64));
         assert_eq!((grid.ifd_tile_width, grid.ifd_tile_height), (16, 16));
         assert_eq!((grid.tx0, grid.ty0, grid.grid_w, grid.grid_h), (0, 0, 4, 4));
@@ -664,7 +667,7 @@ mod tests {
                 .await
                 .expect("sub bbox resolve")
                 .expect("Some(sub_grid)");
-        assert_eq!(sub_grid.gpu_ifd_idx, 0);
+        assert_eq!(sub_grid.ifd_idx, 0);
         assert_eq!((sub_grid.tx0, sub_grid.ty0), (0, 0));
         assert_eq!((sub_grid.grid_w, sub_grid.grid_h), (1, 1));
         assert_eq!(sub_grid.cog_tiles[0].len(), 1);
@@ -684,7 +687,7 @@ mod tests {
                 .await
                 .expect("coarse resolve")
                 .expect("Some(ov_grid)");
-        assert!(ov_grid.gpu_ifd_idx > 0, "expected overview IFD");
+        assert!(ov_grid.ifd_idx > 0, "expected overview IFD");
         assert!(ov_grid.ifd_width < 64 && ov_grid.ifd_height < 64);
 
         // 4. Non-square aspect ratio (wide and tall)
@@ -978,21 +981,24 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-        assert_eq!(g_alpha_nomask.gpu_ifd_idx, 0x8000);
+        assert_eq!(g_alpha_nomask.ifd_idx, 0);
+        assert_eq!(g_alpha_nomask.decode_mask, DecodeMask::Bypass);
 
         let g_alpha_mask =
             resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&c_alpha), &[1], &req_with_mask)
                 .await
                 .unwrap()
                 .unwrap();
-        assert_eq!(g_alpha_mask.gpu_ifd_idx, 0);
+        assert_eq!(g_alpha_mask.ifd_idx, 0);
+        assert_eq!(g_alpha_mask.decode_mask, DecodeMask::Apply);
 
         let g_plain_nomask =
             resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&c_plain), &[1], &req_no_mask)
                 .await
                 .unwrap()
                 .unwrap();
-        assert_eq!(g_plain_nomask.gpu_ifd_idx, 0);
+        assert_eq!(g_plain_nomask.ifd_idx, 0);
+        assert_eq!(g_plain_nomask.decode_mask, DecodeMask::Apply);
     }
 
     #[tokio::test]

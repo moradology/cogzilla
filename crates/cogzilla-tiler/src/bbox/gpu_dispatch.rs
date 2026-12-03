@@ -8,8 +8,8 @@ use cogzilla_kernel::{
 
 use crate::plan::RenderStyle;
 use crate::gpu::{
-    BboxCoordSource, GpuBackend, GpuBandStats, GpuBboxBands, GpuBboxOutput, GpuBboxResult,
-    MultiBandSlabKey, SlabKey,
+    BboxCoordSource, DecodeMask, GpuBackend, GpuBandStats, GpuBboxBands, GpuBboxOutput,
+    GpuBboxResult, MultiBandSlabKey, SlabKey,
 };
 
 use super::sampler::BboxSampler;
@@ -21,7 +21,7 @@ pub(super) struct GpuBboxDispatcher<'a> {
     pub primary_id: u64,
     pub asset_ids: &'a [u64],
     pub ifd_idx: usize,
-    pub gpu_ifd_idx: usize,
+    pub decode_mask: DecodeMask,
     pub format: OutputFormat,
     pub return_mask: bool,
     pub custom_lut: Option<&'a CustomColormap>,
@@ -40,7 +40,9 @@ impl<'a> GpuBboxDispatcher<'a> {
 
     fn mb_key(&self, b1s: &[u16], srcs: &[BandSource<'_>]) -> Option<MultiBandSlabKey> {
         (self.sampler.num_cogs == 1)
-            .then(|| GpuBackend::multiband_key(self.primary_id, self.gpu_ifd_idx, b1s, srcs))
+            .then(|| {
+                GpuBackend::multiband_key(self.primary_id, self.ifd_idx, self.decode_mask, b1s, srcs)
+            })
             .flatten()
     }
 
@@ -52,7 +54,10 @@ impl<'a> GpuBboxDispatcher<'a> {
         let refs = self.sampler.band_refs(b1);
         let src = self.sampler.make_src(&refs);
         let (cid, b0) = self.single_band_key(b1);
-        f(GpuBackend::cog_slab_key(cid, self.ifd_idx, b0, &src), &src)
+        f(
+            GpuBackend::cog_slab_key(cid, self.ifd_idx, self.decode_mask, b0, &src),
+            &src,
+        )
     }
 
     fn with_band_srcs(
@@ -229,7 +234,8 @@ impl<'a> GpuBboxDispatcher<'a> {
                     ms_cache_key,
                     ms_srcs,
                     pan_cog_id,
-                    pan_ifd_idx: self.gpu_ifd_idx,
+                    pan_ifd_idx: self.ifd_idx,
+                    pan_decode_mask: self.decode_mask,
                     pan_band0,
                     pan_src: &pan_src,
                 },

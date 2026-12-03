@@ -28,7 +28,13 @@ impl GpuBackend {
             return None;
         }
         let cache_key = if source_id.cog_id != 0 {
-            Self::multiband_key(source_id.cog_id, source_id.ifd_idx, source_id.bands_1based, srcs)
+            Self::multiband_key(
+                source_id.cog_id,
+                source_id.ifd_idx,
+                DecodeMask::Apply,
+                source_id.bands_1based,
+                srcs,
+            )
         } else {
             None
         };
@@ -131,7 +137,13 @@ impl GpuBackend {
         src: &BandSource<'_>,
         style: &SingleBandStyle,
     ) -> Option<Bytes> {
-        let cache_key = Self::cog_slab_key(source_id.cog_id, source_id.ifd_idx, source_id.band0, src);
+        let cache_key = Self::cog_slab_key(
+            source_id.cog_id,
+            source_id.ifd_idx,
+            DecodeMask::Apply,
+            source_id.band0,
+            src,
+        );
         self.try_render_single_band_with_key(cache_key, plan, src, style)
             .await
     }
@@ -154,7 +166,9 @@ impl GpuBackend {
             rgb_lut: &style.colormap.lut().rgb,
             return_mask: true,
         };
-        let cache_key = source_id.and_then(|id| source_slab_key(id.cog_id, id.ifd_idx, id.band0, src));
+        let cache_key = source_id.and_then(|id| {
+            source_slab_key(id.cog_id, id.ifd_idx, DecodeMask::Apply, id.band0, src)
+        });
         let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_dem(
             cache_key,
             coords,
@@ -217,7 +231,9 @@ impl GpuBackend {
     ) -> Option<Bytes> {
         let coords = BboxCoordSource::from_coord_plan(plan);
         let (active, _guard) = self.enter_in_flight();
-        let cache_key = source_id.and_then(|id| source_slab_key(id.cog_id, id.ifd_idx, id.band0, src));
+        let cache_key = source_id.and_then(|id| {
+            source_slab_key(id.cog_id, id.ifd_idx, DecodeMask::Apply, id.band0, src)
+        });
         let (job, dst_w, dst_h) =
             self.prepare_bbox_terrain(cache_key, coords, src, terrain, active)?;
         self.submit_rgba_async(job, dst_w, dst_h, terrain.format, true)
@@ -259,8 +275,13 @@ impl GpuBackend {
     ) -> Option<Bytes> {
         let instrs = Self::compile_spectral_to_gpu(expr)?;
         let coords = BboxCoordSource::from_coord_plan(plan);
-        let cache_key =
-            Self::multiband_key(source_id.cog_id, source_id.ifd_idx, source_id.bands_1based, srcs);
+        let cache_key = Self::multiband_key(
+            source_id.cog_id,
+            source_id.ifd_idx,
+            DecodeMask::Apply,
+            source_id.bands_1based,
+            srcs,
+        );
         let (active, _guard) = self.enter_in_flight();
         let out = StyledOutput {
             style,
@@ -285,7 +306,8 @@ impl GpuBackend {
     ) -> Option<Bytes> {
         let instrs = Self::compile_expr_to_gpu(prog)?;
         let coords = BboxCoordSource::from_coord_plan(plan);
-        let cache_key = Self::multiband_key(cog_id, ifd_idx, &prog.used_bands, srcs);
+        let cache_key =
+            Self::multiband_key(cog_id, ifd_idx, DecodeMask::Apply, &prog.used_bands, srcs);
         let (active, _guard) = self.enter_in_flight();
         let out = StyledOutput {
             style,
@@ -309,7 +331,8 @@ impl GpuBackend {
         style: &RgbStyle,
     ) -> Option<Bytes> {
         let coords = BboxCoordSource::from_coord_plan(plan);
-        let cache_key = Self::multiband_key(cog_id, ifd_idx, &bands_1based, srcs);
+        let cache_key =
+            Self::multiband_key(cog_id, ifd_idx, DecodeMask::Apply, &bands_1based, srcs);
         let (active, _guard) = self.enter_in_flight();
         let (job, dst_w, dst_h) = self.prepare_bbox_rgb(
             cache_key,
@@ -337,8 +360,13 @@ impl GpuBackend {
         format: OutputFormat,
     ) -> Option<Bytes> {
         let coords = BboxCoordSource::from_coord_plan(plan);
-        let cache_key =
-            Self::multiband_key(source_id.cog_id, source_id.ifd_idx, source_id.bands_1based, srcs);
+        let cache_key = Self::multiband_key(
+            source_id.cog_id,
+            source_id.ifd_idx,
+            DecodeMask::Apply,
+            source_id.bands_1based,
+            srcs,
+        );
         let style = RgbStyle {
             rescale_min: params.minimum,
             rescale_max: [0.0; 3],
@@ -387,7 +415,13 @@ impl GpuBackend {
             _ => return None,
         };
 
-        let key = source_slab_key(source_id.cog_id, source_id.ifd_idx, source_id.band0, src);
+        let key = source_slab_key(
+            source_id.cog_id,
+            source_id.ifd_idx,
+            DecodeMask::Apply,
+            source_id.band0,
+            src,
+        );
         let warm_slab = key.and_then(|k| self.slab_cache.get(&k));
         let upload_bytes = Self::estimate_upload_bytes(&warm_slab, src);
         let per_tile_bytes = match out_kind {
@@ -490,7 +524,8 @@ impl GpuBackend {
         style: &RgbStyle,
     ) -> Option<Bytes> {
         let coords = BboxCoordSource::from_coord_plan(plan);
-        let cache_key = Self::multiband_key(cog_id, ifd_idx, &bands_1based, srcs);
+        let cache_key =
+            Self::multiband_key(cog_id, ifd_idx, DecodeMask::Apply, &bands_1based, srcs);
         let (active, _guard) = self.enter_in_flight();
         let (job, dst_w, dst_h) = self.prepare_bbox_sar_rgb(
             cache_key,
