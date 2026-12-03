@@ -16,12 +16,11 @@ use cogzilla_tiler::{
     wgs84_bbox_to_3857,
 };
 use futures_util::stream::{self, StreamExt};
-use parking_lot::Mutex;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use crate::context::{ContextInner, PyContext, resolve_context};
+use crate::context::{ContextInner, ForkSafe, PyContext, resolve_context};
 use crate::error::{BadRequestError, CogzillaError, catalog_err, io_err, tiler_err, tms_err};
 use crate::ffi_buffer::py_buffer_to_bytes;
 use crate::geobox::PyGeoBox;
@@ -532,25 +531,21 @@ async fn open_reader_from_source(
     }
 }
 
-struct ReaderState {
-    pid: u32,
-    reader: AnyReader,
-}
-
 /// Shared base class for [`PyCogReader`], [`PyZarrReader`], [`PyStacReader`], and
 /// [`PyMosaicReader`], providing a uniform GIL-free, `os.fork()`-safe API across all four
 /// dataset readers.
 ///
-/// Each reader tracks the PID of the process that opened it. If a forked child process invokes any
-/// reader operation (`read`, `read_tile`, `render`, `render_tile`, `read_batch`, `point`,
-/// `statistics`, `info`, or `zonal_stats`), the reader lazily re-opens against the child's fresh
-/// `TilerContext` / `CogStore` rather than reusing pre-fork parent HTTP pools or caches.
+/// Each reader tracks the PID of the process that opened it via `ForkSafe`. If a forked child
+/// process invokes any reader operation (`read`, `read_tile`, `render`, `render_tile`,
+/// `read_batch`, `point`, `statistics`, `info`, or `zonal_stats`), the reader checks the PID
+/// atomically before touching any lock, abandons pre-fork handles without locking or dropping
+/// them, and lazily re-opens against the child's fresh `TilerContext` / `CogStore`.
 /// For PyTorch `DataLoader(num_workers > 0)`, `multiprocessing_context="spawn"` is recommended.
 #[pyclass(name = "DatasetReader", subclass)]
 #[derive(Clone)]
 pub struct PyDatasetReader {
     pub ctx: ContextInner,
-    state: Arc<Mutex<ReaderState>>,
+    state: Arc<ForkSafe<AnyReader>>,
     source: Arc<ReaderSource>,
 }
 
@@ -558,10 +553,7 @@ impl PyDatasetReader {
     fn new_with_source(ctx: ContextInner, reader: AnyReader, source: ReaderSource) -> Self {
         Self {
             ctx,
-            state: Arc::new(Mutex::new(ReaderState {
-                pid: std::process::id(),
-                reader,
-            })),
+            state: Arc::new(ForkSafe::new(reader)),
             source: Arc::new(source),
         }
     }
@@ -569,12 +561,8 @@ impl PyDatasetReader {
     /// Return the active [`AnyReader`] for the current process, lazily re-opening against the
     /// child's fresh `TilerContext` if `os.fork()` occurred since the reader was opened.
     pub(crate) fn current_reader(&self, py: Python<'_>) -> PyResult<AnyReader> {
-        let current_pid = std::process::id();
-        {
-            let guard = self.state.lock();
-            if guard.pid == current_pid {
-                return Ok(guard.reader.clone());
-            }
+        if let Some(reader) = self.state.try_get_current() {
+            return Ok(reader);
         }
         let ctx = self.ctx.clone();
         let source = Arc::clone(&self.source);
@@ -583,36 +571,24 @@ impl PyDatasetReader {
             async move { open_reader_from_source(&ctx, &source).await },
             reopen_err,
         )?;
-        let mut guard = self.state.lock();
-        if guard.pid == current_pid {
-            return Ok(guard.reader.clone());
-        }
-        let old = std::mem::replace(
-            &mut *guard,
-            ReaderState {
-                pid: current_pid,
-                reader: fresh.clone(),
-            },
-        );
-        // Never drop pre-fork TilerContext / CogStore handles in a forked child.
-        std::mem::forget(old);
-        Ok(fresh)
+        Ok(self.state.install_current(fresh))
     }
 
     /// Snapshot the currently stored [`AnyReader`] without I/O (used for `__repr__`).
-    pub(crate) fn snapshot_reader(&self) -> AnyReader {
-        self.state.lock().reader.clone()
+    /// Returns `None` in a forked child before the reader has been reopened, avoiding any lock on
+    /// inherited parent mutexes.
+    pub(crate) fn snapshot_reader(&self) -> Option<AnyReader> {
+        self.state.try_get_current()
     }
 
     #[cfg(test)]
     pub(crate) fn owner_pid(&self) -> u32 {
-        self.state.lock().pid
+        self.state.owner_pid()
     }
 
     #[cfg(test)]
     pub(crate) fn simulate_fork_pid(&self) {
-        let mut guard = self.state.lock();
-        guard.pid = guard.pid.wrapping_add(1);
+        self.state.simulate_fork_pid();
     }
 
     fn render_geobox<'py>(
@@ -941,19 +917,23 @@ pub struct PyCogReader;
 #[pymethods]
 impl PyCogReader {
     fn __repr__(slf: PyRef<'_, Self>) -> String {
-        let reader = slf.as_super().snapshot_reader();
-        if let AnyReader::Cog(r) = &reader {
-            let full = r.cog.index.full_res();
-            return format!(
-                "CogReader(width={}, height={}, bands={})",
-                full.width, full.height, full.samples_per_pixel
-            );
+        match slf.as_super().snapshot_reader() {
+            Some(AnyReader::Cog(r)) => {
+                let full = r.cog.index.full_res();
+                format!(
+                    "CogReader(width={}, height={}, bands={})",
+                    full.width, full.height, full.samples_per_pixel
+                )
+            }
+            Some(reader) => {
+                let info = reader.info();
+                format!(
+                    "CogReader(width={}, height={}, bands={})",
+                    info.width, info.height, info.band_count
+                )
+            }
+            None => "CogReader()".to_string(),
         }
-        let info = reader.info();
-        format!(
-            "CogReader(width={}, height={}, bands={})",
-            info.width, info.height, info.band_count
-        )
     }
 }
 
@@ -963,11 +943,16 @@ pub struct PyZarrReader;
 #[pymethods]
 impl PyZarrReader {
     fn __repr__(slf: PyRef<'_, Self>) -> String {
-        let info = slf.as_super().snapshot_reader().info();
-        format!(
-            "ZarrReader(width={}, height={}, bands={})",
-            info.width, info.height, info.band_count
-        )
+        match slf.as_super().snapshot_reader() {
+            Some(reader) => {
+                let info = reader.info();
+                format!(
+                    "ZarrReader(width={}, height={}, bands={})",
+                    info.width, info.height, info.band_count
+                )
+            }
+            None => "ZarrReader()".to_string(),
+        }
     }
 }
 
@@ -977,7 +962,7 @@ pub struct PyStacReader;
 #[pymethods]
 impl PyStacReader {
     fn __repr__(slf: PyRef<'_, Self>) -> String {
-        if let AnyReader::Stac { reader, .. } = slf.as_super().snapshot_reader() {
+        if let Some(AnyReader::Stac { reader, .. }) = slf.as_super().snapshot_reader() {
             format!("StacReader(assets={:?})", reader.asset_names)
         } else {
             "StacReader()".to_string()
@@ -989,43 +974,39 @@ impl PyStacReader {
 // Catalog & MosaicReader
 // ---------------------------------------------------------------------------
 
-struct CatalogState {
-    pid: u32,
-    inner: Arc<dyn SceneCatalog>,
+#[derive(Clone)]
+enum CatalogBackend {
+    /// Immutable in-memory JSON/MosaicJSON catalog (no `CogStore` or sockets; fork-safe).
+    InMemory(Arc<dyn SceneCatalog>),
+    /// GeoParquet catalog backed by a PID-owned `CogStore` (rebuilt in forked children).
+    Geoparquet(Arc<ForkSafe<Arc<dyn SceneCatalog>>>),
 }
 
 #[pyclass(name = "Catalog")]
 #[derive(Clone)]
 pub struct PyCatalog {
     pub ctx: ContextInner,
-    state: Arc<Mutex<CatalogState>>,
+    backend: CatalogBackend,
     pub uri: String,
 }
 
 impl PyCatalog {
     fn new_with_inner(ctx: ContextInner, inner: Arc<dyn SceneCatalog>, uri: String) -> Self {
-        Self {
-            ctx,
-            state: Arc::new(Mutex::new(CatalogState {
-                pid: std::process::id(),
-                inner,
-            })),
-            uri,
-        }
+        let backend = if is_geoparquet_catalog_uri(&uri) {
+            CatalogBackend::Geoparquet(Arc::new(ForkSafe::new(inner)))
+        } else {
+            CatalogBackend::InMemory(inner)
+        };
+        Self { ctx, backend, uri }
     }
 
     async fn current_catalog_async(&self) -> Result<Arc<dyn SceneCatalog>, ReopenError> {
-        let current_pid = std::process::id();
-        {
-            let mut guard = self.state.lock();
-            if guard.pid == current_pid {
-                return Ok(Arc::clone(&guard.inner));
-            }
-            // In-memory JSON/MosaicJSON catalogs hold no CogStore or sockets.
-            if !is_geoparquet_catalog_uri(&self.uri) {
-                guard.pid = current_pid;
-                return Ok(Arc::clone(&guard.inner));
-            }
+        let state = match &self.backend {
+            CatalogBackend::InMemory(cat) => return Ok(Arc::clone(cat)),
+            CatalogBackend::Geoparquet(state) => state,
+        };
+        if let Some(cat) = state.try_get_current() {
+            return Ok(cat);
         }
         let cog_store = self.ctx.cog_store().map_err(ReopenError::Context)?;
         let fresh: Arc<dyn SceneCatalog> = GeoparquetCatalog::open(
@@ -1035,31 +1016,16 @@ impl PyCatalog {
         )
         .await
         .map_err(ReopenError::Catalog)?;
-        let mut guard = self.state.lock();
-        if guard.pid == current_pid {
-            return Ok(Arc::clone(&guard.inner));
-        }
-        let old = std::mem::replace(
-            &mut *guard,
-            CatalogState {
-                pid: current_pid,
-                inner: Arc::clone(&fresh),
-            },
-        );
-        std::mem::forget(old);
-        Ok(fresh)
+        Ok(state.install_current(fresh))
     }
 
     fn current_catalog(&self, py: Python<'_>) -> PyResult<Arc<dyn SceneCatalog>> {
-        let current_pid = std::process::id();
-        {
-            let mut guard = self.state.lock();
-            if guard.pid == current_pid {
-                return Ok(Arc::clone(&guard.inner));
-            }
-            if !is_geoparquet_catalog_uri(&self.uri) {
-                guard.pid = current_pid;
-                return Ok(Arc::clone(&guard.inner));
+        match &self.backend {
+            CatalogBackend::InMemory(cat) => return Ok(Arc::clone(cat)),
+            CatalogBackend::Geoparquet(state) => {
+                if let Some(cat) = state.try_get_current() {
+                    return Ok(cat);
+                }
             }
         }
         let this = self.clone();
@@ -1224,7 +1190,7 @@ impl PyMosaicReader {
     }
 
     fn __repr__(slf: PyRef<'_, Self>) -> String {
-        if let AnyReader::Mosaic(r) = slf.as_super().snapshot_reader() {
+        if let Some(AnyReader::Mosaic(r)) = slf.as_super().snapshot_reader() {
             format!(
                 "MosaicReader(pixel_selection='{}', assets={:?})",
                 r.query.pixel_selection.name(),
@@ -1928,11 +1894,11 @@ mod tests {
 
             // Record pre-fork handles.
             let zarr_asset_before = match zarr.bind(py).borrow().as_super().snapshot_reader() {
-                AnyReader::Zarr(r) => Arc::as_ptr(&r.asset) as usize,
+                Some(AnyReader::Zarr(r)) => Arc::as_ptr(&r.asset) as usize,
                 _ => panic!("expected ZarrReader"),
             };
             match cog.bind(py).borrow().as_super().snapshot_reader() {
-                AnyReader::Cog(r) => assert!(Arc::ptr_eq(&r.ctx, &tiler_before)),
+                Some(AnyReader::Cog(r)) => assert!(Arc::ptr_eq(&r.ctx, &tiler_before)),
                 _ => panic!("expected CogReader"),
             }
 
@@ -2034,21 +2000,21 @@ mod tests {
             assert_eq!(mosaic.bind(py).borrow().as_super().owner_pid(), cur_pid);
 
             match cog.bind(py).borrow().as_super().snapshot_reader() {
-                AnyReader::Cog(r) => assert!(Arc::ptr_eq(&r.ctx, &tiler_after)),
+                Some(AnyReader::Cog(r)) => assert!(Arc::ptr_eq(&r.ctx, &tiler_after)),
                 _ => panic!("expected CogReader"),
             }
             match zarr.bind(py).borrow().as_super().snapshot_reader() {
-                AnyReader::Zarr(r) => {
+                Some(AnyReader::Zarr(r)) => {
                     assert_ne!(Arc::as_ptr(&r.asset) as usize, zarr_asset_before);
                 }
                 _ => panic!("expected ZarrReader"),
             }
             match stac.bind(py).borrow().as_super().snapshot_reader() {
-                AnyReader::Stac { reader, .. } => assert!(Arc::ptr_eq(&reader.ctx, &tiler_after)),
+                Some(AnyReader::Stac { reader, .. }) => assert!(Arc::ptr_eq(&reader.ctx, &tiler_after)),
                 _ => panic!("expected StacReader"),
             }
             match mosaic.bind(py).borrow().as_super().snapshot_reader() {
-                AnyReader::Mosaic(r) => assert!(Arc::ptr_eq(&r.ctx, &tiler_after)),
+                Some(AnyReader::Mosaic(r)) => assert!(Arc::ptr_eq(&r.ctx, &tiler_after)),
                 _ => panic!("expected MosaicReader"),
             }
         });

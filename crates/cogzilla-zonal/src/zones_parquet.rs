@@ -136,8 +136,16 @@ impl<'a> WkbReader<'a> {
         let dims = 2 + iso_dims + usize::from(has_z) + usize::from(has_m);
         if has_srid {
             let srid = self.u32(little)?;
-            if top_srid.is_none() && srid != 0 {
-                *top_srid = Some(srid);
+            if srid != 0 {
+                if let Some(prev) = *top_srid {
+                    if prev != srid {
+                        return Err(IoError::InvalidZone(format!(
+                            "mixed EWKB SRIDs within geometry ({prev} vs {srid})"
+                        )));
+                    }
+                } else {
+                    *top_srid = Some(srid);
+                }
             }
         }
 
@@ -2721,5 +2729,50 @@ mod pruning_evidence_tests {
             matches!(err3.root(), IoError::SourceChanged { .. }),
             "expected SourceChanged, got {err3:?}"
         );
+    }
+
+    #[test]
+    fn wkb_rejects_mixed_srid_in_geometry_collection_1706() {
+        let pt = ZoneGeometry::Point([10.5, -45.25]);
+        let child_3857 = super::test_parquet_builder::encode_wkb(&pt, true, Some(3857));
+        let child_4326 = super::test_parquet_builder::encode_wkb(&pt, true, Some(4326));
+
+        // Mixed SRIDs across children inside a GeometryCollection -> explicit error.
+        let mut mixed_gc = Vec::new();
+        mixed_gc.push(1u8); // NDR
+        mixed_gc.extend_from_slice(&7u32.to_le_bytes()); // GeometryCollection (no outer SRID)
+        mixed_gc.extend_from_slice(&2u32.to_le_bytes()); // 2 children
+        mixed_gc.extend_from_slice(&child_3857);
+        mixed_gc.extend_from_slice(&child_4326);
+        let err = wkb_to_zone_geometry(&mixed_gc)
+            .expect_err("mixed EWKB SRIDs in GeometryCollection must error");
+        assert!(
+            err.to_string().contains("mixed EWKB SRID"),
+            "unexpected error: {err}"
+        );
+
+        // Outer SRID conflicting with a child SRID -> explicit error.
+        let mut outer_conflict = Vec::new();
+        outer_conflict.push(1u8);
+        outer_conflict.extend_from_slice(&(7u32 | 0x2000_0000).to_le_bytes());
+        outer_conflict.extend_from_slice(&3857u32.to_le_bytes());
+        outer_conflict.extend_from_slice(&1u32.to_le_bytes());
+        outer_conflict.extend_from_slice(&child_4326);
+        let err2 = wkb_to_zone_geometry(&outer_conflict)
+            .expect_err("outer/child EWKB SRID conflict must error");
+        assert!(
+            err2.to_string().contains("mixed EWKB SRID"),
+            "unexpected error: {err2}"
+        );
+
+        // Matching EWKB SRIDs across outer container and children succeed.
+        let mut consistent_gc = Vec::new();
+        consistent_gc.push(1u8);
+        consistent_gc.extend_from_slice(&(7u32 | 0x2000_0000).to_le_bytes());
+        consistent_gc.extend_from_slice(&3857u32.to_le_bytes());
+        consistent_gc.extend_from_slice(&1u32.to_le_bytes());
+        consistent_gc.extend_from_slice(&child_3857);
+        let (_, consistent_srid) = wkb_to_zone_geometry(&consistent_gc).unwrap();
+        assert_eq!(consistent_srid, Some(3857));
     }
 }

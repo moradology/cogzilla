@@ -1,7 +1,9 @@
 //! `cogzilla-py`: GIL-free Python bindings for Cogzilla (PyO3 ABI3 `py39+`).
 //!
-//! All `unsafe` FFI code is strictly isolated into three bounded modules with explicit
-//! `// SAFETY:` invariants:
+//! All `unsafe` code is strictly isolated into bounded modules with explicit `// SAFETY:`
+//! invariants:
+//! - [`context`]: Lock-free atomic PID slot (`ForkSafe<T>`) for `os.fork()`-safe runtime/state
+//!   ownership without locking or dropping inherited pre-fork handles.
 //! - [`ffi_buffer`]: Rust `Arc<RasterBuffer>` -> read-only NumPy `PyArray` (`PyCapsule` base;
 //!   zero-copy for contiguous homogeneous planes, packed `f32` copy for heterogeneous storage) and
 //!   Python buffer -> `Bytes` (zero-copy for `bytes` and full-span `memoryview(bytes)`; copies
@@ -9,8 +11,8 @@
 //! - [`dlpack`]: Pure-C-ABI `DLManagedTensor` (`__dlpack__` / `__dlpack_device__`).
 //! - [`arrow_ffi`]: `arrow-array` C Stream import and export via `__arrow_c_stream__`.
 //!
-//! All other modules (`context`, `error`, `geobox`, `raster`, `readers`, `store`, `zonal`)
-//! contain zero `unsafe`.
+//! All other modules (`error`, `geobox`, `raster`, `readers`, `store`, `zonal`) contain zero
+//! `unsafe`.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]

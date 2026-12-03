@@ -17,7 +17,7 @@ use pyo3::types::{PyBytes, PyDict};
 use crate::dlpack::{K_DL_CPU, raster_buffer_to_dlpack};
 use crate::error::tiler_err;
 use crate::ffi_buffer::{raster_band_to_numpy, raster_buffer_to_numpy, raster_mask_to_numpy};
-use crate::geobox::{PyGeoBox, format_crs};
+use crate::geobox::{PyGeoBox, format_geobox_crs};
 
 /// `(C, H, W)` raster cube returned by Cogzilla readers.
 #[pyclass(name = "RasterArray")]
@@ -207,7 +207,7 @@ impl PyRasterArray {
 
     #[getter]
     fn crs(&self) -> String {
-        format_crs(&self.buf.geobox.crs)
+        format_geobox_crs(&self.buf.geobox)
     }
 
     #[getter]
@@ -490,5 +490,23 @@ mod tests {
                 .expect_err("non-multiple-of-16 tile_size must fail");
             assert!(bad_ts.is_instance_of::<PyValueError>(py));
         });
+    }
+
+    #[test]
+    fn raster_array_crs_matches_geobox_crs_for_utm() {
+        let gbox =
+            GeoBox::from_bbox_epsg([500_000.0, 4_500_000.0, 500_160.0, 4_500_160.0], 32615, 16, 16)
+                .expect("utm geobox");
+        let arr = PyRasterArray::from_buffer(RasterBuffer {
+            geobox: gbox,
+            storage: RasterStorage::ContiguousChw {
+                bands: 1,
+                data: RasterPlanes::U8(vec![1u8; 16 * 16]),
+            },
+            mask: RasterMask::AllValid,
+            band_meta: vec![BandMeta::default()],
+        });
+        assert_eq!(arr.crs(), "EPSG:32615");
+        assert_eq!(arr.crs(), arr.geobox().crs_string());
     }
 }
