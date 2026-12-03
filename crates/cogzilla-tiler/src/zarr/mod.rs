@@ -116,8 +116,9 @@ pub use self::grid::{ZarrRectPlan, ZarrRectUvParams, plan_zarr_rect_uv};
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::grid_coords::{
-    BuiltZarrRectCoords, ZarrExactInt64Plane, ZarrRectCoords, ZarrRectCoordsParams,
-    build_zarr_rect_coords, sample_zarr_scalar,
+    BuiltZarrRectCoords, CorePlane, PaddedPlane, WindowLayout, WindowLayoutError,
+    ZarrExactInt64Plane, ZarrRectCoords, ZarrRectCoordsParams, build_zarr_rect_coords,
+    sample_zarr_scalar,
 };
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]

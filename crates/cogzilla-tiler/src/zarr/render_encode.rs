@@ -17,7 +17,7 @@ use cogzilla_zarr::{ArrayMeta, ZarrWindowBlocks};
 
 use crate::encode::encode_rgba_output;
 
-use super::grid_coords::ZarrExactInt64Plane;
+use super::grid_coords::{CorePlane, PaddedPlane, WindowLayout, ZarrExactInt64Plane};
 use super::selection::{
     ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec,
 };
@@ -481,10 +481,25 @@ fn eval_zarr_plane_with_halo<'a>(
             } else {
                 (0.0, 0.5)
             };
-            (
-                Some(cogzilla_kernel::speckle_filter_unpadded(plane, w, h, filter_alg)),
-                Some(def_r),
-            )
+            let filtered = if let Ok(layout) = WindowLayout::new(w, h, halo)
+                && let Ok(padded) =
+                    PaddedPlane::with_halo(plane, layout, filter_alg.halo_pixels())
+            {
+                let mut core = CorePlane::new_nan(layout);
+                cogzilla_kernel::speckle_filter_plane_into(
+                    padded.as_slice(),
+                    layout.core_w(),
+                    layout.core_h(),
+                    filter_alg,
+                    core.as_mut_slice(),
+                );
+                core.into_vec()
+            } else if halo == 0 {
+                cogzilla_kernel::speckle_filter_unpadded(plane, w, h, filter_alg)
+            } else {
+                vec![f32::NAN; w * h]
+            };
+            (Some(filtered), Some(def_r))
         } else {
             (None, None)
         };

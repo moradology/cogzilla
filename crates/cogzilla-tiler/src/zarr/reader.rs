@@ -32,7 +32,7 @@ use crate::vector::{
 
 use super::asset::{OpenedZarrAsset, ZarrOpenOpts, compute_zarr_asset_stats_typed};
 use super::cache::{ZarrCaches, ZarrGeoResolveParams};
-use super::grid_coords::{ZarrRectCoordsParams, build_zarr_rect_coords};
+use super::grid_coords::{CorePlane, PaddedPlane, ZarrRectCoordsParams, build_zarr_rect_coords};
 use super::grid_plan::{wgs84_bounds_for_geo, zoom_range_for_zarr_geo};
 use super::metadata::{
     ZarrMultiscaleTileParams, resolve_default_multiscale_group, resolve_multiscale_group_for_tile,
@@ -396,6 +396,29 @@ impl<S: ZarrByteStore> ZarrReader<S> {
     }
 
     async fn read_impl(&self, geobox: &GeoBox, opts: &ReadOpts) -> Result<RasterBuffer, TilerError> {
+        match &opts.bands {
+            BandSelection::ExprMulti(_) => {
+                return Err(TilerError::NotImplemented(
+                    "ZarrReader::read does not support BandSelection::ExprMulti".into(),
+                ));
+            }
+            BandSelection::ComplexCoherence { .. } => {
+                return Err(TilerError::NotImplemented(
+                    "ZarrReader::read does not support BandSelection::ComplexCoherence".into(),
+                ));
+            }
+            BandSelection::Pansharpen { .. } => {
+                return Err(TilerError::NotImplemented(
+                    "ZarrReader::read does not support BandSelection::Pansharpen".into(),
+                ));
+            }
+            BandSelection::All
+            | BandSelection::Indices(_)
+            | BandSelection::Expr(_)
+            | BandSelection::Complex { .. }
+            | BandSelection::Speckle { .. } => {}
+        }
+
         let out_w = geobox.width;
         let out_h = geobox.height;
         let n_px = (out_w as usize) * (out_h as usize);
@@ -484,9 +507,16 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         let plane = match &opts.bands {
             BandSelection::Expr(prog) => {
                 if halo > 0 {
-                    let mut out = vec![f32::NAN; n_px];
-                    prog.eval_plane_with_halo(&[&raw_plane], built.grid_w, built.grid_h, &mut out);
-                    out
+                    let padded = PaddedPlane::with_halo(&raw_plane, built.layout, halo)
+                        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
+                    let mut core = CorePlane::new_nan(built.layout);
+                    prog.eval_plane_with_halo(
+                        &[padded.as_slice()],
+                        built.layout.sampled_w(),
+                        built.layout.sampled_h(),
+                        core.as_mut_slice(),
+                    );
+                    core.into_vec()
                 } else {
                     raw_plane
                         .iter()
@@ -501,12 +531,18 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 }
             }
             BandSelection::Speckle { algorithm, .. } => {
-                cogzilla_kernel::speckle_filter_unpadded(
-                    &raw_plane,
-                    out_w as usize,
-                    out_h as usize,
+                let padded =
+                    PaddedPlane::with_halo(&raw_plane, built.layout, algorithm.halo_pixels())
+                        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
+                let mut core = CorePlane::new_nan(built.layout);
+                cogzilla_kernel::speckle_filter_plane_into(
+                    padded.as_slice(),
+                    built.layout.core_w(),
+                    built.layout.core_h(),
                     *algorithm,
-                )
+                    core.as_mut_slice(),
+                );
+                core.into_vec()
             }
             _ => raw_plane,
         };
@@ -1571,6 +1607,280 @@ mod tests {
         assert!(
             matches!(bounds_err, TilerError::BadRequest(_)),
             "expected explicit BadRequest for unavailable Zarr bounds, got {bounds_err:?}"
+        );
+    }
+
+    fn insert_speckle_10x5_store(mem: &MemoryByteStore, base: &str) {
+        let zmeta = json!({
+            "zarr_consolidated_format": 1,
+            "metadata": {
+                ".zgroup": { "zarr_format": 2 },
+                ".zattrs": {},
+                "x/.zarray": {
+                    "zarr_format": 2, "shape": [10], "chunks": [10],
+                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                },
+                "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
+                "y/.zarray": {
+                    "zarr_format": 2, "shape": [5], "chunks": [5],
+                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                },
+                "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
+                "amp/.zarray": {
+                    "zarr_format": 2, "shape": [5, 10], "chunks": [5, 10],
+                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+                },
+                "amp/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
+            }
+        });
+        mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
+        let xs: Vec<f64> = (0..10).map(|x| x as f64 + 0.5).collect();
+        let ys: Vec<f64> = (0..5).map(|y| 4.5 - y as f64).collect();
+        mem.insert(format!("{base}/x/0"), f64_le_bytes(&xs));
+        mem.insert(format!("{base}/y/0"), f64_le_bytes(&ys));
+
+        let mut amp = Vec::with_capacity(5 * 10);
+        for y in 0..5 {
+            for x in 0..10 {
+                let mut v = 10.0 + x as f32 + 2.0 * y as f32;
+                if x == 5 && y == 2 {
+                    v += 1.0;
+                }
+                amp.push(v);
+            }
+        }
+        mem.insert(format!("{base}/amp/0.0"), f32_le_bytes(&amp));
+    }
+
+    fn decode_raw_f32_le(bytes: &[u8]) -> Vec<f32> {
+        assert_eq!(bytes.len() % 4, 0);
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn zarr_speckle_seam_continuity_across_read_and_render_raw_f32() {
+        use cogzilla_kernel::{ColormapName, SpeckleAlgorithm};
+
+        let mem = MemoryByteStore::new();
+        insert_speckle_10x5_store(&mem, "mem://speckle_seam.zarr");
+        let caches = Arc::new(ZarrCaches::new());
+        let reader = ZarrReader::open(
+            &mem,
+            &caches,
+            None,
+            None,
+            "mem://speckle_seam.zarr",
+            Some("amp"),
+            None,
+            &ZarrOpenOpts::default(),
+        )
+        .await
+        .expect("open speckle zarr");
+
+        let alg = SpeckleAlgorithm::Lee {
+            window: 3,
+            looks: 1.0,
+            to_db: false,
+        };
+        let read_opts = ReadOpts {
+            bands: BandSelection::Speckle {
+                bands_1based: vec![1],
+                algorithm: alg,
+                post: None,
+            },
+            resample: ResampleMode::Nearest,
+            ..ReadOpts::default()
+        };
+        let mut render_plan = RenderPlan::new(
+            RenderStyle::Speckle {
+                bands_1based: vec![1],
+                algorithm: alg,
+                post: None,
+                rescale_min: [0.0; 3],
+                rescale_max: [500.0; 3],
+                colormap: ColormapName::Viridis,
+            },
+            TilerOutputFormat::Raster(OutputFormat::RawF32),
+        );
+        render_plan.resample = ResampleMode::Nearest;
+
+        // Adjacent 4x3 cores (x=1..5, x=5..9, y=1..4) and their 8x3 union (x=1..9, y=1..4).
+        let left_gb = GeoBox::from_bbox([1.0, 1.0, 5.0, 4.0], CrsModel::Geographic, 4, 3).unwrap();
+        let right_gb = GeoBox::from_bbox([5.0, 1.0, 9.0, 4.0], CrsModel::Geographic, 4, 3).unwrap();
+        let union_gb = GeoBox::from_bbox([1.0, 1.0, 9.0, 4.0], CrsModel::Geographic, 8, 3).unwrap();
+
+        let left_read = reader
+            .read(&left_gb, &read_opts)
+            .await
+            .expect("read left")
+            .band_f32_slice(0)
+            .unwrap()
+            .to_vec();
+        let right_read = reader
+            .read(&right_gb, &read_opts)
+            .await
+            .expect("read right")
+            .band_f32_slice(0)
+            .unwrap()
+            .to_vec();
+        let union_read = reader
+            .read(&union_gb, &read_opts)
+            .await
+            .expect("read union")
+            .band_f32_slice(0)
+            .unwrap()
+            .to_vec();
+
+        let left_render = decode_raw_f32_le(
+            &reader
+                .render(&left_gb, &render_plan)
+                .await
+                .expect("render left")
+                .bytes,
+        );
+        let right_render = decode_raw_f32_le(
+            &reader
+                .render(&right_gb, &render_plan)
+                .await
+                .expect("render right")
+                .bytes,
+        );
+        let union_render = decode_raw_f32_le(
+            &reader
+                .render(&union_gb, &render_plan)
+                .await
+                .expect("render union")
+                .bytes,
+        );
+
+        assert_eq!(left_read.len(), 12);
+        assert_eq!(right_read.len(), 12);
+        assert_eq!(union_read.len(), 24);
+        assert_eq!(left_render.len(), 12);
+        assert_eq!(right_render.len(), 12);
+        assert_eq!(union_render.len(), 24);
+
+        // Pixel-for-pixel agreement across the seam for both read() and render(RawF32),
+        // and between read() and render(RawF32).
+        for row in 0..3 {
+            for col in 0..4 {
+                let u_left = union_read[row * 8 + col];
+                let u_right = union_read[row * 8 + (col + 4)];
+                assert_eq!(
+                    left_read[row * 4 + col].to_bits(),
+                    u_left.to_bits(),
+                    "read left mismatch at row={row}, col={col}"
+                );
+                assert_eq!(
+                    right_read[row * 4 + col].to_bits(),
+                    u_right.to_bits(),
+                    "read right mismatch at row={row}, col={col}"
+                );
+                assert_eq!(
+                    left_render[row * 4 + col].to_bits(),
+                    union_render[row * 8 + col].to_bits(),
+                    "render left mismatch at row={row}, col={col}"
+                );
+                assert_eq!(
+                    right_render[row * 4 + col].to_bits(),
+                    union_render[row * 8 + (col + 4)].to_bits(),
+                    "render right mismatch at row={row}, col={col}"
+                );
+                assert_eq!(
+                    left_read[row * 4 + col].to_bits(),
+                    left_render[row * 4 + col].to_bits(),
+                    "read vs render left mismatch at row={row}, col={col}"
+                );
+                assert_eq!(
+                    right_read[row * 4 + col].to_bits(),
+                    right_render[row * 4 + col].to_bits(),
+                    "read vs render right mismatch at row={row}, col={col}"
+                );
+            }
+        }
+
+        // Exact expected values at seam pixels (4, 2) and (5, 2).
+        // With looks=1 (cu^2=1), var < mu^2 so Lee weight w=0 and output equals local 3x3 mean intensity:
+        //   (4, 2): (15^2 + 16^2 + 17^2 + 17^2 + 18^2 + 20^2 + 19^2 + 20^2 + 21^2) / 9 = 2985 / 9
+        //   (5, 2): (16^2 + 17^2 + 18^2 + 18^2 + 20^2 + 20^2 + 20^2 + 21^2 + 22^2) / 9 = 3318 / 9
+        let expected_4_2 = (2985.0_f64 / 9.0) as f32;
+        let expected_5_2 = (3318.0_f64 / 9.0) as f32;
+        // Local coordinates for y=2 (row=1): (4,2) is col=3 in left/union, (5,2) is col=0 in right (col=4 in union).
+        let row_y2 = 1;
+        assert!((left_read[row_y2 * 4 + 3] - expected_4_2).abs() < 1e-4);
+        assert!((right_read[row_y2 * 4] - expected_5_2).abs() < 1e-4);
+        assert!((union_read[row_y2 * 8 + 3] - expected_4_2).abs() < 1e-4);
+        assert!((union_read[row_y2 * 8 + 4] - expected_5_2).abs() < 1e-4);
+        assert!((left_render[row_y2 * 4 + 3] - expected_4_2).abs() < 1e-4);
+        assert!((right_render[row_y2 * 4] - expected_5_2).abs() < 1e-4);
+    }
+
+    #[tokio::test]
+    async fn zarr_read_rejects_unsupported_band_selections_with_zero_chunk_reads() {
+        use cogzilla_kernel::ExprProgram;
+
+        let mem = MemoryByteStore::new();
+        insert_3d_time_store(&mem, "mem://reject_bands.zarr");
+        let caches = Arc::new(ZarrCaches::new());
+        let reader = ZarrReader::open(
+            &mem,
+            &caches,
+            None,
+            None,
+            "mem://reject_bands.zarr",
+            Some("temp"),
+            None,
+            &ZarrOpenOpts {
+                sel: vec!["time=100".into()],
+                ..ZarrOpenOpts::default()
+            },
+        )
+        .await
+        .expect("open zarr");
+
+        let intersecting =
+            GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4, 4).unwrap();
+        let disjoint =
+            GeoBox::from_bbox([100.0, 100.0, 104.0, 104.0], CrsModel::Geographic, 4, 4).unwrap();
+
+        let unsupported_selections = [
+            BandSelection::ExprMulti(vec![ExprProgram::compile("b1").unwrap()]),
+            BandSelection::ComplexCoherence {
+                bands_1based: [1, 2],
+                window: 5,
+            },
+            BandSelection::Pansharpen {
+                bands_1based: [1, 2, 3, 4, 0],
+                band_count: 4,
+                params: cogzilla_kernel::PansharpenParams::default(),
+                ms_resample: ResampleMode::Bilinear,
+            },
+        ];
+
+        let chunks_before = caches.metrics.snapshot().chunks_fetched;
+        for sel in unsupported_selections {
+            for (label, gb) in [("intersecting", &intersecting), ("disjoint", &disjoint)] {
+                let opts = ReadOpts {
+                    bands: sel.clone(),
+                    ..ReadOpts::default()
+                };
+                let err = reader
+                    .read(gb, &opts)
+                    .await
+                    .expect_err("unsupported BandSelection must return NotImplemented");
+                assert!(
+                    matches!(err, TilerError::NotImplemented(_)),
+                    "expected NotImplemented on {label} bbox for {sel:?}, got {err:?}"
+                );
+            }
+        }
+        assert_eq!(
+            caches.metrics.snapshot().chunks_fetched,
+            chunks_before,
+            "unsupported BandSelection rejection must perform zero chunk reads"
         );
     }
 }

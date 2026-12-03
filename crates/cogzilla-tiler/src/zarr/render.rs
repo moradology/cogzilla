@@ -108,6 +108,7 @@ fn alg_halo_pixels(alg: Option<&ZarrAlg>, step_x: f64) -> usize {
         Some(ZarrAlg::DemStencil { alg, .. }) | Some(ZarrAlg::ShadedRelief { alg, .. }) => {
             alg.halo_pixels_for_pixel_size(step_x.abs().max(1e-9)).max(1) as usize
         }
+        Some(ZarrAlg::Speckle(alg)) => alg.halo_pixels(),
         _ => 0,
     }
 }
