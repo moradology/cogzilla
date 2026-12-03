@@ -4,7 +4,6 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use cogzilla_codec::DecodedTile;
@@ -15,13 +14,11 @@ use cogzilla_io::{
 };
 use cogzilla_tiff::PlanarConfig;
 
-static NEXT_BLOCK_STORE_COG_ID: AtomicU64 = AtomicU64::new(1u64 << 61);
-
-/// Allocate a process-unique synthetic [`OpenedCog::id`] for generic [`CogBlockStore`]
-/// views and standalone opens (disjoint from `TilerContext::next_cog_id`).
+/// Allocate a process-unique [`OpenedCog::id`] for generic [`CogBlockStore`] views and
+/// standalone opens, from the same counter every other opener uses.
 #[inline]
 pub(crate) fn next_block_store_cog_id() -> u64 {
-    NEXT_BLOCK_STORE_COG_ID.fetch_add(1, Ordering::Relaxed)
+    cogzilla_io::next_dataset_id()
 }
 
 /// Generic fallback helper for fetching COG blocks over any [`ByteStore`].
@@ -683,11 +680,10 @@ mod tests {
     }
 
     #[test]
-    fn next_block_store_cog_id_is_monotonic_and_in_high_range() {
+    fn next_block_store_cog_id_is_monotonic_and_shares_the_process_counter() {
         let a = next_block_store_cog_id();
-        let b = next_block_store_cog_id();
+        let b = cogzilla_io::next_dataset_id();
         let c = next_block_store_cog_id();
-        assert!(a >= (1u64 << 61));
         assert!(b > a);
         assert!(c > b);
     }
