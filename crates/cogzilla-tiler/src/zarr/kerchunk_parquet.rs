@@ -343,8 +343,16 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                 }
                 continue;
             };
-            let footer_validator = match suffix_validator {
-                Some(v) => Some(v),
+            // Only pin follow-up range reads (extended footer + row-group I/O) to a validator
+            // captured atomically on the suffix range response itself. If an HTTP origin returns
+            // `ETag` on `HEAD` (`key_validator.probe_key`) but omits `ETag` on `206 Partial
+            // Content`, passing the `HEAD`-only validator to `get_range_validated` /
+            // `get_ranges_for_key_validated` would fail closed with spurious `SourceChanged` on
+            // every read; keep the `HEAD` fallback strictly on `CachedFooterEntry.validator` for
+            // `revalidate_refs()`.
+            let range_validator = suffix_validator;
+            let entry_validator = match range_validator.as_ref() {
+                Some(v) => Some(v.clone()),
                 None => {
                     if let Some(kv) = &self.key_validator {
                         kv.probe_key(&cand).await
@@ -353,7 +361,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                     }
                 }
             };
-            let footer_validator_ref = footer_validator.as_deref();
+            let range_validator_ref = range_validator.as_deref();
             let meta = parse_footer_with_fetch(
                 &tail,
                 file_size,
@@ -365,7 +373,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                                 cand_ref,
                                 offset,
                                 offset + length,
-                                footer_validator_ref,
+                                range_validator_ref,
                             )
                             .await?
                             .ok_or_else(|| ZarrError::Io {
@@ -389,7 +397,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             let entry = Arc::new(CachedFooter {
                 parq_key: cand.clone(),
                 file_size,
-                validator: footer_validator.clone(),
+                validator: range_validator,
                 meta: Arc::new(meta),
                 rg_row_starts,
             });
@@ -402,7 +410,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                         .insert(
                             cand,
                             CachedFooterEntry {
-                                validator: footer_validator,
+                                validator: entry_validator,
                                 footer: Some(Arc::clone(&entry)),
                             },
                         );
@@ -1617,6 +1625,154 @@ mod tests {
         assert!(
             matches!(loc_v2, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/c2.bin"),
             "expected v2 target after SourceChanged eviction, got {loc_v2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn parquet_ref_store_handles_head_only_validator_when_range_206_omits_etag() {
+        // Simulates an HTTP origin/proxy that emits `ETag` on `HEAD` (`probe_key`) but omits
+        // `ETag` on `206 Partial Content` responses. If `ParquetRefStore` copied the `HEAD`-only
+        // validator into `CachedFooter.validator`, follow-up validated range reads would fail
+        // closed with `ZarrError::SourceChanged`. Meanwhile `revalidate_refs()` must still use
+        // the `HEAD` validator to detect partition replacement.
+        struct HeadOnlyEtagStore {
+            state: Mutex<(String, Vec<u8>)>,
+        }
+
+        impl ParquetKeyValidator for HeadOnlyEtagStore {
+            fn probe_key<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Option<String>> {
+                Box::pin(async move { Some(self.state.lock().unwrap().0.clone()) })
+            }
+        }
+
+        #[derive(Clone)]
+        struct SharedHeadOnly(Arc<HeadOnlyEtagStore>);
+
+        impl ZarrStore for SharedHeadOnly {
+            fn get<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn get_suffix_with_size_and_validator<'a>(
+                &'a self,
+                _key: &'a str,
+                suffix_bytes: u64,
+            ) -> BoxFuture<
+                'a,
+                Result<Option<cogzilla_zarr::store::SuffixWithSizeAndValidator>, ZarrError>,
+            > {
+                Box::pin(async move {
+                    let bytes = self.0.state.lock().unwrap().1.clone();
+                    let total = bytes.len() as u64;
+                    let start = total.saturating_sub(suffix_bytes) as usize;
+                    // 206 Partial Content omits ETag -> validator is None.
+                    Ok(Some((bytes[start..].to_vec(), total, None)))
+                })
+            }
+
+            fn get_range_validated<'a>(
+                &'a self,
+                key: &'a str,
+                start: u64,
+                end: u64,
+                validator: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                let key = key.to_string();
+                let fail_closed = validator.is_some();
+                Box::pin(async move {
+                    if fail_closed {
+                        return Err(ZarrError::SourceChanged { key });
+                    }
+                    let bytes = self.0.state.lock().unwrap().1.clone();
+                    Ok(Some(bytes[start as usize..end as usize].to_vec()))
+                })
+            }
+
+            fn get_ranges_for_key_validated<'a>(
+                &'a self,
+                key: &'a str,
+                ranges: &'a [(u64, u64)],
+                validator: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+                let key = key.to_string();
+                let ranges = ranges.to_vec();
+                let fail_closed = validator.is_some();
+                Box::pin(async move {
+                    if fail_closed {
+                        return Err(ZarrError::SourceChanged { key });
+                    }
+                    let bytes = self.0.state.lock().unwrap().1.clone();
+                    Ok(ranges
+                        .into_iter()
+                        .map(|(off, len)| Some(bytes[off as usize..(off + len) as usize].to_vec()))
+                        .collect())
+                })
+            }
+        }
+
+        let parq_v1 = build_two_rg_parquet(&[
+            ("https://cdn.example/h1.bin", 0, 16, None),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+        ]);
+        let parq_v2 = build_two_rg_parquet(&[
+            ("https://cdn.example/h2.bin", 0, 16, None),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+        ]);
+        let zmeta = serde_json::json!({
+            "zarr_consolidated_format": 1,
+            "record_size": 10,
+            "metadata": {
+                ".zgroup": { "zarr_format": 2 },
+                "v/.zarray": {
+                    "zarr_format": 2,
+                    "shape": [2, 2],
+                    "chunks": [2, 2],
+                    "dtype": "<f4",
+                    "compressor": null,
+                    "fill_value": "NaN",
+                    "order": "C",
+                    "filters": null
+                }
+            }
+        });
+        let zmeta_bytes = serde_json::to_vec(&zmeta).unwrap();
+
+        let backing = Arc::new(HeadOnlyEtagStore {
+            state: Mutex::new(("e:\"v1\"".to_string(), parq_v1)),
+        });
+        let kv: Arc<dyn ParquetKeyValidator> = Arc::clone(&backing) as Arc<dyn ParquetKeyValidator>;
+        let pstore = ParquetRefStore::from_zmetadata_bytes(
+            SharedHeadOnly(Arc::clone(&backing)),
+            "https://cdn.example/store.parq",
+            &zmeta_bytes,
+        )
+        .unwrap()
+        .with_key_validator(kv);
+
+        // Initial resolve succeeds without sending HEAD-only validator on 206 range reads.
+        let loc_v1 = pstore.resolve_chunk("v/0.0").await.unwrap().expect("v1 loc");
+        assert!(
+            matches!(loc_v1, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/h1.bin"),
+            "expected v1 target, got {loc_v1:?}"
+        );
+
+        // Unchanged HEAD validator -> revalidate_refs keeps cache intact.
+        assert!(!pstore.revalidate_refs().await);
+        assert_eq!(pstore.refs_generation(), 0);
+
+        // Replace partition + HEAD validator -> revalidate_refs detects change and evicts cache.
+        *backing.state.lock().unwrap() = ("e:\"v2\"".to_string(), parq_v2);
+        assert!(pstore.revalidate_refs().await);
+        assert_eq!(pstore.refs_generation(), 1);
+
+        let loc_v2 = pstore.resolve_chunk("v/0.0").await.unwrap().expect("v2 loc");
+        assert!(
+            matches!(loc_v2, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/h2.bin"),
+            "expected v2 target after HEAD revalidation, got {loc_v2:?}"
         );
     }
 }

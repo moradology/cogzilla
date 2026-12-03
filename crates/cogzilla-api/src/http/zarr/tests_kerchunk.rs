@@ -384,7 +384,7 @@ async fn kerchunk_parquet_serves_info_preview_and_coalesces_single_rowgroup() {
 
     // 2) Render southern-half bbox strictly inside RowGroup 1 (chunks 1.0 & 1.1)!
     let (st, _, bbox_png) = zarr_get(&engine, &format!("/zarr/bbox/-32,-32,32,-6/256x104.png?url={store_url}&variable=sst&colormap=plasma&rescale=20,80")).await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&bbox_png));
     assert!(bbox_png.starts_with(b"\x89PNG\r\n\x1a\n"));
     if let Ok(p) = std::env::var("COGZILLA_WRITE_PARQUET_PREVIEW") {
         let _ = std::fs::write(p, &bbox_png);
