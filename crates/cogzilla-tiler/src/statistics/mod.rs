@@ -214,6 +214,22 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         // downsampling, run exact analytical coverage on the `max_size`-capped WGS84 grid so
         // `area`, `length`, `category_areas`, and FeatureCollection schemas stay 100% consistent.
         if !explicit_dims {
+            // Reserve retained rendered band planes + exact-grid coverage (24 B/px) upfront (#1755).
+            let est_bands = opts
+                .expressions
+                .as_ref()
+                .map(|e| e.len())
+                .or_else(|| opts.bidx.as_ref().map(|b| b.len()))
+                .unwrap_or(count as usize)
+                .max(1);
+            let poly_est = cogzilla_raster::checked_working_bytes(&[n_px, est_bands, 4])
+                .and_then(|b| b.checked_add((n_px as u64).saturating_mul(24)))
+                .unwrap_or(u64::MAX);
+            let _poly_lease = if poly_est >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+                engine.working_mem.try_acquire(poly_est)?
+            } else {
+                cogzilla_raster::WorkingMemoryLease::inert()
+            };
             let mut rendered: Vec<(String, String, Vec<f32>)> = Vec::new();
             let grid_opts = if let Some(ref exprs) = opts.expressions {
                 let expr_dtype = exprs.first().map(|(desc, _)| {
@@ -350,6 +366,13 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 &grid_opts,
             )?);
         }
+        // Reserve coverage bitset before rasterizing polygon on explicit_dims path (#1755).
+        let cov_bits_bytes = ((out_w as u64).saturating_mul(out_h as u64)).div_ceil(8);
+        let _explicit_cov_lease = if cov_bits_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+            engine.working_mem.try_acquire(cov_bits_bytes)?
+        } else {
+            cogzilla_raster::WorkingMemoryLease::inert()
+        };
         let (_, feature_covered_px) = pm.rasterize_all_touched_bits(
             out_w as usize,
             out_h as usize,
@@ -775,6 +798,20 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
                 }
             }
+            let block_px = (ifd.tile_width as usize).saturating_mul(ifd.tile_height as usize);
+            let elem_b = if ifd.sample_type.needs_f64() { 8 } else { 4 };
+            let stats_est = cogzilla_raster::checked_working_bytes(&[
+                active_blocks,
+                block_px,
+                count.max(1),
+                elem_b,
+            ])
+            .unwrap_or(u64::MAX);
+            let _stats_lease = if stats_est >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+                engine.working_mem.try_acquire(stats_est)?
+            } else {
+                cogzilla_raster::WorkingMemoryLease::inert()
+            };
             let tiles = engine.get_blocks(cog, ifd_idx, &indices).await?;
             StatsTiles::Chunky {
                 tiles,
@@ -845,6 +882,16 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     }
                 }
             }
+            let block_px = (ifd.tile_width as usize).saturating_mul(ifd.tile_height as usize);
+            let elem_b = if ifd.sample_type.needs_f64() { 8 } else { 4 };
+            let stats_est =
+                cogzilla_raster::checked_working_bytes(&[active_blocks, block_px, elem_b])
+                    .unwrap_or(u64::MAX);
+            let _stats_lease = if stats_est >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+                engine.working_mem.try_acquire(stats_est)?
+            } else {
+                cogzilla_raster::WorkingMemoryLease::inert()
+            };
             let mut flat = engine.get_blocks(cog, ifd_idx, &all_indices).await?;
             let mut band_tiles = Vec::with_capacity(count);
             for _ in 0..count {

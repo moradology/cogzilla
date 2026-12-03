@@ -448,22 +448,34 @@ where
             extras.push(extra);
         }
     } else {
+        const MAX_FC_BUSY_RETRIES_PER_FEATURE: u8 = 3;
         let compute = Arc::new(compute);
+        let upstream_tracker = cogzilla_tiler::deps::io::current_upstream_wait_tracker();
         let mut set = tokio::task::JoinSet::new();
-        let mut pending: std::collections::VecDeque<usize> = (0..n_feats).collect();
+        let mut pending: std::collections::VecDeque<(usize, u8)> =
+            (0..n_feats).map(|i| (i, 0u8)).collect();
         let mut cur_max_workers = fc_worker_count(n_feats);
         while !pending.is_empty() || !set.is_empty() {
             while set.len() < cur_max_workers
-                && let Some(idx) = pending.pop_front()
+                && let Some((idx, retries)) = pending.pop_front()
             {
                 let (mask, bbox) = parsed[idx].clone();
                 let compute_c = Arc::clone(&compute);
-                set.spawn(async move { (idx, compute_c(mask, bbox).await) });
+                let tracker_c = upstream_tracker.clone();
+                let was_parallel = cur_max_workers > 1;
+                set.spawn(async move {
+                    let res = cogzilla_tiler::deps::io::maybe_scope_upstream_wait(
+                        tracker_c,
+                        compute_c(mask, bbox),
+                    )
+                    .await;
+                    (idx, retries, was_parallel, res)
+                });
             }
             let Some(joined) = set.join_next().await else {
                 break;
             };
-            let (idx, res) = joined
+            let (idx, retries, was_parallel, res) = joined
                 .map_err(|e| EngineError::BadRequest(format!("statistics worker failed: {e}")))?;
             match res {
                 Ok((stats, extra)) => {
@@ -471,13 +483,20 @@ where
                     extras.push(extra);
                 }
                 Err(EngineError::Work(cogzilla_tiler::deps::raster::WorkError::Busy { .. }))
-                    if !set.is_empty() =>
+                    if !set.is_empty() && retries < MAX_FC_BUSY_RETRIES_PER_FEATURE =>
                 {
-                    // This FeatureCollection already has active workers holding leases; throttle
-                    // its parallelism and retry this feature once an in-flight worker completes
-                    // and releases its capacity (#1755).
+                    // Sibling workers of this FeatureCollection are still active; throttle
+                    // parallelism and retry (bounded) once an active worker releases its lease (#1755).
                     cur_max_workers = set.len().max(1);
-                    pending.push_front(idx);
+                    pending.push_front((idx, retries + 1));
+                }
+                Err(EngineError::Work(cogzilla_tiler::deps::raster::WorkError::Busy { .. }))
+                    if was_parallel && retries < MAX_FC_BUSY_RETRIES_PER_FEATURE =>
+                {
+                    // Sibling finished right before this Busy was joined; do one fresh serial
+                    // admission attempt before shedding with 503 (#1755).
+                    cur_max_workers = 1;
+                    pending.push_front((idx, retries + 1));
                 }
                 Err(e) => return Err(wrap_feature_error(idx, &features[idx], e)),
             }

@@ -99,6 +99,15 @@ fn tiler_err_ref(err: &TilerError) -> PyErr {
         TilerError::NotImplemented(msg) => UnsupportedError::new_err(msg.clone()),
         TilerError::PayloadTooLarge(msg) => LimitError::new_err(msg.clone()),
         TilerError::RequestTimeout(msg) => TimeoutError::new_err(msg.clone()),
+        TilerError::Work(w) => match w {
+            cogzilla_tiler::deps::raster::WorkError::TooLarge { .. }
+            | cogzilla_tiler::deps::raster::WorkError::Busy { .. } => {
+                LimitError::new_err(w.to_string())
+            }
+            cogzilla_tiler::deps::raster::WorkError::Cancelled => {
+                TimeoutError::new_err(w.to_string())
+            }
+        },
         TilerError::BadGateway(msg) => IoError::new_err(msg.clone()),
         TilerError::Io(io) => io_err_ref(io),
         TilerError::Zarr(z) => zarr_err_ref(z),

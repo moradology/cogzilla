@@ -105,22 +105,37 @@ async fn compress_body(
     raw: Bytes,
     enc: PreferredEncoding,
     permit: Option<crate::aimd::OwnedAimdPermit>,
-) -> Option<(Vec<u8>, &'static str)> {
+    lease: Option<cogzilla_tiler::deps::raster::WorkingMemoryLease>,
+) -> Option<(Bytes, &'static str)> {
     if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
-        // Gate large-body compression through `heavy_cpu_sem` (moving the owned permit into
-        // `spawn_blocking`) so cancelled HTTP requests cannot accumulate unbounded background
-        // compression work (#1666), while holding the AIMD slot across compression (#1691).
+        // Gate large-body compression through `heavy_cpu_sem` (moving the owned permit and
+        // working-memory lease into `spawn_blocking`) so cancelled HTTP requests cannot accumulate
+        // unbounded background compression work (#1666) or release memory credit early (#1755),
+        // while holding the AIMD slot across compression (#1691).
         store
             .run_heavy_cpu(move || {
                 let _permit = permit;
-                compress_body_sync(&raw, enc)
+                let res = compress_body_sync(&raw, enc);
+                res.map(|(buf, name)| {
+                    let b = match lease {
+                        Some(l) => cogzilla_tiler::attach_lease_to_bytes(Bytes::from(buf), l),
+                        None => Bytes::from(buf),
+                    };
+                    (b, name)
+                })
             })
             .await
             .ok()
             .flatten()
     } else {
         let _permit = permit;
-        compress_body_sync(&raw, enc)
+        compress_body_sync(&raw, enc).map(|(buf, name)| {
+            let b = match lease {
+                Some(l) => cogzilla_tiler::attach_lease_to_bytes(Bytes::from(buf), l),
+                None => Bytes::from(buf),
+            };
+            (b, name)
+        })
     }
 }
 
@@ -348,7 +363,12 @@ where
     log_request(&req_id, &req_method, req_uri.path(), resp.status(), dur_ms);
     resp.headers_mut().insert(X_REQUEST_ID, req_id);
     if !resp.headers().contains_key(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS) {
-        resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("X-Request-Id"));
+        let exposed = if resp.headers().contains_key(hyper::header::RETRY_AFTER) {
+            HeaderValue::from_static("X-Request-Id, Retry-After")
+        } else {
+            HeaderValue::from_static("X-Request-Id")
+        };
+        resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS, exposed);
     }
     if is_post {
         resp.headers_mut().remove(CACHE_CONTROL);
@@ -387,10 +407,10 @@ where
             let raw = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
             let already_compressed_tiff = is_tiff && cogzilla_tiler::deps::tiff::geotiff::is_geotiff_compressed(&raw);
             let compressed = if !already_compressed_tiff && raw.len() >= 500 {
-                // Reserve transient working memory for large compression buffers; if the budget
-                // is saturated, skip compression gracefully rather than failing a rendered 200 (#1755).
+                // Best-effort transient working-memory reservation for large compression buffers;
+                // skips compression gracefully on pressure without inflating 503/413 counters (#1755).
                 let comp_lease = if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
-                    engine.tiler.working_mem.try_acquire(raw.len() as u64).ok()
+                    engine.tiler.working_mem.try_acquire_optional(raw.len() as u64)
                 } else {
                     Some(cogzilla_tiler::deps::raster::WorkingMemoryLease::inert())
                 };
@@ -401,17 +421,7 @@ where
                         p.ignore_rtt();
                         p.into_owned(Arc::clone(&engine))
                     });
-                    compress_body(&engine.store, raw.clone(), preferred_enc, owned_permit)
-                        .await
-                        .map(|(enc_bytes, enc_name)| {
-                            (
-                                cogzilla_tiler::attach_lease_to_bytes(
-                                    Bytes::from(enc_bytes),
-                                    lease,
-                                ),
-                                enc_name,
-                            )
-                        })
+                    compress_body(&engine.store, raw.clone(), preferred_enc, owned_permit, Some(lease)).await
                 } else {
                     None
                 }
@@ -645,12 +655,12 @@ mod tests {
         let store = cogzilla_tiler::deps::io::CogStore::new(1024 * 1024);
         let small = Bytes::from(vec![b'a'; 1024]);
         assert!(compress_body_sync(&small, PreferredEncoding::None).is_none());
-        let (gz, gz_name) = compress_body(&store, small.clone(), PreferredEncoding::Gzip, None).await.unwrap();
+        let (gz, gz_name) = compress_body(&store, small.clone(), PreferredEncoding::Gzip, None, None).await.unwrap();
         assert_eq!(gz_name, "gzip");
         assert!(gz.len() < small.len());
 
         let large = Bytes::from(vec![b'b'; BLOCKING_COMPRESS_THRESHOLD + 256]);
-        let (br, br_name) = compress_body(&store, large.clone(), PreferredEncoding::Brotli, None).await.unwrap();
+        let (br, br_name) = compress_body(&store, large.clone(), PreferredEncoding::Brotli, None, None).await.unwrap();
         assert_eq!(br_name, "br");
         assert!(br.len() < large.len());
     }

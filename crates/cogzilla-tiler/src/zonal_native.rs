@@ -751,11 +751,14 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         .blocks_x
         .saturating_mul(win.blocks_y)
         .saturating_mul(block_mult);
+    // Decoded source tiles retain native sample width (`BandData::U8` = 1 B, `U16` = 2 B, etc.),
+    // whereas stitched planes materialize f32/f64 (`elem_bytes_est`).
+    let tile_sample_bytes = ifd.sample_type.bytes_per_sample().max(1);
     let pinned_tiles_bytes = cogzilla_raster::checked_working_bytes(&[
         n_fetch_blocks,
         tile_px_est,
         tile_bands_est,
-        elem_bytes_est,
+        tile_sample_bytes,
     ])
     .ok_or_else(|| {
         TilerError::Work(cogzilla_raster::WorkError::TooLarge {
@@ -763,15 +766,18 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
             limit: engine.working_mem.limit_bytes(),
         })
     })?;
+    // Even the streamed chunky path materializes one full band plane at a time (`n_px * elem_bytes`),
+    // and the exact coverage rasterizer (`coverage.rs`) allocates 3 × f64 arrays (24 B/px) while
+    // source tiles remain pinned (#1755).
     let retained_planes_est = if stream_chunky && !is_planar_est {
-        0
+        1
     } else {
         sel_bands.len().max(1)
     };
     let stitched_est_bytes =
         cogzilla_raster::checked_working_bytes(&[win.n_px, retained_planes_est, elem_bytes_est])
             .unwrap_or(u64::MAX);
-    let coverage_est_bytes = (win.n_px as u64).saturating_mul(4);
+    let coverage_est_bytes = (win.n_px as u64).saturating_mul(24);
     let total_est_bytes = pinned_tiles_bytes
         .saturating_add(stitched_est_bytes)
         .saturating_add(coverage_est_bytes);

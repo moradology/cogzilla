@@ -936,8 +936,82 @@ pub fn compute_auto_working_mem_bytes(
         .saturating_add(AUX_RESIDENT_CACHE_RESERVE_MB)
         .saturating_mul(1024 * 1024);
     let headroom = ram.saturating_sub(resident_reserve);
-    let floor = (ram / 4).clamp(MIN_AUTO_WORKING_MEM_BYTES, NORMAL_FLOOR_WORKING_MEM_BYTES);
+    // Cap the floor by available headroom so a tight container with a large cache never over-commits.
+    let floor = (ram / 4)
+        .clamp(MIN_AUTO_WORKING_MEM_BYTES, NORMAL_FLOOR_WORKING_MEM_BYTES)
+        .min(headroom.max(32 * 1024 * 1024));
     (headroom / 2).clamp(floor, MAX_AUTO_WORKING_MEM_BYTES)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cgroup_limit_file(path: &std::path::Path) -> Option<u64> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed == "max" {
+        return None;
+    }
+    let bytes = trimmed.parse::<u64>().ok()?;
+    (bytes > 0 && bytes < (1u64 << 60)).then_some(bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_cgroup_mem_limit() -> Option<u64> {
+    let mut tightest: Option<u64> = None;
+    let mut record = |v: u64| {
+        tightest = Some(tightest.map_or(v, |cur| cur.min(v)));
+    };
+    if let Ok(cg) = std::fs::read_to_string("/proc/self/cgroup") {
+        for line in cg.lines() {
+            let mut parts = line.splitn(3, ':');
+            let _hier = parts.next();
+            let controllers = parts.next().unwrap_or("");
+            let rel = parts.next().unwrap_or("").trim_start_matches('/');
+            if controllers.is_empty() {
+                // cgroup v2 unified hierarchy: walk from process cgroup up to mount root.
+                let base = std::path::Path::new("/sys/fs/cgroup");
+                let mut cur = if rel.is_empty() {
+                    base.to_path_buf()
+                } else {
+                    base.join(rel)
+                };
+                loop {
+                    if let Some(v) = parse_cgroup_limit_file(&cur.join("memory.max")) {
+                        record(v);
+                    }
+                    if cur == base || !cur.pop() {
+                        break;
+                    }
+                }
+            } else if controllers.split(',').any(|c| c == "memory") {
+                // cgroup v1 memory controller: walk from process cgroup up to mount root.
+                let base = std::path::Path::new("/sys/fs/cgroup/memory");
+                let mut cur = if rel.is_empty() {
+                    base.to_path_buf()
+                } else {
+                    base.join(rel)
+                };
+                loop {
+                    if let Some(v) = parse_cgroup_limit_file(&cur.join("memory.limit_in_bytes")) {
+                        record(v);
+                    }
+                    if cur == base || !cur.pop() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if tightest.is_none() {
+        if let Some(v) = parse_cgroup_limit_file(std::path::Path::new("/sys/fs/cgroup/memory.max")) {
+            record(v);
+        }
+        if let Some(v) = parse_cgroup_limit_file(std::path::Path::new(
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+        )) {
+            record(v);
+        }
+    }
+    tightest
 }
 
 /// Probe effective container / Lambda / host RAM in bytes without external crates or `unsafe`.
@@ -949,25 +1023,11 @@ pub fn detect_effective_ram_bytes() -> Option<u64> {
     {
         return Some(mb.saturating_mul(1024 * 1024));
     }
-    // 2. Linux cgroup v2 (`memory.max`), then cgroup v1 (`memory.limit_in_bytes`), then `/proc/meminfo`.
+    // 2. Linux cgroup v2/v1 (process-scoped ancestor walk), then `/proc/meminfo`.
     #[cfg(target_os = "linux")]
     {
-        if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
-            let trimmed = raw.trim();
-            if trimmed != "max"
-                && let Ok(bytes) = trimmed.parse::<u64>()
-                && bytes > 0
-                && bytes < (1u64 << 60)
-            {
-                return Some(bytes);
-            }
-        }
-        if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-            && let Ok(bytes) = raw.trim().parse::<u64>()
-            && bytes > 0
-            && bytes < (1u64 << 60)
-        {
-            return Some(bytes);
+        if let Some(cg_limit) = detect_linux_cgroup_mem_limit() {
+            return Some(cg_limit);
         }
         if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
             for line in meminfo.lines() {
@@ -1119,7 +1179,7 @@ mod tests {
         assert!(!cfg.trust_proxy_headers);
         assert_eq!(cfg.public_url, None);
         assert!(!cfg.disable_html_ui);
-        assert_eq!(cfg.effective_entries().len(), 22);
+        assert_eq!(cfg.effective_entries().len(), 23);
     }
 
     #[test]

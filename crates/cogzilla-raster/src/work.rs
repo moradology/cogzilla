@@ -143,12 +143,50 @@ impl WorkingMemoryBudget {
 
     /// Capture a point-in-time metrics snapshot for `/metrics` and `/stats`.
     pub fn snapshot(&self) -> WorkingMemorySnapshot {
+        let live_bytes = self.live_bytes.load(Ordering::Relaxed);
+        let peak_bytes = self.peak_bytes.load(Ordering::Relaxed).max(live_bytes);
         WorkingMemorySnapshot {
             limit_bytes: self.limit_bytes,
-            live_bytes: self.live_bytes.load(Ordering::Relaxed),
-            peak_bytes: self.peak_bytes.load(Ordering::Relaxed),
+            live_bytes,
+            peak_bytes,
             rejected_busy: self.rejected_busy.load(Ordering::Relaxed),
             rejected_too_large: self.rejected_too_large.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Best-effort reservation for optional optimizations (e.g. response compression) that can
+    /// fall back gracefully without incrementing HTTP rejection counters (#1755).
+    pub fn try_acquire_optional(self: &Arc<Self>, bytes: u64) -> Option<WorkingMemoryLease> {
+        if bytes == 0 {
+            return Some(WorkingMemoryLease {
+                budget: Some(Arc::clone(self)),
+                bytes: 0,
+            });
+        }
+        if bytes > self.limit_bytes {
+            return None;
+        }
+        let mut cur = self.live_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.checked_add(bytes)?;
+            if next > self.limit_bytes {
+                return None;
+            }
+            match self.live_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.peak_bytes.fetch_max(next, Ordering::Relaxed);
+                    return Some(WorkingMemoryLease {
+                        budget: Some(Arc::clone(self)),
+                        bytes,
+                    });
+                }
+                Err(observed) => cur = observed,
+            }
         }
     }
 

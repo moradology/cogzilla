@@ -592,6 +592,21 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
     let use_native = req.native_preview
         && (cogs.len() == 1 || crate::bbox::grid::cogs_share_base_grid(cogs));
 
+    // Reserve peak working memory (stacked f64 bands + exact coordinate maps) before allocating (#1755).
+    let mixed_est_bytes = cogzilla_raster::checked_working_bytes(&[bands_1based.len(), n_px, 8])
+        .and_then(|b| b.checked_add((n_px as u64).saturating_mul(16)))
+        .ok_or_else(|| {
+            TilerError::Work(cogzilla_raster::WorkError::TooLarge {
+                needed: u64::MAX,
+                limit: ctx.working_mem.limit_bytes(),
+            })
+        })?;
+    let _mixed_lease = if mixed_est_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+        ctx.working_mem.try_acquire(mixed_est_bytes)?
+    } else {
+        cogzilla_raster::WorkingMemoryLease::inert()
+    };
+
     let mut vals = Vec::with_capacity(bands_1based.len() * n_px);
     let mut kind = cogzilla_raster::SampleType::Float64;
     let mut first_kind = true;

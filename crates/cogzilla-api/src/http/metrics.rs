@@ -283,13 +283,13 @@ impl MetricsSnapshot {
             MetricEntry::counter(
                 "rejected_busy",
                 "cogzilla_working_memory_rejected_busy_total",
-                "Total operations rejected with 503 due to transient working-memory pressure.",
+                "Total working-memory reservation attempts denied due to transient budget pressure.",
                 wm.rejected_busy,
             ),
             MetricEntry::counter(
                 "rejected_too_large",
                 "cogzilla_working_memory_rejected_too_large_total",
-                "Total operations rejected with 413 because demand exceeded the working-memory limit.",
+                "Total working-memory reservation attempts denied because demand exceeded the budget limit.",
                 wm.rejected_too_large,
             ),
         ];

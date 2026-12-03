@@ -462,9 +462,10 @@ impl CatalogCaches {
 
 /// Minimum estimated working-memory footprint before reserving from [`cogzilla_raster::WorkingMemoryBudget`].
 ///
-/// Keeps steady-state 256×256 / 512×512 warm tiles completely free of budget atomic traffic while
-/// accounting for all heavy `/bbox`, `/feature`, `/statistics`, mosaic, and compression buffers (#1755).
-pub const WORKING_MEM_RESERVE_THRESHOLD: u64 = 256 * 1024;
+/// Set to `8 MiB` so ordinary 256×256 and 512×512 map tiles (including 512² RGB fallback tiles
+/// at `6 MiB` peak estimate) stay completely free of budget atomic traffic and can never be shed
+/// by concurrent heavy `/bbox`, `/feature`, or `/statistics` bursts (#1755).
+pub const WORKING_MEM_RESERVE_THRESHOLD: u64 = 8 * 1024 * 1024;
 
 struct LeasedBytesOwner<T> {
     inner: T,
