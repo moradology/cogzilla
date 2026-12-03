@@ -237,6 +237,15 @@ fn is_rgba_format(format: OutputFormat) -> bool {
     )
 }
 
+/// True iff the 256-entry colormap LUT can be emitted via `IndexedU8` (`1 + floor(t * 254)`)
+/// with bit-for-bit parity against CPU `build_nodata_plte` (non-grayscale and `nodata_merged == 1`).
+/// Discrete/qualitative colormaps (`nodata_merged > 1`) and Grayscale (unmerged L/LA on CPU)
+/// route through `Rgba8` to prevent `-1` class shifts (#1684).
+fn lut_supports_indexed_u8(rgb: &[[u8; 3]; 256]) -> bool {
+    let is_grayscale = rgb.iter().all(|c| c[0] == c[1] && c[1] == c[2]);
+    !is_grayscale && cogzilla_kernel::colormap::build_nodata_plte(rgb).1 == 1
+}
+
 fn styled_pixel_output(
     format: OutputFormat,
     return_mask: bool,
@@ -250,6 +259,15 @@ fn styled_pixel_output(
         | OutputFormat::RawRgba => Some(GpuPixelOutput::Rgba8),
         _ => None,
     }
+}
+
+fn styled_pixel_output_for_lut(
+    format: OutputFormat,
+    return_mask: bool,
+    force_rgba: bool,
+    rgb: &[[u8; 3]; 256],
+) -> Option<GpuPixelOutput> {
+    styled_pixel_output(format, return_mask, force_rgba || !lut_supports_indexed_u8(rgb))
 }
 
 fn build_plte_nodata(rgb: &[[u8; 3]; 256]) -> [u8; 768] {

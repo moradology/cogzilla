@@ -42,6 +42,11 @@ where
     if let Some(ref err_msg) = pp.encoding_error {
         return pmtiles_error_to_response(&TilerError::BadRequest(err_msg.clone()));
     }
+    if pq.unscale {
+        return pmtiles_error_to_response(&TilerError::BadRequest(
+            "unscale=true is not supported on /pmtiles (PMTiles tiles have no scale/offset metadata)".into(),
+        ));
+    }
     let url = pq.urls.last().map(String::as_str).unwrap_or("");
     let pmtiles = &engine.tiler.pmtiles;
     let res = match sub {

@@ -46,7 +46,7 @@ fn batch_colormap_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v = v_batch[tile_idx * params.tile_h + py];
     let val = sample_mode(u, v);
     let out_idx = (tile_idx * params.tile_h + py) * params.tile_w + px;
-    if (!is_finite_f32(val)) {
+    if (is_nan_f32(val)) {
         dst_words[out_idx] = 0u;
     } else {
         let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
@@ -74,7 +74,7 @@ fn batch_colormap_indexed_u8(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (px < params.tile_w) {
             let val = sample_mode(u_batch[u_base + px], v);
             var idx: u32 = 0u;
-            if (is_finite_f32(val)) {
+            if (!is_nan_f32(val)) {
                 let scaled = clamp((val - params.rescale_min) * params.inv_range_254, 0.0, 254.0);
                 idx = 1u + u32(scaled);
             }

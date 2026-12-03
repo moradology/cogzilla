@@ -931,7 +931,7 @@ impl PlanesTile {
                     None if full => "JPEG",
                     None => "PNG",
                 };
-                if look.custom.is_some() && selected.bands != 1 {
+                if (look.custom.is_some() || look.mapped) && selected.bands != 1 {
                     return Err(TilerError::BadRequest("Source data must be 1 band".into()));
                 }
                 let shown = !look.rescale.is_empty() || look.mapped || look.custom.is_some() || look.formula.is_some();

@@ -102,6 +102,7 @@ fn keep_algorithm_bands(
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OutputStyleSpec<'a> {
+    #[allow(dead_code)]
     pub(super) slot_bands: Option<&'a [u16]>,
     pub(super) default_bands: u16,
     pub(super) sample_type: cogzilla_tiler::deps::raster::SampleType,
@@ -192,6 +193,7 @@ pub(super) struct FinalizeOutputSpec {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PreparedStyleSpec<'a> {
+    #[allow(dead_code)]
     pub(super) slot_bands: Option<&'a [u16]>,
     pub(super) raw_fmt: OutputFormat,
     pub(super) ct: &'static str,
@@ -252,8 +254,8 @@ impl PreparedRenderStyle {
 
 pub(super) fn finalize_prepared_render_style<A: crate::http::format::StacAssetLike>(
     pq: &ParsedQuery,
-    assets: &[A],
-    mut style: RenderStyle,
+    _assets: &[A],
+    style: RenderStyle,
     spec: &PreparedStyleSpec<'_>,
 ) -> Result<PreparedRenderStyle, EngineError> {
     let fmt = if spec.auto_fmt {

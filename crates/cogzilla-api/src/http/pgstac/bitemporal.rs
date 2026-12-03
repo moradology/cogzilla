@@ -75,17 +75,19 @@ async fn resolve_pg_windows(
     if pq.has_percentile_rescale() {
         return Err(detail(StatusCode::BAD_REQUEST, "rescale=auto / percentile rescale is not supported on multi-scene pgSTAC mosaic routes; supply numeric min,max"));
     }
-    if pq.pixel_selection == Selection::First
-        && [pq.pixel_selection_a, pq.pixel_selection_b, pq.pixel_selection_c, pq.pixel_selection_d]
-            .into_iter()
-            .flatten()
-            .any(Selection::requires_quality_expr)
-        && pq.quality_expr.is_none()
-    {
+    let any_window_quality = [pq.pixel_selection_a, pq.pixel_selection_b, pq.pixel_selection_c, pq.pixel_selection_d]
+        .into_iter()
+        .flatten()
+        .any(Selection::requires_quality_expr);
+    if pq.pixel_selection == Selection::First && any_window_quality && pq.quality_expr.is_none() {
         return Err(detail(StatusCode::BAD_REQUEST, "pixel_selection=quality_high/quality_low requires ?quality_expr=..."));
     }
     let windows = pq.temporal_windows().map_err(|e| engine_error(&e))?;
-    let query = check_mosaic_query(pq, pairs)?;
+    let mut pq_for_check = pq.clone();
+    if any_window_quality && !pq_for_check.pixel_selection.accepts_quality_expr() {
+        pq_for_check.quality_expr = None;
+    }
+    let query = check_mosaic_query(&pq_for_check, pairs)?;
     let expr_raw = pq.expr_raw.as_deref().ok_or_else(|| {
         bad_request("dual-window mosaic differencing requires ?expression= (e.g. t2_b1-t1_b1)".into())
     })?;

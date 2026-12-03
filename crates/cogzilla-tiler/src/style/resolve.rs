@@ -1016,6 +1016,11 @@ pub fn build_render_style(
                 pq.bidx.len()
             )));
         }
+        if pq.colormap_explicit || pq.has_custom_colormap {
+            return Err(TilerError::BadRequest(
+                "colormap cannot be applied to multi-band output".into(),
+            ));
+        }
         return Ok(RenderStyle::MultiBand {
             bands_1based: pq.bidx.to_vec(),
         });

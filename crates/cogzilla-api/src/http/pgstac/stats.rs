@@ -94,10 +94,9 @@ pub(super) async fn mosaic_statistics(
     as_posted: Option<&Bytes>, mut pq: ParsedQuery, pairs: &[(String, String)],
 ) -> Resp {
     let res: Result<Resp, Resp> = async {
-        const OWN: [&str; 10] = ["width", "height", "categorical", "c", "p", "histogram_bins", "histogram_range", "cover_scale", "colormap", "colormap_name"];
+        const OWN: [&str; 8] = ["width", "height", "categorical", "c", "p", "histogram_bins", "histogram_range", "cover_scale"];
         pq.errors.retain(|e| !error_parameter(e).is_some_and(|name| OWN.contains(&name)));
-        let uncoloured: Vec<_> = pairs.iter().filter(|(k, _)| !matches!(k.as_str(), "colormap" | "colormap_name")).cloned().collect();
-        let query = check_mosaic_query(&pq, &uncoloured)?;
+        let query = check_mosaic_query(&pq, pairs)?;
         check_coord_crs(&pq, pairs)?;
         let mercator = drawn_in_mercator(pairs, false)?;
         let mut algorithm = None;
@@ -121,7 +120,7 @@ pub(super) async fn mosaic_statistics(
             .map_err(|e| engine_error(&e))?;
         let req = StatsRequest {
             query, size, opts, cover_scale,
-            expression: index_math.or_else(|| query_value(pairs, "expression")),
+            expression: index_math.or_else(|| crate::pgstac_http::query_params::request_expression(pairs)),
             single: index_math.is_some() || algorithm.as_ref().is_some_and(BandAlgorithm::float32),
             algorithm, unscale: pq.unscale, nodata: pq.nodata, mercator,
         };

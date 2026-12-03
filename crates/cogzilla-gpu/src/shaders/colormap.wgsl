@@ -35,7 +35,7 @@ fn sample_mode(u: f32, v: f32) -> f32 {
 }
 
 fn value_to_rgba8(val: f32) -> u32 {
-    if (!is_finite_f32(val)) {
+    if (is_nan_f32(val)) {
         return 0u;
     }
     let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
@@ -44,7 +44,7 @@ fn value_to_rgba8(val: f32) -> u32 {
 }
 
 fn value_to_indexed_u8(val: f32) -> u32 {
-    if (!is_finite_f32(val)) {
+    if (is_nan_f32(val)) {
         return 0u;
     }
     let scaled = clamp((val - params.rescale_min) * params.inv_range_254, 0.0, 254.0);

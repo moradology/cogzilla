@@ -14,7 +14,6 @@ use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_tiler::TilerOutputFormat;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::array_resolve::finalize_image_output;
-use crate::http::band_request::apply_unscale_cogs;
 use crate::http::format::{data_band_count, geotiff_render_format, wants_u16_png, widest_sample_type};
 use crate::http::ogc::{TileRequestParams, build_tile_request, method_not_allowed_resp};
 use crate::http::parsing::{normalize_mosaic_segs, parse_ext_format, parse_u32_like, parse_u8_like, parse_y_scale_ext, route_applies_algorithm, route_supports_pixel_selection, validate_query};

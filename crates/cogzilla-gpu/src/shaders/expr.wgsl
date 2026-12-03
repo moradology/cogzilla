@@ -67,7 +67,7 @@ fn expr_eval_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let val = eval_expr_vm(uv.x, uv.y);
-    if (!is_finite_f32(val)) {
+    if (is_nan_f32(val)) {
         dst_words[out_idx] = 0u;
     } else {
         let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
@@ -109,7 +109,7 @@ fn expr_eval_indexed_u8(@builtin(global_invocation_id) gid: vec3<u32>) {
             var idx: u32 = 0u;
             if (is_finite_f32(uv.x) && is_finite_f32(uv.y)) {
                 let val = eval_expr_vm(uv.x, uv.y);
-                if (is_finite_f32(val)) {
+                if (!is_nan_f32(val)) {
                     let scaled = clamp((val - params.rescale_min) * params.inv_range_254, 0.0, 254.0);
                     idx = 1u + u32(scaled);
                 }
@@ -147,9 +147,9 @@ fn eval_lupton_rgb(vr: f32, vg: f32, vb: f32) -> vec3<f32> {
         }
     }
     return vec3<f32>(
-        clamp(round(rf * 255.0), 0.0, 255.0),
-        clamp(round(gf * 255.0), 0.0, 255.0),
-        clamp(round(bf * 255.0), 0.0, 255.0),
+        floor(clamp(rf * 255.0, 0.0, 255.0) + 0.5),
+        floor(clamp(gf * 255.0, 0.0, 255.0) + 0.5),
+        floor(clamp(bf * 255.0, 0.0, 255.0) + 0.5),
     );
 }
 

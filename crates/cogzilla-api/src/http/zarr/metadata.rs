@@ -38,11 +38,19 @@ pub(super) async fn handle_info(
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let reader = open_zarr_reader(engine, q, false, false).await?;
     let (sel_var, group) = (reader.asset.selected_variable(), reader.group()?);
-    let (info, wgs84) = cogzilla_tiler::zarr::build_zarr_info_json(
+    let (mut info, wgs84) = cogzilla_tiler::zarr::build_zarr_info_json(
         &reader.asset.store, q.zp.group.as_deref(), &sel_var, &group, &reader.asset.geo,
         &q.zp.sel, q.zp.temporal_op.as_deref(), q.zp.decode_times, q.zp.show_times,
     )
     .await?;
+    if let Some((dst, epsg)) = q.common.bounds_crs.as_ref() {
+        let proj_bounds = crate::http::geo::reproject_wgs84_bounds(wgs84, dst)
+            .map_err(|e| ZarrError::UnsupportedCrs { crs: format!("EPSG:{epsg}"), detail: e.to_string() })?;
+        if let Some(obj) = info.as_object_mut() {
+            obj.insert("bounds".into(), serde_json::json!(proj_bounds));
+            obj.insert("crs".into(), serde_json::json!(crate::http::geo::crs_uri(*epsg)));
+        }
+    }
     if as_geojson {
         Ok(json_ok(&cogzilla_tiler::zarr::build_zarr_info_geojson(info, wgs84), "application/geo+json"))
     } else {
@@ -147,7 +155,22 @@ pub(super) async fn handle_tilejson(
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (tms, reader) = (require_tms(tms_id)?, open_zarr_reader(engine, q, false, false).await?);
-    Ok(json_ok(&crate::api::metadata::build_zarr_tilejson(tms, &reader.asset.geo, &reader.asset.variable, host, raw_query), "application/json"))
+    let mut tj = crate::api::metadata::build_zarr_tilejson(
+        tms,
+        &reader.asset.geo,
+        &reader.asset.variable,
+        host,
+        raw_query,
+    );
+    crate::http::parsing::apply_tilejson_overrides(
+        &mut tj,
+        &q.common,
+        host,
+        "zarr",
+        tms.id,
+        raw_query,
+    );
+    Ok(json_ok(&tj, "application/json"))
 }
 
 pub(super) fn handle_map_html(

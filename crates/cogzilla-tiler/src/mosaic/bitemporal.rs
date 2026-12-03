@@ -77,20 +77,50 @@ pub async fn query_catalog_windows(
     bbox_3857: [f64; 4],
     grid: Option<SampleGrid>,
 ) -> Result<Vec<Vec<String>>, TilerError> {
+    query_catalog_windows_with_assets(catalog, windows, &[], bbox_3857, grid, &[]).await
+}
+
+pub async fn query_catalog_windows_with_assets(
+    catalog: &dyn SceneCatalog,
+    windows: &[TemporalWindow],
+    window_datetimes: &[String],
+    bbox_3857: [f64; 4],
+    grid: Option<SampleGrid>,
+    assets: &[String],
+) -> Result<Vec<Vec<String>>, TilerError> {
     let mut out = Vec::with_capacity(windows.len());
-    for w in windows {
+    for (idx, w) in windows.iter().enumerate() {
         let win_grid = (w.selection == Selection::First).then_some(grid).flatten();
-        let urls = catalog
-            .query_bbox_3857_in_datetime_async(
-                bbox_3857[0],
-                bbox_3857[1],
-                bbox_3857[2],
-                bbox_3857[3],
-                &w.range,
-                win_grid,
-            )
-            .await
-            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+        let urls = if assets.is_empty() || idx >= window_datetimes.len() {
+            catalog
+                .query_bbox_3857_in_datetime_async(
+                    bbox_3857[0],
+                    bbox_3857[1],
+                    bbox_3857[2],
+                    bbox_3857[3],
+                    &w.range,
+                    win_grid,
+                )
+                .await
+                .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
+        } else {
+            let q = cogzilla_catalog::CatalogQuery {
+                bbox_3857,
+                grid: win_grid,
+                datetime: Some(window_datetimes[idx].clone()),
+                assets: assets.to_vec(),
+                allow_coverage_pruning: win_grid.is_some(),
+                ..Default::default()
+            };
+            let scenes = catalog
+                .query_scenes_3857_async(&q)
+                .await
+                .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+            scenes
+                .into_iter()
+                .filter_map(|s| s.resolve_hrefs(assets, true)?.into_iter().next())
+                .collect()
+        };
         out.push(urls);
     }
     Ok(out)

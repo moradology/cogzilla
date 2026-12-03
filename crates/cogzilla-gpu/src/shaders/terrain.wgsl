@@ -570,16 +570,17 @@ fn dem_horn_indexed_u8(
 
 fn eval_terrain_rgb_u32(elev: f32) -> u32 {
     if (params.alg_mode == 3u) {
-        // Terrarium: v = clamp(elev + 32768.0, 0.0, 65535.99609375)
-        let v = clamp(elev + 32768.0, 0.0, 65535.996);
-        let vf = floor(v);
-        let r = u32(floor(v / 256.0)) & 0xffu;
-        let g = u32(vf) & 0xffu;
-        let b = u32(clamp(floor((v - vf) * 256.0), 0.0, 255.0)) & 0xffu;
+        // Terrarium: split integer/fractional before +32768 to avoid f32 ULP rounding at [32768, 65536).
+        let ec = clamp(elev, -32768.0, 32767.99609375);
+        let ef = floor(ec);
+        let vi = u32(i32(ef) + 32768);
+        let r = (vi >> 8u) & 0xffu;
+        let g = vi & 0xffu;
+        let b = u32(clamp(floor((ec - ef) * 256.0), 0.0, 255.0)) & 0xffu;
         return r | (g << 8u) | (b << 16u) | (0xffu << 24u);
     } else if (params.alg_mode == 4u) {
-        // Mapbox Terrain-RGB: enc = round((elev + 10000.0) * 10.0)
-        let enc = u32(clamp(round((elev + 10000.0) * 10.0), 0.0, 16777215.0));
+        // Mapbox Terrain-RGB: half-away-from-zero matching Rust f64::round() for non-negative inputs.
+        let enc = u32(clamp(floor((elev + 10000.0) * 10.0 + 0.5), 0.0, 16777215.0));
         let r = (enc >> 16u) & 0xffu;
         let g = (enc >> 8u) & 0xffu;
         let b = enc & 0xffu;
