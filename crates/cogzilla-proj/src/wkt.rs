@@ -72,9 +72,22 @@ pub fn validate_wkt_against_model(
     label: &str,
     model: &CrsModel,
 ) -> Result<(), String> {
+    validate_wkt_against_model_with_ellipsoid(wkt, label, model, None)
+}
+
+/// Validate a WKT1/WKT2 CRS string's syntax and explicit parameters against a resolved
+/// [`CrsModel`] and an optional explicit expected [`Ellipsoid`] (for example, a CF
+/// `grid_mapping` declaring a spherical Earth such as `a=6371229, 1/f=0` on a
+/// `latitude_longitude` grid that maps to [`CrsModel::Geographic`]).
+pub fn validate_wkt_against_model_with_ellipsoid(
+    wkt: &str,
+    label: &str,
+    model: &CrsModel,
+    ellipsoid: Option<Ellipsoid>,
+) -> Result<(), String> {
     let root = parse_wkt(wkt)?;
     let params = extract_params_from_wkt_node(&root);
-    validate_crs_params_against_model(label, model, &params)
+    validate_crs_params_against_model_with_ellipsoid(label, model, ellipsoid, &params)
 }
 
 pub(crate) fn validate_wkt_node_against_epsg(
@@ -104,7 +117,29 @@ pub fn validate_crs_params_against_model(
     model: &CrsModel,
     params: &DeclaredCrsParams,
 ) -> Result<(), String> {
-    let expected = ExpectedEpsgParams::from_model(model);
+    validate_crs_params_against_model_with_ellipsoid(label, model, None, params)
+}
+
+/// Validate explicit [`DeclaredCrsParams`] against a resolved [`CrsModel`] and an optional
+/// explicit expected [`Ellipsoid`].
+///
+/// When `ellipsoid` is `Some(e)`, `expected.ellipsoid` is pinned to `e`. When `ellipsoid` is
+/// `None` on an unshifted [`CrsModel::Geographic`] model, both WGS84/GRS80 and Earth-radius
+/// spheres (`a in 6.35e6..6.40e6, 1/f == 0`) are accepted to match the CF `grid_mapping`
+/// geographic gate.
+pub fn validate_crs_params_against_model_with_ellipsoid(
+    label: &str,
+    model: &CrsModel,
+    ellipsoid: Option<Ellipsoid>,
+    params: &DeclaredCrsParams,
+) -> Result<(), String> {
+    let mut expected = ExpectedEpsgParams::from_model(model);
+    if let Some(ellip) = ellipsoid {
+        expected.ellipsoid = Some(ellipsoid_to_a_rf(ellip));
+        expected.allow_earth_sphere = false;
+    } else if matches!(model, CrsModel::Geographic) {
+        expected.allow_earth_sphere = true;
+    }
     validate_crs_params_against_expected(label, &expected, params)
 }
 
@@ -178,9 +213,12 @@ fn validate_crs_params_against_expected(
 
     // 4. Ellipsoid / Spheroid semi-major axis and inverse flattening
     if let (Some((wkt_a, wkt_rf)), Some((exp_a, exp_rf))) = (params.ellipsoid, expected.ellipsoid) {
-        let sphere_ok = expected.allow_sphere
+        let sphere_ok = (expected.allow_sphere
             && wkt_rf == 0.0
-            && (wkt_a - exp_a).abs() <= 1.0;
+            && (wkt_a - exp_a).abs() <= 1.0)
+            || (expected.allow_earth_sphere
+                && wkt_rf == 0.0
+                && (6.35e6..6.40e6).contains(&wkt_a));
         if !sphere_ok {
             let a_mismatch = (wkt_a - exp_a).abs() > 1.0;
             let rf_mismatch = if exp_rf == 0.0 {
@@ -513,6 +551,7 @@ struct ExpectedEpsgParams {
     datum: ExpectedDatum,
     ellipsoid: Option<(f64, f64)>,
     allow_sphere: bool,
+    allow_earth_sphere: bool,
     non_greenwich_pm_allowed: bool,
     method: Option<ExpectedMethod>,
     lon0_deg: Option<f64>,
@@ -654,6 +693,7 @@ impl ExpectedEpsgParams {
                 datum,
                 ellipsoid: Some((def.a, def.rf)),
                 allow_sphere: false,
+                allow_earth_sphere: false,
                 non_greenwich_pm_allowed,
                 method,
                 lon0_deg,
@@ -732,6 +772,7 @@ impl ExpectedEpsgParams {
                 datum,
                 ellipsoid: Some((a, rf)),
                 allow_sphere: false,
+                allow_earth_sphere: false,
                 non_greenwich_pm_allowed,
                 method,
                 lon0_deg,
@@ -809,6 +850,7 @@ impl ExpectedEpsgParams {
             datum,
             ellipsoid,
             allow_sphere,
+            allow_earth_sphere: false,
             non_greenwich_pm_allowed,
             method,
             lon0_deg,
@@ -2639,5 +2681,70 @@ mod tests {
             classify_projection_method("Mollweide"),
             DeclaredMethod::Other
         );
+    }
+
+    #[test]
+    fn validate_wkt_against_model_with_explicit_sphere_ellipsoid() {
+        let gfs_sphere_wkt = concat!(
+            r#"GEOGCRS["unknown",DATUM["unknown","#,
+            r#"ELLIPSOID["unknown",6371229,0,LENGTHUNIT["metre",1]]],"#,
+            r#"CS[ellipsoidal,2],AXIS["lon",east,ORDER[1]],AXIS["lat",north,ORDER[2]]]"#,
+        );
+        let clarke_wkt = concat!(
+            r#"GEOGCRS["unknown",DATUM["unknown","#,
+            r#"ELLIPSOID["Clarke 1866",6378206.4,294.978698213898,LENGTHUNIT["metre",1]]],"#,
+            r#"CS[ellipsoidal,2],AXIS["lon",east,ORDER[1]],AXIS["lat",north,ORDER[2]]]"#,
+        );
+
+        // Matching explicit sphere ellipsoid succeeds
+        validate_wkt_against_model_with_ellipsoid(
+            gfs_sphere_wkt,
+            "EPSG:4326",
+            &CrsModel::Geographic,
+            Some(Ellipsoid::sphere(6_371_229.0)),
+        )
+        .expect("matching explicit sphere ellipsoid should succeed");
+
+        // Explicit WGS84 rejects sphere WKT
+        let err = validate_wkt_against_model_with_ellipsoid(
+            gfs_sphere_wkt,
+            "EPSG:4326",
+            &CrsModel::Geographic,
+            Some(Ellipsoid::WGS84),
+        )
+        .unwrap_err();
+        assert!(err.contains("ellipsoid"), "{err}");
+
+        // Explicit sphere rejects Clarke 1866 WKT
+        let err = validate_wkt_against_model_with_ellipsoid(
+            clarke_wkt,
+            "EPSG:4326",
+            &CrsModel::Geographic,
+            Some(Ellipsoid::sphere(6_371_229.0)),
+        )
+        .unwrap_err();
+        assert!(err.contains("ellipsoid"), "{err}");
+
+        // Omitted ellipsoid on Geographic accepts Earth sphere, rejects Clarke 1866
+        validate_wkt_against_model_with_ellipsoid(
+            gfs_sphere_wkt,
+            "EPSG:4326",
+            &CrsModel::Geographic,
+            None,
+        )
+        .expect("Earth sphere should be accepted when ellipsoid is omitted on Geographic");
+        let err = validate_wkt_against_model_with_ellipsoid(
+            clarke_wkt,
+            "EPSG:4326",
+            &CrsModel::Geographic,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("ellipsoid"), "{err}");
+
+        // Explicit EPSG:4326 validation STILL rejects sphere WKT
+        let epsg_err = validate_wkt_against_epsg(gfs_sphere_wkt, 4326, &CrsModel::Geographic)
+            .unwrap_err();
+        assert!(epsg_err.contains("ellipsoid"), "{epsg_err}");
     }
 }

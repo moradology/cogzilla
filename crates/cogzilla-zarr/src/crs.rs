@@ -24,7 +24,8 @@ use cogzilla_proj::{
     Geostationary, HelmertTransform, HotineObliqueMercator, HotineObliqueMercatorParams, Krovak,
     KrovakParams, LambertAzimuthalEqualArea, LambertConformalConic, Mercator, PolarStereographic,
     RotatedPole, Sinusoidal, SweepAxis, TransverseMercator, validate_crs_params_against_epsg,
-    validate_crs_params_against_model, validate_wkt_against_epsg, validate_wkt_against_model,
+    validate_crs_params_against_model_with_ellipsoid, validate_wkt_against_epsg,
+    validate_wkt_against_model_with_ellipsoid,
 };
 use serde_json::Value;
 
@@ -122,28 +123,37 @@ pub(crate) fn resolve_crs_with_units_inner(
         // codes have already been returned above.
         if let Some((gm_proj, attrs)) = cf_gm {
             let crs = crs_from_cf_grid_mapping(gm_proj, attrs, x_units, y_units)?;
+            let cf_ellip = explicit_cf_ellipsoid_for_validation(&crs.model, attrs);
             for (wkt_attr, wkt) in res.authorityless_wkts {
-                validate_wkt_against_model(wkt, &crs.description, &crs.model).map_err(
-                    |detail| ZarrError::UnsupportedCrs {
-                        crs: crs.description.clone(),
-                        detail: format!(
-                            "conflicting CRS declarations in grid_mapping: {wkt_attr} contradicts CF grid_mapping ({}): {detail}",
-                            crs.description
-                        ),
-                    },
-                )?;
+                validate_wkt_against_model_with_ellipsoid(
+                    wkt,
+                    &crs.description,
+                    &crs.model,
+                    cf_ellip,
+                )
+                .map_err(|detail| ZarrError::UnsupportedCrs {
+                    crs: crs.description.clone(),
+                    detail: format!(
+                        "conflicting CRS declarations in grid_mapping: {wkt_attr} contradicts CF grid_mapping ({}): {detail}",
+                        crs.description
+                    ),
+                })?;
             }
             for (pj_attr, pj_val) in res.authorityless_projjsons {
                 let params = extract_params_from_projjson(&pj_val);
-                validate_crs_params_against_model(&crs.description, &crs.model, &params).map_err(
-                    |detail| ZarrError::UnsupportedCrs {
-                        crs: crs.description.clone(),
-                        detail: format!(
-                            "conflicting CRS declarations in grid_mapping: {pj_attr} contradicts CF grid_mapping ({}): {detail}",
-                            crs.description
-                        ),
-                    },
-                )?;
+                validate_crs_params_against_model_with_ellipsoid(
+                    &crs.description,
+                    &crs.model,
+                    cf_ellip,
+                    &params,
+                )
+                .map_err(|detail| ZarrError::UnsupportedCrs {
+                    crs: crs.description.clone(),
+                    detail: format!(
+                        "conflicting CRS declarations in grid_mapping: {pj_attr} contradicts CF grid_mapping ({}): {detail}",
+                        crs.description
+                    ),
+                })?;
             }
             return Ok((crs, false));
         }
@@ -1655,6 +1665,36 @@ fn parse_cf_ellipsoid(attrs: &BTreeMap<String, Value>) -> Ellipsoid {
         return Ellipsoid::new(a, 0.0);
     }
     Ellipsoid::new(a, 298.257_223_563)
+}
+
+/// Returns the explicit CF-declared ellipsoid to validate accompanying authority-less WKT /
+/// PROJJSON against, or `None` when CF omitted ellipsoid parameters (or when the resolved model is
+/// `Epsg3857`, whose validator already accepts both WGS84 and the 6378137 m sphere).
+fn explicit_cf_ellipsoid_for_validation(
+    model: &CrsModel,
+    attrs: &BTreeMap<String, Value>,
+) -> Option<Ellipsoid> {
+    if matches!(model.unshifted(), CrsModel::Epsg3857) {
+        return None;
+    }
+    if attrs.contains_key("semi_major_axis")
+        || attrs.contains_key("earth_radius")
+        || attrs.contains_key("inverse_flattening")
+        || attrs.contains_key("semi_minor_axis")
+    {
+        return Some(parse_cf_ellipsoid(attrs));
+    }
+    if attrs
+        .get("reference_ellipsoid_name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| {
+            let norm = normalize_cf_name(name);
+            !norm.is_empty() && !norm.contains("sphere") && !norm.contains("spherical")
+        })
+    {
+        return Some(Ellipsoid::WGS84);
+    }
+    None
 }
 
 fn attr_f64(attrs: &BTreeMap<String, Value>, key: &str) -> Option<f64> {
@@ -3497,6 +3537,147 @@ mod tests {
         assert!(
             matches!(&wkt_vs_cf_conflict, ZarrError::UnsupportedCrs { detail, .. } if detail.contains("conflicting")),
             "expected WKT vs CF conflict error, got: {wkt_vs_cf_conflict:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cf_spherical_latitude_longitude_with_authorityless_spatial_ref_succeeds() {
+        // Exact Dynamical.org / NOAA GFS / GEFS / ECMWF spherical-Earth WKT2 pattern
+        let gfs_sphere_wkt = concat!(
+            r#"GEOGCRS["unknown","#,
+            r#"DATUM["unknown","#,
+            r#"ELLIPSOID["unknown",6371229,0,LENGTHUNIT["metre",1,ID["EPSG",9001]]]],"#,
+            r#"PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]],"#,
+            r#"CS[ellipsoidal,2],"#,
+            r#"AXIS["longitude",east,ORDER[1],ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]],"#,
+            r#"AXIS["latitude",north,ORDER[2],ANGLEUNIT["degree",0.0174532925199433,ID["EPSG",9122]]]]"#,
+        );
+
+        // 1. Dynamical.org / NOAA GFS: semi_major_axis = 6371229, inverse_flattening = 0,
+        //    horizontal_datum_name = "unknown", plus matching spatial_ref & crs_wkt -> succeeds!
+        let gfs_crs = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "latitude_longitude",
+            "horizontal_datum_name": "unknown",
+            "semi_major_axis": 6_371_229.0,
+            "inverse_flattening": 0.0,
+            "spatial_ref": gfs_sphere_wkt,
+            "crs_wkt": gfs_sphere_wkt
+        }))
+        .await
+        .expect("spherical-Earth GFS/Dynamical.org latitude_longitude + matching spatial_ref must succeed");
+        assert_eq!(gfs_crs.model, CrsModel::Geographic);
+        assert_eq!(gfs_crs.epsg, Some(4326));
+
+        // 2. Same with `earth_radius = 6371229` + matching `spatial_ref` -> succeeds!
+        let earth_radius_crs = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "latitude_longitude",
+            "earth_radius": 6_371_229.0,
+            "spatial_ref": gfs_sphere_wkt
+        }))
+        .await
+        .expect("earth_radius=6371229 + matching spatial_ref must succeed");
+        assert_eq!(earth_radius_crs.model, CrsModel::Geographic);
+
+        // 3. Same with authority-less `proj:projjson` sphere -> succeeds!
+        let projjson_sphere_crs = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "latitude_longitude",
+            "semi_major_axis": 6_371_229.0,
+            "inverse_flattening": 0.0,
+            "proj:projjson": {
+                "type": "GeographicCRS",
+                "name": "unknown",
+                "datum": {
+                    "type": "GeodeticReferenceFrame",
+                    "name": "unknown",
+                    "ellipsoid": {
+                        "name": "unknown",
+                        "radius": 6_371_229.0
+                    }
+                }
+            }
+        }))
+        .await
+        .expect("spherical-Earth latitude_longitude + matching PROJJSON sphere must succeed");
+        assert_eq!(projjson_sphere_crs.model, CrsModel::Geographic);
+
+        // 4. CF `latitude_longitude` with NO ellipsoid attributes + authority-less Earth sphere
+        //    `spatial_ref` -> succeeds (CF did not assert WGS84; Earth sphere is accepted).
+        let omitted_ellip_crs = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "latitude_longitude",
+            "spatial_ref": gfs_sphere_wkt
+        }))
+        .await
+        .expect("CF latitude_longitude without ellipsoid attrs + Earth sphere spatial_ref must succeed");
+        assert_eq!(omitted_ellip_crs.model, CrsModel::Geographic);
+
+        // 5. Genuine contradiction: CF explicitly declares WGS84 (`semi_major_axis = 6378137`),
+        //    while `spatial_ref` declares a 6371229 sphere -> MUST fail!
+        let wgs84_vs_sphere = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "latitude_longitude",
+            "semi_major_axis": 6_378_137.0,
+            "inverse_flattening": 298.257_223_563,
+            "spatial_ref": gfs_sphere_wkt
+        }))
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&wgs84_vs_sphere, ZarrError::UnsupportedCrs { detail, .. } if detail.contains("conflicting") && detail.contains("ellipsoid")),
+            "expected conflicting ellipsoid error for explicit WGS84 vs sphere, got: {wgs84_vs_sphere:?}"
+        );
+
+        // 6. Genuine contradiction: CF declares 6371229 sphere, while `spatial_ref` declares
+        //    Clarke 1866 -> MUST fail!
+        let clarke_wkt = concat!(
+            r#"GEOGCRS["unknown","#,
+            r#"DATUM["unknown","#,
+            r#"ELLIPSOID["Clarke 1866",6378206.4,294.978698213898,LENGTHUNIT["metre",1]]],"#,
+            r#"CS[ellipsoidal,2],AXIS["lon",east,ORDER[1]],AXIS["lat",north,ORDER[2]]]"#,
+        );
+        let sphere_vs_clarke = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "latitude_longitude",
+            "semi_major_axis": 6_371_229.0,
+            "inverse_flattening": 0.0,
+            "spatial_ref": clarke_wkt
+        }))
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&sphere_vs_clarke, ZarrError::UnsupportedCrs { detail, .. } if detail.contains("conflicting") && detail.contains("ellipsoid")),
+            "expected conflicting ellipsoid error for sphere vs Clarke 1866, got: {sphere_vs_clarke:?}"
+        );
+
+        // 7. Genuine contradiction: CF declares 6371229 sphere, while `spatial_ref` declares
+        //    WGS84 ellipsoid -> MUST fail!
+        let wgs84_wkt = concat!(
+            r#"GEOGCRS["unknown","#,
+            r#"DATUM["unknown","#,
+            r#"ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],"#,
+            r#"CS[ellipsoidal,2],AXIS["lon",east,ORDER[1]],AXIS["lat",north,ORDER[2]]]"#,
+        );
+        let sphere_vs_wgs84 = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "latitude_longitude",
+            "semi_major_axis": 6_371_229.0,
+            "inverse_flattening": 0.0,
+            "spatial_ref": wgs84_wkt
+        }))
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&sphere_vs_wgs84, ZarrError::UnsupportedCrs { detail, .. } if detail.contains("conflicting") && detail.contains("ellipsoid")),
+            "expected conflicting ellipsoid error for sphere vs WGS84, got: {sphere_vs_wgs84:?}"
+        );
+
+        // 8. Genuine contradiction: CF `latitude_longitude` with NO ellipsoid attrs + Clarke 1866
+        //    `spatial_ref` -> MUST still fail!
+        let omitted_vs_clarke = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "latitude_longitude",
+            "spatial_ref": clarke_wkt
+        }))
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&omitted_vs_clarke, ZarrError::UnsupportedCrs { detail, .. } if detail.contains("conflicting") && detail.contains("ellipsoid")),
+            "expected conflicting ellipsoid error for omitted CF ellipsoid vs Clarke 1866, got: {omitted_vs_clarke:?}"
         );
     }
 }
