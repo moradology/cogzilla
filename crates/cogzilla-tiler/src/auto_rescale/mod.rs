@@ -1,5 +1,7 @@
-//! Zero-extra-RTT overview-backed quantile resolver for `rescale=auto` / `rescale=p<lo>,p<hi>` (#730).
+//! Overview-backed percentile rescale cache and quantile sketch utilities.
 //!
+//! Computes and caches sorted finite `f64` quantile sketches from coarse overview
+//! blocks so percentile-based rescaling avoids repeated overview reads.
 //! Store-generic and `wasm32`-clean: singleflight coalescing uses `tokio::sync::Notify` on
 //! `native-io` and runs inline on `wasm32` / `!native-io`.
 
@@ -7,15 +9,15 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(feature = "zarr")]
+#[cfg(all(feature = "zarr", feature = "server-compat"))]
 use cogzilla_zarr::{
     MultiscalePyramid, SelectedVariable, ZarrCaps, ZarrError, ZarrHierarchy, ZarrStore,
     read_strided_chunk_sample_for_band_with_caps,
 };
-#[cfg(feature = "zarr")]
+#[cfg(all(feature = "zarr", feature = "server-compat"))]
 use cogzilla_kernel::ExprProgram;
 
-#[cfg(feature = "zarr")]
+#[cfg(all(feature = "zarr", feature = "server-compat"))]
 use crate::algorithms::{AlgorithmId, AlgorithmKind, lookup_algorithm};
 use crate::error::TilerError;
 use cogzilla_io::SyncMap;
@@ -265,12 +267,12 @@ pub fn quantile_from_sorted(sorted: &[f64], p_pct: f64) -> f64 {
 }
 
 #[inline]
-pub fn f64_to_finite_f32(v: f64) -> f32 {
+fn f64_to_finite_f32(v: f64) -> f32 {
     v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
 }
 
 #[inline]
-pub fn apply_unscale_val(raw: f64, unscale: bool, scale: f64, offset: f64) -> f64 {
+pub(crate) fn apply_unscale_val(raw: f64, unscale: bool, scale: f64, offset: f64) -> f64 {
     if unscale { raw * scale + offset } else { raw }
 }
 
@@ -284,7 +286,7 @@ pub(crate) fn nodata_key_fragment(nodata: Option<f64>) -> String {
     }
 }
 
-#[cfg(feature = "zarr")]
+#[cfg(all(feature = "zarr", any(feature = "server-compat", test)))]
 #[allow(clippy::too_many_arguments)]
 fn zarr_rescale_cache_key(
     validator: &str,
@@ -333,10 +335,14 @@ pub fn range_from_sketch(
         if (max_v - min_v).abs() > 1e-6 {
             lo_f = f64_to_finite_f32(min_v);
             hi_f = f64_to_finite_f32(max_v);
-        } else {
+        }
+        if (hi_f - lo_f).abs() < 1e-6 {
             let eps = (lo_f.abs() * 1e-3).max(1.0);
             lo_f -= eps;
             hi_f += eps;
+            if !lo_f.is_finite() || !hi_f.is_finite() {
+                return fallback;
+            }
         }
     }
     (lo_f, hi_f)
@@ -344,7 +350,8 @@ pub fn range_from_sketch(
 
 /// Store-generic Zarr percentile rescale resolver accepting `&dyn ZarrStore` (zero back-edges to
 /// `cogzilla-server`). Returns `(lo, hi, etag_salt)`.
-#[cfg(feature = "zarr")]
+#[cfg(all(feature = "zarr", feature = "server-compat"))]
+#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_zarr_rescale(
     cache: &AutoRescaleCache,
@@ -532,7 +539,7 @@ pub async fn resolve_zarr_rescale(
     Ok((lo, hi, etag_salt))
 }
 
-#[cfg(feature = "zarr")]
+#[cfg(all(feature = "zarr", feature = "server-compat"))]
 fn tiler_err_to_zarr(e: &TilerError) -> ZarrError {
     match e {
         TilerError::Shared(inner) => tiler_err_to_zarr(inner),
@@ -553,15 +560,15 @@ fn tiler_err_to_zarr(e: &TilerError) -> ZarrError {
 }
 
 pub mod cog;
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
 pub mod resolve;
 pub use self::cog::{
-    AutoChannel, band_scale_offset, cog_validator_tag, eval_channel_from_band_vals,
-    resolve_stack_slot, sample_at_cog_px, sample_channel_from_preloaded,
-    sample_single_cog_band_values,
+    AutoChannel, cog_validator_tag, resolve_stack_slot, sample_channel_from_preloaded,
 };
-pub use self::resolve::{
-    AutoChannelQuery, RescaleInput, build_auto_channels, resolve_cog_rescale_core,
-};
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
+pub use self::resolve::{AutoChannelQuery, RescaleInput, resolve_cog_rescale_core};
 
 #[cfg(test)]
 mod key_tests {
@@ -604,6 +611,14 @@ mod key_tests {
             0.0,
         );
         assert_ne!(k_none, k_zero);
+    }
+
+    #[test]
+    fn range_from_sketch_widens_when_f64_spread_collapses_in_f32() {
+        let sorted = [16_777_216.0_f64, 16_777_217.0_f64];
+        let (lo, hi) = range_from_sketch(&sorted, 2.0, 98.0, (0.0, 1.0));
+        assert!(lo.is_finite() && hi.is_finite());
+        assert!(hi > lo, "expected non-degenerate range, got ({lo}, {hi})");
     }
 }
 

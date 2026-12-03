@@ -8,7 +8,7 @@ use cogzilla_raster::SampleType;
 
 use crate::algorithms::{AlgorithmId, AlgorithmKind, lookup_algorithm};
 use crate::block_store::CogBlockStore;
-use crate::cog::TilerContext;
+use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::array_type::default_rescale_for_dtype;
 use crate::algorithm_math;
@@ -59,7 +59,7 @@ fn format_resolved_etag(specs: &[RescaleInput], tag: &str) -> String {
     s
 }
 
-pub fn build_auto_channels(
+fn build_auto_channels(
     pq: &AutoChannelQuery,
     default_bands: u16,
     sample_type: SampleType,
