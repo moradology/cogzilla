@@ -426,12 +426,19 @@ fn matrix_3_pmtiles_order_independence_and_zarr_tilesize_parity() {
 fn matrix_4_pgstac_boundary_and_pre_db_guard() {
     run_with_stack(|| async {
         let engine = test_engine();
-        // Unconfigured engine without pgSTAC DB must return 503 Service Unavailable (not 200 or 500)
+        // Unconfigured engine without pgSTAC DB must return 503 Service Unavailable when the
+        // `pgstac` feature is enabled, or 501 Not Implemented when built without `pgstac`
+        // (e.g. `--no-default-features` CPU-only server), never 200 or 500.
         let r = get(&engine, "/searches/nonexistent/tiles/WebMercatorQuad/10/164/396.png?colormap=viridis").await;
+        let expected = if cfg!(feature = "pgstac") {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::NOT_IMPLEMENTED
+        };
         assert_eq!(
             r.status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unconfigured pgSTAC route must return 503, got {}",
+            expected,
+            "unconfigured pgSTAC route must return {expected}, got {}",
             r.status
         );
     });
