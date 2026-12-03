@@ -654,3 +654,370 @@ fn parse_getmap_request(p: &GetMapParams<'_>) -> Result<GetMapRequest, WmsFault>
     };
     Ok(GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent, bgcolor, crs_name: crs_str.to_string() })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::query::parse_query;
+    use http_body_util::BodyExt;
+    use hyper::header::CONTENT_TYPE;
+
+    fn valid_getmap_130<'a>() -> GetMapParams<'a> {
+        GetMapParams {
+            is_wms_130: true,
+            layers: Some(WMS_COG_LAYER),
+            styles: Some(""),
+            crs: Some("EPSG:4326"),
+            bbox: Some("10,20,30,40"),
+            width: Some("256"),
+            height: Some("128"),
+            format: Some("image/png"),
+            transparent: None,
+            bgcolor: None,
+            webp_quality: None,
+            jpeg_quality: 85,
+        }
+    }
+
+    #[test]
+    fn parse_bgcolor_accepts_valid_hex_and_rejects_malformed() {
+        assert_eq!(parse_bgcolor("0xFFFFFF"), Some([255, 255, 255]));
+        assert_eq!(parse_bgcolor("0x000000"), Some([0, 0, 0]));
+        assert_eq!(parse_bgcolor("0x1a2B3c"), Some([0x1a, 0x2b, 0x3c]));
+        // WMS 1.3.0 §7.3.3.10 requires lowercase "0x" and 6 hex digits.
+        for bad in ["0XFFFFFF", "FFFFFF", "#FFFFFF", "0xFFF", "0xFFFFFFF", "0xGGGGGG", " 0xFFFFFF", ""] {
+            assert_eq!(parse_bgcolor(bad), None, "expected {bad:?} to be rejected");
+        }
+    }
+
+    #[test]
+    fn lay_on_background_blends_transparent_semi_transparent_and_skips_opaque() {
+        // Empty slice is a no-op.
+        let mut empty: Vec<u8> = Vec::new();
+        lay_on_background(&mut empty, [10, 20, 30]);
+        assert!(empty.is_empty());
+
+        // Fully opaque buffer takes fast path without modification.
+        let mut opaque = vec![10, 20, 30, 255, 40, 50, 60, 255];
+        let orig = opaque.clone();
+        lay_on_background(&mut opaque, [255, 255, 255]);
+        assert_eq!(opaque, orig);
+
+        // Mix of opaque, fully transparent, and semi-transparent pixels.
+        let mut mixed = vec![
+            100, 150, 200, 255, // stays unchanged
+            50, 60, 70, 0,      // replaced by bg
+            255, 0, 100, 128,   // alpha-blended over bg
+        ];
+        lay_on_background(&mut mixed, [10, 200, 20]);
+        assert_eq!(&mixed[0..4], &[100, 150, 200, 255]);
+        assert_eq!(&mixed[4..8], &[10, 200, 20, 255]);
+        // (v * 128 + bg * 127 + 127) / 255
+        let exp_r = ((255 * 128 + 10 * 127 + 127) / 255) as u8;
+        let exp_g = ((200 * 127 + 127) / 255) as u8;
+        let exp_b = ((100 * 128 + 20 * 127 + 127) / 255) as u8;
+        assert_eq!(&mixed[8..12], &[exp_r, exp_g, exp_b, 255]);
+    }
+
+    #[test]
+    fn fault_text_and_wms_fault_report_versions() {
+        assert_eq!(fault_text(&"invalid request: bad bbox"), "bad bbox");
+        assert_eq!(fault_text(&"plain error"), "plain error");
+
+        let WmsOutcome::ServiceException(xml130, ct130) =
+            WmsFault::coded("InvalidCRS", "bad crs").report(WmsVersion::V1_3_0)
+        else {
+            panic!("expected ServiceException");
+        };
+        assert_eq!(ct130, "text/xml");
+        assert!(xml130.contains("code=\"InvalidCRS\""));
+        assert!(xml130.contains("bad crs"));
+
+        let WmsOutcome::ServiceException(xml111, ct111) =
+            WmsFault::uncoded("missing version").report(WmsVersion::V1_1_1)
+        else {
+            panic!("expected ServiceException");
+        };
+        assert_eq!(ct111, "application/vnd.ogc.se_xml");
+        assert!(!xml111.contains("code="));
+        assert!(xml111.contains("missing version"));
+    }
+
+    fn unwrap_ok<T>(res: Result<T, WmsFault>) -> T {
+        match res {
+            Ok(v) => v,
+            Err(f) => panic!("unexpected WmsFault({:?}): {}", f.code, f.message),
+        }
+    }
+
+    #[test]
+    fn feature_info_text_formats_integers_floats_nulls_and_missing_values() {
+        let doc = serde_json::json!({ "values": [42.0, null, 3.5] });
+        assert_eq!(feature_info_text(&doc, SampleType::Uint8), "42,nan,3.5");
+        assert_eq!(feature_info_text(&doc, SampleType::Int16), "42,nan,3.5");
+        assert_eq!(feature_info_text(&doc, SampleType::Float32), "42.0,nan,3.5");
+        assert_eq!(feature_info_text(&doc, SampleType::Float64), "42.0,nan,3.5");
+
+        assert_eq!(feature_info_text(&serde_json::json!({}), SampleType::Uint8), "");
+        assert_eq!(feature_info_text(&serde_json::json!({ "values": "not-array" }), SampleType::Float32), "");
+    }
+
+    #[test]
+    fn parse_getmap_request_handles_130_and_111_axis_order_and_crs84() {
+        // WMS 1.3.0 + EPSG:4326 swaps (lat, lon) -> (lon, lat).
+        let req130 = unwrap_ok(parse_getmap_request(&valid_getmap_130()));
+        assert_eq!(req130.bbox, [20.0, 10.0, 40.0, 30.0]);
+        assert!(!req130.is_crs84);
+        assert_eq!(req130.dst_epsg, 4326);
+        assert_eq!(req130.out_w, 256);
+        assert_eq!(req130.out_h, 128);
+        assert_eq!(req130.bgcolor, WMS_DEFAULT_BGCOLOR);
+        assert_eq!(req130.transparent, None);
+
+        // WMS 1.3.0 + CRS:84 keeps (lon, lat) order.
+        let mut crs84 = valid_getmap_130();
+        crs84.crs = Some("CRS:84");
+        crs84.bbox = Some("-10,20,30,40");
+        let req_crs84 = unwrap_ok(parse_getmap_request(&crs84));
+        assert!(req_crs84.is_crs84);
+        assert_eq!(req_crs84.bbox, [-10.0, 20.0, 30.0, 40.0]);
+
+        // WMS 1.1.1 + EPSG:4326 keeps (lon, lat) order.
+        let mut wms111 = valid_getmap_130();
+        wms111.is_wms_130 = false;
+        wms111.bbox = Some("-10,20,30,40");
+        let req111 = unwrap_ok(parse_getmap_request(&wms111));
+        assert_eq!(req111.bbox, [-10.0, 20.0, 30.0, 40.0]);
+
+        // WMS 1.3.0 + EPSG:3857 (easting-first projected) does not swap.
+        let mut merc = valid_getmap_130();
+        merc.crs = Some("EPSG:3857");
+        merc.bbox = Some("100,200,300,400");
+        let req_merc = unwrap_ok(parse_getmap_request(&merc));
+        assert_eq!(req_merc.bbox, [100.0, 200.0, 300.0, 400.0]);
+        assert_eq!(req_merc.dst_epsg, 3857);
+    }
+
+    #[test]
+    fn parse_getmap_request_validates_errors_and_boundary_conditions() {
+        // Unknown layer -> LayerNotDefined.
+        let mut p = valid_getmap_130();
+        p.layers = Some("nope");
+        assert_eq!(parse_getmap_request(&p).err().unwrap().code, Some("LayerNotDefined"));
+
+        // Missing STYLES -> uncoded; named style -> StyleNotDefined; whitespace-only commas -> ok.
+        let mut p = valid_getmap_130();
+        p.styles = None;
+        assert_eq!(parse_getmap_request(&p).err().unwrap().code, None);
+        p.styles = Some("fancy");
+        assert_eq!(parse_getmap_request(&p).err().unwrap().code, Some("StyleNotDefined"));
+        p.styles = Some(" , ");
+        assert!(parse_getmap_request(&p).is_ok());
+
+        // CRS / SRS missing and invalid codes differ between 1.3.0 and 1.1.1.
+        let mut p = valid_getmap_130();
+        p.crs = Some("   ");
+        assert!(parse_getmap_request(&p).err().unwrap().message.contains("CRS"));
+        p.crs = Some("EPSG:999999");
+        assert_eq!(parse_getmap_request(&p).err().unwrap().code, Some("InvalidCRS"));
+        p.is_wms_130 = false;
+        assert_eq!(parse_getmap_request(&p).err().unwrap().code, Some("InvalidSRS"));
+        p.crs = None;
+        assert!(parse_getmap_request(&p).err().unwrap().message.contains("SRS"));
+
+        // BBOX missing, malformed, degenerate, inverted.
+        for bad_bbox in [None, Some("1,2,3"), Some("10,10,10,20"), Some("20,10,10,20"), Some("0,20,10,10")] {
+            let mut p = valid_getmap_130();
+            p.bbox = bad_bbox;
+            assert!(parse_getmap_request(&p).is_err(), "expected bbox {bad_bbox:?} to fail");
+        }
+
+        // WIDTH / HEIGHT bounds: 1 and 4096 valid; 0, 4097, non-numeric rejected.
+        let mut p = valid_getmap_130();
+        p.width = Some("1");
+        p.height = Some("4096");
+        assert!(parse_getmap_request(&p).is_ok());
+        for bad_dim in [None, Some("0"), Some("4097"), Some("-5"), Some("abc")] {
+            let mut p = valid_getmap_130();
+            p.width = bad_dim;
+            assert!(parse_getmap_request(&p).is_err());
+        }
+
+        // FORMAT missing -> uncoded; unsupported -> InvalidFormat.
+        let mut p = valid_getmap_130();
+        p.format = Some("  ");
+        assert_eq!(parse_getmap_request(&p).err().unwrap().code, None);
+        p.format = Some("image/bmp");
+        assert_eq!(parse_getmap_request(&p).err().unwrap().code, Some("InvalidFormat"));
+
+        // TRANSPARENT and BGCOLOR parsing.
+        let mut p = valid_getmap_130();
+        p.transparent = Some("TRUE");
+        p.bgcolor = Some("0x112233");
+        let ok = unwrap_ok(parse_getmap_request(&p));
+        assert_eq!(ok.transparent, Some(true));
+        assert_eq!(ok.bgcolor, [0x11, 0x22, 0x33]);
+
+        p.transparent = Some("maybe");
+        assert!(parse_getmap_request(&p).is_err());
+        p.transparent = Some("FALSE");
+        p.bgcolor = Some("0X112233");
+        assert!(parse_getmap_request(&p).is_err());
+    }
+
+    #[test]
+    fn parse_feature_info_request_validates_130_and_111_params_and_bounds() {
+        let supported_fmt = WMS_INFO_FORMATS[0];
+        // Valid 1.3.0 at boundary corners (0, 0) and (width-1, height-1).
+        let pt = unwrap_ok(parse_feature_info_request(&FeatureInfoParams {
+            is_wms_130: true,
+            query_layers: Some(WMS_COG_LAYER),
+            info_format: Some(supported_fmt),
+            column: ("I", Some("0")),
+            row: ("J", Some("9")),
+            width: 10,
+            height: 10,
+        }));
+        assert_eq!((pt.column, pt.row, pt.info_format), (0, 9, supported_fmt));
+
+        // Valid 1.1.1 with omitted INFO_FORMAT defaults to WMS_INFO_FORMATS[0].
+        let pt111 = unwrap_ok(parse_feature_info_request(&FeatureInfoParams {
+            is_wms_130: false,
+            query_layers: Some(WMS_COG_LAYER),
+            info_format: None,
+            column: ("X", Some("9")),
+            row: ("Y", Some("0")),
+            width: 10,
+            height: 10,
+        }));
+        assert_eq!((pt111.column, pt111.row, pt111.info_format), (9, 0, supported_fmt));
+
+        // Missing INFO_FORMAT is rejected in 1.3.0.
+        let err = parse_feature_info_request(&FeatureInfoParams {
+            is_wms_130: true,
+            query_layers: Some(WMS_COG_LAYER),
+            info_format: None,
+            column: ("I", Some("0")),
+            row: ("J", Some("0")),
+            width: 10,
+            height: 10,
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err.code, None);
+
+        // Unsupported INFO_FORMAT -> InvalidFormat.
+        let err = parse_feature_info_request(&FeatureInfoParams {
+            is_wms_130: true,
+            query_layers: Some(WMS_COG_LAYER),
+            info_format: Some("application/xml"),
+            column: ("I", Some("0")),
+            row: ("J", Some("0")),
+            width: 10,
+            height: 10,
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err.code, Some("InvalidFormat"));
+
+        // Out-of-bounds I/J: coded InvalidPoint in 1.3.0, uncoded in 1.1.1.
+        let err130 = parse_feature_info_request(&FeatureInfoParams {
+            is_wms_130: true,
+            query_layers: Some(WMS_COG_LAYER),
+            info_format: Some(supported_fmt),
+            column: ("I", Some("10")),
+            row: ("J", Some("0")),
+            width: 10,
+            height: 10,
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err130.code, Some("InvalidPoint"));
+
+        let err111 = parse_feature_info_request(&FeatureInfoParams {
+            is_wms_130: false,
+            query_layers: Some(WMS_COG_LAYER),
+            info_format: None,
+            column: ("X", Some("10")),
+            row: ("Y", Some("0")),
+            width: 10,
+            height: 10,
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err111.code, None);
+
+        // Unknown QUERY_LAYERS -> LayerNotDefined; empty QUERY_LAYERS -> uncoded.
+        let err_layer = parse_feature_info_request(&FeatureInfoParams {
+            is_wms_130: true,
+            query_layers: Some("missing"),
+            info_format: Some(supported_fmt),
+            column: ("I", Some("0")),
+            row: ("J", Some("0")),
+            width: 10,
+            height: 10,
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err_layer.code, Some("LayerNotDefined"));
+
+        let err_empty = parse_feature_info_request(&FeatureInfoParams {
+            is_wms_130: true,
+            query_layers: Some("   "),
+            info_format: Some(supported_fmt),
+            column: ("I", Some("0")),
+            row: ("J", Some("0")),
+            width: 10,
+            height: 10,
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err_empty.code, None);
+    }
+
+    #[tokio::test]
+    async fn handle_cog_wms_validation_errors_return_service_exceptions_without_opening_dataset() {
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+
+        // Missing REQUEST -> 400 text/xml (1.3.0 default).
+        let pq = parse_query(Some("SERVICE=WMS"));
+        let resp = handle_cog_wms(&engine, "http://localhost", "SERVICE=WMS", &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "text/xml");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(std::str::from_utf8(&body).unwrap().contains("REQUEST"));
+
+        // Unsupported REQUEST with SRS (and no CRS) -> 400 application/vnd.ogc.se_xml (1.1.1).
+        let q = "REQUEST=GetLegendGraphic&SRS=EPSG:4326";
+        let pq = parse_query(Some(q));
+        let resp = handle_cog_wms(&engine, "http://localhost", q, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "application/vnd.ogc.se_xml");
+
+        // GetCapabilities without SERVICE=WMS -> 400.
+        let q = "REQUEST=GetCapabilities&VERSION=1.3.0";
+        let pq = parse_query(Some(q));
+        let resp = handle_cog_wms(&engine, "http://localhost", q, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(std::str::from_utf8(&body).unwrap().contains("SERVICE=WMS"));
+
+        // GetMap without VERSION uses 1.1.1 exception MIME type when SRS is supplied.
+        let q = "REQUEST=GetMap&SRS=EPSG:4326";
+        let pq = parse_query(Some(q));
+        let resp = handle_cog_wms(&engine, "http://localhost", q, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "application/vnd.ogc.se_xml");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(std::str::from_utf8(&body).unwrap().contains("VERSION"));
+
+        // GetFeatureInfo with out-of-range I fails before opening any dataset with InvalidPoint.
+        let q = "REQUEST=GetFeatureInfo&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX=0,0,10,10&WIDTH=16&HEIGHT=16&FORMAT=image/png&QUERY_LAYERS=cog&INFO_FORMAT=text/html&I=16&J=0";
+        let pq = parse_query(Some(q));
+        let resp = handle_cog_wms(&engine, "http://localhost", q, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "text/xml");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(std::str::from_utf8(&body).unwrap().contains("code=\"InvalidPoint\""));
+    }
+}

@@ -406,3 +406,249 @@ pub(super) fn build_stats_options_with_bands(
 }
 
 pub(super) use core_ogc::apply_point_filters;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::query::parse_query;
+    use cogzilla_tiler::deps::kernel::ResampleMode;
+    use cogzilla_tiler::deps::raster::SampleType;
+    use http_body_util::BodyExt;
+    use hyper::header::{ALLOW, CONTENT_TYPE};
+
+    #[tokio::test]
+    async fn method_not_allowed_opt_and_resp_set_status_body_and_allow_header() {
+        let resp = method_not_allowed_resp("GET, HEAD, OPTIONS");
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(resp.headers().get(ALLOW).unwrap(), "GET, HEAD, OPTIONS");
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "application/json");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["detail"], "Method Not Allowed");
+
+        let none_resp = method_not_allowed_opt(None);
+        assert_eq!(none_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert!(none_resp.headers().get(ALLOW).is_none());
+
+        // Invalid header value (CRLF) is silently omitted rather than panicking.
+        let invalid_resp = method_not_allowed_opt(Some("GET\r\nX-Injected: 1"));
+        assert_eq!(invalid_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert!(invalid_resp.headers().get(ALLOW).is_none());
+    }
+
+    #[test]
+    fn effective_bbox_max_size_defaults_to_4096_unless_explicit() {
+        let pq_default = parse_query(None);
+        assert_eq!(effective_bbox_max_size(&pq_default), 4096);
+
+        let pq_explicit = parse_query(Some("max_size=512"));
+        assert_eq!(effective_bbox_max_size(&pq_explicit), 512);
+    }
+
+    #[test]
+    fn build_style_for_output_handles_multiband_upgrade_and_algorithm_bands() {
+        let pq = parse_query(None);
+        // 4-band dataset requested as GeoTIFF upgrades default style to include all bands.
+        let tiff_style = build_style_for_output(
+            &pq,
+            4,
+            SampleType::Uint8,
+            OutputFormat::RawF32,
+            "image/tiff; application=geotiff",
+        )
+        .unwrap();
+        assert_eq!(tiff_style.output_bands(), 4);
+
+        // Explicit bidx overrides multiband default.
+        let pq_bidx = parse_query(Some("bidx=2"));
+        let single_style = build_style_for_output(
+            &pq_bidx,
+            4,
+            SampleType::Uint8,
+            OutputFormat::Png,
+            "image/png",
+        )
+        .unwrap();
+        assert_eq!(single_style.output_bands(), 1);
+
+        // Hillshade algorithm retains its required band style.
+        let pq_alg = parse_query(Some("algorithm=hillshade"));
+        let alg_style = build_style_for_output(
+            &pq_alg,
+            1,
+            SampleType::Float32,
+            OutputFormat::Png,
+            "image/png",
+        )
+        .unwrap();
+        assert!(alg_style.output_bands() >= 1);
+    }
+
+    #[test]
+    fn finalize_prepared_render_style_to_render_plan_and_finalize_output() {
+        let pq = parse_query(Some("color_formula=Gamma RGB 1.5&unscale=false&return_mask=false"));
+        let style = build_style_for_output(&pq, 3, SampleType::Uint8, OutputFormat::Png, "image/png").unwrap();
+        let assets: [Arc<cogzilla_tiler::deps::io::OpenedCog>; 0] = [];
+        let prepared = finalize_prepared_render_style(
+            &pq,
+            &assets,
+            style.clone(),
+            &PreparedStyleSpec {
+                slot_bands: None,
+                raw_fmt: OutputFormat::Png,
+                ct: "image/png",
+                auto_fmt: true,
+                sample_type: SampleType::Uint8,
+                primary_cog: None,
+                single_source: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(prepared.fmt, OutputFormat::RawRgba);
+        assert!(prepared.cf.is_some());
+        assert!(prepared.auto_fmt);
+
+        let plan = prepared.to_render_plan(
+            &pq,
+            ResampleMode::Bilinear,
+            Some(-9999.0),
+            pq.ortho_options(),
+        );
+        assert_eq!(plan.resample, ResampleMode::Bilinear);
+        assert_eq!(plan.nodata_override, Some(-9999.0));
+        assert!(!plan.return_mask);
+        assert!(plan.color_formula.is_some());
+
+        // finalize_output auto-selects JPEG for fully opaque RGBA and PNG when transparent,
+        // and sets geo_meta only when spec.set_geo_meta is true.
+        let pq_mask = parse_query(Some("return_mask=true"));
+        let opaque_rgba = Bytes::from(vec![255u8; 2 * 2 * 4]);
+        let mut geo_meta = None;
+        let (_out_bytes, out_ct) = prepared.finalize_output(
+            &pq_mask,
+            opaque_rgba,
+            FinalizeOutputSpec {
+                out_w: 2,
+                out_h: 2,
+                out_bbox: [0.0, 0.0, 10.0, 10.0],
+                out_epsg: 4326,
+                has_typed_retype: false,
+                set_geo_meta: false,
+            },
+            &mut geo_meta,
+        );
+        assert_eq!(out_ct, "image/jpeg");
+        assert!(geo_meta.is_none());
+
+        let mut transparent_rgba = vec![255u8; 2 * 2 * 4];
+        transparent_rgba[3] = 0;
+        let (_out_bytes2, out_ct2) = prepared.finalize_output(
+            &pq_mask,
+            Bytes::from(transparent_rgba),
+            FinalizeOutputSpec {
+                out_w: 2,
+                out_h: 2,
+                out_bbox: [1.0, 2.0, 3.0, 4.0],
+                out_epsg: 3857,
+                has_typed_retype: false,
+                set_geo_meta: true,
+            },
+            &mut geo_meta,
+        );
+        assert_eq!(out_ct2, "image/png");
+        assert_eq!(geo_meta, Some(([1.0, 2.0, 3.0, 4.0], Some(3857), false)));
+
+        // Invalid color formula is rejected.
+        let pq_bad_cf = parse_query(Some("color_formula=BogusOp 1.0"));
+        let err = finalize_prepared_render_style(
+            &pq_bad_cf,
+            &assets,
+            style,
+            &PreparedStyleSpec {
+                slot_bands: None,
+                raw_fmt: OutputFormat::Png,
+                ct: "image/png",
+                auto_fmt: false,
+                sample_type: SampleType::Uint8,
+                primary_cog: None,
+                single_source: true,
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(err, EngineError::BadRequest(_)));
+    }
+
+    #[test]
+    fn build_tile_request_and_for_tms_validate_tms_format_and_max_tilesize() {
+        let pq = parse_query(Some("format=webp"));
+        let params = TileRequestParams {
+            tile: TileCoord { z: 1, x: 0, y: 0 },
+            scale_opt: None,
+            ext_opt: None,
+            default_bands: 3,
+            sample_type: SampleType::Uint8,
+        };
+        let (treq_wm, ct_wm) = build_tile_request(None, &pq, &params, false, None).unwrap();
+        assert_eq!(ct_wm, "image/webp");
+        assert_eq!(treq_wm.tile_size, 256);
+
+        let (treq_crs84, ct_crs84) = build_tile_request(None, &pq, &params, true, None).unwrap();
+        assert_eq!(ct_crs84, "image/webp");
+        assert_eq!(treq_crs84.tile_size, 256);
+
+        // Explicit ext_opt overrides pq.format_param.
+        let params_png = TileRequestParams { ext_opt: Some("png"), ..params };
+        let (_, ct_png) = build_tile_request(None, &pq, &params_png, false, None).unwrap();
+        assert_eq!(ct_png, "image/png");
+
+        // Unknown format extension returns an error.
+        let params_bad_ext = TileRequestParams { ext_opt: Some("not_a_format"), ..params };
+        let err_ext = build_tile_request_for_tms(None, &pq, &params_bad_ext, "WebMercatorQuad", None, false);
+        assert!(err_ext.is_err());
+
+        // Out-of-range scale_opt is rejected.
+        let params_bad_scale = TileRequestParams { scale_opt: Some(9), ..params };
+        let err_scale = build_tile_request(None, &pq, &params_bad_scale, false, None).unwrap_err();
+        assert!(matches!(err_scale, EngineError::BadRequest(_)));
+
+        // Tile size exceeding global max_tilesize is rejected with BadRequest.
+        let mut pq_big = parse_query(Some("tilesize=256"));
+        pq_big.tile_size = crate::config::Config::global().max_tilesize + 1;
+        let err_big = build_tile_request(None, &pq_big, &params, false, None).unwrap_err();
+        assert!(
+            matches!(&err_big, EngineError::BadRequest(msg) if msg.contains("exceeds maximum")),
+            "expected max tilesize error, got {err_big:?}"
+        );
+    }
+
+    #[test]
+    fn build_stats_options_and_compile_stats_parts_enforce_expr_and_options() {
+        let pq_expr = parse_query(Some("expression=b1*2&p=5&p=95&histogram_bins=12&categorical=true"));
+        let opts_no_expr = build_stats_options(&pq_expr, false).unwrap();
+        assert!(opts_no_expr.expressions.is_none());
+        let opts = build_stats_options(&pq_expr, true).unwrap();
+        assert!(opts.expressions.is_some());
+        assert_eq!(opts.percentiles, vec![5.0, 95.0]);
+        assert_eq!(opts.histogram_bins, 12);
+        assert!(opts.categorical);
+
+        let pq_plain = parse_query(Some("bidx=1&max_size=256"));
+        let opts_plain = build_stats_options_with_bands(&pq_plain, false, 3, Some(SampleType::Uint16)).unwrap();
+        assert_eq!(opts_plain.bidx, Some(vec![1]));
+
+        let compiled = compile_stats_parts(
+            &pq_plain,
+            vec![("ndvi".to_string(), "(b2-b1)/(b2+b1)".to_string())],
+            Some(SampleType::Float32),
+        );
+        assert!(compiled.is_ok());
+
+        let bad_compiled = compile_stats_parts(
+            &pq_plain,
+            vec![("broken".to_string(), "b1 + *".to_string())],
+            Some(SampleType::Float32),
+        );
+        assert!(bad_compiled.is_err());
+    }
+}
