@@ -352,7 +352,7 @@ impl<'a> ZarrArray<'a> {
         let norm_path = path.trim_matches('/').to_string();
         let meta = match hierarchy.array(&norm_path) {
             Some(m) => m.clone(),
-            None if hierarchy.is_unlistable() => {
+            None if hierarchy.has_unlistable_ancestor(&norm_path) => {
                 return Err(ZarrError::UnsupportedOperation {
                     detail: "Zarr store has no consolidated metadata and does not support directory listing; cannot enumerate group children".into(),
                 });
@@ -653,6 +653,7 @@ impl<'a> ZarrArray<'a> {
         let raw = self.read_window(window).await?;
         let exact_int64_nodata = resolve_exact_int64_nodata(&self.meta);
         let nodata_values = self.meta.nodata_values();
+        let complex_nodata = self.meta.complex_nodata_values();
         let (valid_min, valid_max) = valid_min_max(&self.meta);
         let scale_offset = self.meta.scale_offset_f64();
 
@@ -661,6 +662,7 @@ impl<'a> ZarrArray<'a> {
         compute_cf_validity(
             &raw.data,
             &nodata_values,
+            &complex_nodata,
             exact_int64_nodata.as_ref(),
             valid_min,
             valid_max,
@@ -991,6 +993,7 @@ fn is_f64_valid(v: f64, nodata: &[f64], valid_min: Option<f64>, valid_max: Optio
 fn compute_cf_validity(
     data: &ZarrWindowData,
     nodata_values: &[f64],
+    complex_nodata: &[(f64, f64)],
     exact_int64_nodata: Option<&ExactInt64NodataList>,
     valid_min: Option<f64>,
     valid_max: Option<f64>,
@@ -1068,13 +1071,28 @@ fn compute_cf_validity(
             }
         }
         ZarrWindowData::ComplexF32(vals) => {
-            for ((re, im), ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = re.is_finite() && im.is_finite();
+            for (&(re, im), ok) in vals.iter().zip(valid.iter_mut()) {
+                if !re.is_finite() || !im.is_finite() {
+                    *ok = false;
+                } else {
+                    *ok = !complex_nodata.iter().any(|&(nd_re, nd_im)| {
+                        !nd_re.is_nan()
+                            && !nd_im.is_nan()
+                            && re == (nd_re as f32)
+                            && im == (nd_im as f32)
+                    });
+                }
             }
         }
         ZarrWindowData::ComplexF64(vals) => {
-            for ((re, im), ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = re.is_finite() && im.is_finite();
+            for (&(re, im), ok) in vals.iter().zip(valid.iter_mut()) {
+                if !re.is_finite() || !im.is_finite() {
+                    *ok = false;
+                } else {
+                    *ok = !complex_nodata.iter().any(|&(nd_re, nd_im)| {
+                        !nd_re.is_nan() && !nd_im.is_nan() && re == nd_re && im == nd_im
+                    });
+                }
             }
         }
     }
@@ -1268,6 +1286,7 @@ mod tests {
         compute_cf_validity(
             &data_i64,
             &[],
+            &[],
             Some(&ExactInt64NodataList::I64(vec![big_nd])),
             None,
             None,
@@ -1283,6 +1302,7 @@ mod tests {
         compute_cf_validity(
             &data_u64,
             &[],
+            &[],
             Some(&ExactInt64NodataList::U64(vec![ubig_nd])),
             None,
             None,
@@ -1293,7 +1313,7 @@ mod tests {
         // Complex validity checks finiteness and scaling uses hypot magnitude
         let data_c = ZarrWindowData::ComplexF32(vec![(3.0, 4.0), (f32::NAN, 1.0), (1.0, f32::INFINITY)]);
         let mut valid_c = vec![true; 3];
-        compute_cf_validity(&data_c, &[], None, None, None, &mut valid_c);
+        compute_cf_validity(&data_c, &[], &[], None, None, None, &mut valid_c);
         assert_eq!(valid_c, vec![true, false, false]);
         let scaled_c = scale_window_to_f64(&data_c, &valid_c, 2.0, 1.0);
         assert_eq!(scaled_c[0], 11.0);

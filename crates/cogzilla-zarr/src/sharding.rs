@@ -104,10 +104,12 @@ impl ShardingConfig {
         }
 
         let inner_codecs = parse_codec_list(cfg.get("codecs"), "sharding_indexed.codecs")?;
+        let require_inner_endian = !meta.is_string() && meta.dtype.bytes_per_sample() > 1;
         for c in &inner_codecs {
             if c.name == "bytes" {
                 crate::parse_bytes_codec_endian(
                     &c.configuration,
+                    require_inner_endian,
                     "sharding_indexed.codecs[].configuration.endian",
                 )?;
             }
@@ -116,8 +118,11 @@ impl ShardingConfig {
             parse_codec_list(cfg.get("index_codecs"), "sharding_indexed.index_codecs")?;
         for c in &index_codecs {
             if c.name == "bytes" {
+                // Shard index entries are always uint64 (offset, nbytes) pairs, so byte order
+                // always matters.
                 crate::parse_bytes_codec_endian(
                     &c.configuration,
+                    true,
                     "sharding_indexed.index_codecs[].configuration.endian",
                 )?;
             }

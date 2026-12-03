@@ -48,6 +48,9 @@ pub struct ZarrHierarchy {
     pub open_mode: OpenMode,
     /// Map from normalized node path (`""` for root, `"temp"`, `"0/elevation"`, ...) to node.
     pub nodes: BTreeMap<String, ZarrNode>,
+    /// Normalized paths of groups whose children could not be enumerated because
+    /// [`ZarrStore::list_dir`] returned `Ok(None)`.
+    pub unlistable_groups: BTreeSet<String>,
 }
 
 impl ZarrHierarchy {
@@ -58,6 +61,7 @@ impl ZarrHierarchy {
             version: ZarrVersion::V3,
             open_mode: OpenMode::V3Consolidated,
             nodes,
+            unlistable_groups: BTreeSet::new(),
         }
     }
 
@@ -95,14 +99,15 @@ impl ZarrHierarchy {
             let attrs = fetch_v2_attrs(store, "").await?;
             let mut nodes = BTreeMap::new();
             nodes.insert(String::new(), ZarrNode::Group(GroupMeta { attributes: attrs }));
-            let listing_complete = walk_v2_group(store, "", &mut nodes).await?;
-            let open_mode = if listing_complete {
+            let unlistable_groups = walk_v2_group(store, "", &mut nodes).await?;
+            let open_mode = if unlistable_groups.is_empty() {
                 OpenMode::V2Walked
             } else {
                 OpenMode::V2Unlistable
             };
             tracing::debug!(
                 nodes = nodes.len(),
+                unlistable = unlistable_groups.len(),
                 ?open_mode,
                 "opened Zarr v2 hierarchy by walking unconsolidated groups"
             );
@@ -110,6 +115,7 @@ impl ZarrHierarchy {
                 version: ZarrVersion::V2,
                 open_mode,
                 nodes,
+                unlistable_groups,
             });
         }
 
@@ -124,6 +130,7 @@ impl ZarrHierarchy {
                 version: ZarrVersion::V2,
                 open_mode: OpenMode::V2RootArray,
                 nodes,
+                unlistable_groups: BTreeSet::new(),
             });
         }
 
@@ -151,6 +158,7 @@ impl ZarrHierarchy {
                 version: ZarrVersion::V3,
                 open_mode: OpenMode::V3RootArray,
                 nodes,
+                unlistable_groups: BTreeSet::new(),
             });
         }
 
@@ -209,18 +217,20 @@ impl ZarrHierarchy {
                 version: ZarrVersion::V3,
                 open_mode: OpenMode::V3Consolidated,
                 nodes,
+                unlistable_groups: BTreeSet::new(),
             });
         }
 
         // Unconsolidated v3: walk child directories
-        let listing_complete = walk_v3_group(store, "", &mut nodes).await?;
-        let open_mode = if listing_complete {
+        let unlistable_groups = walk_v3_group(store, "", &mut nodes).await?;
+        let open_mode = if unlistable_groups.is_empty() {
             OpenMode::V3Walked
         } else {
             OpenMode::V3Unlistable
         };
         tracing::debug!(
             nodes = nodes.len(),
+            unlistable = unlistable_groups.len(),
             ?open_mode,
             "opened Zarr v3 hierarchy by walking unconsolidated groups"
         );
@@ -228,6 +238,7 @@ impl ZarrHierarchy {
             version: ZarrVersion::V3,
             open_mode,
             nodes,
+            unlistable_groups,
         })
     }
 
@@ -289,6 +300,7 @@ impl ZarrHierarchy {
             version: ZarrVersion::V2,
             open_mode: OpenMode::V2Consolidated,
             nodes,
+            unlistable_groups: BTreeSet::new(),
         })
     }
 
@@ -300,16 +312,48 @@ impl ZarrHierarchy {
         )
     }
 
-    /// True if the store has no consolidated metadata and directory listing was unsupported
-    /// (`ZarrStore::list_dir` returned `Ok(None)`), leaving the group hierarchy incomplete.
+    /// True if any group in the hierarchy could not be enumerated because the store has no
+    /// consolidated metadata and [`ZarrStore::list_dir`] returned `Ok(None)`.
     ///
     /// A genuinely empty group on a listing-capable store returns `false` (its `open_mode` is
     /// [`OpenMode::V2Walked`] or [`OpenMode::V3Walked`]).
     pub fn is_unlistable(&self) -> bool {
-        matches!(
-            self.open_mode,
-            OpenMode::V2Unlistable | OpenMode::V3Unlistable
-        )
+        !self.unlistable_groups.is_empty()
+            || matches!(
+                self.open_mode,
+                OpenMode::V2Unlistable | OpenMode::V3Unlistable
+            )
+    }
+
+    /// True if the specific group at `group_path` (`None` or `""` for root) could not be listed.
+    pub fn is_group_unlistable(&self, group_path: Option<&str>) -> bool {
+        let norm = group_path.map(normalize_path).unwrap_or_default();
+        self.unlistable_groups.contains(&norm)
+    }
+
+    /// True if `path` or any enclosing ancestor group (including root `""`) is in
+    /// [`Self::unlistable_groups`].
+    pub fn has_unlistable_ancestor(&self, path: &str) -> bool {
+        if self.unlistable_groups.is_empty() {
+            return false;
+        }
+        if self.unlistable_groups.contains("") {
+            return true;
+        }
+        let norm = normalize_path(path);
+        if norm.is_empty() {
+            return false;
+        }
+        let mut cur = norm.as_str();
+        loop {
+            if self.unlistable_groups.contains(cur) {
+                return true;
+            }
+            match cur.rsplit_once('/') {
+                Some((parent, _)) => cur = parent,
+                None => return false,
+            }
+        }
     }
 
     /// If the store is a bare root array (no enclosing group), returns its metadata.
@@ -340,6 +384,9 @@ impl ZarrHierarchy {
                 path: norm,
                 meta,
             }),
+            _ if self.has_unlistable_ancestor(&norm) => Err(ZarrError::UnsupportedOperation {
+                detail: "Zarr store has no consolidated metadata and does not support directory listing; cannot enumerate group children".into(),
+            }),
             _ => Err(ZarrError::GroupNotFound {
                 path: group_path.unwrap_or("").to_string(),
             }),
@@ -359,6 +406,12 @@ impl<'a> GroupView<'a> {
     /// Normalized path of this group (`""` for root).
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// True if this group's children could not be enumerated because [`ZarrStore::list_dir`]
+    /// returned `Ok(None)`.
+    pub fn is_unlistable(&self) -> bool {
+        self.hierarchy.unlistable_groups.contains(&self.path)
     }
 
     /// Group-level attributes.
@@ -499,12 +552,12 @@ async fn walk_v3_group(
     store: &dyn ZarrStore,
     prefix: &str,
     nodes: &mut BTreeMap<String, ZarrNode>,
-) -> Result<bool, ZarrError> {
-    let mut listing_complete = true;
+) -> Result<BTreeSet<String>, ZarrError> {
+    let mut unlistable_groups = BTreeSet::new();
     let mut stack = vec![prefix.to_string()];
     while let Some(dir) = stack.pop() {
         let Some(children) = store.list_dir(&dir).await? else {
-            listing_complete = false;
+            unlistable_groups.insert(normalize_path(&dir));
             continue;
         };
         for child in children {
@@ -537,19 +590,19 @@ async fn walk_v3_group(
             }
         }
     }
-    Ok(listing_complete)
+    Ok(unlistable_groups)
 }
 
 async fn walk_v2_group(
     store: &dyn ZarrStore,
     prefix: &str,
     nodes: &mut BTreeMap<String, ZarrNode>,
-) -> Result<bool, ZarrError> {
-    let mut listing_complete = true;
+) -> Result<BTreeSet<String>, ZarrError> {
+    let mut unlistable_groups = BTreeSet::new();
     let mut stack = vec![prefix.to_string()];
     while let Some(dir) = stack.pop() {
         let Some(children) = store.list_dir(&dir).await? else {
-            listing_complete = false;
+            unlistable_groups.insert(normalize_path(&dir));
             continue;
         };
         for child in children {
@@ -574,7 +627,7 @@ async fn walk_v2_group(
             }
         }
     }
-    Ok(listing_complete)
+    Ok(unlistable_groups)
 }
 
 fn validate_v2_group(raw: &[u8]) -> Result<(), ZarrError> {

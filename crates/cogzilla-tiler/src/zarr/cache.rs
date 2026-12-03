@@ -1331,6 +1331,7 @@ mod tests {
             version: cogzilla_zarr::ZarrVersion::V3,
             open_mode: cogzilla_zarr::OpenMode::V3Consolidated,
             nodes: std::collections::BTreeMap::new(),
+            unlistable_groups: std::collections::BTreeSet::new(),
         });
         let mk = |stamp: u64| CachedZarrStore {
             hierarchy: Arc::clone(&dummy),

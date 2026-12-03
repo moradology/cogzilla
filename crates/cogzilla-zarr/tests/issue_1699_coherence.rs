@@ -7,9 +7,10 @@
 
 use cogzilla_raster::PixelWindow;
 use cogzilla_zarr::{
-    ArrayMeta, BoxFuture, ChunkKeyEncoding, CodecSpec, Endianness, MemoryStore, OpenMode,
-    SampleType, ShardingConfig, StorageFillValue, ZarrArray, ZarrError, ZarrErrorKind,
-    ZarrHierarchy, ZarrStore, ZarrVersion, arrange_dims, decode_chunk_bytes, select_variable,
+    ArrayMeta, BoxFuture, ChunkKeyEncoding, CodecSpec, CoordValues, Endianness, MemoryStore,
+    OpenMode, SampleType, ShardingConfig, StorageFillValue, ZarrArray, ZarrError, ZarrErrorKind,
+    ZarrHierarchy, ZarrStore, ZarrVersion, arrange_dims, decode_chunk_bytes, read_coord_1d_values,
+    select_variable, select_variables,
 };
 
 /// Wrapper around [`MemoryStore`] that serves `get` / `get_range` normally but returns `Ok(None)`
@@ -512,4 +513,368 @@ async fn unlistable_group_is_distinguished_from_genuinely_empty_group_in_v2_and_
     let h_root = ZarrHierarchy::open(&root_arr_store).await.unwrap();
     assert_eq!(h_root.open_mode, OpenMode::V3RootArray);
     assert!(!h_root.is_unlistable());
+}
+
+/// Store that lists the root directory normally but returns `Ok(None)` when listing a specific
+/// subgroup prefix (modeling partial directory listing / per-group unlistability).
+#[derive(Debug)]
+struct PartiallyListingStore {
+    inner: MemoryStore,
+    unlistable_prefix: String,
+}
+
+impl ZarrStore for PartiallyListingStore {
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.inner.get(key)
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.inner.get_range(key, start, end)
+    }
+
+    fn list_dir<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
+        let norm = prefix.trim_matches('/').to_string();
+        if norm == self.unlistable_prefix {
+            Box::pin(async { Ok(None) })
+        } else {
+            self.inner.list_dir(prefix)
+        }
+    }
+}
+
+#[tokio::test]
+async fn per_group_unlistable_preserves_known_siblings_and_reports_unlistable_in_single_and_multi_select()
+{
+    let mut backing = MemoryStore::new();
+    backing.insert(
+        "zarr.json",
+        br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#,
+    );
+    backing.insert(
+        "known/zarr.json",
+        br#"{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"fill_value":3.5,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{}}"#,
+    );
+    backing.insert(
+        "opaque/zarr.json",
+        br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#,
+    );
+    backing.insert(
+        "opaque/hidden/zarr.json",
+        br#"{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"fill_value":9.0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{}}"#,
+    );
+
+    let store = PartiallyListingStore {
+        inner: backing,
+        unlistable_prefix: "opaque".into(),
+    };
+    let h = ZarrHierarchy::open(&store).await.unwrap();
+    assert!(h.is_unlistable());
+    assert!(!h.is_group_unlistable(None));
+    assert!(h.is_group_unlistable(Some("opaque")));
+
+    // Known sibling array in the listable root succeeds in single-, multi-variable, and ZarrArray::open.
+    let single = select_variable(&h, None, Some("known")).unwrap();
+    assert_eq!(single.name, "known");
+    let multi = select_variables(&h, None, &["known".to_string()]).unwrap();
+    assert_eq!(multi.len(), 1);
+    assert_eq!(multi[0].name, "known");
+    let arr = ZarrArray::open(&store, "/known").await.unwrap();
+    let win = arr
+        .read_window(PixelWindow::new(0..2, 0..2).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(win.as_f32_slice(), Some([3.5; 4].as_slice()));
+
+    // Missing name in the listable root still reports VariableNotFound.
+    let err_missing = select_variable(&h, None, Some("does_not_exist")).unwrap_err();
+    assert!(
+        matches!(err_missing, ZarrError::VariableNotFound { .. }),
+        "expected VariableNotFound in listable root, got {err_missing:?}"
+    );
+
+    // Unknown name under the unlistable subgroup reports UnsupportedOperation in both selectors.
+    let err_single = select_variable(&h, Some("opaque"), Some("hidden")).unwrap_err();
+    assert_eq!(err_single.kind(), ZarrErrorKind::Unsupported, "{err_single}");
+    let err_multi = select_variables(&h, Some("opaque"), &["hidden".to_string()]).unwrap_err();
+    assert_eq!(err_multi.kind(), ZarrErrorKind::Unsupported, "{err_multi}");
+    let err_open = ZarrArray::open(&store, "/opaque/hidden").await.unwrap_err();
+    assert_eq!(err_open.kind(), ZarrErrorKind::Unsupported, "{err_open}");
+}
+
+#[tokio::test]
+async fn complex_fill_cf_validity_distinguishes_v2_v3_cf_and_v3_storage_only() {
+    let written_chunk: Vec<u8> = [(2.0f32, 3.0f32), (2.0f32, 4.0f32)]
+        .into_iter()
+        .flat_map(|(re, im)| [re.to_le_bytes(), im.to_le_bytes()].concat())
+        .collect();
+
+    // 1. Zarr v2 with storage fill_value = [2, 3]:
+    //    - chunk 0 (written): (2, 3) invalid, (2, 4) valid
+    //    - chunk 1 (unwritten): materializes (2, 3) -> both invalid
+    let mut v2_store = MemoryStore::new();
+    v2_store.insert(
+        ".zarray",
+        br#"{"zarr_format":2,"shape":[2,2],"chunks":[1,2],"dtype":"<c8","compressor":null,"fill_value":[2,3],"order":"C","filters":null}"#,
+    );
+    v2_store.insert("0.0", written_chunk.clone());
+
+    let v2_arr = ZarrArray::open(&v2_store, "/").await.unwrap();
+    let v2_win = v2_arr
+        .read_cf_window(PixelWindow::new(0..2, 0..2).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        v2_win.as_complex_f32_slice(),
+        Some([(2.0, 3.0), (2.0, 4.0), (2.0, 3.0), (2.0, 3.0)].as_slice())
+    );
+    assert_eq!(v2_win.is_valid(0, 0), Some(false));
+    assert_eq!(v2_win.is_valid(1, 0), Some(true));
+    assert_eq!(v2_win.is_valid(0, 1), Some(false));
+    assert_eq!(v2_win.is_valid(1, 1), Some(false));
+
+    // 2. Zarr v3 with explicit CF _FillValue = [2, 3]:
+    //    (2, 3) is invalid (both written and unwritten), (2, 4) is valid.
+    let mut v3_cf_store = MemoryStore::new();
+    let v3_cf_meta = serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [2, 2],
+        "data_type": "complex64",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 2]}},
+        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "fill_value": [2, 3],
+        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+        "dimension_names": ["y", "x"],
+        "attributes": {"_FillValue": [2, 3]}
+    });
+    v3_cf_store.insert("zarr.json", serde_json::to_vec(&v3_cf_meta).unwrap());
+    v3_cf_store.insert("c/0/0", written_chunk.clone());
+
+    let v3_cf_arr = ZarrArray::open(&v3_cf_store, "/").await.unwrap();
+    let v3_cf_win = v3_cf_arr
+        .read_cf_window(PixelWindow::new(0..2, 0..2).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(v3_cf_win.is_valid(0, 0), Some(false));
+    assert_eq!(v3_cf_win.is_valid(1, 0), Some(true));
+    assert_eq!(v3_cf_win.is_valid(0, 1), Some(false));
+    assert_eq!(v3_cf_win.is_valid(1, 1), Some(false));
+
+    // 3. Zarr v3 with storage-only fill_value = [2, 3] and NO CF _FillValue:
+    //    both (2, 3) and (2, 4) — written and unwritten — remain valid.
+    let mut v3_storage_store = MemoryStore::new();
+    let v3_storage_meta = serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [2, 2],
+        "data_type": "complex64",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 2]}},
+        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "fill_value": [2, 3],
+        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+        "dimension_names": ["y", "x"],
+        "attributes": {}
+    });
+    v3_storage_store.insert("zarr.json", serde_json::to_vec(&v3_storage_meta).unwrap());
+    v3_storage_store.insert("c/0/0", written_chunk);
+
+    let v3_storage_arr = ZarrArray::open(&v3_storage_store, "/").await.unwrap();
+    let v3_storage_win = v3_storage_arr
+        .read_cf_window(PixelWindow::new(0..2, 0..2).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(v3_storage_win.is_valid(0, 0), Some(true));
+    assert_eq!(v3_storage_win.is_valid(0, 1), Some(true));
+    assert_eq!(v3_storage_win.is_valid(1, 0), Some(true));
+    assert_eq!(v3_storage_win.is_valid(1, 1), Some(true));
+}
+
+#[tokio::test]
+async fn consolidated_only_int64_coordinate_preserves_exact_fill_above_2_to_53() {
+    // Consolidated-only store: NO loose `time/zarr.json` key in the store, and NO written chunks.
+    let mut store = MemoryStore::new();
+    let exact_fill: i64 = 9_007_199_254_740_993; // 2^53 + 1 (rounds to 9007199254740992 in f64)
+    let root = serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "group",
+        "attributes": {},
+        "consolidated_metadata": {
+            "kind": "inline",
+            "metadata": {
+                "time": {
+                    "zarr_format": 3,
+                    "node_type": "array",
+                    "shape": [2],
+                    "data_type": "int64",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+                    "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                    "fill_value": exact_fill,
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "dimension_names": ["time"],
+                    "attributes": {}
+                }
+            }
+        }
+    });
+    store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+
+    let h = ZarrHierarchy::open(&store).await.unwrap();
+    let coord_meta = h.array("time").unwrap();
+    assert_eq!(coord_meta.storage_fill_i64(), Some(exact_fill));
+
+    let values = read_coord_1d_values(&store, "time", coord_meta)
+        .await
+        .unwrap();
+    assert_eq!(values, CoordValues::Int64(vec![exact_fill, exact_fill]));
+}
+
+#[test]
+fn malformed_v3_separator_and_missing_or_null_endian_are_rejected() {
+    // 1. Multi-character separator "//" and empty separator "" are rejected.
+    for bad_sep in ["//", "", "..", "-"] {
+        let meta = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2],
+            "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": bad_sep}},
+            "fill_value": 0,
+            "codecs": [{"name": "bytes"}]
+        });
+        let err = ArrayMeta::from_v3_value(&meta).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ZarrError::BadField {
+                    field: "chunk_key_encoding.configuration.separator",
+                    ..
+                }
+            ),
+            "expected BadField(separator) for {bad_sep:?}, got {err:?}"
+        );
+    }
+
+    // 2. Omitted or null `endian` on uint16 (multi-byte dtype) is rejected.
+    for bad_bytes_codec in [
+        serde_json::json!({"name": "bytes", "configuration": {"endian": null}}),
+        serde_json::json!({"name": "bytes", "configuration": {}}),
+        serde_json::json!({"name": "bytes"}),
+    ] {
+        let meta = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2],
+            "data_type": "uint16",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "fill_value": 0,
+            "codecs": [bad_bytes_codec]
+        });
+        let err = ArrayMeta::from_v3_value(&meta).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ZarrError::BadField {
+                    field: "codecs[].configuration.endian",
+                    ..
+                }
+            ),
+            "expected BadField(endian) for uint16 bytes codec, got {err:?}"
+        );
+    }
+
+    // 3. Omitted `endian` on 1-byte uint8 is allowed per Zarr v3 spec.
+    let valid_u8 = serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [2, 2],
+        "data_type": "uint8",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+        "fill_value": 0,
+        "codecs": [{"name": "bytes", "configuration": {}}]
+    });
+    assert!(ArrayMeta::from_v3_value(&valid_u8).is_ok());
+
+    // 4. Omitted or null `endian` on shard index `bytes` codec (always uint64) is rejected,
+    //    even when the array itself is 1-byte uint8.
+    for bad_idx_codec in [
+        serde_json::json!({"name": "bytes", "configuration": {"endian": null}}),
+        serde_json::json!({"name": "bytes", "configuration": {}}),
+    ] {
+        let meta_val = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [4, 4],
+            "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
+            "fill_value": 0,
+            "codecs": [{
+                "name": "sharding_indexed",
+                "configuration": {
+                    "chunk_shape": [2, 2],
+                    "codecs": [{"name": "bytes", "configuration": {}}],
+                    "index_codecs": [bad_idx_codec],
+                    "index_location": "end"
+                }
+            }]
+        });
+        let meta = ArrayMeta::from_v3_value(&meta_val).unwrap();
+        let err = ShardingConfig::from_meta(&meta).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ZarrError::BadField {
+                    field: "sharding_indexed.index_codecs[].configuration.endian",
+                    ..
+                }
+            ),
+            "expected BadField(index endian), got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn unrepresentable_integer_fill_values_are_rejected_at_parse() {
+    for bad_fill in [
+        serde_json::json!(256),
+        serde_json::json!(-1),
+        serde_json::json!(1.5),
+    ] {
+        let meta = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2],
+            "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "fill_value": bad_fill,
+            "codecs": [{"name": "bytes"}]
+        });
+        let err = ArrayMeta::from_v3_value(&meta).unwrap_err();
+        assert!(
+            matches!(err, ZarrError::BadField { field: "fill_value", .. }),
+            "expected BadField(fill_value) for uint8 fill {bad_fill}, got {err:?}"
+        );
+    }
+
+    // Valid uint8 boundary values still parse cleanly.
+    for ok_fill in [serde_json::json!(0), serde_json::json!(255)] {
+        let meta = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2],
+            "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "fill_value": ok_fill,
+            "codecs": [{"name": "bytes"}]
+        });
+        assert!(ArrayMeta::from_v3_value(&meta).is_ok());
+    }
 }

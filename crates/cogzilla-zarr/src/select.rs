@@ -92,14 +92,14 @@ pub fn select_variable<'a>(
         return build_selected(String::new(), String::new(), root_arr);
     }
 
-    if hierarchy.is_unlistable() {
-        return Err(ZarrError::UnsupportedOperation {
-            detail: "Zarr store has no consolidated metadata and does not support directory listing; cannot enumerate group children".into(),
-        });
-    }
-
     let group = hierarchy.group(group_path)?;
     select_variable_in_group(&group, variable)
+}
+
+fn unlistable_group_error() -> ZarrError {
+    ZarrError::UnsupportedOperation {
+        detail: "Zarr store has no consolidated metadata and does not support directory listing; cannot enumerate group children".into(),
+    }
 }
 
 /// Select a single variable inside an already-resolved [`GroupView`].
@@ -107,16 +107,29 @@ pub fn select_variable_in_group<'a>(
     group: &GroupView<'a>,
     variable: Option<&str>,
 ) -> Result<SelectedVariable<'a>, ZarrError> {
-    let available = group.data_variables();
-    let name = match variable.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(v) => v.to_string(),
-        None => {
-            if available.len() == 1 {
-                available[0].clone()
-            } else {
-                return Err(ZarrError::AmbiguousVariable { available });
-            }
+    if let Some(name) = variable.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(meta) = group.array(name) {
+            let prefix = group.child_prefix(name);
+            return build_selected(name.to_string(), prefix, meta);
         }
+        if group.is_unlistable() {
+            return Err(unlistable_group_error());
+        }
+        return Err(ZarrError::VariableNotFound {
+            requested: name.to_string(),
+            available: group.data_variables(),
+        });
+    }
+
+    if group.is_unlistable() {
+        return Err(unlistable_group_error());
+    }
+
+    let available = group.data_variables();
+    let name = if available.len() == 1 {
+        available[0].clone()
+    } else {
+        return Err(ZarrError::AmbiguousVariable { available });
     };
 
     let Some(meta) = group.array(&name) else {
@@ -138,6 +151,9 @@ pub fn select_variables<'a>(
 ) -> Result<Vec<SelectedVariable<'a>>, ZarrError> {
     let group = hierarchy.group(group_path)?;
     if variables.is_empty() {
+        if group.is_unlistable() {
+            return Err(unlistable_group_error());
+        }
         return Err(ZarrError::AmbiguousVariable {
             available: group.data_variables(),
         });
@@ -255,7 +271,7 @@ mod tests {
             "shape": shape,
             "data_type": "float32",
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": shape}},
-            "codecs": ["bytes"],
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
             "fill_value": "NaN",
             "dimension_names": dims,
             "attributes": attrs,
@@ -336,7 +352,7 @@ mod tests {
                         "shape": [4, 8, 12],
                         "data_type": "float32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 8, 12]}},
-                        "codecs": ["bytes"],
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
                         "fill_value": "NaN",
                         "attributes": {}
                     },
@@ -347,7 +363,7 @@ mod tests {
                         "shape": [],
                         "data_type": "float32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": ["bytes"],
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
                         "fill_value": 0.0,
                         "attributes": {}
                     }

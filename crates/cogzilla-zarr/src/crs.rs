@@ -1689,7 +1689,7 @@ mod tests {
                         "zarr_format": 3, "node_type": "array", "shape": [8, 8],
                         "data_type": "float32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
-                        "codecs": ["bytes"], "fill_value": "NaN",
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
                         "attributes": {"proj:code": "EPSG:32610"}
                     }
                 }
@@ -1715,14 +1715,14 @@ mod tests {
                         "zarr_format": 3, "node_type": "array", "shape": [],
                         "data_type": "int32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": ["bytes"], "fill_value": 0,
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
                         "attributes": {"grid_mapping_name": "polyconic"}
                     },
                     "band": {
                         "zarr_format": 3, "node_type": "array", "shape": [8, 8],
                         "data_type": "float32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
-                        "codecs": ["bytes"], "fill_value": "NaN",
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
                         "attributes": {"grid_mapping": "gm"}
                     }
                 }
@@ -1752,7 +1752,7 @@ mod tests {
                         "zarr_format": 3, "node_type": "array", "shape": [],
                         "data_type": "int32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": ["bytes"], "fill_value": 0,
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
                         "attributes": {
                             "grid_mapping_name": "geostationary",
                             "perspective_point_height": 35_786_023.0,
@@ -1766,7 +1766,7 @@ mod tests {
                         "zarr_format": 3, "node_type": "array", "shape": [],
                         "data_type": "int32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": ["bytes"], "fill_value": 0,
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
                         "attributes": {
                             "grid_mapping_name": "geostationary",
                             "perspective_point_height": 35_785_831.0,
@@ -1778,7 +1778,7 @@ mod tests {
                         "zarr_format": 3, "node_type": "array", "shape": [],
                         "data_type": "int32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": ["bytes"], "fill_value": 0,
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
                         "attributes": {
                             "grid_mapping_name": "oblique_mercator",
                             "latitude_of_projection_origin": 27.5,
@@ -1791,7 +1791,7 @@ mod tests {
                         "zarr_format": 3, "node_type": "array", "shape": [],
                         "data_type": "int32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": ["bytes"], "fill_value": 0,
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
                         "attributes": {
                             "grid_mapping_name": "rotated_latitude_longitude",
                             "grid_north_pole_latitude": 39.25,
@@ -1803,7 +1803,7 @@ mod tests {
                         "zarr_format": 3, "node_type": "array", "shape": [],
                         "data_type": "int32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": ["bytes"], "fill_value": 0,
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
                         "attributes": {
                             "grid_mapping_name": "krovak",
                             "crs_wkt": "PROJCRS[\"S-JTSK / Krovak East North\",ID[\"EPSG\",5514]]"
@@ -1813,35 +1813,35 @@ mod tests {
                         "zarr_format": 3, "node_type": "array", "shape": [8, 8],
                         "data_type": "float32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
-                        "codecs": ["bytes"], "fill_value": "NaN",
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
                         "attributes": {"grid_mapping": "gm_geos_x"}
                     },
                     "b_geos_fixed": {
                         "zarr_format": 3, "node_type": "array", "shape": [8, 8],
                         "data_type": "float32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
-                        "codecs": ["bytes"], "fill_value": "NaN",
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
                         "attributes": {"grid_mapping": "gm_geos_fixed"}
                     },
                     "b_omerc": {
                         "zarr_format": 3, "node_type": "array", "shape": [8, 8],
                         "data_type": "float32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
-                        "codecs": ["bytes"], "fill_value": "NaN",
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
                         "attributes": {"grid_mapping": "gm_omerc"}
                     },
                     "b_rot": {
                         "zarr_format": 3, "node_type": "array", "shape": [8, 8],
                         "data_type": "float32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
-                        "codecs": ["bytes"], "fill_value": "NaN",
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
                         "attributes": {"grid_mapping": "gm_rot"}
                     },
                     "b_krovak": {
                         "zarr_format": 3, "node_type": "array", "shape": [8, 8],
                         "data_type": "float32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
-                        "codecs": ["bytes"], "fill_value": "NaN",
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
                         "attributes": {"grid_mapping": "gm_krovak"}
                     }
                 }
@@ -1887,7 +1887,7 @@ mod tests {
                         "zarr_format": 3, "node_type": "array", "shape": [8, 8],
                         "data_type": "float32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
-                        "codecs": ["bytes"], "fill_value": "NaN",
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
                         "attributes": array_attrs
                     }
                 }
@@ -2201,7 +2201,7 @@ mod tests {
                             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
                             "chunk_key_encoding": {"name": "default"},
                             "fill_value": 0.0,
-                            "codecs": [{"name": "bytes"}],
+                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
                             "attributes": {}
                         }
                     }
@@ -2337,14 +2337,14 @@ mod tests {
                         "zarr_format": 3, "node_type": "array", "shape": [],
                         "data_type": "int32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": ["bytes"], "fill_value": 0,
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
                         "attributes": gm_attrs
                     },
                     "band": {
                         "zarr_format": 3, "node_type": "array", "shape": [20, 36],
                         "data_type": "float32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [20, 36]}},
-                        "codecs": ["bytes"], "fill_value": "NaN",
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
                         "attributes": {"grid_mapping": "spatial_ref"}
                     }
                 }
@@ -2667,14 +2667,14 @@ mod tests {
                         "zarr_format": 3, "node_type": "array", "shape": [],
                         "data_type": "int32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": ["bytes"], "fill_value": 0,
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
                         "attributes": gm_attrs
                     },
                     "band": {
                         "zarr_format": 3, "node_type": "array", "shape": [20, 36],
                         "data_type": "float32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [20, 36]}},
-                        "codecs": ["bytes"], "fill_value": "NaN",
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
                         "attributes": {"grid_mapping": "spatial_ref"}
                     }
                 }
@@ -3264,7 +3264,7 @@ mod tests {
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
                         "chunk_key_encoding": {"name": "default"},
                         "fill_value": 0,
-                        "codecs": [{"name": "bytes"}],
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
                         "attributes": gm
                     }),
                 );
@@ -3279,7 +3279,7 @@ mod tests {
                     "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
                     "chunk_key_encoding": {"name": "default"},
                     "fill_value": 0.0,
-                    "codecs": [{"name": "bytes"}],
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
                     "attributes": Value::Object(band_attrs)
                 }),
             );

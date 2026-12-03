@@ -1055,7 +1055,7 @@ pub async fn read_coord_1d_values_with_caps(
     .await?;
 
     if meta.scale_offset_f64().is_none() && meta.dtype == SampleType::Int64 {
-        let fill_i64 = resolve_storage_fill_i64(store, prefix, meta).await;
+        let fill_i64 = meta.storage_fill_i64();
         let mut out = Vec::new();
         out.try_reserve_exact(len).map_err(|_| ZarrError::CapExceeded {
             kind: "1D coordinate bytes",
@@ -1084,7 +1084,7 @@ pub async fn read_coord_1d_values_with_caps(
     }
 
     if meta.scale_offset_f64().is_none() && meta.dtype == SampleType::Uint64 {
-        let fill_u64 = resolve_storage_fill_u64(store, prefix, meta).await;
+        let fill_u64 = meta.storage_fill_u64();
         let mut out = Vec::new();
         out.try_reserve_exact(len).map_err(|_| ZarrError::CapExceeded {
             kind: "1D coordinate bytes",
@@ -1134,65 +1134,6 @@ pub async fn read_coord_1d_values_with_caps(
     }
     apply_coord_cf_decode(meta, &mut out);
     Ok(CoordValues::Numeric(out))
-}
-
-async fn resolve_storage_fill_i64(
-    store: &dyn ZarrStore,
-    prefix: &str,
-    meta: &ArrayMeta,
-) -> Option<i64> {
-    let fv = meta.fill_value?;
-    if fv.is_finite() && fv.abs() >= 9_007_199_254_740_992.0 {
-        let meta_file = match meta.version {
-            crate::ZarrVersion::V2 => ".zarray",
-            crate::ZarrVersion::V3 => "zarr.json",
-        };
-        let meta_key = if prefix.is_empty() {
-            meta_file.to_string()
-        } else {
-            format!("{prefix}/{meta_file}")
-        };
-        if let Ok(Some(raw)) = store.get(&meta_key).await
-            && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw)
-            && let Some(v) = parsed.get("fill_value").and_then(serde_json::Value::as_i64)
-        {
-            return Some(v);
-        }
-    }
-    cogzilla_raster::exact_i64_from_f64(fv)
-}
-
-async fn resolve_storage_fill_u64(
-    store: &dyn ZarrStore,
-    prefix: &str,
-    meta: &ArrayMeta,
-) -> Option<u64> {
-    let fv = meta.fill_value?;
-    if fv.is_finite() && fv.abs() >= 9_007_199_254_740_992.0 {
-        let meta_file = match meta.version {
-            crate::ZarrVersion::V2 => ".zarray",
-            crate::ZarrVersion::V3 => "zarr.json",
-        };
-        let meta_key = if prefix.is_empty() {
-            meta_file.to_string()
-        } else {
-            format!("{prefix}/{meta_file}")
-        };
-        if let Ok(Some(raw)) = store.get(&meta_key).await
-            && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw)
-            && let Some(n) = parsed.get("fill_value")
-        {
-            if let Some(u) = n.as_u64() {
-                return Some(u);
-            }
-            if meta.cf_unsigned
-                && let Some(i) = n.as_i64()
-            {
-                return Some(i as u64);
-            }
-        }
-    }
-    cogzilla_raster::exact_u64_from_f64(fv)
 }
 
 /// Apply CF nodata masking and `scale_factor` / `add_offset` unpacking (in `f64`) to decoded
@@ -1829,14 +1770,14 @@ mod tests {
             "consolidated_metadata": {
                 "kind": "inline",
                 "metadata": {
-                    "latitude": {"zarr_format":3,"node_type":"array","shape":[2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2]}},"codecs":["bytes"],"dimension_names":["latitude"],"attributes":{"axis":"Y"}},
-                    "longitude": {"zarr_format":3,"node_type":"array","shape":[2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2]}},"codecs":["bytes"],"dimension_names":["longitude"],"attributes":{"axis":"X"}},
-                    "valid_time": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"int64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":["bytes"],"dimension_names":["init_time","lead_time"],"attributes":{"standard_name":"time"}},
-                    "curv_lat": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":["bytes"],"dimension_names":["latitude","longitude"],"attributes":{"standard_name":"latitude"}},
-                    "curv_lon": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":["bytes"],"dimension_names":["latitude","longitude"],"attributes":{"standard_name":"longitude"}},
-                    "temp": {"zarr_format":3,"node_type":"array","shape":[2,2,2,2],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,1,2,2]}},"codecs":["bytes"],"dimension_names":["init_time","lead_time","latitude","longitude"],"attributes":{"coordinates":"valid_time"}},
-                    "incomplete_curv": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":["bytes"],"dimension_names":["latitude","longitude"],"attributes":{"coordinates":"curv_lat"}},
-                    "curv_var": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":["bytes"],"dimension_names":["latitude","longitude"],"attributes":{"coordinates":"curv_lat curv_lon"}}
+                    "latitude": {"zarr_format":3,"node_type":"array","shape":[2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2]}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["latitude"],"attributes":{"axis":"Y"}},
+                    "longitude": {"zarr_format":3,"node_type":"array","shape":[2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2]}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["longitude"],"attributes":{"axis":"X"}},
+                    "valid_time": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"int64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["init_time","lead_time"],"attributes":{"standard_name":"time"}},
+                    "curv_lat": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["latitude","longitude"],"attributes":{"standard_name":"latitude"}},
+                    "curv_lon": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["latitude","longitude"],"attributes":{"standard_name":"longitude"}},
+                    "temp": {"zarr_format":3,"node_type":"array","shape":[2,2,2,2],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,1,2,2]}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["init_time","lead_time","latitude","longitude"],"attributes":{"coordinates":"valid_time"}},
+                    "incomplete_curv": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["latitude","longitude"],"attributes":{"coordinates":"curv_lat"}},
+                    "curv_var": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["latitude","longitude"],"attributes":{"coordinates":"curv_lat curv_lon"}}
                 }
             }
         });

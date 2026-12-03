@@ -1166,12 +1166,17 @@ impl ArrayMeta {
             }
         }
         // v3 states byte order in the `bytes` codec rather than in the dtype.
+        let require_bytes_endian =
+            !has_unsupported_dtype && string_dtype.is_none() && dtype.bytes_per_sample() > 1;
         let mut endianness = Endianness::Little;
         let mut seen_bytes_endian = false;
         for c in &codecs {
             if c.name == "bytes" {
-                let parsed =
-                    parse_bytes_codec_endian(&c.configuration, "codecs[].configuration.endian")?;
+                let parsed = parse_bytes_codec_endian(
+                    &c.configuration,
+                    require_bytes_endian,
+                    "codecs[].configuration.endian",
+                )?;
                 if !seen_bytes_endian {
                     endianness = parsed;
                     seen_bytes_endian = true;
@@ -1196,17 +1201,12 @@ impl ArrayMeta {
                         });
                     }
                 };
-                let separator = enc
-                    .get("configuration")
-                    .and_then(|c| c.get("separator"))
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.chars().next());
                 match name {
                     "v2" => ChunkKeyEncoding::V2 {
-                        separator: separator.unwrap_or('.'),
+                        separator: parse_v3_separator(enc, '.')?,
                     },
                     "default" => ChunkKeyEncoding::Default {
-                        separator: separator.unwrap_or('/'),
+                        separator: parse_v3_separator(enc, '/')?,
                     },
                     other => {
                         unreadable.get_or_insert_with(|| {
@@ -1217,9 +1217,7 @@ impl ArrayMeta {
                                 ),
                             )
                         });
-                        ChunkKeyEncoding::Default {
-                            separator: separator.unwrap_or('/'),
-                        }
+                        ChunkKeyEncoding::Default { separator: '/' }
                     }
                 }
             }
@@ -1505,6 +1503,46 @@ impl ArrayMeta {
         out
     }
 
+    /// All complex `(re, im)` nodata sentinel values that mask written pixels in a complex array.
+    ///
+    /// - **Zarr v2**: CF `_FillValue` (or `.zarray`'s storage `fill_value` when `_FillValue` is
+    ///   absent) **plus** every complex value declared in CF `missing_value`.
+    /// - **Zarr v3**: CF `_FillValue` (when present) **plus** every complex value declared in CF
+    ///   `missing_value`. `zarr.json`'s storage `fill_value` is **not** included unless also
+    ///   declared via a CF attribute.
+    ///
+    /// Returns an empty list for non-complex dtypes.
+    pub fn complex_nodata_values(&self) -> Vec<(f64, f64)> {
+        if !is_complex_dtype(self.dtype) {
+            return Vec::new();
+        }
+        let storage_fallback = match self.version {
+            ZarrVersion::V2 => self.storage_fill_complex(),
+            ZarrVersion::V3 => None,
+        };
+        let mut out = Vec::new();
+        let primary = self
+            .attributes
+            .get("_FillValue")
+            .and_then(|v| {
+                decode_complex_fill_value(v, self.dtype, self.endianness)
+                    .ok()
+                    .flatten()
+            })
+            .or(storage_fallback);
+        if let Some(pair) = primary {
+            push_unique_complex(&mut out, pair);
+        }
+        if let Some(mv) = self.attributes.get("missing_value")
+            && let Ok(vals) = decode_complex_fill_values_list(mv, self.dtype, self.endianness)
+        {
+            for pair in vals {
+                push_unique_complex(&mut out, pair);
+            }
+        }
+        out
+    }
+
     /// CF `scale_factor` and `add_offset` in `f64` precision if either is non-identity.
     pub fn scale_offset_f64(&self) -> Option<(f64, f64)> {
         let scale = cf_scalar_f64(self.attributes.get("scale_factor")).unwrap_or(1.0);
@@ -1700,22 +1738,170 @@ fn validate_cf_fill_attrs(
     Ok(())
 }
 
-/// Parse and validate the optional `"endian"` field of a Zarr v3 `bytes` codec configuration.
+/// Parse and validate `chunk_key_encoding.configuration.separator` for Zarr v3 `"default"` and
+/// `"v2"` encodings. Only exact `"/"` and `"."` are permitted per the Zarr v3 specification.
+fn parse_v3_separator(enc: &Value, default: char) -> Result<char, ZarrError> {
+    let Some(cfg) = enc.get("configuration") else {
+        return Ok(default);
+    };
+    if cfg.is_null() {
+        return Ok(default);
+    }
+    let Some(obj) = cfg.as_object() else {
+        return Err(ZarrError::BadField {
+            field: "chunk_key_encoding.configuration",
+            detail: format!("expected object for chunk_key_encoding.configuration, got {cfg}"),
+        });
+    };
+    let Some(sep_val) = obj.get("separator") else {
+        return Ok(default);
+    };
+    match sep_val {
+        Value::String(s) if s == "/" => Ok('/'),
+        Value::String(s) if s == "." => Ok('.'),
+        other => Err(ZarrError::BadField {
+            field: "chunk_key_encoding.configuration.separator",
+            detail: format!("expected \"/\" or \".\", got {other}"),
+        }),
+    }
+}
+
+/// Parse and validate the `"endian"` field of a Zarr v3 `bytes` codec configuration.
 ///
-/// Missing or `null` `"endian"` defaults to [`Endianness::Little`] (valid for single-byte dtypes);
-/// any value other than `"little"` or `"big"` is rejected with [`ZarrError::BadField`].
+/// When `require_endian` is true (multi-byte dtypes, including the `uint64` shard index), an
+/// explicit `"little"` or `"big"` string is required; missing or `null` `"endian"` is rejected.
+/// When `require_endian` is false (1-byte dtypes like `uint8`/`int8`/`bool`), omitted `"endian"`
+/// defaults to [`Endianness::Little`], while explicit `null` or any string other than `"little"`
+/// or `"big"` is rejected with [`ZarrError::BadField`].
 pub(crate) fn parse_bytes_codec_endian(
     cfg: &Value,
+    require_endian: bool,
     field: &'static str,
 ) -> Result<Endianness, ZarrError> {
     match cfg.get("endian") {
-        None | Some(Value::Null) => Ok(Endianness::Little),
         Some(Value::String(s)) if s == "little" => Ok(Endianness::Little),
         Some(Value::String(s)) if s == "big" => Ok(Endianness::Big),
+        None if !require_endian => Ok(Endianness::Little),
+        None => Err(ZarrError::BadField {
+            field,
+            detail: "missing required \"endian\" (\"little\" or \"big\") for multi-byte data type"
+                .into(),
+        }),
         Some(other) => Err(ZarrError::BadField {
             field,
             detail: format!("expected \"little\" or \"big\", got {other}"),
         }),
+    }
+}
+
+/// Validate that a decoded scalar `f64` fill value is an exact finite integer within the range
+/// of an integer `dtype` (floating-point dtypes pass through unchanged).
+fn validate_integer_fill_f64(fv: f64, dtype: SampleType) -> Result<f64, String> {
+    let bounds: (f64, f64) = match dtype {
+        SampleType::Bool | SampleType::Uint1 => (0.0, 1.0),
+        SampleType::Uint4 => (0.0, 15.0),
+        SampleType::Uint8 => (0.0, f64::from(u8::MAX)),
+        SampleType::Int8 => (f64::from(i8::MIN), f64::from(i8::MAX)),
+        SampleType::Uint12 => (0.0, 4095.0),
+        SampleType::Uint16 => (0.0, f64::from(u16::MAX)),
+        SampleType::Int16 => (f64::from(i16::MIN), f64::from(i16::MAX)),
+        SampleType::Uint32 => (0.0, f64::from(u32::MAX)),
+        SampleType::Int32 => (f64::from(i32::MIN), f64::from(i32::MAX)),
+        SampleType::Float16
+        | SampleType::Float32
+        | SampleType::Float64
+        | SampleType::CFloat32
+        | SampleType::CFloat64
+        | SampleType::CInt16
+        | SampleType::CInt32
+        | SampleType::Int64
+        | SampleType::Uint64 => return Ok(fv),
+    };
+    if !fv.is_finite() || fv.fract() != 0.0 {
+        return Err(format!(
+            "fill value {fv} is not a finite integer representable as {}",
+            dtype.numpy_name()
+        ));
+    }
+    if fv < bounds.0 || fv > bounds.1 {
+        return Err(format!(
+            "fill value {fv} is out of range [{}..={}] for {}",
+            bounds.0 as i64,
+            bounds.1 as i64,
+            dtype.numpy_name()
+        ));
+    }
+    Ok(fv)
+}
+
+fn decode_complex_fill_value(
+    v: &Value,
+    dtype: SampleType,
+    endianness: Endianness,
+) -> Result<Option<(f64, f64)>, String> {
+    if matches!(v, Value::Null) {
+        return Ok(None);
+    }
+    let comp_dtype = match dtype {
+        SampleType::CFloat32 => SampleType::Float32,
+        SampleType::CFloat64 => SampleType::Float64,
+        SampleType::CInt16 => SampleType::Int16,
+        SampleType::CInt32 => SampleType::Int32,
+        other => {
+            return Err(format!(
+                "complex fill value is not valid for non-complex dtype {}",
+                other.numpy_name()
+            ));
+        }
+    };
+    match v {
+        Value::Array(parts) if parts.len() == 2 => {
+            let re = decode_fill_value(&parts[0], comp_dtype, endianness)?.ok_or_else(|| {
+                "complex fill_value real component cannot be null".to_string()
+            })?;
+            let im = decode_fill_value(&parts[1], comp_dtype, endianness)?.ok_or_else(|| {
+                "complex fill_value imaginary component cannot be null".to_string()
+            })?;
+            let re = validate_integer_fill_f64(re, comp_dtype)?;
+            let im = validate_integer_fill_f64(im, comp_dtype)?;
+            Ok(Some((re, im)))
+        }
+        other => Err(format!(
+            "expected 2-element [re, im] array for {} fill_value, got {other}",
+            dtype.numpy_name()
+        )),
+    }
+}
+
+fn decode_complex_fill_values_list(
+    v: &Value,
+    dtype: SampleType,
+    endianness: Endianness,
+) -> Result<Vec<(f64, f64)>, String> {
+    match v {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(arr) if arr.iter().all(Value::is_array) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for elem in arr {
+                if let Some(pair) = decode_complex_fill_value(elem, dtype, endianness)? {
+                    out.push(pair);
+                }
+            }
+            Ok(out)
+        }
+        other => Ok(decode_complex_fill_value(other, dtype, endianness)?
+            .into_iter()
+            .collect()),
+    }
+}
+
+fn push_unique_complex(out: &mut Vec<(f64, f64)>, pair: (f64, f64)) {
+    let dup = out.iter().any(|&(re, im)| {
+        ((re.is_nan() && pair.0.is_nan()) || re == pair.0)
+            && ((im.is_nan() && pair.1.is_nan()) || im == pair.1)
+    });
+    if !dup {
+        out.push(pair);
     }
 }
 
@@ -1733,51 +1919,29 @@ fn decode_storage_fill_value(
     }
     match dtype {
         SampleType::CFloat32 | SampleType::CFloat64 | SampleType::CInt16 | SampleType::CInt32 => {
-            let comp_dtype = match dtype {
-                SampleType::CFloat32 => SampleType::Float32,
-                SampleType::CFloat64 => SampleType::Float64,
-                SampleType::CInt16 => SampleType::Int16,
-                SampleType::CInt32 => SampleType::Int32,
-                _ => unreachable!(),
-            };
-            match v {
-                Value::Array(parts) if parts.len() == 2 => {
-                    let re = decode_fill_value(&parts[0], comp_dtype, endianness)?.ok_or_else(
-                        || "complex fill_value real component cannot be null".to_string(),
-                    )?;
-                    let im = decode_fill_value(&parts[1], comp_dtype, endianness)?.ok_or_else(
-                        || "complex fill_value imaginary component cannot be null".to_string(),
-                    )?;
-                    Ok(Some(StorageFillValue::Complex(re, im)))
-                }
-                other => Err(format!(
-                    "expected 2-element [re, im] array for {} fill_value, got {other}",
-                    dtype.numpy_name()
-                )),
-            }
+            Ok(decode_complex_fill_value(v, dtype, endianness)?
+                .map(|(re, im)| StorageFillValue::Complex(re, im)))
         }
         SampleType::Int64 => match v {
             Value::Number(n) => {
                 if let Some(i) = n.as_i64() {
                     return Ok(Some(StorageFillValue::Int64(i)));
                 }
-                if let Some(f) = n.as_f64() {
-                    if let Some(i) = cogzilla_raster::exact_i64_from_f64(f) {
-                        return Ok(Some(StorageFillValue::Int64(i)));
-                    }
-                    return Ok(Some(StorageFillValue::Float(f)));
+                if let Some(f) = n.as_f64()
+                    && let Some(i) = cogzilla_raster::exact_i64_from_f64(f)
+                {
+                    return Ok(Some(StorageFillValue::Int64(i)));
                 }
-                Err(format!("numeric fill value {n} is out of range"))
+                Err(format!("fill value {n} is not representable as int64"))
             }
             Value::String(s) => {
                 if let Ok(i) = s.trim().parse::<i64>() {
                     return Ok(Some(StorageFillValue::Int64(i)));
                 }
                 let f = decode_fill_value_str(s, dtype, endianness)?;
-                Ok(Some(
-                    cogzilla_raster::exact_i64_from_f64(f)
-                        .map_or(StorageFillValue::Float(f), StorageFillValue::Int64),
-                ))
+                cogzilla_raster::exact_i64_from_f64(f)
+                    .map(|i| Some(StorageFillValue::Int64(i)))
+                    .ok_or_else(|| format!("fill value {s:?} is not representable as int64"))
             }
             Value::Bool(b) => Ok(Some(StorageFillValue::Int64(i64::from(*b)))),
             other => Err(format!("cannot decode fill value {other}")),
@@ -1801,9 +1965,8 @@ fn decode_storage_fill_value(
                     if let Some(u) = cogzilla_raster::exact_u64_from_f64(f) {
                         return Ok(Some(StorageFillValue::Uint64(u)));
                     }
-                    return Ok(Some(StorageFillValue::Float(f)));
                 }
-                Err(format!("numeric fill value {n} is out of range"))
+                Err(format!("fill value {n} is not representable as uint64"))
             }
             Value::String(s) => {
                 let trimmed = s.trim();
@@ -1821,20 +1984,25 @@ fn decode_storage_fill_value(
                 } else {
                     f
                 };
-                Ok(Some(
-                    cogzilla_raster::exact_u64_from_f64(f)
-                        .map_or(StorageFillValue::Float(f), StorageFillValue::Uint64),
-                ))
+                cogzilla_raster::exact_u64_from_f64(f)
+                    .map(|u| Some(StorageFillValue::Uint64(u)))
+                    .ok_or_else(|| format!("fill value {s:?} is not representable as uint64"))
             }
             Value::Bool(b) => Ok(Some(StorageFillValue::Uint64(u64::from(*b)))),
             other => Err(format!("cannot decode fill value {other}")),
         },
         _ => {
             let raw = decode_fill_value(v, dtype, endianness)?;
-            let adjusted = if cf_unsigned {
-                raw.map(|fv| reinterpret_unsigned_f64(fv, dtype))
-            } else {
-                raw
+            let adjusted = match raw {
+                Some(fv) => {
+                    let fv = if cf_unsigned {
+                        reinterpret_unsigned_f64(fv, dtype)
+                    } else {
+                        fv
+                    };
+                    Some(validate_integer_fill_f64(fv, dtype)?)
+                }
+                None => None,
             };
             Ok(adjusted.map(StorageFillValue::Float))
         }
@@ -2265,7 +2433,7 @@ mod tests {
             "zarr_format": 3, "shape": [8, 8], "data_type": "float64",
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
             "chunk_key_encoding": {"name": "v2"},
-            "fill_value": "-Infinity", "codecs": ["bytes"]
+            "fill_value": "-Infinity", "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
         }"#;
         let m = ArrayMeta::from_v3(src).unwrap();
         assert_eq!(m.chunk_key(&[1, 1]), "1.1");
@@ -2279,7 +2447,7 @@ mod tests {
         let src1 = br#"{
             "zarr_format": 3, "shape": [4], "data_type": "float32",
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
-            "fill_value": null, "codecs": ["bytes"]
+            "fill_value": null, "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
         }"#;
         let m1 = ArrayMeta::from_v3(src1).unwrap();
         let err1 = m1.require_renderable_rank().unwrap_err();
@@ -2288,7 +2456,7 @@ mod tests {
         let src4 = br#"{
             "zarr_format": 3, "shape": [2, 3, 4, 5], "data_type": "float32",
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1, 2, 2]}},
-            "fill_value": null, "codecs": ["bytes"]
+            "fill_value": null, "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
         }"#;
         let m4 = ArrayMeta::from_v3(src4).unwrap();
         assert_eq!(m4.fill_value, None);
@@ -2464,7 +2632,7 @@ mod tests {
                 "data_type": v3_dtype,
                 "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
                 "fill_value": neg_fill,
-                "codecs": ["bytes"],
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
                 "attributes": { "_Unsigned": true, "_FillValue": neg_fill }
             });
             let m3 = ArrayMeta::from_v3_value(&v3).unwrap();
@@ -2543,7 +2711,7 @@ mod tests {
                 "data_type": dtype,
                 "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
                 "fill_value": fill,
-                "codecs": ["bytes"],
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
                 "attributes": attrs,
             }))
             .unwrap()

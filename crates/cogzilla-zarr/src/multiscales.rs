@@ -199,21 +199,21 @@ mod tests {
                         "zarr_format": 3, "node_type": "array", "shape": [512, 512],
                         "data_type": "float32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [256, 256]}},
-                        "codecs": ["bytes"], "fill_value": "NaN"
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN"
                     },
                     "1": {"zarr_format": 3, "node_type": "group", "attributes": {}},
                     "1/band": {
                         "zarr_format": 3, "node_type": "array", "shape": [256, 256],
                         "data_type": "float32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [256, 256]}},
-                        "codecs": ["bytes"], "fill_value": "NaN"
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN"
                     },
                     "2": {"zarr_format": 3, "node_type": "group", "attributes": {}},
                     "2/band": {
                         "zarr_format": 3, "node_type": "array", "shape": [128, 128],
                         "data_type": "float32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [128, 128]}},
-                        "codecs": ["bytes"], "fill_value": "NaN"
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN"
                     }
                 }
             }
@@ -280,7 +280,7 @@ mod tests {
                 "zarr_format": 3, "node_type": "array", "shape": [h, w],
                 "data_type": "float32",
                 "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [h, w]}},
-                "codecs": ["bytes"], "fill_value": "NaN"
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN"
             })
         };
         // Intentionally list coarsest level first, and include a missing level + multi-variable groups
@@ -362,7 +362,7 @@ mod tests {
                         "zarr_format": 3, "node_type": "array", "shape": [64, 64],
                         "data_type": "float32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64, 64]}},
-                        "codecs": ["bytes"], "fill_value": "NaN"
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN"
                     }
                 }
             }
