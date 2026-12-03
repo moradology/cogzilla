@@ -1570,16 +1570,23 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 uncompressed_shard_bytes,
             ),
             Self::ByteStore {
+                #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
                 base_uri,
+                #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
                 store,
+                #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
                 caches,
+                #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
                 cache_scope,
                 ..
             } => {
-                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
-                let cache_scope = cache_scope.clone();
-                let store = store.clone();
-                let caches = Arc::clone(caches);
+                #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+                let (uri, cache_scope, store, caches) = (
+                    format!("{base_uri}/{}", key.trim_start_matches('/')),
+                    cache_scope.clone(),
+                    store.clone(),
+                    Arc::clone(caches),
+                );
                 let key_owned = key.to_string();
                 Box::pin(async move {
                     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
