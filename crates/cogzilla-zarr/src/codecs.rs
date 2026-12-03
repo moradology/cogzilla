@@ -4,6 +4,8 @@
 //! plus `lz4` (raw numcodecs block + frame, decoded with `lz4_flex` in safe mode), `shuffle`, `bitshuffle`,
 //! `bytes` endianness, and `transpose`.
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 use twox_hash::XxHash32;
 
@@ -1257,6 +1259,500 @@ fn untranspose(
         }
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlaneChecksum {
+    Crc32c,
+    Fletcher32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlaneCompressor {
+    Gzip,
+    Zlib,
+    Zstd,
+    Lz4,
+    Blosc,
+}
+
+/// Precompiled N-D → 2-D byte-plane extraction plan that algebraically composes any single
+/// `Transpose` permutation with pinned non-spatial coordinates and `(y_axis, x_axis)` into affine
+/// byte strides, enabling zero-copy raw reads, selective Blosc block decompression, and
+/// L2-resident block-streaming gather without materializing the full N-D untransposed volume.
+#[derive(Debug, Clone)]
+pub(crate) struct PlaneSlicePlan {
+    pub(crate) outer_checksums: Vec<PlaneChecksum>,
+    pub(crate) compressor: Option<PlaneCompressor>,
+    pub(crate) wire_total_bytes: usize,
+    pub(crate) wire_endian: Endianness,
+    pub(crate) needs_byte_swap: bool,
+    pub(crate) dtype: SampleType,
+    pub(crate) elem_size: usize,
+    pub(crate) ch: usize,
+    pub(crate) cw: usize,
+    pub(crate) base_bytes: usize,
+    pub(crate) y_stride_bytes: usize,
+    pub(crate) x_stride_bytes: usize,
+}
+
+impl PlaneSlicePlan {
+    /// Compile a fused 2-D plane plan for `(meta, chunk_shape, codecs)` if the codec chain is
+    /// eligible (optional outer checksums + at most one bytes-to-bytes compressor + optional
+    /// `bytes` endianness + at most one `transpose`). Returns `Ok(None)` when the chain contains
+    /// whole-chunk array-to-array filters (`fixedscaleoffset`, `delta`, `astype`, `pcodec`, etc.)
+    /// so callers fall back cleanly to the general full-volume decoder.
+    pub(crate) fn try_compile(
+        meta: &ArrayMeta,
+        chunk_shape: &[u64],
+        codecs: &[CodecSpec],
+        y_axis: usize,
+        x_axis: usize,
+        local_non_spatial: &[(usize, usize)],
+        chunk_key: &str,
+    ) -> Result<Option<Self>, ZarrError> {
+        let dtype = meta.numeric_dtype()?;
+        // Byte-plane extraction supports all fixed-width numeric dtypes (including Int64/Uint64
+        // and CF `_Unsigned` integer reinterpretations, since stored and logical widths match).
+        if !matches!(
+            dtype,
+            SampleType::Uint8
+                | SampleType::Bool
+                | SampleType::Uint16
+                | SampleType::Int8
+                | SampleType::Int16
+                | SampleType::Uint32
+                | SampleType::Int32
+                | SampleType::Uint64
+                | SampleType::Int64
+                | SampleType::Float16
+                | SampleType::Float32
+                | SampleType::Float64
+        ) {
+            return Ok(None);
+        }
+
+        let (logical_bytes, stages) =
+            resolve_stage_plan(meta, chunk_shape, codecs, chunk_key)?;
+        let rank = chunk_shape.len();
+        if y_axis >= rank || x_axis >= rank || y_axis == x_axis {
+            return Ok(None);
+        }
+        let elem_size = dtype.bytes_per_sample();
+
+        let mut outer_checksums = Vec::new();
+        let mut compressor: Option<PlaneCompressor> = None;
+        let mut wire_endian = meta.endianness;
+        let mut transpose_order: Option<Vec<usize>> = None;
+        let mut seen_bytes = false;
+        let mut seen_bytes_or_array = false;
+
+        // Inspect in decode order (reverse of encode order).
+        for stage in stages.iter().rev() {
+            match &stage.op {
+                StageOp::Crc32c => {
+                    if compressor.is_some() || seen_bytes_or_array {
+                        return Ok(None);
+                    }
+                    outer_checksums.push(PlaneChecksum::Crc32c);
+                }
+                StageOp::Fletcher32 => {
+                    if compressor.is_some() || seen_bytes_or_array {
+                        return Ok(None);
+                    }
+                    outer_checksums.push(PlaneChecksum::Fletcher32);
+                }
+                StageOp::Gzip | StageOp::Zlib | StageOp::Zstd | StageOp::Lz4 | StageOp::Blosc => {
+                    if compressor.is_some() || seen_bytes_or_array || stage.after_pcodec {
+                        return Ok(None);
+                    }
+                    compressor = Some(match stage.op {
+                        StageOp::Gzip => PlaneCompressor::Gzip,
+                        StageOp::Zlib => PlaneCompressor::Zlib,
+                        StageOp::Zstd => PlaneCompressor::Zstd,
+                        StageOp::Lz4 => PlaneCompressor::Lz4,
+                        StageOp::Blosc => PlaneCompressor::Blosc,
+                        _ => unreachable!(),
+                    });
+                }
+                StageOp::Bytes(endian) => {
+                    if seen_bytes {
+                        // Decline repeated `bytes` stages so malformed double-swap chains stay
+                        // on the full decoder and match its exact behavior.
+                        return Ok(None);
+                    }
+                    seen_bytes = true;
+                    seen_bytes_or_array = true;
+                    wire_endian = *endian;
+                }
+                StageOp::Transpose(order) => {
+                    seen_bytes_or_array = true;
+                    if transpose_order.is_some() || order.len() != rank {
+                        return Ok(None);
+                    }
+                    transpose_order = Some(order.clone());
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        let perm: Vec<usize> = transpose_order.unwrap_or_else(|| (0..rank).collect());
+        let mut stride_bytes = vec![0usize; rank];
+        let mut s = elem_size;
+        for &logical_ax in perm.iter().rev() {
+            if logical_ax >= rank {
+                return Ok(None);
+            }
+            stride_bytes[logical_ax] = s;
+            let Some(next) = s.checked_mul(chunk_shape[logical_ax] as usize) else {
+                return Ok(None);
+            };
+            s = next;
+        }
+        if s != logical_bytes {
+            return Ok(None);
+        }
+
+        let mut base_bytes = 0usize;
+        for &(ax, coord) in local_non_spatial {
+            if ax >= rank || coord >= chunk_shape[ax] as usize {
+                return Ok(None);
+            }
+            let Some(term) = coord.checked_mul(stride_bytes[ax]) else {
+                return Ok(None);
+            };
+            let Some(sum) = base_bytes.checked_add(term) else {
+                return Ok(None);
+            };
+            base_bytes = sum;
+        }
+
+        let ch = chunk_shape[y_axis] as usize;
+        let cw = chunk_shape[x_axis] as usize;
+        let y_stride_bytes = stride_bytes[y_axis];
+        let x_stride_bytes = stride_bytes[x_axis];
+        let plane_bytes = ch.saturating_mul(cw).saturating_mul(elem_size);
+
+        // Dense contiguous whole-chunk planes (e.g. 2-D [Y, X] or singleton [1, Y, X])
+        // are faster on the standard bulk decode path than block-streaming scatter.
+        if plane_bytes == logical_bytes
+            && base_bytes == 0
+            && x_stride_bytes == elem_size
+            && y_stride_bytes == cw.saturating_mul(elem_size)
+        {
+            return Ok(None);
+        }
+
+        let needs_byte_swap =
+            seen_bytes && dtype.component_bytes() > 1 && wire_endian != native_endian();
+
+        Ok(Some(Self {
+            outer_checksums,
+            compressor,
+            wire_total_bytes: logical_bytes,
+            wire_endian,
+            needs_byte_swap,
+            dtype,
+            elem_size,
+            ch,
+            cw,
+            base_bytes,
+            y_stride_bytes,
+            x_stride_bytes,
+        }))
+    }
+
+    /// Strip & verify outer checksums in place on a borrowed slice (zero allocation).
+    pub(crate) fn verify_outer_checksums<'a>(
+        &self,
+        mut raw: &'a [u8],
+        chunk_key: &str,
+    ) -> Result<&'a [u8], ZarrError> {
+        for &ck in &self.outer_checksums {
+            match ck {
+                PlaneChecksum::Crc32c => {
+                    let Some((body, tail)) = raw.split_last_chunk::<4>() else {
+                        return Err(ZarrError::Codec {
+                            codec: "crc32c".into(),
+                            chunk_key: chunk_key.to_string(),
+                            detail: format!(
+                                "truncated crc32c payload: {} bytes (need >= 4)",
+                                raw.len()
+                            ),
+                        });
+                    };
+                    let expected = u32::from_le_bytes(*tail);
+                    let actual = crate::codec_primitives::crc32c(body);
+                    if actual != expected {
+                        return Err(ZarrError::Codec {
+                            codec: "crc32c".into(),
+                            chunk_key: chunk_key.to_string(),
+                            detail: format!(
+                                "crc32c mismatch (expected 0x{expected:08x}, got 0x{actual:08x})"
+                            ),
+                        });
+                    }
+                    raw = body;
+                }
+                PlaneChecksum::Fletcher32 => {
+                    let Some((body, tail)) = raw.split_last_chunk::<4>() else {
+                        return Err(ZarrError::Codec {
+                            codec: "fletcher32".into(),
+                            chunk_key: chunk_key.to_string(),
+                            detail: format!(
+                                "truncated fletcher32 payload: {} bytes (need >= 4)",
+                                raw.len()
+                            ),
+                        });
+                    };
+                    let expected = u32::from_le_bytes(*tail);
+                    let actual = hdf5_fletcher32(body);
+                    if actual != expected {
+                        return Err(ZarrError::Codec {
+                            codec: "fletcher32".into(),
+                            chunk_key: chunk_key.to_string(),
+                            detail: format!(
+                                "fletcher32 checksum mismatch (expected 0x{expected:08x}, got 0x{actual:08x})"
+                            ),
+                        });
+                    }
+                    raw = body;
+                }
+            }
+        }
+        Ok(raw)
+    }
+
+    /// Decompress a single-frame compressed slice directly without `raw.to_vec()`.
+    pub(crate) fn decompress_single_frame(
+        &self,
+        comp: PlaneCompressor,
+        src: &[u8],
+        chunk_key: &str,
+    ) -> Result<Vec<u8>, ZarrError> {
+        let out = match comp {
+            PlaneCompressor::Gzip => decompress_gzip(src, self.wire_total_bytes, chunk_key)?,
+            PlaneCompressor::Zlib => decompress_zlib(src, self.wire_total_bytes, chunk_key)?,
+            PlaneCompressor::Zstd => decompress_zstd(src, self.wire_total_bytes, chunk_key)?,
+            PlaneCompressor::Lz4 => decompress_lz4(src, self.wire_total_bytes, chunk_key)?,
+            PlaneCompressor::Blosc => {
+                crate::blosc::decompress_blosc(src, self.wire_total_bytes, chunk_key)?
+            }
+        };
+        if out.len() < self.wire_total_bytes {
+            return Err(ZarrError::Codec {
+                codec: "chunk".into(),
+                chunk_key: chunk_key.to_string(),
+                detail: format!(
+                    "decoded chunk len {} smaller than expected {}",
+                    out.len(),
+                    self.wire_total_bytes
+                ),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Gather a native-endian contiguous C-order 2-D byte plane from `src` starting at
+    /// `base_bytes`, borrowing zero-copy when the plane is contiguous and already native-endian.
+    pub(crate) fn gather_plane_bytes<'a>(&self, src: &'a [u8], base_bytes: usize) -> Cow<'a, [u8]> {
+        let elem_size = self.elem_size;
+        let ch = self.ch;
+        let cw = self.cw;
+        let ys = self.y_stride_bytes;
+        let xs = self.x_stride_bytes;
+        let plane_len = ch * cw * elem_size;
+
+        if xs == elem_size && ys == cw * elem_size && !self.needs_byte_swap {
+            return Cow::Borrowed(&src[base_bytes..base_bytes + plane_len]);
+        }
+
+        let mut plane = vec![0u8; plane_len];
+        if xs == elem_size {
+            // Contiguous rows with a non-unit row stride (bulk endian swap afterwards if needed).
+            let row_bytes = cw * elem_size;
+            for ry in 0..ch {
+                let src_row = base_bytes + ry * ys;
+                let dst_row = ry * row_bytes;
+                plane[dst_row..dst_row + row_bytes]
+                    .copy_from_slice(&src[src_row..src_row + row_bytes]);
+            }
+            if self.needs_byte_swap {
+                convert_endian_to_native(&mut plane, self.dtype.component_bytes(), self.wire_endian);
+            }
+            return Cow::Owned(plane);
+        }
+
+        // 16x16 cache-tiled gather in wire order, followed by a single bulk endian swap.
+        const TILE: usize = 16;
+        for by in (0..ch).step_by(TILE) {
+            let y_end = (by + TILE).min(ch);
+            for bx in (0..cw).step_by(TILE) {
+                let x_end = (bx + TILE).min(cw);
+                for ry in by..y_end {
+                    let row_off = base_bytes + ry * ys;
+                    for rx in bx..x_end {
+                        let off = row_off + rx * xs;
+                        let dst_off = (ry * cw + rx) * elem_size;
+                        plane[dst_off..dst_off + elem_size]
+                            .copy_from_slice(&src[off..off + elem_size]);
+                    }
+                }
+            }
+        }
+        if self.needs_byte_swap {
+            convert_endian_to_native(&mut plane, self.dtype.component_bytes(), self.wire_endian);
+        }
+        Cow::Owned(plane)
+    }
+
+    /// Stream one L2-resident Blosc block at a time, validating every block in the chunk
+    /// (preserving whole-chunk corruption semantics) while scattering only intersecting pixels
+    /// into a contiguous 2-D plane (avoiding full-volume allocation and transpose).
+    pub(crate) fn stream_blosc_blocks_to_plane_bytes(
+        &self,
+        dec: &crate::blosc::BloscBlockDecoder<'_>,
+        chunk_key: &str,
+    ) -> Result<Vec<u8>, ZarrError> {
+        let elem_size = self.elem_size;
+        let cw = self.cw;
+        let mut plane = vec![0u8; self.ch * cw * elem_size];
+
+        let (outer_len, outer_stride, inner_len, inner_stride, outer_is_y) =
+            if self.y_stride_bytes >= self.x_stride_bytes {
+                (self.ch, self.y_stride_bytes, self.cw, self.x_stride_bytes, true)
+            } else {
+                (self.cw, self.x_stride_bytes, self.ch, self.y_stride_bytes, false)
+            };
+        let inner_max_off = inner_len.saturating_sub(1).saturating_mul(inner_stride);
+        let bsize = dec.blocksize();
+
+        let mut scratch = crate::blosc::BloscScratch::default();
+        let mut block_buf = vec![0u8; dec.max_block_len()];
+
+        for j in 0..dec.nblocks() {
+            // Always decode every block into bounded L2 scratch so corrupt blocks anywhere in
+            // the chunk surface the exact same error as full-chunk decode.
+            let cur_bsize = dec.decode_block_into(j, &mut block_buf, &mut scratch, chunk_key)?;
+            let b_lo = j * bsize;
+            let b_hi = b_lo + cur_bsize;
+            if b_hi <= self.base_bytes {
+                continue;
+            }
+            let o_end = ((b_hi - 1 - self.base_bytes) / outer_stride).min(outer_len - 1);
+            let o_start = if b_lo > self.base_bytes + inner_max_off {
+                (b_lo - (self.base_bytes + inner_max_off)).div_ceil(outer_stride)
+            } else {
+                0
+            };
+            if o_start > o_end {
+                continue;
+            }
+
+            let blk = &block_buf[..cur_bsize];
+            for o in o_start..=o_end {
+                let o_base = self.base_bytes + o * outer_stride;
+                if o_base >= b_hi {
+                    break;
+                }
+                let i_start = if b_lo > o_base {
+                    (b_lo - o_base).div_ceil(inner_stride)
+                } else {
+                    0
+                };
+                let i_end = ((b_hi - 1 - o_base) / inner_stride).min(inner_len - 1);
+                if i_start > i_end {
+                    continue;
+                }
+                if inner_stride == elem_size && outer_is_y {
+                    let rel = (o_base + i_start * elem_size) - b_lo;
+                    let dst_off = (o * cw + i_start) * elem_size;
+                    let run_bytes = (i_end - i_start + 1) * elem_size;
+                    plane[dst_off..dst_off + run_bytes]
+                        .copy_from_slice(&blk[rel..rel + run_bytes]);
+                } else {
+                    for i in i_start..=i_end {
+                        let rel = (o_base + i * inner_stride) - b_lo;
+                        let dst_px = if outer_is_y { o * cw + i } else { i * cw + o };
+                        let dst_off = dst_px * elem_size;
+                        plane[dst_off..dst_off + elem_size]
+                            .copy_from_slice(&blk[rel..rel + elem_size]);
+                    }
+                }
+            }
+        }
+        if self.needs_byte_swap {
+            convert_endian_to_native(&mut plane, self.dtype.component_bytes(), self.wire_endian);
+        }
+        Ok(plane)
+    }
+
+    /// Decode a raw chunk payload straight to a native-endian contiguous C-order 2-D byte plane,
+    /// using zero-copy slicing or L2-resident Blosc block streaming whenever eligible while
+    /// preserving whole-chunk validation.
+    pub(crate) fn extract_plane_bytes<'a>(
+        &self,
+        raw: &'a [u8],
+        chunk_key: &str,
+    ) -> Result<Cow<'a, [u8]>, ZarrError> {
+        let payload = self.verify_outer_checksums(raw, chunk_key)?;
+        match self.compressor {
+            None => {
+                ensure_exact_len(payload, self.wire_total_bytes, "chunk", chunk_key)?;
+                Ok(self.gather_plane_bytes(payload, self.base_bytes))
+            }
+            Some(PlaneCompressor::Blosc) => {
+                let dec = crate::blosc::BloscBlockDecoder::open(
+                    payload,
+                    self.wire_total_bytes,
+                    chunk_key,
+                )?;
+                if dec.nbytes() != self.wire_total_bytes {
+                    return Err(ZarrError::Codec {
+                        codec: "blosc".into(),
+                        chunk_key: chunk_key.to_string(),
+                        detail: format!(
+                            "decoded blosc chunk len {} does not match expected {}",
+                            dec.nbytes(),
+                            self.wire_total_bytes
+                        ),
+                    });
+                }
+                if let Some(mc) = dec.memcpy_slice() {
+                    return Ok(self.gather_plane_bytes(mc, self.base_bytes));
+                }
+                let bsize = dec.blocksize();
+                if !dec.do_delta()
+                    && self.ch > 0
+                    && self.cw > 0
+                    && self.y_stride_bytes > 0
+                    && self.x_stride_bytes > 0
+                    && bsize.is_multiple_of(self.elem_size)
+                    && dec.nbytes().is_multiple_of(self.elem_size)
+                    && self.base_bytes.is_multiple_of(self.elem_size)
+                    && self.y_stride_bytes.is_multiple_of(self.elem_size)
+                    && self.x_stride_bytes.is_multiple_of(self.elem_size)
+                {
+                    return Ok(Cow::Owned(
+                        self.stream_blosc_blocks_to_plane_bytes(&dec, chunk_key)?,
+                    ));
+                }
+                let decoded =
+                    crate::blosc::decompress_blosc(payload, self.wire_total_bytes, chunk_key)?;
+                Ok(Cow::Owned(
+                    self.gather_plane_bytes(&decoded, self.base_bytes)
+                        .into_owned(),
+                ))
+            }
+            Some(comp) => {
+                let decoded = self.decompress_single_frame(comp, payload, chunk_key)?;
+                Ok(Cow::Owned(
+                    self.gather_plane_bytes(&decoded, self.base_bytes)
+                        .into_owned(),
+                ))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
