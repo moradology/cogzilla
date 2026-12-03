@@ -79,8 +79,8 @@ pub enum BandRequest {
         /// output, as rio-tiler gives a terrain algorithm the expression's results.
         math: Option<ExprProgram>,
     },
-    /// Arbitrary N-band semicolon-separated custom expressions (e.g. 2-band or 4..=15-band)
-    /// for scientific `.tif`/`.npy`/`.npz`/`.f32` output.
+    /// Arbitrary N-band custom expression stack (one [`ExprProgram`] per output band,
+    /// laid out in band-major `(C, H, W)` order).
     CustomExprMulti {
         progs: Vec<ExprProgram>,
     },
@@ -93,7 +93,7 @@ pub enum BandRequest {
         rescale_min: [f32; 3],
         rescale_max: [f32; 3],
     },
-    /// Arbitrary N-band selection (e.g. 2-band or 4..=15-band) for scientific `.tif`/`.npy`/`.f32` output.
+    /// Arbitrary N-band 1-based band selection laid out in band-major `(C, H, W)` order.
     MultiBand {
         bands_1based: Vec<u16>,
     },
@@ -187,6 +187,8 @@ impl BandRequest {
 #[derive(Debug, Clone)]
 pub struct TileRequest {
     pub tile: TileCoord,
+    /// Output tile edge length in pixels. `256` is supported on all targets; `512` is supported
+    /// on native targets only (compiled out on `wasm32`).
     pub tile_size: u32,
     pub bands: BandRequest,
     pub resample: ResampleMode,
@@ -235,9 +237,15 @@ pub fn draws_one_grey_band(bands: &BandRequest) -> bool {
     }
 }
 
-/// Wrap raw band-major little-endian `f32` tile bytes into the requested float output format
-/// (`RawF32`, `Npy`, `RawF64`, or `NpyF64`) so float64 requests on multi-COG/mosaic paths never
-/// fall through to RGBA8.
+/// Wrap raw band-major little-endian `f32` tile bytes into the requested float output format.
+///
+/// Expects `raw_f32` to contain `bands * tile_size * tile_size * 4` bytes in `(C, H, W)` layout.
+/// - [`OutputFormat::Npy`] wraps the `f32` planes in a NumPy `.npy` array with an appended
+///   validity mask plane (`bands + 1` planes total).
+/// - [`OutputFormat::RawF64`] widens each `f32` sample to little-endian `f64`.
+/// - [`OutputFormat::NpyF64`] widens to `f64` and encodes a NumPy `.npy` array with an appended
+///   validity mask plane (`bands + 1` planes total).
+/// - [`OutputFormat::RawF32`] and all other variants return `raw_f32` unchanged.
 pub fn format_float_tile(raw_f32: Bytes, bands: usize, tile_size: u32, fmt: OutputFormat) -> Bytes {
     match fmt {
         OutputFormat::Npy => cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
