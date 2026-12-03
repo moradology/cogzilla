@@ -30,6 +30,120 @@ impl BandIndexInput {
     }
 }
 
+/// Deserialize an optional TiTiler-style custom JSON colormap from:
+/// - `null` / omitted -> `None`
+/// - a JSON string (trimmed; blank string or empty JSON object `"{}"` / array `"[]"` -> `None`)
+/// - a raw JSON object (`{"1":[255,0,0,255]}`) or interval array (`[[[0,10],[255,0,0,255]]]`),
+///   normalized to its compact JSON string representation so JS callers do not need to
+///   double-encode with `JSON.stringify(...)` (empty `{}` or `[]` -> `None`).
+fn deserialize_opt_custom_colormap<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                match parsed {
+                    serde_json::Value::Object(m) if m.is_empty() => return Ok(None),
+                    serde_json::Value::Array(a) if a.is_empty() => return Ok(None),
+                    _ => {}
+                }
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        Some(serde_json::Value::Object(m)) if m.is_empty() => Ok(None),
+        Some(serde_json::Value::Array(a)) if a.is_empty() => Ok(None),
+        Some(v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+            serde_json::to_string(&v)
+                .map(Some)
+                .map_err(serde::de::Error::custom)
+        }
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "custom_colormap must be a JSON string, object, or interval array (got {other})"
+        ))),
+    }
+}
+
+/// Deserialize an optional `nodata` override from a JSON number (`0`, `-9999.5`), `null`, or
+/// string matching the server's `parse_nodata_value` rules (finite numeric strings like `"0"` /
+/// `"-9999.5"`, or case-insensitive `"nan"`, `"inf"`, `"+inf"`, `"-inf"`).
+///
+/// Note: in JS, `JSON.stringify({ nodata: NaN })` and `Infinity` serialize to `null` (no
+/// override); pass `"nan"` / `"inf"` / `"-inf"` strings instead.
+fn deserialize_opt_nodata<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptNodataVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptNodataVisitor {
+        type Value = Option<f64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(
+                "a finite number, null, numeric string, or one of \"nan\", \"inf\", \"+inf\", \"-inf\"",
+            )
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v as f64))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v as f64))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            let trimmed = v.trim();
+            if trimmed.eq_ignore_ascii_case("nan") {
+                Ok(Some(f64::NAN))
+            } else if trimmed.eq_ignore_ascii_case("inf") || trimmed.eq_ignore_ascii_case("+inf") {
+                Ok(Some(f64::INFINITY))
+            } else if trimmed.eq_ignore_ascii_case("-inf") {
+                Ok(Some(f64::NEG_INFINITY))
+            } else if let Ok(nd) = trimmed.parse::<f64>()
+                && nd.is_finite()
+            {
+                Ok(Some(nd))
+            } else {
+                Err(E::custom(format!(
+                    "invalid nodata string {v:?}; expected a finite number or \"nan\", \"inf\", \"+inf\", \"-inf\""
+                )))
+            }
+        }
+    }
+
+    deserializer.deserialize_option(OptNodataVisitor)
+}
+
 /// Per-tile rendering options serialized from JS as JSON.
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -46,7 +160,8 @@ pub struct RenderOptions {
     /// Colormap name (`viridis`, `inferno`, `magma`, `terrain`, `rdylgn`, `rdbu_r`, `gray`, ...).
     #[serde(alias = "colormap")]
     pub colormap_name: Option<String>,
-    /// Optional TiTiler-style custom JSON colormap (discrete `{"1":[255,0,0,255]}` or interval array).
+    /// Optional TiTiler-style custom JSON colormap (JSON string, discrete object `{"1":[255,0,0,255]}`, or interval array).
+    #[serde(deserialize_with = "deserialize_opt_custom_colormap")]
     pub custom_colormap: Option<String>,
     /// Rescale `[min, max]`.
     pub rescale: Option<[f32; 2]>,
@@ -61,7 +176,9 @@ pub struct RenderOptions {
     pub bidx: Option<BandIndexInput>,
     /// Optional `rio-color` formula string (e.g. `"Gamma RGB 1.5 Saturation 1.2"`).
     pub color_formula: Option<String>,
-    /// Optional nodata override value.
+    /// Optional nodata override value (number, numeric string, or `"nan"` / `"inf"` / `"+inf"` / `"-inf"`).
+    /// Note: JS `JSON.stringify({ nodata: NaN })` serializes to `null`; pass `"nan"` instead.
+    #[serde(deserialize_with = "deserialize_opt_nodata")]
     pub nodata: Option<f64>,
     /// Apply TIFF `GDAL_SCALE` / `GDAL_OFFSET` unscaling before rescale/expression.
     pub unscale: bool,
@@ -143,11 +260,14 @@ pub struct ZarrRenderOptions {
     pub reproject: Option<String>,
     /// Optional TileMatrixSet identifier (defaults to `WebMercatorQuad`).
     pub tms: Option<String>,
-    /// Optional nodata override value.
+    /// Optional nodata override value (number, numeric string, or `"nan"` / `"inf"` / `"+inf"` / `"-inf"`).
+    /// Note: JS `JSON.stringify({ nodata: NaN })` serializes to `null`; pass `"nan"` instead.
+    #[serde(deserialize_with = "deserialize_opt_nodata")]
     pub nodata: Option<f64>,
     /// Apply CF `scale_factor` / `add_offset` unpacking before rescaling.
     pub unscale: bool,
-    /// Optional TiTiler-style custom JSON colormap.
+    /// Optional TiTiler-style custom JSON colormap (JSON string, discrete object, or interval array).
+    #[serde(deserialize_with = "deserialize_opt_custom_colormap")]
     pub custom_colormap: Option<String>,
 }
 
@@ -1049,5 +1169,195 @@ mod tests {
         let plan = build_render_plan(&opts, 1, 1).unwrap();
         assert_eq!(plan.resample, ResampleMode::Nearest);
         assert!(plan.color_formula.is_none());
+    }
+
+    #[test]
+    fn custom_colormap_accepts_string_object_array_and_normalizes_blank_or_null() {
+        // String (with whitespace) -> trimmed
+        let from_str: RenderOptions =
+            serde_json::from_str(r#"{"custom_colormap":"  {\"1\":[255,0,0,255]}  "}"#).unwrap();
+        assert_eq!(
+            from_str.custom_colormap.as_deref(),
+            Some(r#"{"1":[255,0,0,255]}"#)
+        );
+
+        // Raw JSON object (no double-encoding needed)
+        let from_obj: RenderOptions =
+            serde_json::from_str(r#"{"custom_colormap":{"1":[255,0,0,255]}}"#).unwrap();
+        assert_eq!(
+            from_obj.custom_colormap.as_deref(),
+            Some(r#"{"1":[255,0,0,255]}"#)
+        );
+
+        // Raw JSON interval array
+        let from_arr: RenderOptions =
+            serde_json::from_str(r#"{"custom_colormap":[[[0,10],[255,0,0,255]]]}"#).unwrap();
+        assert_eq!(
+            from_arr.custom_colormap.as_deref(),
+            Some(r#"[[[0,10],[255,0,0,255]]]"#)
+        );
+
+        // ZarrRenderOptions supports all three forms as well
+        let z_obj: ZarrRenderOptions = serde_json::from_str(
+            r#"{"variable":"t2m","custom_colormap":{"10":[0,128,255,255]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            z_obj.custom_colormap.as_deref(),
+            Some(r#"{"10":[0,128,255,255]}"#)
+        );
+
+        let z_arr: ZarrRenderOptions = serde_json::from_str(
+            r#"{"variable":"t2m","custom_colormap":[[[0,10],[0,128,255,255]]]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            z_arr.custom_colormap.as_deref(),
+            Some(r#"[[[0,10],[0,128,255,255]]]"#)
+        );
+
+        // Blank strings, null, omitted, and empty JSON objects/arrays (raw or stringified) all normalize to None
+        for empty_json in [
+            r#"{}"#,
+            r#"{"custom_colormap":null}"#,
+            r#"{"custom_colormap":""}"#,
+            r#"{"custom_colormap":"   \t\n "}"#,
+            r#"{"custom_colormap":{}}"#,
+            r#"{"custom_colormap":[]}"#,
+            r#"{"custom_colormap":"{}"}"#,
+            r#"{"custom_colormap":" { } "}"#,
+            r#"{"custom_colormap":"[]"}"#,
+            r#"{"custom_colormap":" [ ] "}"#,
+        ] {
+            let opts: RenderOptions = serde_json::from_str(empty_json).unwrap();
+            assert_eq!(opts.custom_colormap, None, "expected None for {empty_json}");
+            let zopts: ZarrRenderOptions = serde_json::from_str(empty_json).unwrap();
+            assert_eq!(zopts.custom_colormap, None, "expected None for Zarr {empty_json}");
+        }
+
+        // Non-string/object/array JSON types fail cleanly
+        for bad_json in [
+            r#"{"custom_colormap":42}"#,
+            r#"{"custom_colormap":true}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<RenderOptions>(bad_json).is_err(),
+                "expected error for {bad_json}"
+            );
+            assert!(
+                serde_json::from_str::<ZarrRenderOptions>(bad_json).is_err(),
+                "expected error for Zarr {bad_json}"
+            );
+        }
+    }
+
+    #[test]
+    fn nodata_accepts_numbers_special_float_strings_and_null_and_rejects_invalid() {
+        // Numeric values
+        let zero: RenderOptions = serde_json::from_str(r#"{"nodata":0}"#).unwrap();
+        assert_eq!(zero.nodata, Some(0.0));
+        let neg: RenderOptions = serde_json::from_str(r#"{"nodata":-9999.5}"#).unwrap();
+        assert_eq!(neg.nodata, Some(-9999.5));
+        let z_num: ZarrRenderOptions =
+            serde_json::from_str(r#"{"variable":"t2m","nodata":-32768}"#).unwrap();
+        assert_eq!(z_num.nodata, Some(-32768.0));
+
+        // Null and omitted
+        assert_eq!(
+            serde_json::from_str::<RenderOptions>(r#"{"nodata":null}"#)
+                .unwrap()
+                .nodata,
+            None
+        );
+        assert_eq!(
+            serde_json::from_str::<ZarrRenderOptions>(r#"{"variable":"t2m","nodata":null}"#)
+                .unwrap()
+                .nodata,
+            None
+        );
+
+        // Case-insensitive "nan"
+        for s in ["nan", "NaN", "NAN", " nan "] {
+            let json = format!(r#"{{"nodata":"{s}"}}"#);
+            let opts: RenderOptions = serde_json::from_str(&json).unwrap();
+            assert!(
+                opts.nodata.is_some_and(f64::is_nan),
+                "expected NaN for {json}"
+            );
+            let plan = build_render_plan(&opts, 1, 1).unwrap();
+            assert!(plan.nodata_override.is_some_and(f64::is_nan));
+
+            let zopts: ZarrRenderOptions = serde_json::from_str(&json).unwrap();
+            assert!(
+                zopts.nodata.is_some_and(f64::is_nan),
+                "expected NaN for Zarr {json}"
+            );
+        }
+
+        // Case-insensitive +inf
+        for s in ["inf", "+inf", " INF ", " +INF "] {
+            let json = format!(r#"{{"nodata":"{s}"}}"#);
+            let opts: RenderOptions = serde_json::from_str(&json).unwrap();
+            assert_eq!(opts.nodata, Some(f64::INFINITY), "expected +inf for {json}");
+            let zopts: ZarrRenderOptions = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                zopts.nodata,
+                Some(f64::INFINITY),
+                "expected +inf for Zarr {json}"
+            );
+        }
+
+        // Case-insensitive -inf
+        for s in ["-inf", "-INF", " -Inf "] {
+            let json = format!(r#"{{"nodata":"{s}"}}"#);
+            let opts: RenderOptions = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                opts.nodata,
+                Some(f64::NEG_INFINITY),
+                "expected -inf for {json}"
+            );
+            let zopts: ZarrRenderOptions = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                zopts.nodata,
+                Some(f64::NEG_INFINITY),
+                "expected -inf for Zarr {json}"
+            );
+        }
+
+        // Finite numeric strings (matching server parse_nodata_value)
+        for (s, expected) in [("0", 0.0), ("-9999.5", -9999.5), (" -32768 ", -32768.0)] {
+            let json = format!(r#"{{"nodata":"{s}"}}"#);
+            let opts: RenderOptions = serde_json::from_str(&json).unwrap();
+            assert_eq!(opts.nodata, Some(expected), "expected {expected} for {json}");
+            let zopts: ZarrRenderOptions = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                zopts.nodata,
+                Some(expected),
+                "expected {expected} for Zarr {json}"
+            );
+        }
+
+        // Invalid strings and non-number/non-string types fail cleanly
+        for bad_json in [
+            r#"{"nodata":""}"#,
+            r#"{"nodata":"   "}"#,
+            r#"{"nodata":"infinity"}"#,
+            r#"{"nodata":"+infinity"}"#,
+            r#"{"nodata":"-infinity"}"#,
+            r#"{"nodata":"not_a_number"}"#,
+            r#"{"nodata":"null"}"#,
+            r#"{"nodata":true}"#,
+            r#"{"nodata":[]}"#,
+            r#"{"nodata":{}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<RenderOptions>(bad_json).is_err(),
+                "expected error for {bad_json}"
+            );
+            assert!(
+                serde_json::from_str::<ZarrRenderOptions>(bad_json).is_err(),
+                "expected error for Zarr {bad_json}"
+            );
+        }
     }
 }

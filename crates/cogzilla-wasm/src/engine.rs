@@ -2301,6 +2301,29 @@ mod tests {
         assert!(blank_plan.custom_colormap.is_some());
         assert_eq!(blank_plan.resample, ResampleMode::Nearest);
 
+        // Empty JSON object / array custom_colormap deserializes to None and falls through to
+        // the embedded palette instead of rendering transparent tiles.
+        for empty_cm_json in [
+            r#"{"custom_colormap":{}}"#,
+            r#"{"custom_colormap":[]}"#,
+            r#"{"custom_colormap":"{}"}"#,
+            r#"{"custom_colormap":"[]"}"#,
+        ] {
+            let empty_opts: RenderOptions = serde_json::from_str(empty_cm_json).unwrap();
+            let mut empty_plan = build_render_plan(&empty_opts, 1, 1).unwrap();
+            apply_embedded_palette_if_applicable(
+                &mut empty_plan,
+                &empty_opts,
+                OutputFormat::Png,
+                Some(&palette),
+            );
+            assert!(
+                empty_plan.custom_colormap.is_some(),
+                "embedded palette should apply for {empty_cm_json}"
+            );
+            assert_eq!(empty_plan.resample, ResampleMode::Nearest);
+        }
+
         // Explicit reproject is preserved even when palette is auto-applied.
         let explicit_resamp = RenderOptions {
             reproject: Some("bilinear".into()),
@@ -2341,6 +2364,48 @@ mod tests {
             Some(&palette),
         );
         assert!(rescaled_plan.custom_colormap.is_none());
+    }
+
+    #[test]
+    fn compile_options_accepts_raw_json_object_and_array_custom_colormap() {
+        let engine = WasmEngine::default();
+
+        let obj_opts: RenderOptions =
+            serde_json::from_str(r#"{"bidx":1,"custom_colormap":{"1":[255,0,0,255]}}"#).unwrap();
+        let h_obj = engine.compile_render_options(obj_opts).unwrap();
+        engine.with_tables(|t| {
+            let entry = t.compiled_render_opts.get(&h_obj).unwrap();
+            assert!(matches!(
+                entry.custom_colormap,
+                Some(CustomColormap::Discrete { .. })
+            ));
+        });
+
+        let arr_opts: RenderOptions = serde_json::from_str(
+            r#"{"bidx":1,"custom_colormap":[[[0,10],[0,255,0,255]]]}"#,
+        )
+        .unwrap();
+        let h_arr = engine.compile_render_options(arr_opts).unwrap();
+        engine.with_tables(|t| {
+            let entry = t.compiled_render_opts.get(&h_arr).unwrap();
+            assert!(matches!(
+                entry.custom_colormap,
+                Some(CustomColormap::Intervals { .. })
+            ));
+        });
+
+        let z_obj: ZarrRenderOptions = serde_json::from_str(
+            r#"{"variable":"t2m","custom_colormap":{"10":[0,128,255,255]}}"#,
+        )
+        .unwrap();
+        let zh = engine.compile_zarr_options(z_obj).unwrap();
+        engine.with_tables(|t| {
+            let entry = t.compiled_zarr_opts.get(&zh).unwrap();
+            assert!(matches!(
+                entry.custom_colormap,
+                Some(CustomColormap::Discrete { .. })
+            ));
+        });
     }
 
     #[test]
