@@ -1038,7 +1038,11 @@ impl ByteStore for FetchByteStore {
     ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
         let store = self.clone();
         let uri_owned = uri.to_string();
-        let etag_cond = validator.and_then(|v| v.etag.clone());
+        // RFC 9110 §13.1.1: `If-Match` requires strong ETag comparison; never send weak `W/` tags.
+        let etag_cond = validator
+            .and_then(|v| v.etag.as_deref())
+            .filter(|e| !e.trim_start().starts_with("W/"))
+            .map(str::to_string);
         async move {
             if len == 0 {
                 return Ok(RangeResponse {

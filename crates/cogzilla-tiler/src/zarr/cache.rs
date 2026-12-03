@@ -1045,6 +1045,18 @@ impl ZarrCaches {
         // cache memory remains bounded by `remote_chunk_bytes` instead of doubling.
         let decoded_chunk_bytes = (remote_chunk_bytes / 2).min(MAX_ZARR_DECODED_CHUNK_CACHE_BYTES);
         let raw_chunk_bytes = remote_chunk_bytes.saturating_sub(decoded_chunk_bytes);
+        Self::with_split_budgets(raw_chunk_bytes, decoded_chunk_bytes, shard_index_bytes)
+    }
+
+    /// Construct `ZarrCaches` with explicit independent budgets for raw compressed chunks,
+    /// decoded chunks, and sharding index footers. Passing `0` for `raw_chunk_bytes` disables
+    /// raw compressed chunk retention (useful on WASM32 where compressed HTTP ranges are
+    /// already cached once in JS `SharedFetchPool`).
+    pub fn with_split_budgets(
+        raw_chunk_bytes: u64,
+        decoded_chunk_bytes: u64,
+        shard_index_bytes: u64,
+    ) -> Self {
         Self {
             refs: ZarrRefCache::new(),
             hierarchies: ZarrHierarchyCache::new(),

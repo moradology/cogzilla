@@ -563,10 +563,17 @@ impl WasmEngine {
     /// Useful for multi-worker pools (`#1409`) to divide an aggregate memory budget across `N`
     /// workers (e.g. `64 MiB / 4 = 16 MiB` per worker) instead of multiplying the default 64 MiB
     /// budget by the pool size. Passing `0` restores [`DEFAULT_WASM_BLOCK_CACHE_BYTES`].
+    ///
+    /// On WASM32, linear memory cannot shrink once grown, and compressed HTTP byte ranges are
+    /// already cached once in JS `SharedFetchPool` (or the browser HTTP cache). To avoid
+    /// duplicating compressed bytes across every worker, raw COG (`RawBlockCache`) and raw Zarr
+    /// (`ZarrRemoteChunkCache`) retention are disabled (`0`), reserving WASM linear memory for
+    /// expensive-to-recompute decoded blocks/chunks (`budget`) and sharding footers
+    /// (`min(budget, 4 MiB)`).
     pub fn with_block_cache_bytes(store: WasmByteStore, block_cache_bytes: usize) -> Self {
         let budget = normalize_block_cache_bytes(block_cache_bytes);
         #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-        let ctx = Arc::new(TilerContext::new(store, budget));
+        let ctx = Arc::new(TilerContext::new_decoded_only(store, budget));
         #[cfg(target_arch = "wasm32")]
         let tables = std::cell::RefCell::new(EngineTables::default());
         #[cfg(not(target_arch = "wasm32"))]
@@ -1374,9 +1381,11 @@ impl WasmEngine {
         } else {
             0
         };
+        let zarr_chunk_bytes =
+            zarr_stats.remote_chunk_cache_bytes + zarr_stats.decoded_chunk_cache_bytes;
         let zarr_cached_est = zarr_stats.hierarchy_cache_entries
-            + (zarr_stats.remote_chunk_cache_bytes / (64 * 1024)) as usize
-            + usize::from(zarr_stats.remote_chunk_cache_bytes > 0)
+            + (zarr_chunk_bytes / (64 * 1024)) as usize
+            + usize::from(zarr_chunk_bytes > 0)
             + usize::from(zarr_stats.shard_index_cache_bytes > 0);
         WasmCacheStats {
             opened_cogs: opened_cogs + opened_zarr,
@@ -1548,6 +1557,31 @@ mod tests {
 
         let e_split = WasmEngine::with_block_cache_bytes(WasmByteStore::new(), 16 * 1024 * 1024);
         assert_eq!(e_split.block_cache_bytes(), 16 * 1024 * 1024);
+        // Redundant per-worker raw COG and raw Zarr caches are disabled on WASM32;
+        // decoded caches receive the full per-worker budget without static partitioning cliffs.
+        assert!(!e_split.ctx.raw_block_cache.is_enabled());
+        e_split
+            .ctx
+            .zarr_caches
+            .remote_chunks
+            .put("raw/0".into(), bytes::Bytes::from_static(b"compressed"));
+        assert!(
+            e_split.ctx.zarr_caches.remote_chunks.get("raw/0").is_none(),
+            "raw Zarr chunk cache must decline retention on WASM32"
+        );
+        e_split
+            .ctx
+            .zarr_caches
+            .decoded_chunks
+            .put("dec/0".into(), Arc::new(vec![1u8; 1024]));
+        assert!(
+            e_split.ctx.zarr_caches.decoded_chunks.get("dec/0").is_some(),
+            "decoded Zarr chunk cache must retain entries within budget"
+        );
+        assert!(
+            e_split.cache_stats().cached_blocks >= 1,
+            "cache_stats().cached_blocks must reflect decoded Zarr chunks"
+        );
     }
 
     #[test]

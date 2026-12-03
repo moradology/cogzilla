@@ -194,10 +194,20 @@ export class SharedFetchPool {
     this._urlSpans.delete(url);
   }
 
-  _lookupCache(url, rangeHeader, explicitRange) {
+  _lookupCache(url, rangeHeader, explicitRange, ifMatch = null, ifUnmodifiedSince = null) {
+    // Conditional requests with `If-Unmodified-Since` must validate at the origin.
+    if (ifUnmodifiedSince) return null;
+    // RFC 9110 §13.1.1: `If-Match` requires strong ETag comparison (weak `W/` ETags never match).
+    const matchesIfMatch = (entry) =>
+      !ifMatch ||
+      (entry.etag &&
+        !ifMatch.startsWith('W/') &&
+        !entry.etag.startsWith('W/') &&
+        entry.etag === ifMatch);
+
     const exactKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}`;
     const exact = this._cache.get(exactKey);
-    if (exact) {
+    if (exact && matchesIfMatch(exact)) {
       this._touch(exactKey, exact);
       this._stats.cacheHitsExact += 1;
       this._stats.bytesServedFromCache += exact.bytes.byteLength;
@@ -221,6 +231,7 @@ export class SharedFetchPool {
           const entry = this._cache.get(k);
           if (
             entry &&
+            matchesIfMatch(entry) &&
             entry.start !== null &&
             entry.end !== null &&
             explicitRange.start >= entry.start &&
@@ -317,9 +328,11 @@ export class SharedFetchPool {
     const reqHeaders = new Headers(init.headers ?? (isRequest ? input.headers : undefined));
     const rangeHeader = reqHeaders.get('range');
     const explicitRange = parseExplicitRange(rangeHeader);
+    const ifMatch = reqHeaders.get('if-match')?.trim() || null;
+    const ifUnmodifiedSince = reqHeaders.get('if-unmodified-since')?.trim() || null;
 
     // 1. Check compressed-range cache (exact or covered sub-range)
-    const cached = this._lookupCache(url, rangeHeader, explicitRange);
+    const cached = this._lookupCache(url, rangeHeader, explicitRange, ifMatch, ifUnmodifiedSince);
     if (cached) {
       return this._buildResponse(cached);
     }
@@ -340,12 +353,18 @@ export class SharedFetchPool {
         signal?.addEventListener('abort', onAbort, { once: true });
       });
       // Re-check cache after queue delay in case an earlier flight populated it
-      const cachedAfter = this._lookupCache(url, rangeHeader, explicitRange);
+      const cachedAfter = this._lookupCache(
+        url,
+        rangeHeader,
+        explicitRange,
+        ifMatch,
+        ifUnmodifiedSince
+      );
       if (cachedAfter) return this._buildResponse(cachedAfter);
     }
 
     // 3. Join an existing shared in-flight fetch or start a new one
-    const flightKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}`;
+    const flightKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}\0${ifMatch || ''}\0${ifUnmodifiedSince || ''}`;
     let flight = this._inFlight.get(flightKey);
     let isFollower = false;
 
@@ -373,22 +392,33 @@ export class SharedFetchPool {
           } else {
             buf = new Uint8Array(await resp.arrayBuffer());
           }
-          const cr = parseContentRange(resp.headers.get('content-range'));
+          const cr = resp.status === 200 ? null : parseContentRange(resp.headers.get('content-range'));
           const record = {
             url,
-            start: cr ? cr.start : explicitRange ? explicitRange.start : 0,
-            end: cr
-              ? cr.end
-              : explicitRange
-                ? explicitRange.end
-                : buf.byteLength > 0
+            start:
+              resp.status === 200
+                ? 0
+                : cr
+                  ? cr.start
+                  : explicitRange && buf.byteLength > 0
+                    ? explicitRange.start
+                    : null,
+            end:
+              resp.status === 200
+                ? buf.byteLength > 0
                   ? buf.byteLength - 1
-                  : 0,
-            total: cr
-              ? cr.total
-              : resp.status === 200
+                  : 0
+                : cr
+                  ? cr.end
+                  : explicitRange && buf.byteLength > 0
+                    ? explicitRange.start + buf.byteLength - 1
+                    : null,
+            total:
+              resp.status === 200
                 ? (cappedContentLength ?? buf.byteLength)
-                : null,
+                : cr
+                  ? cr.total
+                  : null,
             bytes: buf,
             status: resp.status,
             etag: resp.headers.get('etag'),

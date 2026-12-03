@@ -1,10 +1,5 @@
 import { selectWasmPackage } from './wasm-features.js';
 import { SharedFetchPool } from './shared-fetch-pool.js';
-import {
-  IndexedDbBackend,
-  PersistentRangeCache,
-  wrapFetchWithPersistentCache,
-} from './persistent-cache.js';
 
 /**
  * Persistent Web Worker pool for cogzilla-wasm (no COOP/COEP headers required).
@@ -16,7 +11,7 @@ import {
  *   time and avoiding duplicate origin fetches across cold workers).
  * - Divides the aggregate decoded-block cache budget (`64 MiB / N`) across workers (`#1409`).
  * - Shares a main-thread `SharedFetchPool` across all workers (`#1385`) to eliminate
- *   cross-worker duplicate origin GETs and support opt-in IndexedDB persistence (`#1403`).
+ *   cross-worker duplicate origin GETs and hold compressed HTTP ranges once in JS memory.
  * - Routes tile requests using spatial 2x2 super-block affinity `(url, z, x >> 1, y >> 1)`
  *   and transfers rendered PNG `ArrayBuffer`s back via zero-copy `Transferable` `postMessage`.
  */
@@ -181,7 +176,6 @@ export class CogzillaWorkerPool {
     blockCacheBytes,
     compressedRangeCacheBytes,
     fetchPool,
-    persistentCache,
   }) {
     this.clients = clients;
     this._workerUrl = workerUrl;
@@ -190,7 +184,6 @@ export class CogzillaWorkerPool {
     this._blockCacheBytes = blockCacheBytes;
     this._compressedRangeCacheBytes = compressedRangeCacheBytes;
     this._fetchPool = fetchPool;
-    this._persistentCache = persistentCache;
     this._localCogs = new Map(); // vurl -> Uint8Array (non-Blob fallback)
     this._localFiles = new Map(); // vurl -> Blob (zero linear-memory copy)
     this._compiledOptions = new Set(); // active poolHandle objects
@@ -219,8 +212,6 @@ export class CogzillaWorkerPool {
     sharedFetch = true,
     sharedFetchCacheBytes = DEFAULT_SHARED_FETCH_CACHE_BYTES,
     compressedRangeCacheBytes = undefined,
-    persistentCache = false,
-    persistentCacheDbName = undefined,
     startOnFirstReady = true,
   } = {}) {
     const count = Math.max(1, size | 0);
@@ -228,17 +219,7 @@ export class CogzillaWorkerPool {
     const compiled = await compileWasmOnce(wasmUrl);
     const workerUrl = new URL('./worker.js', import.meta.url);
 
-    let persistentCacheInst = null;
-    let baseFetch = globalThis.fetch.bind(globalThis);
-    if (persistentCache) {
-      const backend = new IndexedDbBackend(
-        persistentCacheDbName ? { dbName: persistentCacheDbName } : undefined,
-      );
-      persistentCacheInst = new PersistentRangeCache({ backend });
-      await persistentCacheInst.hydrate();
-      baseFetch = wrapFetchWithPersistentCache(persistentCacheInst, baseFetch);
-    }
-
+    const baseFetch = globalThis.fetch.bind(globalThis);
     const fetchPool = sharedFetch
       ? new SharedFetchPool({ baseFetch, maxCacheBytes: sharedFetchCacheBytes })
       : null;
@@ -275,7 +256,6 @@ export class CogzillaWorkerPool {
       blockCacheBytes,
       compressedRangeCacheBytes: perWorkerCompressedBytes,
       fetchPool,
-      persistentCache: persistentCacheInst,
     });
 
     try {
@@ -537,7 +517,6 @@ export class CogzillaWorkerPool {
     this._localFiles.clear();
     this._localCogs.clear();
     this._fetchPool?.clearCache();
-    await this._persistentCache?.clear();
     await Promise.all(
       this.clients.filter((c) => c.ready).map((c) => c.call({ op: 'clear_caches' })),
     );

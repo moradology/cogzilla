@@ -442,12 +442,11 @@ try {
   }
 
   // =========================================================================
-  // SCENARIO 4: Local 30 MiB Blob COG + Real IndexedDB Persistence Reload
+  // SCENARIO 4: Local 30 MiB Blob COG (zero linear memory copy)
   // =========================================================================
   {
     const f = requireFixture('sat');
     const url = origin + '/fixtures/' + f.key;
-    const dbName = 'cogzilla_stress_idb_' + Date.now();
 
     // 4A: Local Blob COG (zero linear memory copy)
     const poolBlob = await CogzillaWorkerPool.create({
@@ -468,55 +467,13 @@ try {
     );
     poolBlob.terminate();
 
-    // 4B: Remote IndexedDB cold -> warm across two separate pool instances
-    await serverControl('/reset', { throttleMs: 0 });
-    const poolCold = await CogzillaWorkerPool.create({
-      size: WORKER_COUNT,
-      wasmUrl: origin + '/pkg/cogzilla_wasm_bg.wasm',
-      jsUrl: origin + '/pkg/cogzilla_wasm.js',
-      persistentCache: true,
-      persistentCacheDbName: dbName,
-      startOnFirstReady: false,
-    });
-    const metaIdb = await poolCold.openCog(url);
-    const hIdb = await poolCold.compileOptions('cog', JSON.stringify({ reproject: 'bilinear' }));
-    const idbTiles = viewportTiles(metaIdb, 1, 0, 0, 4);
-    const tCold = performance.now();
-    await Promise.all(idbTiles.map(([z, x, y]) => poolCold.renderTile(url, z, x, y, hIdb)));
-    const coldIdbMs = +(performance.now() - tCold).toFixed(1);
-    const coldSrv = await serverControl('/stats');
-    await new Promise((res) => setTimeout(res, 150));
-    poolCold.terminate();
-
-    await serverControl('/reset', { throttleMs: 0 });
-    const poolWarm = await CogzillaWorkerPool.create({
-      size: WORKER_COUNT,
-      wasmUrl: origin + '/pkg/cogzilla_wasm_bg.wasm',
-      jsUrl: origin + '/pkg/cogzilla_wasm.js',
-      persistentCache: true,
-      persistentCacheDbName: dbName,
-      startOnFirstReady: false,
-    });
-    const hIdb2 = await poolWarm.compileOptions('cog', JSON.stringify({ reproject: 'bilinear' }));
-    const tWarm = performance.now();
-    await poolWarm.openCog(url);
-    await Promise.all(idbTiles.map(([z, x, y]) => poolWarm.renderTile(url, z, x, y, hIdb2)));
-    const warmIdbMs = +(performance.now() - tWarm).toFixed(1);
-    const warmSrv = await serverControl('/stats');
-    poolWarm.terminate();
-
     check(afterBlobRegMem - initMem <= 0.25, 'local Blob registration grew linear memory by ' + (afterBlobRegMem - initMem) + ' MiB');
     check(localPngs.every((b) => b.byteLength > 100), 'local Blob render produced empty tile');
-    check(warmSrv.rangeGets === 0, 'IndexedDB warm reload issued ' + warmSrv.rangeGets + ' origin GETs (expected 0)');
 
-    report.scenarios.local_blob_and_idb_soak = {
+    report.scenarios.local_blob_soak = {
       blobFileMiB: f.sizeMiB,
       blobRegDeltaMemMiB: +(afterBlobRegMem - initMem).toFixed(2),
       blobTilesOk: localPngs.length,
-      idbColdMs: coldIdbMs,
-      idbColdOriginGets: coldSrv.rangeGets,
-      idbWarmReloadMs: warmIdbMs,
-      idbWarmOriginGets: warmSrv.rangeGets,
     };
   }
 
