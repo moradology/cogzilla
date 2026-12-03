@@ -1,19 +1,28 @@
-//! Canonical RGBA, 16-bit PNG, and NumPy array output encoders shared across
-//! `cog`, `gpu_backend`, `output`, `plan`, and `pgstac_ops`.
+//! Canonical RGBA, 16-bit PNG, NumPy `.npy`, and GeoTIFF output encoders.
 
 use bytes::{BufMut, Bytes, BytesMut};
-use cogzilla_kernel::jpeg_fast::{encode_jpeg_gray, encode_jpeg_rgba, encode_jpeg_rgba_colour};
+use cogzilla_kernel::OutputFormat;
+use cogzilla_kernel::jpeg_fast::{encode_jpeg_rgba, encode_jpeg_rgba_colour};
 use cogzilla_kernel::png_fast::{
     encode_filtered_png, encode_filtered_png_depth, filter_sub_ga_row, filter_sub_rgb_row,
     filter_sub_rgba_row, filter_sub_u8_row,
 };
 use cogzilla_kernel::webp_fast::{encode_webp_rgb, encode_webp_rgba};
-use cogzilla_kernel::{ColorFormula, OutputFormat};
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 
-use crate::error::TilerError;
 use crate::plan::RenderStyle;
+
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
+pub use compat::{
+    EncodePictureOptions, GEOTIFF_CONTENT_TYPE, as_geotiff, encode_auto_image, encode_picture,
+};
+#[cfg(not(feature = "server-compat"))]
+#[allow(unused_imports)]
+pub(crate) use compat::{
+    EncodePictureOptions, GEOTIFF_CONTENT_TYPE, as_geotiff, encode_auto_image, encode_picture,
+};
 
 /// Encode raw `f32` band values into little-endian bytes, optionally wrapped as `.npy`.
 pub fn encode_raw_f32_or_npy(
@@ -36,10 +45,7 @@ pub fn encode_raw_f32_or_npy(
     }
 }
 
-/// Canonical HTTP `Content-Type` for a GeoTIFF output.
-pub const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
-
-/// Canonical HTTP `Content-Type` for a raster [`OutputFormat`].
+/// Canonical MIME media type for a raster [`OutputFormat`].
 pub const fn raster_content_type(format: OutputFormat) -> &'static str {
     match format {
         OutputFormat::Png => "image/png",
@@ -47,24 +53,6 @@ pub const fn raster_content_type(format: OutputFormat) -> &'static str {
         OutputFormat::Jpeg { .. } => "image/jpeg",
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::RawRgba => "application/octet-stream",
         OutputFormat::Npy | OutputFormat::NpyF64 => "application/x-binary",
-    }
-}
-
-/// TiTiler auto-format encoder for extension-less routes: emits `image/jpeg` when all pixels
-/// are opaque (alpha == 255) and `image/png` when any pixel is transparent/masked.
-pub fn encode_auto_image(
-    w: usize,
-    h: usize,
-    rgba: &[u8],
-    jpeg_quality: u8,
-    return_mask: bool,
-) -> (Bytes, &'static str) {
-    let pixels = w.saturating_mul(h);
-    let all_opaque = !return_mask || (pixels > 0 && rgba.chunks_exact(4).take(pixels).all(|p| p[3] == 255));
-    if all_opaque {
-        (encode_rgba_output(w, h, rgba, OutputFormat::Jpeg { quality: jpeg_quality }, false), "image/jpeg")
-    } else {
-        (encode_rgba_output(w, h, rgba, OutputFormat::Png, return_mask), "image/png")
     }
 }
 
@@ -126,7 +114,7 @@ pub fn encode_rgba_output_colour(w: usize, h: usize, rgba: &[u8], format: Output
 
 /// Empty `tile_size × tile_size` tile for `style`: honours a terrain encoding's `nodata_height`
 /// when set, otherwise returns the shared transparent/NaN empty tile.
-pub fn empty_tile_for_style(tile_size: u32, format: OutputFormat, style: &RenderStyle) -> Bytes {
+pub(crate) fn empty_tile_for_style(tile_size: u32, format: OutputFormat, style: &RenderStyle) -> Bytes {
     if let Some(fill) = style.terrain_nodata_fill() {
         cogzilla_kernel::empty_terrain_tile_bytes(tile_size, fill, format)
     } else {
@@ -139,7 +127,7 @@ pub fn empty_tile_for_style(tile_size: u32, format: OutputFormat, style: &Render
 /// A mosaic draws each scene of a terrain encoding masked and then gives what no scene covered
 /// the `nodata_height` ([`RenderStyle::terrain_nodata_fill`]) with this, so that one scene's
 /// fill cannot hide the next scene's data.
-pub fn fill_clear_pixels(rgba: &mut [u8], fill: [u8; 4]) {
+pub(crate) fn fill_clear_pixels(rgba: &mut [u8], fill: [u8; 4]) {
     let fill = u32::from_ne_bytes(fill);
     for p in rgba.chunks_exact_mut(4) {
         // No branch on the store, so that it vectorises.
@@ -151,6 +139,7 @@ pub fn fill_clear_pixels(rgba: &mut [u8], fill: [u8; 4]) {
 /// [`encode_rgba_output`] for a mosaic's composited picture of `style`: a terrain encoding that
 /// asked for a `nodata_height` has it written into the clear pixels first
 /// ([`fill_clear_pixels`]).
+#[cfg(any(feature = "mosaic", test))]
 pub(crate) fn encode_mosaic_rgba_output(
     style: &RenderStyle,
     w: usize,
@@ -169,7 +158,7 @@ pub(crate) fn encode_mosaic_rgba_output(
     }
 }
 
-/// A grey PNG of an RGBA picture whose red is the grey: one channel, or two with `alpha`.
+/// Encode a grayscale PNG (1 channel, or 2 with `alpha`) from an RGBA buffer using the red channel.
 pub fn grey_png(rgba: &[u8], width: usize, height: usize, alpha: bool) -> Bytes {
     encode_png_rgba_impl(width, height, rgba, true, alpha)
 }
@@ -280,55 +269,6 @@ fn encode_rgba_output_as(
     }
 }
 
-/// Options for [`encode_picture`].
-#[derive(Debug, Clone, Copy)]
-pub struct EncodePictureOptions<'a> {
-    /// Optional color formula applied to the RGBA buffer before encoding.
-    pub formula: Option<&'a ColorFormula>,
-    /// Explicitly requested output format and media type, or `None` for auto JPEG/PNG.
-    pub asked: Option<(OutputFormat, &'static str)>,
-    /// JPEG quality when auto-selecting JPEG for opaque frames.
-    pub jpeg_quality: u8,
-    /// Whether to preserve an alpha channel when requested.
-    pub return_mask: bool,
-    /// Whether the image is greyscale (enabling single-channel PNG/JPEG shortcuts).
-    pub grey: bool,
-}
-
-/// An RGBA picture as the response's bytes and media type (optional colour formula, auto JPEG/PNG, grey shortcut).
-pub fn encode_picture(
-    mut rgba: Vec<u8>,
-    width: usize,
-    height: usize,
-    opts: EncodePictureOptions<'_>,
-) -> Result<(Bytes, &'static str), TilerError> {
-    let EncodePictureOptions { formula, asked, jpeg_quality, return_mask, grey } = opts;
-    if let Some(formula) = formula {
-        formula.apply_buffer_in_place(&mut rgba, 4);
-        if grey {
-            rgba.chunks_exact_mut(4).for_each(|p| (p[1], p[2]) = (p[0], p[0]));
-        }
-    }
-    let all_opaque = rgba.len() == width * height * 4 && rgba.chunks_exact(4).all(|p| p[3] == 255);
-    let (format, content_type) = asked.unwrap_or(if all_opaque {
-        (OutputFormat::Jpeg { quality: jpeg_quality }, "image/jpeg")
-    } else {
-        (OutputFormat::Png, "image/png")
-    });
-    let alpha = return_mask && !(matches!(format, OutputFormat::Png) && all_opaque);
-    if grey && rgba.len() == width * height * 4 {
-        match format {
-            OutputFormat::Png => return Ok((grey_png(&rgba, width, height, alpha), content_type)),
-            OutputFormat::Jpeg { quality } => {
-                let luma: Vec<u8> = rgba.chunks_exact(4).map(|p| if p[3] == 0 { 0 } else { p[0] }).collect();
-                return Ok((encode_jpeg_gray(width as u32, height as u32, &luma, quality), content_type));
-            }
-            _ => {}
-        }
-    }
-    Ok((encode_rgba_output_colour(width, height, &rgba, format, alpha), content_type))
-}
-
 /// 16-bit PNG encoder for 1..=4 band uint12/uint16 planes.
 pub fn png_of_16_bits(values: &[f32], bands: usize, width: usize, height: usize, alpha: bool) -> Bytes {
     let pixels = width * height;
@@ -358,7 +298,7 @@ pub fn png_of_16_bits(values: &[f32], bands: usize, width: usize, height: usize,
     encode_filtered_png_depth(width as u32, height as u32, colour_type, 16, &rows)
 }
 
-/// A NumPy array of `bands` planes of `width` by `height`, as TiTiler writes one.
+/// Encode `bands` planar `f32` planes of `width` × `height` into a typed NumPy `.npy` array.
 pub fn npy_array(
     values: &[f32],
     bands: usize,
@@ -417,22 +357,107 @@ pub fn npy_as_geotiff(
     cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_options(npy, bounds, epsg, mask, options)
 }
 
-/// [`npy_as_geotiff`] of a route's answer when a GeoTIFF was asked for.
-pub fn as_geotiff(
-    made: (Bytes, &'static str),
-    tiff: bool,
-    bounds: [f64; 4],
-    epsg: u16,
-    mask: bool,
-    options: GeoTiffWriteOptions,
-) -> (Bytes, &'static str) {
-    if tiff
-        && made.1 != GEOTIFF_CONTENT_TYPE
-        && let Some(body) = npy_as_geotiff(&made.0, bounds, epsg, mask, options)
-    {
-        return (body, GEOTIFF_CONTENT_TYPE);
+#[cfg_attr(not(feature = "server-compat"), allow(dead_code, unreachable_pub))]
+mod compat {
+    use bytes::Bytes;
+    use cogzilla_kernel::jpeg_fast::encode_jpeg_gray;
+    use cogzilla_kernel::{ColorFormula, OutputFormat};
+    use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+
+    use super::{encode_rgba_output, encode_rgba_output_colour, grey_png, npy_as_geotiff};
+    use crate::error::TilerError;
+
+    /// Canonical HTTP `Content-Type` for a GeoTIFF output.
+    pub const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
+
+    /// Auto-format encoder for extension-less HTTP routes: emits `image/jpeg` when all pixels
+    /// are opaque (alpha == 255) and `image/png` when any pixel is transparent/masked.
+    pub fn encode_auto_image(
+        w: usize,
+        h: usize,
+        rgba: &[u8],
+        jpeg_quality: u8,
+        return_mask: bool,
+    ) -> (Bytes, &'static str) {
+        let pixels = w.saturating_mul(h);
+        let all_opaque =
+            !return_mask || (pixels > 0 && rgba.chunks_exact(4).take(pixels).all(|p| p[3] == 255));
+        if all_opaque {
+            (
+                encode_rgba_output(w, h, rgba, OutputFormat::Jpeg { quality: jpeg_quality }, false),
+                "image/jpeg",
+            )
+        } else {
+            (encode_rgba_output(w, h, rgba, OutputFormat::Png, return_mask), "image/png")
+        }
     }
-    made
+
+    /// Options for [`encode_picture`].
+    #[derive(Debug, Clone, Copy)]
+    pub struct EncodePictureOptions<'a> {
+        /// Optional color formula applied to the RGBA buffer before encoding.
+        pub formula: Option<&'a ColorFormula>,
+        /// Explicitly requested output format and media type, or `None` for auto JPEG/PNG.
+        pub asked: Option<(OutputFormat, &'static str)>,
+        /// JPEG quality when auto-selecting JPEG for opaque frames.
+        pub jpeg_quality: u8,
+        /// Whether to preserve an alpha channel when requested.
+        pub return_mask: bool,
+        /// Whether the image is greyscale (enabling single-channel PNG/JPEG shortcuts).
+        pub grey: bool,
+    }
+
+    /// An RGBA picture as the response's bytes and media type (optional colour formula, auto JPEG/PNG, grey shortcut).
+    pub fn encode_picture(
+        mut rgba: Vec<u8>,
+        width: usize,
+        height: usize,
+        opts: EncodePictureOptions<'_>,
+    ) -> Result<(Bytes, &'static str), TilerError> {
+        let EncodePictureOptions { formula, asked, jpeg_quality, return_mask, grey } = opts;
+        if let Some(formula) = formula {
+            formula.apply_buffer_in_place(&mut rgba, 4);
+            if grey {
+                rgba.chunks_exact_mut(4).for_each(|p| (p[1], p[2]) = (p[0], p[0]));
+            }
+        }
+        let all_opaque = rgba.len() == width * height * 4 && rgba.chunks_exact(4).all(|p| p[3] == 255);
+        let (format, content_type) = asked.unwrap_or(if all_opaque {
+            (OutputFormat::Jpeg { quality: jpeg_quality }, "image/jpeg")
+        } else {
+            (OutputFormat::Png, "image/png")
+        });
+        let alpha = return_mask && !(matches!(format, OutputFormat::Png) && all_opaque);
+        if grey && rgba.len() == width * height * 4 {
+            match format {
+                OutputFormat::Png => return Ok((grey_png(&rgba, width, height, alpha), content_type)),
+                OutputFormat::Jpeg { quality } => {
+                    let luma: Vec<u8> = rgba.chunks_exact(4).map(|p| if p[3] == 0 { 0 } else { p[0] }).collect();
+                    return Ok((encode_jpeg_gray(width as u32, height as u32, &luma, quality), content_type));
+                }
+                _ => {}
+            }
+        }
+        Ok((encode_rgba_output_colour(width, height, &rgba, format, alpha), content_type))
+    }
+
+    /// [`npy_as_geotiff`] of a route's answer when a GeoTIFF was asked for.
+    pub fn as_geotiff(
+        made: (Bytes, &'static str),
+        tiff: bool,
+        bounds: [f64; 4],
+        epsg: u16,
+        mask: bool,
+        options: GeoTiffWriteOptions,
+    ) -> (Bytes, &'static str) {
+        if tiff
+            && made.1 != GEOTIFF_CONTENT_TYPE
+            && let Some(body) = npy_as_geotiff(&made.0, bounds, epsg, mask, options)
+        {
+            return (body, GEOTIFF_CONTENT_TYPE);
+        }
+        made
+    }
 }
 
 #[cfg(test)]

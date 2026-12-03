@@ -22,6 +22,7 @@
 //! | Open and read a single COG | [`CogReader`], [`DatasetReader::read`], [`ReadOpts`], [`RasterBuffer`] |
 //! | Inspect COG metadata & structural validity | [`metadata`], [`metadata::build_cog_info_with_ortho`], [`metadata::build_cog_validate`] |
 //! | Render a styled PNG/WebP/JPEG/NPY tile | [`plan`], [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
+//! | Encode RGBA, 16-bit PNG, NumPy `.npy` & GeoTIFF buffers | [`encode`], [`encode::encode_rgba_output`], [`encode::png_of_16_bits`], [`encode::npy_as_geotiff`] |
 //! | Paint rescaled pixel selections with colormaps & color formulas | [`style`], [`style::Paint`], [`style::rescale_byte`], [`style::formula_levels`] |
 //! | Estimate & cache overview-backed percentile rescale bounds | [`auto_rescale`], [`AutoRescaleCache`], [`auto_rescale::range_from_sketch`], [`auto_rescale::quantile_from_sorted`] |
 //! | Retype float32 NPY/GeoTIFF arrays & inspect band stacks | [`output`], [`output::array_in_its_type`], [`output::data_band_count`], [`output::target_grid_cog`] |
@@ -170,6 +171,7 @@ pub mod auto_rescale;
 pub mod band_stats;
 pub mod bbox;
 pub mod contours;
+pub mod encode;
 pub mod geo;
 pub mod metadata;
 pub mod multi_cog;
@@ -190,7 +192,6 @@ pub mod zonal_grid;
 // `feature = "server-compat"` is enabled (used exclusively by `cogzilla-server`).
 server_compat_mod!(
     cog,
-    encode,
     #[cfg(feature = "mosaic")]
     mosaic,
     #[cfg(feature = "mosaic")]

@@ -8,9 +8,12 @@ use crate::cog::BandRequest;
 use crate::error::TilerError;
 use crate::style::paint::Paint;
 
+#[cfg(feature = "server-compat")]
+pub use crate::encode::{GEOTIFF_CONTENT_TYPE, as_geotiff, encode_picture};
+#[cfg(not(feature = "server-compat"))]
+pub(crate) use crate::encode::{GEOTIFF_CONTENT_TYPE, as_geotiff, encode_picture};
 pub use crate::encode::{
-    GEOTIFF_CONTENT_TYPE, as_geotiff, encode_picture, grey_png, npy_array, npy_as_geotiff,
-    png_of_16_bits, rgba_to_npy_u8,
+    grey_png, npy_array, npy_as_geotiff, png_of_16_bits, rgba_to_npy_u8,
 };
 pub use crate::style::paint::{formula_levels, rescale_byte};
 
