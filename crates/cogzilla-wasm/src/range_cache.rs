@@ -73,6 +73,8 @@ pub struct CompressedRangeCache {
     next_epoch: u64,
     /// Per-URI resident generation and cached spans (typically 1..64 spans per active dataset).
     by_uri: FxHashMap<String, UriEntry>,
+    /// Epoch barrier bumped on `clear()` so pre-clear in-flight fetches cannot repopulate (#1665).
+    clear_epoch: u64,
     /// Bounded recent `(uri, version_epoch)` tombstones surviving LRU eviction or oversized skips.
     recent_epochs: VecDeque<(String, u64)>,
     /// FIFO/LRU eviction queue of `(id, uri)` entries.
@@ -95,6 +97,7 @@ impl CompressedRangeCache {
             used_bytes: 0,
             next_id: 1,
             next_epoch: 1,
+            clear_epoch: 0,
             by_uri: FxHashMap::default(),
             recent_epochs: VecDeque::new(),
             lru: VecDeque::new(),
@@ -164,6 +167,8 @@ impl CompressedRangeCache {
     }
 
     pub fn clear(&mut self) {
+        self.clear_epoch = self.next_epoch;
+        self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
         self.by_uri.clear();
         self.recent_epochs.clear();
         self.lru.clear();
@@ -238,6 +243,9 @@ impl CompressedRangeCache {
         resp: &RangeResponse,
         fetch_epoch: u64,
     ) {
+        if fetch_epoch < self.clear_epoch {
+            return;
+        }
         // Always check generation changes first so even an oversized or empty response invalidates
         // stale spans from an older generation of the same URI (including tagged <-> untagged).
         if self.recent_epoch(uri).is_some_and(|ep| fetch_epoch < ep) {
@@ -746,5 +754,24 @@ mod tests {
             last_modified: None,
         };
         assert!(cache.get(uri, 0, 4, Some(&v1)).is_none());
+    }
+
+    #[test]
+    fn clear_rejects_late_pre_clear_insert_for_fetch_1665() {
+        let mut cache = CompressedRangeCache::new(64);
+        let uri = "https://ex/cleared.tif";
+
+        let ep_pre = cache.begin_fetch();
+        cache.clear();
+        // Late response from pre-clear fetch must be ignored; cache stays empty.
+        cache.insert_for_fetch(uri, 0, &mk_resp(&[1, 2, 3, 4], Some("\"v1\"")), ep_pre);
+        assert_eq!(cache.used_bytes(), 0);
+        assert!(cache.get(uri, 0, 4, None).is_none());
+
+        // Post-clear fetch succeeds cleanly.
+        let ep_post = cache.begin_fetch();
+        cache.insert_for_fetch(uri, 0, &mk_resp(&[5, 6, 7, 8], Some("\"v2\"")), ep_post);
+        assert_eq!(cache.used_bytes(), 4);
+        assert_eq!(cache.get(uri, 0, 4, None).unwrap().bytes.as_ref(), &[5, 6, 7, 8]);
     }
 }

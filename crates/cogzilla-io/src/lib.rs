@@ -25,7 +25,7 @@
 //!   parsing and block fetching over any [`ByteStore`].
 //! - [`SingleflightBlockCache`] — concurrent singleflight LRU cache for decoded raster blocks.
 //! - [`ByteBudget`] & [`SingleflightLruCache`] — lock-free, byte- or entry-bounded LRU eviction
-//!   budget with 25% hysteresis and two-pass thundering-herd eviction, shared across block, disk,
+//!   budget with sampled cold-first eviction and a two-pass thundering-herd bound, shared across block, disk,
 //!   and metadata caches.
 //!
 //! ## Runtime & Feature Gates
@@ -158,11 +158,12 @@ pub use backend::{
 };
 pub use error::UriFreshness;
 pub use budget::{
-    ByteBudget, EvictTarget, FlightLock, SampledCandidates, SingleflightLruCache, new_flight_lock,
+    ByteBudget, EvictTarget, FlightLockGuard, FlightLockRegistry, SampledCandidates,
+    SingleflightLruCache,
 };
 #[cfg(target_arch = "wasm32")]
 pub use byte_store::FetchByteStore;
-pub use byte_store::{ByteStore, MaybeSend, MaybeSync, MemoryByteStore};
+pub use byte_store::{ByteStore, MAX_BLOCKS_PER_REQUEST, MaybeSend, MaybeSync, MemoryByteStore};
 pub use cache::{
     BlockKey, InFlightBlock, InFlightGuard, LookupResult, RawBlockCache, SingleflightBlockCache,
     SingleflightNotified, SingleflightNotify,

@@ -256,6 +256,9 @@ where
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok());
+            // Drop the unread error response *before* releasing the origin permit and sleeping
+            // so a stalled 429/503 body never holds a connection past permit release (#1666).
+            drop(resp);
             if is_throttle_response(status, has_retry_after) {
                 permit.on_throttle();
             } else {
@@ -466,6 +469,9 @@ where
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok());
+            // Drop the unread error response *before* releasing the origin permit and sleeping
+            // so a stalled 429/503 body never holds a connection past permit release (#1666).
+            drop(resp);
             if is_throttle_response(status, has_retry_after) {
                 permit.on_throttle();
             } else {
@@ -620,7 +626,6 @@ where
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            permit.on_success();
             let unchanged = match (&validator.etag, &resp_etag) {
                 (Some(exp), Some(got)) => exp == got,
                 _ => match (&validator.last_modified, &resp_lm) {
@@ -628,11 +633,23 @@ where
                     _ => false,
                 },
             };
-            // Drain the tiny 1-byte body on `206 Partial Content` (for `Range: bytes=0-0`) so
-            // reqwest can return the HTTP/1.1 keep-alive connection to the pool instead of
-            // tearing it down. Never drain a `200` (origin may have ignored Range on a huge file).
-            if status == 206 && resp.content_length().is_some_and(|n| n <= 64) {
-                let _ = tokio::time::timeout_at(overall_deadline, resp.bytes()).await;
+            // Drain the tiny 1-byte body on `206 Partial Content` (for `Range: bytes=0-0`) while
+            // still holding the origin `AimdPermit` so a stalled body or cancelled caller never
+            // overshoots the origin concurrency limit (#1666). Never drain a `200` (origin may
+            // have ignored Range on a huge file).
+            let drained_ok = if status == 206 && resp.content_length().is_some_and(|n| n <= 64) {
+                matches!(
+                    tokio::time::timeout_at(overall_deadline, resp.bytes()).await,
+                    Ok(Ok(_))
+                )
+            } else {
+                drop(resp);
+                true
+            };
+            if drained_ok {
+                permit.on_success();
+            } else {
+                drop(permit);
             }
             return Ok(unchanged);
         }
@@ -643,6 +660,9 @@ where
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok());
+            // Drop the unread error response *before* releasing the origin permit and sleeping
+            // so a stalled 429/503 body never holds a connection past permit release (#1666).
+            drop(resp);
             if is_throttle_response(status, has_retry_after) {
                 permit.on_throttle();
             } else {
@@ -1529,6 +1549,75 @@ mod tests {
         .unwrap();
         assert!(!reval);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn revalidate_206_holds_origin_permit_across_body_drain_and_drop_1666() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use crate::backend::RemoteValidator;
+        use super::execute_revalidate_with_retry;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let headers_sent = Arc::new(tokio::sync::Notify::new());
+        let headers_sent_srv = headers_sent.clone();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let hdr = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\n\r\n";
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.flush().await;
+                headers_sent_srv.notify_one();
+                // Intentionally withhold the 1-byte body to stall the drain.
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/trickle.tif");
+        let limiter = Arc::new(AimdLimiter::new(1, 1));
+        let metrics = Arc::new(IoMetrics::default());
+        let validator = RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+
+        let mut reval_fut = Box::pin(execute_revalidate_with_retry(
+            || Ok((client.get(&url).header("Range", "bytes=0-0"), url.clone())),
+            &validator,
+            0,
+            &limiter,
+            &metrics,
+        ));
+
+        // Drive reval_fut until headers are sent and the 1-byte body drain is stalled.
+        tokio::select! {
+            _ = &mut reval_fut => panic!("revalidation should remain stalled on 1-byte body"),
+            _ = headers_sent.notified() => {}
+        }
+        // Give reqwest a tick to receive headers and enter `resp.bytes().await`.
+        tokio::select! {
+            _ = &mut reval_fut => panic!("revalidation should remain stalled on 1-byte body"),
+            _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+        }
+        assert_eq!(
+            limiter.in_flight(),
+            1,
+            "origin AimdPermit must stay held while 206 body drain is stalled"
+        );
+
+        // Dropping the cancelled future must release the permit immediately.
+        drop(reval_fut);
+        assert_eq!(
+            limiter.in_flight(),
+            0,
+            "dropping stalled revalidation must release origin AimdPermit immediately"
+        );
 
         srv.abort();
     }

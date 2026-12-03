@@ -360,11 +360,15 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
             if let Some(sid) = caches.refs.get_fresh(&rkey, backing.is_remote_store(), ttl) {
                 sid
             } else {
+                let ref_epoch = caches.refs.clear_epoch();
                 let uncached = backing.uncached();
                 let sid = cogzilla_zarr::icechunk::resolve_snapshot_id(&uncached, ice_ref).await?;
-                caches
-                    .refs
-                    .insert(rkey, sid.clone(), ice_ref.is_immutable());
+                caches.refs.insert_if_epoch(
+                    ref_epoch,
+                    rkey,
+                    sid.clone(),
+                    ice_ref.is_immutable(),
+                );
                 sid
             }
         }
@@ -411,9 +415,7 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
         return Ok(hit);
     }
 
-    let open_lock = caches.hierarchies.acquire_lock(&hkey);
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    let _guard = open_lock.lock().await;
+    let _guard = caches.hierarchies.lock_inflight(&hkey).await;
     if let Some(hit) = caches.hierarchies.get_mut_if(&hkey, |entry| {
         if entry.base_validator != expected_validator {
             return None;
@@ -427,34 +429,24 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
             entry.validator.clone(),
         ))
     }) {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        drop(_guard);
-        caches.hierarchies.release_lock(&hkey, &open_lock);
         return Ok(hit);
     }
+    let start_epoch = caches.hierarchies.clear_epoch();
 
     let backing_arc: Arc<dyn ZarrStore> = Arc::new(backing);
-    let ice = match IcechunkStore::open_snapshot_with_config_bytes(
+    let ice = IcechunkStore::open_snapshot_with_config_bytes(
         backing_arc,
         &snapshot_id,
         cfg_bytes.as_deref(),
     )
-    .await
-    {
-        Ok(i) => i,
-        Err(e) => {
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            drop(_guard);
-            caches.hierarchies.release_lock(&hkey, &open_lock);
-            return Err(e);
-        }
-    };
+    .await?;
     let hierarchy = ice.hierarchy();
     let vstore: Arc<dyn ZarrStore> = ice;
     let validator = expected_validator;
     caches.metrics.stores_opened.fetch_add(1, Ordering::Relaxed);
     let stamp = caches.hierarchies.next_stamp();
-    caches.hierarchies.insert_and_evict(
+    caches.hierarchies.insert_if_epoch(
+        start_epoch,
         hkey.clone(),
         CachedZarrStore {
             hierarchy: Arc::clone(&hierarchy),
@@ -470,9 +462,6 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
         },
         store.zarr_max_open_uris(),
     );
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    drop(_guard);
-    caches.hierarchies.release_lock(&hkey, &open_lock);
     Ok((ByteStoreZarrAdapter::Virtual(vstore), hierarchy, validator))
 }
 
@@ -549,7 +538,12 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                         reval.revalidate_refs().await;
                         let validator = effective_validator(cur_validator, Some(&reval));
                         if let Some(hit) = caches.hierarchies.get_mut_if(url, |entry| {
-                            if entry.base_validator != *cur_validator {
+                            if entry.base_validator != *cur_validator
+                                || !entry
+                                    .parquet_revalidator
+                                    .as_ref()
+                                    .is_some_and(|cur| Arc::ptr_eq(cur, &reval))
+                            {
                                 return None;
                             }
                             if entry.validator != validator {
@@ -569,6 +563,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     None => {}
                 }
             }
+            let start_epoch = caches.hierarchies.clear_epoch();
             let (out_store, hierarchy, virtual_store, parquet_revalidator, base_validator) =
                 if let Some(file_path) = single_file {
                     let base_validator = matched_validator
@@ -617,7 +612,8 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
             let validator = effective_validator(&base_validator, parquet_revalidator.as_ref());
             caches.metrics.stores_opened.fetch_add(1, Ordering::Relaxed);
             let stamp = caches.hierarchies.next_stamp();
-            caches.hierarchies.insert_and_evict(
+            caches.hierarchies.insert_if_epoch(
+                start_epoch,
                 url.to_string(),
                 CachedZarrStore {
                     hierarchy: Arc::clone(&hierarchy),
@@ -666,9 +662,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                 return Ok(hit);
             }
 
-            let open_lock = caches.hierarchies.acquire_lock(url);
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            let _guard = open_lock.lock().await;
+            let _guard = caches.hierarchies.lock_inflight(url).await;
 
             if (!*is_remote || ttl > Duration::ZERO)
                 && let Some(hit) = caches.hierarchies.get_if(url, |entry| {
@@ -687,11 +681,9 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     ))
                 })
             {
-                #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-                drop(_guard);
-                caches.hierarchies.release_lock(url, &open_lock);
                 return Ok(hit);
             }
+            let start_epoch = caches.hierarchies.clear_epoch();
 
             let mut remote_validator = String::new();
             if *is_remote {
@@ -723,7 +715,12 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     reval.revalidate_refs().await;
                     let validator = effective_validator(&remote_validator, Some(&reval));
                     if let Some(hit) = caches.hierarchies.get_mut_if(url, |entry| {
-                        if entry.base_validator != remote_validator {
+                        if entry.base_validator != remote_validator
+                            || !entry
+                                .parquet_revalidator
+                                .as_ref()
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &reval))
+                        {
                             return None;
                         }
                         if entry.validator != validator {
@@ -744,9 +741,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                         };
                         Some((out_store, Arc::clone(&entry.hierarchy), validator.clone()))
                     }) {
-                        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-                        drop(_guard);
-                        caches.hierarchies.release_lock(url, &open_lock);
                         return Ok(hit);
                     }
                 } else if let Some(hit) = caches.hierarchies.get_mut_if(url, |entry| {
@@ -782,9 +776,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                         entry.validator.clone(),
                     ))
                 }) {
-                    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-                    drop(_guard);
-                    caches.hierarchies.release_lock(url, &open_lock);
                     return Ok(hit);
                 }
             }
@@ -810,9 +801,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                         .await =>
                 {
                     let backing_clone = adapter.clone();
-                    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
                     drop(_guard);
-                    caches.hierarchies.release_lock(url, &open_lock);
                     return Box::pin(open_icechunk_store(
                         store,
                         caches,
@@ -823,9 +812,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     .await;
                 }
                 Err(e) => {
-                    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-                    drop(_guard);
-                    caches.hierarchies.release_lock(url, &open_lock);
                     return Err(e);
                 }
             };
@@ -841,7 +827,8 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                 None => scoped_adapter,
             };
             let stamp = caches.hierarchies.next_stamp();
-            caches.hierarchies.insert_and_evict(
+            caches.hierarchies.insert_if_epoch(
+                start_epoch,
                 url.to_string(),
                 CachedZarrStore {
                     hierarchy: Arc::clone(&hierarchy),
@@ -857,9 +844,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                 },
                 max_open,
             );
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            drop(_guard);
-            caches.hierarchies.release_lock(url, &open_lock);
             Ok((out_store, hierarchy, validator))
         }
     }

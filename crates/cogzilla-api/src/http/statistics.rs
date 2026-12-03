@@ -49,8 +49,7 @@ where
         + Send
         + 'static,
 {
-    let mut geojson: serde_json::Value = serde_json::from_slice(body_bytes)
-        .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
+    let mut geojson = super::request_helpers::parse_bounded_geojson(body_bytes)?;
     let fc_crs = match coord_crs {
         Some(c) => Some(c.clone()),
         None => crate::stats::extract_geojson_crs(&geojson)?,

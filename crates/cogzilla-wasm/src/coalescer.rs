@@ -93,8 +93,7 @@ pub(crate) mod wasm_impl {
     use super::*;
     use bytes::Bytes;
     use cogzilla_tiler::{
-        ByteStore, FetchByteStore, IoError, RangeResponse, RemoteValidator, TileByteReq,
-        coalesce_ranges,
+        FetchByteStore, IoError, RangeResponse, RemoteValidator, TileByteReq, coalesce_ranges,
     };
     use rustc_hash::FxHashMap;
     use wasm_bindgen::JsCast;
@@ -174,11 +173,8 @@ pub(crate) mod wasm_impl {
             let next = prev - 1;
             self.live_waiters.set(next);
             if next == 0 && cancelled && !self.aborted.replace(true) {
-                if let Some(ref ac) = self.abort_controller
-                    && let Ok(abort_fn) = js_sys::Reflect::get(ac, &JsValue::from_str("abort"))
-                    && let Ok(f) = abort_fn.dyn_into::<js_sys::Function>()
-                {
-                    let _ = f.call0(ac);
+                if let Some(ref ac) = self.abort_controller {
+                    abort_controller(ac);
                 }
             }
         }
@@ -288,7 +284,7 @@ pub(crate) mod wasm_impl {
         let _ = JsFuture::from(promise).await;
     }
 
-    fn create_abort_controller() -> Option<(JsValue, JsValue)> {
+    pub(crate) fn create_abort_controller() -> Option<(JsValue, JsValue)> {
         let global = js_sys::global();
         let ctor = js_sys::Reflect::get(&global, &JsValue::from_str("AbortController"))
             .ok()?
@@ -297,6 +293,14 @@ pub(crate) mod wasm_impl {
         let ac = js_sys::Reflect::construct(&ctor, &js_sys::Array::new()).ok()?;
         let signal = js_sys::Reflect::get(&ac, &JsValue::from_str("signal")).ok()?;
         Some((ac, signal))
+    }
+
+    pub(crate) fn abort_controller(ac: &JsValue) {
+        if let Ok(abort_fn) = js_sys::Reflect::get(ac, &JsValue::from_str("abort"))
+            && let Ok(f) = abort_fn.dyn_into::<js_sys::Function>()
+        {
+            let _ = f.call0(ac);
+        }
     }
 
     /// Complete all waiters in a coalesced span from an already-buffered [`RangeResponse`],
@@ -462,6 +466,19 @@ pub(crate) mod wasm_impl {
             });
         }
         if status != 206 {
+            // CSP-safe fire-and-forget body cancel before falling back to FetchByteStore (#1665).
+            if let Ok(body) = js_sys::Reflect::get(&resp_val, &JsValue::from_str("body"))
+                && !body.is_null()
+                && !body.is_undefined()
+                && let Ok(cancel) = js_sys::Reflect::get(&body, &JsValue::from_str("cancel"))
+                    .and_then(|v| v.dyn_into::<js_sys::Function>())
+                && let Ok(p) = cancel.call0(&body)
+                && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
+            {
+                spawn_local(async move {
+                    let _ = JsFuture::from(promise).await;
+                });
+            }
             // Fall back to FetchByteStore for 200 / 416 / error handling
             return Ok(false);
         }
@@ -532,6 +549,9 @@ pub(crate) mod wasm_impl {
                 let ab = JsFuture::from(promise)
                     .await
                     .map_err(|e| IoError::Transport(format!("Response.arrayBuffer() failed: {e:?}")))?;
+                if flight.is_aborted() {
+                    return Ok(true);
+                }
                 let u8arr = js_sys::Uint8Array::new(&ab);
                 let mut vec = vec![0u8; u8arr.length() as usize];
                 u8arr.copy_to(&mut vec);
@@ -562,6 +582,22 @@ pub(crate) mod wasm_impl {
             .ok()
             .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
 
+        struct ReaderLockGuard {
+            reader: JsValue,
+            release_fn: Option<js_sys::Function>,
+        }
+        impl Drop for ReaderLockGuard {
+            fn drop(&mut self) {
+                if let Some(release) = self.release_fn.take() {
+                    let _ = release.call0(&self.reader);
+                }
+            }
+        }
+        let _lock_guard = ReaderLockGuard {
+            reader: reader.clone(),
+            release_fn,
+        };
+
         struct StreamSlot {
             start: u64,
             end: u64,
@@ -574,6 +610,9 @@ pub(crate) mod wasm_impl {
 
         let mut slots: Vec<StreamSlot> = Vec::with_capacity(span_waiters.len());
         for (req, w) in span_waiters {
+            if w.borrow().cancelled {
+                continue;
+            }
             let expected_len = total_size.map_or(u64::from(req.len), |t| {
                 u64::from(req.len).min(t.saturating_sub(req.offset))
             }) as usize;
@@ -608,11 +647,15 @@ pub(crate) mod wasm_impl {
 
         loop {
             if active == 0 || flight.is_aborted() {
+                // CSP-safe fire-and-forget reader.cancel(): never blocks on an idle cloned
+                // Response sibling and never invokes `new Function()` (#1665).
                 if let Some(ref cancel) = cancel_fn
                     && let Ok(p) = cancel.call0(&reader)
                     && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
                 {
-                    let _ = JsFuture::from(promise).await;
+                    spawn_local(async move {
+                        let _ = JsFuture::from(promise).await;
+                    });
                 }
                 break;
             }
@@ -698,9 +741,7 @@ pub(crate) mod wasm_impl {
             }
         }
 
-        if let Some(release) = release_fn {
-            let _ = release.call0(&reader);
-        }
+        drop(_lock_guard);
         if total_bytes_read > 0 {
             on_remote_bytes(total_bytes_read);
         }
@@ -779,6 +820,11 @@ pub(crate) mod wasm_impl {
         where
             F: Fn(u64) + Clone + 'static,
         {
+            if len > 0 && offset.checked_add(len).is_none() {
+                return Err(IoError::Transport(format!(
+                    "byte range overflow: offset={offset}, len={len}"
+                )));
+            }
             if let Some(hit) = self
                 .range_cache
                 .borrow_mut()
@@ -788,9 +834,33 @@ pub(crate) mod wasm_impl {
             }
 
             let Ok(len_u32) = u32::try_from(len) else {
+                struct AbortOnDrop(Option<JsValue>);
+                impl Drop for AbortOnDrop {
+                    fn drop(&mut self) {
+                        if let Some(ac) = self.0.take()
+                            && let Ok(abort_fn) =
+                                js_sys::Reflect::get(&ac, &JsValue::from_str("abort"))
+                            && let Ok(f) = abort_fn.dyn_into::<js_sys::Function>()
+                        {
+                            let _ = f.call0(&ac);
+                        }
+                    }
+                }
+                let (ac, sig) = match create_abort_controller() {
+                    Some((a, s)) => (Some(a), Some(s)),
+                    None => (None, None),
+                };
+                let mut abort_guard = AbortOnDrop(ac);
                 let rr = inner
-                    .get_range_validated(&uri, offset, len, validator.as_ref())
+                    .get_range_validated_with_signal(
+                        &uri,
+                        offset,
+                        len,
+                        validator.as_ref(),
+                        sig.as_ref(),
+                    )
                     .await?;
+                abort_guard.0 = None;
                 let fetched = rr.bytes.len() as u64;
                 if fetched > 0 {
                     on_remote_bytes(fetched);
@@ -971,8 +1041,17 @@ pub(crate) mod wasm_impl {
                         return;
                     }
                     let fetch_res = inner_c
-                        .get_range_validated(&uri_c, span_start, span_len, val_c.as_ref())
+                        .get_range_validated_with_signal(
+                            &uri_c,
+                            span_start,
+                            span_len,
+                            val_c.as_ref(),
+                            sig.as_ref(),
+                        )
                         .await;
+                    if flight.is_aborted() {
+                        return;
+                    }
                     match fetch_res {
                         Ok(rr) => {
                             finish_buffered_span(

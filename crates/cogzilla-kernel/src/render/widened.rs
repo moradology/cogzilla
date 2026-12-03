@@ -721,6 +721,39 @@ struct WideScratch {
     row_ok: Vec<bool>,
 }
 
+impl WideScratch {
+    #[inline]
+    fn trim_oversized(&mut self) {
+        super::trim_tls_vec(&mut self.hs, 64 * 1024);
+        super::trim_tls_vec(&mut self.hw, 64 * 1024);
+        super::trim_tls_vec(&mut self.seg, 16 * 1024);
+        super::trim_tls_vec(&mut self.tags, 1024);
+        super::trim_tls_vec(&mut self.wrow, 16 * 1024);
+        super::trim_tls_vec(&mut self.col_ok, 16 * 1024);
+        super::trim_tls_vec(&mut self.row_ok, 16 * 1024);
+    }
+
+    #[cfg(test)]
+    fn retained_bytes(&self) -> usize {
+        (self.seg.capacity()
+            + self.hs.capacity()
+            + self.hw.capacity()
+            + self.wrow.capacity())
+            * std::mem::size_of::<f32>()
+            + self.tags.capacity() * std::mem::size_of::<i32>()
+            + (self.col_ok.capacity() + self.row_ok.capacity()) * std::mem::size_of::<bool>()
+    }
+}
+
+struct WideScratchGuard<'a>(std::cell::RefMut<'a, WideScratch>);
+
+impl Drop for WideScratchGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.trim_oversized();
+    }
+}
+
 thread_local! {
     static WIDE_SCRATCH: RefCell<WideScratch> = const {
         RefCell::new(WideScratch {
@@ -1306,8 +1339,8 @@ pub(super) fn widened_plane_separable_into_with_tables(
     let ring = rows.stride + 1;
     let mut fallback: Vec<usize> = Vec::new();
     WIDE_SCRATCH.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let sc = &mut *guard;
+        let mut guard = WideScratchGuard(cell.borrow_mut());
+        let sc = &mut *guard.0;
         // Columns / rows the passes handle: sample point in range and, on clean or positive-kernel
         // data, the whole footprint inside the raster (border pixels whose kernel overhangs the
         // raster fall through to `sample_kernel_widened`, which compares against `0.5 * in_wtot`).
@@ -1457,15 +1490,6 @@ pub(super) fn widened_plane_separable_into_with_tables(
                 }
             }
         }
-        if sc.hs.capacity() > 64 * 1024 {
-            sc.hs = Vec::new();
-        }
-        if sc.hw.capacity() > 64 * 1024 {
-            sc.hw = Vec::new();
-        }
-        if sc.seg.capacity() > 16 * 1024 {
-            sc.seg = Vec::new();
-        }
     });
     // Cubic / lanczos pixels with under half the kernel on valid data take the widened tent, as in
     // `sample_kernel_widened`: one tent pass over just the rows that need it (nodata-heavy images
@@ -1555,8 +1579,8 @@ pub(super) fn widened_rgb_separable_stream_clean<const N: usize, F>(
     let ring = rows.stride + 1;
     let band_ring = ring * N;
     WIDE_SCRATCH.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let sc = &mut *guard;
+        let mut guard = WideScratchGuard(cell.borrow_mut());
+        let sc = &mut *guard.0;
         sc.col_ok.clear();
         let mut all_cols_ok = true;
         for k in 0..N {
@@ -1642,15 +1666,6 @@ pub(super) fn widened_rgb_separable_stream_clean<const N: usize, F>(
                 }
             }
             emit_row(py, &row_r, &row_g, &row_b);
-        }
-        if sc.hs.capacity() > 64 * 1024 {
-            sc.hs = Vec::new();
-        }
-        if sc.hw.capacity() > 64 * 1024 {
-            sc.hw = Vec::new();
-        }
-        if sc.seg.capacity() > 16 * 1024 {
-            sc.seg = Vec::new();
         }
     });
 }
@@ -2048,6 +2063,25 @@ mod widened_kernel_tests {
                 assert!(!bytes.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn wide_scratch_trims_all_oversized_fields_1686() {
+        WIDE_SCRATCH.with(|cell| {
+            {
+                let mut guard = WideScratchGuard(cell.borrow_mut());
+                let sc = &mut *guard.0;
+                sc.hs.reserve(100_000);
+                sc.hw.reserve(100_000);
+                sc.seg.reserve(32_000);
+                sc.tags.reserve(4_096);
+                sc.wrow.reserve(32_000);
+                sc.col_ok.reserve(32_000);
+                sc.row_ok.reserve(32_000);
+                assert!(sc.retained_bytes() > 512 * 1024);
+            }
+            assert_eq!(cell.borrow().retained_bytes(), 0);
+        });
     }
 }
 

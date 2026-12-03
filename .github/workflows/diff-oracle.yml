@@ -88,6 +88,15 @@ jobs:
             --json-out benches/results/adversarial_diff_oracle.json \
             | tee benches/results/adversarial_diff_oracle.txt
 
+      - name: "Run GDAL 15-Resampler Wide-Dtype Oracle (130 checks vs GDAL/rasterio)"
+        run: |
+          set -o pipefail
+          mkdir -p benches/results
+          benches/.venv/bin/python benches/gdal_resampler_oracle.py \
+            --cogzilla-bin target/release/cogzilla-server \
+            --json-out benches/results/gdal_resampler_oracle.json \
+            | tee benches/results/gdal_resampler_oracle.txt
+
       - name: Publish summary
         if: always()
         run: |
@@ -103,6 +112,12 @@ jobs:
             echo '```text'
             [ -f benches/results/adversarial_diff_oracle.txt ] && tail -n 25 benches/results/adversarial_diff_oracle.txt || true
             echo '```'
+            echo
+            echo "## GDAL 15-Resampler Wide-Dtype Oracle"
+            echo
+            echo '```text'
+            [ -f benches/results/gdal_resampler_oracle.txt ] && tail -n 25 benches/results/gdal_resampler_oracle.txt || true
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
@@ -114,4 +129,6 @@ jobs:
             benches/results/titiler_diff_oracle.txt
             benches/results/adversarial_diff_oracle.json
             benches/results/adversarial_diff_oracle.txt
+            benches/results/gdal_resampler_oracle.json
+            benches/results/gdal_resampler_oracle.txt
           if-no-files-found: warn

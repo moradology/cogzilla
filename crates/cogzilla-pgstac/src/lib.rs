@@ -150,7 +150,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
+use deadpool_postgres::{Manager, ManagerConfig, RecyclingMethod, Runtime};
 use parking_lot::Mutex;
 use serde_json::Value;
 use thiserror::Error;
@@ -1028,7 +1028,14 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
                     match load().await {
                         Ok(Some(value)) => {
                             let mut st = self.state.lock();
-                            if st.epoch == observed_epoch {
+                            // Publish into `entries` only if the cache was not cleared and this
+                            // flight is still active (not detached by a concurrent `clear()`, #1663).
+                            if st.epoch == observed_epoch
+                                && st
+                                    .in_flight
+                                    .get(&key)
+                                    .is_some_and(|cur| Arc::ptr_eq(cur, &slot))
+                            {
                                 self.put_locked(&mut st, key, value.clone());
                             }
                             *slot.outcome.lock() = Some(Ok(Some(value.clone())));
@@ -1063,9 +1070,9 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
         let mut st = self.state.lock();
         st.epoch = st.epoch.wrapping_add(1);
         st.entries.clear();
-        // Detach pre-clear in-flight slots so post-clear callers start fresh loads instead of
-        // coalescing onto pre-clear work. Existing leaders still wake their own pre-clear waiters
-        // via their `InFlightGuard` without disturbing any new post-clear slot for the same key.
+        // Detach pre-clear flights so post-clear callers start a fresh load and pre-clear loads
+        // cannot publish stale values back into `entries` (#1663). `InFlightGuard::drop` still
+        // notifies pre-clear waiters unconditionally.
         st.in_flight.clear();
     }
 
@@ -1248,9 +1255,88 @@ impl ItemCacheKey {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PlanCacheKey(Box<CompiledSearchIdentity>);
 
+/// Wrapper around a pooled connection that tracks whether the borrower finished its SQL
+/// cleanly. If a query future is dropped mid-`.await` (e.g. HTTP request cancellation),
+/// `abandoned` remains `true` so [`CancelAwareManager::recycle`] retires the connection
+/// instead of handing a busy or uncommitted socket to the next borrower under
+/// `RecyclingMethod::Fast`.
+#[derive(Debug)]
+struct TrackedClient<T> {
+    client: T,
+    abandoned: bool,
+}
+
+impl<T> TrackedClient<T> {
+    fn mark_clean(&mut self) {
+        self.abandoned = false;
+    }
+}
+
+impl<T> std::ops::Deref for TrackedClient<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+impl<T> std::ops::DerefMut for TrackedClient<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.client
+    }
+}
+
+/// [`deadpool::managed::Manager`] wrapper that rejects connections abandoned
+/// mid-query while preserving zero-cost `RecyclingMethod::Fast` on healthy checkouts.
+struct CancelAwareManager<M> {
+    inner: M,
+}
+
+impl<M> CancelAwareManager<M> {
+    fn new(inner: M) -> Self {
+        Self { inner }
+    }
+}
+
+impl<M> deadpool::managed::Manager for CancelAwareManager<M>
+where
+    M: deadpool::managed::Manager,
+{
+    type Type = TrackedClient<M::Type>;
+    type Error = M::Error;
+
+    async fn create(&self) -> Result<Self::Type, Self::Error> {
+        let client = self.inner.create().await?;
+        Ok(TrackedClient {
+            client,
+            abandoned: false,
+        })
+    }
+
+    async fn recycle(
+        &self,
+        obj: &mut Self::Type,
+        metrics: &deadpool::managed::Metrics,
+    ) -> deadpool::managed::RecycleResult<Self::Error> {
+        if obj.abandoned {
+            return Err(deadpool::managed::RecycleError::message(
+                "connection abandoned mid-query",
+            ));
+        }
+        self.inner.recycle(&mut obj.client, metrics).await
+    }
+
+    fn detach(&self, obj: &mut Self::Type) {
+        self.inner.detach(&mut obj.client);
+    }
+}
+
+type CancelAwarePool = deadpool::managed::Pool<CancelAwareManager<Manager>>;
+type TrackedObject = deadpool::managed::Object<CancelAwareManager<Manager>>;
+
 /// A pooled connection to one pgSTAC database.
 pub struct PgStac {
-    pool: Pool,
+    pool: CancelAwarePool,
     items: Option<TtlCache<ItemCacheKey, Arc<Vec<MosaicItem>>>>,
     searches: Option<TtlCache<SearchCacheKey, Arc<SearchRecord>>>,
     collections: Option<TtlCache<String, Arc<Value>>>,
@@ -1276,14 +1362,14 @@ impl PgStac {
     /// that is down at start-up does not block application startup.
     pub fn new(config: PgStacConfig) -> Result<Self, PgStacError> {
         let connector = tls::make_connector(config.verify, config.root_cert.as_deref())?;
-        let manager = Manager::from_config(
+        let manager = CancelAwareManager::new(Manager::from_config(
             config.pg.clone(),
             connector,
             ManagerConfig {
                 recycling_method: RecyclingMethod::Fast,
             },
-        );
-        let pool = Pool::builder(manager)
+        ));
+        let pool = CancelAwarePool::builder(manager)
             .max_size(config.max_connections)
             .runtime(Runtime::Tokio1)
             .wait_timeout(Some(config.acquire_timeout))
@@ -1303,17 +1389,24 @@ impl PgStac {
         })
     }
 
-    async fn client(&self) -> Result<deadpool_postgres::Object, PgStacError> {
-        self.pool.get().await.map_err(|e| match e {
-            deadpool_postgres::PoolError::Backend(db) => PgStacError::Db(db),
+    async fn client(&self) -> Result<TrackedObject, PgStacError> {
+        let mut obj = self.pool.get().await.map_err(|e| match e {
+            deadpool::managed::PoolError::Backend(db) => PgStacError::Db(db),
             other => PgStacError::Unavailable(other.to_string()),
-        })
+        })?;
+        // Mark dirty before any SQL is dispatched. Callers clear this via `mark_clean()` after
+        // all SQL awaits complete; if the future is dropped mid-query, `abandoned` stays `true`
+        // so `CancelAwareManager::recycle` retires the connection on next checkout.
+        obj.abandoned = true;
+        Ok(obj)
     }
 
     /// The installed pgSTAC version, which doubles as a connectivity check.
     pub async fn version(&self) -> Result<String, PgStacError> {
-        let client = self.client().await?;
-        let row = client.query_one("SELECT get_version()", &[]).await?;
+        let mut client = self.client().await?;
+        let res = client.query_one("SELECT get_version()", &[]).await;
+        client.mark_clean();
+        let row = res?;
         row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))
     }
 
@@ -1358,19 +1451,24 @@ impl PgStac {
         search: &Value,
         metadata: &Value,
     ) -> Result<SearchRecord, PgStacError> {
-        let client = self.client().await?;
-        // Older pgSTAC versions have no readonly(); they are never read-only.
-        if let Ok(row) = client.query_one("SELECT readonly()", &[]).await
-            && row.try_get::<_, bool>(0).unwrap_or(false)
-        {
-            return Err(PgStacError::ReadOnly);
+        let mut client = self.client().await?;
+        let res: Result<SearchRecord, PgStacError> = async {
+            // Older pgSTAC versions have no readonly(); they are never read-only.
+            if let Ok(row) = client.query_one("SELECT readonly()", &[]).await
+                && row.try_get::<_, bool>(0).unwrap_or(false)
+            {
+                return Err(PgStacError::ReadOnly);
+            }
+            let sql = format!(
+                "SELECT {SEARCH_COLUMNS} FROM search_query($1::jsonb, _metadata => $2::jsonb)"
+            );
+            let stmt = client.prepare_cached(&sql).await?;
+            let row = client.query_one(&stmt, &[search, metadata]).await?;
+            search_from_row(&row)
         }
-        let sql = format!(
-            "SELECT {SEARCH_COLUMNS} FROM search_query($1::jsonb, _metadata => $2::jsonb)"
-        );
-        let stmt = client.prepare_cached(&sql).await?;
-        let row = client.query_one(&stmt, &[search, metadata]).await?;
-        search_from_row(&row)
+        .await;
+        client.mark_clean();
+        res
     }
 
     /// Compile a STAC search using pgSTAC's own SQL functions (`search_query`) inside a
@@ -1383,14 +1481,33 @@ impl PgStac {
         metadata: &Value,
     ) -> Result<SearchRecord, PgStacError> {
         let mut client = self.client().await?;
-        let tx = client.transaction().await?;
-        tx.execute("SELECT set_config('pgstac.readonly', 'true', true)", &[]).await?;
-        let sql = format!(
-            "SELECT {SEARCH_COLUMNS} FROM search_query($1::jsonb, false, $2::jsonb)"
-        );
-        let stmt = tx.prepare_cached(&sql).await?;
-        let row = tx.query_one(&stmt, &[search, metadata]).await?;
-        tx.commit().await?;
+        let res: Result<tokio_postgres::Row, PgStacError> = async {
+            let tx = client.transaction().await?;
+            let q: Result<tokio_postgres::Row, PgStacError> = async {
+                tx.execute("SELECT set_config('pgstac.readonly', 'true', true)", &[])
+                    .await?;
+                let sql = format!(
+                    "SELECT {SEARCH_COLUMNS} FROM search_query($1::jsonb, false, $2::jsonb)"
+                );
+                let stmt = tx.prepare_cached(&sql).await?;
+                let row = tx.query_one(&stmt, &[search, metadata]).await?;
+                Ok(row)
+            }
+            .await;
+            match q {
+                Ok(row) => {
+                    tx.commit().await?;
+                    Ok(row)
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    Err(e)
+                }
+            }
+        }
+        .await;
+        client.mark_clean();
+        let row = res?;
         search_from_row(&row)
     }
 
@@ -1458,11 +1575,19 @@ impl PgStac {
     /// One item's full JSON, as pgSTAC's `get_item` returns it, or `None` when the collection
     /// has no item with that id.
     pub async fn get_item(&self, collection: &str, id: &str) -> Result<Option<Value>, PgStacError> {
-        let client = self.client().await?;
-        let stmt = client.prepare_cached("SELECT get_item($1::text, $2::text)").await?;
-        let row = client.query_one(&stmt, &[&id, &collection]).await?;
-        let value: Option<Value> = row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
-        Ok(value.filter(|v| !v.is_null()))
+        let mut client = self.client().await?;
+        let res: Result<Option<Value>, PgStacError> = async {
+            let stmt = client
+                .prepare_cached("SELECT get_item($1::text, $2::text)")
+                .await?;
+            let row = client.query_one(&stmt, &[&id, &collection]).await?;
+            let value: Option<Value> =
+                row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
+            Ok(value.filter(|v| !v.is_null()))
+        }
+        .await;
+        client.mark_clean();
+        res
     }
 
     /// [`Self::get_item`] behind the time-limited cache. Only items that exist are remembered.
@@ -1484,22 +1609,35 @@ impl PgStac {
 
     /// A collection's JSON, or `None` when pgSTAC has no collection with that id.
     pub async fn get_collection(&self, id: &str) -> Result<Option<Value>, PgStacError> {
-        let client = self.client().await?;
-        let stmt = client.prepare_cached("SELECT get_collection($1::text)").await?;
-        let row = client.query_one(&stmt, &[&id]).await?;
-        let value: Option<Value> = row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
-        Ok(value.filter(|v| !v.is_null()))
+        let mut client = self.client().await?;
+        let res: Result<Option<Value>, PgStacError> = async {
+            let stmt = client
+                .prepare_cached("SELECT get_collection($1::text)")
+                .await?;
+            let row = client.query_one(&stmt, &[&id]).await?;
+            let value: Option<Value> =
+                row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
+            Ok(value.filter(|v| !v.is_null()))
+        }
+        .await;
+        client.mark_clean();
+        res
     }
 
     /// Look a registered search up by its hash.
     pub async fn get_search(&self, hash: &str) -> Result<Option<SearchRecord>, PgStacError> {
-        let client = self.client().await?;
-        let sql = format!("SELECT {SEARCH_COLUMNS} FROM searches WHERE hash = $1");
-        let stmt = client.prepare_cached(&sql).await?;
-        match client.query_opt(&stmt, &[&hash]).await? {
-            Some(row) => search_from_row(&row).map(Some),
-            None => Ok(None),
+        let mut client = self.client().await?;
+        let res: Result<Option<SearchRecord>, PgStacError> = async {
+            let sql = format!("SELECT {SEARCH_COLUMNS} FROM searches WHERE hash = $1");
+            let stmt = client.prepare_cached(&sql).await?;
+            match client.query_opt(&stmt, &[&hash]).await? {
+                Some(row) => search_from_row(&row).map(Some),
+                None => Ok(None),
+            }
         }
+        .await;
+        client.mark_clean();
+        res
     }
 
     /// [`Self::get_search`] behind the time-limited cache, for per-tile use. Only searches
@@ -1531,47 +1669,66 @@ impl PgStac {
         order: &[SearchOrder],
         metadata: &[(String, String)],
     ) -> Result<(Vec<SearchRecord>, i64), PgStacError> {
-        let client = self.client().await?;
-        // Nothing of the request is written into the SQL: the metadata asked for and the
-        // metadata keys sorted by are parameters, and the rest is fixed text. As in
-        // titiler-pgstac a metadata value is compared as text, whatever its JSON type.
-        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
-        let mut filter = String::from("WHERE metadata->>'type' = 'mosaic'");
-        for (key, value) in metadata {
-            params.push(key);
-            params.push(value);
-            filter.push_str(&format!(" AND metadata->>(${}::text) = ${}::text", params.len() - 1, params.len()));
-        }
-        // The statements differ with the request, so they are not kept: a client cannot
-        // grow the connection's statement cache by varying what it sorts and filters by.
-        let matched: i64 = client
-            .query_one(&format!("SELECT count(*) FROM searches {filter}"), &params)
-            .await?
-            .try_get(0)
-            .map_err(|e| PgStacError::Shape(e.to_string()))?;
-        let mut terms = Vec::with_capacity(order.len());
-        for term in order {
-            let column = match &term.field {
-                SearchField::LastUsed => "lastused".to_string(),
-                SearchField::UseCount => "usecount".to_string(),
-                SearchField::Metadata(key) => {
-                    params.push(key);
-                    format!("metadata->>(${}::text)", params.len())
-                }
+        let mut client = self.client().await?;
+        let res: Result<(Vec<SearchRecord>, i64), PgStacError> = async {
+            // Nothing of the request is written into the SQL: the metadata asked for and the
+            // metadata keys sorted by are parameters, and the rest is fixed text. As in
+            // titiler-pgstac a metadata value is compared as text, whatever its JSON type.
+            let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
+            let mut filter = String::from("WHERE metadata->>'type' = 'mosaic'");
+            for (key, value) in metadata {
+                params.push(key);
+                params.push(value);
+                filter.push_str(&format!(
+                    " AND metadata->>(${}::text) = ${}::text",
+                    params.len() - 1,
+                    params.len()
+                ));
+            }
+            // The statements differ with the request, so they are not kept: a client cannot
+            // grow the connection's statement cache by varying what it sorts and filters by.
+            let matched: i64 = client
+                .query_one(&format!("SELECT count(*) FROM searches {filter}"), &params)
+                .await?
+                .try_get(0)
+                .map_err(|e| PgStacError::Shape(e.to_string()))?;
+            let mut terms = Vec::with_capacity(order.len());
+            for term in order {
+                let column = match &term.field {
+                    SearchField::LastUsed => "lastused".to_string(),
+                    SearchField::UseCount => "usecount".to_string(),
+                    SearchField::Metadata(key) => {
+                        params.push(key);
+                        format!("metadata->>(${}::text)", params.len())
+                    }
+                };
+                terms.push(format!(
+                    "{column} {}",
+                    if term.descending { "DESC" } else { "ASC" }
+                ));
+            }
+            let order_sql = if terms.is_empty() {
+                String::new()
+            } else {
+                format!("ORDER BY {}", terms.join(", "))
             };
-            terms.push(format!("{column} {}", if term.descending { "DESC" } else { "ASC" }));
+            let sql = format!(
+                "SELECT {SEARCH_COLUMNS} FROM searches {filter} {order_sql} LIMIT ${} OFFSET ${}",
+                params.len() + 1,
+                params.len() + 2
+            );
+            params.push(&limit);
+            params.push(&offset);
+            let rows = client.query(&sql, &params).await?;
+            let searches = rows
+                .iter()
+                .map(search_from_row)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((searches, matched))
         }
-        let order_sql = if terms.is_empty() { String::new() } else { format!("ORDER BY {}", terms.join(", ")) };
-        let sql = format!(
-            "SELECT {SEARCH_COLUMNS} FROM searches {filter} {order_sql} LIMIT ${} OFFSET ${}",
-            params.len() + 1,
-            params.len() + 2
-        );
-        params.push(&limit);
-        params.push(&offset);
-        let rows = client.query(&sql, &params).await?;
-        let searches = rows.iter().map(search_from_row).collect::<Result<Vec<_>, _>>()?;
-        Ok((searches, matched))
+        .await;
+        client.mark_clean();
+        res
     }
 
     /// The items of a search that cover `geometry` (GeoJSON, WGS84), in the search's
@@ -1583,39 +1740,45 @@ impl PgStac {
         limits: SearchLimits,
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
         let load = || async {
-            let client = self.client().await?;
-            let stmt = client
-                .prepare_cached(
-                    "SELECT geojsonsearch($1::jsonb, $2::text, $3::jsonb, $4::int, $5::int, \
-                     $6::text::interval, $7::bool, $8::bool)",
-                )
-                .await?;
-            let fields =
-                serde_json::json!({ "include": ["assets", "id", "bbox", "collection", "links"] });
-            let time_limit = format!("{} seconds", limits.time_limit_secs);
-            let row = client
-                .query_one(
-                    &stmt,
-                    &[
-                        geometry,
-                        &search_hash,
-                        &fields,
-                        &limits.scan_limit,
-                        &limits.items_limit,
-                        &time_limit,
-                        &limits.exitwhenfull,
-                        &limits.skipcovered,
-                    ],
-                )
-                .await?;
-            let collection: Value =
-                row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
-            let items: Vec<MosaicItem> = collection
-                .get("features")
-                .and_then(Value::as_array)
-                .map(|fs| fs.iter().filter_map(MosaicItem::from_feature).collect())
-                .unwrap_or_default();
-            Ok(Arc::new(items))
+            let mut client = self.client().await?;
+            let res: Result<Arc<Vec<MosaicItem>>, PgStacError> = async {
+                let stmt = client
+                    .prepare_cached(
+                        "SELECT geojsonsearch($1::jsonb, $2::text, $3::jsonb, $4::int, $5::int, \
+                         $6::text::interval, $7::bool, $8::bool)",
+                    )
+                    .await?;
+                let fields = serde_json::json!({
+                    "include": ["assets", "id", "bbox", "collection", "links"]
+                });
+                let time_limit = format!("{} seconds", limits.time_limit_secs);
+                let row = client
+                    .query_one(
+                        &stmt,
+                        &[
+                            geometry,
+                            &search_hash,
+                            &fields,
+                            &limits.scan_limit,
+                            &limits.items_limit,
+                            &time_limit,
+                            &limits.exitwhenfull,
+                            &limits.skipcovered,
+                        ],
+                    )
+                    .await?;
+                let collection: Value =
+                    row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
+                let items: Vec<MosaicItem> = collection
+                    .get("features")
+                    .and_then(Value::as_array)
+                    .map(|fs| fs.iter().filter_map(MosaicItem::from_feature).collect())
+                    .unwrap_or_default();
+                Ok(Arc::new(items))
+            }
+            .await;
+            client.mark_clean();
+            res
         };
         match &self.items {
             Some(cache) => {
@@ -1644,9 +1807,9 @@ impl PgStac {
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
         let load = || async {
             let mut client = self.client().await?;
-            Ok(Arc::new(
-                lean::reference_items_for_search(&mut client, search, geometry, limits).await?,
-            ))
+            let res = lean::reference_items_for_search(&mut client, search, geometry, limits).await;
+            client.mark_clean();
+            Ok(Arc::new(res?))
         };
         match &self.items {
             Some(cache) => {
@@ -1865,30 +2028,35 @@ impl PgStac {
         grid: Option<SampleGrid>,
     ) -> Result<Option<Vec<MosaicItem>>, PgStacError> {
         let mut client = self.client().await?;
-        let plan_key = PlanCacheKey(Box::new(CompiledSearchIdentity {
-            hash: search.hash.clone(),
-            where_clause: search.where_clause.clone(),
-            orderby: search.orderby.clone(),
-            canonical_search: canonical_json(&search.search),
-        }));
-        let cached_plan = self.plans.as_ref().map(|c| c.get_with_epoch(&plan_key));
-        let plan = match cached_plan {
-            Some((Some(plan), _)) => plan,
-            other => {
-                let plan = Arc::new(lean::Plan::build(&mut client, search).await?);
-                if let (Some(cache), Some((_, epoch))) = (&self.plans, other) {
-                    cache.put_if_epoch(plan_key, plan.clone(), epoch);
+        let res: Result<Option<Vec<MosaicItem>>, PgStacError> = async {
+            let plan_key = PlanCacheKey(Box::new(CompiledSearchIdentity {
+                hash: search.hash.clone(),
+                where_clause: search.where_clause.clone(),
+                orderby: search.orderby.clone(),
+                canonical_search: canonical_json(&search.search),
+            }));
+            let cached_plan = self.plans.as_ref().map(|c| c.get_with_epoch(&plan_key));
+            let plan = match cached_plan {
+                Some((Some(plan), _)) => plan,
+                other => {
+                    let plan = Arc::new(lean::Plan::build(&mut client, search).await?);
+                    if let (Some(cache), Some((_, epoch))) = (&self.plans, other) {
+                        cache.put_if_epoch(plan_key, plan.clone(), epoch);
+                    }
+                    plan
                 }
-                plan
-            }
-        };
-        match plan.items(&mut client, geometry, limits, assets, grid).await? {
-            lean::Outcome::Items(items) => Ok(Some(items)),
-            lean::Outcome::Aside(why) => {
-                tracing::debug!(?why, "lean pgSTAC lookup stood aside");
-                Ok(None)
+            };
+            match plan.items(&mut client, geometry, limits, assets, grid).await? {
+                lean::Outcome::Items(items) => Ok(Some(items)),
+                lean::Outcome::Aside(why) => {
+                    tracing::debug!(?why, "lean pgSTAC lookup stood aside");
+                    Ok(None)
+                }
             }
         }
+        .await;
+        client.mark_clean();
+        res
     }
 }
 
@@ -3206,5 +3374,155 @@ mod tests {
                 .as_deref(),
             Some("https://catalog.example/a/b/item.json?sig=abc#band1")
         );
+    }
+
+    #[tokio::test]
+    async fn ttl_cache_clear_detaches_inflight_and_blocks_stale_v1_publish_1663() {
+        let cache =
+            Arc::new(TtlCache::<String, String, PgStacError>::new(Duration::from_secs(60), 16).unwrap());
+        let v1_started = Arc::new(tokio::sync::Notify::new());
+        let v1_release = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = Arc::clone(&cache);
+        let s1 = Arc::clone(&v1_started);
+        let r1 = Arc::clone(&v1_release);
+        let h_v1 = tokio::spawn(async move {
+            c1.get_or_try_init_opt("k".into(), move || {
+                let s1 = Arc::clone(&s1);
+                let r1 = Arc::clone(&r1);
+                async move {
+                    s1.notify_one();
+                    r1.notified().await;
+                    Ok(Some("v1".to_string()))
+                }
+            })
+            .await
+            .unwrap()
+        });
+
+        v1_started.notified().await;
+        // Pre-clear follower enrolls on v1's flight.
+        let c_wait = Arc::clone(&cache);
+        let h_wait = tokio::spawn(async move {
+            c_wait
+                .get_or_try_init_opt("k".into(), || async { Ok(Some("unexpected".to_string())) })
+                .await
+                .unwrap()
+        });
+        tokio::task::yield_now().await;
+
+        // Clear detaches v1's flight; post-clear v2 must NOT join v1 and publishes v2.
+        cache.clear();
+        let v2 = cache
+            .get_or_try_init_opt("k".into(), || async { Ok(Some("v2".to_string())) })
+            .await
+            .unwrap();
+        assert_eq!(v2.as_deref(), Some("v2"));
+
+        // Release v1 last: both v1 and its pre-clear waiter receive v1 without hanging,
+        // and the cached value remains v2.
+        v1_release.notify_one();
+        assert_eq!(h_v1.await.unwrap().as_deref(), Some("v1"));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(200), h_wait)
+                .await
+                .expect("pre-clear waiter must wake")
+                .unwrap()
+                .as_deref(),
+            Some("v1")
+        );
+        assert_eq!(cache.get("k").as_deref(), Some("v2"));
+    }
+
+    #[tokio::test]
+    async fn cancel_aware_manager_retires_abandoned_connection_and_reuses_clean_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Waker};
+
+        #[derive(Default)]
+        struct FakeManager {
+            created: AtomicUsize,
+            recycled: AtomicUsize,
+            detached: AtomicUsize,
+        }
+
+        impl deadpool::managed::Manager for FakeManager {
+            type Type = usize;
+            type Error = std::convert::Infallible;
+
+            async fn create(&self) -> Result<usize, Self::Error> {
+                Ok(self.created.fetch_add(1, Ordering::Relaxed) + 1)
+            }
+
+            async fn recycle(
+                &self,
+                _obj: &mut usize,
+                _metrics: &deadpool::managed::Metrics,
+            ) -> deadpool::managed::RecycleResult<Self::Error> {
+                self.recycled.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+
+            fn detach(&self, _obj: &mut usize) {
+                self.detached.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let pool: deadpool::managed::Pool<CancelAwareManager<FakeManager>> =
+            deadpool::managed::Pool::builder(CancelAwareManager::new(FakeManager::default()))
+                .max_size(1)
+                .runtime(Runtime::Tokio1)
+                .build()
+                .unwrap();
+
+        // Simulate a request that checks out conn #1, marks it in-flight, and is dropped
+        // mid-await before calling `mark_clean()`.
+        let pool_c = pool.clone();
+        let mut fut = Box::pin(async move {
+            let mut conn = pool_c.get().await.unwrap();
+            conn.abandoned = true;
+            assert_eq!(**conn, 1);
+            std::future::pending::<()>().await;
+            conn.mark_clean();
+        });
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        drop(fut);
+
+        // Next borrower must NOT receive conn #1; `CancelAwareManager::recycle` rejects it,
+        // invokes `detach` on the inner manager, and opens fresh conn #2.
+        {
+            let mut conn = pool.get().await.unwrap();
+            conn.abandoned = true;
+            assert_eq!(**conn, 2);
+            assert_eq!(pool.manager().inner.detached.load(Ordering::Relaxed), 1);
+            assert_eq!(pool.manager().inner.recycled.load(Ordering::Relaxed), 0);
+            conn.mark_clean();
+        }
+
+        // Clean checkout returns conn #2 to the pool and reuses it via inner `recycle`.
+        {
+            let mut conn = pool.get().await.unwrap();
+            conn.abandoned = true;
+            assert_eq!(**conn, 2);
+            assert_eq!(pool.manager().inner.created.load(Ordering::Relaxed), 2);
+            assert_eq!(pool.manager().inner.detached.load(Ordering::Relaxed), 1);
+            assert_eq!(pool.manager().inner.recycled.load(Ordering::Relaxed), 1);
+            // Simulate an ordinary SQL error returning from the query block: `mark_clean()`
+            // still runs so the healthy connection is NOT retired on normal errors.
+            let res: Result<(), &'static str> = async { Err("bad cql") }.await;
+            conn.mark_clean();
+            assert!(res.is_err());
+        }
+
+        // Next checkout still reuses conn #2 after the ordinary error return.
+        {
+            let conn = pool.get().await.unwrap();
+            assert_eq!(**conn, 2);
+            assert_eq!(pool.manager().inner.created.load(Ordering::Relaxed), 2);
+            assert_eq!(pool.manager().inner.detached.load(Ordering::Relaxed), 1);
+            assert_eq!(pool.manager().inner.recycled.load(Ordering::Relaxed), 2);
+        }
     }
 }

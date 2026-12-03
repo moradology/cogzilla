@@ -100,13 +100,26 @@ fn compress_body_sync(raw: &[u8], enc: PreferredEncoding) -> Option<(Vec<u8>, &'
     }
 }
 
-async fn compress_body(raw: Bytes, enc: PreferredEncoding) -> Option<(Vec<u8>, &'static str)> {
+async fn compress_body(
+    store: &cogzilla_tiler::deps::io::CogStore,
+    raw: Bytes,
+    enc: PreferredEncoding,
+    permit: Option<crate::aimd::OwnedAimdPermit>,
+) -> Option<(Vec<u8>, &'static str)> {
     if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
-        tokio::task::spawn_blocking(move || compress_body_sync(&raw, enc))
+        // Gate large-body compression through `heavy_cpu_sem` (moving the owned permit into
+        // `spawn_blocking`) so cancelled HTTP requests cannot accumulate unbounded background
+        // compression work (#1666), while holding the AIMD slot across compression (#1691).
+        store
+            .run_heavy_cpu(move || {
+                let _permit = permit;
+                compress_body_sync(&raw, enc)
+            })
             .await
             .ok()
             .flatten()
     } else {
+        let _permit = permit;
         compress_body_sync(&raw, enc)
     }
 }
@@ -196,7 +209,7 @@ where
     let is_get_or_head = matches!(req_method, Method::GET | Method::HEAD);
     let is_health_or_metrics = matches!(req_uri.path(), "/healthz" | "/readyz" | "/metrics" | "/stats");
     let is_control_plane = is_health_or_metrics
-        || matches!(req_uri.path(), "/admin/clear-cache" | "/searches" | "/searches/list" | "/searches/register");
+        || matches!(req_uri.path(), "/admin/clear-cache" | "/searches" | "/searches/list");
     let workload_class = crate::aimd::WorkloadClass::classify_path(req_uri.path());
     let mut aimd_permit = if is_control_plane || req_method == Method::OPTIONS {
         None
@@ -300,7 +313,6 @@ where
         if sb.ignore_rtt { permit.ignore_rtt(); }
         sb.attach_permit(permit.into_owned(Arc::clone(&engine)));
     }
-    drop(aimd_permit);
     if let Some((path, query)) = as_page
         && resp.body().is_full()
         && resp.status() == StatusCode::OK
@@ -375,7 +387,13 @@ where
             let raw = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
             let already_compressed_tiff = is_tiff && cogzilla_tiler::deps::tiff::geotiff::is_geotiff_compressed(&raw);
             let compressed = if !already_compressed_tiff && raw.len() >= 500 {
-                compress_body(raw.clone(), preferred_enc).await
+                // Keep the concurrency slot held through blocking compression without polluting
+                // AIMD handler RTT samples with gzip/Brotli compression time (#1691).
+                let owned_permit = aimd_permit.take().map(|mut p| {
+                    p.ignore_rtt();
+                    p.into_owned(Arc::clone(&engine))
+                });
+                compress_body(&engine.store, raw.clone(), preferred_enc, owned_permit).await
             } else {
                 None
             };
@@ -603,14 +621,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn compress_body_sync_and_async_respect_encoding_and_threshold() {
+        let store = cogzilla_tiler::deps::io::CogStore::new(1024 * 1024);
         let small = Bytes::from(vec![b'a'; 1024]);
         assert!(compress_body_sync(&small, PreferredEncoding::None).is_none());
-        let (gz, gz_name) = compress_body(small.clone(), PreferredEncoding::Gzip).await.unwrap();
+        let (gz, gz_name) = compress_body(&store, small.clone(), PreferredEncoding::Gzip, None).await.unwrap();
         assert_eq!(gz_name, "gzip");
         assert!(gz.len() < small.len());
 
         let large = Bytes::from(vec![b'b'; BLOCKING_COMPRESS_THRESHOLD + 256]);
-        let (br, br_name) = compress_body(large.clone(), PreferredEncoding::Brotli).await.unwrap();
+        let (br, br_name) = compress_body(&store, large.clone(), PreferredEncoding::Brotli, None).await.unwrap();
         assert_eq!(br_name, "br");
         assert!(br.len() < large.len());
     }
@@ -776,6 +795,43 @@ mod tests {
         .await;
         assert_eq!(conf_json.status(), StatusCode::OK);
         assert!(conf_json.headers().get(CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("application/json"));
+    }
+
+    #[tokio::test]
+    async fn search_register_respects_metadata_aimd_while_healthz_stays_exempt_1691() {
+        use crate::aimd::{AimdLimiter, WorkloadClass};
+        let engine = Arc::new(
+            TileEngine::new(1024 * 1024).with_aimd(AimdLimiter::new(true, 1, 1, 1, 150)),
+        );
+        // Saturate the Metadata lane.
+        let _held = engine
+            .aimd
+            .try_acquire_class(WorkloadClass::Metadata)
+            .expect("acquire single metadata permit");
+
+        // `/searches/register` must shed with 429 before reading its body.
+        let resp = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::POST)
+                .uri("/searches/register")
+                .body(Bytes::from_static(b"{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // `/healthz` stays exempt.
+        let hz = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/healthz")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(hz.status(), StatusCode::OK);
     }
 
     #[test]

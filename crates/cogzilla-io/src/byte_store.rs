@@ -12,12 +12,68 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
 
-use crate::backend::{IoError, RangeResponse, RemoteValidator, TileByteReq, coalesce_ranges};
+use crate::backend::{
+    CoalescedSpan, IoError, RangeResponse, RemoteValidator, TileByteReq, coalesce_ranges,
+};
+
+/// Slice all requested items out of a fetched coalesced span response into `results`.
+///
+/// When `resp.total_size` is known, each item's expected length is clamped to
+/// `min(item.len, total.saturating_sub(item.offset))`: genuine EOF overlap returns the bytes up
+/// to EOF and items wholly past EOF return empty, while a response shorter than the known
+/// expected length fails with retryable [`IoError::Transport`] instead of silently returning
+/// truncated `Ok(Bytes)` (#1685). When `resp.total_size` is unknown (`None`), preserves the
+/// existing clean-EOF slicing convention.
+fn slice_coalesced_span_items(
+    uri: &str,
+    span: CoalescedSpan,
+    resp: &RangeResponse,
+    results: &mut [Bytes],
+) -> Result<(), IoError> {
+    let bytes = &resp.bytes;
+    for item in span.items {
+        let rel_start =
+            usize::try_from(item.offset.saturating_sub(span.start)).unwrap_or(usize::MAX);
+        let expected_len = match resp.total_size {
+            Some(total) => usize::try_from(
+                u64::from(item.len).min(total.saturating_sub(item.offset)),
+            )
+            .unwrap_or(usize::MAX),
+            None => item.len as usize,
+        };
+        if expected_len == 0 {
+            results[item.slot] = Bytes::new();
+            continue;
+        }
+        let rel_end = rel_start.saturating_add(expected_len);
+        if rel_start <= bytes.len() && rel_end <= bytes.len() {
+            results[item.slot] = bytes.slice(rel_start..rel_end);
+        } else if resp.total_size.is_none() {
+            let s = rel_start.min(bytes.len());
+            results[item.slot] = bytes.slice(s..bytes.len());
+        } else {
+            return Err(IoError::Transport(format!(
+                "short multi-range response for {}: item at offset {}..{} expected {expected_len} bytes (total_size={:?}), span {}..{} returned {} bytes",
+                crate::error::redact_http_url(uri),
+                item.offset,
+                item.offset.saturating_add(u64::from(item.len)),
+                resp.total_size,
+                span.start,
+                span.end,
+                bytes.len(),
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Default gap threshold for coalescing adjacent ranges in [`ByteStore::get_ranges`].
 pub const DEFAULT_RANGE_GAP_BYTES: u64 = 64 * 1024;
 /// Default maximum coalesced span length in [`ByteStore::get_ranges`].
 pub const DEFAULT_RANGE_MAX_SPAN_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum number of active source blocks permitted in a single raster block read (`CogStore` and
+/// `bbox` pre-allocation checks share this single constant).
+pub const MAX_BLOCKS_PER_REQUEST: usize = 512;
 /// Maximum `200 OK` body buffered when an origin ignores a `Range` request (`#1383`).
 ///
 /// Allows small COGs, Zarr shards, and metadata objects (`<= 4 MiB`) to succeed transparently
@@ -158,25 +214,14 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
                 async move {
                     let len = span.end.saturating_sub(span.start);
                     let resp = s.get_range(&u, span.start, len).await?;
-                    Ok::<_, IoError>((span, resp.bytes))
+                    Ok::<_, IoError>((span, resp))
                 }
             }))
             .buffer_unordered(concurrency);
 
             while let Some(res) = fetches.next().await {
-                let (span, bytes) = res?;
-                for item in span.items {
-                    let rel_start = usize::try_from(item.offset.saturating_sub(span.start))
-                        .unwrap_or(usize::MAX);
-                    let rel_end = rel_start.saturating_add(item.len as usize);
-                    if rel_start <= bytes.len() && rel_end <= bytes.len() {
-                        results[item.slot] = bytes.slice(rel_start..rel_end);
-                    } else if rel_start < bytes.len() {
-                        results[item.slot] = bytes.slice(rel_start..bytes.len());
-                    } else {
-                        results[item.slot] = Bytes::new();
-                    }
-                }
+                let (span, resp) = res?;
+                slice_coalesced_span_items(&uri_owned, span, &resp, &mut results)?;
             }
             Ok(results)
         }
@@ -231,25 +276,14 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
                     let resp = s
                         .get_range_validated(&u, span.start, len, v.as_ref())
                         .await?;
-                    Ok::<_, IoError>((span, resp.bytes))
+                    Ok::<_, IoError>((span, resp))
                 }
             }))
             .buffer_unordered(concurrency);
 
             while let Some(res) = fetches.next().await {
-                let (span, bytes) = res?;
-                for item in span.items {
-                    let rel_start = usize::try_from(item.offset.saturating_sub(span.start))
-                        .unwrap_or(usize::MAX);
-                    let rel_end = rel_start.saturating_add(item.len as usize);
-                    if rel_start <= bytes.len() && rel_end <= bytes.len() {
-                        results[item.slot] = bytes.slice(rel_start..rel_end);
-                    } else if rel_start < bytes.len() {
-                        results[item.slot] = bytes.slice(rel_start..bytes.len());
-                    } else {
-                        results[item.slot] = Bytes::new();
-                    }
-                }
+                let (span, resp) = res?;
+                slice_coalesced_span_items(&uri_owned, span, &resp, &mut results)?;
             }
             Ok(results)
         }
@@ -829,7 +863,9 @@ fn known_size_response_matches(
 #[derive(Clone, Default)]
 pub struct FetchByteStore {
     local: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, Bytes>>>,
-    known_sizes: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, KnownObjectSize>>>,
+    known_sizes: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, (u64, KnownObjectSize)>>>,
+    size_epoch: std::rc::Rc<std::cell::Cell<u64>>,
+    min_size_epoch: std::rc::Rc<std::cell::Cell<u64>>,
     telemetry: std::rc::Rc<std::cell::RefCell<FetchTelemetry>>,
 }
 
@@ -864,40 +900,57 @@ impl FetchByteStore {
     /// Register an in-memory byte buffer under `uri` (e.g. a drag-and-drop local file).
     pub fn register_local_bytes(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
         let key = uri.into();
-        self.known_sizes.borrow_mut().remove(&key);
+        self.invalidate_known_size(&key);
         self.local.borrow_mut().insert(key, bytes.into());
     }
 
     pub fn remove_local_bytes(&self, uri: &str) -> Option<Bytes> {
-        self.known_sizes.borrow_mut().remove(uri);
+        self.invalidate_known_size(uri);
         self.local.borrow_mut().remove(uri)
     }
 
-    fn record_known_size(
+    fn next_size_epoch(&self) -> u64 {
+        let ep = self.size_epoch.get().wrapping_add(1).max(1);
+        self.size_epoch.set(ep);
+        ep
+    }
+
+    fn record_known_size_at(
         &self,
         uri: &str,
+        req_epoch: u64,
         size: u64,
         etag: Option<&str>,
         last_modified: Option<&str>,
     ) {
-        if size == 0 {
+        if size == 0 || req_epoch < self.min_size_epoch.get() {
             return;
         }
         let mut map = self.known_sizes.borrow_mut();
+        if map.get(uri).is_some_and(|(ep, _)| *ep > req_epoch) {
+            return;
+        }
         if map.len() >= MAX_KNOWN_OBJECT_SIZES && !map.contains_key(uri) {
             map.clear();
+            let floor = self.next_size_epoch();
+            self.min_size_epoch.set(floor);
         }
         map.insert(
             uri.to_string(),
-            KnownObjectSize {
-                size,
-                etag: etag.map(str::to_string),
-                last_modified: last_modified.map(str::to_string),
-            },
+            (
+                req_epoch,
+                KnownObjectSize {
+                    size,
+                    etag: etag.map(str::to_string),
+                    last_modified: last_modified.map(str::to_string),
+                },
+            ),
         );
     }
 
     fn invalidate_known_size(&self, uri: &str) {
+        let floor = self.next_size_epoch();
+        self.min_size_epoch.set(floor);
         self.known_sizes.borrow_mut().remove(uri);
     }
 
@@ -963,11 +1016,11 @@ impl FetchByteStore {
         Ok(Bytes::from(vec))
     }
 
-    /// Cancel an unconsumed `Response.body` `ReadableStream` (best-effort) so the browser
-    /// aborts the underlying HTTP transfer immediately instead of draining it.
-    async fn cancel_response_body(resp: &web_sys::Response) {
+    /// Cancel an unconsumed `Response.body` `ReadableStream` without blocking (CSP-safe: avoids
+    /// `new Function()` and never hangs on an idle cloned `Response` sibling, #1665).
+    fn cancel_response_body(resp: &web_sys::Response) {
         use wasm_bindgen::{JsCast, JsValue};
-        use wasm_bindgen_futures::JsFuture;
+        use wasm_bindgen_futures::{JsFuture, spawn_local};
 
         let Ok(body) = js_sys::Reflect::get(resp.as_ref(), &JsValue::from_str("body")) else {
             return;
@@ -984,7 +1037,9 @@ impl FetchByteStore {
         if let Ok(p) = cancel_fn.call0(&body)
             && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
         {
-            let _ = JsFuture::from(promise).await;
+            spawn_local(async move {
+                let _ = JsFuture::from(promise).await;
+            });
         }
     }
 
@@ -1008,7 +1063,7 @@ impl FetchByteStore {
             .and_then(|s| s.trim().parse::<u64>().ok())
             && cl > max_bytes as u64
         {
-            Self::cancel_response_body(resp).await;
+            Self::cancel_response_body(resp);
             return Ok(Err((0, Some(cl))));
         }
 
@@ -1028,6 +1083,22 @@ impl FetchByteStore {
             let release_fn = js_sys::Reflect::get(&reader, &JsValue::from_str("releaseLock"))
                 .ok()
                 .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+
+            struct ReaderLockGuard {
+                reader: JsValue,
+                release_fn: Option<js_sys::Function>,
+            }
+            impl Drop for ReaderLockGuard {
+                fn drop(&mut self) {
+                    if let Some(release) = self.release_fn.take() {
+                        let _ = release.call0(&self.reader);
+                    }
+                }
+            }
+            let _lock_guard = ReaderLockGuard {
+                reader: reader.clone(),
+                release_fn,
+            };
 
             let mut out = Vec::new();
             let mut total_read: u64 = 0;
@@ -1059,14 +1130,15 @@ impl FetchByteStore {
                 let chunk_len = u8arr.length() as usize;
                 total_read = total_read.saturating_add(chunk_len as u64);
                 if out.len().saturating_add(chunk_len) > max_bytes {
+                    // CSP-safe fire-and-forget reader.cancel(): never blocks on an idle cloned
+                    // Response sibling and never invokes `new Function()` (#1665).
                     if let Some(cancel) = cancel_fn
                         && let Ok(p) = cancel.call0(&reader)
                         && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
                     {
-                        let _ = JsFuture::from(promise).await;
-                    }
-                    if let Some(release) = release_fn {
-                        let _ = release.call0(&reader);
+                        wasm_bindgen_futures::spawn_local(async move {
+                            let _ = JsFuture::from(promise).await;
+                        });
                     }
                     return Ok(Err((total_read, None)));
                 }
@@ -1075,9 +1147,6 @@ impl FetchByteStore {
                 u8arr.copy_to(&mut out[prev_len..]);
             }
 
-            if let Some(release) = release_fn {
-                let _ = release.call0(&reader);
-            }
             return Ok(Ok(Bytes::from(out)));
         }
 
@@ -1090,11 +1159,12 @@ impl FetchByteStore {
         Ok(Ok(bytes))
     }
 
-    fn build_request(
+    fn build_request_with_signal(
         uri: &str,
         method: &str,
         range_header: Option<&str>,
         if_match: Option<&str>,
+        signal: Option<&wasm_bindgen::JsValue>,
     ) -> Result<web_sys::Request, IoError> {
         let init = web_sys::RequestInit::new();
         init.set_method(method);
@@ -1113,9 +1183,474 @@ impl FetchByteStore {
                 .map_err(|e| IoError::Transport(format!("Headers::set If-Match failed: {e:?}")))?;
         }
         init.set_headers(&headers.into());
+        if let Some(sig) = signal {
+            let _ = js_sys::Reflect::set(
+                init.as_ref(),
+                &wasm_bindgen::JsValue::from_str("signal"),
+                sig,
+            );
+        }
 
         web_sys::Request::new_with_str_and_init(uri, &init)
             .map_err(|e| IoError::Transport(format!("Request::new failed: {e:?}")))
+    }
+
+    /// Fetch `[offset, offset + len)` with an optional `AbortSignal` (`JsValue`) so browser
+    /// callers can cancel in-flight buffered/fallback fetches when all subscribers drop (#1665).
+    pub async fn get_range_validated_with_signal(
+        &self,
+        uri: &str,
+        offset: u64,
+        len: u64,
+        validator: Option<&RemoteValidator>,
+        signal: Option<&wasm_bindgen::JsValue>,
+    ) -> Result<RangeResponse, IoError> {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        let val_owned = validator.cloned();
+        // RFC 9110 §13.1.1: `If-Match` requires strong ETag comparison; never send weak `W/` tags.
+        let etag_cond = validator
+            .and_then(|v| v.etag.as_deref())
+            .filter(|e| !e.trim_start().starts_with("W/"))
+            .map(str::to_string);
+        if len == 0 {
+            return Ok(RangeResponse {
+                bytes: Bytes::new(),
+                etag: None,
+                last_modified: None,
+                total_size: None,
+            });
+        }
+        if offset.checked_add(len).is_none() {
+            return Err(IoError::Transport(format!(
+                "byte range overflow: offset={offset}, len={len}"
+            )));
+        }
+        if let Some(local) = store.local.borrow().get(&uri_owned).cloned() {
+            store.telemetry.borrow_mut().requests += 1;
+            let total = local.len() as u64;
+            let s = usize::try_from(offset).unwrap_or(usize::MAX).min(local.len());
+            let e = usize::try_from(offset.saturating_add(len))
+                .unwrap_or(usize::MAX)
+                .min(local.len());
+            let slice = if s < e { local.slice(s..e) } else { Bytes::new() };
+            store.telemetry.borrow_mut().bytes_read += slice.len() as u64;
+            return Ok(RangeResponse {
+                bytes: slice,
+                etag: None,
+                last_modified: None,
+                total_size: Some(total),
+            });
+        }
+
+        store.telemetry.borrow_mut().requests += 1;
+        let req_epoch = store.next_size_epoch();
+        let end_incl = offset.saturating_add(len).saturating_sub(1);
+        let range_hdr = format!("bytes={offset}-{end_incl}");
+        let req = Self::build_request_with_signal(
+            &uri_owned,
+            "GET",
+            Some(&range_hdr),
+            etag_cond.as_deref(),
+            signal,
+        )?;
+        let resp = Self::fetch_request(&req).await?;
+        let status = resp.status();
+
+        if status == 412 {
+            store.invalidate_known_size(&uri_owned);
+            return Err(IoError::SourceChanged {
+                url: crate::backend::redact_http_url(&uri_owned),
+            });
+        }
+        if status == 416 {
+            store.invalidate_known_size(&uri_owned);
+            return Ok(RangeResponse {
+                bytes: Bytes::new(),
+                etag: None,
+                last_modified: None,
+                total_size: None,
+            });
+        }
+        if status != 206 && status != 200 {
+            return Err(IoError::HttpStatus {
+                status,
+                url: crate::backend::redact_http_url(&uri_owned),
+            });
+        }
+
+        let headers = resp.headers();
+        let ct = headers.get("content-type").ok().flatten();
+        let cr = headers.get("content-range").ok().flatten();
+        let etag = headers.get("etag").ok().flatten();
+        let last_modified = headers.get("last-modified").ok().flatten();
+        if let Some(ref pinned) = val_owned
+            && pinned
+                .check_headers(
+                    &uri_owned,
+                    etag.as_deref(),
+                    last_modified.as_deref(),
+                    etag_cond.is_some(),
+                )
+                .is_err()
+        {
+            store.invalidate_known_size(&uri_owned);
+            return Err(IoError::SourceChanged {
+                url: crate::backend::redact_http_url(&uri_owned),
+            });
+        }
+
+        if status == 206 {
+            if !crate::backend::validate_content_range_headers(
+                ct.as_deref(),
+                cr.as_deref(),
+                offset,
+            ) {
+                return Err(IoError::RangeNotSupported {
+                    url: crate::backend::redact_http_url(&uri_owned),
+                });
+            }
+            let total_size = cr
+                .as_deref()
+                .and_then(crate::backend::parse_content_range_total_str);
+            if let Some(total) = total_size {
+                store.record_known_size_at(
+                    &uri_owned,
+                    req_epoch,
+                    total,
+                    etag.as_deref(),
+                    last_modified.as_deref(),
+                );
+            }
+            let bytes = Self::read_response_bytes(&resp).await?;
+            store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
+            return Ok(RangeResponse {
+                bytes,
+                etag,
+                last_modified,
+                total_size,
+            });
+        }
+
+        // 200 OK: only valid when offset == 0 and body is bounded; reject for offset > 0.
+        if offset > 0 {
+            Self::cancel_response_body(&resp);
+            return Err(IoError::RangeNotSupported {
+                url: crate::backend::redact_http_url(&uri_owned),
+            });
+        }
+        let cap = ignored_range_200_cap(len);
+        let bytes = match Self::read_response_bytes_bounded(&resp, cap).await? {
+            Ok(b) => b,
+            Err((transferred, _cl)) => {
+                store.telemetry.borrow_mut().bytes_read += transferred;
+                return Err(IoError::RangeNotSupported {
+                    url: crate::backend::redact_http_url(&uri_owned),
+                });
+            }
+        };
+        let total_size = Some(bytes.len() as u64);
+        store.record_known_size_at(
+            &uri_owned,
+            req_epoch,
+            bytes.len() as u64,
+            etag.as_deref(),
+            last_modified.as_deref(),
+        );
+        // Count ALL bytes transferred on the 200 OK response, not just the sliced prefix (#1383).
+        store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
+        let max_len = usize::try_from(len).unwrap_or(usize::MAX);
+        let out = if bytes.len() > max_len {
+            bytes.slice(..max_len)
+        } else {
+            bytes
+        };
+        Ok(RangeResponse {
+            bytes: out,
+            etag,
+            last_modified,
+            total_size,
+        })
+    }
+
+    /// Suffix fetch with an optional JS `AbortSignal` attached to the underlying `fetch()`
+    /// request(s) so dropping the last subscriber aborts the browser transfer.
+    pub async fn get_suffix_with_signal(
+        &self,
+        uri: &str,
+        suffix_len: u64,
+        signal: Option<&wasm_bindgen::JsValue>,
+    ) -> Result<Option<RangeResponse>, IoError> {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        if suffix_len == 0 || suffix_len > 64 * 1024 * 1024 {
+            return Ok(None);
+        }
+        if let Some(local) = store.local.borrow().get(&uri_owned).cloned() {
+            store.telemetry.borrow_mut().requests += 1;
+            let total = local.len() as u64;
+            let n = usize::try_from(suffix_len)
+                .unwrap_or(usize::MAX)
+                .min(local.len());
+            let slice = local.slice(local.len() - n..);
+            store.telemetry.borrow_mut().bytes_read += slice.len() as u64;
+            return Ok(Some(RangeResponse {
+                bytes: slice,
+                etag: None,
+                last_modified: None,
+                total_size: Some(total),
+            }));
+        }
+
+        // Fast path (#1401): when the object's total size was already observed from an earlier
+        // `Content-Range`, `200 OK`, or `HEAD`, issue a CORS-safelisted `bytes=start-end`
+        // range instead of `bytes=-N` to avoid an extra cross-origin `OPTIONS` preflight.
+        let req_epoch = store.next_size_epoch();
+        let known_opt = store
+            .known_sizes
+            .borrow()
+            .get(&uri_owned)
+            .map(|(_, k)| k.clone());
+        if let Some(known) = known_opt
+            && let Some((start, end_incl)) = explicit_suffix_range(known.size, suffix_len)
+        {
+            let expected_len = usize::try_from(end_incl - start + 1).unwrap_or(usize::MAX);
+            store.telemetry.borrow_mut().requests += 1;
+            let range_hdr = format!("bytes={start}-{end_incl}");
+            let req = Self::build_request_with_signal(&uri_owned, "GET", Some(&range_hdr), None, signal)?;
+            let resp = Self::fetch_request(&req).await?;
+            let status = resp.status();
+            if status == 206 {
+                let headers = resp.headers();
+                let cr = headers.get("content-range").ok().flatten();
+                let etag = headers.get("etag").ok().flatten();
+                let last_modified = headers.get("last-modified").ok().flatten();
+                let cr_total = cr
+                    .as_deref()
+                    .and_then(crate::backend::parse_content_range_total_str);
+                let bytes = Self::read_response_bytes(&resp).await?;
+                store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
+                if known_size_response_matches(
+                    &known,
+                    expected_len,
+                    bytes.len(),
+                    cr_total,
+                    etag.as_deref(),
+                    last_modified.as_deref(),
+                ) {
+                    store.record_known_size_at(
+                        &uri_owned,
+                        req_epoch,
+                        known.size,
+                        etag.as_deref().or(known.etag.as_deref()),
+                        last_modified.as_deref().or(known.last_modified.as_deref()),
+                    );
+                    return Ok(Some(RangeResponse {
+                        bytes,
+                        etag,
+                        last_modified,
+                        total_size: Some(known.size),
+                    }));
+                }
+                // Object size or validator changed; drop stale cache entry and fall back.
+                store.invalidate_known_size(&uri_owned);
+            } else if status == 200 {
+                let headers = resp.headers();
+                let etag = headers.get("etag").ok().flatten();
+                let last_modified = headers.get("last-modified").ok().flatten();
+                let bytes = Self::read_response_bytes(&resp).await?;
+                store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
+                let total_size = bytes.len() as u64;
+                store.record_known_size_at(
+                    &uri_owned,
+                    req_epoch,
+                    total_size,
+                    etag.as_deref(),
+                    last_modified.as_deref(),
+                );
+                let n = usize::try_from(suffix_len)
+                    .unwrap_or(usize::MAX)
+                    .min(bytes.len());
+                return Ok(Some(RangeResponse {
+                    bytes: bytes.slice(bytes.len() - n..),
+                    etag,
+                    last_modified,
+                    total_size: Some(total_size),
+                }));
+            } else if status == 416 || status == 400 {
+                store.invalidate_known_size(&uri_owned);
+            } else {
+                return Err(IoError::HttpStatus {
+                    status,
+                    url: crate::backend::redact_http_url(&uri_owned),
+                });
+            }
+        }
+
+        store.telemetry.borrow_mut().requests += 1;
+        let range_hdr = format!("bytes=-{suffix_len}");
+        let req = Self::build_request_with_signal(&uri_owned, "GET", Some(&range_hdr), None, signal)?;
+        let resp = Self::fetch_request(&req).await?;
+        let status = resp.status();
+        if status == 416 || status == 400 {
+            store.invalidate_known_size(&uri_owned);
+            return Ok(None);
+        }
+        if status != 206 && status != 200 {
+            return Err(IoError::HttpStatus {
+                status,
+                url: crate::backend::redact_http_url(&uri_owned),
+            });
+        }
+        let headers = resp.headers();
+        let cr = headers.get("content-range").ok().flatten();
+        let etag = headers.get("etag").ok().flatten();
+        let last_modified = headers.get("last-modified").ok().flatten();
+
+        if status == 206 {
+            let bytes = Self::read_response_bytes(&resp).await?;
+            store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
+            let Some(total_size) = cr
+                .as_deref()
+                .and_then(crate::backend::parse_content_range_total_str)
+            else {
+                return Ok(None);
+            };
+            store.record_known_size_at(
+                &uri_owned,
+                req_epoch,
+                total_size,
+                etag.as_deref(),
+                last_modified.as_deref(),
+            );
+            return Ok(Some(RangeResponse {
+                bytes,
+                etag,
+                last_modified,
+                total_size: Some(total_size),
+            }));
+        }
+
+        // 200 OK full object returned: bound buffered bytes and cancel stream if oversized (#1383).
+        let cap = ignored_range_200_cap(suffix_len);
+        let bytes = match Self::read_response_bytes_bounded(&resp, cap).await? {
+            Ok(b) => b,
+            Err((transferred, _cl)) => {
+                store.telemetry.borrow_mut().bytes_read += transferred;
+                return Err(IoError::RangeNotSupported {
+                    url: crate::backend::redact_http_url(&uri_owned),
+                });
+            }
+        };
+        let total_size = bytes.len() as u64;
+        store.record_known_size_at(
+            &uri_owned,
+            req_epoch,
+            total_size,
+            etag.as_deref(),
+            last_modified.as_deref(),
+        );
+        store.telemetry.borrow_mut().bytes_read += total_size;
+        let n = usize::try_from(suffix_len)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        let slice = bytes.slice(bytes.len() - n..);
+        Ok(Some(RangeResponse {
+            bytes: slice,
+            etag,
+            last_modified,
+            total_size: Some(total_size),
+        }))
+    }
+
+    /// `HEAD` size probe with an optional JS `AbortSignal`.
+    pub async fn get_size_with_signal(
+        &self,
+        uri: &str,
+        signal: Option<&wasm_bindgen::JsValue>,
+    ) -> Result<Option<u64>, IoError> {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        if let Some(local) = store.local.borrow().get(&uri_owned) {
+            store.telemetry.borrow_mut().requests += 1;
+            return Ok(Some(local.len() as u64));
+        }
+        store.telemetry.borrow_mut().requests += 1;
+        let req_epoch = store.next_size_epoch();
+        let req = Self::build_request_with_signal(&uri_owned, "HEAD", None, None, signal)?;
+        let resp = Self::fetch_request(&req).await?;
+        let status = resp.status();
+        if status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(IoError::HttpStatus {
+                status,
+                url: crate::backend::redact_http_url(&uri_owned),
+            });
+        }
+        let headers = resp.headers();
+        let cl = headers
+            .get("content-length")
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        if let Some(total) = cl {
+            let etag = headers.get("etag").ok().flatten();
+            let last_modified = headers.get("last-modified").ok().flatten();
+            store.record_known_size_at(
+                &uri_owned,
+                req_epoch,
+                total,
+                etag.as_deref(),
+                last_modified.as_deref(),
+            );
+        }
+        Ok(cl)
+    }
+
+    /// Bounded full-object `GET` with an optional JS `AbortSignal`.
+    pub async fn get_bytes_capped_with_signal(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+        signal: Option<&wasm_bindgen::JsValue>,
+    ) -> Result<Bytes, IoError> {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        if let Some(local) = store.local.borrow().get(&uri_owned).cloned() {
+            store.telemetry.borrow_mut().requests += 1;
+            if local.len() > max_bytes {
+                return Err(IoError::ResponseTooLarge {
+                    limit: max_bytes,
+                    actual: Some(local.len() as u64),
+                });
+            }
+            store.telemetry.borrow_mut().bytes_read += local.len() as u64;
+            return Ok(local);
+        }
+        store.telemetry.borrow_mut().requests += 1;
+        let req = Self::build_request_with_signal(&uri_owned, "GET", None, None, signal)?;
+        let resp = Self::fetch_request(&req).await?;
+        let status = resp.status();
+        if !(200..300).contains(&status) {
+            return Err(IoError::HttpStatus {
+                status,
+                url: crate::backend::redact_http_url(&uri_owned),
+            });
+        }
+        let bytes = match Self::read_response_bytes_bounded(&resp, max_bytes).await? {
+            Ok(b) => b,
+            Err((transferred, cl)) => {
+                store.telemetry.borrow_mut().bytes_read += transferred;
+                return Err(IoError::ResponseTooLarge {
+                    limit: max_bytes,
+                    actual: cl.or(Some(transferred)),
+                });
+            }
+        };
+        store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
+        Ok(bytes)
     }
 }
 
@@ -1140,156 +1675,10 @@ impl ByteStore for FetchByteStore {
         let store = self.clone();
         let uri_owned = uri.to_string();
         let val_owned = validator.cloned();
-        // RFC 9110 §13.1.1: `If-Match` requires strong ETag comparison; never send weak `W/` tags.
-        let etag_cond = validator
-            .and_then(|v| v.etag.as_deref())
-            .filter(|e| !e.trim_start().starts_with("W/"))
-            .map(str::to_string);
         async move {
-            if len == 0 {
-                return Ok(RangeResponse {
-                    bytes: Bytes::new(),
-                    etag: None,
-                    last_modified: None,
-                    total_size: None,
-                });
-            }
-            if let Some(local) = store.local.borrow().get(&uri_owned).cloned() {
-                store.telemetry.borrow_mut().requests += 1;
-                let total = local.len() as u64;
-                let s = usize::try_from(offset).unwrap_or(usize::MAX).min(local.len());
-                let e = usize::try_from(offset.saturating_add(len))
-                    .unwrap_or(usize::MAX)
-                    .min(local.len());
-                let slice = if s < e { local.slice(s..e) } else { Bytes::new() };
-                store.telemetry.borrow_mut().bytes_read += slice.len() as u64;
-                return Ok(RangeResponse {
-                    bytes: slice,
-                    etag: None,
-                    last_modified: None,
-                    total_size: Some(total),
-                });
-            }
-
-            store.telemetry.borrow_mut().requests += 1;
-            let end_incl = offset.saturating_add(len).saturating_sub(1);
-            let range_hdr = format!("bytes={offset}-{end_incl}");
-            let req = Self::build_request(&uri_owned, "GET", Some(&range_hdr), etag_cond.as_deref())?;
-            let resp = Self::fetch_request(&req).await?;
-            let status = resp.status();
-
-            if status == 412 {
-                store.invalidate_known_size(&uri_owned);
-                return Err(IoError::SourceChanged {
-                    url: crate::backend::redact_http_url(&uri_owned),
-                });
-            }
-            if status == 416 {
-                store.invalidate_known_size(&uri_owned);
-                return Ok(RangeResponse {
-                    bytes: Bytes::new(),
-                    etag: None,
-                    last_modified: None,
-                    total_size: None,
-                });
-            }
-            if status != 206 && status != 200 {
-                return Err(IoError::HttpStatus {
-                    status,
-                    url: crate::backend::redact_http_url(&uri_owned),
-                });
-            }
-
-            let headers = resp.headers();
-            let ct = headers.get("content-type").ok().flatten();
-            let cr = headers.get("content-range").ok().flatten();
-            let etag = headers.get("etag").ok().flatten();
-            let last_modified = headers.get("last-modified").ok().flatten();
-            if let Some(ref pinned) = val_owned
-                && pinned
-                    .check_headers(
-                        &uri_owned,
-                        etag.as_deref(),
-                        last_modified.as_deref(),
-                        etag_cond.is_some(),
-                    )
-                    .is_err()
-            {
-                store.invalidate_known_size(&uri_owned);
-                return Err(IoError::SourceChanged {
-                    url: crate::backend::redact_http_url(&uri_owned),
-                });
-            }
-
-            if status == 206 {
-                if !crate::backend::validate_content_range_headers(
-                    ct.as_deref(),
-                    cr.as_deref(),
-                    offset,
-                ) {
-                    return Err(IoError::RangeNotSupported {
-                        url: crate::backend::redact_http_url(&uri_owned),
-                    });
-                }
-                let total_size = cr
-                    .as_deref()
-                    .and_then(crate::backend::parse_content_range_total_str);
-                if let Some(total) = total_size {
-                    store.record_known_size(
-                        &uri_owned,
-                        total,
-                        etag.as_deref(),
-                        last_modified.as_deref(),
-                    );
-                }
-                let bytes = Self::read_response_bytes(&resp).await?;
-                store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
-                return Ok(RangeResponse {
-                    bytes,
-                    etag,
-                    last_modified,
-                    total_size,
-                });
-            }
-
-            // 200 OK: only valid when offset == 0 and body is bounded; reject for offset > 0.
-            if offset > 0 {
-                Self::cancel_response_body(&resp).await;
-                return Err(IoError::RangeNotSupported {
-                    url: crate::backend::redact_http_url(&uri_owned),
-                });
-            }
-            let cap = ignored_range_200_cap(len);
-            let bytes = match Self::read_response_bytes_bounded(&resp, cap).await? {
-                Ok(b) => b,
-                Err((transferred, _cl)) => {
-                    store.telemetry.borrow_mut().bytes_read += transferred;
-                    return Err(IoError::RangeNotSupported {
-                        url: crate::backend::redact_http_url(&uri_owned),
-                    });
-                }
-            };
-            let total_size = Some(bytes.len() as u64);
-            store.record_known_size(
-                &uri_owned,
-                bytes.len() as u64,
-                etag.as_deref(),
-                last_modified.as_deref(),
-            );
-            // Count ALL bytes transferred on the 200 OK response, not just the sliced prefix (#1383).
-            store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
-            let max_len = usize::try_from(len).unwrap_or(usize::MAX);
-            let out = if bytes.len() > max_len {
-                bytes.slice(..max_len)
-            } else {
-                bytes
-            };
-            Ok(RangeResponse {
-                bytes: out,
-                etag,
-                last_modified,
-                total_size,
-            })
+            store
+                .get_range_validated_with_signal(&uri_owned, offset, len, val_owned.as_ref(), None)
+                .await
         }
     }
 
@@ -1301,171 +1690,9 @@ impl ByteStore for FetchByteStore {
         let store = self.clone();
         let uri_owned = uri.to_string();
         async move {
-            if suffix_len == 0 || suffix_len > 64 * 1024 * 1024 {
-                return Ok(None);
-            }
-            if let Some(local) = store.local.borrow().get(&uri_owned).cloned() {
-                store.telemetry.borrow_mut().requests += 1;
-                let total = local.len() as u64;
-                let n = usize::try_from(suffix_len).unwrap_or(usize::MAX).min(local.len());
-                let slice = local.slice(local.len() - n..);
-                store.telemetry.borrow_mut().bytes_read += slice.len() as u64;
-                return Ok(Some(RangeResponse {
-                    bytes: slice,
-                    etag: None,
-                    last_modified: None,
-                    total_size: Some(total),
-                }));
-            }
-
-            // Fast path (#1401): when the object's total size was already observed from an earlier
-            // `Content-Range`, `200 OK`, or `HEAD`, issue a CORS-safelisted `bytes=start-end`
-            // range instead of `bytes=-N` to avoid an extra cross-origin `OPTIONS` preflight.
-            let known_opt = store.known_sizes.borrow().get(&uri_owned).cloned();
-            if let Some(known) = known_opt
-                && let Some((start, end_incl)) = explicit_suffix_range(known.size, suffix_len)
-            {
-                let expected_len = usize::try_from(end_incl - start + 1).unwrap_or(usize::MAX);
-                store.telemetry.borrow_mut().requests += 1;
-                let range_hdr = format!("bytes={start}-{end_incl}");
-                let req = Self::build_request(&uri_owned, "GET", Some(&range_hdr), None)?;
-                let resp = Self::fetch_request(&req).await?;
-                let status = resp.status();
-                if status == 206 {
-                    let headers = resp.headers();
-                    let cr = headers.get("content-range").ok().flatten();
-                    let etag = headers.get("etag").ok().flatten();
-                    let last_modified = headers.get("last-modified").ok().flatten();
-                    let cr_total = cr
-                        .as_deref()
-                        .and_then(crate::backend::parse_content_range_total_str);
-                    let bytes = Self::read_response_bytes(&resp).await?;
-                    store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
-                    if known_size_response_matches(
-                        &known,
-                        expected_len,
-                        bytes.len(),
-                        cr_total,
-                        etag.as_deref(),
-                        last_modified.as_deref(),
-                    ) {
-                        store.record_known_size(
-                            &uri_owned,
-                            known.size,
-                            etag.as_deref().or(known.etag.as_deref()),
-                            last_modified.as_deref().or(known.last_modified.as_deref()),
-                        );
-                        return Ok(Some(RangeResponse {
-                            bytes,
-                            etag,
-                            last_modified,
-                            total_size: Some(known.size),
-                        }));
-                    }
-                    // Object size or validator changed; drop stale cache entry and fall back.
-                    store.invalidate_known_size(&uri_owned);
-                } else if status == 200 {
-                    let headers = resp.headers();
-                    let etag = headers.get("etag").ok().flatten();
-                    let last_modified = headers.get("last-modified").ok().flatten();
-                    let bytes = Self::read_response_bytes(&resp).await?;
-                    store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
-                    let total_size = bytes.len() as u64;
-                    store.record_known_size(
-                        &uri_owned,
-                        total_size,
-                        etag.as_deref(),
-                        last_modified.as_deref(),
-                    );
-                    let n = usize::try_from(suffix_len)
-                        .unwrap_or(usize::MAX)
-                        .min(bytes.len());
-                    return Ok(Some(RangeResponse {
-                        bytes: bytes.slice(bytes.len() - n..),
-                        etag,
-                        last_modified,
-                        total_size: Some(total_size),
-                    }));
-                } else if status == 416 || status == 400 {
-                    store.invalidate_known_size(&uri_owned);
-                } else {
-                    return Err(IoError::HttpStatus {
-                        status,
-                        url: crate::backend::redact_http_url(&uri_owned),
-                    });
-                }
-            }
-
-            store.telemetry.borrow_mut().requests += 1;
-            let range_hdr = format!("bytes=-{suffix_len}");
-            let req = Self::build_request(&uri_owned, "GET", Some(&range_hdr), None)?;
-            let resp = Self::fetch_request(&req).await?;
-            let status = resp.status();
-            if status == 416 || status == 400 {
-                store.invalidate_known_size(&uri_owned);
-                return Ok(None);
-            }
-            if status != 206 && status != 200 {
-                return Err(IoError::HttpStatus {
-                    status,
-                    url: crate::backend::redact_http_url(&uri_owned),
-                });
-            }
-            let headers = resp.headers();
-            let cr = headers.get("content-range").ok().flatten();
-            let etag = headers.get("etag").ok().flatten();
-            let last_modified = headers.get("last-modified").ok().flatten();
-
-            if status == 206 {
-                let bytes = Self::read_response_bytes(&resp).await?;
-                store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
-                let Some(total_size) = cr
-                    .as_deref()
-                    .and_then(crate::backend::parse_content_range_total_str)
-                else {
-                    return Ok(None);
-                };
-                store.record_known_size(
-                    &uri_owned,
-                    total_size,
-                    etag.as_deref(),
-                    last_modified.as_deref(),
-                );
-                return Ok(Some(RangeResponse {
-                    bytes,
-                    etag,
-                    last_modified,
-                    total_size: Some(total_size),
-                }));
-            }
-
-            // 200 OK full object returned: bound buffered bytes and cancel stream if oversized (#1383).
-            let cap = ignored_range_200_cap(suffix_len);
-            let bytes = match Self::read_response_bytes_bounded(&resp, cap).await? {
-                Ok(b) => b,
-                Err((transferred, _cl)) => {
-                    store.telemetry.borrow_mut().bytes_read += transferred;
-                    return Err(IoError::RangeNotSupported {
-                        url: crate::backend::redact_http_url(&uri_owned),
-                    });
-                }
-            };
-            let total_size = bytes.len() as u64;
-            store.record_known_size(
-                &uri_owned,
-                total_size,
-                etag.as_deref(),
-                last_modified.as_deref(),
-            );
-            store.telemetry.borrow_mut().bytes_read += total_size;
-            let n = usize::try_from(suffix_len).unwrap_or(usize::MAX).min(bytes.len());
-            let slice = bytes.slice(bytes.len() - n..);
-            Ok(Some(RangeResponse {
-                bytes: slice,
-                etag,
-                last_modified,
-                total_size: Some(total_size),
-            }))
+            store
+                .get_suffix_with_signal(&uri_owned, suffix_len, None)
+                .await
         }
     }
 
@@ -1475,37 +1702,7 @@ impl ByteStore for FetchByteStore {
     ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
         let store = self.clone();
         let uri_owned = uri.to_string();
-        async move {
-            if let Some(local) = store.local.borrow().get(&uri_owned) {
-                store.telemetry.borrow_mut().requests += 1;
-                return Ok(Some(local.len() as u64));
-            }
-            store.telemetry.borrow_mut().requests += 1;
-            let req = Self::build_request(&uri_owned, "HEAD", None, None)?;
-            let resp = Self::fetch_request(&req).await?;
-            let status = resp.status();
-            if status == 404 {
-                return Ok(None);
-            }
-            if !(200..300).contains(&status) {
-                return Err(IoError::HttpStatus {
-                    status,
-                    url: crate::backend::redact_http_url(&uri_owned),
-                });
-            }
-            let headers = resp.headers();
-            let cl = headers
-                .get("content-length")
-                .ok()
-                .flatten()
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            if let Some(total) = cl {
-                let etag = headers.get("etag").ok().flatten();
-                let last_modified = headers.get("last-modified").ok().flatten();
-                store.record_known_size(&uri_owned, total, etag.as_deref(), last_modified.as_deref());
-            }
-            Ok(cl)
-        }
+        async move { store.get_size_with_signal(&uri_owned, None).await }
     }
 
     fn get_bytes_capped(
@@ -1516,39 +1713,9 @@ impl ByteStore for FetchByteStore {
         let store = self.clone();
         let uri_owned = uri.to_string();
         async move {
-            if let Some(local) = store.local.borrow().get(&uri_owned).cloned() {
-                store.telemetry.borrow_mut().requests += 1;
-                if local.len() > max_bytes {
-                    return Err(IoError::ResponseTooLarge {
-                        limit: max_bytes,
-                        actual: Some(local.len() as u64),
-                    });
-                }
-                store.telemetry.borrow_mut().bytes_read += local.len() as u64;
-                return Ok(local);
-            }
-            store.telemetry.borrow_mut().requests += 1;
-            let req = Self::build_request(&uri_owned, "GET", None, None)?;
-            let resp = Self::fetch_request(&req).await?;
-            let status = resp.status();
-            if !(200..300).contains(&status) {
-                return Err(IoError::HttpStatus {
-                    status,
-                    url: crate::backend::redact_http_url(&uri_owned),
-                });
-            }
-            let bytes = match Self::read_response_bytes_bounded(&resp, max_bytes).await? {
-                Ok(b) => b,
-                Err((transferred, cl)) => {
-                    store.telemetry.borrow_mut().bytes_read += transferred;
-                    return Err(IoError::ResponseTooLarge {
-                        limit: max_bytes,
-                        actual: cl.or(Some(transferred)),
-                    });
-                }
-            };
-            store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
-            Ok(bytes)
+            store
+                .get_bytes_capped_with_signal(&uri_owned, max_bytes, None)
+                .await
         }
     }
 }
@@ -2136,5 +2303,115 @@ mod tests {
         assert_eq!(ignored_range_200_cap(128 * 1024), DEFAULT_MAX_IGNORED_RANGE_200_BYTES);
         assert_eq!(ignored_range_200_cap(8 * 1024 * 1024), 8 * 1024 * 1024);
         assert_eq!(ignored_range_200_cap(u64::MAX), HARD_MAX_IGNORED_RANGE_200_BYTES);
+    }
+
+    #[derive(Clone)]
+    struct MockRangeStore {
+        resp: RangeResponse,
+    }
+
+    impl ByteStore for MockRangeStore {
+        async fn get_range(
+            &self,
+            _uri: &str,
+            _offset: u64,
+            _len: u64,
+        ) -> Result<RangeResponse, IoError> {
+            Ok(self.resp.clone())
+        }
+
+        async fn get_suffix(
+            &self,
+            _uri: &str,
+            _suffix_len: u64,
+        ) -> Result<Option<RangeResponse>, IoError> {
+            Ok(None)
+        }
+
+        async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
+            Ok(self.resp.total_size)
+        }
+
+        async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
+            Ok(self.resp.bytes.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn get_ranges_rejects_known_total_truncation_and_honors_eof_1685() {
+        let val = RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+        let reqs = [
+            TileByteReq { slot: 0, offset: 4, len: 4 },
+            TileByteReq { slot: 1, offset: 10, len: 4 }, // overlaps EOF at 12 (expects 2)
+            TileByteReq { slot: 2, offset: 16, len: 4 }, // wholly past EOF (expects 0)
+        ];
+
+        // 1. Known total_size=12, full span 4..12 (8 bytes) returned -> exact slices + EOF clip + empty.
+        let ok_store = MockRangeStore {
+            resp: RangeResponse {
+                bytes: Bytes::from_static(b"456789ab"),
+                etag: Some("\"v1\"".into()),
+                last_modified: None,
+                total_size: Some(12),
+            },
+        };
+        for out in [
+            ok_store.get_ranges("https://ex/a", &reqs, 2).await.unwrap(),
+            ok_store
+                .get_ranges_validated("https://ex/a", &reqs, 2, Some(&val))
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(out[0].as_ref(), b"4567");
+            assert_eq!(out[1].as_ref(), b"ab");
+            assert!(out[2].is_empty());
+        }
+
+        // 2. Known total_size=12, truncated to 2 bytes -> retryable Transport error on both paths.
+        let trunc_store = MockRangeStore {
+            resp: RangeResponse {
+                bytes: Bytes::from_static(b"45"),
+                etag: Some("\"v1\"".into()),
+                last_modified: None,
+                total_size: Some(12),
+            },
+        };
+        let err = trunc_store
+            .get_ranges("https://user:pass@ex/a?sig=secret", &reqs[..1], 2)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IoError::Transport(_)));
+        assert!(
+            !err.to_string().contains("secret") && !err.to_string().contains("pass"),
+            "truncation error must redact credentials/query: {err}"
+        );
+        assert!(matches!(
+            trunc_store
+                .get_ranges_validated("https://ex/a", &reqs[..1], 2, Some(&val))
+                .await,
+            Err(IoError::Transport(_))
+        ));
+
+        // 3. Unknown total_size=None preserves clean-EOF short-slice convention.
+        let unknown_store = MockRangeStore {
+            resp: RangeResponse {
+                bytes: Bytes::from_static(b"45"),
+                etag: Some("\"v1\"".into()),
+                last_modified: None,
+                total_size: None,
+            },
+        };
+        for out in [
+            unknown_store.get_ranges("https://ex/a", &reqs[..1], 2).await.unwrap(),
+            unknown_store
+                .get_ranges_validated("https://ex/a", &reqs[..1], 2, Some(&val))
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(out[0].as_ref(), b"45");
+        }
     }
 }

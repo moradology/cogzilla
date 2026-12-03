@@ -90,19 +90,7 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
     pub fn with_capacity(cap: usize) -> Self {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         {
-            let num_shards = default_num_shards();
-            let per_shard = if cap == 0 { 0 } else { cap.div_ceil(num_shards) };
-            let mut shards = Vec::with_capacity(num_shards);
-            for _ in 0..num_shards {
-                shards.push(Shard {
-                    table: parking_lot::RwLock::new(hashbrown::HashTable::with_capacity(per_shard)),
-                });
-            }
-            Self {
-                shards: shards.into_boxed_slice(),
-                shard_mask: num_shards - 1,
-                hasher: ahash::RandomState::new(),
-            }
+            Self::with_shard_count(default_num_shards(), cap)
         }
         #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         {
@@ -127,6 +115,27 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
         }
     }
 
+    /// A map with exactly `num_shards` shards (a power of two), whatever the host's core count.
+    /// Production code uses [`Self::new`]; tests use this to cover every shard count on any host.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) fn with_shard_count(num_shards: usize, cap: usize) -> Self {
+        debug_assert!(num_shards.is_power_of_two());
+        {
+            let per_shard = if cap == 0 { 0 } else { cap.div_ceil(num_shards) };
+            let mut shards = Vec::with_capacity(num_shards);
+            for _ in 0..num_shards {
+                shards.push(Shard {
+                    table: parking_lot::RwLock::new(hashbrown::HashTable::with_capacity(per_shard)),
+                });
+            }
+            Self {
+                shards: shards.into_boxed_slice(),
+                shard_mask: num_shards - 1,
+                hasher: ahash::RandomState::new(),
+            }
+        }
+    }
+
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     #[inline(always)]
     fn hash_and_shard<Q: Hash + ?Sized>(&self, key: &Q) -> (u64, &Shard<K, V>) {
@@ -137,7 +146,8 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
         (hash, &self.shards[idx])
     }
 
-    /// Number of independent internal shards (`64` on `native-io`, `1` on `wasm32`/fallback).
+    /// Number of independent internal shards (64 to 512 on `native-io`, scaled with the host's
+    /// core count; `1` on `wasm32`/fallback).
     #[inline(always)]
     pub fn shard_count(&self) -> usize {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -655,16 +665,6 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
         count: usize,
         mut f: impl FnMut(&K, &V) -> T,
     ) -> (Vec<T>, usize) {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        if count < self.shards.len() {
-            // O(1) small-cache fast bailout: if the first sampled shard holds < 8 entries
-            // (~< 512–1024 entries total across the map), skip building & discarding a partial
-            // sample so `ByteBudget` goes directly to a full sweep with zero wasted allocations.
-            let first_idx = start_shard & self.shard_mask;
-            if self.shards[first_idx].table.read().len() < 8 {
-                return (Vec::new(), self.shards.len());
-            }
-        }
         let mut out = Vec::new();
         self.for_each_in_shards(start_shard, count, |k, v| out.push(f(k, v)));
         (out, self.shard_count())

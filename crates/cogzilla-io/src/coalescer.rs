@@ -64,6 +64,48 @@ type PendingBatchSlot = Arc<Mutex<Option<PendingBatch>>>;
 type PendingBatchMap = DashMap<u64, PendingBatchSlot, ahash::RandomState>;
 type RangeResultSender = oneshot::Sender<Result<Bytes, Arc<IoError>>>;
 
+/// Owns a newly installed [`PendingBatch`] from before `tokio::spawn` until `take_batch()`.
+/// If the flusher task is dropped before taking its batch (e.g. runtime teardown before first
+/// poll or mid-window), `Drop` detaches the batch, closes all oneshot senders so surviving
+/// receivers wake immediately, and prunes the idle dataset slot (#1660).
+struct BatchOwnerGuard {
+    pending: Arc<PendingBatchMap>,
+    dataset_id: u64,
+    slot: PendingBatchSlot,
+    notify: Arc<Notify>,
+    taken: bool,
+}
+
+impl BatchOwnerGuard {
+    fn take_batch(&mut self) -> Option<PendingBatch> {
+        self.taken = true;
+        let batch_opt = {
+            let mut guard = self.slot.lock();
+            if guard
+                .as_ref()
+                .is_some_and(|b| Arc::ptr_eq(&b.flush_notify, &self.notify))
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        // Prune idle dataset slot so long-running multi-tenant servers never leak map entries.
+        self.pending.remove_if(&self.dataset_id, |_, v| {
+            Arc::ptr_eq(v, &self.slot) && v.lock().is_none()
+        });
+        batch_opt
+    }
+}
+
+impl Drop for BatchOwnerGuard {
+    fn drop(&mut self) {
+        if !self.taken {
+            drop(self.take_batch());
+        }
+    }
+}
+
 pub struct RemoteRangeCoalescer {
     window: Duration,
     gap_threshold: u64,
@@ -194,8 +236,15 @@ impl RemoteRangeCoalescer {
             let window = self.window;
             let gap = self.gap_threshold;
             let max_span = self.max_span_bytes;
-            let slot_clone = slot.clone();
-            let pending_map = self.pending.clone();
+            // Arm the owner guard *before* spawning so even a never-polled task dropped during
+            // runtime teardown detaches its batch and wakes surviving receivers (#1660).
+            let mut owner_guard = BatchOwnerGuard {
+                pending: self.pending.clone(),
+                dataset_id,
+                slot,
+                notify: notify.clone(),
+                taken: false,
+            };
             tokio::spawn(async move {
                 if !immediate && !window.is_zero() {
                     tokio::select! {
@@ -203,11 +252,7 @@ impl RemoteRangeCoalescer {
                         _ = notify.notified() => {}
                     }
                 }
-                let batch_opt = slot_clone.lock().take();
-                // Prune idle dataset slot so long-running multi-tenant servers never leak map entries.
-                pending_map.remove_if(&dataset_id, |_, v| {
-                    Arc::ptr_eq(v, &slot_clone) && v.lock().is_none()
-                });
+                let batch_opt = owner_guard.take_batch();
                 if let Some(batch) = batch_opt {
                     execute_batch(batch, gap, max_span).await;
                 }
@@ -878,5 +923,134 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn flusher_drop_before_dispatch_detaches_batch_and_wakes_waiters_1660() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla-coalescer-1660-flusher-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let file_path = dir.join("dummy.bin");
+        std::fs::write(&file_path, b"0123456789abcdef").unwrap();
+        let src = CogSource::open_local(&file_path).unwrap();
+
+        // Exercise both (1) runtime teardown before the spawned flusher is ever polled, and
+        // (2) runtime teardown after the flusher has entered its timer wait.
+        for poll_flusher_once in [false, true] {
+            let coalescer = Arc::new(RemoteRangeCoalescer::new(
+                Duration::from_millis(20),
+                64 * 1024,
+                4 * 1024 * 1024,
+            ));
+
+            let rt_a = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            let mut fut1 = Box::pin(coalescer.fetch_ranges(99, src.clone(), None, &[(0, 4)], None));
+            let mut fut2 = Box::pin(coalescer.fetch_ranges(99, src.clone(), None, &[(4, 4)], None));
+            let mut cx = Context::from_waker(Waker::noop());
+
+            {
+                let _enter = rt_a.enter();
+                assert!(matches!(fut1.as_mut().poll(&mut cx), Poll::Pending));
+                assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Pending));
+            }
+            assert_eq!(coalescer.pending_len(), 1);
+
+            if poll_flusher_once {
+                rt_a.block_on(tokio::task::yield_now());
+            }
+
+            // Shut down runtime A before the 60s coalesce window expires.
+            rt_a.shutdown_background();
+
+            // Dropping the flusher task must detach the batch, prune the pending slot, and wake
+            // both surviving receivers with an error instead of stranding them.
+            assert_eq!(
+                coalescer.pending_len(),
+                0,
+                "pending map must be empty after flusher drop (poll_flusher_once={poll_flusher_once})"
+            );
+
+            let rt_b = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (r1, r2) = rt_b.block_on(async {
+                tokio::time::timeout(Duration::from_millis(200), async { (fut1.await, fut2.await) })
+                    .await
+                    .expect("surviving waiters must not hang after flusher drop")
+            });
+            assert!(r1[0].is_err());
+            assert!(r2[0].is_err());
+
+            // Reusing the *original* coalescer on runtime B must elect a new flusher and succeed cleanly.
+            let ok = rt_b.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_millis(500),
+                    coalescer.fetch_ranges(99, src.clone(), None, &[(0, 4)], None),
+                )
+                .await
+                .expect("reused coalescer must elect a new flusher after teardown")
+            });
+            assert_eq!(ok[0].as_ref().unwrap().as_ref(), b"0123");
+            assert_eq!(coalescer.pending_len(), 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_file_atomic_replacement_never_coalesces_stale_fd_1660() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla-coalescer-1660-local-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let target = dir.join("tile.bin");
+        let replacement = dir.join("tile.bin.new");
+        let uri = target.to_string_lossy().to_string();
+
+        let store =
+            crate::CogStore::new(1024 * 1024).with_range_coalesce_window(Duration::from_secs(10));
+
+        // 1. fetch_uri_range path: start A, drop A, atomically replace with same-length B, fetch B.
+        std::fs::write(&target, b"AAAAAAAA").unwrap();
+        {
+            let mut fut_a = Box::pin(store.fetch_uri_range(&uri, 0, 8));
+            let mut cx = Context::from_waker(Waker::noop());
+            let _ = fut_a.as_mut().poll(&mut cx);
+            drop(fut_a);
+        }
+        std::fs::write(&replacement, b"BBBBBBBB").unwrap();
+        std::fs::rename(&replacement, &target).unwrap();
+        let got = tokio::time::timeout(Duration::from_millis(500), store.fetch_uri_range(&uri, 0, 8))
+            .await
+            .expect("local fetch_uri_range must bypass 10s remote coalesce window")
+            .unwrap();
+        assert_eq!(got.as_ref(), b"BBBBBBBB");
+
+        // 2. single-range fetch_uri_ranges path: same atomic replacement sequence.
+        std::fs::write(&replacement, b"CCCCCCCC").unwrap();
+        std::fs::rename(&replacement, &target).unwrap();
+        let got_multi = tokio::time::timeout(
+            Duration::from_millis(500),
+            store.fetch_uri_ranges(&uri, &[(0, 8)]),
+        )
+        .await
+        .expect("local fetch_uri_ranges must bypass 10s remote coalesce window")
+        .unwrap();
+        assert_eq!(got_multi.len(), 1);
+        assert_eq!(got_multi[0].as_ref(), b"CCCCCCCC");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

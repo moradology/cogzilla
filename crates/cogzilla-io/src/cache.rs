@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+#[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
 use std::future::Future;
-#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+#[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
 use std::pin::Pin;
 #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 use std::cell::RefCell;
@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+#[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -20,18 +20,157 @@ use crate::backend::IoError;
 use crate::budget::{ByteBudget, EvictTarget, SampledCandidates};
 use crate::sync_map::SyncMap;
 
+#[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
+struct PortableNotifyState {
+    generation: u64,
+    next_id: u64,
+    wakers: Vec<(u64, std::task::Waker)>,
+}
+
+#[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
+impl PortableNotifyState {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            next_id: 1,
+            wakers: Vec::new(),
+        }
+    }
+}
+
+/// Portable generation-counted singleflight notifier with per-waiter registration and
+/// unregister-on-drop cleanup so cancelled or repolled waiters never retain wakers (#1662).
+#[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
+pub(crate) struct PortableNotify {
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    state: RefCell<PortableNotifyState>,
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    state: Mutex<PortableNotifyState>,
+}
+
+#[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
+impl PortableNotify {
+    fn new() -> Self {
+        Self {
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+            state: RefCell::new(PortableNotifyState::new()),
+            #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+            state: Mutex::new(PortableNotifyState::new()),
+        }
+    }
+
+    fn with_state<R>(&self, f: impl FnOnce(&mut PortableNotifyState) -> R) -> R {
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            f(&mut self.state.borrow_mut())
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+        {
+            f(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+    }
+
+    pub(crate) fn notify_waiters(&self) {
+        let wakers = self.with_state(|st| {
+            st.generation = st.generation.wrapping_add(1);
+            std::mem::take(&mut st.wakers)
+        });
+        for (_, w) in wakers {
+            w.wake();
+        }
+    }
+
+    pub(crate) fn notified(&self) -> PortableNotified<'_> {
+        let start_gen = self.with_state(|st| st.generation);
+        PortableNotified {
+            notify: self,
+            start_gen,
+            reg_id: None,
+        }
+    }
+}
+
+#[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
+pub struct PortableNotified<'a> {
+    notify: &'a PortableNotify,
+    start_gen: u64,
+    reg_id: Option<u64>,
+}
+
+#[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
+impl std::fmt::Debug for PortableNotified<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PortableNotified").finish_non_exhaustive()
+    }
+}
+
+#[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
+impl PortableNotified<'_> {
+    #[allow(dead_code)]
+    pub fn enable(self: Pin<&mut Self>) -> bool {
+        // `start_gen` is captured eagerly in `notified()`.
+        false
+    }
+}
+
+#[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
+impl Future for PortableNotified<'_> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.as_mut().get_mut();
+        // Drop any replaced waker *after* releasing the state lock/RefCell borrow so a re-entrant
+        // waker destructor can never deadlock or trigger BorrowMutError (#1662).
+        let (poll_res, retired_waker) = this.notify.with_state(|st| {
+            if st.generation != this.start_gen {
+                this.reg_id = None;
+                return (Poll::Ready(()), None);
+            }
+            let mut retired = None;
+            if let Some(id) = this.reg_id {
+                if let Some((_, existing)) = st.wakers.iter_mut().find(|(eid, _)| *eid == id) {
+                    if !existing.will_wake(cx.waker()) {
+                        retired = Some(std::mem::replace(existing, cx.waker().clone()));
+                    }
+                } else {
+                    st.wakers.push((id, cx.waker().clone()));
+                }
+            } else {
+                let id = st.next_id;
+                st.next_id = st.next_id.wrapping_add(1).max(1);
+                st.wakers.push((id, cx.waker().clone()));
+                this.reg_id = Some(id);
+            }
+            (Poll::Pending, retired)
+        });
+        drop(retired_waker);
+        poll_res
+    }
+}
+
+#[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
+impl Drop for PortableNotified<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.reg_id.take() {
+            // Move removed waker out and drop it outside the lock/RefCell borrow (#1662).
+            let removed = self.notify.with_state(|st| {
+                st.wakers
+                    .iter()
+                    .position(|(eid, _)| *eid == id)
+                    .map(|idx| st.wakers.swap_remove(idx).1)
+            });
+            drop(removed);
+        }
+    }
+}
+
 /// Target-agnostic singleflight notifier: delegates to `tokio::sync::Notify` under `native-io`
-/// and uses a lightweight generation counter + waker list under `!native-io` / `wasm32`.
+/// and uses `PortableNotify` under `!native-io` / `wasm32`.
 pub struct SingleflightNotify {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     inner: tokio::sync::Notify,
-    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-    state: RefCell<(u64, Vec<std::task::Waker>)>,
-    #[cfg(all(
-        not(all(feature = "native-io", not(target_arch = "wasm32"))),
-        not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-    ))]
-    state: Mutex<(u64, Vec<std::task::Waker>)>,
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    inner: PortableNotify,
 }
 
 impl std::fmt::Debug for SingleflightNotify {
@@ -45,72 +184,17 @@ impl SingleflightNotify {
         Self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             inner: tokio::sync::Notify::new(),
-            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-            state: RefCell::new((0, Vec::new())),
-            #[cfg(all(
-                not(all(feature = "native-io", not(target_arch = "wasm32"))),
-                not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-            ))]
-            state: Mutex::new((0, Vec::new())),
+            #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+            inner: PortableNotify::new(),
         }
     }
 
     pub fn notify_waiters(&self) {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            self.inner.notify_waiters();
-        }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-        {
-            let wakers = {
-                let mut guard = self.state.borrow_mut();
-                guard.0 = guard.0.wrapping_add(1);
-                std::mem::take(&mut guard.1)
-            };
-            for w in wakers {
-                w.wake();
-            }
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            let wakers = {
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.0 = guard.0.wrapping_add(1);
-                std::mem::take(&mut guard.1)
-            };
-            for w in wakers {
-                w.wake();
-            }
-        }
+        self.inner.notify_waiters();
     }
 
     pub fn notified(&self) -> SingleflightNotified<'_> {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            self.inner.notified()
-        }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-        {
-            let start_gen = self.state.borrow().0;
-            SingleflightNotified {
-                notify: self,
-                start_gen,
-            }
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            let start_gen = self.state.lock().unwrap_or_else(|e| e.into_inner()).0;
-            SingleflightNotified {
-                notify: self,
-                start_gen,
-            }
-        }
+        self.inner.notified()
     }
 }
 
@@ -124,43 +208,7 @@ impl Default for SingleflightNotify {
 pub type SingleflightNotified<'a> = tokio::sync::futures::Notified<'a>;
 
 #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-pub struct SingleflightNotified<'a> {
-    notify: &'a SingleflightNotify,
-    start_gen: u64,
-}
-
-#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-impl std::fmt::Debug for SingleflightNotified<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SingleflightNotified").finish_non_exhaustive()
-    }
-}
-
-#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-impl SingleflightNotified<'_> {
-    pub fn enable(self: Pin<&mut Self>) -> bool {
-        // `start_gen` is captured eagerly in `notified()`.
-        false
-    }
-}
-
-#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-impl Future for SingleflightNotified<'_> {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-        let mut guard = self.notify.state.borrow_mut();
-        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-        let mut guard = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.0 != self.start_gen {
-            Poll::Ready(())
-        } else {
-            guard.1.push(cx.waker().clone());
-            Poll::Pending
-        }
-    }
-}
+pub type SingleflightNotified<'a> = PortableNotified<'a>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockKey {
@@ -277,8 +325,9 @@ impl std::fmt::Debug for SingleflightBlockCache {
 #[derive(Debug)]
 pub enum LookupResult {
     Hit(Arc<DecodedTile>),
-    /// Caller owns the miss and MUST call `complete(key, tile)`, `fail(key, err)`, or `abort(key)`!
-    Owner,
+    /// Caller owns the miss and MUST wrap the returned flight in [`SingleflightBlockCache::guard`]
+    /// (or call `complete`, `fail`, or `abort`).
+    Owner(Arc<InFlightBlock>),
     /// Another worker is currently fetching/decoding this block; await this flight and check its outcome.
     Wait(Arc<InFlightBlock>),
 }
@@ -375,7 +424,8 @@ impl SingleflightBlockCache {
                 self.misses.fetch_add(1, Ordering::Relaxed);
                 #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
                 let flight = Arc::new(InFlightBlock::new());
-                (CacheEntry::InFlight(flight), LookupResult::Owner)
+                let owner_flight = flight.clone();
+                (CacheEntry::InFlight(flight), LookupResult::Owner(owner_flight))
             },
         )
     }
@@ -435,12 +485,73 @@ impl SingleflightBlockCache {
         }
     }
 
-    /// Create an RAII guard that automatically calls `abort(&key)` on `Drop` (e.g. HTTP client
-    /// disconnect or panic) unless `complete(tile)` is called.
-    pub fn guard(self: &Arc<Self>, key: BlockKey) -> InFlightGuard {
+    /// Identity-checked completion for an [`InFlightGuard`]: publishes `tile` into `self.map`
+    /// only if `flight` is still the active `InFlight` entry, and unconditionally sets `flight`'s
+    /// outcome and wakes all enrolled waiters (#1662).
+    fn complete_flight(
+        &self,
+        key: BlockKey,
+        flight: &Arc<InFlightBlock>,
+        tile: Arc<DecodedTile>,
+    ) {
+        let new_bytes = tile_bytes(&tile) as u64;
+        let stamp = self.tick();
+        // Charge `new_bytes` inside the matching shard write lock so a detached completion never
+        // temporarily inflates `budget` or triggers unrelated evictions, while still adding before
+        // the Ready entry becomes visible to readers/evictors (#1662).
+        let now_bytes = self
+            .map
+            .with_value_mut(&key, |entry| match entry {
+                CacheEntry::InFlight(cur) if Arc::ptr_eq(cur, flight) => {
+                    let now = self.budget.add(new_bytes);
+                    flight.set_outcome(Ok(tile.clone()));
+                    *entry = CacheEntry::Ready {
+                        tile: tile.clone(),
+                        last_used: AtomicU64::new(stamp),
+                    };
+                    Some(now)
+                }
+                _ => None,
+            })
+            .flatten();
+        if now_bytes.is_none() {
+            flight.set_outcome(Ok(tile));
+        }
+        flight.notify.notify_waiters();
+        if let Some(now) = now_bytes {
+            let limit = self.effective_limit();
+            if now > limit {
+                self.budget.evict_to_limit(self, limit);
+            }
+        }
+    }
+
+    /// Identity-checked failure for an [`InFlightGuard`]: records `err` on `flight`, removes
+    /// `key` only if `flight` is still the active entry, and unconditionally wakes waiters (#1662).
+    fn fail_flight(&self, key: &BlockKey, flight: &Arc<InFlightBlock>, err: Arc<IoError>) {
+        flight.set_outcome(Err(err));
+        self.map.remove_if(key, |_, v| {
+            matches!(v, CacheEntry::InFlight(cur) if Arc::ptr_eq(cur, flight))
+        });
+        flight.notify.notify_waiters();
+    }
+
+    /// Identity-checked abort for an [`InFlightGuard`]: removes `key` only if `flight` is still
+    /// the active entry, and unconditionally wakes waiters (#1662).
+    fn abort_flight(&self, key: &BlockKey, flight: &Arc<InFlightBlock>) {
+        self.map.remove_if(key, |_, v| {
+            matches!(v, CacheEntry::InFlight(cur) if Arc::ptr_eq(cur, flight))
+        });
+        flight.notify.notify_waiters();
+    }
+
+    /// Create an RAII guard pinned to `flight` that automatically aborts on `Drop` (e.g. HTTP
+    /// client disconnect or panic) unless `complete(tile)` or `fail(err)` is called.
+    pub fn guard(self: &Arc<Self>, key: BlockKey, flight: Arc<InFlightBlock>) -> InFlightGuard {
         InFlightGuard {
             cache: self.clone(),
             key,
+            flight,
             done: false,
         }
     }
@@ -566,6 +677,7 @@ impl EvictTarget for SingleflightBlockCache {
 pub struct InFlightGuard {
     cache: Arc<SingleflightBlockCache>,
     key: BlockKey,
+    flight: Arc<InFlightBlock>,
     done: bool,
 }
 
@@ -581,12 +693,12 @@ impl std::fmt::Debug for InFlightGuard {
 impl InFlightGuard {
     pub fn complete(mut self, tile: Arc<DecodedTile>) {
         self.done = true;
-        self.cache.complete(self.key, tile);
+        self.cache.complete_flight(self.key, &self.flight, tile);
     }
 
     pub fn fail(mut self, err: Arc<IoError>) {
         self.done = true;
-        self.cache.fail(&self.key, err);
+        self.cache.fail_flight(&self.key, &self.flight, err);
     }
 
     pub fn key(&self) -> BlockKey {
@@ -597,7 +709,7 @@ impl InFlightGuard {
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         if !self.done {
-            self.cache.abort(&self.key);
+            self.cache.abort_flight(&self.key, &self.flight);
         }
     }
 }
@@ -822,7 +934,7 @@ mod tests {
     }
 
     fn insert(cache: &SingleflightBlockCache, i: u32) {
-        assert!(matches!(cache.acquire(key(i)), LookupResult::Owner));
+        assert!(matches!(cache.acquire(key(i)), LookupResult::Owner(_)));
         cache.complete(key(i), block());
     }
 
@@ -838,15 +950,21 @@ mod tests {
         }
         assert_eq!(cache.current_bytes(), 16 * BLOCK_BYTES);
 
-        // The 17th block pushes the cache over its cap: the oldest quarter (4 blocks) goes.
+        // The 17th block pushes the cache over its cap: sharded caches drop the oldest eighth
+        // (2 blocks); single-shard builds fall back to a full sweep and drop a quarter (4 blocks).
+        let evicted: u32 = if cfg!(all(feature = "native-io", not(target_arch = "wasm32"))) {
+            2
+        } else {
+            4
+        };
         insert(&cache, 16);
-        for i in 0..4 {
+        for i in 0..evicted {
             assert!(!contains(&cache, i), "block {i} should have been evicted");
         }
-        for i in 4..=16 {
+        for i in evicted..=16 {
             assert!(contains(&cache, i), "block {i} should have been kept");
         }
-        assert_eq!(cache.current_bytes(), 13 * BLOCK_BYTES);
+        assert_eq!(cache.current_bytes(), (17 - evicted as usize) * BLOCK_BYTES);
     }
 
     #[test]
@@ -865,11 +983,22 @@ mod tests {
         for i in [0, 2, 3] {
             assert!(contains(&cache, i), "recently read block {i} was evicted");
         }
-        // The four coldest blocks are now 1, 4, 5 and 6.
-        for i in [1, 4, 5, 6] {
+        // Coldest blocks after touching 0, 2, 3 are 1, 4, 5, 6, ...
+        // Sharded caches drop the oldest eighth (2 blocks: 1, 4); single-shard builds drop a
+        // quarter (4 blocks: 1, 4, 5, 6).
+        let (evicted, kept): (&[u32], &[u32]) =
+            if cfg!(all(feature = "native-io", not(target_arch = "wasm32"))) {
+                (&[1, 4], &[5, 6])
+            } else {
+                (&[1, 4, 5, 6], &[7, 8])
+            };
+        for &i in evicted {
             assert!(!contains(&cache, i), "cold block {i} should have been evicted");
         }
-        assert_eq!(cache.current_bytes(), 13 * BLOCK_BYTES);
+        for &i in kept {
+            assert!(contains(&cache, i), "block {i} should have been kept");
+        }
+        assert_eq!(cache.current_bytes(), (17 - evicted.len()) * BLOCK_BYTES);
     }
 
     #[test]
@@ -889,7 +1018,7 @@ mod tests {
     #[test]
     fn in_flight_entries_are_never_evicted() {
         let cache = SingleflightBlockCache::new(4 * BLOCK_BYTES);
-        assert!(matches!(cache.acquire(key(999)), LookupResult::Owner));
+        assert!(matches!(cache.acquire(key(999)), LookupResult::Owner(_)));
         for i in 0..64 {
             insert(&cache, i);
         }
@@ -902,7 +1031,7 @@ mod tests {
         insert(&cache, 1);
         insert(&cache, 2);
         assert_eq!(cache.current_bytes(), 2 * BLOCK_BYTES);
-        assert!(matches!(cache.acquire(key(99)), LookupResult::Owner));
+        assert!(matches!(cache.acquire(key(99)), LookupResult::Owner(_)));
         cache.clear();
         assert_eq!(cache.current_bytes(), 0);
         assert!(!contains(&cache, 1));
@@ -916,8 +1045,10 @@ mod tests {
     fn singleflight_fail_broadcasts_error_while_drop_signals_cancellation() {
         let cache = Arc::new(SingleflightBlockCache::new(8 * BLOCK_BYTES));
         // 1. Explicit fail() delivers Err(Arc<IoError>) directly to parked waiters.
-        assert!(matches!(cache.acquire(key(1)), LookupResult::Owner));
-        let guard = cache.guard(key(1));
+        let LookupResult::Owner(f1) = cache.acquire(key(1)) else {
+            panic!("expected Owner");
+        };
+        let guard = cache.guard(key(1), f1);
         let LookupResult::Wait(flight) = cache.acquire(key(1)) else {
             panic!("expected Wait");
         };
@@ -932,13 +1063,98 @@ mod tests {
         assert!(cache.peek_state(&key(1)).is_none());
 
         // 2. Dropping guard (cancellation) leaves outcome == None so waiters take over.
-        assert!(matches!(cache.acquire(key(2)), LookupResult::Owner));
-        let guard2 = cache.guard(key(2));
+        let LookupResult::Owner(f2) = cache.acquire(key(2)) else {
+            panic!("expected Owner");
+        };
+        let guard2 = cache.guard(key(2), f2);
         let LookupResult::Wait(flight2) = cache.acquire(key(2)) else {
             panic!("expected Wait");
         };
         drop(guard2);
         assert!(flight2.take_outcome().is_none());
         assert!(cache.peek_state(&key(2)).is_none());
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn detached_inflight_guard_drop_wakes_old_waiter_and_preserves_new_leader_1662() {
+        let cache = Arc::new(SingleflightBlockCache::new(8 * BLOCK_BYTES));
+        let LookupResult::Owner(f1) = cache.acquire(key(10)) else {
+            panic!("expected Owner");
+        };
+        let guard1 = cache.guard(key(10), f1.clone());
+        let LookupResult::Wait(waiter_f1) = cache.acquire(key(10)) else {
+            panic!("expected Wait");
+        };
+
+        let notified = waiter_f1.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        // Detach f1 directly from the map WITHOUT notifying waiters, then install a second leader.
+        let _ = cache.map.remove(&key(10));
+        let LookupResult::Owner(f2) = cache.acquire(key(10)) else {
+            panic!("expected second Owner");
+        };
+        let _guard2 = cache.guard(key(10), f2.clone());
+
+        // Dropping stale guard1 must wake f1's waiters AND must NOT evict f2's live slot.
+        drop(guard1);
+        tokio::time::timeout(std::time::Duration::from_millis(200), notified)
+            .await
+            .expect("detached guard1 drop must wake f1 waiters");
+        match cache.peek_state(&key(10)) {
+            Some(Err(live)) => assert!(Arc::ptr_eq(&live, &f2), "f2 must remain the live flight"),
+            other => panic!("expected live f2, got {other:?}"),
+        }
+        assert_eq!(cache.current_bytes(), 0);
+    }
+
+    #[test]
+    fn portable_notify_unregisters_cancelled_and_repolled_wakers_1662() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Wake, Waker};
+
+        struct CountingWake(AtomicUsize);
+        impl Wake for CountingWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let notify = PortableNotify::new();
+        let wake_dropped = Arc::new(CountingWake(AtomicUsize::new(0)));
+        let wake_live = Arc::new(CountingWake(AtomicUsize::new(0)));
+
+        let w1 = Waker::from(wake_dropped.clone());
+        let w2 = Waker::from(wake_live.clone());
+        let mut cx1 = Context::from_waker(&w1);
+        let mut cx2 = Context::from_waker(&w2);
+
+        let mut f_dropped = Box::pin(notify.notified());
+        let mut f_live = Box::pin(notify.notified());
+
+        // Repeated polls of the same waiter must not duplicate waker references.
+        for _ in 0..5 {
+            assert!(matches!(f_dropped.as_mut().poll(&mut cx1), Poll::Pending));
+        }
+        assert_eq!(Arc::strong_count(&wake_dropped), 3); // local + w1 + 1 stored slot
+
+        assert!(matches!(f_live.as_mut().poll(&mut cx2), Poll::Pending));
+
+        // Dropping the cancelled waiter must release its waker BEFORE notify_waiters fires.
+        drop(f_dropped);
+        drop(w1);
+        assert_eq!(
+            Arc::strong_count(&wake_dropped),
+            1,
+            "dropped PortableNotified must unregister its waker immediately"
+        );
+
+        // Surviving waiter must still be woken cleanly.
+        notify.notify_waiters();
+        assert_eq!(wake_live.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(f_live.as_mut().poll(&mut cx2), Poll::Ready(())));
+        assert_eq!(wake_dropped.0.load(Ordering::SeqCst), 0);
     }
 }

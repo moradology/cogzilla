@@ -86,6 +86,9 @@ pub struct AutoRescaleCache {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     inflight: SyncMap<String, InflightCell>,
     clear_epoch: AtomicU64,
+    /// Serializes miss-path epoch-checked publication (read lock) against `clear()` (write lock)
+    /// without touching the warm `get_cached` hit path (#1663).
+    publish_lock: std::sync::RwLock<()>,
     clock: AtomicU64,
 }
 
@@ -110,15 +113,26 @@ impl AutoRescaleCache {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             inflight: SyncMap::new(),
             clear_epoch: AtomicU64::new(0),
+            publish_lock: std::sync::RwLock::new(()),
             clock: AtomicU64::new(0),
         }
     }
 
     pub fn clear(&self) {
+        let _guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
         self.clear_epoch.fetch_add(1, Ordering::AcqRel);
         self.sketches.clear();
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         self.inflight.clear();
+    }
+
+    fn insert_if_epoch(&self, start_epoch: u64, key: String, sorted: Arc<Vec<f64>>) -> bool {
+        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
+        if self.clear_epoch.load(Ordering::Acquire) != start_epoch {
+            return false;
+        }
+        self.insert_bounded(key, sorted);
+        true
     }
 
     /// Evict only cached rescale sketches whose key references any URI in `uris` (#1224).
@@ -178,16 +192,24 @@ impl AutoRescaleCache {
                 if let Some(hit) = self.get_cached(&key) {
                     return Ok(hit);
                 }
-                let (cell, is_owner) = self.inflight.entry_or_insert_with(
-                    key.clone(),
-                    || {
-                        Arc::new(InFlightSlot {
-                            notify: tokio::sync::Notify::new(),
-                            result: std::sync::Mutex::new(None),
-                        })
-                    },
-                    |cell, inserted| (Arc::clone(cell), inserted),
-                );
+                // Bind flight admission and `start_epoch` under `publish_lock.read()` so `clear()`
+                // (which holds `publish_lock.write()`) can never intervene between admitting the
+                // flight and snapshotting its epoch (#1663).
+                let (cell, is_owner, start_epoch) = {
+                    let _pub_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
+                    let epoch = self.clear_epoch.load(Ordering::Acquire);
+                    let (cell, is_owner) = self.inflight.entry_or_insert_with(
+                        key.clone(),
+                        || {
+                            Arc::new(InFlightSlot {
+                                notify: tokio::sync::Notify::new(),
+                                result: std::sync::Mutex::new(None),
+                            })
+                        },
+                        |cell, inserted| (Arc::clone(cell), inserted),
+                    );
+                    (cell, is_owner, epoch)
+                };
                 if is_owner {
                     let guard = InflightGuard {
                         map: &self.inflight,
@@ -195,7 +217,6 @@ impl AutoRescaleCache {
                         cell: Arc::clone(&cell),
                         completed: false,
                     };
-                    let start_epoch = self.clear_epoch.load(Ordering::Acquire);
                     let Some(f) = sample_fn.take() else {
                         return Err(TilerError::BadRequest(
                             "internal error: singleflight owner executed more than once".into(),
@@ -207,9 +228,7 @@ impl AutoRescaleCache {
                             vals.retain(|v| v.is_finite());
                             vals.sort_by(f64::total_cmp);
                             let arc = Arc::new(vals);
-                            if self.clear_epoch.load(Ordering::Acquire) == start_epoch {
-                                self.insert_bounded(key, Arc::clone(&arc));
-                            }
+                            self.insert_if_epoch(start_epoch, key, Arc::clone(&arc));
                             guard.complete(Ok(Arc::clone(&arc)));
                             Ok(arc)
                         }
@@ -251,9 +270,7 @@ impl AutoRescaleCache {
             vals.retain(|v| v.is_finite());
             vals.sort_by(f64::total_cmp);
             let arc = Arc::new(vals);
-            if self.clear_epoch.load(Ordering::Acquire) == start_epoch {
-                self.insert_bounded(key, Arc::clone(&arc));
-            }
+            self.insert_if_epoch(start_epoch, key, Arc::clone(&arc));
             Ok(arc)
         }
     }
@@ -693,5 +710,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(v2.as_slice(), &[10.0, 20.0, 30.0]);
+    }
+
+    #[tokio::test]
+    async fn pre_clear_v1_cannot_overwrite_post_clear_v2_1663() {
+        let cache = Arc::new(AutoRescaleCache::new());
+        let started_v1 = Arc::new(tokio::sync::Notify::new());
+        let release_v1 = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = Arc::clone(&cache);
+        let s1 = Arc::clone(&started_v1);
+        let r1 = Arc::clone(&release_v1);
+        let h1 = tokio::spawn(async move {
+            c1.get_or_sample("race_key".into(), || async move {
+                s1.notify_one();
+                r1.notified().await;
+                Ok(vec![1.0, 2.0])
+            })
+            .await
+            .unwrap()
+        });
+
+        started_v1.notified().await;
+        // Clear, admit and publish v2 BEFORE releasing v1.
+        cache.clear();
+        let v2 = cache
+            .get_or_sample("race_key".into(), || async move { Ok(vec![20.0, 30.0]) })
+            .await
+            .unwrap();
+        assert_eq!(v2.as_slice(), &[20.0, 30.0]);
+
+        // Release v1 last: v1 returns its own result, but must NOT overwrite v2.
+        release_v1.notify_one();
+        assert_eq!(h1.await.unwrap().as_slice(), &[1.0, 2.0]);
+        assert_eq!(
+            cache.get_cached("race_key").unwrap().as_slice(),
+            &[20.0, 30.0]
+        );
     }
 }

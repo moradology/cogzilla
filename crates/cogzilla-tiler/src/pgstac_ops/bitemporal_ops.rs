@@ -102,6 +102,31 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
                 || (p.dst_epsg == 4326 && cogs[0].index.geo_keys.projected_cs_type.is_none());
             let resample = if same_crs { p.resampling } else { p.reproject };
 
+            // Preflight planned scene band count against per-window working/held budgets BEFORE
+            // rendering any asset into `scene_bytes` (#1689).
+            let planned_scene_nb: usize = p
+                .assets
+                .iter()
+                .zip(&cogs)
+                .map(|(spec, cog)| {
+                    if let Some(ref idx) = spec.indexes {
+                        idx.len()
+                    } else if !p.bidx.is_empty() {
+                        p.bidx.len()
+                    } else {
+                        (cog.index.full_res().samples_per_pixel as usize).max(1)
+                    }
+                })
+                .sum();
+            if planned_scene_nb > 0
+                && fold.is_none()
+                && Fold::<f32>::working_bytes(method, planned_scene_nb, total_px) > max_work_per_win
+            {
+                return Err(TilerError::BadRequest(
+                    "temporal window image exceeds pixel_selection working memory limit".into(),
+                ));
+            }
+
             let mut scene_bytes: Vec<u8> = Vec::new();
             let mut scene_nb = 0usize;
             let mut scene_integer = true;

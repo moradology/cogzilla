@@ -263,9 +263,16 @@ impl ChunkWindow {
         })
     }
 
-    /// Total number of chunks in this window (`grid_w * grid_h`).
+    /// Exact total number of chunks in this window (`grid_w * grid_h`) in `u64`, immune to
+    /// 32-bit `usize` wraparound on `wasm32` (#1687).
+    #[inline]
+    pub fn chunk_count_u64(&self) -> u64 {
+        u64::from(self.grid_w) * u64::from(self.grid_h)
+    }
+
+    /// Total number of chunks in this window (`grid_w * grid_h`), saturating at `usize::MAX`.
     pub fn chunk_count(&self) -> usize {
-        (self.grid_w as usize) * (self.grid_h as usize)
+        usize::try_from(self.chunk_count_u64()).unwrap_or(usize::MAX)
     }
 
     /// Enforce fan-out and total decoded-byte caps from metadata BEFORE issuing any upstream GET (#386).
@@ -281,14 +288,15 @@ impl ChunkWindow {
         caps: &ZarrCaps,
         num_time_chunks: usize,
     ) -> Result<(), ZarrError> {
-        let count = self.chunk_count().saturating_mul(num_time_chunks);
-        if count > caps.max_chunks_per_request {
+        let count_u64 = self.chunk_count_u64().saturating_mul(num_time_chunks as u64);
+        if count_u64 > caps.max_chunks_per_request as u64 {
             return Err(ZarrError::CapExceeded {
                 kind: "covering chunk count",
-                computed: count,
+                computed: usize::try_from(count_u64).unwrap_or(usize::MAX),
                 cap: caps.max_chunks_per_request,
             });
         }
+        let count = count_u64 as usize;
         let sharding = ShardingConfig::from_meta(meta)?;
         let chunk_shape = sharding
             .as_ref()
@@ -6629,5 +6637,26 @@ mod tests {
             Some(&[20.0f32; 4][..]),
             "double-warm window must return rev-B chunk (1, 0)"
         );
+    }
+
+    #[test]
+    fn chunk_window_u64_count_prevents_32bit_overflow_1687() {
+        let win = ChunkWindow {
+            ifd_w: u32::MAX,
+            ifd_h: u32::MAX,
+            tile_w: 1,
+            tile_h: 1,
+            tx0: 0,
+            ty0: 0,
+            grid_w: 65_536,
+            grid_h: 65_536,
+        };
+        assert_eq!(win.chunk_count_u64(), 1u64 << 32);
+        let meta = ArrayMeta::from_v3(
+            br#"{"zarr_format":3,"node_type":"array","shape":[65536,65536],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,1]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{}}"#,
+        )
+        .unwrap();
+        let err = win.check_caps(&meta, &ZarrCaps::default()).unwrap_err();
+        assert!(matches!(err, ZarrError::CapExceeded { kind: "covering chunk count", .. }));
     }
 }

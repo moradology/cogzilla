@@ -169,6 +169,203 @@ pub(super) fn body_timeout_secs() -> u64 {
     crate::config::Config::global().body_timeout_secs
 }
 
+/// Maximum numeric coordinate scalars per `"coordinates"` geometry field (derived from
+/// `cogzilla_zonal::polygon::MAX_POLYGON_VERTICES * 3` for up to 3-D vertices) enforced BEFORE
+/// building a `serde_json::Value` (#1690).
+const MAX_GEOJSON_VERTICES: usize = cogzilla_tiler::deps::zonal::polygon::MAX_POLYGON_VERTICES;
+const MAX_GEOJSON_COORD_NUMBERS_PER_GEOM: usize = MAX_GEOJSON_VERTICES * 3;
+
+/// Zero-allocation linear byte preflight over an inline GeoJSON payload enforcing feature count
+/// and per-geometry coordinate count BEFORE `serde_json::from_slice::<serde_json::Value>` expands
+/// the JSON tree (#1690).
+pub(super) fn preflight_geojson_bytes(
+    body_bytes: &[u8],
+    max_features: usize,
+    max_coord_numbers: usize,
+) -> Result<(), EngineError> {
+    #[derive(Clone, Copy)]
+    enum KeyHint {
+        None,
+        Features,
+        Coordinates,
+    }
+    enum Frame {
+        Obj { expect_key: bool, pending: KeyHint },
+        Arr { is_features: bool, count: usize, expect_elem: bool },
+    }
+    const MAX_JSON_DEPTH: usize = 128;
+    let mut stack: Vec<Frame> = Vec::with_capacity(16);
+    let mut coords_depth: Option<usize> = None;
+    let mut coord_nums = 0usize;
+    let mut i = 0usize;
+    let n = body_bytes.len();
+
+    while i < n {
+        let b = body_bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if matches!(b, b',' | b':') {
+            if b == b',' {
+                match stack.last_mut() {
+                    Some(Frame::Obj { expect_key, pending }) => {
+                        *expect_key = true;
+                        *pending = KeyHint::None;
+                    }
+                    Some(Frame::Arr { expect_elem, .. }) => *expect_elem = true,
+                    None => {}
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'}' | b']') {
+            stack.pop();
+            if coords_depth.is_some_and(|d| stack.len() < d) {
+                coords_depth = None;
+                coord_nums = 0;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Entering a value in an array: count feature elements at the `"features"` array level.
+        if let Some(Frame::Arr { is_features, count, expect_elem }) = stack.last_mut()
+            && *expect_elem
+        {
+            *expect_elem = false;
+            if *is_features {
+                *count += 1;
+                if max_features > 0 && *count > max_features {
+                    return Err(EngineError::BadRequest(format!(
+                        "FeatureCollection exceeds max {max_features} features"
+                    )));
+                }
+            }
+        }
+
+        match b {
+            b'"' => {
+                let start = i + 1;
+                i += 1;
+                let mut escaped = false;
+                while i < n {
+                    let c = body_bytes[i];
+                    if escaped {
+                        escaped = false;
+                    } else if c == b'\\' {
+                        escaped = true;
+                    } else if c == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                let raw_key = &body_bytes[start..i.min(n)];
+                if i < n {
+                    i += 1;
+                }
+                let depth = stack.len();
+                if let Some(Frame::Obj { expect_key, pending }) = stack.last_mut() {
+                    if *expect_key {
+                        *expect_key = false;
+                        // Match `"features"` only at root object depth (1) so nested
+                        // `properties.features` arrays never trigger a false 400 (#1690).
+                        *pending = if raw_key == b"features" && depth == 1 {
+                            KeyHint::Features
+                        } else if raw_key == b"coordinates" {
+                            KeyHint::Coordinates
+                        } else {
+                            KeyHint::None
+                        };
+                    } else {
+                        *pending = KeyHint::None;
+                    }
+                }
+            }
+            b'{' => {
+                if stack.len() >= MAX_JSON_DEPTH {
+                    return Err(EngineError::BadRequest(format!(
+                        "invalid GeoJSON: nesting depth exceeds limit ({MAX_JSON_DEPTH})"
+                    )));
+                }
+                if let Some(Frame::Obj { pending, .. }) = stack.last_mut() {
+                    *pending = KeyHint::None;
+                }
+                stack.push(Frame::Obj { expect_key: true, pending: KeyHint::None });
+                i += 1;
+            }
+            b'[' => {
+                if stack.len() >= MAX_JSON_DEPTH {
+                    return Err(EngineError::BadRequest(format!(
+                        "invalid GeoJSON: nesting depth exceeds limit ({MAX_JSON_DEPTH})"
+                    )));
+                }
+                let hint = match stack.last_mut() {
+                    Some(Frame::Obj { pending, .. }) => {
+                        let h = *pending;
+                        *pending = KeyHint::None;
+                        h
+                    }
+                    _ => KeyHint::None,
+                };
+                let is_features = matches!(hint, KeyHint::Features);
+                stack.push(Frame::Arr { is_features, count: 0, expect_elem: true });
+                if matches!(hint, KeyHint::Coordinates) && coords_depth.is_none() {
+                    coords_depth = Some(stack.len());
+                    coord_nums = 0;
+                }
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                if coords_depth.is_some() {
+                    coord_nums += 1;
+                    if coord_nums > max_coord_numbers {
+                        return Err(EngineError::BadRequest(format!(
+                            "GeoJSON geometry exceeds maximum vertex limit ({})",
+                            max_coord_numbers / 3
+                        )));
+                    }
+                }
+                if let Some(Frame::Obj { pending, .. }) = stack.last_mut() {
+                    *pending = KeyHint::None;
+                }
+                while i < n
+                    && matches!(
+                        body_bytes[i],
+                        b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
+                    )
+                {
+                    i += 1;
+                }
+            }
+            _ => {
+                if let Some(Frame::Obj { pending, .. }) = stack.last_mut() {
+                    *pending = KeyHint::None;
+                }
+                while i < n && body_bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                if i < n && body_bytes[i] == b {
+                    i += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Preflight feature/vertex bounds without allocating a JSON tree, then parse into `serde_json::Value` (#1690).
+pub(super) fn parse_bounded_geojson(body_bytes: &[u8]) -> Result<serde_json::Value, EngineError> {
+    preflight_geojson_bytes(
+        body_bytes,
+        max_statistics_features(),
+        MAX_GEOJSON_COORD_NUMBERS_PER_GEOM,
+    )?;
+    serde_json::from_slice(body_bytes)
+        .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))
+}
+
 pub(super) fn check_feature_collection_len(len: usize) -> Result<(), EngineError> {
     let cap = max_statistics_features();
     if cap > 0 && len > cap {
@@ -825,5 +1022,16 @@ mod tests {
 
         let err_mosaic = open_first_mosaic_cog(&engine, &[]).await.unwrap_err();
         assert!(matches!(err_mosaic, EngineError::BadGateway(ref s) if s.contains("no readable scenes")));
+    }
+
+    #[test]
+    fn preflight_geojson_bytes_rejects_excess_features_and_vertices_1690() {
+        let fc = br#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}},{"type":"Feature","geometry":null},{"type":"Feature","geometry":null}]}"#;
+        preflight_geojson_bytes(fc, 3, 16).expect("within limits");
+        let err_feat = preflight_geojson_bytes(fc, 2, 16).unwrap_err();
+        assert!(matches!(err_feat, EngineError::BadRequest(ref s) if s.contains("exceeds max 2 features")));
+
+        let err_vert = preflight_geojson_bytes(fc, 10, 4).unwrap_err();
+        assert!(matches!(err_vert, EngineError::BadRequest(ref s) if s.contains("maximum vertex limit")));
     }
 }
