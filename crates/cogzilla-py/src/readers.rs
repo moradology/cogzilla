@@ -436,13 +436,12 @@ async fn open_reader_from_source(
         ReaderSource::CogMemory { bytes } => {
             let mem_uri = "memory://cogzilla_py_buffer.tif";
             let py_store = PyByteStore::from_memory_bytes(mem_uri, bytes.clone());
-            let mut mem_tiler = TilerContext::new(py_store, ctx.cache_bytes);
-            mem_tiler.gpu = if ctx.gpu {
+            let gpu = if ctx.gpu {
                 ctx.tiler().map_err(ReopenError::Context)?.gpu.clone()
             } else {
                 None
             };
-            let mem_tiler = Arc::new(mem_tiler);
+            let mem_tiler = Arc::new(TilerContext::new_with_gpu(py_store, ctx.cache_bytes, gpu));
             let reader = CogReader::open(mem_tiler, mem_uri)
                 .await
                 .map_err(ReopenError::Tiler)?;
