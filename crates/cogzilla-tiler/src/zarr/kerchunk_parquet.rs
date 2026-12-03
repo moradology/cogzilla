@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use cogzilla_parquet::{
     ParquetError, SPECULATIVE_FOOTER_BYTES, decode_row_group_leaves, parse_footer_with_fetch,
@@ -125,6 +125,7 @@ pub struct ParquetRefStore<S> {
     row_groups: Mutex<RowGroupCache>,
     key_validator: Option<Arc<dyn ParquetKeyValidator>>,
     generation: AtomicU64,
+    publish_lock: RwLock<()>,
 }
 
 impl<S> std::fmt::Debug for ParquetRefStore<S> {
@@ -198,6 +199,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             row_groups: Mutex::new(BoundedCache::new(MAX_CACHED_ROW_GROUPS)),
             key_validator: None,
             generation: AtomicU64::new(0),
+            publish_lock: RwLock::new(()),
         })
     }
 
@@ -249,6 +251,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             return false;
         }
 
+        let _publish_guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
         self.footers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -293,7 +296,11 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         None
     }
 
-    async fn load_footer(&self, candidates: &[String]) -> Result<Option<Arc<CachedFooter>>, ZarrError> {
+    async fn load_footer(
+        &self,
+        candidates: &[String],
+        pinned_gen: u64,
+    ) -> Result<Option<Arc<CachedFooter>>, ZarrError> {
         let mut misses = Vec::with_capacity(candidates.len());
         {
             let guard = self.footers.lock().unwrap_or_else(|e| e.into_inner());
@@ -320,16 +327,19 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                 .get_suffix_with_size(&cand, SPECULATIVE_FOOTER_BYTES)
                 .await?
             else {
-                self.footers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        cand,
-                        CachedFooterEntry {
-                            validator: pre_validator,
-                            footer: None,
-                        },
-                    );
+                let _publish_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
+                if self.refs_generation() == pinned_gen {
+                    self.footers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            cand,
+                            CachedFooterEntry {
+                                validator: pre_validator,
+                                footer: None,
+                            },
+                        );
+                }
                 continue;
             };
             let meta = parse_footer_with_fetch(
@@ -365,16 +375,21 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                 meta: Arc::new(meta),
                 rg_row_starts,
             });
-            self.footers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    cand,
-                    CachedFooterEntry {
-                        validator: pre_validator,
-                        footer: Some(Arc::clone(&entry)),
-                    },
-                );
+            {
+                let _publish_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
+                if self.refs_generation() == pinned_gen {
+                    self.footers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            cand,
+                            CachedFooterEntry {
+                                validator: pre_validator,
+                                footer: Some(Arc::clone(&entry)),
+                            },
+                        );
+                }
+            }
             return Ok(Some(entry));
         }
 
@@ -385,6 +400,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         &self,
         footer: &CachedFooter,
         rg_idx: usize,
+        pinned_gen: u64,
     ) -> Result<Arc<Vec<Option<ChunkLocation>>>, ZarrError> {
         let cache_key = (footer.parq_key.clone(), rg_idx);
         if let Some(hit) = self
@@ -510,10 +526,15 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         }
 
         let arc = Arc::new(locations);
-        self.row_groups
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(cache_key, Arc::clone(&arc));
+        {
+            let _publish_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
+            if self.refs_generation() == pinned_gen {
+                self.row_groups
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, Arc::clone(&arc));
+            }
+        }
         Ok(arc)
     }
 }
@@ -579,9 +600,14 @@ impl<S: ZarrStore> VirtualChunkResolver for ParquetRefStore<S> {
                     .push((slot, row_in_file));
             }
 
+            // Pin `refs_generation()` once for this resolution batch so concurrent
+            // `revalidate_refs()` cannot allow generation-N footers/row-groups to publish under
+            // generation-(N+1) (#1703).
+            let pinned_gen = self.refs_generation();
+
             // Deduplicate footer loads per distinct partition file, then group slots by (footer, rg_idx).
             for (candidates, slots) in file_groups {
-                let Some(footer) = self.load_footer(&candidates).await? else {
+                let Some(footer) = self.load_footer(&candidates, pinned_gen).await? else {
                     for (slot, _) in slots {
                         out[slot] = Some(ChunkLocation::StoreKey(
                             keys[slot].trim_start_matches('/').to_string(),
@@ -608,7 +634,7 @@ impl<S: ZarrStore> VirtualChunkResolver for ParquetRefStore<S> {
                     by_rg.entry(rg_idx).or_default().push((slot, local_row));
                 }
                 for (rg_idx, rg_slots) in by_rg {
-                    let locs = self.load_row_group(&footer, rg_idx).await?;
+                    let locs = self.load_row_group(&footer, rg_idx, pinned_gen).await?;
                     for (slot, local_row) in rg_slots {
                         out[slot] = locs.get(local_row).cloned().flatten();
                     }
@@ -625,13 +651,30 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
         self.inner.has_decoded_chunk_cache()
     }
 
+    fn decoded_chunk_generation(&self) -> u64 {
+        self.refs_generation()
+    }
+
     fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
-        let scoped = format!("parqgen/{}/{key}", self.refs_generation());
+        self.get_decoded_chunk_at(key, self.refs_generation())
+    }
+
+    fn get_decoded_chunk_at(&self, key: &str, generation: u64) -> Option<Arc<Vec<u8>>> {
+        let scoped = format!("parqgen/{generation}/{key}");
         self.inner.get_decoded_chunk(&scoped)
     }
 
     fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
-        let scoped = format!("parqgen/{}/{key}", self.refs_generation());
+        let generation = self.refs_generation();
+        self.put_decoded_chunk_at(key, generation, bytes);
+    }
+
+    fn put_decoded_chunk_at(&self, key: &str, generation: u64, bytes: Arc<Vec<u8>>) {
+        let _publish_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
+        if self.refs_generation() != generation {
+            return;
+        }
+        let scoped = format!("parqgen/{generation}/{key}");
         self.inner.put_decoded_chunk(&scoped, bytes);
     }
 
@@ -1228,5 +1271,166 @@ mod tests {
         backing.put("v/refs.0.parq", parq_v2, None);
         assert!(run_async(pstore.revalidate_refs()));
         assert_eq!(pstore.refs_generation(), 2);
+    }
+
+    #[tokio::test]
+    async fn parquet_ref_store_generation_advance_between_lookup_and_insert_does_not_poison_next_gen()
+    {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        struct DecodedCachingStore {
+            inner: Arc<MutableCountingStore>,
+            decoded: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+            pause_range: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+        }
+
+        impl ZarrStore for DecodedCachingStore {
+            fn has_decoded_chunk_cache(&self) -> bool {
+                true
+            }
+
+            fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+                self.decoded.lock().unwrap().get(key).cloned()
+            }
+
+            fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
+                self.decoded.lock().unwrap().insert(key.to_string(), bytes);
+            }
+
+            fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                let inner = Arc::clone(&self.inner);
+                let key = key.to_string();
+                Box::pin(async move { SharedMutableStore(inner).get(&key).await })
+            }
+
+            fn get_suffix_with_size<'a>(
+                &'a self,
+                key: &'a str,
+                suffix_bytes: u64,
+            ) -> BoxFuture<'a, Result<Option<(Vec<u8>, u64)>, ZarrError>> {
+                let inner = Arc::clone(&self.inner);
+                let key = key.to_string();
+                Box::pin(async move {
+                    SharedMutableStore(inner)
+                        .get_suffix_with_size(&key, suffix_bytes)
+                        .await
+                })
+            }
+
+            fn get_ranges_for_key<'a>(
+                &'a self,
+                key: &'a str,
+                ranges: &'a [(u64, u64)],
+            ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+                let inner = Arc::clone(&self.inner);
+                let key = key.to_string();
+                let ranges = ranges.to_vec();
+                let gate = self.pause_range.lock().unwrap().take();
+                Box::pin(async move {
+                    let out = SharedMutableStore(inner)
+                        .get_ranges_for_key(&key, &ranges)
+                        .await?;
+                    if let Some((entered, release)) = gate {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    Ok(out)
+                })
+            }
+        }
+
+        let chunk_v1: Vec<u8> = [1.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let chunk_v2: Vec<u8> = [99.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let parq_v1 = build_two_rg_parquet(&[
+            ("https://cdn.example/c1.bin", 0, chunk_v1.len() as i64, None),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+        ]);
+        let parq_v2 = build_two_rg_parquet(&[
+            ("https://cdn.example/c2.bin", 0, chunk_v2.len() as i64, None),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+            ("", 0, 0, None),
+        ]);
+        let zmeta = serde_json::json!({
+            "zarr_consolidated_format": 1,
+            "record_size": 10,
+            "metadata": {
+                ".zgroup": { "zarr_format": 2 },
+                "v/.zarray": {
+                    "zarr_format": 2,
+                    "shape": [2, 2],
+                    "chunks": [2, 2],
+                    "dtype": "<f4",
+                    "compressor": null,
+                    "fill_value": "NaN",
+                    "order": "C",
+                    "filters": null
+                }
+            }
+        });
+        let zmeta_bytes = serde_json::to_vec(&zmeta).unwrap();
+
+        let backing = Arc::new(MutableCountingStore::new());
+        backing.put(".zmetadata", zmeta_bytes.clone(), Some("meta-v1"));
+        backing.put("v/refs.0.parq", parq_v1, Some("refs-v1"));
+        backing.put("https://cdn.example/c1.bin", chunk_v1.clone(), Some("c1"));
+        backing.put("https://cdn.example/c2.bin", chunk_v2.clone(), Some("c2"));
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let wrapper = DecodedCachingStore {
+            inner: Arc::clone(&backing),
+            decoded: Mutex::new(HashMap::new()),
+            pause_range: Mutex::new(Some((Arc::clone(&entered), Arc::clone(&release)))),
+        };
+        let kv: Arc<dyn ParquetKeyValidator> = Arc::clone(&backing) as Arc<dyn ParquetKeyValidator>;
+        let pstore = Arc::new(
+            ParquetRefStore::from_zmetadata_bytes(
+                wrapper,
+                "https://cdn.example/store.parq",
+                &zmeta_bytes,
+            )
+            .unwrap()
+            .with_key_validator(kv),
+        );
+
+        // 1. Capture gen-0 before lookup; start gen-0 resolution which pauses inside row-group load.
+        let gen0 = pstore.decoded_chunk_generation();
+        assert_eq!(gen0, 0);
+        assert!(pstore.get_decoded_chunk_at("v/0.0", gen0).is_none());
+
+        let p_task = Arc::clone(&pstore);
+        let resolve_v1 = tokio::spawn(async move { p_task.resolve_chunk("v/0.0").await.unwrap() });
+        entered.notified().await;
+
+        // 2. While gen-0 row-group load is paused, replace partition and advance generation to 1.
+        backing.put("v/refs.0.parq", parq_v2, Some("refs-v2"));
+        assert!(pstore.revalidate_refs().await);
+        assert_eq!(pstore.refs_generation(), 1);
+
+        // 3. Release paused gen-0 row-group load and attempt stale gen-0 decoded-chunk insert.
+        release.notify_one();
+        let loc_v1 = resolve_v1.await.unwrap().expect("gen-0 location");
+        assert!(matches!(loc_v1, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/c1.bin"));
+        pstore.put_decoded_chunk_at("v/0.0", gen0, Arc::new(chunk_v1));
+
+        // 4. Generation-1 decoded cache MUST NOT be poisoned by gen-0 data, and row-group cache
+        //    MUST NOT have cached the stale gen-0 row group!
+        assert!(
+            pstore.get_decoded_chunk_at("v/0.0", 1).is_none(),
+            "gen-0 insert must not poison gen-1 decoded chunk cache"
+        );
+        assert!(pstore.get_decoded_chunk("v/0.0").is_none());
+
+        let loc_v2 = pstore.resolve_chunk("v/0.0").await.unwrap().expect("gen-1 location");
+        assert!(
+            matches!(loc_v2, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/c2.bin"),
+            "gen-1 resolve must see c2.bin, not stale gen-0 row group: {loc_v2:?}"
+        );
     }
 }

@@ -227,6 +227,22 @@ impl EvictTarget for ZarrGeoCache {
     }
 }
 
+/// Freshness model for a cached Zarr store hierarchy.
+///
+/// Separates genuinely immutable content-addressed snapshots (e.g. a pinned Icechunk snapshot,
+/// where the snapshot ID freezes all manifests and chunks) from ordinary mutable Zarr stores
+/// (where a root `zarr.json`/`.zmetadata` validator only validates hierarchy metadata and does
+/// not freeze individual chunks or shards).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreFreshness {
+    /// Content-addressed snapshot whose chunks/shards are immutable for the lifetime of the
+    /// snapshot ID.
+    ImmutableSnapshot,
+    /// Ordinary mutable Zarr store where individual chunks/shards may be rewritten independently
+    /// of root metadata.
+    MutableStore,
+}
+
 /// Cached opened Zarr hierarchy + optional layered virtual store + per-validator [`ZarrGeoCache`].
 pub struct CachedZarrStore {
     pub hierarchy: Arc<ZarrHierarchy>,
@@ -235,6 +251,7 @@ pub struct CachedZarrStore {
         Option<Arc<dyn super::kerchunk_parquet::ParquetRefsRevalidator>>,
     pub(crate) base_validator: String,
     pub validator: String,
+    pub(crate) freshness: StoreFreshness,
     pub geo_cache: Arc<ZarrGeoCache>,
     pub fetched_at: Timestamp,
     pub last_used: AtomicU64,
@@ -487,7 +504,8 @@ impl ZarrHierarchyCache {
         {
             return Some(gc);
         }
-        if let Some(sid) = validator.strip_prefix("icechunk:") {
+        if let Some(rest) = validator.strip_prefix("icechunk:") {
+            let sid = rest.split('|').next().unwrap_or(rest);
             let hkey = format!("{url}#snap:{sid}");
             if let Some(gc) = self
                 .map
@@ -564,6 +582,7 @@ pub(crate) struct OwnedRangeFlight<'a> {
     key: Arc<str>,
     flight: Arc<RangeFlight>,
     cache: &'a ZarrRemoteChunkCache,
+    start_epoch: u64,
     finished: bool,
 }
 
@@ -583,7 +602,18 @@ impl OwnedRangeFlight<'_> {
     }
 
     pub(crate) fn finish_ok(mut self, compact: Bytes) {
-        self.cache.put(Arc::clone(&self.key), compact.clone());
+        // Guard ready-cache publication with `publish_lock.read()` + `clear_epoch` so a pre-clear
+        // flight finishing after `clear()` can never republish stale bytes into `inner` (#1703).
+        {
+            let _publish_guard = self
+                .cache
+                .publish_lock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.cache.clear_epoch.load(Ordering::Acquire) == self.start_epoch {
+                self.cache.put(Arc::clone(&self.key), compact.clone());
+            }
+        }
         self.remove_from_stripe();
         let _ = self.flight.tx.send(Some(Ok(Some(compact))));
         self.finished = true;
@@ -628,6 +658,10 @@ pub struct ZarrRemoteChunkCache {
     range_flights: Box<[RangeFlightStripe]>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     range_flights_inflight: std::sync::atomic::AtomicUsize,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    clear_epoch: AtomicU64,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    publish_lock: std::sync::RwLock<()>,
 }
 
 impl std::fmt::Debug for ZarrRemoteChunkCache {
@@ -656,6 +690,10 @@ impl ZarrRemoteChunkCache {
                 .into_boxed_slice(),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             range_flights_inflight: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            clear_epoch: AtomicU64::new(0),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            publish_lock: std::sync::RwLock::new(()),
         }
     }
 
@@ -674,6 +712,7 @@ impl ZarrRemoteChunkCache {
         let mut guard = stripe
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let start_epoch = self.clear_epoch.load(Ordering::Acquire);
         let mut claims = Vec::with_capacity(keys.len());
         for key in keys {
             if let Some(hit) = self.inner.get(key) {
@@ -690,6 +729,7 @@ impl ZarrRemoteChunkCache {
                     key: Arc::clone(key),
                     flight,
                     cache: self,
+                    start_epoch,
                     finished: false,
                 }));
             }
@@ -732,12 +772,40 @@ impl ZarrRemoteChunkCache {
         self.size_cache.get(uri).flatten()
     }
 
+    pub(crate) fn remove(&self, key: &str) {
+        self.inner.remove(key);
+    }
+
+    pub(crate) fn remove_size(&self, uri: &str) {
+        self.size_cache.remove(uri);
+    }
+
     pub fn put(&self, uri: Arc<str>, bytes: Bytes) {
         let len = bytes.len() as u64;
         self.inner.put(uri, bytes, len);
     }
 
     pub fn clear(&self) {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        let _publish_guard = self
+            .publish_lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+            for stripe in self.range_flights.iter() {
+                let mut guard = stripe
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let detached = guard.len();
+                guard.clear();
+                if detached > 0 {
+                    self.range_flights_inflight
+                        .fetch_sub(detached, Ordering::Relaxed);
+                }
+            }
+        }
         self.inner.clear();
         self.size_cache.clear();
     }
@@ -761,7 +829,8 @@ impl ZarrRemoteChunkCache {
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub(crate) type TailFlightOutcome = Result<Option<(Bytes, u64, u64)>, Arc<cogzilla_io::IoError>>;
+pub(crate) type TailFlightOutcome =
+    Result<Option<(Bytes, u64, u64, Option<String>)>, Arc<cogzilla_io::IoError>>;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 struct TailFlight {
@@ -774,9 +843,10 @@ type TailFlightStripe = std::sync::Mutex<std::collections::HashMap<Arc<str>, Arc
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub(crate) struct OwnedTailFlight<'a> {
     stripe: &'a TailFlightStripe,
-    inflight_counter: &'a std::sync::atomic::AtomicUsize,
+    cache: &'a ZarrShardIndexCache,
     key: Arc<str>,
     flight: Arc<TailFlight>,
+    start_epoch: u64,
     finished: bool,
 }
 
@@ -791,7 +861,25 @@ impl OwnedTailFlight<'_> {
             && Arc::ptr_eq(cur, &self.flight)
             && guard.remove(&self.key).is_some()
         {
-            self.inflight_counter.fetch_sub(1, Ordering::Relaxed);
+            self.cache.tail_flights_inflight.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn put_index_if_fresh(
+        &self,
+        key: Arc<str>,
+        bytes: Bytes,
+        total_size: u64,
+        validator: Option<String>,
+    ) {
+        let _publish_guard = self
+            .cache
+            .publish_lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.cache.clear_epoch.load(Ordering::Acquire) == self.start_epoch {
+            self.cache
+                .put_with_validator(key, bytes, total_size, validator);
         }
     }
 
@@ -837,13 +925,17 @@ impl Drop for SpeculativeCreditGuard<'_> {
 /// separated from [`ZarrRemoteChunkCache`] so large inner-chunk reads can never evict tiny
 /// shard indexes.
 pub struct ZarrShardIndexCache {
-    inner: SingleflightLruCache<(Bytes, u64)>,
+    inner: SingleflightLruCache<(Bytes, u64, Option<String>)>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     tail_flights: Box<[TailFlightStripe]>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     tail_flights_inflight: std::sync::atomic::AtomicUsize,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     speculative_inflight_bytes: AtomicU64,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    clear_epoch: AtomicU64,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    publish_lock: std::sync::RwLock<()>,
 }
 
 impl std::fmt::Debug for ZarrShardIndexCache {
@@ -868,6 +960,10 @@ impl ZarrShardIndexCache {
             tail_flights_inflight: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             speculative_inflight_bytes: AtomicU64::new(0),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            clear_epoch: AtomicU64::new(0),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            publish_lock: std::sync::RwLock::new(()),
         }
     }
 
@@ -884,6 +980,7 @@ impl ZarrShardIndexCache {
         let mut guard = stripe
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let start_epoch = self.clear_epoch.load(Ordering::Acquire);
         if let Some(existing) = guard.get(canonical_key) {
             TailClaim::Follower(existing.tx.subscribe())
         } else {
@@ -893,9 +990,10 @@ impl ZarrShardIndexCache {
             self.tail_flights_inflight.fetch_add(1, Ordering::Relaxed);
             TailClaim::Owner(OwnedTailFlight {
                 stripe,
-                inflight_counter: &self.tail_flights_inflight,
+                cache: self,
                 key: Arc::clone(canonical_key),
                 flight,
+                start_epoch,
                 finished: false,
             })
         }
@@ -938,12 +1036,34 @@ impl ZarrShardIndexCache {
     }
 
     pub fn get(&self, key: &str) -> Option<(Bytes, u64)> {
+        self.inner.get(key).map(|(b, sz, _)| (b, sz))
+    }
+
+    pub(crate) fn get_with_validator(&self, key: &str) -> Option<(Bytes, u64, Option<String>)> {
         self.inner.get(key)
     }
 
     pub fn put(&self, key: Arc<str>, bytes: Bytes, total_size: u64) {
+        self.put_with_validator(key, bytes, total_size, None);
+    }
+
+    pub(crate) fn put_with_validator(
+        &self,
+        key: Arc<str>,
+        bytes: Bytes,
+        total_size: u64,
+        validator: Option<String>,
+    ) {
         let len = bytes.len() as u64;
-        self.inner.put(key, (bytes, total_size), len);
+        self.inner.put(key, (bytes, total_size, validator), len);
+    }
+
+    pub(crate) fn remove_uri(&self, uri: &str) {
+        let with_gen = format!("{uri}\0");
+        let with_suffix = format!("{uri}#");
+        self.inner.retain_keys(|k| {
+            k != uri && !k.starts_with(&with_gen) && !k.starts_with(&with_suffix)
+        });
     }
 
     pub async fn get_or_fetch<F, Fut>(
@@ -956,12 +1076,56 @@ impl ZarrShardIndexCache {
         Fut: std::future::Future<Output = Result<Option<(Bytes, u64)>, ZarrError>>,
     {
         self.inner
-            .get_or_try_fetch_opt(key, |_, (bytes, _)| bytes.len() as u64, fetch)
+            .get_or_try_fetch_opt(
+                key,
+                |_, (bytes, _, _)| bytes.len() as u64,
+                || async move {
+                    Ok(fetch()
+                        .await?
+                        .map(|(b, sz)| (b, sz, None)))
+                },
+            )
             .await
-            .map(|o| o.map(|(b, sz)| (b.to_vec(), sz)))
+            .map(|o| o.map(|(b, sz, _)| (b.to_vec(), sz)))
+    }
+
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    pub(crate) async fn get_or_fetch_with_validator<F, Fut>(
+        &self,
+        key: &str,
+        fetch: F,
+    ) -> Result<Option<(Vec<u8>, u64, Option<String>)>, ZarrError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Option<(Bytes, u64, Option<String>)>, ZarrError>>,
+    {
+        self.inner
+            .get_or_try_fetch_opt(key, |_, (bytes, _, _)| bytes.len() as u64, fetch)
+            .await
+            .map(|o| o.map(|(b, sz, v)| (b.to_vec(), sz, v)))
     }
 
     pub fn clear(&self) {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        let _publish_guard = self
+            .publish_lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+            for stripe in self.tail_flights.iter() {
+                let mut guard = stripe
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let detached = guard.len();
+                guard.clear();
+                if detached > 0 {
+                    self.tail_flights_inflight
+                        .fetch_sub(detached, Ordering::Relaxed);
+                }
+            }
+        }
         self.inner.clear();
     }
 
@@ -1339,6 +1503,7 @@ mod tests {
             parquet_revalidator: None,
             base_validator: "v1".into(),
             validator: "v1".into(),
+            freshness: StoreFreshness::MutableStore,
             geo_cache: Arc::new(ZarrGeoCache::default()),
             fetched_at: Timestamp::now(),
             last_used: AtomicU64::new(stamp),
@@ -1540,5 +1705,55 @@ mod tests {
         assert_eq!(cache.current_bytes(), 0);
         assert_eq!(cache.len(), 0);
         assert!(cache.is_empty());
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[test]
+    fn range_flight_clear_epoch_prevents_stale_loader_from_republishing_after_clear() {
+        let cache = ZarrRemoteChunkCache::new(1024);
+        let uri = "https://example.test/shard/c/0/0";
+        let key: Arc<str> = Arc::from("https://example.test/shard/c/0/0#r:0-16");
+
+        // 1. Loader A claims ownership of `key` and pauses before finishing.
+        let mut claims_a = cache.claim_many(uri, std::slice::from_ref(&key));
+        let flight_a = match claims_a.pop().unwrap() {
+            RangeClaim::Owner(f) => f,
+            _ => panic!("expected loader A to own initial cold range flight"),
+        };
+        assert_eq!(cache.inflight_len(), 1);
+
+        // 2. `clear()` advances the invalidation epoch and detaches A's in-flight slot.
+        cache.clear();
+        assert_eq!(cache.inflight_len(), 0);
+
+        // 3. Post-clear loader B claims the same key: must become a fresh Owner, NOT a Follower of A.
+        let mut claims_b = cache.claim_many(uri, std::slice::from_ref(&key));
+        let flight_b = match claims_b.pop().unwrap() {
+            RangeClaim::Owner(f) => f,
+            RangeClaim::Follower(_) => {
+                panic!("post-clear loader B must not join detached pre-clear flight A")
+            }
+            RangeClaim::Hit(_) => panic!("unexpected hit immediately after clear()"),
+        };
+
+        // 4. Loader B completes and publishes fresh data B.
+        flight_b.finish_ok(Bytes::from_static(b"FRESH_B"));
+        assert_eq!(cache.get(&key), Some(Bytes::from_static(b"FRESH_B")));
+
+        // 5. Stale pre-clear loader A finishes LAST: must NOT overwrite B in ready cache.
+        flight_a.finish_ok(Bytes::from_static(b"STALE_A"));
+        assert_eq!(
+            cache.get(&key),
+            Some(Bytes::from_static(b"FRESH_B")),
+            "stale pre-clear loader A must not clobber post-clear data B"
+        );
+
+        // 6. Subsequent post-clear caller hits B in ready cache.
+        let mut claims_c = cache.claim_many(uri, std::slice::from_ref(&key));
+        match claims_c.pop().unwrap() {
+            RangeClaim::Hit(bytes) => assert_eq!(bytes, Bytes::from_static(b"FRESH_B")),
+            _ => panic!("expected post-clear caller to hit FRESH_B"),
+        }
+        assert_eq!(cache.inflight_len(), 0);
     }
 }

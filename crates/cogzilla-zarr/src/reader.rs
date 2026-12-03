@@ -1498,6 +1498,7 @@ where
 
     if let Some(ref scfg) = sharding {
         let cache_decoded = store.has_decoded_chunk_cache();
+        let cache_gen = store.decoded_chunk_generation();
         let mut misses: Vec<(usize, u32, u32, String, Vec<u64>)> = Vec::with_capacity(jobs.len());
         for (slot, tx, ty) in jobs {
             let mut chunk_coords = base_chunk_coords.clone();
@@ -1510,7 +1511,7 @@ where
                 } else {
                     format!("{prefix}/#sharded/{rel_key}")
                 };
-                if let Some(decoded_bytes) = store.get_decoded_chunk(&cache_key) {
+                if let Some(decoded_bytes) = store.get_decoded_chunk_at(&cache_key, cache_gen) {
                     let plane_bytes = extract_2d_plane_nd(
                         effective_chunk_shape,
                         dtype,
@@ -1593,7 +1594,7 @@ where
                 for result in results {
                     let (slot, cache_key, cached, band) = result?;
                     if let Some(decoded_bytes) = cached {
-                        store.put_decoded_chunk(&cache_key, decoded_bytes);
+                        store.put_decoded_chunk_at(&cache_key, cache_gen, decoded_bytes);
                     }
                     blocks[slot] = Some(band);
                 }
@@ -1601,6 +1602,7 @@ where
         }
     } else {
         let cache_decoded = store.has_decoded_chunk_cache();
+        let cache_gen = store.decoded_chunk_generation();
         let mut miss_jobs: Vec<(usize, u32, u32)> = Vec::with_capacity(jobs.len());
         let mut miss_keys: Vec<String> = Vec::with_capacity(jobs.len());
         for (slot, tx, ty) in jobs {
@@ -1614,7 +1616,7 @@ where
                 format!("{prefix}/{rel_key}")
             };
             if cache_decoded
-                && let Some(decoded_bytes) = store.get_decoded_chunk(&key)
+                && let Some(decoded_bytes) = store.get_decoded_chunk_at(&key, cache_gen)
             {
                 let plane_bytes = extract_2d_plane_nd(
                     effective_chunk_shape,
@@ -1687,7 +1689,7 @@ where
                 for result in results {
                     let (slot, key, cached, band) = result?;
                     if let Some(decoded_bytes) = cached {
-                        store.put_decoded_chunk(&key, decoded_bytes);
+                        store.put_decoded_chunk_at(&key, cache_gen, decoded_bytes);
                     }
                     blocks[slot] = Some(band);
                 }

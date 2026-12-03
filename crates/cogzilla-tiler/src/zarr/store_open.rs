@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use cogzilla_zarr::{IcechunkRef, IcechunkStore, ZarrError, ZarrHierarchy, ZarrStore};
 
-use crate::zarr::cache::{CachedZarrStore, Timestamp, ZarrCaches, ZarrGeoCache};
+use crate::zarr::cache::{CachedZarrStore, StoreFreshness, Timestamp, ZarrCaches, ZarrGeoCache};
 
 use super::kerchunk_parquet::ParquetRefsRevalidator;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -332,6 +332,38 @@ async fn open_byte_store_hierarchy<S: ZarrByteStore>(
     maybe_upgrade_kerchunk_parquet(adapter, base_uri, hierarchy).await
 }
 
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Compute a freshness fingerprint for an Icechunk repository's mutable `config.yaml` without
+/// touching the URL-keyed `remote_chunks` cache.
+async fn icechunk_config_validator<S: ZarrByteStore>(
+    store: &S,
+    backing: &ByteStoreZarrAdapter<S>,
+) -> Result<String, ZarrError> {
+    if let ByteStoreZarrAdapter::ByteStore {
+        base_uri,
+        is_remote: true,
+        ..
+    } = backing
+        && let Some(v) = store
+            .zarr_head_validator(&format!("{base_uri}/config.yaml"))
+            .await
+    {
+        return Ok(format!("cfg:head:{v}"));
+    }
+    match backing.uncached().get("config.yaml").await? {
+        Some(bytes) => Ok(format!("cfg:{}:{:016x}", bytes.len(), fnv1a64(&bytes))),
+        None => Ok("cfg:none".to_string()),
+    }
+}
+
 /// Open an Icechunk repository at `ice_ref`, caching both ref resolution (`ZarrRefCache`) and
 /// snapshot hierarchies (`ZarrHierarchyCache`).
 pub async fn open_icechunk_store<S: ZarrByteStore>(
@@ -361,8 +393,36 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
     };
 
     let hkey = format!("{url}#snap:{snapshot_id}");
-    if let Some(hit) = caches.hierarchies.get_if(&hkey, |entry| {
+    // Within a positive remote TTL window, reuse the cached snapshot store without re-probing
+    // `config.yaml`. Otherwise (local stores, MemoryByteStore, or expired/zero remote TTL),
+    // validate mutable `config.yaml` before reusing a cached snapshot so config changes are
+    // observed even when reopening the exact same `snapshot_id` (#1703).
+    if backing.is_remote_store()
+        && ttl > Duration::ZERO
+        && let Some(hit) = caches.hierarchies.get_if(&hkey, |entry| {
+            if entry.fetched_at.elapsed() >= ttl {
+                return None;
+            }
+            let vs = entry.virtual_store.as_ref()?;
+            caches.hierarchies.touch(entry);
+            Some((
+                ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
+                Arc::clone(&entry.hierarchy),
+                entry.validator.clone(),
+            ))
+        })
+    {
+        return Ok(hit);
+    }
+
+    let cfg_validator = icechunk_config_validator(store, &backing).await?;
+    let expected_validator = format!("icechunk:{snapshot_id}|{cfg_validator}");
+    if let Some(hit) = caches.hierarchies.get_mut_if(&hkey, |entry| {
+        if entry.base_validator != expected_validator {
+            return None;
+        }
         let vs = entry.virtual_store.as_ref()?;
+        entry.fetched_at = Timestamp::now();
         caches.hierarchies.touch(entry);
         Some((
             ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
@@ -376,8 +436,12 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
     let open_lock = caches.hierarchies.acquire_lock(&hkey);
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     let _guard = open_lock.lock().await;
-    if let Some(hit) = caches.hierarchies.get_if(&hkey, |entry| {
+    if let Some(hit) = caches.hierarchies.get_mut_if(&hkey, |entry| {
+        if entry.base_validator != expected_validator {
+            return None;
+        }
         let vs = entry.virtual_store.as_ref()?;
+        entry.fetched_at = Timestamp::now();
         caches.hierarchies.touch(entry);
         Some((
             ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
@@ -403,7 +467,7 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
     };
     let hierarchy = ice.hierarchy();
     let vstore: Arc<dyn ZarrStore> = ice;
-    let validator = format!("icechunk:{snapshot_id}");
+    let validator = expected_validator;
     caches.metrics.stores_opened.fetch_add(1, Ordering::Relaxed);
     let stamp = caches.hierarchies.next_stamp();
     caches.hierarchies.insert_and_evict(
@@ -414,6 +478,7 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
             parquet_revalidator: None,
             base_validator: validator.clone(),
             validator: validator.clone(),
+            freshness: StoreFreshness::ImmutableSnapshot,
             #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
             geo_cache: Arc::new(ZarrGeoCache::default()),
             fetched_at: Timestamp::now(),
@@ -576,6 +641,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     parquet_revalidator,
                     base_validator,
                     validator: validator.clone(),
+                    freshness: StoreFreshness::MutableStore,
                     #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
                     geo_cache: Arc::new(ZarrGeoCache::default()),
                     fetched_at: Timestamp::now(),
@@ -604,7 +670,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     caches.hierarchies.touch(entry);
                     let out_store = match &entry.virtual_store {
                         Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
-                        None => adapter.with_cache_scope(&entry.base_validator),
+                        None => adapter.with_cache_scope(&entry.validator),
                     };
                     Some((
                         out_store,
@@ -628,7 +694,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     caches.hierarchies.touch(entry);
                     let out_store = match &entry.virtual_store {
                         Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
-                        None => adapter.with_cache_scope(&entry.base_validator),
+                        None => adapter.with_cache_scope(&entry.validator),
                     };
                     Some((
                         out_store,
@@ -705,9 +771,19 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     }
                     entry.fetched_at = Timestamp::now();
                     caches.hierarchies.touch(entry);
+                    // On ordinary mutable Zarr stores, root metadata ETag validates the
+                    // hierarchy but does NOT freeze individual chunks or shards (#1703).
+                    // Advance a fresh chunk-cache scope after TTL expiry while still reusing
+                    // the parsed hierarchy.
+                    if entry.virtual_store.is_none()
+                        && entry.freshness == StoreFreshness::MutableStore
+                    {
+                        let seq = STORE_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed);
+                        entry.validator = format!("{remote_validator}#mgen:{seq}");
+                    }
                     let out_store = match &entry.virtual_store {
                         Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
-                        None => adapter.with_cache_scope(&entry.base_validator),
+                        None => adapter.with_cache_scope(&entry.validator),
                     };
                     Some((
                         out_store,
@@ -776,6 +852,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     parquet_revalidator,
                     base_validator,
                     validator: validator.clone(),
+                    freshness: StoreFreshness::MutableStore,
                     #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
                     geo_cache: Arc::new(ZarrGeoCache::default()),
                     fetched_at: Timestamp::now(),
@@ -1053,5 +1130,230 @@ mod tests {
             v3_val2, v3_val1,
             "v/zarr.json edit must invalidate v3walk validator"
         );
+    }
+
+    #[tokio::test]
+    async fn http_shard_replacement_with_fixed_root_metadata_detects_etag_mismatch_and_returns_consistent_chunk_1703()
+    {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+
+        use cogzilla_io::CogStore;
+        use cogzilla_zarr::{ShardIndexCache, ShardingConfig};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let build_shard = |c0: &[u8], c1: &[u8], swapped: bool| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(48);
+            if !swapped {
+                buf.extend_from_slice(c0);
+                buf.extend_from_slice(c1);
+                buf.extend_from_slice(&0u64.to_le_bytes());
+                buf.extend_from_slice(&8u64.to_le_bytes());
+                buf.extend_from_slice(&8u64.to_le_bytes());
+                buf.extend_from_slice(&8u64.to_le_bytes());
+            } else {
+                buf.extend_from_slice(c1);
+                buf.extend_from_slice(c0);
+                buf.extend_from_slice(&8u64.to_le_bytes());
+                buf.extend_from_slice(&8u64.to_le_bytes());
+                buf.extend_from_slice(&0u64.to_le_bytes());
+                buf.extend_from_slice(&8u64.to_le_bytes());
+            }
+            buf
+        };
+
+        let zarr_json = br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [1, 4],
+            "data_type": "float32",
+            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 4] } },
+            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+            "fill_value": "NaN",
+            "codecs": [{
+                "name": "sharding_indexed",
+                "configuration": {
+                    "chunk_shape": [1, 2],
+                    "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                    "index_codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                    "index_location": "end"
+                }
+            }],
+            "dimension_names": ["y", "x"]
+        }"#
+        .to_vec();
+
+        let v1_c0: Vec<u8> = [1.0f32, 2.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        let v1_c1: Vec<u8> = [3.0f32, 4.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        let v2_c0: Vec<u8> = [100.0f32, 200.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        let v2_c1: Vec<u8> = [300.0f32, 400.0].into_iter().flat_map(f32::to_le_bytes).collect();
+
+        let shard_v1 = build_shard(&v1_c0, &v1_c1, false);
+        let shard_v2 = build_shard(&v2_c0, &v2_c1, true);
+        assert_eq!(shard_v1.len(), shard_v2.len());
+
+        let shard_state = Arc::new(Mutex::new(("\"shard-v1\"".to_string(), shard_v1)));
+        let shard_v2_arc = Arc::new(shard_v2);
+        let swapped_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let precondition_failed_count = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let zj = zarr_json.clone();
+        let ss = Arc::clone(&shard_state);
+        let sv2 = Arc::clone(&shard_v2_arc);
+        let sw = Arc::clone(&swapped_once);
+        let pf = Arc::clone(&precondition_failed_count);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let zj = zj.clone();
+                let ss = Arc::clone(&ss);
+                let sv2 = Arc::clone(&sv2);
+                let sw = Arc::clone(&sw);
+                let pf = Arc::clone(&pf);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    let mut range_hdr: Option<String> = None;
+                    let mut if_match: Option<String> = None;
+                    for line in req.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("range") {
+                                range_hdr = Some(v.trim().to_string());
+                            } else if k.eq_ignore_ascii_case("if-match") {
+                                if_match = Some(v.trim().to_string());
+                            }
+                        }
+                    }
+
+                    if path == "/store/zarr.json" {
+                        let body = if method == "HEAD" { Vec::new() } else { zj };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"root-fixed\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                        return;
+                    }
+
+                    if path == "/store/c/0/0" {
+                        // Gate shard replacement between index suffix read (`bytes=-N`) and
+                        // inner-chunk payload range read (`bytes=start-end`).
+                        let is_suffix = range_hdr
+                            .as_deref()
+                            .is_some_and(|r| r.starts_with("bytes=-"));
+                        if !is_suffix && !sw.swap(true, Ordering::SeqCst) {
+                            *ss.lock().unwrap() = ("\"shard-v2\"".to_string(), (*sv2).clone());
+                        }
+                        let (etag, data) = ss.lock().unwrap().clone();
+                        if let Some(ref cond) = if_match
+                            && cond != &etag
+                        {
+                            pf.fetch_add(1, Ordering::SeqCst);
+                            let resp = format!(
+                                "HTTP/1.1 412 Precondition Failed\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                        if let Some(ref rh) = range_hdr
+                            && let Some(spec) = rh.strip_prefix("bytes=")
+                        {
+                            let total = data.len();
+                            let (s, e_incl) = if let Some(suf) = spec.strip_prefix('-') {
+                                let n: usize = suf.parse().unwrap_or(0);
+                                let start = total.saturating_sub(n);
+                                (start, total - 1)
+                            } else {
+                                let (a, b) = spec.split_once('-').unwrap();
+                                (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())
+                            };
+                            let slice = &data[s..=e_incl];
+                            let resp = format!(
+                                "HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nContent-Range: bytes {s}-{e_incl}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.write_all(slice).await;
+                            return;
+                        }
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(&data).await;
+                        return;
+                    }
+
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let mut cog_store = CogStore::new(1024 * 1024);
+        cog_store.remote_cache_ttl = Duration::ZERO;
+        let caches = Arc::new(ZarrCaches::default());
+        let url = format!("http://{addr}/store");
+
+        let (adapter, hierarchy, val1) =
+            open_store_and_hierarchy_url(&cog_store, &caches, &url)
+                .await
+                .expect("open sharded remote Zarr store");
+        let meta = hierarchy.array("").expect("root array");
+        let cfg = ShardingConfig::from_meta(meta)
+            .unwrap()
+            .expect("sharding config");
+        let index_cache = ShardIndexCache::new();
+
+        // Reading inner chunk [0, 0] fetches v1 index (ETag "shard-v1"), then payload read
+        // triggers shard swap to v2 -> server returns 412 -> adapter evicts stale shard index ->
+        // sharding retries once -> returns consistent v2_c0!
+        let got = cogzilla_zarr::sharding::read_sharded_inner_chunk(
+            &adapter,
+            "",
+            meta,
+            &cfg,
+            &index_cache,
+            &[0, 0],
+        )
+        .await
+        .expect("sharded read should detect 412 and recover with consistent v2 chunk")
+        .expect("chunk present");
+        assert_eq!(precondition_failed_count.load(Ordering::SeqCst), 1);
+        assert_eq!(got, v2_c0);
+
+        // Also verify mutable Zarr store revalidation (ttl == 0) reuses hierarchy while advancing
+        // chunk scope even though root `zarr.json` ETag stayed `"root-fixed"`.
+        let (_adapter2, _h2, val2) = open_store_and_hierarchy_url(&cog_store, &caches, &url)
+            .await
+            .expect("reopen mutable Zarr store");
+        assert_ne!(
+            val1, val2,
+            "mutable Zarr store must not treat fixed root metadata ETag as freezing chunks"
+        );
+        assert_eq!(
+            caches.metrics.stores_opened.load(Ordering::Relaxed),
+            1,
+            "unchanged root metadata ETag should still reuse cached hierarchy"
+        );
+
+        srv.abort();
     }
 }

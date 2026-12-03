@@ -533,6 +533,32 @@ impl<V> SingleflightLruCache<V> {
         res
     }
 
+    pub fn remove(&self, key: &str) -> bool {
+        if let Some((_, entry)) = self.map.remove(key) {
+            if entry.bytes > 0 {
+                self.budget.sub(entry.bytes);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn retain_keys(&self, mut keep: impl FnMut(&str) -> bool) {
+        let mut removed = 0u64;
+        self.map.retain(|k, entry| {
+            if keep(k) {
+                true
+            } else {
+                removed = removed.saturating_add(entry.bytes);
+                false
+            }
+        });
+        if removed > 0 {
+            self.budget.sub(removed);
+        }
+    }
+
     pub fn clear(&self) {
         let mut removed = 0u64;
         self.map.retain(|_, entry| {

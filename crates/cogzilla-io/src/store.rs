@@ -5493,7 +5493,24 @@ impl CogStore {
         uri: &str,
         ranges: &[(u64, u64)],
     ) -> Result<Vec<bytes::Bytes>, IoError> {
-        self.fetch_uri_ranges_with(uri, ranges, None, |&r| r).await
+        self.fetch_uri_ranges_with(uri, ranges, None, None, |&r| r)
+            .await
+    }
+
+    /// Validator-aware variant of [`Self::fetch_uri_ranges`].
+    ///
+    /// When `validator` is present, each coalesced span is fetched with `If-Match` / response
+    /// validator verification via `CogSource::fetch_range_with_meta`, returning
+    /// [`IoError::SourceChanged`] if the upstream object revision changed.
+    pub async fn fetch_uri_ranges_validated(
+        &self,
+        uri: &str,
+        ranges: &[(u64, u64)],
+        validator: Option<&crate::backend::RemoteValidator>,
+    ) -> Result<Vec<bytes::Bytes>, IoError> {
+        let pinned = validator.filter(|v| v.is_present());
+        self.fetch_uri_ranges_with(uri, ranges, None, pinned, |&r| r)
+            .await
     }
 
     /// Fetch multiple typed [`crate::ByteRange`]s from `uri` in caller order, coalescing
@@ -5506,7 +5523,7 @@ impl CogStore {
         uri: &str,
         ranges: &[crate::ByteRange],
     ) -> Result<Vec<bytes::Bytes>, IoError> {
-        self.fetch_uri_ranges_with(uri, ranges, None, |r| r.to_offset_len())
+        self.fetch_uri_ranges_with(uri, ranges, None, None, |r| r.to_offset_len())
             .await
     }
 
@@ -5515,6 +5532,7 @@ impl CogStore {
         uri: &str,
         ranges: &[T],
         gap_threshold_override: Option<u64>,
+        validator: Option<&crate::backend::RemoteValidator>,
         to_offset_len: fn(&T) -> (u64, u64),
     ) -> Result<Vec<bytes::Bytes>, IoError> {
         use crate::backend::{TileByteReq, coalesce_ranges};
@@ -5526,7 +5544,7 @@ impl CogStore {
 
         let source = self.open_source_unchecked(uri)?;
 
-        if ranges.len() == 1 && self.range_coalescer.is_enabled() {
+        if validator.is_none() && ranges.len() == 1 && self.range_coalescer.is_enabled() {
             let (offset, len) = to_offset_len(&ranges[0]);
             if len == 0 {
                 return Ok(vec![bytes::Bytes::new()]);
@@ -5586,7 +5604,15 @@ impl CogStore {
         let mut fetched_spans = Vec::with_capacity(spans.len());
         if spans.len() <= 1 {
             for span in spans {
-                let bytes = source.fetch_range(span.start, span.end).await?;
+                let bytes = if let Some(val) = validator {
+                    let rr = source
+                        .fetch_range_with_meta(span.start, span.end, Some(val))
+                        .await?;
+                    val.check_response(uri, &rr)?;
+                    rr.bytes
+                } else {
+                    source.fetch_range(span.start, span.end).await?
+                };
                 fetched_spans.push((span, bytes));
             }
         } else {
@@ -5595,11 +5621,21 @@ impl CogStore {
             for span in spans {
                 let src = source.clone();
                 let sem_cloned = std::sync::Arc::clone(&sem);
+                let val_cloned = validator.cloned();
+                let uri_owned = uri.to_string();
                 join_set.spawn(async move {
                     let _permit = sem_cloned.acquire_owned().await.map_err(|_| {
                         IoError::Fs(std::io::Error::other("range batch semaphore closed"))
                     })?;
-                    let bytes = src.fetch_range(span.start, span.end).await?;
+                    let bytes = if let Some(ref val) = val_cloned {
+                        let rr = src
+                            .fetch_range_with_meta(span.start, span.end, Some(val))
+                            .await?;
+                        val.check_response(&uri_owned, &rr)?;
+                        rr.bytes
+                    } else {
+                        src.fetch_range(span.start, span.end).await?
+                    };
                     Ok::<_, IoError>((span, bytes))
                 });
             }
@@ -5639,7 +5675,15 @@ impl CogStore {
         }
 
         for (slot, offset, len) in oversized {
-            out[slot] = source.fetch_range(offset, offset + len).await?;
+            out[slot] = if let Some(val) = validator {
+                let rr = source
+                    .fetch_range_with_meta(offset, offset + len, Some(val))
+                    .await?;
+                val.check_response(uri, &rr)?;
+                rr.bytes
+            } else {
+                source.fetch_range(offset, offset + len).await?
+            };
         }
 
         Ok(out)
@@ -5660,6 +5704,18 @@ impl CogStore {
         self.allowlist.check_url(uri)?;
         let source = self.open_source_unchecked(uri)?;
         source.fetch_suffix_with_size(suffix_bytes).await
+    }
+
+    /// Fetch the last `suffix_bytes` of a URI along with total size and response validators
+    /// (`ETag` / `Last-Modified`).
+    pub async fn fetch_uri_suffix_with_meta(
+        &self,
+        uri: &str,
+        suffix_bytes: u64,
+    ) -> Result<Option<crate::backend::RangeResponse>, IoError> {
+        self.allowlist.check_url(uri)?;
+        let source = self.open_source_unchecked(uri)?;
+        source.fetch_suffix_with_meta(suffix_bytes).await
     }
 
     /// Cheaply probe an HTTP(S) or cloud (`s3://`, `gs://`, `az://`/`abfs://`) URI to extract a

@@ -292,6 +292,8 @@ pub enum ZarrError {
     UpstreamTimeout { key: String, detail: String },
     #[error("origin error or truncated response reading {key:?}: {detail}")]
     UpstreamError { key: String, detail: String },
+    #[error("source object {key:?} changed concurrently during read")]
+    SourceChanged { key: String },
     #[error("request {kind} ({computed}) exceeds configured cap ({cap})")]
     CapExceeded {
         kind: &'static str,
@@ -329,7 +331,7 @@ impl ZarrError {
             | Self::MissingField { .. }
             | Self::BadField { .. }
             | Self::Codec { .. } => ZarrErrorKind::Corrupt,
-            Self::UpstreamError { .. } => ZarrErrorKind::Upstream,
+            Self::UpstreamError { .. } | Self::SourceChanged { .. } => ZarrErrorKind::Upstream,
             Self::Io { .. } => ZarrErrorKind::Io,
         }
     }
