@@ -606,7 +606,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                 TilerOutputFormat::GeoTiff(_) => unreachable!("handled above"),
                 TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => {
                     return Err(TilerError::BadRequest(
-                        "vector output format requires RenderStyle::Vector".into(),
+                        "vector output format requires a vector style".into(),
                     ));
                 }
             };

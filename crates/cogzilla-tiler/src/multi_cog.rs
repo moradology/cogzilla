@@ -973,7 +973,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 crate::plan::BandSelection::Indices(indices) => {
                     if indices.is_empty() {
                         return Err(TilerError::BadRequest(
-                            "BandSelection::Indices must be non-empty".into(),
+                            "band selection indices must be non-empty".into(),
                         ));
                     }
                     let meta = meta_builder.build_band_meta(indices);
@@ -1257,7 +1257,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     }
                     _ => {
                         return Err(TilerError::BadRequest(
-                            "RenderStyle::Vector requires TilerOutputFormat::Mvt or GeoJson".into(),
+                            "vector style requires MVT or GeoJSON output format".into(),
                         ));
                     }
                 };
@@ -1332,7 +1332,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 crate::plan::TilerOutputFormat::Auto => OutputFormat::Png,
                 _ => {
                     return Err(TilerError::BadRequest(
-                        "vector output format requires RenderStyle::Vector".into(),
+                        "vector output format requires a vector style".into(),
                     ));
                 }
             };
@@ -2904,7 +2904,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(err, TilerError::BadRequest(ref m) if m.contains("Mvt or GeoJson")));
+        assert!(matches!(err, TilerError::BadRequest(ref m) if m.contains("MVT or GeoJSON")));
 
         // Non-vector style with Mvt/GeoJson -> BadRequest
         for bad_fmt in [TilerOutputFormat::Mvt, TilerOutputFormat::GeoJson] {
@@ -2923,7 +2923,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                matches!(err, TilerError::BadRequest(ref m) if m.contains("requires RenderStyle::Vector")),
+                matches!(err, TilerError::BadRequest(ref m) if m.contains("requires a vector style")),
                 "unexpected error for {bad_fmt:?}: {err:?}"
             );
         }

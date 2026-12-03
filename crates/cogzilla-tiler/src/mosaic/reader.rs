@@ -847,7 +847,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt
         ) {
             return Err(TilerError::BadRequest(
-                "vector output format requires RenderStyle::Vector".into(),
+                "vector output format requires a vector style".into(),
             ));
         }
         let w = target_geobox.width as usize;
@@ -2105,7 +2105,7 @@ fn encode_mosaic_composited_buffer(
         }
         TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => {
             return Err(TilerError::BadRequest(
-                "vector output format requires RenderStyle::Vector".into(),
+                "vector output format requires a vector style".into(),
             ));
         }
         TilerOutputFormat::Auto | TilerOutputFormat::Raster(_) => {}
