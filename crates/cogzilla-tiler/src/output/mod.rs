@@ -14,6 +14,7 @@ pub mod finalize;
 #[allow(unused_imports, dead_code, unreachable_pub)]
 pub(crate) mod finalize;
 
+pub(crate) mod product;
 pub mod select;
 
 pub use select::{

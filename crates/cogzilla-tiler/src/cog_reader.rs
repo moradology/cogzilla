@@ -71,6 +71,82 @@ impl<S: CogBlockStore> CogReader<S> {
         Self { ctx, cog }
     }
 
+    /// Render `plan` over `geobox` and return both the [`EncodedOutput`] and the full
+    /// [`crate::dispatch::ExecutionReceipt`] (distinguishing true zero-decode passthrough,
+    /// synthesized empty tiles, GPU success, and GPU-declined CPU fallback).
+    pub async fn render_with_receipt(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+    ) -> Result<(EncodedOutput, crate::dispatch::ExecutionReceipt), TilerError> {
+        let _product =
+            crate::output::product::ValidatedProduct::classify(&plan.style, &plan.format)?;
+        if plan.buffer_px == 0 {
+            let grid = crate::plan::grid::ValidatedGrid::try_new(geobox)?;
+            let cog = self.ctx.store.with_nodata(&self.cog, plan.nodata_override);
+            let effective_nodata = normalize_nodata_override(&cog, plan.nodata_override);
+
+            if matches!(plan.format, TilerOutputFormat::Auto)
+                && let Some(out) =
+                    try_auto_jpeg_passthrough_inner(&self.ctx, &cog, geobox, plan, effective_nodata)
+                        .await?
+            {
+                return Ok((out, crate::dispatch::ExecutionReceipt::passthrough()));
+            }
+
+            if let TilerOutputFormat::Raster(raster_fmt) = plan.format {
+                let fast_check = crate::plan::XyzFastPathCheck {
+                    style: &plan.style,
+                    format: raster_fmt,
+                    resample: plan.resample,
+                    unscale: plan.unscale,
+                    tile_size: geobox.width,
+                    has_buffer: false,
+                    has_nodata_override: effective_nodata.is_some(),
+                    has_custom_colormap: plan.custom_colormap.is_some(),
+                    has_color_formula: plan.color_formula.is_some(),
+                    return_mask: plan.return_mask,
+                    mosaic_mode: false,
+                };
+                let folded_style = fold_plan_unscale_for_cogs(
+                    &plan.style,
+                    plan.unscale,
+                    raster_fmt,
+                    std::slice::from_ref(&cog),
+                );
+                let eff_style: &RenderStyle = folded_style.as_deref().unwrap_or(&plan.style);
+                if fast_check.can_use_fast_path()
+                    && let Some(tile) = grid.webmercator_xyz()
+                {
+                    let dispatch = TileDispatch {
+                        tile,
+                        tile_size: geobox.width,
+                        style: eff_style,
+                        resample: plan.resample,
+                        format: raster_fmt,
+                        unscale: plan.unscale,
+                    };
+                    let (bytes, receipt) = self
+                        .ctx
+                        .render_tile_style_with_ortho_and_receipt(&cog, dispatch, &plan.ortho)
+                        .await?;
+                    return Ok((
+                        EncodedOutput {
+                            bytes,
+                            content_type: raster_content_type(raster_fmt),
+                            path: receipt.to_render_path(),
+                        },
+                        receipt,
+                    ));
+                }
+            }
+        }
+
+        let out = self.render(geobox, plan).await?;
+        let receipt = crate::dispatch::ExecutionReceipt::from_render_path(out.path);
+        Ok((out, receipt))
+    }
+
     /// Try zero-decode JPEG passthrough for an `Auto`-format tile request (#954).
     ///
     /// Returns `Ok(Some(EncodedOutput))` with `content_type = "image/jpeg"` and
@@ -1079,6 +1155,8 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         };
         let plan = plan.clone();
         async move {
+            let _product =
+                crate::output::product::ValidatedProduct::classify(&plan.style, &plan.format)?;
             let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
             let cog = ctx.store.with_nodata(&cog, plan.nodata_override);
             let effective_nodata = normalize_nodata_override(&cog, plan.nodata_override);
@@ -1389,9 +1467,11 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use cogzilla_io::MemoryByteStore;
+    use cogzilla_proj::tile_bounds_3857;
     use cogzilla_tiff::geotiff::{
         GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
     };
+    use crate::bbox::render_crs_bbox_style_with_ortho;
 
     fn make_3857_tile_cog_bytes(tc: TileCoord, nodata: Option<f64>) -> Vec<u8> {
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tc);
