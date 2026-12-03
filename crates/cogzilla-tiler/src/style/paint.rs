@@ -102,6 +102,11 @@ impl Paint {
     }
 
     /// RGBA for `pixels` pixels. A pixel is transparent when no band of it has a value.
+    ///
+    /// `pixels` is the number of samples **per band** in `selected`: `selected.values` is
+    /// band-major and `selected.values.len()` must equal `selected.bands * pixels` (for
+    /// 3-band RGB/Lupton paints, shorter slices will panic and mismatched lengths will
+    /// misalign the red, green, and blue planes).
     pub fn rgba(&self, selected: &Selected, pixels: usize) -> Vec<u8> {
         self.paint(selected, pixels, |byte| byte)
     }
@@ -110,6 +115,9 @@ impl Paint {
     /// the rescale and the colour map: the formula works on the band's byte and the map is
     /// looked up with what it leaves, which is rio-tiler's order. This is for one band;
     /// a formula for red, green and blue is applied to the finished picture.
+    ///
+    /// As with [`Paint::rgba`], `pixels` is the number of samples **per band** and
+    /// `selected.values.len()` must equal `selected.bands * pixels`.
     pub fn rgba_through(&self, selected: &Selected, pixels: usize, levels: &[u8; 256]) -> Vec<u8> {
         self.paint(selected, pixels, |byte| levels[usize::from(byte)])
     }
