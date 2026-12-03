@@ -1639,4 +1639,1342 @@ mod tests {
         let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::Geographic, 8, 8).unwrap();
         exercise_dataset_reader(&reader, &geobox).await;
     }
+
+    fn make_single_band_cog_with(
+        w: u32,
+        h: u32,
+        bbox: [f64; 4],
+        epsg: u16,
+        sample_type: SampleType,
+        nodata: Option<f64>,
+        val_fn: impl Fn(u32, u32) -> f32,
+    ) -> Vec<u8> {
+        let mut raw = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                raw.extend_from_slice(&val_fn(x, y).to_le_bytes());
+            }
+        }
+        write_geotiff_typed_f32_chw_with_options(
+            &raw,
+            sample_type,
+            None,
+            nodata,
+            |v| v,
+            cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                width: w,
+                height: h,
+                bbox,
+                epsg,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        )
+        .to_vec()
+    }
+
+    fn test_tile() -> cogzilla_proj::TileCoord {
+        cogzilla_proj::TileCoord { z: 4, x: 7, y: 6 }
+    }
+
+    fn test_tile_bbox_3857() -> [f64; 4] {
+        let (minx, miny, maxx, maxy) = tile_bounds_3857(test_tile());
+        [minx, miny, maxx, maxy]
+    }
+
+    async fn make_3857_stack(vals: &[f32]) -> (Arc<TilerContext<MemoryByteStore>>, Vec<Arc<OpenedCog>>) {
+        let store = MemoryByteStore::new();
+        let bbox = test_tile_bbox_3857();
+        let mut uris = Vec::with_capacity(vals.len());
+        for (i, &v) in vals.iter().enumerate() {
+            let uri = format!("mem://band_{i}.tif");
+            store.insert(
+                uri.clone(),
+                make_single_band_cog_with(16, 16, bbox, 3857, SampleType::Float32, None, move |_, _| v),
+            );
+            uris.push(uri);
+        }
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let mut cogs = Vec::with_capacity(uris.len());
+        for uri in uris {
+            cogs.push(ctx.open_cog(&uri).await.unwrap());
+        }
+        (ctx, cogs)
+    }
+
+    fn tile_dispatch<'a>(
+        tile: cogzilla_proj::TileCoord,
+        tile_size: u32,
+        style: &'a RenderStyle,
+        resample: cogzilla_kernel::ResampleMode,
+        format: OutputFormat,
+        unscale: bool,
+    ) -> TileDispatch<'a> {
+        TileDispatch {
+            tile,
+            tile_size,
+            style,
+            resample,
+            format,
+            unscale,
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_cog_reader_debug_empty_info_and_try_info() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://a.tif", make_single_band_cog(5.0));
+        store.insert("mem://b.tif", make_single_band_cog(15.0));
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+
+        let empty = MultiCogReader::new(Arc::clone(&ctx), Vec::new());
+        assert!(format!("{empty:?}").contains("cog_count: 0"));
+
+        let empty_info = empty.info();
+        assert_eq!(empty_info.bounds_wgs84, [-180.0, -90.0, 180.0, 90.0]);
+        assert_eq!(empty_info.width, 0);
+        assert_eq!(empty_info.height, 0);
+        assert_eq!(empty_info.band_count, 0);
+        assert!(empty_info.crs.is_none());
+        assert!(empty_info.band_descriptions.is_empty());
+
+        let err = empty.try_info().unwrap_err();
+        assert!(
+            matches!(err, TilerError::BadRequest(ref m) if m.contains("no bands")),
+            "unexpected error: {err:?}"
+        );
+
+        let cogs = vec![
+            ctx.open_cog("mem://a.tif").await.unwrap(),
+            ctx.open_cog("mem://b.tif").await.unwrap(),
+        ];
+        let reader = MultiCogReader::new(ctx, cogs);
+        assert!(format!("{reader:?}").contains("cog_count: 2"));
+
+        let info = reader.try_info().expect("try_info");
+        assert_eq!(info.band_count, 2);
+        assert_eq!(info.width, 16);
+        assert_eq!(info.height, 16);
+        assert!(info.crs.is_some());
+        assert_eq!(info.band_descriptions, vec!["b1".to_string(), "b2".to_string()]);
+        assert!(info.bounds_wgs84.iter().all(|v| v.is_finite()));
+        assert!(info.bounds_wgs84[1] < info.bounds_wgs84[3]);
+    }
+
+    #[tokio::test]
+    async fn build_band_meta_handles_empty_in_range_zero_and_out_of_range() {
+        let store = MemoryByteStore::new();
+        let bbox = [-10.0, 40.0, -9.0, 41.0];
+        store.insert(
+            "mem://u8.tif",
+            make_single_band_cog_with(16, 16, bbox, 4326, SampleType::Uint8, Some(255.0), |_, _| 7.0),
+        );
+        store.insert(
+            "mem://f32.tif",
+            make_single_band_cog_with(16, 16, bbox, 4326, SampleType::Float32, Some(-9999.0), |_, _| 3.5),
+        );
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+
+        let empty = MultiCogReader::new(Arc::clone(&ctx), Vec::new());
+        let empty_meta = empty.build_band_meta(&[1, 3]);
+        assert_eq!(empty_meta.len(), 2);
+        assert_eq!(empty_meta[0].name, "b1");
+        assert_eq!(empty_meta[1].name, "b3");
+
+        let c0 = ctx.open_cog("mem://u8.tif").await.unwrap();
+        let c1 = ctx.open_cog("mem://f32.tif").await.unwrap();
+        let cogs = vec![
+            ctx.store.with_nodata(&c0, Some(255.0)),
+            ctx.store.with_nodata(&c1, Some(-9999.0)),
+        ];
+        let reader = MultiCogReader::new(ctx, cogs);
+        let meta = reader.build_band_meta(&[1, 2, 0, 99]);
+        assert_eq!(meta.len(), 4);
+        assert_eq!(meta[0].name, "b1");
+        assert_eq!(meta[0].source_sample_type, SampleType::Uint8);
+        assert_eq!(meta[0].nodata, Some(255.0));
+        assert_eq!(meta[1].name, "b2");
+        assert_eq!(meta[1].source_sample_type, SampleType::Float32);
+        assert_eq!(meta[1].nodata, Some(-9999.0));
+        // b1=0 saturates to index 0; b1=99 falls back to first COG.
+        assert_eq!(meta[2].name, "b0");
+        assert_eq!(meta[2].source_sample_type, SampleType::Uint8);
+        assert_eq!(meta[3].name, "b99");
+        assert_eq!(meta[3].source_sample_type, SampleType::Uint8);
+    }
+
+    #[tokio::test]
+    async fn empty_multi_cog_reader_rejects_read_render_point_and_statistics() {
+        let store = MemoryByteStore::new();
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let empty = MultiCogReader::new(ctx, Vec::new());
+        let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::Geographic, 8, 8).unwrap();
+
+        let err = empty.read(&geobox, &ReadOpts::default()).await.unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(ref m) if m.contains("at least one COG")));
+
+        let plan = RenderPlan::new(
+            RenderStyle::SingleBand {
+                band_1based: 1,
+                rescale: (0.0, 100.0),
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+            },
+            TilerOutputFormat::Raster(OutputFormat::Png),
+        );
+        let err = empty.render(&geobox, &plan).await.unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(ref m) if m.contains("at least one COG")));
+
+        let err = empty.point(-9.5, 40.5, &PointOpts::default()).await.unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(ref m) if m.contains("at least one COG")));
+
+        let err = empty.statistics(&DatasetStatsOpts::default()).await.unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(ref m) if m.contains("at least one COG")));
+    }
+
+    #[tokio::test]
+    async fn render_multi_cog_tile_rejects_empty_and_over_16_assets() {
+        let store = MemoryByteStore::new();
+        let bbox = test_tile_bbox_3857();
+        store.insert(
+            "mem://one.tif",
+            make_single_band_cog_with(16, 16, bbox, 3857, SampleType::Float32, None, |_, _| 1.0),
+        );
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let cog = ctx.open_cog("mem://one.tif").await.unwrap();
+
+        let req = TileRequest {
+            tile: test_tile(),
+            tile_size: 256,
+            bands: BandRequest::Single {
+                band_1based: 1,
+                rescale: (0.0, 10.0),
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+            },
+            resample: cogzilla_kernel::ResampleMode::Nearest,
+            format: OutputFormat::Png,
+            unscale: false,
+        };
+
+        let err = ctx.render_multi_cog_tile(&[], &req).await.unwrap_err();
+        assert!(
+            matches!(err, TilerError::BadRequest(ref m) if m.contains("1..=16") && m.contains("got 0")),
+            "unexpected error: {err:?}"
+        );
+
+        let too_many: Vec<Arc<OpenedCog>> = (0..17).map(|_| Arc::clone(&cog)).collect();
+        let err = ctx.render_multi_cog_tile(&too_many, &req).await.unwrap_err();
+        assert!(
+            matches!(err, TilerError::BadRequest(ref m) if m.contains("1..=16") && m.contains("got 17")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn render_multi_cog_tile_rejects_unsupported_tile_size_for_raster_and_float() {
+        let (ctx, cogs) = make_3857_stack(&[10.0, 20.0]).await;
+        let style = RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 100.0),
+            colormap: cogzilla_kernel::ColormapName::Grayscale,
+        };
+        let ortho = crate::ortho::OrthoOptions::default();
+
+        for fmt in [OutputFormat::Png, OutputFormat::Npy] {
+            let err = ctx
+                .render_multi_cog_tile_style_with_ortho_and_path(
+                    &cogs,
+                    tile_dispatch(
+                        test_tile(),
+                        128,
+                        &style,
+                        cogzilla_kernel::ResampleMode::Nearest,
+                        fmt,
+                        false,
+                    ),
+                    &ortho,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, TilerError::BadRequest(ref m) if m.contains("unsupported tile_size=128")),
+                "unexpected error for {fmt:?}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn render_multi_cog_tile_rejects_mismatched_grids_and_reexports_work() {
+        let store = MemoryByteStore::new();
+        let bbox = test_tile_bbox_3857();
+        store.insert(
+            "mem://g16.tif",
+            make_single_band_cog_with(16, 16, bbox, 3857, SampleType::Float32, None, |_, _| 10.0),
+        );
+        store.insert(
+            "mem://g32.tif",
+            make_single_band_cog_with(32, 32, bbox, 3857, SampleType::Float32, None, |_, _| 20.0),
+        );
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let c1 = ctx.open_cog("mem://g16.tif").await.unwrap();
+        let c2 = ctx.open_cog("mem://g32.tif").await.unwrap();
+
+        assert!(cogs_share_base_grid(&[Arc::clone(&c1), Arc::clone(&c1)]));
+        assert!(!cogs_share_base_grid(&[Arc::clone(&c1), Arc::clone(&c2)]));
+        assert!(validate_multi_cog_grid(&[Arc::clone(&c1), Arc::clone(&c2)], 0).is_err());
+
+        let reader = MultiCogReader::new(ctx, vec![c1, c2]);
+        let req = TileRequest {
+            tile: test_tile(),
+            tile_size: 256,
+            bands: BandRequest::Rgb {
+                bands_1based: [1, 2, 1],
+                rescale_min: [0.0; 3],
+                rescale_max: [100.0; 3],
+            },
+            resample: cogzilla_kernel::ResampleMode::Nearest,
+            format: OutputFormat::Png,
+            unscale: false,
+        };
+        assert!(reader.render_tile(&req).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn render_multi_cog_tile_single_cog_delegates_and_outside_tile_short_circuits() {
+        let (ctx, cogs) = make_3857_stack(&[10.0, 20.0]).await;
+        let single_reader = MultiCogReader::new(Arc::clone(&ctx), vec![Arc::clone(&cogs[0])]);
+        let req = TileRequest {
+            tile: test_tile(),
+            tile_size: 256,
+            bands: BandRequest::Single {
+                band_1based: 1,
+                rescale: (0.0, 100.0),
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+            },
+            resample: cogzilla_kernel::ResampleMode::Nearest,
+            format: OutputFormat::Png,
+            unscale: false,
+        };
+        let single_png = single_reader.render_tile(&req).await.expect("single cog delegate");
+        assert!(single_png.starts_with(b"\x89PNG"));
+
+        // Tile (4, 0, 0) is far outside tile (4, 7, 6) and should short-circuit to empty tile.
+        let before = ctx.stats.empty_short_circuits.load(Ordering::Relaxed);
+        let style = RenderStyle::Rgb {
+            bands_1based: [1, 2, 1],
+            rescale_min: [0.0; 3],
+            rescale_max: [100.0; 3],
+        };
+        let (empty_bytes, path) = ctx
+            .render_multi_cog_tile_style_with_ortho_and_path(
+                &cogs,
+                tile_dispatch(
+                    cogzilla_proj::TileCoord { z: 4, x: 0, y: 0 },
+                    256,
+                    &style,
+                    cogzilla_kernel::ResampleMode::Nearest,
+                    OutputFormat::Png,
+                    false,
+                ),
+                &crate::ortho::OrthoOptions::default(),
+            )
+            .await
+            .expect("empty short-circuit");
+        assert_eq!(path, crate::plan::RenderPath::FusedCpu);
+        assert!(empty_bytes.starts_with(b"\x89PNG"));
+        assert_eq!(
+            ctx.stats.empty_short_circuits.load(Ordering::Relaxed),
+            before + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn render_multi_cog_tile_exact_raw_f64_and_npy_f64_paths() {
+        let store = MemoryByteStore::new();
+        let bbox = test_tile_bbox_3857();
+        store.insert(
+            "mem://u8_a.tif",
+            make_single_band_cog_with(16, 16, bbox, 3857, SampleType::Uint8, None, |_, _| 10.0),
+        );
+        store.insert(
+            "mem://u8_b.tif",
+            make_single_band_cog_with(16, 16, bbox, 3857, SampleType::Uint8, None, |_, _| 25.0),
+        );
+        store.insert(
+            "mem://f32_c.tif",
+            make_single_band_cog_with(16, 16, bbox, 3857, SampleType::Float32, None, |_, _| 42.5),
+        );
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let u8_a = ctx.open_cog("mem://u8_a.tif").await.unwrap();
+        let u8_b = ctx.open_cog("mem://u8_b.tif").await.unwrap();
+        let f32_c = ctx.open_cog("mem://f32_c.tif").await.unwrap();
+        let ortho = crate::ortho::OrthoOptions::default();
+
+        // Heterogeneous stack [UInt8, Float32] -> RawF64 SingleBand(2)
+        let hetero = vec![Arc::clone(&u8_a), Arc::clone(&f32_c)];
+        let sb_style = RenderStyle::SingleBand {
+            band_1based: 2,
+            rescale: (0.0, 100.0),
+            colormap: cogzilla_kernel::ColormapName::Grayscale,
+        };
+        let (raw_sb, path) = ctx
+            .render_multi_cog_tile_style_with_ortho_and_path(
+                &hetero,
+                tile_dispatch(
+                    test_tile(),
+                    256,
+                    &sb_style,
+                    cogzilla_kernel::ResampleMode::Nearest,
+                    OutputFormat::RawF64,
+                    false,
+                ),
+                &ortho,
+            )
+            .await
+            .expect("raw f64 single band");
+        assert_eq!(path, crate::plan::RenderPath::FusedCpu);
+        assert_eq!(raw_sb.len(), 256 * 256 * 8);
+        let center_px = (128 * 256 + 128) * 8;
+        let center_val = f64::from_le_bytes(raw_sb[center_px..center_px + 8].try_into().unwrap());
+        assert!((center_val - 42.5).abs() < 1e-6);
+
+        // Heterogeneous stack -> RawF64 Rgb([1, 2, 1])
+        let rgb_style = RenderStyle::Rgb {
+            bands_1based: [1, 2, 1],
+            rescale_min: [0.0; 3],
+            rescale_max: [100.0; 3],
+        };
+        let (raw_rgb, _) = ctx
+            .render_multi_cog_tile_style_with_ortho_and_path(
+                &hetero,
+                tile_dispatch(
+                    test_tile(),
+                    256,
+                    &rgb_style,
+                    cogzilla_kernel::ResampleMode::Nearest,
+                    OutputFormat::RawF64,
+                    false,
+                ),
+                &ortho,
+            )
+            .await
+            .expect("raw f64 rgb");
+        let n_px = 256 * 256;
+        assert_eq!(raw_rgb.len(), 3 * n_px * 8);
+        let b0 = f64::from_le_bytes(raw_rgb[center_px..center_px + 8].try_into().unwrap());
+        let b1 = f64::from_le_bytes(
+            raw_rgb[(n_px * 8 + center_px)..(n_px * 8 + center_px + 8)]
+                .try_into()
+                .unwrap(),
+        );
+        assert!((b0 - 10.0).abs() < 1e-6);
+        assert!((b1 - 42.5).abs() < 1e-6);
+
+        // Heterogeneous stack -> NpyF64 MultiBand promotes dtype to <f8
+        let mb_style = RenderStyle::MultiBand {
+            bands_1based: vec![1, 2],
+        };
+        let (npy_hetero, _) = ctx
+            .render_multi_cog_tile_style_with_ortho_and_path(
+                &hetero,
+                tile_dispatch(
+                    test_tile(),
+                    256,
+                    &mb_style,
+                    cogzilla_kernel::ResampleMode::Nearest,
+                    OutputFormat::NpyF64,
+                    false,
+                ),
+                &ortho,
+            )
+            .await
+            .expect("npy f64 hetero");
+        assert!(npy_hetero.starts_with(b"\x93NUMPY"));
+        let hdr_hetero = String::from_utf8_lossy(&npy_hetero[..128.min(npy_hetero.len())]);
+        assert!(hdr_hetero.contains("<f8"), "expected <f8 header, got: {hdr_hetero}");
+
+        // Homogeneous UInt8 stack -> NpyF64 keeps |u1 dtype
+        let homo = vec![u8_a, u8_b];
+        let (npy_homo, _) = ctx
+            .render_multi_cog_tile_style_with_ortho_and_path(
+                &homo,
+                tile_dispatch(
+                    test_tile(),
+                    256,
+                    &mb_style,
+                    cogzilla_kernel::ResampleMode::Nearest,
+                    OutputFormat::NpyF64,
+                    false,
+                ),
+                &ortho,
+            )
+            .await
+            .expect("npy f64 homo");
+        assert!(npy_homo.starts_with(b"\x93NUMPY"));
+        let hdr_homo = String::from_utf8_lossy(&npy_homo[..128.min(npy_homo.len())]);
+        assert!(hdr_homo.contains("|u1"), "expected |u1 header, got: {hdr_homo}");
+    }
+
+    #[tokio::test]
+    async fn render_multi_cog_tile_float_format_fallback_npy_and_cubic_raw_f64() {
+        let (ctx, cogs) = make_3857_stack(&[12.0, 24.0]).await;
+        let ortho = crate::ortho::OrthoOptions::default();
+        let style = RenderStyle::Rgb {
+            bands_1based: [1, 2, 1],
+            rescale_min: [0.0; 3],
+            rescale_max: [100.0; 3],
+        };
+
+        let (npy, path) = ctx
+            .render_multi_cog_tile_style_with_ortho_and_path(
+                &cogs,
+                tile_dispatch(
+                    test_tile(),
+                    256,
+                    &style,
+                    cogzilla_kernel::ResampleMode::Nearest,
+                    OutputFormat::Npy,
+                    false,
+                ),
+                &ortho,
+            )
+            .await
+            .expect("npy fallback");
+        assert_eq!(path, crate::plan::RenderPath::FusedCpu);
+        assert!(npy.starts_with(b"\x93NUMPY"));
+
+        // Cubic resample bypasses the exact f64 fast path and uses RawF32 -> format_float_tile.
+        let (raw_f64, _) = ctx
+            .render_multi_cog_tile_style_with_ortho_and_path(
+                &cogs,
+                tile_dispatch(
+                    test_tile(),
+                    256,
+                    &style,
+                    cogzilla_kernel::ResampleMode::Cubic,
+                    OutputFormat::RawF64,
+                    false,
+                ),
+                &ortho,
+            )
+            .await
+            .expect("cubic raw f64 fallback");
+        assert_eq!(raw_f64.len(), 3 * 256 * 256 * 8);
+    }
+
+    #[tokio::test]
+    async fn render_multi_cog_tile_single_rgb_sar_rgb_and_lupton_rgb() {
+        let (ctx, cogs) = make_3857_stack(&[10.0, 20.0, 30.0]).await;
+        let ortho = crate::ortho::OrthoOptions::default();
+
+        let styles = vec![
+            RenderStyle::SingleBand {
+                band_1based: 2,
+                rescale: (0.0, 100.0),
+                colormap: cogzilla_kernel::ColormapName::Viridis,
+            },
+            RenderStyle::Rgb {
+                bands_1based: [1, 2, 3],
+                rescale_min: [0.0; 3],
+                rescale_max: [100.0; 3],
+            },
+            RenderStyle::SarRgb {
+                bands_1based: [1, 2],
+                rescale_min: [-25.0, -30.0, -5.0],
+                rescale_max: [0.0, -5.0, 15.0],
+            },
+            RenderStyle::LuptonRgb {
+                bands_1based: [1, 2, 3],
+                params: cogzilla_kernel::LuptonParams::default(),
+            },
+        ];
+
+        for style in styles {
+            let (bytes, path) = ctx
+                .render_multi_cog_tile_style_with_ortho_and_path(
+                    &cogs,
+                    tile_dispatch(
+                        test_tile(),
+                        256,
+                        &style,
+                        cogzilla_kernel::ResampleMode::Nearest,
+                        OutputFormat::Png,
+                        false,
+                    ),
+                    &ortho,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("style {style:?} failed: {e:?}"));
+            assert!(
+                matches!(
+                    path,
+                    crate::plan::RenderPath::FusedCpu | crate::plan::RenderPath::Gpu
+                ),
+                "unexpected render path: {path:?}"
+            );
+            assert!(bytes.starts_with(b"\x89PNG"));
+        }
+    }
+
+    #[tokio::test]
+    async fn render_multi_cog_tile_spectral_and_expr_vm_math() {
+        let (ctx, cogs) = make_3857_stack(&[10.0, 30.0]).await;
+        let ortho = crate::ortho::OrthoOptions::default();
+
+        let spectral = RenderStyle::Spectral {
+            expr: cogzilla_kernel::SpectralExpr::NormalizedDiff,
+            bands_1based: [2, 1, 0, 0],
+            rescale: (-1.0, 1.0),
+            colormap: cogzilla_kernel::ColormapName::Viridis,
+        };
+        let (spec_png, path) = ctx
+            .render_multi_cog_tile_style_with_ortho_and_path(
+                &cogs,
+                tile_dispatch(
+                    test_tile(),
+                    256,
+                    &spectral,
+                    cogzilla_kernel::ResampleMode::Nearest,
+                    OutputFormat::Png,
+                    false,
+                ),
+                &ortho,
+            )
+            .await
+            .expect("spectral ndvi");
+        assert!(
+            matches!(
+                path,
+                crate::plan::RenderPath::FusedCpu | crate::plan::RenderPath::Gpu
+            ),
+            "unexpected render path: {path:?}"
+        );
+        assert!(spec_png.starts_with(b"\x89PNG"));
+
+        let prog = ExprProgram::compile("(b2 - b1) / (b2 + b1)").expect("compile expr");
+        let expr_style = RenderStyle::ExprVm {
+            prog,
+            rescale: (-1.0, 1.0),
+            colormap: cogzilla_kernel::ColormapName::Grayscale,
+        };
+        let (raw, _) = ctx
+            .render_multi_cog_tile_style_with_ortho_and_path(
+                &cogs,
+                tile_dispatch(
+                    test_tile(),
+                    256,
+                    &expr_style,
+                    cogzilla_kernel::ResampleMode::Nearest,
+                    OutputFormat::RawF32,
+                    false,
+                ),
+                &ortho,
+            )
+            .await
+            .expect("expr vm raw f32");
+        assert_eq!(raw.len(), 256 * 256 * 4);
+        let center_px = (128 * 256 + 128) * 4;
+        let v = f32::from_le_bytes(raw[center_px..center_px + 4].try_into().unwrap());
+        assert!((v - 0.5).abs() < 1e-4, "expected (30-10)/(30+10)=0.5, got {v}");
+    }
+
+    #[tokio::test]
+    async fn render_multi_cog_tile_dem_terrain_and_speckle_with_and_without_math() {
+        let store = MemoryByteStore::new();
+        let bbox = test_tile_bbox_3857();
+        store.insert(
+            "mem://dem1.tif",
+            make_single_band_cog_with(16, 16, bbox, 3857, SampleType::Float32, None, |x, y| {
+                100.0 + (x * 5 + y * 3) as f32
+            }),
+        );
+        store.insert(
+            "mem://dem2.tif",
+            make_single_band_cog_with(16, 16, bbox, 3857, SampleType::Float32, None, |x, y| {
+                50.0 + (x * 2 + y * 4) as f32
+            }),
+        );
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let cogs = vec![
+            ctx.open_cog("mem://dem1.tif").await.unwrap(),
+            ctx.open_cog("mem://dem2.tif").await.unwrap(),
+        ];
+        let ortho = crate::ortho::OrthoOptions::default();
+        let add_prog = ExprProgram::compile("b1 + b2").expect("compile b1+b2");
+
+        let styles = vec![
+            RenderStyle::Dem {
+                band_1based: 1,
+                algorithm: cogzilla_kernel::DemAlgorithm::Hillshade {
+                    azimuth_deg: 315.0,
+                    altitude_deg: 45.0,
+                    z_factor: 1.0,
+                },
+                rescale: (0.0, 255.0),
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+                math: None,
+            },
+            RenderStyle::Dem {
+                band_1based: 1,
+                algorithm: cogzilla_kernel::DemAlgorithm::Slope { z_factor: 1.0 },
+                rescale: (0.0, 90.0),
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+                math: Some(add_prog.clone()),
+            },
+            RenderStyle::Terrain {
+                band_1based: 1,
+                algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: None },
+                math: None,
+            },
+            RenderStyle::Terrain {
+                band_1based: 1,
+                algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: None },
+                math: Some(add_prog),
+            },
+            RenderStyle::Speckle {
+                bands_1based: vec![1],
+                algorithm: cogzilla_kernel::SpeckleAlgorithm::Lee {
+                    window: 3,
+                    looks: 4.0,
+                    to_db: false,
+                },
+                post: None,
+                rescale_min: [0.0; 3],
+                rescale_max: [300.0; 3],
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+            },
+        ];
+
+        for style in styles {
+            let (bytes, path) = ctx
+                .render_multi_cog_tile_style_with_ortho_and_path(
+                    &cogs,
+                    tile_dispatch(
+                        test_tile(),
+                        256,
+                        &style,
+                        cogzilla_kernel::ResampleMode::Bilinear,
+                        OutputFormat::Png,
+                        false,
+                    ),
+                    &ortho,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("style {style:?} failed: {e:?}"));
+            assert!(
+                matches!(
+                    path,
+                    crate::plan::RenderPath::FusedCpu | crate::plan::RenderPath::Gpu
+                ),
+                "unexpected render path: {path:?}"
+            );
+            assert!(bytes.starts_with(b"\x89PNG"));
+        }
+
+        // Up-front validation of out-of-range math band in Dem and Terrain.
+        let bad_prog = ExprProgram::compile("b9").expect("compile b9");
+        for bad_style in [
+            RenderStyle::Dem {
+                band_1based: 1,
+                algorithm: cogzilla_kernel::DemAlgorithm::Slope { z_factor: 1.0 },
+                rescale: (0.0, 90.0),
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+                math: Some(bad_prog.clone()),
+            },
+            RenderStyle::Terrain {
+                band_1based: 1,
+                algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: None },
+                math: Some(bad_prog),
+            },
+        ] {
+            let err = ctx
+                .render_multi_cog_tile_style_with_ortho_and_path(
+                    &cogs,
+                    tile_dispatch(
+                        test_tile(),
+                        256,
+                        &bad_style,
+                        cogzilla_kernel::ResampleMode::Nearest,
+                        OutputFormat::Png,
+                        false,
+                    ),
+                    &ortho,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, TilerError::BadRequest(ref m) if m.contains("out of range")),
+                "unexpected error: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn render_multi_cog_tile_rejects_out_of_range_bands_and_bbox_only_styles() {
+        let (ctx, cogs) = make_3857_stack(&[10.0, 20.0]).await;
+        let ortho = crate::ortho::OrthoOptions::default();
+
+        let bad_band_styles = vec![
+            RenderStyle::SingleBand {
+                band_1based: 0,
+                rescale: (0.0, 100.0),
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+            },
+            RenderStyle::SingleBand {
+                band_1based: 5,
+                rescale: (0.0, 100.0),
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+            },
+            RenderStyle::Rgb {
+                bands_1based: [1, 2, 3],
+                rescale_min: [0.0; 3],
+                rescale_max: [100.0; 3],
+            },
+            RenderStyle::SarRgb {
+                bands_1based: [1, 4],
+                rescale_min: [-25.0; 3],
+                rescale_max: [0.0; 3],
+            },
+            RenderStyle::LuptonRgb {
+                bands_1based: [1, 2, 3],
+                params: cogzilla_kernel::LuptonParams::default(),
+            },
+            RenderStyle::Spectral {
+                expr: cogzilla_kernel::SpectralExpr::NormalizedDiff,
+                bands_1based: [1, 3, 0, 0],
+                rescale: (-1.0, 1.0),
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+            },
+            RenderStyle::ExprVm {
+                prog: ExprProgram::compile("b3").unwrap(),
+                rescale: (0.0, 1.0),
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+            },
+            RenderStyle::Speckle {
+                bands_1based: vec![3],
+                algorithm: cogzilla_kernel::SpeckleAlgorithm::Lee {
+                    window: 3,
+                    looks: 1.0,
+                    to_db: false,
+                },
+                post: None,
+                rescale_min: [0.0; 3],
+                rescale_max: [1.0; 3],
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+            },
+            RenderStyle::Complex {
+                band_1based: 3,
+                mode: cogzilla_kernel::ComplexMode::Amplitude,
+                rescale: (0.0, 1.0),
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+            },
+            RenderStyle::ComplexCoherence {
+                bands_1based: [1, 3],
+                window: 3,
+                rescale: (0.0, 1.0),
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+            },
+        ];
+
+        for style in bad_band_styles {
+            let err = ctx
+                .render_multi_cog_tile_style_with_ortho_and_path(
+                    &cogs,
+                    tile_dispatch(
+                        test_tile(),
+                        256,
+                        &style,
+                        cogzilla_kernel::ResampleMode::Nearest,
+                        OutputFormat::Png,
+                        false,
+                    ),
+                    &ortho,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, TilerError::BadRequest(ref m) if m.contains("out of range")),
+                "expected out-of-range error for {style:?}, got {err:?}"
+            );
+        }
+
+        let p = ExprProgram::compile("b1").unwrap();
+        let bbox_only_styles = vec![
+            RenderStyle::ExprRgb {
+                progs: [p.clone(), p.clone(), p.clone()],
+                rescale_min: [0.0; 3],
+                rescale_max: [100.0; 3],
+            },
+            RenderStyle::ExprMulti { progs: vec![p] },
+            RenderStyle::Pansharpen {
+                bands_1based: [1, 2, 1, 2, 0],
+                band_count: 4,
+                params: cogzilla_kernel::PansharpenParams::default(),
+                ms_resample: cogzilla_kernel::ResampleMode::Bilinear,
+                rescale_min: [0.0; 3],
+                rescale_max: [100.0; 3],
+            },
+            RenderStyle::MultiBand {
+                bands_1based: vec![1, 2],
+            },
+            RenderStyle::Vector {
+                band_1based: 1,
+                math: None,
+                mode: crate::plan::VectorExtractMode::Contours,
+                spec: crate::plan::ContourExtractSpec::default(),
+                mvt_extent: 4096,
+                mvt_buffer: 64,
+                corner_lattice: false,
+            },
+        ];
+
+        for style in bbox_only_styles {
+            let err = ctx
+                .render_multi_cog_tile_style_with_ortho_and_path(
+                    &cogs,
+                    tile_dispatch(
+                        test_tile(),
+                        256,
+                        &style,
+                        cogzilla_kernel::ResampleMode::Nearest,
+                        OutputFormat::Png,
+                        false,
+                    ),
+                    &ortho,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, TilerError::BadRequest(ref m) if m.contains("bbox/vector pipeline")),
+                "expected bbox/vector error for {style:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_supports_indices_single_expr_expr_multi_speckle_pansharpen_and_nodata() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://b1.tif", make_single_band_cog(10.0));
+        store.insert("mem://b2.tif", make_single_band_cog(23.0));
+        store.insert("mem://b3.tif", make_single_band_cog(30.0));
+        store.insert("mem://b4.tif", make_single_band_cog(40.0));
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let cogs = vec![
+            ctx.open_cog("mem://b1.tif").await.unwrap(),
+            ctx.open_cog("mem://b2.tif").await.unwrap(),
+            ctx.open_cog("mem://b3.tif").await.unwrap(),
+            ctx.open_cog("mem://b4.tif").await.unwrap(),
+        ];
+        let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::Geographic, 8, 8).unwrap();
+
+        // Single-COG reader with BandSelection::All hits SingleBand branch.
+        let single_reader = MultiCogReader::new(Arc::clone(&ctx), vec![Arc::clone(&cogs[0])]);
+        let buf_single = single_reader
+            .read(&geobox, &ReadOpts::default())
+            .await
+            .expect("single band all");
+        assert_eq!(buf_single.bands(), 1);
+        assert!((buf_single.band_to_f32(0).unwrap()[0] - 10.0).abs() < 1e-3);
+
+        let reader = MultiCogReader::new(ctx, cogs);
+
+        // Empty Indices -> BadRequest
+        let err = reader
+            .read(
+                &geobox,
+                &ReadOpts {
+                    bands: BandSelection::Indices(Vec::new()),
+                    ..ReadOpts::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(ref m) if m.contains("non-empty")));
+
+        // Single index -> SingleBand branch
+        let buf_idx1 = reader
+            .read(
+                &geobox,
+                &ReadOpts {
+                    bands: BandSelection::Indices(vec![2]),
+                    ..ReadOpts::default()
+                },
+            )
+            .await
+            .expect("single index");
+        assert_eq!(buf_idx1.bands(), 1);
+        assert!((buf_idx1.band_to_f32(0).unwrap()[0] - 23.0).abs() < 1e-3);
+
+        // Reordered subset -> MultiBand branch
+        let buf_idx2 = reader
+            .read(
+                &geobox,
+                &ReadOpts {
+                    bands: BandSelection::Indices(vec![3, 1]),
+                    ..ReadOpts::default()
+                },
+            )
+            .await
+            .expect("reordered indices");
+        assert_eq!(buf_idx2.bands(), 2);
+        assert_eq!(buf_idx2.band_meta[0].name, "b3");
+        assert_eq!(buf_idx2.band_meta[1].name, "b1");
+        assert!((buf_idx2.band_to_f32(0).unwrap()[0] - 30.0).abs() < 1e-3);
+        assert!((buf_idx2.band_to_f32(1).unwrap()[0] - 10.0).abs() < 1e-3);
+
+        // Expr
+        let buf_expr = reader
+            .read(
+                &geobox,
+                &ReadOpts {
+                    bands: BandSelection::Expr(ExprProgram::compile("b2 - b1").unwrap()),
+                    ..ReadOpts::default()
+                },
+            )
+            .await
+            .expect("expr read");
+        assert_eq!(buf_expr.bands(), 1);
+        assert_eq!(buf_expr.band_meta[0].name, "expr");
+        assert!((buf_expr.band_to_f32(0).unwrap()[0] - 13.0).abs() < 1e-3);
+
+        // ExprMulti
+        let buf_em = reader
+            .read(
+                &geobox,
+                &ReadOpts {
+                    bands: BandSelection::ExprMulti(vec![
+                        ExprProgram::compile("b1 + b2").unwrap(),
+                        ExprProgram::compile("b3 - b1").unwrap(),
+                    ]),
+                    ..ReadOpts::default()
+                },
+            )
+            .await
+            .expect("expr multi read");
+        assert_eq!(buf_em.bands(), 2);
+        assert_eq!(buf_em.band_meta[0].name, "expr_1");
+        assert_eq!(buf_em.band_meta[1].name, "expr_2");
+        assert!((buf_em.band_to_f32(0).unwrap()[0] - 33.0).abs() < 1e-3);
+        assert!((buf_em.band_to_f32(1).unwrap()[0] - 20.0).abs() < 1e-3);
+
+        // Speckle
+        let buf_spk = reader
+            .read(
+                &geobox,
+                &ReadOpts {
+                    bands: BandSelection::Speckle {
+                        bands_1based: vec![1],
+                        algorithm: cogzilla_kernel::SpeckleAlgorithm::Lee {
+                            window: 3,
+                            looks: 4.0,
+                            to_db: false,
+                        },
+                        post: None,
+                    },
+                    ..ReadOpts::default()
+                },
+            )
+            .await
+            .expect("speckle read");
+        assert_eq!(buf_spk.bands(), 1);
+        assert_eq!(buf_spk.band_meta[0].name, "speckle_1");
+
+        // Pansharpen
+        let buf_pan = reader
+            .read(
+                &geobox,
+                &ReadOpts {
+                    bands: BandSelection::Pansharpen {
+                        bands_1based: [1, 2, 3, 4, 0],
+                        band_count: 4,
+                        params: cogzilla_kernel::PansharpenParams::default(),
+                        ms_resample: cogzilla_kernel::ResampleMode::Bilinear,
+                    },
+                    ..ReadOpts::default()
+                },
+            )
+            .await
+            .expect("pansharpen read");
+        assert_eq!(buf_pan.bands(), 3);
+        assert_eq!(buf_pan.band_meta[0].name, "b1");
+        assert_eq!(buf_pan.band_meta[1].name, "b2");
+        assert_eq!(buf_pan.band_meta[2].name, "b3");
+
+        // Nodata override masks matching band 1 pixels
+        let buf_nd = reader
+            .read(
+                &geobox,
+                &ReadOpts {
+                    bands: BandSelection::Indices(vec![1]),
+                    nodata_override: Some(10.0),
+                    return_mask: true,
+                    ..ReadOpts::default()
+                },
+            )
+            .await
+            .expect("nodata override read");
+        let mask = buf_nd.mask.as_alpha_slice().expect("mask present");
+        assert!(mask.iter().all(|&m| m == 0), "all pixels should be masked by nodata_override");
+    }
+
+    #[tokio::test]
+    async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
+        let (ctx, cogs) = make_3857_stack(&[10.0, 20.0, 30.0]).await;
+        let reader = MultiCogReader::new(Arc::clone(&ctx), cogs);
+        let bbox = test_tile_bbox_3857();
+        let small_box = GeoBox::from_bbox(bbox, CrsModel::Epsg3857, 16, 16).unwrap();
+
+        // GeoTIFF output
+        let gt_plan = RenderPlan::new(
+            RenderStyle::SingleBand {
+                band_1based: 1,
+                rescale: (0.0, 100.0),
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+            },
+            TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
+        );
+        let gt = reader.render(&small_box, &gt_plan).await.expect("geotiff render");
+        assert_eq!(gt.content_type, "image/tiff; application=geotiff");
+        assert!(gt.bytes.starts_with(b"II*\0") || gt.bytes.starts_with(b"MM\0*"));
+
+        // Auto output defaults to PNG, with buffer_px > 0
+        let mut auto_plan = RenderPlan::new(
+            RenderStyle::Rgb {
+                bands_1based: [1, 2, 3],
+                rescale_min: [0.0; 3],
+                rescale_max: [100.0; 3],
+            },
+            TilerOutputFormat::Auto,
+        );
+        auto_plan.buffer_px = 4;
+        let auto_out = reader.render(&small_box, &auto_plan).await.expect("auto+buffer render");
+        assert_eq!(auto_out.content_type, "image/png");
+        assert!(auto_out.bytes.starts_with(b"\x89PNG"));
+        let png_w = u32::from_be_bytes(auto_out.bytes[16..20].try_into().unwrap());
+        let png_h = u32::from_be_bytes(auto_out.bytes[20..24].try_into().unwrap());
+        assert_eq!((png_w, png_h), (24, 24));
+
+        // Exact 256x256 WebMercator XYZ tile GeoBox hits the XYZ fast path.
+        let xyz_box = GeoBox::from_bbox(bbox, CrsModel::Epsg3857, 256, 256).unwrap();
+        let xyz_plan = RenderPlan::new(
+            RenderStyle::Rgb {
+                bands_1based: [1, 2, 3],
+                rescale_min: [0.0; 3],
+                rescale_max: [100.0; 3],
+            },
+            TilerOutputFormat::Raster(OutputFormat::Png),
+        );
+        let served_before = ctx.stats.tiles_served.load(Ordering::Relaxed);
+        let xyz_out = reader.render(&xyz_box, &xyz_plan).await.expect("xyz fast path render");
+        assert_eq!(xyz_out.content_type, "image/png");
+        assert!(xyz_out.bytes.starts_with(b"\x89PNG"));
+        assert_eq!(
+            ctx.stats.tiles_served.load(Ordering::Relaxed),
+            served_before + 1,
+            "XYZ fast path should increment tiles_served"
+        );
+    }
+
+    #[tokio::test]
+    async fn render_vector_geojson_mvt_corner_lattice_math_and_format_errors() {
+        let store = MemoryByteStore::new();
+        let bbox = [-10.0, 40.0, -9.0, 41.0];
+        store.insert(
+            "mem://grad.tif",
+            make_single_band_cog_with(16, 16, bbox, 4326, SampleType::Float32, None, |x, y| {
+                ((x + y) * 10) as f32
+            }),
+        );
+        store.insert(
+            "mem://const.tif",
+            make_single_band_cog_with(16, 16, bbox, 4326, SampleType::Float32, None, |_, _| 5.0),
+        );
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let cogs = vec![
+            ctx.open_cog("mem://grad.tif").await.unwrap(),
+            ctx.open_cog("mem://const.tif").await.unwrap(),
+        ];
+        let reader = MultiCogReader::new(ctx, cogs);
+        let geobox = GeoBox::from_bbox(bbox, CrsModel::Geographic, 16, 16).unwrap();
+
+        let spec = crate::plan::ContourExtractSpec {
+            increment: 50.0,
+            minz: Some(0.0),
+            maxz: Some(300.0),
+            ..crate::plan::ContourExtractSpec::default()
+        };
+
+        // Contours GeoJSON (pixel centers, math: None)
+        let gj = reader
+            .render(
+                &geobox,
+                &RenderPlan::new(
+                    RenderStyle::Vector {
+                        band_1based: 1,
+                        math: None,
+                        mode: crate::plan::VectorExtractMode::Contours,
+                        spec,
+                        mvt_extent: 4096,
+                        mvt_buffer: 64,
+                        corner_lattice: false,
+                    },
+                    TilerOutputFormat::GeoJson,
+                ),
+            )
+            .await
+            .expect("contours geojson");
+        let parsed: serde_json::Value = serde_json::from_slice(&gj.bytes).expect("valid json");
+        assert_eq!(parsed["type"], "FeatureCollection");
+        assert!(
+            !parsed["features"].as_array().expect("features array").is_empty(),
+            "contours GeoJSON should contain at least one feature"
+        );
+
+        // Isobands MVT (corner_lattice: true, math: Some(b1 + b2))
+        let mvt = reader
+            .render(
+                &geobox,
+                &RenderPlan::new(
+                    RenderStyle::Vector {
+                        band_1based: 1,
+                        math: Some(ExprProgram::compile("b1 + b2").unwrap()),
+                        mode: crate::plan::VectorExtractMode::Isobands,
+                        spec,
+                        mvt_extent: 4096,
+                        mvt_buffer: 64,
+                        corner_lattice: true,
+                    },
+                    TilerOutputFormat::Mvt,
+                ),
+            )
+            .await
+            .expect("isobands mvt");
+        assert_eq!(mvt.content_type, TilerOutputFormat::Mvt.content_type());
+        assert!(!mvt.bytes.is_empty(), "isobands MVT bytes should be non-empty");
+
+        // Polygonize GeoJSON
+        let poly = reader
+            .render(
+                &geobox,
+                &RenderPlan::new(
+                    RenderStyle::Vector {
+                        band_1based: 2,
+                        math: None,
+                        mode: crate::plan::VectorExtractMode::Polygonize,
+                        spec,
+                        mvt_extent: 4096,
+                        mvt_buffer: 64,
+                        corner_lattice: false,
+                    },
+                    TilerOutputFormat::GeoJson,
+                ),
+            )
+            .await
+            .expect("polygonize geojson");
+        let poly_json: serde_json::Value = serde_json::from_slice(&poly.bytes).expect("valid json");
+        assert_eq!(poly_json["type"], "FeatureCollection");
+        assert!(
+            !poly_json["features"].as_array().expect("features array").is_empty(),
+            "polygonize GeoJSON should contain at least one feature"
+        );
+
+        // Vector style with raster format -> BadRequest
+        let err = reader
+            .render(
+                &geobox,
+                &RenderPlan::new(
+                    RenderStyle::Vector {
+                        band_1based: 1,
+                        math: None,
+                        mode: crate::plan::VectorExtractMode::Contours,
+                        spec,
+                        mvt_extent: 4096,
+                        mvt_buffer: 64,
+                        corner_lattice: false,
+                    },
+                    TilerOutputFormat::Raster(OutputFormat::Png),
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(ref m) if m.contains("Mvt or GeoJson")));
+
+        // Non-vector style with Mvt/GeoJson -> BadRequest
+        for bad_fmt in [TilerOutputFormat::Mvt, TilerOutputFormat::GeoJson] {
+            let err = reader
+                .render(
+                    &geobox,
+                    &RenderPlan::new(
+                        RenderStyle::SingleBand {
+                            band_1based: 1,
+                            rescale: (0.0, 100.0),
+                            colormap: cogzilla_kernel::ColormapName::Grayscale,
+                        },
+                        bad_fmt.clone(),
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, TilerError::BadRequest(ref m) if m.contains("requires RenderStyle::Vector")),
+                "unexpected error for {bad_fmt:?}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn point_and_statistics_handle_oob_non_finite_and_nodata_override() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://p1.tif", make_single_band_cog(10.0));
+        store.insert("mem://p2.tif", make_single_band_cog(20.0));
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let cogs = vec![
+            ctx.open_cog("mem://p1.tif").await.unwrap(),
+            ctx.open_cog("mem://p2.tif").await.unwrap(),
+        ];
+        let reader = MultiCogReader::new(ctx, cogs);
+
+        // Non-finite longitude -> NotFound
+        let err = reader
+            .point(f64::NAN, 40.5, &PointOpts::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TilerError::NotFound(_)));
+
+        // Out-of-bounds point -> NotFound
+        let err = reader
+            .point(10.0, 0.0, &PointOpts::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TilerError::NotFound(_)));
+
+        // In-bounds with nodata_override matching band 1 -> [None, Some(20.0)]
+        let pt = reader
+            .point(
+                -9.5,
+                40.5,
+                &PointOpts {
+                    nodata_override: Some(10.0),
+                    ..PointOpts::default()
+                },
+            )
+            .await
+            .expect("point with nodata override");
+        assert_eq!(pt.coordinates, [-9.5, 40.5]);
+        assert_eq!(pt.band_names, vec!["b1".to_string(), "b2".to_string()]);
+        assert!(pt.values[0].is_none());
+        assert!((pt.values[1].unwrap() - 20.0).abs() < 1e-3);
+
+        // Statistics with nodata_override matching band 1 -> band 1 has 0 valid pixels, band 2 mean=20.0
+        let stats = reader
+            .statistics(&DatasetStatsOpts {
+                nodata_override: Some(10.0),
+                ..DatasetStatsOpts::default()
+            })
+            .await
+            .expect("stats with nodata override");
+        assert_eq!(stats.bands.len(), 2);
+        assert!(matches!(stats.bands["b1"].valid_pixels, cogzilla_zonal::StatCount::Int(0)));
+        assert!(stats.bands["b1"].mean.is_none());
+        assert!((stats.bands["b2"].mean.unwrap() - 20.0).abs() < 1e-3);
+    }
 }
