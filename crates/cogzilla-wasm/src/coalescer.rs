@@ -428,20 +428,12 @@ pub(crate) mod wasm_impl {
             &JsValue::from_str("Range"),
             &JsValue::from_str(&range_hdr),
         );
-        // RFC 9110 §13.1.1: send strong `If-Match` when available. Avoid sending
-        // `If-Unmodified-Since` in browser `fetch()` because it is not CORS-safelisted and breaks
-        // static hosts that only allow `Range` in `Access-Control-Allow-Headers`; response
-        // `Last-Modified` is still verified via `RemoteValidator::check_response`.
-        if let Some(etag) = validator
-            .and_then(|v| v.etag.as_deref())
-            .filter(|e| !e.trim_start().starts_with("W/"))
-        {
-            let _ = js_sys::Reflect::set(
-                &headers,
-                &JsValue::from_str("If-Match"),
-                &JsValue::from_str(etag),
-            );
-        }
+        // Avoid sending `If-Match` / `If-Unmodified-Since` in browser `fetch()`: neither header
+        // is CORS-safelisted, so adding `If-Match` after the initial `Range`-only header read
+        // splits Chromium's CORS preflight cache (`Access-Control-Allow-Headers: range` vs
+        // `if-match, range`) and triggers a storm of redundant `OPTIONS` preflights on the first
+        // tile burst — and breaks static hosts that only allow `Range`. Response `ETag` and
+        // `Last-Modified` are still verified below and return `IoError::SourceChanged` on drift.
         let _ = js_sys::Reflect::set(&init, &JsValue::from_str("headers"), &headers);
 
         let promise = fetch_fn
