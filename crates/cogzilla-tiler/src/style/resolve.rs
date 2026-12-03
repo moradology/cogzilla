@@ -2,6 +2,7 @@
 
 use std::borrow::{Borrow, Cow};
 use std::hash::Hash;
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -191,42 +192,49 @@ fn compile_expr_cached(expr: &str, max_ops: usize) -> Result<ExprProgram, TilerE
     })
 }
 
-/// Stack-buffered rescale range list (up to 4 pairs inline, spilling to `Vec` only for >4).
-/// Avoids per-tile heap allocations for the common 0-, 1-, and 3-band rescale cases.
 #[derive(Debug, Clone)]
-pub enum RescalePairs {
+enum RescalePairsInner {
     Inline { buf: [(f32, f32); 4], len: u8 },
     Heap(Vec<(f32, f32)>),
 }
 
+/// Stack-buffered rescale range list (up to 4 pairs inline, spilling to `Vec` only for >4).
+/// Avoids per-tile heap allocations for the common 0-, 1-, and 3-band rescale cases.
+#[derive(Debug, Clone)]
+pub struct RescalePairs(RescalePairsInner);
+
 impl RescalePairs {
+    pub const fn new() -> Self {
+        Self::empty()
+    }
+
     pub const fn empty() -> Self {
-        Self::Inline {
+        Self(RescalePairsInner::Inline {
             buf: [(0.0, 0.0); 4],
             len: 0,
-        }
+        })
     }
 
     pub const fn one(pair: (f32, f32)) -> Self {
-        Self::Inline {
+        Self(RescalePairsInner::Inline {
             buf: [pair, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
             len: 1,
-        }
+        })
     }
 
     pub fn push(&mut self, pair: (f32, f32)) {
-        match self {
-            Self::Inline { buf, len } if (*len as usize) < buf.len() => {
+        match &mut self.0 {
+            RescalePairsInner::Inline { buf, len } if (*len as usize) < buf.len() => {
                 buf[*len as usize] = pair;
                 *len += 1;
             }
-            Self::Inline { buf, len } => {
+            RescalePairsInner::Inline { buf, len } => {
                 let mut v = Vec::with_capacity(*len as usize + 1);
                 v.extend_from_slice(&buf[..*len as usize]);
                 v.push(pair);
-                *self = Self::Heap(v);
+                self.0 = RescalePairsInner::Heap(v);
             }
-            Self::Heap(v) => v.push(pair),
+            RescalePairsInner::Heap(v) => v.push(pair),
         }
     }
 
@@ -241,10 +249,39 @@ impl RescalePairs {
     }
 
     pub fn as_slice(&self) -> &[(f32, f32)] {
-        match self {
-            Self::Inline { buf, len } => &buf[..*len as usize],
-            Self::Heap(v) => v.as_slice(),
+        match &self.0 {
+            RescalePairsInner::Inline { buf, len } => &buf[..*len as usize],
+            RescalePairsInner::Heap(v) => v.as_slice(),
         }
+    }
+
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            RescalePairsInner::Inline { len, .. } => *len as usize,
+            RescalePairsInner::Heap(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Default for RescalePairs {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl PartialEq for RescalePairs {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<[(f32, f32)]> for RescalePairs {
+    fn eq(&self, other: &[(f32, f32)]) -> bool {
+        self.as_slice() == other
     }
 }
 
@@ -1556,5 +1593,52 @@ mod tests {
         }
         let default_cache = EXPR_DEFAULT_CACHE.get().expect("default cache initialized");
         assert_eq!(default_cache.len(), MAX_EXPR_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn rescale_pairs_inline_to_heap_spill_and_equality() {
+        let mut pairs = RescalePairs::new();
+        assert!(pairs.is_empty());
+        assert_eq!(pairs.len(), 0);
+        assert_eq!(pairs, RescalePairs::default());
+        assert_eq!(pairs, RescalePairs::empty());
+        assert_eq!(pairs.as_slice(), &[]);
+        assert!(matches!(pairs.0, RescalePairsInner::Inline { len: 0, .. }));
+
+        let sample = [
+            (0.0, 1.0),
+            (10.0, 20.0),
+            (-1.0, 1.0),
+            (100.0, 255.0),
+            (2.0, 4.0),
+            (5.0, 10.0),
+        ];
+
+        for (idx, &pair) in sample.iter().enumerate() {
+            pairs.push(pair);
+            let expected_len = idx + 1;
+            assert_eq!(pairs.len(), expected_len);
+            assert!(!pairs.is_empty());
+            assert_eq!(pairs.as_slice(), &sample[..expected_len]);
+            assert_eq!(&*pairs, &sample[..expected_len]);
+            if expected_len <= 4 {
+                assert!(matches!(
+                    pairs.0,
+                    RescalePairsInner::Inline { len, .. } if len as usize == expected_len
+                ));
+            } else {
+                assert!(matches!(pairs.0, RescalePairsInner::Heap(_)));
+            }
+        }
+
+        let one = RescalePairs::one((0.0, 1.0));
+        assert_eq!(one.len(), 1);
+        assert_eq!(one.as_slice(), &[(0.0, 1.0)]);
+
+        let from_iter =
+            RescalePairs::try_from_iter(sample.iter().copied().map(Ok::<_, ()>)).unwrap();
+        assert_eq!(from_iter, pairs);
+        assert_eq!(from_iter.as_slice(), &sample[..]);
+        assert!(from_iter == sample[..]);
     }
 }
