@@ -956,10 +956,10 @@ fn parse_cgroup_limit_file(path: &std::path::Path) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn detect_linux_cgroup_mem_limit() -> Option<u64> {
+    fn record(tightest: &mut Option<u64>, v: u64) {
+        *tightest = Some(tightest.map_or(v, |cur| cur.min(v)));
+    }
     let mut tightest: Option<u64> = None;
-    let mut record = |v: u64| {
-        tightest = Some(tightest.map_or(v, |cur| cur.min(v)));
-    };
     if let Ok(cg) = std::fs::read_to_string("/proc/self/cgroup") {
         for line in cg.lines() {
             let mut parts = line.splitn(3, ':');
@@ -976,7 +976,7 @@ fn detect_linux_cgroup_mem_limit() -> Option<u64> {
                 };
                 loop {
                     if let Some(v) = parse_cgroup_limit_file(&cur.join("memory.max")) {
-                        record(v);
+                        record(&mut tightest, v);
                     }
                     if cur == base || !cur.pop() {
                         break;
@@ -992,7 +992,7 @@ fn detect_linux_cgroup_mem_limit() -> Option<u64> {
                 };
                 loop {
                     if let Some(v) = parse_cgroup_limit_file(&cur.join("memory.limit_in_bytes")) {
-                        record(v);
+                        record(&mut tightest, v);
                     }
                     if cur == base || !cur.pop() {
                         break;
@@ -1003,12 +1003,12 @@ fn detect_linux_cgroup_mem_limit() -> Option<u64> {
     }
     if tightest.is_none() {
         if let Some(v) = parse_cgroup_limit_file(std::path::Path::new("/sys/fs/cgroup/memory.max")) {
-            record(v);
+            record(&mut tightest, v);
         }
         if let Some(v) = parse_cgroup_limit_file(std::path::Path::new(
             "/sys/fs/cgroup/memory/memory.limit_in_bytes",
         )) {
-            record(v);
+            record(&mut tightest, v);
         }
     }
     tightest
