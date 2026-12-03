@@ -268,7 +268,9 @@ pub use cogzilla_io::{
     coalesce_ranges,
 };
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
-pub use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
+pub use cogzilla_kernel::pixel_selection::{
+    Fold, PixelSelectionError, Sample, Selected, Selection,
+};
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
 pub use cogzilla_kernel::{
     ColorFormula, ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,

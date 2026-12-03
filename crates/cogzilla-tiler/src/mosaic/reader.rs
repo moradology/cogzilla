@@ -605,9 +605,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
     }
 
     /// Fast-path front-to-back WebMercator XYZ tile render over pre-resolved `scenes`, preserving
-    /// zero-decode JPEG/WebP passthrough, GPU/SIMD per-scene rendering, `color_formula`,
-    /// `!return_mask`, and failed-asset reporting. Returns `Ok(None)` when the request
-    /// requires the general pixel-selection / bbox fold renderer.
+    /// zero-decode JPEG/WebP passthrough, GPU/SIMD per-scene rendering, `color_formula`, and
+    /// failed-asset reporting. Returns `Ok(None)` when the request requires the general
+    /// pixel-selection / bbox fold renderer (for example `scenes.len() > 64`, non-`First`
+    /// selection, `!return_mask`, or non-XYZ geoboxes).
     pub async fn try_render_fast_scenes(
         &self,
         scenes: &[Vec<String>],
@@ -619,6 +620,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         if self.query.pixel_selection != Selection::First
             || self.query.quality_expr.is_some()
             || plan.ortho.is_explicitly_requested()
+            || scenes.len() > crate::mosaic::engine::MAX_MOSAIC_SCENES_PER_TILE
         {
             return Ok(None);
         }
@@ -674,9 +676,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             format: if needs_rgba_post { OutputFormat::RawRgba } else { fmt },
             unscale: plan.unscale,
         };
-        let (raw, failed_assets) = self
+        let (raw, failed_assets, path) = self
             .ctx
-            .render_mosaic_scenes_style_with_report(scenes, dispatch)
+            .render_mosaic_scenes_style_with_report_and_path(scenes, dispatch)
             .await?;
         let bytes = if needs_rgba_post {
             let dim = geobox.width as usize;
@@ -694,7 +696,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             output: EncodedOutput {
                 bytes,
                 content_type: crate::encode::raster_content_type(fmt),
-                path: RenderPath::FusedCpu,
+                path,
             },
             failed_assets,
         }))

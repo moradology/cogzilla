@@ -26,6 +26,9 @@ pub const MOSAIC_SCENES_AHEAD: usize = 8;
 /// Maximum bands of one raster [`TilerContext::raster_planes`] reads for one tile.
 pub const MAX_PLANES_PER_RASTER: usize = 32;
 
+/// Maximum scenes handled by the fast-path WebMercator XYZ tile mosaic renderer.
+pub(crate) const MAX_MOSAIC_SCENES_PER_TILE: usize = 64;
+
 pub(crate) fn catalog_err_to_tiler(err: impl Into<TilerError>) -> TilerError {
     err.into()
 }
@@ -350,15 +353,24 @@ impl<S: CogBlockStore> TilerContext<S> {
         scenes: &[Vec<String>],
         req: TileDispatch<'_>,
     ) -> Result<(Bytes, Vec<String>), TilerError> {
+        let (bytes, failed, _) = self
+            .render_mosaic_scenes_style_with_report_and_path(scenes, req)
+            .await?;
+        Ok((bytes, failed))
+    }
+
+    pub(crate) async fn render_mosaic_scenes_style_with_report_and_path(
+        &self,
+        scenes: &[Vec<String>],
+        req: TileDispatch<'_>,
+    ) -> Result<(Bytes, Vec<String>, crate::plan::RenderPath), TilerError> {
         if scenes.is_empty() {
             return Err(TilerError::BadRequest(
                 "mosaic requires at least one scene".into(),
             ));
         }
-        const MAX_MOSAIC_SCENES_PER_TILE: usize = 64;
         let scenes = &scenes[..scenes.len().min(MAX_MOSAIC_SCENES_PER_TILE)];
-        let (bytes, failed, _) = self.render_mosaic_impl(scenes, req, 1, true).await?;
-        Ok((bytes, failed))
+        self.render_mosaic_impl(scenes, req, 1, true).await
     }
 
     async fn open_scene(&self, scene: &[String]) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
@@ -1227,7 +1239,7 @@ mod tests {
         assert!(canvas[2 * n_px + 3].is_nan());
     }
 
-    #[cfg(feature = "native-io")]
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     fn make_3band_nodata_u8_cog(
         tile: TileCoord,
         dim: u32,
@@ -1258,7 +1270,7 @@ mod tests {
         .to_vec()
     }
 
-    #[cfg(feature = "native-io")]
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     fn make_3band_nodata_i16_cog(
         tile: TileCoord,
         dim: u32,
@@ -1291,7 +1303,7 @@ mod tests {
         .to_vec()
     }
 
-    #[cfg(feature = "native-io")]
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     #[tokio::test]
     async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
         use crate::mosaic::render_ops::{
