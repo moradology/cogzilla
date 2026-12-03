@@ -342,7 +342,11 @@ pub(crate) mod wasm_impl {
             &JsValue::from_str("Range"),
             &JsValue::from_str(&range_hdr),
         );
-        if let Some(etag) = validator.and_then(|v| v.etag.as_deref()) {
+        // RFC 9110 §13.1.1: `If-Match` requires strong ETag comparison; never send weak `W/` tags.
+        if let Some(etag) = validator
+            .and_then(|v| v.etag.as_deref())
+            .filter(|e| !e.trim_start().starts_with("W/"))
+        {
             let _ = js_sys::Reflect::set(
                 &headers,
                 &JsValue::from_str("If-Match"),

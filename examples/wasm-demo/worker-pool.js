@@ -11,7 +11,7 @@ import { SharedFetchPool } from './shared-fetch-pool.js';
  *   time and avoiding duplicate origin fetches across cold workers).
  * - Divides the aggregate decoded-block cache budget (`64 MiB / N`) across workers (`#1409`).
  * - Shares a main-thread `SharedFetchPool` across all workers (`#1385`) to eliminate
- *   cross-worker duplicate origin GETs and support opt-in IndexedDB persistence (`#1403`).
+ *   cross-worker duplicate origin GETs and hold compressed HTTP ranges once in JS memory.
  * - Routes tile requests using spatial 2x2 super-block affinity `(url, z, x >> 1, y >> 1)`
  *   and transfers rendered PNG `ArrayBuffer`s back via zero-copy `Transferable` `postMessage`.
  */

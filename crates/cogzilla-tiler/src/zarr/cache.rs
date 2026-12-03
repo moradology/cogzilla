@@ -1050,8 +1050,8 @@ impl ZarrCaches {
 
     /// Construct `ZarrCaches` with explicit independent budgets for raw compressed chunks,
     /// decoded chunks, and sharding index footers. Passing `0` for `raw_chunk_bytes` disables
-    /// raw chunk retention while preserving singleflight deduplication (useful on WASM32 where
-    /// compressed HTTP ranges are already cached once in JS `SharedFetchPool`).
+    /// raw compressed chunk retention (useful on WASM32 where compressed HTTP ranges are
+    /// already cached once in JS `SharedFetchPool`).
     pub fn with_split_budgets(
         raw_chunk_bytes: u64,
         decoded_chunk_bytes: u64,

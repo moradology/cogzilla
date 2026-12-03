@@ -274,3 +274,103 @@ test('small 200 OK range fallback within 4 MiB cap is returned intact and cached
   assert.equal(originCalls, 1);
   assert.equal(pool.stats().cacheHitsExact, 1);
 });
+
+test('range-ignored 200 OK for nonzero Range stores true [0..N-1] extent for subsequent sub-ranges', async () => {
+  let originCalls = 0;
+  const payload = Uint8Array.from({ length: 64 }, (_, i) => i);
+
+  const baseFetch = async () => {
+    originCalls += 1;
+    return new Response(payload, {
+      status: 200,
+      headers: { 'Content-Length': String(payload.byteLength), ETag: '"nonzero-v1"' },
+    });
+  };
+
+  const pool = new SharedFetchPool({ baseFetch, maxCacheBytes: 1024 * 1024 });
+  const resp1 = await pool.fetch('https://cdn.example/nonzero-200.tif', {
+    headers: { Range: 'bytes=16-31' },
+  });
+  assert.equal(resp1.status, 200);
+  assert.equal(originCalls, 1);
+
+  const resp2 = await pool.fetch('https://cdn.example/nonzero-200.tif', {
+    headers: { Range: 'bytes=20-23' },
+  });
+  assert.equal(resp2.status, 206);
+  assert.equal(resp2.headers.get('content-range'), 'bytes 20-23/64');
+  assert.deepEqual(Array.from(new Uint8Array(await resp2.arrayBuffer())), [20, 21, 22, 23]);
+  assert.equal(originCalls, 1);
+});
+
+test('200 OK ignores stray Content-Range header and honors If-Match validator on sub-range lookup', async () => {
+  let originCalls = 0;
+  const payload = Uint8Array.from({ length: 64 }, (_, i) => i);
+
+  const baseFetch = async (_url, init) => {
+    originCalls += 1;
+    const ifMatch = new Headers(init?.headers).get('if-match');
+    if (ifMatch && ifMatch !== '"v1"') {
+      return new Response(null, { status: 412 });
+    }
+    return new Response(payload, {
+      status: 200,
+      headers: {
+        'Content-Length': String(payload.byteLength),
+        'Content-Range': 'bytes 16-31/64',
+        ETag: '"v1"',
+      },
+    });
+  };
+
+  const pool = new SharedFetchPool({ baseFetch, maxCacheBytes: 1024 * 1024 });
+  const resp1 = await pool.fetch('https://cdn.example/stray-cr.tif', {
+    headers: { Range: 'bytes=0-7' },
+  });
+  assert.equal(resp1.status, 200);
+  assert.equal(originCalls, 1);
+
+  // Sub-range lookup must use true [0..63] extent (ignoring stray Content-Range on 200).
+  const resp2 = await pool.fetch('https://cdn.example/stray-cr.tif', {
+    headers: { Range: 'bytes=20-23', 'If-Match': '"v1"' },
+  });
+  assert.equal(resp2.status, 206);
+  assert.deepEqual(Array.from(new Uint8Array(await resp2.arrayBuffer())), [20, 21, 22, 23]);
+  assert.equal(originCalls, 1);
+
+  // Mismatched If-Match must bypass cache and hit origin (returning 412).
+  const resp3 = await pool.fetch('https://cdn.example/stray-cr.tif', {
+    headers: { Range: 'bytes=40-43', 'If-Match': '"v2"' },
+  });
+  assert.equal(resp3.status, 412);
+  assert.equal(originCalls, 2);
+
+  // Weak ETag must NOT satisfy If-Match from cache (RFC 9110 §13.1.1 strong comparison).
+  let weakOriginCalls = 0;
+  const weakPool = new SharedFetchPool({
+    baseFetch: async (_url, init) => {
+      weakOriginCalls += 1;
+      if (new Headers(init?.headers).get('if-match')) {
+        return new Response(null, { status: 412 });
+      }
+      return new Response(payload, {
+        status: 200,
+        headers: { 'Content-Length': String(payload.byteLength), ETag: 'W/"v1"' },
+      });
+    },
+    maxCacheBytes: 1024 * 1024,
+  });
+  const w1 = await weakPool.fetch('https://cdn.example/weak.tif', {
+    headers: { Range: 'bytes=0-7' },
+  });
+  assert.equal(w1.status, 200);
+  const w2 = await weakPool.fetch('https://cdn.example/weak.tif', {
+    headers: { Range: 'bytes=0-7', 'If-Match': 'W/"v1"' },
+  });
+  assert.equal(w2.status, 412);
+  const w3 = await weakPool.fetch('https://cdn.example/weak.tif', {
+    headers: { Range: 'bytes=20-23', 'If-Match': 'W/"v1"' },
+  });
+  assert.equal(w3.status, 412);
+  assert.equal(weakOriginCalls, 3);
+});

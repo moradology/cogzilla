@@ -566,18 +566,17 @@ impl<S: CogBlockStore> TilerContext<S> {
 
     /// Construct a `TilerContext` tuned for decoded-only retention (e.g. WASM32 workers backed by
     /// JS `SharedFetchPool`): disables redundant raw COG (`RawBlockCache`) and raw Zarr
-    /// (`ZarrRemoteChunkCache`) retention (`0` bytes) while keeping singleflight deduplication,
-    /// giving decoded COG and decoded Zarr caches `decoded_cache_bytes` each and Zarr sharding
-    /// footers up to `min(decoded_cache_bytes, 4 MiB)`.
+    /// (`ZarrRemoteChunkCache`) retention (`0` bytes), giving decoded COG and decoded Zarr caches
+    /// `decoded_cache_bytes` each and Zarr sharding footers up to `min(decoded_cache_bytes, 4 MiB)`.
     #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
     pub fn new_decoded_only(store: S, decoded_cache_bytes: usize) -> Self {
-        const MAX_SHARD_INDEX_BYTES: u64 = 4 * 1024 * 1024;
         let block_cache = Arc::new(SingleflightBlockCache::new(decoded_cache_bytes));
         let raw_block_cache = Arc::new(RawBlockCache::new(0));
         #[allow(unused_mut)]
         let mut ctx = Self::with_caches(store, block_cache, raw_block_cache);
         #[cfg(feature = "zarr")]
         {
+            const MAX_SHARD_INDEX_BYTES: u64 = 4 * 1024 * 1024;
             ctx.zarr_caches = Arc::new(crate::zarr::ZarrCaches::with_split_budgets(
                 0,
                 decoded_cache_bytes as u64,

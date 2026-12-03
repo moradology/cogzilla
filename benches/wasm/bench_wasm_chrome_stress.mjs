@@ -442,12 +442,11 @@ try {
   }
 
   // =========================================================================
-  // SCENARIO 4: Local 30 MiB Blob COG + Real IndexedDB Persistence Reload
+  // SCENARIO 4: Local 30 MiB Blob COG (zero linear memory copy)
   // =========================================================================
   {
     const f = requireFixture('sat');
     const url = origin + '/fixtures/' + f.key;
-    const dbName = 'cogzilla_stress_idb_' + Date.now();
 
     // 4A: Local Blob COG (zero linear memory copy)
     const poolBlob = await CogzillaWorkerPool.create({
