@@ -480,7 +480,7 @@ pub struct TilerContext<S: CogBlockStore> {
     pub catalog_caches: Arc<CatalogCaches>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     cpu_render_sem: Arc<tokio::sync::Semaphore>,
-    /// Bounded bulk-compute lane (`75%` of total CPU permits, `(total * 3 / 4).max(1)`) so heavy
+    /// Bounded bulk-compute lane (sized via [`cogzilla_io::heavy_lane_permits`]) so heavy
     /// analytics/zonal/bbox tasks (`run_heavy_cpu`) can never saturate all cores, head-of-line
     /// block interactive tile renders (`run_cpu_render`), or starve Tokio async worker threads.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -512,15 +512,6 @@ impl TilerContext<cogzilla_io::CogStore> {
         ctx.heavy_lane_sem = shared_heavy_sem;
         ctx
     }
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-#[inline]
-fn heavy_lane_permits(total: usize) -> usize {
-    // Cap bulk heavy analytics (`run_heavy_cpu`) at 75% of CPU render permits (`(total * 3 / 4).max(1)`)
-    // so uncontended `/statistics` and `/bbox` sustain high throughput while guaranteeing at least
-    // 25% of cores remain immediately available for interactive tile renders and Tokio I/O.
-    (total.saturating_mul(3) / 4).max(1)
 }
 
 impl<S: CogBlockStore> TilerContext<S> {
@@ -586,9 +577,9 @@ impl<S: CogBlockStore> TilerContext<S> {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             cpu_render_sem: Arc::new(tokio::sync::Semaphore::new(default_cpu_render_permits())),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            heavy_lane_sem: Arc::new(tokio::sync::Semaphore::new(heavy_lane_permits(
-                default_cpu_render_permits(),
-            ))),
+            heavy_lane_sem: Arc::new(tokio::sync::Semaphore::new(
+                cogzilla_io::heavy_lane_permits(default_cpu_render_permits()),
+            )),
         }
     }
 
@@ -620,7 +611,9 @@ impl<S: CogBlockStore> TilerContext<S> {
     pub fn with_cpu_render_permits(mut self, permits: usize) -> Self {
         let total = permits.max(1);
         self.cpu_render_sem = Arc::new(tokio::sync::Semaphore::new(total));
-        self.heavy_lane_sem = Arc::new(tokio::sync::Semaphore::new(heavy_lane_permits(total)));
+        self.heavy_lane_sem = Arc::new(tokio::sync::Semaphore::new(
+            cogzilla_io::heavy_lane_permits(total),
+        ));
         self
     }
 
@@ -794,8 +787,8 @@ impl<S: CogBlockStore> TilerContext<S> {
             .await
     }
 
-    /// Run a heavy synchronous CPU computation on the bounded bulk-compute lane (`75%` of total
-    /// CPU permits, `(total * 3 / 4).max(1)`, gated by the unified `cpu_render_sem`), offloading via
+    /// Run a heavy synchronous CPU computation on the bounded bulk-compute lane (sized via
+    /// [`cogzilla_io::heavy_lane_permits`], gated by the unified `cpu_render_sem`), offloading via
     /// `block_in_place` on native multi-threaded Tokio runtimes and running inline on `wasm32`.
     pub async fn run_heavy_cpu<R>(&self, f: impl FnOnce() -> R) -> R {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -1011,8 +1004,13 @@ mod runtime_tests {
         assert_eq!(ctx.cpu_render_semaphore().available_permits(), cores);
         assert_eq!(
             ctx.heavy_lane_sem.available_permits(),
-            heavy_lane_permits(cores)
+            cogzilla_io::heavy_lane_permits(cores)
         );
+
+        let two_core =
+            TilerContext::new(MemoryByteStore::new(), 1024 * 1024).with_cpu_render_permits(2);
+        assert_eq!(two_core.cpu_render_semaphore().available_permits(), 2);
+        assert_eq!(two_core.heavy_lane_sem.available_permits(), 2);
 
         let bounded = Arc::new(
             TilerContext::new(MemoryByteStore::new(), 1024 * 1024).with_cpu_render_permits(4),

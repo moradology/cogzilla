@@ -33,6 +33,17 @@ pub fn ifd_has_alpha_or_mask(ifd: &IfdMeta) -> bool {
             .is_some()
 }
 
+/// Compute the heavy background CPU lane permit count from `total` available CPU permits.
+///
+/// Caps heavy background CPU work (large block decodes, full-dataset statistics, bbox crops,
+/// pgSTAC warps) at 75% of available cores while keeping 2 permits on 2-core hosts so an
+/// interactive decode is not serialized behind a single heavy analytics job, and always
+/// returning at least 1 permit (`0 -> 1, 1 -> 1, 2 -> 2, 3 -> 2, 4 -> 3, 48 -> 36`).
+#[inline]
+pub fn heavy_lane_permits(total: usize) -> usize {
+    (total.saturating_mul(3) / 4).max(total.min(2)).max(1)
+}
+
 #[inline(always)]
 fn decode_tile_rows_for_mode<const APPLY_MASK: bool>(
     compressed: &[u8],
@@ -2530,7 +2541,7 @@ impl CogStore {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let heavy_permits = (cores.saturating_mul(3) / 4).max(cores.min(2));
+        let heavy_permits = heavy_lane_permits(cores);
         let remote_cache_ttl = match std::env::var("COGZILLA_CACHE_TTL_SECS") {
             Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
                 Ok(secs) => Duration::from_secs(secs),
@@ -8463,5 +8474,16 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
             assert!(res.is_err(), "attempt {attempt} must return bounds error");
             assert_eq!(store.cache.in_flight_count(), 0);
         }
+    }
+
+    #[test]
+    fn heavy_lane_permits_matches_expected_core_counts() {
+        assert_eq!(heavy_lane_permits(0), 1);
+        assert_eq!(heavy_lane_permits(1), 1);
+        assert_eq!(heavy_lane_permits(2), 2);
+        assert_eq!(heavy_lane_permits(3), 2);
+        assert_eq!(heavy_lane_permits(4), 3);
+        assert_eq!(heavy_lane_permits(8), 6);
+        assert_eq!(heavy_lane_permits(48), 36);
     }
 }
