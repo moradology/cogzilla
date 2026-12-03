@@ -2479,24 +2479,29 @@ mod uri_tests {
             force_path_style: true,
             max_retries: 0,
         };
-        let err = fetch_s3_range_with_meta(
-            &S3RequestContext {
-                client: &client,
-                cfg: &cfg,
-                dynamic_creds: Some(&cache),
-                limiter: None,
-                metrics: None,
-            },
-            "priv-bucket",
-            "scene.tif",
-            "bytes=0-7",
-            8,
-            None,
-        )
+        let err = tokio::time::timeout(Duration::from_secs(10), async {
+            let err = fetch_s3_range_with_meta(
+                &S3RequestContext {
+                    client: &client,
+                    cfg: &cfg,
+                    dynamic_creds: Some(&cache),
+                    limiter: None,
+                    metrics: None,
+                },
+                "priv-bucket",
+                "scene.tif",
+                "bytes=0-7",
+                8,
+                None,
+            )
+            .await
+            .unwrap_err();
+            mutator.await.unwrap();
+            srv.await.unwrap();
+            err
+        })
         .await
-        .unwrap_err();
-        mutator.await.unwrap();
-        srv.await.unwrap();
+        .expect("S3 concurrent auth-diagnostic race test timed out");
 
         assert_eq!(cache.last_error(), Some(later_err));
         match err {

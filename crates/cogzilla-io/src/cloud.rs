@@ -2602,23 +2602,28 @@ mod tests {
             });
             let _ = gcs_release.send(());
         });
-        let gcs_err = fetch_gcs_range(
-            &GcsRequestContext {
-                client: &client,
-                cfg: &gcs_cfg,
-                token_cache: &gcs_cache,
-                metrics: &IoMetrics::default(),
-                limiter: &AimdLimiter::new(4, 2),
-            },
-            "priv-gcs",
-            "scene.tif",
-            0,
-            8,
-        )
+        let gcs_err = tokio::time::timeout(Duration::from_secs(10), async {
+            let err = fetch_gcs_range(
+                &GcsRequestContext {
+                    client: &client,
+                    cfg: &gcs_cfg,
+                    token_cache: &gcs_cache,
+                    metrics: &IoMetrics::default(),
+                    limiter: &AimdLimiter::new(4, 2),
+                },
+                "priv-gcs",
+                "scene.tif",
+                0,
+                8,
+            )
+            .await
+            .unwrap_err();
+            gcs_mutator.await.unwrap();
+            gcs_srv.await.unwrap();
+            err
+        })
         .await
-        .unwrap_err();
-        gcs_mutator.await.unwrap();
-        gcs_srv.await.unwrap();
+        .expect("GCS concurrent auth-diagnostic race test timed out");
         assert_eq!(gcs_cache.last_error(), Some(gcs_later_err));
         match &gcs_err {
             IoError::HttpStatus { status, url } => {
@@ -2668,22 +2673,27 @@ mod tests {
             });
             let _ = az_release.send(());
         });
-        let az_err = fetch_azure_range_with_cache(
-            &AzureRequestContext {
-                client: &client,
-                cfg: &az_cfg,
-                token_cache: &az_cache,
-                metrics: &IoMetrics::default(),
-                limiter: &AimdLimiter::new(4, 2),
-            },
-            &az_target,
-            0,
-            8,
-        )
+        let az_err = tokio::time::timeout(Duration::from_secs(10), async {
+            let err = fetch_azure_range_with_cache(
+                &AzureRequestContext {
+                    client: &client,
+                    cfg: &az_cfg,
+                    token_cache: &az_cache,
+                    metrics: &IoMetrics::default(),
+                    limiter: &AimdLimiter::new(4, 2),
+                },
+                &az_target,
+                0,
+                8,
+            )
+            .await
+            .unwrap_err();
+            az_mutator.await.unwrap();
+            az_srv.await.unwrap();
+            err
+        })
         .await
-        .unwrap_err();
-        az_mutator.await.unwrap();
-        az_srv.await.unwrap();
+        .expect("Azure concurrent auth-diagnostic race test timed out");
         assert_eq!(az_cache.last_error(), Some(az_later_err));
         match &az_err {
             IoError::HttpStatus { status, url } => {

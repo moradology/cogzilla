@@ -1988,6 +1988,8 @@ pub struct CogStore {
     http_connect_timeout: Duration,
     http_read_timeout: Duration,
     pub s3_cfg: Option<S3Config>,
+    #[cfg(test)]
+    gcs_cfg: Option<crate::cloud::GcsConfig>,
     pub metrics: Arc<IoMetrics>,
     /// Bounded TTL for remote source cache revalidation (`COGZILLA_CACHE_TTL_SECS`, default 5s).
     pub remote_cache_ttl: Duration,
@@ -2483,12 +2485,20 @@ impl CogStore {
         )
     }
 
+    fn resolve_gcs_config(&self) -> crate::cloud::GcsConfig {
+        #[cfg(test)]
+        if let Some(cfg) = &self.gcs_cfg {
+            return cfg.clone();
+        }
+        crate::cloud::GcsConfig::from_env()
+    }
+
     /// Return the per-origin [`AimdLimiter`] for `uri`, using each backend's canonical
     /// endpoint key so open, range, full read, and list always share one limiter (#1631).
     pub fn limiter_for_uri(&self, uri: &str) -> Arc<AimdLimiter> {
         let s3_ep = self.s3_cfg.as_ref().and_then(|c| c.endpoint_url.as_deref());
         let gcs_ep = if crate::cloud::parse_gcs_uri(uri).is_some() {
-            Some(crate::cloud::GcsConfig::from_env().endpoint)
+            Some(self.resolve_gcs_config().endpoint)
         } else {
             None
         };
@@ -2612,6 +2622,8 @@ impl CogStore {
             http_connect_timeout: connect_timeout,
             http_read_timeout: read_timeout,
             s3_cfg: Some(S3Config::from_env_full()),
+            #[cfg(test)]
+            gcs_cfg: None,
             metrics: Arc::new(IoMetrics::default()),
             remote_cache_ttl,
             invalidation_epoch: Arc::new(AtomicU64::new(0)),
@@ -5357,7 +5369,7 @@ impl CogStore {
         }
 
         if let Some((bucket, key)) = crate::cloud::parse_gcs_uri(uri) {
-            let cfg = crate::cloud::GcsConfig::from_env();
+            let cfg = self.resolve_gcs_config();
             let origin_key = upstream_origin_key(uri, None, Some(&cfg.endpoint), None);
             let limiter = self.upstream_limiter.for_origin(&origin_key);
             return crate::cloud::fetch_gcs_object_capped(
@@ -8554,10 +8566,13 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
     }
 
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    #[test]
-    fn gcs_limiter_for_uri_matches_fetch_uri_bytes_origin_key_1631() {
-        // 1. Default endpoint: `limiter_for_uri` and `fetch_uri_bytes` derive the exact same
-        //    canonical GCS OriginKey for both `gs://` and `/vsigs/` URIs, sharing one limiter.
+    #[tokio::test]
+    async fn gcs_limiter_for_uri_matches_fetch_uri_bytes_origin_key_1631() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::oneshot;
+
+        // 1. Default/ambient endpoint: `limiter_for_uri` populates the exact canonical OriginKey
+        //    for both `gs://` and `/vsigs/` URIs, sharing one limiter.
         let store = CogStore::new(1024 * 1024);
         let gs_uri = "gs://bucket-1631/dir/file.tif";
         let vsigs_uri = "/vsigs/bucket-1631/other/file.tif";
@@ -8567,25 +8582,77 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
             Arc::ptr_eq(&lim_gs, &lim_vsigs),
             "gs:// and /vsigs/ for the same bucket must share one limiter"
         );
-        let cfg = crate::cloud::GcsConfig::from_env();
-        let fetch_key = upstream_origin_key(gs_uri, None, Some(&cfg.endpoint), None);
-        let vsigs_fetch_key = upstream_origin_key(vsigs_uri, None, Some(&cfg.endpoint), None);
-        assert_eq!(fetch_key, vsigs_fetch_key);
-        let lim_fetch_key = store
+        let ambient_ep = crate::cloud::GcsConfig::from_env().endpoint;
+        let expected_key = upstream_origin_key(gs_uri, None, Some(&ambient_ep), None);
+        let lim_expected = store
             .upstream_limiter
-            .get_origin(&fetch_key)
-            .expect("limiter_for_uri must populate the exact OriginKey used by fetch_uri_bytes");
-        assert!(Arc::ptr_eq(&lim_gs, &lim_fetch_key));
+            .get_origin(&expected_key)
+            .expect("limiter_for_uri must populate the canonical GCS OriginKey");
+        assert!(Arc::ptr_eq(&lim_gs, &lim_expected));
         assert_eq!(store.upstream_limiter.origin_count(), 1);
 
-        // 2. Custom endpoint: `upstream_origin_key` normalizes custom GCS endpoints identically
-        //    across `gs://` and `/vsigs/` and distinguishes them from the default endpoint.
-        let custom_ep = "http://127.0.0.1:4443/";
-        let custom_gs_key = upstream_origin_key(gs_uri, None, Some(custom_ep), None);
-        let custom_vsigs_key =
-            upstream_origin_key(vsigs_uri, None, Some("http://127.0.0.1:4443"), None);
-        assert_eq!(custom_gs_key, custom_vsigs_key);
-        assert_eq!(custom_gs_key, "gs:http://127.0.0.1:4443:bucket-1631");
-        assert_ne!(custom_gs_key, fetch_key);
+        // 2. Real `fetch_uri_bytes` end-to-end against a gated local loopback listener:
+        //    proves `fetch_uri_bytes` acquires its permit from the exact `Arc<AimdLimiter>`
+        //    returned by `limiter_for_uri` and never creates a second limiter in the pool.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (in_flight_tx, in_flight_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let _ = in_flight_tx.send(());
+            let _ = release_rx.await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                .await;
+        });
+
+        let mut custom_store = CogStore::new(1024 * 1024);
+        custom_store.gcs_cfg = Some(crate::cloud::GcsConfig {
+            endpoint: format!("http://{addr}"),
+            no_sign: true,
+            bearer_token: None,
+            hmac_access_key: None,
+            hmac_secret_key: None,
+            user_project: None,
+            max_retries: 0,
+        });
+
+        let custom_uri = "gs://custom-bkt-1631/doc.json";
+        let lim = custom_store.limiter_for_uri(custom_uri);
+        assert_eq!(custom_store.upstream_limiter.origin_count(), 1);
+        assert_eq!(lim.in_flight(), 0);
+
+        let lim_check = Arc::clone(&lim);
+        let pool_check = Arc::clone(&custom_store.upstream_limiter);
+        let observer = tokio::spawn(async move {
+            in_flight_rx.await.unwrap();
+            assert_eq!(
+                lim_check.in_flight(),
+                1,
+                "fetch_uri_bytes must hold an in-flight permit on the limiter returned by limiter_for_uri"
+            );
+            assert_eq!(
+                pool_check.origin_count(),
+                1,
+                "fetch_uri_bytes must not create a second limiter in OriginLimiterPool"
+            );
+            let _ = release_tx.send(());
+        });
+
+        let body = tokio::time::timeout(Duration::from_secs(10), async {
+            let res = custom_store.fetch_uri_bytes(custom_uri, 1024).await.unwrap();
+            observer.await.unwrap();
+            srv.await.unwrap();
+            res
+        })
+        .await
+        .expect("GCS fetch_uri_bytes origin-key test timed out");
+
+        assert_eq!(&body[..], b"hello");
+        assert_eq!(lim.in_flight(), 0);
+        assert_eq!(custom_store.upstream_limiter.origin_count(), 1);
     }
 }
