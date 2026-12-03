@@ -174,24 +174,29 @@ fn eval_expr_vm_range(
                 let x = stack[sp - 1u];
                 stack[sp - 1u] = select(nan_f32(), 10.0 * log(x) * INV_LN10, x > 0.0);
             }
-            case 12u: { // Exp
-                stack[sp - 1u] = exp(stack[sp - 1u]);
+            case 12u: { // Exp (explicit NaN guard: Metal fast-math exp(NaN) can return finite)
+                let x = stack[sp - 1u];
+                stack[sp - 1u] = select(exp(x), nan_f32(), is_nan_f32(x));
             }
             case 13u: { // Sqrt
                 let x = stack[sp - 1u];
                 stack[sp - 1u] = select(nan_f32(), sqrt(x), x >= 0.0);
             }
             case 14u: { // Abs
-                stack[sp - 1u] = abs(stack[sp - 1u]);
+                let x = stack[sp - 1u];
+                stack[sp - 1u] = select(abs(x), nan_f32(), is_nan_f32(x));
             }
-            case 15u: { // Sin
-                stack[sp - 1u] = sin(stack[sp - 1u]);
+            case 15u: { // Sin (explicit finite guard: Metal fast-math sin(NaN/Inf) can return finite)
+                let x = stack[sp - 1u];
+                stack[sp - 1u] = select(nan_f32(), sin(x), is_finite_f32(x));
             }
             case 16u: { // Cos
-                stack[sp - 1u] = cos(stack[sp - 1u]);
+                let x = stack[sp - 1u];
+                stack[sp - 1u] = select(nan_f32(), cos(x), is_finite_f32(x));
             }
             case 17u: { // Tan
-                stack[sp - 1u] = tan(stack[sp - 1u]);
+                let x = stack[sp - 1u];
+                stack[sp - 1u] = select(nan_f32(), tan(x), is_finite_f32(x));
             }
             case 18u: { // Min (NaN-propagating)
                 sp -= 1u;

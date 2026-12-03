@@ -1147,16 +1147,22 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(std::str::from_utf8(&body).unwrap().contains("requires terrain PMTiles encoding"));
 
-        // Decoded path: multi-band bidx on PNG -> 400
-        let (status, _, body) = send_req(
-            &engine,
-            Method::GET,
-            &format!("/pmtiles/tiles/1/0/0.png?url={url}&bidx=1,2"),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(std::str::from_utf8(&body).unwrap().contains("multi-band bidx"));
+        // Decoded path: multi-band bidx (comma-separated and repeated query params) on PNG -> 400
+        for bidx_qs in ["bidx=1,2", "bidx=1&bidx=2"] {
+            let (status, _, body) = send_req(
+                &engine,
+                Method::GET,
+                &format!("/pmtiles/tiles/1/0/0.png?url={url}&{bidx_qs}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 for {bidx_qs}");
+            assert!(
+                std::str::from_utf8(&body).unwrap().contains("multi-band bidx"),
+                "expected multi-band bidx error for {bidx_qs}, got {:?}",
+                std::str::from_utf8(&body)
+            );
+        }
 
         // Decoded path: multi-expression on PNG -> 400
         let (status, _, body) = send_req(

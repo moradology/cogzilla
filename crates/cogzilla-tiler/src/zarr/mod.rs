@@ -160,6 +160,8 @@ pub use self::render::{
     resolve_temporal_axis_and_slices, resolve_zarr_selection, resolve_zarr_tif_dtype,
     try_render_zarr_gpu, zarr_exact_int64_dtype, zarr_wide_f64_dtype,
 };
+#[doc(hidden)]
+pub use self::render_encode::encode_zarr_plane_raw_f32;
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::render_encode::window_blocks_as_band_source;

@@ -360,44 +360,16 @@ async fn render_zarr_raw_f32(
             }
         }
     }
-    if rem_spec.alg.is_none() {
-        let final_plane: Vec<f32> = if let Some(prog) = rem_spec.expr.as_ref() {
-            plane
-                .iter()
-                .map(|&v| if v.is_finite() { prog.eval(&[v]) } else { f32::NAN })
-                .collect()
-        } else {
-            plane
-        };
-        return Ok(Bytes::from(cogzilla_tiler::zarr::f32_plane_to_le_bytes(
-            &final_plane,
-        )));
-    }
-    let mut npy_opts = opts;
-    npy_opts.return_mask = false;
-    let npy = cogzilla_tiler::zarr::encode_zarr_plane_with_halo_typed(
+    Ok(cogzilla_tiler::zarr::encode_zarr_plane_raw_f32(
         &plane,
         out_w,
         out_h,
         halo,
         dst_bounds,
         dst_epsg,
-        &npy_opts,
+        &opts,
         &rem_spec,
-        OutputFormat::Npy,
-        reader.asset.dtype,
-        reader.selection.is_temporal(),
-    );
-    let data_start = npy.iter().position(|&b| b == b'\n').map_or(0, |p| p + 1);
-    let hdr = std::str::from_utf8(&npy[..data_start]).unwrap_or("");
-    if hdr.contains("'|u1'") {
-        let floats: Vec<f32> = npy[data_start..].iter().map(|&b| f32::from(b)).collect();
-        Ok(Bytes::from(cogzilla_tiler::zarr::f32_plane_to_le_bytes(
-            &floats,
-        )))
-    } else {
-        Ok(npy.slice(data_start..))
-    }
+    ))
 }
 
 pub(super) fn resolve_zarr_tile_size(
