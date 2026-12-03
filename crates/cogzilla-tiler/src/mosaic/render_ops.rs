@@ -1387,57 +1387,6 @@ pub async fn freshen_mosaic_tile_urls<S: CogBlockStore>(
     true
 }
 
-/// Options for [`compute_mosaic_empty_mask_stats`].
-#[derive(Clone, Copy, Debug)]
-pub struct MosaicEmptyMaskStatsOptions<'a> {
-    pub mask: &'a PolygonMask,
-    pub max_size: u32,
-    pub unscale: bool,
-    pub nodata: Option<f64>,
-    pub stats_opts: &'a cogzilla_zonal::StatsOptions,
-}
-
-/// Compute statistics for an empty polygon mask against a mosaic catalog by probing its first
-/// readable scene, falling back to an empty `b1` stats payload.
-pub async fn compute_mosaic_empty_mask_stats<S: CogBlockStore>(
-    tiler: &TilerContext<S>,
-    mosaic: &crate::mosaic::catalog_ops::ResolvedMosaic,
-    params: &crate::mosaic::catalog_ops::CatalogFilterParams,
-    opts: &MosaicEmptyMaskStatsOptions<'_>,
-) -> Result<(serde_json::Value, Vec<String>), TilerError> {
-    let (_, grouped) = crate::mosaic::catalog_ops::query_scenes_wgs84(
-        mosaic,
-        mosaic.effective_bounds_wgs84(),
-        params,
-        None,
-    )
-    .await?;
-    if let Some(first_url) = grouped.first().and_then(|g| g.first()) {
-        match tiler
-            .open_cog(first_url)
-            .await
-            .map(|c| tiler.store.with_nodata(&c, opts.nodata))
-        {
-            Ok(cog) => {
-                let stats = crate::statistics::compute_statistics_with_options(
-                    tiler,
-                    &cog,
-                    opts.max_size,
-                    Some(opts.mask),
-                    opts.unscale,
-                    None,
-                    opts.stats_opts,
-                )
-                .await?;
-                return Ok((stats, Vec::new()));
-            }
-            Err(e) if e.is_fatal() => return Err(e),
-            Err(_) => {}
-        }
-    }
-    Ok(crate::mosaic::catalog_ops::empty_mosaic_b1_stats(opts.stats_opts))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

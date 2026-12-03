@@ -2,9 +2,13 @@
 //! ambient sky-occlusion + solar cast-shadow OKLab fusion.
 //!
 //! All ray marching runs in physical ground metres `(dx_m, dy_m)` with anisotropic pixel
-//! stepping `(sin(az) / dx_m, -cos(az) / dy_m)` normalized to <= 1 px along the dominant axis,
-//! SIMD vectorization (`aarch64` NEON `f32x4` / `x86_64` AVX2+FMA `f32x8` / `wasm32` `simd128`
-//! `f32x4`) on clean interior planes, and finite-checked coastline/`NaN`/`±Inf` ray safety.
+//! stepping `(sin(az) / dx_m, -cos(az) / dy_m)` normalized to <= 1 px along the dominant axis.
+//! On clean interior planes (where all elevation samples and neighbor differences are finite),
+//! SIMD execution uses a single generic ray-marching kernel in `mod simd` (`eval_horizon_row`,
+//! `march_slice`, `march_slice_4x`, `sample_flat_tap_generic`) parameterized over a thin
+//! per-architecture `ops` layer (`aarch64` NEON `f32x4`, `x86_64` AVX2+FMA `f32x8`, `wasm32`
+//! `simd128` `f32x4`). Planes with non-finite elevations or overflow-prone differences fall back
+//! to the finite-checked scalar path (`eval_horizon_row_scalar`) for coastline/`NaN`/`±Inf` safety.
 
 use std::f32::consts::TAU;
 

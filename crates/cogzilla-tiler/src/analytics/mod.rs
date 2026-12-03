@@ -38,8 +38,5 @@ pub use sample::{MosaicSampleOpts, sample_mosaic_matrix};
 pub use sample::{StacSampleOpts, sample_stac_matrix};
 #[cfg(all(feature = "zarr", feature = "server-compat"))]
 #[doc(hidden)]
-pub use sample::{
-    ZarrPointsJsonRequest, ZarrProfileJsonRequest, finish_zarr_profile_bands_json,
-    finish_zarr_profile_json, sample_zarr_points_bands_json, sample_zarr_points_json,
-};
+pub use sample::{finish_zarr_profile_bands_json, sample_zarr_points_bands_json};
 pub use sample::sample_cog_matrix;

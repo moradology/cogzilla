@@ -1407,18 +1407,6 @@ pub async fn fetch_gcs_suffix_with_meta(
     .await
 }
 
-/// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Google Cloud Storage and return
-/// `(tail_bytes, total_size)` when `Content-Range` includes the object length.
-pub async fn fetch_gcs_suffix_with_size(
-    ctx: &GcsRequestContext<'_>,
-    bucket: &str,
-    key: &str,
-    suffix_bytes: u64,
-) -> Result<(Bytes, Option<u64>), IoError> {
-    let rr = fetch_gcs_suffix_with_meta(ctx, bucket, key, suffix_bytes).await?;
-    Ok((rr.bytes, rr.total_size))
-}
-
 /// Fetch `[0, 1)` from Google Cloud Storage to obtain the total object size from `Content-Range`.
 pub async fn fetch_gcs_size(
     ctx: &GcsRequestContext<'_>,

@@ -43,6 +43,8 @@ pub fn configure_mimalloc_defaults() {
     // `mi_option_t` enum discriminants.
     unsafe {
         mi_option_set_default(MI_OPTION_ARENA_EAGER_COMMIT, 0);
+        // Matches mimalloc's current 10 ms default, but is pinned explicitly so a future
+        // `libmimalloc-sys` upgrade cannot silently drift the purge delay (see #1604).
         mi_option_set_default(MI_OPTION_PURGE_DELAY, PURGE_DELAY_MS);
     }
 }

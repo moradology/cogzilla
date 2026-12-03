@@ -1,5 +1,5 @@
-//! Pure query/path/extension/TileJSON parsers and route query validator
-//! shared across HTTP, Lambda, and WASM frontends.
+//! Transport-agnostic query/path/extension/TileJSON parsers and route query validator
+//! for `cogzilla-api` HTTP handlers and tile-cache key normalization.
 
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 
