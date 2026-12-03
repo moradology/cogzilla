@@ -687,6 +687,8 @@ impl TileEngine {
                 let uri_refs: Vec<&str> = sources.iter().map(|s| s.uri.as_str()).collect();
                 self.tile_cache.evict_uris(&uri_refs);
                 self.auto_rescale_cache.evict_uris(&uri_refs);
+                let source_ids: Vec<u64> = sources.iter().map(|s| s.source_id).filter(|id| *id != 0).collect();
+                self.auto_rescale_cache.evict_sources(&source_ids);
                 for src in &sources {
                     self.tiler.evict_cog_uri(&src.uri, src.dataset_id);
                 }
