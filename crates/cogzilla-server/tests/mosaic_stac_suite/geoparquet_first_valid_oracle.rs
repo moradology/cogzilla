@@ -249,4 +249,29 @@ async fn geoparquet_first_valid_impl() {
         count_a > 1000 && count_b > 1000 && count_invalid > 1000,
         "tile 3/4/3 must contain front-valid ({count_a}), rear-only-valid ({count_b}), and neither-valid ({count_invalid}) pixels"
     );
+    // Top-left pixel (both A and B valid) must come from front scene A, not rear scene B.
+    assert!(
+        t_mask[0] > 0.0 && t_data[0] == VAL_A,
+        "top-left pixel of tile 3/4/3 must pick front scene A ({VAL_A}), got val={} mask={}",
+        t_data[0],
+        t_mask[0]
+    );
+
+    // 3) Verify WebP and JPEG also fall back to rear scene B (regression for `_ => false` skip).
+    for ext in ["webp", "jpg"] {
+        let uri = format!(
+            "/mosaic/gp_tile_ab/tiles/WebMercatorQuad/3/4/3.{ext}?resampling=nearest&pixel_selection=first&rescale=0,100&colormap=viridis"
+        );
+        let r = Box::pin(get(&engine, &uri)).await;
+        assert_eq!(r.status, StatusCode::OK, "GET {uri}");
+        let x_assets = r
+            .headers
+            .get("x-assets")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            x_assets.contains("tile_quad_a.tif") && x_assets.contains("tile_quad_b.tif"),
+            "{ext} tile 3/4/3 must include both front and rear scenes in X-Assets, got: {x_assets:?}"
+        );
+    }
 }

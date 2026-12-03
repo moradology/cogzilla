@@ -466,7 +466,10 @@ fn rendered_has_unfilled_pixels(
                 rendered_has_unfilled_pixels(OutputFormat::RawF32, data, n_px, return_mask)
             }
         }
-        _ => false,
+        // Conservative default for formats whose alpha/nodata mask is not cheaply inspected
+        // here (WebP, JPEG, GeoTIFF, JXL): assume unfilled pixels may remain so the caller
+        // falls back to the unpruned scene list rather than silently dropping rear scenes.
+        _ => true,
     }
 }
 
