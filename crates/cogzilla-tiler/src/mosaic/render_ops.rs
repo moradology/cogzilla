@@ -345,20 +345,8 @@ pub(crate) fn push_raw_f64_scene_to_fold(
     if n_px == 0 {
         return Ok(false);
     }
-    let (nb, is_f64) = if expected_nb > 0 && raw.len() == expected_nb * n_px * 8 {
-        (expected_nb, true)
-    } else if expected_nb > 0 && raw.len() == expected_nb * n_px * 4 {
-        (expected_nb, false)
-    } else if raw.len() >= n_px * 8 && raw.len().is_multiple_of(n_px * 8) {
-        (raw.len() / (n_px * 8), true)
-    } else if raw.len() >= n_px * 4 && raw.len().is_multiple_of(n_px * 4) {
-        (raw.len() / (n_px * 4), false)
-    } else {
-        return Ok(false);
-    };
-    if nb == 0 {
-        return Ok(false);
-    }
+    let nb = expected_nb.max(1);
+    crate::buffer::ChwShape::new(nb, 1, n_px).validate_byte_len(8, raw.len())?;
     let f = match fold {
         Some(f) => f,
         None => {
@@ -398,16 +386,7 @@ pub(crate) fn push_raw_f64_scene_to_fold(
         limit_hint,
     )
     .map_err(catalog_err_to_tiler)?;
-    if is_f64 {
-        f.add(raw.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)));
-    } else {
-        f.add(
-            raw.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&c| f64::from(f32::from_le_bytes(c))),
-        );
-    }
+    f.add(raw.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)));
     Ok(true)
 }
 
@@ -1064,45 +1043,22 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                 if n_px == 0 {
                     continue;
                 }
-                let expected_nb = default_raw_band_count(&scene_bands, opts.pixel_selection);
-                let (nb, is_f64) = if expected_nb > 0 && raw.len() == expected_nb * n_px * 8 {
-                    (expected_nb, true)
-                } else if expected_nb > 0 && raw.len() == expected_nb * n_px * 4 {
-                    (expected_nb, false)
-                } else if raw.len() >= n_px * 8 && raw.len().is_multiple_of(n_px * 8) {
-                    (raw.len() / (n_px * 8), true)
-                } else if raw.len() >= n_px * 4 && raw.len().is_multiple_of(n_px * 4) {
-                    (raw.len() / (n_px * 4), false)
-                } else {
-                    continue;
-                };
-                if nb == 0 {
+                let expected_nb = scene_bands.output_bands().max(1);
+                crate::buffer::ChwShape::new(expected_nb, out_dim as usize, out_dim as usize)
+                    .validate_byte_len(8, raw.len())?;
+                let (acc_nb, acc) = acc_f64
+                    .get_or_insert_with(|| (expected_nb, vec![f64::NAN; expected_nb * n_px]));
+                if *acc_nb != expected_nb {
                     continue;
                 }
-                let (acc_nb, acc) =
-                    acc_f64.get_or_insert_with(|| (nb, vec![f64::NAN; nb * n_px]));
-                if *acc_nb != nb {
-                    continue;
-                }
-                if is_f64 {
-                    composite_float_first::<f64, f64>(
-                        acc,
-                        &mut filled_mask,
-                        &raw,
-                        nb,
-                        n_px,
-                        &mut filled,
-                    );
-                } else {
-                    composite_float_first::<f32, f64>(
-                        acc,
-                        &mut filled_mask,
-                        &raw,
-                        nb,
-                        n_px,
-                        &mut filled,
-                    );
-                }
+                composite_float_first::<f64, f64>(
+                    acc,
+                    &mut filled_mask,
+                    &raw,
+                    expected_nb,
+                    n_px,
+                    &mut filled,
+                );
                 if filled >= n_px {
                     break;
                 }

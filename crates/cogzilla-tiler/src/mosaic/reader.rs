@@ -1003,45 +1003,22 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 if n_px == 0 {
                     continue;
                 }
-                let expected_nb = scene_style.output_bands();
-                let (nb, is_f64_buf) = if expected_nb > 0 && scene_bytes.len() == expected_nb * n_px * 8 {
-                    (expected_nb, true)
-                } else if expected_nb > 0 && scene_bytes.len() == expected_nb * n_px * 4 {
-                    (expected_nb, false)
-                } else if scene_bytes.len() >= n_px * 8 && scene_bytes.len().is_multiple_of(n_px * 8) {
-                    (scene_bytes.len() / (n_px * 8), true)
-                } else if scene_bytes.len() >= n_px * 4 && scene_bytes.len().is_multiple_of(n_px * 4) {
-                    (scene_bytes.len() / (n_px * 4), false)
-                } else {
-                    continue;
-                };
-                if nb == 0 {
+                let expected_nb = scene_style.output_bands().max(1);
+                crate::buffer::ChwShape::new(expected_nb, h, w)
+                    .validate_byte_len(8, scene_bytes.len())?;
+                let (acc_nb, acc_buf) = acc_f64
+                    .get_or_insert_with(|| (expected_nb, vec![f64::NAN; expected_nb * n_px]));
+                if *acc_nb != expected_nb {
                     continue;
                 }
-                let (acc_nb, acc_buf) =
-                    acc_f64.get_or_insert_with(|| (nb, vec![f64::NAN; nb * n_px]));
-                if *acc_nb != nb {
-                    continue;
-                }
-                if is_f64_buf {
-                    crate::mosaic::engine::composite_float_first::<f64, f64>(
-                        acc_buf,
-                        &mut filled_mask,
-                        &scene_bytes,
-                        nb,
-                        n_px,
-                        &mut filled,
-                    );
-                } else {
-                    crate::mosaic::engine::composite_float_first::<f32, f64>(
-                        acc_buf,
-                        &mut filled_mask,
-                        &scene_bytes,
-                        nb,
-                        n_px,
-                        &mut filled,
-                    );
-                }
+                crate::mosaic::engine::composite_float_first::<f64, f64>(
+                    acc_buf,
+                    &mut filled_mask,
+                    &scene_bytes,
+                    expected_nb,
+                    n_px,
+                    &mut filled,
+                );
                 if filled >= n_px {
                     break;
                 }
@@ -2918,5 +2895,67 @@ mod tests {
                 "scene order changed mean output: int-first={a} vs float-first={b}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rectangular_two_band_mosaic_raw_f64_returns_exact_96_bytes_and_chw_values() {
+        use cogzilla_tiff::geotiff::{
+            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
+        };
+        let store = MemoryByteStore::new();
+        let bounds = [0.0, 0.0, 3.0, 2.0];
+        let bbox_3857 = wgs84_bbox_to_3857(bounds);
+
+        // 2 bands × 2 rows × 3 cols = 12 samples = 96 bytes as RawF64.
+        let band1: [f64; 6] = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0];
+        let band2: [f64; 6] = [20.5, 21.5, 22.5, 23.5, 24.5, 25.5];
+        let cog_bytes = write_geotiff(
+            &GeoTiffSpec {
+                width: 3,
+                height: 2,
+                bands: 2,
+                sample: GeoTiffSample::F64,
+                sample_format_tag: true,
+                layout: GeoTiffLayout::Planar,
+                photometric: GeoTiffPhotometric::MinIsBlack,
+                extra_samples: &[],
+                nodata: None,
+                bbox: bounds,
+                epsg: 4326,
+            },
+            |buf| {
+                for v in band1.iter().chain(band2.iter()) {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            },
+        )
+        .to_vec();
+
+        store.insert("mem://rect/two_band.tif", cog_bytes);
+        let ctx = Arc::new(TilerContext::new(store, 0));
+        let catalog = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
+            uri: "mem://rect/two_band.tif".into(),
+            bbox_3857,
+            priority: 1,
+        }]));
+        let mosaic = MosaicReader::new(ctx, catalog, MosaicQuery::default());
+        let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 3, 2).unwrap();
+        let plan = RenderPlan::new(
+            RenderStyle::MultiBand {
+                bands_1based: vec![1, 2],
+            },
+            TilerOutputFormat::Raster(OutputFormat::RawF64),
+        );
+        let out = mosaic.render(&geobox, &plan).await.expect("mosaic raw_f64");
+        assert_eq!(out.bytes.len(), 96, "expected 2*2*3*8 = 96 bytes");
+        let decoded: Vec<f64> = out
+            .bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| f64::from_le_bytes(c))
+            .collect();
+        let expected: Vec<f64> = band1.into_iter().chain(band2).collect();
+        assert_eq!(decoded, expected);
     }
 }

@@ -175,7 +175,7 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
                 })
             {
                 ctx.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                return Ok(wrap_raw_or_npy(raw, 3, w, h, format, return_mask));
+                return wrap_raw_or_npy(raw, 3, w, h, format, return_mask);
             }
             put_rgb_f32_iter(&mut out, npix, |i| {
                 let (r, g, b) = (p0[i], p1[i], p2[i]);
@@ -226,13 +226,14 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
                 for p_plane in outs {
                     put_f32_slice(&mut out, &p_plane[..npix]);
                 }
+                outs.len().max(1)
             } else {
                 for (p_idx, prog) in progs.iter().enumerate() {
                     let mask = ev.expr_multi_masks.get(p_idx).and_then(|m| m.as_deref());
                     put_expr_plane_bytes(&mut out, ev, prog, mask, npix);
                 }
+                progs.len().max(1)
             }
-            progs.len().max(1)
         }
         RenderStyle::MultiBand { bands_1based } => {
             for &b1 in bands_1based {
@@ -254,7 +255,7 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
         }
         RenderStyle::Pansharpen { .. } | RenderStyle::Vector { .. } => unreachable!("handled by render_pansharpen_strips / vector pipeline"),
     };
-    Ok(wrap_raw_or_npy(out.freeze(), nb, w, h, format, return_mask))
+    wrap_raw_or_npy(out.freeze(), nb, w, h, format, return_mask)
 }
 
 fn paint_single_plane(

@@ -204,7 +204,7 @@ async fn try_render_pansharpen_gpu<S: CogBlockStore>(
     };
 
     ctx.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-    Ok(Some(wrap_raw_or_npy(bytes, 3, w, h, format, return_mask)))
+    Ok(Some(wrap_raw_or_npy(bytes, 3, w, h, format, return_mask)?))
 }
 
 fn write_pan_rgb_chunk(
@@ -419,7 +419,7 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
                 out.put_slice(&v.to_le_bytes());
             }
         }
-        return Ok(wrap_raw_or_npy(out.freeze(), 3, w, h, format, return_mask));
+        return wrap_raw_or_npy(out.freeze(), 3, w, h, format, return_mask);
     }
 
     if let Some(cf) = color_formula {
