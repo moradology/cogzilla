@@ -8552,4 +8552,40 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
         assert_eq!(heavy_lane_permits(8), 6);
         assert_eq!(heavy_lane_permits(48), 36);
     }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[test]
+    fn gcs_limiter_for_uri_matches_fetch_uri_bytes_origin_key_1631() {
+        // 1. Default endpoint: `limiter_for_uri` and `fetch_uri_bytes` derive the exact same
+        //    canonical GCS OriginKey for both `gs://` and `/vsigs/` URIs, sharing one limiter.
+        let store = CogStore::new(1024 * 1024);
+        let gs_uri = "gs://bucket-1631/dir/file.tif";
+        let vsigs_uri = "/vsigs/bucket-1631/other/file.tif";
+        let lim_gs = store.limiter_for_uri(gs_uri);
+        let lim_vsigs = store.limiter_for_uri(vsigs_uri);
+        assert!(
+            Arc::ptr_eq(&lim_gs, &lim_vsigs),
+            "gs:// and /vsigs/ for the same bucket must share one limiter"
+        );
+        let cfg = crate::cloud::GcsConfig::from_env();
+        let fetch_key = upstream_origin_key(gs_uri, None, Some(&cfg.endpoint), None);
+        let vsigs_fetch_key = upstream_origin_key(vsigs_uri, None, Some(&cfg.endpoint), None);
+        assert_eq!(fetch_key, vsigs_fetch_key);
+        let lim_fetch_key = store
+            .upstream_limiter
+            .get_origin(&fetch_key)
+            .expect("limiter_for_uri must populate the exact OriginKey used by fetch_uri_bytes");
+        assert!(Arc::ptr_eq(&lim_gs, &lim_fetch_key));
+        assert_eq!(store.upstream_limiter.origin_count(), 1);
+
+        // 2. Custom endpoint: `upstream_origin_key` normalizes custom GCS endpoints identically
+        //    across `gs://` and `/vsigs/` and distinguishes them from the default endpoint.
+        let custom_ep = "http://127.0.0.1:4443/";
+        let custom_gs_key = upstream_origin_key(gs_uri, None, Some(custom_ep), None);
+        let custom_vsigs_key =
+            upstream_origin_key(vsigs_uri, None, Some("http://127.0.0.1:4443"), None);
+        assert_eq!(custom_gs_key, custom_vsigs_key);
+        assert_eq!(custom_gs_key, "gs:http://127.0.0.1:4443:bucket-1631");
+        assert_ne!(custom_gs_key, fetch_key);
+    }
 }

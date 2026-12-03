@@ -429,6 +429,11 @@ enum CachedToken {
     },
 }
 
+enum TokenResolution {
+    Token(String),
+    Anonymous(Option<CredentialError>),
+}
+
 #[derive(Default)]
 struct SingleflightTokenCache {
     cached: Mutex<Option<CachedToken>>,
@@ -444,22 +449,25 @@ impl SingleflightTokenCache {
         }
     }
 
-    fn check_cached(&self) -> Option<Option<String>> {
+    fn check_cached(&self) -> Option<TokenResolution> {
         let lock = self.cached.lock();
         match lock.as_ref() {
             Some(CachedToken::Token(tok, exp))
                 if Instant::now() + Duration::from_secs(60) < *exp =>
             {
-                Some(Some(tok.clone()))
+                Some(TokenResolution::Token(tok.clone()))
             }
-            Some(CachedToken::Unavailable { retry_after, .. }) if Instant::now() < *retry_after => {
-                Some(None)
+            Some(CachedToken::Unavailable {
+                retry_after,
+                last_error,
+            }) if Instant::now() < *retry_after => {
+                Some(TokenResolution::Anonymous(last_error.clone()))
             }
             _ => None,
         }
     }
 
-    async fn get_or_refresh<F, Fut>(&self, provider_label: &str, fetch: F) -> Option<String>
+    async fn get_or_refresh<F, Fut>(&self, provider_label: &str, fetch: F) -> TokenResolution
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Option<(String, u64)>, CredentialError>>,
@@ -475,14 +483,14 @@ impl SingleflightTokenCache {
             Ok(Some((tok, ttl))) => {
                 let exp = Instant::now() + Duration::from_secs(ttl);
                 *self.cached.lock() = Some(CachedToken::Token(tok.clone(), exp));
-                Some(tok)
+                TokenResolution::Token(tok)
             }
             Ok(None) => {
                 *self.cached.lock() = Some(CachedToken::Unavailable {
                     retry_after: Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
                     last_error: None,
                 });
-                None
+                TokenResolution::Anonymous(None)
             }
             Err(err) => {
                 eprintln!(
@@ -491,9 +499,9 @@ impl SingleflightTokenCache {
                 );
                 *self.cached.lock() = Some(CachedToken::Unavailable {
                     retry_after: Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
-                    last_error: Some(err),
+                    last_error: Some(err.clone()),
                 });
-                None
+                TokenResolution::Anonymous(Some(err))
             }
         }
     }
@@ -548,13 +556,13 @@ impl GcsTokenCache {
         self.0.last_error()
     }
 
-    async fn get_bearer(&self, client: &reqwest::Client) -> Option<String> {
+    async fn resolve_bearer(&self, client: &reqwest::Client) -> TokenResolution {
         if let Ok(tok) = std::env::var("GS_OAUTH2_ACCESS_TOKEN")
             .or_else(|_| std::env::var("GOOGLE_OAUTH_ACCESS_TOKEN"))
         {
             let t = tok.trim();
             if !t.is_empty() {
-                return Some(t.to_string());
+                return TokenResolution::Token(t.to_string());
             }
         }
         self.0
@@ -724,8 +732,15 @@ impl AzureTokenCache {
     }
 
     pub async fn get_bearer(&self, client: &reqwest::Client) -> Option<String> {
+        match self.resolve_bearer(client).await {
+            TokenResolution::Token(tok) => Some(tok),
+            TokenResolution::Anonymous(_) => None,
+        }
+    }
+
+    async fn resolve_bearer(&self, client: &reqwest::Client) -> TokenResolution {
         if crate::env_parse::env_truthy("AZURE_IMDS_DISABLED") {
-            return None;
+            return TokenResolution::Anonymous(None);
         }
         self.0
             .get_or_refresh("Azure Managed Identity", || async {
@@ -1000,11 +1015,17 @@ fn normalize_gcs_hmac_endpoint(endpoint: &str, canonical_uri: &str) -> (String, 
     (norm_host, format!("{ep_path}{canonical_uri}"))
 }
 
+struct ResolvedGcsAuth<'a> {
+    bearer: Option<String>,
+    hmac_pair: Option<(&'a str, &'a str)>,
+    fallback_error: Option<CredentialError>,
+}
+
 async fn resolve_gcs_auth<'a>(
     client: &reqwest::Client,
     cfg: &'a GcsConfig,
     token_cache: &GcsTokenCache,
-) -> (Option<String>, Option<(&'a str, &'a str)>) {
+) -> ResolvedGcsAuth<'a> {
     let hmac_pair = (!cfg.no_sign)
         .then(|| {
             cfg.hmac_access_key
@@ -1012,14 +1033,39 @@ async fn resolve_gcs_auth<'a>(
                 .zip(cfg.hmac_secret_key.as_deref())
         })
         .flatten();
-    let bearer = if cfg.no_sign || hmac_pair.is_some() {
-        None
+    let (bearer, fallback_error) = if cfg.no_sign || hmac_pair.is_some() {
+        (None, None)
     } else if let Some(t) = &cfg.bearer_token {
-        Some(t.clone())
+        (Some(t.clone()), None)
     } else {
-        token_cache.get_bearer(client).await
+        match token_cache.resolve_bearer(client).await {
+            TokenResolution::Token(tok) => (Some(tok), None),
+            TokenResolution::Anonymous(err) => (None, err),
+        }
     };
-    (bearer, hmac_pair)
+    ResolvedGcsAuth {
+        bearer,
+        hmac_pair,
+        fallback_error,
+    }
+}
+
+async fn resolve_azure_managed_bearer(
+    client: &reqwest::Client,
+    cfg: &AzureConfig,
+    token_cache: &AzureTokenCache,
+) -> (Option<String>, Option<CredentialError>) {
+    let needs_managed = !cfg.no_sign
+        && cfg.sas_token.is_none()
+        && cfg.bearer_token.is_none()
+        && cfg.access_key.is_none();
+    if !needs_managed {
+        return (None, None);
+    }
+    match token_cache.resolve_bearer(client).await {
+        TokenResolution::Token(tok) => (Some(tok), None),
+        TokenResolution::Anonymous(err) => (None, err),
+    }
 }
 
 /// Borrowed client, configuration, token cache, metrics, and rate-limiter for Google Cloud Storage requests.
@@ -1089,8 +1135,11 @@ async fn list_gcs_page(
         encode_query_value(prefix)
     );
     let url = format!("{}{canonical_uri}?{query}", cfg.endpoint);
-    let (bearer, hmac_pair) = resolve_gcs_auth(client, cfg, token_cache).await;
-    let fell_back_anonymous = !cfg.no_sign && bearer.is_none() && hmac_pair.is_none();
+    let ResolvedGcsAuth {
+        bearer,
+        hmac_pair,
+        fallback_error,
+    } = resolve_gcs_auth(client, cfg, token_cache).await;
     let redacted = crate::error::redact_http_url(&url);
     let body = crate::retry::execute_get_bytes_with_retry(
         || {
@@ -1131,10 +1180,7 @@ async fn list_gcs_page(
         metrics,
     )
     .await
-    .map_err(|err| {
-        let cred_err = fell_back_anonymous.then(|| token_cache.last_error()).flatten();
-        attach_credential_diagnostic(err, cred_err)
-    })?;
+    .map_err(|err| attach_credential_diagnostic(err, fallback_error))?;
     crate::xml::bucket_listing_page(&body, crate::xml::BucketListApi::V1, None)
 }
 
@@ -1208,16 +1254,8 @@ async fn list_azure_page(
         url.push('&');
         url.push_str(sas);
     }
-    let needs_managed = !cfg.no_sign
-        && cfg.sas_token.is_none()
-        && cfg.bearer_token.is_none()
-        && cfg.access_key.is_none();
-    let managed_bearer = if needs_managed {
-        token_cache.get_bearer(client).await
-    } else {
-        None
-    };
-    let fell_back_anonymous = needs_managed && managed_bearer.is_none();
+    let (managed_bearer, fallback_error) =
+        resolve_azure_managed_bearer(client, cfg, token_cache).await;
     let body = crate::retry::execute_get_bytes_with_retry(
         || {
             let mut req = client.get(&url).header("x-ms-version", AZURE_API_VERSION);
@@ -1256,10 +1294,7 @@ async fn list_azure_page(
         metrics,
     )
     .await
-    .map_err(|err| {
-        let cred_err = fell_back_anonymous.then(|| token_cache.last_error()).flatten();
-        attach_credential_diagnostic(err, cred_err)
-    })?;
+    .map_err(|err| attach_credential_diagnostic(err, fallback_error))?;
     crate::xml::azure_listing_page(&body)
 }
 
@@ -1307,8 +1342,11 @@ pub(crate) async fn revalidate_gcs_object(
     }
     let canonical_uri = format!("/{}/{}", bucket, encode_path(key));
     let url = format!("{}{}", cfg.endpoint, canonical_uri);
-    let (bearer, hmac_pair) = resolve_gcs_auth(client, cfg, token_cache).await;
-    let fell_back_anonymous = !cfg.no_sign && bearer.is_none() && hmac_pair.is_none();
+    let ResolvedGcsAuth {
+        bearer,
+        hmac_pair,
+        fallback_error,
+    } = resolve_gcs_auth(client, cfg, token_cache).await;
     let redacted_url = crate::error::redact_http_url(&url);
 
     crate::retry::execute_revalidate_with_retry(
@@ -1352,10 +1390,7 @@ pub(crate) async fn revalidate_gcs_object(
         metrics,
     )
     .await
-    .map_err(|err| {
-        let cred_err = fell_back_anonymous.then(|| token_cache.last_error()).flatten();
-        attach_credential_diagnostic(err, cred_err)
-    })
+    .map_err(|err| attach_credential_diagnostic(err, fallback_error))
 }
 
 /// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Google Cloud Storage and return
@@ -1443,8 +1478,11 @@ async fn fetch_gcs_inner_with_header(
     let strong_etag = validator
         .and_then(|v| v.etag.as_deref())
         .filter(|e| !e.trim_start().starts_with("W/"));
-    let (bearer, hmac_pair) = resolve_gcs_auth(client, cfg, token_cache).await;
-    let fell_back_anonymous = !cfg.no_sign && bearer.is_none() && hmac_pair.is_none();
+    let ResolvedGcsAuth {
+        bearer,
+        hmac_pair,
+        fallback_error,
+    } = resolve_gcs_auth(client, cfg, token_cache).await;
 
     let redacted_url = crate::error::redact_http_url(&url);
     crate::retry::execute_get_with_retry(
@@ -1494,10 +1532,7 @@ async fn fetch_gcs_inner_with_header(
         metrics,
     )
     .await
-    .map_err(|err| {
-        let cred_err = fell_back_anonymous.then(|| token_cache.last_error()).flatten();
-        attach_credential_diagnostic(err, cred_err)
-    })
+    .map_err(|err| attach_credential_diagnostic(err, fallback_error))
 }
 
 struct AzureSharedKeySignRequest<'a> {
@@ -1633,16 +1668,8 @@ pub(crate) async fn revalidate_azure_object(
         url.push('?');
         url.push_str(sas);
     }
-    let needs_managed = !cfg.no_sign
-        && cfg.sas_token.is_none()
-        && cfg.bearer_token.is_none()
-        && cfg.access_key.is_none();
-    let managed_bearer = if needs_managed {
-        token_cache.get_bearer(client).await
-    } else {
-        None
-    };
-    let fell_back_anonymous = needs_managed && managed_bearer.is_none();
+    let (managed_bearer, fallback_error) =
+        resolve_azure_managed_bearer(client, cfg, token_cache).await;
     let (if_none_match, if_modified_since) = if let Some(ref etag) = validator.etag {
         (etag.as_str(), "")
     } else if let Some(ref lm) = validator.last_modified {
@@ -1697,10 +1724,7 @@ pub(crate) async fn revalidate_azure_object(
         metrics,
     )
     .await
-    .map_err(|err| {
-        let cred_err = fell_back_anonymous.then(|| token_cache.last_error()).flatten();
-        attach_credential_diagnostic(err, cred_err)
-    })
+    .map_err(|err| attach_credential_diagnostic(err, fallback_error))
 }
 
 /// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Azure Blob Storage and return
@@ -1888,16 +1912,8 @@ async fn fetch_azure_inner_with_header(
     let strong_etag = validator
         .and_then(|v| v.etag.as_deref())
         .filter(|e| !e.trim_start().starts_with("W/"));
-    let needs_managed = !cfg.no_sign
-        && cfg.sas_token.is_none()
-        && cfg.bearer_token.is_none()
-        && cfg.access_key.is_none();
-    let managed_bearer = if needs_managed {
-        token_cache.get_bearer(client).await
-    } else {
-        None
-    };
-    let fell_back_anonymous = needs_managed && managed_bearer.is_none();
+    let (managed_bearer, fallback_error) =
+        resolve_azure_managed_bearer(client, cfg, token_cache).await;
 
     crate::retry::execute_get_with_retry(
         || {
@@ -1947,10 +1963,7 @@ async fn fetch_azure_inner_with_header(
         metrics,
     )
     .await
-    .map_err(|err| {
-        let cred_err = fell_back_anonymous.then(|| token_cache.last_error()).flatten();
-        attach_credential_diagnostic(err, cred_err)
-    })
+    .map_err(|err| attach_credential_diagnostic(err, fallback_error))
 }
 
 fn format_rfc1123_now() -> String {
@@ -2527,6 +2540,165 @@ mod tests {
         }
 
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cloud_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_update_1631() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::oneshot;
+
+        async fn spawn_gated_status_server(
+            status_line: &'static str,
+        ) -> (
+            std::net::SocketAddr,
+            oneshot::Receiver<()>,
+            oneshot::Sender<()>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (in_flight_tx, in_flight_rx) = oneshot::channel::<()>();
+            let (release_tx, release_rx) = oneshot::channel::<()>();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = in_flight_tx.send(());
+                let _ = release_rx.await;
+                let resp = format!("HTTP/1.1 {status_line}\r\nContent-Length: 0\r\n\r\n");
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+            (addr, in_flight_rx, release_tx, srv)
+        }
+
+        let client = reqwest::Client::new();
+
+        // 1. GCS: mutate token_cache.last_error() while the 403 HTTP request is in flight.
+        let (gcs_addr, gcs_in_flight, gcs_release, gcs_srv) =
+            spawn_gated_status_server("403 Forbidden").await;
+        let gcs_cache = std::sync::Arc::new(GcsTokenCache::default());
+        let gcs_initial_err = CredentialError::new("gcs-sa", "jwt_sign", "attempt-1-key-error");
+        let gcs_later_err = CredentialError::new("gcs-metadata", "status", "attempt-2-imds-error");
+        *gcs_cache.0.cached.lock() = Some(CachedToken::Unavailable {
+            retry_after: Instant::now() + Duration::from_secs(60),
+            last_error: Some(gcs_initial_err.clone()),
+        });
+        let gcs_cfg = GcsConfig {
+            endpoint: format!("http://{gcs_addr}"),
+            no_sign: false,
+            bearer_token: None,
+            hmac_access_key: None,
+            hmac_secret_key: None,
+            user_project: None,
+            max_retries: 0,
+        };
+        let gcs_cache_bg = std::sync::Arc::clone(&gcs_cache);
+        let gcs_later_bg = gcs_later_err.clone();
+        let gcs_mutator = tokio::spawn(async move {
+            gcs_in_flight.await.unwrap();
+            *gcs_cache_bg.0.cached.lock() = Some(CachedToken::Unavailable {
+                retry_after: Instant::now() + Duration::from_secs(60),
+                last_error: Some(gcs_later_bg),
+            });
+            let _ = gcs_release.send(());
+        });
+        let gcs_err = fetch_gcs_range(
+            &GcsRequestContext {
+                client: &client,
+                cfg: &gcs_cfg,
+                token_cache: &gcs_cache,
+                metrics: &IoMetrics::default(),
+                limiter: &AimdLimiter::new(4, 2),
+            },
+            "priv-gcs",
+            "scene.tif",
+            0,
+            8,
+        )
+        .await
+        .unwrap_err();
+        gcs_mutator.await.unwrap();
+        gcs_srv.await.unwrap();
+        assert_eq!(gcs_cache.last_error(), Some(gcs_later_err));
+        match &gcs_err {
+            IoError::HttpStatus { status, url } => {
+                assert_eq!(*status, 403);
+                assert!(
+                    url.contains("attempt-1-key-error"),
+                    "expected captured attempt-1 error, got: {url}"
+                );
+                assert!(
+                    !url.contains("attempt-2-imds-error"),
+                    "must not report overwritten attempt-2 error, got: {url}"
+                );
+            }
+            other => panic!("expected HttpStatus 403, got {other:?}"),
+        }
+
+        // 2. Azure: mutate token_cache.last_error() while the 401 HTTP request is in flight.
+        let (az_addr, az_in_flight, az_release, az_srv) =
+            spawn_gated_status_server("401 Unauthorized").await;
+        let az_cache = std::sync::Arc::new(AzureTokenCache::default());
+        let az_initial_err = CredentialError::new("azure-msi", "status", "attempt-1-msi-error");
+        let az_later_err = CredentialError::new("azure-imds", "request", "attempt-2-imds-error");
+        *az_cache.0.cached.lock() = Some(CachedToken::Unavailable {
+            retry_after: Instant::now() + Duration::from_secs(60),
+            last_error: Some(az_initial_err.clone()),
+        });
+        let az_cfg = AzureConfig {
+            endpoint_override: Some(format!("http://{az_addr}")),
+            no_sign: false,
+            sas_token: None,
+            bearer_token: None,
+            access_key: None,
+            max_retries: 0,
+        };
+        let az_target = AzureTarget {
+            account: "myacct".into(),
+            container: "priv-cont".into(),
+            blob: "scene.tif".into(),
+        };
+        let az_cache_bg = std::sync::Arc::clone(&az_cache);
+        let az_later_bg = az_later_err.clone();
+        let az_mutator = tokio::spawn(async move {
+            az_in_flight.await.unwrap();
+            *az_cache_bg.0.cached.lock() = Some(CachedToken::Unavailable {
+                retry_after: Instant::now() + Duration::from_secs(60),
+                last_error: Some(az_later_bg),
+            });
+            let _ = az_release.send(());
+        });
+        let az_err = fetch_azure_range_with_cache(
+            &AzureRequestContext {
+                client: &client,
+                cfg: &az_cfg,
+                token_cache: &az_cache,
+                metrics: &IoMetrics::default(),
+                limiter: &AimdLimiter::new(4, 2),
+            },
+            &az_target,
+            0,
+            8,
+        )
+        .await
+        .unwrap_err();
+        az_mutator.await.unwrap();
+        az_srv.await.unwrap();
+        assert_eq!(az_cache.last_error(), Some(az_later_err));
+        match &az_err {
+            IoError::HttpStatus { status, url } => {
+                assert_eq!(*status, 401);
+                assert!(
+                    url.contains("attempt-1-msi-error"),
+                    "expected captured attempt-1 error, got: {url}"
+                );
+                assert!(
+                    !url.contains("attempt-2-imds-error"),
+                    "must not report overwritten attempt-2 error, got: {url}"
+                );
+            }
+            other => panic!("expected HttpStatus 401, got {other:?}"),
+        }
     }
 
     /// A throwaway key pair generated with `openssl genpkey` for these tests only. It guards

@@ -343,16 +343,26 @@ impl DynamicCredsCache {
     /// Resolve active credentials: returns cached temporary creds if still fresh, otherwise
     /// singleflights an ECS container credentials or EC2 IMDSv2 refresh.
     pub async fn resolve_dynamic(&self, client: &reqwest::Client) -> Option<AwsCredentials> {
+        self.resolve_dynamic_with_error(client).await.ok()
+    }
+
+    /// Resolve active credentials, returning the exact per-attempt fallback `CredentialError`
+    /// when unavailable so callers do not race on `last_error()` after the HTTP request.
+    async fn resolve_dynamic_with_error(
+        &self,
+        client: &reqwest::Client,
+    ) -> Result<AwsCredentials, Option<CredentialError>> {
         {
             let guard = self.cached.read();
             match guard.as_ref() {
                 Some(CachedDynamicCreds::Creds(c)) if !c.is_expired_soon() => {
-                    return Some(c.clone());
+                    return Ok(c.clone());
                 }
-                Some(CachedDynamicCreds::Unavailable { retry_after, .. })
-                    if Instant::now() < *retry_after =>
-                {
-                    return None;
+                Some(CachedDynamicCreds::Unavailable {
+                    retry_after,
+                    last_error,
+                }) if Instant::now() < *retry_after => {
+                    return Err(last_error.clone());
                 }
                 _ => {}
             }
@@ -364,12 +374,13 @@ impl DynamicCredsCache {
             let guard = self.cached.read();
             match guard.as_ref() {
                 Some(CachedDynamicCreds::Creds(c)) if !c.is_expired_soon() => {
-                    return Some(c.clone());
+                    return Ok(c.clone());
                 }
-                Some(CachedDynamicCreds::Unavailable { retry_after, .. })
-                    if Instant::now() < *retry_after =>
-                {
-                    return None;
+                Some(CachedDynamicCreds::Unavailable {
+                    retry_after,
+                    last_error,
+                }) if Instant::now() < *retry_after => {
+                    return Err(last_error.clone());
                 }
                 _ => {}
             }
@@ -389,7 +400,7 @@ impl DynamicCredsCache {
             match fetch_ecs_credentials(client, &url).await {
                 Ok(creds) => {
                     *self.cached.write() = Some(CachedDynamicCreds::Creds(creds.clone()));
-                    return Some(creds);
+                    return Ok(creds);
                 }
                 Err(err) => {
                     last_error = Some(err);
@@ -401,7 +412,7 @@ impl DynamicCredsCache {
         match fetch_web_identity_credentials(client).await {
             Ok(Some(creds)) => {
                 *self.cached.write() = Some(CachedDynamicCreds::Creds(creds.clone()));
-                return Some(creds);
+                return Ok(creds);
             }
             Ok(None) => {}
             Err(err) => {
@@ -414,7 +425,7 @@ impl DynamicCredsCache {
             match fetch_imds_v2_credentials(client).await {
                 Ok(creds) => {
                     *self.cached.write() = Some(CachedDynamicCreds::Creds(creds.clone()));
-                    return Some(creds);
+                    return Ok(creds);
                 }
                 Err(err) => {
                     if last_error.is_none() {
@@ -438,9 +449,9 @@ impl DynamicCredsCache {
         }
         *self.cached.write() = Some(CachedDynamicCreds::Unavailable {
             retry_after: Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
-            last_error,
+            last_error: last_error.clone(),
         });
-        None
+        Err(last_error)
     }
 }
 
@@ -1302,13 +1313,16 @@ pub(crate) async fn revalidate_s3_object(
     let mut attempt = 0u32;
 
     loop {
-        let resolved_dynamic = if !cfg.no_sign_request && !cfg.has_credentials() {
+        let (resolved_dynamic, fallback_error) = if !cfg.no_sign_request && !cfg.has_credentials() {
             match dynamic_creds {
-                Some(dc) => dc.resolve_dynamic(client).await,
-                None => None,
+                Some(dc) => match dc.resolve_dynamic_with_error(client).await {
+                    Ok(creds) => (Some(creds), None),
+                    Err(err) => (None, err),
+                },
+                None => (None, None),
             }
         } else {
-            None
+            (None, None)
         };
 
         let permit = match limiter {
@@ -1490,20 +1504,12 @@ pub(crate) async fn revalidate_s3_object(
                 continue;
             }
         }
-        let cred_err = if !cfg.no_sign_request
-            && !cfg.has_credentials()
-            && resolved_dynamic.is_none()
-        {
-            dynamic_creds.and_then(|dc| dc.last_error())
-        } else {
-            None
-        };
         return Err(attach_credential_diagnostic(
             IoError::HttpStatus {
                 status,
                 url: crate::error::redact_http_url(&url),
             },
-            cred_err,
+            fallback_error,
         ));
     }
 }
@@ -1551,13 +1557,16 @@ async fn list_s3_page(
         percent_encode_component(prefix)
     );
 
-    let resolved_dynamic = if !cfg.no_sign_request && !cfg.has_credentials() {
+    let (resolved_dynamic, fallback_error) = if !cfg.no_sign_request && !cfg.has_credentials() {
         match dynamic_creds {
-            Some(dc) => dc.resolve_dynamic(client).await,
-            None => None,
+            Some(dc) => match dc.resolve_dynamic_with_error(client).await {
+                Ok(creds) => (Some(creds), None),
+                Err(err) => (None, err),
+            },
+            None => (None, None),
         }
     } else {
-        None
+        (None, None)
     };
 
     let fetch_deadline = limiter
@@ -1677,20 +1686,12 @@ async fn list_s3_page(
                 attempt += 1;
                 continue;
             }
-            let cred_err = if !cfg.no_sign_request
-                && !cfg.has_credentials()
-                && resolved_dynamic.is_none()
-            {
-                dynamic_creds.and_then(|dc| dc.last_error())
-            } else {
-                None
-            };
             return Err(attach_credential_diagnostic(
                 IoError::HttpStatus {
                     status,
                     url: crate::error::redact_http_url(&url),
                 },
-                cred_err,
+                fallback_error,
             ));
         }
         let body = match tokio::time::timeout_at(
@@ -1757,13 +1758,16 @@ async fn fetch_s3_inner(
     loop {
         // Resolve dynamic credentials BEFORE acquiring an AimdLimiter permit so IMDSv2/ECS
         // metadata hops never consume upstream S3 concurrency slots.
-        let resolved_dynamic = if !cfg.no_sign_request && !cfg.has_credentials() {
+        let (resolved_dynamic, fallback_error) = if !cfg.no_sign_request && !cfg.has_credentials() {
             match dynamic_creds {
-                Some(dc) => dc.resolve_dynamic(client).await,
-                None => None,
+                Some(dc) => match dc.resolve_dynamic_with_error(client).await {
+                    Ok(creds) => (Some(creds), None),
+                    Err(err) => (None, err),
+                },
+                None => (None, None),
             }
         } else {
-            None
+            (None, None)
         };
 
         let permit = match limiter {
@@ -2027,20 +2031,12 @@ async fn fetch_s3_inner(
                 continue;
             }
         }
-        let cred_err = if !cfg.no_sign_request
-            && !cfg.has_credentials()
-            && resolved_dynamic.is_none()
-        {
-            dynamic_creds.and_then(|dc| dc.last_error())
-        } else {
-            None
-        };
         return Err(attach_credential_diagnostic(
             IoError::HttpStatus {
                 status,
                 url: crate::error::redact_http_url(&url),
             },
-            cred_err,
+            fallback_error,
         ));
     }
 }
@@ -2430,5 +2426,92 @@ mod uri_tests {
             Some("eu-central-1"),
             "newest bucket must be cached"
         );
+    }
+
+    #[tokio::test]
+    async fn s3_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_update_1631() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::oneshot;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (in_flight_tx, in_flight_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let _ = in_flight_tx.send(());
+            let _ = release_rx.await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        });
+
+        let cache = std::sync::Arc::new(DynamicCredsCache::default());
+        let initial_err = CredentialError::new("aws-ecs", "status", "attempt-1-ecs-error");
+        let later_err = CredentialError::new("aws-imds", "request", "attempt-2-imds-error");
+        *cache.cached.write() = Some(CachedDynamicCreds::Unavailable {
+            retry_after: Instant::now() + Duration::from_secs(60),
+            last_error: Some(initial_err),
+        });
+
+        let cache_bg = std::sync::Arc::clone(&cache);
+        let later_bg = later_err.clone();
+        let mutator = tokio::spawn(async move {
+            in_flight_rx.await.unwrap();
+            *cache_bg.cached.write() = Some(CachedDynamicCreds::Unavailable {
+                retry_after: Instant::now() + Duration::from_secs(60),
+                last_error: Some(later_bg),
+            });
+            let _ = release_tx.send(());
+        });
+
+        let client = reqwest::Client::new();
+        let cfg = S3Config {
+            region: "us-east-1".to_string(),
+            access_key: String::new(),
+            secret_key: String::new(),
+            session_token: None,
+            endpoint_url: Some(format!("http://{addr}")),
+            requester_pays: false,
+            no_sign_request: false,
+            force_path_style: true,
+            max_retries: 0,
+        };
+        let err = fetch_s3_range_with_meta(
+            &S3RequestContext {
+                client: &client,
+                cfg: &cfg,
+                dynamic_creds: Some(&cache),
+                limiter: None,
+                metrics: None,
+            },
+            "priv-bucket",
+            "scene.tif",
+            "bytes=0-7",
+            8,
+            None,
+        )
+        .await
+        .unwrap_err();
+        mutator.await.unwrap();
+        srv.await.unwrap();
+
+        assert_eq!(cache.last_error(), Some(later_err));
+        match err {
+            IoError::HttpStatus { status, url } => {
+                assert_eq!(status, 403);
+                assert!(
+                    url.contains("attempt-1-ecs-error"),
+                    "expected captured attempt-1 error, got: {url}"
+                );
+                assert!(
+                    !url.contains("attempt-2-imds-error"),
+                    "must not report overwritten attempt-2 error, got: {url}"
+                );
+            }
+            other => panic!("expected HttpStatus 403, got {other:?}"),
+        }
     }
 }
