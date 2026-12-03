@@ -120,8 +120,9 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
                 Some(nd) => {
                     pq.nodata = Some(nd);
                     let trimmed = decoded.trim();
-                    pq.nodata_i64 = trimmed.parse::<i64>().ok();
-                    pq.nodata_u64 = trimmed.parse::<u64>().ok();
+                    let int_tok = trimmed.strip_suffix(".0").unwrap_or(trimmed);
+                    pq.nodata_i64 = int_tok.parse::<i64>().ok();
+                    pq.nodata_u64 = int_tok.parse::<u64>().ok();
                 }
                 None => bad("expected a number, nan, inf, or -inf"),
             }

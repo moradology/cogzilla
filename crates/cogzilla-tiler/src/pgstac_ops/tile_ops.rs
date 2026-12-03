@@ -282,8 +282,12 @@ where
             if raw.len() == bands * dim * dim * 4 {
                 let mut reads = Vec::with_capacity(p.scenes[0].len());
                 reads.push(full.sample_type);
-                for uri in p.scenes[0].iter().skip(1) {
-                    reads.push(tiler.open_cog(uri).await?.index.full_res().sample_type);
+                for scene in p.scenes.iter().take(64) {
+                    for uri in scene {
+                        if let Ok(c) = tiler.open_cog(uri).await {
+                            reads.push(c.index.full_res().sample_type);
+                        }
+                    }
                 }
                 let kind = (cb.resolve_array_kind)(&reads, is_band_math).unwrap_or(full.sample_type);
                 let whole = !is_band_math

@@ -2904,7 +2904,10 @@ impl CogStore {
             ifd.mask_ifd.is_some()
                 || cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples).is_some()
         });
-        let sparse_fill = (!fill.is_nan() && fill != nd && !masked).then_some(fill);
+        let fill_matches_override = (fill == nd || (fill.is_nan() && nd.is_nan()))
+            && cog.index.nodata_i64 == nd_i64
+            && cog.index.nodata_u64 == nd_u64;
+        let sparse_fill = (!fill.is_nan() && !fill_matches_override && !masked).then_some(fill);
         let mut index = (*cog.index).clone();
         index.nodata = Some(nd as f32);
         index.nodata_f64 = Some(nd);

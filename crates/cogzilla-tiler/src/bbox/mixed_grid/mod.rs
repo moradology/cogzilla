@@ -1452,7 +1452,7 @@ mod tests {
             .is_none()
         );
 
-        // Cubic is now natively supported in exact f64 (#1680); Rms falls back -> Ok(None)
+        // Cubic and footprint modes (Rms) are natively supported in exact f64 (#1680)
         assert!(
             try_render_exact_f64_multi_cog_bbox(
                 &ctx,
@@ -1473,7 +1473,7 @@ mod tests {
             )
             .await
             .unwrap()
-            .is_none()
+            .is_some()
         );
 
         // Guard: out-of-range band -> Err(BadRequest)

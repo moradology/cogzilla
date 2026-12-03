@@ -213,15 +213,28 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
                     crate::plan::RenderPath::FusedCpu,
                 ));
             }
+            let absent = if unscale {
+                None
+            } else {
+                nodata_override
+                    .or(cogs[0].index.nodata_f64)
+                    .or_else(|| cogs[0].index.nodata.map(f64::from))
+            };
+            let round = crate::array_type::ArrayRule::Data {
+                unscale,
+                resampled: resample != ResampleMode::Nearest,
+            }
+            .rounding(kind);
             return Ok(BboxRenderOutput::Bytes(
-                cogzilla_kernel::encode_npy_typed_f64(
+                cogzilla_kernel::encode_npy_typed_f64_with(
                     &vals,
                     b1.len(),
                     h_us,
                     w_us,
                     kind,
-                    None,
+                    absent,
                     return_mask,
+                    |v| round.map_or(v, |f| f(v)),
                 ),
                 crate::plan::RenderPath::FusedCpu,
             ));

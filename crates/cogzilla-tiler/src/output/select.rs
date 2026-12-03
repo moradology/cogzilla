@@ -236,6 +236,13 @@ pub fn supports_exact_f64_resample(mode: ResampleMode) -> bool {
             | ResampleMode::Gauss
             | ResampleMode::Average
             | ResampleMode::Mode
+            | ResampleMode::Rms
+            | ResampleMode::Min
+            | ResampleMode::Max
+            | ResampleMode::Med
+            | ResampleMode::Q1
+            | ResampleMode::Q3
+            | ResampleMode::Sum
     )
 }
 

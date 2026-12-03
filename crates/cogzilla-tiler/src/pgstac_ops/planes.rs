@@ -680,7 +680,7 @@ impl PlanesTile {
                 ahead = (2 * MAX_PLANE_VALUES / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
                     .clamp(1, MOSAIC_SCENES_AHEAD);
             }
-            let (fold, _, widest_acc) = match &mut fold {
+            let (fold, _, _) = match &mut fold {
                 Some(fold) => {
                     fold.2 = wider_type(fold.2, item.widest);
                     fold

@@ -2540,15 +2540,22 @@ pub fn sample_f64_general(
             let mut sum = 0.0f64;
             let mut any_nan = false;
             'outer_cubic: for j in 0..4 {
-                let ry = y0 + (j as i32) - 1;
                 let wyj = wy[j];
+                if wyj == 0.0 {
+                    continue;
+                }
+                let ry = y0 + (j as i32) - 1;
                 for i in 0..4 {
+                    let wxi = wx[i];
+                    if wxi == 0.0 {
+                        continue;
+                    }
                     let s = src.sample_f64_checked(x0 + (i as i32) - 1, ry);
                     if s.is_nan() {
                         any_nan = true;
                         break 'outer_cubic;
                     }
-                    sum += s * (wx[i] * wyj);
+                    sum += s * (wxi * wyj);
                 }
             }
             if !any_nan {
@@ -2575,21 +2582,36 @@ pub fn sample_f64_general(
             };
             let wx = cspline_w(fx);
             let wy = cspline_w(fy);
+            let w_lim = src.ifd_w();
+            let h_lim = src.ifd_h();
             let mut sum = 0.0f64;
             let mut wsum = 0.0f64;
+            let mut wtot = 0.0f64;
             for j in 0..4 {
                 let ry = y0 + (j as i32) - 1;
                 let wyj = wy[j];
+                if ry < 0 || ry >= h_lim {
+                    continue;
+                }
                 for i in 0..4 {
-                    let s = src.sample_f64_checked(x0 + (i as i32) - 1, ry);
+                    let rx = x0 + (i as i32) - 1;
+                    if rx < 0 || rx >= w_lim {
+                        continue;
+                    }
+                    let w = wx[i] * wyj;
+                    wtot += w;
+                    let s = src.sample_f64_checked(rx, ry);
                     if !s.is_nan() {
-                        let w = wx[i] * wyj;
                         sum += s * w;
                         wsum += w;
                     }
                 }
             }
-            if wsum >= 0.5 { sum / wsum } else { f64::NAN }
+            if wsum >= 0.5 * wtot && wsum > 1e-12 {
+                sum / wsum
+            } else {
+                f64::NAN
+            }
         }
         ResampleMode::Lanczos => {
             let x0 = u.floor() as i32;
@@ -2600,7 +2622,7 @@ pub fn sample_f64_general(
                 let ax = x.abs();
                 if ax < 1e-12 {
                     1.0
-                } else if ax >= 3.0 {
+                } else if ax >= 3.0 || (ax - ax.round()).abs() < 1e-12 {
                     0.0
                 } else {
                     let px = std::f64::consts::PI * ax;
@@ -2645,6 +2667,8 @@ pub fn sample_f64_general(
             }
         }
         ResampleMode::Gauss => {
+            let w_lim = src.ifd_w();
+            let h_lim = src.ifd_h();
             let cx = u.round() as i32;
             let cy = v.round() as i32;
             let mut sum = 0.0f64;
@@ -2652,9 +2676,15 @@ pub fn sample_f64_general(
             let mut wtot = 0.0f64;
             for dy in -1..=1 {
                 let ry = cy + dy;
+                if ry < 0 || ry >= h_lim {
+                    continue;
+                }
                 let ydiff = ry as f64 - v;
                 for dx in -1..=1 {
                     let rx = cx + dx;
+                    if rx < 0 || rx >= w_lim {
+                        continue;
+                    }
                     let xdiff = rx as f64 - u;
                     let w = (-(8.0 / 9.0) * (xdiff * xdiff + ydiff * ydiff)).exp();
                     wtot += w;

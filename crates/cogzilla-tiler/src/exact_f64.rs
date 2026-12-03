@@ -420,11 +420,16 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
             let r1 = ((((max_v + 0.5 + hy).ceil() as i32) - 1).clamp(0, max_r) as u32).max(r0);
             (c0, c1, r0, r1)
         } else {
+            let pad: i32 = match resample {
+                ResampleMode::Lanczos => 3,
+                ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Gauss => 2,
+                _ => 1,
+            };
             (
-                (min_u.floor() as i32).saturating_sub(1).clamp(0, max_c) as u32,
-                (max_u.ceil() as i32).saturating_add(1).clamp(0, max_c) as u32,
-                (min_v.floor() as i32).saturating_sub(1).clamp(0, max_r) as u32,
-                (max_v.ceil() as i32).saturating_add(1).clamp(0, max_r) as u32,
+                (min_u.floor() as i32).saturating_sub(pad).clamp(0, max_c) as u32,
+                (max_u.ceil() as i32).saturating_add(pad).clamp(0, max_c) as u32,
+                (min_v.floor() as i32).saturating_sub(pad).clamp(0, max_r) as u32,
+                (max_v.ceil() as i32).saturating_add(pad).clamp(0, max_r) as u32,
             )
         };
         let tx0 = c0 / ifd.tile_width;
