@@ -728,7 +728,6 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             .map_err(catalog_err_to_tiler)?;
 
         let mut out = Vec::new();
-        let mut had_out_of_footprint = false;
         let mut last_asset_err: Option<TilerError> = None;
         let tolerate = self.query.tolerate_asset_failure;
         let map_asset_err = |href: &str, err: TilerError| -> TilerError {
@@ -765,7 +764,6 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         });
                     }
                     Err(TilerError::NotFound(_)) => {
-                        had_out_of_footprint = true;
                         continue;
                     }
                     Err(e) if tolerate && is_skippable_scene_error(&e) => {
@@ -802,7 +800,6 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             combined_descs.push(desc);
                         }
                         Err(TilerError::NotFound(_)) => {
-                            had_out_of_footprint = true;
                             skip_scene = true;
                             break;
                         }
@@ -826,9 +823,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             }
         }
         if out.is_empty() {
-            if !had_out_of_footprint
-                && let Some(err) = last_asset_err
-            {
+            if let Some(err) = last_asset_err {
                 return Err(err);
             }
             return Err(TilerError::NoContent);
@@ -2719,5 +2714,81 @@ mod tests {
             .expect("ordinary out-of-footprint must not fail strict point_assets");
         assert_eq!(oof_pts.len(), 1);
         assert_eq!(oof_pts[0].name, "mem://pt_policy/good.tif");
+
+        // When no scene produces a value and a candidate failed, surface the remembered failure
+        // even if another candidate was out-of-footprint — in BOTH scene orders.
+        for (label, scenes) in [
+            (
+                "failing-first + out-of-footprint-second",
+                vec![
+                    SceneEntry {
+                        uri: "mem://pt_policy/missing.tif".into(),
+                        bbox_3857,
+                        priority: 2,
+                    },
+                    SceneEntry {
+                        uri: "mem://pt_policy/offset.tif".into(),
+                        bbox_3857,
+                        priority: 1,
+                    },
+                ],
+            ),
+            (
+                "out-of-footprint-first + failing-second",
+                vec![
+                    SceneEntry {
+                        uri: "mem://pt_policy/offset.tif".into(),
+                        bbox_3857,
+                        priority: 2,
+                    },
+                    SceneEntry {
+                        uri: "mem://pt_policy/missing.tif".into(),
+                        bbox_3857,
+                        priority: 1,
+                    },
+                ],
+            ),
+        ] {
+            let cat = Arc::new(InMemoryCatalog::new(scenes));
+            let reader = MosaicReader::new(
+                Arc::clone(&ctx),
+                cat,
+                MosaicQuery {
+                    tolerate_asset_failure: true,
+                    ..Default::default()
+                },
+            );
+            let err = reader
+                .point_assets(lon, lat, mx, my, &PointOpts::default())
+                .await
+                .expect_err("failing + out-of-footprint must return asset error, not Ok");
+            assert!(
+                matches!(err, TilerError::BadGateway(_) | TilerError::Io(_)),
+                "{label}: expected remembered asset error instead of NoContent, got {err:?}"
+            );
+        }
+
+        // Pure out-of-footprint with no failing candidate still returns NoContent.
+        let cat_only_oof = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
+            uri: "mem://pt_policy/offset.tif".into(),
+            bbox_3857,
+            priority: 1,
+        }]));
+        let only_oof_reader = MosaicReader::new(
+            Arc::clone(&ctx),
+            cat_only_oof,
+            MosaicQuery {
+                tolerate_asset_failure: true,
+                ..Default::default()
+            },
+        );
+        let only_oof_err = only_oof_reader
+            .point_assets(lon, lat, mx, my, &PointOpts::default())
+            .await
+            .expect_err("pure out-of-footprint must return NoContent");
+        assert!(
+            matches!(only_oof_err, TilerError::NoContent),
+            "expected NoContent, got {only_oof_err:?}"
+        );
     }
 }

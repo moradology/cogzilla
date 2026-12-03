@@ -229,6 +229,34 @@ fn pread_up_to(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Res
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) fn local_file_etag(meta: &std::fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "\"local:{}:{}:{}:{}:{}:{}:{}\"",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("\"local:{}:{mtime_ns}\"", meta.len())
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl CogSource {
     pub fn open_local(path: impl AsRef<Path>) -> Result<Self, IoError> {
         let file = File::open(path)?;
@@ -375,7 +403,18 @@ impl CogSource {
         }
         match self {
             Self::LocalFile { file, initial_len } => {
-                let total_size = file.metadata()?.len();
+                let meta_before = file.metadata()?;
+                let total_size = meta_before.len();
+                let etag_before = local_file_etag(&meta_before);
+                if let Some(v) = validator {
+                    let probe = RangeResponse {
+                        bytes: Bytes::new(),
+                        etag: Some(etag_before.clone()),
+                        last_modified: None,
+                        total_size: Some(total_size),
+                    };
+                    v.check_response("local-file", &probe)?;
+                }
                 if total_size < *initial_len && end > total_size {
                     return Err(IoError::Fs(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
@@ -387,7 +426,7 @@ impl CogSource {
                 if start >= total_size {
                     return Ok(RangeResponse {
                         bytes: Bytes::new(),
-                        etag: None,
+                        etag: Some(etag_before),
                         last_modified: None,
                         total_size: Some(total_size),
                     });
@@ -410,9 +449,16 @@ impl CogSource {
                         ),
                     )));
                 }
+                let meta_after = file.metadata()?;
+                let etag_after = local_file_etag(&meta_after);
+                if etag_after != etag_before {
+                    return Err(IoError::SourceChanged {
+                        url: "local-file".to_string(),
+                    });
+                }
                 Ok(RangeResponse {
                     bytes: Bytes::from(buf),
-                    etag: None,
+                    etag: Some(etag_after),
                     last_modified: None,
                     total_size: Some(total_size),
                 })
@@ -538,7 +584,9 @@ impl CogSource {
         }
         match self {
             Self::LocalFile { file, .. } => {
-                let total = file.metadata()?.len();
+                let meta_before = file.metadata()?;
+                let total = meta_before.len();
+                let etag_before = local_file_etag(&meta_before);
                 let n = suffix_bytes.min(total);
                 let start = total - n;
                 let len = usize::try_from(n).map_err(|_| {
@@ -550,9 +598,16 @@ impl CogSource {
                 let mut buf = vec![0u8; len];
                 let got = pread_up_to(file, &mut buf, start)?;
                 buf.truncate(got);
+                let meta_after = file.metadata()?;
+                let etag_after = local_file_etag(&meta_after);
+                if etag_after != etag_before {
+                    return Err(IoError::SourceChanged {
+                        url: "local-file".to_string(),
+                    });
+                }
                 Ok(Some(RangeResponse {
                     bytes: Bytes::from(buf),
-                    etag: None,
+                    etag: Some(etag_after),
                     last_modified: None,
                     total_size: Some(total),
                 }))

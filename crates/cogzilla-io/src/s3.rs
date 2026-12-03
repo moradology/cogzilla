@@ -1211,7 +1211,7 @@ pub(crate) async fn fetch_s3_range_with_meta(
     fetch_s3_inner(ctx, bucket, key, Some(range_header), Some(max_bytes), validator).await
 }
 
-/// Fetch a suffix byte range (`Range: bytes=-N`) from S3 and return the full [`RangeResponse`]
+/// Fetch a suffix byte range (`Range: bytes=-N`) from S3 and return the full [`crate::RangeResponse`]
 /// (including `etag`, `last_modified`, and `total_size`).
 pub(crate) async fn fetch_s3_suffix_with_meta(
     ctx: &S3RequestContext<'_>,

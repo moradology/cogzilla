@@ -1359,7 +1359,7 @@ pub(crate) async fn revalidate_gcs_object(
 }
 
 /// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Google Cloud Storage and return
-/// the [`RangeResponse`] (including `etag`, `last_modified`, and `total_size`).
+/// the [`crate::RangeResponse`] (including `etag`, `last_modified`, and `total_size`).
 pub async fn fetch_gcs_suffix_with_meta(
     ctx: &GcsRequestContext<'_>,
     bucket: &str,

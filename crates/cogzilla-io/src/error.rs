@@ -228,23 +228,20 @@ impl RemoteValidator {
     }
 
     /// Validate a [`RangeResponse`] against this pinned validator, returning
-    /// [`IoError::SourceChanged`] if an observed `ETag` or `Last-Modified` disagrees.
-    ///
-    /// Note: if a mutable store/origin emits no validator tokens (`etag: None` and
-    /// `last_modified: None`), revision pinning cannot detect equal-sized in-place
-    /// replacements across separate range requests. Callers that require cross-request
-    /// revision consistency on mutable objects must back them with a store/origin that
-    /// supplies `ETag` or `Last-Modified` validators.
+    /// [`IoError::SourceChanged`] if an observed `ETag` or `Last-Modified` disagrees or if a
+    /// previously supplied validator disappears so revision consistency cannot be confirmed.
     pub fn check_response(&self, uri: &str, resp: &RangeResponse) -> Result<(), IoError> {
-        let etag_changed = matches!(
-            (&self.etag, &resp.etag),
-            (Some(exp), Some(got)) if exp != got
-        );
-        let lm_changed = matches!(
-            (&self.last_modified, &resp.last_modified),
-            (Some(exp), Some(got)) if exp != got
-        );
-        if etag_changed || lm_changed {
+        let etag_bad = match (&self.etag, &resp.etag) {
+            (Some(exp), Some(got)) => exp != got,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        let lm_bad = match (&self.last_modified, &resp.last_modified) {
+            (Some(exp), Some(got)) => exp != got,
+            (Some(_), None) => self.etag.is_none(),
+            (None, _) => false,
+        };
+        if etag_bad || lm_bad {
             return Err(IoError::SourceChanged {
                 url: redact_http_url(uri),
             });
@@ -722,5 +719,59 @@ mod tests {
         assert_eq!(parse_range_header_start("bytes=abc-500"), None);
         assert_eq!(parse_range_header_start("bytes=100"), None);
         assert_eq!(parse_range_header_start(""), None);
+    }
+
+    #[test]
+    fn remote_validator_check_response_fails_closed_when_validator_disappears() {
+        let mk_resp = |etag: Option<&str>, lm: Option<&str>| RangeResponse {
+            bytes: Bytes::new(),
+            etag: etag.map(String::from),
+            last_modified: lm.map(String::from),
+            total_size: Some(100),
+        };
+
+        // ETag pinned -> missing ETag on follow-up fails closed with SourceChanged.
+        let v_etag = RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+        assert!(v_etag.check_response("https://ex/a", &mk_resp(Some("\"v1\""), None)).is_ok());
+        assert!(matches!(
+            v_etag.check_response("https://ex/a", &mk_resp(None, None)),
+            Err(IoError::SourceChanged { .. })
+        ));
+        assert!(matches!(
+            v_etag.check_response("https://ex/a", &mk_resp(Some("\"v2\""), None)),
+            Err(IoError::SourceChanged { .. })
+        ));
+
+        // Last-Modified only pinned -> missing Last-Modified fails closed.
+        let v_lm = RemoteValidator {
+            etag: None,
+            last_modified: Some("Mon, 01 Jan 2025 00:00:00 GMT".into()),
+        };
+        assert!(
+            v_lm.check_response("https://ex/a", &mk_resp(None, Some("Mon, 01 Jan 2025 00:00:00 GMT")))
+                .is_ok()
+        );
+        assert!(matches!(
+            v_lm.check_response("https://ex/a", &mk_resp(None, None)),
+            Err(IoError::SourceChanged { .. })
+        ));
+
+        // Both pinned -> matching ETag still passes even if Last-Modified omitted,
+        // but missing ETag fails closed.
+        let v_both = RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: Some("Mon, 01 Jan 2025 00:00:00 GMT".into()),
+        };
+        assert!(v_both.check_response("https://ex/a", &mk_resp(Some("\"v1\""), None)).is_ok());
+        assert!(matches!(
+            v_both.check_response(
+                "https://ex/a",
+                &mk_resp(None, Some("Mon, 01 Jan 2025 00:00:00 GMT"))
+            ),
+            Err(IoError::SourceChanged { .. })
+        ));
     }
 }

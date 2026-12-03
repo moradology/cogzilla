@@ -3424,13 +3424,244 @@ fn build_large_geoparquet_outside_tail(bbox: [f64; 4], tag: &str, pad_byte: u8) 
     write_geoparquet(&cols, &geo, opts).unwrap()
 }
 
+fn build_large_multi_row_assets_geoparquet_outside_tail(
+    rows: &[(&str, [f64; 4], &str)],
+    asset_names: &[&str],
+    pad_byte: u8,
+) -> Vec<u8> {
+    let mut pfile = Vec::from(*PARQUET_MAGIC);
+    struct ColOut {
+        pt: PhysicalType,
+        codec: CompressionCodec,
+        path: Vec<String>,
+        off: i64,
+        uncomp: usize,
+        comp: usize,
+        nvals: usize,
+        min_v: Option<Vec<u8>>,
+        max_v: Option<Vec<u8>>,
+    }
+
+    let mut overall_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut all_rg_cols: Vec<Vec<ColOut>> = Vec::with_capacity(rows.len());
+    let pad = vec![pad_byte; 96 * 1024];
+
+    for (idx, &(id, bbox, href)) in rows.iter().enumerate() {
+        overall_bbox[0] = overall_bbox[0].min(bbox[0]);
+        overall_bbox[1] = overall_bbox[1].min(bbox[1]);
+        overall_bbox[2] = overall_bbox[2].max(bbox[2]);
+        overall_bbox[3] = overall_bbox[3].max(bbox[3]);
+        let mut cols = Vec::new();
+        for (name, val) in [
+            ("xmin", bbox[0]),
+            ("ymin", bbox[1]),
+            ("xmax", bbox[2]),
+            ("ymax", bbox[3]),
+        ] {
+            let off = pfile.len() as i64;
+            let (pg, u, c) = req_f64_page(&[val]);
+            pfile.extend_from_slice(&pg);
+            cols.push(ColOut {
+                pt: PhysicalType::Double,
+                codec: CompressionCodec::Zstd,
+                path: vec!["bbox".into(), name.into()],
+                off,
+                uncomp: u,
+                comp: c,
+                nvals: 1,
+                min_v: Some(val.to_le_bytes().to_vec()),
+                max_v: Some(val.to_le_bytes().to_vec()),
+            });
+        }
+
+        let off = pfile.len() as i64;
+        let (pg, u, c) = req_str_page(&[id]);
+        pfile.extend_from_slice(&pg);
+        cols.push(ColOut {
+            pt: PhysicalType::ByteArray,
+            codec: CompressionCodec::Zstd,
+            path: vec!["id".into()],
+            off,
+            uncomp: u,
+            comp: c,
+            nvals: 1,
+            min_v: None,
+            max_v: None,
+        });
+
+        for &aname in asset_names {
+            let off = pfile.len() as i64;
+            let (pg, u, c) = req_str_page(&[href]);
+            pfile.extend_from_slice(&pg);
+            cols.push(ColOut {
+                pt: PhysicalType::ByteArray,
+                codec: CompressionCodec::Zstd,
+                path: vec!["assets".into(), aname.into(), "href".into()],
+                off,
+                uncomp: u,
+                comp: c,
+                nvals: 1,
+                min_v: None,
+                max_v: None,
+            });
+        }
+
+        // Write 96 KiB pad on the last row group so all earlier columns sit outside the 64 KiB tail.
+        let pad_slice: &[u8] = if idx + 1 == rows.len() { &pad } else { &[pad_byte] };
+        let off = pfile.len() as i64;
+        let mut raw = Vec::with_capacity(4 + pad_slice.len());
+        raw.extend_from_slice(&(pad_slice.len() as u32).to_le_bytes());
+        raw.extend_from_slice(pad_slice);
+        let mut pg = CompactWriter::default();
+        let mut hl = 0;
+        pg.write_i32_field(&mut hl, 1, 0);
+        pg.write_i32_field(&mut hl, 2, raw.len() as i32);
+        pg.write_i32_field(&mut hl, 3, raw.len() as i32);
+        pg.write_field_hdr(&mut hl, 5, CompactType::Struct);
+        let mut dl = 0;
+        pg.write_i32_field(&mut dl, 1, 1);
+        pg.write_i32_field(&mut dl, 2, 0);
+        pg.write_i32_field(&mut dl, 3, 3);
+        pg.write_i32_field(&mut dl, 4, 3);
+        pg.write_stop();
+        pg.write_stop();
+        let mut page_bytes = pg.buf;
+        page_bytes.extend_from_slice(&raw);
+        let page_len = page_bytes.len();
+        pfile.extend_from_slice(&page_bytes);
+        cols.push(ColOut {
+            pt: PhysicalType::ByteArray,
+            codec: CompressionCodec::Uncompressed,
+            path: vec!["pad".into()],
+            off,
+            uncomp: page_len,
+            comp: page_len,
+            nvals: 1,
+            min_v: None,
+            max_v: None,
+        });
+
+        all_rg_cols.push(cols);
+    }
+
+    let mut fmd = CompactWriter::default();
+    let mut fl = 0;
+    fmd.write_i32_field(&mut fl, 1, 2);
+    fmd.write_field_hdr(&mut fl, 2, CompactType::List);
+    // schema + bbox + 4 bbox leaves + id + assets + 2*asset_names + pad
+    let schema_elems = 1 + 1 + 4 + 1 + 1 + (2 * asset_names.len()) + 1;
+    fmd.write_list_header(CompactType::Struct, schema_elems);
+
+    let write_group = |w: &mut CompactWriter, name: &str, kids: i32| {
+        let mut l = 0;
+        w.write_i32_field(&mut l, 3, Repetition::Required as i32);
+        w.write_str_field(&mut l, 4, name);
+        w.write_i32_field(&mut l, 5, kids);
+        w.write_stop();
+    };
+    let write_leaf = |w: &mut CompactWriter, name: &str, pt: PhysicalType| {
+        let mut l = 0;
+        w.write_i32_field(&mut l, 1, pt as i32);
+        w.write_i32_field(&mut l, 3, Repetition::Required as i32);
+        w.write_str_field(&mut l, 4, name);
+        w.write_stop();
+    };
+
+    write_group(&mut fmd, "schema", 4);
+    write_group(&mut fmd, "bbox", 4);
+    write_leaf(&mut fmd, "xmin", PhysicalType::Double);
+    write_leaf(&mut fmd, "ymin", PhysicalType::Double);
+    write_leaf(&mut fmd, "xmax", PhysicalType::Double);
+    write_leaf(&mut fmd, "ymax", PhysicalType::Double);
+    write_leaf(&mut fmd, "id", PhysicalType::ByteArray);
+    write_group(&mut fmd, "assets", asset_names.len() as i32);
+    for &aname in asset_names {
+        write_group(&mut fmd, aname, 1);
+        write_leaf(&mut fmd, "href", PhysicalType::ByteArray);
+    }
+    write_leaf(&mut fmd, "pad", PhysicalType::ByteArray);
+
+    fmd.write_i64_field(&mut fl, 3, rows.len() as i64);
+    fmd.write_field_hdr(&mut fl, 4, CompactType::List);
+    fmd.write_list_header(CompactType::Struct, all_rg_cols.len());
+    for rg_cols in &all_rg_cols {
+        let mut rl = 0;
+        fmd.write_field_hdr(&mut rl, 1, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, rg_cols.len());
+        let mut total_bytes: i64 = 0;
+        for c in rg_cols {
+            total_bytes += c.comp as i64;
+            let mut cl = 0;
+            fmd.write_i64_field(&mut cl, 2, c.off);
+            fmd.write_field_hdr(&mut cl, 3, CompactType::Struct);
+            let mut ml = 0;
+            fmd.write_i32_field(&mut ml, 1, c.pt as i32);
+            fmd.write_field_hdr(&mut ml, 2, CompactType::List);
+            fmd.write_list_header(CompactType::I32, 1);
+            fmd.write_i32(Encoding::Plain as i32);
+            fmd.write_field_hdr(&mut ml, 3, CompactType::List);
+            fmd.write_list_header(CompactType::Binary, c.path.len());
+            for seg in &c.path {
+                fmd.write_binary(seg.as_bytes());
+            }
+            fmd.write_i32_field(&mut ml, 4, c.codec as i32);
+            fmd.write_i64_field(&mut ml, 5, c.nvals as i64);
+            fmd.write_i64_field(&mut ml, 6, c.uncomp as i64);
+            fmd.write_i64_field(&mut ml, 7, c.comp as i64);
+            fmd.write_i64_field(&mut ml, 9, c.off);
+            if let (Some(mn), Some(mx)) = (&c.min_v, &c.max_v) {
+                fmd.write_field_hdr(&mut ml, 12, CompactType::Struct);
+                let mut sl = 0;
+                fmd.write_binary_field(&mut sl, 5, mx);
+                fmd.write_binary_field(&mut sl, 6, mn);
+                fmd.write_stop();
+            }
+            fmd.write_stop();
+            fmd.write_stop();
+        }
+        fmd.write_i64_field(&mut rl, 2, total_bytes);
+        fmd.write_i64_field(&mut rl, 3, 1);
+        fmd.write_stop();
+    }
+
+    let geo_json = serde_json::json!({
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {
+            "geometry": {
+                "encoding": "WKB",
+                "bbox": overall_bbox,
+                "covering": {
+                    "bbox": {
+                        "xmin": ["bbox", "xmin"],
+                        "ymin": ["bbox", "ymin"],
+                        "xmax": ["bbox", "xmax"],
+                        "ymax": ["bbox", "ymax"]
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+    fmd.write_field_hdr(&mut fl, 5, CompactType::List);
+    fmd.write_list_header(CompactType::Struct, 1);
+    let mut kl = 0;
+    fmd.write_str_field(&mut kl, 1, "geo");
+    fmd.write_str_field(&mut kl, 2, &geo_json);
+    fmd.write_stop();
+    fmd.write_stop();
+
+    pfile.extend_from_slice(&fmd.buf);
+    pfile.extend_from_slice(&(fmd.buf.len() as u32).to_le_bytes());
+    pfile.extend_from_slice(PARQUET_MAGIC);
+    pfile
+}
+
 #[tokio::test]
 async fn geoparquet_revision_pinning_detects_equal_size_and_moved_bounds_replacement_1701() {
     let uri = "https://catalog.example/items.parquet";
     let bytes_a = build_large_geoparquet_outside_tail([0.0, 0.0, 10.0, 10.0], "rev-a", b'A');
     let bytes_b_equal = build_large_geoparquet_outside_tail([0.0, 0.0, 10.0, 10.0], "rev-b", b'B');
-    let bytes_b_moved =
-        build_large_geoparquet_outside_tail([50.0, 50.0, 60.0, 60.0], "rev-c", b'C');
 
     assert_eq!(
         bytes_a.len(),
@@ -3468,16 +3699,32 @@ async fn geoparquet_revision_pinning_detects_equal_size_and_moved_bounds_replace
     let hits_b = cat.query_wgs84([1.0, 1.0, 5.0, 5.0], None).await.unwrap();
     assert_eq!(hits_b, vec!["https://cdn.example/scene-rev-b.tif"]);
 
-    // Case 2: Pause after opening A, replace with B whose bounds move completely outside A's
-    // bounds -> resuming a read inside A's old bounds surfaces SourceChanged, and after
-    // invalidate() the catalog drops A's opened partition and sees B's new bounds.
-    store.insert(uri, bytes_a, "\"etag-a2\"");
+    // Case 2: Pause after opening A (1 row, bounds [0,0,10,10], assets ["visual"]),
+    // replace with C (2 rows, moved bounds [50,50,60,60], assets ["red", "nir"]).
+    // Verify SourceChanged, no stale fallback during invalidation, and all four accessors
+    // (`bounds_wgs84`, `len`, `asset_names`, `info_json`) agree with C after reopening.
+    let bytes_a_assets = build_large_multi_row_assets_geoparquet_outside_tail(
+        &[("scene-a", [0.0, 0.0, 10.0, 10.0], "https://cdn.example/scene-a.tif")],
+        &["visual"],
+        b'A',
+    );
+    let bytes_c_moved = build_large_multi_row_assets_geoparquet_outside_tail(
+        &[
+            ("scene-c1", [50.0, 50.0, 55.0, 55.0], "https://cdn.example/scene-c1.tif"),
+            ("scene-c2", [55.0, 55.0, 60.0, 60.0], "https://cdn.example/scene-c2.tif"),
+        ],
+        &["red", "nir"],
+        b'C',
+    );
+    store.insert(uri, bytes_a_assets, "\"etag-a2\"");
     let cat2 = GeoparquetCatalog::open(Arc::clone(&store), uri, GeoparquetOptions::default())
         .await
         .unwrap();
     assert_eq!(cat2.bounds_wgs84(), Some([0.0, 0.0, 10.0, 10.0]));
+    assert_eq!(cat2.len(), 1);
+    assert_eq!(cat2.asset_names(), vec!["visual"]);
 
-    store.insert(uri, bytes_b_moved, "\"etag-c\"");
+    store.insert(uri, bytes_c_moved, "\"etag-c\"");
     let err2 = cat2
         .query_wgs84([1.0, 1.0, 5.0, 5.0], None)
         .await
@@ -3490,7 +3737,16 @@ async fn geoparquet_revision_pinning_detects_equal_size_and_moved_bounds_replace
         "expected SourceChanged, got {err2:?}"
     );
 
+    // While invalidated (before reopening C), single-file accessors must not fall back to A.
     cat2.invalidate();
+    assert_eq!(cat2.bounds_wgs84(), None);
+    assert_eq!(cat2.len(), 0);
+    assert!(cat2.asset_names().is_empty());
+    let info_mid = cat2.info_json();
+    assert!(info_mid["bounds"].is_null());
+    assert_eq!(info_mid["scenes"], 0);
+    assert!(info_mid.get("assets").is_none());
+
     assert!(
         cat2.query_wgs84([1.0, 1.0, 5.0, 5.0], None)
             .await
@@ -3499,11 +3755,149 @@ async fn geoparquet_revision_pinning_detects_equal_size_and_moved_bounds_replace
         "old bounds must return empty after invalidating and reopening revision C"
     );
     let hits_c = cat2
-        .query_wgs84([51.0, 51.0, 55.0, 55.0], None)
+        .query_wgs84([51.0, 51.0, 54.0, 54.0], None)
         .await
         .unwrap();
-    assert_eq!(hits_c, vec!["https://cdn.example/scene-rev-c.tif"]);
+    assert_eq!(hits_c, vec!["https://cdn.example/scene-c1.tif"]);
+
+    // All four metadata accessors must agree with revision C.
     assert_eq!(cat2.bounds_wgs84(), Some([50.0, 50.0, 60.0, 60.0]));
+    assert_eq!(cat2.len(), 2);
+    assert_eq!(cat2.asset_names(), vec!["red", "nir"]);
+    let info_c = cat2.info_json();
+    assert_eq!(info_c["bounds"], serde_json::json!([50.0, 50.0, 60.0, 60.0]));
+    assert_eq!(info_c["scenes"], 2);
+    assert_eq!(info_c["assets"], serde_json::json!(["red", "nir"]));
+}
+
+#[tokio::test]
+async fn geoparquet_source_changed_rotates_generation_and_evicts_warm_cache_1701() {
+    let uri = "https://catalog.example/rotate.parquet";
+    let bbox1 = [0.0, 0.0, 10.0, 10.0];
+    let bbox2 = [20.0, 20.0, 30.0, 30.0];
+    let bytes_a = build_large_multi_row_assets_geoparquet_outside_tail(
+        &[
+            ("a1", bbox1, "https://cdn.example/scene-a1.tif"),
+            ("a2", bbox2, "https://cdn.example/scene-a2.tif"),
+        ],
+        &["visual"],
+        b'A',
+    );
+    let bytes_b = build_large_multi_row_assets_geoparquet_outside_tail(
+        &[
+            ("b1", bbox1, "https://cdn.example/scene-b1.tif"),
+            ("b2", bbox2, "https://cdn.example/scene-b2.tif"),
+        ],
+        &["visual"],
+        b'B',
+    );
+    assert_eq!(bytes_a.len(), bytes_b.len());
+
+    let store = Arc::new(VersionedMemoryByteStore::new());
+    store.insert(uri, bytes_a, "\"etag-a\"");
+    let cat = GeoparquetCatalog::open(Arc::clone(&store), uri, GeoparquetOptions::default())
+        .await
+        .unwrap();
+    let gen_a = cat.cache_generation();
+
+    // Warm bbox 1 on revision A.
+    let warm_a1 = cat.query_wgs84([1.0, 1.0, 5.0, 5.0], None).await.unwrap();
+    assert_eq!(warm_a1, vec!["https://cdn.example/scene-a1.tif"]);
+
+    // Replace A with B, then trigger mismatch on bbox 2 WITHOUT manually calling invalidate().
+    store.insert(uri, bytes_b, "\"etag-b\"");
+    let err = cat
+        .query_wgs84([21.0, 21.0, 25.0, 25.0], None)
+        .await
+        .expect_err("bbox 2 must detect SourceChanged on replaced revision");
+    assert!(matches!(
+        err,
+        CatalogError::Io(ref io_err) if matches!(io_err.root(), cogzilla_io::IoError::SourceChanged { .. })
+    ));
+    assert_ne!(
+        cat.cache_generation(),
+        gen_a,
+        "SourceChanged on current partition must automatically rotate catalog generation"
+    );
+
+    // Without calling invalidate(), BOTH bbox 1 (previously warm on A) and bbox 2 must see B.
+    let hits_b1 = cat.query_wgs84([1.0, 1.0, 5.0, 5.0], None).await.unwrap();
+    let hits_b2 = cat.query_wgs84([21.0, 21.0, 25.0, 25.0], None).await.unwrap();
+    assert_eq!(hits_b1, vec!["https://cdn.example/scene-b1.tif"]);
+    assert_eq!(hits_b2, vec!["https://cdn.example/scene-b2.tif"]);
+}
+
+#[tokio::test]
+async fn geoparquet_local_filesystem_equal_size_replacement_outside_tail_detected_1701() {
+    let bytes_a = build_large_geoparquet_outside_tail([0.0, 0.0, 10.0, 10.0], "loc-a", b'A');
+    let bytes_b = build_large_geoparquet_outside_tail([0.0, 0.0, 10.0, 10.0], "loc-b", b'B');
+    assert_eq!(bytes_a.len(), bytes_b.len());
+    assert!(bytes_a.len() > cogzilla_parquet::SPECULATIVE_FOOTER_BYTES as usize + 8192);
+
+    let dir = std::env::temp_dir().join(format!(
+        "cogzilla_local_rev_pin_1701_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("catalog.parquet");
+    let staging = dir.join("catalog.parquet.tmp");
+    std::fs::write(&target, &bytes_a).unwrap();
+
+    let store = Arc::new(cogzilla_io::CogStore::new(1024 * 1024));
+    let target_str = target.to_string_lossy().into_owned();
+    let cat = GeoparquetCatalog::open(Arc::clone(&store), &target_str, GeoparquetOptions::default())
+        .await
+        .unwrap();
+
+    // Equal-sized atomic rename replacement between open and column read outside the 64 KiB tail.
+    std::fs::write(&staging, &bytes_b).unwrap();
+    std::fs::rename(&staging, &target).unwrap();
+
+    let err = cat
+        .query_wgs84([1.0, 1.0, 5.0, 5.0], None)
+        .await
+        .expect_err("local equal-sized replacement outside tail must surface SourceChanged");
+    assert!(
+        matches!(
+            err,
+            CatalogError::Io(ref io_err) if matches!(io_err.root(), cogzilla_io::IoError::SourceChanged { .. })
+        ),
+        "expected SourceChanged, got {err:?}"
+    );
+
+    // Subsequent query automatically reopens revision B without manual invalidate().
+    let hits_b = cat.query_wgs84([1.0, 1.0, 5.0, 5.0], None).await.unwrap();
+    assert_eq!(hits_b, vec!["https://cdn.example/scene-loc-b.tif"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn geoparquet_concurrent_cold_opens_share_winning_partition_1701() {
+    let uri = "https://catalog.example/shared-cold.parquet";
+    let bytes = build_large_geoparquet_outside_tail([0.0, 0.0, 10.0, 10.0], "cold1", b'A');
+    let store = Arc::new(VersionedMemoryByteStore::new());
+    store.insert(uri, bytes, "\"etag-1\"");
+    let cat = GeoparquetCatalog::open(Arc::clone(&store), uri, GeoparquetOptions::default())
+        .await
+        .unwrap();
+    cat.invalidate();
+
+    let epoch = cat.current_epoch();
+    let (p1, p2) = tokio::join!(
+        cat.ensure_partition_opened(&epoch, 0),
+        cat.ensure_partition_opened(&epoch, 0),
+    );
+    let p1 = p1.unwrap();
+    let p2 = p2.unwrap();
+    assert!(
+        Arc::ptr_eq(&p1, &p2),
+        "concurrent cold opens within the same generation must share the winning OpenedPartition"
+    );
 }
 
 #[tokio::test]
@@ -3663,4 +4057,18 @@ fn resolve_child_uri_handles_slash_in_signed_url_query_1701() {
     )
     .unwrap();
     assert_eq!(parts[0].uri, "https://example.com/dir/p0.parquet");
+
+    // Bare local filesystem paths preserve `#` and `?` characters instead of stripping them.
+    assert_eq!(
+        resolve_child_uri("/data/survey#2/manifest.json", "part0.parquet"),
+        "/data/survey#2/part0.parquet"
+    );
+    assert_eq!(
+        resolve_child_uri("/data/survey?v=1/manifest.json", "./sub/part1.parquet"),
+        "/data/survey?v=1/sub/part1.parquet"
+    );
+    assert_eq!(
+        resolve_child_uri("/data/survey#2/", "part2.parquet"),
+        "/data/survey#2/part2.parquet"
+    );
 }

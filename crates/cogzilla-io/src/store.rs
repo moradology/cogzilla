@@ -2159,6 +2159,14 @@ impl ByteStore for CogStore {
             let src = store.cached_or_open_source(&uri_owned)?;
             src.fetch_range_with_meta(offset, offset.saturating_add(len), val.as_ref())
                 .await
+                .map_err(|e| match e {
+                    IoError::SourceChanged { url } if url == "local-file" => {
+                        IoError::SourceChanged {
+                            url: crate::error::redact_http_url(&uri_owned),
+                        }
+                    }
+                    other => other,
+                })
         }
     }
 
@@ -2172,7 +2180,16 @@ impl ByteStore for CogStore {
         let uri_owned = uri.to_string();
         async move {
             let src = store.cached_or_open_source(&uri_owned)?;
-            src.fetch_suffix_with_meta(suffix_len).await
+            src.fetch_suffix_with_meta(suffix_len)
+                .await
+                .map_err(|e| match e {
+                    IoError::SourceChanged { url } if url == "local-file" => {
+                        IoError::SourceChanged {
+                            url: crate::error::redact_http_url(&uri_owned),
+                        }
+                    }
+                    other => other,
+                })
         }
     }
 

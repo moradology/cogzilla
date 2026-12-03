@@ -1,7 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use cogzilla_io::ByteStore;
 use cogzilla_parquet::{decode_row_group_leaves, plan_row_group_leaves};
@@ -22,8 +21,8 @@ use super::decode::{
 };
 use super::partitions::check_child_uri_allowed;
 use super::{
-    GeoparquetCatalog, MAX_CONCURRENT_FOOTER_OPENS, MAX_SCAN_LIMIT, OpenedPartition,
-    PartitionSource, QUERY_CACHE_CAP,
+    CatalogEpochState, GeoparquetCatalog, MAX_CONCURRENT_FOOTER_OPENS, MAX_SCAN_LIMIT,
+    OpenedPartition, PartitionSource, QUERY_CACHE_CAP,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -114,11 +113,6 @@ impl BoundedQueryCache {
 
     fn get(&self, key: &QueryCacheKey) -> Option<Vec<CatalogScene>> {
         self.map.get(key).cloned()
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.order.clear();
-        self.map.clear();
     }
 
     fn insert(&mut self, key: QueryCacheKey, val: Vec<CatalogScene>) {
@@ -218,7 +212,8 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         } else {
             (0, 0, false)
         };
-        let generation = self.generation.load(Ordering::Acquire);
+        let epoch = self.current_epoch();
+        let generation = epoch.generation;
         let cache_key = QueryCacheKey {
             min_x_bits: canonical_f64_bits(west),
             min_y_bits: canonical_f64_bits(south),
@@ -236,7 +231,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             sort_by_datetime: eff_sort_by_datetime,
             generation,
         };
-        if let Some(hit) = self
+        if let Some(hit) = epoch
             .query_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -246,10 +241,11 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         }
 
         // Tier 1: Partition-level pruning (before opening any Parquet footers!)
-        let surviving_parts: Vec<&PartitionSource> = self
+        let surviving_parts: Vec<usize> = self
             .partitions
             .iter()
-            .filter(|part| {
+            .enumerate()
+            .filter(|(_, part)| {
                 partition_matches(
                     part,
                     wgs84_bbox,
@@ -258,11 +254,13 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                     cql_filter.as_ref(),
                 )
             })
+            .map(|(idx, _)| idx)
             .collect();
 
         if surviving_parts.is_empty() {
-            if self.generation.load(Ordering::Acquire) == generation {
-                self.query_cache
+            if Arc::ptr_eq(&self.current_epoch(), &epoch) {
+                epoch
+                    .query_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(cache_key, Vec::new());
@@ -299,11 +297,12 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             let mut batch_size = 1usize;
             'part_waves: while offset < surviving_parts.len() {
                 let end = (offset + batch_size).min(surviving_parts.len());
-                let wave = open_partitions_bounded(self, &surviving_parts[offset..end]).await?;
+                let wave =
+                    open_partitions_bounded(self, &epoch, &surviving_parts[offset..end]).await?;
                 offset = end;
                 batch_size = MAX_CONCURRENT_FOOTER_OPENS;
 
-                for part in wave {
+                for (part_idx, part) in wave {
                     if part.bounds_wgs84.can_prune_for_query(wgs84_bbox) {
                         continue;
                     }
@@ -317,6 +316,8 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                     for rg_idx in rg_indices {
                         let rows = self
                             .scan_row_group(
+                                &epoch,
+                                part_idx,
                                 &part,
                                 rg_idx,
                                 RowGroupScanParams {
@@ -349,8 +350,9 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                     }
                 }
             }
-            if self.generation.load(Ordering::Acquire) == generation {
-                self.query_cache
+            if Arc::ptr_eq(&self.current_epoch(), &epoch) {
+                epoch
+                    .query_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(cache_key, scenes_fast.clone());
@@ -359,7 +361,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         }
 
         // Non-early-exit / sorted path: open surviving partition footers concurrently (bounded)
-        let opened_parts = open_partitions_bounded(self, &surviving_parts).await?;
+        let opened_parts = open_partitions_bounded(self, &epoch, &surviving_parts).await?;
         if eff_sort_by_datetime {
             // Bounded top-K heap over ALL matching rows across every surviving partition/row-group
             // so the newest scene is never missed regardless of row order.
@@ -371,7 +373,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             let mut top_k: BinaryHeap<SortedSceneCandidate> = BinaryHeap::with_capacity(heap_cap);
             let mut seq: usize = 0;
 
-            for part in opened_parts {
+            for (part_idx, part) in opened_parts {
                 if part.bounds_wgs84.can_prune_for_query(wgs84_bbox) {
                     continue;
                 }
@@ -385,6 +387,8 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 for rg_idx in rg_indices {
                     let rows = self
                         .scan_row_group(
+                            &epoch,
+                            part_idx,
                             &part,
                             rg_idx,
                             RowGroupScanParams {
@@ -423,7 +427,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 .map(|c| (c.ts_ns, c.scene, c.polys))
                 .collect();
         } else {
-            'unsorted: for part in opened_parts {
+            'unsorted: for (part_idx, part) in opened_parts {
                 if part.bounds_wgs84.can_prune_for_query(wgs84_bbox) {
                     continue;
                 }
@@ -437,6 +441,8 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 for rg_idx in rg_indices {
                     let rows = self
                         .scan_row_group(
+                            &epoch,
+                            part_idx,
                             &part,
                             rg_idx,
                             RowGroupScanParams {
@@ -477,8 +483,9 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 }
             }
         }
-        if self.generation.load(Ordering::Acquire) == generation {
-            self.query_cache
+        if Arc::ptr_eq(&self.current_epoch(), &epoch) {
+            epoch
+                .query_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(cache_key, out.clone());
@@ -488,6 +495,8 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
 
     async fn scan_row_group(
         &self,
+        epoch: &Arc<CatalogEpochState>,
+        part_idx: usize,
         part: &Arc<OpenedPartition>,
         rg_idx: usize,
         params: RowGroupScanParams<'_>,
@@ -585,7 +594,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 Err(CatalogError::Io(io_err))
                     if matches!(io_err.root(), cogzilla_io::IoError::SourceChanged { .. }) =>
                 {
-                    self.evict_opened_partition(part);
+                    self.rotate_epoch_if_current(epoch, part_idx, part);
                     return Err(CatalogError::Io(io_err));
                 }
                 Err(e) => return Err(e),
@@ -850,32 +859,37 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
 
 async fn open_partitions_bounded<'a, S: ByteStore>(
     cat: &'a GeoparquetCatalog<S>,
-    parts: &[&'a PartitionSource],
-) -> Result<Vec<Arc<OpenedPartition>>, CatalogError> {
-    if parts.len() == 1 {
-        return Ok(vec![cat.ensure_partition_opened(parts[0]).await?]);
+    epoch: &'a Arc<CatalogEpochState>,
+    part_indices: &[usize],
+) -> Result<Vec<(usize, Arc<OpenedPartition>)>, CatalogError> {
+    if part_indices.len() == 1 {
+        let part_idx = part_indices[0];
+        return Ok(vec![(
+            part_idx,
+            cat.ensure_partition_opened(epoch, part_idx).await?,
+        )]);
     }
-    let mut results: Vec<Option<Arc<OpenedPartition>>> = vec![None; parts.len()];
+    let mut results: Vec<Option<(usize, Arc<OpenedPartition>)>> = vec![None; part_indices.len()];
     let mut futs = FuturesUnordered::new();
     let mut next = 0usize;
-    let make_fut = |idx: usize, part: &'a PartitionSource| async move {
-        let opened = cat.ensure_partition_opened(part).await?;
-        Ok::<_, CatalogError>((idx, opened))
+    let make_fut = |slot_idx: usize, part_idx: usize| async move {
+        let opened = cat.ensure_partition_opened(epoch, part_idx).await?;
+        Ok::<_, CatalogError>((slot_idx, part_idx, opened))
     };
 
-    while next < parts.len() && futs.len() < MAX_CONCURRENT_FOOTER_OPENS {
-        let idx = next;
+    while next < part_indices.len() && futs.len() < MAX_CONCURRENT_FOOTER_OPENS {
+        let slot_idx = next;
         next += 1;
-        futs.push(make_fut(idx, parts[idx]));
+        futs.push(make_fut(slot_idx, part_indices[slot_idx]));
     }
 
     while let Some(res) = futs.next().await {
-        let (idx, opened) = res?;
-        results[idx] = Some(opened);
-        if next < parts.len() {
+        let (slot_idx, part_idx, opened) = res?;
+        results[slot_idx] = Some((part_idx, opened));
+        if next < part_indices.len() {
             let nidx = next;
             next += 1;
-            futs.push(make_fut(nidx, parts[nidx]));
+            futs.push(make_fut(nidx, part_indices[nidx]));
         }
     }
 

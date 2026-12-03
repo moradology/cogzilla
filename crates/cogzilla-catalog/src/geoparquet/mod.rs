@@ -24,7 +24,6 @@ mod tests;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use cogzilla_io::{ByteStore, Bytes, CogStore, RemoteValidator, TileByteReq};
@@ -172,7 +171,36 @@ struct PartitionSource {
     collections: Option<Vec<String>>,
     properties_bounds: HashMap<String, ColumnStatSummary>,
     num_rows: Option<u64>,
-    opened: RwLock<Option<Arc<OpenedPartition>>>,
+}
+
+struct CatalogEpochState {
+    generation: u64,
+    opened_partitions: Vec<RwLock<Option<Arc<OpenedPartition>>>>,
+    query_cache: Mutex<BoundedQueryCache>,
+}
+
+impl CatalogEpochState {
+    fn new(partition_count: usize) -> Self {
+        Self {
+            generation: next_cache_generation(),
+            opened_partitions: (0..partition_count).map(|_| RwLock::new(None)).collect(),
+            query_cache: Mutex::new(BoundedQueryCache::new()),
+        }
+    }
+
+    fn with_single_opened(opened: Arc<OpenedPartition>) -> Self {
+        Self {
+            generation: next_cache_generation(),
+            opened_partitions: vec![RwLock::new(Some(opened))],
+            query_cache: Mutex::new(BoundedQueryCache::new()),
+        }
+    }
+}
+
+struct CurrentCatalogMetadata {
+    bounds_wgs84: Option<[f64; 4]>,
+    total_rows: usize,
+    known_assets: Vec<String>,
 }
 
 pub struct GeoparquetCatalog<S: ByteStore = CogStore> {
@@ -185,8 +213,7 @@ pub struct GeoparquetCatalog<S: ByteStore = CogStore> {
     total_rows: Option<usize>,
     known_assets: Vec<String>,
     opts: GeoparquetOptions,
-    generation: AtomicU64,
-    query_cache: Mutex<BoundedQueryCache>,
+    epoch: RwLock<Arc<CatalogEpochState>>,
 }
 
 impl<S: ByteStore> std::fmt::Debug for GeoparquetCatalog<S> {
@@ -231,7 +258,6 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 collections: None,
                 properties_bounds: HashMap::new(),
                 num_rows: total_rows.map(|n| n as u64),
-                opened: RwLock::new(Some(opened)),
             };
             return Ok(Arc::new(Self {
                 io,
@@ -243,8 +269,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 total_rows,
                 known_assets,
                 opts,
-                generation: AtomicU64::new(next_cache_generation()),
-                query_cache: Mutex::new(BoundedQueryCache::new()),
+                epoch: RwLock::new(Arc::new(CatalogEpochState::with_single_opened(opened))),
             }));
         }
 
@@ -279,10 +304,10 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                     collections: cols,
                     properties_bounds: prop_bounds,
                     num_rows: None,
-                    opened: RwLock::new(None),
                 });
             }
             let bounds_wgs84 = union_partition_bounds(&partitions);
+            let partition_count = partitions.len();
             return Ok(Arc::new(Self {
                 io,
                 uri,
@@ -293,8 +318,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 total_rows: None,
                 known_assets: Vec::new(),
                 opts,
-                generation: AtomicU64::new(next_cache_generation()),
-                query_cache: Mutex::new(BoundedQueryCache::new()),
+                epoch: RwLock::new(Arc::new(CatalogEpochState::new(partition_count))),
             }));
         }
 
@@ -320,6 +344,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             None => union_partition_bounds(&partitions),
         };
         let total_rows = sum_partition_rows(&partitions);
+        let partition_count = partitions.len();
 
         Ok(Arc::new(Self {
             io,
@@ -331,8 +356,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             total_rows,
             known_assets,
             opts,
-            generation: AtomicU64::new(next_cache_generation()),
-            query_cache: Mutex::new(BoundedQueryCache::new()),
+            epoch: RwLock::new(Arc::new(CatalogEpochState::new(partition_count))),
         }))
     }
 
@@ -344,56 +368,105 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         self.partitions.len()
     }
 
+    fn current_epoch(&self) -> Arc<CatalogEpochState> {
+        Arc::clone(&self.epoch.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
     pub fn invalidate(&self) {
-        self.generation
-            .store(next_cache_generation(), Ordering::Release);
-        for part in &self.partitions {
-            *part.opened.write().unwrap_or_else(|e| e.into_inner()) = None;
-        }
-        self.query_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let next = Arc::new(CatalogEpochState::new(self.partitions.len()));
+        *self.epoch.write().unwrap_or_else(|e| e.into_inner()) = next;
     }
 
     /// Number of RowGroups whose footer statistics intersect `wgs84_bbox` (across opened partitions).
     pub fn surviving_row_group_indices(&self, wgs84_bbox: [f64; 4]) -> Vec<usize> {
-        let Some(part) = self
-            .partitions
+        let epoch = self.current_epoch();
+        let Some(part) = epoch
+            .opened_partitions
             .first()
-            .and_then(|p| p.opened.read().unwrap_or_else(|e| e.into_inner()).clone())
+            .and_then(|slot| slot.read().unwrap_or_else(|e| e.into_inner()).clone())
         else {
             return Vec::new();
         };
         surviving_rgs_in_partition(&part, wgs84_bbox, None, &[], None)
     }
 
-    fn evict_opened_partition(&self, stale: &Arc<OpenedPartition>) {
-        for part in &self.partitions {
-            let mut guard = part.opened.write().unwrap_or_else(|e| e.into_inner());
-            if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, stale)) {
-                *guard = None;
-            }
+    fn rotate_epoch_if_current(
+        &self,
+        observed_epoch: &Arc<CatalogEpochState>,
+        part_idx: usize,
+        stale: &Arc<OpenedPartition>,
+    ) {
+        let mut epoch_guard = self.epoch.write().unwrap_or_else(|e| e.into_inner());
+        if !Arc::ptr_eq(&*epoch_guard, observed_epoch) {
+            return;
+        }
+        let is_still_current = epoch_guard
+            .opened_partitions
+            .get(part_idx)
+            .is_some_and(|slot| {
+                slot.read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, stale))
+            });
+        if is_still_current {
+            *epoch_guard = Arc::new(CatalogEpochState::new(self.partitions.len()));
         }
     }
 
-    async fn ensure_partition_opened<'a>(
-        &'a self,
-        part: &'a PartitionSource,
+    async fn ensure_partition_opened(
+        &self,
+        epoch: &Arc<CatalogEpochState>,
+        part_idx: usize,
     ) -> Result<Arc<OpenedPartition>, CatalogError> {
-        if let Some(opened) = part.opened.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        let slot = &epoch.opened_partitions[part_idx];
+        if let Some(opened) = slot.read().unwrap_or_else(|e| e.into_inner()).clone() {
             return Ok(opened);
         }
-        let gen_before = self.generation.load(Ordering::Acquire);
+        let part = &self.partitions[part_idx];
         check_child_uri_allowed(self.is_remote, &part.uri)?;
         let opened = open_parquet_partition(self.io.as_ref(), &part.uri).await?;
-        if self.generation.load(Ordering::Acquire) == gen_before {
-            let mut guard = part.opened.write().unwrap_or_else(|e| e.into_inner());
-            if guard.is_none() {
-                *guard = Some(Arc::clone(&opened));
-            }
+        let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
         }
+        *guard = Some(Arc::clone(&opened));
         Ok(opened)
+    }
+
+    fn current_metadata(&self) -> CurrentCatalogMetadata {
+        if self.kind == CatalogSourceKind::SingleFile {
+            let epoch = self.current_epoch();
+            let opened = epoch
+                .opened_partitions
+                .first()
+                .and_then(|slot| slot.read().unwrap_or_else(|e| e.into_inner()).clone());
+            return match opened {
+                Some(part) => {
+                    let known_assets = match &part.asset_schema {
+                        AssetSchema::StructHrefs(list) => {
+                            list.iter().map(|(n, _)| n.clone()).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    CurrentCatalogMetadata {
+                        bounds_wgs84: part.bounds_wgs84.known_outer_bound(),
+                        total_rows: part.meta.num_rows.max(0) as usize,
+                        known_assets,
+                    }
+                }
+                None => CurrentCatalogMetadata {
+                    bounds_wgs84: None,
+                    total_rows: 0,
+                    known_assets: Vec::new(),
+                },
+            };
+        }
+        CurrentCatalogMetadata {
+            bounds_wgs84: self.bounds_wgs84.known_outer_bound(),
+            total_rows: self.total_rows.unwrap_or(self.partitions.len()),
+            known_assets: self.known_assets.clone(),
+        }
     }
 }
 
@@ -461,17 +534,11 @@ impl<S: ByteStore> SceneCatalog for GeoparquetCatalog<S> {
     }
 
     fn bounds_wgs84(&self) -> Option<[f64; 4]> {
-        if self.kind == CatalogSourceKind::SingleFile
-            && let Some(part) = self.partitions.first()
-            && let Some(opened) = part.opened.read().unwrap_or_else(|e| e.into_inner()).as_ref()
-        {
-            return opened.bounds_wgs84.known_outer_bound();
-        }
-        self.bounds_wgs84.known_outer_bound()
+        self.current_metadata().bounds_wgs84
     }
 
     fn asset_names(&self) -> Vec<String> {
-        self.known_assets.clone()
+        self.current_metadata().known_assets
     }
 
     fn supports_named_assets(&self) -> bool {
@@ -485,8 +552,9 @@ impl<S: ByteStore> SceneCatalog for GeoparquetCatalog<S> {
             CatalogSourceKind::HivePrefix => "geoparquet-hive",
             CatalogSourceKind::IcebergMetadata => "iceberg-geoparquet",
         };
+        let meta = self.current_metadata();
         let mut info = serde_json::json!({
-            "bounds": self.bounds_wgs84.known_outer_bound(),
+            "bounds": meta.bounds_wgs84,
             "crs": "http://www.opengis.net/def/crs/EPSG/0/4326",
             "minzoom": 0,
             "maxzoom": 24,
@@ -495,22 +563,22 @@ impl<S: ByteStore> SceneCatalog for GeoparquetCatalog<S> {
             "mosaic_maxzoom": 24,
             "backend": kind_str,
             "partitions": self.partitions.len(),
-            "scenes": self.len(),
+            "scenes": meta.total_rows,
         });
-        if !self.known_assets.is_empty()
+        if !meta.known_assets.is_empty()
             && let Some(obj) = info.as_object_mut()
         {
-            obj.insert("assets".into(), serde_json::json!(self.known_assets));
+            obj.insert("assets".into(), serde_json::json!(meta.known_assets));
         }
         info
     }
 
     fn len(&self) -> usize {
-        self.total_rows.unwrap_or(self.partitions.len())
+        self.current_metadata().total_rows
     }
 
     fn cache_generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        self.current_epoch().generation
     }
 }
 

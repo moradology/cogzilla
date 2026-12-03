@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use cogzilla_io::{ByteStore, RemoteValidator, is_local_or_non_remote_uri};
 use cogzilla_parquet::{
@@ -77,20 +77,30 @@ pub(super) fn resolve_child_uri(base_uri: &str, child: &str) -> String {
         return trimmed.to_string();
     }
     let rel = trimmed.trim_start_matches("./");
-    let base_no_qf = base_uri.split(['?', '#']).next().unwrap_or(base_uri);
-    if base_no_qf.ends_with('/') {
-        format!("{base_no_qf}{rel}")
-    } else if let Some(scheme_end) = base_no_qf.find("://") {
-        let after_scheme = scheme_end + 3;
-        if let Some(rel_idx) = base_no_qf[after_scheme..].rfind('/') {
-            format!("{}/{rel}", &base_no_qf[..after_scheme + rel_idx])
+    if let Some(scheme_end) = base_uri.find("://") {
+        let base_no_qf = base_uri.split(['?', '#']).next().unwrap_or(base_uri);
+        if base_no_qf.ends_with('/') {
+            format!("{base_no_qf}{rel}")
         } else {
-            format!("{base_no_qf}/{rel}")
+            let after_scheme = scheme_end + 3;
+            if let Some(rel_idx) = base_no_qf[after_scheme..].rfind('/') {
+                format!("{}/{rel}", &base_no_qf[..after_scheme + rel_idx])
+            } else {
+                format!("{base_no_qf}/{rel}")
+            }
         }
-    } else if let Some(idx) = base_no_qf.rfind('/') {
-        format!("{}/{rel}", &base_no_qf[..idx])
     } else {
-        rel.to_string()
+        let base_path = std::path::Path::new(base_uri);
+        let dir = if base_uri.ends_with('/') || base_path.is_dir() {
+            base_path
+        } else {
+            base_path.parent().unwrap_or_else(|| std::path::Path::new(""))
+        };
+        if dir.as_os_str().is_empty() {
+            rel.to_string()
+        } else {
+            dir.join(rel).to_string_lossy().into_owned()
+        }
     }
 }
 
@@ -108,16 +118,30 @@ pub(super) async fn open_parquet_partition<S: ByteStore>(
                 (resp.bytes, total, tstart, val)
             }
             _ => {
-                let Some(size) = io.get_size(uri).await? else {
-                    return Err(CatalogError::NotFound(format!(
-                        "GeoParquet catalog not found at {uri:?}"
-                    )));
-                };
-                let start = size.saturating_sub(SPECULATIVE_FOOTER_BYTES);
-                let len = size.saturating_sub(start);
-                let resp = io.get_range(uri, start, len).await?;
-                let val = RemoteValidator::from_response(&resp);
-                (resp.bytes, size, start, val)
+                const MAX_FALLBACK_DISCOVERY_ATTEMPTS: usize = 3;
+                let mut attempt = 0usize;
+                loop {
+                    let Some(size) = io.get_size(uri).await? else {
+                        return Err(CatalogError::NotFound(format!(
+                            "GeoParquet catalog not found at {uri:?}"
+                        )));
+                    };
+                    let start = size.saturating_sub(SPECULATIVE_FOOTER_BYTES);
+                    let len = size.saturating_sub(start);
+                    let resp = io.get_range(uri, start, len).await?;
+                    let total_matches = resp.total_size.is_none_or(|t| t == size);
+                    let len_matches = resp.bytes.len() as u64 == len;
+                    if total_matches && len_matches {
+                        let val = RemoteValidator::from_response(&resp);
+                        break (resp.bytes, size, start, val);
+                    }
+                    attempt += 1;
+                    if attempt >= MAX_FALLBACK_DISCOVERY_ATTEMPTS {
+                        return Err(CatalogError::Io(cogzilla_io::IoError::SourceChanged {
+                            url: cogzilla_io::redact_http_url(uri),
+                        }));
+                    }
+                }
             }
         };
 
@@ -507,7 +531,6 @@ pub(super) fn parse_json_manifest(
             collections,
             properties_bounds,
             num_rows,
-            opened: RwLock::new(None),
         });
     }
     let bounds = val.get("bounds").and_then(parse_bbox4_ordered);
@@ -817,7 +840,6 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
             collections,
             properties_bounds,
             num_rows,
-            opened: RwLock::new(None),
         });
     }
 

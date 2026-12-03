@@ -443,32 +443,52 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
                 let tstart = fsize.saturating_sub(rr.bytes.len() as u64);
                 (rr.bytes, fsize, tstart)
             } else {
-                let Some(fsize) = store.get_size(uri).await? else {
-                    return Err(IoError::InvalidZone(format!(
-                        "GeoParquet zone source not found at {uri:?}"
-                    )));
-                };
-                if fsize < 12 {
-                    return Err(IoError::InvalidZone(format!(
-                        "GeoParquet file too small ({fsize} bytes)"
-                    )));
+                const MAX_FALLBACK_DISCOVERY_ATTEMPTS: usize = 3;
+                let mut attempt = 0usize;
+                loop {
+                    let rem = cap.saturating_sub(bytes_read);
+                    if max_zones_bytes > 0 && rem < 12 {
+                        return Err(IoError::InvalidZone(format!(
+                            "max_zones_bytes ({max_zones_bytes}) too small to read GeoParquet footer"
+                        )));
+                    }
+                    let Some(fsize) = store.get_size(uri).await? else {
+                        return Err(IoError::InvalidZone(format!(
+                            "GeoParquet zone source not found at {uri:?}"
+                        )));
+                    };
+                    if fsize < 12 {
+                        return Err(IoError::InvalidZone(format!(
+                            "GeoParquet file too small ({fsize} bytes)"
+                        )));
+                    }
+                    let (tstart, tlen) =
+                        footer_tail_range(fsize, SPECULATIVE_FOOTER_BYTES.min(rem));
+                    let rr = store
+                        .get_range_validated(uri, tstart, tlen, validator.as_ref())
+                        .await?;
+                    bytes_read = bytes_read.saturating_add(rr.bytes.len() as u64);
+                    range_requests += 1;
+                    if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
+                        return Err(IoError::InvalidZone(format!(
+                            "zone file read ({bytes_read} B) exceeds max_zones_bytes ({max_zones_bytes} B)"
+                        )));
+                    }
+                    let total_matches = rr.total_size.is_none_or(|t| t == fsize);
+                    let len_matches = rr.bytes.len() as u64 == tlen;
+                    if total_matches && len_matches {
+                        if validator.is_none() {
+                            validator = RemoteValidator::from_response(&rr);
+                        }
+                        break (rr.bytes, fsize, tstart);
+                    }
+                    attempt += 1;
+                    if attempt >= MAX_FALLBACK_DISCOVERY_ATTEMPTS {
+                        return Err(IoError::SourceChanged {
+                            url: cogzilla_io::redact_http_url(uri),
+                        });
+                    }
                 }
-                let (tstart, tlen) =
-                    footer_tail_range(fsize, SPECULATIVE_FOOTER_BYTES.min(remaining_cap));
-                let rr = store
-                    .get_range_validated(uri, tstart, tlen, validator.as_ref())
-                    .await?;
-                if validator.is_none() {
-                    validator = RemoteValidator::from_response(&rr);
-                }
-                bytes_read = bytes_read.saturating_add(rr.bytes.len() as u64);
-                range_requests += 1;
-                if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
-                    return Err(IoError::InvalidZone(format!(
-                        "zone file read ({bytes_read} B) exceeds max_zones_bytes ({max_zones_bytes} B)"
-                    )));
-                }
-                (rr.bytes, fsize, tstart)
             };
 
         Self::finish_open(
