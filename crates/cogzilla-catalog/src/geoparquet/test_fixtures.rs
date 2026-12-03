@@ -5,16 +5,20 @@ pub(super) fn wrap_v1(num_values: usize, raw: &[u8], comp: &[u8]) -> (Vec<u8>, u
     cogzilla_parquet::writer::wrap_data_page_v1(raw.len(), comp, num_values, Encoding::Plain)
 }
 
+fn wrap_zstd_v1(num_values: usize, raw: &[u8]) -> (Vec<u8>, usize, usize) {
+    let comp = cogzilla_codec::compress_zstd(raw, 3)
+        .unwrap_or_else(|e| panic!("zstd fixture compression failed: {e}"));
+    wrap_v1(num_values, raw, &comp)
+}
+
 pub(super) fn req_f64_page(vals: &[f64]) -> (Vec<u8>, usize, usize) {
     let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let comp = cogzilla_codec::compress_zstd(&raw, 3).unwrap();
-    wrap_v1(vals.len(), &raw, &comp)
+    wrap_zstd_v1(vals.len(), &raw)
 }
 
 pub(super) fn req_i64_page(vals: &[i64]) -> (Vec<u8>, usize, usize) {
     let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let comp = cogzilla_codec::compress_zstd(&raw, 3).unwrap();
-    wrap_v1(vals.len(), &raw, &comp)
+    wrap_zstd_v1(vals.len(), &raw)
 }
 
 pub(super) fn req_str_page(vals: &[&str]) -> (Vec<u8>, usize, usize) {
@@ -23,8 +27,7 @@ pub(super) fn req_str_page(vals: &[&str]) -> (Vec<u8>, usize, usize) {
         raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
         raw.extend_from_slice(s.as_bytes());
     }
-    let comp = cogzilla_codec::compress_zstd(&raw, 3).unwrap();
-    wrap_v1(vals.len(), &raw, &comp)
+    wrap_zstd_v1(vals.len(), &raw)
 }
 
 fn map_str_page(entries: &[&[&str]], max_def: u16) -> (Vec<u8>, usize, usize) {
@@ -53,8 +56,7 @@ fn map_str_page(entries: &[&[&str]], max_def: u16) -> (Vec<u8>, usize, usize) {
     raw.extend_from_slice(&def_rle);
 
     raw.extend_from_slice(&raw_vals);
-    let comp = cogzilla_codec::compress_zstd(&raw, 3).unwrap();
-    wrap_v1(reps.len(), &raw, &comp)
+    wrap_zstd_v1(reps.len(), &raw)
 }
 
 pub fn build_custom_stac_geoparquet(specs: &[([f64; 4], &str)]) -> (Vec<u8>, Vec<(usize, usize)>) {
@@ -330,8 +332,6 @@ pub fn build_rich_stac_geoparquet(
             let off = pfile.len() as i64;
             let (pg, u, c) = req_str_page(vals);
             pfile.extend_from_slice(&pg);
-            let mn = *vals.iter().min().unwrap();
-            let mx = *vals.iter().max().unwrap();
             cols.push(ColOut {
                 pt: PhysicalType::ByteArray,
                 path,
@@ -339,8 +339,8 @@ pub fn build_rich_stac_geoparquet(
                 uncomp: u,
                 comp: c,
                 nvals: vals.len(),
-                min_v: Some(mn.as_bytes().to_vec()),
-                max_v: Some(mx.as_bytes().to_vec()),
+                min_v: vals.iter().min().map(|s| s.as_bytes().to_vec()),
+                max_v: vals.iter().max().map(|s| s.as_bytes().to_vec()),
                 null_count: 0,
             });
         };
@@ -355,8 +355,6 @@ pub fn build_rich_stac_geoparquet(
             let off = pfile.len() as i64;
             let (pg, u, c) = req_i64_page(&dts);
             pfile.extend_from_slice(&pg);
-            let mn = *dts.iter().min().unwrap();
-            let mx = *dts.iter().max().unwrap();
             cols.push(ColOut {
                 pt: PhysicalType::Int64,
                 path: vec!["datetime"],
@@ -364,8 +362,8 @@ pub fn build_rich_stac_geoparquet(
                 uncomp: u,
                 comp: c,
                 nvals: dts.len(),
-                min_v: Some(mn.to_le_bytes().to_vec()),
-                max_v: Some(mx.to_le_bytes().to_vec()),
+                min_v: dts.iter().min().map(|v| v.to_le_bytes().to_vec()),
+                max_v: dts.iter().max().map(|v| v.to_le_bytes().to_vec()),
                 null_count: 0,
             });
         }

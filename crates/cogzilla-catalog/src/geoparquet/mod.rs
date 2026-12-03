@@ -17,7 +17,6 @@ mod partitions;
 mod query;
 #[cfg(any(test, feature = "test-fixtures"))]
 #[doc(hidden)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 pub mod test_fixtures;
 #[cfg(test)]
 mod tests;
