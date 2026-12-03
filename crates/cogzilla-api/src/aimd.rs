@@ -226,19 +226,36 @@ impl ClassWindow {
         }
     }
 
+    /// Attempt to reserve a class slot using bounded CAS without committing admission metrics yet.
     #[inline]
-    fn try_acquire(&self, epoch: Instant) -> bool {
+    fn try_reserve(&self, epoch: Instant) -> bool {
         self.maybe_recover_idle(epoch);
-        let cur = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
-        if cur > self.limit.load(Ordering::Relaxed) {
-            self.in_flight.fetch_sub(1, Ordering::AcqRel);
-            self.rejected_429.fetch_add(1, Ordering::Relaxed);
-            return false;
+        let limit = self.limit.load(Ordering::Acquire);
+        let mut cur = self.in_flight.load(Ordering::Acquire);
+        while cur < limit {
+            match self.in_flight.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
         }
+        false
+    }
+
+    #[inline]
+    fn commit_admitted(&self, epoch: Instant) {
         let now_ms = epoch.elapsed().as_millis() as i64;
         self.last_activity_ms.store(now_ms, Ordering::Release);
         self.admitted.fetch_add(1, Ordering::Relaxed);
-        true
+    }
+
+    #[inline]
+    fn abort_reserve(&self) {
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
     }
 
     fn release(&self, epoch: Instant, local_work: Duration, record_rtt: bool) {
@@ -611,20 +628,35 @@ impl AimdLimiter {
                 upstream_wait_extra: Duration::ZERO,
             });
         }
-        // Enforce hard aggregate ceiling across all classes (e.g. `max_limit == 1` admits at most
-        // 1 total request across Metadata + Tile + Heavy).
-        let total = self.total_in_flight.fetch_add(1, Ordering::AcqRel) + 1;
-        if total > self.hard_max_limit {
-            self.total_in_flight.fetch_sub(1, Ordering::AcqRel);
-            self.window(class)
-                .rejected_429
-                .fetch_add(1, Ordering::Relaxed);
+        // Reserve the per-class window first via bounded CAS so a rejected Heavy request never
+        // momentarily increments `total_in_flight` and transiently sheds a concurrent Tile (#1625).
+        let win = self.window(class);
+        if !win.try_reserve(self.epoch) {
+            win.rejected_429.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        if !self.window(class).try_acquire(self.epoch) {
-            self.total_in_flight.fetch_sub(1, Ordering::AcqRel);
+        // Enforce hard aggregate ceiling across all classes via bounded CAS.
+        let mut total = self.total_in_flight.load(Ordering::Acquire);
+        let reserved_total = loop {
+            if total >= self.hard_max_limit {
+                break false;
+            }
+            match self.total_in_flight.compare_exchange_weak(
+                total,
+                total + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break true,
+                Err(actual) => total = actual,
+            }
+        };
+        if !reserved_total {
+            win.abort_reserve();
+            win.rejected_429.fetch_add(1, Ordering::Relaxed);
             return None;
         }
+        win.commit_admitted(self.epoch);
         Some(AimdPermit {
             limiter: self,
             class,
@@ -1038,5 +1070,42 @@ mod tests {
             .collect();
         assert!(lim.try_acquire_class(WorkloadClass::Tile).is_none());
         drop((held_heavy, held_tiles));
+    }
+
+    #[test]
+    fn heavy_class_rejection_never_transiently_sheds_concurrent_tile() {
+        // Aggregate hard_max = 2, Heavy cap = 1 (#1625). Hold the single Heavy slot, hammer
+        // rejected Heavy admissions from background threads, and verify a Tile request is
+        // admitted 100% of the time without ever observing a transient aggregate bump.
+        let lim = Arc::new(AimdLimiter::new(true, 2, 2, 2, 150));
+        assert_eq!(lim.current_limit_for(WorkloadClass::Heavy), 1);
+        let _held_heavy = lim
+            .try_acquire_class(WorkloadClass::Heavy)
+            .expect("first Heavy permit");
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut flooders = Vec::new();
+        for _ in 0..4 {
+            let l = Arc::clone(&lim);
+            let s = Arc::clone(&stop);
+            flooders.push(std::thread::spawn(move || {
+                while !s.load(Ordering::Relaxed) {
+                    assert!(l.try_acquire_class(WorkloadClass::Heavy).is_none());
+                }
+            }));
+        }
+
+        for _ in 0..5_000 {
+            let mut tile_permit = lim
+                .try_acquire_class(WorkloadClass::Tile)
+                .expect("Tile must never be transiently 429'd by rejected Heavy requests");
+            tile_permit.ignore_rtt();
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for h in flooders {
+            h.join().unwrap();
+        }
+        assert_eq!(lim.snapshot().in_flight, 1);
     }
 }

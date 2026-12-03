@@ -480,7 +480,7 @@ pub struct TilerContext<S: CogBlockStore> {
     pub catalog_caches: Arc<CatalogCaches>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     cpu_render_sem: Arc<tokio::sync::Semaphore>,
-    /// Bounded bulk-compute lane (`50%` of total CPU permits, `(total / 2).max(1)`) so heavy
+    /// Bounded bulk-compute lane (`75%` of total CPU permits, `(total * 3 / 4).max(1)`) so heavy
     /// analytics/zonal/bbox tasks (`run_heavy_cpu`) can never saturate all cores, head-of-line
     /// block interactive tile renders (`run_cpu_render`), or starve Tokio async worker threads.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -507,7 +507,10 @@ impl TilerContext<cogzilla_io::CogStore> {
     pub fn from_cog_store(store: cogzilla_io::CogStore) -> Self {
         let block_cache = Arc::clone(&store.cache);
         let raw_block_cache = Arc::clone(&store.raw_cache);
-        Self::with_caches(store, block_cache, raw_block_cache)
+        let shared_heavy_sem = Arc::clone(&store.heavy_cpu_sem);
+        let mut ctx = Self::with_caches(store, block_cache, raw_block_cache);
+        ctx.heavy_lane_sem = shared_heavy_sem;
+        ctx
     }
 }
 
@@ -970,6 +973,10 @@ mod runtime_tests {
             .unwrap_or(4);
         let store = cogzilla_io::CogStore::builder().cache_mb(4).build();
         let ctx = TilerContext::from_cog_store(store);
+        assert!(
+            Arc::ptr_eq(&ctx.heavy_lane_sem, &ctx.store.heavy_cpu_sem),
+            "TilerContext and CogStore must share one authoritative heavy-lane semaphore (#1625)"
+        );
         assert_eq!(ctx.cpu_render_semaphore().available_permits(), cores);
         assert_eq!(
             ctx.heavy_lane_sem.available_permits(),

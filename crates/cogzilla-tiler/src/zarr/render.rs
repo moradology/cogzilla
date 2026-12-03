@@ -564,6 +564,7 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrCoordsRenderParams<'_, Z> {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
     params: &ZarrCoordsRenderParams<'_, Z>,
 ) -> Result<(Bytes, crate::plan::RenderPath), ZarrError> {
