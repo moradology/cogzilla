@@ -1,4 +1,4 @@
-//! Pure (wasm32-clean) STAC rendering, tile routing, and GeoJSON feature-stats helpers.
+//! Pure (wasm32-clean) STAC rendering and GeoJSON feature-stats helpers.
 
 use cogzilla_proj::CrsModel;
 use serde_json::{Value, json};
@@ -104,36 +104,4 @@ pub fn preview_scaled_dims(
         req_w,
         req_h,
     )
-}
-
-/// Return the HTTP `Allow` header value for a known `/stac/*` sub-route invoked with an
-/// unsupported method, or `None` if the sub-route is unknown (`404 Not Found`).
-pub fn stac_allowed_methods(sub: &[&str]) -> Option<&'static str> {
-    match sub {
-        ["statistics"] => Some("GET, POST, HEAD"),
-        [f] if *f == "feature" || f.starts_with("feature.") => Some("POST"),
-        ["feature", _] | ["points"] | ["profile"] => Some("POST"),
-        ["info"]
-        | ["info.geojson"]
-        | ["bounds"]
-        | ["assets"]
-        | ["asset_statistics"]
-        | ["tiles"]
-        | ["tiles", ..]
-        | ["contours"]
-        | ["point", _]
-        | ["preview", ..]
-        | ["bbox", ..]
-        | ["map"]
-        | ["viewer"]
-        | ["renders"]
-        | ["renders", _]
-        | ["tilejson.json"]
-        | [_, "tilejson.json"]
-        | ["map.html"]
-        | [_, "map.html"]
-        | ["WMTSCapabilities.xml"]
-        | [_, "WMTSCapabilities.xml"] => Some("GET, HEAD"),
-        _ => None,
-    }
 }

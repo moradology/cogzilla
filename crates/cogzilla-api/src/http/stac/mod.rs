@@ -27,7 +27,6 @@ mod stats_post;
 mod tiles;
 
 use cogzilla_tiler::stac::route_ops::resolve_stac_header_assets;
-use cogzilla_tiler::stac::server_render::stac_allowed_methods;
 
 use crate::stac::AssetSpec;
 
@@ -213,4 +212,110 @@ where
     }
     if let Some((bbox, epsg, is_crs84)) = geo_meta { attach_geo_headers(&mut resp, bbox, epsg, is_crs84); }
     resp
+}
+
+/// Return the HTTP `Allow` header value for a known `/stac/*` sub-route invoked with an
+/// unsupported method, or `None` if the sub-route is unknown (`404 Not Found`).
+fn stac_allowed_methods(sub: &[&str]) -> Option<&'static str> {
+    match sub {
+        ["statistics"] => Some("GET, POST, HEAD"),
+        [f] if *f == "feature" || f.starts_with("feature.") => Some("POST"),
+        ["feature", _] | ["points"] | ["profile"] => Some("POST"),
+        ["info"]
+        | ["info.geojson"]
+        | ["bounds"]
+        | ["assets"]
+        | ["asset_statistics"]
+        | ["tiles"]
+        | ["tiles", ..]
+        | ["contours"]
+        | ["point", _]
+        | ["preview", ..]
+        | ["bbox", ..]
+        | ["map"]
+        | ["viewer"]
+        | ["renders"]
+        | ["renders", _]
+        | ["tilejson.json"]
+        | [_, "tilejson.json"]
+        | ["map.html"]
+        | [_, "map.html"]
+        | ["WMTSCapabilities.xml"]
+        | [_, "WMTSCapabilities.xml"] => Some("GET, HEAD"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stac_allowed_methods;
+
+    #[test]
+    fn stac_allowed_methods_get_post_head_routes() {
+        assert_eq!(stac_allowed_methods(&["statistics"]), Some("GET, POST, HEAD"));
+    }
+
+    #[test]
+    fn stac_allowed_methods_post_only_routes() {
+        for route in [
+            &["feature"][..],
+            &["feature.png"][..],
+            &["feature", "256x256.png"][..],
+            &["points"][..],
+            &["profile"][..],
+        ] {
+            assert_eq!(stac_allowed_methods(route), Some("POST"), "route={route:?}");
+        }
+    }
+
+    #[test]
+    fn stac_allowed_methods_get_head_routes() {
+        for route in [
+            &["info"][..],
+            &["info.geojson"][..],
+            &["bounds"][..],
+            &["assets"][..],
+            &["asset_statistics"][..],
+            &["tiles"][..],
+            &["tiles", "WebMercatorQuad"][..],
+            &["tiles", "WebMercatorQuad", "1", "2", "3"][..],
+            &["contours"][..],
+            &["point", "1.0,2.0"][..],
+            &["preview"][..],
+            &["preview", "256x256.png"][..],
+            &["bbox", "0,0,1,1"][..],
+            &["bbox", "0,0,1,1", "256x256.png"][..],
+            &["map"][..],
+            &["viewer"][..],
+            &["renders"][..],
+            &["renders", "rgb"][..],
+            &["tilejson.json"][..],
+            &["WebMercatorQuad", "tilejson.json"][..],
+            &["map.html"][..],
+            &["WebMercatorQuad", "map.html"][..],
+            &["WMTSCapabilities.xml"][..],
+            &["WebMercatorQuad", "WMTSCapabilities.xml"][..],
+        ] {
+            assert_eq!(stac_allowed_methods(route), Some("GET, HEAD"), "route={route:?}");
+        }
+    }
+
+    #[test]
+    fn stac_allowed_methods_unknown_routes() {
+        for route in [
+            &[][..],
+            &["unknown"][..],
+            &["statistics", "extra"][..],
+            &["feature", "256x256.png", "extra"][..],
+            &["featurex"][..],
+            &["points", "extra"][..],
+            &["profile", "extra"][..],
+            &["point"][..],
+            &["point", "1,2", "extra"][..],
+            &["renders", "rgb", "extra"][..],
+            &["a", "b", "tilejson.json"][..],
+        ] {
+            assert_eq!(stac_allowed_methods(route), None, "route={route:?}");
+        }
+    }
 }
