@@ -340,7 +340,6 @@ fn parse_proj4(
             || b.is_some()
             || r.is_some()
             || has_custom_ellps_param
-            || units.is_some()
             || lon_0.is_some()
             || lat_ts.is_some()
             || x_0.is_some()
@@ -351,13 +350,44 @@ fn parse_proj4(
                 "+init=epsg: with semantic parameter overrides is not supported".into(),
             ));
         }
-        if digits == "900913" {
-            return Ok((CrsModel::Epsg3857, 3857));
+        let (model, code) = if digits == "900913" {
+            (CrsModel::Epsg3857, 3857)
+        } else {
+            let code = digits
+                .parse::<u16>()
+                .map_err(|_| invalid(format!("invalid EPSG code in '+init=epsg:{digits}'")))?;
+            let model = CrsModel::from_epsg(code).map_err(|e| invalid(e.to_string()))?;
+            (model, code)
+        };
+        if let Some(u) = units {
+            if model.is_geographic() || matches!(model.unshifted(), CrsModel::RotatedPole(_)) {
+                return Err(invalid(format!(
+                    "linear units '+units={u}' cannot be used with geographic EPSG:{code}"
+                )));
+            }
+            let unit_m = match u {
+                "m" | "metre" | "meter" => 1.0,
+                "km" | "kilometre" | "kilometer" => 1000.0,
+                "dm" => 0.1,
+                "cm" => 0.01,
+                "mm" => 0.001,
+                "ft" | "foot" => 0.3048,
+                "us-ft" => 1200.0 / 3937.0,
+                "yd" => 0.9144,
+                "mi" => 1609.344,
+                _ => {
+                    return Err(invalid(format!(
+                        "unsupported linear units '+units={u}' in PROJ string"
+                    )));
+                }
+            };
+            let expected_unit = model.linear_unit_metres();
+            if (unit_m - expected_unit).abs() / expected_unit.max(unit_m) > 1e-6 {
+                return Err(invalid(format!(
+                    "linear units '+units={u}' ({unit_m} m) contradict EPSG:{code} (expected {expected_unit} m)"
+                )));
+            }
         }
-        let code = digits
-            .parse::<u16>()
-            .map_err(|_| invalid(format!("invalid EPSG code in '+init=epsg:{digits}'")))?;
-        let model = CrsModel::from_epsg(code).map_err(|e| invalid(e.to_string()))?;
         return Ok((model, code));
     }
 
@@ -1202,11 +1232,34 @@ mod tests {
         let mismatched = r#"PROJCRS["WGS 84 / Pseudo-Mercator",ID["EPSG",3857])"#;
         assert!(CrsModel::from_wkt(mismatched).is_err());
         assert_eq!(extract_epsg_from_wkt(mismatched), None);
+
+        // Trailing comma without a following argument is malformed syntax.
+        let trailing_comma = r#"PROJCRS["x",ID["EPSG",3857],]"#;
+        assert!(matches!(
+            CrsModel::from_wkt(trailing_comma),
+            Err(ProjError::InvalidCrsString { .. })
+        ));
+        assert_eq!(extract_epsg_from_wkt(trailing_comma), None);
+        assert!(
+            crate::wkt::validate_wkt_against_epsg(trailing_comma, 3857, &CrsModel::Epsg3857)
+                .is_err()
+        );
+
+        // Unrecognized root keyword must be rejected before resolving its authority.
+        let bad_root = r#"BANANA["x",ID["EPSG",4326]]"#;
+        assert!(matches!(
+            CrsModel::from_wkt(bad_root),
+            Err(ProjError::InvalidCrsString { .. })
+        ));
+        assert_eq!(extract_epsg_from_wkt(bad_root), None);
+        assert!(
+            crate::wkt::validate_wkt_against_epsg(bad_root, 4326, &CrsModel::Geographic).is_err()
+        );
     }
 
     #[test]
     fn proj4_init_overrides_and_unknown_params_issue_1700() {
-        // Harmless metadata flags on +init=epsg:... and ordinary EPSG strings continue working.
+        // Harmless metadata flags and agreeing explicit modifiers on +init=epsg:... succeed.
         assert_eq!(
             CrsModel::from_user_str("+init=epsg:3857 +wktext +no_defs").unwrap(),
             (CrsModel::Epsg3857, 3857)
@@ -1216,14 +1269,19 @@ mod tests {
             (CrsModel::Epsg3857, 3857)
         );
         assert_eq!(
+            CrsModel::from_user_str("+init=epsg:3857 +units=m").unwrap(),
+            (CrsModel::Epsg3857, 3857)
+        );
+        assert_eq!(
             CrsModel::from_user_str("EPSG:3857").unwrap(),
             (CrsModel::Epsg3857, 3857)
         );
 
-        // Semantic overrides on +init=epsg:... and unknown PROJ4 params/flags must be rejected.
+        // Conflicting modifiers / semantic overrides on +init=epsg:... and unknown params fail.
         let refused = [
             "+init=epsg:3857 +units=ft",
             "+init=epsg:3857 +units=us-ft",
+            "+init=epsg:4326 +units=m",
             "+init=epsg:3857 +lon_0=10",
             "+init=epsg:3857 +x_0=500000",
             "+init=epsg:3857 +proj=utm +zone=10",

@@ -24,7 +24,7 @@ use cogzilla_proj::{
     Geostationary, HelmertTransform, HotineObliqueMercator, HotineObliqueMercatorParams, Krovak,
     KrovakParams, LambertAzimuthalEqualArea, LambertConformalConic, Mercator, PolarStereographic,
     RotatedPole, Sinusoidal, SweepAxis, TransverseMercator, validate_crs_params_against_epsg,
-    validate_wkt_against_epsg,
+    validate_crs_params_against_model, validate_wkt_against_epsg, validate_wkt_against_model,
 };
 use serde_json::Value;
 
@@ -105,48 +105,75 @@ pub(crate) fn resolve_crs_with_units_inner(
     //   1. Variable's CF `grid_mapping` (or implicit `spatial_ref` / `crs` variable),
     //   2. Variable/array attributes,
     //   3. Group-level attributes (inherited default).
-    // Within each scope, simultaneous CRS declarations (e.g. EPSG + WKT/PROJJSON) are checked
-    // for agreement and return an explicit conflict error if they disagree.
-    let mut first_wkt_or_projjson_err: Option<ZarrError> = None;
+    // Within each scope, simultaneous CRS declarations (e.g. EPSG + WKT/PROJJSON, or
+    // authority-less WKT/PROJJSON + CF `grid_mapping_name`) are checked for agreement and return
+    // an explicit conflict error if they disagree. An unresolved CRS declaration in a higher
+    // scope surfaces its error immediately instead of silently inheriting a lower-scope default.
 
     // Scope 1: variable's grid_mapping
     if let Some(gm) = gm_attrs {
-        if let Some(mut crs) =
-            resolve_crs_in_scope("grid_mapping", gm, &mut first_wkt_or_projjson_err)?
-        {
+        let res = resolve_crs_in_scope("grid_mapping", gm)?;
+        if let Some(mut crs) = res.crs {
             finalize_epsg_crs(&mut crs, cf_gm, x_units, y_units, gm_attrs)?;
             return Ok((crs, false));
         }
-        // CF-only `grid_mapping_name` (or valid authority-less WKT -> CF fallback) in Scope 1.
-        // Hard errors from malformed WKT, parameter contradictions, or unsupported EPSG codes
-        // have already been returned above.
+        // CF-only `grid_mapping_name` (or valid authority-less WKT/PROJJSON -> CF fallback) in
+        // Scope 1. Hard errors from malformed WKT, parameter contradictions, or unsupported EPSG
+        // codes have already been returned above.
         if let Some((gm_proj, attrs)) = cf_gm {
-            return crs_from_cf_grid_mapping(gm_proj, attrs, x_units, y_units).map(|c| (c, false));
+            let crs = crs_from_cf_grid_mapping(gm_proj, attrs, x_units, y_units)?;
+            for (wkt_attr, wkt) in res.authorityless_wkts {
+                validate_wkt_against_model(wkt, &crs.description, &crs.model).map_err(
+                    |detail| ZarrError::UnsupportedCrs {
+                        crs: crs.description.clone(),
+                        detail: format!(
+                            "conflicting CRS declarations in grid_mapping: {wkt_attr} contradicts CF grid_mapping ({}): {detail}",
+                            crs.description
+                        ),
+                    },
+                )?;
+            }
+            for (pj_attr, pj_val) in res.authorityless_projjsons {
+                let params = extract_params_from_projjson(&pj_val);
+                validate_crs_params_against_model(&crs.description, &crs.model, &params).map_err(
+                    |detail| ZarrError::UnsupportedCrs {
+                        crs: crs.description.clone(),
+                        detail: format!(
+                            "conflicting CRS declarations in grid_mapping: {pj_attr} contradicts CF grid_mapping ({}): {detail}",
+                            crs.description
+                        ),
+                    },
+                )?;
+            }
+            return Ok((crs, false));
+        }
+        if let Some(err) = res.soft_err {
+            return Err(err);
         }
     }
 
     // Scope 2: variable/array attributes
-    if let Some(mut crs) = resolve_crs_in_scope(
-        "array attributes",
-        &meta.attributes,
-        &mut first_wkt_or_projjson_err,
-    )? {
-        finalize_epsg_crs(&mut crs, None, x_units, y_units, gm_attrs)?;
-        return Ok((crs, false));
+    {
+        let res = resolve_crs_in_scope("array attributes", &meta.attributes)?;
+        if let Some(mut crs) = res.crs {
+            finalize_epsg_crs(&mut crs, None, x_units, y_units, gm_attrs)?;
+            return Ok((crs, false));
+        }
+        if let Some(err) = res.soft_err {
+            return Err(err);
+        }
     }
 
     // Scope 3: group-level attributes (inherited default)
-    if let Some(mut crs) = resolve_crs_in_scope(
-        "group attributes",
-        group.attributes(),
-        &mut first_wkt_or_projjson_err,
-    )? {
-        finalize_epsg_crs(&mut crs, None, x_units, y_units, gm_attrs)?;
-        return Ok((crs, false));
-    }
-
-    if let Some(err) = first_wkt_or_projjson_err {
-        return Err(err);
+    {
+        let res = resolve_crs_in_scope("group attributes", group.attributes())?;
+        if let Some(mut crs) = res.crs {
+            finalize_epsg_crs(&mut crs, None, x_units, y_units, gm_attrs)?;
+            return Ok((crs, false));
+        }
+        if let Some(err) = res.soft_err {
+            return Err(err);
+        }
     }
 
     // If `grid_mapping` explicitly named a variable that does not exist in the group, refuse
@@ -563,12 +590,19 @@ enum WktOrProjJsonOutcome {
     SoftErr(ZarrError),
 }
 
+struct ScopeResolution<'a> {
+    crs: Option<ZarrCrs>,
+    soft_err: Option<ZarrError>,
+    authorityless_wkts: Vec<(&'static str, &'a str)>,
+    authorityless_projjsons: Vec<(&'static str, Value)>,
+}
+
 fn resolve_crs_in_scope<'a>(
     scope_label: &str,
     attrs: &'a BTreeMap<String, Value>,
-    first_soft_err: &mut Option<ZarrError>,
-) -> Result<Option<ZarrCrs>, ZarrError> {
+) -> Result<ScopeResolution<'a>, ZarrError> {
     let mut resolved: Option<(&'static str, ZarrCrs)> = None;
+    let mut soft_err: Option<ZarrError> = None;
     let mut authorityless_wkts: Vec<(&'static str, &'a str)> = Vec::new();
     let mut authorityless_projjsons: Vec<(&'static str, Value)> = Vec::new();
 
@@ -635,8 +669,8 @@ fn resolve_crs_in_scope<'a>(
             WktOrProjJsonOutcome::Found(crs) => record(attr, crs)?,
             WktOrProjJsonOutcome::HardErr(err) => return Err(err),
             WktOrProjJsonOutcome::SoftErr(err) => {
-                if first_soft_err.is_none() {
-                    *first_soft_err = Some(err);
+                if soft_err.is_none() {
+                    soft_err = Some(err);
                 }
                 if let Value::String(s) = val
                     && !s.trim().is_empty()
@@ -667,8 +701,8 @@ fn resolve_crs_in_scope<'a>(
             WktOrProjJsonOutcome::Found(crs) => record(attr, crs)?,
             WktOrProjJsonOutcome::HardErr(err) => return Err(err),
             WktOrProjJsonOutcome::SoftErr(err) => {
-                if first_soft_err.is_none() {
-                    *first_soft_err = Some(err);
+                if soft_err.is_none() {
+                    soft_err = Some(err);
                 }
                 if val.is_object() {
                     authorityless_projjsons.push((attr, val.clone()));
@@ -700,7 +734,7 @@ fn resolve_crs_in_scope<'a>(
     if let Some((resolved_attr, ref crs)) = resolved
         && let Some(code) = crs.epsg
     {
-        for (wkt_attr, wkt) in authorityless_wkts {
+        for (wkt_attr, wkt) in &authorityless_wkts {
             validate_wkt_against_epsg(wkt, code, &crs.model).map_err(|detail| {
                 ZarrError::UnsupportedCrs {
                     crs: format!("EPSG:{code}"),
@@ -710,12 +744,17 @@ fn resolve_crs_in_scope<'a>(
                 }
             })?;
         }
-        for (pj_attr, pj_val) in authorityless_projjsons {
-            validate_projjson_against_epsg(pj_attr, &pj_val, code)?;
+        for (pj_attr, pj_val) in &authorityless_projjsons {
+            validate_projjson_against_epsg(pj_attr, pj_val, code)?;
         }
     }
 
-    Ok(resolved.map(|(_, crs)| crs))
+    Ok(ScopeResolution {
+        crs: resolved.map(|(_, crs)| crs),
+        soft_err,
+        authorityless_wkts,
+        authorityless_projjsons,
+    })
 }
 
 fn parse_linear_unit_metres(raw: &str) -> Option<f64> {
@@ -3414,6 +3453,50 @@ mod tests {
         assert!(
             matches!(&malformed_wkt_err, ZarrError::UnsupportedCrs { detail, .. } if detail.contains("invalid WKT syntax")),
             "expected invalid WKT syntax error, got: {malformed_wkt_err:?}"
+        );
+
+        // 8. Unresolved authority-less WKT in a higher scope (grid_mapping or array attributes)
+        //    with NO CF projection attributes MUST surface its error instead of silently
+        //    inheriting a lower-scope group default (EPSG:4326).
+        let unresolved_gm_err = resolve_with_scopes(
+            serde_json::json!({"epsg": 4326}),
+            serde_json::json!({}),
+            Some(serde_json::json!({"crs_wkt": authorityless_wkt})),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&unresolved_gm_err, ZarrError::UnsupportedCrs { detail, .. } if detail.contains("no recognized trailing EPSG")),
+            "expected unresolved higher-scope WKT error instead of group 4326 fallback, got: {unresolved_gm_err:?}"
+        );
+
+        let unresolved_arr_err = resolve_with_scopes(
+            serde_json::json!({"epsg": 4326}),
+            serde_json::json!({"proj:wkt2": authorityless_wkt}),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&unresolved_arr_err, ZarrError::UnsupportedCrs { detail, .. } if detail.contains("no recognized trailing EPSG")),
+            "expected unresolved array-scope WKT error instead of group 4326 fallback, got: {unresolved_arr_err:?}"
+        );
+
+        // 9. Authority-less Transverse Mercator WKT + contradictory CF `latitude_longitude`
+        //    in the same grid_mapping MUST return a conflict error instead of accepting CF.
+        let wkt_vs_cf_conflict = resolve_with_scopes(
+            serde_json::json!({}),
+            serde_json::json!({}),
+            Some(serde_json::json!({
+                "crs_wkt": authorityless_wkt,
+                "grid_mapping_name": "latitude_longitude"
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&wkt_vs_cf_conflict, ZarrError::UnsupportedCrs { detail, .. } if detail.contains("conflicting")),
+            "expected WKT vs CF conflict error, got: {wkt_vs_cf_conflict:?}"
         );
     }
 }

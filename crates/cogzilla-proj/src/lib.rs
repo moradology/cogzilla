@@ -57,7 +57,10 @@ pub use cogzilla_raster::{Affine2D, Bounds, Crs, GcpPoly, GeoKeys, RpcCoeffs, Si
 pub use crs::{CrsModel, ErrorKind, LonDomain, ProjError};
 pub use gcp::{GcpFit, GcpPolyExt, fit_gcps, gcp_crs_to_pixel, gcp_pixel_to_crs, gcp_scaled_for_overview};
 pub use parse::{extract_epsg_from_wkt, parse_coord_crs_with_epsg};
-pub use wkt::{DeclaredCrsParams, validate_crs_params_against_epsg, validate_wkt_against_epsg};
+pub use wkt::{
+    DeclaredCrsParams, validate_crs_params_against_epsg, validate_crs_params_against_model,
+    validate_wkt_against_epsg, validate_wkt_against_model,
+};
 pub use geodesic::{
     GeodesicDirect, GeodesicInverse, WGS84_A, WGS84_B, WGS84_E2, WGS84_F, geodesic_direct,
     geodesic_inverse, unwrap_lon_near,
