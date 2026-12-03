@@ -91,8 +91,8 @@ pub use speckle::SpeckleAlgorithm;
 pub use temporal::TemporalOp;
 pub use vocab::{BandIndex, Bounds, ByteRange, Crs, PixelWindow, Size, ValueRange};
 pub use work::{
-    CancelProbe, CancelTrigger, WorkError, WorkingMemoryBudget, WorkingMemoryLease,
-    WorkingMemorySnapshot, checked_working_bytes,
+    WorkError, WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySnapshot,
+    checked_working_bytes,
 };
 
 /// Whether a floating-point validity mask sample represents a valid pixel.

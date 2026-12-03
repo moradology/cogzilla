@@ -12,7 +12,7 @@ use cogzilla_zonal::PolygonMask;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 use futures_util::future::try_join;
 
-use crate::bbox::core::{BboxRenderRequest, render_same_grid_bbox_with_ortho};
+use crate::bbox::core::{BboxRenderRequest, render_same_grid_bbox_preleased};
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 use crate::bbox::grid::cogs_share_base_grid;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
@@ -295,6 +295,21 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
     let inv = inv3(rescale_min, rescale_max);
 
     let npix = w * h;
+    // Reserve aggregate working memory once at the request level (full output + one strip of
+    // `count` bands) so per-strip sub-renders do not self-contend (#1759).
+    let out_bytes = cogzilla_raster::checked_working_bytes(&[npix, if is_float { 12 } else { 4 }])
+        .ok_or_else(|| TilerError::Work(ctx.working_mem.reject_too_large(u64::MAX)))?;
+    let strip_bytes = cogzilla_raster::checked_working_bytes(&[w, strip_h, count, 4, 2])
+        .ok_or_else(|| TilerError::Work(ctx.working_mem.reject_too_large(u64::MAX)))?;
+    let pan_est_bytes = out_bytes
+        .checked_add(strip_bytes)
+        .ok_or_else(|| TilerError::Work(ctx.working_mem.reject_too_large(u64::MAX)))?;
+    let _pan_lease = if pan_est_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+        ctx.working_mem.try_acquire(pan_est_bytes)?
+    } else {
+        cogzilla_raster::WorkingMemoryLease::inert()
+    };
+
     let mut out_planes = if is_float {
         [vec![0.0f32; npix], vec![0.0f32; npix], vec![0.0f32; npix]]
     } else {
@@ -332,7 +347,7 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
                 (sub_bbox, w, sh, poly_mask)
             };
             let ortho = OrthoOptions::default();
-            let raw = Box::pin(render_same_grid_bbox_with_ortho(
+            let raw = Box::pin(render_same_grid_bbox_preleased(
                 ctx,
                 &single_cog,
                 &BboxRenderRequest {

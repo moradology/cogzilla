@@ -1,9 +1,9 @@
-//! Process-wide transient working-memory budgeting and synchronous cooperative cancellation.
+//! Process-wide transient working-memory budgeting.
 //!
 //! Kept `std`-only with zero dependencies so every crate in the workspace (`cogzilla-io`,
 //! `cogzilla-kernel`, `cogzilla-zonal`, `cogzilla-zarr`, `cogzilla-parquet`, `cogzilla-tiler`,
 //! `cogzilla-api`, `cogzilla-wasm`, `cogzilla-py`) can share one vocabulary for bounding transient
-//! allocations and checkpointing long CPU loops without depending on an async runtime.
+//! allocations without depending on an async runtime.
 //!
 //! - [`WorkingMemoryBudget`] tracks live transient bytes with a lock-free atomic CAS loop and
 //!   fail-fast admission (`try_acquire`), returning typed [`WorkError::TooLarge`] (exceeds the
@@ -12,14 +12,12 @@
 //!   ([`WorkingMemoryLease::try_grow_to`]), shrinking ([`WorkingMemoryLease::shrink_to`]),
 //!   zero-atomic credit transfer ([`WorkingMemoryLease::split_off`]), and automatic release on
 //!   `Drop`.
-//! - [`CancelTrigger`] / [`CancelProbe`] provide a lightweight, `Send + Sync` synchronous
-//!   cancellation signal for inner loops and blocking CPU workers.
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Typed failure returned by [`WorkingMemoryBudget`] admission and [`CancelProbe`] checkpoints.
+/// Typed failure returned by [`WorkingMemoryBudget`] admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkError {
     /// A single operation's estimated working-memory demand exceeds the entire configured budget.
@@ -38,8 +36,6 @@ pub enum WorkError {
         /// Total configured working-memory budget in bytes.
         limit: u64,
     },
-    /// The operation was cooperatively cancelled (client disconnect, timeout, or shutdown).
-    Cancelled,
 }
 
 impl fmt::Display for WorkError {
@@ -57,7 +53,6 @@ impl fmt::Display for WorkError {
                 f,
                 "working-memory budget busy: need {needed} bytes, {available} of {limit} bytes available"
             ),
-            Self::Cancelled => f.write_str("operation cancelled"),
         }
     }
 }
@@ -209,13 +204,20 @@ impl WorkingMemoryBudget {
         })
     }
 
+    /// Record a [`WorkError::TooLarge`] rejection (e.g. when a checked byte calculation overflows
+    /// `u64`) so `rejected_too_large` stays accurate even without calling `try_acquire` (#1759).
+    #[inline]
+    pub fn reject_too_large(&self, needed: u64) -> WorkError {
+        self.rejected_too_large.fetch_add(1, Ordering::Relaxed);
+        WorkError::TooLarge {
+            needed,
+            limit: self.limit_bytes,
+        }
+    }
+
     fn try_reserve_delta(&self, delta: u64, total_needed: u64) -> Result<(), WorkError> {
         if total_needed > self.limit_bytes {
-            self.rejected_too_large.fetch_add(1, Ordering::Relaxed);
-            return Err(WorkError::TooLarge {
-                needed: total_needed,
-                limit: self.limit_bytes,
-            });
+            return Err(self.reject_too_large(total_needed));
         }
         let mut cur = self.live_bytes.load(Ordering::Relaxed);
         loop {
@@ -357,76 +359,6 @@ pub fn checked_working_bytes(factors: &[usize]) -> Option<u64> {
     Some(acc)
 }
 
-/// Owner side of a synchronous cooperative cancellation signal.
-#[derive(Debug, Clone)]
-pub struct CancelTrigger {
-    flag: Arc<AtomicBool>,
-}
-
-impl Default for CancelTrigger {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CancelTrigger {
-    /// Create a fresh, uncancelled trigger.
-    pub fn new() -> Self {
-        Self {
-            flag: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    /// Signal cancellation to all derived [`CancelProbe`]s.
-    #[inline]
-    pub fn cancel(&self) {
-        self.flag.store(true, Ordering::Release);
-    }
-
-    /// Return `true` if cancellation has been signalled.
-    #[inline]
-    pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Acquire)
-    }
-
-    /// Create a cheap, clonable [`CancelProbe`] observing this trigger.
-    #[inline]
-    pub fn probe(&self) -> CancelProbe {
-        CancelProbe(Some(Arc::clone(&self.flag)))
-    }
-}
-
-/// Lightweight, runtime-agnostic cancellation probe for synchronous loops and blocking workers.
-#[derive(Debug, Clone, Default)]
-pub struct CancelProbe(Option<Arc<AtomicBool>>);
-
-impl CancelProbe {
-    /// Zero-cost probe that is never cancelled (no heap allocation, no atomic read).
-    #[inline]
-    pub const fn never() -> Self {
-        Self(None)
-    }
-
-    /// Return `true` if cancellation has been signalled.
-    #[inline(always)]
-    pub fn is_cancelled(&self) -> bool {
-        match &self.0 {
-            Some(flag) => flag.load(Ordering::Relaxed),
-            None => false,
-        }
-    }
-
-    /// Return `Err(WorkError::Cancelled)` if cancellation has been signalled.
-    #[inline(always)]
-    pub fn check(&self) -> Result<(), WorkError> {
-        if self.is_cancelled() {
-            Err(WorkError::Cancelled)
-        } else {
-            Ok(())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,22 +462,18 @@ mod tests {
     }
 
     #[test]
-    fn cancel_trigger_and_probe_semantics() {
-        let never = CancelProbe::never();
-        assert!(!never.is_cancelled());
-        assert!(never.check().is_ok());
-
-        let trig = CancelTrigger::new();
-        let p1 = trig.probe();
-        let p2 = p1.clone();
-        assert!(!trig.is_cancelled());
-        assert!(p1.check().is_ok());
-        assert!(p2.check().is_ok());
-
-        trig.cancel();
-        assert!(trig.is_cancelled());
-        assert_eq!(p1.check(), Err(WorkError::Cancelled));
-        assert_eq!(p2.check(), Err(WorkError::Cancelled));
+    fn reject_too_large_bumps_counter() {
+        let budget = WorkingMemoryBudget::new(1024);
+        assert_eq!(budget.snapshot().rejected_too_large, 0);
+        let err = budget.reject_too_large(u64::MAX);
+        assert_eq!(
+            err,
+            WorkError::TooLarge {
+                needed: u64::MAX,
+                limit: 1024,
+            }
+        );
+        assert_eq!(budget.snapshot().rejected_too_large, 1);
     }
 
     #[test]

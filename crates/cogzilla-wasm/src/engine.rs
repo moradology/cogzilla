@@ -125,9 +125,8 @@ impl WasmError {
             TilerError::NotImplemented(_) | TilerError::MethodNotAllowed(_) => Self::UNSUPPORTED,
             TilerError::RequestTimeout(_) | TilerError::BadGateway(_) => Self::IO_ERROR,
             TilerError::Work(w) => match w {
-                cogzilla_tiler::deps::raster::WorkError::TooLarge { .. }
-                | cogzilla_tiler::deps::raster::WorkError::Busy { .. } => Self::BAD_REQUEST,
-                cogzilla_tiler::deps::raster::WorkError::Cancelled => Self::IO_ERROR,
+                cogzilla_tiler::WorkError::TooLarge { .. }
+                | cogzilla_tiler::WorkError::Busy { .. } => Self::BAD_REQUEST,
             },
             TilerError::Io(io) => Self::classify_io(io),
             TilerError::Zarr(z) => Self::classify_zarr(z),
@@ -1829,5 +1828,22 @@ mod tests {
         let stats = engine.cache_stats();
         assert_eq!(stats.cache_hits, 7);
         assert_eq!(stats.cache_misses, 3);
+    }
+
+    #[test]
+    fn wasm_error_maps_tiler_work_errors_to_bad_request_1759() {
+        use cogzilla_tiler::WorkError;
+        let too_large = WasmError::from(TilerError::Work(WorkError::TooLarge {
+            needed: 512,
+            limit: 256,
+        }));
+        assert_eq!(too_large.code, WasmError::BAD_REQUEST);
+
+        let busy = WasmError::from(TilerError::Work(WorkError::Busy {
+            needed: 128,
+            available: 64,
+            limit: 256,
+        }));
+        assert_eq!(busy.code, WasmError::BAD_REQUEST);
     }
 }

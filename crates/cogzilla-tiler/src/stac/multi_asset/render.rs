@@ -7,7 +7,7 @@ use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColormapName, CustomColormap, ExprProgram};
 
-use crate::bbox::core::BboxRenderRequest;
+use crate::bbox::core::{BboxRenderRequest, reserve_multi_asset_planes_working_mem};
 use crate::bbox::mixed_grid::dem::try_render_all_cog_dem;
 use crate::bbox::mixed_grid::pansharpen::{PansharpenStripParams, render_pansharpen_strips};
 use crate::bbox::mixed_grid::{
@@ -23,7 +23,7 @@ use crate::stac::assets::StacRasterAsset;
 
 use super::{
     apply_bool_mask_nan, collect_needed_bands, pad_bbox_for_halo, resolve_expr_footprint_mask,
-    sample_slot_plane, sample_slot_plane_mode, slot_band_at,
+    sample_slot_plane_mode_preleased, sample_slot_plane_preleased, slot_band_at,
 };
 
 /// Render a multi-asset request where each slot in `cogs` selects a specific 1-based band
@@ -203,6 +203,24 @@ pub async fn render_mixed_raster_bbox_with_ortho<
         .then(|| poly_mask.map(|pm| pm.rasterize_all_touched(w, h, eff_bbox, eff_crs)))
         .flatten();
 
+    // Reserve aggregate working memory once at the request level before per-asset sub-renders
+    // so multi-asset requests exceeding the budget fail fast with `TooLarge` (413) instead of
+    // self-contending into retryable `Busy` (503) (#1759).
+    let (est_w, est_h, est_planes) = if let RenderStyle::ComplexCoherence { window, .. } = bands {
+        let halo = usize::from(*window) / 2;
+        (w + 2 * halo, h + 2 * halo, 4)
+    } else if any_halo > 0 {
+        (w + 2 * any_halo, h + 2 * any_halo, needed.len())
+    } else {
+        (w, h, needed.len())
+    };
+    let _req_lease = reserve_multi_asset_planes_working_mem(
+        &ctx.working_mem,
+        est_w,
+        est_h,
+        est_planes,
+    )?;
+
     if let RenderStyle::ComplexCoherence { bands_1based, window, .. } = bands {
         let halo = usize::from(*window) / 2;
         let (pad_bbox, pw, ph) = pad_bbox_for_halo(eff_bbox, w, h, halo);
@@ -224,11 +242,11 @@ pub async fn render_mixed_raster_bbox_with_ortho<
                 ortho,
                 native_preview: false,
             };
-            let re = sample_slot_plane_mode(
+            let re = sample_slot_plane_mode_preleased(
                 ctx, asset, &slot_params, Some(cogzilla_raster::ComplexMode::Real),
             )
             .await?;
-            let im = sample_slot_plane_mode(
+            let im = sample_slot_plane_mode_preleased(
                 ctx, asset, &slot_params, Some(cogzilla_raster::ComplexMode::Imag),
             )
             .await?;
@@ -246,7 +264,7 @@ pub async fn render_mixed_raster_bbox_with_ortho<
             let src_band = slot_band_at(asset_bands, b1);
             let vals = if any_halo > 0 {
                 let (pad_bbox, pw, ph) = pad_bbox_for_halo(eff_bbox, w, h, any_halo);
-                let padded = sample_slot_plane(
+                let padded = sample_slot_plane_preleased(
                     ctx,
                     &assets[(b1 - 1) as usize],
                     &super::SlotPlaneParams {
@@ -276,7 +294,7 @@ pub async fn render_mixed_raster_bbox_with_ortho<
                     padded
                 }
             } else {
-                sample_slot_plane_mode(
+                sample_slot_plane_mode_preleased(
                     ctx,
                     &assets[(b1 - 1) as usize],
                     &super::SlotPlaneParams {

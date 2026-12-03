@@ -104,9 +104,6 @@ fn tiler_err_ref(err: &TilerError) -> PyErr {
             | cogzilla_tiler::deps::raster::WorkError::Busy { .. } => {
                 LimitError::new_err(w.to_string())
             }
-            cogzilla_tiler::deps::raster::WorkError::Cancelled => {
-                TimeoutError::new_err(w.to_string())
-            }
         },
         TilerError::BadGateway(msg) => IoError::new_err(msg.clone()),
         TilerError::Io(io) => io_err_ref(io),
@@ -714,6 +711,25 @@ mod tests {
                         limit: 100,
                         actual: 200,
                     }))),
+                    ErrorKind::LimitExceeded,
+                    is_limit,
+                ),
+                (
+                    "Work::TooLarge",
+                    TilerError::Work(cogzilla_tiler::deps::raster::WorkError::TooLarge {
+                        needed: 512,
+                        limit: 256,
+                    }),
+                    ErrorKind::LimitExceeded,
+                    is_limit,
+                ),
+                (
+                    "Work::Busy",
+                    TilerError::Work(cogzilla_tiler::deps::raster::WorkError::Busy {
+                        needed: 128,
+                        available: 64,
+                        limit: 256,
+                    }),
                     ErrorKind::LimitExceeded,
                     is_limit,
                 ),

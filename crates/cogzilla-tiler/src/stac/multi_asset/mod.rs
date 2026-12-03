@@ -12,7 +12,10 @@ use cogzilla_tms::GeoBox;
 use cogzilla_zonal::PolygonMask;
 use futures_util::future::try_join_all;
 
-use crate::bbox::core::{BboxRenderRequest, render_same_grid_bbox_with_ortho};
+use crate::bbox::core::{
+    BboxRenderRequest, render_same_grid_bbox_preleased, render_same_grid_bbox_with_ortho,
+    reserve_multi_asset_planes_working_mem,
+};
 pub(crate) use crate::bbox::mixed_grid::{
     apply_bool_mask_nan, collect_needed_bands, crop_2d_f32, le_bytes_to_f32_vec, pad_bbox_for_halo,
     slot_band_at,
@@ -104,6 +107,36 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: crate::stac::ZarrByteSt
     params: &SlotPlaneParams<'_>,
     complex_mode: Option<cogzilla_raster::ComplexMode>,
 ) -> Result<Vec<f32>, TilerError> {
+    sample_slot_plane_mode_inner(ctx, asset, params, complex_mode, true).await
+}
+
+pub(crate) async fn sample_slot_plane_preleased<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
+    ctx: &TilerContext<S>,
+    asset: &StacRasterAsset<Z>,
+    params: &SlotPlaneParams<'_>,
+) -> Result<Vec<f32>, TilerError> {
+    sample_slot_plane_mode_inner(ctx, asset, params, None, false).await
+}
+
+pub(crate) async fn sample_slot_plane_mode_preleased<
+    S: CogBlockStore,
+    Z: crate::stac::ZarrByteStore,
+>(
+    ctx: &TilerContext<S>,
+    asset: &StacRasterAsset<Z>,
+    params: &SlotPlaneParams<'_>,
+    complex_mode: Option<cogzilla_raster::ComplexMode>,
+) -> Result<Vec<f32>, TilerError> {
+    sample_slot_plane_mode_inner(ctx, asset, params, complex_mode, false).await
+}
+
+async fn sample_slot_plane_mode_inner<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
+    ctx: &TilerContext<S>,
+    asset: &StacRasterAsset<Z>,
+    params: &SlotPlaneParams<'_>,
+    complex_mode: Option<cogzilla_raster::ComplexMode>,
+    reserve_working_mem: bool,
+) -> Result<Vec<f32>, TilerError> {
     let SlotPlaneParams {
         src_band,
         eff_bbox,
@@ -134,28 +167,28 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: crate::stac::ZarrByteSt
                     colormap: ColormapName::Grayscale,
                 },
             };
-            let raw = Box::pin(render_same_grid_bbox_with_ortho(
-                ctx,
-                &single_cog,
-                &BboxRenderRequest {
-                    bbox: eff_bbox,
-                    dst_crs: eff_crs,
-                    native_preview,
-                    width: w as u32,
-                    height: h as u32,
-                    poly_mask,
-                    style: &single_band,
-                    resample,
-                    format: OutputFormat::RawF32,
-                    nodata_override,
-                    custom_lut: None,
-                    color_formula: None,
-                    return_mask,
-                    unscale: sub_unscale,
-                    ortho,
-                },
-            ))
-            .await?;
+            let req = BboxRenderRequest {
+                bbox: eff_bbox,
+                dst_crs: eff_crs,
+                native_preview,
+                width: w as u32,
+                height: h as u32,
+                poly_mask,
+                style: &single_band,
+                resample,
+                format: OutputFormat::RawF32,
+                nodata_override,
+                custom_lut: None,
+                color_formula: None,
+                return_mask,
+                unscale: sub_unscale,
+                ortho,
+            };
+            let raw = if reserve_working_mem {
+                Box::pin(render_same_grid_bbox_with_ortho(ctx, &single_cog, &req)).await?
+            } else {
+                Box::pin(render_same_grid_bbox_preleased(ctx, &single_cog, &req)).await?
+            };
             Ok(le_bytes_to_f32_vec(&raw, w * h))
         }
         #[cfg(feature = "zarr")]
@@ -201,7 +234,7 @@ pub(crate) async fn sample_slot_footprint_with_mask_band<
     match asset {
         StacRasterAsset::Cog(cog) => {
             let single_cog = [Arc::clone(cog)];
-            let raw = Box::pin(render_same_grid_bbox_with_ortho(
+            let raw = Box::pin(render_same_grid_bbox_preleased(
                 ctx,
                 &single_cog,
                 &BboxRenderRequest {
@@ -426,12 +459,22 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: crate::stac::ZarrByte
         }
     };
 
+    // Reserve aggregate working memory once at the request level before concurrent per-asset
+    // sub-renders so oversized multi-asset requests fail fast with `TooLarge` (413) instead of
+    // self-contending into retryable `Busy` (503) (#1759).
+    let _req_lease = reserve_multi_asset_planes_working_mem(
+        &ctx.working_mem,
+        w,
+        h,
+        needed_slots.len(),
+    )?;
+
     let work_crs = &work_geobox.crs;
     let sample_futs = needed_slots.iter().map(|&slot| {
         let asset = &assets[slot];
         let src_b = slot_bands.and_then(|sb| sb.get(slot).copied()).unwrap_or(1);
         async move {
-            let plane = sample_slot_plane(
+            let plane = sample_slot_plane_preleased(
                 ctx,
                 asset,
                 &SlotPlaneParams {

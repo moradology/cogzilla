@@ -799,15 +799,15 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 }
             }
             let block_px = (ifd.tile_width as usize).saturating_mul(ifd.tile_height as usize);
-            let elem_b = if ifd.sample_type.needs_f64() { 8 } else { 4 };
+            let elem_b = ifd.sample_type.bytes_per_sample().max(1);
             let stats_est = cogzilla_raster::checked_working_bytes(&[
                 active_blocks,
                 block_px,
                 count.max(1),
                 elem_b,
             ])
-            .unwrap_or(u64::MAX);
-            let _stats_lease = if stats_est >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+            .ok_or_else(|| TilerError::Work(engine.working_mem.reject_too_large(u64::MAX)))?;
+            let _stats_lease = if stats_est > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
                 engine.working_mem.try_acquire(stats_est)?
             } else {
                 cogzilla_raster::WorkingMemoryLease::inert()
@@ -883,11 +883,13 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 }
             }
             let block_px = (ifd.tile_width as usize).saturating_mul(ifd.tile_height as usize);
-            let elem_b = if ifd.sample_type.needs_f64() { 8 } else { 4 };
+            let elem_b = ifd.sample_type.bytes_per_sample().max(1);
             let stats_est =
                 cogzilla_raster::checked_working_bytes(&[active_blocks, block_px, elem_b])
-                    .unwrap_or(u64::MAX);
-            let _stats_lease = if stats_est >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+                    .ok_or_else(|| {
+                        TilerError::Work(engine.working_mem.reject_too_large(u64::MAX))
+                    })?;
+            let _stats_lease = if stats_est > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
                 engine.working_mem.try_acquire(stats_est)?
             } else {
                 cogzilla_raster::WorkingMemoryLease::inert()

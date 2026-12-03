@@ -337,9 +337,6 @@ pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<By
                     .insert(hyper::header::RETRY_AFTER, HeaderValue::from_static("1"));
                 resp
             }
-            cogzilla_tiler::deps::raster::WorkError::Cancelled => {
-                json_error_full_resp(StatusCode::SERVICE_UNAVAILABLE, &work_err.to_string())
-            }
         },
         EngineError::Proj(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
         EngineError::Tms(e @ cogzilla_tiler::deps::tms::TmsError::UnknownTileMatrixSet(_)) => {
@@ -543,8 +540,5 @@ mod tests {
             busy.headers().get(hyper::header::RETRY_AFTER).unwrap(),
             "1"
         );
-
-        let cancelled = error_to_full_http_response(&EngineError::Work(WorkError::Cancelled));
-        assert_eq!(cancelled.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }
