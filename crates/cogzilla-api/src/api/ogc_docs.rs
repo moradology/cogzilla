@@ -4,10 +4,9 @@
 //! scaling, media types, and XML escaping so downstream metadata producers share one
 //! consistent implementation.
 
-use cogzilla_raster::text::{python_float, xml_escape};
+use cogzilla_tiler::deps::raster::text::{python_float, xml_escape};
+use cogzilla_tiler::deps::tms::{TmsDef, lookup_tms};
 use serde_json::{Map, Value, json};
-
-use crate::tms::{TmsDef, lookup_tms};
 
 /// Canonical MIME media type for WMTS `<Format>` and `<ResourceURL format="...">`.
 pub fn wmts_media_type(tile_format: &str) -> &'static str {

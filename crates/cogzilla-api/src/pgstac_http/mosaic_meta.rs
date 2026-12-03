@@ -50,7 +50,7 @@ pub fn build_wmts_xml(
     let tile_format = query_value(pairs, "tile_format").unwrap_or("png");
     let media_type = match tile_format {
         "png" | "pngraw" | "jpeg" | "jpg" | "webp" | "npy" | "tif" | "tiff" => {
-            cogzilla_tiler::deps::tms::wmts_media_type(tile_format)
+            crate::api::ogc_docs::wmts_media_type(tile_format)
         }
         "jp2" => {
             return Err(ParamError::BadRequest(format!(
@@ -224,7 +224,7 @@ pub fn build_tilejson_doc(
     };
     let origin = crate::api::normalize_http_origin(host);
     let tiles = format!("{origin}{base}/tiles/{tms}/{{z}}/{{x}}/{{y}}{ext}?{}", qs.join("&"));
-    let mut out = cogzilla_tiler::deps::tms::build_tilejson_3(&cogzilla_tiler::deps::tms::TileJsonSpec {
+    let mut out = crate::api::ogc_docs::build_tilejson_3(&crate::api::ogc_docs::TileJsonSpec {
         name: None,
         version: "1.0.0",
         tiles: vec![tiles],
