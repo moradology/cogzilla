@@ -1273,6 +1273,27 @@ impl FetchByteStore {
         }
         if status == 416 {
             store.invalidate_known_size(&uri_owned);
+            // If the remote object shrank on rotation (e.g. overwritten by a smaller COG),
+            // a validated read at an old IFD offset receives 416 with the new ETag / Last-Modified:
+            // surface `SourceChanged` so callers evict and reopen instead of decoding 0 bytes.
+            if let Some(ref pinned) = val_owned {
+                let headers = resp.headers();
+                let etag = headers.get("etag").ok().flatten();
+                let last_modified = headers.get("last-modified").ok().flatten();
+                if pinned
+                    .check_headers(
+                        &uri_owned,
+                        etag.as_deref(),
+                        last_modified.as_deref(),
+                        false,
+                    )
+                    .is_err()
+                {
+                    return Err(IoError::SourceChanged {
+                        url: crate::backend::redact_http_url(&uri_owned),
+                    });
+                }
+            }
             return Ok(RangeResponse {
                 bytes: Bytes::new(),
                 etag: None,
