@@ -109,7 +109,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
     ) -> Result<Arc<Self>, ZarrError> {
         let ZarrReaderInitParams {
             adapter,
-            hierarchy,
+            mut hierarchy,
             validator,
             caches,
             gpu,
@@ -119,6 +119,14 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             group,
             opts,
         } = params;
+        if hierarchy.is_unlistable()
+            && let Some(var_name) = variable.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let mut probed = (*hierarchy).clone();
+            if probed.probe_variable(&adapter, group, var_name).await? {
+                hierarchy = Arc::new(probed);
+            }
+        }
         let grp = hierarchy.group(group)?;
 
         let effective_var = match variable {

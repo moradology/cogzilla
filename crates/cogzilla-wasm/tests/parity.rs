@@ -1305,3 +1305,103 @@ async fn wasm_object_replaced_mid_session_returns_source_changed_1626() {
         "expected SourceChanged error when object A is replaced by B mid-session, got: {err:?}"
     );
 }
+
+#[tokio::test]
+async fn wasm_opens_and_renders_non_consolidated_zarr_v3_store_1830() {
+    let store = WasmByteStore::new();
+    let base = "https://example.test/unconsolidated.zarr";
+
+    // Unconsolidated Zarr v3 root group (NO `consolidated_metadata`!)
+    store.insert_remote(
+        format!("{base}/zarr.json"),
+        Bytes::from_static(br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#),
+    );
+    store.insert_remote(
+        format!("{base}/temp/zarr.json"),
+        Bytes::from_static(
+            br#"{
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [4, 4],
+                "data_type": "float32",
+                "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4, 4] } },
+                "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+                "fill_value": "NaN",
+                "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                "dimension_names": ["latitude", "longitude"],
+                "attributes": {}
+            }"#,
+        ),
+    );
+    store.insert_remote(
+        format!("{base}/latitude/zarr.json"),
+        Bytes::from_static(
+            br#"{
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [4],
+                "data_type": "float64",
+                "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4] } },
+                "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+                "fill_value": "NaN",
+                "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                "dimension_names": ["latitude"],
+                "attributes": { "standard_name": "latitude" }
+            }"#,
+        ),
+    );
+    store.insert_remote(
+        format!("{base}/longitude/zarr.json"),
+        Bytes::from_static(
+            br#"{
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [4],
+                "data_type": "float64",
+                "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4] } },
+                "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+                "fill_value": "NaN",
+                "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                "dimension_names": ["longitude"],
+                "attributes": { "standard_name": "longitude" }
+            }"#,
+        ),
+    );
+    let mut lat_bytes = Vec::new();
+    for v in [60.0_f64, 20.0, -20.0, -60.0] {
+        lat_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    store.insert_remote(format!("{base}/latitude/c/0"), lat_bytes);
+
+    let mut lon_bytes = Vec::new();
+    for v in [-135.0_f64, -45.0, 45.0, 135.0] {
+        lon_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    store.insert_remote(format!("{base}/longitude/c/0"), lon_bytes);
+
+    let mut data_bytes = Vec::new();
+    for _ in 0..16 {
+        data_bytes.extend_from_slice(&128.0_f32.to_le_bytes());
+    }
+    store.insert_remote(format!("{base}/temp/c/0/0"), data_bytes);
+
+    let engine = WasmEngine::new(store);
+    let meta = engine.open_zarr(base, "temp", &[]).await.unwrap();
+    assert_eq!((meta.width, meta.height), (4, 4));
+    assert_eq!(meta.variable, "temp");
+
+    let opts = ZarrRenderOptions {
+        variable: "temp".into(),
+        colormap_name: Some("grayscale".into()),
+        rescale: Some([0.0, 255.0]),
+        ..Default::default()
+    };
+    let rgba = engine
+        .render_zarr_tile_rgba(base, 0, 0, 0, &opts)
+        .await
+        .unwrap();
+    assert_eq!(rgba.len(), 256 * 256 * 4);
+    let center = (128 * 256 + 128) * 4;
+    assert_eq!(rgba[center + 3], 255);
+    assert!((rgba[center] as i32 - 128).abs() <= 2, "got {}", rgba[center]);
+}
