@@ -2545,6 +2545,8 @@ fn decode_tile_rows_exact_impl(
         if apply_lerc_mask && let Some(ref m) = lerc_int_mask {
             apply_mask_to_tile(&mut tile, m);
         }
+        #[cfg(not(feature = "lerc"))]
+        let _ = apply_lerc_mask;
         Ok(tile)
     })
 }
