@@ -662,8 +662,8 @@ pub(crate) async fn ensure_sources_fresh_for_cache(
 
     if !uris.is_empty() {
         match engine.store.ensure_uris_fresh(uris).await {
-            Ok(UriFreshness::Fresh | UriFreshness::Unknown) => {}
-            Ok(UriFreshness::Changed) => {
+            Ok(UriFreshness::Fresh) => {}
+            Ok(UriFreshness::Changed | UriFreshness::Unknown) => {
                 need_evict = true;
             }
             Err(e) => {
@@ -676,8 +676,8 @@ pub(crate) async fn ensure_sources_fresh_for_cache(
         && !uris.iter().any(|u| u == dem)
     {
         match engine.store.ensure_uris_fresh(&[dem.to_string()]).await {
-            Ok(UriFreshness::Fresh | UriFreshness::Unknown) => {}
-            Ok(UriFreshness::Changed) => {
+            Ok(UriFreshness::Fresh) => {}
+            Ok(UriFreshness::Changed | UriFreshness::Unknown) => {
                 need_evict = true;
             }
             Err(e) => {

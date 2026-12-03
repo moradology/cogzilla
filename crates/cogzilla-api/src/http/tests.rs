@@ -2211,3 +2211,79 @@ async fn html_sri_csp_and_disable_html_ui_1218() {
         }
     }
 }
+
+#[tokio::test]
+async fn warm_tile_revalidates_after_uri_slot_lru_eviction_1626() {
+    use cogzilla_tiler::deps::io::{CogStore, OriginLimiterPool, UriFreshness};
+    use std::sync::atomic::Ordering;
+
+    let world = 20_037_508.342_789_244_f64;
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cog_a = std::env::temp_dir().join(format!("cogzilla_1626_a_{pid}_{nanos}.tif"));
+    let cog_a_tmp = std::env::temp_dir().join(format!("cogzilla_1626_a_{pid}_{nanos}.tmp.tif"));
+    let cog_b = std::env::temp_dir().join(format!("cogzilla_1626_b_{pid}_{nanos}.tif"));
+
+    let make_cog = |val: f32| {
+        let raw: Vec<u8> = (0..16 * 16).flat_map(|_| val.to_le_bytes()).collect();
+        cogzilla_tiler::deps::tiff::geotiff::encode_geotiff_f32(
+            16,
+            16,
+            &raw,
+            [-world, -world, world, world],
+            3857,
+            false,
+        )
+    };
+    std::fs::write(&cog_a, make_cog(10.0)).unwrap();
+    std::fs::write(&cog_b, make_cog(20.0)).unwrap();
+
+    // Limit open URI slots to 1 so opening cog_b LRU-evicts cog_a from datasets_by_uri
+    // while leaving cog_a's encoded tile warm in TileCache.
+    let store = Arc::new(CogStore::with_limits(
+        16 * 1024 * 1024,
+        1,
+        Arc::new(OriginLimiterPool::from_env()),
+    ));
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(store, 4 * 1024 * 1024));
+    let cog_a_str = cog_a.to_str().unwrap().to_string();
+    let cog_b_str = cog_b.to_str().unwrap().to_string();
+    let tile_uri = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={cog_a_str}&rescale=0,100");
+
+    // 1. Warm the tile in TileCache and confirm the second request is a warm hit.
+    let (st1, _, body_v1) = get_req(&engine, &tile_uri).await;
+    assert_eq!(st1, StatusCode::OK, "body={}", String::from_utf8_lossy(&body_v1));
+    let hits_before = engine.tile_cache.hits.load(Ordering::Relaxed);
+    let (st1_warm, _, body_v1_warm) = get_req(&engine, &tile_uri).await;
+    assert_eq!(st1_warm, StatusCode::OK);
+    assert_eq!(body_v1_warm, body_v1);
+    assert_eq!(
+        engine.tile_cache.hits.load(Ordering::Relaxed),
+        hits_before + 1,
+        "second request while URI slot is resident must be a warm TileCache hit"
+    );
+
+    // 2. Evict cog_a's URI slot via normal LRU pressure (opening cog_b with max_open_uris=1).
+    let _ = engine.store.open_uri(&cog_b_str).await.unwrap();
+    assert_eq!(
+        engine.store.ensure_uris_fresh(std::slice::from_ref(&cog_a_str)).await.unwrap(),
+        UriFreshness::Unknown,
+        "cog_a URI slot must be evicted from datasets_by_uri"
+    );
+
+    // 3. Replace cog_a on disk with distinct pixel values and request the tile again.
+    std::fs::write(&cog_a_tmp, make_cog(90.0)).unwrap();
+    std::fs::rename(&cog_a_tmp, &cog_a).unwrap();
+
+    let (st2, _, body_v2) = get_req(&engine, &tile_uri).await;
+    let _ = std::fs::remove_file(&cog_a);
+    let _ = std::fs::remove_file(&cog_b);
+    assert_eq!(st2, StatusCode::OK, "body={}", String::from_utf8_lossy(&body_v2));
+    assert_ne!(
+        body_v2, body_v1,
+        "warm tile must not be served stale after its source URI slot was evicted (#1626)"
+    );
+}
