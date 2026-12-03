@@ -274,7 +274,7 @@ pub const MAX_GEOPARQUET_CACHE_ENTRIES: usize = 64;
 /// Bounded concurrent LRU cache of opened [`GeoparquetCatalog`] handles and their freshness
 /// validators.
 ///
-/// Held per [`crate::context::CatalogCaches`] (and standalone callers) so distinct
+/// Held per [`crate::CatalogCaches`] (and standalone callers) so distinct
 /// [`TilerContext`] instances are completely isolated, clearing the cache clears validators
 /// atomically, and inserts at capacity evict only the least-recently-used entry.
 pub type BoundedGeoparquetCache<S = cogzilla_io::CogStore> =

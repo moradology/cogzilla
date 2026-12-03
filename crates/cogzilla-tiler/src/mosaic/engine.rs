@@ -1227,6 +1227,7 @@ mod tests {
         assert!(canvas[2 * n_px + 3].is_nan());
     }
 
+    #[cfg(feature = "native-io")]
     fn make_3band_nodata_u8_cog(
         tile: TileCoord,
         dim: u32,
@@ -1257,6 +1258,7 @@ mod tests {
         .to_vec()
     }
 
+    #[cfg(feature = "native-io")]
     fn make_3band_nodata_i16_cog(
         tile: TileCoord,
         dim: u32,
@@ -1289,6 +1291,7 @@ mod tests {
         .to_vec()
     }
 
+    #[cfg(feature = "native-io")]
     #[tokio::test]
     async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
         use crate::mosaic::render_ops::{
