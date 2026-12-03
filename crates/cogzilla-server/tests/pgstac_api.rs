@@ -835,3 +835,163 @@ async fn issue_1269_search_register_auth_size_limit_and_readonly_collections() {
 
     db.execute("SELECT pgstac.delete_collection($1)", &[&cid]).await.unwrap();
 }
+
+/// Empirical Oracle #7: pgSTAC lean-path 512-row page/cursor boundary & empty-leading-chunk oracle.
+///
+/// Seeds >512 items (520) with unique timestamps and distinct hrefs, sweeps limits 511/512/513 with
+/// `skipcovered=false&exitwhenfull=false`, and asserts exact ordered `(id, href)` parity between
+/// `item_lookup=lean` and `item_lookup=reference` (`geojsonsearch`) while proving a lean plan was
+/// compiled. Also tests compiling a lean plan over an empty leading time chunk, inserting a row
+/// into that chunk, and verifying exact reference parity at the scan limit.
+#[tokio::test]
+async fn lean_lookup_preserves_order_across_512_row_boundary_and_empty_leading_chunk() {
+    let Ok(url) = std::env::var("COGZILLA_TEST_DATABASE_URL") else {
+        return;
+    };
+    let db = writer(&url).await;
+    let cid = "cogzilla-oracle-lean-512";
+    let _ = db.execute("SELECT pgstac.delete_collection($1)", &[&cid]).await;
+    upsert(&db, "upsert_collection", &collection_doc(cid, [5.0, 43.0, 9.0, 47.0], None)).await;
+
+    // Bulk-seed 520 items (crossing FIRST_PAGE = 512) with unique 1-minute timestamps & hrefs.
+    let mut items = Vec::with_capacity(520);
+    for i in 0..520u32 {
+        let hour = i / 60;
+        let minute = i % 60;
+        let ts = format!("2024-06-01T{hour:02}:{minute:02}:00Z");
+        let id = format!("lean512-{i:04}");
+        let href = format!("https://example.com/lean-512/{id}.tif");
+        items.push(json!({
+            "type": "Feature",
+            "stac_version": "1.0.0",
+            "id": id,
+            "collection": cid,
+            "bbox": [6.0, 44.0, 8.0, 46.0],
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[6.0, 44.0], [8.0, 44.0], [8.0, 46.0], [6.0, 46.0], [6.0, 44.0]]]
+            },
+            "properties": { "datetime": ts },
+            "links": [],
+            "assets": { "visual": { "href": href, "type": "image/tiff; application=geotiff" } }
+        }));
+    }
+    db.execute(
+        "SELECT pgstac.upsert_items($1::text::jsonb)",
+        &[&serde_json::Value::Array(items).to_string()],
+    )
+    .await
+    .unwrap();
+
+    let (engine, http) = start_pgstac(&url, Some(LeanMode::On)).await;
+
+    let extract_id_href = |arr: &Value| -> Vec<(String, String)> {
+        arr.as_array()
+            .expect("assets response must be JSON array")
+            .iter()
+            .map(|item| {
+                let id = item["id"].as_str().unwrap_or_default().to_string();
+                let href = item["assets"]["visual"]["href"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                (id, href)
+            })
+            .collect()
+    };
+
+    for limit in [511usize, 512, 513] {
+        let lean_path = format!(
+            "/collections/{cid}/bbox/6,44,8,46/assets?assets=visual&item_lookup=lean&items_limit={limit}&scan_limit=600&skipcovered=false&exitwhenfull=false"
+        );
+        let ref_path = format!(
+            "/collections/{cid}/bbox/6,44,8,46/assets?assets=visual&item_lookup=reference&items_limit={limit}&scan_limit=600&skipcovered=false&exitwhenfull=false"
+        );
+        let lean_pairs = extract_id_href(&http.get_json(&lean_path).await);
+        let ref_pairs = extract_id_href(&http.get_json(&ref_path).await);
+        assert_eq!(lean_pairs.len(), limit, "lean limit={limit} count mismatch");
+        assert_eq!(
+            lean_pairs, ref_pairs,
+            "lean vs reference ordered (id, href) mismatch at limit={limit} (crossing 512-row boundary)"
+        );
+    }
+
+    // Verify a lean plan was actually compiled & cached (not silently bypassed).
+    let pg_stats = engine.pgstac().expect("pgstac configured").stats();
+    assert!(
+        pg_stats.cache_plans >= 1,
+        "expected compiled lean plan in cache_plans, got {pg_stats:?}"
+    );
+
+    // Part 2: Empty leading time chunk -> insert newer row -> reuse cached plan at scan_limit=1.
+    let cid_empty = "cogzilla-oracle-lean-empty-lead";
+    let _ = db.execute("SELECT pgstac.delete_collection($1)", &[&cid_empty]).await;
+    upsert(
+        &db,
+        "upsert_collection",
+        &collection_doc(cid_empty, [5.0, 43.0, 9.0, 47.0], None),
+    )
+    .await;
+    upsert(
+        &db,
+        "upsert_item",
+        &item_doc(
+            cid_empty,
+            "older-may",
+            "2024-05-10",
+            [6.0, 44.0, 8.0, 46.0],
+            json!({}),
+            json!({ "visual": { "href": "https://example.com/older-may.tif" } }),
+        ),
+    )
+    .await;
+
+    // Compile lean plan over 2024-05..2024-07 while the leading June/July chunk is empty.
+    let range_q = "assets=visual&datetime=2024-05-01T00:00:00Z/2024-07-31T23:59:59Z&items_limit=1&scan_limit=1&skipcovered=false&exitwhenfull=false";
+    let before = extract_id_href(
+        &http
+            .get_json(&format!(
+                "/collections/{cid_empty}/bbox/6,44,8,46/assets?item_lookup=lean&{range_q}"
+            ))
+            .await,
+    );
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].0, "older-may");
+
+    // Insert a newer item into the previously empty leading June chunk, then re-query!
+    upsert(
+        &db,
+        "upsert_item",
+        &item_doc(
+            cid_empty,
+            "newer-june",
+            "2024-06-15",
+            [6.0, 44.0, 8.0, 46.0],
+            json!({}),
+            json!({ "visual": { "href": "https://example.com/newer-june.tif" } }),
+        ),
+    )
+    .await;
+
+    let lean_after = extract_id_href(
+        &http
+            .get_json(&format!(
+                "/collections/{cid_empty}/bbox/6,44,8,46/assets?item_lookup=lean&{range_q}"
+            ))
+            .await,
+    );
+    let ref_after = extract_id_href(
+        &http
+            .get_json(&format!(
+                "/collections/{cid_empty}/bbox/6,44,8,46/assets?item_lookup=reference&{range_q}"
+            ))
+            .await,
+    );
+    assert_eq!(
+        lean_after, ref_after,
+        "stale lean plan with newly populated leading chunk must match reference at scan_limit=1"
+    );
+
+    let _ = db.execute("SELECT pgstac.delete_collection($1)", &[&cid]).await;
+    let _ = db.execute("SELECT pgstac.delete_collection($1)", &[&cid_empty]).await;
+}
