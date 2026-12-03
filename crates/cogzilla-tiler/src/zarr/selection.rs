@@ -56,7 +56,7 @@ pub enum ZarrAlg {
 
 impl ZarrAlg {
     /// Resolve a Zarr single-band algorithm by canonical name or alias using
-    /// [`crate::algorithms::resolve_dem_spec`] (#848 dedup).
+    /// [`crate::algorithms::resolve_dem_spec`].
     pub fn from_name(
         name: &str,
         dem_params: &DemParams,
@@ -80,7 +80,7 @@ impl ZarrAlg {
     }
 
     /// Resolve a Zarr single-band algorithm from [`AlgorithmId`] using the single
-    /// authoritative [`resolve_dem_spec`] table (#848).
+    /// authoritative [`resolve_dem_spec`] table.
     pub fn from_algorithm_id(
         id: AlgorithmId,
         raw_name: &str,

@@ -32,7 +32,7 @@
 //! | Discretize geodesic & native raster profiles | [`profile`], [`profile::ProfileParams`], [`profile::discretize_geodesic_profile`] |
 //! | Batch point/profile sampling & COG STAC/DEM analytics | [`analytics`], [`analytics::sample_cog_matrix`], [`analytics::apply_batch_expression`], [`analytics::build_cog_stac_item`] |
 //! | Read a multi-asset COG stack (RGB / SAR) | [`multi_cog`], [`MultiCogReader`], [`BandSelection`], [`cogs_share_base_grid`], [`validate_multi_cog_grid`] |
-//! | Read a Zarr v2/v3 spatiotemporal cube | `ZarrReader`, `ZarrOpenOpts`, `ZarrBandSelection` *(requires `zarr`)* |
+//! | Read a Zarr v2/v3 spatiotemporal cube | `zarr`, `ZarrReader`, `ZarrOpenOpts`, `ZarrBandSelection` *(requires `zarr`)* |
 //! | Read a STAC item or multi-epoch stack | `stac`, `StacReader`, `StacMultiEpochReader`, `StacItem` *(requires `stac`)* |
 //! | Stream and composite a scene mosaic | `mosaic`, `MosaicReader`, `MosaicDiffReader`, `MosaicQuery` *(requires `mosaic`)*, [`Selection`] |
 //! | Compute band statistics (CPU/GPU) & histograms | [`band_stats`], [`band_stats::compute_f32_band_stats_with_context`], [`compute_f32_band_stats`] |
@@ -191,6 +191,8 @@ pub mod stac;
 pub mod statistics;
 pub mod style;
 pub mod vector;
+#[cfg(feature = "zarr")]
+pub mod zarr;
 pub mod zonal_ext;
 pub mod zonal_grid;
 
@@ -199,9 +201,6 @@ pub mod zonal_grid;
 server_compat_mod!(
     #[cfg(feature = "mosaic")]
     pgstac_ops,
-    #[cfg(feature = "zarr")]
-    #[allow(rustdoc::private_intra_doc_links)]
-    zarr,
 );
 
 /// Unified GPU backend module re-exporting `GpuBackend` (hardware or CPU stub) plus
@@ -273,8 +272,8 @@ pub use cogzilla_kernel::pixel_selection::{
 };
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
 pub use cogzilla_kernel::{
-    ColorFormula, ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,
-    PansharpenParams, ResampleMode, SpectralExpr,
+    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, LuptonParams,
+    OutputFormat, PansharpenParams, ResampleMode, SpectralExpr,
 };
 #[cfg(feature = "parquet")]
 pub use cogzilla_parquet as parquet;
@@ -287,8 +286,14 @@ pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, RpcCoeffs, geotiff};
 pub use cogzilla_tms::{
     ALL_TMS, GeoBox, TmsDef, TmsError, auto_utm_epsg, lookup_tms, lookup_tms_or_err,
 };
+#[cfg(all(feature = "zarr", feature = "native-io", not(target_arch = "wasm32")))]
+pub use cogzilla_zarr::FsStore;
 #[cfg(feature = "zarr")]
-pub use cogzilla_zarr::{CfTimeUnits, CoordValues, ZarrError, ZarrErrorKind, read_coord_1d_values};
+pub use cogzilla_zarr::{
+    ArrayMeta, ArrangedDims, CfTimeUnits, CoordValues, GroupView, IcechunkRef, SelectedVariable,
+    TemporalParams, TemporalSlice, ZarrCaps, ZarrError, ZarrErrorKind, ZarrGeo, ZarrHierarchy,
+    ZarrStore, read_coord_1d_values,
+};
 #[cfg(feature = "parquet")]
 pub use cogzilla_zonal::wkb_to_zone_geometry;
 pub use cogzilla_zonal::{

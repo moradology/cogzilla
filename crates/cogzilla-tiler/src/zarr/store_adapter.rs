@@ -482,8 +482,8 @@ fn redact_urls_in_text(text: &str) -> String {
     out
 }
 
-/// Map a [`ZarrError`] into [`TilerError`], preserving HTTP status semantics so `/zarr/*` and
-/// STAC/mosaic routes produce identical status codes (#937).
+/// Map a [`ZarrError`] into [`TilerError`], preserving error kind semantics across Zarr, STAC,
+/// and mosaic operations.
 pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
     match err {
         ZarrError::NotFound { key } => TilerError::NotFound(cogzilla_io::redact_http_url(&key)),

@@ -1,5 +1,5 @@
 //! Per-context Zarr caches (`ZarrCaches`): ref resolution, opened hierarchies, curvilinear BVHs,
-//! remote chunks, shard indexes, and observability metrics (#855).
+//! remote chunks, shard indexes, and observability metrics.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,14 +19,14 @@ use serde::{Deserialize, Serialize};
 /// Target-agnostic monotonic timestamp (`std::time::Instant` on native, no-op on `wasm32`
 /// where `Instant::now()` panics at runtime).
 #[derive(Clone, Copy, Debug)]
-pub struct Timestamp {
+pub(crate) struct Timestamp {
     #[cfg(not(target_arch = "wasm32"))]
     inner: std::time::Instant,
 }
 
 impl Timestamp {
     #[inline]
-    pub fn now() -> Self {
+    pub(crate) fn now() -> Self {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             inner: std::time::Instant::now(),
@@ -34,7 +34,7 @@ impl Timestamp {
     }
 
     #[inline]
-    pub fn elapsed(&self) -> Duration {
+    pub(crate) fn elapsed(&self) -> Duration {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.inner.elapsed()
@@ -91,7 +91,7 @@ impl ZarrMetrics {
     }
 }
 
-/// Point-in-time snapshot of [`ZarrCaches`] telemetry and cache occupancy (for `/stats` & `/metrics`).
+/// Point-in-time snapshot of [`ZarrCaches`] telemetry and cache occupancy.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ZarrCacheStats {
     pub stores_opened: u64,
@@ -228,16 +228,16 @@ impl EvictTarget for ZarrGeoCache {
 }
 
 /// Cached opened Zarr hierarchy + optional layered virtual store + per-validator [`ZarrGeoCache`].
-pub struct CachedZarrStore {
-    pub hierarchy: Arc<ZarrHierarchy>,
-    pub virtual_store: Option<Arc<dyn ZarrStore>>,
+pub(crate) struct CachedZarrStore {
+    pub(crate) hierarchy: Arc<ZarrHierarchy>,
+    pub(crate) virtual_store: Option<Arc<dyn ZarrStore>>,
     pub(crate) parquet_revalidator:
         Option<Arc<dyn super::kerchunk_parquet::ParquetRefsRevalidator>>,
     pub(crate) base_validator: String,
-    pub validator: String,
-    pub geo_cache: Arc<ZarrGeoCache>,
-    pub fetched_at: Timestamp,
-    pub last_used: AtomicU64,
+    pub(crate) validator: String,
+    pub(crate) geo_cache: Arc<ZarrGeoCache>,
+    pub(crate) fetched_at: Timestamp,
+    pub(crate) last_used: AtomicU64,
 }
 
 impl std::fmt::Debug for CachedZarrStore {
@@ -251,10 +251,10 @@ impl std::fmt::Debug for CachedZarrStore {
 }
 
 #[derive(Clone)]
-pub struct CachedZarrRef {
-    pub snapshot_id: String,
-    pub fetched_at: Timestamp,
-    pub immutable: bool,
+struct CachedZarrRef {
+    snapshot_id: String,
+    fetched_at: Timestamp,
+    immutable: bool,
 }
 
 impl std::fmt::Debug for CachedZarrRef {
@@ -1128,7 +1128,7 @@ impl ZarrCaches {
     }
 
     /// Record chunk/hole/decoded-byte metrics for a completed Zarr window read.
-    pub fn record_window_metrics(&self, wb: &ZarrWindowBlocks) {
+    pub(crate) fn record_window_metrics(&self, wb: &ZarrWindowBlocks) {
         let mut present = 0u64;
         let mut holes = 0u64;
         let mut decoded_bytes = 0u64;
@@ -1151,7 +1151,7 @@ impl ZarrCaches {
     }
 
     /// Record chunk/hole/decoded-byte metrics for an exact 64-bit integer Zarr window read.
-    pub fn record_exact_int64_window_metrics(&self, wb: &cogzilla_zarr::ZarrExactInt64Window) {
+    pub(crate) fn record_exact_int64_window_metrics(&self, wb: &cogzilla_zarr::ZarrExactInt64Window) {
         let mut present = 0u64;
         let mut holes = 0u64;
         let mut decoded_bytes = 0u64;
@@ -1175,7 +1175,7 @@ impl ZarrCaches {
     }
 
     /// Record chunk/hole/decoded-byte metrics for a streamed timeseries `tz` slab.
-    pub fn record_timeseries_slab_metrics(&self, slab: &TimeseriesTzSlab) {
+    pub(crate) fn record_timeseries_slab_metrics(&self, slab: &TimeseriesTzSlab) {
         let mut present = 0u64;
         let mut holes = 0u64;
         let mut decoded_bytes = 0u64;
@@ -1203,13 +1203,9 @@ impl ZarrCaches {
         self.metrics.cap_refusals.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Resolve [`ZarrGeo`] for `(group_path, variable)` using the per-store `ZarrGeoCache`
-    /// inside `ZarrHierarchyCache` so 1D rectilinear tables and 2D curvilinear 16x16-patch
-    /// BVHs are built once per store validator and reused across every open/tile/bbox/preview/
-    /// contours/point/stats/timeseries/STAC-open request (#820, #855).
-    /// Discover and cache the root [`MultiscalePyramid`] for `(url, validator, variable)` (#956).
+    /// Discover and cache the root [`MultiscalePyramid`] for `(url, validator, variable)`.
     /// Caches negative (`None`) results too so non-multiscale stores skip re-walking root attrs.
-    pub fn discover_multiscale_cached(
+    pub(crate) fn discover_multiscale_cached(
         &self,
         url: Option<&str>,
         validator: &str,
@@ -1238,7 +1234,10 @@ impl ZarrCaches {
             .map(Arc::new)
     }
 
-    pub async fn resolve_geo_cached<Z: ZarrStore>(
+    /// Resolve [`ZarrGeo`] for `(group_path, variable)` using the per-store `ZarrGeoCache`
+    /// inside `ZarrHierarchyCache` so 1D rectilinear tables and 2D curvilinear 16x16-patch
+    /// BVHs are built once per store validator.
+    pub(crate) async fn resolve_geo_cached<Z: ZarrStore>(
         &self,
         params: &ZarrGeoResolveParams<'_, Z>,
     ) -> Result<Arc<ZarrGeo>, ZarrError> {
@@ -1299,14 +1298,14 @@ impl ZarrCaches {
 }
 
 /// Parameters for [`ZarrCaches::resolve_geo_cached`].
-pub struct ZarrGeoResolveParams<'a, Z: ZarrStore> {
-    pub url: Option<&'a str>,
-    pub validator: &'a str,
-    pub store: &'a Z,
-    pub group: &'a GroupView<'a>,
-    pub group_path: Option<&'a str>,
-    pub variable: &'a str,
-    pub meta: &'a ArrayMeta,
+pub(crate) struct ZarrGeoResolveParams<'a, Z: ZarrStore> {
+    pub(crate) url: Option<&'a str>,
+    pub(crate) validator: &'a str,
+    pub(crate) store: &'a Z,
+    pub(crate) group: &'a GroupView<'a>,
+    pub(crate) group_path: Option<&'a str>,
+    pub(crate) variable: &'a str,
+    pub(crate) meta: &'a ArrayMeta,
 }
 
 impl<Z: ZarrStore> std::fmt::Debug for ZarrGeoResolveParams<'_, Z> {
