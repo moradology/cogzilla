@@ -39,7 +39,7 @@ pub fn encode_raw_f32_or_npy(
     }
     let raw = out.freeze();
     if is_npy {
-        cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(raw, bands, w, h, return_mask)
+        cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(raw, bands, h, w, return_mask)
     } else {
         raw
     }
@@ -102,12 +102,20 @@ pub fn encode_f32_plane_png(
 }
 
 /// Encode an interleaved `RGBA8` buffer (`w * h * 4` bytes) into PNG, WebP, JPEG, or RawRgba.
+///
+/// JPEG and WebP encoding require the `full-codecs` feature (or `cogzilla-kernel`'s
+/// `jpeg-encode` / `webp-encode` features); under `--no-default-features`, JPEG and WebP
+/// requests return empty [`Bytes`].
 pub fn encode_rgba_output(w: usize, h: usize, rgba: &[u8], format: OutputFormat, return_mask: bool) -> Bytes {
     encode_rgba_output_as(w, h, rgba, format, return_mask, true)
 }
 
 /// [`encode_rgba_output`] for a picture known to be of three bands: written in colour whatever
 /// its pixels hold.
+///
+/// Like [`encode_rgba_output`], JPEG and WebP encoding require the `full-codecs` feature (or
+/// `cogzilla-kernel`'s `jpeg-encode` / `webp-encode` features); under `--no-default-features`,
+/// JPEG and WebP requests return empty [`Bytes`].
 pub fn encode_rgba_output_colour(w: usize, h: usize, rgba: &[u8], format: OutputFormat, return_mask: bool) -> Bytes {
     encode_rgba_output_as(w, h, rgba, format, return_mask, false)
 }
@@ -269,10 +277,25 @@ fn encode_rgba_output_as(
     }
 }
 
-/// 16-bit PNG encoder for 1..=4 band uint12/uint16 planes.
+/// 16-bit PNG encoder for planar `uint12`/`uint16` data (encoded from `f32` values).
+///
+/// Total output channels (`bands + usize::from(alpha)`) must be in `1..=4` (mapping to PNG
+/// color types 0, 4, 2, and 6 respectively). Returns empty [`Bytes`] if `bands == 0`,
+/// `bands + usize::from(alpha) > 4` (for example `bands == 4 && alpha`), or either dimension
+/// is `0`.
 pub fn png_of_16_bits(values: &[f32], bands: usize, width: usize, height: usize, alpha: bool) -> Bytes {
+    let samples = bands.saturating_add(usize::from(alpha));
+    let colour_type = match samples {
+        1 => 0,
+        2 => 4,
+        3 => 2,
+        4 => 6,
+        _ => return Bytes::new(),
+    };
+    if bands == 0 || width == 0 || height == 0 {
+        return Bytes::new();
+    }
     let pixels = width * height;
-    let samples = bands + usize::from(alpha);
     let mut rows = Vec::with_capacity(height * (1 + width * samples * 2));
     for row in 0..height {
         rows.push(0);
@@ -289,12 +312,6 @@ pub fn png_of_16_bits(values: &[f32], bands: usize, width: usize, height: usize,
             }
         }
     }
-    let colour_type = match samples {
-        1 => 0,
-        2 => 4,
-        3 => 2,
-        _ => 6,
-    };
     encode_filtered_png_depth(width as u32, height as u32, colour_type, 16, &rows)
 }
 
@@ -609,5 +626,44 @@ mod tests {
                 assert_eq!(actual_png, expected_png);
             }
         }
+    }
+
+    #[test]
+    fn encode_raw_f32_or_npy_writes_chw_shape_for_rectangular_rasters() {
+        let values = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let npy = encode_raw_f32_or_npy(&values, 1, 3, 2, true, false);
+        assert_eq!(&npy[..6], b"\x93NUMPY");
+        let hdr_len = u16::from_le_bytes([npy[8], npy[9]]) as usize;
+        let hdr = std::str::from_utf8(&npy[10..10 + hdr_len]).unwrap();
+        assert!(hdr.contains("'shape': (1, 2, 3)"), "unexpected NPY header: {hdr}");
+        assert_eq!(npy.len(), 10 + hdr_len + values.len() * 4);
+
+        let npy_masked = encode_raw_f32_or_npy(&values, 1, 3, 2, true, true);
+        let hdr_len_m = u16::from_le_bytes([npy_masked[8], npy_masked[9]]) as usize;
+        let hdr_m = std::str::from_utf8(&npy_masked[10..10 + hdr_len_m]).unwrap();
+        assert!(hdr_m.contains("'shape': (2, 2, 3)"), "unexpected masked NPY header: {hdr_m}");
+        assert_eq!(npy_masked.len(), 10 + hdr_len_m + 2 * values.len() * 4);
+    }
+
+    #[test]
+    fn png_of_16_bits_rejects_more_than_four_total_channels() {
+        let four_bands = vec![100.0f32; 4 * 2 * 2];
+        assert!(png_of_16_bits(&four_bands, 4, 2, 2, true).is_empty());
+        assert!(png_of_16_bits(&four_bands, 5, 2, 2, false).is_empty());
+        assert!(png_of_16_bits(&[], 0, 2, 2, false).is_empty());
+        assert!(png_of_16_bits(&[], 0, 2, 2, true).is_empty());
+        assert!(png_of_16_bits(&four_bands, 1, 0, 2, false).is_empty());
+        assert!(png_of_16_bits(&four_bands, 1, 2, 0, false).is_empty());
+
+        let valid_rgba = png_of_16_bits(&four_bands, 4, 2, 2, false);
+        assert_eq!(&valid_rgba[..8], b"\x89PNG\r\n\x1a\n");
+        // IHDR starts at byte 16: width(4), height(4), bit_depth(1), color_type(1)
+        assert_eq!(valid_rgba[24], 16);
+        assert_eq!(valid_rgba[25], 6);
+
+        let valid_rgb_alpha = png_of_16_bits(&four_bands[..3 * 4], 3, 2, 2, true);
+        assert_eq!(&valid_rgb_alpha[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(valid_rgb_alpha[24], 16);
+        assert_eq!(valid_rgb_alpha[25], 6);
     }
 }
