@@ -3131,3 +3131,1534 @@ mod geojson_tests {
         assert_eq!(batch.len(), 1);
     }
 }
+
+#[cfg(test)]
+mod zones_unit_tests {
+    use super::*;
+    use serde_json::json;
+
+    // ------------------------------------------------------------------------
+    // Independent minimal FlatBuffers encoder for unit-testing FbTable,
+    // parse_geometry, parse_header_bytes, and parse_feature_bytes.
+    // ------------------------------------------------------------------------
+
+    fn make_single_table_fb(slots: &[(usize, &[u8])]) -> Vec<u8> {
+        let num_slots = slots.iter().map(|(s, _)| *s + 1).max().unwrap_or(0);
+        let vtable_len = 4 + num_slots * 2;
+        let mut field_bytes = Vec::new();
+        let mut voffs = vec![0u16; num_slots];
+        let mut cur_rel = 4usize;
+        for &(slot, data) in slots {
+            voffs[slot] = cur_rel as u16;
+            field_bytes.extend_from_slice(data);
+            cur_rel += data.len();
+        }
+        let table_len = cur_rel;
+        let vtable_pos = 4usize;
+        let table_pos = vtable_pos + vtable_len;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(table_pos as u32).to_le_bytes());
+        buf.extend_from_slice(&(vtable_len as u16).to_le_bytes());
+        buf.extend_from_slice(&(table_len as u16).to_le_bytes());
+        for v in voffs {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf.extend_from_slice(&(vtable_len as i32).to_le_bytes());
+        buf.extend_from_slice(&field_bytes);
+        buf
+    }
+
+    /// Forward-layout FlatBuffers builder for multi-table / vector payloads.
+    struct FwdFb {
+        buf: Vec<u8>,
+    }
+
+    enum FwdField {
+        U8(u8),
+        U16(u16),
+        I32(i32),
+        U64(u64),
+    }
+
+    impl FwdFb {
+        fn new() -> Self {
+            Self {
+                buf: vec![0, 0, 0, 0], // placeholder root uoffset
+            }
+        }
+
+        fn align(&mut self, a: usize) {
+            while !self.buf.len().is_multiple_of(a) {
+                self.buf.push(0);
+            }
+        }
+
+        fn add_str_raw(&mut self, bytes: &[u8]) -> usize {
+            self.align(4);
+            let pos = self.buf.len();
+            self.buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            self.buf.extend_from_slice(bytes);
+            self.buf.push(0);
+            pos
+        }
+
+        fn add_bytes_vec(&mut self, bytes: &[u8]) -> usize {
+            self.align(4);
+            let pos = self.buf.len();
+            self.buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            self.buf.extend_from_slice(bytes);
+            pos
+        }
+
+        fn add_u32_vec(&mut self, vals: &[u32]) -> usize {
+            self.align(4);
+            let pos = self.buf.len();
+            self.buf.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+            for v in vals {
+                self.buf.extend_from_slice(&v.to_le_bytes());
+            }
+            pos
+        }
+
+        fn add_f64_vec(&mut self, vals: &[f64]) -> usize {
+            self.align(8);
+            let pos = self.buf.len();
+            self.buf.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+            for v in vals {
+                self.buf.extend_from_slice(&v.to_le_bytes());
+            }
+            pos
+        }
+
+        fn add_table_vec_with<F>(&mut self, count: usize, f: F) -> usize
+        where
+            F: FnOnce(&mut Self) -> Vec<usize>,
+        {
+            self.align(4);
+            let vec_pos = self.buf.len();
+            self.buf.extend_from_slice(&(count as u32).to_le_bytes());
+            let elems_start = self.buf.len();
+            self.buf.resize(elems_start + count * 4, 0);
+            let targets = f(self);
+            assert_eq!(targets.len(), count);
+            for (i, target) in targets.into_iter().enumerate() {
+                let elem_pos = elems_start + i * 4;
+                let rel = (target - elem_pos) as u32;
+                self.buf[elem_pos..elem_pos + 4].copy_from_slice(&rel.to_le_bytes());
+            }
+            vec_pos
+        }
+
+        /// Reserve a table with `num_slots`, emit scalar fields and 4-byte placeholders for
+        /// `ref_slots`, then invoke `build_children` to allocate targets after the table and
+        /// patch their uoffsets.
+        fn add_table_with_refs(
+            &mut self,
+            num_slots: usize,
+            scalars: &[(usize, FwdField)],
+            ref_slots: &[usize],
+            build_children: impl FnOnce(&mut Self) -> Vec<usize>,
+        ) -> usize {
+            self.align(4);
+            let vtable_pos = self.buf.len();
+            let vtable_len = 4 + num_slots * 2;
+            let mut voffs = vec![0u16; num_slots];
+            let mut body = Vec::new();
+            let mut cur_rel = 4usize;
+
+            for &(slot, ref val) in scalars {
+                voffs[slot] = cur_rel as u16;
+                match val {
+                    FwdField::U8(v) => {
+                        body.push(*v);
+                        cur_rel += 1;
+                    }
+                    FwdField::U16(v) => {
+                        body.extend_from_slice(&v.to_le_bytes());
+                        cur_rel += 2;
+                    }
+                    FwdField::I32(v) => {
+                        body.extend_from_slice(&v.to_le_bytes());
+                        cur_rel += 4;
+                    }
+                    FwdField::U64(v) => {
+                        body.extend_from_slice(&v.to_le_bytes());
+                        cur_rel += 8;
+                    }
+                }
+            }
+
+            let mut ref_field_rels = Vec::with_capacity(ref_slots.len());
+            for &slot in ref_slots {
+                voffs[slot] = cur_rel as u16;
+                ref_field_rels.push(cur_rel);
+                body.extend_from_slice(&0u32.to_le_bytes());
+                cur_rel += 4;
+            }
+
+            let table_len = cur_rel;
+            self.buf.extend_from_slice(&(vtable_len as u16).to_le_bytes());
+            self.buf.extend_from_slice(&(table_len as u16).to_le_bytes());
+            for v in voffs {
+                self.buf.extend_from_slice(&v.to_le_bytes());
+            }
+            let table_pos = self.buf.len();
+            assert_eq!(table_pos - vtable_pos, vtable_len);
+            self.buf.extend_from_slice(&(vtable_len as i32).to_le_bytes());
+            self.buf.extend_from_slice(&body);
+
+            let targets = build_children(self);
+            assert_eq!(targets.len(), ref_field_rels.len());
+            for (rel, target) in ref_field_rels.into_iter().zip(targets) {
+                let field_pos = table_pos + rel;
+                let uoff = (target - field_pos) as u32;
+                self.buf[field_pos..field_pos + 4].copy_from_slice(&uoff.to_le_bytes());
+            }
+            table_pos
+        }
+
+        fn finish(mut self, root_pos: usize) -> Vec<u8> {
+            self.buf[0..4].copy_from_slice(&(root_pos as u32).to_le_bytes());
+            self.buf
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // GeoJSON / GeoJSONSeq parsing, ID resolution, bbox filtering, errors
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn geojson_feature_collection_empty_returns_empty_vec() {
+        let fc = json!({"type": "FeatureCollection", "features": []});
+        let feats = geojson_value_to_zone_features(&fc).unwrap();
+        assert!(feats.is_empty());
+    }
+
+    #[test]
+    fn geojson_feature_with_explicit_string_id_preserves_id() {
+        let feat = json!({
+            "type": "Feature",
+            "id": "parcel-42",
+            "properties": {"crop": "wheat", "acres": 12.5},
+            "geometry": {"type": "Point", "coordinates": [1.0, 2.0]}
+        });
+        let feats = geojson_value_to_zone_features(&feat).unwrap();
+        assert_eq!(feats.len(), 1);
+        assert_eq!(feats[0].id, Some(ZoneValue::String("parcel-42".into())));
+        assert_eq!(
+            feats[0].properties.get("crop"),
+            Some(&ZoneValue::String("wheat".into()))
+        );
+        assert_eq!(
+            feats[0].properties.get("acres"),
+            Some(&ZoneValue::Float(12.5))
+        );
+    }
+
+    #[test]
+    fn geojson_standalone_feature_without_id_has_none_id() {
+        let feat = json!({
+            "type": "Feature",
+            "properties": {"name": "alpha"},
+            "geometry": {"type": "Point", "coordinates": [0.0, 0.0]}
+        });
+        let feats = geojson_value_to_zone_features(&feat).unwrap();
+        assert_eq!(feats.len(), 1);
+        assert_eq!(feats[0].id, None);
+    }
+
+    #[test]
+    fn geojson_feature_collection_omitted_id_falls_back_to_index() {
+        let fc = json!({
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [0.0, 0.0]}},
+                {"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [1.0, 1.0]}},
+                {"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [2.0, 2.0]}}
+            ]
+        });
+        let feats = geojson_value_to_zone_features(&fc).unwrap();
+        assert_eq!(feats[0].id, Some(ZoneValue::UInt(0)));
+        assert_eq!(feats[1].id, Some(ZoneValue::UInt(1)));
+        assert_eq!(feats[2].id, Some(ZoneValue::UInt(2)));
+    }
+
+    #[test]
+    fn geojson_feature_collection_explicit_null_id_yields_zone_value_null() {
+        let fc = json!({
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "id": null, "properties": {}, "geometry": {"type": "Point", "coordinates": [0.0, 0.0]}}
+            ]
+        });
+        let feats = geojson_value_to_zone_features(&fc).unwrap();
+        assert_eq!(feats[0].id, Some(ZoneValue::Null));
+    }
+
+    #[test]
+    fn geojson_feature_collection_integer_id_yields_int() {
+        let fc = json!({
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "id": -7, "properties": {}, "geometry": {"type": "Point", "coordinates": [0.0, 0.0]}}
+            ]
+        });
+        let feats = geojson_value_to_zone_features(&fc).unwrap();
+        assert_eq!(feats[0].id, Some(ZoneValue::Int(-7)));
+    }
+
+    #[test]
+    fn geojson_feature_null_or_missing_properties_yields_empty_map() {
+        let f_null = json!({"type": "Feature", "properties": null, "geometry": null});
+        let f_missing = json!({"type": "Feature", "geometry": null});
+        assert!(geojson_value_to_zone_features(&f_null).unwrap()[0].properties.is_empty());
+        assert!(geojson_value_to_zone_features(&f_missing).unwrap()[0].properties.is_empty());
+    }
+
+    #[test]
+    fn geojson_feature_missing_geometry_yields_null_geometry() {
+        let feat = json!({"type": "Feature", "properties": {"a": 1}});
+        let feats = geojson_value_to_zone_features(&feat).unwrap();
+        assert_eq!(feats[0].geometry, ZoneGeometry::Null);
+    }
+
+    #[test]
+    fn geojson_bare_polygon_geometry_wraps_as_single_feature() {
+        let geom = json!({
+            "type": "Polygon",
+            "coordinates": [[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]]]
+        });
+        let feats = geojson_value_to_zone_features(&geom).unwrap();
+        assert_eq!(feats.len(), 1);
+        assert_eq!(feats[0].id, None);
+        assert!(feats[0].properties.is_empty());
+        assert_eq!(feats[0].geometry.bbox(), Some([0.0, 0.0, 2.0, 2.0]));
+    }
+
+    #[test]
+    fn geojson_value_rejects_non_array_features_field() {
+        let bad = json!({"type": "FeatureCollection", "features": {"not": "an array"}});
+        assert!(matches!(
+            geojson_value_to_zone_features(&bad),
+            Err(IoError::InvalidZone(_))
+        ));
+    }
+
+    #[test]
+    fn geojson_str_empty_or_whitespace_returns_empty_vec() {
+        assert!(geojson_str_to_zone_features("", None).unwrap().is_empty());
+        assert!(geojson_str_to_zone_features("   \n\t  \n", None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn geojson_str_parses_plain_ndjson_without_record_separators() {
+        let ndjson = "{\"type\":\"Feature\",\"id\":\"f1\",\"properties\":{},\"geometry\":{\"type\":\"Point\",\"coordinates\":[1.0,2.0]}}\n\
+                      \n\
+                      {\"type\":\"Feature\",\"id\":\"f2\",\"properties\":{},\"geometry\":{\"type\":\"Point\",\"coordinates\":[3.0,4.0]}}\n";
+        let feats = geojson_str_to_zone_features(ndjson, None).unwrap();
+        assert_eq!(feats.len(), 2);
+        assert_eq!(feats[0].id, Some(ZoneValue::String("f1".into())));
+        assert_eq!(feats[1].id, Some(ZoneValue::String("f2".into())));
+    }
+
+    #[test]
+    fn geojson_str_bbox_filter_keeps_boundary_touching_feature() {
+        let fc = r#"{
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "id": "touching_edge", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[1.0, 0.0], [2.0, 0.0], [2.0, 1.0], [1.0, 1.0], [1.0, 0.0]]]}},
+                {"type": "Feature", "id": "disjoint", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[1.001, 0.0], [2.0, 0.0], [2.0, 1.0], [1.001, 1.0], [1.001, 0.0]]]}}
+            ]
+        }"#;
+        let kept = geojson_str_to_zone_features(fc, Some([0.0, 0.0, 1.0, 1.0])).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, Some(ZoneValue::String("touching_edge".into())));
+    }
+
+    #[test]
+    fn geojson_str_bbox_filter_excludes_null_geometry() {
+        let fc = r#"{
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "id": "null_geom", "properties": {}, "geometry": null},
+                {"type": "Feature", "id": "valid", "properties": {}, "geometry": {"type": "Point", "coordinates": [0.5, 0.5]}}
+            ]
+        }"#;
+        let kept = geojson_str_to_zone_features(fc, Some([0.0, 0.0, 1.0, 1.0])).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, Some(ZoneValue::String("valid".into())));
+    }
+
+    #[test]
+    fn geojson_str_rejects_corrupt_json() {
+        assert!(matches!(
+            geojson_str_to_zone_features("{not valid json", None),
+            Err(IoError::InvalidZone(_))
+        ));
+    }
+
+    #[test]
+    fn geojson_str_rejects_corrupt_ndjson_line() {
+        let bad_seq = "{\"type\":\"Feature\",\"properties\":{},\"geometry\":{\"type\":\"Point\",\"coordinates\":[0,0]}}\n{bad}\n";
+        assert!(matches!(
+            geojson_str_to_zone_features(bad_seq, None),
+            Err(IoError::InvalidZone(_))
+        ));
+    }
+
+    #[test]
+    fn geojson_geometry_polygon_preserves_exterior_and_hole_rings() {
+        let poly = json!({
+            "type": "Polygon",
+            "coordinates": [
+                [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+                [[2.0, 2.0], [8.0, 2.0], [8.0, 8.0], [2.0, 8.0], [2.0, 2.0]]
+            ]
+        });
+        match json_to_zone_geometry(&poly) {
+            ZoneGeometry::Polygon(rings) => {
+                assert_eq!(rings.len(), 2);
+                assert_eq!(rings[0].len(), 5);
+                assert_eq!(rings[1].len(), 5);
+                assert_eq!(rings[1][0], [2.0, 2.0]);
+            }
+            other => panic!("expected Polygon, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn geojson_geometry_collection_respects_max_nesting_depth() {
+        // Depth 8 leaf Point succeeds; depth 9 leaf Point truncates to Null.
+        let mut at_8 = json!({"type": "Point", "coordinates": [1.0, 2.0]});
+        for _ in 0..8 {
+            at_8 = json!({"type": "GeometryCollection", "geometries": [at_8]});
+        }
+        let mut cur = json_to_zone_geometry(&at_8);
+        for _ in 0..8 {
+            cur = match cur {
+                ZoneGeometry::GeometryCollection(mut v) => v.remove(0),
+                other => panic!("expected GeometryCollection, got {other:?}"),
+            };
+        }
+        assert_eq!(cur, ZoneGeometry::Point([1.0, 2.0]));
+
+        let at_9 = json!({"type": "GeometryCollection", "geometries": [at_8]});
+        let mut cur9 = json_to_zone_geometry(&at_9);
+        for _ in 0..9 {
+            cur9 = match cur9 {
+                ZoneGeometry::GeometryCollection(mut v) => v.remove(0),
+                other => panic!("expected GeometryCollection, got {other:?}"),
+            };
+        }
+        assert_eq!(cur9, ZoneGeometry::Null);
+    }
+
+    #[test]
+    fn geojson_geometry_missing_coordinates_returns_null() {
+        assert_eq!(
+            json_to_zone_geometry(&json!({"type": "Polygon"})),
+            ZoneGeometry::Null
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({"type": "MultiPolygon"})),
+            ZoneGeometry::Null
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({"type": "GeometryCollection"})),
+            ZoneGeometry::Null
+        );
+    }
+
+    #[test]
+    fn geojson_geometry_non_numeric_coordinates_are_filtered_out() {
+        let ls = json!({
+            "type": "LineString",
+            "coordinates": [[1.0, 2.0], ["bad", 3.0], [4.0], [5.0, 6.0]]
+        });
+        assert_eq!(
+            json_to_zone_geometry(&ls),
+            ZoneGeometry::LineString(vec![[1.0, 2.0], [5.0, 6.0]])
+        );
+    }
+
+    #[test]
+    fn json_to_zone_value_serializes_nested_object_to_string() {
+        let obj = json!({"a": 1});
+        assert_eq!(json_to_zone_value(&obj), ZoneValue::String("{\"a\":1}".into()));
+    }
+
+    // ------------------------------------------------------------------------
+    // URI detection & enum conversions
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn is_fgb_uri_matches_case_insensitive_with_query_and_fragment() {
+        assert!(is_fgb_uri("https://example.com/zones.fgb"));
+        assert!(is_fgb_uri("s3://bucket/ZONES.FGB?X-Amz-Signature=abc#frag"));
+        assert!(!is_fgb_uri("https://example.com/zones.parquet"));
+        assert!(!is_fgb_uri("https://example.com/zones.fgb.gz"));
+    }
+
+    #[test]
+    fn is_geoparquet_uri_matches_supported_extensions() {
+        assert!(is_geoparquet_uri("s3://bucket/zones.parquet"));
+        assert!(is_geoparquet_uri("https://example.com/zones.GEOPARQUET?sig=1"));
+        assert!(is_geoparquet_uri("/tmp/zones.parq"));
+        assert!(!is_geoparquet_uri("/tmp/zones.fgb"));
+    }
+
+    #[test]
+    fn column_type_from_u8_maps_all_15_variants() {
+        let expected = [
+            (0, ColumnType::Byte),
+            (1, ColumnType::UByte),
+            (2, ColumnType::Bool),
+            (3, ColumnType::Short),
+            (4, ColumnType::UShort),
+            (5, ColumnType::Int),
+            (6, ColumnType::UInt),
+            (7, ColumnType::Long),
+            (8, ColumnType::ULong),
+            (9, ColumnType::Float),
+            (10, ColumnType::Double),
+            (11, ColumnType::String),
+            (12, ColumnType::Json),
+            (13, ColumnType::DateTime),
+            (14, ColumnType::Binary),
+        ];
+        for (code, variant) in expected {
+            assert_eq!(ColumnType::from_u8(code), Some(variant));
+        }
+        assert_eq!(ColumnType::from_u8(15), None);
+        assert_eq!(ColumnType::from_u8(255), None);
+    }
+
+    #[test]
+    fn geometry_type_from_u8_maps_all_variants() {
+        assert_eq!(GeometryType::from_u8(0), GeometryType::Unknown);
+        assert_eq!(GeometryType::from_u8(1), GeometryType::Point);
+        assert_eq!(GeometryType::from_u8(2), GeometryType::LineString);
+        assert_eq!(GeometryType::from_u8(3), GeometryType::Polygon);
+        assert_eq!(GeometryType::from_u8(4), GeometryType::MultiPoint);
+        assert_eq!(GeometryType::from_u8(5), GeometryType::MultiLineString);
+        assert_eq!(GeometryType::from_u8(6), GeometryType::MultiPolygon);
+        assert_eq!(GeometryType::from_u8(7), GeometryType::GeometryCollection);
+        assert_eq!(GeometryType::from_u8(99), GeometryType::Unknown);
+    }
+
+    #[test]
+    fn packed_rtree_level_bounds_clamps_node_size_one_to_two() {
+        // With node_size=1 clamped to b=2: 4 leaves -> 2 parents -> 1 root => 7 nodes total.
+        assert_eq!(
+            packed_rtree_level_bounds(4, 1),
+            vec![(0, 1), (1, 3), (3, 7)]
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // FbTable bounds-checking & error paths
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn fb_table_root_rejects_buffer_shorter_than_8_bytes() {
+        assert!(matches!(
+            FbTable::root(&[0u8; 7]),
+            Err(IoError::InvalidZone(_))
+        ));
+    }
+
+    #[test]
+    fn fb_table_at_rejects_out_of_bounds_offset() {
+        let buf = [0u8; 16];
+        assert!(matches!(
+            FbTable::at(&buf, 14),
+            Err(IoError::InvalidZone(_))
+        ));
+    }
+
+    #[test]
+    fn fb_table_at_rejects_vtable_before_buffer_start() {
+        // table at pos=4 with soffset=+100 => vtable_isize = -96 < 0
+        let mut buf = vec![0u8; 12];
+        buf[0..4].copy_from_slice(&4u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&100i32.to_le_bytes());
+        assert!(matches!(FbTable::root(&buf), Err(IoError::InvalidZone(_))));
+    }
+
+    #[test]
+    fn fb_table_at_rejects_vtable_length_below_4() {
+        // vtable at pos=4 with vtable_len=2 (< 4), table at pos=8 with soffset=4
+        let mut buf = vec![0u8; 16];
+        buf[0..4].copy_from_slice(&8u32.to_le_bytes());
+        buf[4..6].copy_from_slice(&2u16.to_le_bytes());
+        buf[8..12].copy_from_slice(&4i32.to_le_bytes());
+        assert!(matches!(FbTable::root(&buf), Err(IoError::InvalidZone(_))));
+    }
+
+    #[test]
+    fn fb_table_at_rejects_vtable_extending_past_buffer_end() {
+        let mut buf = vec![0u8; 16];
+        buf[0..4].copy_from_slice(&8u32.to_le_bytes());
+        buf[4..6].copy_from_slice(&64u16.to_le_bytes()); // 4 + 64 > 16
+        buf[8..12].copy_from_slice(&4i32.to_le_bytes());
+        assert!(matches!(FbTable::root(&buf), Err(IoError::InvalidZone(_))));
+    }
+
+    #[test]
+    fn fb_table_get_str_rejects_invalid_utf8() {
+        let mut fb = FwdFb::new();
+        let root = fb.add_table_with_refs(1, &[], &[0], |f| {
+            vec![f.add_str_raw(&[0xff, 0xfe])]
+        });
+        let bytes = fb.finish(root);
+        let tbl = FbTable::root(&bytes).unwrap();
+        assert!(matches!(tbl.get_str(0), Err(IoError::InvalidZone(_))));
+    }
+
+    #[test]
+    fn fb_table_missing_slot_returns_default_value() {
+        let bytes = make_single_table_fb(&[(0, &[7u8])]);
+        let tbl = FbTable::root(&bytes).unwrap();
+        assert_eq!(tbl.get_u8(0, 0).unwrap(), 7);
+        assert_eq!(tbl.get_u8(1, 99).unwrap(), 99);
+        assert_eq!(tbl.get_u16(2, 16).unwrap(), 16);
+        assert_eq!(tbl.get_i32(3, -5).unwrap(), -5);
+        assert_eq!(tbl.get_u64(4, 123).unwrap(), 123);
+        assert!(!tbl.get_bool(5, false).unwrap());
+    }
+
+    // ------------------------------------------------------------------------
+    // FlatGeobuf binary property decoding (all 15 ColumnTypes + errors)
+    // ------------------------------------------------------------------------
+
+    fn col(name: &str, ty: ColumnType) -> ZoneColumn {
+        ZoneColumn {
+            name: name.into(),
+            col_type: ty as u8,
+        }
+    }
+
+    #[test]
+    fn parse_properties_decodes_signed_integers() {
+        let cols = [
+            col("b", ColumnType::Byte),
+            col("s", ColumnType::Short),
+            col("i", ColumnType::Int),
+            col("l", ColumnType::Long),
+        ];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.push((-12i8) as u8);
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        raw.extend_from_slice(&(-1234i16).to_le_bytes());
+        raw.extend_from_slice(&2u16.to_le_bytes());
+        raw.extend_from_slice(&(-100_000i32).to_le_bytes());
+        raw.extend_from_slice(&3u16.to_le_bytes());
+        raw.extend_from_slice(&(-9_000_000_000i64).to_le_bytes());
+
+        let props = parse_properties(&raw, &cols).unwrap();
+        assert_eq!(props.get("b"), Some(&ZoneValue::Int(-12)));
+        assert_eq!(props.get("s"), Some(&ZoneValue::Int(-1234)));
+        assert_eq!(props.get("i"), Some(&ZoneValue::Int(-100_000)));
+        assert_eq!(props.get("l"), Some(&ZoneValue::Int(-9_000_000_000)));
+    }
+
+    #[test]
+    fn parse_properties_decodes_unsigned_integers() {
+        let cols = [
+            col("ub", ColumnType::UByte),
+            col("us", ColumnType::UShort),
+            col("ui", ColumnType::UInt),
+            col("ul", ColumnType::ULong),
+        ];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.push(250u8);
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        raw.extend_from_slice(&65_000u16.to_le_bytes());
+        raw.extend_from_slice(&2u16.to_le_bytes());
+        raw.extend_from_slice(&4_000_000_000u32.to_le_bytes());
+        raw.extend_from_slice(&3u16.to_le_bytes());
+        raw.extend_from_slice(&u64::MAX.to_le_bytes());
+
+        let props = parse_properties(&raw, &cols).unwrap();
+        assert_eq!(props.get("ub"), Some(&ZoneValue::UInt(250)));
+        assert_eq!(props.get("us"), Some(&ZoneValue::UInt(65_000)));
+        assert_eq!(props.get("ui"), Some(&ZoneValue::UInt(4_000_000_000)));
+        assert_eq!(props.get("ul"), Some(&ZoneValue::UInt(u64::MAX)));
+    }
+
+    #[test]
+    fn parse_properties_decodes_bool_zero_and_nonzero() {
+        let cols = [col("f", ColumnType::Bool), col("t", ColumnType::Bool)];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.push(0);
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        raw.push(42);
+        let props = parse_properties(&raw, &cols).unwrap();
+        assert_eq!(props.get("f"), Some(&ZoneValue::Bool(false)));
+        assert_eq!(props.get("t"), Some(&ZoneValue::Bool(true)));
+    }
+
+    #[test]
+    fn parse_properties_decodes_float_and_double() {
+        let cols = [col("f32", ColumnType::Float), col("f64", ColumnType::Double)];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.extend_from_slice(&1.5f32.to_le_bytes());
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        raw.extend_from_slice(&(-2.25f64).to_le_bytes());
+        let props = parse_properties(&raw, &cols).unwrap();
+        assert_eq!(props.get("f32"), Some(&ZoneValue::Float(1.5)));
+        assert_eq!(props.get("f64"), Some(&ZoneValue::Float(-2.25)));
+    }
+
+    #[test]
+    fn parse_properties_decodes_string_datetime_and_json() {
+        let cols = [
+            col("name", ColumnType::String),
+            col("ts", ColumnType::DateTime),
+            col("meta", ColumnType::Json),
+        ];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.extend_from_slice(&5u32.to_le_bytes());
+        raw.extend_from_slice(b"north");
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        raw.extend_from_slice(&10u32.to_le_bytes());
+        raw.extend_from_slice(b"2026-01-01");
+        raw.extend_from_slice(&2u16.to_le_bytes());
+        raw.extend_from_slice(&7u32.to_le_bytes());
+        raw.extend_from_slice(b"{\"k\":1}");
+
+        let props = parse_properties(&raw, &cols).unwrap();
+        assert_eq!(props.get("name"), Some(&ZoneValue::String("north".into())));
+        assert_eq!(props.get("ts"), Some(&ZoneValue::String("2026-01-01".into())));
+        assert_eq!(props.get("meta"), Some(&ZoneValue::Json("{\"k\":1}".into())));
+    }
+
+    #[test]
+    fn parse_properties_decodes_binary_as_null_and_advances_cursor() {
+        let cols = [col("blob", ColumnType::Binary), col("after", ColumnType::Int)];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.extend_from_slice(&3u32.to_le_bytes());
+        raw.extend_from_slice(&[0xde, 0xad, 0xbe]);
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        raw.extend_from_slice(&77i32.to_le_bytes());
+
+        let props = parse_properties(&raw, &cols).unwrap();
+        assert_eq!(props.get("blob"), Some(&ZoneValue::Null));
+        assert_eq!(props.get("after"), Some(&ZoneValue::Int(77)));
+    }
+
+    #[test]
+    fn parse_properties_rejects_out_of_bounds_column_index() {
+        let cols = [col("only", ColumnType::Int)];
+        let raw = 5u16.to_le_bytes();
+        assert!(matches!(
+            parse_properties(&raw, &cols),
+            Err(IoError::InvalidZone(_))
+        ));
+    }
+
+    #[test]
+    fn parse_properties_rejects_unknown_column_type() {
+        let cols = [ZoneColumn {
+            name: "mystery".into(),
+            col_type: 99,
+        }];
+        let raw = 0u16.to_le_bytes();
+        assert!(matches!(
+            parse_properties(&raw, &cols),
+            Err(IoError::InvalidZone(_))
+        ));
+    }
+
+    #[test]
+    fn parse_properties_rejects_truncated_fixed_width_payload() {
+        let cols = [col("big", ColumnType::Double)];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.extend_from_slice(&[0u8; 4]); // needs 8 bytes
+        assert!(matches!(
+            parse_properties(&raw, &cols),
+            Err(IoError::InvalidZone(_))
+        ));
+    }
+
+    #[test]
+    fn parse_properties_rejects_non_utf8_string_property() {
+        let cols = [col("bad_str", ColumnType::String)];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        raw.extend_from_slice(&[0xff, 0xfe]);
+        assert!(matches!(
+            parse_properties(&raw, &cols),
+            Err(IoError::InvalidZone(_))
+        ));
+    }
+
+    #[test]
+    fn parse_properties_rejects_truncated_binary_payload() {
+        let cols = [col("blob", ColumnType::Binary)];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.extend_from_slice(&10u32.to_le_bytes());
+        raw.extend_from_slice(&[1, 2, 3]);
+        assert!(matches!(
+            parse_properties(&raw, &cols),
+            Err(IoError::InvalidZone(_))
+        ));
+    }
+
+    // ------------------------------------------------------------------------
+    // FlatGeobuf geometry decoding (split_xy_pairs, split_rings, parse_geometry)
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn split_xy_pairs_ignores_trailing_odd_coordinate() {
+        assert_eq!(split_xy_pairs(&[1.0, 2.0, 3.0, 4.0, 5.0]), vec![[1.0, 2.0], [3.0, 4.0]]);
+    }
+
+    #[test]
+    fn split_rings_empty_ends_wraps_all_points_into_single_ring() {
+        let rings = split_rings(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0], &[]).unwrap();
+        assert_eq!(rings, vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]]);
+        assert!(split_rings(&[], &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn split_rings_splits_multiple_rings_by_cumulative_ends() {
+        let xy = [0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 1.0, 1.0, 2.0, 1.0, 2.0, 2.0];
+        let rings = split_rings(&xy, &[3, 6]).unwrap();
+        assert_eq!(rings.len(), 2);
+        assert_eq!(rings[0], vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.0]]);
+        assert_eq!(rings[1], vec![[1.0, 1.0], [2.0, 1.0], [2.0, 2.0]]);
+    }
+
+    #[test]
+    fn split_rings_rejects_decreasing_ring_end() {
+        let xy = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+        assert!(matches!(
+            split_rings(&xy, &[3, 2]),
+            Err(IoError::InvalidZone(_))
+        ));
+    }
+
+    #[test]
+    fn split_rings_rejects_ring_end_past_point_count() {
+        let xy = [0.0, 0.0, 1.0, 0.0];
+        assert!(matches!(
+            split_rings(&xy, &[3]),
+            Err(IoError::InvalidZone(_))
+        ));
+    }
+
+    fn build_geom_fb(gtype: u8, xy: &[f64], ends: &[u32]) -> Vec<u8> {
+        let mut fb = FwdFb::new();
+        let mut ref_slots = Vec::new();
+        if !ends.is_empty() {
+            ref_slots.push(0);
+        }
+        if !xy.is_empty() {
+            ref_slots.push(1);
+        }
+        let scalars = if gtype != 0 {
+            vec![(6, FwdField::U8(gtype))]
+        } else {
+            vec![]
+        };
+        let root = fb.add_table_with_refs(8, &scalars, &ref_slots, |f| {
+            let mut targets = Vec::new();
+            if !ends.is_empty() {
+                targets.push(f.add_u32_vec(ends));
+            }
+            if !xy.is_empty() {
+                targets.push(f.add_f64_vec(xy));
+            }
+            targets
+        });
+        fb.finish(root)
+    }
+
+    #[test]
+    fn parse_geometry_decodes_point_and_empty_point_as_null() {
+        let pt_buf = build_geom_fb(GeometryType::Point as u8, &[12.5, -3.25], &[]);
+        let pt = parse_geometry(FbTable::root(&pt_buf).unwrap(), GeometryType::Unknown, 0).unwrap();
+        assert_eq!(pt, ZoneGeometry::Point([12.5, -3.25]));
+
+        let empty_buf = build_geom_fb(GeometryType::Point as u8, &[], &[]);
+        let empty =
+            parse_geometry(FbTable::root(&empty_buf).unwrap(), GeometryType::Unknown, 0).unwrap();
+        assert_eq!(empty, ZoneGeometry::Null);
+    }
+
+    #[test]
+    fn parse_geometry_decodes_multipoint_and_linestring() {
+        let mp_buf = build_geom_fb(GeometryType::MultiPoint as u8, &[1.0, 2.0, 3.0, 4.0], &[]);
+        assert_eq!(
+            parse_geometry(FbTable::root(&mp_buf).unwrap(), GeometryType::Unknown, 0).unwrap(),
+            ZoneGeometry::MultiPoint(vec![[1.0, 2.0], [3.0, 4.0]])
+        );
+
+        let ls_buf = build_geom_fb(GeometryType::LineString as u8, &[0.0, 0.0, 5.0, 5.0], &[]);
+        assert_eq!(
+            parse_geometry(FbTable::root(&ls_buf).unwrap(), GeometryType::Unknown, 0).unwrap(),
+            ZoneGeometry::LineString(vec![[0.0, 0.0], [5.0, 5.0]])
+        );
+    }
+
+    #[test]
+    fn parse_geometry_decodes_multilinestring() {
+        let mls_buf = build_geom_fb(
+            GeometryType::MultiLineString as u8,
+            &[0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0],
+            &[2, 4],
+        );
+        assert_eq!(
+            parse_geometry(FbTable::root(&mls_buf).unwrap(), GeometryType::Unknown, 0).unwrap(),
+            ZoneGeometry::MultiLineString(vec![
+                vec![[0.0, 0.0], [1.0, 1.0]],
+                vec![[2.0, 2.0], [3.0, 3.0]],
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_geometry_decodes_multipolygon_from_parts() {
+        let mut fb = FwdFb::new();
+        let root = fb.add_table_with_refs(
+            8,
+            &[(6, FwdField::U8(GeometryType::MultiPolygon as u8))],
+            &[7],
+            |f| {
+                let parts_vec = f.add_table_vec_with(2, |f2| {
+                    let p0 = f2.add_table_with_refs(
+                        8,
+                        &[(6, FwdField::U8(GeometryType::Polygon as u8))],
+                        &[1],
+                        |f3| vec![f3.add_f64_vec(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0])],
+                    );
+                    let p1 = f2.add_table_with_refs(
+                        8,
+                        &[(6, FwdField::U8(GeometryType::Polygon as u8))],
+                        &[1],
+                        |f3| vec![f3.add_f64_vec(&[2.0, 2.0, 3.0, 2.0, 3.0, 3.0, 2.0, 2.0])],
+                    );
+                    vec![p0, p1]
+                });
+                vec![parts_vec]
+            },
+        );
+        let bytes = fb.finish(root);
+        let geom = parse_geometry(FbTable::root(&bytes).unwrap(), GeometryType::Unknown, 0).unwrap();
+        match geom {
+            ZoneGeometry::MultiPolygon(polys) => {
+                assert_eq!(polys.len(), 2);
+                assert_eq!(polys[0][0][0], [0.0, 0.0]);
+                assert_eq!(polys[1][0][0], [2.0, 2.0]);
+            }
+            other => panic!("expected MultiPolygon, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_geometry_rejects_non_polygon_part_inside_multipolygon() {
+        let mut fb = FwdFb::new();
+        let root = fb.add_table_with_refs(
+            8,
+            &[(6, FwdField::U8(GeometryType::MultiPolygon as u8))],
+            &[7],
+            |f| {
+                let parts_vec = f.add_table_vec_with(1, |f2| {
+                    let pt = f2.add_table_with_refs(
+                        8,
+                        &[(6, FwdField::U8(GeometryType::Point as u8))],
+                        &[1],
+                        |f3| vec![f3.add_f64_vec(&[1.0, 2.0])],
+                    );
+                    vec![pt]
+                });
+                vec![parts_vec]
+            },
+        );
+        let bytes = fb.finish(root);
+        assert!(matches!(
+            parse_geometry(FbTable::root(&bytes).unwrap(), GeometryType::Unknown, 0),
+            Err(IoError::InvalidZone(_))
+        ));
+    }
+
+    #[test]
+    fn parse_geometry_decodes_multipolygon_from_flat_xy_and_empty() {
+        let flat = build_geom_fb(
+            GeometryType::MultiPolygon as u8,
+            &[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+            &[],
+        );
+        assert_eq!(
+            parse_geometry(FbTable::root(&flat).unwrap(), GeometryType::Unknown, 0).unwrap(),
+            ZoneGeometry::MultiPolygon(vec![vec![vec![
+                [0.0, 0.0],
+                [1.0, 0.0],
+                [1.0, 1.0],
+                [0.0, 0.0],
+            ]]])
+        );
+
+        let empty = build_geom_fb(GeometryType::MultiPolygon as u8, &[], &[]);
+        assert_eq!(
+            parse_geometry(FbTable::root(&empty).unwrap(), GeometryType::Unknown, 0).unwrap(),
+            ZoneGeometry::MultiPolygon(Vec::new())
+        );
+    }
+
+    #[test]
+    fn parse_geometry_inherits_header_default_type_when_raw_type_is_zero() {
+        let buf = build_geom_fb(0, &[3.0, 4.0], &[]);
+        let geom = parse_geometry(FbTable::root(&buf).unwrap(), GeometryType::Point, 0).unwrap();
+        assert_eq!(geom, ZoneGeometry::Point([3.0, 4.0]));
+    }
+
+    #[test]
+    fn parse_geometry_unknown_type_infers_geometry_from_xy_count() {
+        let pt_buf = build_geom_fb(0, &[1.0, 2.0], &[]);
+        assert_eq!(
+            parse_geometry(FbTable::root(&pt_buf).unwrap(), GeometryType::Unknown, 0).unwrap(),
+            ZoneGeometry::Point([1.0, 2.0])
+        );
+
+        let poly_buf = build_geom_fb(0, &[0.0, 0.0, 1.0, 0.0, 1.0, 1.0], &[]);
+        assert_eq!(
+            parse_geometry(FbTable::root(&poly_buf).unwrap(), GeometryType::Unknown, 0).unwrap(),
+            ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]])
+        );
+
+        let empty_buf = build_geom_fb(0, &[], &[]);
+        assert_eq!(
+            parse_geometry(FbTable::root(&empty_buf).unwrap(), GeometryType::Unknown, 0).unwrap(),
+            ZoneGeometry::Null
+        );
+    }
+
+    #[test]
+    fn parse_geometry_rejects_depth_exceeding_8() {
+        let pt_buf = build_geom_fb(GeometryType::Point as u8, &[0.0, 0.0], &[]);
+        assert!(matches!(
+            parse_geometry(FbTable::root(&pt_buf).unwrap(), GeometryType::Unknown, 9),
+            Err(IoError::InvalidZone(_))
+        ));
+    }
+
+    // ------------------------------------------------------------------------
+    // FlatGeobuf header & feature parsing
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn parse_header_bytes_extracts_crs_metadata_and_envelope() {
+        let mut fb = FwdFb::new();
+        let root = fb.add_table_with_refs(
+            11,
+            &[
+                (2, FwdField::U8(GeometryType::Polygon as u8)),
+                (8, FwdField::U64(4)),
+                (9, FwdField::U16(16)),
+            ],
+            &[0, 1, 10],
+            |f| {
+                let name = f.add_str_raw(b"parcels");
+                let env = f.add_f64_vec(&[-10.0, 20.0, 30.0, 40.0]);
+                let crs = f.add_table_with_refs(
+                    6,
+                    &[(1, FwdField::I32(32610))],
+                    &[0, 2, 4, 5],
+                    |f2| {
+                        vec![
+                            f2.add_str_raw(b"EPSG"),
+                            f2.add_str_raw(b"WGS 84 / UTM zone 10N"),
+                            f2.add_str_raw(b"PROJCS[\"UTM10N\"]"),
+                            f2.add_str_raw(b"EPSG:32610"),
+                        ]
+                    },
+                );
+                vec![name, env, crs]
+            },
+        );
+        let hdr_bytes = fb.finish(root);
+        let hdr = parse_header_bytes(&hdr_bytes, 100, Some(500)).unwrap();
+        assert_eq!(hdr.name.as_deref(), Some("parcels"));
+        assert_eq!(hdr.envelope, Some([-10.0, 20.0, 30.0, 40.0]));
+        assert_eq!(hdr.geometry_type, GeometryType::Polygon);
+        assert_eq!(hdr.features_count, 4);
+        assert_eq!(hdr.index_node_size, 16);
+        assert_eq!(hdr.index_offset, 100);
+        // 4 features with node_size=16 => 1 root + 4 leaves = 5 nodes * 40 bytes = 200 bytes.
+        assert_eq!(hdr.features_offset, 300);
+        let crs = hdr.crs.expect("CRS metadata should be parsed");
+        assert_eq!(crs.org.as_deref(), Some("EPSG"));
+        assert_eq!(crs.code, 32610);
+        assert_eq!(crs.name.as_deref(), Some("WGS 84 / UTM zone 10N"));
+        assert_eq!(crs.wkt.as_deref(), Some("PROJCS[\"UTM10N\"]"));
+        assert_eq!(crs.code_string.as_deref(), Some("EPSG:32610"));
+    }
+
+    #[test]
+    fn parse_feature_bytes_missing_geometry_yields_null_geometry() {
+        let feat_bytes = make_single_table_fb(&[]);
+        let header = ZoneHeader {
+            name: None,
+            envelope: None,
+            geometry_type: GeometryType::Polygon,
+            columns: vec![],
+            features_count: 1,
+            index_node_size: 0,
+            crs: None,
+            index_offset: 0,
+            features_offset: 0,
+            total_size: None,
+        };
+        let feat = parse_feature_bytes(&feat_bytes, &header, None).unwrap();
+        assert_eq!(feat.geometry, ZoneGeometry::Null);
+        assert_eq!(feat.id, None);
+        assert!(feat.properties.is_empty());
+    }
+
+    #[test]
+    fn parse_feature_bytes_per_feature_columns_override_header_columns() {
+        let mut raw_props = Vec::new();
+        raw_props.extend_from_slice(&0u16.to_le_bytes());
+        raw_props.extend_from_slice(&99i32.to_le_bytes());
+
+        let mut fb = FwdFb::new();
+        let root = fb.add_table_with_refs(3, &[], &[1, 2], |f| {
+            let props_vec = f.add_bytes_vec(&raw_props);
+            let cols_vec = f.add_table_vec_with(1, |f2| {
+                let c0 = f2.add_table_with_refs(
+                    2,
+                    &[(1, FwdField::U8(ColumnType::Int as u8))],
+                    &[0],
+                    |f3| vec![f3.add_str_raw(b"local_id")],
+                );
+                vec![c0]
+            });
+            vec![props_vec, cols_vec]
+        });
+        let feat_bytes = fb.finish(root);
+
+        let header = ZoneHeader {
+            name: None,
+            envelope: None,
+            geometry_type: GeometryType::Point,
+            columns: vec![col("header_col", ColumnType::String)],
+            features_count: 1,
+            index_node_size: 0,
+            crs: None,
+            index_offset: 0,
+            features_offset: 0,
+            total_size: None,
+        };
+        let feat = parse_feature_bytes(&feat_bytes, &header, Some("local_id")).unwrap();
+        assert_eq!(feat.id, Some(ZoneValue::Int(99)));
+        assert_eq!(feat.properties.get("local_id"), Some(&ZoneValue::Int(99)));
+        assert!(!feat.properties.contains_key("header_col"));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod fgb_stream_unit_tests {
+    use cogzilla_io::MemoryByteStore;
+
+    use super::test_fgb_builder::{PolygonFgbFeature, build_polygon_fgb};
+    use super::*;
+
+    fn unit_square_feature(x0: f64, y0: f64, id: i64, label: &str) -> PolygonFgbFeature {
+        let bbox = [x0, y0, x0 + 1.0, y0 + 1.0];
+        let ring = vec![
+            [x0, y0],
+            [x0 + 1.0, y0],
+            [x0 + 1.0, y0 + 1.0],
+            [x0, y0 + 1.0],
+            [x0, y0],
+        ];
+        let mut props = BTreeMap::new();
+        props.insert("id".into(), ZoneValue::Int(id));
+        props.insert("label".into(), ZoneValue::String(label.into()));
+        (bbox, vec![ring], props)
+    }
+
+    fn default_cols() -> &'static [(&'static str, ColumnType)] {
+        &[("id", ColumnType::Int), ("label", ColumnType::String)]
+    }
+
+    #[tokio::test]
+    async fn fgb_source_rejects_bad_magic_bytes() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://bad.fgb", b"NOT_A_FLATGEOBUF_FILE".to_vec());
+        let err = FgbZoneSource::open_with_store(store, "mem://bad.fgb", 1024 * 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IoError::InvalidZone(_)));
+    }
+
+    #[tokio::test]
+    async fn fgb_source_rejects_parquet_uri() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://zones.parquet", b"PAR1xxxxPAR1".to_vec());
+        let err = FgbZoneSource::open_with_store(store, "mem://zones.parquet", 1024 * 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IoError::InvalidZone(_)));
+    }
+
+    #[tokio::test]
+    async fn fgb_source_rejects_par1_magic_bytes() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://disguised.fgb", b"PAR1xxxxxxxxxxxx".to_vec());
+        let err = FgbZoneSource::open_with_store(store, "mem://disguised.fgb", 1024 * 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IoError::InvalidZone(_)));
+    }
+
+    #[tokio::test]
+    async fn fgb_source_rejects_max_zones_bytes_below_12() {
+        let fgb = build_polygon_fgb(
+            &[unit_square_feature(0.0, 0.0, 1, "a")],
+            default_cols(),
+            Some(4326),
+            None,
+            16,
+        );
+        let store = MemoryByteStore::new();
+        store.insert("mem://small_cap.fgb", fgb);
+        let err = FgbZoneSource::open_with_store(store, "mem://small_cap.fgb", 11)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IoError::InvalidZone(_)));
+    }
+
+    #[tokio::test]
+    async fn fgb_source_rejects_invalid_header_size_below_4() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(MAGIC_FGB_V3);
+        raw.push(0x01);
+        raw.extend_from_slice(&2u32.to_le_bytes()); // header_size = 2 < 4
+        raw.extend_from_slice(&[0u8; 16]);
+        let store = MemoryByteStore::new();
+        store.insert("mem://bad_hdr_sz.fgb", raw);
+        let err = FgbZoneSource::open_with_store(store, "mem://bad_hdr_sz.fgb", 1024 * 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IoError::InvalidZone(_)));
+    }
+
+    #[tokio::test]
+    async fn fgb_source_rejects_header_exceeding_max_zones_bytes() {
+        let fgb = build_polygon_fgb(
+            &[unit_square_feature(0.0, 0.0, 1, "a")],
+            default_cols(),
+            Some(4326),
+            None,
+            16,
+        );
+        let store = MemoryByteStore::new();
+        store.insert("mem://hdr_cap.fgb", fgb);
+        // Cap is >= 12 so initial sniff runs, but smaller than 12 + header_size.
+        let err = FgbZoneSource::open_with_store(store, "mem://hdr_cap.fgb", 20)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IoError::InvalidZone(_)));
+    }
+
+    #[tokio::test]
+    async fn fgb_source_column_projection_retains_only_requested_columns() {
+        let fgb = build_polygon_fgb(
+            &[unit_square_feature(0.0, 0.0, 7, "forest")],
+            default_cols(),
+            Some(4326),
+            None,
+            16,
+        );
+        let store = MemoryByteStore::new();
+        store.insert("mem://proj.fgb", fgb);
+        let src = FgbZoneSource::open_with_store(store, "mem://proj.fgb", 1024 * 1024)
+            .await
+            .unwrap();
+        let mut stream = src
+            .prepare_query_with_columns(None, Some("id"), Some(&["label".to_string()]), 10)
+            .await
+            .unwrap();
+        let batch = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, Some(ZoneValue::Int(7)));
+        assert_eq!(
+            batch[0].properties.get("label"),
+            Some(&ZoneValue::String("forest".into()))
+        );
+        assert!(!batch[0].properties.contains_key("id"));
+    }
+
+    #[tokio::test]
+    async fn fgb_source_rejects_unknown_column_in_projection() {
+        let fgb = build_polygon_fgb(
+            &[unit_square_feature(0.0, 0.0, 1, "a")],
+            default_cols(),
+            Some(4326),
+            None,
+            16,
+        );
+        let store = MemoryByteStore::new();
+        store.insert("mem://bad_col.fgb", fgb);
+        let src = FgbZoneSource::open_with_store(store, "mem://bad_col.fgb", 1024 * 1024)
+            .await
+            .unwrap();
+        let err = src
+            .prepare_query_with_columns(None, None, Some(&["nonexistent".to_string()]), 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IoError::InvalidZone(_)));
+    }
+
+    #[tokio::test]
+    async fn fgb_source_disjoint_envelope_returns_empty_immediately() {
+        let fgb = build_polygon_fgb(
+            &[unit_square_feature(0.0, 0.0, 1, "a")],
+            default_cols(),
+            Some(4326),
+            None,
+            16,
+        );
+        let store = MemoryByteStore::new();
+        store.insert("mem://disjoint.fgb", fgb);
+        let src = FgbZoneSource::open_with_store(store.clone(), "mem://disjoint.fgb", 1024 * 1024)
+            .await
+            .unwrap();
+        let reqs_after_open = store.requests();
+        let mut stream = src
+            .prepare_query(Some([50.0, 50.0, 60.0, 60.0]), Some("id"), 10)
+            .await
+            .unwrap();
+        assert_eq!(stream.matched_count_hint(), Some(0));
+        assert_eq!(store.requests(), reqs_after_open);
+        assert!(stream.next_batch().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn fgb_source_boundary_touching_bbox_keeps_feature() {
+        let fgb = build_polygon_fgb(
+            &[
+                unit_square_feature(0.0, 0.0, 1, "touch"),
+                unit_square_feature(5.0, 5.0, 2, "far"),
+            ],
+            default_cols(),
+            Some(4326),
+            None,
+            16,
+        );
+        let store = MemoryByteStore::new();
+        store.insert("mem://touch.fgb", fgb);
+        let src = FgbZoneSource::open_with_store(store, "mem://touch.fgb", 1024 * 1024)
+            .await
+            .unwrap();
+        // Shares exact corner (1.0, 1.0) with feature 1.
+        let mut stream = src
+            .prepare_query(Some([1.0, 1.0, 2.0, 2.0]), Some("id"), 10)
+            .await
+            .unwrap();
+        let batch = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, Some(ZoneValue::Int(1)));
+    }
+
+    #[tokio::test]
+    async fn fgb_source_indexed_max_features_exceeded_returns_invalid_zone() {
+        let feats = [
+            unit_square_feature(0.0, 0.0, 1, "a"),
+            unit_square_feature(2.0, 0.0, 2, "b"),
+            unit_square_feature(4.0, 0.0, 3, "c"),
+        ];
+        let fgb = build_polygon_fgb(&feats, default_cols(), Some(4326), None, 16);
+        let store = MemoryByteStore::new();
+        store.insert("mem://max_feats.fgb", fgb);
+        let src = FgbZoneSource::open_with_store(store, "mem://max_feats.fgb", 1024 * 1024)
+            .await
+            .unwrap();
+        let err = src.prepare_query(None, Some("id"), 2).await.unwrap_err();
+        assert!(matches!(err, IoError::InvalidZone(_)));
+    }
+
+    #[tokio::test]
+    async fn fgb_source_indexed_max_features_exact_match_succeeds() {
+        let feats = [
+            unit_square_feature(0.0, 0.0, 1, "a"),
+            unit_square_feature(2.0, 0.0, 2, "b"),
+        ];
+        let fgb = build_polygon_fgb(&feats, default_cols(), Some(4326), None, 16);
+        let store = MemoryByteStore::new();
+        store.insert("mem://exact_max.fgb", fgb);
+        let src = FgbZoneSource::open_with_store(store, "mem://exact_max.fgb", 1024 * 1024)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, Some("id"), 2).await.unwrap();
+        let batch = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn fgb_source_empty_file_yields_none() {
+        let fgb = build_polygon_fgb(&[], default_cols(), Some(4326), None, 16);
+        let store = MemoryByteStore::new();
+        store.insert("mem://empty.fgb", fgb);
+        let src = FgbZoneSource::open_with_store(store, "mem://empty.fgb", 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(src.header().features_count, 0);
+        let mut stream = src.prepare_query(None, Some("id"), 10).await.unwrap();
+        assert!(stream.next_batch().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn fgb_source_indexed_streams_multiple_batches_above_64_features() {
+        let feats: Vec<_> = (0..70)
+            .map(|i| unit_square_feature((i as f64) * 2.0, 0.0, i as i64, "cell"))
+            .collect();
+        let fgb = build_polygon_fgb(&feats, default_cols(), Some(4326), None, 16);
+        let store = MemoryByteStore::new();
+        store.insert("mem://batch70.fgb", fgb);
+        let src = FgbZoneSource::open_with_store(store, "mem://batch70.fgb", 1024 * 1024)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, Some("id"), 0).await.unwrap();
+        assert_eq!(stream.matched_count_hint(), Some(70));
+        let b1 = stream.next_batch().await.unwrap().unwrap();
+        let b2 = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(b1.len(), 64);
+        assert_eq!(b2.len(), 6);
+        assert!(stream.next_batch().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn fgb_source_unindexed_bbox_filter_skips_disjoint_features() {
+        let feats = [
+            unit_square_feature(0.0, 0.0, 10, "hit"),
+            unit_square_feature(10.0, 10.0, 20, "miss"),
+            unit_square_feature(1.0, 0.0, 30, "touch"),
+        ];
+        let fgb = build_polygon_fgb(&feats, default_cols(), Some(4326), None, 0);
+        let store = MemoryByteStore::new();
+        store.insert("mem://unindexed_bbox.fgb", fgb);
+        let src = FgbZoneSource::open_with_store(store, "mem://unindexed_bbox.fgb", 1024 * 1024)
+            .await
+            .unwrap();
+        let mut stream = src
+            .prepare_query(Some([0.5, 0.5, 1.0, 1.0]), Some("id"), 10)
+            .await
+            .unwrap();
+        assert_eq!(stream.matched_count_hint(), None);
+        let batch = stream.next_batch().await.unwrap().unwrap();
+        let ids: Vec<_> = batch.iter().map(|f| f.id.clone()).collect();
+        assert_eq!(ids, vec![Some(ZoneValue::Int(10)), Some(ZoneValue::Int(30))]);
+        assert!(stream.next_batch().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn fgb_source_unindexed_max_features_exceeded_returns_invalid_zone() {
+        let feats = [
+            unit_square_feature(0.0, 0.0, 1, "a"),
+            unit_square_feature(2.0, 0.0, 2, "b"),
+        ];
+        let fgb = build_polygon_fgb(&feats, default_cols(), Some(4326), None, 0);
+        let store = MemoryByteStore::new();
+        store.insert("mem://unindexed_max.fgb", fgb);
+        let src = FgbZoneSource::open_with_store(store, "mem://unindexed_max.fgb", 1024 * 1024)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, Some("id"), 1).await.unwrap();
+        assert!(matches!(stream.next_batch().await, Err(IoError::InvalidZone(_))));
+    }
+
+    #[tokio::test]
+    async fn fgb_source_polygon_with_hole_roundtrips_through_stream() {
+        let exterior = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]];
+        let hole = vec![[3.0, 3.0], [7.0, 3.0], [7.0, 7.0], [3.0, 7.0], [3.0, 3.0]];
+        let mut props = BTreeMap::new();
+        props.insert("id".into(), ZoneValue::Int(5));
+        let fgb = build_polygon_fgb(
+            &[([0.0, 0.0, 10.0, 10.0], vec![exterior.clone(), hole.clone()], props)],
+            &[("id", ColumnType::Int)],
+            Some(4326),
+            None,
+            16,
+        );
+        let store = MemoryByteStore::new();
+        store.insert("mem://hole.fgb", fgb);
+        let src = FgbZoneSource::open_with_store(store, "mem://hole.fgb", 1024 * 1024)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, Some("id"), 10).await.unwrap();
+        let batch = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch[0].geometry, ZoneGeometry::Polygon(vec![exterior, hole]));
+    }
+
+    #[tokio::test]
+    async fn zone_source_extensionless_sniffs_fgb_magic_bytes() {
+        let fgb = build_polygon_fgb(
+            &[unit_square_feature(0.0, 0.0, 42, "sniffed")],
+            default_cols(),
+            Some(3857),
+            Some("PROJCS[\"WebMercator\"]"),
+            16,
+        );
+        let store = MemoryByteStore::new();
+        store.insert("mem://presigned/object_without_ext", fgb);
+        let zsrc = ZoneSource::open_with_store(
+            store,
+            "mem://presigned/object_without_ext",
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(zsrc.file_bbox(), Some([0.0, 0.0, 1.0, 1.0]));
+        match zsrc.crs_info() {
+            Some(ZoneCrsInfo::Fgb(meta)) => {
+                assert_eq!(meta.code, 3857);
+                assert_eq!(meta.wkt.as_deref(), Some("PROJCS[\"WebMercator\"]"));
+            }
+            other => panic!("expected FGB CRS info, got {other:?}"),
+        }
+        let mut stream = zsrc.prepare_query(None, Some("id"), None, 10).await.unwrap();
+        let batch = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, Some(ZoneValue::Int(42)));
+    }
+
+    #[tokio::test]
+    async fn zone_source_extensionless_rejects_unknown_magic_bytes() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://presigned/unknown", b"RANDOM_GARBAGE_BYTES_1234".to_vec());
+        let err = ZoneSource::open_with_store(store, "mem://presigned/unknown", 1024 * 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IoError::InvalidZone(_)));
+    }
+
+    #[tokio::test]
+    async fn zone_source_extensionless_rejects_max_zones_bytes_below_12() {
+        let fgb = build_polygon_fgb(
+            &[unit_square_feature(0.0, 0.0, 1, "a")],
+            default_cols(),
+            Some(4326),
+            None,
+            16,
+        );
+        let store = MemoryByteStore::new();
+        store.insert("mem://presigned/tiny_cap", fgb);
+        let err = ZoneSource::open_with_store(store, "mem://presigned/tiny_cap", 8)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IoError::InvalidZone(_)));
+    }
+}
