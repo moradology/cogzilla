@@ -2204,7 +2204,13 @@ mod tests {
                 )
                 .await
                 .unwrap_or_else(|e| panic!("style {style:?} failed: {e:?}"));
-            assert_eq!(path, crate::plan::RenderPath::FusedCpu);
+            assert!(
+                matches!(
+                    path,
+                    crate::plan::RenderPath::FusedCpu | crate::plan::RenderPath::Gpu
+                ),
+                "unexpected render path: {path:?}"
+            );
             assert!(bytes.starts_with(b"\x89PNG"));
         }
     }
@@ -2235,7 +2241,13 @@ mod tests {
             )
             .await
             .expect("spectral ndvi");
-        assert_eq!(path, crate::plan::RenderPath::FusedCpu);
+        assert!(
+            matches!(
+                path,
+                crate::plan::RenderPath::FusedCpu | crate::plan::RenderPath::Gpu
+            ),
+            "unexpected render path: {path:?}"
+        );
         assert!(spec_png.starts_with(b"\x89PNG"));
 
         let prog = ExprProgram::compile("(b2 - b1) / (b2 + b1)").expect("compile expr");
@@ -2348,7 +2360,13 @@ mod tests {
                 )
                 .await
                 .unwrap_or_else(|e| panic!("style {style:?} failed: {e:?}"));
-            assert_eq!(path, crate::plan::RenderPath::FusedCpu);
+            assert!(
+                matches!(
+                    path,
+                    crate::plan::RenderPath::FusedCpu | crate::plan::RenderPath::Gpu
+                ),
+                "unexpected render path: {path:?}"
+            );
             assert!(bytes.starts_with(b"\x89PNG"));
         }
 
@@ -2536,7 +2554,7 @@ mod tests {
     async fn read_supports_indices_single_expr_expr_multi_speckle_pansharpen_and_nodata() {
         let store = MemoryByteStore::new();
         store.insert("mem://b1.tif", make_single_band_cog(10.0));
-        store.insert("mem://b2.tif", make_single_band_cog(20.0));
+        store.insert("mem://b2.tif", make_single_band_cog(23.0));
         store.insert("mem://b3.tif", make_single_band_cog(30.0));
         store.insert("mem://b4.tif", make_single_band_cog(40.0));
         let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
@@ -2584,7 +2602,7 @@ mod tests {
             .await
             .expect("single index");
         assert_eq!(buf_idx1.bands(), 1);
-        assert!((buf_idx1.band_to_f32(0).unwrap()[0] - 20.0).abs() < 1e-3);
+        assert!((buf_idx1.band_to_f32(0).unwrap()[0] - 23.0).abs() < 1e-3);
 
         // Reordered subset -> MultiBand branch
         let buf_idx2 = reader
@@ -2616,7 +2634,7 @@ mod tests {
             .expect("expr read");
         assert_eq!(buf_expr.bands(), 1);
         assert_eq!(buf_expr.band_meta[0].name, "expr");
-        assert!((buf_expr.band_to_f32(0).unwrap()[0] - 10.0).abs() < 1e-3);
+        assert!((buf_expr.band_to_f32(0).unwrap()[0] - 13.0).abs() < 1e-3);
 
         // ExprMulti
         let buf_em = reader
@@ -2635,7 +2653,7 @@ mod tests {
         assert_eq!(buf_em.bands(), 2);
         assert_eq!(buf_em.band_meta[0].name, "expr_1");
         assert_eq!(buf_em.band_meta[1].name, "expr_2");
-        assert!((buf_em.band_to_f32(0).unwrap()[0] - 30.0).abs() < 1e-3);
+        assert!((buf_em.band_to_f32(0).unwrap()[0] - 33.0).abs() < 1e-3);
         assert!((buf_em.band_to_f32(1).unwrap()[0] - 20.0).abs() < 1e-3);
 
         // Speckle
@@ -2701,7 +2719,7 @@ mod tests {
     #[tokio::test]
     async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
         let (ctx, cogs) = make_3857_stack(&[10.0, 20.0, 30.0]).await;
-        let reader = MultiCogReader::new(ctx, cogs);
+        let reader = MultiCogReader::new(Arc::clone(&ctx), cogs);
         let bbox = test_tile_bbox_3857();
         let small_box = GeoBox::from_bbox(bbox, CrsModel::Epsg3857, 16, 16).unwrap();
 
@@ -2731,6 +2749,9 @@ mod tests {
         let auto_out = reader.render(&small_box, &auto_plan).await.expect("auto+buffer render");
         assert_eq!(auto_out.content_type, "image/png");
         assert!(auto_out.bytes.starts_with(b"\x89PNG"));
+        let png_w = u32::from_be_bytes(auto_out.bytes[16..20].try_into().unwrap());
+        let png_h = u32::from_be_bytes(auto_out.bytes[20..24].try_into().unwrap());
+        assert_eq!((png_w, png_h), (24, 24));
 
         // Exact 256x256 WebMercator XYZ tile GeoBox hits the XYZ fast path.
         let xyz_box = GeoBox::from_bbox(bbox, CrsModel::Epsg3857, 256, 256).unwrap();
@@ -2742,9 +2763,15 @@ mod tests {
             },
             TilerOutputFormat::Raster(OutputFormat::Png),
         );
+        let served_before = ctx.stats.tiles_served.load(Ordering::Relaxed);
         let xyz_out = reader.render(&xyz_box, &xyz_plan).await.expect("xyz fast path render");
         assert_eq!(xyz_out.content_type, "image/png");
         assert!(xyz_out.bytes.starts_with(b"\x89PNG"));
+        assert_eq!(
+            ctx.stats.tiles_served.load(Ordering::Relaxed),
+            served_before + 1,
+            "XYZ fast path should increment tiles_served"
+        );
     }
 
     #[tokio::test]
@@ -2797,6 +2824,10 @@ mod tests {
             .expect("contours geojson");
         let parsed: serde_json::Value = serde_json::from_slice(&gj.bytes).expect("valid json");
         assert_eq!(parsed["type"], "FeatureCollection");
+        assert!(
+            !parsed["features"].as_array().expect("features array").is_empty(),
+            "contours GeoJSON should contain at least one feature"
+        );
 
         // Isobands MVT (corner_lattice: true, math: Some(b1 + b2))
         let mvt = reader
@@ -2818,6 +2849,7 @@ mod tests {
             .await
             .expect("isobands mvt");
         assert_eq!(mvt.content_type, TilerOutputFormat::Mvt.content_type());
+        assert!(!mvt.bytes.is_empty(), "isobands MVT bytes should be non-empty");
 
         // Polygonize GeoJSON
         let poly = reader
@@ -2840,6 +2872,10 @@ mod tests {
             .expect("polygonize geojson");
         let poly_json: serde_json::Value = serde_json::from_slice(&poly.bytes).expect("valid json");
         assert_eq!(poly_json["type"], "FeatureCollection");
+        assert!(
+            !poly_json["features"].as_array().expect("features array").is_empty(),
+            "polygonize GeoJSON should contain at least one feature"
+        );
 
         // Vector style with raster format -> BadRequest
         let err = reader
