@@ -348,7 +348,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 out_h as usize,
                 pm,
                 &grid_opts,
-            ));
+            )?);
         }
         let (_, feature_covered_px) = pm.rasterize_all_touched_bits(
             out_w as usize,

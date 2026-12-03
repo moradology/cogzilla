@@ -765,9 +765,13 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
                 let nc = null_counts
                     .and_then(|m| m.get(key))
                     .and_then(Value::as_i64);
-                let nan_ok = match nan_counts.and_then(|m| m.get(key)) {
-                    Some(v) => v.as_i64() == Some(0),
-                    None => true,
+                let nan_ok = if matches!(ftype, Some("int" | "long")) {
+                    true
+                } else {
+                    nan_counts
+                        .and_then(|m| m.get(key))
+                        .and_then(Value::as_i64)
+                        == Some(0)
                 };
                 let bbox_component_proven_clean = nc == Some(0) && nan_ok;
                 if let Some(sum) =

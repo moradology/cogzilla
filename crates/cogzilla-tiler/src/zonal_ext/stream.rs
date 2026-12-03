@@ -684,7 +684,7 @@ pub async fn compute_dataset_polygon_stats<R: DatasetReader>(
         .enumerate()
         .map(|(i, p)| (keys[i].as_str(), names[i].as_str(), p.as_slice()))
         .collect();
-    Ok(compute_exact_grid_polygon_stats(&band_slices, bbox_wgs84, w as usize, h as usize, pm, stats_opts))
+    Ok(compute_exact_grid_polygon_stats(&band_slices, bbox_wgs84, w as usize, h as usize, pm, stats_opts)?)
 }
 
 /// Stream zonal statistics from a cloud-native `zones_url` (`FlatGeobuf` / `GeoParquet`) against

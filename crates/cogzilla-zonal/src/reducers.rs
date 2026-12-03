@@ -246,50 +246,10 @@ pub struct TypedWeightedStatsParams<'a> {
 /// Geometry, weighting, and statistics configuration for weighted zonal band reducers
 /// ([`compute_weighted_band_stats_with_params`] and [`compute_weighted_f64_band_stats_with_params`]).
 ///
-/// Kept backwards-compatible as an adapter over [`TypedWeightedStatsParams`].
-#[derive(Debug, Clone, Copy)]
-pub struct WeightedStatsParams<'a> {
-    pub cov: &'a [f64],
-    pub win_w: usize,
-    pub win_h: usize,
-    pub area_model: &'a PixelAreaModel,
-    pub area_weighted: bool,
-    pub geom_kind: ZonalGeomKind,
-    pub line_len_m: Option<&'a [f64]>,
-    pub total_geom_area_px: Option<f64>,
-    pub description: &'a str,
-    pub opts: &'a StatsOptions,
-}
-
-impl<'a> WeightedStatsParams<'a> {
-    /// Convert this legacy parameter bundle into [`TypedWeightedStatsParams`].
-    ///
-    /// For [`ZonalGeomKind::Line`], when `line_len_m` is `None`, falls back to `cov` as the
-    /// per-cell length slice and disables physical-length weighting to preserve legacy behavior.
-    #[inline]
-    pub fn to_typed(&self) -> TypedWeightedStatsParams<'a> {
-        let geom = match self.geom_kind {
-            ZonalGeomKind::Polygon => WeightedGeom::Polygon {
-                area_model: self.area_model,
-                total_area_px: self.total_geom_area_px,
-            },
-            ZonalGeomKind::Line => WeightedGeom::Line {
-                line_len_m: self.line_len_m.unwrap_or(self.cov),
-            },
-            ZonalGeomKind::Point => WeightedGeom::Point,
-        };
-        TypedWeightedStatsParams {
-            cov: self.cov,
-            win_w: self.win_w,
-            win_h: self.win_h,
-            geom,
-            area_weighted: self.area_weighted
-                && (self.geom_kind != ZonalGeomKind::Line || self.line_len_m.is_some()),
-            description: self.description,
-            opts: self.opts,
-        }
-    }
-}
+/// Alias of [`TypedWeightedStatsParams`]: geometry-specific metadata (polygon [`PixelAreaModel`]
+/// or line physical lengths in metres) is carried by [`WeightedGeom`] so a `Line` request can
+/// never omit `line_len_m` and silently publish pixel coverage as metres.
+pub type WeightedStatsParams<'a> = TypedWeightedStatsParams<'a>;
 
 /// Compute weighted zonal statistics for `f32` pixels using a [`TypedWeightedStatsParams`] bundle.
 pub fn compute_typed_weighted_band_stats(
@@ -323,7 +283,7 @@ pub fn compute_weighted_band_stats_with_params(
     pixels: &[f32],
     params: &WeightedStatsParams<'_>,
 ) -> serde_json::Value {
-    compute_weighted_band_stats_inner(pixels, &params.to_typed())
+    compute_weighted_band_stats_inner(pixels, params)
 }
 
 /// Compute weighted zonal statistics for `f64` pixels using a [`WeightedStatsParams`] bundle,
@@ -332,7 +292,7 @@ pub fn compute_weighted_f64_band_stats_with_params(
     pixels: &[f64],
     params: &WeightedStatsParams<'_>,
 ) -> serde_json::Value {
-    compute_weighted_band_stats_inner(pixels, &params.to_typed())
+    compute_weighted_band_stats_inner(pixels, params)
 }
 
 fn compute_weighted_band_stats_inner<T: ZonalSample>(
@@ -1171,7 +1131,7 @@ pub fn compute_exact_grid_polygon_stats(
     win_h: usize,
     pm: &PolygonMask,
     opts: &StatsOptions,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, crate::ZonalError> {
     compute_exact_grid_polygon_stats_in_crs(
         planes,
         wgs_bbox,
@@ -1192,7 +1152,7 @@ pub fn compute_exact_grid_polygon_stats_f64(
     win_h: usize,
     pm: &PolygonMask,
     opts: &StatsOptions,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, crate::ZonalError> {
     compute_exact_grid_polygon_stats_in_crs_f64(
         planes,
         wgs_bbox,
@@ -1221,7 +1181,7 @@ pub fn compute_exact_grid_polygon_stats_in_crs(
     win_h: usize,
     pm: &PolygonMask,
     opts: &StatsOptions,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, crate::ZonalError> {
     exact_grid_polygon_stats_in_crs_with(
         planes,
         ExactGridSpec {
@@ -1245,7 +1205,7 @@ pub fn compute_exact_grid_polygon_stats_in_crs_f64(
     win_h: usize,
     pm: &PolygonMask,
     opts: &StatsOptions,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, crate::ZonalError> {
     exact_grid_polygon_stats_in_crs_with(
         planes,
         ExactGridSpec {
@@ -1266,7 +1226,7 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
     pm: &PolygonMask,
     opts: &StatsOptions,
     eval_plane: impl Fn(&[T], &TypedWeightedStatsParams<'_>) -> serde_json::Value,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, crate::ZonalError> {
     let ExactGridSpec {
         bbox: grid_bbox,
         crs: grid_crs,
@@ -1296,7 +1256,7 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
         for &(key, desc, _) in planes {
             out.insert(key.to_string(), compute_f32_band_stats(&[], desc, opts));
         }
-        return serde_json::Value::Object(out);
+        return Ok(serde_json::Value::Object(out));
     };
     let is_geo = matches!(grid_crs, CrsModel::Geographic);
     let total_verts = pm.vertex_count();
@@ -1396,7 +1356,7 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
             }
         }
         ZonalGeomKind::Line => {
-            let Ok(line_len_m) = rasterize_line_geodesic_lengths_m(
+            let line_len_m = rasterize_line_geodesic_lengths_m(
                 &lines_px,
                 grid_crs,
                 &p2c,
@@ -1404,13 +1364,7 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
                 0,
                 win_w,
                 win_h,
-            ) else {
-                let mut out = serde_json::Map::new();
-                for &(key, desc, _) in planes {
-                    out.insert(key.to_string(), compute_f32_band_stats(&[], desc, opts));
-                }
-                return serde_json::Value::Object(out);
-            };
+            )?;
             PreparedZonalGeom::Line { line_len_m }
         }
         ZonalGeomKind::Point => PreparedZonalGeom::Point,
@@ -1434,7 +1388,7 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
             ),
         );
     }
-    serde_json::Value::Object(out)
+    Ok(serde_json::Value::Object(out))
 }
 
 
@@ -1460,7 +1414,8 @@ mod tests {
             10,
             &pm,
             &StatsOptions::default(),
-        );
+        )
+        .unwrap();
         let b1 = &out["b1"];
         assert!((b1["count"].as_f64().unwrap() - 46.0).abs() < 1e-6, "{b1}");
         assert_eq!(b1["valid_percent"].as_f64(), Some(100.0), "{b1}");
@@ -2234,7 +2189,8 @@ mod tests {
             1,
             &pm,
             &opts,
-        );
+        )
+        .unwrap();
         let b1 = &out["b1"];
         assert!(
             (b1["mean"].as_f64().unwrap() - 10.0).abs() < 1e-9,
@@ -2259,59 +2215,73 @@ mod tests {
     }
 
     #[test]
-    fn weighted_stats_params_backwards_compat_adapter() {
+    fn weighted_stats_params_typed_geometry_matches_reducers() {
         let cov = [0.5_f64, 1.0];
         let area_model = PixelAreaModel::Constant(100.0);
         let opts = StatsOptions::default();
-        let legacy = compute_weighted_band_stats_with_params(
-            &[10.0_f32, 20.0],
-            &WeightedStatsParams {
-                cov: &cov,
-                win_w: 2,
-                win_h: 1,
+        let params = WeightedStatsParams {
+            cov: &cov,
+            win_w: 2,
+            win_h: 1,
+            geom: WeightedGeom::Polygon {
                 area_model: &area_model,
-                area_weighted: true,
-                geom_kind: ZonalGeomKind::Polygon,
-                line_len_m: None,
-                total_geom_area_px: Some(1.5),
-                description: "b1",
-                opts: &opts,
+                total_area_px: Some(1.5),
             },
+            area_weighted: true,
+            description: "b1",
+            opts: &opts,
+        };
+        assert_eq!(
+            compute_weighted_band_stats_with_params(&[10.0_f32, 20.0], &params),
+            compute_typed_weighted_band_stats(&[10.0_f32, 20.0], &params),
         );
-        let typed = compute_typed_weighted_band_stats(
-            &[10.0_f32, 20.0],
-            &TypedWeightedStatsParams {
-                cov: &cov,
+
+        let line_len_m = [25.0_f64, 75.0];
+        let line_stats = compute_weighted_f64_band_stats_with_params(
+            &[10.0_f64, 50.0],
+            &WeightedStatsParams {
+                cov: &[1.0, 1.0],
                 win_w: 2,
                 win_h: 1,
-                geom: WeightedGeom::Polygon {
-                    area_model: &area_model,
-                    total_area_px: Some(1.5),
+                geom: WeightedGeom::Line {
+                    line_len_m: &line_len_m,
                 },
                 area_weighted: true,
                 description: "b1",
                 opts: &opts,
             },
         );
-        assert_eq!(legacy, typed);
+        assert!((line_stats["mean"].as_f64().unwrap() - 40.0).abs() < 1e-9);
+        assert!((line_stats["length"].as_f64().unwrap() - 100.0).abs() < 1e-9);
+    }
 
-        let line_len_m = [25.0_f64, 75.0];
-        let legacy_line = compute_weighted_f64_band_stats_with_params(
-            &[10.0_f64, 50.0],
-            &WeightedStatsParams {
-                cov: &[1.0, 1.0],
-                win_w: 2,
-                win_h: 1,
-                area_model: &PixelAreaModel::Constant(0.0),
-                area_weighted: true,
-                geom_kind: ZonalGeomKind::Line,
-                line_len_m: Some(&line_len_m),
-                total_geom_area_px: None,
-                description: "b1",
-                opts: &opts,
-            },
+    #[test]
+    fn exact_grid_line_stats_propagates_geodesic_measurement_error() {
+        // Huge geographic bbox keeps p2c invertible and pixel coords finite, while geodesic
+        // segment length overflows f64 to +inf and must propagate Err instead of returning Ok.
+        let pm = PolygonMask {
+            polygons: Vec::new(),
+            lines: vec![vec![(1.0, 0.0), (1.0, 1e305)]],
+            points: Vec::new(),
+            bbox: [0.0, 0.0, 2.0, 1e305],
+            raw_bbox: [0.0, 0.0, 2.0, 1e305],
+            coord_crs_projected: false,
+        };
+        let data = vec![10.0_f32; 4];
+        let opts = StatsOptions::default();
+        let err = compute_exact_grid_polygon_stats_in_crs(
+            &[("b1", "b1", &data)],
+            [0.0, 0.0, 2.0, 1e305],
+            &CrsModel::Geographic,
+            2,
+            2,
+            &pm,
+            &opts,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, crate::ZonalError::InvalidGeometry(_)),
+            "expected InvalidGeometry error, got {err:?}"
         );
-        assert!((legacy_line["mean"].as_f64().unwrap() - 40.0).abs() < 1e-9);
-        assert!((legacy_line["length"].as_f64().unwrap() - 100.0).abs() < 1e-9);
     }
 }

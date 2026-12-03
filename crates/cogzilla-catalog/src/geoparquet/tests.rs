@@ -2972,6 +2972,48 @@ async fn iceberg_omitted_null_value_counts_and_nonzero_nan_counts_do_not_prune_n
         "non-zero nan_value_counts must yield Unknown"
     );
 
+    // Case 3: null_value_counts == 0 but nan_value_counts omitted on floating-point bbox columns ->
+    // Iceberg spec treats missing nan_value_counts as unknown (NaN values may exist outside bounds).
+    let meta_no_nan_val = serde_json::json!({
+        "format-version": 2,
+        "location": tmp_root.to_string_lossy(),
+        "current-schema-id": 0,
+        "schemas": [{
+            "schema-id": 0,
+            "fields": [
+                { "id": 1, "name": "xmin", "type": "double" },
+                { "id": 2, "name": "ymin", "type": "double" },
+                { "id": 3, "name": "xmax", "type": "double" },
+                { "id": 4, "name": "ymax", "type": "double" }
+            ]
+        }],
+        "current-snapshot-id": 3,
+        "snapshots": [{
+            "snapshot-id": 3,
+            "data-files": [{
+                "file_path": part_path.to_string_lossy(),
+                "record_count": 2,
+                "lower_bounds": { "1": 100.0, "2": 10.0, "3": 110.0, "4": 20.0 },
+                "upper_bounds": { "1": 100.0, "2": 10.0, "3": 110.0, "4": 20.0 },
+                "null_value_counts": { "1": 0, "2": 0, "3": 0, "4": 0 }
+            }]
+        }]
+    });
+    let parsed_no_nan = super::partitions::parse_iceberg_metadata(
+        io.as_ref(),
+        &tmp_root.join("metadata-no-nan.json").to_string_lossy(),
+        false,
+        &meta_no_nan_val,
+    )
+    .await
+    .unwrap();
+    assert_eq!(parsed_no_nan.len(), 1);
+    assert_eq!(
+        parsed_no_nan[0].bbox_wgs84,
+        cogzilla_parquet::SpatialBoundEvidence::Unknown,
+        "omitted nan_value_counts on floating-point bbox columns must yield Unknown"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
 

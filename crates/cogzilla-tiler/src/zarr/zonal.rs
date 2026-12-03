@@ -901,8 +901,24 @@ pub fn rasterize_zarr_line_lengths_m(
                     let mid_t = 0.5 * (ta + tb);
                     let mx = sx0 + mid_t * dx;
                     let my = sy0 + mid_t * dy;
-                    let c = rect.x.coord_to_pixel(mx).floor() as i64;
-                    let r = rect.y.coord_to_pixel(my).floor() as i64;
+                    let snap_cell = |v: f64| -> i64 {
+                        let r = v.round();
+                        if (v - r).abs() < 1e-12 {
+                            r as i64
+                        } else {
+                            v.floor() as i64
+                        }
+                    };
+                    let c = if px0 == px1 {
+                        snap_cell(px0)
+                    } else {
+                        snap_cell(rect.x.coord_to_pixel(mx))
+                    };
+                    let r = if py0 == py1 {
+                        snap_cell(py0)
+                    } else {
+                        snap_cell(rect.y.coord_to_pixel(my))
+                    };
                     if c >= c0_i && c < c1_i && r >= r0_i && r < r1_i {
                         let idx = (r - r0_i) as usize * win_w + (c - c0_i) as usize;
                         let (lo0, la0) = geo.crs.model.to_lonlat_deg(sx0 + ta * dx, sy0 + ta * dy);
@@ -1288,5 +1304,73 @@ mod tests {
         for (a, b) in direct.iter().zip(line_len_m.iter()) {
             assert!((a - b).abs() < 1e-6, "direct {a} vs prepared {b}");
         }
+    }
+
+    #[test]
+    fn rectilinear_vertical_line_on_cell_edge_matches_coverage_column() {
+        // x centres [0.01, 0.02, 0.04] have cell edge 1 at x = 0.015.
+        // In f64, coord_to_pixel(0.015) evaluates to 0.9999999999999999; coverage snaps it to
+        // pixel 1.0 (column 1), so line-length clipping must also assign it to column 1 (not col 0).
+        let rect = RectilinearGrid {
+            x: RectilinearAxis::from_centers("lon", &[0.01, 0.02, 0.04]).unwrap(),
+            y: RectilinearAxis::from_centers("lat", &[0.01, 0.02, 0.03]).unwrap(),
+        };
+        let geo = test_zarr_geo(
+            CrsModel::Geographic,
+            ZarrGrid::Rectilinear1D(rect),
+            3,
+            3,
+            [0.005, 0.005, 0.05, 0.035],
+        );
+        let line_gj = serde_json::json!({
+            "type": "LineString",
+            "coordinates": [[0.015, 0.01], [0.015, 0.03]]
+        });
+        let (mask, _) = PolygonMask::from_geojson_in_crs(&line_gj, None).unwrap();
+        let meta = ArrayMeta::from_v2_value(
+            &serde_json::json!({
+                "zarr_format": 2,
+                "shape": [3, 3],
+                "chunks": [3, 3],
+                "dtype": "<f4",
+                "compressor": null,
+                "fill_value": "NaN",
+                "order": "C",
+                "filters": null
+            }),
+            Some(&serde_json::json!({ "_ARRAY_DIMENSIONS": ["y", "x"] })),
+        )
+        .unwrap();
+        let dims = ArrangedDims {
+            rank: 2,
+            x_axis: 1,
+            y_axis: 0,
+            x_name: Some("x".to_string()),
+            y_name: Some("y".to_string()),
+            non_spatial: Vec::new(),
+        };
+        let zone = PreparedZarrZone::prepare(&meta, &dims, &geo, &mask, false)
+            .expect("prepare vertical boundary line")
+            .expect("in-bounds vertical boundary line");
+        let line_len_m = match &zone.geom {
+            PreparedZonalGeom::Line { line_len_m } => line_len_m.as_slice(),
+            other => panic!("expected PreparedZonalGeom::Line, got {other:?}"),
+        };
+        let expected_total = wgs84_lonlat_segment_length_m(0.015, 0.01, 0.015, 0.03).unwrap();
+
+        // Every cell in the prepared window must agree between coverage and physical length,
+        // and the vertical line at x=0.015 must live in column 1 (not dropped into column 0).
+        assert_eq!(zone.c0, 1, "vertical line at edge x=0.015 must start at col 1");
+        assert_eq!(zone.win_w, 1);
+        for row in 0..zone.win_h {
+            let idx = row * zone.win_w;
+            assert!(zone.cov[idx] > COV_EPS, "col 1 row {row} cov must be > 0");
+            assert!(line_len_m[idx] > 0.0, "col 1 row {row} length must be > 0");
+        }
+        let sum_m: f64 = line_len_m.iter().sum();
+        assert!(
+            (sum_m - expected_total).abs() < 1e-4,
+            "expected total length {expected_total:.6} m, got {sum_m:.6} m"
+        );
     }
 }

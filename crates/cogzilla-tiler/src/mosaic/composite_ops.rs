@@ -1114,7 +1114,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                 out_h as usize,
                 mask,
                 &eff_opts,
-            );
+            )?;
             return Ok((json, used_assets));
         }
         let mut out = Map::new();
@@ -1158,7 +1158,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             out_h as usize,
             mask,
             &eff_opts,
-        );
+        )?;
         return Ok((json, used_assets));
     }
 

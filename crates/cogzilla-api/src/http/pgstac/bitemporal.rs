@@ -409,7 +409,8 @@ async fn handle_temporal_stats(
             ctx.engine, &pq, &rw, &per_win,
             &PgWindowRasterGrid { bbox: wgs_b, dst_crs: &CrsModel::Geographic, dst_epsg: 4326, out_w, out_h, poly_mask: None },
         ).await.map_err(|e| engine_error(&e))?;
-        let stats = compute_temporal_feature_stats(&selected, &expr_descs, out_w, out_h, wgs_b, &mask, &stats_opts);
+        let stats = compute_temporal_feature_stats(&selected, &expr_descs, out_w, out_h, wgs_b, &mask, &stats_opts)
+            .map_err(|e| engine_error(&e))?;
         out.push(build_statistics_feature(feature, posted.get(nth), stats, Some(used), false));
     }
     let mut resp = json_resp(StatusCode::OK, &build_statistics_response(out, single));

@@ -91,13 +91,24 @@ pub(super) async fn handle_validate(
     Ok(json_ok(&body, "application/json"))
 }
 
-fn require_listable_hierarchy(hierarchy: &ZarrHierarchy) -> Result<(), ZarrError> {
-    if hierarchy.is_unlistable() {
+fn require_listable_group<'a>(
+    hierarchy: &'a ZarrHierarchy,
+    group_path: Option<&str>,
+) -> Result<cogzilla_tiler::deps::zarr::GroupView<'a>, ZarrError> {
+    let group = hierarchy.group(group_path)?;
+    if group.is_unlistable()
+        || hierarchy.has_unlistable_ancestor(group.path())
+        || matches!(
+            hierarchy.open_mode,
+            cogzilla_tiler::deps::zarr::OpenMode::V2Unlistable
+                | cogzilla_tiler::deps::zarr::OpenMode::V3Unlistable
+        )
+    {
         return Err(ZarrError::UnsupportedOperation {
             detail: "Zarr store has no consolidated metadata and does not support directory listing; cannot enumerate group children".into(),
         });
     }
-    Ok(())
+    Ok(group)
 }
 
 pub(super) async fn handle_dataset_keys(
@@ -105,8 +116,8 @@ pub(super) async fn handle_dataset_keys(
     q: &ZarrQuery,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (_, hierarchy, _) = open_store_and_hierarchy(engine, q).await?;
-    require_listable_hierarchy(&hierarchy)?;
-    Ok(json_ok(&json!(hierarchy.group(q.zp.group.as_deref())?.data_variables()), "application/json"))
+    let group = require_listable_group(&hierarchy, q.zp.group.as_deref())?;
+    Ok(json_ok(&json!(group.data_variables()), "application/json"))
 }
 
 pub(super) async fn handle_dataset_dimensions(
@@ -114,8 +125,8 @@ pub(super) async fn handle_dataset_dimensions(
     q: &ZarrQuery,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (_, hierarchy, _) = open_store_and_hierarchy(engine, q).await?;
-    require_listable_hierarchy(&hierarchy)?;
-    Ok(json_ok(&json!(hierarchy.group(q.zp.group.as_deref())?.dimensions()), "application/json"))
+    let group = require_listable_group(&hierarchy, q.zp.group.as_deref())?;
+    Ok(json_ok(&json!(group.dimensions()), "application/json"))
 }
 
 pub(super) async fn handle_dataset_dict(
@@ -123,8 +134,7 @@ pub(super) async fn handle_dataset_dict(
     q: &ZarrQuery,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (_, hierarchy, _) = open_store_and_hierarchy(engine, q).await?;
-    require_listable_hierarchy(&hierarchy)?;
-    let group = hierarchy.group(q.zp.group.as_deref())?;
+    let group = require_listable_group(&hierarchy, q.zp.group.as_deref())?;
     Ok(json_ok(&cogzilla_tiler::zarr::build_zarr_dataset_dict_json(&group), "application/json"))
 }
 

@@ -1714,6 +1714,28 @@ where
             Ok(())
         };
 
+        // If multiple warm decoded hits from the same shard disagree on shard validator (e.g.
+        // chunk 0 warmed at rev-A, shard replaced, chunk 1 warmed at rev-B, then a window covers
+        // both), invalidate those warm hits and refetch the shard's blocks together consistently.
+        let disagreeing_shards: Vec<String> = warm_by_shard
+            .iter()
+            .filter_map(|(shard_key, hits)| {
+                let first = &hits.first()?.validator;
+                hits.iter()
+                    .skip(1)
+                    .any(|h| &h.validator != first)
+                    .then(|| shard_key.clone())
+            })
+            .collect();
+        for shard_key in disagreeing_shards {
+            if let Some(hits) = warm_by_shard.remove(&shard_key) {
+                for hit in hits {
+                    blocks[hit.job.slot] = None;
+                    misses.push(hit.job);
+                }
+            }
+        }
+
         if !misses.is_empty() {
             let inner_indices: Vec<Vec<u64>> =
                 misses.iter().map(|j| j.chunk_coords.clone()).collect();
@@ -6398,6 +6420,218 @@ mod tests {
             both_blocks[1].as_ref().unwrap().data.as_f32_slice(),
             Some(&[20.0f32; 4][..]),
             "cold sibling block (1, 0) must be rev-B"
+        );
+    }
+
+    #[tokio::test]
+    async fn window_read_does_not_mix_two_warm_siblings_from_different_shard_revisions() {
+        use std::sync::Mutex;
+
+        fn build_two_chunk_shard(c0: &[u8], c1: &[u8]) -> Vec<u8> {
+            let mut buf = Vec::new();
+            let off0 = 0u64;
+            let len0 = c0.len() as u64;
+            buf.extend_from_slice(c0);
+            let off1 = buf.len() as u64;
+            let len1 = c1.len() as u64;
+            buf.extend_from_slice(c1);
+            let mut idx = Vec::new();
+            for v in [off0, len0, off1, len1] {
+                idx.extend_from_slice(&v.to_le_bytes());
+            }
+            let crc = crc32c::crc32c(&idx);
+            buf.extend_from_slice(&idx);
+            buf.extend_from_slice(&crc.to_le_bytes());
+            buf
+        }
+
+        struct DecodedCachingShardStore {
+            shard: Mutex<(String, Vec<u8>)>,
+            decoded: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+        }
+
+        impl ZarrStore for DecodedCachingShardStore {
+            fn has_decoded_chunk_cache(&self) -> bool {
+                true
+            }
+
+            fn get_decoded_chunk(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+                self.decoded.lock().unwrap().get(key).cloned()
+            }
+
+            fn put_decoded_chunk(&self, key: &str, bytes: Arc<Vec<u8>>) {
+                self.decoded.lock().unwrap().insert(key.to_string(), bytes);
+            }
+
+            fn get<'a>(&'a self, _key: &'a str) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn get_suffix_with_size_and_validator<'a>(
+                &'a self,
+                _key: &'a str,
+                suffix_bytes: u64,
+            ) -> crate::BoxFuture<
+                'a,
+                Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>,
+            > {
+                Box::pin(async move {
+                    let (rev, bytes) = self.shard.lock().unwrap().clone();
+                    let total = bytes.len() as u64;
+                    let start = total.saturating_sub(suffix_bytes) as usize;
+                    Ok(Some((bytes[start..].to_vec(), total, Some(rev))))
+                })
+            }
+
+            fn get_shard_index_tail_validated<'a>(
+                &'a self,
+                key: &'a str,
+                index_bytes: u64,
+                _demanded_chunks: usize,
+                _total_inner_chunks: usize,
+                _uncompressed_shard_bytes: u64,
+            ) -> crate::BoxFuture<'a, Result<Option<crate::ValidatedShardIndexTail>, ZarrError>> {
+                Box::pin(async move {
+                    let Some((raw, total_size, validator)) = self
+                        .get_suffix_with_size_and_validator(key, index_bytes)
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    let start = total_size.saturating_sub(raw.len() as u64);
+                    Ok(Some(crate::ValidatedShardIndexTail {
+                        tail: crate::ShardIndexTail {
+                            raw,
+                            start,
+                            total_size,
+                        },
+                        validator,
+                    }))
+                })
+            }
+
+            fn get_range_validated<'a>(
+                &'a self,
+                key: &'a str,
+                start: u64,
+                end: u64,
+                validator: Option<&'a str>,
+            ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                let key = key.to_string();
+                let expected = validator.map(str::to_string);
+                Box::pin(async move {
+                    let (rev, bytes) = self.shard.lock().unwrap().clone();
+                    if let Some(ref exp) = expected
+                        && *exp != rev
+                    {
+                        return Err(ZarrError::SourceChanged { key });
+                    }
+                    Ok(Some(bytes[start as usize..end as usize].to_vec()))
+                })
+            }
+        }
+
+        let meta = ArrayMeta::from_v3(
+            br#"{
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [2, 4],
+                "data_type": "float32",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 4]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": "NaN",
+                "codecs": [{
+                    "name": "sharding_indexed",
+                    "configuration": {
+                        "chunk_shape": [2, 2],
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "index_codecs": [
+                            {"name": "bytes", "configuration": {"endian": "little"}},
+                            {"name": "crc32c"}
+                        ],
+                        "index_location": "end"
+                    }
+                }],
+                "dimension_names": ["y", "x"],
+                "attributes": {}
+            }"#,
+        )
+        .unwrap();
+
+        let a0: Vec<u8> = [1.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let a1: Vec<u8> = [2.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b0: Vec<u8> = [10.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b1: Vec<u8> = [20.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let store = DecodedCachingShardStore {
+            shard: Mutex::new(("rev-A".to_string(), build_two_chunk_shard(&a0, &a1))),
+            decoded: Mutex::new(HashMap::new()),
+        };
+
+        let dims = arrange_dims(&meta).unwrap();
+        let grid = ChunkGridDims {
+            ifd_w: 4,
+            ifd_h: 2,
+            tile_w: 2,
+            tile_h: 2,
+        };
+        let caps = ZarrCaps::default();
+
+        // 1. Warm chunk (0, 0) at rev-A.
+        let req0 = ChunkCoordsReadRequest {
+            array_prefix: "",
+            meta: &meta,
+            grid,
+            coords: &[(0, 0)],
+            max_concurrency: 2,
+            caps: &caps,
+            nodata_override: None,
+        };
+        let b_a0 = read_chunk_coords_with_slices_and_caps(&store, &req0, &dims, &[])
+            .await
+            .unwrap();
+        assert_eq!(b_a0[0].as_ref().unwrap().data.as_f32_slice(), Some(&[1.0f32; 4][..]));
+
+        // 2. Replace shard with rev-B, then warm chunk (1, 0) at rev-B.
+        *store.shard.lock().unwrap() = ("rev-B".to_string(), build_two_chunk_shard(&b0, &b1));
+        let req1 = ChunkCoordsReadRequest {
+            array_prefix: "",
+            meta: &meta,
+            grid,
+            coords: &[(1, 0)],
+            max_concurrency: 2,
+            caps: &caps,
+            nodata_override: None,
+        };
+        let b_b1 = read_chunk_coords_with_slices_and_caps(&store, &req1, &dims, &[])
+            .await
+            .unwrap();
+        assert_eq!(b_b1[0].as_ref().unwrap().data.as_f32_slice(), Some(&[20.0f32; 4][..]));
+
+        // 3. Now BOTH (0, 0) [rev-A] and (1, 0) [rev-B] are warm in the decoded cache.
+        //    A window covering both must detect the validator mismatch and return [10, 20], not [1, 20].
+        let req_both = ChunkCoordsReadRequest {
+            array_prefix: "",
+            meta: &meta,
+            grid,
+            coords: &[(0, 0), (1, 0)],
+            max_concurrency: 2,
+            caps: &caps,
+            nodata_override: None,
+        };
+        let both_blocks =
+            read_chunk_coords_with_slices_and_caps(&store, &req_both, &dims, &[])
+                .await
+                .unwrap();
+        assert_eq!(
+            both_blocks[0].as_ref().unwrap().data.as_f32_slice(),
+            Some(&[10.0f32; 4][..]),
+            "double-warm window must not return stale rev-A chunk alongside rev-B sibling"
+        );
+        assert_eq!(
+            both_blocks[1].as_ref().unwrap().data.as_f32_slice(),
+            Some(&[20.0f32; 4][..]),
+            "double-warm window must return rev-B chunk (1, 0)"
         );
     }
 }

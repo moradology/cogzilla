@@ -343,24 +343,15 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                 }
                 continue;
             };
-            // Only pin follow-up range reads (extended footer + row-group I/O) to a validator
-            // captured atomically on the suffix range response itself. If an HTTP origin returns
-            // `ETag` on `HEAD` (`key_validator.probe_key`) but omits `ETag` on `206 Partial
-            // Content`, passing the `HEAD`-only validator to `get_range_validated` /
-            // `get_ranges_for_key_validated` would fail closed with spurious `SourceChanged` on
-            // every read; keep the `HEAD` fallback strictly on `CachedFooterEntry.validator` for
-            // `revalidate_refs()`.
+            // Only attach a validator captured atomically on the suffix range response itself.
+            // Never stitch a separate post-read `HEAD` ETag onto suffix bytes: if the object was
+            // replaced between the suffix read and `HEAD`, revision A's footer would be cached
+            // under revision B's ETag and `revalidate_refs()` would never evict it. When the
+            // suffix response omits a validator, store the entry as unversioned (`None`) so
+            // follow-up range reads do not send an unverified `If-Match` and `revalidate_refs()`
+            // conservatively evicts it on revalidation.
             let range_validator = suffix_validator;
-            let entry_validator = match range_validator.as_ref() {
-                Some(v) => Some(v.clone()),
-                None => {
-                    if let Some(kv) = &self.key_validator {
-                        kv.probe_key(&cand).await
-                    } else {
-                        None
-                    }
-                }
-            };
+            let entry_validator = range_validator.clone();
             let range_validator_ref = range_validator.as_deref();
             let meta = parse_footer_with_fetch(
                 &tail,
@@ -1200,6 +1191,28 @@ mod tests {
             })
         }
 
+        fn get_suffix_with_size_and_validator<'a>(
+            &'a self,
+            key: &'a str,
+            suffix_bytes: u64,
+        ) -> BoxFuture<
+            'a,
+            Result<Option<cogzilla_zarr::store::SuffixWithSizeAndValidator>, ZarrError>,
+        > {
+            let k = key.trim_start_matches('/').to_string();
+            Box::pin(async move {
+                self.0.suffix_calls.fetch_add(1, Ordering::Relaxed);
+                let guard = self.0.objects.lock().unwrap();
+                let Some(data) = guard.get(&k) else {
+                    return Ok(None);
+                };
+                let val = self.0.validators.lock().unwrap().get(&k).cloned();
+                let total = data.len() as u64;
+                let start = total.saturating_sub(suffix_bytes) as usize;
+                Ok(Some((data[start..].to_vec(), total, val)))
+            })
+        }
+
         fn get_ranges_for_key<'a>(
             &'a self,
             key: &'a str,
@@ -1753,26 +1766,24 @@ mod tests {
         .unwrap()
         .with_key_validator(kv);
 
-        // Initial resolve succeeds without sending HEAD-only validator on 206 range reads.
+        // Initial resolve succeeds without sending a HEAD-only validator on 206 range reads.
         let loc_v1 = pstore.resolve_chunk("v/0.0").await.unwrap().expect("v1 loc");
         assert!(
             matches!(loc_v1, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/h1.bin"),
             "expected v1 target, got {loc_v1:?}"
         );
 
-        // Unchanged HEAD validator -> revalidate_refs keeps cache intact.
-        assert!(!pstore.revalidate_refs().await);
-        assert_eq!(pstore.refs_generation(), 0);
-
-        // Replace partition + HEAD validator -> revalidate_refs detects change and evicts cache.
-        *backing.state.lock().unwrap() = ("e:\"v2\"".to_string(), parq_v2);
+        // Because the 206 suffix response omitted a validator, the cached footer is unversioned
+        // (never stitched to a separate HEAD ETag), so revalidate_refs conservatively evicts it.
         assert!(pstore.revalidate_refs().await);
         assert_eq!(pstore.refs_generation(), 1);
 
+        // Replace partition + HEAD validator -> next resolve fetches v2 cleanly.
+        *backing.state.lock().unwrap() = ("e:\"v2\"".to_string(), parq_v2);
         let loc_v2 = pstore.resolve_chunk("v/0.0").await.unwrap().expect("v2 loc");
         assert!(
             matches!(loc_v2, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/h2.bin"),
-            "expected v2 target after HEAD revalidation, got {loc_v2:?}"
+            "expected v2 target after revalidation, got {loc_v2:?}"
         );
     }
 }

@@ -177,10 +177,12 @@ pub fn burn_zones(
                         },
                         tiler_err,
                     )?;
-                    let detected = match resolved_crs {
-                        Some(crs) => Some(crs),
-                        None => resolve_batch_srid(&feats, explicit_crs.is_none(), "zone file")?,
-                    };
+                    let srid_crs = resolve_batch_srid(
+                        &feats,
+                        resolved_crs.is_none() && explicit_crs.is_none(),
+                        "zone file",
+                    )?;
+                    let detected = resolved_crs.or(srid_crs);
                     (feats, detected)
                 }
             }
