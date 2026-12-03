@@ -4376,6 +4376,34 @@ mod writer_tests {
         let file = write_geotiff(&projected, |buf| buf.put_slice(&pixels(&projected)));
         assert_eq!(read_ifd(&file).doubles(33550), [340.0 / 5.0, 20.0 / 3.0, 0.0]);
     }
+
+    #[test]
+    fn extended_shifted_geographic_fiji_antimeridian_geokeys_and_scale() {
+        // Fiji 1986 (EPSG:4720) is a Helmert-shifted geographic CRS in SHIFTED_GCS that
+        // naturally straddles the antimeridian. Verify GeoKeys (1024=2, 2048=4720) and
+        // unwrapped 1.0 deg/px scale on a 2x1 [179°E..-179°W] raster.
+        let spec = GeoTiffSpec {
+            width: 2,
+            height: 1,
+            bbox: [179.0, -18.0, -179.0, -17.0],
+            epsg: 4720,
+            ..planar(GeoTiffSample::U8, 1, GeoTiffPhotometric::MinIsBlack, &[])
+        };
+        let file = write_geotiff(&spec, |buf| buf.put_slice(&[10, 20]));
+        let ifd = read_ifd(&file);
+        assert_eq!(ifd.doubles(33550), [1.0, 1.0, 0.0]);
+        assert_eq!(ifd.doubles(33922), [0.0, 0.0, 0.0, 179.0, -17.0, 0.0]);
+        let gkd = ifd.shorts(34735);
+        // Header [1, 1, 0, num_keys], followed by 4-u16 key records.
+        let pairs: Vec<(u16, u16)> = gkd[4..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|k| (k[0], k[3]))
+            .collect();
+        assert!(pairs.contains(&(1024, 2)), "expected GTModelTypeGeoKey=2 (Geographic), got {pairs:?}");
+        assert!(pairs.contains(&(2048, 4720)), "expected GeographicTypeGeoKey=4720, got {pairs:?}");
+    }
 }
 
 #[cfg(test)]

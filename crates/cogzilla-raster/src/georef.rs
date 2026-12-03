@@ -29,14 +29,28 @@ pub static WGS84_LIKE_GCS: &[u16] = &[
     20046,
 ];
 
+/// Sorted list of Helmert-shifted geographic EPSG codes emitted by the offline EPSG table
+/// generator (`cogzilla-proj::epsg_extended_table::EXTENDED_GCS_TABLE`). Kept separate from
+/// [`WGS84_LIKE_GCS`] because these datums are NOT WGS84-equivalent and require a Helmert shift.
+pub const SHIFTED_GCS: &[u16] = &[
+    4121, 4123, 4124, 4134, 4141, 4143, 4153, 4158, 4162, 4181, 4188, 4191,
+    4193, 4194, 4195, 4196, 4200, 4207, 4216, 4229, 4237, 4242, 4246, 4266,
+    4274, 4299, 4302, 4307, 4313, 4318, 4319, 4322, 4324, 4475, 4606, 4607,
+    4611, 4614, 4622, 4625, 4629, 4633, 4638, 4641, 4644, 4662, 4666, 4673,
+    4679, 4682, 4683, 4690, 4691, 4692, 4699, 4710, 4720, 4726, 4739, 4743,
+    4750, 4754, 5228, 5561, 6207, 6311, 6892, 7683, 8351, 8428,
+];
+
 /// Returns `true` when `code` is a known geographic (degree-based) EPSG code supported by
-/// cogzilla, including WGS84-equivalent datums (`4326`, NAD83, ETRS89, etc.) and datum-shifted
-/// geographic CRSes (CH1903 `4149`/`4150`, NAD27 `4267`, OSGB36 `4277`, Amersfoort `4289`).
+/// cogzilla, including WGS84-equivalent datums (`4326`, NAD83, ETRS89, etc.), hand-picked
+/// datum-shifted geographic CRSes (CH1903 `4149`/`4150`, NAD27 `4267`, OSGB36 `4277`,
+/// Amersfoort `4289`), and the generated [`SHIFTED_GCS`] table.
 #[inline]
 pub fn is_geographic_epsg(code: u16) -> bool {
     code == 4326
         || matches!(code, 4149 | 4150 | 4267 | 4277 | 4289)
         || WGS84_LIKE_GCS.binary_search(&code).is_ok()
+        || SHIFTED_GCS.binary_search(&code).is_ok()
 }
 
 /// Raw GeoTIFF GeoKeys extracted from IFD 0 for closed-form CRS construction.

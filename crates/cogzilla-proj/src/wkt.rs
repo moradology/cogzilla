@@ -98,21 +98,32 @@ pub fn validate_crs_params_against_epsg(
             expected.datum.label()
         ));
     }
-    if let Some(datum_epsg) = params.datum_epsg
-        && let Some(declared_datum) = classify_datum_epsg(datum_epsg)
-        && !declared_datum.matches(expected.datum)
-    {
-        return Err(format!(
-            "datum EPSG:{datum_epsg} ({}) contradicts EPSG:{code} ({})",
-            declared_datum.label(),
-            expected.datum.label()
-        ));
+    if let Some(datum_epsg) = params.datum_epsg {
+        if let Some(declared_datum) = classify_datum_epsg(datum_epsg) {
+            if !declared_datum.matches(expected.datum) {
+                return Err(format!(
+                    "datum EPSG:{datum_epsg} ({}) contradicts EPSG:{code} ({})",
+                    declared_datum.label(),
+                    expected.datum.label()
+                ));
+            }
+        } else if let ExpectedDatum::ShiftedEpsg(exp_datum) = expected.datum
+            && exp_datum != 0
+            && datum_epsg != exp_datum
+        {
+            return Err(format!(
+                "datum EPSG:{datum_epsg} contradicts EPSG:{code} (expected datum EPSG:{exp_datum})"
+            ));
+        }
     }
 
     // 3. Base geographic CRS EPSG code (for projected CRSes)
     if let Some(base_geog) = params.base_geog_epsg {
         let declared_datum = if let Ok(geog_model) = CrsModel::from_epsg(base_geog) {
-            Some(DeclaredDatum::from_expected(datum_from_model(&geog_model)))
+            Some(DeclaredDatum::from_expected(datum_from_model(
+                base_geog,
+                &geog_model,
+            )))
         } else {
             classify_geog_epsg(base_geog)
         };
@@ -305,6 +316,9 @@ enum ExpectedDatum {
     Sjtsk,
     Kertau,
     Tananarive,
+    /// Any other Helmert-shifted historical datum identified by its EPSG datum code
+    /// (or `0` when no EPSG datum code is recorded).
+    ShiftedEpsg(u16),
 }
 
 impl ExpectedDatum {
@@ -318,6 +332,7 @@ impl ExpectedDatum {
             Self::Sjtsk => "S-JTSK",
             Self::Kertau => "Kertau",
             Self::Tananarive => "Tananarive",
+            Self::ShiftedEpsg(_) => "non-WGS84 shifted datum",
         }
     }
 }
@@ -325,7 +340,7 @@ impl ExpectedDatum {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DeclaredDatum {
     Known(ExpectedDatum),
-    OtherNonWgs84(String),
+    OtherNonWgs84 { label: String, epsg: Option<u16> },
 }
 
 impl DeclaredDatum {
@@ -334,13 +349,20 @@ impl DeclaredDatum {
     }
 
     fn matches(&self, expected: ExpectedDatum) -> bool {
-        matches!(self, Self::Known(d) if *d == expected)
+        match (self, expected) {
+            (Self::Known(d), exp) => *d == exp,
+            (Self::OtherNonWgs84 { epsg: Some(d), .. }, ExpectedDatum::ShiftedEpsg(exp)) => {
+                exp == 0 || *d == exp
+            }
+            (Self::OtherNonWgs84 { epsg: None, .. }, ExpectedDatum::ShiftedEpsg(_)) => true,
+            (Self::OtherNonWgs84 { .. }, _) => false,
+        }
     }
 
     fn label(&self) -> &str {
         match self {
             Self::Known(d) => d.label(),
-            Self::OtherNonWgs84(name) => name.as_str(),
+            Self::OtherNonWgs84 { label, .. } => label.as_str(),
         }
     }
 }
@@ -466,7 +488,7 @@ struct ExpectedEpsgParams {
     linear_unit_m: Option<f64>,
 }
 
-fn datum_from_model(model: &CrsModel) -> ExpectedDatum {
+fn datum_from_model(code: u16, model: &CrsModel) -> ExpectedDatum {
     match model {
         CrsModel::DatumShifted { helmert, .. } => {
             if *helmert == HelmertTransform::NAD27_TO_WGS84 {
@@ -484,7 +506,16 @@ fn datum_from_model(model: &CrsModel) -> ExpectedDatum {
             } else if *helmert == HelmertTransform::TANANARIVE_TO_WGS84 {
                 ExpectedDatum::Tananarive
             } else {
-                ExpectedDatum::Wgs84Like
+                match crate::epsg_extended::lookup_datum_epsg(code).unwrap_or(0) {
+                    6267 => ExpectedDatum::Nad27,
+                    6277 => ExpectedDatum::Osgb36,
+                    6289 => ExpectedDatum::Amersfoort,
+                    6149 | 6150 => ExpectedDatum::Ch1903,
+                    6156 => ExpectedDatum::Sjtsk,
+                    6245 => ExpectedDatum::Kertau,
+                    6297 => ExpectedDatum::Tananarive,
+                    other => ExpectedDatum::ShiftedEpsg(other),
+                }
             }
         }
         _ => ExpectedDatum::Wgs84Like,
@@ -499,7 +530,7 @@ fn ellipsoid_to_a_rf(ellip: Ellipsoid) -> (f64, f64) {
 impl ExpectedEpsgParams {
     fn from_epsg_and_model(code: u16, model: &CrsModel) -> Self {
         let is_geographic = model.is_geographic();
-        let datum = datum_from_model(model);
+        let datum = datum_from_model(code, model);
         let non_greenwich_pm_allowed = matches!(code, 2065 | 5221 | 29702);
 
         let method = match model.unshifted() {
@@ -587,6 +618,85 @@ impl ExpectedEpsgParams {
                 datum,
                 ellipsoid_a: def.a,
                 ellipsoid_rf: def.rf,
+                allow_sphere: false,
+                non_greenwich_pm_allowed,
+                method,
+                lon0_deg,
+                lat0_deg,
+                k0,
+                standard_parallels,
+                false_easting_m: fe,
+                false_northing_m: fn_,
+                linear_unit_m,
+            };
+        }
+
+        // Extended table-driven projected EPSG codes also carry exact ellipsoid and parameters.
+        if let Some((ext_method, a, rf, p, unit)) = crate::epsg_extended::lookup_proj_params(code) {
+            use crate::epsg_extended::ExtMethod;
+            let u = unit_metres(unit);
+            let (lon0_deg, lat0_deg, k0, standard_parallels, fe, fn_) = match ext_method {
+                ExtMethod::Tm | ExtMethod::Lcc1sp | ExtMethod::ObliqueStere => (
+                    Some(p[1]),
+                    Some(p[0]),
+                    Some(p[2]),
+                    None,
+                    Some(p[3] * u),
+                    Some(p[4] * u),
+                ),
+                ExtMethod::Lcc2sp | ExtMethod::Albers => (
+                    Some(p[3]),
+                    Some(p[2]),
+                    None,
+                    Some((p[0], p[1])),
+                    Some(p[4] * u),
+                    Some(p[5] * u),
+                ),
+                ExtMethod::PolarTs => (
+                    Some(p[1]),
+                    Some(if p[0] >= 0.0 { 90.0 } else { -90.0 }),
+                    None,
+                    None,
+                    Some(p[2] * u),
+                    Some(p[3] * u),
+                ),
+                ExtMethod::PolarK => (
+                    Some(p[2]),
+                    Some(if p[0] >= 0.0 { 90.0 } else { -90.0 }),
+                    Some(p[1]),
+                    None,
+                    Some(p[3] * u),
+                    Some(p[4] * u),
+                ),
+                ExtMethod::Laea | ExtMethod::Somerc => {
+                    (Some(p[1]), Some(p[0]), None, None, Some(p[2] * u), Some(p[3] * u))
+                }
+                ExtMethod::Sinusoidal | ExtMethod::EqualEarth => {
+                    (Some(p[0]), None, None, None, Some(p[1] * u), Some(p[2] * u))
+                }
+                ExtMethod::Cea | ExtMethod::Merc2sp => {
+                    (Some(p[1]), None, None, None, Some(p[2] * u), Some(p[3] * u))
+                }
+                ExtMethod::Merc1sp => {
+                    (Some(p[0]), None, Some(p[1]), None, Some(p[2] * u), Some(p[3] * u))
+                }
+                ExtMethod::Eqc => {
+                    (Some(p[2]), Some(p[0]), None, None, Some(p[3] * u), Some(p[4] * u))
+                }
+                ExtMethod::OmercA | ExtMethod::OmercB => (
+                    Some(p[1]),
+                    Some(p[0]),
+                    Some(p[4]),
+                    None,
+                    Some(p[5] * u),
+                    Some(p[6] * u),
+                ),
+            };
+            return Self {
+                is_geographic,
+                datum,
+                ellipsoid_a: a,
+                ellipsoid_rf: rf,
                 allow_sphere: false,
                 non_greenwich_pm_allowed,
                 method,
@@ -737,32 +847,46 @@ fn classify_datum_name(name: &str) -> Option<DeclaredDatum> {
     }
 
     // Well-known historical non-WGS84 datums not modelled as WGS84-like
-    for (pat, label) in [
-        ("european datum 1950", "ED50"),
-        ("ed50", "ED50"),
-        ("ed 50", "ED50"),
-        ("deutsches hauptdreiecksnetz", "DHDN"),
-        ("dhdn", "DHDN"),
-        ("potsdam", "Potsdam/DHDN"),
-        ("tokyo", "Tokyo"),
-        ("pulkovo 1942", "Pulkovo 1942"),
-        ("pulkovo", "Pulkovo"),
-        ("south american datum 1969", "SAD69"),
-        ("sad69", "SAD69"),
-        ("australian geodetic datum", "AGD"),
-        ("agd66", "AGD66"),
-        ("agd84", "AGD84"),
-        ("new zealand geodetic datum 1949", "NZGD49"),
-        ("nzgd49", "NZGD49"),
-        ("indian 1975", "Indian 1975"),
-        ("indian 1954", "Indian 1954"),
-        ("nouvelle triangulation francaise", "NTF"),
-        ("monte mario", "Monte Mario"),
-        ("rome 1940", "Rome 1940"),
-        ("militar geographisches institut", "MGI"),
+    // More specific vintages must precede generic prefixes (e.g. ED50(1977) before ED50,
+    // Pulkovo 1942(58)/(83) before Pulkovo 1942).
+    for (pat, label, epsg) in [
+        ("european datum 1950 1977", "ED50(1977)", Some(6154)),
+        ("european datum 1950 1987", "ED50(1987)", Some(6231)),
+        ("european datum 1950", "ED50", Some(6230)),
+        ("ed50 1977", "ED50(1977)", Some(6154)),
+        ("ed50 1987", "ED50(1987)", Some(6231)),
+        ("ed50", "ED50", Some(6230)),
+        ("ed 50", "ED50", Some(6230)),
+        ("deutsches hauptdreiecksnetz", "DHDN", Some(6314)),
+        ("dhdn", "DHDN", Some(6314)),
+        ("potsdam", "Potsdam/DHDN", Some(6314)),
+        ("tokyo", "Tokyo", Some(6301)),
+        ("pulkovo 1942 58", "Pulkovo 1942(58)", Some(6179)),
+        ("pulkovo 1942 83", "Pulkovo 1942(83)", Some(6178)),
+        ("pulkovo 1942", "Pulkovo 1942", Some(6284)),
+        ("pulkovo", "Pulkovo", None),
+        ("south american datum 1969", "SAD69", Some(6618)),
+        ("sad69", "SAD69", Some(6618)),
+        ("australian geodetic datum 1966", "AGD66", Some(6202)),
+        ("australian geodetic datum 1984", "AGD84", Some(6203)),
+        ("agd66", "AGD66", Some(6202)),
+        ("agd84", "AGD84", Some(6203)),
+        ("australian geodetic datum", "AGD", None),
+        ("new zealand geodetic datum 1949", "NZGD49", Some(6272)),
+        ("nzgd49", "NZGD49", Some(6272)),
+        ("rt90", "RT90", Some(6124)),
+        ("indian 1975", "Indian 1975", Some(6240)),
+        ("indian 1954", "Indian 1954", Some(6239)),
+        ("nouvelle triangulation francaise", "NTF", Some(6275)),
+        ("monte mario", "Monte Mario", Some(6265)),
+        ("rome 1940", "Rome 1940", Some(6265)),
+        ("militar geographisches institut", "MGI", Some(6312)),
     ] {
         if norm.contains(pat) {
-            return Some(DeclaredDatum::OtherNonWgs84(label.to_string()));
+            return Some(DeclaredDatum::OtherNonWgs84 {
+                label: label.to_string(),
+                epsg,
+            });
         }
     }
 
@@ -814,26 +938,76 @@ fn classify_datum_epsg(code: u16) -> Option<DeclaredDatum> {
         6156 => Some(DeclaredDatum::Known(ExpectedDatum::Sjtsk)),
         6245 => Some(DeclaredDatum::Known(ExpectedDatum::Kertau)),
         6297 => Some(DeclaredDatum::Known(ExpectedDatum::Tananarive)),
-        6230 => Some(DeclaredDatum::OtherNonWgs84("ED50".into())),
-        6314 => Some(DeclaredDatum::OtherNonWgs84("DHDN".into())),
-        6301 => Some(DeclaredDatum::OtherNonWgs84("Tokyo".into())),
-        6284 => Some(DeclaredDatum::OtherNonWgs84("Pulkovo 1942".into())),
-        6618 => Some(DeclaredDatum::OtherNonWgs84("SAD69".into())),
-        6202 | 6203 => Some(DeclaredDatum::OtherNonWgs84("AGD".into())),
-        6272 => Some(DeclaredDatum::OtherNonWgs84("NZGD49".into())),
+        6230 => Some(DeclaredDatum::OtherNonWgs84 {
+            label: "ED50".into(),
+            epsg: Some(6230),
+        }),
+        6314 => Some(DeclaredDatum::OtherNonWgs84 {
+            label: "DHDN".into(),
+            epsg: Some(6314),
+        }),
+        6301 => Some(DeclaredDatum::OtherNonWgs84 {
+            label: "Tokyo".into(),
+            epsg: Some(6301),
+        }),
+        6284 => Some(DeclaredDatum::OtherNonWgs84 {
+            label: "Pulkovo 1942".into(),
+            epsg: Some(6284),
+        }),
+        6618 => Some(DeclaredDatum::OtherNonWgs84 {
+            label: "SAD69".into(),
+            epsg: Some(6618),
+        }),
+        6202 => Some(DeclaredDatum::OtherNonWgs84 {
+            label: "AGD66".into(),
+            epsg: Some(6202),
+        }),
+        6203 => Some(DeclaredDatum::OtherNonWgs84 {
+            label: "AGD84".into(),
+            epsg: Some(6203),
+        }),
+        6272 => Some(DeclaredDatum::OtherNonWgs84 {
+            label: "NZGD49".into(),
+            epsg: Some(6272),
+        }),
         _ => None,
     }
 }
 
 fn classify_geog_epsg(code: u16) -> Option<DeclaredDatum> {
     match code {
-        4230 => Some(DeclaredDatum::OtherNonWgs84("ED50".into())),
-        4314 => Some(DeclaredDatum::OtherNonWgs84("DHDN".into())),
-        4301 => Some(DeclaredDatum::OtherNonWgs84("Tokyo".into())),
-        4284 => Some(DeclaredDatum::OtherNonWgs84("Pulkovo 1942".into())),
-        4618 => Some(DeclaredDatum::OtherNonWgs84("SAD69".into())),
-        4202 | 4203 => Some(DeclaredDatum::OtherNonWgs84("AGD".into())),
-        4272 => Some(DeclaredDatum::OtherNonWgs84("NZGD49".into())),
+        4230 => Some(DeclaredDatum::OtherNonWgs84 {
+            label: "ED50".into(),
+            epsg: Some(6230),
+        }),
+        4314 => Some(DeclaredDatum::OtherNonWgs84 {
+            label: "DHDN".into(),
+            epsg: Some(6314),
+        }),
+        4301 => Some(DeclaredDatum::OtherNonWgs84 {
+            label: "Tokyo".into(),
+            epsg: Some(6301),
+        }),
+        4284 => Some(DeclaredDatum::OtherNonWgs84 {
+            label: "Pulkovo 1942".into(),
+            epsg: Some(6284),
+        }),
+        4618 => Some(DeclaredDatum::OtherNonWgs84 {
+            label: "SAD69".into(),
+            epsg: Some(6618),
+        }),
+        4202 => Some(DeclaredDatum::OtherNonWgs84 {
+            label: "AGD66".into(),
+            epsg: Some(6202),
+        }),
+        4203 => Some(DeclaredDatum::OtherNonWgs84 {
+            label: "AGD84".into(),
+            epsg: Some(6203),
+        }),
+        4272 => Some(DeclaredDatum::OtherNonWgs84 {
+            label: "NZGD49".into(),
+            epsg: Some(6272),
+        }),
         _ => None,
     }
 }

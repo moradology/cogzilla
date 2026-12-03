@@ -41,6 +41,8 @@ pub mod crs;
 pub mod ellipsoid;
 pub mod epsg;
 mod epsg_def;
+pub mod epsg_extended;
+pub mod epsg_extended_table;
 pub mod epsg_table;
 pub mod gcp;
 pub mod geodesic;
