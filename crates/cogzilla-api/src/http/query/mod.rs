@@ -204,7 +204,7 @@ pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
                 }
             }
             "tilesize" | "tile_size" | "size" => {
-                if let Ok(sz) = percent_decode(v).trim().parse::<u32>() {
+                if let Some(sz) = crate::http::parsing::parse_u32_like(&percent_decode(v)) {
                     zp.tilesize = Some(sz);
                 }
             }
