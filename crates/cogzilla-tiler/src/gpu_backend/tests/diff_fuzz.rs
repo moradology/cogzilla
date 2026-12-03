@@ -237,11 +237,22 @@ fn assert_f32_parity(
             let i = y * w + x;
             let (gv, cv) = (gpu[i], cpu[i]);
             assert_eq!(
-                gv.is_finite(),
-                cv.is_finite(),
-                "{ctx}: finiteness mismatch at ({x},{y}): gpu={gv:?} cpu={cv:?}"
+                gv.is_nan(),
+                cv.is_nan(),
+                "{ctx}: NaN mismatch at ({x},{y}): gpu={gv:?} cpu={cv:?}"
             );
-            if gv.is_finite() {
+            assert_eq!(
+                gv.is_infinite(),
+                cv.is_infinite(),
+                "{ctx}: Inf mismatch at ({x},{y}): gpu={gv:?} cpu={cv:?}"
+            );
+            if gv.is_infinite() {
+                assert_eq!(
+                    gv.is_sign_positive(),
+                    cv.is_sign_positive(),
+                    "{ctx}: Inf sign mismatch at ({x},{y}): gpu={gv:?} cpu={cv:?}"
+                );
+            } else if gv.is_finite() {
                 let err = (gv - cv).abs();
                 let limit = abs_tol.max(rel_tol * cv.abs());
                 assert!(
@@ -264,10 +275,11 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
         return;
     };
 
-    // Pin 1: colormap_name=accent + IndexedU8 (asserts indexed path selected + 0 class flips)
+    // Pin 1: colormap_name=accent + IndexedU8 (actually dispatches OutputFormat::Png -> IndexedU8
+    // on an odd-width 17x19 grid, decodes PNG, and asserts exact classes + transparency!)
     {
-        let w = 32u32;
-        let h = 32u32;
+        let w = 17u32;
+        let h = 19u32;
         let mut vals = vec![0.0f32; (w * h) as usize];
         for i in 0..vals.len() {
             vals[i] = if i % 17 == 0 { f32::NAN } else { (i % 8) as f32 };
@@ -283,14 +295,14 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
             rescale_max: 7.0,
             colormap: accent,
             resample: ResampleMode::Nearest,
-            format: OutputFormat::RawRgba,
+            format: OutputFormat::Png,
         };
         let lut = style.colormap.lut().rgb;
         assert!(
             lut_supports_indexed_u8(&lut),
             "pin1: Accent palette has identical entries 0/1 so lut_supports_indexed_u8 must be true"
         );
-        let gpu_rgba = gpu
+        let png_bytes = gpu
             .try_render_bbox_single_band_with_lut(
                 None,
                 BboxCoordSource::Separable { u: &u, v: &v },
@@ -301,17 +313,24 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
                     return_mask: true,
                 },
             )
-            .expect("pin1: GPU must dispatch Accent colormap");
+            .expect("pin1: GPU must dispatch Accent IndexedU8 PNG");
+        // Verify PNG color_type == 3 (indexed-color PLTE, proving IndexedU8 shader path ran!)
+        assert!(png_bytes.len() > 26 && &png_bytes[..8] == b"\x89PNG\r\n\x1a\n", "pin1: valid PNG");
+        assert_eq!(png_bytes[25], 3, "pin1: expected indexed-color PNG (color_type=3), got {}", png_bytes[25]);
+        let decoded = cogzilla_codec::decode_image(&png_bytes, cogzilla_codec::ImageFormatHint::Png)
+            .expect("pin1: decode Accent PNG");
+        assert_eq!(decoded.channels, 4, "pin1: expected RGBA decoded PNG");
+        let gpu_rgba = &decoded.pixels;
         let mut cpu_rgba = vec![0u8; (w * h * 4) as usize];
         let inv = 255.0 / cogzilla_raster::safe_rescale_denom(0.0, 7.0);
         for i in 0..vals.len() {
             if vals[i].is_finite() {
-                let idx = ((vals[i] * inv).clamp(0.0, 255.0).round() as usize).min(255);
+                let idx = ((vals[i] * inv).clamp(0.0, 255.0) as usize).min(255);
                 let [r, g, b] = lut[idx];
                 cpu_rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
             }
         }
-        assert_rgba_parity(&gpu_rgba, &cpu_rgba, w as usize, h as usize, 0, "pin1 accent");
+        assert_rgba_parity(gpu_rgba, &cpu_rgba, w as usize, h as usize, 0, "pin1 accent IndexedU8 PNG");
     }
 
     // Pin 2: viridis + color_formula=Gamma RGB 2.0 (dispatch + readback parity)
@@ -399,23 +418,45 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
                 "pin3b mean overflow at {i}: {v:?} (expected finite 1e38)"
             );
         }
+
+        // Pin 3c: Opposite-sign extreme quantile [-3e38, +3e38] at p25 must produce finite -1.5e38 (no hi-lo overflow)
+        let q_lo = vec![-3.0e38f32; npix];
+        let q_hi = vec![3.0e38f32; npix];
+        let refs_q: [&[f32]; 2] = [&q_lo, &q_hi];
+        let gpu_p25 = gpu
+            .try_composite_mosaic(&MosaicCompositeRequest {
+                width: w,
+                height: h,
+                input: MosaicCompositeInput::Single(&refs_q),
+                method: GpuPixelSelection::Percentile(25),
+                output: MosaicCompositeOutput::F32,
+            })
+            .and_then(MosaicCompositeResult::into_f32)
+            .expect("pin3c: GPU must dispatch Percentile(25) on [-3e38, +3e38]");
+        for (i, &v) in gpu_p25.iter().enumerate() {
+            assert!(
+                v.is_finite() && (v - (-1.5e38)).abs() <= 1e33,
+                "pin3c opposite-sign p25 overflow at {i}: {v:?} (expected -1.5e38)"
+            );
+        }
     }
 
-    // Pin 4: rescale=[-3e38, 3e38] + degenerate a==b + inverted a>b
+    // Pin 4: rescale=[-3e38, 3e38] + degenerate a==b + inverted a>b (check RGB values, not just alpha!)
     {
         let w = 16u32;
         let h = 16u32;
-        let vals: Vec<f32> = (0..256).map(|i| (-2.5e38f64 + (i as f64 / 255.0) * 5.0e38f64) as f32).collect();
-        let band = make_f32_band(w, h, &vals);
-        let grid = [Some(&band)];
-        let src = BandSource::new(w, h, w, h, 0, 0, 1, 1, &grid);
+        let vals_extreme: Vec<f32> = (0..256).map(|i| (-2.5e38f64 + (i as f64 / 255.0) * 5.0e38f64) as f32).collect();
+        let vals_unit: Vec<f32> = (0..256).map(|i| (i as f32 / 255.0) * 100.0).collect();
         let u: Vec<f32> = (0..w).map(|i| i as f32).collect();
         let v: Vec<f32> = (0..h).map(|i| i as f32).collect();
-        for (rmin, rmax, label) in [
-            (-3.0e38f32, 3.0e38f32, "extreme_3e38"),
-            (42.0f32, 42.0f32, "degenerate_eq"),
-            (100.0f32, 0.0f32, "inverted"),
+        for (vals, rmin, rmax, label) in [
+            (&vals_extreme, -3.0e38f32, 3.0e38f32, "extreme_3e38"),
+            (&vals_unit, 42.0f32, 42.0f32, "degenerate_eq"),
+            (&vals_unit, 100.0f32, 0.0f32, "inverted"),
         ] {
+            let band = make_f32_band(w, h, vals);
+            let grid = [Some(&band)];
+            let src = BandSource::new(w, h, w, h, 0, 0, 1, 1, &grid);
             let style = SingleBandStyle {
                 rescale_min: rmin,
                 rescale_max: rmax,
@@ -436,18 +477,30 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
                     },
                 )
                 .unwrap_or_else(|| panic!("pin4 ({label}): GPU must dispatch"));
-            assert_eq!(gpu_rgba.len(), 256 * 4);
-            for px in gpu_rgba.chunks_exact(4) {
-                assert_eq!(px[3], 255, "pin4 ({label}): valid finite pixel must stay opaque");
+            let denom = cogzilla_raster::safe_rescale_denom(rmin, rmax);
+            let inv = if denom.is_finite() { 255.0 / denom } else { 0.0 };
+            let mut cpu_rgba = vec![0u8; 256 * 4];
+            for (i, &val) in vals.iter().enumerate() {
+                let idx = (((val - rmin) * inv).clamp(0.0, 255.0) as usize).min(255);
+                let [r, g, b] = lut[idx];
+                cpu_rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
             }
+            assert_rgba_parity(&gpu_rgba, &cpu_rgba, w as usize, h as usize, 1, &format!("pin4 {label}"));
         }
     }
 
-    // Pin 5: Terrain-RGB at 0.0499f32 -> exact 24-bit code 100000 (0-level tolerance!)
+    // Pin 5: Terrain-RGB exact 24-bit codes around positive & negative rounding boundaries:
+    // +0.0499f32 -> 100000, -0.05f32 -> 99999, +0.05f32 -> 100001, -0.0499f32 -> 100000
     {
-        let w = 8u32;
-        let h = 8u32;
-        let vals = vec![0.0499f32; (w * h) as usize];
+        let w = 4u32;
+        let h = 1u32;
+        let cases: [(f32, u32); 4] = [
+            (0.0499f32, 100_000),
+            (-0.05f32, 99_999),
+            (0.05f32, 100_001),
+            (-0.0499f32, 100_000),
+        ];
+        let vals: Vec<f32> = cases.iter().map(|&(e, _)| e).collect();
         let band = make_f32_band(w, h, &vals);
         let grid = [Some(&band)];
         let src = BandSource::new(w, h, w, h, 0, 0, 1, 1, &grid);
@@ -466,11 +519,11 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
                 true,
             )
             .expect("pin5: GPU must dispatch TerrainRgb");
-        for (i, px) in gpu_rgba.chunks_exact(4).enumerate() {
+        for (i, (px, &(elev, exp_code))) in gpu_rgba.chunks_exact(4).zip(&cases).enumerate() {
             let code = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
             assert_eq!(
-                code, 100_000,
-                "pin5: Terrain-RGB(0.0499f32) at px {i} must decode to 100000, got {code} (rgba={px:?})"
+                code, exp_code,
+                "pin5: Terrain-RGB({elev:?}) at px {i} must decode to {exp_code}, got {code} (rgba={px:?})"
             );
             assert_eq!(px[3], 255);
         }
@@ -996,11 +1049,17 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
         (GpuPixelSelection::Iqr, Selection::Iqr),
         (GpuPixelSelection::Medoid, Selection::Medoid),
     ];
-    for case in 0..per_pipe {
+    // Guarantee deterministic coverage of all 10 GPU mosaic selectors first, then randomized draws!
+    let total_mosaic = per_pipe.max(mosaic_modes.len());
+    for case in 0..total_mosaic {
         let (dw, dh) = *rng.pick(odd_dims);
         let npix = dw * dh;
         let n_scenes = 2 + rng.usize(7); // 2..=8 scenes
-        let &(gpu_sel, cpu_sel) = rng.pick(mosaic_modes);
+        let &(gpu_sel, cpu_sel) = if case < mosaic_modes.len() {
+            &mosaic_modes[case]
+        } else {
+            rng.pick(mosaic_modes)
+        };
         let mut scenes: Vec<Vec<f32>> = Vec::with_capacity(n_scenes);
         for _ in 0..n_scenes {
             let mut s = Vec::with_capacity(npix);

@@ -166,8 +166,10 @@ def build_fixtures(tmp: Path) -> dict[str, tuple[Path, np.dtype, float | int]]:
     tf64 = from_bounds(*FIXTURE_BBOX, w64, h64)
     yy64, xx64 = np.mgrid[0:h64, 0:w64].astype(np.int64)
     nodata_64 = (1 << 53) + 1  # 9_007_199_254_740_993
-    i64 = ((1 << 53) + 3 + xx64 * 3 + yy64 * 197).astype(np.int64)
+    alt_nodata_64 = (1 << 53) + 3  # 9_007_199_254_740_995 (placed at a 8x8 block hit by 64->32 nearest)
+    i64 = ((1 << 53) + 5 + xx64 * 3 + yy64 * 197).astype(np.int64)
     i64[20:30, 20:30] = nodata_64
+    i64[10:18, 10:18] = alt_nodata_64
     p_i64 = tmp / "i64_exact.tif"
     with rasterio.open(
         p_i64, "w", driver="GTiff", width=w64, height=h64, count=1, dtype="int64",
@@ -188,7 +190,8 @@ def build_fixtures(tmp: Path) -> dict[str, tuple[Path, np.dtype, float | int]]:
     out["u64_exact"] = (p_u64, np.dtype("uint64"), nodata_64)
 
     # 6. Int64 & UInt64 > 2^53 with NO GDAL_NODATA tag (for override & no-nodata parity checks)
-    i64_no_nd = ((1 << 53) + 3 + xx64 * 3 + yy64 * 197).astype(np.int64)
+    i64_no_nd = ((1 << 53) + 5 + xx64 * 3 + yy64 * 197).astype(np.int64)
+    i64_no_nd[10:18, 10:18] = alt_nodata_64
     p_i64_no_nd = tmp / "i64_no_nodata.tif"
     with rasterio.open(
         p_i64_no_nd, "w", driver="GTiff", width=w64, height=h64, count=1, dtype="int64",
@@ -207,6 +210,18 @@ def build_fixtures(tmp: Path) -> dict[str, tuple[Path, np.dtype, float | int]]:
     ) as ds:
         ds.write(u64_no_nd, 1)
     out["u64_no_nodata"] = (p_u64_no_nd, np.dtype("uint64"), 0)
+
+    # 7. Signed negative Float64 fixture (verifies 1-pixel RMS(-3.0) == +3.0 matching GDAL)
+    f64_neg = np.full((32, 32), -3.0, dtype=np.float64)
+    f64_neg[8:16, 8:16] = -9999.0
+    p_f64_neg = tmp / "f64_signed_rms.tif"
+    with rasterio.open(
+        p_f64_neg, "w", driver="GTiff", width=32, height=32, count=1, dtype="float64",
+        crs="EPSG:4326", transform=from_bounds(*FIXTURE_BBOX, 32, 32),
+        tiled=True, blockxsize=32, blockysize=32, compress="deflate", nodata=-9999.0,
+    ) as ds:
+        ds.write(f64_neg, 1)
+    out["f64_signed_rms"] = (p_f64_neg, np.dtype("float64"), -9999.0)
 
     return out
 
@@ -571,8 +586,28 @@ def compare_against_gdal(
             tol_p99, tol_max = 0.06, 0.15
 
     min_mask = 96.0 if mode in {"cubic", "cubic_spline", "lanczos", "gauss"} else 98.0
-    ok = mask_pct >= min_mask and p99_err <= tol_p99 and max_err <= tol_max
-    return ok, f"dtype={cw_dtype} mask={mask_pct:.2f}% MAE={mae:.5f} p99={p99_err:.5f} max={max_err:.5f}"
+    # Also enforce nodata-hole recall so a fake all-valid mask cannot pass when holes are small (<2%).
+    ref_holes = ~ref_valid
+    hole_recall = (
+        float(np.mean(~cw_valid[ref_holes])) * 100.0 if int(ref_holes.sum()) >= 4 else 100.0
+    )
+    # Separable convolution kernels in GDAL dilate a 4x4 nodata hole by 1 px on the border (25 px)
+    # whereas Cogzilla normalizes valid weights on the border (16 interior px -> 64.0% recall).
+    # A fake all-valid mask scores 0.0%, so 55% still rejects broken masking while allowing the
+    # 1-px GDAL boundary convention.
+    min_hole_recall = (
+        55.0 if mode in {"bilinear", "cubic", "cubic_spline", "lanczos", "gauss"} else 85.0
+    )
+    ok = (
+        mask_pct >= min_mask
+        and hole_recall >= min_hole_recall
+        and p99_err <= tol_p99
+        and max_err <= tol_max
+    )
+    return (
+        ok,
+        f"dtype={cw_dtype} mask={mask_pct:.2f}% hole_recall={hole_recall:.1f}% MAE={mae:.5f} p99={p99_err:.5f} max={max_err:.5f}",
+    )
 
 
 def run_oracle(cogzilla_bin: Path, json_out: Path | None) -> int:
@@ -765,10 +800,11 @@ def run_oracle(cogzilla_bin: Path, json_out: Path | None) -> int:
                                 cw_data, _, cw_dt, _ = decode_cw_tif(r.content)
                             cw_valid = cw_data != fx_dtype.type(nd_param)
                             ref_data, ref_valid = analytical_nearest_64bit(fx_path, FIXTURE_BBOX, 32, 32, nd_param)
-                            # Verify masked pixel is filled with the requested nodata sentinel (not file's old sentinel)
-                            fill_ok = bool((cw_data[~ref_valid] == fx_dtype.type(nd_param)).all()) if (~ref_valid).any() else True
+                            # Require non-empty hole so override assertions are never vacuous!
+                            has_holes = int((~ref_valid).sum()) >= 4 and int((~cw_valid).sum()) >= 4
+                            fill_ok = has_holes and bool((cw_data[~ref_valid] == fx_dtype.type(nd_param)).all())
                             ok, detail = compare_against_gdal(cw_data, cw_valid, cw_dt, ref_data, ref_valid, fx_dtype, "nearest")
-                            rec(label, ok and fill_ok, f"fill_ok={fill_ok} {detail}", url)
+                            rec(label, ok and fill_ok, f"holes={int((~cw_valid).sum())} fill_ok={fill_ok} {detail}", url)
 
                 for fx_name in ("i64_no_nodata", "u64_no_nodata"):
                     fx_path, fx_dtype, _ = fixtures[fx_name]
@@ -794,13 +830,29 @@ def run_oracle(cogzilla_bin: Path, json_out: Path | None) -> int:
                                 else np.ones_like(cw_data, dtype=bool)
                             )
                             ref_data, ref_valid = analytical_nearest_64bit(fx_path, FIXTURE_BBOX, 32, 32, nd_param)
-                            fill_ok = (
-                                bool((cw_data[~ref_valid] == fx_dtype.type(nd_param)).all())
-                                if (nd_param is not None and (~ref_valid).any())
-                                else True
-                            )
+                            if nd_param is not None:
+                                fill_ok = (
+                                    int((~ref_valid).sum()) >= 4
+                                    and int((~cw_valid).sum()) >= 4
+                                    and bool((cw_data[~ref_valid] == fx_dtype.type(nd_param)).all())
+                                )
+                            else:
+                                fill_ok = True
                             ok, detail = compare_against_gdal(cw_data, cw_valid, cw_dt, ref_data, ref_valid, fx_dtype, "nearest")
-                            rec(label, ok and fill_ok, f"fill_ok={fill_ok} {detail}", url)
+                            rec(label, ok and fill_ok, f"holes={int((~cw_valid).sum())} fill_ok={fill_ok} {detail}", url)
+
+                # ── 7. Single-pixel RMS(-3.0) == +3.0 (matching GDAL, catches signed 1-pixel shortcut) ──
+                neg_path, neg_dt, _ = fixtures["f64_signed_rms"]
+                url = f"/cog/bbox/{bbox_str}/32x32.npy?url={q(neg_path)}&resampling=rms"
+                r = client.get(base + url)
+                if r.status_code != 200:
+                    rec("SIGNED-RMS f64_signed_rms 1:1 rms .npy", False, f"HTTP {r.status_code}: {r.text[:80]}", url)
+                else:
+                    cw_data, cw_valid, cw_dt = decode_cw_npy(r.content)
+                    ref_data, ref_valid = gdal_reproject_ref(neg_path, FIXTURE_BBOX, "EPSG:4326", 32, 32, "rms")
+                    ok, detail = compare_against_gdal(cw_data, cw_valid, cw_dt, ref_data, ref_valid, neg_dt, "rms")
+                    pos_ok = bool(cw_valid.any() and (cw_data[cw_valid] > 0.0).all())
+                    rec("SIGNED-RMS f64_signed_rms 1:1 rms .npy", ok and pos_ok, f"all_pos={pos_ok} {detail}", url)
         finally:
             proc.terminate()
             try:

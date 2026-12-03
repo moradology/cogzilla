@@ -1646,3 +1646,38 @@ fn sample_f64_general_cubic_lanczos_and_bilinear_corner_1680() {
     let corner = sample_f64_general(&csrc, -0.4, -0.4, ResampleMode::Bilinear);
     assert!((corner - 7.0).abs() < 1e-12, "expected 7.0 at valid corner, got {corner}");
 }
+
+#[test]
+fn test_rms_single_pixel_footprint_returns_abs_f32_and_f64() {
+    use cogzilla_codec::{BandData, DecodedBand};
+    use cogzilla_raster::AlignedF32Slab;
+    use crate::render::{sample_f64_scaled, sample_footprint_exact};
+
+    let f32_band = DecodedBand {
+        width: 4,
+        height: 4,
+        data: BandData::F32(AlignedF32Slab::filled(16, -3.0_f32)),
+        stats: clean_stats(-3.0, -3.0),
+    };
+    let f32_blocks = [Some(&f32_band)];
+    let f32_src = BandSource::new(4, 4, 4, 4, 0, 0, 1, 1, &f32_blocks);
+    let r32 = sample_footprint_exact(&f32_src, 1.0, 1.0, 1.0, 1.0, ResampleMode::Rms);
+    assert!(
+        (r32 - 3.0_f32).abs() < 1e-6,
+        "f32 1-pixel RMS(-3.0) must be +3.0, got {r32}"
+    );
+
+    let f64_band = DecodedBand {
+        width: 4,
+        height: 4,
+        data: BandData::F64(vec![-3.0_f64; 16].into_boxed_slice()),
+        stats: clean_stats(-3.0, -3.0),
+    };
+    let f64_blocks = [Some(&f64_band)];
+    let f64_src = BandSource::new(4, 4, 4, 4, 0, 0, 1, 1, &f64_blocks);
+    let r64 = sample_f64_scaled(&f64_src, 1.0, 1.0, 1.0, 1.0, ResampleMode::Rms);
+    assert!(
+        (r64 - 3.0_f64).abs() < 1e-12,
+        "f64 1-pixel RMS(-3.0) must be +3.0, got {r64}"
+    );
+}
