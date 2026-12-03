@@ -311,116 +311,285 @@ pub struct MosaicItem {
     pub self_href: Option<String>,
 }
 
-/// Whether an href says where it is by itself: a URL, an absolute path, a GDAL `/vsi` path.
+/// Case-insensitive URI scheme classification shared by [`is_remote_uri`], [`href_is_absolute`],
+/// [`SelfHrefState`], base resolution, and remote SSRF policy checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UriSchemeClass {
+    /// `http://` or `https://` (case-insensitive).
+    Http,
+    /// Remote object-store scheme (`s3://`, `gs://`, `az://`, `abfs://`, `abfss://`, case-insensitive).
+    ObjectStore,
+    /// GDAL remote virtual filesystem (`/vsicurl/http(s)://`, `/vsis3/`, `/vsigs/`, `/vsiaz/`).
+    VsiRemote,
+    /// `file://` (case-insensitive).
+    File,
+    /// Any other syntactically valid `<scheme>://` (e.g. `ftp://`).
+    Other,
+}
+
+impl UriSchemeClass {
+    fn is_remote(self) -> bool {
+        matches!(self, Self::Http | Self::ObjectStore | Self::VsiRemote)
+    }
+}
+
+fn is_valid_uri_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() < prefix.len() || !s.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    let (head, tail) = s.split_at(prefix.len());
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+fn classify_uri_scheme(uri: &str) -> Option<UriSchemeClass> {
+    let trimmed = uri.trim();
+    if let Some(rest) = trimmed.strip_prefix("/vsicurl/") {
+        return (strip_prefix_ignore_ascii_case(rest, "http://").is_some()
+            || strip_prefix_ignore_ascii_case(rest, "https://").is_some())
+        .then_some(UriSchemeClass::VsiRemote);
+    }
+    if trimmed.starts_with("/vsis3/")
+        || trimmed.starts_with("/vsigs/")
+        || trimmed.starts_with("/vsiaz/")
+    {
+        return Some(UriSchemeClass::VsiRemote);
+    }
+    let scheme_end = trimmed.find("://")?;
+    let scheme = &trimmed[..scheme_end];
+    if !is_valid_uri_scheme(scheme) {
+        return None;
+    }
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        Some(UriSchemeClass::Http)
+    } else if scheme.eq_ignore_ascii_case("s3")
+        || scheme.eq_ignore_ascii_case("gs")
+        || scheme.eq_ignore_ascii_case("az")
+        || scheme.eq_ignore_ascii_case("abfs")
+        || scheme.eq_ignore_ascii_case("abfss")
+    {
+        Some(UriSchemeClass::ObjectStore)
+    } else if scheme.eq_ignore_ascii_case("file") {
+        Some(UriSchemeClass::File)
+    } else {
+        Some(UriSchemeClass::Other)
+    }
+}
+
+/// Whether an href says where it is by itself: a URL or a GDAL `/vsi` path.
 pub(crate) fn href_is_absolute(href: &str) -> bool {
-    href.contains("://") || href.starts_with("/vsi")
+    let trimmed = href.trim();
+    classify_uri_scheme(trimmed).is_some() || trimmed.starts_with("/vsi")
 }
 
 /// Returns `true` if `uri` uses an explicit remote protocol (`http://`, `https://`, `s3://`,
-/// `gs://`, `az://`, `abfs://`, `abfss://`, `/vsicurl/http(s)://`, `/vsis3/`, `/vsigs/`, `/vsiaz/`).
+/// `gs://`, `az://`, `abfs://`, `abfss://`, `/vsicurl/http(s)://`, `/vsis3/`, `/vsigs/`, `/vsiaz/`),
+/// matching URI schemes case-insensitively per RFC 3986.
 pub fn is_remote_uri(uri: &str) -> bool {
-    let trimmed = uri.trim();
-    trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("s3://")
-        || trimmed.starts_with("gs://")
-        || trimmed.starts_with("az://")
-        || trimmed.starts_with("abfs://")
-        || trimmed.starts_with("abfss://")
-        || trimmed
-            .strip_prefix("/vsicurl/")
-            .is_some_and(|r| r.starts_with("http://") || r.starts_with("https://"))
-        || trimmed.starts_with("/vsis3/")
-        || trimmed.starts_with("/vsigs/")
-        || trimmed.starts_with("/vsiaz/")
+    classify_uri_scheme(uri).is_some_and(UriSchemeClass::is_remote)
 }
 
-/// Classification of an item's `self_href` base for relative asset resolution.
+/// Classification of a valid `self_href` base for relative asset resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AssetBase<'a> {
-    /// `http://host[:port][/path]` or `https://host[:port][/path]`.
-    Http { scheme: &'a str, origin: &'a str, path: &'a str },
+pub(crate) enum AssetBase<'a> {
+    /// `http://host[:port][/path]` or `https://host[:port][/path]` (case-insensitive scheme).
+    Http {
+        scheme: &'a str,
+        origin: &'a str,
+        path: &'a str,
+        query: Option<&'a str>,
+    },
     /// Object-store or other scheme-with-authority URI (`s3://bucket[/key]`, `gs://...`,
     /// `az://...`, `abfs://...`, `abfss://...`, `file://[host]/path`, etc.).
-    AuthorityUri { origin: &'a str, path: &'a str },
+    AuthorityUri {
+        origin: &'a str,
+        path: &'a str,
+        query: Option<&'a str>,
+        is_remote: bool,
+    },
     /// Local filesystem path (`/dir/item.json`).
-    Filesystem { path: &'a str },
+    Filesystem {
+        path: &'a str,
+        query: Option<&'a str>,
+    },
 }
 
-fn classify_asset_base(base: &str) -> Option<AssetBase<'_>> {
-    let base = base.split(['?', '#']).next().unwrap_or(base);
-    if let Some(scheme_end) = base.find("://") {
-        let scheme = &base[..scheme_end];
-        if scheme.is_empty() {
-            return None;
+impl AssetBase<'_> {
+    fn is_remote(&self) -> bool {
+        match self {
+            Self::Http { .. } => true,
+            Self::AuthorityUri { is_remote, .. } => *is_remote,
+            Self::Filesystem { .. } => false,
         }
-        let after_scheme = scheme_end + 3;
-        let rest = &base[after_scheme..];
-        let (origin, path) = match rest.find('/') {
-            Some(at) => (&base[..after_scheme + at], &rest[at..]),
-            None => (base, ""),
-        };
-        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-            if origin.len() == after_scheme {
-                return None;
-            }
-            Some(AssetBase::Http { scheme, origin, path })
-        } else {
-            // `file:///path` legitimately has an empty host before `/`; object-store URIs
-            // like `s3://bucket/...` require a non-empty bucket/authority.
-            if !scheme.eq_ignore_ascii_case("file") && origin.len() == after_scheme {
-                return None;
-            }
-            Some(AssetBase::AuthorityUri { origin, path })
-        }
-    } else if base.starts_with('/') {
-        Some(AssetBase::Filesystem { path: base })
-    } else {
-        None
     }
 }
 
-pub(crate) fn is_valid_self_href(href: &str) -> bool {
-    classify_asset_base(href).is_some()
+/// Explicit state of an item's `self` link so absent `self` links are never confused with
+/// malformed remote `self` links (which must fail closed on relative/root-relative assets
+/// and enforce remote SSRF policy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelfHrefState<'a> {
+    /// No `self` link was provided (or it was empty).
+    Absent,
+    /// A valid base URI or absolute filesystem path.
+    Valid(AssetBase<'a>),
+    /// A remote-schemed `self` link that failed base validation (e.g. `https:///bad`, `s3://`).
+    InvalidRemote(&'a str),
+    /// A non-remote `self` link that is not a valid base (e.g. `./relative.json`).
+    InvalidLocal,
 }
 
-fn normalize_joined_path(base_path: &str, href_path: &str) -> String {
-    let mut segments: Vec<&str> = Vec::new();
-    if !href_path.starts_with('/') {
-        let base_dir = match base_path.rfind('/') {
-            Some(idx) => &base_path[..idx],
-            None => "",
-        };
-        for seg in base_dir.split('/') {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    segments.pop();
+fn split_base_query_and_fragment(base: &str) -> (&str, Option<&str>) {
+    let without_frag = base.split('#').next().unwrap_or(base);
+    match without_frag.find('?') {
+        Some(at) => (&without_frag[..at], Some(&without_frag[at..])),
+        None => (without_frag, None),
+    }
+}
+
+fn classify_asset_base(raw: &str) -> Option<AssetBase<'_>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (base, query) = split_base_query_and_fragment(trimmed);
+    match classify_uri_scheme(trimmed) {
+        Some(UriSchemeClass::VsiRemote) => None,
+        Some(scheme_class) => {
+            let scheme_end = base.find("://")?;
+            let scheme = &base[..scheme_end];
+            let after_scheme = scheme_end + 3;
+            let rest = &base[after_scheme..];
+            let (origin, path) = match rest.find('/') {
+                Some(at) => (&base[..after_scheme + at], &rest[at..]),
+                None => (base, ""),
+            };
+            match scheme_class {
+                UriSchemeClass::Http => {
+                    if origin.len() == after_scheme {
+                        return None;
+                    }
+                    Some(AssetBase::Http { scheme, origin, path, query })
                 }
-                other => segments.push(other),
+                UriSchemeClass::ObjectStore | UriSchemeClass::Other => {
+                    if origin.len() == after_scheme {
+                        return None;
+                    }
+                    Some(AssetBase::AuthorityUri {
+                        origin,
+                        path,
+                        query,
+                        is_remote: scheme_class.is_remote(),
+                    })
+                }
+                UriSchemeClass::File => Some(AssetBase::AuthorityUri {
+                    origin,
+                    path,
+                    query,
+                    is_remote: false,
+                }),
+                UriSchemeClass::VsiRemote => unreachable!(),
+            }
+        }
+        None => {
+            if base.starts_with('/') && !base.starts_with("//") {
+                Some(AssetBase::Filesystem { path: base, query })
+            } else {
+                None
             }
         }
     }
-    for seg in href_path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
+}
+
+pub(crate) fn classify_self_href(self_href: Option<&str>) -> SelfHrefState<'_> {
+    let Some(raw) = self_href.map(str::trim).filter(|s| !s.is_empty()) else {
+        return SelfHrefState::Absent;
+    };
+    if let Some(base) = classify_asset_base(raw) {
+        SelfHrefState::Valid(base)
+    } else if is_remote_uri(raw) {
+        SelfHrefState::InvalidRemote(raw)
+    } else {
+        SelfHrefState::InvalidLocal
+    }
+}
+
+/// Preserve valid bases and malformed remote `self` links (never discarding a malformed remote
+/// `self` link as `None`), while ignoring non-remote relative `self` links.
+pub(crate) fn parse_self_href(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    match classify_self_href(Some(raw)) {
+        SelfHrefState::Valid(_) | SelfHrefState::InvalidRemote(_) => Some(raw.to_string()),
+        SelfHrefState::Absent | SelfHrefState::InvalidLocal => None,
+    }
+}
+
+/// RFC 3986 Section 5.2.4 `remove_dot_segments`, preserving significant empty path segments
+/// (e.g. `qa//mask.tif`).
+fn remove_dot_segments(mut input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    while !input.is_empty() {
+        if let Some(rest) = input.strip_prefix("../") {
+            input = rest;
+        } else if let Some(rest) = input.strip_prefix("./") {
+            input = rest;
+        } else if let Some(rest) = input.strip_prefix("/./") {
+            // Replace "/./" with "/" by slicing from the second slash.
+            input = &input[2..];
+            let _ = rest;
+        } else if input == "/." {
+            input = "/";
+        } else if input.starts_with("/../") {
+            input = &input[3..];
+            if let Some(idx) = output.rfind('/') {
+                output.truncate(idx);
+            } else {
+                output.clear();
             }
-            other => segments.push(other),
+        } else if input == "/.." {
+            input = "/";
+            if let Some(idx) = output.rfind('/') {
+                output.truncate(idx);
+            } else {
+                output.clear();
+            }
+        } else if input == "." || input == ".." {
+            input = "";
+        } else {
+            let seg_end = if let Some(rest) = input.strip_prefix('/') {
+                rest.find('/').map(|i| i + 1).unwrap_or(input.len())
+            } else {
+                input.find('/').unwrap_or(input.len())
+            };
+            output.push_str(&input[..seg_end]);
+            input = &input[seg_end..];
         }
     }
-    let trailing_slash = href_path.ends_with('/')
-        || href_path == "."
-        || href_path == ".."
-        || href_path.ends_with("/.")
-        || href_path.ends_with("/..");
-    let mut joined = String::from("/");
-    joined.push_str(&segments.join("/"));
-    if trailing_slash && !segments.is_empty() {
-        joined.push('/');
+    output
+}
+
+/// Merge a non-empty relative or root-relative URI path against `base_path` and remove dot
+/// segments per RFC 3986 Sections 5.2.3 and 5.2.4, preserving empty path segments.
+fn resolve_uri_path(base_has_authority: bool, base_path: &str, href_path: &str) -> String {
+    if href_path.starts_with('/') {
+        return remove_dot_segments(href_path);
     }
-    joined
+    let merged = if base_has_authority && base_path.is_empty() {
+        format!("/{href_path}")
+    } else if let Some(idx) = base_path.rfind('/') {
+        format!("{}{href_path}", &base_path[..=idx])
+    } else {
+        href_path.to_string()
+    };
+    remove_dot_segments(&merged)
 }
 
 impl MosaicItem {
@@ -449,13 +618,15 @@ impl MosaicItem {
             .and_then(Value::as_object)
             .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default();
-        let self_href = feature
-            .get("links")
-            .and_then(Value::as_array)
-            .and_then(|links| links.iter().find(|l| l.get("rel").and_then(Value::as_str) == Some("self")))
-            .and_then(|l| l.get("href")?.as_str())
-            .filter(|h| is_valid_self_href(h))
-            .map(str::to_string);
+        let self_href = parse_self_href(
+            feature
+                .get("links")
+                .and_then(Value::as_array)
+                .and_then(|links| {
+                    links.iter().find(|l| l.get("rel").and_then(Value::as_str) == Some("self"))
+                })
+                .and_then(|l| l.get("href")?.as_str()),
+        );
         Some(Self {
             id,
             collection,
@@ -465,20 +636,28 @@ impl MosaicItem {
         })
     }
 
+    pub(crate) fn self_href_state(&self) -> SelfHrefState<'_> {
+        classify_self_href(self.self_href.as_deref())
+    }
+
     /// The `href` of one asset, if the item has it. A relative href is resolved against the
     /// item's `self` link (classified as HTTP(S) URL, object-store/authority URI, or local
     /// filesystem path); with no such link there is nowhere it is relative to, and the
     /// item is taken not to have the asset rather than resolving against the process working directory.
+    /// A malformed remote `self` link fails closed for all relative and root-relative asset hrefs.
     pub fn asset_href(&self, key: &str) -> Option<std::borrow::Cow<'_, str>> {
         let href = self.assets.get(key)?.get("href")?.as_str()?;
         if href_is_absolute(href) {
             return Some(href.into());
         }
-        let Some(base) = self.self_href.as_deref() else {
-            // A path from the root is a file of this machine when the item says no more.
-            return href.starts_with('/').then(|| href.into());
+        let base_kind = match self.self_href_state() {
+            SelfHrefState::Absent => {
+                // A path from the root is a file of this machine when the item says no more.
+                return (href.starts_with('/') && !href.starts_with("//")).then(|| href.into());
+            }
+            SelfHrefState::Valid(base) => base,
+            SelfHrefState::InvalidRemote(_) | SelfHrefState::InvalidLocal => return None,
         };
-        let base_kind = classify_asset_base(base)?;
         if href.starts_with("//") {
             return match base_kind {
                 AssetBase::Http { scheme, .. } => Some(format!("{scheme}:{href}").into()),
@@ -489,24 +668,52 @@ impl MosaicItem {
             Some(at) => (&href[..at], &href[at..]),
             None => (href, ""),
         };
+        if href_path.is_empty() {
+            // RFC 3986 Section 5.2.2: empty path (query-only `?q`, fragment-only `#f`, or `""`)
+            // resolves against the base resource itself, not its enclosing directory.
+            let suffix_with_base_query = |base_query: Option<&str>| {
+                if href_suffix.starts_with('?') {
+                    href_suffix.to_string()
+                } else if let Some(q) = base_query {
+                    format!("{q}{href_suffix}")
+                } else {
+                    href_suffix.to_string()
+                }
+            };
+            return match base_kind {
+                AssetBase::Http { origin, path, query, .. }
+                | AssetBase::AuthorityUri { origin, path, query, .. } => {
+                    let tail = suffix_with_base_query(query);
+                    Some(format!("{origin}{path}{tail}").into())
+                }
+                AssetBase::Filesystem { path, query } => {
+                    let tail = suffix_with_base_query(query);
+                    Some(format!("{path}{tail}").into())
+                }
+            };
+        }
         match base_kind {
-            AssetBase::Http { origin, path, .. } | AssetBase::AuthorityUri { origin, path } => {
-                let normalized = normalize_joined_path(path, href_path);
+            AssetBase::Http { origin, path, .. }
+            | AssetBase::AuthorityUri { origin, path, .. } => {
+                let normalized = resolve_uri_path(true, path, href_path);
                 Some(format!("{origin}{normalized}{href_suffix}").into())
             }
-            AssetBase::Filesystem { path } => {
-                let normalized = normalize_joined_path(path, href_path);
+            AssetBase::Filesystem { path, .. } => {
+                let normalized = resolve_uri_path(false, path, href_path);
                 Some(format!("{normalized}{href_suffix}").into())
             }
         }
     }
 
-    /// Reject local filesystem / `file://` asset hrefs when the item's `self` link is remote.
+    /// Reject local filesystem / `file://` asset hrefs when the item's `self` link is remote
+    /// (including malformed remote `self` links, which fail closed).
     pub fn check_asset_href_remote_policy(&self, href: &str) -> Result<(), PgStacError> {
-        if let Some(base) = self.self_href.as_deref()
-            && is_remote_uri(base)
-            && !is_remote_uri(href)
-        {
+        let base_is_remote = match self.self_href_state() {
+            SelfHrefState::Valid(base) => base.is_remote(),
+            SelfHrefState::InvalidRemote(_) => true,
+            SelfHrefState::Absent | SelfHrefState::InvalidLocal => false,
+        };
+        if base_is_remote && !is_remote_uri(href) {
             return Err(PgStacError::ForbiddenLocalAsset(href.to_string()));
         }
         Ok(())
@@ -965,10 +1172,30 @@ enum ItemCacheNamespace {
     CompiledPixels,
 }
 
+/// Effective compiled-search identity boxed inside [`ItemSearchKey`] and [`PlanCacheKey`] so
+/// async state machines that hold cache keys stay compact on the stack.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CompiledSearchIdentity {
+    hash: String,
+    where_clause: Option<String>,
+    orderby: Option<String>,
+    canonical_search: String,
+}
+
+/// Effective search identity for [`ItemCacheKey`]: registered searches are identified by their
+/// `pgstac.searches` hash, whereas compiled searches include their effective compiled predicate
+/// (`where_clause`), ordering (`orderby`), and canonical search JSON so two `SearchRecord`s with
+/// the same `hash` but different predicates/ordering never collide.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ItemSearchKey {
+    Registered(String),
+    Compiled(Box<CompiledSearchIdentity>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ItemCacheKey {
     namespace: ItemCacheNamespace,
-    search_key: String,
+    search: ItemSearchKey,
     limits: SearchLimits,
     grid: Option<(u32, u32, bool)>,
     assets: Vec<String>,
@@ -976,9 +1203,9 @@ struct ItemCacheKey {
 }
 
 impl ItemCacheKey {
-    fn new(
+    fn for_registered(
         namespace: ItemCacheNamespace,
-        search_key: &str,
+        search_hash: &str,
         limits: SearchLimits,
         grid: Option<SampleGrid>,
         assets: &[String],
@@ -986,7 +1213,30 @@ impl ItemCacheKey {
     ) -> Self {
         Self {
             namespace,
-            search_key: search_key.to_string(),
+            search: ItemSearchKey::Registered(search_hash.to_string()),
+            limits,
+            grid: grid.map(|g| (g.cols, g.rows, g.mercator_rows)),
+            assets: assets.to_vec(),
+            geometry: canonical_json(geometry),
+        }
+    }
+
+    fn for_compiled(
+        namespace: ItemCacheNamespace,
+        search: &SearchRecord,
+        limits: SearchLimits,
+        grid: Option<SampleGrid>,
+        assets: &[String],
+        geometry: &Value,
+    ) -> Self {
+        Self {
+            namespace,
+            search: ItemSearchKey::Compiled(Box::new(CompiledSearchIdentity {
+                hash: search.hash.clone(),
+                where_clause: search.where_clause.clone(),
+                orderby: search.orderby.clone(),
+                canonical_search: canonical_json(&search.search),
+            })),
             limits,
             grid: grid.map(|g| (g.cols, g.rows, g.mercator_rows)),
             assets: assets.to_vec(),
@@ -996,11 +1246,7 @@ impl ItemCacheKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct PlanCacheKey {
-    hash: String,
-    where_clause: Option<String>,
-    orderby: Option<String>,
-}
+struct PlanCacheKey(Box<CompiledSearchIdentity>);
 
 /// A pooled connection to one pgSTAC database.
 pub struct PgStac {
@@ -1373,7 +1619,7 @@ impl PgStac {
         };
         match &self.items {
             Some(cache) => {
-                let key = ItemCacheKey::new(
+                let key = ItemCacheKey::for_registered(
                     ItemCacheNamespace::RegisteredGeometry,
                     search_hash,
                     limits,
@@ -1404,9 +1650,9 @@ impl PgStac {
         };
         match &self.items {
             Some(cache) => {
-                let key = ItemCacheKey::new(
+                let key = ItemCacheKey::for_compiled(
                     ItemCacheNamespace::CompiledGeometry,
-                    &search.hash,
+                    search,
                     limits,
                     None,
                     &[],
@@ -1466,9 +1712,9 @@ impl PgStac {
         };
         match &self.items {
             Some(cache) => {
-                let key = ItemCacheKey::new(
+                let key = ItemCacheKey::for_compiled(
                     ItemCacheNamespace::CompiledPixels,
-                    &search.hash,
+                    search,
                     limits,
                     grid,
                     assets,
@@ -1532,7 +1778,7 @@ impl PgStac {
         // lean lookup cannot answer does not walk again on every repeat.
         match &self.items {
             Some(cache) => {
-                let key = ItemCacheKey::new(
+                let key = ItemCacheKey::for_registered(
                     ItemCacheNamespace::RegisteredPixels,
                     search_hash,
                     limits,
@@ -1619,11 +1865,12 @@ impl PgStac {
         grid: Option<SampleGrid>,
     ) -> Result<Option<Vec<MosaicItem>>, PgStacError> {
         let mut client = self.client().await?;
-        let plan_key = PlanCacheKey {
+        let plan_key = PlanCacheKey(Box::new(CompiledSearchIdentity {
             hash: search.hash.clone(),
             where_clause: search.where_clause.clone(),
             orderby: search.orderby.clone(),
-        };
+            canonical_search: canonical_json(&search.search),
+        }));
         let cached_plan = self.plans.as_ref().map(|c| c.get_with_epoch(&plan_key));
         let plan = match cached_plan {
             Some((Some(plan), _)) => plan,
@@ -2069,18 +2316,26 @@ mod tests {
     }
 
     #[test]
-    fn is_remote_uri_accepts_remote_schemes_and_rejects_local_or_uppercase_or_disallowed() {
+    fn is_remote_uri_accepts_remote_schemes_case_insensitively_and_rejects_local_or_disallowed() {
         for remote in [
             "http://example.test/a.tif",
             "https://example.test/a.tif",
+            "HTTP://example.test/a.tif",
+            "Https://example.test/a.tif",
+            "HTTPS://example.test/a.tif",
             "  https://example.test/trimmed.tif  ",
             "s3://bucket/key.tif",
+            "S3://bucket/key.tif",
             "gs://bucket/key.tif",
+            "GS://bucket/key.tif",
             "az://container/blob.tif",
+            "AZ://container/blob.tif",
             "abfs://container/blob.tif",
             "abfss://container/blob.tif",
             "/vsicurl/http://example.test/a.tif",
             "/vsicurl/https://example.test/a.tif",
+            "/vsicurl/HTTP://example.test/a.tif",
+            "/vsicurl/Https://example.test/a.tif",
             "/vsis3/bucket/key.tif",
             "/vsigs/bucket/key.tif",
             "/vsiaz/container/blob.tif",
@@ -2097,11 +2352,8 @@ mod tests {
             "/etc/passwd",
             "file:///etc/passwd",
             "FILE:///etc/passwd",
-            "HTTP://example.test/a.tif",
-            "HTTPS://example.test/a.tif",
-            "S3://bucket/key.tif",
-            "GS://bucket/key.tif",
             "ftp://example.test/a.tif",
+            "FTP://example.test/a.tif",
             "data:image/png;base64,AAAA",
             "/vsicurl/ftp://example.test/a.tif",
             "/vsicurl//etc/passwd",
@@ -2166,22 +2418,25 @@ mod tests {
             Some("https://stac.test/data/a.tif")
         );
 
-        // Remote policy rejects local, file://, uppercase, and disallowed schemes when self_href is remote.
+        // Remote policy rejects local, file://, and disallowed schemes when self_href is remote.
         for forbidden in [
             "file:///etc/passwd",
+            "FILE:///etc/passwd",
             "/etc/passwd",
             "./local.tif",
             "ftp://example.test/a.tif",
-            "HTTPS://cdn.test/a.tif",
         ] {
             let err = item.check_asset_href_remote_policy(forbidden).unwrap_err();
             assert!(matches!(err, PgStacError::ForbiddenLocalAsset(ref h) if h == forbidden));
             assert_eq!(err.kind(), ErrorKind::Forbidden);
         }
-        // Remote policy allows supported remote hrefs.
+        // Remote policy allows supported remote hrefs (case-insensitive schemes).
         for allowed in [
             "https://cdn.test/a.tif",
+            "HTTPS://cdn.test/a.tif",
+            "HTTP://cdn.test/a.tif",
             "s3://bucket/a.tif",
+            "S3://bucket/a.tif",
             "/vsicurl/https://cdn.test/a.tif",
             "/vsis3/bucket/a.tif",
         ] {
@@ -2456,7 +2711,16 @@ mod tests {
         let grid = SampleGrid::for_image(256, 256, true);
         let assets = vec!["visual".to_string()];
 
-        let reg_pixels_key = ItemCacheKey::new(
+        let same_hash_rec = SearchRecord {
+            hash: "same-hash".into(),
+            search: serde_json::json!({ "collections": ["col-a"] }),
+            where_clause: Some("collection = 'col-a'".into()),
+            orderby: Some("datetime DESC, id DESC".into()),
+            lastused: None,
+            usecount: None,
+            metadata: serde_json::json!({}),
+        };
+        let reg_pixels_key = ItemCacheKey::for_registered(
             ItemCacheNamespace::RegisteredPixels,
             "same-hash",
             limits,
@@ -2464,9 +2728,9 @@ mod tests {
             &assets,
             &geom,
         );
-        let comp_pixels_key = ItemCacheKey::new(
+        let comp_pixels_key = ItemCacheKey::for_compiled(
             ItemCacheNamespace::CompiledPixels,
-            "same-hash",
+            &same_hash_rec,
             limits,
             grid,
             &assets,
@@ -2494,7 +2758,7 @@ mod tests {
         assert_eq!(items.get(&comp_pixels_key).unwrap()[0].id, "from-compiled");
 
         // RegisteredGeometry and CompiledGeometry also stay disjoint even with a "ref|" prefix.
-        let reg_geom_key = ItemCacheKey::new(
+        let reg_geom_key = ItemCacheKey::for_registered(
             ItemCacheNamespace::RegisteredGeometry,
             "ref|same-hash",
             limits,
@@ -2502,15 +2766,139 @@ mod tests {
             &[],
             &geom,
         );
-        let comp_geom_key = ItemCacheKey::new(
+        let comp_geom_key = ItemCacheKey::for_compiled(
             ItemCacheNamespace::CompiledGeometry,
-            "same-hash",
+            &same_hash_rec,
             limits,
             None,
             &[],
             &geom,
         );
         assert_ne!(reg_geom_key, comp_geom_key);
+    }
+
+    #[test]
+    fn issue_1704_w2_compiled_item_cache_keys_include_where_clause_and_orderby() {
+        let cfg = PgStacConfig::from_lookup(&|k| match k {
+            "PGHOST" => Some("127.0.0.1".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let pg = PgStac::new(cfg).unwrap();
+        let items = pg.items.as_ref().unwrap();
+
+        let geom = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]
+        });
+        let limits = SearchLimits::default();
+        let grid = SampleGrid::for_image(256, 256, true);
+        let assets = vec!["visual".to_string()];
+
+        let rec_desc = SearchRecord {
+            hash: "shared-hash".into(),
+            search: serde_json::json!({ "collections": ["col-a"] }),
+            where_clause: Some("collection = 'col-a'".into()),
+            orderby: Some("datetime DESC, id DESC".into()),
+            lastused: None,
+            usecount: None,
+            metadata: serde_json::json!({}),
+        };
+        let rec_asc = SearchRecord {
+            orderby: Some("datetime ASC, id ASC".into()),
+            ..rec_desc.clone()
+        };
+        let rec_other_where = SearchRecord {
+            where_clause: Some("collection = 'col-b'".into()),
+            ..rec_desc.clone()
+        };
+
+        // CompiledGeometry: same hash with different orderby or where_clause produce distinct keys.
+        let geom_desc = ItemCacheKey::for_compiled(
+            ItemCacheNamespace::CompiledGeometry,
+            &rec_desc,
+            limits,
+            None,
+            &[],
+            &geom,
+        );
+        let geom_asc = ItemCacheKey::for_compiled(
+            ItemCacheNamespace::CompiledGeometry,
+            &rec_asc,
+            limits,
+            None,
+            &[],
+            &geom,
+        );
+        let geom_where = ItemCacheKey::for_compiled(
+            ItemCacheNamespace::CompiledGeometry,
+            &rec_other_where,
+            limits,
+            None,
+            &[],
+            &geom,
+        );
+        assert_ne!(geom_desc, geom_asc);
+        assert_ne!(geom_desc, geom_where);
+        assert_ne!(geom_asc, geom_where);
+
+        // CompiledPixels: same hash with different orderby or where_clause produce distinct keys.
+        let pix_desc = ItemCacheKey::for_compiled(
+            ItemCacheNamespace::CompiledPixels,
+            &rec_desc,
+            limits,
+            grid,
+            &assets,
+            &geom,
+        );
+        let pix_asc = ItemCacheKey::for_compiled(
+            ItemCacheNamespace::CompiledPixels,
+            &rec_asc,
+            limits,
+            grid,
+            &assets,
+            &geom,
+        );
+        let pix_where = ItemCacheKey::for_compiled(
+            ItemCacheNamespace::CompiledPixels,
+            &rec_other_where,
+            limits,
+            grid,
+            &assets,
+            &geom,
+        );
+        assert_ne!(pix_desc, pix_asc);
+        assert_ne!(pix_desc, pix_where);
+        assert_ne!(pix_asc, pix_where);
+
+        let make_rows = |ids: &[&str]| {
+            Arc::new(
+                ids.iter()
+                    .map(|id| MosaicItem {
+                        id: (*id).into(),
+                        collection: None,
+                        bbox: None,
+                        assets: Default::default(),
+                        self_href: None,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        items.put(geom_desc.clone(), make_rows(&["new", "old"]));
+        items.put(geom_asc.clone(), make_rows(&["old", "new"]));
+        items.put(geom_where.clone(), make_rows(&["col-b-1"]));
+        assert_eq!(items.get(&geom_desc).unwrap().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["new", "old"]);
+        assert_eq!(items.get(&geom_asc).unwrap().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["old", "new"]);
+        assert_eq!(items.get(&geom_where).unwrap().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["col-b-1"]);
+
+        items.put(pix_desc.clone(), make_rows(&["p-new", "p-old"]));
+        items.put(pix_asc.clone(), make_rows(&["p-old", "p-new"]));
+        items.put(pix_where.clone(), make_rows(&["p-col-b-1"]));
+        assert_eq!(items.get(&pix_desc).unwrap().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["p-new", "p-old"]);
+        assert_eq!(items.get(&pix_asc).unwrap().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["p-old", "p-new"]);
+        assert_eq!(items.get(&pix_where).unwrap().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["p-col-b-1"]);
     }
 
     #[test]
@@ -2660,6 +3048,167 @@ mod tests {
                 .asset_href("a")
                 .as_deref(),
             Some("file:///abs/tile.tif")
+        );
+    }
+
+    #[test]
+    fn issue_1704_w2_malformed_remote_self_link_fails_closed_and_mixed_case_enforces_policy() {
+        // 1. Malformed remote `self` links must NOT be discarded as `None` (which would let
+        //    the no-base branch accept a root-relative asset like `/etc/passwd` as local).
+        for bad_remote in [
+            "https:///bad/item.json",
+            "HTTP:///bad/item.json",
+            "Https://",
+            "s3:///missing-bucket/item.json",
+            "S3://",
+            "/vsicurl/https://example.com/item.json",
+        ] {
+            let item = MosaicItem::from_feature(&serde_json::json!({
+                "id": "malformed-remote",
+                "links": [{ "rel": "self", "href": bad_remote }],
+                "assets": {
+                    "root_rel": { "href": "/etc/passwd" },
+                    "rel": { "href": "tile.tif" },
+                    "file_abs": { "href": "file:///etc/passwd" }
+                }
+            }))
+            .unwrap();
+            assert_eq!(
+                item.self_href.as_deref(),
+                Some(bad_remote),
+                "malformed remote self link must be preserved: {bad_remote}"
+            );
+            assert!(
+                matches!(item.self_href_state(), SelfHrefState::InvalidRemote(_)),
+                "expected InvalidRemote for {bad_remote}"
+            );
+            assert_eq!(
+                item.asset_href("root_rel"),
+                None,
+                "root-relative asset must fail closed on malformed remote self link {bad_remote}"
+            );
+            assert_eq!(
+                item.asset_href("rel"),
+                None,
+                "relative asset must fail closed on malformed remote self link {bad_remote}"
+            );
+            assert!(
+                matches!(
+                    item.check_asset_href_remote_policy("/etc/passwd"),
+                    Err(PgStacError::ForbiddenLocalAsset(_))
+                ),
+                "malformed remote self link {bad_remote} must reject local path"
+            );
+            let file_abs = item.asset_href("file_abs").unwrap();
+            assert!(
+                matches!(
+                    item.check_asset_href_remote_policy(&file_abs),
+                    Err(PgStacError::ForbiddenLocalAsset(_))
+                ),
+                "malformed remote self link {bad_remote} must reject file:// asset"
+            );
+        }
+
+        // 2. Mixed-case `HTTP://example.com/...` and `Https://example.com/...` use the same
+        //    case-insensitive scheme classifier for both base resolution and remote SSRF policy.
+        for mixed_base in [
+            "HTTP://example.com/stac/col/items/item-1.json",
+            "Https://example.com/stac/col/items/item-1.json",
+        ] {
+            let item = MosaicItem::from_feature(&serde_json::json!({
+                "id": "mixed-case",
+                "links": [{ "rel": "self", "href": mixed_base }],
+                "assets": {
+                    "root_rel": { "href": "/tiles/1.tif" },
+                    "rel": { "href": "band.tif" },
+                    "local_file": { "href": "file:///etc/passwd" }
+                }
+            }))
+            .unwrap();
+            let resolved_root = item.asset_href("root_rel").unwrap();
+            assert!(resolved_root.ends_with("://example.com/tiles/1.tif"), "{resolved_root}");
+            assert!(item.check_asset_href_remote_policy(&resolved_root).is_ok());
+
+            let resolved_rel = item.asset_href("rel").unwrap();
+            assert!(
+                resolved_rel.ends_with("://example.com/stac/col/items/band.tif"),
+                "{resolved_rel}"
+            );
+            assert!(item.check_asset_href_remote_policy(&resolved_rel).is_ok());
+
+            assert!(matches!(
+                item.check_asset_href_remote_policy("file:///etc/passwd"),
+                Err(PgStacError::ForbiddenLocalAsset(_))
+            ));
+            assert!(matches!(
+                item.check_asset_href_remote_policy("/etc/passwd"),
+                Err(PgStacError::ForbiddenLocalAsset(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn issue_1704_w2_uri_resolution_preserves_empty_segments_and_query_only_refs() {
+        let make = |self_href: &str, href: &str| MosaicItem {
+            id: "i1".into(),
+            collection: None,
+            bbox: None,
+            assets: BTreeMap::from([("a".into(), serde_json::json!({ "href": href }))]),
+            self_href: Some(self_href.into()),
+        };
+
+        // Empty path segments are significant (e.g. S3/GCS/HTTP keys with `//`) and must not be dropped.
+        assert_eq!(
+            make("https://catalog.example/a/b/item.json", "qa//mask.tif")
+                .asset_href("a")
+                .as_deref(),
+            Some("https://catalog.example/a/b/qa//mask.tif")
+        );
+        assert_eq!(
+            make("https://catalog.example/a/b/item.json", "/qa//mask.tif")
+                .asset_href("a")
+                .as_deref(),
+            Some("https://catalog.example/qa//mask.tif")
+        );
+        assert_eq!(
+            make("s3://bucket/a//b/item.json", "qa//mask.tif")
+                .asset_href("a")
+                .as_deref(),
+            Some("s3://bucket/a//b/qa//mask.tif")
+        );
+        assert_eq!(
+            make("/mnt/stac/a/item.json", "qa//mask.tif").asset_href("a").as_deref(),
+            Some("/mnt/stac/a/qa//mask.tif")
+        );
+
+        // Query-only references (`?token=1`) resolve against the base resource itself (RFC 3986
+        // Section 5.2.2), NOT against the enclosing directory.
+        assert_eq!(
+            make("https://catalog.example/a/b/item.json", "?token=1")
+                .asset_href("a")
+                .as_deref(),
+            Some("https://catalog.example/a/b/item.json?token=1")
+        );
+        assert_eq!(
+            make("https://catalog.example/a/b/item.json?old=0#oldfrag", "?token=1")
+                .asset_href("a")
+                .as_deref(),
+            Some("https://catalog.example/a/b/item.json?token=1")
+        );
+        assert_eq!(
+            make("s3://bucket/dir/item.json", "?token=1").asset_href("a").as_deref(),
+            Some("s3://bucket/dir/item.json?token=1")
+        );
+        assert_eq!(
+            make("/mnt/stac/col/item.json", "?token=1").asset_href("a").as_deref(),
+            Some("/mnt/stac/col/item.json?token=1")
+        );
+        // Fragment-only reference preserves base path and base query.
+        assert_eq!(
+            make("https://catalog.example/a/b/item.json?sig=abc", "#band1")
+                .asset_href("a")
+                .as_deref(),
+            Some("https://catalog.example/a/b/item.json?sig=abc#band1")
         );
     }
 }

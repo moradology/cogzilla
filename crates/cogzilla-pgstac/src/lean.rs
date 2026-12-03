@@ -603,7 +603,8 @@ impl Walk<'_> {
 
 /// Give `item` the hrefs of `assets` and preserve its `self` link when present so root-relative
 /// and relative hrefs resolve against the item's origin and respect remote-asset SSRF policy.
-/// Returns `false` when an asset is missing or a relative href has no valid `self_href` base.
+/// Returns `false` when an asset is missing, a relative href has no valid `self_href` base,
+/// or a non-absolute href is paired with a malformed remote `self_href`.
 fn set_hrefs(
     item: &mut MosaicItem,
     assets: &[String],
@@ -613,13 +614,24 @@ fn set_hrefs(
     if hrefs.len() != assets.len() {
         return false;
     }
-    item.self_href = self_href.filter(|h| crate::is_valid_self_href(h));
+    item.self_href = crate::parse_self_href(self_href.as_deref());
+    let self_state = crate::classify_self_href(item.self_href.as_deref());
     for (key, href) in assets.iter().zip(hrefs) {
         let Some(href) = href else {
             return false;
         };
-        if !crate::href_is_absolute(&href) && !href.starts_with('/') && item.self_href.is_none() {
-            return false;
+        if !crate::href_is_absolute(&href) {
+            match self_state {
+                crate::SelfHrefState::Valid(_) => {}
+                crate::SelfHrefState::Absent => {
+                    if !href.starts_with('/') || href.starts_with("//") {
+                        return false;
+                    }
+                }
+                crate::SelfHrefState::InvalidRemote(_) | crate::SelfHrefState::InvalidLocal => {
+                    return false;
+                }
+            }
         }
         item.assets.insert(key.clone(), serde_json::json!({ "href": href }));
     }
@@ -792,6 +804,52 @@ mod tests {
         assert_eq!(evil, "file:///etc/passwd");
         assert!(matches!(
             item.check_asset_href_remote_policy(&evil),
+            Err(PgStacError::ForbiddenLocalAsset(_))
+        ));
+    }
+
+    #[test]
+    fn issue_1704_w2_lean_malformed_remote_self_href_rejects_root_relative_asset() {
+        let mut item = MosaicItem {
+            id: "bad-remote".into(),
+            collection: Some("col".into()),
+            bbox: None,
+            assets: Default::default(),
+            self_href: None,
+        };
+        let assets = vec!["visual".to_string()];
+        // Malformed remote self_href + root-relative asset must fail closed (return false),
+        // NOT discard self_href as None and accept `/etc/passwd` as local.
+        assert!(!set_hrefs(
+            &mut item,
+            &assets,
+            vec![Some("/etc/passwd".into())],
+            Some("https:///bad/item.json".into()),
+        ));
+        assert_eq!(item.self_href.as_deref(), Some("https:///bad/item.json"));
+        assert!(matches!(
+            item.check_asset_href_remote_policy("/etc/passwd"),
+            Err(PgStacError::ForbiddenLocalAsset(_))
+        ));
+
+        // Mixed-case HTTP:// self_href enforces remote policy on lean items too.
+        let mut mixed = MosaicItem {
+            id: "mixed-remote".into(),
+            collection: Some("col".into()),
+            bbox: None,
+            assets: Default::default(),
+            self_href: None,
+        };
+        assert!(set_hrefs(
+            &mut mixed,
+            &["visual".to_string(), "evil".to_string()],
+            vec![Some("/tiles/1.tif".into()), Some("file:///etc/passwd".into())],
+            Some("HTTP://example.com/stac/items/mixed.json".into()),
+        ));
+        assert_eq!(mixed.asset_href("visual").as_deref(), Some("HTTP://example.com/tiles/1.tif"));
+        assert!(mixed.check_asset_href_remote_policy("HTTP://example.com/tiles/1.tif").is_ok());
+        assert!(matches!(
+            mixed.check_asset_href_remote_policy("file:///etc/passwd"),
             Err(PgStacError::ForbiddenLocalAsset(_))
         ));
     }
