@@ -5,8 +5,9 @@
 use std::sync::{Arc, OnceLock, Weak};
 
 use bytes::Bytes;
+use cogzilla_tiler::deps::io::ByteStore;
 use cogzilla_tiler::deps::zarr::ZarrError;
-use cogzilla_tiler::zarr::ZarrCaches;
+use cogzilla_tiler::zarr::{ZarrByteStore, ZarrCaches};
 use dashmap::DashMap;
 use http_body_util::Full;
 use hyper::{Response, StatusCode};
@@ -52,19 +53,19 @@ fn engine_zarr_registry() -> &'static DashMap<u64, Weak<ZarrCaches>, ahash::Rand
 }
 
 #[inline]
-fn store_cache_key(io: &cogzilla_tiler::deps::io::CogStore) -> u64 {
-    cogzilla_tiler::deps::io::ByteStore::store_id(io)
+fn store_cache_key<S: ByteStore>(io: &S) -> u64 {
+    io.store_id()
 }
 
-pub(crate) fn register_engine_zarr_caches(
-    io: &cogzilla_tiler::deps::io::CogStore,
+pub(crate) fn register_engine_zarr_caches<S: ByteStore>(
+    io: &S,
     caches: &Arc<ZarrCaches>,
 ) {
     engine_zarr_registry().insert(store_cache_key(io), Arc::downgrade(caches));
 }
 
-pub(crate) fn unregister_engine_zarr_caches(
-    io: &cogzilla_tiler::deps::io::CogStore,
+pub(crate) fn unregister_engine_zarr_caches<S: ByteStore>(
+    io: &S,
     caches: &Arc<ZarrCaches>,
 ) {
     let key = store_cache_key(io);
@@ -77,8 +78,8 @@ pub(crate) fn unregister_engine_zarr_caches(
 /// Resolve the unified [`ZarrCaches`] owned by the [`TileEngine`] backing `io`.
 ///
 /// Falls back to a short-lived unshared [`ZarrCaches`] only when called with a standalone
-/// `CogStore` outside any `TileEngine` (e.g., isolated unit tests).
-pub(crate) fn zarr_caches_for_store(io: &cogzilla_tiler::deps::io::CogStore) -> Arc<ZarrCaches> {
+/// store outside any `TileEngine` (e.g., isolated unit tests).
+pub(crate) fn zarr_caches_for_store<S: ByteStore>(io: &S) -> Arc<ZarrCaches> {
     let key = store_cache_key(io);
     if let Some(hit) = engine_zarr_registry()
         .get(&key)
@@ -93,8 +94,8 @@ pub(crate) fn zarr_stats_json(caches: &ZarrCaches) -> Value {
     cogzilla_tiler::zarr::format_zarr_stats_json(&caches.stats())
 }
 
-pub(crate) async fn zarr_validators_hash(
-    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
+pub(crate) async fn zarr_validators_hash<S: ZarrByteStore>(
+    io: &S,
     urls: &[String],
 ) -> Option<String> {
     let caches = zarr_caches_for_store(io);
