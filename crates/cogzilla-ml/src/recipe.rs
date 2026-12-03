@@ -179,6 +179,16 @@ pub fn validate_recipe(recipe: &DatasetRecipe) -> Result<(), MlError> {
     }
     for m in &recipe.modalities {
         parse_resample_mode(&m.resample)?;
+        if m.kind == ModalityKind::Stac
+            && m.sar_filter
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(MlError::InvalidArgument(format!(
+                "modality '{}': sar_filter is not supported on STAC modalities (use cog or mosaic instead)",
+                m.name
+            )));
+        }
     }
     Ok(())
 }
@@ -734,5 +744,23 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("line 2"), "got: {err}");
+    }
+
+    #[test]
+    fn validate_recipe_rejects_stac_sar_filter() {
+        let toml = r#"
+version = 1
+[[modalities]]
+name = "s1"
+kind = "stac"
+uri = "https://example.com/item.json"
+assets = ["vv"]
+sar_filter = "lee"
+"#;
+        let err = parse_simple_toml_recipe(toml).unwrap_err();
+        assert!(
+            matches!(err, MlError::InvalidArgument(ref msg) if msg.contains("sar_filter")),
+            "expected InvalidArgument mentioning sar_filter, got {err:?}"
+        );
     }
 }

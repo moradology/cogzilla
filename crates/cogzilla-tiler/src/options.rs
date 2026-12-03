@@ -140,6 +140,29 @@ fn compile_single_expr(raw: &str) -> Result<(ExprProgram, (f32, f32)), TilerErro
     }
 }
 
+fn compile_read_expr(raw: &str) -> Result<ExprProgram, TilerError> {
+    if SpectralExpr::from_str_opt(raw).is_some_and(|preset| preset.to_ops().is_none()) {
+        return Err(TilerError::NotImplemented(format!(
+            "multi-band spectral preset '{raw}' cannot be represented in ReadOpts; use into_render_plan() instead"
+        )));
+    }
+    Ok(compile_single_expr(raw)?.0)
+}
+
+fn resolve_speckle_bands(
+    explicit_bands: Option<&[u16]>,
+    default_single_band: u16,
+    post: Option<SpectralExpr>,
+) -> Vec<u16> {
+    match explicit_bands {
+        Some(b) if !b.is_empty() => b.to_vec(),
+        _ => match post {
+            Some(p) => (1..=p.required_bands() as u16).collect(),
+            None => vec![default_single_band],
+        },
+    }
+}
+
 /// Canonical front-end rendering and reading options converted into [`RenderPlan`] or
 /// [`ReadOpts`] via a single shared resolution path (#890).
 #[derive(Debug, Clone)]
@@ -291,16 +314,14 @@ impl RenderOptions {
                 let default_rescale = if to_db { (-25.0, 0.0) } else { (0.0, 1.0) };
                 let (rmin, rmax) = self.rescale.unwrap_or(default_rescale);
                 let colormap = explicit_colormap.unwrap_or(DEFAULT_COLORMAP);
-                let bands_1based = match self.bands.as_deref() {
-                    Some(b) if !b.is_empty() => b.to_vec(),
-                    _ => vec![band_1based],
-                };
                 let post = match expr_opt.filter(|s| !s.is_empty()) {
                     Some(raw) => Some(SpectralExpr::from_str_opt(raw).ok_or_else(|| {
                         TilerError::BadRequest(format!("unsupported post-speckle expression '{raw}'"))
                     })?),
                     None => None,
                 };
+                let bands_1based =
+                    resolve_speckle_bands(self.bands.as_deref(), band_1based, post);
                 return Ok(RenderStyle::Speckle {
                     bands_1based,
                     algorithm: speckle,
@@ -478,7 +499,46 @@ impl RenderOptions {
             None => DEFAULT_RESAMPLE_MODE,
         };
 
-        let bands = if let Some(expr_raw) = self.expression.as_deref().map(str::trim) {
+        let expr_opt = self.expression.as_deref().map(str::trim);
+
+        // 1. Named algorithm path (checked before standalone expression to match `resolve_style`
+        //    precedence so DEM/terrain algorithms are never silently dropped into `Expr`).
+        let bands = if let Some(alg_raw) = self
+            .algorithm
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let def = lookup_algorithm(alg_raw)
+                .ok_or_else(|| TilerError::BadRequest(format!("unknown algorithm '{alg_raw}'")))?;
+
+            if let Some(algorithm) = resolve_speckle_from_def(
+                def,
+                self.speckle_window,
+                self.speckle_looks,
+                self.speckle_to_db,
+            ) {
+                let post = match expr_opt.filter(|s| !s.is_empty()) {
+                    Some(raw) => Some(SpectralExpr::from_str_opt(raw).ok_or_else(|| {
+                        TilerError::BadRequest(format!(
+                            "unsupported post-speckle expression '{raw}'"
+                        ))
+                    })?),
+                    None => None,
+                };
+                let bands_1based = resolve_speckle_bands(self.bands.as_deref(), 1, post);
+                BandSelection::Speckle {
+                    bands_1based,
+                    algorithm,
+                    post,
+                }
+            } else {
+                return Err(TilerError::NotImplemented(format!(
+                    "algorithm '{}' ({:?}) cannot be represented in ReadOpts; use into_render_plan() instead",
+                    def.name, def.id
+                )));
+            }
+        } else if let Some(expr_raw) = expr_opt {
             let parts: Vec<&str> = expr_raw
                 .split(';')
                 .map(str::trim)
@@ -487,34 +547,13 @@ impl RenderOptions {
             if parts.is_empty() {
                 return Err(TilerError::BadRequest("empty expression".into()));
             } else if parts.len() == 1 {
-                BandSelection::Expr(compile_single_expr(parts[0])?.0)
+                BandSelection::Expr(compile_read_expr(parts[0])?)
             } else {
                 let mut progs = Vec::with_capacity(parts.len());
                 for p in parts {
-                    progs.push(compile_single_expr(p)?.0);
+                    progs.push(compile_read_expr(p)?);
                 }
                 BandSelection::ExprMulti(progs)
-            }
-        } else if let Some(alg_raw) = self
-            .algorithm
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let algo = parse_speckle_algorithm(
-                alg_raw,
-                self.speckle_window,
-                self.speckle_looks,
-                self.speckle_to_db,
-            )?;
-            let indices = match self.bands.as_deref() {
-                Some(b) if !b.is_empty() => b.to_vec(),
-                _ => vec![1],
-            };
-            BandSelection::Speckle {
-                bands_1based: indices,
-                algorithm: algo,
-                post: None,
             }
         } else if let Some(b) = self.bands.as_deref().filter(|b| !b.is_empty()) {
             BandSelection::Indices(b.to_vec())
@@ -870,8 +909,119 @@ mod tests {
             BandSelection::Speckle {
                 ref bands_1based,
                 algorithm: SpeckleAlgorithm::GammaMap { window: 7, .. },
+                post: None,
+            } if bands_1based == &[1, 2]
+        ));
+    }
+
+    #[test]
+    fn into_read_opts_algorithm_precedence_and_unsupported_ops() {
+        // DEM algorithm alone -> NotImplemented (cannot be represented in ReadOpts).
+        let slope_err = RenderOptions {
+            algorithm: Some("slope".into()),
+            ..Default::default()
+        }
+        .into_read_opts()
+        .unwrap_err();
+        assert!(
+            matches!(slope_err, TilerError::NotImplemented(_)),
+            "expected NotImplemented for DEM algorithm, got {slope_err:?}"
+        );
+
+        // DEM algorithm + pre-DEM expression -> NotImplemented (algorithm checked before expression).
+        let slope_expr_err = RenderOptions {
+            algorithm: Some("slope".into()),
+            expression: Some("b1*0.3048".into()),
+            ..Default::default()
+        }
+        .into_read_opts()
+        .unwrap_err();
+        assert!(
+            matches!(slope_expr_err, TilerError::NotImplemented(_)),
+            "expected NotImplemented for DEM + expression, got {slope_expr_err:?}"
+        );
+
+        // Unknown algorithm -> BadRequest.
+        let unknown_err = RenderOptions {
+            algorithm: Some("unknown".into()),
+            ..Default::default()
+        }
+        .into_read_opts()
+        .unwrap_err();
+        assert!(
+            matches!(unknown_err, TilerError::BadRequest(_)),
+            "expected BadRequest for unknown algorithm, got {unknown_err:?}"
+        );
+
+        // Speckle filter + compatible post-speckle SpectralExpr preserves both stages.
+        let speckle_post = RenderOptions {
+            algorithm: Some("gamma_map".into()),
+            expression: Some("sar_rgb".into()),
+            bands: Some(vec![1, 2]),
+            ..Default::default()
+        }
+        .into_read_opts()
+        .unwrap();
+        assert!(matches!(
+            speckle_post.bands,
+            BandSelection::Speckle {
+                ref bands_1based,
+                algorithm: SpeckleAlgorithm::GammaMap { window: 7, .. },
+                post: Some(SpectralExpr::SarRgb),
+            } if bands_1based == &[1, 2]
+        ));
+
+        // Speckle filter + post-speckle preset with no explicit bands must default to
+        // `required_bands()` identically in both `into_read_opts()` and `into_render_plan()`.
+        let speckle_default_opts = RenderOptions {
+            algorithm: Some("gamma_map".into()),
+            expression: Some("sar_rgb".into()),
+            ..Default::default()
+        };
+        let read_default = speckle_default_opts.into_read_opts().unwrap();
+        let render_default = speckle_default_opts.into_render_plan(|| 2).unwrap();
+        assert!(matches!(
+            read_default.bands,
+            BandSelection::Speckle {
+                ref bands_1based,
+                post: Some(SpectralExpr::SarRgb),
                 ..
             } if bands_1based == &[1, 2]
         ));
+        assert!(matches!(
+            render_default.style,
+            RenderStyle::Speckle {
+                ref bands_1based,
+                post: Some(SpectralExpr::SarRgb),
+                ..
+            } if bands_1based == &[1, 2]
+        ));
+
+        // Speckle filter + non-preset expression -> BadRequest (matches resolve_style).
+        let bad_post_err = RenderOptions {
+            algorithm: Some("gamma_map".into()),
+            expression: Some("b1 + 1".into()),
+            ..Default::default()
+        }
+        .into_read_opts()
+        .unwrap_err();
+        assert!(
+            matches!(bad_post_err, TilerError::BadRequest(_)),
+            "expected BadRequest for unsupported post-speckle expression, got {bad_post_err:?}"
+        );
+
+        // Standalone multi-band preset `sar_rgb` (or inside `;`-separated list) -> NotImplemented.
+        for expr in ["sar_rgb", "sarrgb", "dualpol", "b1;sar_rgb"] {
+            let err = RenderOptions {
+                expression: Some(expr.into()),
+                ..Default::default()
+            }
+            .into_read_opts()
+            .unwrap_err();
+            assert!(
+                matches!(err, TilerError::NotImplemented(_)),
+                "expected NotImplemented for expression '{expr}', got {err:?}"
+            );
+        }
     }
 }

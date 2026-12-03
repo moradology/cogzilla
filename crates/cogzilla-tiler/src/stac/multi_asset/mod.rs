@@ -413,16 +413,6 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: crate::stac::ZarrByte
     if assets.is_empty() {
         return Err(TilerError::BadRequest("no STAC assets provided".into()));
     }
-    let halo = opts.bands.halo_pixels();
-    let work_geobox = if halo > 0 {
-        geobox.pad_pixels(halo as u32)?
-    } else {
-        geobox.clone()
-    };
-    let (w, h) = (work_geobox.width as usize, work_geobox.height as usize);
-    let n = w * h;
-    let work_bbox = work_geobox.bounds();
-    let nodata_f32 = opts.nodata_override;
 
     let mut needed_slots = Vec::new();
     let progs: Option<Vec<ExprProgram>> = match &opts.bands {
@@ -430,22 +420,34 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: crate::stac::ZarrByte
             needed_slots.extend(0..assets.len());
             None
         }
-        BandSelection::Indices(indices) | BandSelection::Speckle { bands_1based: indices, .. } => {
+        BandSelection::Indices(indices) => {
             push_checked_slots(&mut needed_slots, indices, assets.len(), false, "band index")?;
             None
         }
+        BandSelection::Speckle { bands_1based, .. } => {
+            push_checked_slots(&mut needed_slots, bands_1based, assets.len(), false, "band index")?;
+            return Err(TilerError::NotImplemented(
+                "BandSelection::Speckle is not supported for mixed-asset STAC read()".into(),
+            ));
+        }
         BandSelection::Complex { band_1based, .. } => {
             push_checked_slots(&mut needed_slots, &[*band_1based], assets.len(), false, "band index")?;
-            None
+            return Err(TilerError::NotImplemented(
+                "BandSelection::Complex is not supported for mixed-asset STAC read()".into(),
+            ));
         }
         BandSelection::ComplexCoherence { bands_1based, .. } => {
             push_checked_slots(&mut needed_slots, bands_1based, assets.len(), false, "band index")?;
-            None
+            return Err(TilerError::NotImplemented(
+                "BandSelection::ComplexCoherence is not supported for mixed-asset STAC read()".into(),
+            ));
         }
         BandSelection::Pansharpen { bands_1based, band_count, .. } => {
             let cnt = (*band_count as usize).min(5);
             push_checked_slots(&mut needed_slots, &bands_1based[..cnt], assets.len(), false, "band index")?;
-            None
+            return Err(TilerError::NotImplemented(
+                "BandSelection::Pansharpen is not supported for mixed-asset STAC read()".into(),
+            ));
         }
         BandSelection::Expr(prog) => {
             push_checked_slots(&mut needed_slots, &prog.used_bands, assets.len(), true, "expression band")?;
@@ -458,6 +460,17 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: crate::stac::ZarrByte
             Some(exprs.clone())
         }
     };
+
+    let halo = opts.bands.halo_pixels();
+    let work_geobox = if halo > 0 {
+        geobox.pad_pixels(halo as u32)?
+    } else {
+        geobox.clone()
+    };
+    let (w, h) = (work_geobox.width as usize, work_geobox.height as usize);
+    let n = w * h;
+    let work_bbox = work_geobox.bounds();
+    let nodata_f32 = opts.nodata_override;
 
     // Reserve aggregate working memory once at the request level before concurrent per-asset
     // sub-renders so oversized multi-asset requests fail fast with `TooLarge` (413) instead of
@@ -1032,6 +1045,11 @@ mod tests {
         let bad_selections = vec![
             BandSelection::Indices(vec![0]),
             BandSelection::Indices(vec![3]),
+            BandSelection::Speckle {
+                bands_1based: vec![3],
+                algorithm: SpeckleAlgorithm::Lee { window: 3, looks: 1.0, to_db: false },
+                post: None,
+            },
             BandSelection::Complex { band_1based: 3, mode: None },
             BandSelection::ComplexCoherence { bands_1based: [1, 3], window: 3 },
             BandSelection::Pansharpen {
@@ -1198,28 +1216,6 @@ mod tests {
         assert_eq!(halo_vals.len(), 16);
         assert!(halo_vals.iter().all(|&v| (v - 10.0).abs() < 1e-4));
 
-        // Speckle halo (non-expr branch with halo > 0) pads and crops back to 4x4
-        let speckle = read_mixed_raster_geobox(
-            &ctx,
-            &assets,
-            None,
-            &[],
-            &geobox,
-            &ReadOpts {
-                bands: BandSelection::Speckle {
-                    bands_1based: vec![1],
-                    algorithm: SpeckleAlgorithm::Lee { window: 3, looks: 1.0, to_db: false },
-                    post: None,
-                },
-                resample: ResampleMode::Nearest,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(buffer_band_f32(&speckle, 0).len(), 16);
-        assert!(buffer_band_f32(&speckle, 0).iter().all(|&v| (v - 10.0).abs() < 1e-4));
-
         // Cross-CRS reprojection: read EPSG:4326 assets into an EPSG:3857 GeoBox
         let merc_geobox = GeoBox::from_bbox_epsg(
             [111_319.49, 111_325.14, 779_236.44, 781_200.0],
@@ -1244,6 +1240,58 @@ mod tests {
         .unwrap();
         assert_eq!(merc_buf.geobox.crs, merc_geobox.crs);
         assert!(buffer_band_f32(&merc_buf, 0).iter().all(|&v| (v - 40.0).abs() < 1e-4));
+    }
+
+    #[tokio::test]
+    async fn read_mixed_raster_geobox_rejects_unsupported_ops_with_zero_fetches() {
+        let bounds = [0.0, 0.0, 8.0, 8.0];
+        let store = MemoryByteStore::new();
+        for i in 1..=4 {
+            store.insert(
+                format!("mem://a{i}.tif"),
+                make_const_cog_bytes(4, 4, bounds, &[i as f32 * 10.0]),
+            );
+        }
+        let ctx = TilerContext::new(store.clone(), 4 * 1024 * 1024);
+        let assets: Vec<StacRasterAsset<MemoryByteStore>> = vec![
+            StacRasterAsset::Cog(ctx.open_cog("mem://a1.tif").await.unwrap()),
+            StacRasterAsset::Cog(ctx.open_cog("mem://a2.tif").await.unwrap()),
+            StacRasterAsset::Cog(ctx.open_cog("mem://a3.tif").await.unwrap()),
+            StacRasterAsset::Cog(ctx.open_cog("mem://a4.tif").await.unwrap()),
+        ];
+        let geobox = GeoBox::from_bbox([1.0, 1.0, 7.0, 7.0], CrsModel::Geographic, 4, 4).unwrap();
+
+        let unsupported = vec![
+            BandSelection::Speckle {
+                bands_1based: vec![1],
+                algorithm: SpeckleAlgorithm::Lee { window: 3, looks: 1.0, to_db: false },
+                post: None,
+            },
+            BandSelection::Complex { band_1based: 1, mode: None },
+            BandSelection::ComplexCoherence { bands_1based: [1, 2], window: 3 },
+            BandSelection::Pansharpen {
+                bands_1based: [1, 2, 3, 4, 0],
+                band_count: 4,
+                params: PansharpenParams::default(),
+                ms_resample: ResampleMode::Bilinear,
+            },
+        ];
+
+        store.reset_counters();
+        for sel in unsupported {
+            let opts = ReadOpts {
+                bands: sel,
+                resample: ResampleMode::Nearest,
+                ..Default::default()
+            };
+            let res = read_mixed_raster_geobox(&ctx, &assets, None, &[], &geobox, &opts).await;
+            assert!(
+                matches!(res, Err(TilerError::NotImplemented(_))),
+                "expected NotImplemented, got {res:?}"
+            );
+        }
+        assert_eq!(store.requests(), 0, "unsupported ops must fail before fetching any slot planes");
+        assert_eq!(store.bytes_read(), 0, "unsupported ops must read zero bytes");
     }
 
     #[tokio::test]
