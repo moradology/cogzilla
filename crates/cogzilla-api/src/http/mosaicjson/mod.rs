@@ -272,3 +272,328 @@ fn method_not_allowed_for_sub(endpoint: &MosaicEndpoint, sub: &[&str]) -> Resp {
 async fn resolve_geoparquet_catalog(engine: &TileEngine, url: &str, opts: cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions) -> Result<Arc<cogzilla_tiler::deps::catalog::geoparquet::GeoparquetCatalog>, EngineError> {
     resolve_geoparquet_catalog_cached(&engine.geoparquet_cache, &engine.store, url, opts).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::handle_bytes_request;
+    use crate::http::query::parse_query;
+    use bytes::Bytes;
+    use cogzilla_tiler::deps::catalog::catalog::MosaicJsonCatalog;
+    use hyper::header::ALLOW;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempFileGuard(PathBuf);
+
+    impl TempFileGuard {
+        fn new(contents: &str) -> Self {
+            let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "cogzilla_api_mosaicjson_mod_test_{}_{}.json",
+                std::process::id(),
+                n
+            ));
+            std::fs::write(&path, contents).expect("write temp mosaicjson");
+            Self(path)
+        }
+
+        fn path_str(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    const SAMPLE_MOSAICJSON: &str = r#"{"mosaicjson":"0.0.3","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"0":["https://example.com/a.tif"]}}"#;
+
+    fn engine_with_catalog(name: &str) -> Arc<TileEngine> {
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+        let cat = Arc::new(
+            MosaicJsonCatalog::from_json_str(SAMPLE_MOSAICJSON).expect("valid sample MosaicJSON"),
+        );
+        engine.register_catalog(name, cat);
+        engine
+    }
+
+    async fn send_req(
+        engine: &Arc<TileEngine>,
+        method: Method,
+        uri: &str,
+        body: Bytes,
+    ) -> (StatusCode, hyper::HeaderMap, Bytes) {
+        let req = Request::builder().method(method).uri(uri).body(body).unwrap();
+        let resp = handle_bytes_request(Arc::clone(engine), req).await;
+        let status = resp.status();
+        let hdrs = resp.headers().clone();
+        (status, hdrs, resp.into_body())
+    }
+
+    #[test]
+    fn mosaic_query_from_pq_maps_default_and_populated_fields() {
+        let empty = parse_query(None);
+        let q_default = mosaic_query_from_pq(&empty);
+        assert!(q_default.cql2_filter.is_none());
+        assert!(q_default.cql2_filter_lang.is_none());
+        assert!(q_default.datetime.is_none());
+        assert!(q_default.collections.is_empty());
+        assert!(q_default.assets.is_empty());
+        assert!(q_default.quality_expr.is_none());
+        assert!(q_default.scan_limit.is_none());
+
+        let populated = parse_query(Some(
+            "filter=eo:cloud_cover<10&filter-lang=cql2-text&datetime=2024-01-01/2024-06-01&collections=s2-l2a,l8&assets=red,nir&pixel_selection=highest&quality_expr=b1&scan_limit=25&sort_by_datetime=asc",
+        ));
+        let q = mosaic_query_from_pq(&populated);
+        assert_eq!(q.cql2_filter.as_deref(), Some("eo:cloud_cover<10"));
+        assert_eq!(q.cql2_filter_lang.as_deref(), Some("cql2-text"));
+        assert_eq!(q.datetime.as_deref(), Some("2024-01-01/2024-06-01"));
+        assert_eq!(q.collections, vec!["s2-l2a", "l8"]);
+        assert_eq!(q.assets, vec!["red", "nir"]);
+        assert_eq!(q.pixel_selection, populated.pixel_selection);
+        assert_eq!(q.quality_expr.as_deref(), Some("b1"));
+        assert_eq!(q.scan_limit, Some(25));
+        assert_eq!(q.sort_by_datetime, populated.sort_by_datetime);
+    }
+
+    #[test]
+    fn mosaic_endpoint_prefix_empty_tile_and_wmts_title() {
+        let mj = MosaicEndpoint::MosaicJson { url: Some("a.json".into()) };
+        assert_eq!(mj.prefix(), "mosaicjson");
+        assert!(!mj.empty_tile_as_200());
+        assert_eq!(mj.wmts_title(), "MosaicJSON");
+
+        let named = MosaicEndpoint::NamedCatalog { name: "landsat".into() };
+        assert_eq!(named.prefix(), "mosaic/landsat");
+        assert!(named.empty_tile_as_200());
+        assert_eq!(named.wmts_title(), "landsat");
+
+        let gp = MosaicEndpoint::StatelessGeoParquet { url: "scenes.parquet".into() };
+        assert_eq!(gp.prefix(), "mosaic");
+        assert!(gp.empty_tile_as_200());
+        assert_eq!(gp.wmts_title(), "GeoParquet Mosaic");
+    }
+
+    #[tokio::test]
+    async fn mosaic_endpoint_resolve_and_source_id_paths() {
+        let engine = engine_with_catalog("demo");
+
+        // MosaicJson without url: resolve fails with BadRequest, resolve_optional returns Ok(None).
+        let mj_missing = MosaicEndpoint::MosaicJson { url: None };
+        let err = mj_missing.resolve_with_source_id(&engine).await.err().unwrap();
+        assert!(matches!(err, EngineError::BadRequest(ref msg) if msg.contains("missing ?url=")));
+        assert!(mj_missing.resolve_optional(&engine).await.unwrap().is_none());
+
+        // MosaicJson with local file: resolves with deterministic #mj=<16-hex> source id.
+        let tmp = TempFileGuard::new(SAMPLE_MOSAICJSON);
+        let mj_local = MosaicEndpoint::MosaicJson { url: Some(tmp.path_str()) };
+        let (resolved, sid) = mj_local.resolve_with_source_id(&engine).await.unwrap();
+        assert!(matches!(resolved, ResolvedMosaic::MosaicJson(_)));
+        assert!(sid.starts_with("#mj=") && sid.len() == 20, "unexpected source id: {sid}");
+        assert!(mj_local.resolve_optional(&engine).await.unwrap().is_some());
+
+        // NamedCatalog: unknown returns NotFound; registered returns #cat=<ptr>:g<gen>.
+        let unknown = MosaicEndpoint::NamedCatalog { name: "nope".into() };
+        assert!(matches!(
+            unknown.resolve_with_source_id(&engine).await.err(),
+            Some(EngineError::NotFound(_))
+        ));
+        assert!(matches!(
+            unknown.resolve_optional(&engine).await.err(),
+            Some(EngineError::NotFound(_))
+        ));
+
+        let known = MosaicEndpoint::NamedCatalog { name: "demo".into() };
+        let (resolved, sid) = known.resolve_with_source_id(&engine).await.unwrap();
+        assert!(matches!(resolved, ResolvedMosaic::Catalog { .. }));
+        assert!(sid.starts_with("#cat=") && sid.contains(":g"), "unexpected source id: {sid}");
+        assert!(known.resolve_optional(&engine).await.unwrap().is_some());
+    }
+
+    #[test]
+    fn is_temporal_mosaic_route_matrix() {
+        assert!(is_temporal_mosaic_route(&Method::GET, &["mosaicjson", "tiles", "0", "0", "0.png"]));
+        assert!(is_temporal_mosaic_route(
+            &Method::GET,
+            &["mosaicjson", "tiles", "WebMercatorQuad", "2", "1", "1@2x.webp"]
+        ));
+        assert!(is_temporal_mosaic_route(&Method::GET, &["mosaic", "tiles", "0", "0", "0.png"]));
+        assert!(is_temporal_mosaic_route(
+            &Method::GET,
+            &["mosaic", "demo", "tiles", "0", "0", "0.png"]
+        ));
+        assert!(is_temporal_mosaic_route(
+            &Method::GET,
+            &["mosaic", "demo", "tiles", "WorldCRS84Quad", "1", "0", "0.png"]
+        ));
+
+        // Invalid tile coordinates, reserved catalog names, unmatched prefixes, and unsupported methods.
+        assert!(!is_temporal_mosaic_route(&Method::GET, &["mosaicjson", "tiles", "badz", "0", "0.png"]));
+        assert!(!is_temporal_mosaic_route(&Method::GET, &["mosaic", "register", "tiles", "0", "0", "0.png"]));
+        assert!(!is_temporal_mosaic_route(&Method::GET, &["cog", "tiles", "0", "0", "0.png"]));
+        assert!(!is_temporal_mosaic_route(&Method::DELETE, &["mosaic", "demo", "tiles", "0", "0", "0.png"]));
+    }
+
+    #[test]
+    fn method_not_allowed_for_sub_sets_expected_allow_header() {
+        let named = MosaicEndpoint::NamedCatalog { name: "demo".into() };
+        let mj = MosaicEndpoint::MosaicJson { url: None };
+
+        for sub in [
+            &["validate"][..],
+            &["feature"][..],
+            &["feature", "128x128.png"][..],
+            &["points"][..],
+            &["profile"][..],
+        ] {
+            let resp = method_not_allowed_for_sub(&named, sub);
+            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(resp.headers().get(ALLOW).unwrap(), "POST");
+        }
+
+        let stats = method_not_allowed_for_sub(&named, &["statistics"]);
+        assert_eq!(stats.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(stats.headers().get(ALLOW).unwrap(), "GET, POST, HEAD");
+
+        let root_named = method_not_allowed_for_sub(&named, &[]);
+        assert_eq!(root_named.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(root_named.headers().get(ALLOW).unwrap(), "GET, HEAD, DELETE");
+
+        let root_mj = method_not_allowed_for_sub(&mj, &[]);
+        assert_eq!(root_mj.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(root_mj.headers().get(ALLOW).unwrap(), "GET, HEAD");
+
+        let info = method_not_allowed_for_sub(&named, &["info"]);
+        assert_eq!(info.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(info.headers().get(ALLOW).unwrap(), "GET, HEAD");
+    }
+
+    #[tokio::test]
+    async fn handle_rejects_percentile_rescale_and_temporal_error_paths() {
+        let engine = engine_with_catalog("demo");
+
+        // Percentile / auto rescale is rejected on mosaic routes before any I/O.
+        for uri in [
+            "/mosaic/demo/info?rescale=auto",
+            "/mosaicjson/info?rescale=p2,p98",
+        ] {
+            let (st, _, body) = send_req(&engine, Method::GET, uri, Bytes::new()).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "uri={uri}");
+            let text = String::from_utf8_lossy(&body);
+            assert!(
+                text.contains("rescale=auto") || text.contains("percentile rescale"),
+                "unexpected body for {uri}: {text}"
+            );
+        }
+
+        // Temporal mosaic: missing ?url= on /mosaicjson -> 400.
+        let (st, _, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaicjson/tiles/0/0/0.png?datetime_a=2024-01-01/2024-02-01&datetime_b=2024-03-01/2024-04-01&expression=t2_b1-t1_b1",
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(
+            String::from_utf8_lossy(&body).contains("missing ?url="),
+            "unexpected body: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // Temporal mosaic: /mosaic/tiles with 0 or 2 ?url= -> 400.
+        for uri in [
+            "/mosaic/tiles/0/0/0.png?datetime_a=2024-01-01/2024-02-01&datetime_b=2024-03-01/2024-04-01&expression=t2_b1-t1_b1",
+            "/mosaic/tiles/0/0/0.png?url=a.json&url=b.json&datetime_a=2024-01-01/2024-02-01&datetime_b=2024-03-01/2024-04-01&expression=t2_b1-t1_b1",
+        ] {
+            let (st, _, body) = send_req(&engine, Method::GET, uri, Bytes::new()).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "uri={uri}");
+            assert!(
+                String::from_utf8_lossy(&body).contains("single ?url= catalog"),
+                "unexpected body for {uri}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+
+        // Temporal mosaic: unknown named catalog -> 404.
+        let (st, _, _) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/missing/tiles/0/0/0.png?datetime_a=2024-01-01/2024-02-01&datetime_b=2024-03-01/2024-04-01&expression=t2_b1-t1_b1",
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Temporal mosaic: missing ?expression= or invalid window spec -> 422.
+        let (st, _, _) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/demo/tiles/0/0/0.png?datetime_a=not-a-date&datetime_b=2024-03-01/2024-04-01",
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn handle_dispatch_404_and_405_paths() {
+        let engine = engine_with_catalog("demo");
+
+        // Unmatched / reserved routes -> 404.
+        for (method, uri) in [
+            (Method::GET, "/mosaic"),
+            (Method::GET, "/mosaic/register"),
+            (Method::DELETE, "/mosaic/register"),
+            (Method::DELETE, "/mosaic/tiles"),
+        ] {
+            let (st, _, _) = send_req(&engine, method.clone(), uri, Bytes::new()).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "{method} {uri}");
+        }
+
+        // POST-only subroutes called with GET -> 405 with Allow: POST.
+        for uri in [
+            "/mosaic/demo/validate",
+            "/mosaic/demo/points",
+            "/mosaic/demo/profile",
+            "/mosaic/demo/feature",
+            "/mosaicjson/validate",
+        ] {
+            let (st, hdrs, _) = send_req(&engine, Method::GET, uri, Bytes::new()).await;
+            assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED, "GET {uri}");
+            assert_eq!(hdrs.get(ALLOW).unwrap(), "POST");
+        }
+
+        // GET-only subroutes called with POST -> 405 with Allow: GET, HEAD.
+        for uri in [
+            "/mosaic/demo/info",
+            "/mosaic/demo/bounds",
+            "/mosaic/demo/tilejson.json",
+        ] {
+            let (st, hdrs, _) = send_req(&engine, Method::POST, uri, Bytes::new()).await;
+            assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED, "POST {uri}");
+            assert_eq!(hdrs.get(ALLOW).unwrap(), "GET, HEAD");
+        }
+
+        // Statistics with PUT -> 405 with Allow: GET, POST, HEAD.
+        let (st, hdrs, _) = send_req(&engine, Method::PUT, "/mosaic/demo/statistics", Bytes::new()).await;
+        assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(hdrs.get(ALLOW).unwrap(), "GET, POST, HEAD");
+
+        // Root named catalog with PUT -> 405 with Allow: GET, HEAD, DELETE.
+        let (st, hdrs, _) = send_req(&engine, Method::PUT, "/mosaic/demo", Bytes::new()).await;
+        assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(hdrs.get(ALLOW).unwrap(), "GET, HEAD, DELETE");
+
+        // Root mosaicjson with PUT -> 405 with Allow: GET, HEAD.
+        let (st, hdrs, _) = send_req(&engine, Method::PUT, "/mosaicjson", Bytes::new()).await;
+        assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(hdrs.get(ALLOW).unwrap(), "GET, HEAD");
+    }
+}
