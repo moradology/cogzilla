@@ -4,11 +4,15 @@ use std::sync::OnceLock;
 /// Parse a TiTiler JSON color value: `[r, g, b]` / `[r, g, b, a]` or `"#rrggbb"` / `"#rrggbbaa"`.
 fn parse_json_rgba(v: &serde_json::Value) -> Option<[u8; 4]> {
     if let Some(arr) = v.as_array() {
-        if arr.len() >= 3 {
-            let r = arr[0].as_u64().unwrap_or(0).min(255) as u8;
-            let g = arr[1].as_u64().unwrap_or(0).min(255) as u8;
-            let b = arr[2].as_u64().unwrap_or(0).min(255) as u8;
-            let a = arr.get(3).and_then(|x| x.as_u64()).unwrap_or(255).min(255) as u8;
+        if arr.len() == 3 || arr.len() == 4 {
+            let r = arr[0].as_u64()?.min(255) as u8;
+            let g = arr[1].as_u64()?.min(255) as u8;
+            let b = arr[2].as_u64()?.min(255) as u8;
+            let a = if arr.len() == 4 {
+                arr[3].as_u64()?.min(255) as u8
+            } else {
+                255
+            };
             return Some([r, g, b, a]);
         }
     } else if let Some(s) = v.as_str() {
@@ -20,7 +24,7 @@ fn parse_json_rgba(v: &serde_json::Value) -> Option<[u8; 4]> {
                 u8::from_str_radix(&hex[4..6], 16),
             ) {
                 let a = if hex.len() == 8 {
-                    u8::from_str_radix(&hex[6..8], 16).unwrap_or(255)
+                    u8::from_str_radix(&hex[6..8], 16).ok()?
                 } else {
                     255
                 };
@@ -89,21 +93,29 @@ impl CustomColormap {
             serde_json::from_str(json_str).map_err(|e| format!("invalid colormap JSON: {e}"))?;
         if let Some(obj) = val.as_object() {
             if linear {
+                if obj.is_empty() {
+                    return Err(
+                        "linear colormap JSON must contain at least one numeric stop".to_string(),
+                    );
+                }
                 let mut stops: Vec<(f32, [u8; 4])> = Vec::with_capacity(obj.len());
                 for (k, v) in obj {
-                    let Ok(key) = k.trim().parse::<f32>() else {
-                        continue;
-                    };
+                    let key = k.trim().parse::<f32>().map_err(|_| {
+                        format!(
+                            "invalid linear colormap stop key '{k}': expected a finite number"
+                        )
+                    })?;
                     if !key.is_finite() {
-                        continue;
+                        return Err(format!(
+                            "invalid linear colormap stop key '{k}': expected a finite number"
+                        ));
                     }
-                    let Some(rgba) = parse_json_rgba(v) else {
-                        continue;
-                    };
+                    let rgba = parse_json_rgba(v).ok_or_else(|| {
+                        format!(
+                            "invalid color for colormap stop '{k}': expected [r,g,b(,a)] or #rrggbb(aa)"
+                        )
+                    })?;
                     stops.push((key, rgba));
-                }
-                if stops.is_empty() {
-                    return Err("linear colormap JSON must contain at least one numeric stop".to_string());
                 }
                 stops.sort_by(|a, b| a.0.total_cmp(&b.0));
                 stops.dedup_by(|a, b| a.0 == b.0);
@@ -112,16 +124,23 @@ impl CustomColormap {
                     direct_lookup: !rescale_explicit,
                 });
             }
+            if obj.is_empty() {
+                return Err(
+                    "discrete colormap JSON must contain at least one entry".to_string(),
+                );
+            }
             let mut rgba_u32 = [0u32; 256];
             let mut rgb = [[0u8; 3]; 256];
             let mut extra = HashMap::new();
             for (k, v) in obj {
-                let Ok(key) = k.trim().parse::<i64>() else {
-                    continue;
-                };
-                let Some([r, g, b, a]) = parse_json_rgba(v) else {
-                    continue;
-                };
+                let key = k.trim().parse::<i64>().map_err(|_| {
+                    format!("invalid discrete colormap key '{k}': expected an integer")
+                })?;
+                let [r, g, b, a] = parse_json_rgba(v).ok_or_else(|| {
+                    format!(
+                        "invalid color for colormap key '{k}': expected [r,g,b(,a)] or #rrggbb(aa)"
+                    )
+                })?;
                 if (0..=255).contains(&key) {
                     let idx = key as usize;
                     rgb[idx] = [r, g, b];
@@ -136,6 +155,11 @@ impl CustomColormap {
                 direct_lookup: !rescale_explicit,
             })
         } else if let Some(arr) = val.as_array() {
+            if arr.is_empty() {
+                return Err(
+                    "interval colormap JSON must contain at least one interval".to_string(),
+                );
+            }
             let mut intervals = Vec::with_capacity(arr.len());
             for item in arr {
                 let pair = item.as_array().ok_or_else(|| {
@@ -158,6 +182,9 @@ impl CustomColormap {
                     .as_f64()
                     .ok_or_else(|| "interval max must be a number".to_string())?
                     as f32;
+                if !lo.is_finite() || !hi.is_finite() {
+                    return Err("interval bounds must be finite numbers".to_string());
+                }
                 let color = parse_json_rgba(&pair[1]).ok_or_else(|| {
                     "interval color must be [r,g,b(,a)] or #rrggbb(aa)".to_string()
                 })?;
@@ -486,5 +513,62 @@ mod tests {
         assert_eq!(mid[1], 0);
         assert!((mid[2] as i32 - 128).abs() <= 1);
         assert_eq!(mid[3], 255);
+    }
+
+    #[test]
+    fn custom_colormap_rejects_empty_and_malformed_inputs() {
+        // Empty discrete, linear, and interval colormaps must error instead of returning transparent LUTs.
+        let err = CustomColormap::from_json_str("{}", false).unwrap_err();
+        assert!(err.contains("at least one"), "unexpected error: {err}");
+
+        let err = CustomColormap::from_json_str_with_type("{}", false, true).unwrap_err();
+        assert!(err.contains("at least one"), "unexpected error: {err}");
+
+        let err = CustomColormap::from_json_str("[]", false).unwrap_err();
+        assert!(err.contains("at least one"), "unexpected error: {err}");
+
+        // Invalid keys and colors must error in both discrete and linear modes.
+        for bad in [
+            r#"{"a":"zz"}"#,
+            r##"{"0":"#0000ff","a":"#ff0000"}"##,
+            r#"{"0":"zz"}"#,
+            r##"{"0":"#ff0000zz"}"##,
+            r#"{"0":["a","b","c"]}"#,
+            r#"{"0":[1,2]}"#,
+            r#"{"0":[1,2,3,4,5]}"#,
+        ] {
+            assert!(
+                CustomColormap::from_json_str(bad, false).is_err(),
+                "discrete should reject {bad}"
+            );
+            assert!(
+                CustomColormap::from_json_str_with_type(bad, false, true).is_err(),
+                "linear should reject {bad}"
+            );
+        }
+
+        // Linear mode also rejects non-finite stop keys.
+        for bad in [r##"{"NaN":"#ff0000"}"##, r##"{"inf":"#ff0000"}"##] {
+            assert!(
+                CustomColormap::from_json_str_with_type(bad, false, true).is_err(),
+                "linear should reject {bad}"
+            );
+        }
+
+        // Valid 3-channel RGB array and hex discrete/interval formats still parse cleanly.
+        let discrete = CustomColormap::from_json_str(
+            r##"{"1":[10,20,30],"2":"#112233","3":"#11223344"}"##,
+            false,
+        )
+        .unwrap();
+        assert_eq!(discrete.lookup(1.0, 0.0, 1.0), [10, 20, 30, 255]);
+        assert_eq!(discrete.lookup(2.0, 0.0, 1.0), [0x11, 0x22, 0x33, 255]);
+        assert_eq!(discrete.lookup(3.0, 0.0, 1.0), [0x11, 0x22, 0x33, 0x44]);
+
+        let interval =
+            CustomColormap::from_json_str(r##"[[[0,10],[10,20,30]],[[10,20],"#ff000080"]]"##, false)
+                .unwrap();
+        assert_eq!(interval.lookup(5.0, 0.0, 1.0), [10, 20, 30, 255]);
+        assert_eq!(interval.lookup(15.0, 0.0, 1.0), [255, 0, 0, 128]);
     }
 }
