@@ -1437,11 +1437,17 @@ impl WasmEngine {
             + usize::from(zarr_stats.shard_index_cache_bytes > 0);
         let block_hits = self.ctx.block_cache.hits.load(Ordering::Relaxed);
         let block_misses = self.ctx.block_cache.misses.load(Ordering::Relaxed);
+        // L1 (decoded block_cache) misses fall through to L2 (WasmByteStore / CompressedRangeCache).
+        // Avoid double-counting a single cold block read as two misses or diluting a 100% L2 hit to 50%.
+        let cog_and_store_hits = block_hits + store_tel.cache_hits;
+        let cog_and_store_misses = store_tel
+            .cache_misses
+            .max(block_misses.saturating_sub(store_tel.cache_hits));
         WasmCacheStats {
             opened_cogs: opened_cogs + opened_zarr,
             cached_blocks: cog_blocks_est + zarr_cached_est,
-            cache_hits: block_hits + store_tel.cache_hits + zarr_stats.geo_cache_hits,
-            cache_misses: block_misses + store_tel.cache_misses + zarr_stats.geo_cache_misses,
+            cache_hits: cog_and_store_hits + zarr_stats.geo_cache_hits,
+            cache_misses: cog_and_store_misses + zarr_stats.geo_cache_misses,
             remote_bytes_fetched: store_tel.remote_bytes_fetched,
             tiles_rendered: self.tiles_rendered.load(Ordering::Relaxed),
         }

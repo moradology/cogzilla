@@ -789,7 +789,7 @@ export class CogzillaWorkerPool {
   async cacheStats() {
     const readyClients = this.clients.filter((c) => c.ready);
     const all = await Promise.all(readyClients.map((c) => c.call({ op: 'cache_stats' })));
-    const totals = all.reduce(
+    return all.reduce(
       (acc, s) => {
         acc.tiles_rendered += s.tiles_rendered;
         acc.cache_hits += s.cache_hits;
@@ -806,15 +806,6 @@ export class CogzillaWorkerPool {
         memory_bytes: 0,
       },
     );
-    // Fold main-thread SharedFetchPool cross-worker hits into the aggregate hit rate:
-    // each pool hit satisfied a worker fetch without touching the origin.
-    if (this._fetchPool) {
-      const ps = this._fetchPool.stats();
-      const poolHits = ps.cacheHitsExact + ps.cacheHitsSubrange + ps.inFlightDedupHits;
-      totals.cache_hits += poolHits;
-      totals.cache_misses = Math.max(0, totals.cache_misses - poolHits);
-    }
-    return totals;
   }
 
   async clearCaches() {
