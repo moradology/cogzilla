@@ -117,7 +117,7 @@ pub fn resolve_local_or_reject_scheme(uri: &str) -> Result<&str, IoError> {
     match crate::allowlist::strip_file_uri_prefix(uri) {
         Ok(Some(local)) => return Ok(local),
         Ok(None) => {}
-        Err(()) => {
+        Err(_) => {
             return Err(IoError::InvalidUri(format!(
                 "non-local host in file:// URI '{uri}' (expected file:///path or file://localhost/path)"
             )));

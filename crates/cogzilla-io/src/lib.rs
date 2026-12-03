@@ -46,9 +46,20 @@
 //! Reading ranges from an in-memory [`ByteStore`]:
 //!
 //! ```
-//! use cogzilla_io::{ByteStore, MemoryByteStore, strip_file_uri_prefix};
+//! use cogzilla_io::{ByteStore, MemoryByteStore, NonLocalFileUriError, strip_file_uri_prefix};
 //!
 //! assert_eq!(strip_file_uri_prefix("file:///data/scene.tif"), Ok(Some("/data/scene.tif")));
+//! assert_eq!(
+//!     strip_file_uri_prefix("file://otherhost/data/scene.tif"),
+//!     Err(NonLocalFileUriError)
+//! );
+//! assert_eq!(
+//!     NonLocalFileUriError.to_string(),
+//!     "non-local file:// URI host is not allowed"
+//! );
+//! # let boxed: Result<Option<&str>, Box<dyn std::error::Error>> =
+//! #     (|| Ok(strip_file_uri_prefix("file://otherhost/data/scene.tif")?))();
+//! # assert!(boxed.is_err());
 //!
 //! let store = MemoryByteStore::new();
 //! store.insert("mem://scene.tif", b"II*\0hello".as_slice());
@@ -132,9 +143,9 @@ pub use bytes::Bytes;
 pub use cogzilla_raster::ByteRange;
 
 pub use allowlist::{
-    ALLOWED_URL_PREFIXES_ENV, ALLOWLIST_RESOLVE_SYMLINKS_ENV, UrlAllowlist, allowlist_enabled,
-    check_child_uri_allowed, check_uri_allowed, is_local_or_non_remote_uri, is_remote_uri,
-    strip_file_uri_prefix,
+    ALLOWED_URL_PREFIXES_ENV, ALLOWLIST_RESOLVE_SYMLINKS_ENV, NonLocalFileUriError, UrlAllowlist,
+    allowlist_enabled, check_child_uri_allowed, check_uri_allowed, is_local_or_non_remote_uri,
+    is_remote_uri, strip_file_uri_prefix,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use backend::{CogSource, io_error_from_reqwest};
