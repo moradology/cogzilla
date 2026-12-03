@@ -129,7 +129,7 @@ pub fn prepare_mask_slots(
         .map_err(zarr_err_to_tiler_err)?
     else {
         return Ok(PreparedFeatureSlots {
-            geom_kind: ZonalGeomKind::Polygon,
+            geom_kind: cogzilla_zonal::geom_kind_for_mask(mask),
             total_poly_area_px: None,
             slots: Vec::new(),
             is_empty: true,
@@ -228,7 +228,7 @@ pub fn eval_zone_slice_stats(
         };
         for px in &slot.pixels {
             let y = plan.decode_sample(bytes, lz, px.ly, px.lx);
-            acc.push(y, px.cov, px.weight, px.area_m2, px.in_pixel_set);
+            acc.push_with_length(y, px.cov, px.weight, px.area_m2, px.length_m, px.in_pixel_set);
         }
     }
     acc.finalize_json(feat.geom_kind, feat.total_poly_area_px, var_name)
@@ -279,8 +279,8 @@ pub async fn timeseries_at_points(
         .map_err(zarr_err_to_tiler_err)?;
     let ifd_w = meta.shape[dims.x_axis] as usize;
     let ifd_h = meta.shape[dims.y_axis] as usize;
-    let tile_w = (meta.chunk_shape[dims.x_axis] as usize).max(1);
-    let tile_h = (meta.chunk_shape[dims.y_axis] as usize).max(1);
+    let tile_w = (plan.effective_chunk_shape[dims.x_axis] as usize).max(1);
+    let tile_h = (plan.effective_chunk_shape[dims.y_axis] as usize).max(1);
 
     let mut active_map: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     let mut active_chunks: Vec<(u32, u32)> = Vec::new();
@@ -427,8 +427,8 @@ pub async fn timeseries_over_zones(
     } = params;
     let plan = build_timeseries_plan(&meta, dims, resolved, nodata, unscale)
         .map_err(zarr_err_to_tiler_err)?;
-    let tile_w = (meta.chunk_shape[dims.x_axis] as usize).max(1);
-    let tile_h = (meta.chunk_shape[dims.y_axis] as usize).max(1);
+    let tile_w = (plan.effective_chunk_shape[dims.x_axis] as usize).max(1);
+    let tile_h = (plan.effective_chunk_shape[dims.y_axis] as usize).max(1);
 
     let mut active_map: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     let mut active_chunks: Vec<(u32, u32)> = Vec::new();

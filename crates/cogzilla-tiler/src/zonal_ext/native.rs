@@ -185,19 +185,21 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
     };
     let gpu_opt = ctx.gpu.as_ref().map(Arc::clone);
     let gpu_stats_counter = Arc::clone(&ctx.stats);
-    let compute_cpu = move || -> serde_json::Value {
-        let geom = ExactGeomContext::build(&proj, &crs_owned, &p2c, 0.0);
-        geom.eval_expr_stats(
+    let gcp_poly = ifd.gcp_poly.clone();
+    let compute_cpu = move || -> Result<serde_json::Value, cogzilla_zonal::ZonalError> {
+        let geom = ExactGeomContext::build(&proj, &crs_owned, &p2c, gcp_poly.as_deref())?;
+        Ok(geom.eval_expr_stats(
             &band_bufs,
             &exprs_owned,
             &opts_owned,
             band_dtype,
             gpu_opt.as_deref(),
             &gpu_stats_counter,
-        )
+        ))
     };
 
-    let val = block_in_place_if_multithread(win.n_px >= 65_536, compute_cpu);
+    let val = block_in_place_if_multithread(win.n_px >= 65_536, compute_cpu)
+        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
     Ok(Some(val))
 }
 
@@ -433,19 +435,21 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
 
     let crs_owned = crs.clone();
     let p2c = ifd.pixel_to_crs;
+    let gcp_poly = ifd.gcp_poly.clone();
     let opts_owned = opts.clone();
-    let compute_cpu = move || -> serde_json::Value {
-        let geom = ExactGeomContext::build(&proj, &crs_owned, &p2c, 1.0);
+    let compute_cpu = move || -> Result<serde_json::Value, cogzilla_zonal::ZonalError> {
+        let geom = ExactGeomContext::build(&proj, &crs_owned, &p2c, gcp_poly.as_deref())?;
         let mut out = serde_json::Map::new();
         for bi in 0..out_nb {
             let plane = &combined[bi * win.n_px..(bi + 1) * win.n_px];
             let (key, desc) = out_key_desc(bi);
             out.insert(key, geom.stats_for_plane(plane, &desc, &opts_owned));
         }
-        serde_json::Value::Object(out)
+        Ok(serde_json::Value::Object(out))
     };
 
-    let val = block_in_place_if_multithread(win.n_px >= 65_536, compute_cpu);
+    let val = block_in_place_if_multithread(win.n_px >= 65_536, compute_cpu)
+        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
     Ok(Some((val, used_assets)))
 }
 

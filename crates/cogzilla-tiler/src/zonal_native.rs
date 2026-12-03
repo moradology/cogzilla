@@ -7,14 +7,13 @@ use cogzilla_codec::DecodedTile;
 use cogzilla_io::OpenedCog;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
-use cogzilla_tiff::{IfdMeta, PlanarConfig};
+use cogzilla_tiff::{GcpPoly, IfdMeta, PlanarConfig};
 use cogzilla_zonal::{
     COV_EPS, HistDtype, PixelAreaModel, PolygonMask, PreparedZonalGeom, ProjectedMaskWindow,
-    StatsOptions, WeightedStatsParams, ZonalGeomKind, compute_f32_band_stats,
-    compute_weighted_band_stats_with_params, compute_weighted_f64_band_stats_with_params,
-    geom_kind_for_mask, insert_empty_geom_fields, polygon_union_area_px, project_mask_to_ifd,
-    rasterize_exact_coverage,
-    rasterize_line_geodesic_lengths_m,
+    StatsOptions, TypedWeightedStatsParams, ZonalError, ZonalGeomKind, compute_f32_band_stats,
+    compute_typed_weighted_band_stats, compute_typed_weighted_f64_band_stats, geom_kind_for_mask,
+    insert_empty_geom_fields, polygon_union_area_px, project_mask_to_ifd, rasterize_exact_coverage,
+    rasterize_line_geodesic_lengths_m, rasterize_line_geodesic_lengths_m_with,
 };
 
 use crate::block_store::CogBlockStore;
@@ -385,8 +384,8 @@ impl ExactGeomContext {
         proj: &ProjectedMaskWindow,
         crs: &CrsModel,
         p2c: &Affine2D,
-        _non_poly_area: f64,
-    ) -> Self {
+        gcp_poly: Option<&GcpPoly>,
+    ) -> Result<Self, ZonalError> {
         let (win_w, win_h) = (proj.c1 - proj.c0, proj.r1 - proj.r0);
         let cov = rasterize_exact_coverage(
             &proj.polys_px, &proj.lines_px, &proj.pts_px, proj.c0, proj.r0, win_w, win_h,
@@ -411,8 +410,23 @@ impl ExactGeomContext {
                 total_area_px,
             }
         } else if !proj.lines_px.is_empty() {
-            PreparedZonalGeom::Line {
-                line_len_m: rasterize_line_geodesic_lengths_m(
+            let line_len_m = if let Some(poly) = gcp_poly {
+                rasterize_line_geodesic_lengths_m_with(
+                    &proj.lines_px,
+                    proj.c0,
+                    proj.r0,
+                    win_w,
+                    win_h,
+                    |px, py| {
+                        let (sx, sy) = poly.pixel_to_crs(px, py);
+                        if !(sx.is_finite() && sy.is_finite()) {
+                            return (f64::NAN, f64::NAN);
+                        }
+                        crs.to_lonlat_deg(sx, sy)
+                    },
+                )?
+            } else {
+                rasterize_line_geodesic_lengths_m(
                     &proj.lines_px,
                     crs,
                     p2c,
@@ -420,22 +434,23 @@ impl ExactGeomContext {
                     proj.r0,
                     win_w,
                     win_h,
-                ),
-            }
+                )?
+            };
+            PreparedZonalGeom::Line { line_len_m }
         } else {
             PreparedZonalGeom::Point
         };
-        Self {
+        Ok(Self {
             geom,
             cov,
             win_w,
             win_h,
             n_px: win_w.saturating_mul(win_h),
-        }
+        })
     }
 
-    fn weighted_params<'a>(&'a self, desc: &'a str, opts: &'a StatsOptions) -> WeightedStatsParams<'a> {
-        WeightedStatsParams {
+    fn weighted_params<'a>(&'a self, desc: &'a str, opts: &'a StatsOptions) -> TypedWeightedStatsParams<'a> {
+        TypedWeightedStatsParams {
             cov: &self.cov,
             win_w: self.win_w,
             win_h: self.win_h,
@@ -447,11 +462,11 @@ impl ExactGeomContext {
     }
 
     pub(crate) fn stats_for_plane(&self, pixels: &[f32], desc: &str, opts: &StatsOptions) -> serde_json::Value {
-        compute_weighted_band_stats_with_params(pixels, &self.weighted_params(desc, opts))
+        compute_typed_weighted_band_stats(pixels, &self.weighted_params(desc, opts))
     }
 
     pub(crate) fn stats_for_plane_f64(&self, pixels: &[f64], desc: &str, opts: &StatsOptions) -> serde_json::Value {
-        compute_weighted_f64_band_stats_with_params(pixels, &self.weighted_params(desc, opts))
+        compute_typed_weighted_f64_band_stats(pixels, &self.weighted_params(desc, opts))
     }
 
     pub(crate) fn try_gpu_bands(
@@ -802,12 +817,13 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     };
     let gpu_opt = engine.gpu.as_ref().map(Arc::clone);
     let gpu_stats_counter = Arc::clone(&engine.stats);
-    let compute_cpu = move || -> serde_json::Value {
-        let geom = ExactGeomContext::build(&proj, &crs_owned, &p2c, 0.0);
+    let gcp_poly = ifd.gcp_poly.clone();
+    let compute_cpu = move || -> Result<serde_json::Value, ZonalError> {
+        let geom = ExactGeomContext::build(&proj, &crs_owned, &p2c, gcp_poly.as_deref())?;
         if let Some(ref exprs) = opts_owned.expressions {
-            return geom.eval_expr_stats(
+            return Ok(geom.eval_expr_stats(
                 &band_bufs, exprs, &opts_owned, band_dtype, gpu_opt.as_deref(), &gpu_stats_counter,
-            );
+            ));
         }
         let mut out = serde_json::Map::new();
         if let Some(ref tiles) = streamed_chunky_tiles {
@@ -866,20 +882,21 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
                 for ((b1, _), val) in band_bufs.iter().zip(vals) {
                     out.insert(format!("b{b1}"), val);
                 }
-                return serde_json::Value::Object(out);
+                return Ok(serde_json::Value::Object(out));
             }
             for ((b1, pixels), desc) in band_bufs.iter().zip(band_descs.iter()) {
                 out.insert(format!("b{b1}"), geom.stats_for_plane(pixels, desc, &opts_owned));
             }
         }
-        serde_json::Value::Object(out)
+        Ok(serde_json::Value::Object(out))
     };
 
-    if win.n_px >= 65_536 {
-        Ok(Some(engine.run_heavy_cpu(compute_cpu).await))
+    let res = if win.n_px >= 65_536 {
+        engine.run_heavy_cpu(compute_cpu).await
     } else {
-        Ok(Some(compute_cpu()))
-    }
+        compute_cpu()
+    };
+    Ok(Some(res.map_err(|e| TilerError::BadRequest(e.to_string()))?))
 }
 
 #[cfg(test)]
@@ -973,5 +990,99 @@ mod tests {
         assert_eq!(stats_f64["min"].as_f64(), Some(1_000_000.000_1));
         assert_eq!(stats_f64["max"].as_f64(), Some(1_000_000.000_6));
         assert!((stats_f64["sum"].as_f64().unwrap() - 6_000_000.002_1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gcp_nonlinear_warp_line_measurement_uses_gcp_poly_not_affine() {
+        // Construct a 100x100 UTM (EPSG:32610) IFD with a quadratic nonlinear GCP warp:
+        //   x(col, row) = 500_000 + 10*col + 0.05*col^2
+        //   y(col, row) = 4_200_000 - 10*row
+        // Along row = 50 from col = 0 to col = 20:
+        //   True GCP x goes from 500_000 to 500_220 (220 m).
+        //   Best-fit affine over [0..100] has slope dx/dcol = 15 m/px, so affine over [0..20]
+        //   would overestimate ~300 m instead of ~220 m!
+        let mut tiepoints = Vec::new();
+        for r in [0.0, 25.0, 50.0, 75.0, 100.0] {
+            for c in [0.0, 25.0, 50.0, 75.0, 100.0] {
+                let x = 500_000.0 + 10.0 * c + 0.05 * c * c;
+                let y = 4_200_000.0 - 10.0 * r;
+                tiepoints.extend_from_slice(&[c, r, 0.0, x, y, 0.0]);
+            }
+        }
+        let fit = cogzilla_raster::fit_gcps(&tiepoints, false).expect("fit nonlinear GCPs");
+        let gcp_poly = fit.poly.expect("quadratic GCPs must produce a GcpPoly");
+
+        let crs = CrsModel::from_epsg(32610).unwrap();
+        // Interior segment along row = 50 from col = 10 (x = 500_105) to col = 30 (x = 500_345):
+        // True GCP length = 240 m, whereas best-fit affine over [0..100] has slope 15 m/px (~300 m).
+        let (lon0, lat0) = crs.to_lonlat_deg(500_105.0, 4_199_500.0);
+        let (lon1, lat1) = crs.to_lonlat_deg(500_345.0, 4_199_500.0);
+        let line_json = serde_json::json!({
+            "type": "LineString",
+            "coordinates": [[lon0, lat0], [lon1, lat1]]
+        });
+        let (pm, _) = PolygonMask::from_geojson_in_crs(&line_json, None).unwrap();
+
+        let layout = cogzilla_codec::BlockLayout {
+            tile_width: 100,
+            tile_height: 100,
+            sample_type: cogzilla_raster::SampleType::Float32,
+            samples_per_pixel: 1,
+            planar_config: PlanarConfig::Chunky,
+            compression: cogzilla_codec::Compression::None,
+            predictor: cogzilla_codec::Predictor::None,
+            byte_order: cogzilla_codec::ByteOrder::Little,
+            photometric: 1,
+            extra_samples: Vec::new(),
+            jpeg_tables: None,
+            is_stripped: false,
+            ycbcr: None,
+        };
+        let ifd = IfdMeta {
+            width: 100,
+            height: 100,
+            tile_width: 100,
+            tile_height: 100,
+            tiles_across: 1,
+            tiles_down: 1,
+            sample_type: cogzilla_raster::SampleType::Float32,
+            samples_per_pixel: 1,
+            planar_config: PlanarConfig::Chunky,
+            compression: cogzilla_codec::Compression::None,
+            predictor: cogzilla_codec::Predictor::None,
+            photometric: 1,
+            extra_samples: Vec::new(),
+            jpeg_tables: None,
+            mask_ifd: None,
+            is_stripped: false,
+            layout,
+            pixel_to_crs: fit.affine,
+            crs_to_pixel: fit.affine.invert().unwrap(),
+            gcp_poly: Some(Box::new(gcp_poly)),
+            tile_offsets: Vec::new().into(),
+            tile_byte_counts: Vec::new().into(),
+        };
+
+        let proj = project_mask_to_ifd(&pm, &crs, &ifd, false, true, pm.vertex_count()).unwrap();
+        let geom_gcp = ExactGeomContext::build(&proj, &crs, &ifd.pixel_to_crs, ifd.gcp_poly.as_deref())
+            .expect("build with GCP poly");
+        let geom_aff = ExactGeomContext::build(&proj, &crs, &ifd.pixel_to_crs, None)
+            .expect("build with affine only");
+
+        let pixels = vec![1.0_f32; geom_gcp.n_px];
+        let opts = StatsOptions::default();
+        let st_gcp = geom_gcp.stats_for_plane(&pixels, "b1", &opts);
+        let st_aff = geom_aff.stats_for_plane(&pixels, "b1", &opts);
+
+        let len_gcp = st_gcp["length"].as_f64().unwrap();
+        let len_aff = st_aff["length"].as_f64().unwrap();
+        assert!(
+            (len_gcp - 240.0).abs() < 3.0,
+            "GCP-warped line length expected ~240 m, got {len_gcp} m"
+        );
+        assert!(
+            (len_aff - len_gcp).abs() > 40.0,
+            "affine approximation ({len_aff} m) should differ markedly from GCP warp ({len_gcp} m)"
+        );
     }
 }

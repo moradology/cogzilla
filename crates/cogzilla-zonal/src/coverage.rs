@@ -86,10 +86,20 @@ pub fn wgs84_radii_and_cos(lat_deg: f64) -> (f64, f64, f64) {
 
 /// WGS84 ellipsoidal arc length (metres) of a short segment between two `(lon, lat)` degree
 /// coordinates using WGS84 meridional and prime-vertical radii of curvature.
+///
+/// Returns [`ZonalError::InvalidGeometry`] when any endpoint coordinate or resulting length is
+/// non-finite.
 #[inline]
-fn wgs84_lonlat_segment_length_m(lo0: f64, la0: f64, lo1: f64, la1: f64) -> f64 {
+pub fn wgs84_lonlat_segment_length_m(
+    lo0: f64,
+    la0: f64,
+    lo1: f64,
+    la1: f64,
+) -> Result<f64, ZonalError> {
     if !(lo0.is_finite() && la0.is_finite() && lo1.is_finite() && la1.is_finite()) {
-        return 0.0;
+        return Err(ZonalError::InvalidGeometry(
+            "non-finite cell-edge coordinate while measuring physical line length".into(),
+        ));
     }
     let mut dlo = lo1 - lo0;
     if dlo > 180.0 {
@@ -101,7 +111,13 @@ fn wgs84_lonlat_segment_length_m(lo0: f64, la0: f64, lo1: f64, la1: f64) -> f64 
     let (rm, rn, cos_phi) = wgs84_radii_and_cos(0.5 * (la0 + la1));
     let dx = dlo.to_radians() * rn * cos_phi;
     let dy = dla.to_radians() * rm;
-    dx.hypot(dy)
+    let len = dx.hypot(dy);
+    if !len.is_finite() {
+        return Err(ZonalError::InvalidGeometry(
+            "non-finite physical line segment length".into(),
+        ));
+    }
+    Ok(len)
 }
 
 #[inline]
@@ -941,6 +957,9 @@ fn for_each_clipped_line_cell_segment(
 /// Compute per-cell WGS84 geodesic segment lengths (metres) for `LineString` / `MultiLineString`
 /// features over `[c0..c0+win_w) × [r0..r0+win_h)` using a caller-supplied pixel-to-`(lon, lat)`
 /// mapping.
+///
+/// Returns [`ZonalError::InvalidGeometry`] if any clipped cell-edge endpoint maps to a non-finite
+/// `(lon, lat)` coordinate or produces a non-finite segment length.
 pub fn rasterize_line_geodesic_lengths_m_with<F>(
     lines_px: &[Vec<(f64, f64)>],
     c0: usize,
@@ -948,15 +967,16 @@ pub fn rasterize_line_geodesic_lengths_m_with<F>(
     win_w: usize,
     win_h: usize,
     mut pixel_to_lonlat: F,
-) -> Vec<f64>
+) -> Result<Vec<f64>, ZonalError>
 where
     F: FnMut(f64, f64) -> (f64, f64),
 {
     let mut len_m = vec![0.0_f64; win_w * win_h];
     if win_w == 0 || win_h == 0 || lines_px.is_empty() {
-        return len_m;
+        return Ok(len_m);
     }
     let mut t_breaks: Vec<f64> = Vec::with_capacity(64);
+    let mut err: Option<ZonalError> = None;
     for_each_clipped_line_cell_segment(
         lines_px,
         c0 as i64,
@@ -965,16 +985,28 @@ where
         win_h,
         &mut t_breaks,
         |idx, ax, ay, bx, by, _seg_len| {
+            if err.is_some() {
+                return;
+            }
             let (lo0, la0) = pixel_to_lonlat(ax, ay);
             let (lo1, la1) = pixel_to_lonlat(bx, by);
-            len_m[idx] += wgs84_lonlat_segment_length_m(lo0, la0, lo1, la1);
+            match wgs84_lonlat_segment_length_m(lo0, la0, lo1, la1) {
+                Ok(seg_m) => len_m[idx] += seg_m,
+                Err(e) => err = Some(e),
+            }
         },
     );
-    len_m
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(len_m)
 }
 
 /// Compute per-cell WGS84 geodesic segment lengths (metres) for `LineString` / `MultiLineString`
 /// features over `[c0..c0+win_w) × [r0..r0+win_h)` on an affine grid.
+///
+/// Returns [`ZonalError::InvalidGeometry`] if any clipped cell-edge endpoint maps to a non-finite
+/// `(lon, lat)` coordinate or produces a non-finite segment length.
 pub fn rasterize_line_geodesic_lengths_m(
     lines_px: &[Vec<(f64, f64)>],
     crs: &CrsModel,
@@ -983,7 +1015,7 @@ pub fn rasterize_line_geodesic_lengths_m(
     r0: usize,
     win_w: usize,
     win_h: usize,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, ZonalError> {
     rasterize_line_geodesic_lengths_m_with(lines_px, c0, r0, win_w, win_h, |px, py| {
         let (sx, sy) = p2c.forward(px, py);
         crs.to_lonlat_deg(sx, sy)
@@ -1348,6 +1380,7 @@ pub fn project_mask_to_ifd(
         pm.polygons.len(),
         if ifd.gcp_poly.is_some() { None } else { lon_period_px(&ifd.pixel_to_crs, is_geo) },
     );
+    let effective_densify = densify_lonlat || ifd.gcp_poly.is_some();
     let project = |poly: &Vec<Vec<(f64, f64)>>, shift: f64| -> Vec<Vec<(f64, f64)>> {
         poly.iter()
             .map(|ring| {
@@ -1358,7 +1391,7 @@ pub fn project_mask_to_ifd(
                         crs_to_pixel: &c2p,
                         gcp_poly: ifd.gcp_poly.as_deref(),
                         is_geo_dataset: is_geo,
-                        densify_lonlat,
+                        densify_lonlat: effective_densify,
                         lon_shift_deg: shift,
                         total_vertices_hint: total_verts,
                     },
@@ -1397,7 +1430,7 @@ pub fn project_mask_to_ifd(
                     crs_to_pixel: &c2p,
                     gcp_poly: ifd.gcp_poly.as_deref(),
                     is_geo_dataset: is_geo,
-                    densify_lonlat,
+                    densify_lonlat: effective_densify,
                     lon_shift_deg: shift,
                     total_vertices_hint: total_verts,
                 },
