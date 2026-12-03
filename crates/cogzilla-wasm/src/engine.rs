@@ -12,10 +12,10 @@ use rustc_hash::FxHashMap;
 
 use bytes::Bytes;
 use cogzilla_tiler::{
-    CfTimeUnits, CogReader, ColormapName, CoordValues, DatasetReader, InMemoryCatalog, IoError,
-    MosaicQuery, MosaicReader, MultiCogReader, OpenedCog, OutputFormat, RenderPlan, RenderStyle,
-    SceneEntry, TilerContext, TilerError, TilerOutputFormat, ZarrCaches, ZarrError, ZarrOpenOpts,
-    ZarrReader, read_coord_1d_values, wgs84_bbox_to_3857,
+    CfTimeUnits, CogReader, ColormapName, CoordValues, CustomColormap, DatasetReader,
+    InMemoryCatalog, IoError, MosaicQuery, MosaicReader, MultiCogReader, OpenedCog, OutputFormat,
+    RenderPlan, RenderStyle, SceneEntry, TilerContext, TilerError, TilerOutputFormat, ZarrCaches,
+    ZarrError, ZarrOpenOpts, ZarrReader, read_coord_1d_values, wgs84_bbox_to_3857,
 };
 use futures_util::future::try_join_all;
 
@@ -941,6 +941,13 @@ impl WasmEngine {
             .map_err(WasmError::from)?;
         let info = reader.info();
         let mut plan = build_render_plan(opts, info.band_count, 1).map_err(WasmError::bad_request)?;
+        if opts.colormap_name.is_none()
+            && opts.rescale.is_none()
+            && matches!(plan.style, RenderStyle::SingleBand { .. })
+            && let Some(ref pal) = reader.cog.index.color_map
+        {
+            plan.custom_colormap = Some(CustomColormap::from_rgba_palette(pal));
+        }
         plan.format = TilerOutputFormat::Raster(format);
         let out = reader
             .render(&geobox, &plan)
