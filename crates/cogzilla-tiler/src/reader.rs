@@ -23,9 +23,8 @@ use crate::plan::{
 
 /// Zero-vtable async dataset reader trait implemented by all 7 live readers:
 /// [`CogReader`](crate::CogReader), [`MultiCogReader`](crate::MultiCogReader),
-/// [`ZarrReader`](crate::ZarrReader), [`StacReader`](crate::StacReader),
-/// [`StacMultiEpochReader`](crate::StacMultiEpochReader), [`MosaicReader`](crate::MosaicReader),
-/// and [`MosaicDiffReader`](crate::MosaicDiffReader).
+/// `ZarrReader` (`zarr`), `StacReader` & `StacMultiEpochReader` (`stac`),
+/// and `MosaicReader` & `MosaicDiffReader` (`mosaic`).
 ///
 /// Uses RPITIT + [`MaybeSend`] matching [`cogzilla_io::ByteStore`] so native callers monomorphize
 /// statically without heap-allocated futures while single-threaded `wasm32` builds compile cleanly.
