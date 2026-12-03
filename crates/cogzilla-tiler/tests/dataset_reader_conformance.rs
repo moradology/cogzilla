@@ -1,8 +1,16 @@
-//! Reusable `DatasetReader` trait conformance test suite (#1021).
+//! Reusable [`DatasetReader`] trait conformance test suite.
 //!
-//! Runs the same `info()` / `read()` / `render()` / `point()` / `statistics()`
-//! contract against `CogReader`, `MultiCogReader`, `StacReader`, `MosaicReader`,
-//! and `ZarrReader` over synthetic in-memory fixtures.
+//! Exercises `info()`, `read()`, `render()`, `point()` (in-bounds & out-of-bounds), and
+//! `statistics()` across every `DatasetReader` implementation in `cogzilla-tiler` over
+//! self-contained in-memory `MemoryByteStore` fixtures:
+//! - [`CogReader`] (and `Arc<CogReader>`)
+//! - [`MultiCogReader`]
+//! - [`ZarrReader`] (under `zarr`)
+//! - [`StacReader`] and [`StacMultiEpochReader`] (under `stac`)
+//! - [`MosaicReader`] and [`MosaicDiffReader`] (under `mosaic`)
+//!
+//! Also verifies cross-reader numerical agreement when reading the exact same constant raster
+//! value across `CogReader`, `MultiCogReader`, `ZarrReader`, `StacReader`, and `MosaicReader`.
 
 #![cfg(feature = "native-io")]
 
@@ -12,7 +20,9 @@ use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{ColormapName, OutputFormat};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+use cogzilla_tiff::geotiff::{
+    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
+};
 use cogzilla_tiler::{
     CogReader, DatasetReader, DatasetStatsOpts, MultiCogReader, PointOpts, ReadOpts, RenderPlan,
     RenderStyle, TilerContext, TilerOutputFormat,
@@ -21,6 +31,11 @@ use cogzilla_tms::GeoBox;
 use cogzilla_zonal::{StatCount, StatScalar};
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const BOUNDS: [f64; 4] = [-10.0, 40.0, -9.0, 41.0];
+const VALID_LON: f64 = -9.5;
+const VALID_LAT: f64 = 40.5;
+const OOB_LON: f64 = 50.0;
+const OOB_LAT: f64 = -20.0;
 
 fn stat_scalar_to_f64(s: StatScalar) -> f64 {
     match s {
@@ -38,12 +53,7 @@ fn stat_count_to_f64(c: StatCount) -> f64 {
 
 /// Synthesize a multi-band `w x h` Float32 GeoTIFF in WGS84 (`EPSG:4326`) with
 /// smooth finite gradient values so `min <= mean <= max` is non-trivial.
-fn make_gradient_wgs84_cog(
-    w: u32,
-    h: u32,
-    bounds: [f64; 4],
-    band_offsets: &[f32],
-) -> Vec<u8> {
+fn make_gradient_wgs84_cog(w: u32, h: u32, bounds: [f64; 4], band_offsets: &[f32]) -> Vec<u8> {
     let pixels = (w * h) as usize;
     let mut raw = Vec::with_capacity(band_offsets.len() * pixels * 4);
     for &base in band_offsets {
@@ -60,7 +70,7 @@ fn make_gradient_wgs84_cog(
         None,
         None,
         |v| v,
-        cogzilla_tiff::geotiff::GeoTiffGridSpec {
+        GeoTiffGridSpec {
             width: w,
             height: h,
             bbox: bounds,
@@ -72,295 +82,36 @@ fn make_gradient_wgs84_cog(
     .to_vec()
 }
 
-/// Shared `DatasetReader` conformance contract (#1021).
-///
-/// Verifies `info()`, `read()`, `render()`, `point()` (in-bounds and out-of-bounds),
-/// and `statistics()` against any `DatasetReader` implementation.
-async fn assert_dataset_reader_conformance<R: DatasetReader>(
-    reader: &R,
-    valid_lon: f64,
-    valid_lat: f64,
-    oob_lon: f64,
-    oob_lat: f64,
-) {
-    // 1. info(): finite ordered bounds, non-empty bands, consistent native grid dimensions
-    let info = reader.info();
-    let [min_lon, min_lat, max_lon, max_lat] = info.bounds_wgs84;
-    assert!(
-        info.bounds_wgs84.iter().all(|v| v.is_finite()),
-        "info().bounds_wgs84 must be finite: {:?}",
-        info.bounds_wgs84
-    );
-    assert!(
-        min_lon < max_lon && min_lat < max_lat,
-        "info().bounds_wgs84 must be ordered (min < max): {:?}",
-        info.bounds_wgs84
-    );
-    assert!(
-        info.band_count > 0,
-        "info().band_count must be > 0, got {}",
-        info.band_count
-    );
-    assert!(
-        (info.width > 0 && info.height > 0) || (info.width == 0 && info.height == 0),
-        "info() width/height must both be positive (gridded) or both 0 (virtual mosaic), got {}x{}",
-        info.width,
-        info.height
-    );
-
-    // 2. read(): small window returns finite pixel data matching band count & dimensions
-    let win_w = 8usize;
-    let win_h = 8usize;
-    let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, win_w as u32, win_h as u32)
-        .expect("valid GeoBox from info().bounds_wgs84");
-    let buf = reader
-        .read(&geobox, &ReadOpts::default())
-        .await
-        .expect("DatasetReader::read should succeed");
-    assert_eq!(buf.width(), win_w, "read() width must match requested GeoBox");
-    assert_eq!(buf.height(), win_h, "read() height must match requested GeoBox");
-    assert_eq!(
-        buf.bands(),
-        usize::from(info.band_count),
-        "read() band count must match info().band_count"
-    );
-    for b in 0..buf.bands() {
-        let plane = buf
-            .band_to_f32(b)
-            .unwrap_or_else(|| panic!("missing band plane {b}"));
-        assert_eq!(plane.len(), win_w * win_h);
-        assert!(
-            plane.iter().all(|v| v.is_finite()),
-            "read() band {b} should contain finite values over full fixture bounds"
-        );
+/// Build an in-memory single-band Float32 GeoTIFF filled with a constant value for exact
+/// cross-reader numerical agreement checks.
+#[cfg(all(feature = "zarr", feature = "stac", feature = "mosaic"))]
+fn make_constant_wgs84_cog(w: u32, h: u32, bounds: [f64; 4], value: f32) -> Vec<u8> {
+    let pixels = (w * h) as usize;
+    let mut raw = Vec::with_capacity(pixels * 4);
+    for _ in 0..pixels {
+        raw.extend_from_slice(&value.to_le_bytes());
     }
-
-    // 3. render(): produces valid PNG bytes starting with PNG magic header
-    let plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 255.0),
-            colormap: ColormapName::Viridis,
+    write_geotiff_typed_f32_chw_with_options(
+        &raw,
+        SampleType::Float32,
+        None,
+        None,
+        |v| v,
+        GeoTiffGridSpec {
+            width: w,
+            height: h,
+            bbox: bounds,
+            epsg: 4326,
+            return_mask: false,
+            options: GeoTiffWriteOptions::default(),
         },
-        TilerOutputFormat::Raster(OutputFormat::Png),
-    );
-    let rendered = reader
-        .render(&geobox, &plan)
-        .await
-        .expect("DatasetReader::render should succeed");
-    assert_eq!(rendered.content_type, "image/png");
-    assert!(
-        rendered.bytes.starts_with(PNG_MAGIC),
-        "rendered PNG must start with PNG magic bytes"
-    );
-
-    // 4. point(): in-bounds returns finite values matching band count; OOB returns None or Err
-    let pt = reader
-        .point(valid_lon, valid_lat, &PointOpts::default())
-        .await
-        .expect("DatasetReader::point at valid coordinates should succeed");
-    assert_eq!(
-        pt.values.len(),
-        usize::from(info.band_count),
-        "point() values length must match info().band_count"
-    );
-    assert_eq!(
-        pt.band_names.len(),
-        pt.values.len(),
-        "point() band_names must align with values"
-    );
-    for (idx, val) in pt.values.iter().enumerate() {
-        let v = val.unwrap_or_else(|| {
-            panic!("point({valid_lon}, {valid_lat}) band {idx} returned None on valid fixture")
-        });
-        assert!(
-            v.is_finite(),
-            "point({valid_lon}, {valid_lat}) band {idx} must be finite, got {v}"
-        );
-    }
-
-    if let Ok(oob_pt) = reader.point(oob_lon, oob_lat, &PointOpts::default()).await {
-        assert!(
-            oob_pt.values.iter().all(Option::is_none),
-            "out-of-bounds point({oob_lon}, {oob_lat}) must return None values when Ok, got {:?}",
-            oob_pt.values
-        );
-    }
-
-    // 5. statistics(): valid DatasetStatistics with valid_pixels > 0 and min <= mean <= max
-    let stats = reader
-        .statistics(&DatasetStatsOpts::default())
-        .await
-        .expect("DatasetReader::statistics should succeed");
-    assert_eq!(
-        stats.bands.len(),
-        usize::from(info.band_count),
-        "statistics() band count must match info().band_count"
-    );
-    for (name, band) in &stats.bands {
-        let valid_px = stat_count_to_f64(band.valid_pixels);
-        assert!(
-            valid_px > 0.0,
-            "statistics() band {name} must have valid_pixels > 0, got {valid_px}"
-        );
-        let min = stat_scalar_to_f64(
-            band.min
-                .unwrap_or_else(|| panic!("statistics() band {name} missing min")),
-        );
-        let max = stat_scalar_to_f64(
-            band.max
-                .unwrap_or_else(|| panic!("statistics() band {name} missing max")),
-        );
-        let mean = band
-            .mean
-            .unwrap_or_else(|| panic!("statistics() band {name} missing mean"));
-        assert!(
-            min.is_finite() && mean.is_finite() && max.is_finite(),
-            "statistics() band {name} min/mean/max must be finite: ({min}, {mean}, {max})"
-        );
-        assert!(
-            min <= mean + 1e-6 && mean <= max + 1e-6,
-            "statistics() band {name} must satisfy min <= mean <= max, got ({min}, {mean}, {max})"
-        );
-    }
-}
-
-#[tokio::test]
-async fn dataset_reader_conformance_cog_reader() {
-    let bounds = [-10.0, 40.0, -9.0, 41.0];
-    let store = MemoryByteStore::new();
-    store.insert(
-        "mem://conformance/cog.tif",
-        make_gradient_wgs84_cog(16, 16, bounds, &[10.0, 50.0, 90.0]),
-    );
-    let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
-    let reader = CogReader::open(ctx, "mem://conformance/cog.tif")
-        .await
-        .unwrap();
-
-    let info = reader.info();
-    assert!(info.width > 0 && info.height > 0);
-    assert_dataset_reader_conformance(&reader, -9.5, 40.5, 50.0, -20.0).await;
-}
-
-#[tokio::test]
-async fn dataset_reader_conformance_multi_cog_reader() {
-    let bounds = [-10.0, 40.0, -9.0, 41.0];
-    let store = MemoryByteStore::new();
-    store.insert(
-        "mem://conformance/b1.tif",
-        make_gradient_wgs84_cog(16, 16, bounds, &[10.0]),
-    );
-    store.insert(
-        "mem://conformance/b2.tif",
-        make_gradient_wgs84_cog(16, 16, bounds, &[60.0]),
-    );
-    let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
-    let cogs = vec![
-        ctx.open_cog("mem://conformance/b1.tif").await.unwrap(),
-        ctx.open_cog("mem://conformance/b2.tif").await.unwrap(),
-    ];
-    let reader = MultiCogReader::new(ctx, cogs);
-
-    let info = reader.info();
-    assert!(info.width > 0 && info.height > 0);
-    assert_dataset_reader_conformance(&reader, -9.5, 40.5, 50.0, -20.0).await;
-}
-
-#[cfg(feature = "stac")]
-#[tokio::test]
-async fn dataset_reader_conformance_stac_reader() {
-    use cogzilla_tiler::{StacReader, stac_item_from_json};
-
-    let bounds = [-10.0, 40.0, -9.0, 41.0];
-    let store = MemoryByteStore::new();
-    store.insert(
-        "mem://conformance/red.tif",
-        make_gradient_wgs84_cog(16, 16, bounds, &[20.0]),
-    );
-    store.insert(
-        "mem://conformance/nir.tif",
-        make_gradient_wgs84_cog(16, 16, bounds, &[80.0]),
-    );
-    let item_json = serde_json::json!({
-        "type": "Feature",
-        "stac_version": "1.0.0",
-        "id": "conformance-item",
-        "bbox": bounds,
-        "geometry": null,
-        "properties": { "datetime": "2024-06-01T00:00:00Z" },
-        "assets": {
-            "red": { "href": "mem://conformance/red.tif", "type": "image/tiff; application=geotiff" },
-            "nir": { "href": "mem://conformance/nir.tif", "type": "image/tiff; application=geotiff" }
-        }
-    });
-    let item = Arc::new(stac_item_from_json(&item_json, "mem://conformance/item.json"));
-    let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
-    let reader = StacReader::from_item(
-        ctx,
-        item,
-        &["red".to_string(), "nir".to_string()],
-        None,
-        None,
     )
-    .await
-    .unwrap();
-
-    let info = reader.info();
-    assert!(info.width > 0 && info.height > 0);
-    assert_dataset_reader_conformance(&reader, -9.5, 40.5, 50.0, -20.0).await;
+    .to_vec()
 }
 
-#[cfg(feature = "mosaic")]
-#[tokio::test]
-async fn dataset_reader_conformance_mosaic_reader() {
-    use cogzilla_catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};
-    use cogzilla_kernel::pixel_selection::Selection;
-    use cogzilla_tiler::{MosaicQuery, MosaicReader};
-
-    let bounds = [-10.0, 40.0, -9.0, 41.0];
-    let bbox_3857 = wgs84_bbox_to_3857(bounds);
-    let store = MemoryByteStore::new();
-    store.insert(
-        "mem://conformance/m1.tif",
-        make_gradient_wgs84_cog(16, 16, bounds, &[15.0]),
-    );
-    store.insert(
-        "mem://conformance/m2.tif",
-        make_gradient_wgs84_cog(16, 16, bounds, &[45.0]),
-    );
-    let catalog = Arc::new(InMemoryCatalog::new(vec![
-        SceneEntry {
-            uri: "mem://conformance/m1.tif".into(),
-            bbox_3857,
-            priority: 20,
-        },
-        SceneEntry {
-            uri: "mem://conformance/m2.tif".into(),
-            bbox_3857,
-            priority: 10,
-        },
-    ]));
-    let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
-    let reader = MosaicReader::new(
-        ctx,
-        catalog,
-        MosaicQuery {
-            pixel_selection: Selection::First,
-            ..MosaicQuery::default()
-        },
-    );
-
-    assert_dataset_reader_conformance(&reader, -9.5, 40.5, 50.0, -20.0).await;
-}
-
+/// Populate a tiny consolidated Zarr v2 Float32 grid in `MemoryByteStore`.
 #[cfg(feature = "zarr")]
-#[tokio::test]
-async fn dataset_reader_conformance_zarr_reader() {
-    use cogzilla_tiler::ZarrOpenOpts;
-
-    let store = MemoryByteStore::new();
-    let prefix = "mem://conformance/climate.zarr";
+fn insert_zarr_v2_fixture(store: &MemoryByteStore, prefix: &str, values: &[f32; 16]) {
     let arr = serde_json::json!({
         "chunks": [4, 4],
         "compressor": null,
@@ -386,8 +137,8 @@ async fn dataset_reader_conformance_zarr_reader() {
         "metadata": {
             ".zgroup": { "zarr_format": 2 },
             ".zattrs": {},
-            "temp/.zarray": arr,
-            "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["lat", "lon"] },
+            "var/.zarray": arr,
+            "var/.zattrs": { "_ARRAY_DIMENSIONS": ["lat", "lon"] },
             "lat/.zarray": coord,
             "lat/.zattrs": { "_ARRAY_DIMENSIONS": ["lat"] },
             "lon/.zarray": coord,
@@ -398,28 +149,521 @@ async fn dataset_reader_conformance_zarr_reader() {
         format!("{prefix}/.zmetadata"),
         zmetadata.to_string().into_bytes(),
     );
-    let data: Vec<u8> = (0..16)
-        .flat_map(|i| (20.0f32 + i as f32 * 1.5).to_le_bytes())
-        .collect();
-    store.insert(format!("{prefix}/temp/0.0"), data);
-    let lats: Vec<u8> = [41.0f64, 40.7, 40.3, 40.0]
+    let data: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    store.insert(format!("{prefix}/var/0.0"), data);
+    // Pixel centers spanning BOUNDS = [-10.0, 40.0, -9.0, 41.0]
+    let lats: Vec<u8> = [40.875f64, 40.625, 40.375, 40.125]
         .into_iter()
         .flat_map(f64::to_le_bytes)
         .collect();
     store.insert(format!("{prefix}/lat/0"), lats);
-    let lons: Vec<u8> = [-10.0f64, -9.7, -9.3, -9.0]
+    let lons: Vec<u8> = [-9.875f64, -9.625, -9.375, -9.125]
         .into_iter()
         .flat_map(f64::to_le_bytes)
         .collect();
     store.insert(format!("{prefix}/lon/0"), lons);
+}
 
+/// Shared [`DatasetReader`] conformance contract.
+///
+/// Verifies `info()`, `read()`, `render()`, `point()` (in-bounds and out-of-bounds),
+/// and `statistics()` against any `DatasetReader` implementation.
+async fn assert_dataset_reader_conformance<R: DatasetReader>(reader: &R, label: &str) {
+    // 1. info(): finite ordered bounds, non-empty bands, consistent native grid dimensions
+    let info = reader.info();
+    let [min_lon, min_lat, max_lon, max_lat] = info.bounds_wgs84;
+    assert!(
+        info.bounds_wgs84.iter().all(|v| v.is_finite()),
+        "{label}: info().bounds_wgs84 must be finite: {:?}",
+        info.bounds_wgs84
+    );
+    assert!(
+        min_lon < max_lon && min_lat < max_lat,
+        "{label}: info().bounds_wgs84 must be ordered (min < max): {:?}",
+        info.bounds_wgs84
+    );
+    assert!(
+        info.band_count > 0,
+        "{label}: info().band_count must be > 0, got {}",
+        info.band_count
+    );
+    assert!(
+        (info.width > 0 && info.height > 0) || (info.width == 0 && info.height == 0),
+        "{label}: info() width/height must both be positive (gridded) or both 0 (virtual mosaic), got {}x{}",
+        info.width,
+        info.height
+    );
+
+    // 2. read(): small window returns finite pixel data matching band count & dimensions
+    let win_w = 8usize;
+    let win_h = 8usize;
+    let geobox = GeoBox::from_bbox(
+        info.bounds_wgs84,
+        CrsModel::Geographic,
+        win_w as u32,
+        win_h as u32,
+    )
+    .expect("valid GeoBox from info().bounds_wgs84");
+    let buf = reader
+        .read(&geobox, &ReadOpts::default())
+        .await
+        .unwrap_or_else(|e| panic!("{label}: DatasetReader::read failed: {e}"));
+    assert_eq!(
+        buf.width(),
+        win_w,
+        "{label}: read() width must match requested GeoBox"
+    );
+    assert_eq!(
+        buf.height(),
+        win_h,
+        "{label}: read() height must match requested GeoBox"
+    );
+    assert_eq!(
+        buf.bands(),
+        usize::from(info.band_count),
+        "{label}: read() band count must match info().band_count"
+    );
+    for b in 0..buf.bands() {
+        let plane = buf
+            .band_to_f32(b)
+            .unwrap_or_else(|| panic!("{label}: missing band plane {b}"));
+        assert_eq!(plane.len(), win_w * win_h);
+        assert!(
+            plane.iter().all(|v| v.is_finite()),
+            "{label}: read() band {b} should contain finite values over full fixture bounds"
+        );
+    }
+
+    // 3. render(): produces valid PNG bytes starting with PNG magic header
+    let plan = RenderPlan::new(
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Viridis,
+        },
+        TilerOutputFormat::Raster(OutputFormat::Png),
+    );
+    let rendered = reader
+        .render(&geobox, &plan)
+        .await
+        .unwrap_or_else(|e| panic!("{label}: DatasetReader::render failed: {e}"));
+    assert_eq!(rendered.content_type, "image/png");
+    assert!(
+        rendered.bytes.starts_with(PNG_MAGIC),
+        "{label}: rendered PNG must start with PNG magic bytes"
+    );
+
+    // 4. point(): in-bounds returns finite values matching band count; OOB returns None or Err
+    let pt = reader
+        .point(VALID_LON, VALID_LAT, &PointOpts::default())
+        .await
+        .unwrap_or_else(|e| {
+            panic!("{label}: DatasetReader::point at valid coordinates failed: {e}")
+        });
+    assert_eq!(
+        pt.values.len(),
+        usize::from(info.band_count),
+        "{label}: point() values length must match info().band_count"
+    );
+    assert_eq!(
+        pt.band_names.len(),
+        pt.values.len(),
+        "{label}: point() band_names must align with values"
+    );
+    for (idx, val) in pt.values.iter().enumerate() {
+        let v = val.unwrap_or_else(|| {
+            panic!(
+                "{label}: point({VALID_LON}, {VALID_LAT}) band {idx} returned None on valid fixture"
+            )
+        });
+        assert!(
+            v.is_finite(),
+            "{label}: point({VALID_LON}, {VALID_LAT}) band {idx} must be finite, got {v}"
+        );
+    }
+
+    if let Ok(oob_pt) = reader.point(OOB_LON, OOB_LAT, &PointOpts::default()).await {
+        assert!(
+            oob_pt.values.iter().all(Option::is_none),
+            "{label}: out-of-bounds point({OOB_LON}, {OOB_LAT}) must return None values when Ok, got {:?}",
+            oob_pt.values
+        );
+    }
+
+    // 5. statistics(): valid DatasetStatistics with valid_pixels > 0 and min <= mean <= max
+    let stats = reader
+        .statistics(&DatasetStatsOpts::default())
+        .await
+        .unwrap_or_else(|e| panic!("{label}: DatasetReader::statistics failed: {e}"));
+    assert_eq!(
+        stats.bands.len(),
+        usize::from(info.band_count),
+        "{label}: statistics() band count must match info().band_count"
+    );
+    for (name, band) in &stats.bands {
+        let valid_px = stat_count_to_f64(band.valid_pixels);
+        assert!(
+            valid_px > 0.0,
+            "{label}: statistics() band {name} must have valid_pixels > 0, got {valid_px}"
+        );
+        let min = stat_scalar_to_f64(
+            band.min
+                .unwrap_or_else(|| panic!("{label}: statistics() band {name} missing min")),
+        );
+        let max = stat_scalar_to_f64(
+            band.max
+                .unwrap_or_else(|| panic!("{label}: statistics() band {name} missing max")),
+        );
+        let mean = band
+            .mean
+            .unwrap_or_else(|| panic!("{label}: statistics() band {name} missing mean"));
+        assert!(
+            min.is_finite() && mean.is_finite() && max.is_finite(),
+            "{label}: statistics() band {name} min/mean/max must be finite: ({min}, {mean}, {max})"
+        );
+        assert!(
+            min <= mean + 1e-6 && mean <= max + 1e-6,
+            "{label}: statistics() band {name} must satisfy min <= mean <= max, got ({min}, {mean}, {max})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dataset_reader_conformance_cog_reader() {
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://conformance/cog.tif",
+        make_gradient_wgs84_cog(16, 16, BOUNDS, &[10.0, 50.0, 90.0]),
+    );
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
-    let reader = ctx
-        .open_zarr(prefix, Some("temp"), None, &ZarrOpenOpts::default())
+    let reader = CogReader::open(ctx, "mem://conformance/cog.tif")
         .await
         .unwrap();
 
     let info = reader.info();
     assert!(info.width > 0 && info.height > 0);
-    assert_dataset_reader_conformance(&reader, -9.5, 40.5, 50.0, -20.0).await;
+    assert_dataset_reader_conformance(&reader, "CogReader").await;
+
+    // Blanket impl `DatasetReader for Arc<R>`
+    let arc_reader = Arc::new(reader);
+    assert_dataset_reader_conformance(&arc_reader, "Arc<CogReader>").await;
+}
+
+#[tokio::test]
+async fn dataset_reader_conformance_multi_cog_reader() {
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://conformance/b1.tif",
+        make_gradient_wgs84_cog(16, 16, BOUNDS, &[10.0]),
+    );
+    store.insert(
+        "mem://conformance/b2.tif",
+        make_gradient_wgs84_cog(16, 16, BOUNDS, &[60.0]),
+    );
+    let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+    let cogs = vec![
+        ctx.open_cog("mem://conformance/b1.tif").await.unwrap(),
+        ctx.open_cog("mem://conformance/b2.tif").await.unwrap(),
+    ];
+    let reader = MultiCogReader::new(ctx, cogs);
+
+    let info = reader.info();
+    assert!(info.width > 0 && info.height > 0);
+    assert_dataset_reader_conformance(&reader, "MultiCogReader").await;
+}
+
+#[cfg(feature = "stac")]
+#[tokio::test]
+async fn dataset_reader_conformance_stac_and_multi_epoch_reader() {
+    use cogzilla_tiler::{
+        AssetSpec, StacMultiEpochOpenOpts, StacMultiEpochReader, StacReader, stac_item_from_json,
+    };
+
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://conformance/t1_red.tif",
+        make_gradient_wgs84_cog(16, 16, BOUNDS, &[20.0]),
+    );
+    store.insert(
+        "mem://conformance/t1_nir.tif",
+        make_gradient_wgs84_cog(16, 16, BOUNDS, &[80.0]),
+    );
+    store.insert(
+        "mem://conformance/t2_red.tif",
+        make_gradient_wgs84_cog(16, 16, BOUNDS, &[35.0]),
+    );
+    store.insert(
+        "mem://conformance/t2_nir.tif",
+        make_gradient_wgs84_cog(16, 16, BOUNDS, &[95.0]),
+    );
+
+    let item1_json = serde_json::json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": "epoch-1",
+        "bbox": BOUNDS,
+        "geometry": null,
+        "properties": { "datetime": "2024-06-01T00:00:00Z" },
+        "assets": {
+            "red": { "href": "mem://conformance/t1_red.tif", "type": "image/tiff; application=geotiff" },
+            "nir": { "href": "mem://conformance/t1_nir.tif", "type": "image/tiff; application=geotiff" }
+        }
+    });
+    let item2_json = serde_json::json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": "epoch-2",
+        "bbox": BOUNDS,
+        "geometry": null,
+        "properties": { "datetime": "2024-09-01T00:00:00Z" },
+        "assets": {
+            "red": { "href": "mem://conformance/t2_red.tif", "type": "image/tiff; application=geotiff" },
+            "nir": { "href": "mem://conformance/t2_nir.tif", "type": "image/tiff; application=geotiff" }
+        }
+    });
+    let item1 = Arc::new(stac_item_from_json(
+        &item1_json,
+        "mem://conformance/item1.json",
+    ));
+    let item2 = Arc::new(stac_item_from_json(
+        &item2_json,
+        "mem://conformance/item2.json",
+    ));
+    let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+
+    let stac_reader = StacReader::from_item(
+        Arc::clone(&ctx),
+        Arc::clone(&item1),
+        &["red".to_string(), "nir".to_string()],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let info = stac_reader.info();
+    assert!(info.width > 0 && info.height > 0);
+    assert_dataset_reader_conformance(&stac_reader, "StacReader").await;
+
+    let specs = [AssetSpec::named("red")];
+    let multi_epoch = StacMultiEpochReader::from_items(
+        Arc::clone(&ctx),
+        vec![Arc::clone(&item1), Arc::clone(&item2)],
+        &StacMultiEpochOpenOpts {
+            asset_specs: &specs,
+            asset_bidx_by_name: &[],
+            expr_raw: None,
+            top_bidx: &[],
+            nodata: None,
+            asset_as_band: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_dataset_reader_conformance(&multi_epoch, "StacMultiEpochReader").await;
+
+    // When `expr_raw` is set on `StacMultiEpochReader`, `info().band_count` and `try_info()`
+    // report the expression output band count (1), matching `read()`, `point()`, `statistics()`,
+    // and `MosaicDiffReader`.
+    let multi_epoch_expr = StacMultiEpochReader::from_items(
+        ctx,
+        vec![item1, item2],
+        &StacMultiEpochOpenOpts {
+            asset_specs: &specs,
+            asset_bidx_by_name: &[],
+            expr_raw: Some("t2_red - t1_red"),
+            top_bidx: &[],
+            nodata: None,
+            asset_as_band: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(multi_epoch_expr.info().band_count, 1);
+    assert_eq!(multi_epoch_expr.try_info().unwrap().band_count, 1);
+    assert_dataset_reader_conformance(&multi_epoch_expr, "StacMultiEpochReader (expr)").await;
+}
+
+#[cfg(feature = "mosaic")]
+#[tokio::test]
+async fn dataset_reader_conformance_mosaic_and_mosaic_diff_reader() {
+    use cogzilla_catalog::{
+        InMemoryCatalog, SceneEntry, parse_iso_datetime_bounds_ns, wgs84_bbox_to_3857,
+    };
+    use cogzilla_kernel::pixel_selection::Selection;
+    use cogzilla_tiler::{MosaicDiffReader, MosaicQuery, MosaicReader, MosaicWindowSpec};
+
+    let bbox_3857 = wgs84_bbox_to_3857(BOUNDS);
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://conformance/m_jun.tif",
+        make_gradient_wgs84_cog(16, 16, BOUNDS, &[15.0]),
+    );
+    store.insert(
+        "mem://conformance/m_sep.tif",
+        make_gradient_wgs84_cog(16, 16, BOUNDS, &[45.0]),
+    );
+
+    let dt_jun = parse_iso_datetime_bounds_ns("2024-06-15T12:00:00Z").unwrap();
+    let dt_sep = parse_iso_datetime_bounds_ns("2024-09-15T12:00:00Z").unwrap();
+    let catalog = Arc::new(InMemoryCatalog::new_with_datetimes(vec![
+        (
+            SceneEntry {
+                uri: "mem://conformance/m_jun.tif".into(),
+                bbox_3857,
+                priority: 10,
+            },
+            Some(dt_jun),
+        ),
+        (
+            SceneEntry {
+                uri: "mem://conformance/m_sep.tif".into(),
+                bbox_3857,
+                priority: 20,
+            },
+            Some(dt_sep),
+        ),
+    ]));
+    let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+
+    let mosaic_reader = MosaicReader::new(
+        Arc::clone(&ctx),
+        Arc::clone(&catalog),
+        MosaicQuery {
+            pixel_selection: Selection::First,
+            ..MosaicQuery::default()
+        },
+    );
+    assert_dataset_reader_conformance(&mosaic_reader, "MosaicReader").await;
+
+    let diff_reader = MosaicDiffReader::new(
+        ctx,
+        catalog,
+        MosaicQuery::default(),
+        vec![
+            MosaicWindowSpec::new(
+                "2024-06-01T00:00:00Z/2024-06-30T23:59:59Z",
+                Selection::First,
+            ),
+            MosaicWindowSpec::new(
+                "2024-09-01T00:00:00Z/2024-09-30T23:59:59Z",
+                Selection::First,
+            ),
+        ],
+        "t2_b1 - t1_b1",
+    )
+    .unwrap();
+    assert_dataset_reader_conformance(&diff_reader, "MosaicDiffReader").await;
+}
+
+#[cfg(feature = "zarr")]
+#[tokio::test]
+async fn dataset_reader_conformance_zarr_reader() {
+    use cogzilla_tiler::ZarrOpenOpts;
+
+    let store = MemoryByteStore::new();
+    let vals: [f32; 16] = std::array::from_fn(|i| 20.0 + (i as f32) * 1.5);
+    insert_zarr_v2_fixture(&store, "mem://conformance/climate.zarr", &vals);
+    let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+    let reader = ctx
+        .open_zarr(
+            "mem://conformance/climate.zarr",
+            Some("var"),
+            None,
+            &ZarrOpenOpts::default(),
+        )
+        .await
+        .unwrap();
+
+    let info = reader.info();
+    assert!(info.width > 0 && info.height > 0);
+    assert_dataset_reader_conformance(&reader, "ZarrReader").await;
+}
+
+#[cfg(all(feature = "zarr", feature = "stac", feature = "mosaic"))]
+#[tokio::test]
+async fn dataset_reader_cross_backend_numerical_agreement() {
+    use cogzilla_catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};
+    use cogzilla_kernel::pixel_selection::Selection;
+    use cogzilla_tiler::{
+        MosaicQuery, MosaicReader, StacReader, ZarrOpenOpts, stac_item_from_json,
+    };
+
+    const EXPECTED_VAL: f32 = 42.5;
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://conformance/const.tif",
+        make_constant_wgs84_cog(16, 16, BOUNDS, EXPECTED_VAL),
+    );
+    insert_zarr_v2_fixture(&store, "mem://conformance/const.zarr", &[EXPECTED_VAL; 16]);
+    let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+
+    let cog = CogReader::open(Arc::clone(&ctx), "mem://conformance/const.tif")
+        .await
+        .unwrap();
+    let multi = MultiCogReader::new(
+        Arc::clone(&ctx),
+        vec![ctx.open_cog("mem://conformance/const.tif").await.unwrap()],
+    );
+    let zarr = ctx
+        .open_zarr(
+            "mem://conformance/const.zarr",
+            Some("var"),
+            None,
+            &ZarrOpenOpts::default(),
+        )
+        .await
+        .unwrap();
+    let item = Arc::new(stac_item_from_json(
+        &serde_json::json!({
+            "type": "Feature",
+            "stac_version": "1.0.0",
+            "id": "const-item",
+            "bbox": BOUNDS,
+            "geometry": null,
+            "properties": { "datetime": "2024-06-01T00:00:00Z" },
+            "assets": {
+                "data": { "href": "mem://conformance/const.tif", "type": "image/tiff; application=geotiff" }
+            }
+        }),
+        "mem://conformance/const_item.json",
+    ));
+    let stac = StacReader::from_item(Arc::clone(&ctx), item, &["data".to_string()], None, None)
+        .await
+        .unwrap();
+    let mosaic = MosaicReader::new(
+        ctx,
+        Arc::new(InMemoryCatalog::new(vec![SceneEntry {
+            uri: "mem://conformance/const.tif".into(),
+            bbox_3857: wgs84_bbox_to_3857(BOUNDS),
+            priority: 1,
+        }])),
+        MosaicQuery {
+            pixel_selection: Selection::First,
+            ..MosaicQuery::default()
+        },
+    );
+
+    async fn check_value<R: DatasetReader>(r: &R, name: &str) {
+        let pt = r
+            .point(VALID_LON, VALID_LAT, &PointOpts::default())
+            .await
+            .unwrap();
+        let v = pt.values[0].unwrap();
+        assert!(
+            (v - f64::from(EXPECTED_VAL)).abs() < 1e-4,
+            "{name}: point() mismatch: expected {EXPECTED_VAL}, got {v}"
+        );
+        let stats = r.statistics(&DatasetStatsOpts::default()).await.unwrap();
+        let mean = stats.bands.values().next().unwrap().mean.unwrap();
+        assert!(
+            (mean - f64::from(EXPECTED_VAL)).abs() < 1e-4,
+            "{name}: statistics().mean mismatch: expected {EXPECTED_VAL}, got {mean}"
+        );
+    }
+
+    check_value(&cog, "CogReader").await;
+    check_value(&multi, "MultiCogReader").await;
+    check_value(&zarr, "ZarrReader").await;
+    check_value(&stac, "StacReader").await;
+    check_value(&mosaic, "MosaicReader").await;
 }
