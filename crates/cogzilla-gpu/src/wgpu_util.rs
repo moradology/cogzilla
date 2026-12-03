@@ -116,6 +116,11 @@ pub(crate) fn rgb_inv_255(min: [f32; 3], max: [f32; 3]) -> [f32; 4] {
     ]
 }
 
+/// Serializes `wgpu` error-scope push/pop sequences across threads sharing a `wgpu::Device`
+/// so concurrent buffer allocations or unmaps never interleave scopes and attribute one caller's
+/// error to another. Map waits, polling, and user callbacks always run outside this lock.
+static ERROR_SCOPE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Run `f` inside `OutOfMemory` and `Validation` `wgpu` error scopes so allocation or
 /// validation failures return `Err(GpuError::DeviceError(_))` instead of triggering
 /// `on_uncaptured_error`.
@@ -123,11 +128,15 @@ pub(crate) fn with_error_scopes<T>(
     device: &wgpu::Device,
     f: impl FnOnce() -> T,
 ) -> Result<T, GpuError> {
+    let _scope_guard = ERROR_SCOPE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     device.push_error_scope(wgpu::ErrorFilter::Validation);
     let out = f();
     let val_err = pollster::block_on(device.pop_error_scope());
     let oom_err = pollster::block_on(device.pop_error_scope());
+    drop(_scope_guard);
     if let Some(err) = oom_err.or(val_err) {
         return Err(GpuError::DeviceError(err.to_string()));
     }
@@ -145,6 +154,9 @@ pub(crate) fn create_buffer_checked(
 /// Best-effort unmap of a staging buffer on error/timeout recovery paths without triggering
 /// uncaptured `wgpu` validation errors if the buffer was already unmapped or destroyed.
 pub(crate) fn safe_unmap(device: &wgpu::Device, buf: &wgpu::Buffer) {
+    let _scope_guard = ERROR_SCOPE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     device.push_error_scope(wgpu::ErrorFilter::Validation);
     buf.unmap();
     let _ = pollster::block_on(device.pop_error_scope());

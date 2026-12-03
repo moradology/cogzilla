@@ -230,8 +230,6 @@ pub struct Fold<T = f32> {
     scenes: usize,
     /// What a last band holds where it has no data: see [`Fold::absent_as`].
     absent: T,
-    /// Compiled quality-score program for `quality_high` or `quality_low`.
-    quality_program: Option<crate::point_expr::Program>,
     state: State<T>,
 }
 
@@ -250,8 +248,9 @@ enum State<T> {
     /// `first`, `highest`, `lowest` and the last-band methods: the value kept so far.
     Kept(Vec<T>),
     /// `quality_high` and `quality_low`: full scene tuple for the highest/lowest
-    /// quality score seen so far at each pixel (`scores` initialized to `f64::NAN`).
-    Scored { kept: Vec<T>, scores: Vec<f64> },
+    /// quality score seen so far at each pixel (`scores` initialized to `f64::NAN`),
+    /// together with the validated scalar quality-score program.
+    Scored { kept: Vec<T>, scores: Vec<f64>, program: crate::point_expr::Program },
     /// `mean` and `stdev`: the sum, the sum of squared distances from the mean and how many
     /// values went into them.
     Moments { sum: Vec<f64>, squares: Vec<f64>, count: Vec<u32> },
@@ -270,74 +269,93 @@ impl Fold<f32> {
 }
 
 impl<T: Sample> Fold<T> {
+    /// Construct a validated [`Fold`] for any [`Selection`] method, including
+    /// `quality_high` / `quality_low` which require a single scalar `quality_expr`.
+    ///
     /// `integer` says the source holds whole numbers, which `mean`, `median` and percentiles
     /// are cast back to (`iqr`, `stdev`, `medoid`, and quality selectors preserve exact/float values).
-    pub fn new(method: Selection, bands: usize, pixels: usize, integer: bool) -> Self {
+    pub fn try_new(
+        method: Selection,
+        bands: usize,
+        pixels: usize,
+        integer: bool,
+        quality_expr: Option<&str>,
+    ) -> Result<Self, PixelSelectionError> {
+        let quality_expr = quality_expr.map(str::trim).filter(|s| !s.is_empty());
         let len = bands * pixels;
         let state = match method {
-            Selection::First
-            | Selection::Highest
-            | Selection::Lowest
-            | Selection::LastBandLow
-            | Selection::LastBandHigh => State::Kept(vec![T::NAN; len]),
-            Selection::QualityHigh | Selection::QualityLow => State::Scored {
-                kept: vec![T::NAN; len],
-                scores: vec![f64::NAN; pixels],
-            },
-            Selection::Mean => {
-                State::Moments { sum: vec![0.0; len], squares: Vec::new(), count: vec![0; len] }
+            Selection::QualityHigh | Selection::QualityLow => {
+                let Some(expr_str) = quality_expr else {
+                    return Err(PixelSelectionError(format!(
+                        "pixel_selection={} requires ?quality_expr=...",
+                        method.name()
+                    )));
+                };
+                let program = crate::point_expr::Program::parse(expr_str, bands)
+                    .map_err(PixelSelectionError)?;
+                if program.len() != 1 {
+                    return Err(PixelSelectionError(
+                        "quality_expr must evaluate to a single scalar expression".into(),
+                    ));
+                }
+                State::Scored {
+                    kept: vec![T::NAN; len],
+                    scores: vec![f64::NAN; pixels],
+                    program,
+                }
             }
-            Selection::Stdev => {
-                State::Moments { sum: vec![0.0; len], squares: vec![0.0; len], count: vec![0; len] }
+            _ => {
+                if quality_expr.is_some() {
+                    return Err(PixelSelectionError(format!(
+                        "quality_expr requires pixel_selection=quality_high or quality_low (got {})",
+                        method.name()
+                    )));
+                }
+                match method {
+                    Selection::First
+                    | Selection::Highest
+                    | Selection::Lowest
+                    | Selection::LastBandLow
+                    | Selection::LastBandHigh => State::Kept(vec![T::NAN; len]),
+                    Selection::Mean => State::Moments {
+                        sum: vec![0.0; len],
+                        squares: Vec::new(),
+                        count: vec![0; len],
+                    },
+                    Selection::Stdev => State::Moments {
+                        sum: vec![0.0; len],
+                        squares: vec![0.0; len],
+                        count: vec![0; len],
+                    },
+                    Selection::Median
+                    | Selection::Percentile(_)
+                    | Selection::Iqr
+                    | Selection::Medoid => State::All(Vec::new()),
+                    Selection::Count => State::Count(vec![T::ZERO; pixels]),
+                    Selection::QualityHigh | Selection::QualityLow => unreachable!(),
+                }
             }
-            Selection::Median | Selection::Percentile(_) | Selection::Iqr | Selection::Medoid => {
-                State::All(Vec::new())
-            }
-            Selection::Count => State::Count(vec![T::ZERO; pixels]),
         };
-        Self {
+        Ok(Self {
             method,
             bands,
             pixels,
             integer,
             scenes: 0,
             absent: T::ZERO,
-            quality_program: None,
             state,
-        }
+        })
     }
 
-    /// Attach the scalar per-pixel quality expression for `quality_high` or `quality_low`,
-    /// validating compatibility with `self.method` and `self.bands`.
-    pub fn with_quality_expr(
-        mut self,
-        quality_expr: Option<&str>,
-    ) -> Result<Self, PixelSelectionError> {
-                let quality_expr = quality_expr.map(str::trim).filter(|s| !s.is_empty());
-        if !self.method.accepts_quality_expr() {
-            if quality_expr.is_some() {
-                return Err(PixelSelectionError(format!(
-                    "quality_expr requires pixel_selection=quality_high or quality_low (got {})",
-                    self.method.name()
-                )));
-            }
-            return Ok(self);
-        }
-        let Some(expr_str) = quality_expr else {
-            return Err(PixelSelectionError(format!(
-                "pixel_selection={} requires ?quality_expr=...",
-                self.method.name()
-            )));
-        };
-        let program = crate::point_expr::Program::parse(expr_str, self.bands)
-            .map_err(PixelSelectionError)?;
-        if program.len() != 1 {
-            return Err(PixelSelectionError(
-                "quality_expr must evaluate to a single scalar expression".into(),
-            ));
-        }
-        self.quality_program = Some(program);
-        Ok(self)
+    /// Convenience constructor for non-quality [`Selection`] methods.
+    ///
+    /// # Panics
+    /// Panics if `method` is [`Selection::QualityHigh`] or [`Selection::QualityLow`];
+    /// use [`Fold::try_new`] with a `quality_expr` instead.
+    pub fn new(method: Selection, bands: usize, pixels: usize, integer: bool) -> Self {
+        Self::try_new(method, bands, pixels, integer, None).unwrap_or_else(|e| {
+            panic!("Fold::new cannot construct {}: {e}; use Fold::try_new", method.name())
+        })
     }
 
     /// The number a last band holds where it has no data, which the last-band methods
@@ -468,10 +486,7 @@ impl<T: Sample> Fold<T> {
                     }
                 }
             }
-            State::Scored { kept, scores } => {
-                let Some(prog) = self.quality_program.as_ref() else {
-                    return;
-                };
+            State::Scored { kept, scores, program } => {
                 let high = self.method != Selection::QualityLow;
                 let pixels = self.pixels;
                 let bands = self.bands;
@@ -485,7 +500,7 @@ impl<T: Sample> Fold<T> {
                         let v = scene[b * pixels + i];
                         *slot = if v.is_nan() { f64::NAN } else { v.to_f64() };
                     }
-                    let score = prog.eval(0, &px_bands);
+                    let score = program.eval(0, &px_bands);
                     if score.is_finite() {
                         let better = scores[i].is_nan()
                             || if high { score > scores[i] } else { score < scores[i] };
@@ -1200,9 +1215,14 @@ mod tests {
             scene(&[50.0,  40.0, 250.0,  80.0]),
             scene(&[900.0, 40.0, 900.0,  80.0]),
         ];
-        let mut fold = Fold::<f32>::new(Selection::QualityHigh, 2, 2, true)
-            .with_quality_expr(Some("(b2-b1)/(b2+b1)"))
-            .unwrap();
+        let mut fold = Fold::<f32>::try_new(
+            Selection::QualityHigh,
+            2,
+            2,
+            true,
+            Some("(b2-b1)/(b2+b1)"),
+        )
+        .unwrap();
         for s in &scenes {
             fold.add_le_bytes(s);
         }
@@ -1211,9 +1231,8 @@ mod tests {
         assert_eq!([got_high.values[1], got_high.values[3]], [40.0, 80.0]);
 
         // quality_low picks scene with min b1=50!
-        let mut qlow = Fold::<f32>::new(Selection::QualityLow, 2, 2, true)
-            .with_quality_expr(Some("b1"))
-            .unwrap();
+        let mut qlow =
+            Fold::<f32>::try_new(Selection::QualityLow, 2, 2, true, Some("b1")).unwrap();
         for s in &scenes {
             qlow.add_le_bytes(s);
         }
@@ -1221,17 +1240,26 @@ mod tests {
         assert_eq!([got_low.values[0], got_low.values[2]], [50.0, 250.0]);
 
         // Validation guards: missing quality_expr, mismatched selection, out-of-range band, multi-part expr.
-        assert!(Fold::<f32>::new(Selection::QualityHigh, 2, 1, false).with_quality_expr(None).is_err());
-        assert!(Fold::<f32>::new(Selection::Mean, 2, 1, false).with_quality_expr(Some("b1")).is_err());
-        assert!(
-            Fold::<f32>::new(Selection::QualityHigh, 2, 1, false)
-                .with_quality_expr(Some("b3"))
-                .is_err()
-        );
-        assert!(
-            Fold::<f32>::new(Selection::QualityHigh, 2, 1, false)
-                .with_quality_expr(Some("b1;b2"))
-                .is_err()
-        );
+        assert!(Fold::<f32>::try_new(Selection::QualityHigh, 2, 1, false, None).is_err());
+        assert!(Fold::<f32>::try_new(Selection::Mean, 2, 1, false, Some("b1")).is_err());
+        assert!(Fold::<f32>::try_new(Selection::QualityHigh, 2, 1, false, Some("b3")).is_err());
+        assert!(Fold::<f32>::try_new(Selection::QualityHigh, 2, 1, false, Some("b1;b2")).is_err());
+
+        // f64 precision in quality_expr distinguishes scores that would collide in f32.
+        let mut fold_f64 =
+            Fold::<f64>::try_new(Selection::QualityHigh, 2, 1, false, Some("b1")).unwrap();
+        let base = 1_000_000_000.0_f64;
+        let slightly_higher = base + 1e-3;
+        fold_f64.add([base, 1.0].into_iter());
+        fold_f64.add([slightly_higher, 2.0].into_iter());
+        fold_f64.add([f64::NAN, 3.0].into_iter());
+        let got_f64 = fold_f64.finish().unwrap();
+        assert_eq!(got_f64.values, vec![slightly_higher, 2.0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "use Fold::try_new")]
+    fn fold_new_panics_on_quality_selection() {
+        let _ = Fold::<f32>::new(Selection::QualityHigh, 2, 1, false);
     }
 }

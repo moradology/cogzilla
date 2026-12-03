@@ -133,6 +133,31 @@ impl ByteStore for PyByteStore {
         }
     }
 
+    fn get_ranges_validated(
+        &self,
+        uri: &str,
+        reqs: &[TileByteReq],
+        max_concurrency: usize,
+        validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
+        let this = self.clone();
+        let uri_owned = uri.to_string();
+        let reqs_owned = reqs.to_vec();
+        let val_owned = validator.cloned();
+        async move {
+            match this {
+                Self::Native(s) => {
+                    s.get_ranges_validated(&uri_owned, &reqs_owned, max_concurrency, val_owned.as_ref())
+                        .await
+                }
+                Self::Memory(m) => {
+                    m.get_ranges_validated(&uri_owned, &reqs_owned, max_concurrency, val_owned.as_ref())
+                        .await
+                }
+            }
+        }
+    }
+
     fn get_bytes_capped(
         &self,
         uri: &str,

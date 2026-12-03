@@ -299,11 +299,92 @@ pub(crate) mod wasm_impl {
         Some((ac, signal))
     }
 
+    /// Complete all waiters in a coalesced span from an already-buffered [`RangeResponse`],
+    /// sharing the exact same EOF, truncation, and cache-publication rules between the streaming
+    /// fallback and standard `FetchByteStore` paths.
+    fn finish_buffered_span<F>(
+        uri: &str,
+        span_start: u64,
+        span_len: u64,
+        rr: &RangeResponse,
+        span_waiters: &[(TileByteReq, Rc<RefCell<WaiterState>>)],
+        range_cache: &Rc<RefCell<CompressedRangeCache>>,
+        fetch_epoch: u64,
+        on_remote_bytes: &F,
+    ) where
+        F: Fn(u64),
+    {
+        let fetched = rr.bytes.len() as u64;
+        let expected_span_len = rr
+            .total_size
+            .map_or(span_len, |t| span_len.min(t.saturating_sub(span_start)));
+        if fetched > 0 {
+            on_remote_bytes(fetched);
+            if fetched >= expected_span_len {
+                range_cache
+                    .borrow_mut()
+                    .insert_for_fetch(uri, span_start, rr, fetch_epoch);
+            }
+        }
+        for (req, w) in span_waiters {
+            let rel_start =
+                usize::try_from(req.offset.saturating_sub(span_start)).unwrap_or(usize::MAX);
+            let expected_len = rr.total_size.map_or(u64::from(req.len), |t| {
+                u64::from(req.len).min(t.saturating_sub(req.offset))
+            }) as usize;
+            let rel_end = rel_start.saturating_add(expected_len);
+            if expected_len == 0 {
+                complete_waiter(
+                    w,
+                    Ok(RangeResponse {
+                        bytes: Bytes::new(),
+                        etag: rr.etag.clone(),
+                        last_modified: rr.last_modified.clone(),
+                        total_size: rr.total_size,
+                    }),
+                );
+            } else if rel_start <= rr.bytes.len() && rel_end <= rr.bytes.len() {
+                let slice = rr.bytes.slice(rel_start..rel_end);
+                complete_waiter(
+                    w,
+                    Ok(RangeResponse {
+                        bytes: slice,
+                        etag: rr.etag.clone(),
+                        last_modified: rr.last_modified.clone(),
+                        total_size: rr.total_size,
+                    }),
+                );
+            } else if rr.total_size.is_none() {
+                // Unknown total length (no Content-Range or /*): treat clean short read as EOF.
+                let s = rel_start.min(rr.bytes.len());
+                complete_waiter(
+                    w,
+                    Ok(RangeResponse {
+                        bytes: rr.bytes.slice(s..rr.bytes.len()),
+                        etag: rr.etag.clone(),
+                        last_modified: rr.last_modified.clone(),
+                        total_size: rr.total_size,
+                    }),
+                );
+            } else {
+                let received = rr.bytes.len().saturating_sub(rel_start);
+                complete_waiter(
+                    w,
+                    Err(IoError::Transport(format!(
+                        "truncated coalesced range at offset {}: expected {}, received {}",
+                        req.offset, expected_len, received
+                    ))),
+                );
+            }
+        }
+    }
+
     /// Fetch a merged `206` span via `globalThis.fetch` + `AbortController` + `ReadableStream`,
     /// delivering each completed waiter immediately as its sub-range finishes arriving (`#1402`).
     ///
-    /// Returns `Ok(true)` if handled via streaming, `Ok(false)` if the caller should fall back
-    /// to `FetchByteStore::get_range_validated` (e.g. non-206 status or missing `Response.body`).
+    /// Returns `Ok(true)` if handled via streaming (or reusing the fetched `Response`),
+    /// `Ok(false)` if the caller should fall back to `FetchByteStore::get_range_validated`.
+    #[allow(clippy::too_many_arguments)]
     async fn try_stream_merged_span<F>(
         uri: &str,
         span_start: u64,
@@ -313,6 +394,7 @@ pub(crate) mod wasm_impl {
         flight: &Rc<SpanFlight>,
         signal: Option<&JsValue>,
         range_cache: &Rc<RefCell<CompressedRangeCache>>,
+        fetch_epoch: u64,
         on_remote_bytes: &F,
     ) -> Result<bool, IoError>
     where
@@ -342,7 +424,10 @@ pub(crate) mod wasm_impl {
             &JsValue::from_str("Range"),
             &JsValue::from_str(&range_hdr),
         );
-        // RFC 9110 §13.1.1: `If-Match` requires strong ETag comparison; never send weak `W/` tags.
+        // RFC 9110 §13.1.1: send strong `If-Match` when available. Avoid sending
+        // `If-Unmodified-Since` in browser `fetch()` because it is not CORS-safelisted and breaks
+        // static hosts that only allow `Range` in `Access-Control-Allow-Headers`; response
+        // `Last-Modified` is still verified via `RemoteValidator::check_response`.
         if let Some(etag) = validator
             .and_then(|v| v.etag.as_deref())
             .filter(|e| !e.trim_start().starts_with("W/"))
@@ -421,20 +506,53 @@ pub(crate) mod wasm_impl {
 
         let body = js_sys::Reflect::get(&resp_val, &JsValue::from_str("body"))
             .unwrap_or(JsValue::NULL);
-        if body.is_null() || body.is_undefined() {
-            return Ok(false);
-        }
-        let Ok(get_reader) = js_sys::Reflect::get(&body, &JsValue::from_str("getReader"))
-            .and_then(|v| v.dyn_into::<js_sys::Function>())
-        else {
-            return Ok(false);
+        let reader_opt = if !body.is_null() && !body.is_undefined() {
+            js_sys::Reflect::get(&body, &JsValue::from_str("getReader"))
+                .ok()
+                .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+                .and_then(|get_reader| get_reader.call0(&body).ok())
+                .and_then(|reader| {
+                    let read_fn = js_sys::Reflect::get(&reader, &JsValue::from_str("read"))
+                        .ok()?
+                        .dyn_into::<js_sys::Function>()
+                        .ok()?;
+                    Some((reader, read_fn))
+                })
+        } else {
+            None
         };
-        let Ok(reader) = get_reader.call0(&body) else {
-            return Ok(false);
-        };
-        let Ok(read_fn) = js_sys::Reflect::get(&reader, &JsValue::from_str("read"))
-            .and_then(|v| v.dyn_into::<js_sys::Function>())
-        else {
+        let Some((reader, read_fn)) = reader_opt else {
+            // Reuse the already-fetched 206 `Response` via `arrayBuffer()` instead of issuing a
+            // duplicate GET through `FetchByteStore`.
+            if let Ok(ab_fn) = js_sys::Reflect::get(&resp_val, &JsValue::from_str("arrayBuffer"))
+                .and_then(|v| v.dyn_into::<js_sys::Function>())
+                && let Ok(p) = ab_fn.call0(&resp_val)
+                && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
+            {
+                let ab = JsFuture::from(promise)
+                    .await
+                    .map_err(|e| IoError::Transport(format!("Response.arrayBuffer() failed: {e:?}")))?;
+                let u8arr = js_sys::Uint8Array::new(&ab);
+                let mut vec = vec![0u8; u8arr.length() as usize];
+                u8arr.copy_to(&mut vec);
+                let rr = RangeResponse {
+                    bytes: Bytes::from(vec),
+                    etag,
+                    last_modified,
+                    total_size,
+                };
+                finish_buffered_span(
+                    uri,
+                    span_start,
+                    span_len,
+                    &rr,
+                    span_waiters,
+                    range_cache,
+                    fetch_epoch,
+                    on_remote_bytes,
+                );
+                return Ok(true);
+            }
             return Ok(false);
         };
         let cancel_fn = js_sys::Reflect::get(&reader, &JsValue::from_str("cancel"))
@@ -486,6 +604,7 @@ pub(crate) mod wasm_impl {
         let mut active = slots.len();
         let mut stream_pos = span_start;
         let mut total_bytes_read: u64 = 0;
+        let mut clean_eof = false;
 
         loop {
             if active == 0 || flight.is_aborted() {
@@ -510,6 +629,7 @@ pub(crate) mod wasm_impl {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if done {
+                clean_eof = true;
                 break;
             }
             let val = js_sys::Reflect::get(&chunk_obj, &JsValue::from_str("value"))
@@ -570,7 +690,9 @@ pub(crate) mod wasm_impl {
                         last_modified: last_modified.clone(),
                         total_size,
                     };
-                    range_cache.borrow_mut().insert(uri, slot.start, &rr);
+                    range_cache
+                        .borrow_mut()
+                        .insert_for_fetch(uri, slot.start, &rr, fetch_epoch);
                     complete_waiter(&slot.waiter, Ok(rr));
                 }
             }
@@ -583,16 +705,32 @@ pub(crate) mod wasm_impl {
             on_remote_bytes(total_bytes_read);
         }
 
-        // Fail any remaining incomplete (non-cancelled) slots due to truncated stream
+        // Handle remaining incomplete (non-cancelled) slots with the same EOF contract as the
+        // buffered path: a clean EOF with unknown total length satisfies range probes, whereas a
+        // known-length truncation or aborted stream fails with Transport.
         for slot in slots {
             if !slot.done && !slot.waiter.borrow().cancelled {
-                complete_waiter(
-                    &slot.waiter,
-                    Err(IoError::Transport(format!(
-                        "truncated coalesced range at offset {}: expected {}, received {}",
-                        slot.start, slot.len, slot.written
-                    ))),
-                );
+                if clean_eof && total_size.is_none() {
+                    let mut buf = slot.buf.unwrap_or_default();
+                    buf.truncate(slot.written);
+                    complete_waiter(
+                        &slot.waiter,
+                        Ok(RangeResponse {
+                            bytes: Bytes::from(buf),
+                            etag: etag.clone(),
+                            last_modified: last_modified.clone(),
+                            total_size,
+                        }),
+                    );
+                } else {
+                    complete_waiter(
+                        &slot.waiter,
+                        Err(IoError::Transport(format!(
+                            "truncated coalesced range at offset {}: expected {}, received {}",
+                            slot.start, slot.len, slot.written
+                        ))),
+                    );
+                }
             }
         }
         Ok(true)
@@ -789,6 +927,7 @@ pub(crate) mod wasm_impl {
                 for (_, w) in &span_waiters {
                     w.borrow_mut().flight = Some(Rc::clone(&flight));
                 }
+                let fetch_epoch = range_cache_c.borrow_mut().begin_fetch();
 
                 spawn_local(async move {
                     if use_streaming {
@@ -801,6 +940,7 @@ pub(crate) mod wasm_impl {
                             &flight,
                             sig.as_ref(),
                             &range_cache_c,
+                            fetch_epoch,
                             &on_bytes_c,
                         )
                         .await
@@ -835,68 +975,16 @@ pub(crate) mod wasm_impl {
                         .await;
                     match fetch_res {
                         Ok(rr) => {
-                            let fetched = rr.bytes.len() as u64;
-                            let expected_span_len = rr
-                                .total_size
-                                .map_or(span_len, |t| span_len.min(t.saturating_sub(span_start)));
-                            if fetched > 0 {
-                                on_bytes_c(fetched);
-                                if fetched >= expected_span_len {
-                                    range_cache_c.borrow_mut().insert(&uri_c, span_start, &rr);
-                                }
-                            }
-                            for (req, w) in span_waiters {
-                                let rel_start =
-                                    usize::try_from(req.offset.saturating_sub(span_start))
-                                        .unwrap_or(usize::MAX);
-                                let expected_len = rr.total_size.map_or(u64::from(req.len), |t| {
-                                    u64::from(req.len).min(t.saturating_sub(req.offset))
-                                }) as usize;
-                                let rel_end = rel_start.saturating_add(expected_len);
-                                if expected_len == 0 {
-                                    complete_waiter(
-                                        &w,
-                                        Ok(RangeResponse {
-                                            bytes: Bytes::new(),
-                                            etag: rr.etag.clone(),
-                                            last_modified: rr.last_modified.clone(),
-                                            total_size: rr.total_size,
-                                        }),
-                                    );
-                                } else if rel_start <= rr.bytes.len() && rel_end <= rr.bytes.len() {
-                                    let slice = rr.bytes.slice(rel_start..rel_end);
-                                    complete_waiter(
-                                        &w,
-                                        Ok(RangeResponse {
-                                            bytes: slice,
-                                            etag: rr.etag.clone(),
-                                            last_modified: rr.last_modified.clone(),
-                                            total_size: rr.total_size,
-                                        }),
-                                    );
-                                } else if rr.total_size.is_none() {
-                                    // Unknown total length (no Content-Range or /*): treat short read as EOF.
-                                    let s = rel_start.min(rr.bytes.len());
-                                    complete_waiter(
-                                        &w,
-                                        Ok(RangeResponse {
-                                            bytes: rr.bytes.slice(s..rr.bytes.len()),
-                                            etag: rr.etag.clone(),
-                                            last_modified: rr.last_modified.clone(),
-                                            total_size: rr.total_size,
-                                        }),
-                                    );
-                                } else {
-                                    let received = rr.bytes.len().saturating_sub(rel_start);
-                                    complete_waiter(
-                                        &w,
-                                        Err(IoError::Transport(format!(
-                                            "truncated coalesced range at offset {}: expected {}, received {}",
-                                            req.offset, expected_len, received
-                                        ))),
-                                    );
-                                }
-                            }
+                            finish_buffered_span(
+                                &uri_c,
+                                span_start,
+                                span_len,
+                                &rr,
+                                &span_waiters,
+                                &range_cache_c,
+                                fetch_epoch,
+                                &on_bytes_c,
+                            );
                         }
                         Err(err) => {
                             let last_idx = span_waiters.len().saturating_sub(1);

@@ -88,6 +88,7 @@ async fn virtual_zarr_coalesces_adjacent_http_byteranges_under_default_config_an
         version: ZarrVersion::V2, shape: vec![2, 4], chunk_shape: vec![2, 2],
         dtype: cogzilla_tiler::deps::raster::SampleType::Float32, string_dtype: None, endianness: Endianness::Little,
         fill_value: None, codecs: vec![CodecSpec { name: "fletcher32".into(), configuration: Value::Null }],
+            fill_value_typed: None,
         chunk_key: ChunkKeyEncoding::V2 { separator: '.' }, dimension_names: None,
         attributes: std::collections::BTreeMap::new(),
         unreadable: None,

@@ -64,6 +64,11 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
     apply_unscale: impl Fn(&mut BandRequest, &[Arc<OpenedCog>]),
     reads_whole: impl Fn(&BandRequest, SampleType) -> bool,
 ) -> Result<(Selected, Vec<String>, Vec<String>), TilerError> {
+    if p.quality_expr.is_some() && !windows.iter().any(|w| w.selection.accepts_quality_expr()) {
+        return Err(TilerError::BadRequest(
+            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
+        ));
+    }
     let out_w = p.out_w.clamp(1, 4096);
     let out_h = p.out_h.clamp(1, 4096);
     let total_px = (out_w as usize).saturating_mul(out_h as usize);
@@ -178,10 +183,15 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
                     }
                     let absent = p.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
                     fold.insert(
-                        Fold::new(method, scene_nb, total_px, scene_integer)
-                            .absent_as(absent)
-                            .with_quality_expr(p.quality_expr)
-                            .map_err(|e| TilerError::BadRequest(e.to_string()))?,
+                        Fold::try_new(
+                            method,
+                            scene_nb,
+                            total_px,
+                            scene_integer,
+                            method.accepts_quality_expr().then_some(p.quality_expr).flatten(),
+                        )
+                        .map_err(|e| TilerError::BadRequest(e.to_string()))?
+                        .absent_as(absent),
                     )
                 }
             };
@@ -347,12 +357,10 @@ pub async fn composite_windows_point<S: CogBlockStore>(
                         ));
                     }
                     raw_nb_opt = Some(nb);
-                    let mut nf = Fold::<f64>::new(win.selection, nb, 1, false);
+                    let mut nf = Fold::<f64>::try_new(win.selection, nb, 1, false, quality_expr)
+                        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
                     if let Some(nd) = nodata {
                         nf = nf.absent_as(nd);
-                    }
-                    if let Some(qe) = quality_expr {
-                        nf = nf.with_quality_expr(Some(qe)).map_err(|e| TilerError::BadRequest(e.to_string()))?;
                     }
                     fold.insert(nf)
                 }

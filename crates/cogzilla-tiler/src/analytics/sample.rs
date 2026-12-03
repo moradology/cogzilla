@@ -343,6 +343,7 @@ pub struct MosaicSampleOpts<'a> {
     pub bidx: &'a [u16],
     pub expr_raw: Option<&'a str>,
     pub pixel_selection: Selection,
+    pub quality_expr: Option<&'a str>,
     pub coord_crs_3857: bool,
     pub unscale: bool,
     pub nodata: Option<f64>,
@@ -555,7 +556,14 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
 
     let mut out_rows: Vec<Vec<f64>> = Vec::with_capacity(n_pts);
     for (pt_i, scenes) in point_scene_order.iter().enumerate() {
-        let mut fold = Fold::<f64>::new(opts.pixel_selection, raw_nb, 1, false);
+        let mut fold = Fold::<f64>::try_new(
+            opts.pixel_selection,
+            raw_nb,
+            1,
+            false,
+            opts.quality_expr,
+        )
+        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
         if let Some(nd) = opts.nodata {
             fold = fold.absent_as(nd);
         }
@@ -1027,6 +1035,7 @@ mod tests {
                 bidx: &[],
                 expr_raw: None,
                 pixel_selection: Selection::Count,
+                quality_expr: None,
                 coord_crs_3857: false,
                 unscale: false,
                 nodata: None,
@@ -1054,6 +1063,7 @@ mod tests {
                 bidx: &[],
                 expr_raw: None,
                 pixel_selection: Selection::Mean,
+                quality_expr: None,
                 coord_crs_3857: false,
                 unscale: false,
                 nodata: None,
@@ -1080,6 +1090,7 @@ mod tests {
                 bidx: &[],
                 expr_raw: None,
                 pixel_selection: Selection::LastBandLow,
+                quality_expr: None,
                 coord_crs_3857: false,
                 unscale: false,
                 nodata: None,

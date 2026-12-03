@@ -542,7 +542,7 @@ impl Default for EngineTables {
 /// host unit/parity tests.
 pub struct WasmEngine {
     pub ctx: Arc<TilerContext<WasmByteStore>>,
-    block_cache_bytes: usize,
+    block_cache_bytes: std::sync::atomic::AtomicUsize,
     tables: EngineLock<EngineTables>,
     tiles_rendered: AtomicU64,
 }
@@ -580,7 +580,7 @@ impl WasmEngine {
         let tables = std::sync::RwLock::new(EngineTables::default());
         Self {
             ctx,
-            block_cache_bytes: budget,
+            block_cache_bytes: std::sync::atomic::AtomicUsize::new(budget),
             tables,
             tiles_rendered: AtomicU64::new(0),
         }
@@ -588,7 +588,25 @@ impl WasmEngine {
 
     /// Return the configured decoded-block cache budget in bytes.
     pub fn block_cache_bytes(&self) -> usize {
-        self.block_cache_bytes
+        self.block_cache_bytes.load(Ordering::Acquire)
+    }
+
+    /// Resize the decoded-block, decoded-Zarr-chunk, and Zarr-shard-index caches in place
+    /// without resetting internal engine tables (preserving registered `local://` sources, opened
+    /// datasets, and compiled option handles) or disrupting in-flight singleflight waiters.
+    pub fn set_block_cache_bytes(&self, block_cache_bytes: usize) -> usize {
+        let budget = normalize_block_cache_bytes(block_cache_bytes);
+        self.block_cache_bytes.store(budget, Ordering::Release);
+        self.ctx.block_cache.set_max_bytes(budget);
+        self.ctx
+            .zarr_caches
+            .decoded_chunks
+            .set_max_bytes(budget as u64);
+        self.ctx
+            .zarr_caches
+            .shard_indexes
+            .set_max_bytes((budget as u64).min(4 * 1024 * 1024));
+        budget
     }
 
     /// Builder-style helper to configure the freshness TTL for dynamic Zarr selectors such as
@@ -1695,5 +1713,52 @@ mod tests {
         assert!(WasmEngine::colorize_f32_plane_png(&plane, 2, 2, 0.0, 100.0, None).is_err());
         assert!(WasmEngine::colorize_f32_plane_rgba(&plane, 0.0, 100.0, Some("nope")).is_err());
         assert!(WasmEngine::colorize_f32_plane_rgba(&[], 0.0, 100.0, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn set_block_cache_bytes_resizes_in_place_without_wiping_tables() {
+        let engine = WasmEngine::new(WasmByteStore::new());
+        let cog_opts = engine
+            .compile_render_options(crate::RenderOptions {
+                colormap_name: Some("viridis".to_string()),
+                ..Default::default()
+            })
+            .expect("compile cog render options");
+        let zarr_opts = engine
+            .compile_zarr_options(crate::ZarrRenderOptions {
+                variable: "temp".to_string(),
+                ..Default::default()
+            })
+            .expect("compile zarr render options");
+        engine.register_local_cog("local://keep.tif".to_string(), Bytes::from_static(b"II*\0"));
+
+        // Populate Zarr decoded chunk cache and shard index cache above the 1 MiB target.
+        let big = Arc::new(vec![42u8; 768 * 1024]);
+        engine
+            .ctx
+            .zarr_caches
+            .decoded_chunks
+            .put(Arc::from("chunk-1"), Arc::clone(&big));
+        engine
+            .ctx
+            .zarr_caches
+            .decoded_chunks
+            .put(Arc::from("chunk-2"), Arc::clone(&big));
+        assert!(engine.ctx.zarr_caches.decoded_chunks.current_bytes() > 1024 * 1024);
+
+        let effective = engine.set_block_cache_bytes(1024 * 1024);
+        assert_eq!(effective, 1024 * 1024);
+        assert_eq!(engine.block_cache_bytes(), 1024 * 1024);
+        assert!(
+            engine.ctx.zarr_caches.decoded_chunks.current_bytes() <= 1024 * 1024,
+            "decoded_chunks should shrink to new budget"
+        );
+
+        // Both compiled handles and registered local:// source must remain intact.
+        engine.with_tables(|t| {
+            assert!(t.compiled_render_opts.contains_key(&cog_opts));
+            assert!(t.compiled_zarr_opts.contains_key(&zarr_opts));
+            assert!(t.local_aliases.contains_key("local://keep.tif"));
+        });
     }
 }

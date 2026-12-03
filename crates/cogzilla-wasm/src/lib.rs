@@ -120,9 +120,20 @@ mod browser_bindings {
             cancelled: false,
             waker: None,
         }));
-        ACTIVE_RENDERS.with(|cell| {
-            cell.borrow_mut().insert(request_id, Rc::clone(&slot));
+        let registered = ACTIVE_RENDERS.with(|cell| {
+            match cell.borrow_mut().entry(request_id) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(Rc::clone(&slot));
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(_) => false,
+            }
         });
+        if !registered {
+            return Err(to_js_error(WasmError::bad_request(format!(
+                "duplicate active render request_id {request_id}"
+            ))));
+        }
         let _guard = CancelGuard {
             request_id,
             slot: Rc::clone(&slot),
@@ -260,13 +271,7 @@ mod browser_bindings {
     /// 64 MiB budget; small non-zero values clamp to at least 1 MiB. Returns the effective budget.
     #[wasm_bindgen]
     pub fn set_block_cache_bytes(bytes: u32) -> u32 {
-        let budget = crate::normalize_block_cache_bytes(bytes as usize);
-        ENGINE.with(|cell| {
-            let prev = Rc::clone(&cell.borrow());
-            let store = prev.ctx.store.clone();
-            let next = WasmEngine::with_block_cache_bytes(store, budget);
-            *cell.borrow_mut() = Rc::new(next);
-        });
+        let budget = engine().set_block_cache_bytes(bytes as usize);
         u32::try_from(budget).unwrap_or(u32::MAX)
     }
 

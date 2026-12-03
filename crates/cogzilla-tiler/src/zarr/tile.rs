@@ -26,7 +26,7 @@ use crate::zarr::grid_plan::build_zarr_tile_plan;
 use crate::zarr::render::{
     ZarrBandSelection, ZarrCoordsRenderParams, ZarrRenderOpts, ZarrRenderSpec,
     ZarrWindowReadParams, configure_band_source, encode_zarr_npy, encode_zarr_raw_tif,
-    make_zarr_slab_key, read_zarr_window, render_zarr_coords_to_bytes_with_path,
+    make_zarr_slab_key, read_zarr_window,
     resolve_zarr_tif_dtype, zarr_wide_f64_dtype,
 };
 
@@ -99,6 +99,14 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrTileFast256Params<'_, Z> {
 pub async fn render_zarr_tile_raster_bytes_with_path<Z: ZarrStore>(
     params: &ZarrTileRenderParams<'_, Z>,
 ) -> Result<(Bytes, RenderPath), ZarrError> {
+    let caps = ZarrCaps::from_env();
+    render_zarr_tile_raster_bytes_with_path_and_caps(params, &caps).await
+}
+
+pub(crate) async fn render_zarr_tile_raster_bytes_with_path_and_caps<Z: ZarrStore>(
+    params: &ZarrTileRenderParams<'_, Z>,
+    caps: &ZarrCaps,
+) -> Result<(Bytes, RenderPath), ZarrError> {
     let ZarrTileRenderParams {
         gpu,
         stats,
@@ -121,6 +129,8 @@ pub async fn render_zarr_tile_raster_bytes_with_path<Z: ZarrStore>(
         spec,
         fmt,
     } = *params;
+    let norm_opts = crate::zarr::selection::normalize_render_opts(opts, spec);
+    let opts = &norm_opts;
     let use_wide_f64 = zarr_wide_f64_dtype(sel_var.meta, opts, selection).is_some()
         && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32);
     let styled_array = matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy)
@@ -135,53 +145,60 @@ pub async fn render_zarr_tile_raster_bytes_with_path<Z: ZarrStore>(
         || buffer > 0.0
         || !opts.return_mask;
 
-    if !use_wide_f64 && tile_size == 256 && !needs_general && !styled_array {
-        render_zarr_tile_fast_256_with_path(&ZarrTileFast256Params {
-            gpu,
-            stats,
-            caches,
-            store_url,
-            validator,
-            store,
-            sel_var,
-            geo,
-            selection,
-            tms_id,
-            tms_epsg,
-            coord,
-            dst_crs,
-            tile_bounds,
-            opts,
-            fmt,
-        })
+    if !use_wide_f64 && tile_size == 256 && out_dim == 256 && !needs_general && !styled_array {
+        render_zarr_tile_fast_256_with_path(
+            &ZarrTileFast256Params {
+                gpu,
+                stats,
+                caches,
+                store_url,
+                validator,
+                store,
+                sel_var,
+                geo,
+                selection,
+                tms_id,
+                tms_epsg,
+                coord,
+                dst_crs,
+                tile_bounds,
+                opts,
+                fmt,
+            },
+            caps,
+        )
         .await
     } else {
-        render_zarr_coords_to_bytes_with_path(&ZarrCoordsRenderParams {
-            gpu,
-            stats,
-            caches,
-            store_url,
-            validator,
-            store,
-            sel_var,
-            geo,
-            selection,
-            dst_crs,
-            dst_bounds: tile_bounds,
-            dst_epsg: tms_epsg,
-            out_w: out_dim,
-            out_h: out_dim,
-            poly_mask: None,
-            opts,
-            spec,
-            fmt,
-        })
+        crate::zarr::render::render_zarr_coords_to_bytes_with_path_and_caps(
+            &ZarrCoordsRenderParams {
+                gpu,
+                stats,
+                caches,
+                store_url,
+                validator,
+                store,
+                sel_var,
+                geo,
+                selection,
+                dst_crs,
+                dst_bounds: tile_bounds,
+                dst_epsg: tms_epsg,
+                out_w: out_dim,
+                out_h: out_dim,
+                poly_mask: None,
+                opts,
+                spec,
+                fmt,
+            },
+            caps,
+        )
         .await
     }
 }
 
 async fn render_zarr_tile_fast_256_with_path<Z: ZarrStore>(
     params: &ZarrTileFast256Params<'_, Z>,
+    caps: &ZarrCaps,
 ) -> Result<(Bytes, RenderPath), ZarrError> {
     let ZarrTileFast256Params {
         gpu,
@@ -229,7 +246,6 @@ async fn render_zarr_tile_fast_256_with_path<Z: ZarrStore>(
     let wx1 = ((c1.max(0) as u32) + 1 + pad_x).min(ifd_w);
     let wy1 = ((r1.max(0) as u32) + 1 + pad_y).min(ifd_h);
 
-    let caps = ZarrCaps::from_env();
     let temporal_gpu = gpu.and_then(|g| g.temporal_cube_gpu());
     let wb = read_zarr_window(&ZarrWindowReadParams {
         store,
@@ -241,7 +257,7 @@ async fn render_zarr_tile_fast_256_with_path<Z: ZarrStore>(
         x1: wx1,
         y1: wy1,
         max_concurrency: 16,
-        caps: &caps,
+        caps,
         nodata: opts.nodata,
         unscale: opts.unscale,
         gpu: temporal_gpu,

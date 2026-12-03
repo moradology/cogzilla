@@ -2,7 +2,7 @@
 //! the HTTP `TileCache`, and server-scoped scene/catalog registries.
 
 use std::path::Path;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
@@ -325,36 +325,6 @@ pub struct MosaicJsonCacheEntry {
     pub content_hash: u64,
 }
 
-type MosaicJsonCache = BoundedDocCache<MosaicJsonCacheEntry>;
-
-fn live_mosaicjson_caches() -> &'static DashMap<usize, Weak<MosaicJsonCache>, ahash::RandomState> {
-    static REGISTRY: OnceLock<DashMap<usize, Weak<MosaicJsonCache>, ahash::RandomState>> =
-        OnceLock::new();
-    REGISTRY.get_or_init(|| DashMap::with_hasher(ahash::RandomState::new()))
-}
-
-/// Look up the cached content hash for a MosaicJSON URI across live [`TileEngine`] instances.
-pub(crate) fn mosaicjson_source_hash(uri: &str) -> Option<u64> {
-    let reg = live_mosaicjson_caches();
-    let mut found = None;
-    let mut dead_keys = Vec::new();
-    for entry in reg.iter() {
-        match entry.value().upgrade() {
-            Some(cache) => {
-                if let Some(hit) = cache.get(uri) {
-                    found = Some(hit.content_hash);
-                    break;
-                }
-            }
-            None => dead_keys.push(*entry.key()),
-        }
-    }
-    for k in dead_keys {
-        reg.remove(&k);
-    }
-    found
-}
-
 /// Server engine wrapping [`TilerContext<CogStore>`] + HTTP `TileCache`.
 pub struct TileEngine {
     pub tiler: Arc<TilerContext<CogStore>>,
@@ -391,8 +361,6 @@ pub struct TileEngine {
 
 impl Drop for TileEngine {
     fn drop(&mut self) {
-        let mj_key = Arc::as_ptr(&self.mosaicjson_cache) as usize;
-        live_mosaicjson_caches().remove(&mj_key);
         crate::http::zarr::unregister_engine_zarr_caches(&self.store, &self.tiler.zarr_caches);
     }
 }
@@ -435,10 +403,6 @@ impl TileEngine {
         let auto_rescale_cache = Arc::clone(&tiler.auto_rescale_cache);
         let stats = Arc::clone(&tiler.stats);
         let mosaicjson_cache = Arc::new(BoundedDocCache::new(DEFAULT_MOSAICJSON_CACHE_BYTES));
-        live_mosaicjson_caches().insert(
-            Arc::as_ptr(&mosaicjson_cache) as usize,
-            Arc::downgrade(&mosaicjson_cache),
-        );
         crate::http::zarr::register_engine_zarr_caches(&store, &tiler.zarr_caches);
 
         Self {
@@ -1011,7 +975,7 @@ impl TileEngine {
         &self,
         name: &str,
         uri: &str,
-        cached: &tokio::sync::RwLock<JsonCatalogCacheEntry>,
+        cached: &Arc<tokio::sync::RwLock<JsonCatalogCacheEntry>>,
     ) -> Result<Arc<dyn SceneCatalog>, EngineError> {
         let is_entry_fresh = |entry: &JsonCatalogCacheEntry, cur_epoch: u64| -> bool {
             if entry.cache_epoch != cur_epoch {
@@ -1080,10 +1044,27 @@ impl TileEngine {
                 };
                 guard.cache_epoch = cur_epoch;
                 guard.catalog = Arc::clone(&new_cat);
-                self.catalogs.insert(name.to_string(), Arc::clone(&new_cat));
+                // Commit the refreshed catalog only if this exact registration still owns `name`
+                // so a concurrent delete/replace cannot be resurrected or overwritten (#1631).
+                let _reg = self
+                    .catalog_registry_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let still_same_registration = self.catalog_sources.get(name).is_some_and(|src| {
+                    matches!(src.value(), NamedCatalogSource::Json { cached: cur, .. } if Arc::ptr_eq(cur, cached))
+                });
+                if still_same_registration {
+                    self.catalogs.insert(name.to_string(), Arc::clone(&new_cat));
+                }
                 Ok(new_cat)
             }
         }
+    }
+
+    /// Look up this engine's cached MosaicJSON content hash for `uri` without scanning other
+    /// engines' caches (#1631).
+    pub fn mosaicjson_source_hash(&self, uri: &str) -> Option<u64> {
+        self.mosaicjson_cache.get(uri).map(|e| e.content_hash)
     }
 
     pub fn catalog_count(&self) -> usize {
@@ -1266,7 +1247,7 @@ mod tests {
         assert_eq!(engine.stac_cache.len(), 1);
         assert_eq!(engine.mosaicjson_cache.len(), 1);
         assert_eq!(engine.mosaicjson_cache.current_bytes(), 256);
-        assert_eq!(mosaicjson_source_hash(mj_uri), Some(0xdead_beef));
+        assert_eq!(engine.mosaicjson_source_hash(mj_uri), Some(0xdead_beef));
         assert_eq!(engine.tiler.catalog_caches.stac_cache.len(), 1);
         assert_eq!(engine.tiler.catalog_caches.mosaicjson_cache.len(), 1);
         assert!(engine.tiler.zarr_caches.stats().remote_chunk_cache_bytes > 0);
@@ -1277,7 +1258,7 @@ mod tests {
         assert!(engine.stac_cache.is_empty());
         assert!(engine.mosaicjson_cache.is_empty());
         assert_eq!(engine.mosaicjson_cache.current_bytes(), 0);
-        assert_eq!(mosaicjson_source_hash(mj_uri), None);
+        assert_eq!(engine.mosaicjson_source_hash(mj_uri), None);
         assert!(engine.geoparquet_cache.is_empty());
         assert!(engine.tiler.catalog_caches.stac_cache.is_empty());
         assert!(engine.tiler.catalog_caches.mosaicjson_cache.is_empty());

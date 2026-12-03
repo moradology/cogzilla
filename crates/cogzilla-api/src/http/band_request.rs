@@ -62,7 +62,10 @@ pub(super) fn to_style_inputs(pq: &ParsedQuery) -> core_style::StyleInputs<'_> {
         speckle_looks: pq.speckle_looks,
         speckle_to_db: pq.speckle_to_db,
         resample: pq.resample,
-        has_explicit_resampling: pq.keys.iter().any(|k| k == "resampling" || k == "reproject"),
+        has_explicit_resampling: pq
+            .keys
+            .iter()
+            .any(|k| k == "resample" || k == "resampling" || k == "reproject"),
     }
 }
 

@@ -2922,6 +2922,19 @@ pub fn write_geotiff_typed_f64_with_options(
     kind: cogzilla_raster::SampleType,
     grid: GeoTiffGridSpec,
 ) -> Bytes {
+    write_geotiff_typed_f64_with_nodata_and_options(values, bands, kind, None, grid)
+}
+
+/// Like [`write_geotiff_typed_f64_with_options`], substituting `nodata` for `NaN` samples
+/// (preserving validity masks computed from the original `NaN` sentinel and emitting the
+/// `GDAL_NODATA` tag when no mask band is present).
+pub fn write_geotiff_typed_f64_with_nodata_and_options(
+    values: &[f64],
+    bands: usize,
+    kind: cogzilla_raster::SampleType,
+    nodata: Option<f64>,
+    grid: GeoTiffGridSpec,
+) -> Bytes {
     let GeoTiffGridSpec {
         width,
         height,
@@ -2937,6 +2950,10 @@ pub fn write_geotiff_typed_f64_with_options(
     let total_bands = (bands + usize::from(extra_alpha_band)) as u16;
     let (photometric, extra) =
         derive_photometric_and_extra(bands as u16, total_bands, kind, extra_alpha_band);
+    let nodata_str = (!return_mask)
+        .then_some(nodata)
+        .flatten()
+        .map(|v| format!("{v}"));
     let spec = GeoTiffSpec {
         width,
         height,
@@ -2946,7 +2963,7 @@ pub fn write_geotiff_typed_f64_with_options(
         layout: GeoTiffLayout::Planar,
         photometric,
         extra_samples: &extra,
-        nodata: None,
+        nodata: nodata_str.as_deref(),
         bbox,
         epsg,
     };
@@ -2980,7 +2997,7 @@ pub fn write_geotiff_typed_f64_with_options(
                     total_samples,
                     kind,
                     mask: return_mask,
-                    nodata_fill: None,
+                    nodata_fill: nodata,
                     nan_to_zero_for_int: true,
                     continuous_mask: false,
                 },
@@ -2991,7 +3008,8 @@ pub fn write_geotiff_typed_f64_with_options(
                         let px = i - bands * pixels;
                         if px_valid(px) { 255.0 } else { 0.0 }
                     } else {
-                        data.get(i).copied().unwrap_or(f64::NAN)
+                        let v = data.get(i).copied().unwrap_or(f64::NAN);
+                        if v.is_nan() { nodata.unwrap_or(v) } else { v }
                     }
                 },
                 |v| v,
@@ -6383,5 +6401,26 @@ mod cog_compressed_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn write_geotiff_typed_f64_with_nodata_preserves_int32_nodata_fill() {
+        use cogzilla_raster::{BandIndex, SampleValue};
+        let vals = [123_456_789.0_f64, f64::NAN, -42.0, f64::NAN];
+        let tiff = write_geotiff_typed_f64_with_nodata_and_options(
+            &vals,
+            1,
+            SampleType::Int32,
+            Some(-9999.0),
+            GeoTiffGridSpec::uncompressed(2, 2, [0.0, 0.0, 2.0, 2.0], 4326, false),
+        );
+        let cog = parse_cog(&tiff).unwrap();
+        assert_eq!(cog.nodata_f64, Some(-9999.0));
+        let blk = cog.block(0, (0, 0), BandIndex::new(1).unwrap()).unwrap().unwrap();
+        let dec = blk.decode_from_slice(&tiff).unwrap();
+        assert_eq!(dec.sample(0).unwrap().value, SampleValue::I32(123_456_789));
+        assert_eq!(dec.sample(1).unwrap().value, SampleValue::I32(-9999));
+        assert_eq!(dec.sample(2).unwrap().value, SampleValue::I32(-42));
+        assert_eq!(dec.sample(3).unwrap().value, SampleValue::I32(-9999));
     }
 }

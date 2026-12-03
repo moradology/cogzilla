@@ -157,6 +157,11 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
 ) -> Result<TemporalComposite, TilerError> {
     let (mode, referenced_epochs) = inspect_temporal_window_expr(opts.expr_raw, windows.len())?;
     check_windows_availability(window_urls, &referenced_epochs, mode, empty_err)?;
+    if opts.quality_expr.is_some() && !windows.iter().any(|w| w.selection.accepts_quality_expr()) {
+        return Err(TilerError::BadRequest(
+            "quality_expr is only valid with pixel_selection=quality_high or quality_low".into(),
+        ));
+    }
 
     let out_w = out_w.clamp(1, 4096);
     let out_h = out_h.clamp(1, 4096);
@@ -275,10 +280,15 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
                     let integer = reads_whole_numbers(opts.unscale, &scene_bands, full.sample_type);
                     let absent = opts.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
                     fold.insert(
-                        Fold::new(method, nb, total_px, integer)
-                            .absent_as(absent)
-                            .with_quality_expr(opts.quality_expr)
-                            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?,
+                        Fold::try_new(
+                            method,
+                            nb,
+                            total_px,
+                            integer,
+                            method.accepts_quality_expr().then_some(opts.quality_expr).flatten(),
+                        )
+                        .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
+                        .absent_as(absent),
                     )
                 }
             };

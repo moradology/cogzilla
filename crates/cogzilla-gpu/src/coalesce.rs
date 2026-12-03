@@ -3808,10 +3808,21 @@ impl WorkerState {
 
     /// Non-blocking submission of a batch into `frame_idx`. Returns `true` if work was submitted
     /// to the GPU (so the caller should keep `frame_idx` in `in_flight_order`).
-    fn submit_batch(&mut self, frame_idx: usize, mut batch: Vec<PendingRequest>) -> bool {
-        if batch.is_empty() {
+    fn submit_batch(&mut self, frame_idx: usize, batch: Vec<PendingRequest>) -> bool {
+        // Re-check cancellation right before GPU slot allocation and encoding so jobs cancelled
+        // during the micro-batch wait window consume zero GPU work (#1627).
+        let mut live = Vec::with_capacity(batch.len());
+        for req in batch {
+            if req.is_cancelled() {
+                (req.reply)(Err(GpuError::BufferMap("cancelled".into())));
+            } else {
+                live.push(req);
+            }
+        }
+        if live.is_empty() {
             return false;
         }
+        let mut batch = live;
         // Pack largest jobs into the lowest slot indices (`0..K`) so oversized transient crops
         // (e.g. `2048x2048`) reuse only slots `0..K` instead of ratcheting all 64 slots in every
         // ring frame to `16 MiB+` VRAM.
@@ -4037,18 +4048,35 @@ impl WorkerState {
         }
     }
 
-    /// Drain completed, expired, or device-lost in-flight ring frames. When `wait_oldest` is
-    /// true and no frame is ready yet, waits up to the oldest frame's remaining deadline for
-    /// its `map_async` callback (driven by `GpuCompletionPoller`).
+    /// Earliest remaining deadline across all in-flight ring frames, used to bound worker
+    /// `recv_timeout` waits without relying on a hardcoded 50 ms poll interval.
+    fn next_deadline_wait(&self) -> Duration {
+        let now = Instant::now();
+        self.in_flight_order
+            .iter()
+            .filter_map(|&idx| self.frames[idx].in_flight.as_ref().map(|b| b.deadline))
+            .min()
+            .map(|dl| dl.saturating_duration_since(now))
+            .unwrap_or(Duration::from_millis(50))
+    }
+
+    /// Drain ANY completed, expired, or device-lost in-flight ring frame (not only the oldest,
+    /// so a stalled frame 0 never blocks a completed frame 1 from replying). When `wait_oldest`
+    /// is true and no frame is ready yet, waits up to the earliest deadline across in-flight
+    /// frames for a frame to complete or expire.
     fn drain_completed(&mut self, wait_oldest: bool) -> usize {
         if self.in_flight_order.is_empty() {
             return 0;
         }
         let mut drained = 0usize;
-        while let Some(&oldest_idx) = self.in_flight_order.front() {
-            let now = Instant::now();
-            let unhealthy = !self.gpu.health.is_healthy();
-            let (is_ready, expired, remaining) = self.frames[oldest_idx]
+        let now = Instant::now();
+        let unhealthy = !self.gpu.health.is_healthy();
+
+        // Pass 1: drain every frame that is already ready, expired, or unhealthy.
+        let mut i = 0usize;
+        while i < self.in_flight_order.len() {
+            let frame_idx = self.in_flight_order[i];
+            let (is_ready, expired, remaining) = self.frames[frame_idx]
                 .in_flight
                 .as_ref()
                 .map(|b| {
@@ -4059,22 +4087,61 @@ impl WorkerState {
                     )
                 })
                 .unwrap_or((true, true, Duration::ZERO));
-            if !is_ready && !expired && !unhealthy && !(drained == 0 && wait_oldest) {
-                break;
+            if is_ready || expired || unhealthy {
+                self.in_flight_order.remove(i);
+                let frame = &mut self.frames[frame_idx];
+                if let Some(batch) = frame.in_flight.take() {
+                    Self::finish_in_flight_frame(
+                        &self.gpu.device,
+                        frame,
+                        batch,
+                        remaining,
+                        &self.gpu.health,
+                    );
+                }
+                self.free_frames.push_back(frame_idx);
+                drained += 1;
+            } else {
+                i += 1;
             }
-            self.in_flight_order.pop_front();
-            let frame = &mut self.frames[oldest_idx];
-            if let Some(batch) = frame.in_flight.take() {
-                Self::finish_in_flight_frame(
-                    &self.gpu.device,
-                    frame,
-                    batch,
-                    remaining,
-                    &self.gpu.health,
-                );
+        }
+
+        // Pass 2: if caller needs a free slot (`wait_oldest`) and none drained yet, block on the
+        // frame with the earliest deadline.
+        if drained == 0 && wait_oldest && !self.in_flight_order.is_empty() {
+            let now = Instant::now();
+            let earliest_pos = self
+                .in_flight_order
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &idx)| {
+                    self.frames[idx]
+                        .in_flight
+                        .as_ref()
+                        .map(|b| b.deadline)
+                        .unwrap_or(now)
+                })
+                .map(|(pos, _)| pos)
+                .unwrap_or(0);
+            if let Some(frame_idx) = self.in_flight_order.remove(earliest_pos) {
+                let remaining = self.frames[frame_idx]
+                    .in_flight
+                    .as_ref()
+                    .map(|b| b.deadline.saturating_duration_since(now))
+                    .unwrap_or(Duration::ZERO);
+                let frame = &mut self.frames[frame_idx];
+                if let Some(batch) = frame.in_flight.take() {
+                    Self::finish_in_flight_frame(
+                        &self.gpu.device,
+                        frame,
+                        batch,
+                        remaining,
+                        &self.gpu.health,
+                    );
+                }
+                self.free_frames.push_back(frame_idx);
+                drained += 1;
             }
-            self.free_frames.push_back(oldest_idx);
-            drained += 1;
         }
         drained
     }
@@ -4226,9 +4293,9 @@ impl GpuCoalescer {
                         }
                     } else {
                         // A frame is in flight AND another ring frame is free: wake immediately
-                        // on EITHER a new job arrival OR a frame completion (no unnecessary stall
-                        // waiting for the oldest frame when new work arrives).
-                        match rx.recv_timeout(Duration::from_millis(50)) {
+                        // on EITHER a new job arrival, a frame completion, or the earliest
+                        // in-flight frame deadline (never sleeping past a short deadline).
+                        match rx.recv_timeout(state.next_deadline_wait()) {
                             Ok(CoalescerMsg::Job(first)) => {
                                 let _ = try_push_if_live(
                                     &mut batch,
@@ -4416,21 +4483,57 @@ impl GpuCoalescer {
                 "coalesced job output ({staging_bytes} B staging / {slot_bytes} B slot) exceeds adapter buffer limit"
             )));
         }
-        if self.pending_count.load(Ordering::Relaxed) >= self.max_pending {
-            return Err(GpuError::BufferMap("coalescer queue full".into()));
+        // Atomically reserve a `pending_count` permit via CAS so concurrent callers at
+        // `max_pending` can never overshoot the queue limit (#1627).
+        struct PendingPermit {
+            counter: Arc<AtomicUsize>,
+            released: bool,
         }
-        let pending = Arc::clone(&self.pending_count);
-        pending.fetch_add(1, Ordering::AcqRel);
+        impl PendingPermit {
+            fn release(&mut self) {
+                if !self.released {
+                    self.released = true;
+                    self.counter.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        }
+        impl Drop for PendingPermit {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+
+        let mut cur = self.pending_count.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max_pending {
+                return Err(GpuError::BufferMap("coalescer queue full".into()));
+            }
+            match self.pending_count.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        let mut permit = PendingPermit {
+            counter: Arc::clone(&self.pending_count),
+            released: false,
+        };
         let send_res = tx.send(CoalescerMsg::Job(Box::new(PendingRequest {
             job,
             reply: Box::new(move |res| {
-                pending.fetch_sub(1, Ordering::AcqRel);
+                // Release permit BEFORE invoking `on_done` so reentrant submissions succeed.
+                permit.release();
                 on_done(res);
             }),
             cancelled,
         })));
         if send_res.is_err() {
-            self.pending_count.fetch_sub(1, Ordering::AcqRel);
+            // `PendingRequest` (and `permit` inside its closure) was dropped on send failure,
+            // automatically releasing the permit exactly once.
             return Err(GpuError::BufferMap("coalescer worker exited".into()));
         }
         Ok(())

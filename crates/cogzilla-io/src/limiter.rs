@@ -387,6 +387,10 @@ struct OriginPoolEntry {
 
 struct OriginPoolState {
     entries: HashMap<String, OriginPoolEntry>,
+    /// Weak handles to evicted-but-still-referenced limiters so any live `CogSource` holding
+    /// an `Arc<AimdLimiter>` shares the exact same limiter instance (`Arc::ptr_eq`) if the
+    /// origin is requested again before all holders drop it (#1631).
+    retained: HashMap<String, (std::sync::Weak<AimdLimiter>, u64)>,
     tick: u64,
     evicted_throttles: u64,
 }
@@ -456,6 +460,7 @@ impl OriginLimiterPool {
             fetch_deadline: Duration::from_secs(DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS),
             state: Mutex::new(OriginPoolState {
                 entries: HashMap::new(),
+                retained: HashMap::new(),
                 tick: 0,
                 evicted_throttles: 0,
             }),
@@ -505,7 +510,9 @@ impl OriginLimiterPool {
             return Arc::clone(&entry.limiter);
         }
 
-        // Evict least-recently-used idle origins when at capacity.
+        // Evict least-recently-used idle origins when at capacity, preserving a `Weak` handle in
+        // `retained` while any external `CogSource` still holds an `Arc<AimdLimiter>` so live
+        // origins never split across two limiters (#1631).
         while st.entries.len() >= self.max_origins {
             let victim = st
                 .entries
@@ -519,18 +526,32 @@ impl OriginLimiterPool {
                 break;
             };
             if let Some(removed) = st.entries.remove(&key) {
-                st.evicted_throttles = st
-                    .evicted_throttles
-                    .saturating_add(removed.limiter.throttle_events());
+                let evicted_count = removed.limiter.throttle_events();
+                st.evicted_throttles = st.evicted_throttles.saturating_add(evicted_count);
+                if Arc::strong_count(&removed.limiter) > 1 {
+                    st.retained
+                        .insert(key, (Arc::downgrade(&removed.limiter), evicted_count));
+                }
             }
         }
+        // Opportunistically prune dead weak handles so `retained` stays bounded.
+        if st.retained.len() > self.max_origins.saturating_mul(2) {
+            st.retained.retain(|_, (w, _)| w.strong_count() > 0);
+        }
 
-        let limiter = Arc::new(AimdLimiter::with_deadlines(
-            self.min_limit,
-            self.max_limit,
-            self.permit_timeout,
-            self.fetch_deadline,
-        ));
+        let limiter = if let Some((weak, counted_throttles)) = st.retained.remove(origin)
+            && let Some(live) = weak.upgrade()
+        {
+            st.evicted_throttles = st.evicted_throttles.saturating_sub(counted_throttles);
+            live
+        } else {
+            Arc::new(AimdLimiter::with_deadlines(
+                self.min_limit,
+                self.max_limit,
+                self.permit_timeout,
+                self.fetch_deadline,
+            ))
+        };
         st.entries.insert(
             origin.to_string(),
             OriginPoolEntry {
@@ -826,6 +847,30 @@ mod tests {
                 Some("http://127.0.0.1:10000"),
             ),
             "az:http://127.0.0.1:10000:acct/container"
+        );
+    }
+
+    #[test]
+    fn origin_limiter_pool_preserves_retained_idle_origin_and_reclaims_after_drop_1631() {
+        let pool = OriginLimiterPool::with_capacity(2, 16, 1);
+        let lim_a1 = pool.for_origin("https://origin-a.example");
+        // Even after origin-b evicts origin-a from the active LRU (capacity 1), `lim_a1` is
+        // still held by a live caller/CogSource -> requesting origin-a again returns the exact
+        // same Arc<AimdLimiter> instance (`Arc::ptr_eq`).
+        let lim_b = pool.for_origin("https://origin-b.example");
+        let lim_a2 = pool.for_origin("https://origin-a.example");
+        assert!(
+            Arc::ptr_eq(&lim_a1, &lim_a2),
+            "retained idle origin must not split across two limiters"
+        );
+        // Dropping all external refs to origin A allows reclamation on the next new origin.
+        drop(lim_a1);
+        drop(lim_a2);
+        drop(lim_b);
+        let _lim_c = pool.for_origin("https://origin-c.example");
+        assert!(
+            pool.get_origin("https://origin-a.example").is_none(),
+            "unreferenced idle origin must be reclaimed once callers drop it"
         );
     }
 }

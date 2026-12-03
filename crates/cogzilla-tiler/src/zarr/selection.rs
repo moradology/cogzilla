@@ -206,6 +206,21 @@ impl Default for ZarrRenderOpts {
     }
 }
 
+/// Normalize [`ZarrRenderOpts`] presence booleans from the authoritative [`ZarrRenderSpec`] so
+/// fast-path and wide-f64 shortcuts can never silently drop a requested expression, algorithm,
+/// custom colormap, or color formula when a caller leaves the redundant flags at their defaults.
+pub(crate) fn normalize_render_opts(
+    opts: &ZarrRenderOpts,
+    spec: &ZarrRenderSpec,
+) -> ZarrRenderOpts {
+    let mut normalized = opts.clone();
+    normalized.has_expression = spec.expr.is_some();
+    normalized.has_algorithm = spec.alg.is_some();
+    normalized.has_colormap_override = spec.custom_cmap.is_some();
+    normalized.has_color_formula = spec.color_formula.is_some();
+    normalized
+}
+
 /// Resolved temporal reduction plan along a single non-spatial dimension.
 #[derive(Clone, Debug)]
 pub struct TemporalPlan {

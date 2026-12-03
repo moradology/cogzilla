@@ -501,8 +501,31 @@ pub(crate) struct JpegParams {
     pub(crate) mcu_h: u32,
 }
 
+/// Consumable readback ticket returned by [`GpuJpegEncoder::record_encode_rgba8_from_buffer`],
+/// binding the recorded staging copy's owning encoder, generation, byte length, dimensions, and
+/// JPEG quality so [`GpuJpegEncoder::readback_jpeg`] can never read back with mismatched
+/// parameters, across encoders, or twice.
+#[derive(Debug)]
+pub struct JpegReadbackTicket {
+    encoder_id: u64,
+    generation: u64,
+    out_bytes: u64,
+    width: u32,
+    height: u32,
+    quality: u8,
+}
+
+impl JpegReadbackTicket {
+    /// Staging byte count recorded for this JPEG encode pass.
+    #[inline]
+    pub fn out_bytes(&self) -> u64 {
+        self.out_bytes
+    }
+}
+
 /// GPU-accelerated Baseline JFIF (4:2:0) encoder.
 pub struct GpuJpegEncoder {
+    encoder_id: u64,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     health: Arc<GpuHealth>,
@@ -515,7 +538,8 @@ pub struct GpuJpegEncoder {
     src_cap_bytes: usize,
     out_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
-    staging_valid: bool,
+    active_ticket_gen: Option<u64>,
+    next_ticket_gen: u64,
     out_cap_words: usize,
 }
 
@@ -581,7 +605,10 @@ impl GpuJpegEncoder {
         let out_cap_words = 64 * 64 * 192;
         let (out_buf, staging_buf) = Self::alloc_out(&device, out_cap_words);
 
+        static NEXT_ENCODER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let encoder_id = NEXT_ENCODER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
+            encoder_id,
             device,
             queue,
             health,
@@ -594,7 +621,8 @@ impl GpuJpegEncoder {
             src_cap_bytes,
             out_buf,
             staging_buf,
-            staging_valid: false,
+            active_ticket_gen: None,
+            next_ticket_gen: 1,
             out_cap_words,
         }
     }
@@ -688,8 +716,8 @@ impl GpuJpegEncoder {
 
     /// Record the GPU 4:2:0 YCbCr + 8×8 FDCT + Quantize + Zigzag compute pass and staging copy
     /// directly into an existing `CommandEncoder` reading from a GPU-resident RGBA8 `STORAGE`
-    /// buffer. Returns the staging byte count to pass to [`Self::readback_jpeg`] after submitting
-    /// the encoder.
+    /// buffer. Returns a consumable [`JpegReadbackTicket`] to pass to [`Self::readback_jpeg`]
+    /// after submitting the encoder.
     pub fn record_encode_rgba8_from_buffer(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -697,7 +725,7 @@ impl GpuJpegEncoder {
         width: u32,
         height: u32,
         quality: u8,
-    ) -> Result<u64, GpuError> {
+    ) -> Result<JpegReadbackTicket, GpuError> {
         self.health.check()?;
         if width == 0 || height == 0 || width > 65535 || height > 65535 {
             return Err(GpuError::InvalidDimensions(
@@ -791,34 +819,38 @@ impl GpuJpegEncoder {
             pass.dispatch_workgroups(mcu_w, mcu_h, 1);
         }
         encoder.copy_buffer_to_buffer(&self.out_buf, 0, &self.staging_buf, 0, out_bytes);
-        self.staging_valid = true;
-        Ok(out_bytes)
+        let generation = self.next_ticket_gen;
+        self.next_ticket_gen = self.next_ticket_gen.wrapping_add(1).max(1);
+        self.active_ticket_gen = Some(generation);
+        Ok(JpegReadbackTicket {
+            encoder_id: self.encoder_id,
+            generation,
+            out_bytes,
+            width,
+            height,
+            quality,
+        })
     }
 
     /// Map the JPEG staging buffer after submitting an encoder recorded with
     /// [`Self::record_encode_rgba8_from_buffer`] and emit the Baseline JFIF `.jpg` bytes.
-    pub fn readback_jpeg(
-        &mut self,
-        out_bytes: u64,
-        width: u32,
-        height: u32,
-        quality: u8,
-    ) -> Result<Vec<u8>, GpuError> {
+    pub fn readback_jpeg(&mut self, ticket: JpegReadbackTicket) -> Result<Vec<u8>, GpuError> {
         self.health.check()?;
-        if !self.staging_valid {
+        // Validate ownership and generation BEFORE consuming `active_ticket_gen` so rejecting
+        // a stale or foreign ticket never invalidates the current valid ticket (#1627).
+        if ticket.encoder_id != self.encoder_id
+            || self.active_ticket_gen != Some(ticket.generation)
+        {
             return Err(GpuError::BufferMap(
-                "JPEG staging buffer has no valid recorded copy; re-encode required".into(),
+                "JPEG readback ticket is stale, foreign, or already consumed; re-encode required"
+                    .into(),
             ));
         }
-        let res = self
-            .poller
-            .readback_staging(&mut self.staging_buf, out_bytes, |mapped| {
-                huffman_encode_coeffs(mapped, width, height, quality)
-            });
-        if res.is_err() {
-            self.staging_valid = false;
-        }
-        res
+        self.active_ticket_gen = None;
+        self.poller
+            .readback_staging(&mut self.staging_buf, ticket.out_bytes, |mapped| {
+                huffman_encode_coeffs(mapped, ticket.width, ticket.height, ticket.quality)
+            })
     }
 
     fn encode_rgba8_from_buffer_inner(
@@ -833,10 +865,10 @@ impl GpuJpegEncoder {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("cogzilla-jpeg-enc"),
             });
-        let out_bytes =
+        let ticket =
             self.record_encode_rgba8_from_buffer(&mut encoder, src_buf, width, height, quality)?;
         self.queue.submit(Some(encoder.finish()));
-        self.readback_jpeg(out_bytes, width, height, quality)
+        self.readback_jpeg(ticket)
     }
 }
 

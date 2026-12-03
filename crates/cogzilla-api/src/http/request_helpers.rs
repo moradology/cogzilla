@@ -95,14 +95,19 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-pub(super) fn mosaicjson_source_hash(uri: &str) -> Option<u64> {
-    crate::engine::mosaicjson_source_hash(uri)
-}
-
 pub(super) async fn load_mosaicjson(
     engine: &TileEngine,
     uri: &str,
 ) -> Result<Arc<MosaicJsonCatalog>, EngineError> {
+    load_mosaicjson_with_hash(engine, uri)
+        .await
+        .map(|(cat, _)| cat)
+}
+
+pub(super) async fn load_mosaicjson_with_hash(
+    engine: &TileEngine,
+    uri: &str,
+) -> Result<(Arc<MosaicJsonCatalog>, u64), EngineError> {
     cogzilla_tiler::deps::io::check_uri_allowed(uri)?;
     if let Some(cached) = engine.mosaicjson_cache.get(uri) {
         let fresh = match cached.validator {
@@ -114,7 +119,7 @@ pub(super) async fn load_mosaicjson(
             }
         };
         if fresh {
-            return Ok(cached.catalog);
+            return Ok((cached.catalog, cached.content_hash));
         }
         engine.mosaicjson_cache.remove(uri);
     }
@@ -151,7 +156,7 @@ pub(super) async fn load_mosaicjson(
         },
         entry_bytes,
     );
-    Ok(cat)
+    Ok((cat, content_hash))
 }
 
 pub(super) const MAX_POST_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -418,19 +423,48 @@ pub(crate) async fn ensure_sources_fresh_for_cache(
     uris: &[String],
     dem_url: Option<&str>,
 ) -> Result<(), cogzilla_tiler::deps::io::IoError> {
-    let mut first_err = if uris.is_empty() {
-        None
-    } else {
-        engine.store.ensure_uris_fresh(uris).await.err()
-    };
+    use cogzilla_tiler::deps::io::UriFreshness;
+    let mut first_err = None;
+    let mut need_evict = false;
+
+    if !uris.is_empty() {
+        match engine.store.ensure_uris_fresh(uris).await {
+            Ok(UriFreshness::Fresh | UriFreshness::Unknown) => {}
+            Ok(UriFreshness::Changed) => {
+                need_evict = true;
+            }
+            Err(e) => {
+                need_evict = true;
+                first_err = Some(e);
+            }
+        }
+    }
     if let Some(dem) = dem_url
         && !uris.iter().any(|u| u == dem)
-        && let Err(e) = engine.store.ensure_uris_fresh(&[dem.to_string()]).await
-        && first_err.is_none()
     {
-        first_err = Some(e);
+        match engine.store.ensure_uris_fresh(&[dem.to_string()]).await {
+            Ok(UriFreshness::Fresh | UriFreshness::Unknown) => {}
+            Ok(UriFreshness::Changed) => {
+                need_evict = true;
+            }
+            Err(e) => {
+                need_evict = true;
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
     }
     engine.sync_tile_cache_epoch();
+    if need_evict {
+        let mut all: Vec<&str> = uris.iter().map(String::as_str).collect();
+        if let Some(dem) = dem_url
+            && !all.contains(&dem)
+        {
+            all.push(dem);
+        }
+        engine.tile_cache.evict_uris(&all);
+    }
     first_err.map_or(Ok(()), Err)
 }
 
@@ -461,7 +495,7 @@ mod tests {
         let engine = TileEngine::new(1024 * 1024);
         let cat1 = load_mosaicjson(&engine, uri).await.unwrap();
         assert_eq!(cat1.maxzoom, 4);
-        let hash1 = mosaicjson_source_hash(uri).expect("hash recorded on load");
+        let hash1 = engine.mosaicjson_source_hash(uri).expect("hash recorded on load");
 
         // Modify the local MosaicJSON in-place with updated maxzoom and tile list.
         let v2 = serde_json::json!({
@@ -480,7 +514,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(cat2.maxzoom, 8);
         assert_eq!(cat2.doc_version, "2.0.0-updated");
-        let hash2 = mosaicjson_source_hash(uri).expect("hash updated on reload");
+        let hash2 = engine.mosaicjson_source_hash(uri).expect("hash updated on reload");
         assert_ne!(hash1, hash2, "content hash must change when MosaicJSON changes");
     }
 

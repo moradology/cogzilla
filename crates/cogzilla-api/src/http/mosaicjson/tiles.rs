@@ -6,7 +6,6 @@ use crate::http::mosaicjson::{MosaicEndpoint, mosaic_reader, query_scenes_3857, 
 use crate::http::statistics::dispatch_geojson_stats;
 use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::OutputFormat;
-use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_tiler::deps::proj::TileCoord;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
@@ -126,7 +125,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
     };
     let (pq, empty_as_200) = (eff_pq.as_ref(), endpoint.empty_tile_as_200());
 
-    let mosaic = match endpoint.resolve(engine).await {
+    let (mosaic, source_id) = match endpoint.resolve_with_source_id(engine).await {
         Ok(m) => m,
         Err(e) => return to_http_response(engine, Err(e), if_none_match),
     };
@@ -191,7 +190,6 @@ pub(super) async fn render_mosaic_endpoint_tile(
         MosaicTilePlan::WebMercator { buf_bbox, scenes, flat_used }
     };
 
-    let source_id = endpoint.tile_cache_source_id(Some(&mosaic));
     let cache_key = format!("{path}?{raw_query}{source_id}");
 
     let cached = engine.tile_cache.get_or_render_with_headers(cache_key, || async {
@@ -205,9 +203,10 @@ pub(super) async fn render_mosaic_endpoint_tile(
                     let (bytes, ct) = handle_empty_mosaic_tile(&mosaic, &EmptyMosaicTileSpec { tms, tile, tile_wgs: wgs, empty_as_200, fmt: treq.format, ct, auto_fmt, out_dim, bbox: tb, epsg }, &treq.style, pq)?;
                     return Ok((bytes, ct, Vec::new()));
                 }
-                let (data, used) = render_mosaic_scenes_bbox_composite(engine, &scenes, &MosaicCompositeTarget { bbox: tb, dst_crs: &dst_crs, out_w: out_dim, out_h: out_dim, poly_mask: None, fmt: treq.format, ct: if auto_fmt { "application/octet-stream" } else { ct }, epsg }, pq).await?;
+                let (data, used, failed) = render_mosaic_scenes_bbox_composite(engine, &scenes, &MosaicCompositeTarget { bbox: tb, dst_crs: &dst_crs, out_w: out_dim, out_h: out_dim, poly_mask: None, fmt: treq.format, ct: if auto_fmt { "application/octet-stream" } else { ct }, epsg }, pq).await?;
                 let mut extra_headers = Vec::new();
                 push_redacted_asset_header(&mut extra_headers, "x-assets", &used);
+                push_redacted_asset_header(&mut extra_headers, "x-failed-assets", &failed);
                 if auto_fmt {
                     let (bytes, ct) = encode_auto_image(out_dim as usize, out_dim as usize, &data, pq.jpeg_quality, pq.return_mask);
                     return Ok((bytes, ct, extra_headers));
@@ -232,7 +231,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                 let (mut treq, ct) = build_tile_request(Some(engine), pq, &TileRequestParams { tile, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st }, false, Some(&first_cogs[0]))?;
                 validate_mosaic_tile_params(pq, treq.tile_size)?;
                 if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
-                    treq.format = geotiff_render_format(treq.format, ct, pq, Some(&first_cogs[0]), &treq.style, st, pq.pixel_selection == Selection::First);
+                    treq.format = geotiff_render_format(treq.format, ct, pq, Some(&first_cogs[0]), &treq.style, st, true);
                 }
                 let ts = treq.tile_size;
                 if auto_fmt {

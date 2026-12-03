@@ -66,7 +66,7 @@ pub trait EvictTarget {
 #[derive(Debug)]
 pub struct ByteBudget {
     current: AtomicU64,
-    max: u64,
+    max: AtomicU64,
     evicting: AtomicBool,
     clock: AtomicU64,
     shard_cursor: AtomicUsize,
@@ -76,7 +76,7 @@ impl ByteBudget {
     pub const fn new(max_bytes: u64) -> Self {
         Self {
             current: AtomicU64::new(0),
-            max: max_bytes,
+            max: AtomicU64::new(max_bytes),
             evicting: AtomicBool::new(false),
             clock: AtomicU64::new(1),
             shard_cursor: AtomicUsize::new(0),
@@ -84,8 +84,15 @@ impl ByteBudget {
     }
 
     #[inline(always)]
-    pub const fn max_bytes(&self) -> u64 {
-        self.max
+    pub fn max_bytes(&self) -> u64 {
+        self.max.load(Ordering::Acquire)
+    }
+
+    /// Atomically update the budget ceiling in place. Callers should invoke
+    /// [`Self::evict_to_budget`] afterward to shed excess `Ready` entries.
+    #[inline(always)]
+    pub fn set_max_bytes(&self, max_bytes: u64) {
+        self.max.store(max_bytes, Ordering::Release);
     }
 
     #[inline(always)]
@@ -139,14 +146,21 @@ impl ByteBudget {
     }
 
     /// Run the single-evictor loop with 25% hysteresis and two-pass cold-first eviction until
-    /// usage `<= max_bytes` or no evictable entries remain.
+    /// usage `<= max_bytes` or no evictable entries remain. Re-reads `self.max` on every check
+    /// so an in-progress evictor honors concurrent [`Self::set_max_bytes`] shrinks.
     pub fn evict_to_budget<T: EvictTarget>(&self, target: &T) {
-        self.evict_to_limit(target, self.max);
+        self.evict_with_limit(target, || self.max.load(Ordering::Acquire));
     }
 
     /// Same as [`Self::evict_to_budget`], but using an explicit per-call `limit` (used by
     /// count-bounded caches whose cap is supplied per store, e.g. `io.max_open_uris()`).
     pub fn evict_to_limit<T: EvictTarget>(&self, target: &T, limit: u64) {
+        self.evict_with_limit(target, || limit);
+    }
+
+    /// Same as [`Self::evict_to_budget`], re-evaluating `limit_fn` on every check (including
+    /// after releasing the single-evictor guard) so concurrent budget shrinks are never missed.
+    pub fn evict_with_limit<T: EvictTarget>(&self, target: &T, limit_fn: impl Fn() -> u64) {
         let usage = || {
             target
                 .current_usage()
@@ -157,6 +171,7 @@ impl ByteBudget {
         let mut exhausted_passes = 0u8;
 
         loop {
+            let limit = limit_fn();
             if usage() <= limit {
                 return;
             }
@@ -192,6 +207,7 @@ impl ByteBudget {
                 let mut total_shards_hint = 64usize;
                 let mut force_full_sweep = false;
                 loop {
+                    let limit = limit_fn();
                     let cur = usage();
                     if cur <= limit {
                         break;
@@ -306,7 +322,7 @@ impl ByteBudget {
             // before re-reading `usage()` to close the lost-wakeup race where another thread
             // inserted while we were exiting `evict_to_limit`.
             std::sync::atomic::fence(Ordering::SeqCst);
-            if usage() <= limit {
+            if usage() <= limit_fn() {
                 return;
             }
             if exhausted {
@@ -536,6 +552,17 @@ impl<V> SingleflightLruCache<V> {
     #[inline(always)]
     pub fn max_bytes(&self) -> u64 {
         self.budget.max_bytes()
+    }
+
+    /// Resize the cache budget in place, evicting excess `Ready` entries while preserving
+    /// in-flight singleflight locks.
+    pub fn set_max_bytes(&self, max_bytes: u64) {
+        self.budget.set_max_bytes(max_bytes);
+        if max_bytes == 0 {
+            self.clear();
+        } else {
+            self.budget.evict_to_budget(self);
+        }
     }
 
     #[inline(always)]

@@ -370,6 +370,11 @@ impl RenderOptions {
 
         // 3. Explicit band selection.
         if let Some(b) = self.bands.as_deref().filter(|b| !b.is_empty()) {
+            if b.len() > 1 && explicit_colormap.is_some() {
+                return Err(TilerError::BadRequest(
+                    "colormap cannot be applied to multi-band or RGB output".into(),
+                ));
+            }
             return Ok(if b.len() == 1 {
                 RenderStyle::SingleBand {
                     band_1based: b[0],

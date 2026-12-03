@@ -68,14 +68,16 @@ pub struct BandSource<'a> {
     /// `grid_w * grid_h` entries; `None` represents a sparse unwritten all-nodata block.
     blocks: &'a [Option<&'a DecodedBand>],
     all_nodata: bool,
-    no_nodata: bool,
+    /// Intrinsic block-level validity (`true` iff every block is present and has no nodata).
+    /// Effective fast-path eligibility (`self.no_nodata()`) is derived from this plus
+    /// `nodata_override.is_none()` and `scale_offset.is_none()`.
+    blocks_no_nodata: bool,
     is_complex: bool,
     /// Optional runtime nodata override; when `Some(nd)`, values equal to `nd` become `NaN`.
     nodata_override: Option<f64>,
-    /// Optional GDAL/CF `scale`/`offset` applied when unscaling (`v * scale + offset`).
-    scale_offset: Option<(f32, f32)>,
-    /// Double-precision `scale`/`offset` preserved for `sample_f64_checked`.
-    scale_offset_f64: Option<(f64, f64)>,
+    /// Single authoritative GDAL/CF `scale`/`offset` (`v * scale + offset`) stored in `f64`
+    /// so scalar and complex `f64` paths preserve full double precision while `f32` paths cast.
+    scale_offset: Option<(f64, f64)>,
     /// Fast path when tile_w/tile_h are powers of two (e.g. 256 or 512).
     shift_x: Option<u32>,
     mask_x: u32,
@@ -95,7 +97,7 @@ impl std::fmt::Debug for BandSource<'_> {
             .field("grid_w", &self.grid_w)
             .field("grid_h", &self.grid_h)
             .field("all_nodata", &self.all_nodata)
-            .field("no_nodata", &self.no_nodata)
+            .field("no_nodata", &self.no_nodata())
             .field("is_complex", &self.is_complex)
             .finish_non_exhaustive()
     }
@@ -240,11 +242,10 @@ impl<'a> BandSource<'a> {
             grid_h,
             blocks,
             all_nodata,
-            no_nodata,
+            blocks_no_nodata: no_nodata,
             is_complex,
             nodata_override: None,
             scale_offset: None,
-            scale_offset_f64: None,
             shift_x: tile_w.is_power_of_two().then(|| tile_w.trailing_zeros()),
             mask_x: tile_w.wrapping_sub(1),
             shift_y: tile_h.is_power_of_two().then(|| tile_h.trailing_zeros()),
@@ -280,7 +281,6 @@ impl<'a> BandSource<'a> {
             && !nd.is_nan()
         {
             self.nodata_override = Some(nd);
-            self.no_nodata = false;
         }
         self
     }
@@ -288,22 +288,18 @@ impl<'a> BandSource<'a> {
     #[inline(always)]
     pub fn with_scale_offset(mut self, scale: f32, offset: f32) -> Self {
         if scale != 1.0 || offset != 0.0 {
-            self.scale_offset = Some((scale, offset));
-            self.scale_offset_f64 = Some((f64::from(scale), f64::from(offset)));
-            self.no_nodata = false;
+            self.scale_offset = Some((f64::from(scale), f64::from(offset)));
         }
         self
     }
 
     /// Set double-precision `scale`/`offset` coefficients (`v * scale + offset`), preserving
-    /// full `f64` precision in [`Self::sample_f64_checked`] while exposing `f32` equivalents
-    /// for `f32` fast paths.
+    /// full `f64` precision in [`Self::sample_f64_checked`] and [`Self::sample_complex_f64_checked`]
+    /// while exposing `f32` equivalents for `f32` fast paths.
     #[inline(always)]
     pub fn with_scale_offset_f64(mut self, scale: f64, offset: f64) -> Self {
         if scale != 1.0 || offset != 0.0 {
-            self.scale_offset = Some((scale as f32, offset as f32));
-            self.scale_offset_f64 = Some((scale, offset));
-            self.no_nodata = false;
+            self.scale_offset = Some((scale, offset));
         }
         self
     }
@@ -311,7 +307,6 @@ impl<'a> BandSource<'a> {
     #[inline(always)]
     pub fn without_scale_offset(mut self) -> Self {
         self.scale_offset = None;
-        self.scale_offset_f64 = None;
         self
     }
 
@@ -367,7 +362,7 @@ impl<'a> BandSource<'a> {
 
     #[inline(always)]
     pub fn no_nodata(&self) -> bool {
-        self.no_nodata
+        self.blocks_no_nodata && self.nodata_override.is_none() && self.scale_offset.is_none()
     }
 
     #[inline(always)]
@@ -377,12 +372,12 @@ impl<'a> BandSource<'a> {
 
     #[inline(always)]
     pub fn scale_offset(&self) -> Option<(f32, f32)> {
-        self.scale_offset
+        self.scale_offset.map(|(sc, off)| (sc as f32, off as f32))
     }
 
     #[inline(always)]
     pub fn scale_offset_f64(&self) -> Option<(f64, f64)> {
-        self.scale_offset_f64
+        self.scale_offset
     }
 
     /// The scaled scalar nodata value for this band, used to restore a single band's
@@ -404,7 +399,7 @@ impl<'a> BandSource<'a> {
                 _ => None,
             })
         });
-        match (raw, self.scale_offset) {
+        match (raw, self.scale_offset()) {
             (Some(nd), Some((sc, off))) => nd * sc + off,
             (Some(nd), None) => nd,
             (None, _) => 0.0,
@@ -507,7 +502,7 @@ impl<'a> BandSource<'a> {
         {
             return (f32::NAN, f32::NAN);
         }
-        match self.scale_offset {
+        match self.scale_offset() {
             Some((sc, off)) => (re * sc + off, im * sc),
             None => (re, im),
         }
@@ -555,7 +550,7 @@ impl<'a> BandSource<'a> {
             return (f64::NAN, f64::NAN);
         }
         match self.scale_offset {
-            Some((sc, off)) => (re * f64::from(sc) + f64::from(off), im * f64::from(sc)),
+            Some((sc, off)) => (re * sc + off, im * sc),
             None => (re, im),
         }
     }
@@ -595,10 +590,11 @@ impl<'a> BandSource<'a> {
         {
             return f32::NAN;
         }
-        if let Some((sc, off)) = self.scale_offset
-            && !v.is_nan() {
-                return v * sc + off;
-            }
+        if let Some((sc, off)) = self.scale_offset()
+            && !v.is_nan()
+        {
+            return v * sc + off;
+        }
         v
     }
 
@@ -643,7 +639,7 @@ impl<'a> BandSource<'a> {
         {
             return f64::NAN;
         }
-        if let Some((sc, off)) = self.scale_offset_f64
+        if let Some((sc, off)) = self.scale_offset
             && !v.is_nan()
         {
             return v * sc + off;
@@ -890,7 +886,7 @@ impl<'a> BandSource<'a> {
     /// and every intersecting block has `no_nodata == true`.
     #[inline(always)]
     pub fn is_clean_inbounds(&self, c0: i32, c1: i32, r0: i32, r1: i32) -> bool {
-        self.no_nodata && c0 >= 0 && r0 >= 0 && c1 < self.ifd_w && r1 < self.ifd_h
+        self.no_nodata() && c0 >= 0 && r0 >= 0 && c1 < self.ifd_w && r1 < self.ifd_h
     }
 }
 
@@ -1010,7 +1006,7 @@ impl<'a> BandSource<'a> {
     /// Single-block raw typed slice view for clean (`no_nodata`) `U8`/`U16`/`F32` bands.
     #[inline(always)]
     pub fn single_block_u16(&self) -> Option<(&'a [u16], u32, u32, usize)> {
-        if self.grid_w == 1 && self.grid_h == 1 && self.no_nodata {
+        if self.grid_w == 1 && self.grid_h == 1 && self.no_nodata() {
             let (base_col, base_row) = self.single_block_base_exact()?;
             let blk = self.blocks[0]?;
             if blk.width < 2 || blk.height < 2 {
@@ -1026,7 +1022,7 @@ impl<'a> BandSource<'a> {
     /// Single-block raw `u8` slice view for clean (`no_nodata`) `U8` bands.
     #[inline(always)]
     pub fn single_block_u8(&self) -> Option<(&'a [u8], u32, u32, usize)> {
-        if self.grid_w == 1 && self.grid_h == 1 && self.no_nodata {
+        if self.grid_w == 1 && self.grid_h == 1 && self.no_nodata() {
             let (base_col, base_row) = self.single_block_base_exact()?;
             let blk = self.blocks[0]?;
             if blk.width < 2 || blk.height < 2 {
@@ -1043,7 +1039,7 @@ impl<'a> BandSource<'a> {
     /// for clean chunky 3-band `uint8` COGs.
     #[inline(always)]
     pub fn single_block_rgb_u8(&self) -> Option<(&'a [u8], u8, u32, u32, usize)> {
-        if self.grid_w == 1 && self.grid_h == 1 && self.no_nodata {
+        if self.grid_w == 1 && self.grid_h == 1 && self.no_nodata() {
             let (base_col, base_row) = self.single_block_base_exact()?;
             let blk = self.blocks[0]?;
             if blk.width < 2 || blk.height < 2 {
@@ -1269,7 +1265,7 @@ impl<'a> BandSource<'a> {
                                 {
                                     v = f32::NAN;
                                 }
-                                if let Some((sc, off)) = self.scale_offset
+                                if let Some((sc, off)) = self.scale_offset()
                                     && !v.is_nan()
                                 {
                                     v = v * sc + off;
@@ -1290,7 +1286,7 @@ impl<'a> BandSource<'a> {
     /// when all 16 pixels live strictly inside a single clean (`no_nodata`) `f32` block.
     #[inline(always)]
     pub fn interior_4x4_f32(&self, x0: i32, y0: i32) -> Option<(*const f32, usize)> {
-        if !self.no_nodata || x0 < 1 || y0 < 1 || x0 + 2 >= self.ifd_w || y0 + 2 >= self.ifd_h {
+        if !self.no_nodata() || x0 < 1 || y0 < 1 || x0 + 2 >= self.ifd_w || y0 + 2 >= self.ifd_h {
             return None;
         }
         let ux = x0 as u32;
@@ -2050,7 +2046,7 @@ mod tests {
         };
         let blocks = [Some(&band)];
         let src = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &blocks).with_scale_offset(0.01, -0.5);
-        assert!(!src.no_nodata);
+        assert!(!src.no_nodata());
         assert!(src.single_block_flat().is_none());
         assert!((src.sample_checked(0, 0) - 0.5).abs() < 1e-6);
         assert!((src.sample_inbounds(1, 0) - 1.5).abs() < 1e-6);
@@ -2512,5 +2508,43 @@ mod tests {
                 tile_w: 2,
             }
         );
+    }
+
+    #[test]
+    fn scale_offset_preserves_f64_complex_precision_and_restores_no_nodata_1629() {
+        let mut re = AlignedF32Slab::new_uninit(4);
+        re.as_mut_slice().fill(10.0);
+        let mut im = AlignedF32Slab::new_uninit(4);
+        im.as_mut_slice().fill(-4.0);
+        let complex_block = DecodedBand {
+            width: 2,
+            height: 2,
+            data: BandData::ComplexF32 { re, im },
+            stats: BlockStats {
+                min: 10.0,
+                max: 10.0,
+                all_nodata: false,
+                no_nodata: true,
+            },
+        };
+        let scale = 1.0_f64 + 2.0_f64.powi(-30);
+        let offset = 0.25_f64;
+        let blocks = [Some(&complex_block)];
+        let src = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &blocks)
+            .with_scale_offset_f64(scale, offset);
+        assert!(!src.no_nodata(), "active scale_offset disables no_nodata fast path");
+        let (got_re, got_im) = src.sample_complex_f64_checked(0, 0);
+        assert_eq!(got_re, 10.0 * scale + offset);
+        assert_eq!(got_im, -4.0 * scale);
+        // Removing scale_offset restores no_nodata because blocks had no nodata and no override.
+        let unscaled = src.without_scale_offset();
+        assert!(unscaled.no_nodata());
+
+        // With an explicit nodata_override, removing scale_offset must NOT restore no_nodata.
+        let with_nd = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &blocks)
+            .with_nodata_override(Some(0.0))
+            .with_scale_offset_f64(scale, offset)
+            .without_scale_offset();
+        assert!(!with_nd.no_nodata());
     }
 }

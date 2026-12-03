@@ -374,10 +374,9 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
             | cogzilla_raster::SampleType::Float64
     );
     let absent = nodata_override.map(|v| v as f32).or(primary.index.nodata).unwrap_or(0.0);
-    let mut fold = Fold::<f32>::new(method, nb, win.n_px, integer)
-        .absent_as(absent)
-        .with_quality_expr(quality_expr)
-        .map_err(catalog_err_to_tiler)?;
+    let mut fold = Fold::<f32>::try_new(method, nb, win.n_px, integer, quality_expr)
+        .map_err(catalog_err_to_tiler)?
+        .absent_as(absent);
     let mut taken = 0usize;
     let mut used_assets: Vec<String> = Vec::new();
     let mut scene_buf = vec![f32::NAN; scene_samples];

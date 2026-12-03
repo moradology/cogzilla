@@ -311,6 +311,14 @@ impl SingleflightBlockCache {
         }
     }
 
+    /// Resize the decoded-block cache budget in place, evicting excess `Ready` entries while
+    /// preserving all `InFlight` singleflight flights and their waiters.
+    pub fn set_max_bytes(&self, max_bytes: usize) {
+        self.budget.set_max_bytes(max_bytes as u64);
+        self.budget
+            .evict_with_limit(self, || self.effective_limit());
+    }
+
     #[inline(always)]
     fn tick(&self) -> u64 {
         self.budget.touch()

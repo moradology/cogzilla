@@ -186,11 +186,54 @@ pub struct IoMetrics {
     pub remote_bytes_fetched: AtomicU64,
 }
 
+/// Freshness outcome returned by `CogStore::ensure_uris_fresh` (and `CogBlockStore::ensure_uris_fresh`).
+///
+/// Distinguishing `Unknown` (a URI was cold or evicted from the metadata cache) from `Fresh`
+/// prevents downstream encoded caches from approving stale derivatives when metadata eviction
+/// or out-of-band replacement hid a source change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UriFreshness {
+    /// Every requested URI was resident in the metadata cache and confirmed fresh.
+    Fresh,
+    /// At least one requested URI changed and was invalidated.
+    Changed,
+    /// At least one requested URI was not resident in the metadata cache (cold or evicted),
+    /// so freshness of previously cached derivatives cannot be confirmed.
+    Unknown,
+}
+
 /// HTTP cache validators (`ETag` and `Last-Modified`) captured when opening a remote source.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct RemoteValidator {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+}
+
+impl RemoteValidator {
+    /// Returns `true` when at least one validator token (`ETag` or `Last-Modified`) is present.
+    #[inline]
+    pub fn is_present(&self) -> bool {
+        self.etag.is_some() || self.last_modified.is_some()
+    }
+
+    /// Validate a [`RangeResponse`] against this pinned validator, returning
+    /// [`IoError::SourceChanged`] if an observed `ETag` or `Last-Modified` disagrees.
+    pub fn check_response(&self, uri: &str, resp: &RangeResponse) -> Result<(), IoError> {
+        let etag_changed = matches!(
+            (&self.etag, &resp.etag),
+            (Some(exp), Some(got)) if exp != got
+        );
+        let lm_changed = matches!(
+            (&self.last_modified, &resp.last_modified),
+            (Some(exp), Some(got)) if exp != got
+        );
+        if etag_changed || lm_changed {
+            return Err(IoError::SourceChanged {
+                url: redact_http_url(uri),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Byte slice returned by a range read together with any HTTP validators present on the response.

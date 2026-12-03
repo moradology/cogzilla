@@ -576,8 +576,9 @@ impl OwnedRangeFlight<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(cur) = guard.get(&self.key)
             && Arc::ptr_eq(cur, &self.flight)
+            && guard.remove(&self.key).is_some()
         {
-            guard.remove(&self.key);
+            self.cache.range_flights_inflight.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -625,6 +626,8 @@ pub struct ZarrRemoteChunkCache {
     size_cache: SingleflightLruCache<Option<u64>>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     range_flights: Box<[RangeFlightStripe]>,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    range_flights_inflight: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for ZarrRemoteChunkCache {
@@ -651,6 +654,8 @@ impl ZarrRemoteChunkCache {
                 .map(|_| std::sync::Mutex::new(std::collections::HashMap::new()))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            range_flights_inflight: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -679,6 +684,7 @@ impl ZarrRemoteChunkCache {
                 let (tx, _rx) = tokio::sync::watch::channel(None);
                 let flight = Arc::new(RangeFlight { tx });
                 guard.insert(Arc::clone(key), Arc::clone(&flight));
+                self.range_flights_inflight.fetch_add(1, Ordering::Relaxed);
                 claims.push(RangeClaim::Owner(OwnedRangeFlight {
                     stripe,
                     key: Arc::clone(key),
@@ -746,7 +752,11 @@ impl ZarrRemoteChunkCache {
         self.inner.is_empty()
     }
     pub fn inflight_len(&self) -> usize {
-        self.inner.inflight_len() + self.size_cache.inflight_len()
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        let striped = self.range_flights_inflight.load(Ordering::Relaxed);
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        let striped = 0;
+        self.inner.inflight_len() + self.size_cache.inflight_len() + striped
     }
 }
 
@@ -764,6 +774,7 @@ type TailFlightStripe = std::sync::Mutex<std::collections::HashMap<Arc<str>, Arc
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub(crate) struct OwnedTailFlight<'a> {
     stripe: &'a TailFlightStripe,
+    inflight_counter: &'a std::sync::atomic::AtomicUsize,
     key: Arc<str>,
     flight: Arc<TailFlight>,
     finished: bool,
@@ -778,8 +789,9 @@ impl OwnedTailFlight<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(cur) = guard.get(&self.key)
             && Arc::ptr_eq(cur, &self.flight)
+            && guard.remove(&self.key).is_some()
         {
-            guard.remove(&self.key);
+            self.inflight_counter.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -829,6 +841,8 @@ pub struct ZarrShardIndexCache {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     tail_flights: Box<[TailFlightStripe]>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    tail_flights_inflight: std::sync::atomic::AtomicUsize,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     speculative_inflight_bytes: AtomicU64,
 }
 
@@ -850,6 +864,8 @@ impl ZarrShardIndexCache {
                 .map(|_| std::sync::Mutex::new(std::collections::HashMap::new()))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            tail_flights_inflight: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             speculative_inflight_bytes: AtomicU64::new(0),
         }
@@ -874,8 +890,10 @@ impl ZarrShardIndexCache {
             let (tx, _rx) = tokio::sync::watch::channel(None);
             let flight = Arc::new(TailFlight { tx });
             guard.insert(Arc::clone(canonical_key), Arc::clone(&flight));
+            self.tail_flights_inflight.fetch_add(1, Ordering::Relaxed);
             TailClaim::Owner(OwnedTailFlight {
                 stripe,
+                inflight_counter: &self.tail_flights_inflight,
                 key: Arc::clone(canonical_key),
                 flight,
                 finished: false,
@@ -946,6 +964,12 @@ impl ZarrShardIndexCache {
     pub fn clear(&self) {
         self.inner.clear();
     }
+
+    /// Resize the shard-index cache budget in place, evicting excess `Ready` entries while
+    /// preserving in-flight singleflight locks.
+    pub fn set_max_bytes(&self, max_bytes: u64) {
+        self.inner.set_max_bytes(max_bytes);
+    }
     pub fn current_bytes(&self) -> u64 {
         self.inner.current_bytes()
     }
@@ -956,7 +980,11 @@ impl ZarrShardIndexCache {
         self.inner.is_empty()
     }
     pub fn inflight_len(&self) -> usize {
-        self.inner.inflight_len()
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        let striped = self.tail_flights_inflight.load(Ordering::Relaxed);
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        let striped = 0;
+        self.inner.inflight_len() + striped
     }
 }
 
@@ -965,7 +993,6 @@ impl ZarrShardIndexCache {
 /// decompression when distinct `?sel=` slices or overlapping tiles read from the same N-D chunk.
 pub struct ZarrDecodedChunkCache {
     inner: SingleflightLruCache<Arc<Vec<u8>>>,
-    enabled: bool,
 }
 
 impl std::fmt::Debug for ZarrDecodedChunkCache {
@@ -981,12 +1008,17 @@ impl ZarrDecodedChunkCache {
     pub fn new(max_bytes: u64) -> Self {
         Self {
             inner: SingleflightLruCache::with_max_entry_bytes(max_bytes, 16 * 1024 * 1024),
-            enabled: max_bytes > 0,
         }
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled
+        self.inner.max_bytes() > 0
+    }
+
+    /// Resize the decoded-chunk cache budget in place, evicting excess `Ready` entries while
+    /// preserving in-flight singleflight locks.
+    pub fn set_max_bytes(&self, max_bytes: u64) {
+        self.inner.set_max_bytes(max_bytes);
     }
 
     pub fn get(&self, key: &str) -> Option<Arc<Vec<u8>>> {

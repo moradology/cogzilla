@@ -81,15 +81,25 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
     ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend;
 
     /// Optional validator-aware range fetch (`If-Match` / ETag / Last-Modified check).
-    /// Default delegates directly to [`ByteStore::get_range`].
+    /// Default delegates to [`ByteStore::get_range`] and verifies any returned validators
+    /// against `validator`.
     fn get_range_validated(
         &self,
         uri: &str,
         offset: u64,
         len: u64,
-        _validator: Option<&RemoteValidator>,
+        validator: Option<&RemoteValidator>,
     ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        self.get_range(uri, offset, len)
+        let fut = self.get_range(uri, offset, len);
+        let uri_owned = uri.to_string();
+        let val_owned = validator.cloned();
+        async move {
+            let resp = fut.await?;
+            if let Some(ref v) = val_owned {
+                v.check_response(&uri_owned, &resp)?;
+            }
+            Ok(resp)
+        }
     }
 
     /// Fetch up to the last `suffix_len` bytes of `uri` in 1 RTT (e.g. `Range: bytes=-N`),
@@ -148,6 +158,82 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
                 async move {
                     let len = span.end.saturating_sub(span.start);
                     let resp = s.get_range(&u, span.start, len).await?;
+                    Ok::<_, IoError>((span, resp.bytes))
+                }
+            }))
+            .buffer_unordered(concurrency);
+
+            while let Some(res) = fetches.next().await {
+                let (span, bytes) = res?;
+                for item in span.items {
+                    let rel_start = usize::try_from(item.offset.saturating_sub(span.start))
+                        .unwrap_or(usize::MAX);
+                    let rel_end = rel_start.saturating_add(item.len as usize);
+                    if rel_start <= bytes.len() && rel_end <= bytes.len() {
+                        results[item.slot] = bytes.slice(rel_start..rel_end);
+                    } else if rel_start < bytes.len() {
+                        results[item.slot] = bytes.slice(rel_start..bytes.len());
+                    } else {
+                        results[item.slot] = Bytes::new();
+                    }
+                }
+            }
+            Ok(results)
+        }
+    }
+
+    /// Validator-aware coalesced multi-range fetch (`TileByteReq` batch -> `Vec<Bytes>` in input order).
+    ///
+    /// When `validator` is `None` (or empty), delegates directly to [`ByteStore::get_ranges`] so
+    /// external implementations retain their optimized unpinned batching. When a validator is
+    /// pinned, coalesces spans and fetches each via [`ByteStore::get_range_validated`], verifying
+    /// response validators before slicing results.
+    fn get_ranges_validated(
+        &self,
+        uri: &str,
+        reqs: &[TileByteReq],
+        max_concurrency: usize,
+        validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        let val_owned = validator.cloned();
+        let indexed: Vec<TileByteReq> = reqs
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| TileByteReq {
+                slot: idx,
+                offset: r.offset,
+                len: r.len,
+            })
+            .collect();
+        let count = indexed.len();
+        let concurrency = max_concurrency.max(1);
+        async move {
+            if count == 0 {
+                return Ok(Vec::new());
+            }
+            if val_owned.as_ref().is_none_or(|v| !v.is_present()) {
+                return store.get_ranges(&uri_owned, &indexed, concurrency).await;
+            }
+            let spans = coalesce_ranges(
+                indexed,
+                DEFAULT_RANGE_GAP_BYTES,
+                DEFAULT_RANGE_MAX_SPAN_BYTES,
+            );
+            let mut results: Vec<Bytes> = vec![Bytes::new(); count];
+            let mut fetches = stream::iter(spans.into_iter().map(|span| {
+                let s = store.clone();
+                let u = uri_owned.clone();
+                let v = val_owned.clone();
+                async move {
+                    let len = span.end.saturating_sub(span.start);
+                    let resp = s
+                        .get_range_validated(&u, span.start, len, v.as_ref())
+                        .await?;
+                    if let Some(ref pinned) = v {
+                        pinned.check_response(&u, &resp)?;
+                    }
                     Ok::<_, IoError>((span, resp.bytes))
                 }
             }))
@@ -246,6 +332,16 @@ impl<T: ByteStore> ByteStore for Arc<T> {
         max_concurrency: usize,
     ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
         (**self).get_ranges(uri, reqs, max_concurrency)
+    }
+
+    fn get_ranges_validated(
+        &self,
+        uri: &str,
+        reqs: &[TileByteReq],
+        max_concurrency: usize,
+        validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
+        (**self).get_ranges_validated(uri, reqs, max_concurrency, validator)
     }
 
     fn get_bytes_capped(
@@ -1038,6 +1134,7 @@ impl ByteStore for FetchByteStore {
     ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
         let store = self.clone();
         let uri_owned = uri.to_string();
+        let val_owned = validator.cloned();
         // RFC 9110 §13.1.1: `If-Match` requires strong ETag comparison; never send weak `W/` tags.
         let etag_cond = validator
             .and_then(|v| v.etag.as_deref())
@@ -1103,6 +1200,20 @@ impl ByteStore for FetchByteStore {
             let cr = headers.get("content-range").ok().flatten();
             let etag = headers.get("etag").ok().flatten();
             let last_modified = headers.get("last-modified").ok().flatten();
+            if let Some(ref pinned) = val_owned {
+                let probe = RangeResponse {
+                    bytes: Bytes::new(),
+                    etag: etag.clone(),
+                    last_modified: last_modified.clone(),
+                    total_size: None,
+                };
+                if pinned.check_response(&uri_owned, &probe).is_err() {
+                    store.invalidate_known_size(&uri_owned);
+                    return Err(IoError::SourceChanged {
+                        url: crate::backend::redact_http_url(&uri_owned),
+                    });
+                }
+            }
 
             if status == 206 {
                 if !crate::backend::validate_content_range_headers(
