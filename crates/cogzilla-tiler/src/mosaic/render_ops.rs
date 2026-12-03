@@ -101,18 +101,11 @@ pub async fn open_scene_cogs<S: CogBlockStore>(
             scene.len()
         )));
     }
-    let map_io = |e: cogzilla_io::IoError| {
-        if e.is_fatal() {
-            TilerError::Io(e)
-        } else {
-            asset_fetch_error(scene.first().map(String::as_str).unwrap_or(""), e)
-        }
-    };
     if scene.len() == 1 {
         let cog = store
             .open_cog(&scene[0], next_block_store_cog_id())
             .await
-            .map_err(map_io)?;
+            .map_err(|e| asset_fetch_error(&scene[0], e))?;
         return Ok(vec![store.with_nodata(&cog, nodata)]);
     }
     let mut js = tokio::task::JoinSet::new();
@@ -120,17 +113,17 @@ pub async fn open_scene_cogs<S: CogBlockStore>(
         let s = store.clone();
         let url = u.clone();
         js.spawn(async move {
-            Ok::<_, cogzilla_io::IoError>((
-                idx,
-                s.open_cog(&url, next_block_store_cog_id()).await?,
-            ))
+            let cog = s
+                .open_cog(&url, next_block_store_cog_id())
+                .await
+                .map_err(|e| asset_fetch_error(&url, e))?;
+            Ok::<_, TilerError>((idx, cog))
         });
     }
     let mut slots: Vec<Option<Arc<OpenedCog>>> = vec![None; scene.len()];
     while let Some(res) = js.join_next().await {
         let (idx, cog) = res
-            .map_err(|e| TilerError::BadGateway(format!("scene open task failed: {e}")))?
-            .map_err(map_io)?;
+            .map_err(|e| TilerError::BadGateway(format!("scene open task failed: {e}")))??;
         slots[idx] = Some(store.with_nodata(&cog, nodata));
     }
     Ok(slots.into_iter().flatten().collect())
@@ -1864,5 +1857,62 @@ mod tests {
         assert_eq!(sel.values[1], 4_294_967_295.0);
         assert_eq!(sel.values[2].to_bits(), 1e300_f64.to_bits());
         assert_eq!(sel.values[3].to_bits(), 0.6_f64.to_bits());
+    }
+
+    #[tokio::test]
+    async fn open_scene_cogs_validates_bounds_and_reports_failing_asset_uri() {
+        let store = cogzilla_io::MemoryByteStore::new();
+
+        let err_empty = open_scene_cogs(&store, &[], None).await.unwrap_err();
+        assert!(matches!(err_empty, TilerError::BadRequest(_)));
+
+        let too_many: Vec<String> = (0..17).map(|i| format!("https://example.com/{i}.tif")).collect();
+        let err_many = open_scene_cogs(&store, &too_many, None).await.unwrap_err();
+        assert!(matches!(err_many, TilerError::BadRequest(_)));
+
+        // Insert a valid tiny COG for the first asset, omit the second so it fails to fetch.
+        let valid_uri = "https://example.com/ok.tif";
+        let missing_uri = "https://example.com/missing-band.tif";
+        let raw: Vec<u8> = vec![1.0f32; 16]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let tiff = write_geotiff_typed_f32_chw_with_options(
+            &raw,
+            SampleType::Float32,
+            None,
+            None,
+            |v| v,
+            cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                width: 4,
+                height: 4,
+                bbox: [0.0, 0.0, 100.0, 100.0],
+                epsg: 3857,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        );
+        store.insert(valid_uri, tiff);
+
+        let err = open_scene_cogs(
+            &store,
+            &[valid_uri.to_string(), missing_uri.to_string()],
+            None,
+        )
+        .await
+        .unwrap_err();
+        match err {
+            TilerError::BadGateway(msg) => {
+                assert!(
+                    msg.contains("missing-band.tif"),
+                    "expected failing asset URI in error, got: {msg}"
+                );
+                assert!(
+                    !msg.contains("ok.tif"),
+                    "must not blame first asset when second asset failed, got: {msg}"
+                );
+            }
+            other => panic!("expected BadGateway for missing asset, got: {other:?}"),
+        }
     }
 }

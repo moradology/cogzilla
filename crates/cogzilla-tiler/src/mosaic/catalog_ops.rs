@@ -9,14 +9,15 @@ use cogzilla_catalog::catalog::{
 };
 use cogzilla_catalog::geoparquet::{GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri};
 use cogzilla_catalog::MosaicJsonCatalog;
-use cogzilla_io::{ByteStore, IoError, OpenedCog};
+use cogzilla_io::{ByteStore, IoError};
 use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 use cogzilla_catalog::coverage::SampleGrid;
 use serde_json::{Value, json};
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
-use crate::error::{TilerError, asset_fetch_error};
+use crate::error::TilerError;
+use crate::mosaic::render_ops::open_scene_cogs;
 use crate::ortho::OrthoOptions;
 use crate::stac::server_helpers::apply_point_filters;
 use crate::stac::server_ops::query_cog_point_json;
@@ -433,25 +434,6 @@ pub async fn resolve_catalog_from_uri<S: ByteStore>(
         .map_err(crate::mosaic::engine::catalog_err_to_tiler)
 }
 
-async fn open_scene_cogs<S: CogBlockStore>(
-    ctx: &TilerContext<S>,
-    hrefs: &[String],
-    nodata: Option<f64>,
-) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
-    let mut out = Vec::with_capacity(hrefs.len());
-    for h in hrefs {
-        let cog = ctx
-            .open_cog(h)
-            .await
-            .map_err(|e| match e {
-                TilerError::Io(io_err) => asset_fetch_error(h, io_err),
-                other => other,
-            })?;
-        out.push(ctx.store.with_nodata(&cog, nodata));
-    }
-    Ok(out)
-}
-
 /// Parameters for [`query_mosaic_point_native`].
 pub struct MosaicPointQueryParams<'a> {
     pub mosaic: &'a ResolvedMosaic,
@@ -504,7 +486,7 @@ pub async fn query_mosaic_point_native<S: CogBlockStore>(
     let default_ortho = OrthoOptions::default();
 
     for (scene_meta, scene_hrefs) in scenes.into_iter().zip(grouped).take(16) {
-        let cogs = match open_scene_cogs(ctx, &scene_hrefs, nodata).await {
+        let cogs = match open_scene_cogs(&ctx.store, &scene_hrefs, nodata).await {
             Ok(c) => {
                 opened_any = true;
                 c
