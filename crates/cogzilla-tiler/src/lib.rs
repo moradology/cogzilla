@@ -23,6 +23,7 @@
 //! | Inspect COG metadata & structural validity | [`metadata`], [`metadata::build_cog_info_with_ortho`], [`metadata::build_cog_validate`] |
 //! | Render a styled PNG/WebP/JPEG/NPY tile | [`plan`], [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
 //! | Paint rescaled pixel selections with colormaps & color formulas | [`style`], [`style::Paint`], [`style::rescale_byte`], [`style::formula_levels`] |
+//! | Estimate & cache overview-backed percentile rescale bounds | [`auto_rescale`], [`AutoRescaleCache`], [`auto_rescale::range_from_sketch`], [`auto_rescale::quantile_from_sorted`] |
 //! | Retype float32 NPY/GeoTIFF arrays & inspect band stacks | [`output`], [`output::array_in_its_type`], [`output::data_band_count`], [`output::target_grid_cog`] |
 //! | Render arbitrary-CRS bboxes, previews & exact f64 arrays | [`bbox`], [`BboxRenderRequest`], [`bbox::render_crs_bbox_style_with_ortho`], [`bbox::render_native_preview_style`] |
 //! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`], [`point_batch`] |
@@ -165,6 +166,7 @@ pub mod algorithm_math;
 pub mod algorithms;
 pub mod analytics;
 pub mod array_type;
+pub mod auto_rescale;
 pub mod band_stats;
 pub mod bbox;
 pub mod contours;
@@ -187,7 +189,6 @@ pub mod zonal_grid;
 // Server-compatibility bridge modules: hidden from public docs and only `pub` when
 // `feature = "server-compat"` is enabled (used exclusively by `cogzilla-server`).
 server_compat_mod!(
-    auto_rescale,
     cog,
     encode,
     #[cfg(feature = "mosaic")]
@@ -268,7 +269,7 @@ pub use cogzilla_kernel::pixel_selection::{Selected, Selection};
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
 pub use cogzilla_kernel::{
     ColorFormula, ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,
-    ResampleMode,
+    ResampleMode, SpectralExpr,
 };
 #[cfg(feature = "parquet")]
 pub use cogzilla_parquet as parquet;

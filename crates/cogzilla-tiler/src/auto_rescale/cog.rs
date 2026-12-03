@@ -1,4 +1,4 @@
-//! Pure COG overview-backed quantile sketch sampling for `rescale=auto` / `rescale=p<lo>,p<hi>`.
+//! Pure COG overview-backed quantile sketch sampling for percentile rescaling.
 
 use std::sync::Arc;
 
@@ -24,7 +24,7 @@ pub fn cog_validator_tag(cog: &OpenedCog) -> String {
 
 
 #[inline]
-pub fn band_scale_offset(cog: &OpenedCog, band_1based: u16) -> (f64, f64) {
+fn band_scale_offset(cog: &OpenedCog, band_1based: u16) -> (f64, f64) {
     let i = usize::from(band_1based.saturating_sub(1));
     let sc = cog.index.scales.get(i).copied().unwrap_or(1.0) as f64;
     let off = cog.index.offsets.get(i).copied().unwrap_or(0.0) as f64;
@@ -159,7 +159,7 @@ pub fn resolve_stack_slot(
 }
 
 
-pub fn sample_single_cog_band_values(
+fn sample_single_cog_band_values(
     cog: &OpenedCog,
     sample: &CoarseBlockSample,
     actual_band: u16,
@@ -219,7 +219,7 @@ pub fn sample_single_cog_band_values(
 }
 
 /// Sample a single value at integer overview pixel `(col, row)` from `CoarseBlockSample`.
-pub fn sample_at_cog_px(
+fn sample_at_cog_px(
     cog: &OpenedCog,
     sample: &CoarseBlockSample,
     actual_band: u16,
@@ -258,7 +258,7 @@ pub fn sample_at_cog_px(
     val.is_finite().then_some(val)
 }
 
-pub fn eval_channel_from_band_vals(ch: &AutoChannel, stack_vals: &[Option<f64>]) -> Option<f64> {
+fn eval_channel_from_band_vals(ch: &AutoChannel, stack_vals: &[Option<f64>]) -> Option<f64> {
     let get = |b1: u16| -> Option<f64> {
         let v = stack_vals.get(usize::from(b1.saturating_sub(1))).copied().flatten()?;
         v.is_finite().then_some(v)
