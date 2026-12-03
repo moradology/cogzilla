@@ -99,6 +99,15 @@ pub(super) async fn load_mosaicjson(
     engine: &TileEngine,
     uri: &str,
 ) -> Result<Arc<MosaicJsonCatalog>, EngineError> {
+    load_mosaicjson_with_hash(engine, uri)
+        .await
+        .map(|(cat, _)| cat)
+}
+
+pub(super) async fn load_mosaicjson_with_hash(
+    engine: &TileEngine,
+    uri: &str,
+) -> Result<(Arc<MosaicJsonCatalog>, u64), EngineError> {
     cogzilla_tiler::deps::io::check_uri_allowed(uri)?;
     if let Some(cached) = engine.mosaicjson_cache.get(uri) {
         let fresh = match cached.validator {
@@ -110,7 +119,7 @@ pub(super) async fn load_mosaicjson(
             }
         };
         if fresh {
-            return Ok(cached.catalog);
+            return Ok((cached.catalog, cached.content_hash));
         }
         engine.mosaicjson_cache.remove(uri);
     }
@@ -147,7 +156,7 @@ pub(super) async fn load_mosaicjson(
         },
         entry_bytes,
     );
-    Ok(cat)
+    Ok((cat, content_hash))
 }
 
 pub(super) const MAX_POST_BODY_BYTES: usize = 16 * 1024 * 1024;

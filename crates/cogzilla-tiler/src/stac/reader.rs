@@ -487,23 +487,16 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                         | RenderStyle::MultiBand { .. }
                 );
                 let out_sample_type = if all_cogs && raw_style && !plan.unscale {
-                    let first_st = poly.first().and_then(|a| match a {
-                        StacRasterAsset::Cog(c) => Some(c.index.full_res().sample_type),
-                        #[cfg(feature = "zarr")]
-                        StacRasterAsset::Zarr(_) => None,
-                        #[cfg(not(feature = "zarr"))]
-                        StacRasterAsset::_Phantom(_, never) => match *never {},
-                    });
-                    if let Some(st) = first_st
-                        && poly.iter().all(|a| match a {
-                            StacRasterAsset::Cog(c) => c.index.full_res().sample_type == st,
-                            _ => false,
+                    poly.iter()
+                        .filter_map(|a| match a {
+                            StacRasterAsset::Cog(c) => Some(c.index.full_res().sample_type),
+                            #[cfg(feature = "zarr")]
+                            StacRasterAsset::Zarr(_) => None,
+                            #[cfg(not(feature = "zarr"))]
+                            StacRasterAsset::_Phantom(_, never) => match *never {},
                         })
-                    {
-                        st
-                    } else {
-                        SampleType::Float32
-                    }
+                        .reduce(crate::array_type::wider_type)
+                        .unwrap_or(SampleType::Float32)
                 } else {
                     SampleType::Float32
                 };

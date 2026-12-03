@@ -89,7 +89,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
     paint_fn: impl Fn(Selected, usize, &RenderStyle, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
     wrap_output: impl Fn(Bytes, OutputFormat, bool) -> Bytes,
-) -> Result<(Bytes, Vec<String>), TilerError> {
+) -> Result<(Bytes, Vec<String>, Vec<String>), TilerError> {
     if scenes.is_empty() {
         return Err(TilerError::NotFound(
             "no mosaic scenes intersect requested bounds".into(),
@@ -115,13 +115,20 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     let mut any_ok = false;
     let mut last_err: Option<TilerError> = None;
     let mut used_assets: Vec<String> = Vec::new();
+    let mut failed_assets: Vec<String> = Vec::new();
 
     for (scene_i, scene) in scenes.iter().enumerate() {
         if scene_i > 0 {
             tokio::task::consume_budget().await;
         }
-        let Some(cogs) =
-            try_open_scene_cogs(&tiler.store, scene, opts.nodata, None, &mut last_err).await?
+        let Some(cogs) = try_open_scene_cogs(
+            &tiler.store,
+            scene,
+            opts.nodata,
+            Some(&mut failed_assets),
+            &mut last_err,
+        )
+        .await?
         else {
             continue;
         };
@@ -201,7 +208,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 },
             )
             .await?;
-            return Ok((wrap_output(d, scene_fmt, true), scene.clone()));
+            return Ok((wrap_output(d, scene_fmt, true), scene.clone(), failed_assets));
         }
         if method == Selection::First
             && matches!(scene_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64)
@@ -232,7 +239,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 )
                 .await,
                 scene,
-                None,
+                Some(&mut failed_assets),
                 &mut last_err,
             )? {
                 SceneRenderStep::Rendered(b) => b,
@@ -321,7 +328,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 )
                 .await,
                 scene,
-                None,
+                Some(&mut failed_assets),
                 &mut last_err,
             )? {
                 SceneRenderStep::Rendered(b) => b,
@@ -379,7 +386,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 )
                 .await,
                 scene,
-                None,
+                Some(&mut failed_assets),
                 &mut last_err,
             )? {
                 SceneRenderStep::Rendered(b) => b,
@@ -431,7 +438,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             )
             .await,
             scene,
-            None,
+            Some(&mut failed_assets),
             &mut last_err,
         )? {
             SceneRenderStep::Rendered(b) => b,
@@ -477,13 +484,18 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                     opts.return_mask,
                 ),
                 used_assets,
+                failed_assets,
             ));
         }
         let mut raw_buf = BytesMut::with_capacity(vals_f64.len() * 8);
         for v in vals_f64 {
             raw_buf.extend_from_slice(&v.to_le_bytes());
         }
-        return Ok((wrap_output(raw_buf.freeze(), final_fmt, true), used_assets));
+        return Ok((
+            wrap_output(raw_buf.freeze(), final_fmt, true),
+            used_assets,
+            failed_assets,
+        ));
     }
     if matches!(final_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64) {
         let (out_nb, mut vals_f64): (usize, Vec<f64>) = match fold_f64.and_then(Fold::finish) {
@@ -530,13 +542,18 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                     opts.return_mask,
                 ),
                 used_assets,
+                failed_assets,
             ));
         }
         let mut raw_buf = BytesMut::with_capacity(vals_f64.len() * 8);
         for v in vals_f64 {
             raw_buf.extend_from_slice(&v.to_le_bytes());
         }
-        return Ok((wrap_output(raw_buf.freeze(), final_fmt, true), used_assets));
+        return Ok((
+            wrap_output(raw_buf.freeze(), final_fmt, true),
+            used_assets,
+            failed_assets,
+        ));
     }
     if matches!(
         final_fmt,
@@ -585,13 +602,18 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                             opts.return_mask,
                         ),
                         used_assets,
+                        failed_assets,
                     ));
                 }
                 let mut raw_buf = BytesMut::with_capacity(vals_f64.len() * 8);
                 for v in vals_f64 {
                     raw_buf.extend_from_slice(&v.to_le_bytes());
                 }
-                return Ok((wrap_output(raw_buf.freeze(), final_fmt, true), used_assets));
+                return Ok((
+                    wrap_output(raw_buf.freeze(), final_fmt, true),
+                    used_assets,
+                    failed_assets,
+                ));
             }
             let mut raw_buf = BytesMut::with_capacity(combined.len() * 4);
             for v in combined {
@@ -608,9 +630,10 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                         opts.return_mask,
                     ),
                     used_assets,
+                    failed_assets,
                 ));
             }
-            return Ok((wrap_output(raw, final_fmt, true), used_assets));
+            return Ok((wrap_output(raw, final_fmt, true), used_assets, failed_assets));
         }
         let fallback_bands = RenderStyle::SingleBand {
             band_1based: 1,
@@ -635,7 +658,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             final_fmt,
             opts.return_mask,
         );
-        return Ok((wrap_output(data, final_fmt, false), used_assets));
+        return Ok((wrap_output(data, final_fmt, false), used_assets, failed_assets));
     }
     let mut acc = acc_rgba.unwrap_or_else(|| vec![0u8; total_px * 4]);
     // A terrain encoding's `nodata_height` goes into the pixels no scene reached.
@@ -650,7 +673,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     };
     #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
     let data = encode_rgba_output(out_w as usize, out_h as usize, &acc, final_fmt, opts.return_mask);
-    Ok((wrap_output(data, final_fmt, false), used_assets))
+    Ok((wrap_output(data, final_fmt, false), used_assets, failed_assets))
 }
 
 /// Compute statistics over a mosaicked set of assets folded through [`Fold`]

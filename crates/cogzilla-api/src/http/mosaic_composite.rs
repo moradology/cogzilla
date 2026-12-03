@@ -29,7 +29,7 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     scenes: &[Vec<String>],
     target: &MosaicCompositeTarget<'_>,
     pq: &ParsedQuery,
-) -> Result<(Bytes, Vec<String>), EngineError> {
+) -> Result<(Bytes, Vec<String>, Vec<String>), EngineError> {
     let MosaicCompositeTarget { bbox, dst_crs, out_w, out_h, poly_mask, fmt, ct, epsg } = *target;
     let eff_pq = prepare_mosaic_pq(pq)?;
     let (pq, cf) = (&eff_pq, eff_pq.parse_color_formula()?);

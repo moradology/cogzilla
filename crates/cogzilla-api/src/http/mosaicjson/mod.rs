@@ -8,7 +8,7 @@ use crate::http::{RequestCtx, Resp};
 use crate::http::ogc::method_not_allowed_resp;
 use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{load_mosaicjson, read_limited_body};
+use crate::http::request_helpers::{load_mosaicjson, load_mosaicjson_with_hash, read_limited_body};
 use crate::http::responses::{error_to_http_response, json_error_resp, to_http_response};
 use hyper::{Method, Request, StatusCode};
 use std::sync::Arc;
@@ -68,33 +68,46 @@ impl MosaicEndpoint {
     fn wmts_title(&self) -> &str {
         match self { Self::MosaicJson { .. } => "MosaicJSON", Self::NamedCatalog { name } => name.as_str(), Self::StatelessGeoParquet { .. } => "GeoParquet Mosaic" }
     }
-    /// Source identity suffix embedded in the tile-cache key so updating a MosaicJSON or
-    /// replacing a catalog immediately invalidates previously cached tiles.
-    fn tile_cache_source_id(&self, engine: &TileEngine, resolved: Option<&ResolvedMosaic>) -> String {
+    /// Resolve the mosaic backend together with its tile-cache source identity suffix so a
+    /// concurrent MosaicJSON reload or catalog swap can never pair revision A's scenes with
+    /// revision B's cache key (#1631).
+    async fn resolve_with_source_id(&self, engine: &TileEngine) -> Result<(ResolvedMosaic, String), EngineError> {
         match self {
-            Self::MosaicJson { url: Some(u) } => match engine.mosaicjson_source_hash(u) {
-                Some(h) => format!("#mj={h:016x}"),
-                None => String::new(),
-            },
-            Self::NamedCatalog { .. } | Self::StatelessGeoParquet { .. } => match resolved {
-                Some(ResolvedMosaic::Catalog { catalog }) => {
-                    format!(
-                        "#cat={:x}:g{:x}",
-                        Arc::as_ptr(catalog) as *const () as usize,
-                        catalog.cache_generation()
-                    )
-                }
-                _ => String::new(),
-            },
-            Self::MosaicJson { url: None } => String::new(),
+            Self::MosaicJson { url } => {
+                let u = url.as_deref().ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
+                let (cat, hash) = load_mosaicjson_with_hash(engine, u).await?;
+                Ok((ResolvedMosaic::MosaicJson(cat), format!("#mj={hash:016x}")))
+            }
+            Self::NamedCatalog { name } => {
+                let catalog = engine
+                    .resolve_catalog(name)
+                    .await?
+                    .ok_or_else(|| EngineError::NotFound(format!("mosaic catalog '{name}'")))?;
+                let source_id = format!(
+                    "#cat={:x}:g{:x}",
+                    Arc::as_ptr(&catalog) as *const () as usize,
+                    catalog.cache_generation()
+                );
+                Ok((ResolvedMosaic::Catalog { catalog }, source_id))
+            }
+            Self::StatelessGeoParquet { url } => {
+                let catalog: Arc<dyn SceneCatalog> = resolve_geoparquet_catalog(
+                    engine,
+                    url,
+                    cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default(),
+                )
+                .await?;
+                let source_id = format!(
+                    "#cat={:x}:g{:x}",
+                    Arc::as_ptr(&catalog) as *const () as usize,
+                    catalog.cache_generation()
+                );
+                Ok((ResolvedMosaic::Catalog { catalog }, source_id))
+            }
         }
     }
     async fn resolve(&self, engine: &TileEngine) -> Result<ResolvedMosaic, EngineError> {
-        match self {
-            Self::MosaicJson { url } => Ok(ResolvedMosaic::MosaicJson(load_mosaicjson(engine, url.as_deref().ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?).await?)),
-            Self::NamedCatalog { name } => Ok(ResolvedMosaic::Catalog { catalog: engine.resolve_catalog(name).await?.ok_or_else(|| EngineError::NotFound(format!("mosaic catalog '{name}'")))? }),
-            Self::StatelessGeoParquet { url } => Ok(ResolvedMosaic::Catalog { catalog: resolve_geoparquet_catalog(engine, url, cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default()).await? as Arc<dyn SceneCatalog> }),
-        }
+        self.resolve_with_source_id(engine).await.map(|(m, _)| m)
     }
     async fn resolve_optional(&self, engine: &TileEngine) -> Result<Option<ResolvedMosaic>, EngineError> {
         match self {

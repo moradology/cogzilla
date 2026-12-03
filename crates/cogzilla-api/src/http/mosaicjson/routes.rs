@@ -273,7 +273,7 @@ async fn composite_and_attach(
 ) -> Result<(Bytes, &'static str), EngineError> {
     let MosaicCompositeReq { out_bbox, dst_crs, dst_epsg, out_w, out_h, mask, ext, last_seg } = *req;
     let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
-    let (data, used) = render_mosaic_scenes_bbox_composite(
+    let (data, used, _failed) = render_mosaic_scenes_bbox_composite(
         engine,
         scenes,
         &MosaicCompositeTarget { bbox: out_bbox, dst_crs, out_w, out_h, poly_mask: mask, fmt, ct, epsg: dst_epsg },

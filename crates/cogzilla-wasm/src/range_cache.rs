@@ -61,6 +61,10 @@ struct UriEntry {
     spans: Vec<CachedSpan>,
 }
 
+/// Bounded high-water mark table of recently evicted/invalidated/oversized URI epochs so
+/// a late-completing older fetch cannot repopulate a URI after its last span is evicted.
+const MAX_RECENT_EPOCHS: usize = 64;
+
 /// Byte-bounded LRU cache of compressed HTTP range spans.
 pub struct CompressedRangeCache {
     max_bytes: usize,
@@ -69,6 +73,8 @@ pub struct CompressedRangeCache {
     next_epoch: u64,
     /// Per-URI resident generation and cached spans (typically 1..64 spans per active dataset).
     by_uri: FxHashMap<String, UriEntry>,
+    /// Bounded recent `(uri, version_epoch)` tombstones surviving LRU eviction or oversized skips.
+    recent_epochs: VecDeque<(String, u64)>,
     /// FIFO/LRU eviction queue of `(id, uri)` entries.
     lru: VecDeque<(u64, String)>,
     hits: u64,
@@ -90,11 +96,32 @@ impl CompressedRangeCache {
             next_id: 1,
             next_epoch: 1,
             by_uri: FxHashMap::default(),
+            recent_epochs: VecDeque::new(),
             lru: VecDeque::new(),
             hits: 0,
             evictions: 0,
             invalidations: 0,
         }
+    }
+
+    fn recent_epoch(&self, uri: &str) -> Option<u64> {
+        self.recent_epochs
+            .iter()
+            .find(|(u, _)| u == uri)
+            .map(|(_, ep)| *ep)
+    }
+
+    fn record_recent_epoch(&mut self, uri: &str, epoch: u64) {
+        if let Some(pos) = self.recent_epochs.iter().position(|(u, _)| u == uri)
+            && let Some((u, prev)) = self.recent_epochs.remove(pos)
+        {
+            self.recent_epochs.push_back((u, prev.max(epoch)));
+            return;
+        }
+        if self.recent_epochs.len() >= MAX_RECENT_EPOCHS {
+            self.recent_epochs.pop_front();
+        }
+        self.recent_epochs.push_back((uri.to_string(), epoch));
     }
 
     /// Issue a monotonic fetch epoch when starting an origin range request.
@@ -138,6 +165,7 @@ impl CompressedRangeCache {
 
     pub fn clear(&mut self) {
         self.by_uri.clear();
+        self.recent_epochs.clear();
         self.lru.clear();
         self.used_bytes = 0;
     }
@@ -212,6 +240,9 @@ impl CompressedRangeCache {
     ) {
         // Always check generation changes first so even an oversized or empty response invalidates
         // stale spans from an older generation of the same URI (including tagged <-> untagged).
+        if self.recent_epoch(uri).is_some_and(|ep| fetch_epoch < ep) {
+            return;
+        }
         let incoming = (resp.etag.clone(), resp.last_modified.clone());
         if let Some(entry) = self.by_uri.get(uri)
             && entry.version != incoming
@@ -224,6 +255,9 @@ impl CompressedRangeCache {
 
         let len = resp.bytes.len();
         if self.max_bytes == 0 || len == 0 || len > self.max_bytes {
+            if self.max_bytes > 0 && len > self.max_bytes {
+                self.record_recent_epoch(uri, fetch_epoch);
+            }
             return;
         }
         let Some(end) = start.checked_add(len as u64) else {
@@ -280,8 +314,10 @@ impl CompressedRangeCache {
                 }
                 remove_uri = entry.spans.is_empty();
             }
-            if remove_uri {
-                self.by_uri.remove(&uri);
+            if remove_uri
+                && let Some(evicted) = self.by_uri.remove(&uri)
+            {
+                self.record_recent_epoch(&uri, evicted.version_epoch);
             }
         }
     }

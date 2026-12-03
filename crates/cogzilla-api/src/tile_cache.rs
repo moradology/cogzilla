@@ -179,6 +179,10 @@ impl Drop for InFlightGuard<'_> {
 pub struct TileCache {
     ready: SyncMap<Arc<str>, ReadyEntry>,
     inflight: DashMap<Arc<str>, Arc<InFlightSlot>, ahash::RandomState>,
+    /// Serializes invalidation (`clear` / `evict_uris`, write lock) against ready-cache
+    /// publication (read lock) so an older render can never pass the staleness check and
+    /// then overwrite `ready` after an invalidation completes.
+    publish_lock: std::sync::RwLock<()>,
     budget: ByteBudget,
     clear_epoch: AtomicU64,
     pub hits: AtomicU64,
@@ -203,6 +207,7 @@ impl TileCache {
         Self {
             ready: SyncMap::new(),
             inflight: DashMap::with_hasher(ahash::RandomState::new()),
+            publish_lock: std::sync::RwLock::new(()),
             budget: ByteBudget::new(max_bytes as u64),
             clear_epoch: AtomicU64::new(0),
             hits: AtomicU64::new(0),
@@ -220,6 +225,10 @@ impl TileCache {
     }
 
     pub fn clear(&self) {
+        let _publish_guard = self
+            .publish_lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.clear_epoch.fetch_add(1, Ordering::AcqRel);
         // Detach and mark all in-flight renders stale so post-clear callers never join a
         // pre-clear render and pre-clear completions never repopulate `ready`.
@@ -245,6 +254,10 @@ impl TileCache {
         if uris.is_empty() {
             return;
         }
+        let _publish_guard = self
+            .publish_lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.inflight.retain(|key, slot| {
             if tile_key_affected_by_uris(key, uris) {
                 slot.stale.store(true, Ordering::Release);
@@ -614,15 +627,19 @@ impl TileCache {
                         has_failed_assets: has_failed,
                         extra_headers: Arc::from(extra_headers),
                     };
-                    // Publish into `ready` BEFORE detaching `inflight` so a concurrent scoped
-                    // `evict_uris()` cannot slip between flight removal and ready insertion and
-                    // miss both (#1626).
-                    if cache_ready
-                        && !has_failed
-                        && !slot_ref.stale.load(Ordering::Acquire)
-                        && self.clear_epoch.load(Ordering::Acquire) == start_epoch
-                    {
-                        self.insert_ready(key, tile.clone());
+                    // Publish into `ready` under `publish_lock.read()` BEFORE detaching `inflight`
+                    // so a concurrent `clear()` or scoped `evict_uris()` (write lock) cannot slip
+                    // between the staleness check and `ready` insertion (#1626).
+                    if cache_ready && !has_failed {
+                        let _publish_guard = self
+                            .publish_lock
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !slot_ref.stale.load(Ordering::Acquire)
+                            && self.clear_epoch.load(Ordering::Acquire) == start_epoch
+                        {
+                            self.insert_ready(key, tile.clone());
+                        }
                     }
                     // Wake all singleflight waiters and remove the in-flight slot.
                     guard.complete(Ok(tile.clone()));

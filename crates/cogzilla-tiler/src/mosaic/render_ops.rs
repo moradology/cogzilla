@@ -1691,7 +1691,7 @@ mod tests {
         assert!(!ok_styled.is_empty());
         assert_eq!(failed_styled.len(), 1);
 
-        let (ok_bbox, used_bbox) = render_mosaic_scenes_bbox_composite(
+        let (ok_bbox, used_bbox, _failed_bbox) = render_mosaic_scenes_bbox_composite(
             &tiler,
             &skippable_scenes,
             [min_x, min_y, max_x, max_y],
