@@ -482,8 +482,8 @@ fn redact_urls_in_text(text: &str) -> String {
     out
 }
 
-/// Map a [`ZarrError`] into [`TilerError`], preserving HTTP status semantics so `/zarr/*` and
-/// STAC/mosaic routes produce identical status codes (#937).
+/// Map a [`ZarrError`] into [`TilerError`], preserving error kind semantics across Zarr, STAC,
+/// and mosaic operations.
 pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
     match err {
         ZarrError::NotFound { key } => TilerError::NotFound(cogzilla_io::redact_http_url(&key)),
@@ -907,7 +907,8 @@ impl<S: ZarrByteStore> ByteStoreZarrAdapter<S> {
     /// Construct a [`ByteStoreZarrAdapter`] from a store URL/path, `ByteStore`, and [`ZarrCaches`].
     ///
     /// Enforces `COGZILLA_ALLOWED_URL_PREFIXES` via [`cogzilla_io::check_uri_allowed`] on native
-    /// targets, routes local filesystem paths through `FsStore` when `store.zarr_is_local_fs()`
+    /// targets when the `native-io` feature is enabled (without `native-io`, the allowlist check
+    /// is a no-op), routes local filesystem paths through `FsStore` when `store.zarr_is_local_fs()`
     /// is true, and routes all other URIs (`http://`, `s3://`, `gs://`, `az://`, `mem://`, etc.)
     /// through `ByteStore`.
     pub fn from_url(raw_url: &str, store: S, caches: Arc<ZarrCaches>) -> Result<Self, ZarrError> {

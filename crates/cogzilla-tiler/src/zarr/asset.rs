@@ -139,10 +139,10 @@ impl TemporalRasterCube {
     }
 }
 
-/// Opened Zarr variable handle reusable across `/zarr/*` and `/stac/*` format-polymorphic assets.
+/// Opened Zarr variable handle reusable across direct Zarr and STAC format-polymorphic assets.
 ///
-/// Always routes [`ZarrGeo`] resolution through [`ZarrCaches::resolve_geo_cached`] so 1D
-/// rectilinear tables and 2D curvilinear BVHs are built once per store validator.
+/// Always routes [`ZarrGeo`] resolution through [`ZarrCaches`] so 1D rectilinear tables and
+/// 2D curvilinear BVHs are built once per store validator.
 #[derive(Clone)]
 pub struct OpenedZarrAsset<S: ByteStore> {
     /// Underlying Zarr store adapter backed by `S`.
@@ -346,7 +346,7 @@ pub async fn open_zarr_asset<S: ZarrByteStore>(
     }))
 }
 
-/// Build `/stac/info` metadata JSON matching `/zarr/info` for an [`OpenedZarrAsset`].
+/// Build summary metadata JSON for an [`OpenedZarrAsset`].
 pub fn build_zarr_asset_info_value<S: ByteStore>(z: &OpenedZarrAsset<S>) -> Value {
     let width = z.meta.shape[z.dims.x_axis] as u32;
     let height = z.meta.shape[z.dims.y_axis] as u32;
