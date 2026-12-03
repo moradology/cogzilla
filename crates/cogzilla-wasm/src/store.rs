@@ -473,6 +473,14 @@ mod imp {
                 if count == 0 {
                     return Ok(Vec::new());
                 }
+                for r in &indexed {
+                    if r.len > 0 && r.offset.checked_add(u64::from(r.len)).is_none() {
+                        return Err(IoError::Transport(format!(
+                            "byte range overflow: offset={}, len={}",
+                            r.offset, r.len
+                        )));
+                    }
+                }
                 if let Some(local) = store.lookup_local(&uri_owned) {
                     return Ok(indexed
                         .into_iter()

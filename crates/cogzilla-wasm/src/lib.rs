@@ -135,6 +135,7 @@ mod cancel_registry {
                 request_id,
                 slot: Rc::clone(&slot),
             };
+            let slot_check = Rc::clone(&slot);
             let cancel_fut = CancelFuture { slot };
             Ok(async move {
                 let _guard = guard;
@@ -144,7 +145,15 @@ mod cancel_registry {
                 // on the same resumption tick, cancellation always wins (#1664).
                 match select(cancel_fut, fut).await {
                     Either::Left(((), _dropped_render_fut)) => Err(make_abort()),
-                    Either::Right((res, _)) => res,
+                    Either::Right((res, _)) => {
+                        // Also re-check `cancelled` in case a synchronous JS callback invoked
+                        // `cancel_render(id)` during the render's final poll (#1664).
+                        if slot_check.borrow().cancelled {
+                            Err(make_abort())
+                        } else {
+                            res
+                        }
+                    }
                 }
             })
         }
@@ -459,7 +468,7 @@ mod browser_bindings {
     }
 
     /// Cancelable variant of [`render_tile_with_handle`] keyed by `request_id` (`#1385`, `#1393`).
-    #[wasm_bindgen]
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
     pub fn render_tile_with_handle_cancelable(
         request_id: u32,
         url: String,
@@ -516,7 +525,7 @@ mod browser_bindings {
     }
 
     /// Cancelable variant of [`render_tile_rgba_with_handle`] keyed by `request_id` (`#1385`, `#1393`, `#1520`).
-    #[wasm_bindgen]
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
     pub fn render_tile_rgba_with_handle_cancelable(
         request_id: u32,
         url: String,
@@ -533,7 +542,7 @@ mod browser_bindings {
 
     /// Render a 256×256 raw little-endian `f32` tile plane (`262,144` bytes per band) for WebGL2
     /// `R32F` textures or instant client-side re-styling via [`colorize_f32_tile_rgba`].
-    #[wasm_bindgen]
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
     pub fn render_tile_f32_with_handle_cancelable(
         request_id: u32,
         url: String,
@@ -624,7 +633,7 @@ mod browser_bindings {
     }
 
     /// Cancelable variant of [`render_zarr_tile_with_handle`] keyed by `request_id` (`#1385`, `#1393`).
-    #[wasm_bindgen]
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
     pub fn render_zarr_tile_with_handle_cancelable(
         request_id: u32,
         url: String,
@@ -680,7 +689,7 @@ mod browser_bindings {
     }
 
     /// Cancelable variant of [`render_zarr_tile_rgba_with_handle`] keyed by `request_id` (`#1385`, `#1393`, `#1520`).
-    #[wasm_bindgen]
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
     pub fn render_zarr_tile_rgba_with_handle_cancelable(
         request_id: u32,
         url: String,

@@ -93,8 +93,7 @@ pub(crate) mod wasm_impl {
     use super::*;
     use bytes::Bytes;
     use cogzilla_tiler::{
-        ByteStore, FetchByteStore, IoError, RangeResponse, RemoteValidator, TileByteReq,
-        coalesce_ranges,
+        FetchByteStore, IoError, RangeResponse, RemoteValidator, TileByteReq, coalesce_ranges,
     };
     use rustc_hash::FxHashMap;
     use wasm_bindgen::JsCast;
@@ -462,6 +461,20 @@ pub(crate) mod wasm_impl {
             });
         }
         if status != 206 {
+            // Best-effort fire-and-forget body cancel before falling back to FetchByteStore
+            // so the first response stream is not leaked (#1665).
+            if let Ok(body) = js_sys::Reflect::get(&resp_val, &JsValue::from_str("body"))
+                && !body.is_null()
+                && !body.is_undefined()
+                && let Ok(cancel) = js_sys::Reflect::get(&body, &JsValue::from_str("cancel"))
+                    .and_then(|v| v.dyn_into::<js_sys::Function>())
+                && let Ok(p) = cancel.call0(&body)
+                && let Ok(catch_fn) = js_sys::Reflect::get(&p, &JsValue::from_str("catch"))
+                    .and_then(|v| v.dyn_into::<js_sys::Function>())
+            {
+                let noop = js_sys::Function::new_no_args("");
+                let _ = catch_fn.call1(&p, &noop);
+            }
             // Fall back to FetchByteStore for 200 / 416 / error handling
             return Ok(false);
         }
@@ -532,6 +545,9 @@ pub(crate) mod wasm_impl {
                 let ab = JsFuture::from(promise)
                     .await
                     .map_err(|e| IoError::Transport(format!("Response.arrayBuffer() failed: {e:?}")))?;
+                if flight.is_aborted() {
+                    return Ok(true);
+                }
                 let u8arr = js_sys::Uint8Array::new(&ab);
                 let mut vec = vec![0u8; u8arr.length() as usize];
                 u8arr.copy_to(&mut vec);
@@ -627,11 +643,16 @@ pub(crate) mod wasm_impl {
 
         loop {
             if active == 0 || flight.is_aborted() {
+                // Fire-and-forget reader.cancel() with rejection swallowed so an idle cloned
+                // Response sibling cannot hang cleanup; `_lock_guard` releases the lock
+                // immediately after breaking (#1665).
                 if let Some(ref cancel) = cancel_fn
                     && let Ok(p) = cancel.call0(&reader)
-                    && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
+                    && let Ok(catch_fn) = js_sys::Reflect::get(&p, &JsValue::from_str("catch"))
+                        .and_then(|v| v.dyn_into::<js_sys::Function>())
                 {
-                    let _ = JsFuture::from(promise).await;
+                    let noop = js_sys::Function::new_no_args("");
+                    let _ = catch_fn.call1(&p, &noop);
                 }
                 break;
             }
@@ -810,9 +831,33 @@ pub(crate) mod wasm_impl {
             }
 
             let Ok(len_u32) = u32::try_from(len) else {
+                struct AbortOnDrop(Option<JsValue>);
+                impl Drop for AbortOnDrop {
+                    fn drop(&mut self) {
+                        if let Some(ac) = self.0.take()
+                            && let Ok(abort_fn) =
+                                js_sys::Reflect::get(&ac, &JsValue::from_str("abort"))
+                            && let Ok(f) = abort_fn.dyn_into::<js_sys::Function>()
+                        {
+                            let _ = f.call0(&ac);
+                        }
+                    }
+                }
+                let (ac, sig) = match create_abort_controller() {
+                    Some((a, s)) => (Some(a), Some(s)),
+                    None => (None, None),
+                };
+                let mut abort_guard = AbortOnDrop(ac);
                 let rr = inner
-                    .get_range_validated(&uri, offset, len, validator.as_ref())
+                    .get_range_validated_with_signal(
+                        &uri,
+                        offset,
+                        len,
+                        validator.as_ref(),
+                        sig.as_ref(),
+                    )
                     .await?;
+                abort_guard.0 = None;
                 let fetched = rr.bytes.len() as u64;
                 if fetched > 0 {
                     on_remote_bytes(fetched);

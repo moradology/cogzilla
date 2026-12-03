@@ -824,7 +824,8 @@ fn known_size_response_matches(
 #[derive(Clone, Default)]
 pub struct FetchByteStore {
     local: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, Bytes>>>,
-    known_sizes: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, KnownObjectSize>>>,
+    known_sizes: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, (u64, KnownObjectSize)>>>,
+    size_epoch: std::rc::Rc<std::cell::Cell<u64>>,
     telemetry: std::rc::Rc<std::cell::RefCell<FetchTelemetry>>,
 }
 
@@ -868,9 +869,16 @@ impl FetchByteStore {
         self.local.borrow_mut().remove(uri)
     }
 
-    fn record_known_size(
+    fn next_size_epoch(&self) -> u64 {
+        let ep = self.size_epoch.get().wrapping_add(1).max(1);
+        self.size_epoch.set(ep);
+        ep
+    }
+
+    fn record_known_size_at(
         &self,
         uri: &str,
+        req_epoch: u64,
         size: u64,
         etag: Option<&str>,
         last_modified: Option<&str>,
@@ -879,17 +887,34 @@ impl FetchByteStore {
             return;
         }
         let mut map = self.known_sizes.borrow_mut();
+        if map.get(uri).is_some_and(|(ep, _)| *ep > req_epoch) {
+            return;
+        }
         if map.len() >= MAX_KNOWN_OBJECT_SIZES && !map.contains_key(uri) {
             map.clear();
         }
         map.insert(
             uri.to_string(),
-            KnownObjectSize {
-                size,
-                etag: etag.map(str::to_string),
-                last_modified: last_modified.map(str::to_string),
-            },
+            (
+                req_epoch,
+                KnownObjectSize {
+                    size,
+                    etag: etag.map(str::to_string),
+                    last_modified: last_modified.map(str::to_string),
+                },
+            ),
         );
+    }
+
+    fn record_known_size(
+        &self,
+        uri: &str,
+        size: u64,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) {
+        let ep = self.next_size_epoch();
+        self.record_known_size_at(uri, ep, size, etag, last_modified);
     }
 
     fn invalidate_known_size(&self, uri: &str) {
@@ -1070,11 +1095,16 @@ impl FetchByteStore {
                 let chunk_len = u8arr.length() as usize;
                 total_read = total_read.saturating_add(chunk_len as u64);
                 if out.len().saturating_add(chunk_len) > max_bytes {
+                    // Fire-and-forget reader.cancel() with rejection swallowed so an idle cloned
+                    // Response sibling can never hang cleanup; `_lock_guard` releases the lock
+                    // immediately on return (#1665).
                     if let Some(cancel) = cancel_fn
                         && let Ok(p) = cancel.call0(&reader)
-                        && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
+                        && let Ok(catch_fn) = js_sys::Reflect::get(&p, &JsValue::from_str("catch"))
+                            .and_then(|v| v.dyn_into::<js_sys::Function>())
                     {
-                        let _ = JsFuture::from(promise).await;
+                        let noop = js_sys::Function::new_no_args("");
+                        let _ = catch_fn.call1(&p, &noop);
                     }
                     return Ok(Err((total_read, None)));
                 }
@@ -1371,7 +1401,11 @@ impl ByteStore for FetchByteStore {
             // Fast path (#1401): when the object's total size was already observed from an earlier
             // `Content-Range`, `200 OK`, or `HEAD`, issue a CORS-safelisted `bytes=start-end`
             // range instead of `bytes=-N` to avoid an extra cross-origin `OPTIONS` preflight.
-            let known_opt = store.known_sizes.borrow().get(&uri_owned).cloned();
+            let known_opt = store
+                .known_sizes
+                .borrow()
+                .get(&uri_owned)
+                .map(|(_, k)| k.clone());
             if let Some(known) = known_opt
                 && let Some((start, end_incl)) = explicit_suffix_range(known.size, suffix_len)
             {
@@ -1531,6 +1565,7 @@ impl ByteStore for FetchByteStore {
                 return Ok(Some(local.len() as u64));
             }
             store.telemetry.borrow_mut().requests += 1;
+            let req_epoch = store.next_size_epoch();
             let req = Self::build_request(&uri_owned, "HEAD", None, None)?;
             let resp = Self::fetch_request(&req).await?;
             let status = resp.status();
@@ -1552,7 +1587,13 @@ impl ByteStore for FetchByteStore {
             if let Some(total) = cl {
                 let etag = headers.get("etag").ok().flatten();
                 let last_modified = headers.get("last-modified").ok().flatten();
-                store.record_known_size(&uri_owned, total, etag.as_deref(), last_modified.as_deref());
+                store.record_known_size_at(
+                    &uri_owned,
+                    req_epoch,
+                    total,
+                    etag.as_deref(),
+                    last_modified.as_deref(),
+                );
             }
             Ok(cl)
         }
