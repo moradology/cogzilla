@@ -20,7 +20,7 @@
 //! | Operation | Where to find it |
 //! |---|---|
 //! | Open and read a single COG | [`CogReader`], [`DatasetReader::read`], [`ReadOpts`], [`RasterBuffer`] |
-//! | Render a styled PNG/WebP/JPEG/NPY tile | [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`], [`encode`] |
+//! | Render a styled PNG/WebP/JPEG/NPY tile | [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
 //! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`], [`point_batch`] |
 //! | Discretize geodesic & native raster profiles | [`profile`], [`profile::ProfileParams`], [`profile::discretize_geodesic_profile`] |
 //! | Read a multi-asset COG stack (RGB / SAR) | [`MultiCogReader`], [`BandSelection`] |
@@ -157,7 +157,6 @@ pub mod algorithm_math;
 pub mod algorithms;
 pub mod array_type;
 pub mod contours;
-pub mod encode;
 pub mod geo;
 pub mod ortho;
 #[cfg(feature = "pmtiles")]
@@ -174,6 +173,7 @@ server_compat_mod!(
     band_stats,
     bbox,
     cog,
+    encode,
     metadata,
     #[cfg(feature = "mosaic")]
     mosaic,
@@ -258,9 +258,7 @@ pub use cogzilla_io::{
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
 pub use cogzilla_kernel::pixel_selection::Selection;
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
-pub use cogzilla_kernel::{
-    ColorFormula, ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode,
-};
+pub use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
 #[cfg(feature = "parquet")]
 pub use cogzilla_parquet as parquet;
 pub use cogzilla_proj::{CrsModel, ProjError, WEB_MERCATOR_MAX_LAT};
