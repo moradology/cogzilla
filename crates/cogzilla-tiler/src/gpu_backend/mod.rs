@@ -237,16 +237,30 @@ fn is_rgba_format(format: OutputFormat) -> bool {
     )
 }
 
-/// True iff the 256-entry colormap LUT can be emitted via `IndexedU8` (`1 + floor(t * 254)`)
-/// with bit-for-bit parity against CPU `build_nodata_plte` (non-grayscale and `nodata_merged == 1`).
-/// Discrete/qualitative colormaps (`nodata_merged > 1`) and Grayscale (unmerged L/LA on CPU)
-/// route through `Rgba8` to prevent `-1` class shifts (#1684).
+/// True iff the 256-entry colormap LUT can be emitted via `IndexedU8` (`max(1, floor(t * 255))`).
+/// - Grayscale routes through `Rgba8` (CPU emits unmerged L/LA PNG).
+/// - When `nodata_merged == 1` (including qualitative colormaps like `accent`), `max(1, v)` is
+///   bit-for-bit identical to CPU `nodata_index(v, 1)`.
+/// - When `nodata_merged > 1`, `max(1, v)` differs by `-1` bin for `1 <= v < nodata_merged`;
+///   allow smooth ramps (`Viridis`, `Plasma`, `Terrain`, `Ndvi`) where adjacent bins differ
+///   slightly, and route discrete palettes with a sharp jump before `nodata_merged` through
+///   `Rgba8` to prevent class-boundary color shifts (#1684).
 fn lut_supports_indexed_u8(rgb: &[[u8; 3]; 256]) -> bool {
     let is_grayscale = rgb.iter().all(|c| c[0] == c[1] && c[1] == c[2]);
-    let has_discrete_jump = rgb.windows(2).any(|w| {
-        w[0][0].abs_diff(w[1][0]).max(w[0][1].abs_diff(w[1][1])).max(w[0][2].abs_diff(w[1][2])) > 40
-    });
-    !is_grayscale && !has_discrete_jump && cogzilla_kernel::colormap::build_nodata_plte(rgb).1 == 1
+    if is_grayscale {
+        return false;
+    }
+    let nodata_merged = cogzilla_kernel::colormap::build_nodata_plte(rgb).1;
+    if nodata_merged == 1 {
+        return true;
+    }
+    !rgb[..usize::from(nodata_merged)].windows(2).any(|w| {
+        w[0][0]
+            .abs_diff(w[1][0])
+            .max(w[0][1].abs_diff(w[1][1]))
+            .max(w[0][2].abs_diff(w[1][2]))
+            > 40
+    })
 }
 
 fn styled_pixel_output(

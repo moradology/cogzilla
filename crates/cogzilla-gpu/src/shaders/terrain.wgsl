@@ -545,8 +545,8 @@ fn dem_horn_indexed_u8(
     if (px < params.dst_w && py < params.dst_h) {
         let val = eval_dem_from_shared(lid.x, lid.y);
         if (is_finite_f32(val)) {
-            let scaled = clamp((val - params.rescale_min) * params.inv_range_254, 0.0, 254.0);
-            q = 1u + u32(scaled);
+            let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
+            q = max(1u, u32(scaled));
         }
     }
     shared_idx[lid.y * 16u + lid.x] = q;
@@ -848,8 +848,8 @@ fn tpi_vert_indexed_u8(
     if (px < params.dst_w && py < params.dst_h) {
         let val = eval_tpi_from_vert(px, py, lid.x, lid.y, r);
         if (is_finite_f32(val)) {
-            let scaled = clamp((val - params.rescale_min) * params.inv_range_254, 0.0, 254.0);
-            q = 1u + u32(scaled);
+            let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
+            q = max(1u, u32(scaled));
         }
     }
     shared_idx[lid.y * 16u + lid.x] = q;
@@ -1139,8 +1139,8 @@ fn dem_horizon_indexed_u8(
     if (px < params.dst_w && py < params.dst_h) {
         let val = eval_horizon_pixel(px, py);
         if (is_finite_f32(val)) {
-            let scaled = clamp((val - params.rescale_min) * params.inv_range_254, 0.0, 254.0);
-            q = 1u + u32(scaled);
+            let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
+            q = max(1u, u32(scaled));
         }
     }
     shared_idx[lid.y * 16u + lid.x] = q;

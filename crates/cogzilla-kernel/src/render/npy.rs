@@ -298,6 +298,7 @@ pub fn encode_npy_typed_f64(
 
 /// Like [`encode_npy_typed_f64`], applying `prepare` (e.g. GDAL integer rounding) to each
 /// non-NaN value before casting into `kind`.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_npy_typed_f64_with(
     values: &[f64],
     bands: usize,

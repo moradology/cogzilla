@@ -235,8 +235,8 @@ fn mosaic_select_indexed_u8(@builtin(global_invocation_id) gid: vec3<u32>) {
             let val = select_pixel(row_off + px);
             var idx: u32 = 0u;
             if (is_finite_f32(val)) {
-                let scaled = clamp((val - params.rescale_min) * params.inv_range_254, 0.0, 254.0);
-                idx = 1u + u32(scaled);
+                let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
+                idx = max(1u, u32(scaled));
             }
             packed = packed | ((idx & 0xffu) << (k * 8u));
         }

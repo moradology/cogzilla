@@ -410,9 +410,11 @@ impl RenderStyle {
     pub(crate) fn fold_unscale(&mut self, mut scale_offset_for_band: impl FnMut(u16) -> (f32, f32)) {
         let mut adj = |b1: u16, mn: f32, mx: f32| -> (f32, f32) {
             let (sc, off) = scale_offset_for_band(b1);
-            if (sc - 1.0).abs() < 1e-9 && off.abs() < 1e-9 {
-                (mn, mx)
-            } else if sc == 0.0 || !sc.is_finite() || !off.is_finite() {
+            if ((sc - 1.0).abs() < 1e-9 && off.abs() < 1e-9)
+                || sc == 0.0
+                || !sc.is_finite()
+                || !off.is_finite()
+            {
                 (mn, mx)
             } else {
                 let nmn = ((f64::from(mn) - f64::from(off)) / f64::from(sc)) as f32;
