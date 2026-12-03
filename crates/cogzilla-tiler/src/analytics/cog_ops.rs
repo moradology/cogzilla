@@ -13,7 +13,8 @@ use crate::bbox::{
     render_wgs84_bbox_stats_with_ortho,
 };
 use crate::block_store::CogBlockStore;
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::BandRequest;
+use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::geo::{
     dataset_native_crs_and_bounds_with_ortho, normalize_render_bbox, reproject_wgs84_bounds,

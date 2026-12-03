@@ -19,7 +19,7 @@ use cogzilla_zarr::{ArrayMeta, ZarrGeo, ZarrStore};
 use futures_util::future::try_join_all;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::TilerContext;
+use crate::context::TilerContext;
 #[cfg(any(feature = "stac", feature = "mosaic"))]
 use crate::error::asset_fetch_error;
 use crate::error::TilerError;
