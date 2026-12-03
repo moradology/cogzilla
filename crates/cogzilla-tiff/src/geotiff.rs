@@ -3470,6 +3470,19 @@ pub fn encode_geotiff_from_npy_with_options(
     mask: bool,
     options: GeoTiffWriteOptions,
 ) -> Option<Bytes> {
+    encode_geotiff_from_npy_with_nodata_and_options(npy, bounds, epsg, mask, None, options)
+}
+
+/// Like [`encode_geotiff_from_npy_with_options`], preserving an explicit `GDAL_NODATA` string
+/// (including exact 64-bit integer sentinels `> 2^53`) when `mask` is `false`.
+pub fn encode_geotiff_from_npy_with_nodata_and_options(
+    npy: &[u8],
+    bounds: [f64; 4],
+    epsg: u16,
+    mask: bool,
+    nodata: Option<&str>,
+    options: GeoTiffWriteOptions,
+) -> Option<Bytes> {
     if npy.get(..6)? != b"\x93NUMPY" {
         return None;
     }
@@ -3532,7 +3545,7 @@ pub fn encode_geotiff_from_npy_with_options(
             GeoTiffPhotometric::MinIsBlack
         },
         extra_samples: &extra,
-        nodata: None,
+        nodata: (!mask).then_some(nodata).flatten(),
         bbox: bounds,
         epsg,
     };
@@ -5233,6 +5246,65 @@ mod cog_compressed_tests {
         assert_eq!(got[0][0], 1.0);
         assert_eq!(got[0][599], 600.0);
         assert_eq!(got[1][0], f64::from(u16::MAX));
+    }
+
+    #[test]
+    fn encode_geotiff_from_npy_with_nodata_preserves_tag_across_dtypes_and_omits_when_masked() {
+        let cases = [
+            ("<i2", (-9999i16).to_le_bytes().repeat(4), "-9999", Some(-9999i64), None, Some(-9999.0f64)),
+            (
+                "<i8",
+                9_007_199_254_740_993i64.to_le_bytes().repeat(4),
+                "9007199254740993",
+                Some(9_007_199_254_740_993),
+                Some(9_007_199_254_740_993u64),
+                Some(9_007_199_254_740_992.0),
+            ),
+            (
+                "<u8",
+                9_007_199_254_740_995u64.to_le_bytes().repeat(4),
+                "9007199254740995",
+                Some(9_007_199_254_740_995),
+                Some(9_007_199_254_740_995),
+                Some(9_007_199_254_740_996.0),
+            ),
+            ("<f8", (-9999.5f64).to_le_bytes().repeat(4), "-9999.5", None, None, Some(-9999.5)),
+        ];
+        for (descr, payload, nd_str, exp_i64, exp_u64, exp_f64) in cases {
+            let mut npy = test_encode_npy_header(descr, &[1, 2, 2]);
+            npy.extend_from_slice(&payload);
+            let tif = encode_geotiff_from_npy_with_nodata_and_options(
+                &npy,
+                [8.0, 45.0, 9.0, 46.0],
+                4326,
+                false,
+                Some(nd_str),
+                GeoTiffWriteOptions::default(),
+            )
+            .expect("encode with nodata");
+            let idx = crate::parse_cog(&tif).expect("parse encoded geotiff");
+            assert_eq!(idx.nodata_i64, exp_i64, "dtype {descr} nodata_i64");
+            assert_eq!(idx.nodata_u64, exp_u64, "dtype {descr} nodata_u64");
+            assert_eq!(idx.nodata_f64, exp_f64, "dtype {descr} nodata_f64");
+
+            // When return_mask=true (2 planes: data + mask), GDAL_NODATA must be omitted.
+            let mut npy_masked = test_encode_npy_header(descr, &[2, 2, 2]);
+            npy_masked.extend_from_slice(&payload);
+            npy_masked.extend_from_slice(&payload);
+            let tif_masked = encode_geotiff_from_npy_with_nodata_and_options(
+                &npy_masked,
+                [8.0, 45.0, 9.0, 46.0],
+                4326,
+                true,
+                Some(nd_str),
+                GeoTiffWriteOptions::default(),
+            )
+            .expect("encode masked");
+            let idx_masked = crate::parse_cog(&tif_masked).expect("parse masked geotiff");
+            assert_eq!(idx_masked.nodata_i64, None, "masked {descr} must omit GDAL_NODATA");
+            assert_eq!(idx_masked.nodata_u64, None, "masked {descr} must omit GDAL_NODATA");
+            assert_eq!(idx_masked.nodata_f64, None, "masked {descr} must omit GDAL_NODATA");
+        }
     }
 
     #[test]

@@ -5,9 +5,9 @@ use cogzilla_tiler::deps::kernel::OutputFormat;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::array_resolve::{ArrayAsked, array_asked, geotiff_stage_options};
 use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, resolve_bbox_query_dims_with_ortho, resolve_resample};
-use crate::http::format::{render_output_format, wrap_geotiff_fmt};
+use crate::http::format::{render_output_format, wrap_geotiff_fmt_with_nodata};
 use crate::http::mosaic_render::{paint_selected, prepare_mosaic_pq};
-use crate::http::ogc::build_style_for_output;
+use crate::http::ogc::{build_style_for_output, resolve_geotiff_nodata};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::resolve_custom_lut;
 use crate::stats::PolygonMask;
@@ -40,17 +40,29 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
         colormap: pq.colormap, color_formula: cf.as_ref(), quality_expr: pq.quality_expr.as_deref(),
     };
     let typed = matches!(array_asked(pq, None), Some(ArrayAsked::Typed(..)));
+    let primary_nodata: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     composite_ops::render_mosaic_scenes_bbox_composite(
         &engine.tiler, scenes, bbox, dst_crs, out_w, out_h, poly_mask, &opts, fmt, ct,
         |db, st| build_style_for_output(pq, db, st, fmt, ct),
-        |cog, bands, st| render_output_format(fmt, ct, pq, Some(cog), bands, st, true),
+        |cog, bands, st| {
+            let _ = primary_nodata.set(resolve_geotiff_nodata(pq, Some(cog)));
+            render_output_format(fmt, ct, pq, Some(cog), bands, st, true)
+        },
         |bands, cogs| apply_unscale_cogs(bands, cogs, None),
         |cog, bands| resolve_custom_lut(pq, cog, bands),
         |cog| resolve_resample(Some(engine), pq, Some(cog), epsg),
         |sel, px, bands, lut| paint_selected(sel, px, bands, pq, lut),
         |data, f, staged| {
             let gt_opts = if staged { geotiff_stage_options(pq, f, ct, typed) } else { pq.geotiff_write_options() };
-            wrap_geotiff_fmt(data, ct, f, out_w.clamp(1, 4096), out_h.clamp(1, 4096), bbox, epsg, pq.return_mask, gt_opts)
+            let fallback_nodata;
+            let nodata = match primary_nodata.get() {
+                Some(nd) => nd.as_deref(),
+                None => {
+                    fallback_nodata = resolve_geotiff_nodata(pq, None);
+                    fallback_nodata.as_deref()
+                }
+            };
+            wrap_geotiff_fmt_with_nodata(data, ct, f, out_w.clamp(1, 4096), out_h.clamp(1, 4096), bbox, epsg, pq.return_mask, nodata, gt_opts)
         },
     ).await
 }
