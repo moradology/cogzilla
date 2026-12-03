@@ -1,5 +1,5 @@
 import { selectWasmPackage } from './wasm-features.js';
-import { SharedFetchPool } from './shared-fetch-pool.js';
+import { SharedFetchPool, sanitizeCacheMode } from './shared-fetch-pool.js';
 
 /**
  * Persistent Web Worker pool for cogzilla-wasm (no COOP/COEP headers required).
@@ -18,39 +18,20 @@ import { SharedFetchPool } from './shared-fetch-pool.js';
 
 const DEFAULT_AGGREGATE_BLOCK_CACHE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_SHARED_FETCH_CACHE_BYTES = 32 * 1024 * 1024;
-const DEFAULT_ZARR_LATEST_TTL_MS = 60_000;
+const MAX_ZARR_LATEST_TTL_MS = 0xffff_ffff;
 
 /**
- * Returns `true` when a Zarr selector list (array or JSON-encoded array) contains a
- * dynamic `dim=latest` shorthand matching `split_zarr_sel_shorthands` in `cogzilla-wasm`.
+ * Validate and normalize `zarrLatestTtlMs` to an integer in `[0, 0xFFFF_FFFF]`.
+ * Rejects non-numbers, `NaN`, `Infinity`, negative values, and values exceeding `u32::MAX`
+ * so `wasm-bindgen`'s `u32` conversion can never silently wrap.
  */
-export function hasDynamicLatestSelector(sel) {
-  let list = sel;
-  if (typeof sel === 'string') {
-    const trimmed = sel.trim();
-    if (!trimmed || trimmed === '[]') return false;
-    try {
-      list = JSON.parse(trimmed);
-    } catch {
-      return false;
-    }
+export function validateZarrLatestTtlMs(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0 || ms > MAX_ZARR_LATEST_TTL_MS) {
+    throw new RangeError(
+      `zarrLatestTtlMs must be a finite number in [0, ${MAX_ZARR_LATEST_TTL_MS}]`,
+    );
   }
-  if (!Array.isArray(list)) return false;
-  return list.some((entry) => {
-    if (typeof entry !== 'string') return false;
-    const eq = entry.indexOf('=');
-    return eq > 0 && entry.slice(eq + 1).trim().toLowerCase() === 'latest';
-  });
-}
-
-function isDynamicZarrOptionsJson(optsJson) {
-  if (typeof optsJson !== 'string' || !optsJson.trim()) return false;
-  try {
-    const parsed = JSON.parse(optsJson);
-    return hasDynamicLatestSelector(parsed?.sel);
-  } catch {
-    return false;
-  }
+  return Math.floor(ms);
 }
 
 export function pickWorkerIndex(url, z, x, y, poolSize) {
@@ -147,13 +128,14 @@ class WorkerClient {
 
   async _handleProxyFetch(msg) {
     const { fetchId, url, method, headers, cache } = msg;
+    const safeCache = sanitizeCacheMode(cache);
     const ac = new AbortController();
     this.fetchControllers.set(fetchId, ac);
     try {
       const resp = await this.fetchPool.fetch(url, {
         method,
         headers,
-        ...(cache ? { cache } : {}),
+        ...(safeCache && safeCache !== 'default' ? { cache: safeCache } : {}),
         signal: ac.signal,
       });
       const body = await resp.arrayBuffer();
@@ -240,7 +222,6 @@ export class CogzillaWorkerPool {
     compressedRangeCacheBytes,
     fetchPool,
     zarrLatestTtlMs = null,
-    now = () => Date.now(),
     createClient = null,
   }) {
     this.clients = clients;
@@ -251,8 +232,7 @@ export class CogzillaWorkerPool {
     this._compressedRangeCacheBytes = compressedRangeCacheBytes;
     this._fetchPool = fetchPool;
     this._zarrLatestTtlMs =
-      zarrLatestTtlMs != null ? Math.max(0, Math.floor(Number(zarrLatestTtlMs))) : null;
-    this._now = now;
+      zarrLatestTtlMs != null ? validateZarrLatestTtlMs(zarrLatestTtlMs) : null;
     this._createClient =
       createClient ||
       ((onCrash) =>
@@ -269,8 +249,6 @@ export class CogzillaWorkerPool {
     this._localCogs = new Map(); // vurl -> Uint8Array (non-Blob fallback)
     this._localFiles = new Map(); // vurl -> Blob (zero linear-memory copy)
     this._compiledOptions = new Set(); // active poolHandle objects
-    this._dynamicZarrHandles = new WeakSet(); // poolHandles with `dim=latest` selectors
-    this._zarrLastProbeMs = new Map(); // normalized baseUrl -> last probe timestamp
     this._readyPromise = Promise.resolve();
     this._compilePending = new WeakMap(); // poolHandle -> Map<client, Promise>
   }
@@ -382,8 +360,12 @@ export class CogzillaWorkerPool {
 
   async _initAndSyncClient(client, idx) {
     try {
-      await client.call(this._initMessage());
-      await this._syncWorkerState(client, idx, { markReady: true });
+      const initMsg = this._initMessage();
+      await client.call(initMsg);
+      await this._syncWorkerState(client, idx, {
+        markReady: true,
+        initialZarrLatestTtlMs: initMsg.zarrLatestTtlMs ?? null,
+      });
       if (this._terminated || client._terminated || this.clients[idx] !== client) {
         client.ready = false;
         client.draining = false;
@@ -493,13 +475,17 @@ export class CogzillaWorkerPool {
     return pending;
   }
 
-  async _syncWorkerState(client, idx, { markReady = false, clearDraining = false } = {}) {
+  async _syncWorkerState(
+    client,
+    idx,
+    { markReady = false, clearDraining = false, initialZarrLatestTtlMs = null } = {},
+  ) {
     // Incrementally sync local files/COGs and compiled options until `_stateEpoch` stabilizes.
     // Only send `clear_caches` when `_clearEpoch` advances so concurrent file/option additions
     // converge cleanly without clearing and replaying already-synced state.
     let syncedEpoch = -1;
     let syncedClearEpoch = this._clearEpoch;
-    let syncedZarrLatestTtlMs = null;
+    let syncedZarrLatestTtlMs = initialZarrLatestTtlMs;
     const syncedCogs = new Map();
     const syncedFiles = new Map();
     const syncedOptions = new Set();
@@ -561,34 +547,15 @@ export class CogzillaWorkerPool {
     return ready;
   }
 
-  _maybeInvalidateZarrFetchCache(url, isDynamic) {
-    if (!isDynamic || !this._fetchPool) return;
-    const baseUrl = String(url).replace(/\/+$/, '');
-    const ttlMs = this._zarrLatestTtlMs ?? DEFAULT_ZARR_LATEST_TTL_MS;
-    const now = this._now();
-    const lastProbe = this._zarrLastProbeMs.get(baseUrl);
-    if (ttlMs === 0 || lastProbe === undefined || now - lastProbe >= ttlMs) {
-      this._fetchPool.invalidateUrl?.(baseUrl);
-      this._fetchPool.invalidatePrefix?.(`${baseUrl}/`);
-      this._zarrLastProbeMs.set(baseUrl, now);
-    }
-  }
-
   /**
    * Configure the freshness TTL (in milliseconds) for dynamic Zarr `latest` selectors across all
    * workers in the pool (`0` revalidates against the origin on every open/render).
    */
   async setZarrLatestTtlMs(ms) {
     if (this._terminated) throw new Error('Worker pool terminated');
-    const normalized = Math.floor(Number(ms));
-    if (!Number.isFinite(normalized) || normalized < 0) {
-      throw new RangeError('zarrLatestTtlMs must be a finite non-negative number');
-    }
+    const normalized = validateZarrLatestTtlMs(ms);
     this._zarrLatestTtlMs = normalized;
     this._stateEpoch += 1;
-    if (normalized === 0) {
-      this._zarrLastProbeMs.clear();
-    }
     // Broadcast to all ready, non-draining workers (initializing/draining/replaced workers
     // reconcile via `_syncWorkerState`).
     await Promise.all(
@@ -607,7 +574,6 @@ export class CogzillaWorkerPool {
   }
 
   async openZarr(url, variable = '', selJson = '[]') {
-    this._maybeInvalidateZarrFetchCache(url, hasDynamicLatestSelector(selJson));
     return this._firstReadyClient().call({ op: 'open_zarr', url, variable, selJson });
   }
 
@@ -665,9 +631,6 @@ export class CogzillaWorkerPool {
     }
     const handles = new Array(this.clients.length).fill(null);
     const poolHandle = { kind, optsJson, handles };
-    if (kind === 'zarr' && isDynamicZarrOptionsJson(optsJson)) {
-      this._dynamicZarrHandles.add(poolHandle);
-    }
 
     // Validate on the first ready worker BEFORE publishing into `_compiledOptions`, so
     // malformed options JSON can never enter another worker's startup replay and retire it.
@@ -747,9 +710,6 @@ export class CogzillaWorkerPool {
   async _dispatchRender(op, url, z, x, y, poolHandle, signal) {
     if (signal && signal.aborted) {
       throw new DOMException('Aborted', 'AbortError');
-    }
-    if (poolHandle.kind === 'zarr' && this._dynamicZarrHandles.has(poolHandle)) {
-      this._maybeInvalidateZarrFetchCache(url, true);
     }
     const targetIdx = pickWorkerIndex(url, z, x, y, this.clients.length);
     // Fall back to another ready non-draining worker if target is still initializing or recycling
@@ -913,7 +873,6 @@ export class CogzillaWorkerPool {
   async clearCaches() {
     this._localFiles.clear();
     this._localCogs.clear();
-    this._zarrLastProbeMs.clear();
     for (const poolHandle of this._compiledOptions) {
       poolHandle._dropped = true;
       poolHandle.handles.fill(null);
@@ -946,6 +905,8 @@ export class CogzillaWorkerPool {
  * transparently to main-thread WASM execution in restricted environments.
  */
 export async function createCogzillaEngine(opts = {}) {
+  const initialZarrLatestTtlMs =
+    opts.zarrLatestTtlMs != null ? validateZarrLatestTtlMs(opts.zarrLatestTtlMs) : null;
   const pkg = opts.pkg || selectWasmPackage({ baseUrl: import.meta.url });
   if (typeof Worker !== 'undefined') {
     try {
@@ -956,15 +917,15 @@ export async function createCogzillaEngine(opts = {}) {
   }
   const mod = await import(opts.jsUrl || pkg.jsUrl);
   await mod.default();
+  if (initialZarrLatestTtlMs !== null && typeof mod.set_zarr_latest_ttl_ms === 'function') {
+    mod.set_zarr_latest_ttl_ms(initialZarrLatestTtlMs);
+  }
   return {
     size: 1,
     openCog: (url) => mod.open_cog(url),
     openZarr: (url, variable = '', selJson = '[]') => mod.open_zarr(url, variable, selJson),
     setZarrLatestTtlMs: async (ms) => {
-      const normalized = Math.floor(Number(ms));
-      if (!Number.isFinite(normalized) || normalized < 0) {
-        throw new RangeError('zarrLatestTtlMs must be a finite non-negative number');
-      }
+      const normalized = validateZarrLatestTtlMs(ms);
       if (typeof mod.set_zarr_latest_ttl_ms === 'function') {
         mod.set_zarr_latest_ttl_ms(normalized);
       }

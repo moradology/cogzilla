@@ -4,9 +4,11 @@ import {
   MAX_RANGE_FALLBACK_200_BYTES,
   SharedFetchPool,
   isNonReusable,
+  parseAgeMs,
   parseMaxAgeMs,
   parseExplicitRange,
   parseContentRange,
+  sanitizeCacheMode,
 } from './shared-fetch-pool.js';
 
 test('parseExplicitRange and parseContentRange parse valid headers and reject suffix ranges', () => {
@@ -684,4 +686,152 @@ test('positive max-age TTL expires cached entries and invalidateUrl/invalidatePr
   assert.equal(calls, callsBefore, 'unrelated store must remain cached');
   await pool.fetch('https://cdn.example/store-a.zarr/.zmetadata');
   assert.equal(calls, callsBefore + 1, 'invalidated prefix must re-fetch from origin');
+});
+
+test('H2: slow pre-reload flight cannot overwrite fresher reload in cache', async () => {
+  const pending = [];
+  const pool = new SharedFetchPool({
+    baseFetch: (url, init) =>
+      new Promise((resolve) => {
+        pending.push({ url, cache: init.cache, resolve });
+      }),
+  });
+
+  const url = 'https://cdn.example/live.zarr/.zmetadata';
+  const pSlowGen1 = pool.fetch(url);
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].cache, undefined);
+
+  // While gen1 is still in flight, a `reload` probe arrives and completes first with gen2
+  const pReloadGen2 = pool.fetch(url, { cache: 'reload' });
+  assert.equal(pending.length, 2);
+  assert.equal(pending[1].cache, 'reload');
+
+  pending[1].resolve(new Response(JSON.stringify({ gen: 2 }), { status: 200 }));
+  assert.deepEqual(await (await pReloadGen2).json(), { gen: 2 });
+
+  // Now the slow gen1 flight finishes — it must NOT overwrite gen2 in cache
+  pending[0].resolve(new Response(JSON.stringify({ gen: 1 }), { status: 200 }));
+  assert.deepEqual(await (await pSlowGen1).json(), { gen: 1 });
+
+  // Subsequent normal fetch must hit cache and observe gen2 (not stale gen1)
+  const cached = await pool.fetch(url);
+  assert.deepEqual(await cached.json(), { gen: 2 });
+  assert.equal(pending.length, 2, 'subsequent fetch must be served from gen2 cache');
+});
+
+test('H2: post-invalidation fetch does not join pre-invalidation in-flight request', async () => {
+  const pending = [];
+  const pool = new SharedFetchPool({
+    baseFetch: (url) =>
+      new Promise((resolve) => {
+        pending.push({ url, resolve });
+      }),
+  });
+
+  const url = 'https://cdn.example/live.zarr/.zmetadata';
+  const pGen1 = pool.fetch(url);
+  assert.equal(pending.length, 1);
+
+  // Invalidate prefix while gen1 is in-flight
+  pool.invalidatePrefix('https://cdn.example/live.zarr');
+
+  // New fetch must dispatch a fresh origin request rather than coalescing onto gen1
+  const pGen2 = pool.fetch(url);
+  assert.equal(pending.length, 2, 'post-invalidation fetch must dispatch new origin request');
+
+  pending[1].resolve(new Response(JSON.stringify({ gen: 2 }), { status: 200 }));
+  assert.deepEqual(await (await pGen2).json(), { gen: 2 });
+
+  // Slow pre-invalidation gen1 finishes later — must not overwrite gen2
+  pending[0].resolve(new Response(JSON.stringify({ gen: 1 }), { status: 200 }));
+  assert.deepEqual(await (await pGen1).json(), { gen: 1 });
+
+  const after = await pool.fetch(url);
+  assert.deepEqual(await after.json(), { gen: 2 });
+  assert.equal(pending.length, 2);
+});
+
+test('M2: Age header subtracts elapsed lifetime from max-age when computing freshness', async () => {
+  assert.equal(parseAgeMs(new Headers({ Age: '59' })), 59_000);
+  assert.equal(parseAgeMs(new Headers({ Age: 'invalid' })), 0);
+  assert.equal(parseAgeMs(new Headers()), 0);
+
+  let clock = 10_000;
+  let calls = 0;
+  const pool = new SharedFetchPool({
+    now: () => clock,
+    baseFetch: async (url) => {
+      calls += 1;
+      const age = url.includes('expired') ? '60' : '59';
+      return new Response(JSON.stringify({ calls }), {
+        status: 200,
+        headers: { 'Cache-Control': 'public, max-age=60', Age: age },
+      });
+    },
+  });
+
+  // max-age=60, Age: 59 -> fresh for 1s only
+  const r1 = await (await pool.fetch('https://cdn.example/fresh/.zmetadata')).json();
+  clock += 999;
+  const r2 = await (await pool.fetch('https://cdn.example/fresh/.zmetadata')).json();
+  assert.equal(r2.calls, r1.calls, 'must still be fresh at 999ms');
+  clock += 1;
+  const r3 = await (await pool.fetch('https://cdn.example/fresh/.zmetadata')).json();
+  assert.equal(r3.calls, r1.calls + 1, 'must revalidate at 1000ms (max-age - Age)');
+
+  // max-age=60, Age: 60 -> already stale, must not be stored in cache
+  const beforeExpired = calls;
+  await pool.fetch('https://cdn.example/expired/.zmetadata');
+  await pool.fetch('https://cdn.example/expired/.zmetadata');
+  assert.equal(calls, beforeExpired + 2, 'zero remaining freshness must not be cached');
+});
+
+test('H3/L2/L3/L6: _urlVersion pruned on LRU eviction, prefix boundary guard, and cache mode whitelist', async () => {
+  assert.equal(sanitizeCacheMode('reload'), 'reload');
+  assert.equal(sanitizeCacheMode('only-if-cached'), undefined);
+  assert.equal(sanitizeCacheMode('bogus'), undefined);
+  assert.equal(isNonReusable(new Headers({ 'Cache-Control': 'x-no-cache-ext' })), false);
+  assert.equal(isNonReusable(new Headers({ 'Cache-Control': 'max-age=60, max-age=0' })), true);
+  assert.equal(isNonReusable(new Headers({ 'Cache-Control': 'max-age=-1' })), true);
+  assert.equal(parseMaxAgeMs(new Headers({ 'Cache-Control': 'max-age=60, max-age=0' })), 0);
+
+  const seenCacheModes = [];
+  const pool = new SharedFetchPool({
+    maxCacheBytes: 12,
+    baseFetch: async (url, init) => {
+      seenCacheModes.push(init.cache);
+      const isNoCache = url.includes('nocache');
+      return new Response('12345678', {
+        status: 200,
+        headers: {
+          ETag: `"v-${url}"`,
+          ...(isNoCache ? { 'Cache-Control': 'no-cache' } : {}),
+        },
+      });
+    },
+  });
+
+  // only-if-cached is filtered out, Request default is omitted
+  await pool.fetch('https://cdn.example/a.zarr/c', { cache: 'only-if-cached' });
+  assert.equal(seenCacheModes[0], undefined);
+  assert.equal(pool._urlVersion.size, 1);
+
+  // LRU eviction of a.zarr/c when b.zarr/c arrives must prune _urlVersion for a.zarr/c
+  await pool.fetch('https://cdn.example/b.zarr/c');
+  assert.equal(pool._urlVersion.has('https://cdn.example/a.zarr/c'), false);
+  assert.equal(pool._urlVersion.has('https://cdn.example/b.zarr/c'), true);
+
+  // Path-boundary guard: invalidatePrefix('.../b.zarr') matches '.../b.zarr/c' but NOT '.../b.zarr2/c'
+  const pool2 = new SharedFetchPool({
+    baseFetch: async () => new Response('ok', { status: 200, headers: { ETag: '"e1"' } }),
+  });
+  await pool2.fetch('https://cdn.example/x.zarr/c');
+  await pool2.fetch('https://cdn.example/x.zarr2/c');
+  assert.equal(pool2.invalidatePrefix('https://cdn.example/x.zarr'), 1);
+  assert.equal(pool2._urlSpans.has('https://cdn.example/x.zarr2/c'), true);
+
+  // Non-reusable response clears _urlVersion via invalidateUrl (L3)
+  await pool.fetch('https://cdn.example/nocache');
+  assert.equal(pool._urlVersion.has('https://cdn.example/nocache'), false);
 });

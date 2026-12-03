@@ -430,7 +430,7 @@ jobs:
       - name: Test WASM binary inspector and JS helpers
         run: |
           python3 -m unittest discover -s benches/wasm -p 'test_*.py' -v
-          node --test benches/wasm/test_*.mjs
+          node --test benches/wasm/test_*.mjs examples/wasm-demo/test_shared_fetch_pool.mjs
 
   deny:
     name: Security & License Audit

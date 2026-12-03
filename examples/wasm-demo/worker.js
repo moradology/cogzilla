@@ -27,7 +27,8 @@ function installSharedFetchProxy() {
     hdrs.forEach((v, k) => {
       hdrObj[k] = v;
     });
-    const cache = init.cache || (isReq ? input.cache : undefined);
+    const rawCache = init.cache !== undefined ? init.cache : (isReq ? input.cache : undefined);
+    const cache = rawCache && rawCache !== 'default' ? rawCache : undefined;
     const fetchId = nextFetchId++;
     return new Promise((resolve, reject) => {
       const onAbort = () => {
@@ -92,9 +93,10 @@ async function ensureInit(
       typeof zarrLatestTtlMs === 'number' &&
       Number.isFinite(zarrLatestTtlMs) &&
       zarrLatestTtlMs >= 0 &&
+      zarrLatestTtlMs <= 0xffff_ffff &&
       typeof mod.set_zarr_latest_ttl_ms === 'function'
     ) {
-      mod.set_zarr_latest_ttl_ms(zarrLatestTtlMs);
+      mod.set_zarr_latest_ttl_ms(Math.floor(zarrLatestTtlMs));
     }
     initialized = true;
   }
@@ -142,7 +144,7 @@ self.onmessage = async (event) => {
       return;
     }
 
-    await ensureInit(msg.jsUrl, null, 0, false, undefined, undefined);
+    await ensureInit(msg.jsUrl, null, 0, false);
 
     switch (op) {
       case 'open_cog': {

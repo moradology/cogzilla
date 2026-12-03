@@ -3,9 +3,10 @@ import test from 'node:test';
 import {
   CogzillaWorkerPool,
   WorkerClient,
+  createCogzillaEngine,
   defaultPoolSize,
-  hasDynamicLatestSelector,
   pickWorkerIndex,
+  validateZarrLatestTtlMs,
 } from '../../examples/wasm-demo/worker-pool.js';
 import { SharedFetchPool } from '../../examples/wasm-demo/shared-fetch-pool.js';
 
@@ -595,16 +596,17 @@ test('setZarrLatestTtlMs broadcasts to ready workers and reconciles onto late/re
     'ready worker 0 must receive broadcast set_zarr_latest_ttl_ms(0)',
   );
 
-  // Worker 1 initializes after setZarrLatestTtlMs(0) -> must reconcile via init + _syncWorkerState
+  // Worker 1 initializes after setZarrLatestTtlMs(0) -> receives 0 in init without redundant RPC
   await pool._initAndSyncClient(clients[1], 1);
   assert.equal(workerLogs[1][0].op, 'init');
   assert.equal(workerLogs[1][0].zarrLatestTtlMs, 0);
-  assert.ok(
-    workerLogs[1].some((m) => m.op === 'set_zarr_latest_ttl_ms' && m.ms === 0),
-    'late-initializing worker 1 must reconcile set_zarr_latest_ttl_ms(0)',
+  assert.equal(
+    workerLogs[1].filter((m) => m.op === 'set_zarr_latest_ttl_ms').length,
+    0,
+    'worker 1 must not receive redundant set_zarr_latest_ttl_ms when init already carried it',
   );
 
-  // Update TTL to 5000ms and crash worker 0 -> replacement must reconcile 5000ms
+  // Update TTL to 5000ms and crash worker 0 -> replacement must reconcile 5000ms via init
   await pool.setZarrLatestTtlMs(5000);
   assert.equal(
     workerLogs[0].filter((m) => m.op === 'set_zarr_latest_ttl_ms').at(-1).ms,
@@ -616,114 +618,153 @@ test('setZarrLatestTtlMs broadcasts to ready workers and reconciles onto late/re
   );
 
   pool.clients[0].worker.onerror({ message: 'simulated crash' });
-  for (let i = 0; i < 20 && (spawnCount < 3 || pool.readyCount < 2); i++) {
+  for (let i = 0; i < 100 && (spawnCount < 3 || pool.readyCount < 2); i++) {
     await new Promise((r) => setTimeout(r, 5));
   }
   assert.equal(spawnCount, 3);
   assert.equal(pool.readyCount, 2);
   assert.equal(workerLogs[2][0].zarrLatestTtlMs, 5000);
-  assert.ok(
-    workerLogs[2].some((m) => m.op === 'set_zarr_latest_ttl_ms' && m.ms === 5000),
-    'replacement worker must reconcile current zarrLatestTtlMs',
-  );
 
-  await assert.rejects(pool.setZarrLatestTtlMs(-1), RangeError);
-  await assert.rejects(pool.setZarrLatestTtlMs(Number.NaN), RangeError);
+  // M1: Constructor and setter must reject NaN, Infinity, negative, non-numbers, and > u32::MAX
+  for (const bad of [-1, Number.NaN, Infinity, -Infinity, 'abc', '100', 0x1_0000_0000]) {
+    assert.throws(() => validateZarrLatestTtlMs(bad), RangeError);
+    assert.throws(() => new CogzillaWorkerPool({ clients: [], zarrLatestTtlMs: bad }), RangeError);
+    await assert.rejects(pool.setZarrLatestTtlMs(bad), RangeError);
+  }
+  assert.equal(validateZarrLatestTtlMs(0), 0);
+  assert.equal(validateZarrLatestTtlMs(0xffff_ffff), 0xffff_ffff);
+  await pool.setZarrLatestTtlMs(0xffff_ffff);
 
   pool.terminate();
 });
 
-test('openZarr and renderTile with dynamic latest selector invalidate SharedFetchPool prefix on TTL expiry (#1819)', async () => {
-  assert.equal(hasDynamicLatestSelector('["time=latest"]'), true);
-  assert.equal(hasDynamicLatestSelector('["init_time = LATEST"]'), true);
-  assert.equal(hasDynamicLatestSelector('["time=2025-01-01"]'), false);
-  assert.equal(hasDynamicLatestSelector('[]'), false);
-
-  let clock = 10_000;
+test('H1: WorkerClient proxy_fetch forwards cache=reload to SharedFetchPool, refreshing latest without wiping data chunks (#1819)', async () => {
   let originGen = 1;
-  let originCalls = 0;
+  const originLog = [];
   const fetchPool = new SharedFetchPool({
-    now: () => clock,
-    baseFetch: async (url) => {
-      originCalls += 1;
-      // Intentionally omit Cache-Control to simulate origins that do not send max-age=0
-      return new Response(JSON.stringify({ url, gen: originGen }), { status: 200 });
-    },
-  });
-
-  const makeClient = () => ({
-    ready: true,
-    draining: false,
-    inFlightCount: 0,
-    _terminated: false,
-    callWithId(payload) {
-      return { id: 1, promise: this.call(payload) };
-    },
-    cancelRender() {},
-    async call(payload) {
-      if (payload.op === 'set_zarr_latest_ttl_ms') return null;
-      if (payload.op === 'compile_options') return 1;
-      if (payload.op === 'open_zarr') {
-        const resp = await fetchPool.fetch(`${payload.url}/.zmetadata`);
-        return resp.json();
+    baseFetch: async (url, init) => {
+      originLog.push({ url, cache: init.cache });
+      if (url.includes('.zmetadata')) {
+        return new Response(JSON.stringify({ gen: originGen }), { status: 200 });
       }
-      if (payload.op === 'render_tile') {
-        const resp = await fetchPool.fetch(`${payload.url}/.zmetadata`);
-        const meta = await resp.json();
-        return new Uint8Array([meta.gen]).buffer;
+      return new Response(new Uint8Array([42, 43, 44, 45]), { status: 200 });
+    },
+  });
+
+  // Wire a fake Worker whose postMessage routes proxy_fetch through WorkerClient._handleProxyFetch
+  const responses = new Map();
+  let nextFetchId = 1;
+  const fakeWorker = {
+    onmessage: null,
+    onerror: null,
+    postMessage(msg) {
+      if (msg.type === 'proxy_fetch_response') {
+        const entry = responses.get(msg.fetchId);
+        responses.delete(msg.fetchId);
+        if (msg.ok) {
+          entry.resolve(new Response(msg.body, { status: msg.status, headers: msg.headers }));
+        } else {
+          entry.reject(new Error(msg.error));
+        }
       }
-      return null;
     },
-    terminate() {
-      this._terminated = true;
-    },
-  });
+    terminate() {},
+  };
+  const client = new WorkerClient(fakeWorker, fetchPool);
+  const workerFetch = (url, opts = {}) =>
+    new Promise((resolve, reject) => {
+      const fetchId = nextFetchId++;
+      responses.set(fetchId, { resolve, reject });
+      fakeWorker.onmessage({
+        data: {
+          type: 'proxy_fetch',
+          fetchId,
+          url,
+          method: 'GET',
+          headers: {},
+          ...(opts.cache ? { cache: opts.cache } : {}),
+        },
+      });
+    });
 
-  const pool = new CogzillaWorkerPool({
-    clients: [makeClient()],
-    fetchPool,
-    now: () => clock,
-  });
+  const metaUrl = 'https://cdn.example/live.zarr/.zmetadata?X-Amz-Signature=presigned123';
+  const chunkUrl = 'https://cdn.example/live.zarr/temp/0.0.0?X-Amz-Signature=presigned123';
 
-  // Seed an unrelated URL in SharedFetchPool to verify prefix invalidation is scoped
-  await fetchPool.fetch('https://cdn.example/other.zarr/.zmetadata');
-  assert.equal(originCalls, 1);
-
-  // Gen 1 openZarr with time=latest
-  const m1 = await pool.openZarr('https://cdn.example/live.zarr', 'temp', '["time=latest"]');
+  // 1. Initial dynamic latest probe uses cache: "reload" (as Rust WasmByteStore::with_cache_reload does)
+  const m1 = await (await workerFetch(metaUrl, { cache: 'reload' })).json();
   assert.equal(m1.gen, 1);
-  assert.equal(originCalls, 2);
+  assert.equal(originLog.at(-1).cache, 'reload');
 
-  // Roll over origin to Gen 2: with default 60s TTL, within TTL window it reuses cache
+  // 2. Data chunk fetched in normal mode is cached in SharedFetchPool
+  const c1 = new Uint8Array(await (await workerFetch(chunkUrl)).arrayBuffer());
+  assert.deepEqual([...c1], [42, 43, 44, 45]);
+  assert.equal(originLog.at(-1).cache, undefined);
+
+  // 3. Disallowed cache mode (`only-if-cached`) is stripped by WorkerClient before reaching baseFetch
+  await workerFetch('https://cdn.example/live.zarr/other', { cache: 'only-if-cached' });
+  assert.equal(originLog.at(-1).cache, undefined);
+
+  // 4. Origin rolls over to gen 2; Rust's TTL expires and probes metadata with cache: "reload"
   originGen = 2;
-  clock += 10_000;
-  const m2 = await pool.openZarr('https://cdn.example/live.zarr', 'temp', '["time=latest"]');
-  assert.equal(m2.gen, 1, 'within TTL window, SharedFetchPool entry is reused');
+  const m2 = await (await workerFetch(metaUrl, { cache: 'reload' })).json();
+  assert.equal(m2.gen, 2, 'cache=reload probe must bypass SharedFetchPool and see gen 2');
+  assert.equal(originLog.at(-1).cache, 'reload');
 
-  // After TTL expires (>= 60s), openZarr invalidates live.zarr/ prefix and sees Gen 2
-  clock += 50_000;
-  const m3 = await pool.openZarr('https://cdn.example/live.zarr', 'temp', '["time=latest"]');
-  assert.equal(m3.gen, 2, 'after TTL expiry, openZarr must see rolled-over Gen 2 metadata');
+  // 5. Subsequent normal metadata read sees gen 2 from updated SharedFetchPool cache (0 origin calls)
+  const callsBeforeNormal = originLog.length;
+  const m2Cached = await (await workerFetch(metaUrl)).json();
+  assert.equal(m2Cached.gen, 2);
+  assert.equal(originLog.length, callsBeforeNormal);
 
-  // Unrelated store must still be cached in SharedFetchPool
-  const callsBeforeOther = originCalls;
-  await fetchPool.fetch('https://cdn.example/other.zarr/.zmetadata');
-  assert.equal(originCalls, callsBeforeOther, 'unrelated store must remain cached');
+  // 6. Immutable data chunk is STILL cached in SharedFetchPool (never wiped by rollover probe)
+  const c2 = new Uint8Array(await (await workerFetch(chunkUrl)).arrayBuffer());
+  assert.deepEqual([...c2], [42, 43, 44, 45]);
+  assert.equal(originLog.length, callsBeforeNormal, 'data chunk must remain cached across latest probes');
 
-  // With setZarrLatestTtlMs(0), renderTile with a dynamic Zarr handle invalidates on every rollover
-  await pool.setZarrLatestTtlMs(0);
-  const handle = await pool.compileOptions(
-    'zarr',
-    JSON.stringify({ variable: 'temp', sel: ['time=latest'] }),
-  );
-  originGen = 3;
-  const tile3 = new Uint8Array(await pool.renderTile('https://cdn.example/live.zarr', 0, 0, 0, handle));
-  assert.equal(tile3[0], 3, 'renderTile with dynamic latest handle and TTL=0 must see Gen 3');
+  client.terminate();
+});
 
-  // Non-dynamic selector does NOT invalidate cached metadata
-  originGen = 4;
-  const mStatic = await pool.openZarr('https://cdn.example/live.zarr', 'temp', '["time=2025-01-01"]');
-  assert.equal(mStatic.gen, 3, 'non-dynamic selector must reuse cached metadata');
+test('M3: createCogzillaEngine main-thread fallback applies and validates zarrLatestTtlMs', async () => {
+  const savedWorker = globalThis.Worker;
+  globalThis.Worker = undefined;
+  try {
+    // Reject invalid TTL before even importing module
+    await assert.rejects(
+      createCogzillaEngine({ zarrLatestTtlMs: Number.NaN }),
+      RangeError,
+    );
+    await assert.rejects(
+      createCogzillaEngine({ zarrLatestTtlMs: 0x1_0000_0000 }),
+      RangeError,
+    );
 
-  pool.terminate();
+    const mockJsUrl =
+      'data:text/javascript;base64,' +
+      Buffer.from(
+        `
+        let appliedTtls = [];
+        export default async function init() {}
+        export function set_zarr_latest_ttl_ms(ms) { appliedTtls.push(ms); }
+        export function open_zarr() { return appliedTtls.slice(); }
+        export function open_cog() {}
+        export function register_local_cog() {}
+        export function register_local_file() {}
+        export function compile_zarr_options() { return 1; }
+        export function compile_render_options() { return 1; }
+        export function drop_zarr_options() {}
+        export function drop_render_options() {}
+        export function cache_stats() { return { tiles_rendered: 0, cache_hits: 0, cache_misses: 0, remote_bytes_fetched: 0 }; }
+        export function clear_caches() {}
+        `,
+      ).toString('base64');
+
+    const engine = await createCogzillaEngine({ jsUrl: mockJsUrl, zarrLatestTtlMs: 1234 });
+    assert.deepEqual(engine.openZarr('https://example.com/a.zarr'), [1234]);
+    await engine.setZarrLatestTtlMs(0);
+    assert.deepEqual(engine.openZarr('https://example.com/a.zarr'), [1234, 0]);
+    await assert.rejects(engine.setZarrLatestTtlMs(Infinity), RangeError);
+    await assert.rejects(engine.setZarrLatestTtlMs(0x1_0000_0000), RangeError);
+  } finally {
+    globalThis.Worker = savedWorker;
+  }
 });
