@@ -216,8 +216,25 @@ impl RemoteValidator {
         self.etag.is_some() || self.last_modified.is_some()
     }
 
+    /// Extract a [`RemoteValidator`] from a [`RangeResponse`] when at least one validator
+    /// token (`ETag` or `Last-Modified`) is present.
+    #[inline]
+    pub fn from_response(resp: &RangeResponse) -> Option<Self> {
+        let v = Self {
+            etag: resp.etag.clone(),
+            last_modified: resp.last_modified.clone(),
+        };
+        v.is_present().then_some(v)
+    }
+
     /// Validate a [`RangeResponse`] against this pinned validator, returning
     /// [`IoError::SourceChanged`] if an observed `ETag` or `Last-Modified` disagrees.
+    ///
+    /// Note: if a mutable store/origin emits no validator tokens (`etag: None` and
+    /// `last_modified: None`), revision pinning cannot detect equal-sized in-place
+    /// replacements across separate range requests. Callers that require cross-request
+    /// revision consistency on mutable objects must back them with a store/origin that
+    /// supplies `ETag` or `Last-Modified` validators.
     pub fn check_response(&self, uri: &str, resp: &RangeResponse) -> Result<(), IoError> {
         let etag_changed = matches!(
             (&self.etag, &resp.etag),

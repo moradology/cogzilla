@@ -2172,15 +2172,7 @@ impl ByteStore for CogStore {
         let uri_owned = uri.to_string();
         async move {
             let src = store.cached_or_open_source(&uri_owned)?;
-            match src.fetch_suffix_with_size(suffix_len).await? {
-                Some((bytes, total)) => Ok(Some(crate::backend::RangeResponse {
-                    bytes,
-                    etag: None,
-                    last_modified: None,
-                    total_size: Some(total),
-                })),
-                None => Ok(None),
-            }
+            src.fetch_suffix_with_meta(suffix_len).await
         }
     }
 

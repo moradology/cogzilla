@@ -723,17 +723,7 @@ impl ByteStore for crate::backend::CogSource {
         suffix_len: u64,
     ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
         let src = self.clone();
-        async move {
-            match src.fetch_suffix_with_size(suffix_len).await? {
-                Some((bytes, total)) => Ok(Some(RangeResponse {
-                    bytes,
-                    etag: None,
-                    last_modified: None,
-                    total_size: Some(total),
-                })),
-                None => Ok(None),
-            }
-        }
+        async move { src.fetch_suffix_with_meta(suffix_len).await }
     }
 
     fn get_size(

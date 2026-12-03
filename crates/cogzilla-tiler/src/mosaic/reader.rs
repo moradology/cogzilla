@@ -728,8 +728,15 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             .map_err(catalog_err_to_tiler)?;
 
         let mut out = Vec::new();
-        let mut opened_any = false;
-        let mut last_open_err: Option<TilerError> = None;
+        let mut had_out_of_footprint = false;
+        let mut last_asset_err: Option<TilerError> = None;
+        let tolerate = self.query.tolerate_asset_failure;
+        let map_asset_err = |href: &str, err: TilerError| -> TilerError {
+            match err {
+                TilerError::Io(io) => crate::error::asset_fetch_error(href, io),
+                other => other,
+            }
+        };
 
         for scene_meta in scenes.into_iter().take(self.query.max_scenes.clamp(1, 16)) {
             let Some(hrefs) = scene_meta.resolve_hrefs(&self.query.assets, true) else {
@@ -740,19 +747,12 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             }
             if hrefs.len() == 1 {
                 let reader = match CogReader::open(Arc::clone(&self.ctx), &hrefs[0]).await {
-                    Ok(r) => {
-                        opened_any = true;
-                        r
-                    }
-                    Err(e) if e.is_fatal() => return Err(e),
-                    Err(TilerError::Io(io)) => {
-                        last_open_err = Some(crate::error::asset_fetch_error(&hrefs[0], io));
+                    Ok(r) => r,
+                    Err(e) if tolerate && is_skippable_scene_error(&e) => {
+                        last_asset_err = Some(map_asset_err(&hrefs[0], e));
                         continue;
                     }
-                    Err(e) => {
-                        last_open_err = Some(e);
-                        continue;
-                    }
+                    Err(e) => return Err(map_asset_err(&hrefs[0], e)),
                 };
                 match reader.point(lon, lat, opts).await {
                     Ok(pt) => {
@@ -764,8 +764,15 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             band_descriptions,
                         });
                     }
-                    Err(TilerError::NotFound(_)) => continue,
-                    Err(e) => return Err(e),
+                    Err(TilerError::NotFound(_)) => {
+                        had_out_of_footprint = true;
+                        continue;
+                    }
+                    Err(e) if tolerate && is_skippable_scene_error(&e) => {
+                        last_asset_err = Some(map_asset_err(&hrefs[0], e));
+                        continue;
+                    }
+                    Err(e) => return Err(map_asset_err(&hrefs[0], e)),
                 }
             } else {
                 let mut combined_vals = Vec::with_capacity(hrefs.len());
@@ -774,21 +781,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 let mut skip_scene = false;
                 for (bi, href) in hrefs.iter().enumerate() {
                     let reader = match CogReader::open(Arc::clone(&self.ctx), href).await {
-                        Ok(r) => {
-                            opened_any = true;
-                            r
-                        }
-                        Err(e) if e.is_fatal() => return Err(e),
-                        Err(TilerError::Io(io)) => {
-                            last_open_err = Some(crate::error::asset_fetch_error(href, io));
+                        Ok(r) => r,
+                        Err(e) if tolerate && is_skippable_scene_error(&e) => {
+                            last_asset_err = Some(map_asset_err(href, e));
                             skip_scene = true;
                             break;
                         }
-                        Err(e) => {
-                            last_open_err = Some(e);
-                            skip_scene = true;
-                            break;
-                        }
+                        Err(e) => return Err(map_asset_err(href, e)),
                     };
                     match reader.point(lon, lat, opts).await {
                         Ok(pt) => {
@@ -803,10 +802,16 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             combined_descs.push(desc);
                         }
                         Err(TilerError::NotFound(_)) => {
+                            had_out_of_footprint = true;
                             skip_scene = true;
                             break;
                         }
-                        Err(e) => return Err(e),
+                        Err(e) if tolerate && is_skippable_scene_error(&e) => {
+                            last_asset_err = Some(map_asset_err(href, e));
+                            skip_scene = true;
+                            break;
+                        }
+                        Err(e) => return Err(map_asset_err(href, e)),
                     }
                 }
                 if skip_scene {
@@ -821,8 +826,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             }
         }
         if out.is_empty() {
-            if !opened_any
-                && let Some(err) = last_open_err
+            if !had_out_of_footprint
+                && let Some(err) = last_asset_err
             {
                 return Err(err);
             }
@@ -2618,5 +2623,101 @@ mod tests {
         assert!(!cog_vec.bytes.is_empty());
         assert_eq!(cog_vec.bytes, stac_vec.bytes);
         assert_eq!(cog_vec.bytes, mos_vec.bytes);
+    }
+
+    #[tokio::test]
+    async fn mosaic_point_assets_obeys_tolerate_asset_failure_and_distinguishes_out_of_footprint_1701()
+    {
+        let bounds = [-10.0, 40.0, -9.0, 41.0];
+        let bbox_3857 = wgs84_bbox_to_3857(bounds);
+        let store = MemoryByteStore::new();
+        let good_cog = make_nodata_wgs84_cog_bytes(16, 16, 1, bounds, -9999.0);
+        store.insert("mem://pt_policy/good.tif", good_cog);
+        // Overlapping scene with a non-existent/unreadable asset URI ("mem://pt_policy/missing.tif")
+        // ranked ahead of the valid scene.
+        let cat_with_bad = Arc::new(InMemoryCatalog::new(vec![
+            SceneEntry {
+                uri: "mem://pt_policy/missing.tif".into(),
+                bbox_3857,
+                priority: 2,
+            },
+            SceneEntry {
+                uri: "mem://pt_policy/good.tif".into(),
+                bbox_3857,
+                priority: 1,
+            },
+        ]));
+
+        let ctx = Arc::new(TilerContext::new(store.clone(), 8 * 1024 * 1024));
+        let (lon, lat) = (-9.25, 40.25);
+        let [mx, my, _, _] = wgs84_bbox_to_3857([lon, lat, lon, lat]);
+
+        // Strict mode (`tolerate_asset_failure = false`): unreadable overlapping asset must error.
+        let strict_reader = MosaicReader::new(
+            Arc::clone(&ctx),
+            Arc::clone(&cat_with_bad),
+            MosaicQuery {
+                tolerate_asset_failure: false,
+                ..Default::default()
+            },
+        );
+        let strict_err = strict_reader
+            .point_assets(lon, lat, mx, my, &PointOpts::default())
+            .await
+            .expect_err("strict point_assets must surface unreadable overlapping asset error");
+        assert!(
+            matches!(strict_err, TilerError::BadGateway(_) | TilerError::Io(_)),
+            "expected asset fetch error, got {strict_err:?}"
+        );
+
+        // Tolerant mode (`tolerate_asset_failure = true`): skips unreadable asset and returns good scene.
+        let tolerant_reader = MosaicReader::new(
+            Arc::clone(&ctx),
+            Arc::clone(&cat_with_bad),
+            MosaicQuery {
+                tolerate_asset_failure: true,
+                ..Default::default()
+            },
+        );
+        let pts = tolerant_reader
+            .point_assets(lon, lat, mx, my, &PointOpts::default())
+            .await
+            .expect("tolerant point_assets must succeed with the valid scene");
+        assert_eq!(pts.len(), 1);
+        assert_eq!(pts[0].name, "mem://pt_policy/good.tif");
+        assert!(pts[0].values[0].is_some());
+
+        // Ordinary out-of-footprint remains distinct from open/read failure:
+        // Scene 1's catalog bbox overlaps the query point, but its actual COG raster footprint
+        // is offset to [-12, 40, -11, 41]. Even in strict mode, out-of-footprint must NOT fail
+        // and must fall through to the covering scene.
+        let offset_cog = make_nodata_wgs84_cog_bytes(16, 16, 1, [-12.0, 40.0, -11.0, 41.0], -9999.0);
+        store.insert("mem://pt_policy/offset.tif", offset_cog);
+        let cat_with_oof = Arc::new(InMemoryCatalog::new(vec![
+            SceneEntry {
+                uri: "mem://pt_policy/offset.tif".into(),
+                bbox_3857,
+                priority: 2,
+            },
+            SceneEntry {
+                uri: "mem://pt_policy/good.tif".into(),
+                bbox_3857,
+                priority: 1,
+            },
+        ]));
+        let strict_oof_reader = MosaicReader::new(
+            Arc::clone(&ctx),
+            cat_with_oof,
+            MosaicQuery {
+                tolerate_asset_failure: false,
+                ..Default::default()
+            },
+        );
+        let oof_pts = strict_oof_reader
+            .point_assets(lon, lat, mx, my, &PointOpts::default())
+            .await
+            .expect("ordinary out-of-footprint must not fail strict point_assets");
+        assert_eq!(oof_pts.len(), 1);
+        assert_eq!(oof_pts[0].name, "mem://pt_policy/good.tif");
     }
 }

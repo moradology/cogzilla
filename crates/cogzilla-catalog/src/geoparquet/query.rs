@@ -3,7 +3,7 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use cogzilla_io::{ByteStore, TileByteReq};
+use cogzilla_io::ByteStore;
 use cogzilla_parquet::{decode_row_group_leaves, plan_row_group_leaves};
 use crate::coverage::{Coverage, Polygon, SampleGrid, decode_wkb_checked};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -37,12 +37,21 @@ struct RowGroupScanParams<'a> {
     need_datetime: bool,
 }
 
+#[inline]
+fn canonical_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct QueryCacheKey {
-    min_x_mm: i64,
-    min_y_mm: i64,
-    max_x_mm: i64,
-    max_y_mm: i64,
+    min_x_bits: u64,
+    min_y_bits: u64,
+    max_x_bits: u64,
+    max_y_bits: u64,
     cols: u32,
     rows: u32,
     mercator: bool,
@@ -53,7 +62,7 @@ pub(super) struct QueryCacheKey {
     filter_canonical: Option<String>,
     scan_limit: usize,
     sort_by_datetime: bool,
-    epoch: u64,
+    generation: u64,
 }
 
 struct SortedSceneCandidate {
@@ -105,6 +114,11 @@ impl BoundedQueryCache {
 
     fn get(&self, key: &QueryCacheKey) -> Option<Vec<CatalogScene>> {
         self.map.get(key).cloned()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.order.clear();
+        self.map.clear();
     }
 
     fn insert(&mut self, key: QueryCacheKey, val: Vec<CatalogScene>) {
@@ -204,12 +218,12 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         } else {
             (0, 0, false)
         };
-        let epoch = self.epoch.load(Ordering::Acquire);
+        let generation = self.generation.load(Ordering::Acquire);
         let cache_key = QueryCacheKey {
-            min_x_mm: (west * 1_000_000.0).round() as i64,
-            min_y_mm: (south * 1_000_000.0).round() as i64,
-            max_x_mm: (east * 1_000_000.0).round() as i64,
-            max_y_mm: (north * 1_000_000.0).round() as i64,
+            min_x_bits: canonical_f64_bits(west),
+            min_y_bits: canonical_f64_bits(south),
+            max_x_bits: canonical_f64_bits(east),
+            max_y_bits: canonical_f64_bits(north),
             cols: cache_cols,
             rows: cache_rows,
             mercator: cache_mercator,
@@ -220,7 +234,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             filter_canonical: cql_filter.as_ref().map(|f| f.canonical_json().to_string()),
             scan_limit: eff_scan_limit,
             sort_by_datetime: eff_sort_by_datetime,
-            epoch,
+            generation,
         };
         if let Some(hit) = self
             .query_cache
@@ -247,10 +261,12 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             .collect();
 
         if surviving_parts.is_empty() {
-            self.query_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(cache_key, Vec::new());
+            if self.generation.load(Ordering::Acquire) == generation {
+                self.query_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, Vec::new());
+            }
             return Ok(Vec::new());
         }
 
@@ -288,6 +304,9 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 batch_size = MAX_CONCURRENT_FOOTER_OPENS;
 
                 for part in wave {
+                    if part.bounds_wgs84.can_prune_for_query(wgs84_bbox) {
+                        continue;
+                    }
                     let rg_indices = surviving_rgs_in_partition(
                         &part,
                         wgs84_bbox,
@@ -330,10 +349,12 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                     }
                 }
             }
-            self.query_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(cache_key, scenes_fast.clone());
+            if self.generation.load(Ordering::Acquire) == generation {
+                self.query_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, scenes_fast.clone());
+            }
             return Ok(scenes_fast);
         }
 
@@ -351,6 +372,9 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             let mut seq: usize = 0;
 
             for part in opened_parts {
+                if part.bounds_wgs84.can_prune_for_query(wgs84_bbox) {
+                    continue;
+                }
                 let rg_indices = surviving_rgs_in_partition(
                     &part,
                     wgs84_bbox,
@@ -400,6 +424,9 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 .collect();
         } else {
             'unsorted: for part in opened_parts {
+                if part.bounds_wgs84.can_prune_for_query(wgs84_bbox) {
+                    continue;
+                }
                 let rg_indices = surviving_rgs_in_partition(
                     &part,
                     wgs84_bbox,
@@ -450,16 +477,18 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 }
             }
         }
-        self.query_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(cache_key, out.clone());
+        if self.generation.load(Ordering::Acquire) == generation {
+            self.query_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, out.clone());
+        }
         Ok(out)
     }
 
     async fn scan_row_group(
         &self,
-        part: &OpenedPartition,
+        part: &Arc<OpenedPartition>,
         rg_idx: usize,
         params: RowGroupScanParams<'_>,
     ) -> Result<Vec<(Option<i128>, CatalogScene, Option<Vec<Polygon>>)>, CatalogError> {
@@ -549,23 +578,18 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             .map_err(|er| CatalogError::BadRequest(er.to_string()))?;
         let fetched = if planned.is_empty() {
             Vec::new()
-        } else if planned.iter().all(|p| u32::try_from(p.length).is_ok()) {
-            let reqs: Vec<TileByteReq> = planned
-                .iter()
-                .enumerate()
-                .map(|(slot, p)| TileByteReq {
-                    slot,
-                    offset: p.offset,
-                    len: p.length as u32,
-                })
-                .collect();
-            self.io.get_ranges(&part.uri, &reqs, 8).await?
         } else {
-            let mut out = Vec::with_capacity(planned.len());
-            for p in &planned {
-                out.push(self.io.get_range(&part.uri, p.offset, p.length).await?.bytes);
+            let ranges: Vec<(u64, u64)> = planned.iter().map(|p| (p.offset, p.length)).collect();
+            match part.read_ranges(self.io.as_ref(), &ranges, 8).await {
+                Ok(v) => v,
+                Err(CatalogError::Io(io_err))
+                    if matches!(io_err.root(), cogzilla_io::IoError::SourceChanged { .. }) =>
+                {
+                    self.evict_opened_partition(part);
+                    return Err(CatalogError::Io(io_err));
+                }
+                Err(e) => return Err(e),
             }
-            out
         };
         let mut col_map = decode_row_group_leaves(&part.meta, rg_idx, &planned, &fetched)
             .map_err(|e| CatalogError::BadRequest(e.to_string()))?;

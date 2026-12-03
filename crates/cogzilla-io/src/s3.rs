@@ -1211,6 +1211,18 @@ pub(crate) async fn fetch_s3_range_with_meta(
     fetch_s3_inner(ctx, bucket, key, Some(range_header), Some(max_bytes), validator).await
 }
 
+/// Fetch a suffix byte range (`Range: bytes=-N`) from S3 and return the full [`RangeResponse`]
+/// (including `etag`, `last_modified`, and `total_size`).
+pub(crate) async fn fetch_s3_suffix_with_meta(
+    ctx: &S3RequestContext<'_>,
+    bucket: &str,
+    key: &str,
+    range_header: &str,
+    max_bytes: usize,
+) -> Result<crate::error::RangeResponse, IoError> {
+    fetch_s3_inner(ctx, bucket, key, Some(range_header), Some(max_bytes), None).await
+}
+
 /// Fetch a suffix byte range (`Range: bytes=-N`) from S3 and return `(bytes, total_size)` where
 /// `total_size` is parsed from `Content-Range` (on `206`) or the body length (on `200`).
 pub(crate) async fn fetch_s3_suffix_with_size(
@@ -1220,7 +1232,7 @@ pub(crate) async fn fetch_s3_suffix_with_size(
     range_header: &str,
     max_bytes: usize,
 ) -> Result<(bytes::Bytes, Option<u64>), IoError> {
-    let rr = fetch_s3_inner(ctx, bucket, key, Some(range_header), Some(max_bytes), None).await?;
+    let rr = fetch_s3_suffix_with_meta(ctx, bucket, key, range_header, max_bytes).await?;
     Ok((rr.bytes, rr.total_size))
 }
 

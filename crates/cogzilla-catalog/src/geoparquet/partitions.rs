@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
-use cogzilla_io::{ByteStore, RangeResponse, is_local_or_non_remote_uri};
+use cogzilla_io::{ByteStore, RemoteValidator, is_local_or_non_remote_uri};
 use cogzilla_parquet::{
     GeoCrsState, PhysicalType, SPECULATIVE_FOOTER_BYTES, SpatialBoundEvidence,
     aggregate_spatial_bounds, extract_rg_bbox_evidence_with_meta, find_bbox_cols,
@@ -77,10 +77,18 @@ pub(super) fn resolve_child_uri(base_uri: &str, child: &str) -> String {
         return trimmed.to_string();
     }
     let rel = trimmed.trim_start_matches("./");
-    if base_uri.ends_with('/') {
-        format!("{base_uri}{rel}")
-    } else if let Some(idx) = base_uri.rfind('/') {
-        format!("{}/{rel}", &base_uri[..idx])
+    let base_no_qf = base_uri.split(['?', '#']).next().unwrap_or(base_uri);
+    if base_no_qf.ends_with('/') {
+        format!("{base_no_qf}{rel}")
+    } else if let Some(scheme_end) = base_no_qf.find("://") {
+        let after_scheme = scheme_end + 3;
+        if let Some(rel_idx) = base_no_qf[after_scheme..].rfind('/') {
+            format!("{}/{rel}", &base_no_qf[..after_scheme + rel_idx])
+        } else {
+            format!("{base_no_qf}/{rel}")
+        }
+    } else if let Some(idx) = base_no_qf.rfind('/') {
+        format!("{}/{rel}", &base_no_qf[..idx])
     } else {
         rel.to_string()
     }
@@ -91,33 +99,43 @@ pub(super) async fn open_parquet_partition<S: ByteStore>(
     uri: &str,
 ) -> Result<Arc<OpenedPartition>, CatalogError> {
     cogzilla_io::check_uri_allowed(uri)?;
-    let (tail, file_size) = match io.get_suffix(uri, SPECULATIVE_FOOTER_BYTES).await? {
-        Some(RangeResponse {
-            bytes,
-            total_size: Some(total),
-            ..
-        }) => (bytes, total),
-        _ => {
-            let Some(size) = io.get_size(uri).await? else {
-                return Err(CatalogError::NotFound(format!(
-                    "GeoParquet catalog not found at {uri:?}"
-                )));
-            };
-            let start = size.saturating_sub(SPECULATIVE_FOOTER_BYTES);
-            let len = size.saturating_sub(start);
-            let resp = io.get_range(uri, start, len).await?;
-            (resp.bytes, size)
-        }
-    };
+    let (tail, file_size, tail_start, mut validator) =
+        match io.get_suffix(uri, SPECULATIVE_FOOTER_BYTES).await? {
+            Some(resp) if resp.total_size.is_some() => {
+                let total = resp.total_size.unwrap_or(0);
+                let tstart = total.saturating_sub(resp.bytes.len() as u64);
+                let val = RemoteValidator::from_response(&resp);
+                (resp.bytes, total, tstart, val)
+            }
+            _ => {
+                let Some(size) = io.get_size(uri).await? else {
+                    return Err(CatalogError::NotFound(format!(
+                        "GeoParquet catalog not found at {uri:?}"
+                    )));
+                };
+                let start = size.saturating_sub(SPECULATIVE_FOOTER_BYTES);
+                let len = size.saturating_sub(start);
+                let resp = io.get_range(uri, start, len).await?;
+                let val = RemoteValidator::from_response(&resp);
+                (resp.bytes, size, start, val)
+            }
+        };
 
     let meta = parse_footer_with_fetch(
         &tail,
         file_size,
-        |offset, length| async move {
-            io.get_range(uri, offset, length)
-                .await
-                .map(|r| r.bytes)
-                .map_err(CatalogError::from)
+        |offset, length| {
+            let val_slot = &mut validator;
+            async move {
+                let resp = io
+                    .get_range_validated(uri, offset, length, val_slot.as_ref())
+                    .await
+                    .map_err(CatalogError::from)?;
+                if val_slot.is_none() {
+                    *val_slot = RemoteValidator::from_response(&resp);
+                }
+                Ok(resp.bytes)
+            }
         },
         |e| CatalogError::BadRequest(format!("invalid GeoParquet footer: {e}")),
     )
@@ -201,6 +219,9 @@ pub(super) async fn open_parquet_partition<S: ByteStore>(
     Ok(Arc::new(OpenedPartition {
         uri: uri.to_string(),
         file_size,
+        validator,
+        tail,
+        tail_start,
         meta: Arc::new(meta),
         bbox_cols,
         rg_bounds,
@@ -486,7 +507,7 @@ pub(super) fn parse_json_manifest(
             collections,
             properties_bounds,
             num_rows,
-            opened: tokio::sync::OnceCell::new(),
+            opened: RwLock::new(None),
         });
     }
     let bounds = val.get("bounds").and_then(parse_bbox4_ordered);
@@ -796,7 +817,7 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
             collections,
             properties_bounds,
             num_rows,
-            opened: tokio::sync::OnceCell::new(),
+            opened: RwLock::new(None),
         });
     }
 

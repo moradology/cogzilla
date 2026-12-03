@@ -339,6 +339,7 @@ pub struct GeoparquetZoneSource<S: ByteStore = DefaultZoneStore> {
     file_size: u64,
     tail: Bytes,
     tail_start: u64,
+    validator: Option<RemoteValidator>,
     meta: FileMetaData,
     geo_meta: Option<GeoParquetMeta>,
     primary_col: String,
@@ -427,11 +428,10 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
             if let Some(rr) = store.get_suffix(uri, suffix_len).await?
                 && let Some(fsize) = rr.total_size
             {
-                if validator.is_none() && (rr.etag.is_some() || rr.last_modified.is_some()) {
-                    validator = Some(RemoteValidator {
-                        etag: rr.etag.clone(),
-                        last_modified: rr.last_modified.clone(),
-                    });
+                if let Some(ref v) = validator {
+                    v.check_response(uri, &rr)?;
+                } else {
+                    validator = RemoteValidator::from_response(&rr);
                 }
                 bytes_read = bytes_read.saturating_add(rr.bytes.len() as u64);
                 range_requests += 1;
@@ -458,11 +458,8 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
                 let rr = store
                     .get_range_validated(uri, tstart, tlen, validator.as_ref())
                     .await?;
-                if validator.is_none() && (rr.etag.is_some() || rr.last_modified.is_some()) {
-                    validator = Some(RemoteValidator {
-                        etag: rr.etag.clone(),
-                        last_modified: rr.last_modified.clone(),
-                    });
+                if validator.is_none() {
+                    validator = RemoteValidator::from_response(&rr);
                 }
                 bytes_read = bytes_read.saturating_add(rr.bytes.len() as u64);
                 range_requests += 1;
@@ -524,7 +521,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         store: S,
         uri: String,
         footer: FooterTail,
-        validator: Option<RemoteValidator>,
+        mut validator: Option<RemoteValidator>,
         budget: OpenReadBudget,
     ) -> Result<Self, IoError> {
         let FooterTail {
@@ -548,7 +545,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
             |offset, length| {
                 let store = &store;
                 let uri = &uri;
-                let validator_ref = validator.as_ref();
+                let validator_slot = &mut validator;
                 let bytes_read = &mut bytes_read;
                 let range_requests = &mut range_requests;
                 async move {
@@ -559,8 +556,11 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
                         )));
                     }
                     let rr = store
-                        .get_range_validated(uri, offset, length, validator_ref)
+                        .get_range_validated(uri, offset, length, validator_slot.as_ref())
                         .await?;
+                    if validator_slot.is_none() {
+                        *validator_slot = RemoteValidator::from_response(&rr);
+                    }
                     *bytes_read = bytes_read.saturating_add(rr.bytes.len() as u64);
                     *range_requests += 1;
                     if max_zones_bytes > 0 && *bytes_read > max_zones_bytes {
@@ -643,6 +643,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
             file_size,
             tail,
             tail_start,
+            validator,
             meta,
             geo_meta,
             primary_col,
@@ -761,7 +762,10 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
             )));
         }
 
-        let fetched = self.store.get_ranges(&self.uri, &uncached_reqs, 4).await?;
+        let fetched = self
+            .store
+            .get_ranges_validated(&self.uri, &uncached_reqs, 4, self.validator.as_ref())
+            .await?;
         let mut got_bytes = 0u64;
         for ((slot, req), bytes) in uncached_slots
             .into_iter()
@@ -2423,5 +2427,279 @@ mod pruning_evidence_tests {
             .unwrap();
         // RG0 must NOT have been pruned by footer stats (matched_count_hint is None, not Some(0)).
         assert_eq!(stream.matched_count_hint(), None);
+    }
+
+    #[derive(Clone)]
+    struct VersionedZoneStore {
+        objects: std::sync::Arc<std::sync::RwLock<HashMap<String, (Bytes, String)>>>,
+    }
+
+    impl VersionedZoneStore {
+        fn new() -> Self {
+            Self {
+                objects: std::sync::Arc::new(std::sync::RwLock::new(HashMap::new())),
+            }
+        }
+
+        fn insert(&self, uri: impl Into<String>, bytes: impl Into<Bytes>, etag: &str) {
+            self.objects
+                .write()
+                .unwrap()
+                .insert(uri.into(), (bytes.into(), etag.to_string()));
+        }
+    }
+
+    impl ByteStore for VersionedZoneStore {
+        fn get_range(
+            &self,
+            uri: &str,
+            offset: u64,
+            len: u64,
+        ) -> impl std::future::Future<Output = Result<cogzilla_io::RangeResponse, IoError>>
+        + cogzilla_io::MaybeSend {
+            let objects = std::sync::Arc::clone(&self.objects);
+            let uri_owned = uri.to_string();
+            async move {
+                let guard = objects.read().unwrap();
+                let Some((data, etag)) = guard.get(&uri_owned) else {
+                    return Err(IoError::HttpStatus {
+                        status: 404,
+                        url: uri_owned,
+                    });
+                };
+                let total = data.len() as u64;
+                let s = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
+                let e = usize::try_from(offset.saturating_add(len))
+                    .unwrap_or(usize::MAX)
+                    .min(data.len());
+                let slice = if s < e { data.slice(s..e) } else { Bytes::new() };
+                Ok(cogzilla_io::RangeResponse {
+                    bytes: slice,
+                    etag: Some(etag.clone()),
+                    last_modified: None,
+                    total_size: Some(total),
+                })
+            }
+        }
+
+        fn get_suffix(
+            &self,
+            uri: &str,
+            suffix_len: u64,
+        ) -> impl std::future::Future<Output = Result<Option<cogzilla_io::RangeResponse>, IoError>>
+        + cogzilla_io::MaybeSend {
+            let objects = std::sync::Arc::clone(&self.objects);
+            let uri_owned = uri.to_string();
+            async move {
+                let guard = objects.read().unwrap();
+                let Some((data, etag)) = guard.get(&uri_owned) else {
+                    return Err(IoError::HttpStatus {
+                        status: 404,
+                        url: uri_owned,
+                    });
+                };
+                let total = data.len() as u64;
+                let n = usize::try_from(suffix_len)
+                    .unwrap_or(usize::MAX)
+                    .min(data.len());
+                let slice = data.slice(data.len() - n..);
+                Ok(Some(cogzilla_io::RangeResponse {
+                    bytes: slice,
+                    etag: Some(etag.clone()),
+                    last_modified: None,
+                    total_size: Some(total),
+                }))
+            }
+        }
+
+        fn get_size(
+            &self,
+            uri: &str,
+        ) -> impl std::future::Future<Output = Result<Option<u64>, IoError>> + cogzilla_io::MaybeSend
+        {
+            let objects = std::sync::Arc::clone(&self.objects);
+            let uri_owned = uri.to_string();
+            async move {
+                Ok(objects
+                    .read()
+                    .unwrap()
+                    .get(&uri_owned)
+                    .map(|(b, _)| b.len() as u64))
+            }
+        }
+
+        fn get_bytes_capped(
+            &self,
+            uri: &str,
+            max_bytes: usize,
+        ) -> impl std::future::Future<Output = Result<Bytes, IoError>> + cogzilla_io::MaybeSend {
+            let objects = std::sync::Arc::clone(&self.objects);
+            let uri_owned = uri.to_string();
+            async move {
+                let guard = objects.read().unwrap();
+                let Some((data, _)) = guard.get(&uri_owned) else {
+                    return Err(IoError::HttpStatus {
+                        status: 404,
+                        url: uri_owned,
+                    });
+                };
+                if data.len() > max_bytes {
+                    return Err(IoError::ResponseTooLarge {
+                        limit: max_bytes,
+                        actual: Some(data.len() as u64),
+                    });
+                }
+                Ok(data.clone())
+            }
+        }
+    }
+
+    fn build_two_rg_large_zonal_geoparquet(
+        bbox_rg0: [f64; 4],
+        bbox_rg1: [f64; 4],
+        id0: &str,
+        id1: &str,
+        pad_byte: u8,
+    ) -> Vec<u8> {
+        // Two row groups (1 row per RG), each with a 96 KiB uncompressed pad column so BOTH
+        // row groups' geometry/id/bbox columns sit well before `file_size - 64 KiB`.
+        let pad0 = vec![pad_byte; 96 * 1024];
+        let pad1 = vec![pad_byte; 96 * 1024];
+        let cols = [
+            WriteColumn::required(
+                "id",
+                WriteColumnData::Utf8(vec![Some(id0.to_string()), Some(id1.to_string())]),
+            ),
+            WriteColumn::required(
+                "bbox",
+                WriteColumnData::BboxStruct(vec![bbox_rg0, bbox_rg1]),
+            ),
+            WriteColumn::required(
+                "geometry",
+                WriteColumnData::Binary(vec![
+                    Some(encode_wkb_point(
+                        0.5 * (bbox_rg0[0] + bbox_rg0[2]),
+                        0.5 * (bbox_rg0[1] + bbox_rg0[3]),
+                    )),
+                    Some(encode_wkb_point(
+                        0.5 * (bbox_rg1[0] + bbox_rg1[2]),
+                        0.5 * (bbox_rg1[1] + bbox_rg1[3]),
+                    )),
+                ]),
+            ),
+            WriteColumn::required("pad", WriteColumnData::Binary(vec![Some(pad0), Some(pad1)])),
+        ];
+        let file_bbox = [
+            bbox_rg0[0].min(bbox_rg1[0]),
+            bbox_rg0[1].min(bbox_rg1[1]),
+            bbox_rg0[2].max(bbox_rg1[2]),
+            bbox_rg0[3].max(bbox_rg1[3]),
+        ];
+        let geo = GeoParquetV11Spec {
+            geometry_types: vec!["Point".into()],
+            bbox: Some(file_bbox),
+            ..GeoParquetV11Spec::default()
+        };
+        let opts = ParquetWriterOptions {
+            compression: cogzilla_parquet::CompressionCodec::Uncompressed,
+            row_group_size: 1,
+            ..ParquetWriterOptions::default()
+        };
+        write_geoparquet(&cols, &geo, opts).unwrap()
+    }
+
+    #[tokio::test]
+    async fn zonal_revision_pinning_surfaces_source_changed_on_equal_size_and_moved_bounds_1701() {
+        let uri = "https://zones.example/zones.parquet";
+        let bytes_a = build_two_rg_large_zonal_geoparquet(
+            [0.0, 0.0, 5.0, 5.0],
+            [5.0, 5.0, 10.0, 10.0],
+            "rev-a-0",
+            "rev-a-1",
+            b'A',
+        );
+        let bytes_b_equal = build_two_rg_large_zonal_geoparquet(
+            [0.0, 0.0, 5.0, 5.0],
+            [5.0, 5.0, 10.0, 10.0],
+            "rev-b-0",
+            "rev-b-1",
+            b'B',
+        );
+        let bytes_b_moved = build_two_rg_large_zonal_geoparquet(
+            [50.0, 50.0, 55.0, 55.0],
+            [55.0, 55.0, 60.0, 60.0],
+            "rev-c-0",
+            "rev-c-1",
+            b'C',
+        );
+
+        assert_eq!(bytes_a.len(), bytes_b_equal.len());
+        assert!(bytes_a.len() > SPECULATIVE_FOOTER_BYTES as usize + 65536);
+
+        let store = VersionedZoneStore::new();
+
+        // Case 1: Mid-stream mutation after yielding RG 0 from revision A -> next_batch() on RG 1
+        // must surface SourceChanged rather than splicing A's RG 0 with B's RG 1.
+        store.insert(uri, bytes_a.clone(), "\"etag-a\"");
+        let src = GeoparquetZoneSource::open_with_store(store.clone(), uri, 0)
+            .await
+            .unwrap();
+        let mut stream = src
+            .prepare_query(Some([0.0, 0.0, 10.0, 10.0]), Some("id"), None, 100)
+            .await
+            .unwrap();
+        let batch0 = stream.next_batch().await.unwrap().expect("RG 0 yields batch");
+        assert_eq!(batch0.len(), 1);
+        assert_eq!(batch0[0].id, Some(ZoneValue::String("rev-a-0".into())));
+
+        store.insert(uri, bytes_b_equal.clone(), "\"etag-b\"");
+        let err = stream
+            .next_batch()
+            .await
+            .expect_err("mid-stream equal-sized replacement must surface SourceChanged");
+        assert!(
+            matches!(err.root(), IoError::SourceChanged { .. }),
+            "expected SourceChanged, got {err:?}"
+        );
+
+        // Case 2: Pause immediately after opening A, replace with equal-sized B -> first read
+        // outside cached tail surfaces SourceChanged.
+        store.insert(uri, bytes_a.clone(), "\"etag-a2\"");
+        let src2 = GeoparquetZoneSource::open_with_store(store.clone(), uri, 0)
+            .await
+            .unwrap();
+        let mut stream2 = src2
+            .prepare_query(Some([0.0, 0.0, 10.0, 10.0]), Some("id"), None, 100)
+            .await
+            .unwrap();
+        store.insert(uri, bytes_b_equal, "\"etag-b2\"");
+        let err2 = stream2
+            .next_batch()
+            .await
+            .expect_err("post-open equal-sized replacement must surface SourceChanged");
+        assert!(
+            matches!(err2.root(), IoError::SourceChanged { .. }),
+            "expected SourceChanged, got {err2:?}"
+        );
+
+        // Case 3: Pause after opening A, replace with B whose bounds moved outside A's bounds ->
+        // resuming read outside cached tail surfaces SourceChanged.
+        store.insert(uri, bytes_a, "\"etag-a3\"");
+        let src3 = GeoparquetZoneSource::open_with_store(store.clone(), uri, 0)
+            .await
+            .unwrap();
+        let mut stream3 = src3
+            .prepare_query(Some([0.0, 0.0, 10.0, 10.0]), Some("id"), None, 100)
+            .await
+            .unwrap();
+        store.insert(uri, bytes_b_moved, "\"etag-c\"");
+        let err3 = stream3
+            .next_batch()
+            .await
+            .expect_err("post-open moved-bounds replacement must surface SourceChanged");
+        assert!(
+            matches!(err3.root(), IoError::SourceChanged { .. }),
+            "expected SourceChanged, got {err3:?}"
+        );
     }
 }

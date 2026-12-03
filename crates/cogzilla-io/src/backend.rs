@@ -526,16 +526,13 @@ impl CogSource {
         }
     }
 
-    /// Fetch the last `suffix_bytes` of this source AND its total byte size in a single round-trip
-    /// using HTTP `Range: bytes=-{suffix_bytes}` + `Content-Range` (supported by HTTP(S) and S3).
-    ///
-    /// Returns `Ok(None)` when the backend does not support suffix ranges, the origin rejects
-    /// suffix ranges (`416` / `RangeNotSupported`), or `Content-Range` omits the total size, so
-    /// callers can transparently fall back to `size()` + `fetch_range()`.
-    pub async fn fetch_suffix_with_size(
+    /// Fetch up to the last `suffix_bytes` of this source in a single round-trip and return
+    /// a [`RangeResponse`] (preserving `etag`, `last_modified`, and `total_size`) when the
+    /// backend supports suffix ranges and returns the total object size.
+    pub async fn fetch_suffix_with_meta(
         &self,
         suffix_bytes: u64,
-    ) -> Result<Option<(Bytes, u64)>, IoError> {
+    ) -> Result<Option<RangeResponse>, IoError> {
         if suffix_bytes == 0 || suffix_bytes > 64 * 1024 * 1024 {
             return Ok(None);
         }
@@ -553,7 +550,12 @@ impl CogSource {
                 let mut buf = vec![0u8; len];
                 let got = pread_up_to(file, &mut buf, start)?;
                 buf.truncate(got);
-                Ok(Some((Bytes::from(buf), total)))
+                Ok(Some(RangeResponse {
+                    bytes: Bytes::from(buf),
+                    etag: None,
+                    last_modified: None,
+                    total_size: Some(total),
+                }))
             }
             Self::RemoteHttp {
                 url,
@@ -577,14 +579,17 @@ impl CogSource {
                 )
                 .await;
                 match res {
-                    Ok(rr) => Ok(rr.total_size.map(|tot| {
-                        let tail = if rr.bytes.len() as u64 > suffix_bytes {
-                            rr.bytes.slice((rr.bytes.len() - suffix_bytes as usize)..)
-                        } else {
-                            rr.bytes
-                        };
-                        (tail, tot)
-                    })),
+                    Ok(mut rr) => {
+                        if rr.total_size.is_none() {
+                            return Ok(None);
+                        }
+                        if rr.bytes.len() as u64 > suffix_bytes {
+                            rr.bytes = rr
+                                .bytes
+                                .slice((rr.bytes.len() - suffix_bytes as usize)..);
+                        }
+                        Ok(Some(rr))
+                    }
                     Err(IoError::HttpStatus { status: 416, .. })
                     | Err(IoError::RangeNotSupported { .. })
                     | Err(IoError::ResponseTooLarge { .. }) => Ok(None),
@@ -601,7 +606,7 @@ impl CogSource {
                 limiter,
             } => {
                 let range_hdr = format!("bytes=-{suffix_bytes}");
-                let res = crate::s3::fetch_s3_suffix_with_size(
+                let res = crate::s3::fetch_s3_suffix_with_meta(
                     &crate::s3::S3RequestContext {
                         client,
                         cfg: s3_cfg,
@@ -616,16 +621,18 @@ impl CogSource {
                 )
                 .await;
                 match res {
-                    Ok((bytes, Some(tot))) => {
-                        let tail = if bytes.len() as u64 > suffix_bytes {
-                            bytes.slice((bytes.len() - suffix_bytes as usize)..)
-                        } else {
-                            bytes
-                        };
-                        Ok(Some((tail, tot)))
+                    Ok(mut rr) => {
+                        if rr.total_size.is_none() {
+                            return Ok(None);
+                        }
+                        if rr.bytes.len() as u64 > suffix_bytes {
+                            rr.bytes = rr
+                                .bytes
+                                .slice((rr.bytes.len() - suffix_bytes as usize)..);
+                        }
+                        Ok(Some(rr))
                     }
-                    Ok((_, None))
-                    | Err(IoError::HttpStatus { status: 416, .. })
+                    Err(IoError::HttpStatus { status: 416, .. })
                     | Err(IoError::RangeNotSupported { .. })
                     | Err(IoError::ResponseTooLarge { .. }) => Ok(None),
                     Err(e) => Err(e),
@@ -640,7 +647,7 @@ impl CogSource {
                 metrics,
                 limiter,
             } => {
-                let res = crate::cloud::fetch_gcs_suffix_with_size(
+                let res = crate::cloud::fetch_gcs_suffix_with_meta(
                     &crate::cloud::GcsRequestContext {
                         client,
                         cfg,
@@ -654,8 +661,8 @@ impl CogSource {
                 )
                 .await;
                 match res {
-                    Ok((tail, Some(tot))) => Ok(Some((tail, tot))),
-                    Ok((_, None))
+                    Ok(rr) if rr.total_size.is_some() => Ok(Some(rr)),
+                    Ok(_)
                     | Err(IoError::HttpStatus { status: 416, .. })
                     | Err(IoError::RangeNotSupported { .. })
                     | Err(IoError::ResponseTooLarge { .. }) => Ok(None),
@@ -670,7 +677,7 @@ impl CogSource {
                 metrics,
                 limiter,
             } => {
-                let res = crate::cloud::fetch_azure_suffix_with_size_with_cache(
+                let res = crate::cloud::fetch_azure_suffix_with_meta_with_cache(
                     client,
                     target,
                     cfg,
@@ -681,8 +688,8 @@ impl CogSource {
                 )
                 .await;
                 match res {
-                    Ok((tail, Some(tot))) => Ok(Some((tail, tot))),
-                    Ok((_, None))
+                    Ok(rr) if rr.total_size.is_some() => Ok(Some(rr)),
+                    Ok(_)
                     | Err(IoError::HttpStatus { status: 416, .. })
                     | Err(IoError::RangeNotSupported { .. })
                     | Err(IoError::ResponseTooLarge { .. }) => Ok(None),
@@ -690,6 +697,22 @@ impl CogSource {
                 }
             }
         }
+    }
+
+    /// Fetch the last `suffix_bytes` of this source AND its total byte size in a single round-trip
+    /// using HTTP `Range: bytes=-{suffix_bytes}` + `Content-Range` (supported by HTTP(S) and S3).
+    ///
+    /// Returns `Ok(None)` when the backend does not support suffix ranges, the origin rejects
+    /// suffix ranges (`416` / `RangeNotSupported`), or `Content-Range` omits the total size, so
+    /// callers can transparently fall back to `size()` + `fetch_range()`.
+    pub async fn fetch_suffix_with_size(
+        &self,
+        suffix_bytes: u64,
+    ) -> Result<Option<(Bytes, u64)>, IoError> {
+        Ok(self
+            .fetch_suffix_with_meta(suffix_bytes)
+            .await?
+            .and_then(|rr| rr.total_size.map(|tot| (rr.bytes, tot))))
     }
 
     /// Return the total byte length of this source (`Ok(None)` on `404`), using a 1-byte
