@@ -1312,3 +1312,1400 @@ pub async fn compute_mosaic_empty_polygon_stats<S: CogBlockStore>(
         Vec::new(),
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_catalog::{InMemoryCatalog, SceneEntry};
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_kernel::ExprProgram;
+    use cogzilla_tiff::geotiff::{
+        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
+    };
+    use serde_json::json;
+
+    use crate::mosaic::catalog_ops::{CatalogFilterParams, ResolvedMosaic};
+
+    fn make_f32_cog(
+        planes: &[Vec<f32>],
+        w: u32,
+        h: u32,
+        bbox: [f64; 4],
+        nodata: Option<f32>,
+    ) -> Vec<u8> {
+        let n_px = (w * h) as usize;
+        let mut values = Vec::with_capacity(planes.len() * n_px);
+        for plane in planes {
+            assert_eq!(plane.len(), n_px);
+            for &v in plane {
+                values.push(f64::from(v));
+            }
+        }
+        write_geotiff_typed_f64_with_nodata_and_options(
+            &values,
+            planes.len(),
+            SampleType::Float32,
+            nodata.map(f64::from),
+            GeoTiffGridSpec {
+                width: w,
+                height: h,
+                bbox,
+                epsg: 4326,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        )
+        .to_vec()
+    }
+
+    fn make_f64_cog(
+        planes: &[Vec<f64>],
+        w: u32,
+        h: u32,
+        bbox: [f64; 4],
+        nodata: Option<f64>,
+    ) -> Vec<u8> {
+        let n_px = (w * h) as usize;
+        let mut values = Vec::with_capacity(planes.len() * n_px);
+        for plane in planes {
+            assert_eq!(plane.len(), n_px);
+            values.extend_from_slice(plane);
+        }
+        write_geotiff_typed_f64_with_nodata_and_options(
+            &values,
+            planes.len(),
+            SampleType::Float64,
+            nodata,
+            GeoTiffGridSpec {
+                width: w,
+                height: h,
+                bbox,
+                epsg: 4326,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        )
+        .to_vec()
+    }
+
+    fn make_u8_cog(
+        planes: &[Vec<u8>],
+        w: u32,
+        h: u32,
+        bbox: [f64; 4],
+        nodata: Option<u8>,
+    ) -> Vec<u8> {
+        let n_px = (w * h) as usize;
+        let mut values = Vec::with_capacity(planes.len() * n_px);
+        for plane in planes {
+            assert_eq!(plane.len(), n_px);
+            for &v in plane {
+                if nodata == Some(v) {
+                    values.push(f64::NAN);
+                } else {
+                    values.push(f64::from(v));
+                }
+            }
+        }
+        write_geotiff_typed_f64_with_nodata_and_options(
+            &values,
+            planes.len(),
+            SampleType::Uint8,
+            nodata.map(f64::from),
+            GeoTiffGridSpec {
+                width: w,
+                height: h,
+                bbox,
+                epsg: 4326,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        )
+        .to_vec()
+    }
+
+    fn default_bbox_opts(selection: Selection) -> MosaicBboxCompositeOpts<'static> {
+        MosaicBboxCompositeOpts {
+            pixel_selection: selection,
+            nodata: None,
+            unscale: false,
+            return_mask: true,
+            bidx_empty: true,
+            has_expr: false,
+            has_algorithm: false,
+            has_custom_colormap: false,
+            colormap: ColormapName::Grayscale,
+            color_formula: None,
+            quality_expr: None,
+        }
+    }
+
+    fn default_stats_opts(selection: Selection) -> MosaicStatsOpts<'static> {
+        MosaicStatsOpts {
+            pixel_selection: selection,
+            nodata: None,
+            unscale: false,
+            resample: ResampleMode::Nearest,
+            max_size: 256,
+            width: None,
+            height: None,
+            bidx: &[],
+            assets: &[],
+            expr_raw: None,
+            orig_expr_raw: None,
+            quality_expr: None,
+        }
+    }
+
+    fn simple_paint_fn(
+        sel: Selected,
+        total_px: usize,
+        _bands: &RenderStyle,
+        _lut: Option<&CustomColormap>,
+    ) -> Result<Vec<u8>, TilerError> {
+        let mut rgba = vec![0u8; total_px * 4];
+        for i in 0..total_px {
+            let v = sel.values[i];
+            if v.is_finite() {
+                let c = v.round().clamp(0.0, 255.0) as u8;
+                rgba[i * 4] = c;
+                rgba[i * 4 + 1] = c;
+                rgba[i * 4 + 2] = c;
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        Ok(rgba)
+    }
+
+    fn decode_f32_le(bytes: &[u8]) -> Vec<f32> {
+        assert_eq!(bytes.len() % 4, 0);
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn decode_f64_le(bytes: &[u8]) -> Vec<f64> {
+        assert_eq!(bytes.len() % 8, 0);
+        bytes
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .collect()
+    }
+
+    fn rect_polygon_mask(bbox: [f64; 4]) -> PolygonMask {
+        let [minx, miny, maxx, maxy] = bbox;
+        let gj = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [minx, miny],
+                [maxx, miny],
+                [maxx, maxy],
+                [minx, maxy],
+                [minx, miny]
+            ]]
+        });
+        let (pm, _) = PolygonMask::from_geojson(&gj).expect("valid polygon");
+        pm
+    }
+
+    fn single_band_style() -> RenderStyle {
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        }
+    }
+
+    #[tokio::test]
+    async fn bbox_composite_empty_scenes_and_all_unreadable_return_errors() {
+        let tiler = TilerContext::new(MemoryByteStore::new(), 4 * 1024 * 1024);
+        let opts = default_bbox_opts(Selection::First);
+
+        let err = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &[],
+            [0.0, 0.0, 1.0, 1.0],
+            &CrsModel::Geographic,
+            4,
+            4,
+            None,
+            &opts,
+            OutputFormat::RawF32,
+            "application/octet-stream",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| OutputFormat::RawF32,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        )
+        .await
+        .expect_err("empty scenes must return NotFound");
+        assert!(matches!(err, TilerError::NotFound(_)), "got {err:?}");
+
+        let missing = vec![vec!["mem://composite_ops_missing_scene.tif".to_string()]];
+        let err = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &missing,
+            [0.0, 0.0, 1.0, 1.0],
+            &CrsModel::Geographic,
+            4,
+            4,
+            None,
+            &opts,
+            OutputFormat::RawF32,
+            "application/octet-stream",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| OutputFormat::RawF32,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        )
+        .await
+        .expect_err("unreadable scenes must return error");
+        assert!(
+            matches!(err, TilerError::BadGateway(_)),
+            "expected BadGateway for missing asset, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bbox_composite_rejects_multiband_and_exprmulti_for_visual_output() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 2.0, 2.0];
+        let uri = "mem://composite_ops_visual_guard.tif";
+        store.insert(
+            uri,
+            make_f32_cog(
+                &[vec![1.0; 16], vec![2.0; 16], vec![3.0; 16], vec![4.0; 16]],
+                4,
+                4,
+                bbox,
+                None,
+            ),
+        );
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![vec![uri.to_string()]];
+        let opts = default_bbox_opts(Selection::First);
+
+        // MultiBand with 4 bands on visual RawRgba + Selection::First -> BadRequest.
+        let err = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &scenes,
+            bbox,
+            &CrsModel::Geographic,
+            4,
+            4,
+            None,
+            &opts,
+            OutputFormat::RawRgba,
+            "application/octet-stream",
+            |_, _| {
+                Ok(RenderStyle::MultiBand {
+                    bands_1based: vec![1, 2, 3, 4],
+                })
+            },
+            |_, _, _| OutputFormat::RawRgba,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        )
+        .await
+        .expect_err("MultiBand on visual output should be rejected");
+        match err {
+            TilerError::BadRequest(msg) => assert!(msg.contains("multi-band bidx"), "{msg}"),
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+
+        // ExprMulti with 2 expressions on visual RawRgba + Selection::First -> BadRequest.
+        let err = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &scenes,
+            bbox,
+            &CrsModel::Geographic,
+            4,
+            4,
+            None,
+            &opts,
+            OutputFormat::RawRgba,
+            "application/octet-stream",
+            |_, _| {
+                Ok(RenderStyle::ExprMulti {
+                    progs: vec![
+                        ExprProgram::compile("b1").unwrap(),
+                        ExprProgram::compile("b2").unwrap(),
+                    ],
+                })
+            },
+            |_, _, _| OutputFormat::RawRgba,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        )
+        .await
+        .expect_err("ExprMulti on visual output should be rejected");
+        match err {
+            TilerError::BadRequest(msg) => {
+                assert!(msg.contains("unsupported expression count 2"), "{msg}");
+            }
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bbox_composite_single_scene_first_fast_path_and_wrap_output() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 2.0, 2.0];
+        let uri = "mem://composite_ops_single_fast.tif";
+        store.insert(uri, make_f32_cog(&[vec![42.5; 16]], 4, 4, bbox, None));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![vec![uri.to_string()]];
+        let opts = default_bbox_opts(Selection::First);
+
+        let wrapped_flag = std::sync::atomic::AtomicBool::new(false);
+        let (bytes, used, failed) = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &scenes,
+            bbox,
+            &CrsModel::Geographic,
+            4,
+            4,
+            None,
+            &opts,
+            OutputFormat::RawF32,
+            "application/octet-stream",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| OutputFormat::RawF32,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, f, is_raw| {
+                assert_eq!(f, OutputFormat::RawF32);
+                assert!(is_raw);
+                wrapped_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                b
+            },
+        )
+        .await
+        .expect("single-scene fast path should succeed");
+
+        assert!(wrapped_flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(used, vec![uri.to_string()]);
+        assert!(failed.is_empty());
+        let vals = decode_f32_le(&bytes);
+        assert_eq!(vals.len(), 16);
+        assert!(vals.iter().all(|&v| (v - 42.5).abs() < 1e-5));
+    }
+
+    #[tokio::test]
+    async fn bbox_composite_multi_scene_rgba_first_fills_holes_skips_failed_and_early_exits() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 2.0, 2.0];
+        // 4x2 grid: left 2 cols valid (100), right 2 cols nodata (0)
+        let s1_plane = vec![100u8, 100, 0, 0, 100, 100, 0, 0];
+        // 4x2 grid: all valid (left=50, right=200) -> only right should fill holes
+        let s2_plane = vec![50u8, 50, 200, 200, 50, 50, 200, 200];
+        // 4x2 grid: all valid (250) -> should never be reached due to early exit
+        let s3_plane = vec![250u8; 8];
+
+        let u_missing = "mem://composite_ops_rgba_missing.tif";
+        let u1 = "mem://composite_ops_rgba_s1.tif";
+        let u2 = "mem://composite_ops_rgba_s2.tif";
+        let u3 = "mem://composite_ops_rgba_s3.tif";
+        store.insert(u1, make_u8_cog(&[s1_plane], 4, 2, bbox, Some(0)));
+        store.insert(u2, make_u8_cog(&[s2_plane], 4, 2, bbox, Some(0)));
+        store.insert(u3, make_u8_cog(&[s3_plane], 4, 2, bbox, Some(0)));
+
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![
+            vec![u_missing.to_string()],
+            vec![u1.to_string()],
+            vec![u2.to_string()],
+            vec![u3.to_string()],
+        ];
+        let opts = default_bbox_opts(Selection::First);
+
+        let (rgba, used, failed) = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &scenes,
+            bbox,
+            &CrsModel::Geographic,
+            4,
+            2,
+            None,
+            &opts,
+            OutputFormat::RawRgba,
+            "application/octet-stream",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| OutputFormat::RawRgba,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        )
+        .await
+        .expect("multi-scene RGBA first should succeed");
+
+        assert_eq!(failed, vec![u_missing.to_string()]);
+        assert_eq!(used, vec![u1.to_string(), u2.to_string()]);
+        assert_eq!(rgba.len(), 4 * 2 * 4);
+        for y in 0..2 {
+            for x in 0..4 {
+                let idx = (y * 4 + x) * 4;
+                let expected = if x < 2 { 100 } else { 200 };
+                assert_eq!(rgba[idx], expected, "pixel ({x},{y}) R mismatch");
+                assert_eq!(rgba[idx + 3], 255, "pixel ({x},{y}) A mismatch");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bbox_composite_multi_scene_f64_first_and_npy_f64() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 2.0, 2.0];
+        let hi_a = 1_000_000_000.25_f64;
+        let hi_b = 1_000_000_000.75_f64;
+        // Scene 1: left half = hi_a, right half = NaN
+        let p1 = vec![hi_a, hi_a, f64::NAN, f64::NAN, hi_a, hi_a, f64::NAN, f64::NAN];
+        // Scene 2: all hi_b (fills right half only)
+        let p2 = vec![hi_b; 8];
+        let u1 = "mem://composite_ops_f64_first_1.tif";
+        let u2 = "mem://composite_ops_f64_first_2.tif";
+        store.insert(u1, make_f64_cog(&[p1], 4, 2, bbox, Some(-9999.0)));
+        store.insert(u2, make_f64_cog(&[p2], 4, 2, bbox, Some(-9999.0)));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![vec![u1.to_string()], vec![u2.to_string()]];
+        let opts = default_bbox_opts(Selection::First);
+
+        // RawF64 preserves exact f64 precision.
+        let (raw, used, failed) = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &scenes,
+            bbox,
+            &CrsModel::Geographic,
+            4,
+            2,
+            None,
+            &opts,
+            OutputFormat::RawF64,
+            "application/octet-stream",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| OutputFormat::RawF64,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        )
+        .await
+        .expect("RawF64 first should succeed");
+        assert_eq!(used, vec![u1.to_string(), u2.to_string()]);
+        assert!(failed.is_empty());
+        let vals = decode_f64_le(&raw);
+        assert_eq!(vals.len(), 8);
+        for y in 0..2 {
+            for x in 0..4 {
+                let expected = if x < 2 { hi_a } else { hi_b };
+                assert_eq!(vals[y * 4 + x], expected, "pixel ({x},{y})");
+            }
+        }
+
+        // NpyF64 encodes a valid NumPy header with float64 dtype.
+        let (npy, _, _) = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &scenes,
+            bbox,
+            &CrsModel::Geographic,
+            4,
+            2,
+            None,
+            &opts,
+            OutputFormat::NpyF64,
+            "application/x-npy",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| OutputFormat::NpyF64,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        )
+        .await
+        .expect("NpyF64 first should succeed");
+        assert!(npy.starts_with(b"\x93NUMPY"));
+        let header = String::from_utf8_lossy(&npy[..npy.len().min(128)]);
+        assert!(header.contains("<f8"), "expected <f8 in header: {header}");
+    }
+
+    #[tokio::test]
+    async fn bbox_composite_multi_scene_f64_mean_and_count_with_poly_mask() {
+        let store = MemoryByteStore::new();
+        let full_bbox = [0.0, 0.0, 2.0, 2.0];
+        let right_bbox = [1.0, 0.0, 2.0, 2.0];
+        let u1 = "mem://composite_ops_f64_fold_1.tif";
+        let u2 = "mem://composite_ops_f64_fold_2.tif";
+        store.insert(u1, make_f64_cog(&[vec![10.0; 16]], 4, 4, full_bbox, None));
+        store.insert(u2, make_f64_cog(&[vec![30.0; 8]], 2, 4, right_bbox, None));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![vec![u1.to_string()], vec![u2.to_string()]];
+
+        // Mean in RawF64: left half = 10.0, right half = (10 + 30)/2 = 20.0
+        let mean_opts = default_bbox_opts(Selection::Mean);
+        let (raw_mean, _, _) = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &scenes,
+            full_bbox,
+            &CrsModel::Geographic,
+            4,
+            4,
+            None,
+            &mean_opts,
+            OutputFormat::RawF64,
+            "application/octet-stream",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| OutputFormat::RawF64,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        )
+        .await
+        .expect("RawF64 mean should succeed");
+        let vals = decode_f64_le(&raw_mean);
+        assert_eq!(vals.len(), 16);
+        for y in 0..4 {
+            for x in 0..4 {
+                let expected = if x < 2 { 10.0 } else { 20.0 };
+                assert!(
+                    (vals[y * 4 + x] - expected).abs() < 1e-9,
+                    "({x},{y}): got {}, expected {expected}",
+                    vals[y * 4 + x]
+                );
+            }
+        }
+
+        // Count in RawF64 with poly_mask covering only the bottom half [0, 0, 2, 1].
+        let bottom_mask = rect_polygon_mask([0.0, 0.0, 2.0, 1.0]);
+        let count_opts = default_bbox_opts(Selection::Count);
+        let (raw_count, _, _) = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &scenes,
+            full_bbox,
+            &CrsModel::Geographic,
+            4,
+            4,
+            Some(&bottom_mask),
+            &count_opts,
+            OutputFormat::RawF64,
+            "application/octet-stream",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| OutputFormat::RawF64,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        )
+        .await
+        .expect("RawF64 count with poly_mask should succeed");
+        let counts = decode_f64_le(&raw_count);
+        assert_eq!(counts.len(), 16);
+        // Row 0 (y in [1.5, 2.0]) is strictly outside [0, 0, 2, 1] -> NaN.
+        for x in 0..4 {
+            assert!(counts[x].is_nan(), "top row col {x} should be NaN");
+        }
+        // Row 3 (y in [0.0, 0.5]) is strictly inside -> left=1.0, right=2.0.
+        for x in 0..4 {
+            let expected = if x < 2 { 1.0 } else { 2.0 };
+            assert_eq!(counts[3 * 4 + x], expected, "bottom row col {x}");
+        }
+
+        // Count in NpyF64 uses Uint8 dtype when scenes.len() <= 255.
+        let (npy_count, _, _) = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &scenes,
+            full_bbox,
+            &CrsModel::Geographic,
+            4,
+            4,
+            Some(&bottom_mask),
+            &count_opts,
+            OutputFormat::NpyF64,
+            "application/x-npy",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| OutputFormat::NpyF64,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        )
+        .await
+        .expect("NpyF64 count should succeed");
+        assert!(npy_count.starts_with(b"\x93NUMPY"));
+        let header = String::from_utf8_lossy(&npy_count[..npy_count.len().min(128)]);
+        assert!(header.contains("|u1"), "expected |u1 in header: {header}");
+    }
+
+    #[tokio::test]
+    async fn bbox_composite_f32_fold_mean_count_poly_mask_npy_and_visual_paint() {
+        let store = MemoryByteStore::new();
+        let full_bbox = [0.0, 0.0, 2.0, 2.0];
+        let right_bbox = [1.0, 0.0, 2.0, 2.0];
+        let u1 = "mem://composite_ops_f32_fold_1.tif";
+        let u2 = "mem://composite_ops_f32_fold_2.tif";
+        store.insert(u1, make_f32_cog(&[vec![40.0; 16]], 4, 4, full_bbox, None));
+        store.insert(u2, make_f32_cog(&[vec![80.0; 8]], 2, 4, right_bbox, None));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![vec![u1.to_string()], vec![u2.to_string()]];
+
+        // Mean in RawF32
+        let mean_opts = default_bbox_opts(Selection::Mean);
+        let (raw_mean, _, _) = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &scenes,
+            full_bbox,
+            &CrsModel::Geographic,
+            4,
+            4,
+            None,
+            &mean_opts,
+            OutputFormat::RawF32,
+            "application/octet-stream",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| OutputFormat::RawF32,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        )
+        .await
+        .expect("RawF32 mean should succeed");
+        let vals = decode_f32_le(&raw_mean);
+        for y in 0..4 {
+            for x in 0..4 {
+                let expected = if x < 2 { 40.0 } else { 60.0 };
+                assert!((vals[y * 4 + x] - expected).abs() < 1e-4);
+            }
+        }
+
+        // Mean in Npy
+        let (npy_mean, _, _) = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &scenes,
+            full_bbox,
+            &CrsModel::Geographic,
+            4,
+            4,
+            None,
+            &mean_opts,
+            OutputFormat::Npy,
+            "application/x-npy",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| OutputFormat::Npy,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        )
+        .await
+        .expect("Npy mean should succeed");
+        assert!(npy_mean.starts_with(b"\x93NUMPY"));
+
+        // Count in RawF32 with poly_mask
+        let bottom_mask = rect_polygon_mask([0.0, 0.0, 2.0, 1.0]);
+        let count_opts = default_bbox_opts(Selection::Count);
+        let (raw_count, _, _) = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &scenes,
+            full_bbox,
+            &CrsModel::Geographic,
+            4,
+            4,
+            Some(&bottom_mask),
+            &count_opts,
+            OutputFormat::RawF32,
+            "application/octet-stream",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| OutputFormat::RawF32,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        )
+        .await
+        .expect("RawF32 count with poly_mask should succeed");
+        let counts = decode_f32_le(&raw_count);
+        for x in 0..4 {
+            assert!(counts[x].is_nan(), "top row col {x} should be NaN");
+            let expected = if x < 2 { 1.0 } else { 2.0 };
+            assert_eq!(counts[3 * 4 + x], expected, "bottom row col {x}");
+        }
+
+        // Mean in visual RawRgba goes through paint_fn + encode_mosaic_rgba_output
+        let (rgba, _, _) = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &scenes,
+            full_bbox,
+            &CrsModel::Geographic,
+            4,
+            4,
+            None,
+            &mean_opts,
+            OutputFormat::RawRgba,
+            "application/octet-stream",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| OutputFormat::RawRgba,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        )
+        .await
+        .expect("RawRgba mean should succeed");
+        assert_eq!(rgba.len(), 16 * 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                let idx = (y * 4 + x) * 4;
+                let expected = if x < 2 { 40 } else { 60 };
+                assert_eq!(rgba[idx], expected);
+                assert_eq!(rgba[idx + 3], 255);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bbox_composite_by_last_band_auto_promotes_and_selects_highest() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 2.0, 2.0];
+        // 4x2, 2 bands: band 1 = data, band 2 = quality score
+        let s1_data = vec![10.0; 8];
+        let s1_qual = vec![0.3, 0.3, 0.9, 0.9, 0.3, 0.3, 0.9, 0.9];
+        let s2_data = vec![90.0; 8];
+        let s2_qual = vec![0.8, 0.8, 0.2, 0.2, 0.8, 0.8, 0.2, 0.2];
+        let u1 = "mem://composite_ops_highest_1.tif";
+        let u2 = "mem://composite_ops_highest_2.tif";
+        store.insert(u1, make_f32_cog(&[s1_data, s1_qual], 4, 2, bbox, None));
+        store.insert(u2, make_f32_cog(&[s2_data, s2_qual], 4, 2, bbox, None));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![vec![u1.to_string()], vec![u2.to_string()]];
+
+        // bidx_empty=true + SingleBand -> auto-promoted to MultiBand([1, 2]) for Selection::LastBandHigh
+        let opts = default_bbox_opts(Selection::LastBandHigh);
+        let (raw, _, _) = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &scenes,
+            bbox,
+            &CrsModel::Geographic,
+            4,
+            2,
+            None,
+            &opts,
+            OutputFormat::RawF32,
+            "application/octet-stream",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| OutputFormat::RawF32,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        )
+        .await
+        .expect("Selection::LastBandHigh should succeed");
+
+        let vals = decode_f32_le(&raw);
+        assert_eq!(vals.len(), 8, "quality band must be dropped from output");
+        for y in 0..2 {
+            for x in 0..4 {
+                let expected = if x < 2 { 90.0 } else { 10.0 };
+                assert!(
+                    (vals[y * 4 + x] - expected).abs() < 1e-4,
+                    "({x},{y}): got {}, expected {expected}",
+                    vals[y * 4 + x]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_mosaic_stats_bands_expr_bidx_bounds_and_descriptions() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let u1 = "mem://composite_ops_resolve_bands_1.tif";
+        let u2 = "mem://composite_ops_resolve_bands_2.tif";
+        store.insert(
+            u1,
+            make_f32_cog(&[vec![1.0; 4], vec![2.0; 4], vec![3.0; 4]], 2, 2, bbox, None),
+        );
+        store.insert(u2, make_f32_cog(&[vec![4.0; 4]], 2, 2, bbox, None));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let c1 = tiler.open_cog(u1).await.unwrap();
+        let c2 = tiler.open_cog(u2).await.unwrap();
+
+        let no_expr = |_, _| -> Result<RenderStyle, TilerError> { unreachable!() };
+
+        // Empty bidx -> all 3 bands
+        let opts_all = default_stats_opts(Selection::First);
+        let (bidx, descs, tmpl) = resolve_mosaic_stats_bands(
+            std::slice::from_ref(&c1),
+            3,
+            SampleType::Float32,
+            &opts_all,
+            &no_expr,
+        )
+        .unwrap();
+        assert_eq!(bidx, vec![1, 2, 3]);
+        assert_eq!(descs, vec!["b1", "b2", "b3"]);
+        assert!(tmpl.is_none());
+
+        // Explicit bidx subset
+        let mut opts_sub = default_stats_opts(Selection::First);
+        opts_sub.bidx = &[3, 1];
+        let (bidx, descs, _) = resolve_mosaic_stats_bands(
+            std::slice::from_ref(&c1),
+            3,
+            SampleType::Float32,
+            &opts_sub,
+            &no_expr,
+        )
+        .unwrap();
+        assert_eq!(bidx, vec![3, 1]);
+        assert_eq!(descs, vec!["b3", "b1"]);
+
+        // Out-of-range bidx (0 and > data_bands)
+        let mut opts_zero = default_stats_opts(Selection::First);
+        opts_zero.bidx = &[0];
+        assert!(matches!(
+            resolve_mosaic_stats_bands(
+                std::slice::from_ref(&c1),
+                3,
+                SampleType::Float32,
+                &opts_zero,
+                &no_expr
+            ),
+            Err(TilerError::BadRequest(_))
+        ));
+        let mut opts_high = default_stats_opts(Selection::First);
+        opts_high.bidx = &[4];
+        assert!(matches!(
+            resolve_mosaic_stats_bands(
+                std::slice::from_ref(&c1),
+                3,
+                SampleType::Float32,
+                &opts_high,
+                &no_expr
+            ),
+            Err(TilerError::BadRequest(_))
+        ));
+
+        // Multi-COG uses opts.assets for band descriptions with b{b} fallback
+        let assets = vec!["red".to_string()];
+        let mut opts_multi = default_stats_opts(Selection::First);
+        opts_multi.assets = &assets;
+        let (bidx, descs, _) = resolve_mosaic_stats_bands(
+            &[c1.clone(), c2.clone()],
+            2,
+            SampleType::Float32,
+            &opts_multi,
+            &no_expr,
+        )
+        .unwrap();
+        assert_eq!(bidx, vec![1, 2]);
+        assert_eq!(descs, vec!["red", "b2"]);
+
+        // Expression path splits orig_expr_raw on `;`, trims, skips empty, falls back to b{i+1}
+        let mut opts_expr = default_stats_opts(Selection::First);
+        opts_expr.expr_raw = Some("b1+b2;b2-b1;b3");
+        opts_expr.orig_expr_raw = Some(" sum ; ; diff ");
+        let (bidx, descs, tmpl) = resolve_mosaic_stats_bands(
+            &[c1],
+            3,
+            SampleType::Float32,
+            &opts_expr,
+            &|_, _| {
+                Ok(RenderStyle::ExprMulti {
+                    progs: vec![
+                        ExprProgram::compile("b1+b2").unwrap(),
+                        ExprProgram::compile("b2-b1").unwrap(),
+                        ExprProgram::compile("b3").unwrap(),
+                    ],
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(bidx, vec![1, 2, 3]);
+        assert_eq!(descs, vec!["sum", "diff", "b3"]);
+        assert!(tmpl.is_some());
+    }
+
+    #[test]
+    fn build_empty_mosaic_stats_json_count_by_last_band_and_standard() {
+        let stats_opts = StatsOptions::default();
+
+        // Selection::Count -> single "b1" key with description "count"
+        let opts_count = default_stats_opts(Selection::Count);
+        let j_count = build_empty_mosaic_stats_json(
+            &[1, 2, 3],
+            &["r".into(), "g".into(), "b".into()],
+            Some(SampleType::Uint8),
+            Selection::Count,
+            &opts_count,
+            &stats_opts,
+            None,
+        );
+        let obj = j_count.as_object().unwrap();
+        assert_eq!(obj.len(), 1);
+        assert_eq!(obj["b1"]["description"], "count");
+        assert_eq!(obj["b1"]["count"], 0.0);
+
+        // Selection::LastBandHigh (by_last_band) drops the last quality band
+        let opts_hi = default_stats_opts(Selection::LastBandHigh);
+        let j_hi = build_empty_mosaic_stats_json(
+            &[1, 2, 3],
+            &["r".into(), "g".into(), "qa".into()],
+            Some(SampleType::Float32),
+            Selection::LastBandHigh,
+            &opts_hi,
+            &stats_opts,
+            None,
+        );
+        let obj = j_hi.as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert_eq!(obj["b1"]["description"], "r");
+        assert_eq!(obj["b2"]["description"], "g");
+        assert!(!obj.contains_key("b3"));
+
+        // Standard selection keeps all bands and respects expr_raw + geom_kind
+        let mut opts_mean = default_stats_opts(Selection::Mean);
+        opts_mean.expr_raw = Some("b1+b2");
+        let mask = rect_polygon_mask([0.0, 0.0, 1.0, 1.0]);
+        let gk = Some(cogzilla_zonal::geom_kind_for_mask(&mask));
+        let j_mean = build_empty_mosaic_stats_json(
+            &[1, 2],
+            &["red".into(), "nir".into()],
+            Some(SampleType::Uint16),
+            Selection::Mean,
+            &opts_mean,
+            &stats_opts,
+            gk,
+        );
+        let obj = j_mean.as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert_eq!(obj["b1"]["description"], "red");
+        assert_eq!(obj["b2"]["description"], "nir");
+        assert_eq!(obj["b1"]["count"], 0.0);
+    }
+
+    #[tokio::test]
+    async fn compute_stats_with_fold_empty_and_multiscene_first_mean_max_count() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 2.0, 2.0];
+        let u1 = "mem://composite_ops_stats_s1.tif";
+        let u2 = "mem://composite_ops_stats_s2.tif";
+        store.insert(u1, make_f32_cog(&[vec![10.0; 16]], 4, 4, bbox, None));
+        store.insert(u2, make_f32_cog(&[vec![30.0; 16]], 4, 4, bbox, None));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![vec![u1.to_string()], vec![u2.to_string()]];
+        let stats_opts = StatsOptions::default();
+
+        // Empty scenes -> NotFound
+        let err = compute_mosaic_scenes_statistics_with_fold(
+            &tiler,
+            &[],
+            bbox,
+            None,
+            &default_stats_opts(Selection::First),
+            &stats_opts,
+            |_, _| unreachable!(),
+            |_, _, _| (4, 4),
+        )
+        .await
+        .expect_err("empty scenes must fail");
+        assert!(matches!(err, TilerError::NotFound(_)));
+
+        // Selection::First early-exits after scene 1 fills all pixels
+        let (v_first, used_first) = compute_mosaic_scenes_statistics_with_fold(
+            &tiler,
+            &scenes,
+            bbox,
+            None,
+            &default_stats_opts(Selection::First),
+            &stats_opts,
+            |_, _| unreachable!(),
+            |_, _, _| (4, 4),
+        )
+        .await
+        .unwrap();
+        assert_eq!(used_first, vec![u1.to_string()]);
+        assert_eq!(v_first["b1"]["mean"], 10.0);
+
+        // Selection::Mean averages 10 and 30 -> 20
+        let (v_mean, used_mean) = compute_mosaic_scenes_statistics_with_fold(
+            &tiler,
+            &scenes,
+            bbox,
+            None,
+            &default_stats_opts(Selection::Mean),
+            &stats_opts,
+            |_, _| unreachable!(),
+            |_, _, _| (4, 4),
+        )
+        .await
+        .unwrap();
+        assert_eq!(used_mean, vec![u1.to_string(), u2.to_string()]);
+        assert_eq!(v_mean["b1"]["mean"], 20.0);
+        assert_eq!(v_mean["b1"]["min"], 20.0);
+        assert_eq!(v_mean["b1"]["max"], 20.0);
+
+        // Selection::Highest picks 30
+        let (v_max, _) = compute_mosaic_scenes_statistics_with_fold(
+            &tiler,
+            &scenes,
+            bbox,
+            None,
+            &default_stats_opts(Selection::Highest),
+            &stats_opts,
+            |_, _| unreachable!(),
+            |_, _, _| (4, 4),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v_max["b1"]["max"], 30.0);
+        assert_eq!(v_max["b1"]["min"], 30.0);
+
+        // Selection::Count reports 2.0 per pixel with description "count"
+        let (v_count, _) = compute_mosaic_scenes_statistics_with_fold(
+            &tiler,
+            &scenes,
+            bbox,
+            None,
+            &default_stats_opts(Selection::Count),
+            &stats_opts,
+            |_, _| unreachable!(),
+            |_, _, _| (4, 4),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v_count["b1"]["description"], "count");
+        assert_eq!(v_count["b1"]["mean"], 2.0);
+    }
+
+    #[tokio::test]
+    async fn compute_stats_with_fold_f64_precision_and_grid_polygon_mask() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 2.0, 2.0];
+        let hi_a = 1_000_000_000.25_f64;
+        let hi_b = 1_000_000_000.75_f64;
+        let u1 = "mem://composite_ops_stats_f64_1.tif";
+        let u2 = "mem://composite_ops_stats_f64_2.tif";
+        store.insert(u1, make_f64_cog(&[vec![hi_a; 16]], 4, 4, bbox, None));
+        store.insert(u2, make_f64_cog(&[vec![hi_b; 16]], 4, 4, bbox, None));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![vec![u1.to_string()], vec![u2.to_string()]];
+        let stats_opts = StatsOptions::default();
+
+        // Global f64 fold stats
+        let (v_global, _) = compute_mosaic_scenes_statistics_with_fold(
+            &tiler,
+            &scenes,
+            bbox,
+            None,
+            &default_stats_opts(Selection::Mean),
+            &stats_opts,
+            |_, _| unreachable!(),
+            |_, _, _| (4, 4),
+        )
+        .await
+        .unwrap();
+        let mean_global = v_global["b1"]["mean"].as_f64().unwrap();
+        assert!(
+            (mean_global - 1_000_000_000.5).abs() < 1e-6,
+            "expected exact f64 mean, got {mean_global}"
+        );
+
+        // Grid polygon-masked f64 fold stats (width/height set so it skips native exact path)
+        let poly = rect_polygon_mask([0.0, 0.0, 1.0, 1.0]);
+        let mut opts_poly = default_stats_opts(Selection::Mean);
+        opts_poly.width = Some(4);
+        opts_poly.height = Some(4);
+        let (v_poly, _) = compute_mosaic_scenes_statistics_with_fold(
+            &tiler,
+            &scenes,
+            bbox,
+            Some(&poly),
+            &opts_poly,
+            &stats_opts,
+            |_, _| unreachable!(),
+            |_, _, _| (4, 4),
+        )
+        .await
+        .unwrap();
+        let mean_poly = v_poly["b1"]["mean"].as_f64().unwrap();
+        assert!(
+            (mean_poly - 1_000_000_000.5).abs() < 1e-6,
+            "expected exact f64 polygon mean, got {mean_poly}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compute_stats_with_fold_native_exact_polygon_degenerate_bbox_and_oob() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 2.0, 2.0];
+        let u1 = "mem://composite_ops_stats_native_1.tif";
+        let u2 = "mem://composite_ops_stats_native_2.tif";
+        store.insert(u1, make_f32_cog(&[vec![12.0; 16]], 4, 4, bbox, None));
+        store.insert(u2, make_f32_cog(&[vec![28.0; 16]], 4, 4, bbox, None));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![vec![u1.to_string()], vec![u2.to_string()]];
+        let stats_opts = StatsOptions::default();
+
+        // Native exact mosaic fold fast path (poly_mask=Some, width/height/expr=None, single-asset scenes)
+        let poly = rect_polygon_mask([0.25, 0.25, 1.75, 1.75]);
+        let (v_exact, used_exact) = compute_mosaic_scenes_statistics_with_fold(
+            &tiler,
+            &scenes,
+            [0.25, 0.25, 1.75, 1.75],
+            Some(&poly),
+            &default_stats_opts(Selection::Mean),
+            &stats_opts,
+            |_, _| unreachable!(),
+            |_, _, _| (4, 4),
+        )
+        .await
+        .unwrap();
+        assert_eq!(used_exact.len(), 2);
+        let mean_exact = v_exact["b1"]["mean"].as_f64().unwrap();
+        assert!(
+            (mean_exact - 20.0).abs() < 1e-12,
+            "expected ~20.0, got {mean_exact}"
+        );
+
+        // Degenerate point bbox expands by 0.5 pixel and still computes valid stats
+        let (v_pt, _) = compute_mosaic_scenes_statistics_with_fold(
+            &tiler,
+            &scenes,
+            [1.0, 1.0, 1.0, 1.0],
+            None,
+            &default_stats_opts(Selection::First),
+            &stats_opts,
+            |_, _| unreachable!(),
+            |_, _, _| (1, 1),
+        )
+        .await
+        .unwrap();
+        assert!(v_pt["b1"]["count"].as_f64().unwrap() >= 1.0);
+        assert_eq!(v_pt["b1"]["mean"], 12.0);
+
+        // Out-of-bounds bbox with poly_mask + explicit dims -> empty stats JSON (count == 0)
+        let oob_bbox = [50.0, 50.0, 52.0, 52.0];
+        let oob_mask = rect_polygon_mask(oob_bbox);
+        let mut oob_opts = default_stats_opts(Selection::Mean);
+        oob_opts.width = Some(4);
+        oob_opts.height = Some(4);
+        let (v_oob, used_oob) = compute_mosaic_scenes_statistics_with_fold(
+            &tiler,
+            &scenes,
+            oob_bbox,
+            Some(&oob_mask),
+            &oob_opts,
+            &stats_opts,
+            |_, _| unreachable!(),
+            |_, _, _| (4, 4),
+        )
+        .await
+        .unwrap();
+        assert!(used_oob.is_empty());
+        assert_eq!(v_oob["b1"]["count"], 0.0);
+
+        // Out-of-bounds bbox without poly_mask -> NotFound
+        let err = compute_mosaic_scenes_statistics_with_fold(
+            &tiler,
+            &scenes,
+            oob_bbox,
+            None,
+            &default_stats_opts(Selection::Mean),
+            &stats_opts,
+            |_, _| unreachable!(),
+            |_, _, _| (4, 4),
+        )
+        .await
+        .expect_err("OOB without poly_mask must return NotFound");
+        assert!(matches!(err, TilerError::NotFound(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn compute_stats_with_fold_expression_and_max_size_clamping() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 4.0, 2.0];
+        let u1 = "mem://composite_ops_stats_expr.tif";
+        store.insert(
+            u1,
+            make_f32_cog(&[vec![10.0; 128], vec![30.0; 128]], 16, 8, bbox, None),
+        );
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![vec![u1.to_string()]];
+        let stats_opts = StatsOptions::default();
+
+        let mut opts = default_stats_opts(Selection::First);
+        opts.max_size = 4;
+        opts.expr_raw = Some("b1+b2");
+        opts.orig_expr_raw = Some("b1 + b2");
+
+        let (v, used) = compute_mosaic_scenes_statistics_with_fold(
+            &tiler,
+            &scenes,
+            bbox,
+            None,
+            &opts,
+            &stats_opts,
+            |_, _| {
+                Ok(RenderStyle::ExprVm {
+                    prog: ExprProgram::compile("b1 + b2").unwrap(),
+                    rescale: (0.0, 100.0),
+                    colormap: ColormapName::Grayscale,
+                })
+            },
+            |_, _, _| (4, 2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(used, vec![u1.to_string()]);
+        assert_eq!(v["b1"]["description"], "b1 + b2");
+        assert_eq!(v["b1"]["mean"], 40.0);
+        // 16x8 clamped to max_size=4 -> 4x2 = 8 pixels
+        assert_eq!(v["b1"]["count"], 8.0);
+    }
+
+    #[tokio::test]
+    async fn compute_mosaic_empty_polygon_stats_probed_and_fallbacks() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 2.0, 2.0];
+        let u1 = "mem://composite_ops_empty_poly_probed.tif";
+        store.insert(
+            u1,
+            make_f32_cog(&[vec![1.0; 4], vec![2.0; 4]], 2, 2, bbox, None),
+        );
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let mask = rect_polygon_mask([10.0, 10.0, 11.0, 11.0]);
+        let filter = CatalogFilterParams::default();
+        let stats_opts = StatsOptions::default();
+
+        // Probed path: catalog has a readable 2-band COG
+        let probed_cat = InMemoryCatalog::new(vec![SceneEntry {
+            uri: u1.to_string(),
+            bbox_3857: [0.0, 0.0, 100_000.0, 100_000.0],
+            priority: 1,
+        }]);
+        let mosaic_probed = ResolvedMosaic::Catalog {
+            catalog: Arc::new(probed_cat),
+        };
+        let (v_probed, used) = compute_mosaic_empty_polygon_stats(
+            &tiler,
+            &mosaic_probed,
+            &filter,
+            &mask,
+            &default_stats_opts(Selection::First),
+            &stats_opts,
+            |_, _| unreachable!(),
+        )
+        .await
+        .unwrap();
+        assert!(used.is_empty());
+        let obj = v_probed.as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert_eq!(obj["b1"]["count"], 0.0);
+        assert_eq!(obj["b2"]["count"], 0.0);
+
+        // Fallback paths: empty catalog (no readable scenes)
+        let empty_cat = InMemoryCatalog::new(vec![]);
+        let mosaic_empty = ResolvedMosaic::Catalog {
+            catalog: Arc::new(empty_cat),
+        };
+
+        // 1) orig_expr_raw fallback
+        let mut opts_expr = default_stats_opts(Selection::First);
+        opts_expr.orig_expr_raw = Some("ndvi ; ndwi");
+        let (v_expr, _) = compute_mosaic_empty_polygon_stats(
+            &tiler,
+            &mosaic_empty,
+            &filter,
+            &mask,
+            &opts_expr,
+            &stats_opts,
+            |_, _| unreachable!(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v_expr["b1"]["description"], "ndvi");
+        assert_eq!(v_expr["b2"]["description"], "ndwi");
+
+        // 2) bidx fallback
+        let mut opts_bidx = default_stats_opts(Selection::First);
+        opts_bidx.bidx = &[2, 4];
+        let (v_bidx, _) = compute_mosaic_empty_polygon_stats(
+            &tiler,
+            &mosaic_empty,
+            &filter,
+            &mask,
+            &opts_bidx,
+            &stats_opts,
+            |_, _| unreachable!(),
+        )
+        .await
+        .unwrap();
+        let obj = v_bidx.as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert!(obj.contains_key("b2"));
+        assert!(obj.contains_key("b4"));
+
+        // 3) assets fallback
+        let assets = vec!["red".to_string(), "nir".to_string()];
+        let mut opts_assets = default_stats_opts(Selection::First);
+        opts_assets.assets = &assets;
+        let (v_assets, _) = compute_mosaic_empty_polygon_stats(
+            &tiler,
+            &mosaic_empty,
+            &filter,
+            &mask,
+            &opts_assets,
+            &stats_opts,
+            |_, _| unreachable!(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v_assets["b1"]["description"], "red");
+        assert_eq!(v_assets["b2"]["description"], "nir");
+
+        // 4) default single-band fallback
+        let (v_def, _) = compute_mosaic_empty_polygon_stats(
+            &tiler,
+            &mosaic_empty,
+            &filter,
+            &mask,
+            &default_stats_opts(Selection::First),
+            &stats_opts,
+            |_, _| unreachable!(),
+        )
+        .await
+        .unwrap();
+        let obj = v_def.as_object().unwrap();
+        assert_eq!(obj.len(), 1);
+        assert_eq!(obj["b1"]["description"], "b1");
+    }
+}
