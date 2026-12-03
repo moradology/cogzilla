@@ -25,7 +25,7 @@ use hyper::Method;
 use cogzilla_tiler::RenderStyle;
 use crate::engine::{EngineError, TileEngine};
 use crate::stats::PolygonMask;
-use crate::tile_cache::{attach_cached_headers, push_redacted_asset_header};
+use crate::tile_cache::{TileHeaders, attach_cached_headers};
 
 use super::Resp;
 use crate::http::array_resolve::finalize_image_output;
@@ -153,8 +153,8 @@ pub(super) async fn render_temporal_mosaic_tile(
         } else {
             comp.used_assets
         };
-        let mut extra_headers = Vec::new();
-        push_redacted_asset_header(&mut extra_headers, "x-assets", &used);
+        let mut extra_headers = TileHeaders::new();
+        extra_headers.push_assets(&used);
         let fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { treq.format };
         let (bytes, out_ct) = encode_temporal_selected_output(
             comp.selected,
@@ -164,10 +164,10 @@ pub(super) async fn render_temporal_mosaic_tile(
         Ok((bytes, out_ct, extra_headers))
     }).await;
 
-    let extra_headers = cached.as_ref().ok().map(|t| Arc::clone(&t.extra_headers));
+    let extra_headers = cached.as_ref().ok().map(|t| (Arc::clone(&t.extra_headers), t.has_failed_assets()));
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
-    if let Some(extra) = extra_headers {
-        attach_cached_headers(&mut resp, &extra);
+    if let Some((extra, has_failed)) = extra_headers {
+        attach_cached_headers(&mut resp, &extra, has_failed);
     }
     attach_tile_geo_headers(&mut resp, tms, z, x, y, sc, pq);
     resp

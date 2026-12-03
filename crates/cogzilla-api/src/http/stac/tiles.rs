@@ -24,7 +24,7 @@ use crate::http::responses::{
     TileGeoOpts, attach_tile_geo_headers_opts, error_to_http_response, to_http_response_cached,
 };
 use crate::stac::StacSource;
-use crate::tile_cache::{attach_cached_headers, push_redacted_asset_header};
+use crate::tile_cache::{TileHeaders, attach_cached_headers};
 use std::sync::Arc;
 use cogzilla_tiler::stac::route_ops::check_stac_tile_bounds_native;
 use cogzilla_tiler::{RenderPlan, TilerOutputFormat};
@@ -107,8 +107,8 @@ pub(super) async fn handle_tile(
     }
 
     let cached = engine.tile_cache.get_or_render_with_etag_and_headers_policy(cache_key, cache_policy, || async move {
-        let mut extra_headers = Vec::new();
-        push_redacted_asset_header(&mut extra_headers, "x-assets", &plan.names);
+        let mut extra_headers = TileHeaders::new();
+        extra_headers.push_assets(&plan.names);
         let (bytes, ct, auto_etag) = stac_tile_in_its_type(engine, stac_array.clone(), stac_tile_source, async {
             let mut pq_stac = pq;
             let r = open_stac_tile_plan_for_render(engine, plan, &mut pq_stac, stac_prefix, true).await?;
@@ -212,10 +212,10 @@ pub(super) async fn handle_tile(
 
     #[cfg(feature = "pgstac")]
     if stac_prefix != "stac" && let Err(e) = &cached { return pgstac::engine_error(e); }
-    let extra_headers = cached.as_ref().ok().map(|t| Arc::clone(&t.extra_headers));
+    let extra_headers = cached.as_ref().ok().map(|t| (Arc::clone(&t.extra_headers), t.has_failed_assets()));
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
-    if let Some(extra) = extra_headers {
-        attach_cached_headers(&mut resp, &extra);
+    if let Some((extra, has_failed)) = extra_headers {
+        attach_cached_headers(&mut resp, &extra, has_failed);
     }
     if let (Some(z), Some(x), Some((y, sc, _))) = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)) {
         attach_tile_geo_headers_opts(&mut resp, tms, z, x, y, sc, stac_tile_geo);
