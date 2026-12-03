@@ -377,10 +377,26 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
         }
         return Ok(match exact_kind {
             cogzilla_raster::SampleType::Int64 => {
-                cogzilla_kernel::encode_npy_exact_i64(&out_i64, n_bands, h, w, return_mask)
+                let absent = (!return_mask).then(|| {
+                    cog.index.nodata_i64.or_else(|| {
+                        nodata_override
+                            .or(cog.index.nodata_f64)
+                            .filter(|v| v.is_finite() && v.fract() == 0.0)
+                            .map(|v| v as i64)
+                    })
+                }).flatten();
+                cogzilla_kernel::encode_npy_exact_i64(&out_i64, n_bands, h, w, absent, return_mask)
             }
             cogzilla_raster::SampleType::Uint64 => {
-                cogzilla_kernel::encode_npy_exact_u64(&out_u64, n_bands, h, w, return_mask)
+                let absent = (!return_mask).then(|| {
+                    cog.index.nodata_u64.or_else(|| {
+                        nodata_override
+                            .or(cog.index.nodata_f64)
+                            .filter(|v| v.is_finite() && v.fract() == 0.0 && *v >= 0.0)
+                            .map(|v| v as u64)
+                    })
+                }).flatten();
+                cogzilla_kernel::encode_npy_exact_u64(&out_u64, n_bands, h, w, absent, return_mask)
             }
             _ => unreachable!(),
         });
