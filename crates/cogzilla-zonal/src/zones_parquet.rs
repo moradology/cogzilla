@@ -2856,3 +2856,1287 @@ mod pruning_evidence_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod wkb_parsing_tests {
+    use super::*;
+
+    fn raw_point_le(x: f64, y: f64) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(21);
+        buf.push(1u8); // NDR (little-endian)
+        buf.extend_from_slice(&1u32.to_le_bytes()); // Point
+        buf.extend_from_slice(&x.to_le_bytes());
+        buf.extend_from_slice(&y.to_le_bytes());
+        buf
+    }
+
+    fn raw_linestring_le(pts: &[[f64; 2]]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(9 + pts.len() * 16);
+        buf.push(1u8);
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&(pts.len() as u32).to_le_bytes());
+        for [x, y] in pts {
+            buf.extend_from_slice(&x.to_le_bytes());
+            buf.extend_from_slice(&y.to_le_bytes());
+        }
+        buf
+    }
+
+    fn raw_polygon_le(rings: &[&[[f64; 2]]]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.push(1u8);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(rings.len() as u32).to_le_bytes());
+        for ring in rings {
+            buf.extend_from_slice(&(ring.len() as u32).to_le_bytes());
+            for [x, y] in *ring {
+                buf.extend_from_slice(&x.to_le_bytes());
+                buf.extend_from_slice(&y.to_le_bytes());
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn wkb_decodes_little_endian_point() {
+        let wkb = raw_point_le(-122.4194, 37.7749);
+        let (geom, srid) = wkb_to_zone_geometry(&wkb).unwrap();
+        assert_eq!(geom, ZoneGeometry::Point([-122.4194, 37.7749]));
+        assert_eq!(srid, None);
+    }
+
+    #[test]
+    fn wkb_decodes_big_endian_point() {
+        let mut wkb = Vec::with_capacity(21);
+        wkb.push(0u8); // XDR (big-endian)
+        wkb.extend_from_slice(&1u32.to_be_bytes());
+        wkb.extend_from_slice(&13.4050f64.to_be_bytes());
+        wkb.extend_from_slice(&52.5200f64.to_be_bytes());
+
+        let (geom, srid) = wkb_to_zone_geometry(&wkb).unwrap();
+        assert_eq!(geom, ZoneGeometry::Point([13.4050, 52.5200]));
+        assert_eq!(srid, None);
+    }
+
+    #[test]
+    fn wkb_decodes_nan_point_as_null() {
+        let wkb = raw_point_le(f64::NAN, f64::NAN);
+        let (geom, srid) = wkb_to_zone_geometry(&wkb).unwrap();
+        assert_eq!(geom, ZoneGeometry::Null);
+        assert_eq!(srid, None);
+    }
+
+    #[test]
+    fn wkb_decodes_linestring() {
+        let coords = [[0.0, 0.0], [1.5, 2.5], [3.0, -1.0]];
+        let wkb = raw_linestring_le(&coords);
+        let (geom, srid) = wkb_to_zone_geometry(&wkb).unwrap();
+        assert_eq!(geom, ZoneGeometry::LineString(coords.to_vec()));
+        assert_eq!(srid, None);
+    }
+
+    #[test]
+    fn wkb_decodes_empty_linestring_as_null() {
+        let wkb = raw_linestring_le(&[]);
+        let (geom, srid) = wkb_to_zone_geometry(&wkb).unwrap();
+        assert_eq!(geom, ZoneGeometry::Null);
+        assert_eq!(srid, None);
+    }
+
+    #[test]
+    fn wkb_decodes_polygon_with_hole() {
+        let outer = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]];
+        let hole = [[2.0, 2.0], [2.0, 4.0], [4.0, 4.0], [4.0, 2.0], [2.0, 2.0]];
+        let wkb = raw_polygon_le(&[&outer, &hole]);
+
+        let (geom, srid) = wkb_to_zone_geometry(&wkb).unwrap();
+        assert_eq!(
+            geom,
+            ZoneGeometry::Polygon(vec![outer.to_vec(), hole.to_vec()])
+        );
+        assert_eq!(srid, None);
+    }
+
+    #[test]
+    fn wkb_decodes_empty_polygon_as_null() {
+        let wkb = raw_polygon_le(&[]);
+        let (geom, srid) = wkb_to_zone_geometry(&wkb).unwrap();
+        assert_eq!(geom, ZoneGeometry::Null);
+        assert_eq!(srid, None);
+    }
+
+    #[test]
+    fn wkb_decodes_multipoint() {
+        let mut wkb = Vec::new();
+        wkb.push(1u8);
+        wkb.extend_from_slice(&4u32.to_le_bytes()); // MultiPoint
+        wkb.extend_from_slice(&2u32.to_le_bytes());
+        wkb.extend_from_slice(&raw_point_le(1.0, 2.0));
+        wkb.extend_from_slice(&raw_point_le(3.0, 4.0));
+
+        let (geom, srid) = wkb_to_zone_geometry(&wkb).unwrap();
+        assert_eq!(geom, ZoneGeometry::MultiPoint(vec![[1.0, 2.0], [3.0, 4.0]]));
+        assert_eq!(srid, None);
+    }
+
+    #[test]
+    fn wkb_decodes_multilinestring() {
+        let l1 = [[0.0, 0.0], [1.0, 1.0]];
+        let l2 = [[2.0, 2.0], [3.0, 4.0]];
+        let mut wkb = Vec::new();
+        wkb.push(1u8);
+        wkb.extend_from_slice(&5u32.to_le_bytes()); // MultiLineString
+        wkb.extend_from_slice(&2u32.to_le_bytes());
+        wkb.extend_from_slice(&raw_linestring_le(&l1));
+        wkb.extend_from_slice(&raw_linestring_le(&l2));
+
+        let (geom, srid) = wkb_to_zone_geometry(&wkb).unwrap();
+        assert_eq!(
+            geom,
+            ZoneGeometry::MultiLineString(vec![l1.to_vec(), l2.to_vec()])
+        );
+        assert_eq!(srid, None);
+    }
+
+    #[test]
+    fn wkb_decodes_multipolygon() {
+        let p1 = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]];
+        let p2_outer = [[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0], [10.0, 10.0]];
+        let p2_hole = [[12.0, 12.0], [12.0, 14.0], [14.0, 14.0], [14.0, 12.0], [12.0, 12.0]];
+        let mut wkb = Vec::new();
+        wkb.push(1u8);
+        wkb.extend_from_slice(&6u32.to_le_bytes()); // MultiPolygon
+        wkb.extend_from_slice(&2u32.to_le_bytes());
+        wkb.extend_from_slice(&raw_polygon_le(&[&p1]));
+        wkb.extend_from_slice(&raw_polygon_le(&[&p2_outer, &p2_hole]));
+
+        let (geom, srid) = wkb_to_zone_geometry(&wkb).unwrap();
+        assert_eq!(
+            geom,
+            ZoneGeometry::MultiPolygon(vec![
+                vec![p1.to_vec()],
+                vec![p2_outer.to_vec(), p2_hole.to_vec()],
+            ])
+        );
+        assert_eq!(srid, None);
+    }
+
+    #[test]
+    fn wkb_decodes_geometry_collection() {
+        let line = [[1.0, 2.0], [3.0, 4.0]];
+        let mut wkb = Vec::new();
+        wkb.push(1u8);
+        wkb.extend_from_slice(&7u32.to_le_bytes()); // GeometryCollection
+        wkb.extend_from_slice(&2u32.to_le_bytes());
+        wkb.extend_from_slice(&raw_point_le(5.0, 6.0));
+        wkb.extend_from_slice(&raw_linestring_le(&line));
+
+        let (geom, srid) = wkb_to_zone_geometry(&wkb).unwrap();
+        assert_eq!(
+            geom,
+            ZoneGeometry::GeometryCollection(vec![
+                ZoneGeometry::Point([5.0, 6.0]),
+                ZoneGeometry::LineString(line.to_vec()),
+            ])
+        );
+        assert_eq!(srid, None);
+    }
+
+    #[test]
+    fn wkb_decodes_ewkb_srid() {
+        let mut wkb = Vec::new();
+        wkb.push(1u8);
+        wkb.extend_from_slice(&(1u32 | 0x2000_0000).to_le_bytes()); // Point + SRID flag
+        wkb.extend_from_slice(&4326u32.to_le_bytes());
+        wkb.extend_from_slice(&10.25f64.to_le_bytes());
+        wkb.extend_from_slice(&(-20.5f64).to_le_bytes());
+
+        let (geom, srid) = wkb_to_zone_geometry(&wkb).unwrap();
+        assert_eq!(geom, ZoneGeometry::Point([10.25, -20.5]));
+        assert_eq!(srid, Some(4326));
+    }
+
+    #[test]
+    fn wkb_treats_ewkb_zero_srid_as_none() {
+        let mut wkb = Vec::new();
+        wkb.push(1u8);
+        wkb.extend_from_slice(&(1u32 | 0x2000_0000).to_le_bytes());
+        wkb.extend_from_slice(&0u32.to_le_bytes());
+        wkb.extend_from_slice(&1.0f64.to_le_bytes());
+        wkb.extend_from_slice(&2.0f64.to_le_bytes());
+
+        let (geom, srid) = wkb_to_zone_geometry(&wkb).unwrap();
+        assert_eq!(geom, ZoneGeometry::Point([1.0, 2.0]));
+        assert_eq!(srid, None);
+    }
+
+    #[test]
+    fn wkb_decodes_ewkb_xyz_drops_z() {
+        let mut wkb = Vec::new();
+        wkb.push(1u8);
+        wkb.extend_from_slice(&(1u32 | 0x8000_0000).to_le_bytes()); // PointZ (EWKB)
+        wkb.extend_from_slice(&4.5f64.to_le_bytes());
+        wkb.extend_from_slice(&8.25f64.to_le_bytes());
+        wkb.extend_from_slice(&123.0f64.to_le_bytes()); // Z coordinate
+
+        let (geom, srid) = wkb_to_zone_geometry(&wkb).unwrap();
+        assert_eq!(geom, ZoneGeometry::Point([4.5, 8.25]));
+        assert_eq!(srid, None);
+    }
+
+    #[test]
+    fn wkb_decodes_iso_zm_point_drops_zm() {
+        let mut wkb = Vec::new();
+        wkb.push(0u8); // big-endian
+        wkb.extend_from_slice(&3001u32.to_be_bytes()); // ISO PointZM
+        wkb.extend_from_slice(&(-7.0f64).to_be_bytes());
+        wkb.extend_from_slice(&14.0f64.to_be_bytes());
+        wkb.extend_from_slice(&50.0f64.to_be_bytes()); // Z
+        wkb.extend_from_slice(&99.0f64.to_be_bytes()); // M
+
+        let (geom, srid) = wkb_to_zone_geometry(&wkb).unwrap();
+        assert_eq!(geom, ZoneGeometry::Point([-7.0, 14.0]));
+        assert_eq!(srid, None);
+    }
+
+    #[test]
+    fn wkb_rejects_empty_buffer() {
+        let err = wkb_to_zone_geometry(&[]).unwrap_err();
+        assert!(matches!(err, IoError::InvalidZone(_)));
+    }
+
+    #[test]
+    fn wkb_rejects_invalid_byte_order_tag() {
+        let wkb = [2u8, 1, 0, 0, 0];
+        let err = wkb_to_zone_geometry(&wkb).unwrap_err();
+        assert!(
+            matches!(err, IoError::InvalidZone(ref m) if m.contains("byte order")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn wkb_rejects_truncated_point_payload() {
+        let mut wkb = Vec::new();
+        wkb.push(1u8);
+        wkb.extend_from_slice(&1u32.to_le_bytes());
+        wkb.extend_from_slice(&1.0f64.to_le_bytes()); // missing Y coordinate
+
+        let err = wkb_to_zone_geometry(&wkb).unwrap_err();
+        assert!(matches!(err, IoError::InvalidZone(_)));
+    }
+
+    #[test]
+    fn wkb_rejects_unknown_geometry_type() {
+        let mut wkb = Vec::new();
+        wkb.push(1u8);
+        wkb.extend_from_slice(&99u32.to_le_bytes());
+
+        let err = wkb_to_zone_geometry(&wkb).unwrap_err();
+        assert!(
+            matches!(err, IoError::InvalidZone(ref m) if m.contains("unsupported WKB geometry type")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn wkb_rejects_linestring_vertex_count_exceeding_payload() {
+        let mut wkb = Vec::new();
+        wkb.push(1u8);
+        wkb.extend_from_slice(&2u32.to_le_bytes()); // LineString
+        wkb.extend_from_slice(&50u32.to_le_bytes()); // claims 50 points, 0 bytes follow
+
+        let err = wkb_to_zone_geometry(&wkb).unwrap_err();
+        assert!(
+            matches!(err, IoError::InvalidZone(ref m) if m.contains("exceeds payload")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn wkb_rejects_nesting_depth_exceeding_limit() {
+        // MAX_WKB_DEPTH is 8; nest 10 GeometryCollections around a Point.
+        let mut wkb = raw_point_le(0.0, 0.0);
+        for _ in 0..10 {
+            let mut outer = Vec::with_capacity(9 + wkb.len());
+            outer.push(1u8);
+            outer.extend_from_slice(&7u32.to_le_bytes());
+            outer.extend_from_slice(&1u32.to_le_bytes());
+            outer.extend_from_slice(&wkb);
+            wkb = outer;
+        }
+        let err = wkb_to_zone_geometry(&wkb).unwrap_err();
+        assert!(
+            matches!(err, IoError::InvalidZone(ref m) if m.contains("nesting depth")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn wkb_rejects_wrong_child_type_in_multipolygon() {
+        let mut wkb = Vec::new();
+        wkb.push(1u8);
+        wkb.extend_from_slice(&6u32.to_le_bytes()); // MultiPolygon
+        wkb.extend_from_slice(&1u32.to_le_bytes());
+        wkb.extend_from_slice(&raw_point_le(1.0, 2.0)); // Point instead of Polygon
+
+        let err = wkb_to_zone_geometry(&wkb).unwrap_err();
+        assert!(
+            matches!(err, IoError::InvalidZone(ref m) if m.contains("MultiPolygon")),
+            "unexpected error: {err:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod geoparquet_metadata_tests {
+    use super::test_parquet_builder::{
+        GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb,
+    };
+    use super::*;
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_parquet::CompressionCodec;
+    use cogzilla_parquet::writer::{
+        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
+        write_geoparquet,
+    };
+
+    fn point_row(x: f64, y: f64) -> RowSpec {
+        RowSpec {
+            wkb: encode_wkb(&ZoneGeometry::Point([x, y]), true, None),
+            bbox: Some([x, y, x, y]),
+            props: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn geoparquet_parses_custom_primary_column_name() {
+        let geo = serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geom",
+            "columns": {
+                "geom": {
+                    "encoding": "WKB",
+                    "geometry_types": ["Point"]
+                }
+            }
+        });
+        let cfg = GeoParquetBuildConfig {
+            geom_col: "geom",
+            geo_json: Some(geo.to_string()),
+            include_bbox_cols: false,
+            codec: CompressionCodec::Uncompressed,
+            use_dict_v2_for_geom: false,
+            pad_between_row_groups: 0,
+        };
+        let (bytes, _) = build_geoparquet(&[vec![point_row(3.0, 4.0)]], &[], &cfg);
+        let store = MemoryByteStore::new();
+        store.insert("mem://custom_primary.parquet", bytes);
+
+        let src =
+            GeoparquetZoneSource::open_with_store(store, "mem://custom_primary.parquet", 0)
+                .await
+                .unwrap();
+        assert_eq!(src.geo_metadata().unwrap().primary_column, "geom");
+        let mut stream = src.prepare_query(None, None, None, 10).await.unwrap();
+        let batch = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].geometry, ZoneGeometry::Point([3.0, 4.0]));
+    }
+
+    #[tokio::test]
+    async fn geoparquet_extracts_file_level_bbox_from_geo_metadata() {
+        let geo = serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geometry",
+            "columns": {
+                "geometry": {
+                    "encoding": "WKB",
+                    "geometry_types": ["Point"],
+                    "bbox": [-10.0, -5.0, 20.0, 15.0]
+                }
+            }
+        });
+        let cfg = GeoParquetBuildConfig {
+            geom_col: "geometry",
+            geo_json: Some(geo.to_string()),
+            include_bbox_cols: false,
+            codec: CompressionCodec::Uncompressed,
+            use_dict_v2_for_geom: false,
+            pad_between_row_groups: 0,
+        };
+        let (bytes, _) = build_geoparquet(&[vec![point_row(1.0, 2.0)]], &[], &cfg);
+        let store = MemoryByteStore::new();
+        store.insert("mem://file_bbox.parquet", bytes);
+
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://file_bbox.parquet", 0)
+            .await
+            .unwrap();
+        assert_eq!(src.file_bbox(), Some([-10.0, -5.0, 20.0, 15.0]));
+        assert_eq!(
+            src.file_bounds_evidence(),
+            SpatialBoundEvidence::KnownOuterBound([-10.0, -5.0, 20.0, 15.0])
+        );
+    }
+
+    #[tokio::test]
+    async fn geoparquet_extracts_declared_epsg_crs() {
+        let cols = [WriteColumn::required(
+            "geometry",
+            WriteColumnData::Binary(vec![Some(encode_wkb_point(500_000.0, 4_500_000.0))]),
+        )];
+        let geo = GeoParquetV11Spec {
+            geometry_types: vec!["Point".into()],
+            bbox_column: None,
+            crs: Some(serde_json::json!({
+                "type": "ProjectedCRS",
+                "name": "WGS 84 / UTM zone 33N",
+                "id": { "authority": "EPSG", "code": 32633 }
+            })),
+            ..GeoParquetV11Spec::default()
+        };
+        let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
+        let store = MemoryByteStore::new();
+        store.insert("mem://epsg32633.parquet", bytes);
+
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://epsg32633.parquet", 0)
+            .await
+            .unwrap();
+        let crs = src.geo_crs().expect("declared CRS should be extracted");
+        assert_eq!(crs.code, Some(32633));
+        assert!(!crs.is_wgs84());
+    }
+
+    #[tokio::test]
+    async fn geoparquet_extracts_covering_bbox_columns() {
+        let geo = serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geometry",
+            "columns": {
+                "geometry": {
+                    "encoding": "WKB",
+                    "geometry_types": ["Point"],
+                    "covering": {
+                        "bbox": {
+                            "xmin": ["bbox", "xmin"],
+                            "ymin": ["bbox", "ymin"],
+                            "xmax": ["bbox", "xmax"],
+                            "ymax": ["bbox", "ymax"]
+                        }
+                    }
+                }
+            }
+        });
+        let cfg = GeoParquetBuildConfig {
+            geom_col: "geometry",
+            geo_json: Some(geo.to_string()),
+            include_bbox_cols: true,
+            codec: CompressionCodec::Uncompressed,
+            use_dict_v2_for_geom: false,
+            pad_between_row_groups: 0,
+        };
+        let (bytes, _) = build_geoparquet(&[vec![point_row(2.0, 3.0)]], &[], &cfg);
+        let store = MemoryByteStore::new();
+        store.insert("mem://covering.parquet", bytes);
+
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://covering.parquet", 0)
+            .await
+            .unwrap();
+        // No file-level bbox in geo JSON, so file_bbox is aggregated from RG covering bbox stats.
+        assert_eq!(src.file_bbox(), Some([2.0, 3.0, 2.0, 3.0]));
+    }
+
+    #[tokio::test]
+    async fn geoparquet_opens_plain_parquet_without_geo_metadata() {
+        let cfg = GeoParquetBuildConfig {
+            geom_col: "geometry",
+            geo_json: None,
+            include_bbox_cols: false,
+            codec: CompressionCodec::Uncompressed,
+            use_dict_v2_for_geom: false,
+            pad_between_row_groups: 0,
+        };
+        let (bytes, _) = build_geoparquet(&[vec![point_row(7.0, 8.0)]], &[], &cfg);
+        let store = MemoryByteStore::new();
+        store.insert("mem://plain.parquet", bytes);
+
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://plain.parquet", 0)
+            .await
+            .unwrap();
+        assert!(src.geo_metadata().is_none());
+        assert!(src.geo_crs_state().is_none());
+        assert!(src.geo_crs().is_none());
+        assert_eq!(src.file_bbox(), None);
+    }
+
+    #[tokio::test]
+    async fn geoparquet_rejects_malformed_geo_json() {
+        let cfg = GeoParquetBuildConfig {
+            geom_col: "geometry",
+            geo_json: Some("{not-valid-json".to_string()),
+            include_bbox_cols: false,
+            codec: CompressionCodec::Uncompressed,
+            use_dict_v2_for_geom: false,
+            pad_between_row_groups: 0,
+        };
+        let (bytes, _) = build_geoparquet(&[vec![point_row(0.0, 0.0)]], &[], &cfg);
+        let store = MemoryByteStore::new();
+        store.insert("mem://bad_geo.parquet", bytes);
+
+        let err = GeoparquetZoneSource::open_with_store(store, "mem://bad_geo.parquet", 0)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IoError::InvalidZone(_)));
+    }
+
+    #[tokio::test]
+    async fn geoparquet_rejects_non_wkb_geometry_encoding() {
+        let geo = serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geometry",
+            "columns": {
+                "geometry": {
+                    "encoding": "point",
+                    "geometry_types": ["Point"]
+                }
+            }
+        });
+        let cfg = GeoParquetBuildConfig {
+            geom_col: "geometry",
+            geo_json: Some(geo.to_string()),
+            include_bbox_cols: false,
+            codec: CompressionCodec::Uncompressed,
+            use_dict_v2_for_geom: false,
+            pad_between_row_groups: 0,
+        };
+        let (bytes, _) = build_geoparquet(&[vec![point_row(0.0, 0.0)]], &[], &cfg);
+        let store = MemoryByteStore::new();
+        store.insert("mem://native_enc.parquet", bytes);
+
+        let err = GeoparquetZoneSource::open_with_store(store, "mem://native_enc.parquet", 0)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IoError::Unsupported(_)));
+    }
+
+    #[tokio::test]
+    async fn geoparquet_rejects_missing_geometry_column() {
+        let geo = serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "missing_geom",
+            "columns": {
+                "missing_geom": {
+                    "encoding": "WKB",
+                    "geometry_types": ["Point"]
+                }
+            }
+        });
+        let cfg = GeoParquetBuildConfig {
+            geom_col: "geometry",
+            geo_json: Some(geo.to_string()),
+            include_bbox_cols: false,
+            codec: CompressionCodec::Uncompressed,
+            use_dict_v2_for_geom: false,
+            pad_between_row_groups: 0,
+        };
+        let (bytes, _) = build_geoparquet(
+            &[vec![point_row(0.0, 0.0)]],
+            &[("id", TestColKind::Int32 { signed: true })],
+            &cfg,
+        );
+        let store = MemoryByteStore::new();
+        store.insert("mem://missing_geom.parquet", bytes);
+
+        let err = GeoparquetZoneSource::open_with_store(store, "mem://missing_geom.parquet", 0)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IoError::InvalidZone(_)));
+    }
+
+    #[tokio::test]
+    async fn geoparquet_rejects_missing_parquet_magic() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://not_parquet.parquet", vec![0u8; 64]);
+
+        let err = GeoparquetZoneSource::open_with_store(store, "mem://not_parquet.parquet", 0)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, IoError::InvalidZone(ref m) if m.contains("PAR1")),
+            "unexpected error: {err:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod row_group_pruning_tests {
+    use super::test_parquet_builder::{
+        GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb,
+    };
+    use super::*;
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_parquet::CompressionCodec;
+
+    fn rect_row(id: i64, bb: [f64; 4]) -> RowSpec {
+        let [x0, y0, x1, y1] = bb;
+        let poly = ZoneGeometry::Polygon(vec![vec![
+            [x0, y0],
+            [x1, y0],
+            [x1, y1],
+            [x0, y1],
+            [x0, y0],
+        ]]);
+        let mut props = BTreeMap::new();
+        props.insert("id".to_string(), ZoneValue::Int(id));
+        RowSpec {
+            wkb: encode_wkb(&poly, true, None),
+            bbox: Some(bb),
+            props,
+        }
+    }
+
+    fn three_rg_geoparquet() -> Vec<u8> {
+        let cfg = GeoParquetBuildConfig {
+            geom_col: "geometry",
+            geo_json: Some(
+                serde_json::json!({
+                    "version": "1.1.0",
+                    "primary_column": "geometry",
+                    "columns": {
+                        "geometry": {
+                            "encoding": "WKB",
+                            "geometry_types": ["Polygon"]
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            include_bbox_cols: true,
+            codec: CompressionCodec::Uncompressed,
+            use_dict_v2_for_geom: false,
+            pad_between_row_groups: 0,
+        };
+        let rgs = vec![
+            vec![rect_row(1, [0.0, 0.0, 10.0, 10.0])],
+            vec![rect_row(2, [20.0, 20.0, 30.0, 30.0])],
+            vec![rect_row(3, [40.0, 40.0, 50.0, 50.0])],
+        ];
+        build_geoparquet(&rgs, &[("id", TestColKind::Int64 { signed: true })], &cfg).0
+    }
+
+    async fn collect_int_ids(mut stream: GeoparquetFeatureStream<MemoryByteStore>) -> Vec<i64> {
+        let mut ids = Vec::new();
+        while let Some(batch) = stream.next_batch().await.unwrap() {
+            for f in batch {
+                if let Some(ZoneValue::Int(id)) = f.id {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
+    #[tokio::test]
+    async fn row_group_pruning_skips_disjoint_row_groups() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://three_rg.parquet", three_rg_geoparquet());
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://three_rg.parquet", 0)
+            .await
+            .unwrap();
+
+        let stream = src
+            .prepare_query(Some([22.0, 22.0, 28.0, 28.0]), Some("id"), None, 100)
+            .await
+            .unwrap();
+        assert_eq!(stream.surviving_rgs, vec![1]);
+        assert_eq!(collect_int_ids(stream).await, vec![2]);
+    }
+
+    #[tokio::test]
+    async fn row_group_pruning_all_disjoint_sets_zero_matched_count_hint() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://three_rg.parquet", three_rg_geoparquet());
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://three_rg.parquet", 0)
+            .await
+            .unwrap();
+
+        let mut stream = src
+            .prepare_query(Some([100.0, 100.0, 110.0, 110.0]), Some("id"), None, 100)
+            .await
+            .unwrap();
+        assert_eq!(stream.matched_count_hint(), Some(0));
+        assert!(stream.next_batch().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn row_group_pruning_keeps_all_intersecting_row_groups() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://three_rg.parquet", three_rg_geoparquet());
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://three_rg.parquet", 0)
+            .await
+            .unwrap();
+
+        let stream = src
+            .prepare_query(Some([5.0, 5.0, 25.0, 25.0]), Some("id"), None, 100)
+            .await
+            .unwrap();
+        assert_eq!(stream.surviving_rgs, vec![0, 1]);
+        assert_eq!(collect_int_ids(stream).await, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn row_group_pruning_keeps_boundary_touching_bbox() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://three_rg.parquet", three_rg_geoparquet());
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://three_rg.parquet", 0)
+            .await
+            .unwrap();
+
+        // Touches RG 0 at x=10, y=10 without interior overlap.
+        let stream = src
+            .prepare_query(Some([10.0, 10.0, 15.0, 15.0]), Some("id"), None, 100)
+            .await
+            .unwrap();
+        assert_eq!(stream.surviving_rgs, vec![0]);
+        assert_eq!(collect_int_ids(stream).await, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn row_group_pruning_conservatively_keeps_row_group_without_bbox_cols() {
+        let cfg = GeoParquetBuildConfig {
+            geom_col: "geometry",
+            geo_json: None,
+            include_bbox_cols: false,
+            codec: CompressionCodec::Uncompressed,
+            use_dict_v2_for_geom: false,
+            pad_between_row_groups: 0,
+        };
+        let (bytes, _) = build_geoparquet(
+            &[vec![rect_row(42, [0.0, 0.0, 10.0, 10.0])]],
+            &[("id", TestColKind::Int64 { signed: true })],
+            &cfg,
+        );
+        let store = MemoryByteStore::new();
+        store.insert("mem://no_bbox_col.parquet", bytes);
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://no_bbox_col.parquet", 0)
+            .await
+            .unwrap();
+
+        let stream = src
+            .prepare_query(Some([50.0, 50.0, 60.0, 60.0]), Some("id"), None, 100)
+            .await
+            .unwrap();
+        // Row group is conservatively kept for Phase 2 geometry check, then row is filtered out.
+        assert_eq!(stream.surviving_rgs, vec![0]);
+        assert_eq!(collect_int_ids(stream).await, Vec::<i64>::new());
+    }
+}
+
+#[cfg(test)]
+mod attribute_extraction_tests {
+    use super::test_parquet_builder::{
+        GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb,
+    };
+    use super::*;
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_parquet::CompressionCodec;
+    use cogzilla_parquet::writer::{
+        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
+        write_geoparquet,
+    };
+
+    fn single_row_geoparquet(
+        col_name: &str,
+        col_kind: TestColKind,
+        val: ZoneValue,
+    ) -> MemoryByteStore {
+        let mut props = BTreeMap::new();
+        props.insert(col_name.to_string(), val);
+        let row = RowSpec {
+            wkb: encode_wkb(&ZoneGeometry::Point([1.0, 2.0]), true, None),
+            bbox: None,
+            props,
+        };
+        let cfg = GeoParquetBuildConfig {
+            geom_col: "geometry",
+            geo_json: None,
+            include_bbox_cols: false,
+            codec: CompressionCodec::Uncompressed,
+            use_dict_v2_for_geom: false,
+            pad_between_row_groups: 0,
+        };
+        let (bytes, _) = build_geoparquet(&[vec![row]], &[(col_name, col_kind)], &cfg);
+        let store = MemoryByteStore::new();
+        store.insert("mem://attr.parquet", bytes);
+        store
+    }
+
+    #[tokio::test]
+    async fn extracts_signed_int32_id() {
+        let store = single_row_geoparquet("zid", TestColKind::Int32 { signed: true }, ZoneValue::Int(-42));
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://attr.parquet", 0)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, Some("zid"), None, 10).await.unwrap();
+        let feat = stream.next_batch().await.unwrap().unwrap().remove(0);
+        assert_eq!(feat.id, Some(ZoneValue::Int(-42)));
+        assert_eq!(feat.properties.get("zid"), Some(&ZoneValue::Int(-42)));
+    }
+
+    #[tokio::test]
+    async fn extracts_unsigned_int32_property() {
+        let val = u64::from(u32::MAX);
+        let store = single_row_geoparquet("u32_col", TestColKind::Int32 { signed: false }, ZoneValue::UInt(val));
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://attr.parquet", 0)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, None, None, 10).await.unwrap();
+        let feat = stream.next_batch().await.unwrap().unwrap().remove(0);
+        assert_eq!(feat.properties.get("u32_col"), Some(&ZoneValue::UInt(val)));
+    }
+
+    #[tokio::test]
+    async fn extracts_signed_int64_id() {
+        let val = -9_000_000_000i64;
+        let store = single_row_geoparquet("zid64", TestColKind::Int64 { signed: true }, ZoneValue::Int(val));
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://attr.parquet", 0)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, Some("zid64"), None, 10).await.unwrap();
+        let feat = stream.next_batch().await.unwrap().unwrap().remove(0);
+        assert_eq!(feat.id, Some(ZoneValue::Int(val)));
+    }
+
+    #[tokio::test]
+    async fn extracts_unsigned_int64_property() {
+        let val = u64::MAX - 7;
+        let store = single_row_geoparquet("u64_col", TestColKind::Int64 { signed: false }, ZoneValue::UInt(val));
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://attr.parquet", 0)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, None, None, 10).await.unwrap();
+        let feat = stream.next_batch().await.unwrap().unwrap().remove(0);
+        assert_eq!(feat.properties.get("u64_col"), Some(&ZoneValue::UInt(val)));
+    }
+
+    #[tokio::test]
+    async fn extracts_utf8_id() {
+        let store = single_row_geoparquet("name", TestColKind::String, ZoneValue::String("zone-alpha".into()));
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://attr.parquet", 0)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, Some("name"), None, 10).await.unwrap();
+        let feat = stream.next_batch().await.unwrap().unwrap().remove(0);
+        assert_eq!(feat.id, Some(ZoneValue::String("zone-alpha".into())));
+    }
+
+    #[tokio::test]
+    async fn extracts_float64_property() {
+        let store = single_row_geoparquet("weight", TestColKind::Double, ZoneValue::Float(3.25));
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://attr.parquet", 0)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, None, None, 10).await.unwrap();
+        let feat = stream.next_batch().await.unwrap().unwrap().remove(0);
+        assert_eq!(feat.properties.get("weight"), Some(&ZoneValue::Float(3.25)));
+    }
+
+    #[tokio::test]
+    async fn extracts_bool_property() {
+        let store = single_row_geoparquet("active", TestColKind::Bool, ZoneValue::Bool(true));
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://attr.parquet", 0)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, None, None, 10).await.unwrap();
+        let feat = stream.next_batch().await.unwrap().unwrap().remove(0);
+        assert_eq!(feat.properties.get("active"), Some(&ZoneValue::Bool(true)));
+    }
+
+    #[tokio::test]
+    async fn extracts_json_property() {
+        let raw_json = r#"{"k":1,"tags":["a","b"]}"#;
+        let store = single_row_geoparquet("meta", TestColKind::Json, ZoneValue::Json(raw_json.into()));
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://attr.parquet", 0)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, None, None, 10).await.unwrap();
+        let feat = stream.next_batch().await.unwrap().unwrap().remove(0);
+        assert_eq!(
+            feat.properties.get("meta"),
+            Some(&ZoneValue::Json(raw_json.into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn extracts_uuid16_property() {
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let store = single_row_geoparquet("uid", TestColKind::Uuid16, ZoneValue::String(uuid.into()));
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://attr.parquet", 0)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, None, None, 10).await.unwrap();
+        let feat = stream.next_batch().await.unwrap().unwrap().remove(0);
+        assert_eq!(
+            feat.properties.get("uid"),
+            Some(&ZoneValue::String(uuid.into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn extracts_null_values_in_optional_columns() {
+        let cols = [
+            WriteColumn::optional("id", WriteColumnData::Int32(vec![Some(10), None])),
+            WriteColumn::optional("label", WriteColumnData::Utf8(vec![None, Some("b".into())])),
+            WriteColumn::optional("score", WriteColumnData::Float64(vec![Some(1.5), None])),
+            WriteColumn::required(
+                "geometry",
+                WriteColumnData::Binary(vec![
+                    Some(encode_wkb_point(0.0, 0.0)),
+                    Some(encode_wkb_point(1.0, 1.0)),
+                ]),
+            ),
+        ];
+        let geo = GeoParquetV11Spec {
+            geometry_types: vec!["Point".into()],
+            bbox_column: None,
+            ..GeoParquetV11Spec::default()
+        };
+        let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
+        let store = MemoryByteStore::new();
+        store.insert("mem://nulls.parquet", bytes);
+
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://nulls.parquet", 0)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, Some("id"), None, 10).await.unwrap();
+        let batch = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].id, Some(ZoneValue::Int(10)));
+        assert_eq!(batch[0].properties.get("label"), Some(&ZoneValue::Null));
+        assert_eq!(batch[0].properties.get("score"), Some(&ZoneValue::Float(1.5)));
+        assert_eq!(batch[1].id, Some(ZoneValue::Null));
+        assert_eq!(
+            batch[1].properties.get("label"),
+            Some(&ZoneValue::String("b".into()))
+        );
+        assert_eq!(batch[1].properties.get("score"), Some(&ZoneValue::Null));
+    }
+
+    #[tokio::test]
+    async fn prepare_query_rejects_missing_id_field() {
+        let store = single_row_geoparquet("id", TestColKind::Int32 { signed: true }, ZoneValue::Int(1));
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://attr.parquet", 0)
+            .await
+            .unwrap();
+        let err = src
+            .prepare_query(None, Some("does_not_exist"), None, 10)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, IoError::InvalidZone(ref m) if m.contains("does_not_exist")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_query_rejects_missing_projected_column() {
+        let store = single_row_geoparquet("id", TestColKind::Int32 { signed: true }, ZoneValue::Int(1));
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://attr.parquet", 0)
+            .await
+            .unwrap();
+        let err = src
+            .prepare_query(None, None, Some(&["no_such_col".to_string()]), 10)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, IoError::InvalidZone(ref m) if m.contains("no_such_col")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_query_projection_keeps_id_out_of_properties_when_unrequested() {
+        let mut props = BTreeMap::new();
+        props.insert("id".to_string(), ZoneValue::Int(7));
+        props.insert("name".to_string(), ZoneValue::String("alpha".into()));
+        props.insert("extra".to_string(), ZoneValue::Float(9.5));
+        let row = RowSpec {
+            wkb: encode_wkb(&ZoneGeometry::Point([0.0, 0.0]), true, None),
+            bbox: None,
+            props,
+        };
+        let cfg = GeoParquetBuildConfig {
+            geom_col: "geometry",
+            geo_json: None,
+            include_bbox_cols: false,
+            codec: CompressionCodec::Uncompressed,
+            use_dict_v2_for_geom: false,
+            pad_between_row_groups: 0,
+        };
+        let (bytes, _) = build_geoparquet(
+            &[vec![row]],
+            &[
+                ("id", TestColKind::Int64 { signed: true }),
+                ("name", TestColKind::String),
+                ("extra", TestColKind::Double),
+            ],
+            &cfg,
+        );
+        let store = MemoryByteStore::new();
+        store.insert("mem://proj.parquet", bytes);
+
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://proj.parquet", 0)
+            .await
+            .unwrap();
+        let mut stream = src
+            .prepare_query(None, Some("id"), Some(&["name".to_string()]), 10)
+            .await
+            .unwrap();
+        let feat = stream.next_batch().await.unwrap().unwrap().remove(0);
+        assert_eq!(feat.id, Some(ZoneValue::Int(7)));
+        assert_eq!(feat.properties.len(), 1);
+        assert_eq!(
+            feat.properties.get("name"),
+            Some(&ZoneValue::String("alpha".into()))
+        );
+        assert!(!feat.properties.contains_key("id"));
+        assert!(!feat.properties.contains_key("extra"));
+    }
+
+    #[test]
+    fn encode_json_str_array_escapes_special_chars() {
+        let items = vec![
+            Some("a\"b\\c\n\r\t\x01".to_string()),
+            None,
+            Some("plain".to_string()),
+        ];
+        assert_eq!(
+            encode_json_str_array(&items),
+            r#"["a\"b\\c\n\r\t\u0001",null,"plain"]"#
+        );
+    }
+
+    #[test]
+    fn format_uuid_bytes_formats_rfc4122_lowercase_hex() {
+        let raw: [u8; 16] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        assert_eq!(
+            format_uuid_bytes(&raw),
+            "01234567-89ab-cdef-fedc-ba9876543210"
+        );
+    }
+}
+
+#[cfg(test)]
+mod streaming_edge_case_tests {
+    use super::test_parquet_builder::{
+        GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb,
+    };
+    use super::*;
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_parquet::CompressionCodec;
+    use cogzilla_parquet::writer::{
+        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
+        write_geoparquet,
+    };
+
+    #[tokio::test]
+    async fn streaming_splits_more_than_64_features_into_bounded_batches() {
+        let rows: Vec<RowSpec> = (0..130i64)
+            .map(|i| {
+                let mut props = BTreeMap::new();
+                props.insert("id".to_string(), ZoneValue::Int(i));
+                RowSpec {
+                    wkb: encode_wkb(&ZoneGeometry::Point([i as f64, 0.0]), true, None),
+                    bbox: None,
+                    props,
+                }
+            })
+            .collect();
+        let cfg = GeoParquetBuildConfig {
+            geom_col: "geometry",
+            geo_json: None,
+            include_bbox_cols: false,
+            codec: CompressionCodec::Uncompressed,
+            use_dict_v2_for_geom: false,
+            pad_between_row_groups: 0,
+        };
+        let (bytes, _) =
+            build_geoparquet(&[rows], &[("id", TestColKind::Int64 { signed: true })], &cfg);
+        let store = MemoryByteStore::new();
+        store.insert("mem://many.parquet", bytes);
+
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://many.parquet", 0)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, Some("id"), None, 200).await.unwrap();
+        let mut batch_lens = Vec::new();
+        while let Some(batch) = stream.next_batch().await.unwrap() {
+            batch_lens.push(batch.len());
+        }
+        assert_eq!(batch_lens, vec![64, 64, 2]);
+    }
+
+    #[tokio::test]
+    async fn streaming_enforces_max_features_limit() {
+        let rows: Vec<RowSpec> = (0..5i64)
+            .map(|i| RowSpec {
+                wkb: encode_wkb(&ZoneGeometry::Point([i as f64, 0.0]), true, None),
+                bbox: None,
+                props: BTreeMap::new(),
+            })
+            .collect();
+        let cfg = GeoParquetBuildConfig {
+            geom_col: "geometry",
+            geo_json: None,
+            include_bbox_cols: false,
+            codec: CompressionCodec::Uncompressed,
+            use_dict_v2_for_geom: false,
+            pad_between_row_groups: 0,
+        };
+        let (bytes, _) = build_geoparquet(&[rows], &[], &cfg);
+        let store = MemoryByteStore::new();
+        store.insert("mem://limit.parquet", bytes);
+
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://limit.parquet", 0)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, None, None, 3).await.unwrap();
+        let err = stream.next_batch().await.unwrap_err();
+        assert!(
+            matches!(err, IoError::InvalidZone(ref m) if m.contains("max_features")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_enforces_max_zones_bytes_too_small_for_footer() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://tiny_cap.parquet", vec![0u8; 64]);
+
+        let err = GeoparquetZoneSource::open_with_store(store, "mem://tiny_cap.parquet", 8)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, IoError::InvalidZone(ref m) if m.contains("max_zones_bytes")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_reads_dictionary_v2_encoded_geometry() {
+        let rows = vec![
+            RowSpec {
+                wkb: encode_wkb(&ZoneGeometry::Point([1.0, 2.0]), true, None),
+                bbox: None,
+                props: BTreeMap::new(),
+            },
+            RowSpec {
+                wkb: encode_wkb(&ZoneGeometry::Point([3.0, 4.0]), true, None),
+                bbox: None,
+                props: BTreeMap::new(),
+            },
+        ];
+        let cfg = GeoParquetBuildConfig {
+            geom_col: "geometry",
+            geo_json: None,
+            include_bbox_cols: false,
+            codec: CompressionCodec::Uncompressed,
+            use_dict_v2_for_geom: true,
+            pad_between_row_groups: 0,
+        };
+        let (bytes, _) = build_geoparquet(&[rows], &[], &cfg);
+        let store = MemoryByteStore::new();
+        store.insert("mem://dict_v2.parquet", bytes);
+
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://dict_v2.parquet", 0)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, None, None, 10).await.unwrap();
+        let batch = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].geometry, ZoneGeometry::Point([1.0, 2.0]));
+        assert_eq!(batch[1].geometry, ZoneGeometry::Point([3.0, 4.0]));
+    }
+
+    fn null_wkb_geoparquet() -> MemoryByteStore {
+        let cols = [
+            WriteColumn::required("id", WriteColumnData::Int32(vec![Some(1), Some(2)])),
+            WriteColumn::optional(
+                "geometry",
+                WriteColumnData::Binary(vec![None, Some(encode_wkb_point(5.0, 6.0))]),
+            ),
+        ];
+        let geo = GeoParquetV11Spec {
+            geometry_types: vec!["Point".into()],
+            bbox_column: None,
+            ..GeoParquetV11Spec::default()
+        };
+        let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
+        let store = MemoryByteStore::new();
+        store.insert("mem://null_geom.parquet", bytes);
+        store
+    }
+
+    #[tokio::test]
+    async fn streaming_yields_null_wkb_geometry_when_unfiltered() {
+        let store = null_wkb_geoparquet();
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://null_geom.parquet", 0)
+            .await
+            .unwrap();
+        let mut stream = src.prepare_query(None, Some("id"), None, 10).await.unwrap();
+        let batch = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].geometry, ZoneGeometry::Null);
+        assert_eq!(batch[1].geometry, ZoneGeometry::Point([5.0, 6.0]));
+    }
+
+    #[tokio::test]
+    async fn streaming_excludes_null_wkb_geometry_when_bbox_filtered() {
+        let store = null_wkb_geoparquet();
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://null_geom.parquet", 0)
+            .await
+            .unwrap();
+        let mut stream = src
+            .prepare_query(Some([0.0, 0.0, 10.0, 10.0]), Some("id"), None, 10)
+            .await
+            .unwrap();
+        let filtered = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, Some(ZoneValue::Int(2)));
+    }
+
+    #[tokio::test]
+    async fn flat_property_columns_excludes_primary_geometry_and_nested_bbox() {
+        let cfg = GeoParquetBuildConfig {
+            geom_col: "geometry",
+            geo_json: None,
+            include_bbox_cols: true,
+            codec: CompressionCodec::Uncompressed,
+            use_dict_v2_for_geom: false,
+            pad_between_row_groups: 0,
+        };
+        let row = RowSpec {
+            wkb: encode_wkb(&ZoneGeometry::Point([0.0, 0.0]), true, None),
+            bbox: Some([0.0, 0.0, 0.0, 0.0]),
+            props: BTreeMap::new(),
+        };
+        let (bytes, _) = build_geoparquet(
+            &[vec![row]],
+            &[
+                ("id", TestColKind::Int32 { signed: true }),
+                ("label", TestColKind::String),
+            ],
+            &cfg,
+        );
+        let store = MemoryByteStore::new();
+        store.insert("mem://flat_cols.parquet", bytes);
+
+        let src = GeoparquetZoneSource::open_with_store(store, "mem://flat_cols.parquet", 0)
+            .await
+            .unwrap();
+        assert_eq!(src.flat_property_columns(), vec!["id", "label"]);
+    }
+}
