@@ -213,7 +213,7 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
                     crate::plan::RenderPath::FusedCpu,
                 ));
             }
-            let absent = if unscale {
+            let absent = if unscale || return_mask {
                 None
             } else {
                 nodata_override

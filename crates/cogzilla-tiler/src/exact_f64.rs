@@ -542,7 +542,7 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
         }
         Bytes::from(raw)
     } else {
-        let absent = if unscale {
+        let absent = if unscale || return_mask {
             None
         } else {
             nodata_override
