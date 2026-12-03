@@ -6,7 +6,7 @@ use cogzilla_proj::TileCoord;
 use cogzilla_raster::SampleType;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::TilerContext;
+use crate::context::TilerContext;
 use crate::encode::GEOTIFF_CONTENT_TYPE;
 use crate::error::TilerError;
 use crate::output::select::{OutputInputs, geotiff_render_format, parse_ext_format};
