@@ -1026,6 +1026,12 @@ pub fn build_render_style(
         });
     }
 
+    if pq.bidx.is_empty() && default_bands == 2 && (pq.colormap_explicit || pq.has_custom_colormap) {
+        return Err(TilerError::BadRequest(
+            "colormap cannot be applied to 2-band output without bidx or expression".into(),
+        ));
+    }
+
     if pq.bidx.len() == 3 || (pq.bidx.is_empty() && default_bands >= 3) {
         if pq.colormap_explicit || pq.has_custom_colormap {
             return Err(TilerError::BadRequest(
