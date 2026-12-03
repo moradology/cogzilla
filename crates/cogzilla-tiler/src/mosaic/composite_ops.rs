@@ -166,21 +166,13 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         && method != Selection::First
         && (matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy)
             || ct == GEOTIFF_CONTENT_TYPE
-            || ct == "image/png")
+            || (ct == "image/png" && !opts.unscale && !opts.has_custom_colormap && opts.color_formula.is_none()))
     {
-        let mut widest: Option<SampleType> = None;
-        for scene in scenes.iter().take(64) {
-            for href in scene {
-                if let Ok(cog) = tiler.open_cog(href).await {
-                    let st = cog.index.full_res().sample_type;
-                    widest = Some(match widest {
-                        Some(prev) => wider_type(prev, st),
-                        None => st,
-                    });
-                }
-            }
-        }
-        widest
+        let uris: Vec<String> = scenes.iter().flat_map(|s| s.iter().cloned()).take(63).collect();
+        Some(
+            crate::mosaic::render_ops::prescan_widest_sample_type(tiler, uris, SampleType::Uint8)
+                .await,
+        )
     } else {
         None
     };
@@ -578,7 +570,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 out_h as usize,
                 out_w as usize,
                 kind,
-                if opts.unscale { None } else { opts.nodata },
+                crate::output::select::npy_absent_fill(opts.unscale, opts.return_mask, opts.nodata),
                 opts.return_mask,
             );
             let out = if ct == GEOTIFF_CONTENT_TYPE {
@@ -638,7 +630,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 out_h as usize,
                 out_w as usize,
                 kind,
-                opts.nodata,
+                crate::output::select::npy_absent_fill(opts.unscale, opts.return_mask, opts.nodata),
                 opts.return_mask,
             );
             let out = if ct == GEOTIFF_CONTENT_TYPE {

@@ -87,15 +87,11 @@ pub(crate) fn create_compute_pipeline(
     })
 }
 
-/// Safe denominator for `[min, max]` linear rescaling (guards `0`, subnormal, `NaN`, `Inf`).
+/// Safe denominator for `[min, max]` linear rescaling — delegates to
+/// [`cogzilla_raster::safe_rescale_denom`] for exact CPU/GPU parity.
 #[inline]
 pub(crate) fn safe_range(min: f32, max: f32) -> f32 {
-    let range = max - min;
-    if range.abs() < 1e-12 {
-        1e-12
-    } else {
-        range
-    }
+    cogzilla_raster::safe_rescale_denom(min, max)
 }
 
 /// `(255.0 / safe_range, 254.0 / safe_range)` for RGBA8 / IndexedU8 GPU rescale uniforms.

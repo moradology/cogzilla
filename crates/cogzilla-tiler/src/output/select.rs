@@ -33,6 +33,21 @@ pub(crate) use compat::{
     widest_sample_type, wrap_geotiff_fmt,
 };
 
+/// Single source of truth for the `absent` fill value passed to typed `.npy` encoders:
+/// - When `return_mask == true`, the explicit mask plane carries validity so absent float pixels
+///   stay `NaN` and absent integer pixels stay `0` (`None`).
+/// - When `unscale == true`, raw file `nodata` is in unscaled units and must not be written into
+///   scaled float output (`None`).
+/// - Otherwise (`return_mask == false && !unscale`), absent pixels carry the explicit `nodata`.
+#[inline]
+pub const fn npy_absent_fill(unscale: bool, return_mask: bool, nodata: Option<f64>) -> Option<f64> {
+    if unscale || return_mask {
+        None
+    } else {
+        nodata
+    }
+}
+
 /// Single source of truth for which [`ResampleMode`] variants are supported natively by the
 /// full-precision `f64` sampler (`sample_f64_scaled` / `sample_f64_general`).
 #[inline]
@@ -593,6 +608,9 @@ mod compat {
                 encode_geotiff_rgba_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
             }
         } else if ct == "image/png" && matches!(fmt, OutputFormat::Npy) {
+            if data.starts_with(b"\x89PNG") {
+                return data;
+            }
             if let Some((shape, start)) = cogzilla_raster::f32_npy_shape(&data)
                 && let [planes, nh, nw] = shape[..]
                 && nh == h as usize
@@ -623,6 +641,32 @@ mod compat {
                     }
                 }
             }
+            // If a fallback path produced RawF32 instead of Npy, encode it directly rather than
+            // silently returning a blank 16-bit PNG.
+            if let Some(n_px) = (w as usize).checked_mul(h as usize).filter(|&n| n > 0)
+                && let Some(row_bytes) = n_px.checked_mul(4)
+            {
+                let n_bands = data.len() / row_bytes;
+                if n_bands >= 1
+                    && data.len() == n_bands * row_bytes
+                    && (n_bands + usize::from(return_mask)) <= 4
+                {
+                    let vals: Vec<f32> = data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| f32::from_le_bytes(c))
+                        .collect();
+                    return png_of_16_bits(&vals, n_bands, w as usize, h as usize, return_mask);
+                }
+            }
+            debug_assert!(
+                false,
+                "wrap_geotiff_fmt: unexpected Npy buffer length {} for {}x{} 16-bit PNG",
+                data.len(),
+                w,
+                h
+            );
             png_of_16_bits(&[], 1, w.max(1) as usize, h.max(1) as usize, return_mask)
         } else if ct == "image/png" && matches!(fmt, OutputFormat::RawF32) {
             if let Some(n_px) = (w as usize).checked_mul(h as usize).filter(|&n| n > 0)
@@ -991,6 +1035,16 @@ mod tests {
         assert_eq!(png16_alpha[25], 4, "Grayscale+Alpha color type");
         assert_eq!(png16_alpha, expected);
         assert_ne!(png16_alpha, binary, "partial alpha must not binarize to 65535");
+
+        // Npy + image/png with RawF32 fallback bytes still encodes a valid 16-bit PNG (not blank)
+        let raw_fb: Vec<u8> = [1234.0f32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let png16_fb = wrap_geotiff_fmt(Bytes::from(raw_fb), "image/png", OutputFormat::Npy, 1, 1, bbox, 4326, true, opts);
+        assert_eq!(png16_fb, binary);
+
+        // Unified npy_absent_fill single source of truth
+        assert_eq!(npy_absent_fill(false, false, Some(-9999.0)), Some(-9999.0));
+        assert_eq!(npy_absent_fill(true, false, Some(-9999.0)), None);
+        assert_eq!(npy_absent_fill(false, true, Some(-9999.0)), None);
 
         // Non-GeoTIFF / non-RawF32 passes through untouched
         let raw_pass = Bytes::from_static(b"passthrough");

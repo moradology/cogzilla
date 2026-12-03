@@ -104,6 +104,11 @@ pub async fn query_catalog_windows_with_assets(
                 .await
                 .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
         } else {
+            if assets.len() > 1 {
+                return Err(TilerError::BadRequest(
+                    "multi-asset selection (?assets=a&assets=b) is not supported on temporal catalog mosaics; specify a single asset".into(),
+                ));
+            }
             let q = cogzilla_catalog::CatalogQuery {
                 bbox_3857,
                 grid: win_grid,

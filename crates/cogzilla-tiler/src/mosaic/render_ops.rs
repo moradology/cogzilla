@@ -85,6 +85,25 @@ pub fn scene_data_bands_and_dtype(cogs: &[Arc<OpenedCog>]) -> (u16, SampleType) 
     }
 }
 
+/// Concurrently probe up to 63 scene headers (bounded to 8 in-flight opens) to widen the
+/// initial sample type before choosing `f32` vs `f64` or 16-bit PNG output formats.
+pub async fn prescan_widest_sample_type<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    uris: Vec<String>,
+    initial: SampleType,
+) -> SampleType {
+    let mut widest = initial;
+    let mut stream = futures_util::stream::iter(uris.into_iter().take(63))
+        .map(|href| async move { tiler.open_cog(&href).await })
+        .buffer_unordered(8);
+    while let Some(res) = stream.next().await {
+        if let Ok(cog) = res {
+            widest = wider_type(widest, cog.index.full_res().sample_type);
+        }
+    }
+    widest
+}
+
 pub async fn open_scene_cogs<S: CogBlockStore>(
     store: &S,
     scene: &[String],
@@ -787,7 +806,11 @@ where
                     out_dim as usize,
                     out_dim as usize,
                     kind,
-                    if opts.unscale { None } else { opts.nodata },
+                    crate::output::select::npy_absent_fill(
+                        opts.unscale,
+                        opts.return_mask,
+                        opts.nodata,
+                    ),
                     opts.return_mask,
                 ));
             }
@@ -843,7 +866,11 @@ where
                         out_dim as usize,
                         out_dim as usize,
                         kind,
-                        if opts.unscale { None } else { opts.nodata },
+                        crate::output::select::npy_absent_fill(
+                            opts.unscale,
+                            opts.return_mask,
+                            opts.nodata,
+                        ),
                         opts.return_mask,
                     ));
                 }

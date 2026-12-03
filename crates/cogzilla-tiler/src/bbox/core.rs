@@ -213,13 +213,13 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
                     crate::plan::RenderPath::FusedCpu,
                 ));
             }
-            let absent = if unscale || return_mask {
-                None
-            } else {
+            let absent = crate::output::select::npy_absent_fill(
+                unscale,
+                return_mask,
                 nodata_override
                     .or(cogs[0].index.nodata_f64)
-                    .or_else(|| cogs[0].index.nodata.map(f64::from))
-            };
+                    .or_else(|| cogs[0].index.nodata.map(f64::from)),
+            );
             let round = crate::array_type::ArrayRule::Data {
                 unscale,
                 resampled: resample != ResampleMode::Nearest,

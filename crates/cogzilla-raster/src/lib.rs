@@ -436,6 +436,21 @@ impl std::str::FromStr for SampleType {
     }
 }
 
+/// Single source of truth for the `[min, max]` linear rescale denominator shared by CPU kernels
+/// and GPU uniforms: guards `NaN` (`-> 1.0`), zero, and sub-`1e-20` spans (`-> 1e-20`) while
+/// preserving `±Inf` so `255.0 / denom == 0.0` maps finite samples to `0` consistently.
+#[inline(always)]
+pub fn safe_rescale_denom(min: f32, max: f32) -> f32 {
+    let d = max - min;
+    if d.is_nan() {
+        1.0
+    } else if d.abs() < 1e-20 {
+        1e-20
+    } else {
+        d
+    }
+}
+
 /// On-the-fly scalar/interferometric projection applied after Cartesian `(re, im)` resampling
 /// of complex SAR / InSAR datasets (`CInt16`, `CInt32`, `CFloat32`, `CFloat64`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
