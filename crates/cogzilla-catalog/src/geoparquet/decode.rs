@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
 use cogzilla_parquet::{DecodedColumn, FileMetaData, PhysicalType, TypedValues};
-use crate::coverage::Polygon;
 use serde_json::Value;
 
 use crate::CatalogError;
@@ -361,21 +360,4 @@ pub(super) fn extract_row_assets(
             Ok(out)
         }
     }
-}
-
-pub(super) fn polys_bbox(polys: &[Polygon]) -> Option<[f64; 4]> {
-    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    let mut any = false;
-    for p in polys {
-        for r in p {
-            for &[x, y] in r {
-                b[0] = b[0].min(x);
-                b[1] = b[1].min(y);
-                b[2] = b[2].max(x);
-                b[3] = b[3].max(y);
-                any = true;
-            }
-        }
-    }
-    any.then_some(b)
 }

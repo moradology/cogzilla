@@ -2292,3 +2292,493 @@ fn build_rich_stac_geoparquet_handles_empty_row_group() {
     assert!(bytes.starts_with(PARQUET_MAGIC));
     assert!(bytes.ends_with(PARQUET_MAGIC));
 }
+
+fn encode_wkb_point_le(x: f64, y: f64) -> Vec<u8> {
+    let mut b = Vec::with_capacity(21);
+    b.push(1u8);
+    b.extend_from_slice(&1u32.to_le_bytes());
+    b.extend_from_slice(&x.to_le_bytes());
+    b.extend_from_slice(&y.to_le_bytes());
+    b
+}
+
+fn encode_wkb_linestring_le(pts: &[[f64; 2]]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(9 + pts.len() * 16);
+    b.push(1u8);
+    b.extend_from_slice(&2u32.to_le_bytes());
+    b.extend_from_slice(&(pts.len() as u32).to_le_bytes());
+    for [x, y] in pts {
+        b.extend_from_slice(&x.to_le_bytes());
+        b.extend_from_slice(&y.to_le_bytes());
+    }
+    b
+}
+
+fn encode_wkb_rect_polygon_le(bb: [f64; 4]) -> Vec<u8> {
+    let [x0, y0, x1, y1] = bb;
+    let ring = [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]];
+    let mut b = Vec::with_capacity(13 + ring.len() * 16);
+    b.push(1u8);
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&1u32.to_le_bytes());
+    b.extend_from_slice(&(ring.len() as u32).to_le_bytes());
+    for [x, y] in ring {
+        b.extend_from_slice(&x.to_le_bytes());
+        b.extend_from_slice(&y.to_le_bytes());
+    }
+    b
+}
+
+/// Build a 2-row-group STAC-GeoParquet file without a file-level `"geo"` bbox where RG0 has
+/// valid bbox statistics and RG1 has NO bbox statistics at all.
+fn build_two_rg_partial_stats_stac_geoparquet(
+    rg0: ([f64; 4], &str, &str),
+    rg1: ([f64; 4], &str, &str),
+) -> Vec<u8> {
+    use cogzilla_parquet::compact::{CompactType, CompactWriter};
+    use cogzilla_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
+
+    let mut file = Vec::from(*PARQUET_MAGIC);
+    let rgs = [(rg0, true), (rg1, false)];
+    struct ChunkInfo {
+        pt: PhysicalType,
+        path: Vec<&'static str>,
+        off: i64,
+        uncomp: usize,
+        comp: usize,
+        min_max: Option<(Vec<u8>, Vec<u8>)>,
+    }
+    let mut all_rgs: Vec<Vec<ChunkInfo>> = Vec::new();
+
+    for ((bb, id, href), emit_bbox_stats) in rgs {
+        let mut chunks = Vec::new();
+        for (name, val) in [("xmin", bb[0]), ("ymin", bb[1]), ("xmax", bb[2]), ("ymax", bb[3])] {
+            let off = file.len() as i64;
+            let raw = val.to_le_bytes();
+            let (pg, u, c) = cogzilla_parquet::writer::wrap_data_page_v1(
+                raw.len(),
+                &raw,
+                1,
+                Encoding::Plain,
+            );
+            file.extend_from_slice(&pg);
+            chunks.push(ChunkInfo {
+                pt: PhysicalType::Double,
+                path: vec!["bbox", name],
+                off,
+                uncomp: u,
+                comp: c,
+                min_max: emit_bbox_stats.then(|| (raw.to_vec(), raw.to_vec())),
+            });
+        }
+        for (col_name, s) in [("id", id), ("href", href)] {
+            let off = file.len() as i64;
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            raw.extend_from_slice(s.as_bytes());
+            let (pg, u, c) = cogzilla_parquet::writer::wrap_data_page_v1(
+                raw.len(),
+                &raw,
+                1,
+                Encoding::Plain,
+            );
+            file.extend_from_slice(&pg);
+            chunks.push(ChunkInfo {
+                pt: PhysicalType::ByteArray,
+                path: vec![col_name],
+                off,
+                uncomp: u,
+                comp: c,
+                min_max: None,
+            });
+        }
+        all_rgs.push(chunks);
+    }
+
+    let mut fmd = CompactWriter::new();
+    let mut fl = 0i16;
+    fmd.write_i32_field(&mut fl, 1, 2);
+    fmd.write_field_hdr(&mut fl, 2, CompactType::List);
+    // schema: root(3: bbox, id, href), bbox(4), xmin, ymin, xmax, ymax, id, href -> 8 elements
+    fmd.write_list_header(CompactType::Struct, 8);
+    let write_group = |w: &mut CompactWriter, name: &str, kids: i32| {
+        let mut l = 0i16;
+        w.write_i32_field(&mut l, 3, Repetition::Required as i32);
+        w.write_str_field(&mut l, 4, name);
+        w.write_i32_field(&mut l, 5, kids);
+        w.write_stop();
+    };
+    let write_leaf = |w: &mut CompactWriter, name: &str, pt: PhysicalType| {
+        let mut l = 0i16;
+        w.write_i32_field(&mut l, 1, pt as i32);
+        w.write_i32_field(&mut l, 3, Repetition::Required as i32);
+        w.write_str_field(&mut l, 4, name);
+        w.write_stop();
+    };
+    write_group(&mut fmd, "schema", 3);
+    write_group(&mut fmd, "bbox", 4);
+    write_leaf(&mut fmd, "xmin", PhysicalType::Double);
+    write_leaf(&mut fmd, "ymin", PhysicalType::Double);
+    write_leaf(&mut fmd, "xmax", PhysicalType::Double);
+    write_leaf(&mut fmd, "ymax", PhysicalType::Double);
+    write_leaf(&mut fmd, "id", PhysicalType::ByteArray);
+    write_leaf(&mut fmd, "href", PhysicalType::ByteArray);
+
+    fmd.write_i64_field(&mut fl, 3, 2);
+    fmd.write_field_hdr(&mut fl, 4, CompactType::List);
+    fmd.write_list_header(CompactType::Struct, all_rgs.len());
+    for rg_chunks in &all_rgs {
+        let mut rl = 0i16;
+        fmd.write_field_hdr(&mut rl, 1, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, rg_chunks.len());
+        for ch in rg_chunks {
+            let mut cc = 0i16;
+            fmd.write_i64_field(&mut cc, 2, ch.off);
+            fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
+            let mut cm = 0i16;
+            fmd.write_i32_field(&mut cm, 1, ch.pt as i32);
+            fmd.write_field_hdr(&mut cm, 2, CompactType::List);
+            fmd.write_list_header(CompactType::I32, 1);
+            fmd.write_i32(Encoding::Plain as i32);
+            fmd.write_field_hdr(&mut cm, 3, CompactType::List);
+            fmd.write_list_header(CompactType::Binary, ch.path.len());
+            for seg in &ch.path {
+                fmd.write_binary(seg.as_bytes());
+            }
+            fmd.write_i32_field(&mut cm, 4, CompressionCodec::Uncompressed as i32);
+            fmd.write_i64_field(&mut cm, 5, 1);
+            fmd.write_i64_field(&mut cm, 6, ch.uncomp as i64);
+            fmd.write_i64_field(&mut cm, 7, ch.comp as i64);
+            fmd.write_i64_field(&mut cm, 9, ch.off);
+            if let Some((mn, mx)) = &ch.min_max {
+                fmd.write_field_hdr(&mut cm, 12, CompactType::Struct);
+                let mut st = 0i16;
+                fmd.write_i64_field(&mut st, 3, 0);
+                fmd.write_binary_field(&mut st, 5, mx);
+                fmd.write_binary_field(&mut st, 6, mn);
+                fmd.write_stop();
+            }
+            fmd.write_stop();
+            fmd.write_stop();
+        }
+        fmd.write_i64_field(&mut rl, 2, 128);
+        fmd.write_i64_field(&mut rl, 3, 1);
+        fmd.write_stop();
+    }
+    // GeoParquet metadata intentionally omits file-level "bbox"
+    let geo_json = serde_json::json!({
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {
+            "geometry": {
+                "encoding": "WKB",
+                "geometry_types": ["Polygon"]
+            }
+        }
+    });
+    fmd.write_field_hdr(&mut fl, 5, CompactType::List);
+    fmd.write_list_header(CompactType::Struct, 1);
+    let mut kl = 0i16;
+    fmd.write_str_field(&mut kl, 1, "geo");
+    fmd.write_str_field(&mut kl, 2, &geo_json.to_string());
+    fmd.write_stop();
+    fmd.write_stop();
+
+    file.extend_from_slice(&fmd.buf);
+    file.extend_from_slice(&(fmd.buf.len() as u32).to_le_bytes());
+    file.extend_from_slice(PARQUET_MAGIC);
+    file
+}
+
+#[tokio::test]
+async fn unknown_rg_stats_and_unknown_partition_bounds_never_false_prune_1697() {
+    let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+
+    // 1. Single file: RG0 has known bbox outside query; RG1 has NO bbox stats and holds the only match.
+    let bytes = build_two_rg_partial_stats_stac_geoparquet(
+        ([100.0, 10.0, 110.0, 20.0], "far", "https://cdn.example/far.tif"),
+        ([-1.0, -1.0, 1.0, 1.0], "hit", "https://cdn.example/hit.tif"),
+    );
+    store.insert("mem://partial_rg.parquet", bytes);
+    let cat = GeoparquetCatalog::open(
+        Arc::clone(&store),
+        "mem://partial_rg.parquet",
+        GeoparquetOptions::default(),
+    )
+    .await
+    .unwrap();
+    // Aggregate bounds across [KnownOuterBound, Unknown] MUST be Unknown (None), never RG0's partial union.
+    assert_eq!(cat.bounds_wgs84(), None);
+
+    let q_no_cov = CatalogQuery {
+        allow_coverage_pruning: false,
+        ..Default::default()
+    };
+    let hits = cat
+        .query_scenes_wgs84_with_opts([-5.0, -5.0, 5.0, 5.0], None, &q_no_cov)
+        .await
+        .unwrap();
+    let unpruned = cat
+        .query_scenes_wgs84_with_opts([-180.0, -90.0, 180.0, 90.0], None, &q_no_cov)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id.as_deref(), Some("hit"));
+    assert!(unpruned.iter().any(|s| s.id.as_deref() == Some("hit")));
+
+    // 2. Partition manifest: part0 has known bbox outside query; part1 is nonempty with unknown bounds.
+    let (p0_bytes, _) =
+        build_custom_stac_geoparquet(&[([100.0, 10.0, 110.0, 20.0], "https://cdn.example/p0.tif")]);
+    let (p1_bytes, _) =
+        build_custom_stac_geoparquet(&[([-1.0, -1.0, 1.0, 1.0], "https://cdn.example/p1.tif")]);
+    store.insert("mem://man/p0.parquet", p0_bytes);
+    store.insert("mem://man/p1.parquet", p1_bytes);
+    let manifest = serde_json::json!({
+        "partitions": [
+            { "uri": "p0.parquet", "bbox": [100.0, 10.0, 110.0, 20.0], "num_rows": 1 },
+            { "uri": "p1.parquet", "num_rows": 1 }
+        ]
+    });
+    store.insert("mem://man/catalog.json", manifest.to_string().into_bytes());
+
+    let mcat = GeoparquetCatalog::open(
+        Arc::clone(&store),
+        "mem://man/catalog.json",
+        GeoparquetOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mcat.bounds_wgs84(),
+        None,
+        "nonempty unknown-bounds partition must make aggregate bounds Unknown"
+    );
+    let mhits = mcat
+        .query_scenes_wgs84_with_opts([-5.0, -5.0, 5.0, 5.0], None, &q_no_cov)
+        .await
+        .unwrap();
+    assert_eq!(mhits.len(), 1);
+    assert_eq!(mhits[0].primary_href(), Some("https://cdn.example/p1.tif"));
+
+    // 3. Empty partition (num_rows == 0, no bbox) + known-bounds partition preserves known outer bound.
+    let manifest_with_empty = serde_json::json!({
+        "partitions": [
+            { "uri": "p0.parquet", "bbox": [100.0, 10.0, 110.0, 20.0], "num_rows": 1 },
+            { "uri": "p1.parquet", "num_rows": 0 }
+        ]
+    });
+    store.insert(
+        "mem://man/catalog_empty.json",
+        manifest_with_empty.to_string().into_bytes(),
+    );
+    let mcat_empty = GeoparquetCatalog::open(
+        Arc::clone(&store),
+        "mem://man/catalog_empty.json",
+        GeoparquetOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mcat_empty.bounds_wgs84(), Some([100.0, 10.0, 110.0, 20.0]));
+}
+
+#[tokio::test]
+async fn null_bbox_row_with_valid_wkb_is_not_pruned_by_sibling_bbox_stats_1697() {
+    use cogzilla_parquet::writer::{
+        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+    };
+
+    let cols = [
+        WriteColumn::required(
+            "id",
+            WriteColumnData::Utf8(vec![Some("outside".into()), Some("null_bbox_hit".into())]),
+        ),
+        WriteColumn::optional("xmin", WriteColumnData::Float64(vec![Some(100.0), None])),
+        WriteColumn::optional("ymin", WriteColumnData::Float64(vec![Some(10.0), None])),
+        WriteColumn::optional("xmax", WriteColumnData::Float64(vec![Some(110.0), None])),
+        WriteColumn::optional("ymax", WriteColumnData::Float64(vec![Some(20.0), None])),
+        WriteColumn::required(
+            "geometry",
+            WriteColumnData::Binary(vec![
+                Some(encode_wkb_rect_polygon_le([100.0, 10.0, 110.0, 20.0])),
+                Some(encode_wkb_rect_polygon_le([-1.0, -1.0, 1.0, 1.0])),
+            ]),
+        ),
+        WriteColumn::required(
+            "href",
+            WriteColumnData::Utf8(vec![
+                Some("https://cdn.example/outside.tif".into()),
+                Some("https://cdn.example/null_bbox_hit.tif".into()),
+            ]),
+        ),
+    ];
+    let geo = GeoParquetV11Spec {
+        geometry_types: vec!["Polygon".into()],
+        bbox: None,
+        bbox_column: None,
+        ..GeoParquetV11Spec::default()
+    };
+    let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
+
+    let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+    store.insert("mem://null_bbox.parquet", bytes);
+    let cat = GeoparquetCatalog::open(
+        Arc::clone(&store),
+        "mem://null_bbox.parquet",
+        GeoparquetOptions::default(),
+    )
+    .await
+    .unwrap();
+    // Row group has null_count=1 on optional bbox columns -> evidence MUST be Unknown
+    assert_eq!(cat.bounds_wgs84(), None);
+
+    let q_no_cov = CatalogQuery {
+        allow_coverage_pruning: false,
+        ..Default::default()
+    };
+    let hits = cat
+        .query_scenes_wgs84_with_opts([-5.0, -5.0, 5.0, 5.0], None, &q_no_cov)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id.as_deref(), Some("null_bbox_hit"));
+    assert_eq!(hits[0].bbox_wgs84, Some([-1.0, -1.0, 1.0, 1.0]));
+}
+
+#[tokio::test]
+async fn bboxless_point_linestring_geomcollection_envelopes_and_truncated_wkb_error_1697() {
+    use cogzilla_parquet::writer::{
+        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+    };
+
+    let wkb_point = encode_wkb_point_le(-100.0, -20.0);
+    let wkb_line = encode_wkb_linestring_le(&[[-50.0, -10.0], [-45.0, -5.0]]);
+    // GeometryCollection containing a Polygon [0..2, 0..2] AND a Point (10, 15) outside it.
+    let mut wkb_gc = vec![1u8];
+    wkb_gc.extend_from_slice(&7u32.to_le_bytes());
+    wkb_gc.extend_from_slice(&2u32.to_le_bytes());
+    wkb_gc.extend_from_slice(&encode_wkb_rect_polygon_le([0.0, 0.0, 2.0, 2.0]));
+    wkb_gc.extend_from_slice(&encode_wkb_point_le(10.0, 15.0));
+
+    let cols = [
+        WriteColumn::required(
+            "id",
+            WriteColumnData::Utf8(vec![
+                Some("pt".into()),
+                Some("line".into()),
+                Some("gc".into()),
+            ]),
+        ),
+        WriteColumn::required(
+            "geometry",
+            WriteColumnData::Binary(vec![Some(wkb_point), Some(wkb_line), Some(wkb_gc)]),
+        ),
+        WriteColumn::required(
+            "href",
+            WriteColumnData::Utf8(vec![
+                Some("https://cdn.example/pt.tif".into()),
+                Some("https://cdn.example/line.tif".into()),
+                Some("https://cdn.example/gc.tif".into()),
+            ]),
+        ),
+    ];
+    let geo = GeoParquetV11Spec {
+        geometry_types: vec![],
+        bbox: None,
+        bbox_column: None,
+        ..GeoParquetV11Spec::default()
+    };
+    let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
+
+    let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+    store.insert("mem://wkb_envelopes.parquet", bytes);
+    let cat = GeoparquetCatalog::open(
+        Arc::clone(&store),
+        "mem://wkb_envelopes.parquet",
+        GeoparquetOptions::default(),
+    )
+    .await
+    .unwrap();
+    let q_no_cov = CatalogQuery {
+        allow_coverage_pruning: false,
+        ..Default::default()
+    };
+
+    // Point: inside & outside
+    let pt_in = cat
+        .query_scenes_wgs84_with_opts([-101.0, -21.0, -99.0, -19.0], None, &q_no_cov)
+        .await
+        .unwrap();
+    assert_eq!(pt_in.len(), 1);
+    assert_eq!(pt_in[0].id.as_deref(), Some("pt"));
+    assert_eq!(pt_in[0].bbox_wgs84, Some([-100.0, -20.0, -100.0, -20.0]));
+
+    let pt_out = cat
+        .query_scenes_wgs84_with_opts([-98.0, -18.0, -90.0, -10.0], None, &q_no_cov)
+        .await
+        .unwrap();
+    assert!(pt_out.is_empty());
+
+    // LineString: inside & outside
+    let line_in = cat
+        .query_scenes_wgs84_with_opts([-48.0, -8.0, -46.0, -6.0], None, &q_no_cov)
+        .await
+        .unwrap();
+    assert_eq!(line_in.len(), 1);
+    assert_eq!(line_in[0].id.as_deref(), Some("line"));
+    assert_eq!(line_in[0].bbox_wgs84, Some([-50.0, -10.0, -45.0, -5.0]));
+
+    let line_out = cat
+        .query_scenes_wgs84_with_opts([-44.0, -4.0, -40.0, 0.0], None, &q_no_cov)
+        .await
+        .unwrap();
+    assert!(line_out.is_empty());
+
+    // GeometryCollection: query around the Point (10, 15) OUTSIDE the Polygon [0..2, 0..2]
+    let gc_in = cat
+        .query_scenes_wgs84_with_opts([8.0, 12.0, 12.0, 16.0], None, &q_no_cov)
+        .await
+        .unwrap();
+    assert_eq!(gc_in.len(), 1);
+    assert_eq!(gc_in[0].id.as_deref(), Some("gc"));
+    assert_eq!(gc_in[0].bbox_wgs84, Some([0.0, 0.0, 10.0, 15.0]));
+
+    let gc_out = cat
+        .query_scenes_wgs84_with_opts([20.0, 20.0, 30.0, 30.0], None, &q_no_cov)
+        .await
+        .unwrap();
+    assert!(gc_out.is_empty());
+
+    // Truncated WKB surfaces a row-specific BadRequest error instead of silently passing.
+    let truncated_poly = encode_wkb_rect_polygon_le([0.0, 0.0, 1.0, 1.0]);
+    let bad_cols = [
+        WriteColumn::required("id", WriteColumnData::Utf8(vec![Some("bad".into())])),
+        WriteColumn::required(
+            "geometry",
+            WriteColumnData::Binary(vec![Some(truncated_poly[..truncated_poly.len() - 5].to_vec())]),
+        ),
+        WriteColumn::required(
+            "href",
+            WriteColumnData::Utf8(vec![Some("https://cdn.example/bad.tif".into())]),
+        ),
+    ];
+    let bad_bytes = write_geoparquet(&bad_cols, &geo, ParquetWriterOptions::default()).unwrap();
+    store.insert("mem://truncated_wkb.parquet", bad_bytes);
+    let bad_cat = GeoparquetCatalog::open(
+        Arc::clone(&store),
+        "mem://truncated_wkb.parquet",
+        GeoparquetOptions::default(),
+    )
+    .await
+    .unwrap();
+    let err = bad_cat
+        .query_scenes_wgs84_with_opts([-5.0, -5.0, 5.0, 5.0], None, &q_no_cov)
+        .await
+        .expect_err("truncated WKB must return a row-specific error");
+    match err {
+        CatalogError::BadRequest(msg) => {
+            assert!(msg.contains("row group 0 row 0"), "unexpected error: {msg}");
+            assert!(msg.contains("WKB"), "unexpected error: {msg}");
+        }
+        other => panic!("expected BadRequest for truncated WKB, got {other:?}"),
+    }
+}

@@ -36,6 +36,83 @@ pub struct RowGroupBboxStat {
     pub ymax: f64,
 }
 
+/// Explicit spatial pruning evidence for a row group, file, or partition.
+///
+/// Distinguishes proven-empty units from units with unknown bounds so callers never
+/// silently drop a nonempty unit with missing/partial statistics when aggregating bounds
+/// or deciding whether a spatial query can prune a file, partition, or row group.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SpatialBoundEvidence {
+    /// Unit is proven to contain zero rows and can always be skipped spatially.
+    Empty,
+    /// Unit has a proven outer 2D bounding box `[xmin, ymin, xmax, ymax]` covering all rows.
+    /// A query disjoint from this box can safely prune the unit.
+    KnownOuterBound([f64; 4]),
+    /// Spatial extent cannot be proven (e.g., missing bbox columns/statistics, non-zero or
+    /// unknown `null_count` on optional bbox columns, legacy `min`/`max` statistics,
+    /// `ColumnOrder::Undefined`, or a nonempty child with `Unknown` bounds).
+    /// Must NOT be pruned spatially.
+    Unknown,
+}
+
+impl SpatialBoundEvidence {
+    /// Return the proven outer `[xmin, ymin, xmax, ymax]` bound, if known.
+    #[inline]
+    pub fn known_outer_bound(self) -> Option<[f64; 4]> {
+        match self {
+            Self::KnownOuterBound(b) => Some(b),
+            Self::Empty | Self::Unknown => None,
+        }
+    }
+
+    /// Return `true` when this unit can be safely pruned for `query` (`[west, south, east, north]`).
+    ///
+    /// - [`Self::Empty`] is always pruned.
+    /// - [`Self::KnownOuterBound`] is pruned when disjoint from `query`.
+    /// - [`Self::Unknown`] is never pruned.
+    #[inline]
+    pub fn can_prune_for_query(self, query: [f64; 4]) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::KnownOuterBound([x0, y0, x1, y1]) => {
+                x1 < query[0] || x0 > query[2] || y1 < query[1] || y0 > query[3]
+            }
+            Self::Unknown => false,
+        }
+    }
+
+    /// Combine two spatial bound evidences across sibling row groups or partitions.
+    ///
+    /// - [`Self::Empty`] is the identity element.
+    /// - [`Self::Unknown`] is absorbing (any nonempty unknown child makes the aggregate `Unknown`).
+    /// - Two valid [`Self::KnownOuterBound`] values combine to their 2D union.
+    #[inline]
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Empty, x) | (x, Self::Empty) => x,
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::KnownOuterBound(a), Self::KnownOuterBound(b)) => {
+                if a.iter().all(|v| v.is_finite())
+                    && b.iter().all(|v| v.is_finite())
+                    && a[0] <= a[2]
+                    && a[1] <= a[3]
+                    && b[0] <= b[2]
+                    && b[1] <= b[3]
+                {
+                    Self::KnownOuterBound([
+                        a[0].min(b[0]),
+                        a[1].min(b[1]),
+                        a[2].max(b[2]),
+                        a[3].max(b[3]),
+                    ])
+                } else {
+                    Self::Unknown
+                }
+            }
+        }
+    }
+}
+
 /// Column paths inside `columns.<col>.covering.bbox`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BboxCovering {
@@ -449,83 +526,142 @@ pub fn find_bbox_cols(
     None
 }
 
-fn extract_rg_bbox_stat_inner(
+fn extract_rg_bbox_evidence_inner(
     rg: &RowGroupMetaData,
     bbox_cols: Option<BboxCols>,
     leaves: &[LeafColumn],
     column_order: impl Fn(usize) -> ColumnOrder,
-) -> Option<RowGroupBboxStat> {
+) -> SpatialBoundEvidence {
     if rg.num_rows <= 0 {
-        return None;
+        return SpatialBoundEvidence::Empty;
     }
-    let bb = bbox_cols?;
+    let Some(bb) = bbox_cols else {
+        return SpatialBoundEvidence::Unknown;
+    };
     let stat_for = |li: usize| -> Option<(f64, f64)> {
         let cm = rg.columns.get(li)?.meta_data.as_ref()?;
         let st = cm.statistics.as_ref()?;
-        if st.null_count.is_some_and(|nc| nc >= rg.num_rows) {
+        let leaf = leaves.get(li)?;
+        // If any row in this non-empty row group may have a null bbox value, that row
+        // could still carry a valid geometry requiring WKB inspection, so we cannot prune
+        // the row group from non-null bbox statistics alone.
+        let proven_no_nulls = match st.null_count {
+            Some(0) => true,
+            Some(_) => false,
+            None => leaf.max_def_level == 0,
+        };
+        if !proven_no_nulls {
             return None;
         }
-        let leaf = leaves.get(li)?;
         st.min_max_f64(leaf, column_order(li))
     };
-    let (xmin, _) = stat_for(bb.xmin)?;
-    let (ymin, _) = stat_for(bb.ymin)?;
-    let (_, xmax) = stat_for(bb.xmax)?;
-    let (_, ymax) = stat_for(bb.ymax)?;
+    let Some((xmin, _)) = stat_for(bb.xmin) else {
+        return SpatialBoundEvidence::Unknown;
+    };
+    let Some((ymin, _)) = stat_for(bb.ymin) else {
+        return SpatialBoundEvidence::Unknown;
+    };
+    let Some((_, xmax)) = stat_for(bb.xmax) else {
+        return SpatialBoundEvidence::Unknown;
+    };
+    let Some((_, ymax)) = stat_for(bb.ymax) else {
+        return SpatialBoundEvidence::Unknown;
+    };
     if xmin > xmax || ymin > ymax {
-        return None;
+        return SpatialBoundEvidence::Unknown;
     }
-    Some(RowGroupBboxStat {
-        xmin,
-        ymin,
-        xmax,
-        ymax,
-    })
+    SpatialBoundEvidence::KnownOuterBound([xmin, ymin, xmax, ymax])
+}
+
+/// Extract explicit per-RowGroup [`SpatialBoundEvidence`] from `bbox` column chunk statistics.
+///
+/// Prefer [`extract_rg_bbox_evidence_with_meta`] when a full [`FileMetaData`] is available so
+/// explicit `ColumnOrder::Undefined` entries are also treated as [`SpatialBoundEvidence::Unknown`].
+pub fn extract_rg_bbox_evidence(
+    rg: &RowGroupMetaData,
+    bbox_cols: Option<BboxCols>,
+    leaves: &[LeafColumn],
+) -> SpatialBoundEvidence {
+    extract_rg_bbox_evidence_inner(rg, bbox_cols, leaves, |_| ColumnOrder::TypeDefinedOrder)
+}
+
+/// Extract explicit per-RowGroup [`SpatialBoundEvidence`] from `bbox` column chunk statistics,
+/// enforcing `FileMetaData::column_order` (`ColumnOrder::TypeDefinedOrder`), requiring proven
+/// zero nulls on optional bbox columns, and rejecting legacy `min`/`max` or inverted statistics.
+pub fn extract_rg_bbox_evidence_with_meta(
+    rg: &RowGroupMetaData,
+    bbox_cols: Option<BboxCols>,
+    meta: &FileMetaData,
+) -> SpatialBoundEvidence {
+    extract_rg_bbox_evidence_inner(rg, bbox_cols, &meta.leaves, |li| meta.column_order(li))
 }
 
 /// Extract per-RowGroup `[xmin, ymin, xmax, ymax]` bounds from `bbox` column chunk statistics,
-/// returning `None` for empty/all-null RowGroups, legacy `min`/`max` statistics, or
+/// returning `None` for empty/null-bearing RowGroups, legacy `min`/`max` statistics, or
 /// non-finite/inverted statistics.
 ///
-/// Prefer [`extract_rg_bbox_stat_with_meta`] when a full [`FileMetaData`] is available so explicit
-/// `ColumnOrder::Undefined` entries are also rejected.
+/// Prefer [`extract_rg_bbox_evidence_with_meta`] (or [`extract_rg_bbox_stat_with_meta`]) when a
+/// full [`FileMetaData`] is available so explicit `ColumnOrder::Undefined` entries are rejected.
 pub fn extract_rg_bbox_stat(
     rg: &RowGroupMetaData,
     bbox_cols: Option<BboxCols>,
     leaves: &[LeafColumn],
 ) -> Option<RowGroupBboxStat> {
-    extract_rg_bbox_stat_inner(rg, bbox_cols, leaves, |_| ColumnOrder::TypeDefinedOrder)
+    extract_rg_bbox_evidence(rg, bbox_cols, leaves)
+        .known_outer_bound()
+        .map(|[xmin, ymin, xmax, ymax]| RowGroupBboxStat {
+            xmin,
+            ymin,
+            xmax,
+            ymax,
+        })
 }
 
 /// Extract per-RowGroup `[xmin, ymin, xmax, ymax]` bounds from `bbox` column chunk statistics,
 /// enforcing `FileMetaData::column_order` (`ColumnOrder::TypeDefinedOrder`), rejecting legacy
-/// `min`/`max` statistics, empty/all-null RowGroups, and non-finite/inverted bounds.
+/// `min`/`max` statistics, empty/null-bearing RowGroups, and non-finite/inverted bounds.
 pub fn extract_rg_bbox_stat_with_meta(
     rg: &RowGroupMetaData,
     bbox_cols: Option<BboxCols>,
     meta: &FileMetaData,
 ) -> Option<RowGroupBboxStat> {
-    extract_rg_bbox_stat_inner(rg, bbox_cols, &meta.leaves, |li| meta.column_order(li))
+    extract_rg_bbox_evidence_with_meta(rg, bbox_cols, meta)
+        .known_outer_bound()
+        .map(|[xmin, ymin, xmax, ymax]| RowGroupBboxStat {
+            xmin,
+            ymin,
+            xmax,
+            ymax,
+        })
+}
+
+/// Aggregate file-wide or partition-wide [`SpatialBoundEvidence`] across child units.
+///
+/// Empty children are ignored; any nonempty child with [`SpatialBoundEvidence::Unknown`] makes
+/// the aggregate [`SpatialBoundEvidence::Unknown`].
+pub fn aggregate_spatial_bounds(evidence: &[SpatialBoundEvidence]) -> SpatialBoundEvidence {
+    evidence
+        .iter()
+        .copied()
+        .fold(SpatialBoundEvidence::Empty, SpatialBoundEvidence::merge)
 }
 
 /// Aggregate file-wide `[xmin, ymin, xmax, ymax]` bounds from per-RowGroup bbox statistics.
+///
+/// Returns `None` if `stats` is empty or if any entry is `None` (since `None` cannot distinguish
+/// an empty row group from a non-empty row group with unknown bounds). Prefer
+/// [`aggregate_spatial_bounds`] with [`SpatialBoundEvidence`].
 pub fn aggregate_rg_bounds(stats: &[Option<RowGroupBboxStat>]) -> Option<[f64; 4]> {
-    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    let mut any = false;
-    for st in stats.iter().flatten() {
-        if st.xmin.is_finite()
-            && st.ymin.is_finite()
-            && st.xmax.is_finite()
-            && st.ymax.is_finite()
-        {
-            b[0] = b[0].min(st.xmin);
-            b[1] = b[1].min(st.ymin);
-            b[2] = b[2].max(st.xmax);
-            b[3] = b[3].max(st.ymax);
-            any = true;
-        }
+    let mut acc = SpatialBoundEvidence::Empty;
+    for st in stats {
+        let Some(st) = st else {
+            return None;
+        };
+        acc = acc.merge(SpatialBoundEvidence::KnownOuterBound([
+            st.xmin, st.ymin, st.xmax, st.ymax,
+        ]));
     }
-    any.then_some(b)
+    acc.known_outer_bound()
 }
 
 #[cfg(test)]
@@ -806,8 +942,80 @@ mod tests {
         // Explicit ColumnOrder::TypeDefinedOrder is accepted
         let meta_ok = FileMetaData {
             column_orders: vec![ColumnOrder::TypeDefinedOrder; 4],
-            ..meta_undef
+            ..meta_undef.clone()
         };
         assert!(extract_rg_bbox_stat_with_meta(&valid_rg, bbox_cols, &meta_ok).is_some());
+
+        // Partial null_count > 0 or unknown null_count on optional bbox columns must yield Unknown
+        let partial_null_rg = make_rg(2, Some(1), false);
+        assert_eq!(
+            extract_rg_bbox_evidence_with_meta(&partial_null_rg, bbox_cols, &meta_ok),
+            SpatialBoundEvidence::Unknown
+        );
+        let unknown_null_rg = make_rg(2, None, false);
+        assert_eq!(
+            extract_rg_bbox_evidence_with_meta(&unknown_null_rg, bbox_cols, &meta_ok),
+            SpatialBoundEvidence::Unknown
+        );
+
+        // Required bbox columns (max_def_level == 0) cannot have nulls even when null_count is omitted
+        let req_leaves: Vec<LeafColumn> = leaves
+            .iter()
+            .cloned()
+            .map(|mut l| {
+                l.max_def_level = 0;
+                l
+            })
+            .collect();
+        let meta_req = FileMetaData {
+            leaves: req_leaves,
+            ..meta_ok.clone()
+        };
+        assert_eq!(
+            extract_rg_bbox_evidence_with_meta(&unknown_null_rg, bbox_cols, &meta_req),
+            SpatialBoundEvidence::KnownOuterBound([-10.0, 20.0, 10.0, 35.0])
+        );
+
+        // Empty row group yields SpatialBoundEvidence::Empty
+        assert_eq!(
+            extract_rg_bbox_evidence_with_meta(&empty_rg, bbox_cols, &meta_ok),
+            SpatialBoundEvidence::Empty
+        );
+
+        // ColumnOrder::Undefined yields SpatialBoundEvidence::Unknown
+        assert_eq!(
+            extract_rg_bbox_evidence_with_meta(&valid_rg, bbox_cols, &meta_undef),
+            SpatialBoundEvidence::Unknown
+        );
+
+        // Aggregation: Empty is identity, Unknown is absorbing
+        let known_a = SpatialBoundEvidence::KnownOuterBound([0.0, 0.0, 5.0, 5.0]);
+        let known_b = SpatialBoundEvidence::KnownOuterBound([2.0, -1.0, 8.0, 3.0]);
+        assert_eq!(
+            aggregate_spatial_bounds(&[known_a, SpatialBoundEvidence::Empty, known_b]),
+            SpatialBoundEvidence::KnownOuterBound([0.0, -1.0, 8.0, 5.0])
+        );
+        assert_eq!(
+            aggregate_spatial_bounds(&[known_a, SpatialBoundEvidence::Unknown]),
+            SpatialBoundEvidence::Unknown
+        );
+        assert_eq!(
+            aggregate_spatial_bounds(&[]),
+            SpatialBoundEvidence::Empty
+        );
+        assert!(!SpatialBoundEvidence::Unknown.can_prune_for_query([100.0, 100.0, 101.0, 101.0]));
+        assert!(SpatialBoundEvidence::Empty.can_prune_for_query([0.0, 0.0, 1.0, 1.0]));
+        assert!(known_a.can_prune_for_query([10.0, 10.0, 11.0, 11.0]));
+        assert!(!known_a.can_prune_for_query([5.0, 5.0, 6.0, 6.0]));
+
+        // Legacy aggregate_rg_bounds returns None when any entry is None
+        let st_a = RowGroupBboxStat {
+            xmin: 0.0,
+            ymin: 0.0,
+            xmax: 5.0,
+            ymax: 5.0,
+        };
+        assert_eq!(aggregate_rg_bounds(&[Some(st_a), None]), None);
+        assert_eq!(aggregate_rg_bounds(&[Some(st_a)]), Some([0.0, 0.0, 5.0, 5.0]));
     }
 }

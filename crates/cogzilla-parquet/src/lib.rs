@@ -69,8 +69,9 @@ pub use encoding::{DecodedColumn, TypedValues, decode_column_chunk};
 pub use file::{ParquetFile, ProjectedColumn, RowGroupProjection};
 pub use geoparquet::{
     BboxCols, BboxCovering, GeoColumnMeta, GeoCrs, GeoCrsState, GeoParquetMeta, RowGroupBboxStat,
-    aggregate_rg_bounds, extract_rg_bbox_stat, extract_rg_bbox_stat_with_meta, find_bbox_cols,
-    is_geoparquet_path, parse_geo_metadata,
+    SpatialBoundEvidence, aggregate_rg_bounds, aggregate_spatial_bounds, extract_rg_bbox_evidence,
+    extract_rg_bbox_evidence_with_meta, extract_rg_bbox_stat, extract_rg_bbox_stat_with_meta,
+    find_bbox_cols, is_geoparquet_path, parse_geo_metadata,
 };
 pub use metadata::{
     ColumnChunkMetaData, ColumnMetaData, ColumnOrder, ColumnStats, CompressionCodec, Encoding,

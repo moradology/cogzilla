@@ -42,12 +42,34 @@ pub fn polygons_from_wkb(wkb: &[u8]) -> Option<Vec<Polygon>> {
     Some(out)
 }
 
+/// Decode the 2D `[xmin, ymin, xmax, ymax]` envelope of any ISO WKB / EWKB geometry:
+/// `Point`, `LineString`, `Polygon`, `MultiPoint`, `MultiLineString`, `MultiPolygon`, and
+/// `GeometryCollection` (including ISO Z/M/ZM and EWKB Z/M/SRID flags).
+///
+/// Returns:
+/// - `Ok(Some([xmin, ymin, xmax, ymax]))` for a valid non-empty geometry with finite coordinates.
+/// - `Ok(None)` for a valid empty geometry (e.g., `POINT EMPTY`, `LINESTRING EMPTY`, empty collection).
+/// - `Err(reason)` for malformed, truncated, or unsupported WKB payloads.
+pub fn wkb_envelope(wkb: &[u8]) -> Result<Option<[f64; 4]>, String> {
+    if wkb.is_empty() {
+        return Err("empty WKB geometry buffer".into());
+    }
+    let mut reader = Wkb { bytes: wkb, at: 0 };
+    let mut env = None;
+    reader.geometry_envelope(&mut env, None, 0)?;
+    Ok(env)
+}
+
 struct Wkb<'a> {
     bytes: &'a [u8],
     at: usize,
 }
 
 impl Wkb<'_> {
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.at)
+    }
+
     fn take(&mut self, n: usize) -> Option<&[u8]> {
         let end = self.at.checked_add(n)?;
         let slice = self.bytes.get(self.at..end)?;
@@ -55,9 +77,19 @@ impl Wkb<'_> {
         Some(slice)
     }
 
+    fn take_err(&mut self, n: usize) -> Result<&[u8], String> {
+        self.take(n)
+            .ok_or_else(|| "truncated WKB geometry payload".to_string())
+    }
+
     fn u32(&mut self, little: bool) -> Option<u32> {
         let b: [u8; 4] = self.take(4)?.try_into().ok()?;
         Some(if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+    }
+
+    fn u32_err(&mut self, little: bool) -> Result<u32, String> {
+        self.u32(little)
+            .ok_or_else(|| "truncated WKB geometry payload".to_string())
     }
 
     fn f64(&mut self, little: bool) -> Option<f64> {
@@ -65,9 +97,139 @@ impl Wkb<'_> {
         Some(if little { f64::from_le_bytes(b) } else { f64::from_be_bytes(b) })
     }
 
+    fn f64_err(&mut self, little: bool) -> Result<f64, String> {
+        self.f64(little)
+            .ok_or_else(|| "truncated WKB geometry payload".to_string())
+    }
+
     /// Skip `count` points of `dims` ordinates each.
     fn skip_points(&mut self, count: u32, dims: usize) -> Option<()> {
         self.take((count as usize).checked_mul(dims * 8)?).map(|_| ())
+    }
+
+    fn read_point_xy_err(&mut self, little: bool, dims: usize) -> Result<[f64; 2], String> {
+        let x = self.f64_err(little)?;
+        let y = self.f64_err(little)?;
+        if dims > 2 {
+            self.take_err((dims - 2) * 8)?;
+        }
+        Ok([x, y])
+    }
+
+    fn extend_envelope(env: &mut Option<[f64; 4]>, x: f64, y: f64) -> Result<(), String> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err("non-finite coordinate in WKB geometry".into());
+        }
+        *env = Some(match *env {
+            Some([x0, y0, x1, y1]) => [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+            None => [x, y, x, y],
+        });
+        Ok(())
+    }
+
+    fn geometry_envelope(
+        &mut self,
+        env: &mut Option<[f64; 4]>,
+        expected_kind: Option<u32>,
+        depth: u8,
+    ) -> Result<(), String> {
+        if depth > 8 {
+            return Err("WKB geometry nesting depth exceeds limit".into());
+        }
+        let order = self.take_err(1)?[0];
+        let little = match order {
+            0 => false,
+            1 => true,
+            _ => return Err(format!("invalid WKB byte order tag {order}")),
+        };
+        let code = self.u32_err(little)?;
+        let (has_z, has_m, has_srid) = (
+            code & 0x8000_0000 != 0,
+            code & 0x4000_0000 != 0,
+            code & 0x2000_0000 != 0,
+        );
+        let plain = code & 0x0FFF_FFFF;
+        let (kind, iso_dims) = match plain / 1000 {
+            0 => (plain, 0),
+            1 | 2 => (plain % 1000, 1),
+            3 => (plain % 1000, 2),
+            _ => return Err(format!("unsupported WKB geometry type code {code}")),
+        };
+        if let Some(expected) = expected_kind
+            && kind != expected
+        {
+            return Err(format!(
+                "unexpected child WKB geometry type {kind}, expected {expected}"
+            ));
+        }
+        let dims = 2 + iso_dims + usize::from(has_z) + usize::from(has_m);
+        if has_srid {
+            self.u32_err(little)?;
+        }
+        let point_bytes = dims * 8;
+        match kind {
+            1 => {
+                let [x, y] = self.read_point_xy_err(little, dims)?;
+                if !(x.is_nan() && y.is_nan()) {
+                    Self::extend_envelope(env, x, y)?;
+                }
+                Ok(())
+            }
+            2 => {
+                let n = self.u32_err(little)? as usize;
+                let need = n
+                    .checked_mul(point_bytes)
+                    .ok_or_else(|| "WKB LineString vertex count overflow".to_string())?;
+                if need > self.remaining() {
+                    return Err("truncated WKB LineString payload".into());
+                }
+                for _ in 0..n {
+                    let [x, y] = self.read_point_xy_err(little, dims)?;
+                    Self::extend_envelope(env, x, y)?;
+                }
+                Ok(())
+            }
+            3 => {
+                let rings = self.u32_err(little)? as usize;
+                let min_hdr = rings
+                    .checked_mul(4)
+                    .ok_or_else(|| "WKB Polygon ring count overflow".to_string())?;
+                if min_hdr > self.remaining() {
+                    return Err("truncated WKB Polygon payload".into());
+                }
+                for _ in 0..rings {
+                    let n = self.u32_err(little)? as usize;
+                    let need = n
+                        .checked_mul(point_bytes)
+                        .ok_or_else(|| "WKB Polygon ring vertex count overflow".to_string())?;
+                    if need > self.remaining() {
+                        return Err("truncated WKB Polygon ring payload".into());
+                    }
+                    for _ in 0..n {
+                        let [x, y] = self.read_point_xy_err(little, dims)?;
+                        Self::extend_envelope(env, x, y)?;
+                    }
+                }
+                Ok(())
+            }
+            4..=7 => {
+                let n = self.u32_err(little)? as usize;
+                if n > self.remaining() / 5 {
+                    return Err("truncated WKB collection payload".into());
+                }
+                let child_expected = match kind {
+                    4 => Some(1),
+                    5 => Some(2),
+                    6 => Some(3),
+                    _ => None,
+                };
+                for _ in 0..n {
+                    self.geometry_envelope(env, child_expected, depth + 1)?;
+                }
+                Ok(())
+            }
+            _ => Err(format!("unsupported WKB geometry type {kind}")),
+        }
     }
 
     fn geometry(&mut self, out: &mut Vec<Polygon>, depth: u8) -> Option<()> {
@@ -597,5 +759,96 @@ mod tests {
             deep = wrap;
         }
         assert_eq!(polygons_from_wkb(&deep), None);
+        assert!(wkb_envelope(&deep).is_err());
+    }
+
+    #[test]
+    fn wkb_envelope_decodes_all_types_dims_srid_empty_and_rejects_malformed() {
+        let make_pt = |x: f64, y: f64| -> Vec<u8> {
+            let mut b = vec![1u8];
+            b.extend(1u32.to_le_bytes());
+            b.extend(x.to_le_bytes());
+            b.extend(y.to_le_bytes());
+            b
+        };
+        let make_line = |pts: &[[f64; 2]]| -> Vec<u8> {
+            let mut b = vec![1u8];
+            b.extend(2u32.to_le_bytes());
+            b.extend((pts.len() as u32).to_le_bytes());
+            for [x, y] in pts {
+                b.extend(x.to_le_bytes());
+                b.extend(y.to_le_bytes());
+            }
+            b
+        };
+
+        // Point
+        assert_eq!(wkb_envelope(&make_pt(10.5, -20.25)), Ok(Some([10.5, -20.25, 10.5, -20.25])));
+
+        // Point Z (ISO 1001) + Point EWKB ZM + SRID (0xE000_0001)
+        let mut pt_z = vec![1u8];
+        pt_z.extend(1001u32.to_le_bytes());
+        pt_z.extend((-5.0f64).to_le_bytes());
+        pt_z.extend(12.0f64.to_le_bytes());
+        pt_z.extend(999.0f64.to_le_bytes());
+        assert_eq!(wkb_envelope(&pt_z), Ok(Some([-5.0, 12.0, -5.0, 12.0])));
+
+        let mut pt_ewkb = vec![0u8]; // big-endian
+        pt_ewkb.extend((0xE000_0001u32).to_be_bytes());
+        pt_ewkb.extend(4326u32.to_be_bytes());
+        pt_ewkb.extend(3.0f64.to_be_bytes());
+        pt_ewkb.extend(4.0f64.to_be_bytes());
+        pt_ewkb.extend(100.0f64.to_be_bytes());
+        pt_ewkb.extend(200.0f64.to_be_bytes());
+        assert_eq!(wkb_envelope(&pt_ewkb), Ok(Some([3.0, 4.0, 3.0, 4.0])));
+
+        // LineString
+        assert_eq!(
+            wkb_envelope(&make_line(&[[-2.0, 5.0], [4.0, -1.0], [1.0, 3.0]])),
+            Ok(Some([-2.0, -1.0, 4.0, 5.0]))
+        );
+
+        // MultiPoint (4)
+        let mut mp = vec![1u8];
+        mp.extend(4u32.to_le_bytes());
+        mp.extend(2u32.to_le_bytes());
+        mp.extend(make_pt(-10.0, 1.0));
+        mp.extend(make_pt(5.0, -3.0));
+        assert_eq!(wkb_envelope(&mp), Ok(Some([-10.0, -3.0, 5.0, 1.0])));
+
+        // MultiLineString (5)
+        let mut mls = vec![1u8];
+        mls.extend(5u32.to_le_bytes());
+        mls.extend(2u32.to_le_bytes());
+        mls.extend(make_line(&[[0.0, 0.0], [1.0, 2.0]]));
+        mls.extend(make_line(&[[-3.0, 4.0], [2.0, -5.0]]));
+        assert_eq!(wkb_envelope(&mls), Ok(Some([-3.0, -5.0, 2.0, 4.0])));
+
+        // GeometryCollection (7) with Polygon + outside Point
+        let ring: &[[f64; 2]] = &[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]];
+        let mut gc = vec![1u8];
+        gc.extend(7u32.to_le_bytes());
+        gc.extend(2u32.to_le_bytes());
+        gc.extend(wkb_polygon(3, 0, &[ring]));
+        gc.extend(make_pt(10.0, 15.0));
+        assert_eq!(wkb_envelope(&gc), Ok(Some([0.0, 0.0, 10.0, 15.0])));
+
+        // Empty geometries yield Ok(None)
+        assert_eq!(wkb_envelope(&make_pt(f64::NAN, f64::NAN)), Ok(None));
+        assert_eq!(wkb_envelope(&make_line(&[])), Ok(None));
+        let mut empty_gc = vec![1u8];
+        empty_gc.extend(7u32.to_le_bytes());
+        empty_gc.extend(0u32.to_le_bytes());
+        assert_eq!(wkb_envelope(&empty_gc), Ok(None));
+
+        // Malformed / truncated / non-finite / wrong child type yield Err
+        assert!(wkb_envelope(&[]).is_err());
+        assert!(wkb_envelope(&[1, 1, 0, 0, 0, 0, 0]).is_err());
+        assert!(wkb_envelope(&make_pt(f64::INFINITY, 0.0)).is_err());
+        let mut bad_mp = vec![1u8];
+        bad_mp.extend(4u32.to_le_bytes());
+        bad_mp.extend(1u32.to_le_bytes());
+        bad_mp.extend(make_line(&[[0.0, 0.0]]));
+        assert!(wkb_envelope(&bad_mp).is_err());
     }
 }

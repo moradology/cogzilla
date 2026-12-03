@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use cogzilla_io::{ByteStore, TileByteReq};
 use cogzilla_parquet::{decode_row_group_leaves, plan_row_group_leaves};
-use crate::coverage::{Coverage, Polygon, SampleGrid, polygons_from_wkb};
+use crate::coverage::{Coverage, Polygon, SampleGrid, polygons_from_wkb, wkb_envelope};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::CatalogError;
@@ -18,7 +18,7 @@ use crate::datetime::{DatetimeRange, NS_PER_DAY};
 
 use super::decode::{
     AssetSchema, decode_datetime_intervals_column, decoded_column_to_row_values,
-    extract_row_assets, polys_bbox,
+    extract_row_assets,
 };
 use super::partitions::check_child_uri_allowed;
 use super::{
@@ -731,31 +731,42 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 }
             }
 
-            let mut item_polys: Option<Vec<Polygon>> = None;
             let row_bbox = match (
                 xmins.get(row).copied().flatten(),
                 ymins.get(row).copied().flatten(),
                 xmaxs.get(row).copied().flatten(),
                 ymaxs.get(row).copied().flatten(),
             ) {
-                (Some(x0), Some(y0), Some(x1), Some(y1)) => Some([x0, y0, x1, y1]),
+                (Some(x0), Some(y0), Some(x1), Some(y1))
+                    if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() =>
+                {
+                    Some([x0, y0, x1, y1])
+                }
                 _ => None,
             };
 
-            if let Some([x0, y0, x1, y1]) = row_bbox {
-                if x1 < west || x0 > east || y1 < south || y0 > north {
+            let effective_bbox = if let Some(bb) = row_bbox {
+                if bb[2] < west || bb[0] > east || bb[3] < south || bb[1] > north {
                     continue;
                 }
-            } else if let Some(Some(wkb)) = wkbs.get(row)
-                && let Some(polys) = polygons_from_wkb(wkb)
-            {
-                if let Some(pb) = polys_bbox(&polys)
-                    && (pb[2] < west || pb[0] > east || pb[3] < south || pb[1] > north)
-                {
+                Some(bb)
+            } else if let Some(Some(wkb)) = wkbs.get(row) {
+                let env = wkb_envelope(wkb).map_err(|reason| {
+                    CatalogError::BadRequest(format!(
+                        "invalid WKB geometry in {:?} row group {rg_idx} row {row}: {reason}",
+                        part.uri
+                    ))
+                })?;
+                let Some(eb) = env else {
+                    continue;
+                };
+                if eb[2] < west || eb[0] > east || eb[3] < south || eb[1] > north {
                     continue;
                 }
-                item_polys = Some(polys);
-            }
+                Some(eb)
+            } else {
+                None
+            };
 
             let assets_map = &row_assets[row];
             if assets_map.is_empty() {
@@ -771,12 +782,10 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 check_child_uri_allowed(self.is_remote, raw_href)?;
             }
 
-            let polys = if item_polys.is_some() {
-                item_polys
-            } else if let Some(Some(wkb)) = wkbs.get(row) {
+            let polys = if let Some(Some(wkb)) = wkbs.get(row) {
                 polygons_from_wkb(wkb).filter(|p| !p.is_empty())
             } else {
-                row_bbox.map(|[x0, y0, x1, y1]| {
+                effective_bbox.map(|[x0, y0, x1, y1]| {
                     vec![vec![vec![
                         [x0, y0],
                         [x1, y0],
@@ -790,7 +799,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             let scene = CatalogScene {
                 id: ids.get(row).cloned().flatten(),
                 collection: colls.get(row).cloned().flatten(),
-                bbox_wgs84: row_bbox,
+                bbox_wgs84: effective_bbox,
                 assets: assets_map.clone(),
             };
             let sort_ts = datetime_intervals
@@ -846,10 +855,7 @@ fn partition_matches(
     collections: &[String],
     cql_filter: Option<&Cql2Filter>,
 ) -> bool {
-    let [west, south, east, north] = wgs84_bbox;
-    if let Some([px0, py0, px1, py1]) = part.bbox_wgs84
-        && (px1 < west || px0 > east || py1 < south || py0 > north)
-    {
+    if part.bbox_wgs84.can_prune_for_query(wgs84_bbox) {
         return false;
     }
     if let (Some(q_dt), Some(p_dt)) = (dt_range, part.datetime_ns)
@@ -903,14 +909,13 @@ pub(super) fn surviving_rgs_in_partition(
     collections: &[String],
     cql_filter: Option<&Cql2Filter>,
 ) -> Vec<usize> {
-    let [west, south, east, north] = wgs84_bbox;
     part.meta
         .row_groups
         .iter()
         .enumerate()
         .filter_map(|(idx, rg)| {
-            if let Some(Some(st)) = part.rg_stats.get(idx)
-                && (st.xmax < west || st.xmin > east || st.ymax < south || st.ymin > north)
+            if let Some(&ev) = part.rg_bounds.get(idx)
+                && ev.can_prune_for_query(wgs84_bbox)
             {
                 return None;
             }

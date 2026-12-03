@@ -369,26 +369,62 @@ pub struct ColumnMetaData {
 }
 
 impl ColumnMetaData {
-    /// Byte span `[start, end)` needed to read all pages (dictionary + data) of this column chunk.
-    pub fn byte_range(&self, file_size: u64) -> Result<(u64, u64), ParquetError> {
+    /// Validate and return the half-open [`crate::ByteRange`] needed to read all pages
+    /// (dictionary + data) of this column chunk within `file_size`.
+    ///
+    /// Rejects negative page offsets, negative compressed sizes, arithmetic overflow,
+    /// and byte ranges extending past `file_size`.
+    pub fn checked_byte_range(&self, file_size: u64) -> Result<crate::ByteRange, ParquetError> {
+        let col_label = || {
+            if self.path_in_schema.is_empty() {
+                String::new()
+            } else {
+                format!(" for '{}'", self.path_in_schema.join("."))
+            }
+        };
         if self.data_page_offset < 0 || self.total_compressed_size < 0 {
-            return Err(ParquetError::Format(
-                "negative Parquet column offset or compressed size".into(),
-            ));
+            return Err(ParquetError::Format(format!(
+                "negative Parquet column offset or compressed size{}",
+                col_label()
+            )));
         }
         let mut start = self.data_page_offset as u64;
-        if let Some(dict_off) = self.dictionary_page_offset
-            && dict_off > 0
-            && (dict_off as u64) < start
-        {
-            start = dict_off as u64;
+        if let Some(dict_off) = self.dictionary_page_offset {
+            if dict_off < 0 {
+                return Err(ParquetError::Format(format!(
+                    "negative Parquet dictionary page offset{}",
+                    col_label()
+                )));
+            }
+            if dict_off > 0 && (dict_off as u64) < start {
+                start = dict_off as u64;
+            }
         }
         let len = self.total_compressed_size as u64;
-        let end = start
-            .checked_add(len)
-            .ok_or_else(|| ParquetError::Format("Parquet column byte range overflow".into()))?
-            .min(file_size);
-        Ok((start, end))
+        let range = crate::ByteRange::from_offset_len(start, len).ok_or_else(|| {
+            ParquetError::Format(format!(
+                "Parquet column byte range overflow{}",
+                col_label()
+            ))
+        })?;
+        if range.end > file_size {
+            return Err(ParquetError::Format(format!(
+                "Parquet column{} byte range {}..{} exceeds file length {file_size}",
+                col_label(),
+                range.start,
+                range.end
+            )));
+        }
+        Ok(range)
+    }
+
+    /// Byte span `[start, end)` needed to read all pages (dictionary + data) of this column chunk.
+    ///
+    /// Delegates to [`Self::checked_byte_range`] so negative offsets, overflow, and out-of-bounds
+    /// ranges past `file_size` are rejected consistently.
+    pub fn byte_range(&self, file_size: u64) -> Result<(u64, u64), ParquetError> {
+        let range = self.checked_byte_range(file_size)?;
+        Ok((range.start, range.end))
     }
 }
 

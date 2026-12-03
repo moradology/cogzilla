@@ -4,8 +4,9 @@
 use std::sync::Arc;
 
 use cogzilla_tiler::parquet::{
-    FooterParse, SPECULATIVE_FOOTER_BYTES, aggregate_rg_bounds, find_bbox_cols,
-    is_geoparquet_path, parse_file_metadata, parse_footer_from_tail, parse_geo_metadata,
+    FooterParse, SPECULATIVE_FOOTER_BYTES, aggregate_spatial_bounds,
+    extract_rg_bbox_evidence_with_meta, find_bbox_cols, is_geoparquet_path, parse_file_metadata,
+    parse_footer_from_tail, parse_geo_metadata,
 };
 use cogzilla_tiler::{
     ByteStore, CogBlockStore, CogReader, DatasetReader, TilerContext, ZarrByteStore, ZarrCaches,
@@ -229,12 +230,12 @@ async fn inspect_parquet<S: ByteStore>(store: &S, uri: &str) -> Result<Value, Ml
         .and_then(|g| g.primary())
         .and_then(|c| c.covering_bbox.as_ref());
     let bbox_cols = find_bbox_cols(&meta, covering);
-    let rg_stats: Vec<Option<cogzilla_tiler::parquet::RowGroupBboxStat>> = meta
+    let rg_bounds: Vec<cogzilla_tiler::parquet::SpatialBoundEvidence> = meta
         .row_groups
         .iter()
-        .map(|rg| cogzilla_tiler::parquet::extract_rg_bbox_stat(rg, bbox_cols, &meta.leaves))
+        .map(|rg| extract_rg_bbox_evidence_with_meta(rg, bbox_cols, &meta))
         .collect();
-    let spatial_bounds = aggregate_rg_bounds(&rg_stats);
+    let spatial_bounds = aggregate_spatial_bounds(&rg_bounds).known_outer_bound();
 
     let columns: Vec<Value> = meta
         .leaves

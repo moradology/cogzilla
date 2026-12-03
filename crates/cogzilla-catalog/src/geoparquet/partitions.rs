@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use cogzilla_io::{ByteStore, RangeResponse, is_local_or_non_remote_uri};
 use cogzilla_parquet::{
-    GeoCrsState, PhysicalType, RowGroupBboxStat, SPECULATIVE_FOOTER_BYTES, aggregate_rg_bounds,
-    extract_rg_bbox_stat_with_meta, find_bbox_cols, is_geoparquet_path, parse_footer_with_fetch,
-    parse_geo_metadata,
+    GeoCrsState, PhysicalType, SPECULATIVE_FOOTER_BYTES, SpatialBoundEvidence,
+    aggregate_spatial_bounds, extract_rg_bbox_evidence_with_meta, find_bbox_cols,
+    is_geoparquet_path, parse_footer_with_fetch, parse_geo_metadata,
 };
 use serde_json::Value;
 
@@ -175,13 +175,16 @@ pub(super) async fn open_parquet_partition<S: ByteStore>(
         .map(|l| l.leaf_index);
     let asset_schema = detect_asset_schema(&meta)?;
 
-    let rg_stats: Vec<Option<RowGroupBboxStat>> = meta
+    let rg_bounds: Vec<SpatialBoundEvidence> = meta
         .row_groups
         .iter()
-        .map(|rg| extract_rg_bbox_stat_with_meta(rg, bbox_cols, &meta))
+        .map(|rg| extract_rg_bbox_evidence_with_meta(rg, bbox_cols, &meta))
         .collect();
 
-    let bounds_wgs84 = bounds_from_geo.or_else(|| aggregate_rg_bounds(&rg_stats));
+    let bounds_wgs84 = match bounds_from_geo {
+        Some(b) => SpatialBoundEvidence::KnownOuterBound(b),
+        None => aggregate_spatial_bounds(&rg_bounds),
+    };
     let mut prop_leaves = HashMap::new();
     for leaf in &meta.leaves {
         if leaf.path.len() == 1 {
@@ -200,7 +203,7 @@ pub(super) async fn open_parquet_partition<S: ByteStore>(
         file_size,
         meta: Arc::new(meta),
         bbox_cols,
-        rg_stats,
+        rg_bounds,
         geometry_leaf,
         datetime_leaf,
         start_datetime_leaf,
@@ -445,9 +448,15 @@ pub(super) fn parse_json_manifest(
         let part_uri = resolve_child_uri(manifest_uri, raw_uri);
         check_child_uri_allowed(is_remote, &part_uri)?;
 
-        let bbox_wgs84 = obj.get("bbox").and_then(parse_bbox4_ordered);
-        let datetime_ns = extract_json_datetime_bounds(obj);
         let num_rows = obj.get("num_rows").and_then(Value::as_u64);
+        let bbox_wgs84 = if num_rows == Some(0) {
+            SpatialBoundEvidence::Empty
+        } else if let Some(b) = obj.get("bbox").and_then(parse_bbox4_ordered) {
+            SpatialBoundEvidence::KnownOuterBound(b)
+        } else {
+            SpatialBoundEvidence::Unknown
+        };
+        let datetime_ns = extract_json_datetime_bounds(obj);
         let collections = obj
             .get("collections")
             .and_then(Value::as_array)
@@ -666,6 +675,7 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
         let mut dt_lo: Option<i128> = None;
         let mut dt_hi: Option<i128> = None;
         let mut bbox_mins = [None::<f64>; 4]; // xmin, ymin, xmax, ymax
+        let mut bbox_has_nulls = false;
 
         // Extract partition values
         let part_ctx = IcebergPartitionCtx {
@@ -715,22 +725,30 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
                 {
                     match prop_name.as_str() {
                         "bbox.xmin" | "xmin" => {
-                            if let Some(PropertyBound::Float(lo, _)) = sum.bound {
+                            if nc.is_some_and(|n| n > 0) {
+                                bbox_has_nulls = true;
+                            } else if let Some(PropertyBound::Float(lo, _)) = sum.bound {
                                 bbox_mins[0] = Some(lo);
                             }
                         }
                         "bbox.ymin" | "ymin" => {
-                            if let Some(PropertyBound::Float(lo, _)) = sum.bound {
+                            if nc.is_some_and(|n| n > 0) {
+                                bbox_has_nulls = true;
+                            } else if let Some(PropertyBound::Float(lo, _)) = sum.bound {
                                 bbox_mins[1] = Some(lo);
                             }
                         }
                         "bbox.xmax" | "xmax" => {
-                            if let Some(PropertyBound::Float(_, hi)) = sum.bound {
+                            if nc.is_some_and(|n| n > 0) {
+                                bbox_has_nulls = true;
+                            } else if let Some(PropertyBound::Float(_, hi)) = sum.bound {
                                 bbox_mins[2] = Some(hi);
                             }
                         }
                         "bbox.ymax" | "ymax" => {
-                            if let Some(PropertyBound::Float(_, hi)) = sum.bound {
+                            if nc.is_some_and(|n| n > 0) {
+                                bbox_has_nulls = true;
+                            } else if let Some(PropertyBound::Float(_, hi)) = sum.bound {
                                 bbox_mins[3] = Some(hi);
                             }
                         }
@@ -747,12 +765,19 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
             }
         }
 
-        let bbox_wgs84 = df.get("bbox").and_then(parse_bbox4_ordered).or(match bbox_mins {
-            [Some(x0), Some(y0), Some(x1), Some(y1)] if x0 <= x1 && y0 <= y1 => {
-                Some([x0, y0, x1, y1])
-            }
-            _ => None,
-        });
+        let bbox_wgs84 = if num_rows == Some(0) {
+            SpatialBoundEvidence::Empty
+        } else if let Some(b) = df.get("bbox").and_then(parse_bbox4_ordered) {
+            SpatialBoundEvidence::KnownOuterBound(b)
+        } else if !bbox_has_nulls
+            && let [Some(x0), Some(y0), Some(x1), Some(y1)] = bbox_mins
+            && x0 <= x1
+            && y0 <= y1
+        {
+            SpatialBoundEvidence::KnownOuterBound([x0, y0, x1, y1])
+        } else {
+            SpatialBoundEvidence::Unknown
+        };
         let datetime_ns = match (dt_lo, dt_hi) {
             (Some(a), Some(b)) => Some((a, b)),
             _ => None,
@@ -936,19 +961,17 @@ fn iceberg_bounds_to_summary(
     parse_min_max_pair(prop, lb, ub, null_count, num_rows)
 }
 
-pub(super) fn union_partition_bounds(parts: &[PartitionSource]) -> Option<[f64; 4]> {
-    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    let mut any = false;
+pub(super) fn union_partition_bounds(parts: &[PartitionSource]) -> SpatialBoundEvidence {
+    let mut acc = SpatialBoundEvidence::Empty;
     for p in parts {
-        if let Some(pb) = p.bbox_wgs84 {
-            b[0] = b[0].min(pb[0]);
-            b[1] = b[1].min(pb[1]);
-            b[2] = b[2].max(pb[2]);
-            b[3] = b[3].max(pb[3]);
-            any = true;
-        }
+        let ev = if p.num_rows == Some(0) {
+            SpatialBoundEvidence::Empty
+        } else {
+            p.bbox_wgs84
+        };
+        acc = acc.merge(ev);
     }
-    any.then_some(b)
+    acc
 }
 
 pub(super) fn sum_partition_rows(parts: &[PartitionSource]) -> Option<usize> {

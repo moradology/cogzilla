@@ -458,9 +458,12 @@ async fn read_catalog_scenes<S: ByteStore>(
     for (rg_idx, rg) in meta.row_groups.iter().enumerate() {
         // Row-group bbox pruning!
         if let Some(qb) = query_bbox
-            && let Some(stat) =
-                cogzilla_tiler::parquet::extract_rg_bbox_stat(rg, Some(bbox_cols), &meta.leaves)
-            && !bboxes_intersect([stat.xmin, stat.ymin, stat.xmax, stat.ymax], qb)
+            && cogzilla_tiler::parquet::extract_rg_bbox_evidence_with_meta(
+                rg,
+                Some(bbox_cols),
+                &meta,
+            )
+            .can_prune_for_query(qb)
         {
             continue;
         }

@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 
 use cogzilla_io::{ByteStore, CogStore};
 pub use cogzilla_parquet::is_geoparquet_path;
-use cogzilla_parquet::{BboxCols, FileMetaData, RowGroupBboxStat};
+use cogzilla_parquet::{BboxCols, FileMetaData, SpatialBoundEvidence};
 use cogzilla_proj::mercator_to_lonlat_deg;
 use crate::coverage::SampleGrid;
 use serde_json::Value;
@@ -87,7 +87,7 @@ struct OpenedPartition {
     file_size: u64,
     meta: Arc<FileMetaData>,
     bbox_cols: Option<BboxCols>,
-    rg_stats: Vec<Option<RowGroupBboxStat>>,
+    rg_bounds: Vec<SpatialBoundEvidence>,
     geometry_leaf: Option<usize>,
     datetime_leaf: Option<usize>,
     start_datetime_leaf: Option<usize>,
@@ -95,13 +95,13 @@ struct OpenedPartition {
     collection_leaf: Option<usize>,
     id_leaf: Option<usize>,
     asset_schema: AssetSchema,
-    bounds_wgs84: Option<[f64; 4]>,
+    bounds_wgs84: SpatialBoundEvidence,
     prop_leaves: HashMap<String, usize>,
 }
 
 struct PartitionSource {
     uri: String,
-    bbox_wgs84: Option<[f64; 4]>,
+    bbox_wgs84: SpatialBoundEvidence,
     datetime_ns: Option<(i128, i128)>,
     collections: Option<Vec<String>>,
     properties_bounds: HashMap<String, ColumnStatSummary>,
@@ -115,7 +115,7 @@ pub struct GeoparquetCatalog<S: ByteStore = CogStore> {
     is_remote: bool,
     kind: CatalogSourceKind,
     partitions: Vec<PartitionSource>,
-    bounds_wgs84: Option<[f64; 4]>,
+    bounds_wgs84: SpatialBoundEvidence,
     total_rows: Option<usize>,
     known_assets: Vec<String>,
     opts: GeoparquetOptions,
@@ -212,7 +212,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 let (dt_ns, cols, prop_bounds) = parse_hive_partition_metadata(&rel);
                 partitions.push(PartitionSource {
                     uri: part_uri,
-                    bbox_wgs84: None,
+                    bbox_wgs84: SpatialBoundEvidence::Unknown,
                     datetime_ns: dt_ns,
                     collections: cols,
                     properties_bounds: prop_bounds,
@@ -220,13 +220,14 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                     opened: tokio::sync::OnceCell::new(),
                 });
             }
+            let bounds_wgs84 = union_partition_bounds(&partitions);
             return Ok(Arc::new(Self {
                 io,
                 uri,
                 is_remote,
                 kind: CatalogSourceKind::HivePrefix,
                 partitions,
-                bounds_wgs84: None,
+                bounds_wgs84,
                 total_rows: None,
                 known_assets: Vec::new(),
                 opts,
@@ -253,7 +254,10 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             )));
         };
 
-        let bounds_wgs84 = manifest_bounds.or_else(|| union_partition_bounds(&partitions));
+        let bounds_wgs84 = match manifest_bounds {
+            Some(b) => SpatialBoundEvidence::KnownOuterBound(b),
+            None => union_partition_bounds(&partitions),
+        };
         let total_rows = sum_partition_rows(&partitions);
 
         Ok(Arc::new(Self {
@@ -374,7 +378,7 @@ impl<S: ByteStore> SceneCatalog for GeoparquetCatalog<S> {
     }
 
     fn bounds_wgs84(&self) -> Option<[f64; 4]> {
-        self.bounds_wgs84
+        self.bounds_wgs84.known_outer_bound()
     }
 
     fn asset_names(&self) -> Vec<String> {
@@ -393,7 +397,7 @@ impl<S: ByteStore> SceneCatalog for GeoparquetCatalog<S> {
             CatalogSourceKind::IcebergMetadata => "iceberg-geoparquet",
         };
         let mut info = serde_json::json!({
-            "bounds": self.bounds_wgs84,
+            "bounds": self.bounds_wgs84.known_outer_bound(),
             "crs": "http://www.opengis.net/def/crs/EPSG/0/4326",
             "minzoom": 0,
             "maxzoom": 24,
