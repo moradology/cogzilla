@@ -814,6 +814,8 @@ fn tile_key_affected_by_uris(key: &str, uris: &[&str]) -> bool {
         let Some((k, v)) = pair.split_once('=') else {
             continue;
         };
+        // The request parser percent-decodes keys (`dem%5Furl` is `dem_url`), so this must too.
+        let k = crate::api::parsing::query_key(k);
         if k.eq_ignore_ascii_case("url") || k.to_ascii_lowercase().ends_with("_url") {
             saw_url_param = true;
             if uris.contains(&v) {
@@ -1070,6 +1072,23 @@ mod tests {
         assert!(warm.etag.is_some());
         assert_eq!(warm.extra_headers.as_ref(), expected_headers.as_slice());
         assert_eq!(cache.hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn tile_key_affected_by_uris_decodes_percent_escaped_keys() {
+        let d = ["d.tif"];
+        for key in [
+            "/cog/tiles/WebMercatorQuad/1/0/0.png?url=a.tif&dem_url=d.tif",
+            "/cog/tiles/WebMercatorQuad/1/0/0.png?url=a.tif&dem%5Furl=d.tif",
+            "/cog/tiles/WebMercatorQuad/1/0/0.png?%75rl=d.tif&foo_url=x",
+        ] {
+            assert!(tile_key_affected_by_uris(key, &d), "{key}");
+        }
+        // An unrelated source still leaves the tile cached.
+        assert!(!tile_key_affected_by_uris(
+            "/cog/tiles/WebMercatorQuad/1/0/0.png?url=a.tif&dem%5Furl=d.tif",
+            &["other.tif"]
+        ));
     }
 
     #[test]
