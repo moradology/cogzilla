@@ -220,8 +220,7 @@ fn raw_f32_single_dem_and_expr_match_cpu() {
         }
     }
     // Multi-scale TPI (radius = 2..=32) now executes via 2-pass separable shared-memory WGSL on GPU.
-    let gpu_forced = GpuBackend::try_init_always(64 * 1024 * 1024).unwrap();
-    let tpi16_gpu = gpu_forced
+    let tpi16_gpu = gpu
         .try_render_bbox_dem_f32(
             GpuBackend::cog_slab_key(500, 0, 0, &s0),
             coords,
@@ -1182,7 +1181,7 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
 
 #[tokio::test]
 async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
-    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_always_async(64 * 1024 * 1024).await else {
         eprintln!("skipping GPU widened tile/batch/f32 parity test (no adapter)");
         return;
     };

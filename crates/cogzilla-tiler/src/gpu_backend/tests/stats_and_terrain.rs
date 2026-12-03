@@ -173,7 +173,7 @@ fn nearest_resample_and_fused_bbox_stats_match_cpu() {
 
     // 1. Verify bit-exact ResampleMode::Nearest via try_render_bbox_single_band_f32
     if let Some(raw) = gpu.try_render_bbox_single_band_f32(
-        GpuBackend::cog_slab_key(777, 0, 0, &s0),
+        GpuBackend::cog_slab_key(778, 0, 0, &s0),
         BboxCoordSource::Separable {
             u: &u_coords,
             v: &v_coords,
@@ -201,7 +201,7 @@ fn nearest_resample_and_fused_bbox_stats_match_cpu() {
 
     // 2. Verify 1-pass fused try_render_bbox_single_band_stats (Nearest)
     if let Some(st) = gpu.try_render_bbox_single_band_stats(
-        GpuBackend::cog_slab_key(777, 0, 0, &s0),
+        GpuBackend::cog_slab_key(778, 0, 0, &s0),
         BboxCoordSource::Separable {
             u: &u_coords,
             v: &v_coords,
@@ -345,7 +345,7 @@ fn encode_indexed_u8_png_emits_l_and_la_for_grayscale_lut() {
 
 #[tokio::test]
 async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cache() {
-    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_always_exclusive_async(64 * 1024 * 1024).await else {
         return;
     };
     const N: usize = 256;
@@ -519,7 +519,7 @@ async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cac
 
 #[tokio::test]
 async fn shaded_relief_cpu_gpu_parity() {
-    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test_async(64 * 1024 * 1024).await else {
         return;
     };
     const N: usize = 256;
@@ -619,7 +619,7 @@ async fn shaded_relief_cpu_gpu_parity() {
 
 #[tokio::test]
 async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_parity() {
-    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_always_async(64 * 1024 * 1024).await else {
         return;
     };
     const N: usize = 256;

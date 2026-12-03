@@ -521,6 +521,25 @@ fn source_slab_key(cog_id: u64, ifd_idx: usize, band0: u16, src: &BandSource<'_>
 }
 
 
+#[cfg(test)]
+struct TestGpuBackend {
+    gpu: Arc<GpuBackend>,
+    // Hold either a shared read guard (for normal parallel parity tests) or an exclusive
+    // write guard (for tests that clear/assert on process-global `slab_cache` /
+    // `multi_slab_cache` state) for the full lifetime of the test handle.
+    _read: Option<tokio::sync::RwLockReadGuard<'static, ()>>,
+    _write: Option<tokio::sync::RwLockWriteGuard<'static, ()>>,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TestGpuBackend {
+    type Target = GpuBackend;
+
+    fn deref(&self) -> &Self::Target {
+        &self.gpu
+    }
+}
+
 impl GpuBackend {
     #[cfg(test)]
     fn try_init_test_fresh(slab_cache_bytes: usize) -> Option<Arc<Self>> {
@@ -538,12 +557,33 @@ impl GpuBackend {
     }
 
     #[cfg(test)]
-    fn try_init_test(slab_cache_bytes: usize) -> Option<Arc<Self>> {
+    fn shared_always_backend(slab_cache_bytes: usize) -> Option<Arc<Self>> {
         // Reuse the single process-wide `PolicyOverride::Always` GPU backend across all
         // non-destructive parity tests so software Vulkan drivers (Mesa Lavapipe) only
         // create ONE Vulkan device for the entire test binary and never skip GPU parity
         // due to slow-runner calibration heuristics.
+        static SHARED_ALWAYS: std::sync::OnceLock<Option<Arc<GpuBackend>>> =
+            std::sync::OnceLock::new();
+        SHARED_ALWAYS
+            .get_or_init(|| Self::try_init_always_fresh(slab_cache_bytes.max(64 * 1024 * 1024)))
+            .clone()
+    }
+
+    #[cfg(test)]
+    fn shared_cache_lock() -> &'static tokio::sync::RwLock<()> {
+        static GPU_SLAB_CACHE_TEST_LOCK: std::sync::OnceLock<tokio::sync::RwLock<()>> =
+            std::sync::OnceLock::new();
+        GPU_SLAB_CACHE_TEST_LOCK.get_or_init(|| tokio::sync::RwLock::new(()))
+    }
+
+    #[cfg(test)]
+    fn try_init_test(slab_cache_bytes: usize) -> Option<TestGpuBackend> {
         Self::try_init_always(slab_cache_bytes)
+    }
+
+    #[cfg(test)]
+    async fn try_init_test_async(slab_cache_bytes: usize) -> Option<TestGpuBackend> {
+        Self::try_init_always_async(slab_cache_bytes).await
     }
 
     #[cfg(test)]
@@ -554,15 +594,51 @@ impl GpuBackend {
     }
 
     #[cfg(test)]
-    fn try_init_always(slab_cache_bytes: usize) -> Option<Arc<Self>> {
-        static SHARED_ALWAYS: std::sync::OnceLock<Option<Arc<GpuBackend>>> =
-            std::sync::OnceLock::new();
-        let gpu = SHARED_ALWAYS
-            .get_or_init(|| Self::try_init_always_fresh(slab_cache_bytes.max(64 * 1024 * 1024)))
-            .clone()?;
+    fn try_init_always(slab_cache_bytes: usize) -> Option<TestGpuBackend> {
+        let gpu = Self::shared_always_backend(slab_cache_bytes)?;
+        let guard = Self::shared_cache_lock().blocking_read();
+        Some(TestGpuBackend {
+            gpu,
+            _read: Some(guard),
+            _write: None,
+        })
+    }
+
+    #[cfg(test)]
+    async fn try_init_always_async(slab_cache_bytes: usize) -> Option<TestGpuBackend> {
+        let gpu = Self::shared_always_backend(slab_cache_bytes)?;
+        let guard = Self::shared_cache_lock().read().await;
+        Some(TestGpuBackend {
+            gpu,
+            _read: Some(guard),
+            _write: None,
+        })
+    }
+
+    #[cfg(test)]
+    fn try_init_test_exclusive(slab_cache_bytes: usize) -> Option<TestGpuBackend> {
+        let gpu = Self::shared_always_backend(slab_cache_bytes)?;
+        let guard = Self::shared_cache_lock().blocking_write();
         gpu.slab_cache.clear();
         gpu.multi_slab_cache.clear();
-        Some(gpu)
+        Some(TestGpuBackend {
+            gpu,
+            _read: None,
+            _write: Some(guard),
+        })
+    }
+
+    #[cfg(test)]
+    async fn try_init_always_exclusive_async(slab_cache_bytes: usize) -> Option<TestGpuBackend> {
+        let gpu = Self::shared_always_backend(slab_cache_bytes)?;
+        let guard = Self::shared_cache_lock().write().await;
+        gpu.slab_cache.clear();
+        gpu.multi_slab_cache.clear();
+        Some(TestGpuBackend {
+            gpu,
+            _read: None,
+            _write: Some(guard),
+        })
     }
 
     /// Initialize GPU context + calibrated `DispatchPolicy` if a hardware GPU is available and

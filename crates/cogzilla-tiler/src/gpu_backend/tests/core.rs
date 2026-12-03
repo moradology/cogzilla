@@ -461,7 +461,7 @@ fn bbox_exact2d_masked_single_and_dem_match_cpu() {
 
 #[test]
 fn rgb_color_formula_and_multiband_cache_match_cpu() {
-    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test_exclusive(64 * 1024 * 1024) else {
         eprintln!("skipping GPU RGB color_formula test (no adapter)");
         return;
     };
@@ -1094,7 +1094,7 @@ fn gpu_expr_vm_integer_exact_ops_match_cpu_1284() {
 
 #[tokio::test]
 async fn zarr_tif_gpu_and_cpu_have_identical_dtype_and_mask_1284() {
-    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_always_async(64 * 1024 * 1024).await else {
         eprintln!("skipping Zarr .tif GPU-vs-CPU parity test (no adapter)");
         return;
     };
