@@ -20,6 +20,7 @@ pub(super) struct GpuBboxDispatcher<'a> {
     pub coords: BboxCoordSource<'a>,
     pub primary_id: u64,
     pub asset_ids: &'a [u64],
+    pub asset_decode_masks: &'a [DecodeMask],
     pub ifd_idx: usize,
     pub decode_mask: DecodeMask,
     pub format: OutputFormat,
@@ -29,12 +30,17 @@ pub(super) struct GpuBboxDispatcher<'a> {
 }
 
 impl<'a> GpuBboxDispatcher<'a> {
-    fn single_band_key(&self, b1: u16) -> (u64, u16) {
+    fn single_band_key(&self, b1: u16) -> (u64, u16, DecodeMask) {
         if self.sampler.num_cogs > 1 {
             let slot = (b1.saturating_sub(1) as usize).min(self.asset_ids.len().saturating_sub(1));
-            (self.asset_ids[slot], 0)
+            let mask = self
+                .asset_decode_masks
+                .get(slot)
+                .copied()
+                .unwrap_or(self.decode_mask);
+            (self.asset_ids[slot], 0, mask)
         } else {
-            (self.primary_id, b1.saturating_sub(1))
+            (self.primary_id, b1.saturating_sub(1), self.decode_mask)
         }
     }
 
@@ -53,9 +59,9 @@ impl<'a> GpuBboxDispatcher<'a> {
     ) -> Option<GpuBboxResult> {
         let refs = self.sampler.band_refs(b1);
         let src = self.sampler.make_src(&refs);
-        let (cid, b0) = self.single_band_key(b1);
+        let (cid, b0, decode_mask) = self.single_band_key(b1);
         f(
-            GpuBackend::cog_slab_key(cid, self.ifd_idx, self.decode_mask, b0, &src),
+            GpuBackend::cog_slab_key(cid, self.ifd_idx, decode_mask, b0, &src),
             &src,
         )
     }
@@ -227,7 +233,7 @@ impl<'a> GpuBboxDispatcher<'a> {
         let pan_b1 = bands_1based[count - 1];
         let pan_refs = self.sampler.band_refs(pan_b1);
         let pan_src = self.sampler.make_src(&pan_refs);
-        let (pan_cog_id, pan_band0) = self.single_band_key(pan_b1);
+        let (pan_cog_id, pan_band0, pan_decode_mask) = self.single_band_key(pan_b1);
         self.with_band_srcs(&bands_1based[..ms_count], |ms_cache_key, ms_srcs| {
             self.render(
                 &GpuBboxBands::Pansharpen {
@@ -235,7 +241,7 @@ impl<'a> GpuBboxDispatcher<'a> {
                     ms_srcs,
                     pan_cog_id,
                     pan_ifd_idx: self.ifd_idx,
-                    pan_decode_mask: self.decode_mask,
+                    pan_decode_mask,
                     pan_band0,
                     pan_src: &pan_src,
                 },

@@ -295,6 +295,18 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     let ifd_tile_height = ifd.tile_height;
     let num_cogs = cogs.len();
     let decode_mask = decode_mask_for_ifd(ifd, return_mask);
+    let asset_decode_masks: Vec<crate::DecodeMask> = if num_cogs > 1 {
+        cogs.iter()
+            .map(|c| {
+                c.index
+                    .ifds
+                    .get(ifd_idx)
+                    .map_or(decode_mask, |asset_ifd| decode_mask_for_ifd(asset_ifd, return_mask))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let band_scale_offsets: Vec<(f32, f32)> = if num_cogs > 1 {
         cogs.iter()
             .map(|c| {
@@ -415,6 +427,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                     coords: coord_map.as_gpu_source(w, h),
                     primary_id,
                     asset_ids,
+                    asset_decode_masks: &asset_decode_masks,
                     ifd_idx,
                     decode_mask,
                     format: gpu_format,
@@ -529,6 +542,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 coords: coord_map.as_gpu_source(w, h),
                 primary_id,
                 asset_ids,
+                asset_decode_masks: &asset_decode_masks,
                 ifd_idx,
                 decode_mask,
                 format,
