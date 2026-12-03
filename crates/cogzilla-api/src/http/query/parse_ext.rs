@@ -92,7 +92,17 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
             let dec = percent_decode(v);
             let trimmed = dec.trim();
             if trimmed.starts_with('{') || trimmed.starts_with('[') {
-                pq.custom_colormap_json = Some(dec);
+                // Match TiTiler / rio-tiler: empty `{}` or `[]` means "no colormap".
+                let is_empty_cmap = matches!(
+                    serde_json::from_str::<serde_json::Value>(trimmed),
+                    Ok(serde_json::Value::Object(m)) if m.is_empty()
+                ) || matches!(
+                    serde_json::from_str::<serde_json::Value>(trimmed),
+                    Ok(serde_json::Value::Array(a)) if a.is_empty()
+                );
+                if !is_empty_cmap {
+                    pq.custom_colormap_json = Some(dec);
+                }
             } else if let Some(cm) = ColormapName::from_str_opt(trimmed) {
                 pq.colormap = cm;
                 pq.colormap_explicit = true;

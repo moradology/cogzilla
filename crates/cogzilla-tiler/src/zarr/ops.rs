@@ -91,12 +91,11 @@ pub fn build_zarr_render_spec(p: ZarrRenderSpecParams<'_>) -> Result<ZarrRenderS
         });
     }
     let custom_cmap = match p.custom_colormap_json {
-        Some(j) => Some(
-            CustomColormap::from_json_str_with_type(j, p.has_rescale, p.colormap_type_linear)
-                .map_err(|e| ZarrError::InvalidSelection {
-                    detail: format!("invalid colormap JSON: {e}"),
-                })?,
-        ),
+        Some(j) => CustomColormap::parse_opt(j, p.has_rescale, p.colormap_type_linear).map_err(
+            |e| ZarrError::InvalidSelection {
+                detail: format!("invalid colormap JSON: {e}"),
+            },
+        )?,
         None => None,
     };
     let color_formula = match p.color_formula {
@@ -771,9 +770,21 @@ mod tests {
         assert!(spec.custom_cmap.is_some());
         assert!(spec.color_formula.is_some());
 
+        // Empty custom colormap JSON (`{}` / `[]`) means no colormap (TiTiler parity).
+        for empty in ["{}", "[]"] {
+            let mut p = default_render_spec_params();
+            p.custom_colormap_json = Some(empty);
+            let spec = build_zarr_render_spec(p).expect("empty colormap should be treated as None");
+            assert!(spec.custom_cmap.is_none(), "expected None for {empty}");
+        }
+
         // Invalid custom colormap JSON rejected.
         let mut p = default_render_spec_params();
         p.custom_colormap_json = Some("not json");
+        assert!(build_zarr_render_spec(p).unwrap_err().to_string().contains("invalid colormap JSON"));
+
+        let mut p = default_render_spec_params();
+        p.custom_colormap_json = Some(r#"{"a":"zz"}"#);
         assert!(build_zarr_render_spec(p).unwrap_err().to_string().contains("invalid colormap JSON"));
 
         // Invalid color formula rejected.

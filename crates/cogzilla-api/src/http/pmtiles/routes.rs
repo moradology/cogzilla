@@ -449,9 +449,10 @@ async fn handle_tile(
     let custom_cmap = pq
         .custom_colormap_json
         .as_deref()
-        .map(|j| CustomColormap::from_json_str_with_type(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
+        .map(|j| CustomColormap::parse_opt(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
         .transpose()
-        .map_err(TilerError::BadRequest)?;
+        .map_err(TilerError::BadRequest)?
+        .flatten();
 
     for attempt in 0..2 {
         let archive = match open_pmtiles(&engine.store, pmtiles, url).await {

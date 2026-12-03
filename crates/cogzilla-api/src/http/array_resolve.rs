@@ -32,7 +32,7 @@ pub(super) fn shown_array(pq: &ParsedQuery, first: Option<&cogzilla_tiler::deps:
     };
     tiler_ar::shown_array_bytes(&spec, data, |req| match first {
         Some(f) => resolve_custom_lut(pq, f, req).ok(),
-        None => pq.custom_colormap_json.as_deref().map(|j| CustomColormap::from_json_str_with_type(j, !pq.rescale.is_empty(), pq.colormap_type_linear)).transpose().ok(),
+        None => pq.custom_colormap_json.as_deref().map(|j| CustomColormap::parse_opt(j, !pq.rescale.is_empty(), pq.colormap_type_linear)).transpose().ok().map(Option::flatten),
     })
 }
 
