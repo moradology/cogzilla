@@ -178,9 +178,15 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
                     }
                     let absent = p.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
                     fold.insert(
-                        Fold::try_new(method, scene_nb, total_px, scene_integer, p.quality_expr)
-                            .map_err(|e| TilerError::BadRequest(e.to_string()))?
-                            .absent_as(absent),
+                        Fold::try_new(
+                            method,
+                            scene_nb,
+                            total_px,
+                            scene_integer,
+                            method.accepts_quality_expr().then_some(p.quality_expr).flatten(),
+                        )
+                        .map_err(|e| TilerError::BadRequest(e.to_string()))?
+                        .absent_as(absent),
                     )
                 }
             };

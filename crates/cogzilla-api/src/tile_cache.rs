@@ -511,10 +511,9 @@ impl TileCache {
         let key: Arc<str> = Arc::from(key);
 
         // 2. Singleflight loop: either join an in-flight render or become the owner.
-        // When `cache_ready == false` (e.g. mutable local Zarr stores), bypass `self.inflight`
-        // as well so concurrent requests cannot join a stale in-flight render from an earlier
-        // source generation, while keeping a single `f().await` point to avoid doubling async
-        // future stack size.
+        // Even when `cache_ready == false` (e.g. mutable local Zarr stores), concurrent identical
+        // requests still coalesce via `self.inflight`; `clear()` and `evict_uris()` detach stale
+        // in-flight slots so post-invalidation callers never join a pre-invalidation render.
         let mut render_opt = Some(render_fn);
         loop {
             // Re-check ready cache in case a previous owner just completed
@@ -529,10 +528,7 @@ impl TileCache {
                 return Ok(tile);
             }
 
-            let (guard, slot_ref, start_epoch) = if !cache_ready {
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                (None, None, 0u64)
-            } else {
+            let (guard, slot_ref, start_epoch) = {
                 use dashmap::mapref::entry::Entry;
                 match self.inflight.entry(key.clone()) {
                     Entry::Occupied(occ) => {
@@ -588,7 +584,7 @@ impl TileCache {
                             completed: false,
                         };
                         let start_epoch = self.clear_epoch.load(Ordering::Acquire);
-                        (Some(guard), Some(slot_ref), start_epoch)
+                        (guard, slot_ref, start_epoch)
                     }
                 }
             };
@@ -612,33 +608,24 @@ impl TileCache {
                         etag,
                         extra_headers: Arc::from(extra_headers),
                     };
-                    // Wake all singleflight waiters immediately BEFORE any LRU eviction scan.
-                    if let Some(guard) = guard {
-                        guard.complete(Ok(tile.clone()));
-                    }
-                    // Skip caching if `cache_ready` is false (e.g. local Zarr stores),
-                    // `clear()` or scoped `evict_uris()` fired while this render was
-                    // in flight, or any upstream scene failed (`x-failed-assets`), so
-                    // mutable local chunks or stale/failed tiles never poison the cache.
+                    // Publish into `ready` BEFORE detaching `inflight` so a concurrent scoped
+                    // `evict_uris()` cannot slip between flight removal and ready insertion and
+                    // miss both (#1626).
                     if cache_ready
                         && !has_failed
-                        && slot_ref
-                            .as_ref()
-                            .is_none_or(|s| !s.stale.load(Ordering::Acquire))
+                        && !slot_ref.stale.load(Ordering::Acquire)
                         && self.clear_epoch.load(Ordering::Acquire) == start_epoch
                     {
                         self.insert_ready(key, tile.clone());
                     }
+                    // Wake all singleflight waiters and remove the in-flight slot.
+                    guard.complete(Ok(tile.clone()));
                     Ok(tile)
                 }
                 Err(e) => {
-                    if let Some(guard) = guard {
-                        let shared = Arc::new(e);
-                        guard.complete(Err(shared.clone()));
-                        Err(EngineError::Shared(shared))
-                    } else {
-                        Err(e)
-                    }
+                    let shared = Arc::new(e);
+                    guard.complete(Err(shared.clone()));
+                    Err(EngineError::Shared(shared))
                 }
             };
         }

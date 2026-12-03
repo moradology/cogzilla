@@ -275,9 +275,15 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
                     let integer = reads_whole_numbers(opts.unscale, &scene_bands, full.sample_type);
                     let absent = opts.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
                     fold.insert(
-                        Fold::try_new(method, nb, total_px, integer, opts.quality_expr)
-                            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
-                            .absent_as(absent),
+                        Fold::try_new(
+                            method,
+                            nb,
+                            total_px,
+                            integer,
+                            method.accepts_quality_expr().then_some(opts.quality_expr).flatten(),
+                        )
+                        .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
+                        .absent_as(absent),
                     )
                 }
             };

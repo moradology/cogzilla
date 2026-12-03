@@ -232,32 +232,35 @@ fn validate_block_request_caps(
             });
         }
         total_compressed = total_compressed.saturating_add(bc as u64);
-        if let Some(ref m) = ifd.mask_ifd {
-            let mbc = m
-                .tile_byte_counts
-                .get((tidx as usize) % per_plane)
-                .copied()
-                .unwrap_or(0);
-            if mbc > MAX_COMPRESSED_TILE_BYTES {
-                return Err(IoError::LimitExceeded {
-                    what: "compressed mask tile bytes",
-                    limit: MAX_COMPRESSED_TILE_BYTES as u64,
-                    actual: mbc as u64,
-                });
+        match select_validity_sidecar(ifd, true, alpha_plane_cap) {
+            ValiditySidecar::Mask(m) => {
+                let mbc = m
+                    .tile_byte_counts
+                    .get((tidx as usize) % per_plane)
+                    .copied()
+                    .unwrap_or(0);
+                if mbc > MAX_COMPRESSED_TILE_BYTES {
+                    return Err(IoError::LimitExceeded {
+                        what: "compressed mask tile bytes",
+                        limit: MAX_COMPRESSED_TILE_BYTES as u64,
+                        actual: mbc as u64,
+                    });
+                }
+                total_compressed = total_compressed.saturating_add(mbc as u64);
             }
-            total_compressed = total_compressed.saturating_add(mbc as u64);
-        }
-        if let Some(ap) = alpha_plane_cap
-            && let SidecarTileRange::Present(_, abc) = planar_alpha_tile_range(ifd, tidx, ap)
-        {
-            if abc > MAX_COMPRESSED_TILE_BYTES {
-                return Err(IoError::LimitExceeded {
-                    what: "compressed alpha tile bytes",
-                    limit: MAX_COMPRESSED_TILE_BYTES as u64,
-                    actual: abc as u64,
-                });
+            ValiditySidecar::PlanarAlpha(ap) => {
+                if let SidecarTileRange::Present(_, abc) = planar_alpha_tile_range(ifd, tidx, ap) {
+                    if abc > MAX_COMPRESSED_TILE_BYTES {
+                        return Err(IoError::LimitExceeded {
+                            what: "compressed alpha tile bytes",
+                            limit: MAX_COMPRESSED_TILE_BYTES as u64,
+                            actual: abc as u64,
+                        });
+                    }
+                    total_compressed = total_compressed.saturating_add(abc as u64);
+                }
             }
-            total_compressed = total_compressed.saturating_add(abc as u64);
+            ValiditySidecar::None => {}
         }
         if total_compressed > MAX_COMPRESSED_BYTES_PER_REQUEST {
             return Err(IoError::LimitExceeded {
@@ -3355,13 +3358,15 @@ impl CogStore {
             }
             impl Drop for OpenAbortGuard<'_> {
                 fn drop(&mut self) {
-                    if !self.done
-                        && let Some((_, OpenSlot::InFlight(f))) = self.map.remove_if(
+                    if !self.done {
+                        let _ = self.map.remove_if(
                             &self.uri,
                             |_, v| matches!(v, OpenSlot::InFlight(cur) if Arc::ptr_eq(cur, &self.flight)),
-                        ) {
-                            f.notify.notify_waiters();
-                        }
+                        );
+                        // Always wake enrolled waiters even if `invalidate_uri`/`clear_open_uris`
+                        // already detached the map slot before this owner was cancelled (#1626).
+                        self.flight.notify.notify_waiters();
+                    }
                 }
             }
             let Some(my_flight) = own_flight else {
@@ -5505,6 +5510,14 @@ impl CogStore {
                             limit: max_bytes,
                             actual: resp.total_size,
                         });
+                    }
+                    if resp.total_size.is_some_and(|t| (resp.bytes.len() as u64) < t) {
+                        return Err(IoError::Transport(format!(
+                            "truncated cloud metadata object for {}: got {} of {} bytes",
+                            crate::backend::redact_http_url(uri),
+                            resp.bytes.len(),
+                            resp.total_size.unwrap_or(0)
+                        )));
                     }
                     let next_validator =
                         if resp.etag.is_some() || resp.last_modified.is_some() {

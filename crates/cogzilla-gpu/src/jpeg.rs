@@ -502,10 +502,12 @@ pub(crate) struct JpegParams {
 }
 
 /// Consumable readback ticket returned by [`GpuJpegEncoder::record_encode_rgba8_from_buffer`],
-/// binding the recorded staging copy's generation, byte length, dimensions, and JPEG quality so
-/// [`GpuJpegEncoder::readback_jpeg`] can never read back with mismatched parameters or twice.
+/// binding the recorded staging copy's owning encoder, generation, byte length, dimensions, and
+/// JPEG quality so [`GpuJpegEncoder::readback_jpeg`] can never read back with mismatched
+/// parameters, across encoders, or twice.
 #[derive(Debug)]
 pub struct JpegReadbackTicket {
+    encoder_id: u64,
     generation: u64,
     out_bytes: u64,
     width: u32,
@@ -523,6 +525,7 @@ impl JpegReadbackTicket {
 
 /// GPU-accelerated Baseline JFIF (4:2:0) encoder.
 pub struct GpuJpegEncoder {
+    encoder_id: u64,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     health: Arc<GpuHealth>,
@@ -602,7 +605,10 @@ impl GpuJpegEncoder {
         let out_cap_words = 64 * 64 * 192;
         let (out_buf, staging_buf) = Self::alloc_out(&device, out_cap_words);
 
+        static NEXT_ENCODER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let encoder_id = NEXT_ENCODER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
+            encoder_id,
             device,
             queue,
             health,
@@ -817,6 +823,7 @@ impl GpuJpegEncoder {
         self.next_ticket_gen = self.next_ticket_gen.wrapping_add(1).max(1);
         self.active_ticket_gen = Some(generation);
         Ok(JpegReadbackTicket {
+            encoder_id: self.encoder_id,
             generation,
             out_bytes,
             width,
@@ -829,12 +836,17 @@ impl GpuJpegEncoder {
     /// [`Self::record_encode_rgba8_from_buffer`] and emit the Baseline JFIF `.jpg` bytes.
     pub fn readback_jpeg(&mut self, ticket: JpegReadbackTicket) -> Result<Vec<u8>, GpuError> {
         self.health.check()?;
-        let active = self.active_ticket_gen.take();
-        if active != Some(ticket.generation) {
+        // Validate ownership and generation BEFORE consuming `active_ticket_gen` so rejecting
+        // a stale or foreign ticket never invalidates the current valid ticket (#1627).
+        if ticket.encoder_id != self.encoder_id
+            || self.active_ticket_gen != Some(ticket.generation)
+        {
             return Err(GpuError::BufferMap(
-                "JPEG readback ticket is stale or already consumed; re-encode required".into(),
+                "JPEG readback ticket is stale, foreign, or already consumed; re-encode required"
+                    .into(),
             ));
         }
+        self.active_ticket_gen = None;
         self.poller
             .readback_staging(&mut self.staging_buf, ticket.out_bytes, |mapped| {
                 huffman_encode_coeffs(mapped, ticket.width, ticket.height, ticket.quality)

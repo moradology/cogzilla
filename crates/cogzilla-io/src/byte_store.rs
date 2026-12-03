@@ -1134,6 +1134,7 @@ impl ByteStore for FetchByteStore {
     ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
         let store = self.clone();
         let uri_owned = uri.to_string();
+        let val_owned = validator.cloned();
         // RFC 9110 §13.1.1: `If-Match` requires strong ETag comparison; never send weak `W/` tags.
         let etag_cond = validator
             .and_then(|v| v.etag.as_deref())
@@ -1199,6 +1200,20 @@ impl ByteStore for FetchByteStore {
             let cr = headers.get("content-range").ok().flatten();
             let etag = headers.get("etag").ok().flatten();
             let last_modified = headers.get("last-modified").ok().flatten();
+            if let Some(ref pinned) = val_owned {
+                let probe = RangeResponse {
+                    bytes: Bytes::new(),
+                    etag: etag.clone(),
+                    last_modified: last_modified.clone(),
+                    total_size: None,
+                };
+                if pinned.check_response(&uri_owned, &probe).is_err() {
+                    store.invalidate_known_size(&uri_owned);
+                    return Err(IoError::SourceChanged {
+                        url: crate::backend::redact_http_url(&uri_owned),
+                    });
+                }
+            }
 
             if status == 206 {
                 if !crate::backend::validate_content_range_headers(
