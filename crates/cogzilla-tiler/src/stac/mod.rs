@@ -83,9 +83,8 @@ pub use item::{
     stac_item_from_json, validate_stac_item_hrefs,
 };
 pub use multi_asset::{
-    SlotFootprintParams, SlotPlaneParams, eval_expr_on_planes, read_mixed_raster_geobox,
+    SlotPlaneParams, eval_expr_on_planes, read_mixed_raster_geobox,
     render_mixed_grid_bbox_with_ortho, render_mixed_raster_bbox_with_ortho,
-    render_multi_asset_bbox_with_ortho, resolve_expr_footprint_mask,
-    resolve_expr_footprint_mask_with_mode, sample_slot_plane, sample_slot_plane_mode,
+    render_multi_asset_bbox_with_ortho, sample_slot_plane, sample_slot_plane_mode,
 };
 pub use reader::{StacMultiEpochOpenOpts, StacMultiEpochReader, StacReader};

@@ -247,6 +247,7 @@ pub mod deps {
 }
 
 pub use bytes::Bytes;
+pub use serde_json::Value as JsonValue;
 
 // Core vocabulary re-exports so embedders depending only on `cogzilla-tiler` can open a store,
 // construct a `GeoBox` and `RenderPlan`, and render/read/point/stats without extra crates.
