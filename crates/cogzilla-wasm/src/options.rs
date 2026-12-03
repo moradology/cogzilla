@@ -13,6 +13,23 @@ use cogzilla_tiler::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Single 1-based band index (`2`) or multi-band list (`[4, 3, 2]`) accepted by `bidx`/`bands`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum BandIndexInput {
+    Single(u16),
+    Multiple(Vec<u16>),
+}
+
+impl BandIndexInput {
+    pub fn into_vec(self) -> Vec<u16> {
+        match self {
+            Self::Single(b) => vec![b],
+            Self::Multiple(v) => v,
+        }
+    }
+}
+
 /// Per-tile rendering options serialized from JS as JSON.
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -29,6 +46,8 @@ pub struct RenderOptions {
     /// Colormap name (`viridis`, `inferno`, `magma`, `terrain`, `rdylgn`, `rdbu_r`, `gray`, ...).
     #[serde(alias = "colormap")]
     pub colormap_name: Option<String>,
+    /// Optional TiTiler-style custom JSON colormap (discrete `{"1":[255,0,0,255]}` or interval array).
+    pub custom_colormap: Option<String>,
     /// Rescale `[min, max]`.
     pub rescale: Option<[f32; 2]>,
     /// Per-channel RGB rescale `[[r_min, r_max], [g_min, g_max], [b_min, b_max]]`.
@@ -37,8 +56,15 @@ pub struct RenderOptions {
     /// `mode`, `gauss`, `rms`, `min`, `max`, `med`, `q1`, `q3`, `sum`, plus canonical aliases).
     #[serde(alias = "resample")]
     pub reproject: Option<String>,
-    /// 1-based band index for single-band rendering (defaults to 1).
-    pub bidx: Option<u16>,
+    /// 1-based band index (`2`) or list (`[4, 3, 2]`) for band selection (defaults to 1 or RGB).
+    #[serde(alias = "bands")]
+    pub bidx: Option<BandIndexInput>,
+    /// Optional `rio-color` formula string (e.g. `"Gamma RGB 1.5 Saturation 1.2"`).
+    pub color_formula: Option<String>,
+    /// Optional nodata override value.
+    pub nodata: Option<f64>,
+    /// Apply TIFF `GDAL_SCALE` / `GDAL_OFFSET` unscaling before rescale/expression.
+    pub unscale: bool,
     /// Optional TileMatrixSet identifier (defaults to `WebMercatorQuad`).
     pub tms: Option<String>,
     /// DEM parameters (overlaying [`DemParams::default`]).
@@ -117,6 +143,12 @@ pub struct ZarrRenderOptions {
     pub reproject: Option<String>,
     /// Optional TileMatrixSet identifier (defaults to `WebMercatorQuad`).
     pub tms: Option<String>,
+    /// Optional nodata override value.
+    pub nodata: Option<f64>,
+    /// Apply CF `scale_factor` / `add_offset` unpacking before rescaling.
+    pub unscale: bool,
+    /// Optional TiTiler-style custom JSON colormap.
+    pub custom_colormap: Option<String>,
 }
 
 /// Metadata returned by `open_zarr()` to JS / MapLibre.
@@ -258,20 +290,39 @@ pub fn resolve_tile_geobox(
         .map_err(|e| format!("invalid tile ({z}/{x}/{y}) for TMS '{id}': {e}"))
 }
 
-fn non_empty_trimmed(opt: Option<&str>) -> Option<String> {
-    opt.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+/// Maximum number of bands accepted in `bidx`/`bands` (matches server/tiler limit).
+const MAX_BIDX_BANDS: usize = 15;
+
+pub(crate) fn non_empty_trimmed(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
 }
 
 fn to_tiler_options(opts: &RenderOptions) -> Result<TilerRenderOptions, String> {
     if let Some(raw) = non_empty_trimmed(opts.curvature_kind.as_deref()) {
         raw.parse::<CurvatureKind>().map_err(|e| e.to_string())?;
     }
+    let bands = match opts.bidx.clone().map(BandIndexInput::into_vec) {
+        None => None,
+        Some(v) => {
+            if v.is_empty() {
+                return Err("bidx must contain at least one 1-based band index".to_string());
+            }
+            if v.len() > MAX_BIDX_BANDS {
+                return Err(format!(
+                    "bidx supports at most {MAX_BIDX_BANDS} bands, got {}",
+                    v.len()
+                ));
+            }
+            if v.contains(&0) {
+                return Err("bidx band indices are 1-based and must be >= 1 (got 0)".to_string());
+            }
+            Some(v)
+        }
+    };
     Ok(TilerRenderOptions {
-        bands: opts.bidx.map(|b| vec![b]),
-        expression: non_empty_trimmed(opts.expression.as_deref()),
-        algorithm: non_empty_trimmed(opts.algorithm.as_deref()),
+        bands,
+        expression: non_empty_trimmed(opts.expression.as_deref()).map(str::to_string),
+        algorithm: non_empty_trimmed(opts.algorithm.as_deref()).map(str::to_string),
         dem: build_dem_params(opts),
         speckle_window: opts.window,
         speckle_looks: opts.looks,
@@ -280,8 +331,11 @@ fn to_tiler_options(opts: &RenderOptions) -> Result<TilerRenderOptions, String> 
         rescale_rgb: opts
             .rescale_rgb
             .map(|[r, g, b]| [(r[0], r[1]), (g[0], g[1]), (b[0], b[1])]),
-        colormap: non_empty_trimmed(opts.colormap_name.as_deref()),
-        resample: non_empty_trimmed(opts.reproject.as_deref()),
+        colormap: non_empty_trimmed(opts.colormap_name.as_deref()).map(str::to_string),
+        color_formula: non_empty_trimmed(opts.color_formula.as_deref()).map(str::to_string),
+        nodata: opts.nodata,
+        unscale: opts.unscale,
+        resample: non_empty_trimmed(opts.reproject.as_deref()).map(str::to_string),
         format: Some("png".to_string()),
         ..Default::default()
     })
@@ -918,5 +972,82 @@ mod tests {
         )
         .unwrap();
         assert!(build_render_plan(&bad, 1, 1).is_err());
+    }
+
+    #[test]
+    fn bidx_accepts_single_or_array_and_forwards_unscale_nodata_color_formula() {
+        let single: RenderOptions = serde_json::from_str(r#"{"bidx":2}"#).unwrap();
+        let plan_s = build_render_plan(&single, 4, 1).unwrap();
+        assert!(matches!(plan_s.style, RenderStyle::SingleBand { band_1based: 2, .. }));
+
+        let multi: RenderOptions = serde_json::from_str(
+            r#"{"bands":[4,3,2],"unscale":true,"nodata":0.0,"color_formula":"Gamma RGB 1.5"}"#,
+        )
+        .unwrap();
+        let plan_m = build_render_plan(&multi, 4, 1).unwrap();
+        assert!(matches!(
+            plan_m.style,
+            RenderStyle::Rgb {
+                bands_1based: [4, 3, 2],
+                ..
+            }
+        ));
+        assert!(plan_m.unscale);
+        assert_eq!(plan_m.nodata_override, Some(0.0));
+        assert!(plan_m.color_formula.is_some());
+    }
+
+    #[test]
+    fn bidx_rejects_empty_zero_and_over_15_bands() {
+        for bad_json in [
+            r#"{"bidx":[]}"#,
+            r#"{"bands":[]}"#,
+            r#"{"bidx":0}"#,
+            r#"{"bidx":[0,1,2]}"#,
+            r#"{"bands":[1,0,3]}"#,
+            r#"{"bidx":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}"#,
+        ] {
+            let opts: RenderOptions = serde_json::from_str(bad_json).unwrap();
+            let err = build_render_plan(&opts, 16, 1).unwrap_err();
+            assert!(
+                err.contains("bidx"),
+                "expected bidx validation error for {bad_json}, got: {err}"
+            );
+            assert!(resolve_render_style(&opts, 16, 1).is_err());
+        }
+
+        // Exactly 15 1-based bands is accepted.
+        let max_valid: RenderOptions =
+            serde_json::from_str(r#"{"bidx":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}"#).unwrap();
+        let plan = build_render_plan(&max_valid, 16, 1).unwrap();
+        assert!(matches!(
+            plan.style,
+            RenderStyle::MultiBand { ref bands_1based } if bands_1based.len() == 15
+        ));
+    }
+
+    #[test]
+    fn non_empty_trimmed_normalizes_blank_and_padded_strings() {
+        assert_eq!(non_empty_trimmed(None), None);
+        assert_eq!(non_empty_trimmed(Some("")), None);
+        assert_eq!(non_empty_trimmed(Some("   \t\n ")), None);
+        assert_eq!(non_empty_trimmed(Some(" viridis ")), Some("viridis"));
+
+        let opts: RenderOptions = serde_json::from_str(
+            r#"{
+                "colormap_name": "  ",
+                "custom_colormap": " \t ",
+                "color_formula": "  ",
+                "reproject": " nearest "
+            }"#,
+        )
+        .unwrap();
+        let tiler_opts = to_tiler_options(&opts).unwrap();
+        assert_eq!(tiler_opts.colormap, None);
+        assert_eq!(tiler_opts.color_formula, None);
+        assert_eq!(tiler_opts.resample.as_deref(), Some("nearest"));
+        let plan = build_render_plan(&opts, 1, 1).unwrap();
+        assert_eq!(plan.resample, ResampleMode::Nearest);
+        assert!(plan.color_formula.is_none());
     }
 }
