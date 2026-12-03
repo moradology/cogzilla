@@ -777,4 +777,287 @@ mod tests {
         assert_eq!(conf_json.status(), StatusCode::OK);
         assert!(conf_json.headers().get(CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("application/json"));
     }
+
+    #[test]
+    fn negotiate_encoding_additional_edge_cases() {
+        // Explicit zero quality for everything or wildcard q=0 yields None.
+        assert_eq!(negotiate_encoding(["br;q=0, gzip;q=0"]), PreferredEncoding::None);
+        assert_eq!(negotiate_encoding(["*;q=0"]), PreferredEncoding::None);
+        // Wildcard fallback selects the non-zero encoding when the other is explicitly disabled.
+        assert_eq!(negotiate_encoding(["br;q=0.0, *;q=0.5"]), PreferredEncoding::Gzip);
+        assert_eq!(negotiate_encoding(["gzip;q=0.0, *;q=0.5"]), PreferredEncoding::Brotli);
+        // Non-finite q-values are rejected.
+        assert_eq!(negotiate_encoding(["br;q=inf, gzip;q=-inf"]), PreferredEncoding::None);
+        // identity;q=0 does not suppress valid compression.
+        assert_eq!(negotiate_encoding(["identity;q=0, gzip;q=0.5"]), PreferredEncoding::Gzip);
+        // Extra non-q parameters are ignored without invalidating the token.
+        assert_eq!(negotiate_encoding(["br;level=4;q=0.7, gzip;q=0.6"]), PreferredEncoding::Brotli);
+    }
+
+    #[test]
+    fn resolve_request_id_boundary_printable_and_control_bytes() {
+        let mut hdrs = hyper::HeaderMap::new();
+        // Boundary printable ASCII (0x21 '!' through 0x7E '~') is echoed verbatim.
+        let boundary = "!~-09azAZ_./:";
+        hdrs.insert(X_REQUEST_ID, HeaderValue::from_static(boundary));
+        assert_eq!(resolve_request_id(&hdrs).to_str().unwrap(), boundary);
+
+        // Tab (0x09) and non-ASCII bytes are rejected and replaced with a generated ID.
+        for bad in [&b"abc\tdef"[..], &[0x80, b'a', b'b'][..]] {
+            hdrs.insert(X_REQUEST_ID, HeaderValue::from_bytes(bad).unwrap());
+            let resolved = resolve_request_id(&hdrs);
+            let rs = resolved.to_str().unwrap();
+            assert_eq!(rs.len(), 21);
+            assert_eq!(rs.as_bytes()[8], b'-');
+            assert!(rs[..8].bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(rs[9..].bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_request_method_dispatch_405_404_and_options_headers() {
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+
+        // OPTIONS preflight succeeds with standard router headers.
+        let opts = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/openapi.json")
+                .header(X_REQUEST_ID, "opts-1")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(opts.status(), StatusCode::NO_CONTENT);
+        assert!(opts.body().is_empty());
+        assert_eq!(opts.headers().get(X_REQUEST_ID).unwrap(), "opts-1");
+        assert!(opts.headers().get("server-timing").is_some());
+        assert!(opts.headers().get(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS).is_some());
+
+        // Unsupported methods on known routes return 405 Method Not Allowed with Allow header.
+        for (method, uri, expected_allow) in [
+            (Method::PUT, "/healthz", "GET, HEAD"),
+            (Method::DELETE, "/openapi.json", "GET, HEAD"),
+            (Method::PATCH, "/conformance", "GET, HEAD"),
+            (Method::GET, "/mosaicjson/validate", "POST"),
+        ] {
+            let resp = handle_bytes_request(
+                Arc::clone(&engine),
+                Request::builder()
+                    .method(method.clone())
+                    .uri(uri)
+                    .body(Bytes::new())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{method} {uri}");
+            assert_eq!(
+                resp.headers().get(hyper::header::ALLOW).unwrap().to_str().unwrap(),
+                expected_allow,
+                "Allow header mismatch for {method} {uri}"
+            );
+            assert!(resp.headers().get(CACHE_CONTROL).is_none());
+            assert!(resp.headers().get(X_REQUEST_ID).is_some());
+        }
+
+        // Unknown path returns 404 for GET and HEAD; HEAD has empty body and matching Content-Length.
+        let get_404 = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/definitely/not/a/route")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(get_404.status(), StatusCode::NOT_FOUND);
+        assert!(get_404.headers().get(CACHE_CONTROL).is_none());
+        assert!(!get_404.body().is_empty());
+
+        let head_404 = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/definitely/not/a/route")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(head_404.status(), StatusCode::NOT_FOUND);
+        assert!(head_404.body().is_empty());
+        assert_eq!(
+            head_404.headers().get(CONTENT_LENGTH).unwrap().to_str().unwrap(),
+            get_404.body().len().to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_request_post_strips_cache_control_and_etag() {
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+
+        let clear = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::POST)
+                .uri("/admin/clear-cache")
+                .header(X_REQUEST_ID, "post-clear")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(clear.status(), StatusCode::OK);
+        assert_eq!(clear.headers().get(X_REQUEST_ID).unwrap(), "post-clear");
+        assert!(clear.headers().get(CACHE_CONTROL).is_none());
+        assert!(clear.headers().get(ETAG).is_none());
+
+        let valid_mosaic = serde_json::json!({
+            "mosaicjson": "0.0.3",
+            "version": "1.0.0",
+            "minzoom": 0,
+            "maxzoom": 4,
+            "quadkey_zoom": 0,
+            "bounds": [-180.0, -85.0, 180.0, 85.0],
+            "tiles": { "0": ["https://example.com/a.tif"] }
+        });
+        let validate = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mosaicjson/validate")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Bytes::from(valid_mosaic.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(validate.status(), StatusCode::OK);
+        assert!(validate.headers().get(CACHE_CONTROL).is_none());
+        assert!(validate.headers().get(ETAG).is_none());
+    }
+
+    #[tokio::test]
+    async fn handle_request_colormap_negotiation_and_etag_304_semantics() {
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+
+        // 1. Default JSON response on /colorMaps/viridis carries Vary: Accept.
+        let json_resp = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/colorMaps/viridis")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(json_resp.status(), StatusCode::OK);
+        assert!(json_resp.headers().get(CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("application/json"));
+        assert!(
+            json_resp
+                .headers()
+                .get(VARY)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("accept")
+        );
+
+        // 2. Accept: image/png on /colorMaps/{id} prefers image over HTML wrapper, skips compression, and sets ETag.
+        let png_resp = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/colorMaps/viridis")
+                .header(hyper::header::ACCEPT, "image/png")
+                .header(ACCEPT_ENCODING, "gzip")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(png_resp.status(), StatusCode::OK);
+        assert_eq!(png_resp.headers().get(CONTENT_TYPE).unwrap(), "image/png");
+        assert!(png_resp.headers().get(CONTENT_ENCODING).is_none());
+        assert!(png_resp.body().starts_with(b"\x89PNG\r\n\x1a\n"));
+        let etag = png_resp.headers().get(ETAG).expect("binary colormap PNG should have ETag").to_str().unwrap().to_string();
+
+        // 3. Re-requesting with matching If-None-Match yields 304 without body; HEAD 304 omits Content-Length.
+        let not_mod = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/colorMaps/viridis")
+                .header(hyper::header::ACCEPT, "image/png")
+                .header(IF_NONE_MATCH, &etag)
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+        assert!(not_mod.body().is_empty());
+
+        let head_not_mod = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/colorMaps/viridis")
+                .header(hyper::header::ACCEPT, "image/png")
+                .header(IF_NONE_MATCH, &etag)
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(head_not_mod.status(), StatusCode::NOT_MODIFIED);
+        assert!(head_not_mod.body().is_empty());
+        assert!(head_not_mod.headers().get(CONTENT_LENGTH).is_none());
+
+        // 4. Explicit ?f=html overrides Accept: image/png and strips If-None-Match so HTML is rendered fresh.
+        let html_resp = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/colorMaps/viridis?f=html")
+                .header(hyper::header::ACCEPT, "image/png")
+                .header(IF_NONE_MATCH, &etag)
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(html_resp.status(), StatusCode::OK);
+        assert!(html_resp.headers().get(CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("text/html"));
+        assert!(html_resp.headers().get(ETAG).is_none());
+        assert!(html_resp.headers().get("content-security-policy").is_some());
+    }
+
+    #[tokio::test]
+    async fn handle_request_control_plane_routes_omit_default_cache_control_and_normalize_trailing_slash() {
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+
+        for path in ["/healthz", "/metrics", "/stats"] {
+            let resp = handle_bytes_request(
+                Arc::clone(&engine),
+                Request::builder().method(Method::GET).uri(path).body(Bytes::new()).unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {path}");
+            assert!(
+                resp.headers().get(CACHE_CONTROL).is_none(),
+                "control-plane route {path} should not receive default Cache-Control"
+            );
+        }
+
+        // Trailing slash on /conformance/ matches /conformance.
+        let no_slash = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder().method(Method::GET).uri("/conformance").body(Bytes::new()).unwrap(),
+        )
+        .await;
+        let with_slash = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder().method(Method::GET).uri("/conformance/").body(Bytes::new()).unwrap(),
+        )
+        .await;
+        assert_eq!(no_slash.status(), StatusCode::OK);
+        assert_eq!(with_slash.status(), StatusCode::OK);
+        assert_eq!(no_slash.body(), with_slash.body());
+    }
 }
