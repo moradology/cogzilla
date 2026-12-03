@@ -106,7 +106,6 @@ impl std::fmt::Debug for PortableNotified<'_> {
 
 #[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
 impl PortableNotified<'_> {
-    #[allow(dead_code)]
     pub fn enable(self: Pin<&mut Self>) -> bool {
         // `start_gen` is captured eagerly in `notified()`.
         false

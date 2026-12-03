@@ -102,7 +102,6 @@ fn keep_algorithm_bands(
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OutputStyleSpec<'a> {
-    #[allow(dead_code)]
     pub(super) slot_bands: Option<&'a [u16]>,
     pub(super) default_bands: u16,
     pub(super) sample_type: cogzilla_tiler::deps::raster::SampleType,
@@ -193,8 +192,6 @@ pub(super) struct FinalizeOutputSpec {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PreparedStyleSpec<'a> {
-    #[allow(dead_code)]
-    pub(super) slot_bands: Option<&'a [u16]>,
     pub(super) raw_fmt: OutputFormat,
     pub(super) ct: &'static str,
     pub(super) auto_fmt: bool,
@@ -493,7 +490,6 @@ mod tests {
             &assets,
             style.clone(),
             &PreparedStyleSpec {
-                slot_bands: None,
                 raw_fmt: OutputFormat::Png,
                 ct: "image/png",
                 auto_fmt: true,
@@ -564,7 +560,6 @@ mod tests {
             &assets,
             style,
             &PreparedStyleSpec {
-                slot_bands: None,
                 raw_fmt: OutputFormat::Png,
                 ct: "image/png",
                 auto_fmt: false,
@@ -764,7 +759,6 @@ mod tests {
             &cogs,
             style.clone(),
             &PreparedStyleSpec {
-                slot_bands: Some(&[1]),
                 raw_fmt: OutputFormat::Png,
                 ct: "image/png",
                 auto_fmt: false,
@@ -785,7 +779,6 @@ mod tests {
             &cogs,
             style,
             &PreparedStyleSpec {
-                slot_bands: None,
                 raw_fmt: OutputFormat::Png,
                 ct: "image/png",
                 auto_fmt: false,

@@ -46,7 +46,6 @@ async fn prepare_render_style(
         assets,
         style,
         &PreparedStyleSpec {
-            slot_bands,
             raw_fmt,
             ct,
             auto_fmt,

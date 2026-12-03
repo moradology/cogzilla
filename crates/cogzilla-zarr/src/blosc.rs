@@ -228,7 +228,6 @@ impl<'a> BloscBlockDecoder<'a> {
     /// Always use this (never raw `blocksize()`) to size scratch buffers so a crafted header
     /// declaring `blocksize >> nbytes` cannot trigger an oversized allocation.
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn max_block_len(&self) -> usize {
         if self.nblocks == 0 {
             0
@@ -458,42 +457,6 @@ impl<'a> BloscBlockDecoder<'a> {
         }
 
         Ok(bsize)
-    }
-
-    /// Decode contiguous block range `b_start..=b_end` into a compact `Vec<u8>` whose byte 0
-    /// corresponds to logical offset `b_start * self.blocksize()`.
-    #[allow(dead_code)]
-    pub(crate) fn decode_block_range(
-        &self,
-        b_start: usize,
-        b_end: usize,
-        chunk_key: &str,
-    ) -> Result<Vec<u8>, ZarrError> {
-        if self.nblocks == 0 || b_start > b_end || b_end >= self.nblocks {
-            return Err(blosc_err(
-                chunk_key,
-                format!(
-                    "invalid blosc block range {b_start}..={b_end} (nblocks {})",
-                    self.nblocks
-                ),
-            ));
-        }
-        let start_byte = b_start
-            .checked_mul(self.hdr.blocksize)
-            .ok_or_else(|| blosc_err(chunk_key, "block range start overflow"))?;
-        let end_byte = b_end
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(self.hdr.blocksize))
-            .map(|e| e.min(self.hdr.nbytes))
-            .unwrap_or(self.hdr.nbytes);
-        let mut out = vec![0u8; end_byte.saturating_sub(start_byte)];
-        let mut scratch = BloscScratch::default();
-        for j in b_start..=b_end {
-            let dst_off = j * self.hdr.blocksize - start_byte;
-            let bsize = self.block_len(j);
-            self.decode_block_into(j, &mut out[dst_off..dst_off + bsize], &mut scratch, chunk_key)?;
-        }
-        Ok(out)
     }
 }
 
@@ -782,12 +745,10 @@ mod tests {
         let decoded = decompress_blosc(&buf, nbytes, "era5/0.0.0").unwrap();
         assert_eq!(decoded, expected);
 
-        // Verify BloscBlockDecoder partial range + bounded max_block_len on multi-block chunk.
+        // Verify BloscBlockDecoder bounded max_block_len on multi-block chunk.
         let dec = BloscBlockDecoder::open(&buf, nbytes, "era5/0.0.0").unwrap();
         assert_eq!(dec.nblocks(), 2);
         assert_eq!(dec.max_block_len(), blocksize);
-        assert_eq!(dec.decode_block_range(1, 1, "era5/0.0.0").unwrap(), &expected[blocksize..]);
-        assert!(dec.decode_block_range(0, 2, "era5/0.0.0").is_err());
     }
 
     #[test]
