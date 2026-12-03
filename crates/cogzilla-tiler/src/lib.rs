@@ -22,6 +22,7 @@
 //! | Open and read a single COG | [`CogReader`], [`DatasetReader::read`], [`ReadOpts`], [`RasterBuffer`] |
 //! | Inspect COG metadata & structural validity | [`metadata`], [`metadata::build_cog_info_with_ortho`], [`metadata::build_cog_validate`] |
 //! | Render a styled PNG/WebP/JPEG/NPY tile | [`plan`], [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
+//! | Paint rescaled pixel selections with colormaps & color formulas | [`style`], [`style::Paint`], [`style::rescale_byte`], [`style::formula_levels`] |
 //! | Retype float32 NPY/GeoTIFF arrays & inspect band stacks | [`output`], [`output::array_in_its_type`], [`output::data_band_count`], [`output::target_grid_cog`] |
 //! | Render arbitrary-CRS bboxes, previews & exact f64 arrays | [`bbox`], [`BboxRenderRequest`], [`bbox::render_crs_bbox_style_with_ortho`], [`bbox::render_native_preview_style`] |
 //! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`], [`point_batch`] |
@@ -178,6 +179,7 @@ pub mod pmtiles;
 pub mod point_batch;
 pub mod profile;
 pub mod statistics;
+pub mod style;
 pub mod vector;
 pub mod zonal_ext;
 pub mod zonal_grid;
@@ -194,7 +196,6 @@ server_compat_mod!(
     pgstac_ops,
     #[cfg(feature = "stac")]
     stac,
-    style,
     #[cfg(feature = "zarr")]
     #[allow(rustdoc::private_intra_doc_links)]
     zarr,
@@ -263,9 +264,12 @@ pub use cogzilla_io::{
     coalesce_ranges,
 };
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
-pub use cogzilla_kernel::pixel_selection::Selection;
+pub use cogzilla_kernel::pixel_selection::{Selected, Selection};
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
-pub use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
+pub use cogzilla_kernel::{
+    ColorFormula, ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,
+    ResampleMode,
+};
 #[cfg(feature = "parquet")]
 pub use cogzilla_parquet as parquet;
 pub use cogzilla_proj::{CrsModel, ProjError, WEB_MERCATOR_MAX_LAT};

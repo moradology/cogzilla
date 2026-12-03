@@ -1,7 +1,7 @@
 //! Colours for the values a pixel selection leaves, as rio-tiler makes them.
 //!
 //! A mosaic made by a pixel selection method is an array of values, not a picture. What
-//! turns it into one is the request's rescaling, its colour formula and its colour map,
+//! turns it into one is the [`RenderStyle`]'s rescaling, its colour formula and its colour map,
 //! in that order (`ImageData.post_process`, then `ImageData.render`):
 //!
 //! - a value becomes a byte by `rio_tiler.utils.linear_rescale`, in double precision;
@@ -10,7 +10,7 @@
 //! - a pixel is transparent where no band of it has a value, and a band without one
 //!   among bands that have is 0 (`rescale_image` and `ImageData._mask`).
 
-use cogzilla_kernel::{ColorFormula, ColormapName};
+use cogzilla_kernel::{ColorFormula, ColormapName, LuptonParams};
 
 use cogzilla_kernel::pixel_selection::Selected;
 use crate::plan::RenderStyle;
@@ -22,10 +22,10 @@ use crate::plan::RenderStyle;
 /// The cast is numpy's and the clamp besides: it drops the fraction, and takes what is
 /// under 0 (or not a number) as 0 and what is over 255 as 255.
 ///
-/// A range given upside down (`rescale=255,0`) is the one place this leaves rio-tiler,
-/// which has no such stretch: numpy's `clip` with its bounds crossed answers the upper
-/// one, so every pixel comes out 255. Here it is the ramp inverted, as the renderer
-/// draws it for a single scene (`safe_rescale_denom`).
+/// An inverted range (`min > max`, e.g. `min = 255.0, max = 0.0`) is the one place this
+/// leaves rio-tiler, which has no such stretch: numpy's `clip` with its bounds crossed
+/// answers the upper one, so every pixel comes out 255. Here it is the ramp inverted, as
+/// the renderer draws it for a single scene.
 #[inline(always)]
 pub fn rescale_byte(v: f32, min: f32, max: f32) -> u8 {
     let (v, min, max) = (f64::from(v), f64::from(min), f64::from(max));
@@ -46,17 +46,20 @@ pub fn formula_levels(formula: &ColorFormula) -> [u8; 256] {
     levels
 }
 
-/// How the values a pixel selection leaves become colours: the request's own rescaling
+/// How the values a pixel selection leaves become colours: a [`RenderStyle`]'s rescaling
 /// and colour map, applied as the renderer applies them to a single scene.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Paint {
+    /// Single-band rescale with a named colormap (or raw grayscale).
     Gray { min: f32, max: f32, colormap: ColormapName },
+    /// Three-band per-channel linear rescale to opaque RGB.
     Rgb { min: [f32; 3], max: [f32; 3] },
-    Lupton(cogzilla_kernel::LuptonParams),
+    /// Three-band Lupton asinh RGB stretch.
+    Lupton(LuptonParams),
 }
 
 impl Paint {
-    /// `None` for a request whose pixels are not values put through a rescale (a terrain encoding).
+    /// `None` for a [`RenderStyle`] whose pixels are not values put through a rescale (such as a terrain encoding).
     pub fn of(bands: &RenderStyle) -> Option<Self> {
         Some(match bands {
             RenderStyle::SingleBand { rescale, colormap, .. }
