@@ -171,31 +171,50 @@ mod tests {
     }
 
     #[test]
-    fn compute_f32_band_stats_with_gpu_none_and_context_handles_normal_nan_and_empty() {
+    fn compute_f32_band_stats_with_context_matches_analytical_values() {
         let opts = default_opts();
         let pixels = [10.0f32, 20.0, f32::NAN, 30.0, 40.0];
 
-        let via_gpu_none = compute_f32_band_stats_with_gpu(None, &pixels, "b1", &opts);
         let ctx = TilerContext::new(MemoryByteStore::new(), 1024 * 1024);
-        let via_ctx = compute_f32_band_stats_with_context(&ctx, &pixels, "b1", &opts);
-        assert_eq!(via_gpu_none, via_ctx);
+        let stats = compute_f32_band_stats_with_context(&ctx, &pixels, "b1", &opts);
 
-        assert_eq!(via_gpu_none["min"], 10.0);
-        assert_eq!(via_gpu_none["max"], 40.0);
-        assert_eq!(via_gpu_none["mean"], 25.0);
-        assert_eq!(via_gpu_none["sum"], 100.0);
-        assert_eq!(via_gpu_none["count"], 4);
-        assert_eq!(via_gpu_none["valid_pixels"], 4);
-        assert_eq!(via_gpu_none["masked_pixels"], 1);
-        assert_eq!(via_gpu_none["valid_percent"], 80.0);
-        assert_eq!(via_gpu_none["description"], "b1");
+        // Hand-computed expectations for valid values [10, 20, 30, 40] (1 NaN out of 5):
+        // mean = 25, variance = ((15^2 + 5^2 + 5^2 + 15^2) / 4) = 125, std = sqrt(125).
+        // Rio-tiler quantile rank = ceil(q * n) - 1 -> p2=10, median/p50=20, p98=40.
+        assert_eq!(stats["min"], 10.0);
+        assert_eq!(stats["max"], 40.0);
+        assert_eq!(stats["mean"], 25.0);
+        assert_eq!(stats["sum"], 100.0);
+        let std = stats["std"].as_f64().expect("numeric std");
+        assert!((std - 125.0_f64.sqrt()).abs() < 1e-12, "got std={std}");
+        assert_eq!(stats["median"], 20.0);
+        assert_eq!(stats["count"], 4);
+        assert_eq!(stats["valid_pixels"], 4);
+        assert_eq!(stats["masked_pixels"], 1);
+        assert_eq!(stats["valid_percent"], 80.0);
+        assert_eq!(stats["unique"], 4);
+        assert_eq!(stats["percentile_2"], 10.0);
+        assert_eq!(stats["percentile_50"], 20.0);
+        assert_eq!(stats["percentile_98"], 40.0);
+        assert_eq!(stats["histogram"][0], serde_json::json!([1, 1, 1, 1]));
+        assert_eq!(
+            stats["histogram"][1],
+            serde_json::json!([10.0, 17.5, 25.0, 32.5, 40.0])
+        );
+        assert_eq!(stats["description"], "b1");
+    }
 
-        // All-NaN input produces empty band stats with all pixels masked.
+    #[test]
+    fn compute_f32_band_stats_with_gpu_none_handles_all_nan_and_empty() {
+        let opts = default_opts();
+
+        // All-NaN / non-finite input produces empty band stats with all pixels masked.
         let all_nan = compute_f32_band_stats_with_gpu(None, &[f32::NAN, f32::INFINITY], "b2", &opts);
         assert_eq!(all_nan["valid_pixels"], 0);
         assert_eq!(all_nan["masked_pixels"], 2);
         assert_eq!(all_nan["valid_percent"], 0.0);
         assert!(all_nan["min"].is_null());
+        assert!(all_nan["std"].is_null());
         assert_eq!(all_nan["description"], "b2");
 
         // Empty slice.
@@ -203,6 +222,7 @@ mod tests {
         assert_eq!(empty["valid_pixels"], 0);
         assert_eq!(empty["masked_pixels"], 0);
         assert_eq!(empty["valid_percent"], 0.0);
+        assert!(empty["min"].is_null());
     }
 
     #[test]

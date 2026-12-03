@@ -716,10 +716,10 @@ mod tests {
         let mut samp_den_coeff = [0.0; 20];
         line_den_coeff[0] = 1.0;
         samp_den_coeff[0] = 1.0;
-        // RPC00B index 1 = P (normalized lat), index 2 = L (normalized lon).
-        // line = line_off + line_scale * (-P), samp = samp_off + samp_scale * (L).
-        line_num_coeff[1] = -1.0;
-        samp_num_coeff[2] = 1.0;
+        // RPC00B basis is [1, L, P, H, ...]: index 1 = L (normalized lon), index 2 = P (normalized lat).
+        // samp = samp_off + samp_scale * L, line = line_off + line_scale * (-P).
+        samp_num_coeff[1] = 1.0;
+        line_num_coeff[2] = -1.0;
         RpcCoeffs {
             err_bias: 0.0,
             err_rand: 0.0,
@@ -767,7 +767,12 @@ mod tests {
     }
 
     fn make_u8_scene_tif(width: u32, height: u32, overviews: bool) -> bytes::Bytes {
-        let pixels = vec![128u8; (width * height) as usize];
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for r in 0..height {
+            for c in 0..width {
+                pixels.push(((r * 13 + c) % 251) as u8);
+            }
+        }
         let spec = GeoTiffSpec {
             width,
             height,
@@ -1157,5 +1162,73 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dem_nan.sample_lonlat(2.5, 12.5), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn rpc_ortho_render_preserves_asymmetric_pixel_orientation() {
+        use crate::exact_f64::{ExactF64RenderRequest, render_exact_f64_array_with_ortho};
+        use cogzilla_kernel::ResampleMode;
+        use cogzilla_raster::SampleType;
+
+        // 100x100 asymmetric scene where pixel (row, col) has unique value `row * 1000 + col`.
+        let mut vals = Vec::with_capacity(100 * 100);
+        for r in 0..100u32 {
+            for c in 0..100u32 {
+                vals.push((r * 1000 + c) as f32);
+            }
+        }
+        let store = MemoryByteStore::new();
+        store.insert(
+            "mem://asym_rpc.tif",
+            make_f32_dem_tif(100, 100, [10.0, 44.0, 12.0, 46.0], &vals),
+        );
+        let ctx = TilerContext::new(store.clone(), 1024 * 1024);
+        let base_cog = ctx.open_cog("mem://asym_rpc.tif").await.unwrap();
+        let mut rpc_only_index = (*base_cog.index).clone();
+        rpc_only_index.has_geo_transform = false;
+        rpc_only_index.rpc = Some(Box::new(sample_rpc()));
+        let rpc_cog = OpenedCog::from_index(9010, base_cog.uri.clone(), rpc_only_index);
+
+        let ortho = OrthoOptions::default();
+        let raw = render_exact_f64_array_with_ortho(
+            &ctx,
+            &rpc_cog,
+            &ExactF64RenderRequest {
+                bbox: [10.0, 44.0, 12.0, 46.0],
+                dst_crs: &CrsModel::Geographic,
+                native_preview: false,
+                width: 100,
+                height: 100,
+                poly_mask: None,
+                bands_1based: &[1],
+                resample: ResampleMode::Nearest,
+                nodata_override: None,
+                unscale: false,
+                out_kind: SampleType::Float64,
+                return_mask: false,
+                as_raw_f64: true,
+                allow_empty: false,
+                ortho: &ortho,
+            },
+        )
+        .await
+        .unwrap();
+
+        let rendered: Vec<f64> = raw
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(rendered.len(), 100 * 100);
+
+        // Verify corners and asymmetric interior points: a lon/lat swap (transpose) or axis flip
+        // would map (row=17, col=73) to a completely different value.
+        let at = |row: usize, col: usize| rendered[row * 100 + col];
+        assert_eq!(at(0, 0), 0.0, "NW corner");
+        assert_eq!(at(0, 99), 99.0, "NE corner");
+        assert_eq!(at(99, 0), 99_000.0, "SW corner");
+        assert_eq!(at(99, 99), 99_099.0, "SE corner");
+        assert_eq!(at(17, 73), 17_073.0, "asymmetric interior (row=17, col=73)");
+        assert_eq!(at(73, 17), 73_017.0, "asymmetric interior (row=73, col=17)");
     }
 }
