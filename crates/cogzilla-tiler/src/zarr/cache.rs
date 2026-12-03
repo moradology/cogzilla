@@ -837,6 +837,7 @@ impl ZarrRemoteChunkCache {
         self.size_cache.put(Arc::from(uri), sz, 1);
     }
 
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) fn record_size_if_epoch(&self, uri: &str, sz: Option<u64>, expected_epoch: u64) {
         self.size_cache
             .put_if_epoch(Arc::from(uri), sz, 1, expected_epoch);
@@ -859,6 +860,7 @@ impl ZarrRemoteChunkCache {
         self.size_cache.get(uri).flatten()
     }
 
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) fn remove(&self, key: &str) {
         self.inner.remove(key);
     }
@@ -1130,6 +1132,7 @@ impl ZarrShardIndexCache {
         self.inner.get(key).map(|(b, sz, _)| (b, sz))
     }
 
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) fn get_with_validator(&self, key: &str) -> Option<(Bytes, u64, Option<String>)> {
         self.inner.get(key)
     }
