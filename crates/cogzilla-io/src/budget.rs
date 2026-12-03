@@ -8,10 +8,11 @@
 //! - a shared logical recency clock (`touch` / zero-write `touch_hit`),
 //! - a single-evictor CAS guard with an RAII reset and Dekker `SeqCst` handoff fences so
 //!   concurrent writers stay lock-free,
-//! - O(1) rotating shard-sampled candidate collection (`EvictTarget::sample_candidates`) with
-//!   1.56% hysteresis (`excess.max(limit / 64).max(1)`) on large sharded caches and automatic
-//!   full-sweep fallback (25% hysteresis) when a sample is sparse (< 64 entries) or yields zero
-//!   evictions, and
+//! - rotating shard-sampled candidate collection (`EvictTarget::sample_candidates`): the window
+//!   is sized by candidate count (64 to 256 per pass), not by a fixed number of shards, and each
+//!   pass drops the oldest 1/8 (small entries) to 1/64 (large entries) of the window's share of
+//!   the budget, so cost per eviction and occupancy do not depend on the host's shard count. A
+//!   window that yields zero evictions escalates to a full sweep, and
 //! - a two-pass eviction loop: Pass 1 drops cold entries whose recency stamp has not advanced;
 //!   Pass 2 drops the oldest skipped entries unconditionally if concurrent reads touched every
 //!   candidate and the cache is still over budget (keeping memory/count strictly bounded under
@@ -22,6 +23,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync_map::SyncMap;
+
+/// Fewest candidates a sampled pass sorts; a sparser window is widened (doubled) and the wider
+/// window is remembered for later passes.
+const MIN_SAMPLE_CANDIDATES: usize = 64;
+/// A window that returns more candidates than this is halved for the next eviction call.
+const MAX_SAMPLE_CANDIDATES: usize = 256;
+/// A pass drops the oldest `1 / divisor` of its window's share of the budget. The divisor is
+/// the window's mean entry size in units of [`DROP_DIVISOR_UNIT`], clamped to this range: a
+/// larger divisor keeps the cache fuller but scans more candidates per eviction, which is worth
+/// it only when an entry is large and so costly to refetch. Count-bounded caches (unit size 1)
+/// and caches of small entries use the minimum.
+const MIN_DROP_DIVISOR: u64 = 8;
+const MAX_DROP_DIVISOR: u64 = 64;
+const DROP_DIVISOR_UNIT: u64 = 4096;
 
 /// `(candidates, total_shards)` returned by [`EvictTarget::sample_candidates`].
 pub type SampledCandidates<K> = (Vec<(u64, K)>, usize);
@@ -70,6 +85,8 @@ pub struct ByteBudget {
     evicting: AtomicBool,
     clock: AtomicU64,
     shard_cursor: AtomicUsize,
+    /// Shards per sampled pass, adapted to hold [`MIN_SAMPLE_CANDIDATES`]..=[`MAX_SAMPLE_CANDIDATES`].
+    sample_window: AtomicUsize,
 }
 
 impl ByteBudget {
@@ -80,6 +97,7 @@ impl ByteBudget {
             evicting: AtomicBool::new(false),
             clock: AtomicU64::new(1),
             shard_cursor: AtomicUsize::new(0),
+            sample_window: AtomicUsize::new(1),
         }
     }
 
@@ -145,7 +163,7 @@ impl ByteBudget {
         }
     }
 
-    /// Run the single-evictor loop with 25% hysteresis and two-pass cold-first eviction until
+    /// Run the single-evictor loop with two-pass cold-first eviction until
     /// usage `<= max_bytes` or no evictable entries remain. Re-reads `self.max` on every check
     /// so an in-progress evictor honors concurrent [`Self::set_max_bytes`] shrinks.
     pub fn evict_to_budget<T: EvictTarget>(&self, target: &T) {
@@ -180,6 +198,11 @@ impl ByteBudget {
             // fence after `Reset::drop` so a racing writer and exiting evictor cannot both miss
             // each other.
             std::sync::atomic::fence(Ordering::SeqCst);
+            // The insert that triggered this call took the newest stamp, `clock - 1`. Pass 1
+            // never removes an entry stamped at or after it, however many passes this call
+            // runs (each pass advances the clock, so comparing against the per-pass clock would
+            // expose that entry from the second pass on).
+            let protect_from = self.clock.load(Ordering::Relaxed).saturating_sub(1);
             // Non-blocking guard: at most 1 worker evicts while all other workers stay lock-free.
             if self
                 .evicting
@@ -199,12 +222,9 @@ impl ByteBudget {
                 }
                 let _reset = Reset(&self.evicting);
 
-                // Drain until within cap: prefer O(1) 8-shard rotating samples with 0.78%
-                // (`limit / 128`) hysteresis on large sharded caches, automatically falling back
-                // to a full sweep (25% hysteresis) when a sample is sparse (< 64 entries) or
-                // yields zero evictions.
-                let mut sample_shards = 8usize;
-                let mut total_shards_hint = 64usize;
+                // Drain until within cap with rotating shard samples; see the module docs.
+                let mut sample_shards = self.sample_window.load(Ordering::Relaxed).max(1);
+                let mut total_shards_hint = 1usize;
                 let mut force_full_sweep = false;
                 loop {
                     let limit = limit_fn();
@@ -223,45 +243,57 @@ impl ByteBudget {
                         match target.sample_candidates(start_shard, sample_shards) {
                             Some((cands, total_shards)) => {
                                 total_shards_hint = total_shards.max(1);
-                                let full = sample_shards >= total_shards;
-                                if !full && cands.len() < 64 {
-                                    (target.candidates(), true)
-                                } else {
-                                    (cands, full)
+                                let full = sample_shards >= total_shards_hint;
+                                if !full && cands.len() < MIN_SAMPLE_CANDIDATES {
+                                    sample_shards = (sample_shards * 2).min(total_shards_hint);
+                                    self.sample_window.store(sample_shards, Ordering::Relaxed);
+                                    continue;
                                 }
+                                if cands.len() > MAX_SAMPLE_CANDIDATES && sample_shards > 1 {
+                                    self.sample_window
+                                        .store(sample_shards / 2, Ordering::Relaxed);
+                                }
+                                (cands, full)
                             }
                             None => (target.candidates(), true),
                         }
                     };
 
-                    let hysteresis = if used_full_sweep {
-                        limit / 4
+                    // Drop a fraction of the window's share of the budget; see `MIN_DROP_DIVISOR`.
+                    let window_shards = if used_full_sweep {
+                        total_shards_hint
                     } else {
-                        limit / 128
+                        sample_shards
                     };
+                    let share = (u128::from(limit) * window_shards as u128
+                        / total_shards_hint as u128) as u64;
+                    let mean_entry = share / candidates.len().max(1) as u64;
+                    let divisor =
+                        (mean_entry / DROP_DIVISOR_UNIT).clamp(MIN_DROP_DIVISOR, MAX_DROP_DIVISOR);
+                    let hysteresis = share / divisor;
                     let target_drop = excess.max(hysteresis).max(1);
 
                     if candidates.is_empty() {
                         exhausted = true;
                         break;
                     }
-                    // Advance clock before sweeping so any concurrent hit or the just-inserted
-                    // entry that triggered eviction has `stamp >= evict_clock` and survives Pass 1.
-                    let evict_clock = self.clock.fetch_add(1, Ordering::Relaxed);
+                    // Advance the clock so a hit during this pass restamps its entry, which makes
+                    // `remove_if_cold` refuse it.
+                    self.clock.fetch_add(1, Ordering::Relaxed);
                     // Sort the full candidate sample so eviction recency is strictly oldest-first
-                    // even when `target_drop` exceeds the oldest quarter.
+                    // however much of the sample `target_drop` takes.
                     candidates.sort_unstable_by_key(|(stamp, _)| *stamp);
 
                     let mut dropped = 0u64;
                     let mut skipped: Vec<T::Key> = Vec::new();
 
                     // Pass 1: drop genuinely cold entries whose recency stamp hasn't advanced
-                    // and that were not just inserted (`stamp < evict_clock`).
+                    // and that were not just inserted or hit (`stamp < protect_from`).
                     for (stamp, key) in candidates {
                         if dropped >= target_drop {
                             break;
                         }
-                        if stamp >= evict_clock {
+                        if stamp >= protect_from {
                             skipped.push(key);
                             continue;
                         }
@@ -1160,8 +1192,8 @@ mod tests {
 
     #[test]
     fn shard_sampled_eviction_keeps_lru_cache_strictly_bounded() {
-        // 2048-entry cap (128 KiB / 64 B) exercises the 4-shard O(1) sampled path (>= 64 entries
-        // per 4-shard window) and verifies the 1.56% hysteresis avoids a 25% cliff.
+        // 2048-entry cap (128 KiB / 64 B): sampled passes must keep the cache near full on any
+        // host, whatever shard count its core count selects.
         let cache: SingleflightLruCache<Vec<u8>> = SingleflightLruCache::new(2048 * 64);
         for i in 0..4000u32 {
             let key: Arc<str> = Arc::from(format!("tile/{i}"));
@@ -1173,7 +1205,7 @@ mod tests {
             cache.current_bytes(),
             cache.max_bytes()
         );
-        // Should retain ~95-100% of budget (1.56% hysteresis, not a 25% cliff).
+        // Should retain ~95-100% of budget (no 25% cliff).
         assert!(
             cache.current_bytes() >= (cache.max_bytes() * 95) / 100,
             "excessive eviction cliff: {} vs max {}",
@@ -1184,10 +1216,10 @@ mod tests {
 
     #[test]
     fn shard_sampled_eviction_falls_back_to_full_sweep_when_sample_pinned() {
-        // Construct a sharded target where the first 4 shards' entries are all unremovable
-        // (returning None from remove_if_cold / remove_now), while other shards have evictable
-        // entries. A 4-shard sample yields 0 dropped entries and MUST escalate to a full sweep
-        // instead of giving up early.
+        // Construct a sharded target where every entry in the first quarter of the shards is
+        // unremovable (returning None from remove_if_cold / remove_now), while other shards have
+        // evictable entries. The sampled windows start at shard 0 and stay inside that quarter,
+        // so they yield 0 dropped entries and MUST escalate to a full sweep instead of giving up.
         struct PartiallyPinnedTarget {
             map: SyncMap<u64, TestEntry>,
             budget: ByteBudget,
@@ -1241,7 +1273,8 @@ mod tests {
 
         let map = SyncMap::new();
         let budget = ByteBudget::new(1024 * 64);
-        // Insert 2048 entries (~32 per shard, ~128 across 4 shards >= 64 threshold).
+        // Insert 2048 entries; the window doubles from 1 shard until it holds 64 candidates,
+        // which needs about 1/32 of the shards and ends before 1/8 of them.
         for k in 0..2048u64 {
             let stamp = budget.touch();
             budget.add(64);
@@ -1253,14 +1286,14 @@ mod tests {
                 },
             );
         }
-        // Pin every key in shards 0..8 (the exact first window `shard_cursor = 0` will sample).
+        // Pin every key in the first quarter of the shards.
         let mut pinned_keys = std::collections::HashSet::new();
-        map.for_each_in_shards(0, 8, |k, _| {
+        map.for_each_in_shards(0, map.shard_count() / 4, |k, _| {
             pinned_keys.insert(*k);
         });
         assert!(
             pinned_keys.len() >= 64,
-            "expected >= 64 keys in first 8 shards, got {}",
+            "expected >= 64 keys in the first quarter of the shards, got {}",
             pinned_keys.len()
         );
 
@@ -1274,7 +1307,7 @@ mod tests {
 
         assert!(
             target.full_sweeps.load(Ordering::Relaxed) >= 1,
-            "expected escalation to full sweep after pinned 4-shard sample yielded 0 drops"
+            "expected escalation to full sweep after pinned samples yielded 0 drops"
         );
         assert!(
             target.budget.current_bytes() <= target.budget.max_bytes(),
@@ -1282,5 +1315,134 @@ mod tests {
             target.budget.current_bytes(),
             target.budget.max_bytes()
         );
+    }
+
+    /// Minimal byte-bounded target over a map with a chosen shard count.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    struct ShardedTarget {
+        map: SyncMap<u64, TestEntry>,
+        budget: ByteBudget,
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    impl ShardedTarget {
+        fn new(shards: usize, max_bytes: u64) -> Self {
+            Self {
+                map: SyncMap::with_shard_count(shards, 0),
+                budget: ByteBudget::new(max_bytes),
+            }
+        }
+
+        fn insert(&self, key: u64, bytes: u64) {
+            let now = self.budget.add(bytes);
+            let stamp = self.budget.touch();
+            self.map.insert(
+                key,
+                TestEntry {
+                    bytes,
+                    last_used: AtomicU64::new(stamp),
+                },
+            );
+            if now > self.budget.max_bytes() {
+                self.budget.evict_to_budget(self);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    impl EvictTarget for ShardedTarget {
+        type Key = u64;
+
+        fn candidates(&self) -> Vec<(u64, u64)> {
+            self.map
+                .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), *k))
+        }
+
+        fn sample_candidates(
+            &self,
+            start_shard: usize,
+            shard_count: usize,
+        ) -> Option<SampledCandidates<u64>> {
+            Some(
+                self.map
+                    .collect_candidates_in_shards(start_shard, shard_count, |k, v| {
+                        (v.last_used.load(Ordering::Relaxed), *k)
+                    }),
+            )
+        }
+
+        fn remove_if_cold(&self, key: &u64, expected_stamp: u64) -> Option<u64> {
+            self.map
+                .remove_if(key, |_, v| {
+                    v.last_used.load(Ordering::Relaxed) == expected_stamp
+                })
+                .map(|(_, v)| v.bytes)
+        }
+
+        fn remove_now(&self, key: &u64) -> Option<u64> {
+            self.map.remove(key).map(|(_, v)| v.bytes)
+        }
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[test]
+    fn sampled_eviction_keeps_the_cache_full_at_every_shard_count() {
+        // The lowest occupancy seen over a long run of inserts must not depend on how many
+        // shards the host's core count selects, from caches with a few entries per shard down
+        // to ones with far fewer entries than shards.
+        // (entries that fit, entry bytes, lowest occupancy allowed in percent): large entries
+        // are costly to refetch, so their caches are kept fuller.
+        const MIB: u64 = 1024 * 1024;
+        for shards in [64usize, 256, 512] {
+            for (cap, bytes, floor) in [
+                (256u64, 64u64, 93u64),
+                (2048, 64, 93),
+                (32_768, 64, 93),
+                (128, MIB, 97),
+            ] {
+                let t = ShardedTarget::new(shards, cap * bytes);
+                let mut lowest = u64::MAX;
+                for k in 0..cap * 4 {
+                    t.insert(k, bytes);
+                    let cur = t.budget.current_bytes();
+                    assert!(cur <= t.budget.max_bytes(), "over budget at {shards} shards");
+                    if k >= cap * 2 {
+                        lowest = lowest.min(cur);
+                    }
+                }
+                assert!(
+                    lowest >= t.budget.max_bytes() * floor / 100,
+                    "{shards} shards, {cap} entries of {bytes} bytes: occupancy fell to {lowest} of {}",
+                    t.budget.max_bytes()
+                );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[test]
+    fn insert_that_triggers_eviction_survives_it() {
+        // One entry of 1/8 of the budget among small ones: making room for it takes several
+        // passes, and none of them may remove the entry that was just inserted.
+        const MIB: u64 = 1024 * 1024;
+        for shards in [64usize, 256, 512] {
+            for small in [4 * 1024u64, 64 * 1024] {
+                let t = ShardedTarget::new(shards, 128 * MIB);
+                let mut key = 0u64;
+                for trial in 0..200 {
+                    for _ in 0..(20 * MIB / small) {
+                        key += 1;
+                        t.insert(key, small);
+                    }
+                    key += 1;
+                    t.insert(key, 16 * MIB);
+                    assert!(
+                        t.map.contains_key(&key),
+                        "{shards} shards, {small}-byte entries, trial {trial}: the large entry was evicted by its own insert"
+                    );
+                    assert!(t.budget.current_bytes() <= t.budget.max_bytes());
+                }
+            }
+        }
     }
 }

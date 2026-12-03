@@ -838,15 +838,15 @@ mod tests {
         }
         assert_eq!(cache.current_bytes(), 16 * BLOCK_BYTES);
 
-        // The 17th block pushes the cache over its cap: the oldest quarter (4 blocks) goes.
+        // The 17th block pushes the cache over its cap: the oldest eighth (2 blocks) goes.
         insert(&cache, 16);
-        for i in 0..4 {
+        for i in 0..2 {
             assert!(!contains(&cache, i), "block {i} should have been evicted");
         }
-        for i in 4..=16 {
+        for i in 2..=16 {
             assert!(contains(&cache, i), "block {i} should have been kept");
         }
-        assert_eq!(cache.current_bytes(), 13 * BLOCK_BYTES);
+        assert_eq!(cache.current_bytes(), 15 * BLOCK_BYTES);
     }
 
     #[test]
@@ -865,11 +865,14 @@ mod tests {
         for i in [0, 2, 3] {
             assert!(contains(&cache, i), "recently read block {i} was evicted");
         }
-        // The four coldest blocks are now 1, 4, 5 and 6.
-        for i in [1, 4, 5, 6] {
+        // The two coldest blocks are now 1 and 4.
+        for i in [1, 4] {
             assert!(!contains(&cache, i), "cold block {i} should have been evicted");
         }
-        assert_eq!(cache.current_bytes(), 13 * BLOCK_BYTES);
+        for i in [5, 6] {
+            assert!(contains(&cache, i), "block {i} should have been kept");
+        }
+        assert_eq!(cache.current_bytes(), 15 * BLOCK_BYTES);
     }
 
     #[test]
