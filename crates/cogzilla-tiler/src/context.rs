@@ -504,7 +504,6 @@ pub struct TilerContext<S: CogBlockStore> {
     pub raw_block_cache: Arc<RawBlockCache>,
     cog_cache: BoundedLruMap<String, OpenedCog>,
     crs_cache: BoundedLruMap<u64, CrsModel>,
-    next_cog_id: AtomicU64,
     pub auto_rescale_cache: Arc<crate::auto_rescale::AutoRescaleCache>,
     #[cfg(feature = "zarr")]
     pub zarr_caches: Arc<crate::zarr::ZarrCaches>,
@@ -603,7 +602,6 @@ impl<S: CogBlockStore> TilerContext<S> {
             raw_block_cache,
             cog_cache: BoundedLruMap::new(MAX_COG_CACHE_ENTRIES),
             crs_cache: BoundedLruMap::new(MAX_CRS_CACHE_ENTRIES),
-            next_cog_id: AtomicU64::new(1),
             auto_rescale_cache: Arc::new(crate::auto_rescale::AutoRescaleCache::new()),
             #[cfg(feature = "zarr")]
             #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
@@ -715,13 +713,13 @@ impl<S: CogBlockStore> TilerContext<S> {
     /// `FetchByteStore`).
     pub async fn open_cog(&self, uri: &str) -> Result<Arc<OpenedCog>, TilerError> {
         if self.store.caches_opened_cogs() {
-            let id = self.next_cog_id.fetch_add(1, Ordering::Relaxed);
+            let id = cogzilla_io::next_dataset_id();
             return Ok(self.store.open_cog(uri, id).await?);
         }
         if let Some(hit) = self.cog_cache.get(uri) {
             return Ok(hit);
         }
-        let id = self.next_cog_id.fetch_add(1, Ordering::Relaxed);
+        let id = cogzilla_io::next_dataset_id();
         let opened = self.store.open_cog(uri, id).await?;
         self.cog_cache.insert(uri.to_string(), Arc::clone(&opened));
         Ok(opened)

@@ -692,8 +692,21 @@ pub fn pick_strided_coords(tiles_across: u32, tiles_down: u32, max_tiles: usize)
     out
 }
 
+static NEXT_DATASET_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Allocate an [`OpenedCog::id`] that is unique in this process.
+///
+/// Block caches and GPU slab caches key on the id alone and can be shared between stores and
+/// contexts (a GPU backend shared by several `TilerContext`s, for example), so every opener
+/// must draw from this one counter.
+#[inline]
+pub fn next_dataset_id() -> u64 {
+    NEXT_DATASET_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct OpenedCog {
-    /// Identity of these decoded blocks in the block and GPU caches.
+    /// Identity of these decoded blocks in the block and GPU caches. Unique in the process;
+    /// see [`next_dataset_id`].
     pub id: u64,
     /// `id` of the opened source the URI cache holds: `id` itself, but a `?nodata=` view's
     /// parent's, so a source found changed through a view evicts the parent.
@@ -1880,7 +1893,6 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedViewCache<K> {
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 struct CogStoreInner {
     store_id: u64,
-    next_id: AtomicU64,
     datasets_by_name: DashMap<String, Arc<OpenedCog>, ahash::RandomState>,
     datasets_by_uri: DashMap<String, OpenSlot, ahash::RandomState>,
     /// `?nodata=` views keyed by `(parent OpenedCog::id, override bits)`; see [`CogStore::with_nodata`].
@@ -2571,7 +2583,6 @@ impl CogStore {
         Self {
             inner: Arc::new(CogStoreInner {
                 store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
-                next_id: AtomicU64::new(1),
                 datasets_by_name: DashMap::with_hasher(ahash::RandomState::new()),
                 datasets_by_uri: DashMap::with_hasher(ahash::RandomState::new()),
                 nodata_views: BoundedViewCache::new(MAX_NODATA_VIEWS),
@@ -2778,7 +2789,7 @@ impl CogStore {
             .local_metadata()?
             .ok_or_else(|| IoError::Fs(std::io::Error::other("missing local file descriptor")))?;
         let index = parse_local_cog(&source)?;
-        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = next_dataset_id();
         let sparse_fill = default_sparse_fill(&index);
         let n_ifds = index.ifds.len();
         Ok(Arc::new(OpenedCog {
@@ -2889,7 +2900,7 @@ impl CogStore {
         index.nodata_i64 = nd_i64;
         index.nodata_u64 = nd_u64;
         let view = Arc::new(OpenedCog {
-            id: self.inner.next_id.fetch_add(1, Ordering::Relaxed),
+            id: next_dataset_id(),
             source_id: cog.source_id,
             sparse_fill,
             uri: cog.uri.clone(),
@@ -2930,7 +2941,7 @@ impl CogStore {
         let mut index = (*cog.index).clone();
         index.attach_rpc(rpc);
         let view = Arc::new(OpenedCog {
-            id: self.inner.next_id.fetch_add(1, Ordering::Relaxed),
+            id: next_dataset_id(),
             source_id: cog.source_id,
             sparse_fill: cog.sparse_fill,
             uri: cog.uri.clone(),
@@ -3441,7 +3452,7 @@ impl CogStore {
                     }
                 };
 
-                let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+                let id = next_dataset_id();
                 let sparse_fill = default_sparse_fill(&index);
                 let validator = match &freshness {
                     SourceFreshness::Remote { validator, .. } => Some(validator.clone()),
