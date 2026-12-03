@@ -2063,4 +2063,420 @@ mod tests {
             "mosaic.wgsl vs GpuPixelSelection::as_u32()",
         );
     }
+
+    #[test]
+    fn mosaic_params_pod_layout_is_64_bytes_aligned() {
+        assert_eq!(std::mem::size_of::<MosaicParams>(), 64);
+        assert_eq!(std::mem::align_of::<MosaicParams>(), 4);
+        assert_eq!(std::mem::size_of::<MosaicParams>() % 16, 0);
+        let zeroed = MosaicParams::zeroed();
+        assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 64]);
+    }
+
+    #[test]
+    fn mosaic_params_raw_populates_metadata_defaults() {
+        let p = MosaicParams::raw(64, 32, 2048, 5, GpuPixelSelection::Percentile(90));
+        assert_eq!(p.width, 64);
+        assert_eq!(p.height, 32);
+        assert_eq!(p.plane_stride, 2048);
+        assert_eq!(p.num_scenes, 5);
+        assert_eq!(p.method, GpuPixelSelection::Percentile(90).as_u32());
+        assert_eq!(p.band_stride, 0);
+        assert!((p.quantile - 0.9).abs() < 1e-6);
+        assert_eq!(p.num_bands, 1);
+        assert_eq!(p.rescale_min, 0.0);
+        assert_eq!(p.inv_range_255, 1.0);
+        assert_eq!(p.inv_range_254, 1.0);
+        assert_eq!(p._pad3, 0.0);
+        assert_eq!(p.rescale_min_g, 0.0);
+        assert_eq!(p.inv_range_255_g, 1.0);
+        assert_eq!(p.rescale_min_b, 0.0);
+        assert_eq!(p.inv_range_255_b, 1.0);
+    }
+
+    #[test]
+    fn mosaic_params_styled_computes_inverse_rescale_ranges() {
+        let p = MosaicParams::styled(16, 16, 256, 3, GpuPixelSelection::Mean, 10.0, 110.0);
+        assert_eq!(p.method, GpuPixelSelection::Mean.as_u32());
+        assert_eq!(p.num_bands, 1);
+        assert_eq!(p.rescale_min, 10.0);
+        assert!((p.inv_range_255 - 2.55).abs() < 1e-6);
+        assert!((p.inv_range_254 - 2.54).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mosaic_params_styled_zero_span_stays_finite() {
+        let p = MosaicParams::styled(8, 8, 64, 2, GpuPixelSelection::First, 42.0, 42.0);
+        assert!(p.inv_range_255.is_finite());
+        assert!(p.inv_range_254.is_finite());
+    }
+
+    #[test]
+    fn mosaic_params_rgb_populates_band_stride_per_channel_rescale() {
+        let p = MosaicParams::rgb(
+            8,
+            4,
+            32,
+            6,
+            GpuPixelSelection::Median,
+            [0.0, 10.0, 20.0],
+            [100.0, 210.0, 520.0],
+        );
+        assert_eq!(p.band_stride, 32 * 6);
+        assert_eq!(p.num_bands, 3);
+        assert_eq!(p.method, GpuPixelSelection::Median.as_u32());
+        assert_eq!(p.quantile, 0.5);
+        assert_eq!(p.rescale_min, 0.0);
+        assert!((p.inv_range_255 - 2.55).abs() < 1e-6);
+        assert_eq!(p.rescale_min_g, 10.0);
+        assert!((p.inv_range_255_g - 1.275).abs() < 1e-6);
+        assert_eq!(p.rescale_min_b, 20.0);
+        assert!((p.inv_range_255_b - 0.51).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mosaic_params_rgb_zero_span_stays_finite() {
+        let p = MosaicParams::rgb(
+            4,
+            4,
+            16,
+            2,
+            GpuPixelSelection::Highest,
+            [5.0, 5.0, 5.0],
+            [5.0, 5.0, 5.0],
+        );
+        assert!(p.inv_range_255.is_finite());
+        assert!(p.inv_range_255_g.is_finite());
+        assert!(p.inv_range_255_b.is_finite());
+    }
+
+    #[test]
+    fn pixel_selection_wire_codes_are_dense_zero_to_nine() {
+        for (expected, mode) in GpuPixelSelection::ALL.into_iter().enumerate() {
+            assert_eq!(mode.as_u32(), expected as u32, "{mode:?}");
+        }
+        assert_eq!(GpuPixelSelection::Percentile(0).as_u32(), 7);
+        assert_eq!(GpuPixelSelection::Percentile(100).as_u32(), 7);
+    }
+
+    #[test]
+    fn pixel_selection_quantile_matches_analytical_values() {
+        assert_eq!(GpuPixelSelection::Percentile(0).quantile(), 0.0);
+        assert!((GpuPixelSelection::Percentile(25).quantile() - 0.25).abs() < 1e-6);
+        assert!((GpuPixelSelection::Percentile(50).quantile() - 0.5).abs() < 1e-6);
+        assert!((GpuPixelSelection::Percentile(100).quantile() - 1.0).abs() < 1e-6);
+        assert_eq!(GpuPixelSelection::Median.quantile(), 0.5);
+        for mode in [
+            GpuPixelSelection::First,
+            GpuPixelSelection::Highest,
+            GpuPixelSelection::Lowest,
+            GpuPixelSelection::Mean,
+            GpuPixelSelection::Stdev,
+            GpuPixelSelection::Count,
+            GpuPixelSelection::Iqr,
+            GpuPixelSelection::Medoid,
+        ] {
+            assert_eq!(mode.quantile(), 0.0, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn mosaic_wgsl_validates_with_naga() {
+        let module = wgpu::naga::front::wgsl::parse_str(crate::shaders::MOSAIC_WGSL)
+            .expect("MOSAIC_WGSL must parse");
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .expect("MOSAIC_WGSL must pass naga validation");
+
+        let entry_names: std::collections::BTreeSet<&str> = module
+            .entry_points
+            .iter()
+            .map(|ep| ep.name.as_str())
+            .collect();
+        assert_eq!(
+            entry_names,
+            std::collections::BTreeSet::from([
+                "mosaic_select_f32",
+                "mosaic_select_indexed_u8",
+                "mosaic_select_medoid_bands",
+                "mosaic_select_rgb_rgba8",
+                "mosaic_select_rgba8",
+            ])
+        );
+        for ep in &module.entry_points {
+            assert_eq!(ep.workgroup_size, [16, 16, 1], "entry {}", ep.name);
+        }
+    }
+
+    #[test]
+    fn upload_scenes_rejects_empty_scene_list() {
+        let Some(ctx) = crate::context::test_gpu_context("upload_scenes_rejects_empty_scene_list")
+        else {
+            return;
+        };
+        let comp = GpuMosaicCompositor::new(&ctx);
+        let err = comp
+            .upload_scenes(&[], 4, 4)
+            .expect_err("empty scenes must fail");
+        assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn upload_scenes_rejects_more_than_32_scenes() {
+        let Some(ctx) =
+            crate::context::test_gpu_context("upload_scenes_rejects_more_than_32_scenes")
+        else {
+            return;
+        };
+        let comp = GpuMosaicCompositor::new(&ctx);
+        let plane = [1.0f32; 4];
+        let planes: Vec<&[f32]> = vec![plane.as_slice(); 33];
+        let err = comp
+            .upload_scenes(&planes, 2, 2)
+            .expect_err(">32 scenes must fail");
+        assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn upload_scenes_rejects_zero_dimensions() {
+        let Some(ctx) = crate::context::test_gpu_context("upload_scenes_rejects_zero_dimensions")
+        else {
+            return;
+        };
+        let comp = GpuMosaicCompositor::new(&ctx);
+        let plane = [1.0f32; 4];
+        assert!(matches!(
+            comp.upload_scenes(&[&plane], 0, 2),
+            Err(GpuError::InvalidDimensions(_))
+        ));
+        assert!(matches!(
+            comp.upload_scenes(&[&plane], 2, 0),
+            Err(GpuError::InvalidDimensions(_))
+        ));
+    }
+
+    #[test]
+    fn upload_scenes_rejects_short_scene_plane() {
+        let Some(ctx) = crate::context::test_gpu_context("upload_scenes_rejects_short_scene_plane")
+        else {
+            return;
+        };
+        let comp = GpuMosaicCompositor::new(&ctx);
+        let good = [1.0f32; 4];
+        let short = [1.0f32; 3];
+        let err = comp
+            .upload_scenes(&[&good, &short], 2, 2)
+            .expect_err("short plane must fail");
+        assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn upload_rgb_scenes_rejects_mismatched_band_scene_counts() {
+        let Some(ctx) = crate::context::test_gpu_context(
+            "upload_rgb_scenes_rejects_mismatched_band_scene_counts",
+        ) else {
+            return;
+        };
+        let comp = GpuMosaicCompositor::new(&ctx);
+        let p = [1.0f32; 4];
+        let r = [p.as_slice(), p.as_slice()];
+        let g = [p.as_slice()];
+        let b = [p.as_slice(), p.as_slice()];
+        let err = comp
+            .upload_rgb_scenes(&[&r, &g, &b], 2, 2)
+            .expect_err("mismatched RGB scene counts must fail");
+        assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn upload_rgb_scenes_rejects_short_plane() {
+        let Some(ctx) = crate::context::test_gpu_context("upload_rgb_scenes_rejects_short_plane")
+        else {
+            return;
+        };
+        let comp = GpuMosaicCompositor::new(&ctx);
+        let good = [1.0f32; 4];
+        let short = [1.0f32; 2];
+        let r = [good.as_slice()];
+        let g = [good.as_slice()];
+        let b = [short.as_slice()];
+        let err = comp
+            .upload_rgb_scenes(&[&r, &g, &b], 2, 2)
+            .expect_err("short RGB plane must fail");
+        assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn composite_rejects_mismatched_upload_output_variants() {
+        let Some(ctx) =
+            crate::context::test_gpu_context("composite_rejects_mismatched_upload_output_variants")
+        else {
+            return;
+        };
+        let mut comp = GpuMosaicCompositor::new(&ctx);
+        let p = [1.0f32; 4];
+        let single = [p.as_slice()];
+        let rgb = [&single[..], &single[..], &single[..]];
+
+        let err_single = comp
+            .composite(
+                MosaicUpload::DirectRgb {
+                    planes: &rgb,
+                    width: 2,
+                    height: 2,
+                },
+                GpuPixelSelection::First,
+                MosaicOutput::F32,
+            )
+            .expect_err("DirectRgb with F32 output must fail");
+        assert!(matches!(err_single, GpuError::Unsupported(_)));
+
+        let err_rgb = comp
+            .composite(
+                MosaicUpload::Direct {
+                    planes: &single,
+                    width: 2,
+                    height: 2,
+                },
+                GpuPixelSelection::First,
+                MosaicOutput::RgbStyled {
+                    rescale_min: [0.0; 3],
+                    rescale_max: [1.0; 3],
+                },
+            )
+            .expect_err("Direct with RgbStyled output must fail");
+        assert!(matches!(err_rgb, GpuError::Unsupported(_)));
+
+        let err_bands = comp
+            .composite(
+                MosaicUpload::Direct {
+                    planes: &single,
+                    width: 2,
+                    height: 2,
+                },
+                GpuPixelSelection::First,
+                MosaicOutput::F32Bands,
+            )
+            .expect_err("Direct with F32Bands output must fail");
+        assert!(matches!(err_bands, GpuError::Unsupported(_)));
+    }
+
+    #[test]
+    fn composite_staged_rgb_rejects_single_band_stack() {
+        let Some(ctx) =
+            crate::context::test_gpu_context("composite_staged_rgb_rejects_single_band_stack")
+        else {
+            return;
+        };
+        let mut comp = GpuMosaicCompositor::new(&ctx);
+        let p = [1.0f32; 4];
+        let stack = comp.upload_scenes(&[&p], 2, 2).unwrap();
+        let err = comp
+            .composite(
+                MosaicUpload::StagedRgb(&stack),
+                GpuPixelSelection::First,
+                MosaicOutput::RgbStyled {
+                    rescale_min: [0.0; 3],
+                    rescale_max: [1.0; 3],
+                },
+            )
+            .expect_err("1-band stack in StagedRgb must fail");
+        assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn composite_staged_bands_rejects_medoid_selection() {
+        let Some(ctx) =
+            crate::context::test_gpu_context("composite_staged_bands_rejects_medoid_selection")
+        else {
+            return;
+        };
+        let mut comp = GpuMosaicCompositor::new(&ctx);
+        let p = [1.0f32; 4];
+        let s0 = comp.upload_scenes(&[&p], 2, 2).unwrap();
+        let s1 = comp.upload_scenes(&[&p], 2, 2).unwrap();
+        let err = comp
+            .composite(
+                MosaicUpload::StagedBands(&[&s0, &s1]),
+                GpuPixelSelection::Medoid,
+                MosaicOutput::F32Bands,
+            )
+            .expect_err("multi-band medoid on StagedBands must fail");
+        assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn composite_staged_bands_rejects_mismatched_stack_dimensions() {
+        let Some(ctx) = crate::context::test_gpu_context(
+            "composite_staged_bands_rejects_mismatched_stack_dimensions",
+        ) else {
+            return;
+        };
+        let mut comp = GpuMosaicCompositor::new(&ctx);
+        let p4 = [1.0f32; 4];
+        let p9 = [1.0f32; 9];
+        let s0 = comp.upload_scenes(&[&p4], 2, 2).unwrap();
+        let s1 = comp.upload_scenes(&[&p9], 3, 3).unwrap();
+        let err = comp
+            .composite(
+                MosaicUpload::StagedBands(&[&s0, &s1]),
+                GpuPixelSelection::Mean,
+                MosaicOutput::F32Bands,
+            )
+            .expect_err("mismatched stack dimensions must fail");
+        assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn composite_direct_bands_empty_returns_empty_vec() {
+        let Some(ctx) =
+            crate::context::test_gpu_context("composite_direct_bands_empty_returns_empty_vec")
+        else {
+            return;
+        };
+        let mut comp = GpuMosaicCompositor::new(&ctx);
+        let MosaicCompositeResult::F32Bands(out) = comp
+            .composite(
+                MosaicUpload::DirectBands {
+                    bands: &[],
+                    width: 2,
+                    height: 2,
+                },
+                GpuPixelSelection::Mean,
+                MosaicOutput::F32Bands,
+            )
+            .expect("empty DirectBands returns empty result")
+        else {
+            unreachable!();
+        };
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn composite_direct_bands_rejects_mismatched_band_scene_counts() {
+        let Some(ctx) = crate::context::test_gpu_context(
+            "composite_direct_bands_rejects_mismatched_band_scene_counts",
+        ) else {
+            return;
+        };
+        let mut comp = GpuMosaicCompositor::new(&ctx);
+        let p = [1.0f32; 4];
+        let bands = vec![vec![p.as_slice(), p.as_slice()], vec![p.as_slice()]];
+        let err = comp
+            .composite(
+                MosaicUpload::DirectBands {
+                    bands: &bands,
+                    width: 2,
+                    height: 2,
+                },
+                GpuPixelSelection::Mean,
+                MosaicOutput::F32Bands,
+            )
+            .expect_err("mismatched band scene counts must fail");
+        assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
+    }
 }
