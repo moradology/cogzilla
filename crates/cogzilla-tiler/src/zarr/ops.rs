@@ -24,11 +24,7 @@ use crate::zarr::render::{
 pub struct ZarrRenderSpecParams<'a> {
     pub buffer: f32,
     pub algorithm: Option<&'a str>,
-    pub algorithm_error: Option<&'a str>,
-    pub algorithm_params_unread: Option<&'a str>,
     pub complex_mode: Option<ComplexMode>,
-    pub complex_mode_error: Option<&'a str>,
-    pub tiff_error: Option<&'a str>,
     pub expression: Option<&'a str>,
     pub custom_colormap_json: Option<&'a str>,
     pub color_formula: Option<&'a str>,
@@ -49,31 +45,11 @@ pub fn build_zarr_render_spec(p: ZarrRenderSpecParams<'_>) -> Result<ZarrRenderS
             detail: format!("buffer {} out of range [0, 256]", p.buffer),
         });
     }
-    if let Some(bad) = p.algorithm_params_unread {
-        return Err(ZarrError::InvalidSelection {
-            detail: format!("algorithm_params is not valid JSON: {bad}"),
-        });
-    }
-    if let Some(msg) = p.algorithm_error {
-        return Err(ZarrError::InvalidSelection {
-            detail: msg.to_string(),
-        });
-    }
-    if let Some(msg) = p.complex_mode_error {
-        return Err(ZarrError::InvalidSelection {
-            detail: msg.to_string(),
-        });
-    }
     if p.complex_mode == Some(ComplexMode::Coherence) {
         return Err(ZarrError::InvalidSelection {
             detail:
                 "complex_mode=coherence requires 2 bands (use a 2-band complex COG with 'bidx')"
                     .into(),
-        });
-    }
-    if let Some(msg) = p.tiff_error {
-        return Err(ZarrError::InvalidSelection {
-            detail: msg.to_string(),
         });
     }
     let expr = match p.expression {
@@ -717,11 +693,7 @@ mod tests {
         ZarrRenderSpecParams {
             buffer: 0.0,
             algorithm: None,
-            algorithm_error: None,
-            algorithm_params_unread: None,
             complex_mode: None,
-            complex_mode_error: None,
-            tiff_error: None,
             expression: None,
             custom_colormap_json: None,
             color_formula: None,
@@ -737,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn build_zarr_render_spec_validates_buffers_and_error_fields() {
+    fn build_zarr_render_spec_validates_buffers_and_complex_mode() {
         let ok = build_zarr_render_spec(default_render_spec_params()).expect("default valid");
         assert!(ok.expr.is_none());
         assert!(ok.alg.is_none());
@@ -757,28 +729,12 @@ mod tests {
         }
 
         let mut p = default_render_spec_params();
-        p.algorithm_params_unread = Some("{bad");
-        assert!(build_zarr_render_spec(p).unwrap_err().to_string().contains("not valid JSON"));
-
-        let mut p = default_render_spec_params();
-        p.algorithm_error = Some("bad alg param");
-        assert!(build_zarr_render_spec(p).unwrap_err().to_string().contains("bad alg param"));
-
-        let mut p = default_render_spec_params();
-        p.complex_mode_error = Some("unknown complex mode");
-        assert!(build_zarr_render_spec(p).unwrap_err().to_string().contains("unknown complex mode"));
-
-        let mut p = default_render_spec_params();
         p.complex_mode = Some(ComplexMode::Coherence);
         assert!(build_zarr_render_spec(p).unwrap_err().to_string().contains("requires 2 bands"));
 
         let mut p = default_render_spec_params();
         p.complex_mode = Some(ComplexMode::Amplitude);
         assert!(build_zarr_render_spec(p).is_ok());
-
-        let mut p = default_render_spec_params();
-        p.tiff_error = Some("bad tiff option");
-        assert!(build_zarr_render_spec(p).unwrap_err().to_string().contains("bad tiff option"));
     }
 
     #[test]

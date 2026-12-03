@@ -227,27 +227,43 @@ pub(super) fn resolve_zarr_band_selections(
 pub(super) fn zarr_render_spec_from_query(q: &ZarrQuery) -> Result<ZarrRenderSpec, ZarrError> {
     q.validate_resample()?;
     let c = &q.common;
-    let tiff_error = c
-        .errors
-        .iter()
-        .find(|e| {
-            e.is_invalid_param_in(&[
-                "tiff_compression",
-                "tiff_predictor",
-                "tiff_tile_size",
-                "tiff_tiled",
-                "tiff_overviews",
-            ])
-        })
-        .map(|e| e.message.as_str());
+    if !c.buffer.is_finite() || c.buffer < 0.0 || c.buffer > 256.0 {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!("buffer {} out of range [0, 256]", c.buffer),
+        });
+    }
+    if let Some(bad) = c.algorithm_params_unread.as_deref() {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!("algorithm_params is not valid JSON: {bad}"),
+        });
+    }
+    if let Some(msg) = c.algorithm_error.as_deref() {
+        return Err(ZarrError::InvalidSelection {
+            detail: msg.to_string(),
+        });
+    }
+    if let Some(msg) = c.complex_mode_error.as_deref() {
+        return Err(ZarrError::InvalidSelection {
+            detail: msg.to_string(),
+        });
+    }
+    if let Some(err) = c.errors.iter().find(|e| {
+        e.is_invalid_param_in(&[
+            "tiff_compression",
+            "tiff_predictor",
+            "tiff_tile_size",
+            "tiff_tiled",
+            "tiff_overviews",
+        ])
+    }) {
+        return Err(ZarrError::InvalidSelection {
+            detail: err.message.clone(),
+        });
+    }
     build_zarr_render_spec(ZarrRenderSpecParams {
         buffer: c.buffer,
         algorithm: c.algorithm.as_deref(),
-        algorithm_error: c.algorithm_error.as_deref(),
-        algorithm_params_unread: c.algorithm_params_unread.as_deref(),
         complex_mode: c.complex_mode,
-        complex_mode_error: c.complex_mode_error.as_deref(),
-        tiff_error,
         expression: c.expr_raw.as_deref(),
         custom_colormap_json: c.custom_colormap_json.as_deref(),
         color_formula: c.color_formula.as_deref(),
@@ -470,5 +486,47 @@ mod tests {
         ));
         assert!(q_red_herring.validate_resample().is_ok());
         assert!(parse_output_format(Some("png"), &q_red_herring).is_ok());
+    }
+
+    #[test]
+    fn zarr_render_spec_from_query_rejects_query_parse_errors() {
+        let mut q = ZarrQuery::from_parts(parse_query(None), ZarrParams::default());
+        q.common.algorithm_params_unread = Some("{bad".to_string());
+        assert!(matches!(
+            zarr_render_spec_from_query(&q),
+            Err(ZarrError::InvalidSelection { detail })
+                if detail == "algorithm_params is not valid JSON: {bad"
+        ));
+
+        // Buffer range check still takes precedence over algorithm_params_unread.
+        let mut q_buf = q.clone();
+        q_buf.common.buffer = 257.0;
+        assert!(matches!(
+            zarr_render_spec_from_query(&q_buf),
+            Err(ZarrError::InvalidSelection { detail }) if detail.contains("out of range")
+        ));
+
+        let mut q_alg = ZarrQuery::from_parts(parse_query(None), ZarrParams::default());
+        q_alg.common.algorithm_error = Some("bad alg param".to_string());
+        assert!(matches!(
+            zarr_render_spec_from_query(&q_alg),
+            Err(ZarrError::InvalidSelection { detail }) if detail == "bad alg param"
+        ));
+
+        let mut q_cx = ZarrQuery::from_parts(parse_query(None), ZarrParams::default());
+        q_cx.common.complex_mode_error = Some("unknown complex mode".to_string());
+        assert!(matches!(
+            zarr_render_spec_from_query(&q_cx),
+            Err(ZarrError::InvalidSelection { detail }) if detail == "unknown complex mode"
+        ));
+
+        let q_tiff = zarr_query_with_error(QueryParseError::invalid_value(
+            "tiff_tile_size",
+            "bad tiff tile size",
+        ));
+        assert!(matches!(
+            zarr_render_spec_from_query(&q_tiff),
+            Err(ZarrError::InvalidSelection { detail }) if detail == "bad tiff tile size"
+        ));
     }
 }
