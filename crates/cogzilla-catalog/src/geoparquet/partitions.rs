@@ -701,6 +701,7 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
 
         // Extract column lower_bounds / upper_bounds
         let null_counts = df.get("null_value_counts").and_then(Value::as_object);
+        let nan_counts = df.get("nan_value_counts").and_then(Value::as_object);
         if let (Some(lbs), Some(ubs)) = (
             df.get("lower_bounds").and_then(Value::as_object),
             df.get("upper_bounds").and_then(Value::as_object),
@@ -720,33 +721,38 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
                 let nc = null_counts
                     .and_then(|m| m.get(key))
                     .and_then(Value::as_i64);
+                let nan_ok = match nan_counts.and_then(|m| m.get(key)) {
+                    Some(v) => v.as_i64() == Some(0),
+                    None => true,
+                };
+                let bbox_component_proven_clean = nc == Some(0) && nan_ok;
                 if let Some(sum) =
                     iceberg_bounds_to_summary(&prop_name, ftype, lb_val, ub_val, nc, nr_i64)
                 {
                     match prop_name.as_str() {
                         "bbox.xmin" | "xmin" => {
-                            if nc.is_some_and(|n| n > 0) {
+                            if !bbox_component_proven_clean {
                                 bbox_has_nulls = true;
                             } else if let Some(PropertyBound::Float(lo, _)) = sum.bound {
                                 bbox_mins[0] = Some(lo);
                             }
                         }
                         "bbox.ymin" | "ymin" => {
-                            if nc.is_some_and(|n| n > 0) {
+                            if !bbox_component_proven_clean {
                                 bbox_has_nulls = true;
                             } else if let Some(PropertyBound::Float(lo, _)) = sum.bound {
                                 bbox_mins[1] = Some(lo);
                             }
                         }
                         "bbox.xmax" | "xmax" => {
-                            if nc.is_some_and(|n| n > 0) {
+                            if !bbox_component_proven_clean {
                                 bbox_has_nulls = true;
                             } else if let Some(PropertyBound::Float(_, hi)) = sum.bound {
                                 bbox_mins[2] = Some(hi);
                             }
                         }
                         "bbox.ymax" | "ymax" => {
-                            if nc.is_some_and(|n| n > 0) {
+                            if !bbox_component_proven_clean {
                                 bbox_has_nulls = true;
                             } else if let Some(PropertyBound::Float(_, hi)) = sum.bound {
                                 bbox_mins[3] = Some(hi);

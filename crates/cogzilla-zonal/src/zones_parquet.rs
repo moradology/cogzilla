@@ -1951,6 +1951,9 @@ pub mod test_parquet_builder {
                     let mut st = 0i16;
                     fmd.write_binary_field(&mut st, 5, max_b);
                     fmd.write_binary_field(&mut st, 6, min_b);
+                    if matches!(ptype, PhysicalType::Float | PhysicalType::Double) {
+                        fmd.write_i64_field(&mut st, 9, 0);
+                    }
                     fmd.write_stop();
                 }
                 fmd.write_stop();
@@ -2249,6 +2252,9 @@ mod pruning_evidence_tests {
                     fmd.write_i64_field(&mut st, 3, 0);
                     fmd.write_binary_field(&mut st, 5, mx);
                     fmd.write_binary_field(&mut st, 6, mn);
+                    if matches!(ch.pt, PhysicalType::Float | PhysicalType::Double) {
+                        fmd.write_i64_field(&mut st, 9, 0);
+                    }
                     fmd.write_stop();
                 }
                 fmd.write_stop();

@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use cogzilla_io::{ByteStore, TileByteReq};
 use cogzilla_parquet::{decode_row_group_leaves, plan_row_group_leaves};
-use crate::coverage::{Coverage, Polygon, SampleGrid, polygons_from_wkb, wkb_envelope};
+use crate::coverage::{Coverage, Polygon, SampleGrid, decode_wkb_checked};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::CatalogError;
@@ -745,24 +745,26 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 _ => None,
             };
 
+            let mut decoded_wkb_polys: Option<Vec<Polygon>> = None;
             let effective_bbox = if let Some(bb) = row_bbox {
                 if bb[2] < west || bb[0] > east || bb[3] < south || bb[1] > north {
                     continue;
                 }
                 Some(bb)
             } else if let Some(Some(wkb)) = wkbs.get(row) {
-                let env = wkb_envelope(wkb).map_err(|reason| {
+                let decoded = decode_wkb_checked(wkb).map_err(|reason| {
                     CatalogError::BadRequest(format!(
                         "invalid WKB geometry in {:?} row group {rg_idx} row {row}: {reason}",
                         part.uri
                     ))
                 })?;
-                let Some(eb) = env else {
+                let Some(eb) = decoded.envelope else {
                     continue;
                 };
                 if eb[2] < west || eb[0] > east || eb[3] < south || eb[1] > north {
                     continue;
                 }
+                decoded_wkb_polys = Some(decoded.polygons);
                 Some(eb)
             } else {
                 None
@@ -782,8 +784,16 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 check_child_uri_allowed(self.is_remote, raw_href)?;
             }
 
-            let polys = if let Some(Some(wkb)) = wkbs.get(row) {
-                polygons_from_wkb(wkb).filter(|p| !p.is_empty())
+            let polys = if let Some(p) = decoded_wkb_polys {
+                (!p.is_empty()).then_some(p)
+            } else if let Some(Some(wkb)) = wkbs.get(row) {
+                let decoded = decode_wkb_checked(wkb).map_err(|reason| {
+                    CatalogError::BadRequest(format!(
+                        "invalid WKB geometry in {:?} row group {rg_idx} row {row}: {reason}",
+                        part.uri
+                    ))
+                })?;
+                (!decoded.polygons.is_empty()).then_some(decoded.polygons)
             } else {
                 effective_bbox.map(|[x0, y0, x1, y1]| {
                     vec![vec![vec![

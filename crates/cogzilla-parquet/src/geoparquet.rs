@@ -553,6 +553,15 @@ fn extract_rg_bbox_evidence_inner(
         if !proven_no_nulls {
             return None;
         }
+        // For floating-point bbox columns, Parquet excludes NaN from min_value/max_value.
+        // Per PARQUET-2249, an absent nan_count means NaNs may be present, and a row with a
+        // NaN bbox component falls back to WKB inspection at query time; require proven
+        // nan_count == Some(0) before promoting to KnownOuterBound.
+        if matches!(leaf.physical_type, PhysicalType::Float | PhysicalType::Double)
+            && st.nan_count != Some(0)
+        {
+            return None;
+        }
         st.min_max_f64(leaf, column_order(li))
     };
     let Some((xmin, _)) = stat_for(bb.xmin) else {
@@ -883,6 +892,7 @@ mod tests {
                         min_value: Some(lo.to_le_bytes().to_vec()),
                         max_value: Some(hi.to_le_bytes().to_vec()),
                         null_count,
+                        nan_count: Some(0),
                         is_legacy_min_max: is_legacy,
                     }),
                 }),
@@ -955,6 +965,34 @@ mod tests {
         let unknown_null_rg = make_rg(2, None, false);
         assert_eq!(
             extract_rg_bbox_evidence_with_meta(&unknown_null_rg, bbox_cols, &meta_ok),
+            SpatialBoundEvidence::Unknown
+        );
+
+        // Floating bbox columns with nan_count > 0 or omitted nan_count must yield Unknown
+        let mut nonzero_nan_rg = valid_rg.clone();
+        nonzero_nan_rg.columns[0]
+            .meta_data
+            .as_mut()
+            .unwrap()
+            .statistics
+            .as_mut()
+            .unwrap()
+            .nan_count = Some(1);
+        assert_eq!(
+            extract_rg_bbox_evidence_with_meta(&nonzero_nan_rg, bbox_cols, &meta_ok),
+            SpatialBoundEvidence::Unknown
+        );
+        let mut missing_nan_rg = valid_rg.clone();
+        missing_nan_rg.columns[0]
+            .meta_data
+            .as_mut()
+            .unwrap()
+            .statistics
+            .as_mut()
+            .unwrap()
+            .nan_count = None;
+        assert_eq!(
+            extract_rg_bbox_evidence_with_meta(&missing_nan_rg, bbox_cols, &meta_ok),
             SpatialBoundEvidence::Unknown
         );
 

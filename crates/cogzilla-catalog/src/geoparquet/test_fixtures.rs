@@ -199,6 +199,9 @@ pub fn build_custom_stac_geoparquet(specs: &[([f64; 4], &str)]) -> (Vec<u8>, Vec
                 let mut st = 0;
                 fmd.write_binary_field(&mut st, 5, mx);
                 fmd.write_binary_field(&mut st, 6, mn);
+                if matches!(c.pt, PhysicalType::Float | PhysicalType::Double) {
+                    fmd.write_i64_field(&mut st, 9, 0);
+                }
                 fmd.write_stop();
             }
             fmd.write_stop();
@@ -469,6 +472,9 @@ pub fn build_rich_stac_geoparquet(
                 fmd.write_i64_field(&mut st, 3, c.null_count);
                 fmd.write_binary_field(&mut st, 5, mx);
                 fmd.write_binary_field(&mut st, 6, mn);
+                if matches!(c.pt, PhysicalType::Float | PhysicalType::Double) {
+                    fmd.write_i64_field(&mut st, 9, 0);
+                }
                 fmd.write_stop();
             }
             fmd.write_stop();

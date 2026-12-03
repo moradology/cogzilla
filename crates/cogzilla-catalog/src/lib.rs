@@ -107,7 +107,10 @@ pub use catalog::{
     load_catalog_json_str_for_uri, parse_iso_datetime_bounds_ns, tile_to_quadkey,
     wgs84_bbox_to_3857,
 };
-pub use coverage::{Coverage, Polygon, Ring, SampleGrid, polygons_from_wkb, wkb_envelope};
+pub use coverage::{
+    Coverage, DecodedWkb, Polygon, Ring, SampleGrid, decode_wkb_checked, polygons_from_wkb,
+    wkb_envelope,
+};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use geoparquet::{
     GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri, is_geoparquet_path,

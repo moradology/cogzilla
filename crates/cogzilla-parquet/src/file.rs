@@ -583,18 +583,54 @@ mod tests {
         let cm = meta.row_groups[0].columns[0].meta_data.as_mut().unwrap();
         cm.data_page_offset = 20;
         cm.dictionary_page_offset = Some(4);
-        cm.total_compressed_size = 16;
+        cm.total_compressed_size = 24;
         let dict_file = ParquetFile::from_metadata(meta, file_len).unwrap();
         let proj = dict_file.project_row_group(0, &[&["id"]]).unwrap();
         assert_eq!(proj.columns()[0].range().start, 4);
-        assert_eq!(proj.columns()[0].range().end, 20);
+        assert_eq!(proj.columns()[0].range().end, 28);
         // ColumnMetaData::byte_range and checked_byte_range share identical validation
         let dict_cm = proj.columns()[0].column_meta();
-        assert_eq!(dict_cm.byte_range(file_len).unwrap(), (4, 20));
-        assert_eq!(dict_cm.byte_range(19).unwrap_err().kind(), crate::ErrorKind::Corrupt);
+        assert_eq!(dict_cm.byte_range(file_len).unwrap(), (4, 28));
+        assert_eq!(dict_cm.byte_range(27).unwrap_err().kind(), crate::ErrorKind::Corrupt);
         let mut neg_dict = dict_cm.clone();
         neg_dict.dictionary_page_offset = Some(-4);
         assert!(neg_dict.byte_range(file_len).is_err());
         assert!(neg_dict.checked_byte_range(file_len).is_err());
+
+        // Nonempty chunk with data_page_offset outside [start, end) must be rejected
+        let mut oob_data = dict_cm.clone();
+        oob_data.dictionary_page_offset = Some(4);
+        oob_data.data_page_offset = 1000;
+        oob_data.total_compressed_size = 20;
+        assert!(matches!(
+            oob_data.checked_byte_range(100),
+            Err(ParquetError::Format(_))
+        ));
+        assert!(matches!(
+            oob_data.byte_range(100),
+            Err(ParquetError::Format(_))
+        ));
+
+        // data_page_offset == end (leaves zero bytes for data page) must be rejected
+        let mut zero_data_room = dict_cm.clone();
+        zero_data_room.dictionary_page_offset = Some(4);
+        zero_data_room.data_page_offset = 20;
+        zero_data_room.total_compressed_size = 16;
+        assert!(matches!(
+            zero_data_room.checked_byte_range(100),
+            Err(ParquetError::Format(_))
+        ));
+
+        // dictionary_page_offset >= data_page_offset must be rejected
+        for bad_dict in [20, 24] {
+            let mut inverted = dict_cm.clone();
+            inverted.dictionary_page_offset = Some(bad_dict);
+            inverted.data_page_offset = 20;
+            inverted.total_compressed_size = 16;
+            assert!(matches!(
+                inverted.checked_byte_range(100),
+                Err(ParquetError::Format(_))
+            ));
+        }
     }
 }

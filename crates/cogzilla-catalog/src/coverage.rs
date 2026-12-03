@@ -33,13 +33,44 @@ impl SampleGrid {
     }
 }
 
-/// The polygons of a WKB geometry (ISO or EWKB). Points and lines have none. `None` for
-/// bytes this does not read: a curve, a surface, a truncated value.
-pub fn polygons_from_wkb(wkb: &[u8]) -> Option<Vec<Polygon>> {
+/// Result of decoding an ISO WKB / EWKB geometry's envelope and polygons in one checked pass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedWkb {
+    /// 2D `[xmin, ymin, xmax, ymax]` envelope, or `None` for a valid empty geometry.
+    pub envelope: Option<[f64; 4]>,
+    /// Extracted polygons (empty for non-polygonal geometries).
+    pub polygons: Vec<Polygon>,
+}
+
+/// Decode both the 2D `[xmin, ymin, xmax, ymax]` envelope and any polygons of an ISO WKB / EWKB
+/// geometry in a single checked pass.
+///
+/// Rejects empty buffers, truncated payloads, non-finite coordinates, unsupported geometry types,
+/// mismatched collection children, excessive nesting depth, and trailing bytes after the geometry.
+pub fn decode_wkb_checked(wkb: &[u8]) -> Result<DecodedWkb, String> {
+    if wkb.is_empty() {
+        return Err("empty WKB geometry buffer".into());
+    }
     let mut reader = Wkb { bytes: wkb, at: 0 };
-    let mut out = Vec::new();
-    reader.geometry(&mut out, 0)?;
-    Some(out)
+    let mut env = None;
+    let mut polygons = Vec::new();
+    reader.walk_geometry(&mut env, Some(&mut polygons), None, 0)?;
+    if reader.remaining() != 0 {
+        return Err(format!(
+            "trailing garbage in WKB geometry payload ({} unexpected byte(s))",
+            reader.remaining()
+        ));
+    }
+    Ok(DecodedWkb {
+        envelope: env,
+        polygons,
+    })
+}
+
+/// The polygons of a WKB geometry (ISO or EWKB). Points and lines have none. `None` for
+/// bytes this does not read: a curve, a surface, a truncated value, or trailing garbage.
+pub fn polygons_from_wkb(wkb: &[u8]) -> Option<Vec<Polygon>> {
+    decode_wkb_checked(wkb).ok().map(|d| d.polygons)
 }
 
 /// Decode the 2D `[xmin, ymin, xmax, ymax]` envelope of any ISO WKB / EWKB geometry:
@@ -49,14 +80,20 @@ pub fn polygons_from_wkb(wkb: &[u8]) -> Option<Vec<Polygon>> {
 /// Returns:
 /// - `Ok(Some([xmin, ymin, xmax, ymax]))` for a valid non-empty geometry with finite coordinates.
 /// - `Ok(None)` for a valid empty geometry (e.g., `POINT EMPTY`, `LINESTRING EMPTY`, empty collection).
-/// - `Err(reason)` for malformed, truncated, or unsupported WKB payloads.
+/// - `Err(reason)` for malformed, truncated, unsupported, or trailing-garbage WKB payloads.
 pub fn wkb_envelope(wkb: &[u8]) -> Result<Option<[f64; 4]>, String> {
     if wkb.is_empty() {
         return Err("empty WKB geometry buffer".into());
     }
     let mut reader = Wkb { bytes: wkb, at: 0 };
     let mut env = None;
-    reader.geometry_envelope(&mut env, None, 0)?;
+    reader.walk_geometry(&mut env, None, None, 0)?;
+    if reader.remaining() != 0 {
+        return Err(format!(
+            "trailing garbage in WKB geometry payload ({} unexpected byte(s))",
+            reader.remaining()
+        ));
+    }
     Ok(env)
 }
 
@@ -102,11 +139,6 @@ impl Wkb<'_> {
             .ok_or_else(|| "truncated WKB geometry payload".to_string())
     }
 
-    /// Skip `count` points of `dims` ordinates each.
-    fn skip_points(&mut self, count: u32, dims: usize) -> Option<()> {
-        self.take((count as usize).checked_mul(dims * 8)?).map(|_| ())
-    }
-
     fn read_point_xy_err(&mut self, little: bool, dims: usize) -> Result<[f64; 2], String> {
         let x = self.f64_err(little)?;
         let y = self.f64_err(little)?;
@@ -127,9 +159,10 @@ impl Wkb<'_> {
         Ok(())
     }
 
-    fn geometry_envelope(
+    fn walk_geometry(
         &mut self,
         env: &mut Option<[f64; 4]>,
+        mut polygons: Option<&mut Vec<Polygon>>,
         expected_kind: Option<u32>,
         depth: u8,
     ) -> Result<(), String> {
@@ -143,6 +176,7 @@ impl Wkb<'_> {
             _ => return Err(format!("invalid WKB byte order tag {order}")),
         };
         let code = self.u32_err(little)?;
+        // EWKB carries Z, M and SRID as flag bits; ISO adds 1000, 2000 or 3000 to the type.
         let (has_z, has_m, has_srid) = (
             code & 0x8000_0000 != 0,
             code & 0x4000_0000 != 0,
@@ -197,6 +231,7 @@ impl Wkb<'_> {
                 if min_hdr > self.remaining() {
                     return Err("truncated WKB Polygon payload".into());
                 }
+                let mut polygon = polygons.as_ref().map(|_| Polygon::with_capacity(rings));
                 for _ in 0..rings {
                     let n = self.u32_err(little)? as usize;
                     let need = n
@@ -205,10 +240,20 @@ impl Wkb<'_> {
                     if need > self.remaining() {
                         return Err("truncated WKB Polygon ring payload".into());
                     }
+                    let mut ring = polygon.as_ref().map(|_| Ring::with_capacity(n));
                     for _ in 0..n {
                         let [x, y] = self.read_point_xy_err(little, dims)?;
                         Self::extend_envelope(env, x, y)?;
+                        if let Some(ref mut r) = ring {
+                            r.push([x, y]);
+                        }
                     }
+                    if let (Some(p), Some(r)) = (polygon.as_mut(), ring) {
+                        p.push(r);
+                    }
+                }
+                if let (Some(out), Some(p)) = (polygons, polygon) {
+                    out.push(p);
                 }
                 Ok(())
             }
@@ -224,72 +269,11 @@ impl Wkb<'_> {
                     _ => None,
                 };
                 for _ in 0..n {
-                    self.geometry_envelope(env, child_expected, depth + 1)?;
+                    self.walk_geometry(env, polygons.as_deref_mut(), child_expected, depth + 1)?;
                 }
                 Ok(())
             }
             _ => Err(format!("unsupported WKB geometry type {kind}")),
-        }
-    }
-
-    fn geometry(&mut self, out: &mut Vec<Polygon>, depth: u8) -> Option<()> {
-        if depth > 8 {
-            return None;
-        }
-        let little = match self.take(1)?[0] {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
-        let code = self.u32(little)?;
-        // EWKB carries Z, M and SRID as flag bits; ISO adds 1000, 2000 or 3000 to the type.
-        let (has_z, has_m, has_srid) = (code & 0x8000_0000 != 0, code & 0x4000_0000 != 0, code & 0x2000_0000 != 0);
-        let plain = code & 0x0FFF_FFFF;
-        let (kind, iso_dims) = match plain / 1000 {
-            0 => (plain, 0),
-            1 | 2 => (plain % 1000, 1),
-            3 => (plain % 1000, 2),
-            _ => return None,
-        };
-        let dims = 2 + iso_dims + usize::from(has_z) + usize::from(has_m);
-        if has_srid {
-            self.u32(little)?;
-        }
-        match kind {
-            1 => self.skip_points(1, dims),
-            2 => {
-                let n = self.u32(little)?;
-                self.skip_points(n, dims)
-            }
-            3 => {
-                let rings = self.u32(little)?;
-                let mut polygon = Polygon::new();
-                for _ in 0..rings {
-                    let n = self.u32(little)? as usize;
-                    // Each point takes at least sixteen bytes, so a count the value cannot hold is refused before allocating.
-                    if n > (self.bytes.len() - self.at) / 16 {
-                        return None;
-                    }
-                    let mut ring = Ring::with_capacity(n);
-                    for _ in 0..n {
-                        let x = self.f64(little)?;
-                        let y = self.f64(little)?;
-                        self.take((dims - 2) * 8)?;
-                        ring.push([x, y]);
-                    }
-                    polygon.push(ring);
-                }
-                out.push(polygon);
-                Some(())
-            }
-            4..=7 => {
-                let n = self.u32(little)?;
-                for _ in 0..n {
-                    self.geometry(out, depth + 1)?;
-                }
-                Some(())
-            }
-            _ => None,
         }
     }
 }
@@ -850,5 +834,18 @@ mod tests {
         bad_mp.extend(1u32.to_le_bytes());
         bad_mp.extend(make_line(&[[0.0, 0.0]]));
         assert!(wkb_envelope(&bad_mp).is_err());
+
+        // Trailing garbage bytes after a complete WKB geometry must be rejected
+        let mut trailing_pt = make_pt(1.0, 2.0);
+        trailing_pt.push(0xDE);
+        assert!(wkb_envelope(&trailing_pt).is_err());
+        assert!(decode_wkb_checked(&trailing_pt).is_err());
+        assert_eq!(polygons_from_wkb(&trailing_pt), None);
+
+        let mut trailing_poly = wkb_polygon(3, 0, &[ring]);
+        trailing_poly.extend_from_slice(&[0xAA, 0xBB]);
+        assert!(wkb_envelope(&trailing_poly).is_err());
+        assert!(decode_wkb_checked(&trailing_poly).is_err());
+        assert_eq!(polygons_from_wkb(&trailing_poly), None);
     }
 }

@@ -606,6 +606,7 @@ mod tests {
             min_value: Some((-86_400_000_000_000i64).to_le_bytes().to_vec()),
             max_value: Some(1_000_000_000i64.to_le_bytes().to_vec()),
             null_count: Some(0),
+            nan_count: None,
             is_legacy_min_max: false,
         };
         assert_eq!(
@@ -628,6 +629,7 @@ mod tests {
             min_value: Some(b"sentinel-2a".to_vec()),
             max_value: Some(b"sentinel-2b".to_vec()),
             null_count: Some(0),
+            nan_count: None,
             is_legacy_min_max: false,
         };
         assert_eq!(
@@ -644,6 +646,7 @@ mod tests {
             min_value: Some(f64::NAN.to_le_bytes().to_vec()),
             max_value: Some(15.0f64.to_le_bytes().to_vec()),
             null_count: Some(0),
+            nan_count: Some(1),
             is_legacy_min_max: false,
         };
         assert_eq!(
@@ -656,6 +659,7 @@ mod tests {
             min_value: Some(vec![0]),
             max_value: Some(vec![1]),
             null_count: Some(0),
+            nan_count: None,
             is_legacy_min_max: false,
         };
         assert_eq!(

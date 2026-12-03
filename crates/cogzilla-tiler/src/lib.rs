@@ -250,7 +250,7 @@ pub use cogzilla_catalog::{GeoparquetCatalog, GeoparquetOptions, is_geoparquet_c
 #[cfg(feature = "mosaic")]
 pub use cogzilla_catalog::{
     CatalogError, CatalogQuery, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, SceneEntry, cql2,
-    load_catalog_json_str, wgs84_bbox_to_3857,
+    load_catalog_json_str, wgs84_bbox_to_3857, wkb_envelope,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_io::{CogStore, DiskBlockCache};
