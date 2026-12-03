@@ -1754,6 +1754,8 @@ fn sample_footprint_exact(
         let s = src.sample_checked(ix0, iy0);
         return if matches!(mode, ResampleMode::Sum) && !s.is_nan() {
             ((s as f64) * (x1 - x0) * (y1 - y0)) as f32
+        } else if matches!(mode, ResampleMode::Rms) {
+            s.abs()
         } else {
             s
         };
@@ -2168,6 +2170,8 @@ fn sample_f64_footprint_exact(
         let s = src.sample_f64_checked(ix0, iy0);
         return if matches!(mode, ResampleMode::Sum) && !s.is_nan() {
             s * (x1 - x0) * (y1 - y0)
+        } else if matches!(mode, ResampleMode::Rms) {
+            s.abs()
         } else {
             s
         };

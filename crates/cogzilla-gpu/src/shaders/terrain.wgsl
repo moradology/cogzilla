@@ -579,11 +579,20 @@ fn eval_terrain_rgb_u32(elev: f32) -> u32 {
         let b = u32(clamp(floor((ec - ef) * 256.0), 0.0, 255.0)) & 0xffu;
         return r | (g << 8u) | (b << 16u) | (0xffu << 24u);
     } else if (params.alg_mode == 4u) {
-        // Mapbox Terrain-RGB: split integer/fractional before +10000 to avoid f32 ULP rounding
-        // near 10000 (ULP = 1/1024) which otherwise rounds 0.0499 to 100001 instead of 100000.
-        let ef = floor(elev);
-        let base = (ef + 10000.0) * 10.0;
-        let frac = floor((elev - ef) * 10.0 + 0.5);
+        // Mapbox Terrain-RGB: split integer/fractional via `trunc` before +10000 to avoid f32 ULP
+        // rounding near 10000 (ULP = 1/1024) on both positive (+0.0499 -> 100000) and negative
+        // (-0.05 -> 99999) inputs.
+        let et = trunc(elev);
+        let base = (et + 10000.0) * 10.0;
+        // Exact FastTwoSum for `10.0 * rem = 8.0 * rem + 2.0 * rem` so non-FMA backends
+        // (Lavapipe) match CPU f64 round-half-up identically on decimal half-steps (-0.05f32 -> 99999).
+        let rem = elev - et;
+        let r8 = 8.0 * rem;
+        let r2 = 2.0 * rem;
+        let r10 = r8 + r2;
+        let r10_err = r2 - (r10 - r8);
+        let r10_half = r10 + 0.5;
+        let frac = floor(r10_half) - select(0.0, 1.0, r10_half == floor(r10_half) && r10_err < 0.0);
         let enc = u32(clamp(base + frac, 0.0, 16777215.0));
         let r = (enc >> 16u) & 0xffu;
         let g = (enc >> 8u) & 0xffu;

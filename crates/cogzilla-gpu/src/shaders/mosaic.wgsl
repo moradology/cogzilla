@@ -36,7 +36,14 @@ fn interp_sorted_quantile(vals: ptr<function, array<f32, 32>>, count: u32, q: f3
     let frac = pos - f32(lo);
     let v_lo = (*vals)[lo];
     let v_hi = (*vals)[hi];
-    return v_lo + frac * (v_hi - v_lo);
+    // Sign-aware linear interpolation: avoids `(v_hi - v_lo)` overflow on opposite-sign extremes (e.g. ±3e38)
+    // even under Metal fast-math (which rewrites `a*(1-t)+b*t` back into `a+t*(b-a)`).
+    if ((v_lo < 0.0) == (v_hi < 0.0)) {
+        return v_lo + frac * (v_hi - v_lo);
+    }
+    let half_lo = v_lo * 0.5;
+    let half_hi = v_hi * 0.5;
+    return 2.0 * (half_lo + frac * (half_hi - half_lo));
 }
 
 fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {

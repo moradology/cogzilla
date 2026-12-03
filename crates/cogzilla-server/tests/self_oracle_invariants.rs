@@ -962,21 +962,27 @@ fn invariant_1_cross_format_value_and_mask_parity() {
                             fx.name, fx.expected.get_str(idx), npy_nm.data.get_str(idx)
                         );
                     } else {
+                        let matches_fill = |arr: &TypedArray| match (arr, fill) {
+                            (TypedArray::U8(a), TypedArray::U8(f)) => a[idx] == f[0],
+                            (TypedArray::I16(a), TypedArray::I16(f)) => a[idx] == f[0],
+                            (TypedArray::U16(a), TypedArray::U16(f)) => a[idx] == f[0],
+                            (TypedArray::I32(a), TypedArray::I32(f)) => a[idx] == f[0],
+                            (TypedArray::U32(a), TypedArray::U32(f)) => a[idx] == f[0],
+                            (TypedArray::I64(a), TypedArray::I64(f)) => a[idx] == f[0],
+                            (TypedArray::U64(a), TypedArray::U64(f)) => a[idx] == f[0],
+                            (TypedArray::F32(a), TypedArray::F32(f)) => (a[idx].is_nan() && f[0].is_nan()) || a[idx] == f[0],
+                            (TypedArray::F64(a), TypedArray::F64(f)) => (a[idx].is_nan() && f[0].is_nan()) || a[idx] == f[0],
+                            _ => false,
+                        };
                         assert!(
-                            npy_nm.data.elem_exact_eq(fill, 0)
-                                || match (&npy_nm.data, fill) {
-                                    (TypedArray::I16(a), TypedArray::I16(f)) => a[idx] == f[0],
-                                    (TypedArray::U16(a), TypedArray::U16(f)) => a[idx] == f[0],
-                                    (TypedArray::I32(a), TypedArray::I32(f)) => a[idx] == f[0],
-                                    (TypedArray::U32(a), TypedArray::U32(f)) => a[idx] == f[0],
-                                    (TypedArray::I64(a), TypedArray::I64(f)) => a[idx] == f[0],
-                                    (TypedArray::U64(a), TypedArray::U64(f)) => a[idx] == f[0],
-                                    (TypedArray::F32(a), TypedArray::F32(f)) => (a[idx].is_nan() && f[0].is_nan()) || a[idx] == f[0],
-                                    (TypedArray::F64(a), TypedArray::F64(f)) => (a[idx].is_nan() && f[0].is_nan()) || a[idx] == f[0],
-                                    _ => false,
-                                },
+                            matches_fill(&npy_nm.data),
                             "fixture={} format=npy(mask=false) band={b} xy=({x},{y}) absent fill expected={} actual={}",
                             fx.name, fill.get_str(0), npy_nm.data.get_str(idx)
+                        );
+                        assert!(
+                            matches_fill(&tif_nm.data),
+                            "fixture={} format=tif(mask=false) band={b} xy=({x},{y}) absent fill expected={} actual={}",
+                            fx.name, fill.get_str(0), tif_nm.data.get_str(idx)
                         );
                     }
                 }
@@ -1016,9 +1022,8 @@ fn invariant_1_cross_format_value_and_mask_parity() {
                 &format!("{} 16-bit png", fx.name),
             );
             assert_eq!((pw as usize, ph as usize), (w, h));
-            if let Some(m) = mask {
-                assert_eq!(m, fx.expected_valid, "{}: 16-bit png mask mismatch", fx.name);
-            }
+            let m = mask.expect("16-bit PNG with return_mask=true and nodata must include alpha channel");
+            assert_eq!(m, fx.expected_valid, "{}: 16-bit png mask mismatch", fx.name);
             if let TypedArray::U16(ref exp) = fx.expected {
                 for i in 0..npix {
                     if fx.expected_valid[i] {
@@ -1114,6 +1119,26 @@ fn invariant_2_cross_route_equivalence() {
             let cog_bytes = get_ok(&engine, &routes[0].1).await;
             if ext == "npy" {
                 let ref_npy = decode_typed_npy(&cog_bytes, 1, 64, 64, true, &format!("{tag} cog npy"));
+                // Verify /cog itself against independent source-derived ground truth (16->64 nearest maps (x,y) -> (x/4, y/4))
+                let ref_mask = ref_npy.mask.as_ref().unwrap();
+                for py in 0..64usize {
+                    for px in 0..64usize {
+                        let i = py * 64 + px;
+                        let sx = px / 4;
+                        let sy = py / 4;
+                        let exp_valid = !((5..9).contains(&sx) && (5..9).contains(&sy));
+                        assert_eq!(ref_mask[i], exp_valid, "{tag}: cog mask != source truth at ({px},{py})");
+                        if exp_valid {
+                            if tag == "f64_wide" {
+                                let exp = 1_000_000_000.0 + (sx as f64) * 0.125 + (sy as f64) * 0.0625;
+                                assert_eq!(ref_npy.data.get_f64(i), exp, "{tag}: cog f64 != source truth at ({px},{py})");
+                            } else {
+                                let exp = (100_000_000 + (sx as i32) * 3 + (sy as i32) * 37) as f64;
+                                assert_eq!(ref_npy.data.get_f64(i), exp, "{tag}: cog i32 != source truth at ({px},{py})");
+                            }
+                        }
+                    }
+                }
                 for (rname, uri) in &routes[1..] {
                     let got_bytes = get_ok(&engine, uri).await;
                     let got_npy = decode_typed_npy(&got_bytes, 1, 64, 64, true, &format!("{tag} {rname} npy"));
@@ -1312,6 +1337,27 @@ fn invariant_3_mosaic_scene_order_commutativity_and_dtype_widening() {
             }
         }
     }
+
+    // 4. 3-scene asymmetric mosaic where `mean` (40) != `median` (20) across all 6 permutations!
+    let s1 = tmp.join("m3_s1.tif");
+    let s2 = tmp.join("m3_s2.tif");
+    let s3 = tmp.join("m3_s3.tif");
+    GeoTiffBuilder::new(w, h).bps(32).sample_format(2).nodata("-9999").geo_bbox(3857, bbox).pixels_i32(&[10, 10, -9999, -9999]).write(&s1);
+    GeoTiffBuilder::new(w, h).bps(32).sample_format(2).nodata("-9999").geo_bbox(3857, bbox).pixels_i32(&[20, 20, 20, -9999]).write(&s2);
+    GeoTiffBuilder::new(w, h).bps(32).sample_format(2).nodata("-9999").geo_bbox(3857, bbox).pixels_i32(&[90, -9999, 90, -9999]).write(&s3);
+    let q1 = encode_url_param(&s1.to_string_lossy());
+    let q2 = encode_url_param(&s2.to_string_lossy());
+    let q3 = encode_url_param(&s3.to_string_lossy());
+    let mean_123 = decode_typed_npy(&get_ok(&engine, &format!("/mosaic/tiles/{zxy}.npy?url={q1}&url={q2}&url={q3}&tilesize=64&resampling=nearest&pixel_selection=mean")).await, 1, 64, 64, true, "3scene mean 123");
+    let mean_312 = decode_typed_npy(&get_ok(&engine, &format!("/mosaic/tiles/{zxy}.npy?url={q3}&url={q1}&url={q2}&tilesize=64&resampling=nearest&pixel_selection=mean")).await, 1, 64, 64, true, "3scene mean 312");
+    let med_123 = decode_typed_npy(&get_ok(&engine, &format!("/mosaic/tiles/{zxy}.npy?url={q1}&url={q2}&url={q3}&tilesize=64&resampling=nearest&pixel_selection=median")).await, 1, 64, 64, true, "3scene median 123");
+    let med_312 = decode_typed_npy(&get_ok(&engine, &format!("/mosaic/tiles/{zxy}.npy?url={q3}&url={q1}&url={q2}&tilesize=64&resampling=nearest&pixel_selection=median")).await, 1, 64, 64, true, "3scene median 312");
+    let q0 = 16 * 64 + 16; // overlap of all 3: [10, 20, 90] -> mean=40, median=20
+    assert_eq!(mean_123.data.get_f64(q0), 40.0, "3-scene mean([10,20,90]) must be 40");
+    assert_eq!(mean_312.data.get_f64(q0), 40.0, "3-scene mean permutation must be 40");
+    assert_eq!(med_123.data.get_f64(q0), 20.0, "3-scene median([10,20,90]) must be 20");
+    assert_eq!(med_312.data.get_f64(q0), 20.0, "3-scene median permutation must be 20");
+    assert_ne!(mean_123.data.get_f64(q0), med_123.data.get_f64(q0), "mean and median must differ on [10,20,90]");
     });
 }
 

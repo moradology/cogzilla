@@ -76,6 +76,20 @@ fn png_dims(bytes: &[u8]) -> (u32, u32) {
     )
 }
 
+fn decode_npy_as_f64(bytes: &[u8]) -> Vec<f64> {
+    assert!(bytes.len() >= 10 && &bytes[..6] == b"\x93NUMPY", "expected NPY");
+    let hdr_len = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    let hdr = std::str::from_utf8(&bytes[10..10 + hdr_len]).unwrap();
+    let body = &bytes[10 + hdr_len..];
+    if hdr.contains("'<f8'") {
+        body.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect()
+    } else if hdr.contains("'<f4'") {
+        body.chunks_exact(4).map(|c| f64::from(f32::from_le_bytes(c.try_into().unwrap()))).collect()
+    } else {
+        panic!("unexpected NPY header: {hdr}");
+    }
+}
+
 struct Fixtures {
     _tmp: TempDir,
     cog_dem_q: String,
@@ -110,7 +124,16 @@ async fn setup_fixtures(engine: &Arc<cogzilla_server::engine::TileEngine>) -> Fi
         .bps(32).sample_format(3).nodata("-9999").geo_bbox(3857, bbox_3857)
         .pixels_f32(&dem_vals).write(&p_dem);
 
-    // 2. 3-band RGB U8 COG
+    // 2. Distinct second Float32 COG (for distinct STAC nir asset & mosaic scene 2)
+    let dem2_vals: Vec<f32> = (0..(w * h) as usize)
+        .map(|i| 50.0 + (i % w as usize) as f32 * 4.0)
+        .collect();
+    let p_dem2 = tmp.join("dem2.tif");
+    GeoTiffBuilder::new(w, h)
+        .bps(32).sample_format(3).nodata("-9999").geo_bbox(3857, bbox_3857)
+        .pixels_f32(&dem2_vals).write(&p_dem2);
+
+    // 3. 3-band RGB U8 COG
     let mut rgb = Vec::with_capacity((w * h * 3) as usize);
     for i in 0..(w * h) as usize {
         rgb.push(((i * 7) % 256) as u8);
@@ -122,18 +145,18 @@ async fn setup_fixtures(engine: &Arc<cogzilla_server::engine::TileEngine>) -> Fi
         .bands(3).bps(8).sample_format(1).photometric(2).geo_bbox(3857, bbox_3857)
         .pixels_bytes(rgb).write(&p_rgb);
 
-    // 3. 2-asset STAC item
+    // 4. 2-asset STAC item with two DISTINCT assets (red != nir)
     let p_stac = tmp.join("item.json");
-    write_stac_item_json(&p_stac, "item1", [-180.0, -85.0, 180.0, 85.0], &[("red", &p_dem), ("nir", &p_dem)]);
+    write_stac_item_json(&p_stac, "item1", [-180.0, -85.0, 180.0, 85.0], &[("red", &p_dem), ("nir", &p_dem2)]);
 
-    // 4. 2-scene MosaicJSON + named mosaic
+    // 5. 2-scene MosaicJSON + named mosaic with two DISTINCT scenes
     let mj_doc = json!({
         "mosaicjson": "0.0.3",
         "minzoom": 0,
         "maxzoom": 18,
         "quadkey_zoom": tile.z,
         "bounds": [-180.0, -85.0, 180.0, 85.0],
-        "tiles": { quadkey(tile): [p_dem.to_string_lossy().as_ref(), p_dem.to_string_lossy().as_ref()] }
+        "tiles": { quadkey(tile): [p_dem.to_string_lossy().as_ref(), p_dem2.to_string_lossy().as_ref()] }
     });
     let p_mj = tmp.join("mosaic.json");
     fs::write(&p_mj, serde_json::to_vec(&mj_doc).unwrap()).unwrap();
@@ -193,10 +216,11 @@ async fn setup_fixtures(engine: &Arc<cogzilla_server::engine::TileEngine>) -> Fi
     }
 }
 
-async fn assert_rejected(
+async fn assert_rejected_mentioning(
     engine: &Arc<cogzilla_server::engine::TileEngine>,
     label: &str,
     uri: &str,
+    expected_keywords: &[&str],
 ) {
     let resp = get(engine, uri).await;
     assert!(
@@ -205,8 +229,22 @@ async fn assert_rejected(
         resp.status,
         String::from_utf8_lossy(&resp.body)
     );
-    let body_str = String::from_utf8_lossy(&resp.body);
-    assert!(!body_str.trim().is_empty(), "{label}: empty error body for {uri}");
+    let json_val = resp.json();
+    let msg = json_val
+        .get("detail")
+        .or_else(|| json_val.get("error"))
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    assert!(
+        !msg.is_empty(),
+        "{label}: expected JSON error with 'detail'/'error' field for {uri}, got {}",
+        String::from_utf8_lossy(&resp.body)
+    );
+    let msg_lower = msg.to_ascii_lowercase();
+    assert!(
+        expected_keywords.iter().any(|kw| msg_lower.contains(&kw.to_ascii_lowercase())),
+        "{label}: error message {msg} did not mention any of {expected_keywords:?} for {uri}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -234,38 +272,41 @@ fn matrix_1_invalid_and_conflicting_params_rejected() {
             assert_eq!(r.status, StatusCode::OK, "baseline {name} must return 200: {}", String::from_utf8_lossy(&r.body));
         }
 
-        // Shared invalid mutations that EVERY raster tile family must reject (400/422, never 200/500).
+        // Shared invalid mutations that EVERY raster tile family must reject (400/422, never 200/500),
+        // AND whose JSON error detail must name the mutated parameter (not an unrelated failure).
         // Note: finite negative `buffer` is intentionally clamped to `0.0` (pinned in `parse_ext.rs`),
         // whereas non-finite `buffer=nan` / `buffer=inf` must be rejected everywhere.
-        let universal_tile_muts: &[(&str, &str)] = &[
-            ("resampling=bogus", "resampling=bogus"),
-            ("resample=bogus", "resample=bogus"),
-            ("reproject=bogus", "reproject=bogus"),
-            ("colormap_name=nonexistent", "colormap_name=nonexistent"),
-            ("rescale=abc", "rescale=abc"),
-            ("nodata=notanumber", "nodata=notanumber"),
-            ("buffer=nan", "buffer=nan"),
-            ("buffer=inf", "buffer=inf"),
-            ("algorithm=bogus", "algorithm=bogus"),
+        let universal_tile_muts: &[(&str, &str, &[&str])] = &[
+            ("resampling=bogus", "resampling=bogus", &["resampling", "resample", "bogus"]),
+            ("resample=bogus", "resample=bogus", &["resample", "resampling", "bogus"]),
+            ("reproject=bogus", "reproject=bogus", &["reproject", "resampl", "bogus"]),
+            ("colormap_name=nonexistent", "colormap_name=nonexistent", &["colormap", "nonexistent"]),
+            ("rescale=abc", "rescale=abc", &["rescale", "abc"]),
+            ("nodata=notanumber", "nodata=notanumber", &["nodata", "notanumber"]),
+            ("buffer=nan", "buffer=nan", &["buffer", "finite"]),
+            ("buffer=inf", "buffer=inf", &["buffer", "finite"]),
+            ("algorithm=bogus", "algorithm=bogus", &["algorithm", "bogus"]),
         ];
         for (fam, base) in &tile_baselines {
-            for &(mname, mut_q) in universal_tile_muts {
+            for &(mname, mut_q, kws) in universal_tile_muts {
                 let uri = format!("{base}&{mut_q}");
-                assert_rejected(&engine, &format!("{fam} + {mname}"), &uri).await;
+                assert_rejected_mentioning(&engine, &format!("{fam} + {mname}"), &uri, kws).await;
             }
         }
 
-        // Conflicting multi-band + colormap across /cog (RGB), /stac (2 assets)
-        assert_rejected(
+        // Conflicting multi-band + colormap across /cog (RGB), /stac (2 distinct assets)
+        assert_rejected_mentioning(
             &engine,
             "cog rgb bidx=1&bidx=2&colormap_name=viridis",
             &format!("/cog/tiles/{zxy}.png?url={}&bidx=1&bidx=2&colormap_name=viridis", fx.cog_rgb_q),
+            &["band", "colormap", "png", "bidx"],
         )
         .await;
-        assert_rejected(
+        assert_rejected_mentioning(
             &engine,
             "stac 2-asset colormap_name=viridis",
             &format!("/stac/tiles/{zxy}.png?url={}&assets=red&assets=nir&colormap_name=viridis", fx.stac_q),
+            &["colormap", "2-band"],
         )
         .await;
 
@@ -275,45 +316,48 @@ fn matrix_1_invalid_and_conflicting_params_rejected() {
             ("mosaic_named/tiles", format!("/mosaic/{}/tiles/{zxy}.png?tilesize=64", fx.named_mosaic)),
             ("mosaic_dyn/tiles", format!("/mosaic/tiles/{zxy}.png?url={}&tilesize=64", fx.cog_dem_q)),
         ] {
-            for &(mname, mut_q) in &[
-                ("pixel_selection=bogus", "pixel_selection=bogus"),
-                ("median+quality_expr", "pixel_selection=median&quality_expr=b1"),
-                ("lastbandhigh_1band", "pixel_selection=lastbandhigh&bidx=1"),
+            for &(mname, mut_q, kws) in &[
+                ("pixel_selection=bogus", "pixel_selection=bogus", &["pixel_selection", "bogus"][..]),
+                ("median+quality_expr", "pixel_selection=median&quality_expr=b1", &["quality_expr", "quality"][..]),
+                ("lastbandhigh_1band", "pixel_selection=lastbandhigh&bidx=1", &["last band", "two bands", "band"][..]),
             ] {
-                assert_rejected(&engine, &format!("{fam} + {mname}"), &format!("{base}&{mut_q}")).await;
+                assert_rejected_mentioning(&engine, &format!("{fam} + {mname}"), &format!("{base}&{mut_q}"), kws).await;
             }
         }
 
         // Invalid dimensions & bounds on bbox / preview / tilejson
         // (Note: `max_size=0` is TiTiler's full-native-res sentinel; negative/non-numeric `max_size` must reject.)
-        assert_rejected(&engine, "cog/preview max_size=-1", &format!("/cog/preview.png?url={}&max_size=-1", fx.cog_dem_q)).await;
-        assert_rejected(&engine, "cog/preview max_size=abc", &format!("/cog/preview.png?url={}&max_size=abc", fx.cog_dem_q)).await;
-        assert_rejected(&engine, "cog/preview width=0", &format!("/cog/preview.png?url={}&width=0", fx.cog_dem_q)).await;
-        assert_rejected(&engine, "cog/preview height=0", &format!("/cog/preview.png?url={}&height=0", fx.cog_dem_q)).await;
-        assert_rejected(&engine, "cog/bbox dst_crs=EPSG:999999", &format!("/cog/bbox/0,0,1,1/16x16.png?url={}&dst_crs=EPSG:999999", fx.cog_dem_q)).await;
-        assert_rejected(&engine, "cog/tilejson minzoom>maxzoom", &format!("/cog/WebMercatorQuad/tilejson.json?url={}&minzoom=10&maxzoom=5", fx.cog_dem_q)).await;
-        assert_rejected(&engine, "cog/tilejson tile_scale=0", &format!("/cog/WebMercatorQuad/tilejson.json?url={}&tile_scale=0", fx.cog_dem_q)).await;
-        assert_rejected(&engine, "cog/tilejson tile_scale=99", &format!("/cog/WebMercatorQuad/tilejson.json?url={}&tile_scale=99", fx.cog_dem_q)).await;
-        assert_rejected(&engine, "mosaicjson/tilejson minzoom>maxzoom", &format!("/mosaicjson/WebMercatorQuad/tilejson.json?url={}&minzoom=10&maxzoom=5", fx.mj_q)).await;
-        assert_rejected(&engine, "stac/tilejson minzoom>maxzoom", &format!("/stac/WebMercatorQuad/tilejson.json?url={}&assets=red&minzoom=10&maxzoom=5", fx.stac_q)).await;
+        assert_rejected_mentioning(&engine, "cog/preview max_size=-1", &format!("/cog/preview.png?url={}&max_size=-1", fx.cog_dem_q), &["max_size"]).await;
+        assert_rejected_mentioning(&engine, "cog/preview max_size=abc", &format!("/cog/preview.png?url={}&max_size=abc", fx.cog_dem_q), &["max_size"]).await;
+        assert_rejected_mentioning(&engine, "cog/preview width=0", &format!("/cog/preview.png?url={}&width=0", fx.cog_dem_q), &["width"]).await;
+        assert_rejected_mentioning(&engine, "cog/preview height=0", &format!("/cog/preview.png?url={}&height=0", fx.cog_dem_q), &["height"]).await;
+        assert_rejected_mentioning(&engine, "cog/bbox dst_crs=EPSG:999999", &format!("/cog/bbox/0,0,1,1/16x16.png?url={}&dst_crs=EPSG:999999", fx.cog_dem_q), &["dst_crs", "999999", "crs"]).await;
+        assert_rejected_mentioning(&engine, "cog/tilejson minzoom>maxzoom", &format!("/cog/WebMercatorQuad/tilejson.json?url={}&minzoom=10&maxzoom=5", fx.cog_dem_q), &["minzoom", "maxzoom"]).await;
+        assert_rejected_mentioning(&engine, "cog/tilejson tile_scale=0", &format!("/cog/WebMercatorQuad/tilejson.json?url={}&tile_scale=0", fx.cog_dem_q), &["tile_scale"]).await;
+        assert_rejected_mentioning(&engine, "cog/tilejson tile_scale=99", &format!("/cog/WebMercatorQuad/tilejson.json?url={}&tile_scale=99", fx.cog_dem_q), &["tile_scale"]).await;
+        assert_rejected_mentioning(&engine, "mosaicjson/tilejson minzoom>maxzoom", &format!("/mosaicjson/WebMercatorQuad/tilejson.json?url={}&minzoom=10&maxzoom=5", fx.mj_q), &["minzoom", "maxzoom"]).await;
+        assert_rejected_mentioning(&engine, "stac/tilejson minzoom>maxzoom", &format!("/stac/WebMercatorQuad/tilejson.json?url={}&assets=red&minzoom=10&maxzoom=5", fx.stac_q), &["minzoom", "maxzoom"]).await;
 
         // PMTiles invalid terrain_encoding / resampling / colormap (both raster & terrain archives)
-        assert_rejected(
+        assert_rejected_mentioning(
             &engine,
             "pmtiles/tiles raster resampling=bogus",
             &format!("/pmtiles/tiles/{zxy}.png?url={}&resampling=bogus", fx.pmtiles_raster_q),
+            &["resampling", "bogus"],
         )
         .await;
-        assert_rejected(
+        assert_rejected_mentioning(
             &engine,
             "pmtiles/tiles terrain_encoding=bogus",
             &format!("/pmtiles/tiles/{zxy}.png?url={}&terrain_encoding=bogus", fx.pmtiles_terrain_q),
+            &["terrain_encoding", "encoding", "bogus"],
         )
         .await;
-        assert_rejected(
+        assert_rejected_mentioning(
             &engine,
             "pmtiles/tiles colormap_name=nonexistent",
             &format!("/pmtiles/tiles/{zxy}.png?url={}&encoding=terrarium&colormap_name=nonexistent", fx.pmtiles_terrain_q),
+            &["colormap", "nonexistent"],
         )
         .await;
     });
@@ -357,14 +401,24 @@ fn matrix_2_positive_alias_equivalence_and_effect() {
             "viridis colormap must differ from default grayscale"
         );
 
-        // C. `expr=` == `expression=` AND differs from raw band 1
-        let raw_b1 = get(&engine, &format!("/cog/tiles/{zxy}.npy?url={}&tilesize=64", fx.cog_dem_q)).await;
-        let via_expression = get(&engine, &format!("/cog/tiles/{zxy}.npy?url={}&tilesize=64&expression=b1*2.0", fx.cog_dem_q)).await;
-        let via_expr = get(&engine, &format!("/cog/tiles/{zxy}.npy?url={}&tilesize=64&expr=b1*2.0", fx.cog_dem_q)).await;
+        // C. `expr=` == `expression=` AND decoded pixel values literally equal `2.0 * raw_b1`!
+        let raw_b1 = get(&engine, &format!("/cog/tiles/{zxy}.npy?url={}&tilesize=64&return_mask=false", fx.cog_dem_q)).await;
+        let via_expression = get(&engine, &format!("/cog/tiles/{zxy}.npy?url={}&tilesize=64&return_mask=false&expression=b1*2.0", fx.cog_dem_q)).await;
+        let via_expr = get(&engine, &format!("/cog/tiles/{zxy}.npy?url={}&tilesize=64&return_mask=false&expr=b1*2.0", fx.cog_dem_q)).await;
         assert_eq!(via_expression.status, StatusCode::OK);
         assert_eq!(via_expr.status, StatusCode::OK);
         assert_eq!(via_expression.body, via_expr.body, "expr= must equal expression=");
-        assert_ne!(via_expression.body, raw_b1.body, "expr=b1*2.0 must differ from raw b1");
+        let raw_vals = decode_npy_as_f64(&raw_b1.body);
+        let expr_vals = decode_npy_as_f64(&via_expr.body);
+        assert_eq!(raw_vals.len(), 64 * 64);
+        assert_eq!(expr_vals.len(), 64 * 64);
+        for (i, (&rv, &ev)) in raw_vals.iter().zip(&expr_vals).enumerate() {
+            assert!(
+                (ev - rv * 2.0).abs() < 1e-4,
+                "expr=b1*2.0 at px {i}: expected {}, got {ev}",
+                rv * 2.0
+            );
+        }
     });
 }
 
@@ -379,17 +433,19 @@ fn matrix_3_pmtiles_order_independence_and_zarr_tilesize_parity() {
         let fx = setup_fixtures(&engine).await;
         let zxy = format!("WebMercatorQuad/{}/{}/{}", fx.tile.z, fx.tile.x, fx.tile.y);
 
-        // A. PMTiles: `z=bad&encoding=terrarium` vs `encoding=terrarium&z=bad` MUST both reject!
-        assert_rejected(
+        // A. PMTiles: `z=bad&encoding=terrarium` vs `encoding=terrarium&z=bad` MUST both reject with zoom error!
+        assert_rejected_mentioning(
             &engine,
             "pmtiles/info z=bad then encoding=terrarium",
             &format!("/pmtiles/info?url={}&z=bad&encoding=terrarium", fx.pmtiles_terrain_q),
+            &["zoom", "z="],
         )
         .await;
-        assert_rejected(
+        assert_rejected_mentioning(
             &engine,
             "pmtiles/info encoding=terrarium then z=bad",
             &format!("/pmtiles/info?url={}&encoding=terrarium&z=bad", fx.pmtiles_terrain_q),
+            &["zoom", "z="],
         )
         .await;
         // Sanity check: valid z & encoding returns 200 OK
@@ -400,21 +456,27 @@ fn matrix_3_pmtiles_order_independence_and_zarr_tilesize_parity() {
         .await;
         assert_eq!(pm_ok.status, StatusCode::OK, "valid pmtiles/info must succeed");
 
-        // B. Zarr vs COG: `tilesize=8&tilesize=16.0` must produce 16x16 on BOTH routes!
-        let cog_r = get(
-            &engine,
-            &format!("/cog/tiles/{zxy}.png?url={}&tilesize=8&tilesize=16.0", fx.cog_dem_q),
-        )
-        .await;
-        let zarr_r = get(
-            &engine,
-            &format!("/zarr/tiles/{zxy}.png?url={}&variable=temp&tilesize=8&tilesize=16.0", fx.zarr_q),
-        )
-        .await;
-        assert_eq!(cog_r.status, StatusCode::OK, "cog tilesize=8&tilesize=16.0");
-        assert_eq!(zarr_r.status, StatusCode::OK, "zarr tilesize=8&tilesize=16.0");
-        assert_eq!(png_dims(&cog_r.body), (16, 16), "COG tilesize=8&tilesize=16.0 should be 16x16");
-        assert_eq!(png_dims(&zarr_r.body), (16, 16), "Zarr tilesize=8&tilesize=16.0 must match COG (16x16)");
+        // B. Zarr vs COG: mixed `tilesize` / `scale` with float-valued ints must match in BOTH orders!
+        for (q_suffix, exp_dim) in [
+            ("tilesize=8&tilesize=16.0", (16u32, 16u32)),
+            ("tilesize=8&scale=2.0", (512u32, 512u32)),
+            ("scale=2.0&tilesize=8", (8u32, 8u32)),
+        ] {
+            let cog_r = get(
+                &engine,
+                &format!("/cog/tiles/{zxy}.png?url={}&{q_suffix}", fx.cog_dem_q),
+            )
+            .await;
+            let zarr_r = get(
+                &engine,
+                &format!("/zarr/tiles/{zxy}.png?url={}&variable=temp&{q_suffix}", fx.zarr_q),
+            )
+            .await;
+            assert_eq!(cog_r.status, StatusCode::OK, "cog {q_suffix}");
+            assert_eq!(zarr_r.status, StatusCode::OK, "zarr {q_suffix}");
+            assert_eq!(png_dims(&cog_r.body), exp_dim, "COG {q_suffix} expected {exp_dim:?}");
+            assert_eq!(png_dims(&zarr_r.body), exp_dim, "Zarr {q_suffix} must match COG {exp_dim:?}");
+        }
     });
 }
 

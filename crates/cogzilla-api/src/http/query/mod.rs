@@ -209,7 +209,9 @@ pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
                 }
             }
             "scale" => {
-                if let Ok(sc) = percent_decode(v).trim().parse::<u32>() && (1..=4).contains(&sc) {
+                if let Some(sc) = crate::http::parsing::parse_u32_like(&percent_decode(v))
+                    && (1..=4).contains(&sc)
+                {
                     zp.tilesize = Some(sc * 256);
                 }
             }
