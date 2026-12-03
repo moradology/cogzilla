@@ -158,3 +158,155 @@ pub(super) async fn render_mosaic_scenes_styled(
         |sel, px, b, lut| paint_selected(sel, px, b, pq, lut),
     ).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::query::parse_query;
+    use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+
+    #[test]
+    fn filter_params_from_pq_propagates_filters_and_coverage_pruning_flag() {
+        let pq_first = parse_query(Some(
+            "assets=B04&assets=B03&datetime=2024-01-01/2024-12-31&collections=s2,l8&filter=eo:cloud_cover<10&filter-lang=cql2-text&scan_limit=50&sort_by_datetime=true&pixel_selection=first",
+        ));
+        let fp = filter_params_from_pq(&pq_first);
+        assert_eq!(fp.assets, vec!["B04", "B03"]);
+        assert_eq!(fp.datetime.as_deref(), Some("2024-01-01/2024-12-31"));
+        assert_eq!(fp.collections, vec!["s2", "l8"]);
+        assert_eq!(fp.filter.as_deref(), Some("eo:cloud_cover<10"));
+        assert_eq!(fp.filter_lang.as_deref(), Some("cql2-text"));
+        assert_eq!(fp.scan_limit, Some(50));
+        assert_eq!(fp.sort_by_datetime, Some(true));
+        assert!(fp.allow_coverage_pruning);
+
+        let pq_mean = parse_query(Some("pixel_selection=mean"));
+        assert_eq!(pq_mean.pixel_selection, Selection::Mean);
+        assert!(!filter_params_from_pq(&pq_mean).allow_coverage_pruning);
+
+        let pq_highest = parse_query(Some("pixel_selection=highest"));
+        assert!(!filter_params_from_pq(&pq_highest).allow_coverage_pruning);
+    }
+
+    #[test]
+    fn catalog_query_from_pq_propagates_bbox_and_filters() {
+        let pq = parse_query(Some("collections=sentinel&scan_limit=12&pixel_selection=first"));
+        let bbox = [-1000.0, -2000.0, 1000.0, 2000.0];
+        let q = catalog_query_from_pq(&pq, bbox, None);
+        assert_eq!(q.bbox_3857, bbox);
+        assert_eq!(q.collections, vec!["sentinel"]);
+        assert_eq!(q.scan_limit, Some(12));
+        assert!(q.grid.is_none());
+    }
+
+    #[test]
+    fn geoparquet_opts_from_query_parses_overrides_and_keeps_defaults() {
+        let def = geoparquet_opts_from_query("");
+        let expected_def = cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default();
+        assert_eq!(def.assets, expected_def.assets);
+        assert_eq!(def.collections, expected_def.collections);
+        assert_eq!(def.scan_limit, expected_def.scan_limit);
+        assert_eq!(def.sort_by_datetime, expected_def.sort_by_datetime);
+
+        let opts = geoparquet_opts_from_query(
+            "assets=red,nir&collections=landsat&scan_limit=77&sort_by_datetime=false",
+        );
+        assert_eq!(opts.assets, vec!["red", "nir"]);
+        assert_eq!(opts.collections, vec!["landsat"]);
+        assert_eq!(opts.scan_limit, 77);
+        assert!(!opts.sort_by_datetime);
+    }
+
+    #[test]
+    fn validate_mosaic_tile_params_enforces_min_and_max_bounds() {
+        let pq = parse_query(None);
+        assert!(validate_mosaic_tile_params(&pq, 64).is_ok());
+        assert!(validate_mosaic_tile_params(&pq, 256).is_ok());
+
+        for bad in [0, 1, 63, u32::MAX] {
+            let err = validate_mosaic_tile_params(&pq, bad).unwrap_err();
+            assert!(
+                matches!(err, EngineError::BadRequest(_)),
+                "tile_size={bad} should return BadRequest, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_mosaic_pq_rewrites_asset_expressions_and_leaves_others_unchanged() {
+        // No expression -> unchanged.
+        let pq_none = parse_query(Some("assets=red,nir"));
+        assert_eq!(prepare_mosaic_pq(&pq_none).unwrap().expr_raw, None);
+
+        // Expression without assets -> unchanged.
+        let pq_no_assets = parse_query(Some("expression=b1+b2"));
+        assert_eq!(prepare_mosaic_pq(&pq_no_assets).unwrap().expr_raw.as_deref(), Some("b1+b2"));
+
+        // Expression not referencing asset names -> unchanged.
+        let pq_band_expr = parse_query(Some("assets=red,nir&expression=b1-b2"));
+        assert_eq!(prepare_mosaic_pq(&pq_band_expr).unwrap().expr_raw.as_deref(), Some("b1-b2"));
+
+        // Expression referencing asset names -> rewritten to b1/b2.
+        let pq_asset_expr = parse_query(Some("assets=red,nir&expression=(nir-red)/(nir+red)"));
+        let rewritten = prepare_mosaic_pq(&pq_asset_expr).unwrap();
+        assert_eq!(rewritten.expr_raw.as_deref(), Some("(b2-b1)/(b2+b1)"));
+    }
+
+    #[test]
+    fn paint_selected_single_band_gray_handles_nan_rescale_custom_lut_and_formula() {
+        let pq = parse_query(Some("rescale=0,100"));
+        let sel = Selected { values: vec![0.0, 50.0, 100.0, f32::NAN], bands: 1 };
+        let style = RenderStyle::MultiBand { bands_1based: vec![1] };
+
+        let rgba = paint_selected(sel.clone(), 4, &style, &pq, None).unwrap();
+        assert_eq!(rgba.len(), 16);
+        // 0 -> [0,0,0,255], 50 -> ~128, 100 -> [255,255,255,255], NaN -> [0,0,0,0]
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
+        assert!((rgba[4] as i32 - 128).abs() <= 1);
+        assert_eq!(rgba[7], 255);
+        assert_eq!(&rgba[8..12], &[255, 255, 255, 255]);
+        assert_eq!(&rgba[12..16], &[0, 0, 0, 0]);
+
+        // Custom colormap path: maps finite pixels via LUT, keeps NaN transparent.
+        let lut = CustomColormap::from_json_str(r#"{"0":[10,20,30,255],"100":[200,210,220,255]}"#, false).unwrap();
+        let rgba_lut = paint_selected(sel.clone(), 4, &style, &pq, Some(&lut)).unwrap();
+        assert_eq!(&rgba_lut[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&rgba_lut[8..12], &[200, 210, 220, 255]);
+        assert_eq!(&rgba_lut[12..16], &[0, 0, 0, 0]);
+
+        // Color formula path (Gamma RGB 2.0 brightens mid-gray 0.5 -> ~0.707).
+        let pq_gamma = parse_query(Some("rescale=0,100&color_formula=Gamma%20RGB%202.0"));
+        let rgba_gamma = paint_selected(sel.clone(), 4, &style, &pq_gamma, None).unwrap();
+        assert!(rgba_gamma[4] > rgba[4], "gamma 2.0 should brighten mid-gray");
+        assert_eq!(&rgba_gamma[12..16], &[0, 0, 0, 0]);
+
+        // Invalid color formula returns BadRequest.
+        let pq_bad = parse_query(Some("color_formula=NotARealOp%20RGB%201.0"));
+        let err = paint_selected(sel, 4, &style, &pq_bad, None).unwrap_err();
+        assert!(matches!(err, EngineError::BadRequest(_)));
+    }
+
+    #[test]
+    fn paint_selected_three_band_rgb_supports_multiband_rescale_and_fallback() {
+        let sel = Selected { values: vec![0.0, 100.0, 50.0, 200.0, 100.0, 100.0], bands: 3 };
+        let pq_rescale = parse_query(Some("rescale=0,100&rescale=0,200&rescale=0,100"));
+        let style = RenderStyle::MultiBand { bands_1based: vec![1, 2, 3] };
+
+        let rgba = paint_selected(sel.clone(), 2, &style, &pq_rescale, None).unwrap();
+        assert_eq!(rgba.len(), 8);
+        assert_eq!(rgba[3], 255);
+        assert_eq!(rgba[7], 255);
+
+        // Fallback RGB [0, 255] when style is SingleBand / no rescale on 3-band Selected.
+        let pq_plain = parse_query(None);
+        let style_single = RenderStyle::SingleBand {
+            band_1based: 1,
+            colormap: pq_plain.colormap,
+            rescale: (0.0, 255.0),
+        };
+        let rgba_fb = paint_selected(sel, 2, &style_single, &pq_plain, None).unwrap();
+        assert_eq!(rgba_fb.len(), 8);
+        assert_eq!(rgba_fb[3], 255);
+        assert_eq!(rgba_fb[7], 255);
+    }
+}
