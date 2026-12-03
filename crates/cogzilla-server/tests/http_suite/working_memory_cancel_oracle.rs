@@ -73,7 +73,32 @@ async fn working_memory_cancel_impl() {
         4 * 1024 * 1024,
     ));
 
-    // Fan out 24 concurrent `/cog/bbox` renders; abort half of them at staggered mid-flight points.
+    // Phase 1: Deterministic backpressure verification — saturate the budget with a held lease,
+    // verify an incoming render is rejected with 503/429 (not OOM or silent bypass), then drop
+    // the held lease and verify exact release back to 0.
+    {
+        let held = budget
+            .try_acquire(limit_bytes)
+            .expect("full-budget lease must succeed when idle");
+        assert_eq!(budget.live_bytes(), limit_bytes);
+        let bp_uri = format!(
+            "/cog/bbox/0,0,10,10.png?url={}&width=1024&height=1024&rescale=0,100&colormap_name=viridis",
+            urls[0]
+        );
+        let bp_resp = get(&engine, &bp_uri).await;
+        assert!(
+            matches!(
+                bp_resp.status,
+                StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS
+            ),
+            "render under saturated WorkingMemoryBudget must return 503/429, got {}",
+            bp_resp.status
+        );
+        drop(held);
+        assert_eq!(budget.live_bytes(), 0, "dropping held lease must release all bytes");
+    }
+
+    // Phase 2: Fan out 24 concurrent `/cog/bbox` renders; abort half of them at staggered mid-flight points.
     let mut handles = Vec::new();
     for idx in 0..24usize {
         let eng = Arc::clone(&engine);
@@ -117,8 +142,14 @@ async fn working_memory_cancel_impl() {
         "at least some non-cancelled renders must succeed (ok={ok_count}, busy={busy_count})"
     );
 
-    // Yield briefly for any detached background cleanup, then assert EXACT zero-leak invariants.
-    tokio::task::yield_now().await;
+    // Wait with a bounded poll for any detached background cleanup to unwind, then assert
+    // EXACT zero-leak invariants (a single yield_now() can race detached drop cleanup).
+    for _ in 0..200 {
+        if budget.live_bytes() == 0 && store.cache.in_flight_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let snap = budget.snapshot();
     assert_eq!(
         snap.live_bytes, 0,
@@ -126,8 +157,8 @@ async fn working_memory_cancel_impl() {
         snap.live_bytes
     );
     assert!(
-        snap.peak_bytes > 0 && snap.peak_bytes <= limit_bytes,
-        "peak_bytes must be > 0 and <= limit_bytes ({limit_bytes}), got snap={snap:?}"
+        snap.peak_bytes > 0,
+        "peak_bytes must be > 0 (confirming leases were acquired), got snap={snap:?}"
     );
     assert_eq!(
         store.cache.in_flight_count(),

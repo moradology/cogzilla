@@ -27,15 +27,28 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, RwLock};
 
-fn build_gen_cog(base_tile: TileCoord, gen_base: u8) -> Vec<u8> {
+fn build_gen_cog(base_tile: TileCoord, gen_base: u8, tile_dim: u32) -> Vec<u8> {
     let (min_x, min_y, max_x, max_y) = tile_bounds_3857(base_tile);
-    let tile_px = 256 * 256;
-    // 4x4 = 16 blocks (1 MiB total, well above the initial header prefetch) so non-leading
-    // blocks always issue fresh HTTP Range GETs. Block 0 = gen_base, block 15 = gen_base + 15.
-    let blocks: Vec<Vec<u8>> = (0..16u8).map(|i| vec![gen_base + i; tile_px]).collect();
+    let tiles_per_side = 1024 / tile_dim;
+    let total_tiles = (tiles_per_side * tiles_per_side) as usize;
+    let tile_px = (tile_dim * tile_dim) as usize;
+    // Different tile_dim (256 vs 512) gives Gen A and Gen B distinct TIFF layouts and byte
+    // offsets, so a torn header-A / data-B read can never accidentally match a clean Gen B read.
+    // Assign the bottom-right tile `gen_base + 15` regardless of layout so `(12, 655, 1583)` has
+    // deterministic expected value `25` (Gen A) vs `55` (Gen B).
+    let blocks: Vec<Vec<u8>> = (0..total_tiles)
+        .map(|i| {
+            let v = if i + 1 == total_tiles {
+                gen_base + 15
+            } else {
+                gen_base + (i as u8)
+            };
+            vec![v; tile_px]
+        })
+        .collect();
     GeoTiffBuilder::new(1024, 1024)
         .geo_bbox(3857, [min_x, min_y, max_x, max_y])
-        .tiled(256, 256)
+        .tiled(tile_dim, tile_dim)
         .compression(1)
         .tiles_bytes(blocks)
         .build()
@@ -52,15 +65,19 @@ fn parse_u8_npy_band0(npy: &[u8]) -> Vec<u8> {
 struct BarrierGate {
     /// Only pause Range requests matching this byte offset threshold (skips header reads).
     min_range_start: u64,
+    /// When `true`, snapshot origin bytes *before* pausing so a released stale reader actually
+    /// receives Generation A bytes after origin swaps to Generation B (Schedule 2).
+    snapshot_before_pause: bool,
     armed: Mutex<bool>,
     entered: Notify,
     release: Notify,
 }
 
 impl BarrierGate {
-    fn new(min_range_start: u64) -> Arc<Self> {
+    fn new(min_range_start: u64, snapshot_before_pause: bool) -> Arc<Self> {
         Arc::new(Self {
             min_range_start,
+            snapshot_before_pause,
             armed: Mutex::new(false),
             entered: Notify::new(),
             release: Notify::new(),
@@ -96,14 +113,19 @@ struct BarrierRangeServer {
 }
 
 impl BarrierRangeServer {
-    async fn start(initial_data: Vec<u8>, initial_etag: &str, min_range_start: u64) -> Self {
+    async fn start(
+        initial_data: Vec<u8>,
+        initial_etag: &str,
+        min_range_start: u64,
+        snapshot_before_pause: bool,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let origin = Arc::new(RwLock::new(VersionedOrigin {
             data: initial_data,
             etag: initial_etag.to_string(),
         }));
-        let gate = BarrierGate::new(min_range_start);
+        let gate = BarrierGate::new(min_range_start, snapshot_before_pause);
         let status_412_count = Arc::new(AtomicU64::new(0));
 
         let origin_c = Arc::clone(&origin);
@@ -150,6 +172,15 @@ impl BarrierRangeServer {
                         }
                     }
 
+                    // Optionally snapshot origin bytes before pausing (Schedule 2: stale reader
+                    // holds Gen A bytes in flight while origin swaps to Gen B).
+                    let pre_snap = if gate_s.snapshot_before_pause {
+                        let g = origin_s.read().await;
+                        Some((g.data.clone(), g.etag.clone()))
+                    } else {
+                        None
+                    };
+
                     // Pause deterministically if armed and this is a data-block Range read.
                     if let Some((start, _)) = range
                         && start >= gate_s.min_range_start
@@ -169,9 +200,13 @@ impl BarrierRangeServer {
                         }
                     }
 
-                    let guard = origin_s.read().await;
-                    let total = guard.data.len() as u64;
-                    let etag = guard.etag.clone();
+                    let (data_owned, etag) = if let Some(snap) = pre_snap {
+                        snap
+                    } else {
+                        let guard = origin_s.read().await;
+                        (guard.data.clone(), guard.etag.clone())
+                    };
+                    let total = data_owned.len() as u64;
 
                     // Enforce strong `If-Match` precondition -> 412 on generation mismatch!
                     if let Some(im) = if_match.as_deref()
@@ -196,7 +231,7 @@ impl BarrierRangeServer {
 
                     if let Some((s, e)) = range {
                         let end = e.min(total.saturating_sub(1));
-                        let slice = &guard.data[s as usize..=end as usize];
+                        let slice = &data_owned[s as usize..=end as usize];
                         let hdr = format!(
                             "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{end}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
                             slice.len()
@@ -208,7 +243,7 @@ impl BarrierRangeServer {
                             "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nConnection: close\r\n\r\n"
                         );
                         let _ = sock.write_all(hdr.as_bytes()).await;
-                        let _ = sock.write_all(&guard.data).await;
+                        let _ = sock.write_all(&data_owned).await;
                     }
                 });
             }
@@ -254,15 +289,18 @@ fn cache_generation_linearizability_412_range_and_inflight_invalidation() {
 
 async fn cache_generation_linearizability_impl() {
     let base = TileCoord { z: 10, x: 163, y: 395 };
-    let cog_a = build_gen_cog(base, 10); // blocks 0..15 = 10..25
-    let cog_b = build_gen_cog(base, 40); // blocks 0..15 = 40..55
-    assert_eq!(cog_a.len(), cog_b.len(), "same-length generations");
+    // Distinct TIFF layouts (256x256 16-tile vs 512x512 4-tile) so a torn header-A/data-B read
+    // can never accidentally produce clean Gen B pixels.
+    let cog_a = build_gen_cog(base, 10, 256); // block 0 = 10, bottom-right block 15 = 25
+    let cog_b = build_gen_cog(base, 40, 512); // block 0 = 40, bottom-right block 3  = 55
+    assert_ne!(cog_a.len(), cog_b.len(), "Gen A and Gen B must have distinct layouts/sizes");
 
     // -------------------------------------------------------------------------
-    // Schedule 1: Pause a validated Range read mid-flight -> swap origin to B ->
-    // origin returns 412 Precondition Failed -> server recovers cleanly with 100% B.
+    // Schedule 1: Pause a validated data-block Range read (offset >= 64 KiB) mid-flight ->
+    // swap origin to B -> origin returns 412 Precondition Failed -> server recovers cleanly
+    // with 100% B pixels.
     // -------------------------------------------------------------------------
-    let srv1 = BarrierRangeServer::start(cog_a.clone(), "\"gen-a\"", 0).await;
+    let srv1 = BarrierRangeServer::start(cog_a.clone(), "\"gen-a\"", 65536, false).await;
     let store1 = Arc::new(CogStore::builder().cache_mb(32).build());
     let engine1 = Arc::new(TileEngine::with_store_and_tile_cache(
         Arc::clone(&store1),
@@ -305,10 +343,11 @@ async fn cache_generation_linearizability_impl() {
     srv1.abort();
 
     // -------------------------------------------------------------------------
-    // Schedule 2: Detached in-flight cold render of A vs scoped invalidation + B render +
-    // conditional GET (`If-None-Match: A` -> 200 B, `If-None-Match: B` -> 304 warm hit).
+    // Schedule 2: Detached in-flight cold render of A (holding real Gen A bytes via
+    // snapshot_before_pause=true) vs scoped invalidation + B render + conditional GET
+    // (`If-None-Match: A` -> 200 B, `If-None-Match: B` -> 304 warm hit).
     // -------------------------------------------------------------------------
-    let srv2 = BarrierRangeServer::start(cog_a.clone(), "\"gen-a\"", 0).await;
+    let srv2 = BarrierRangeServer::start(cog_a.clone(), "\"gen-a\"", 65536, true).await;
     let store2 = Arc::new(CogStore::builder().cache_mb(32).build());
     let engine2 = Arc::new(TileEngine::with_store_and_tile_cache(
         Arc::clone(&store2),
@@ -350,9 +389,15 @@ async fn cache_generation_linearizability_impl() {
         "Gen B render must return 100% Gen B block 15 (55)"
     );
 
-    // Release slow A -> its detached completion MUST NEVER clobber B in TileCache!
+    // Release slow A -> it actually finishes with Gen A bytes (25), yet its stale completion
+    // MUST NEVER clobber B in TileCache!
     srv2.gate.release_one();
-    let _ = slow_a.await.unwrap();
+    let r_slow_a = slow_a.await.unwrap();
+    assert_eq!(r_slow_a.status, StatusCode::OK, "slow A must complete cleanly");
+    assert!(
+        parse_u8_npy_band0(&r_slow_a.body).iter().all(|&v| v == 25),
+        "slow A must have actually carried Gen A bytes (25) across the barrier"
+    );
 
     // Conditional GET with stale `If-None-Match: etag_a` must return 200 OK with Gen B pixels!
     let r_stale_inm = get_hdrs(&engine2, &uri_s2, &[("if-none-match", &etag_a)]).await;
