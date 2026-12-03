@@ -419,7 +419,13 @@ impl GpuBackend {
 
         let (active, _guard) = self.enter_in_flight();
         let warm_ms = req.ms_cache_key.and_then(|k| self.multi_slab_cache.get(&k));
-        let pan_key = source_slab_key(req.pan_cog_id, req.pan_ifd_idx, req.pan_band0, req.pan_src);
+        let pan_key = source_slab_key(
+            req.pan_cog_id,
+            req.pan_ifd_idx,
+            req.pan_decode_mask,
+            req.pan_band0,
+            req.pan_src,
+        );
         let warm_pan = pan_key.and_then(|k| self.slab_cache.get(&k));
         let ms_upload: usize = if warm_ms.is_some() {
             0

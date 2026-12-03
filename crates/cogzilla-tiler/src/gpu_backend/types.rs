@@ -15,7 +15,7 @@ use cogzilla_proj::CoordPlan;
 
 /// Shared plain-data GPU types re-exported directly from `cogzilla-raster`
 /// (identical across GPU and CPU-only builds; cannot drift).
-pub use cogzilla_raster::{GpuBandStats, GpuPixelSelection, GpuWeightedBandStats};
+pub use cogzilla_raster::{DecodeMask, GpuBandStats, GpuPixelSelection, GpuWeightedBandStats};
 
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub use cogzilla_gpu::{GpuInstr, MultiBandSlabKey, SlabKey};
@@ -364,8 +364,11 @@ pub struct ZarrGpuSourceKey<'a> {
     pub store_validator: &'a str,
     pub array_path: &'a str,
     pub pinned_slices: &'a [(usize, u64)],
+    pub temporal_axis: Option<usize>,
     pub temporal_op: Option<cogzilla_zarr::TemporalOp>,
+    pub temporal_params: Option<cogzilla_zarr::TemporalParams>,
     pub temporal_slices: &'a [cogzilla_zarr::TemporalSlice],
+    pub unscale: bool,
     pub lon_wrap_shift: u32,
     pub nodata_override: Option<f64>,
 }
@@ -442,6 +445,7 @@ pub enum GpuBboxBands<'a> {
         ms_srcs: &'a [BandSource<'a>],
         pan_cog_id: u64,
         pan_ifd_idx: usize,
+        pan_decode_mask: DecodeMask,
         pan_band0: u16,
         pan_src: &'a BandSource<'a>,
     },
@@ -569,6 +573,7 @@ pub(crate) struct PansharpenDualRequest<'a> {
     pub ms_srcs: &'a [BandSource<'a>],
     pub pan_cog_id: u64,
     pub pan_ifd_idx: usize,
+    pub pan_decode_mask: DecodeMask,
     pub pan_band0: u16,
     pub pan_coords: BboxCoordSource<'a>,
     pub pan_src: &'a BandSource<'a>,

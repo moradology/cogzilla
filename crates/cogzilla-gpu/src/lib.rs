@@ -110,7 +110,8 @@ pub use policy::{
 pub use resample::GpuSlab;
 pub use stats::{GpuBandStats, GpuStatsReducer, decode_stats_readback};
 pub use cogzilla_raster::{
-    CurvatureKind, DemAlgorithm, PansharpenMethod, PansharpenParams, SpeckleAlgorithm, TemporalOp,
+    CurvatureKind, DecodeMask, DemAlgorithm, PansharpenMethod, PansharpenParams, SpeckleAlgorithm,
+    TemporalOp,
 };
 pub use temporal::{GpuTemporalGrid, GpuTemporalReducer, TemporalSlotBatch};
 pub use weighted_stats::{GpuWeightedBandStats, GpuWeightedStatsReducer, WeightedStatsRequest};

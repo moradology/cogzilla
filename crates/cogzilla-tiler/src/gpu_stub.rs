@@ -88,6 +88,7 @@ impl GpuBackend {
     pub(crate) fn cog_slab_key(
         _cog_id: u64,
         _ifd_idx: usize,
+        _decode_mask: DecodeMask,
         _band0: u16,
         _src: &BandSource<'_>,
     ) -> Option<SlabKey> {
@@ -108,6 +109,7 @@ impl GpuBackend {
     pub(crate) fn multiband_key(
         _cog_id: u64,
         _ifd_idx: usize,
+        _decode_mask: DecodeMask,
         _bands_1based: &[u16],
         _srcs: &[BandSource<'_>],
     ) -> Option<MultiBandSlabKey> {

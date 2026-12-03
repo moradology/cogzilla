@@ -62,7 +62,7 @@ fn multiblock_u16_stitch_and_crop_matches_cpu() {
 
     // Verify GPU RawRgba crop output against CPU sample_cubic on a 1024x1024 crop
     if let Some(rgba) = gpu.try_render_bbox_single_band_with_lut(
-        GpuBackend::cog_slab_key(99, 0, 0, &src),
+        GpuBackend::cog_slab_key(99, 0, DecodeMask::Apply, 0, &src),
         BboxCoordSource::Separable {
             u: &u_coords,
             v: &v_coords,
@@ -409,7 +409,7 @@ fn bbox_exact2d_masked_single_and_dem_match_cpu() {
         format: OutputFormat::RawRgba,
     };
     if let Some(rgba) = gpu.try_render_bbox_single_band_with_lut(
-        GpuBackend::cog_slab_key(777, 0, 0, &src),
+        GpuBackend::cog_slab_key(777, 0, DecodeMask::Apply, 0, &src),
         BboxCoordSource::Exact2D {
             dst_w,
             dst_h,
@@ -519,7 +519,7 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
         resample: ResampleMode::Lanczos,
         format: OutputFormat::RawRgba,
     };
-    let key = GpuBackend::multiband_key(999, 0, &[1, 2, 3], &srcs);
+    let key = GpuBackend::multiband_key(999, 0, DecodeMask::Apply, &[1, 2, 3], &srcs);
     assert!(key.is_some());
 
     // First call populates multi_slab_cache; second call hits VRAM cache with 0 upload
@@ -872,7 +872,7 @@ fn gpu_indexed_png_with_nodata_matches_cpu() {
         let cpu_png = cogzilla_kernel::render_single_band::<N>(&plan, &src, &style);
         let gpu_png = gpu
             .try_render_bbox_single_band_with_lut(
-                GpuBackend::cog_slab_key(878, 0, 0, &src),
+                GpuBackend::cog_slab_key(878, 0, DecodeMask::Apply, 0, &src),
                 BboxCoordSource::Separable {
                     u: &u_arr,
                     v: &v_arr,
@@ -1453,5 +1453,170 @@ async fn destroyed_gpu_device_falls_back_to_cpu_without_aborting_1183() {
         "destroyed GPU must fall back cleanly to CPU"
     );
     assert_eq!(fallback_bytes, gpu_bytes);
+}
+
+#[tokio::test]
+async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiband() {
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_proj::CrsModel;
+    use cogzilla_tiff::geotiff::{
+        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
+    };
+
+    use crate::bbox::{BboxRenderRequest, render_crs_bbox_style_with_ortho_and_path};
+    use crate::context::TilerContext;
+    use crate::ortho::OrthoOptions;
+    use crate::plan::{RenderPath, RenderStyle};
+
+    let Some(gpu) = GpuBackend::try_init_always_exclusive_async(64 * 1024 * 1024).await else {
+        eprintln!("skipping decode_mask GPU cache isolation test (no adapter)");
+        return;
+    };
+
+    // 16x16 chunky U8 RGBA COG: left half opaque (A=255), right half transparent (A=0),
+    // with R=42, G=77, B=111 across every pixel (including under alpha=0).
+    let w = 16u32;
+    let h = 16u32;
+    let bbox = [0.0, 0.0, 16.0, 16.0];
+    let spec = GeoTiffSpec {
+        width: w,
+        height: h,
+        bands: 4,
+        sample: GeoTiffSample::U8,
+        sample_format_tag: false,
+        layout: GeoTiffLayout::Chunky,
+        photometric: GeoTiffPhotometric::Rgb,
+        extra_samples: &[2], // unassociated alpha
+        nodata: None,
+        bbox,
+        epsg: 4326,
+    };
+    let tif_bytes = write_geotiff(&spec, |buf| {
+        for _y in 0..h {
+            for x in 0..w {
+                let alpha = if x < w / 2 { 255u8 } else { 0u8 };
+                buf.extend_from_slice(&[42u8, 77u8, 111u8, alpha]);
+            }
+        }
+    });
+
+    let gpu_store = MemoryByteStore::new();
+    gpu_store.insert("mem://rgba_mask_1835.tif", tif_bytes.clone());
+    let gpu_ctx = TilerContext::new_with_gpu(gpu_store, 4 * 1024 * 1024, Some(Arc::clone(&gpu.gpu)));
+    let gpu_cog = gpu_ctx.open_cog("mem://rgba_mask_1835.tif").await.unwrap();
+
+    let cpu_store = MemoryByteStore::new();
+    cpu_store.insert("mem://rgba_mask_1835.tif", tif_bytes);
+    let cpu_ctx = TilerContext::new_with_gpu(cpu_store, 4 * 1024 * 1024, None);
+    let cpu_cog = cpu_ctx.open_cog("mem://rgba_mask_1835.tif").await.unwrap();
+
+    let ortho = OrthoOptions::default();
+    let single_style = RenderStyle::SingleBand {
+        band_1based: 1,
+        rescale: (0.0, 255.0),
+        colormap: ColormapName::Viridis,
+    };
+    let multi_style = RenderStyle::Rgb {
+        bands_1based: [1, 2, 3],
+        rescale_min: [0.0; 3],
+        rescale_max: [255.0; 3],
+    };
+
+    let parse_f32s = |bytes: &[u8]| -> Vec<f32> {
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+
+    let assert_f32_parity = |gpu_vals: &[f32], cpu_vals: &[f32], label: &str| {
+        assert_eq!(gpu_vals.len(), cpu_vals.len(), "{label}: length mismatch");
+        for (i, (&g, &c)) in gpu_vals.iter().zip(cpu_vals.iter()).enumerate() {
+            if c.is_nan() {
+                assert!(g.is_nan(), "{label}: pixel {i} expected NaN, got {g}");
+            } else {
+                assert!(
+                    (g - c).abs() < 1e-5,
+                    "{label}: pixel {i} expected {c}, got {g}"
+                );
+            }
+        }
+    };
+
+    for (order_name, sequence) in [
+        ("apply_bypass_apply", [true, false, true]),
+        ("bypass_apply_bypass", [false, true, false]),
+    ] {
+        gpu.slab_cache.clear();
+        gpu.multi_slab_cache.clear();
+        for (step, return_mask) in sequence.into_iter().enumerate() {
+            for (mode_name, style, expected_bands) in [
+                ("single", &single_style, &[42.0f32][..]),
+                ("multiband", &multi_style, &[42.0f32, 77.0, 111.0][..]),
+            ] {
+                let req = BboxRenderRequest {
+                    bbox,
+                    dst_crs: &CrsModel::Geographic,
+                    native_preview: false,
+                    width: w,
+                    height: h,
+                    poly_mask: None,
+                    style,
+                    resample: ResampleMode::Nearest,
+                    format: OutputFormat::RawF32,
+                    nodata_override: None,
+                    custom_lut: None,
+                    color_formula: None,
+                    return_mask,
+                    unscale: false,
+                    ortho: &ortho,
+                };
+                let (gpu_bytes, gpu_path) = render_crs_bbox_style_with_ortho_and_path(
+                    &gpu_ctx,
+                    std::slice::from_ref(&gpu_cog),
+                    &req,
+                )
+                .await
+                .unwrap();
+                let (cpu_bytes, cpu_path) = render_crs_bbox_style_with_ortho_and_path(
+                    &cpu_ctx,
+                    std::slice::from_ref(&cpu_cog),
+                    &req,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    gpu_path, RenderPath::Gpu,
+                    "{order_name} step {step} {mode_name} return_mask={return_mask} must use GPU"
+                );
+                assert_eq!(cpu_path, RenderPath::FusedCpu);
+
+                let gpu_vals = parse_f32s(&gpu_bytes);
+                let cpu_vals = parse_f32s(&cpu_bytes);
+                let label = format!("{order_name}/step{step}/{mode_name}/mask={return_mask}");
+                assert_f32_parity(&gpu_vals, &cpu_vals, &label);
+
+                let plane_len = (w * h) as usize;
+                for (b_idx, &expected) in expected_bands.iter().enumerate() {
+                    let plane = &gpu_vals[b_idx * plane_len..(b_idx + 1) * plane_len];
+                    // Opaque pixel (x=2, y=2) is always valid.
+                    assert_eq!(plane[2 * w as usize + 2], expected, "{label} band {b_idx} opaque");
+                    // Transparent pixel (x=12, y=2) is NaN under Apply and raw value under Bypass.
+                    let right_val = plane[2 * w as usize + 12];
+                    if return_mask {
+                        assert!(
+                            right_val.is_nan(),
+                            "{label} band {b_idx} alpha=0 pixel must be NaN under Apply, got {right_val}"
+                        );
+                    } else {
+                        assert_eq!(
+                            right_val, expected,
+                            "{label} band {b_idx} alpha=0 pixel must preserve raw value under Bypass"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 

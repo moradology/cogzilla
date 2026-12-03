@@ -8,8 +8,8 @@ use cogzilla_kernel::{
 
 use crate::plan::RenderStyle;
 use crate::gpu::{
-    BboxCoordSource, GpuBackend, GpuBandStats, GpuBboxBands, GpuBboxOutput, GpuBboxResult,
-    MultiBandSlabKey, SlabKey,
+    BboxCoordSource, DecodeMask, GpuBackend, GpuBandStats, GpuBboxBands, GpuBboxOutput,
+    GpuBboxResult, MultiBandSlabKey, SlabKey,
 };
 
 use super::sampler::BboxSampler;
@@ -20,8 +20,9 @@ pub(super) struct GpuBboxDispatcher<'a> {
     pub coords: BboxCoordSource<'a>,
     pub primary_id: u64,
     pub asset_ids: &'a [u64],
+    pub asset_decode_masks: &'a [DecodeMask],
     pub ifd_idx: usize,
-    pub gpu_ifd_idx: usize,
+    pub decode_mask: DecodeMask,
     pub format: OutputFormat,
     pub return_mask: bool,
     pub custom_lut: Option<&'a CustomColormap>,
@@ -29,18 +30,25 @@ pub(super) struct GpuBboxDispatcher<'a> {
 }
 
 impl<'a> GpuBboxDispatcher<'a> {
-    fn single_band_key(&self, b1: u16) -> (u64, u16) {
+    fn single_band_key(&self, b1: u16) -> (u64, u16, DecodeMask) {
         if self.sampler.num_cogs > 1 {
             let slot = (b1.saturating_sub(1) as usize).min(self.asset_ids.len().saturating_sub(1));
-            (self.asset_ids[slot], 0)
+            let mask = self
+                .asset_decode_masks
+                .get(slot)
+                .copied()
+                .unwrap_or(self.decode_mask);
+            (self.asset_ids[slot], 0, mask)
         } else {
-            (self.primary_id, b1.saturating_sub(1))
+            (self.primary_id, b1.saturating_sub(1), self.decode_mask)
         }
     }
 
     fn mb_key(&self, b1s: &[u16], srcs: &[BandSource<'_>]) -> Option<MultiBandSlabKey> {
         (self.sampler.num_cogs == 1)
-            .then(|| GpuBackend::multiband_key(self.primary_id, self.gpu_ifd_idx, b1s, srcs))
+            .then(|| {
+                GpuBackend::multiband_key(self.primary_id, self.ifd_idx, self.decode_mask, b1s, srcs)
+            })
             .flatten()
     }
 
@@ -51,8 +59,11 @@ impl<'a> GpuBboxDispatcher<'a> {
     ) -> Option<GpuBboxResult> {
         let refs = self.sampler.band_refs(b1);
         let src = self.sampler.make_src(&refs);
-        let (cid, b0) = self.single_band_key(b1);
-        f(GpuBackend::cog_slab_key(cid, self.ifd_idx, b0, &src), &src)
+        let (cid, b0, decode_mask) = self.single_band_key(b1);
+        f(
+            GpuBackend::cog_slab_key(cid, self.ifd_idx, decode_mask, b0, &src),
+            &src,
+        )
     }
 
     fn with_band_srcs(
@@ -222,14 +233,15 @@ impl<'a> GpuBboxDispatcher<'a> {
         let pan_b1 = bands_1based[count - 1];
         let pan_refs = self.sampler.band_refs(pan_b1);
         let pan_src = self.sampler.make_src(&pan_refs);
-        let (pan_cog_id, pan_band0) = self.single_band_key(pan_b1);
+        let (pan_cog_id, pan_band0, pan_decode_mask) = self.single_band_key(pan_b1);
         self.with_band_srcs(&bands_1based[..ms_count], |ms_cache_key, ms_srcs| {
             self.render(
                 &GpuBboxBands::Pansharpen {
                     ms_cache_key,
                     ms_srcs,
                     pan_cog_id,
-                    pan_ifd_idx: self.gpu_ifd_idx,
+                    pan_ifd_idx: self.ifd_idx,
+                    pan_decode_mask,
                     pan_band0,
                     pan_src: &pan_src,
                 },

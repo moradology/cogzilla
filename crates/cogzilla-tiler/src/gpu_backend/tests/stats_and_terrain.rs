@@ -173,7 +173,7 @@ fn nearest_resample_and_fused_bbox_stats_match_cpu() {
 
     // 1. Verify bit-exact ResampleMode::Nearest via try_render_bbox_single_band_f32
     if let Some(raw) = gpu.try_render_bbox_single_band_f32(
-        GpuBackend::cog_slab_key(778, 0, 0, &s0),
+        GpuBackend::cog_slab_key(778, 0, DecodeMask::Apply, 0, &s0),
         BboxCoordSource::Separable {
             u: &u_coords,
             v: &v_coords,
@@ -201,7 +201,7 @@ fn nearest_resample_and_fused_bbox_stats_match_cpu() {
 
     // 2. Verify 1-pass fused try_render_bbox_single_band_stats (Nearest)
     if let Some(st) = gpu.try_render_bbox_single_band_stats(
-        GpuBackend::cog_slab_key(778, 0, 0, &s0),
+        GpuBackend::cog_slab_key(778, 0, DecodeMask::Apply, 0, &s0),
         BboxCoordSource::Separable {
             u: &u_coords,
             v: &v_coords,
@@ -270,22 +270,25 @@ fn resolve_styled_rgb_lut_applies_formula_before_builtin_colormap() {
 fn slab_key_folds_overrides_and_supports_large_grids() {
     let blocks: Vec<Option<&cogzilla_codec::DecodedBand>> = vec![None];
     let base = BandSource::new(256, 256, 256, 256, 0, 0, 1, 1, &blocks);
-    let k_base = source_slab_key(42, 0, 0, &base).expect("base key");
+    let k_base = source_slab_key(42, 0, DecodeMask::Apply, 0, &base).expect("base key");
 
     let with_nd =
         BandSource::new(256, 256, 256, 256, 0, 0, 1, 1, &blocks).with_nodata_override(Some(0.0));
-    let k_nd = source_slab_key(42, 0, 0, &with_nd).expect("nodata key");
+    let k_nd = source_slab_key(42, 0, DecodeMask::Apply, 0, &with_nd).expect("nodata key");
     assert_ne!(k_base, k_nd);
 
     let with_unscale =
         BandSource::new(256, 256, 256, 256, 0, 0, 1, 1, &blocks).with_scale_offset(0.001, 10.0);
-    let k_unscale = source_slab_key(42, 0, 0, &with_unscale).expect("unscale key");
+    let k_unscale = source_slab_key(42, 0, DecodeMask::Apply, 0, &with_unscale).expect("unscale key");
     assert_ne!(k_base, k_unscale);
     assert_ne!(k_nd, k_unscale);
 
+    let k_bypass = source_slab_key(42, 0, DecodeMask::Bypass, 0, &base).expect("bypass key");
+    assert_ne!(k_base, k_bypass);
+
     let huge_blocks: Vec<Option<&cogzilla_codec::DecodedBand>> = vec![None; 256];
     let huge_grid = BandSource::new(256, 2048, 256, 8, 0, 0, 1, 256, &huge_blocks);
-    let k_huge = source_slab_key(42, 0, 0, &huge_grid).expect("grid >= 256 supported");
+    let k_huge = source_slab_key(42, 0, DecodeMask::Apply, 0, &huge_grid).expect("grid >= 256 supported");
     assert_eq!(k_huge.grid_h, 256);
 
     let z0 = ZarrGpuSourceKey {
@@ -293,8 +296,11 @@ fn slab_key_folds_overrides_and_supports_large_grids() {
         store_validator: "fs:file:100:1",
         array_path: "temp",
         pinned_slices: &[(0, 0)],
+        temporal_axis: None,
         temporal_op: None,
+        temporal_params: None,
         temporal_slices: &[],
+        unscale: false,
         lon_wrap_shift: 0,
         nodata_override: None,
     };

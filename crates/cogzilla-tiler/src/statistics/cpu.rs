@@ -188,6 +188,7 @@ pub(super) fn compute_statistics_cpu(
                                 cache_key: crate::gpu::GpuBackend::cog_slab_key(
                                     cog.id,
                                     ifd_idx,
+                                    cogzilla_raster::DecodeMask::Apply,
                                     b as u16,
                                     &src,
                                 ),

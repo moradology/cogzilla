@@ -532,12 +532,37 @@ fn zarr_dataset_id(zarr: &ZarrGpuSourceKey<'_>, srcs: &[&BandSource<'_>]) -> u64
         h.write_usize(axis);
         h.write_u64(idx);
     }
+    if let Some(axis) = zarr.temporal_axis {
+        h.write_u8(1);
+        h.write_usize(axis);
+    } else {
+        h.write_u8(0);
+    }
     if let Some(op) = zarr.temporal_op {
         h.write_u8(1);
         h.write(op.as_str().as_bytes());
     } else {
         h.write_u8(0);
     }
+    if let Some(params) = zarr.temporal_params {
+        h.write_u8(1);
+        if let Some(t) = params.threshold {
+            h.write_u8(1);
+            h.write_u64(canonical_f64_bits(t));
+        } else {
+            h.write_u8(0);
+        }
+        h.write_usize(params.max_theil_sen_slices);
+        if let Some(omega) = params.harmonic_omega {
+            h.write_u8(1);
+            h.write_u64(canonical_f64_bits(omega));
+        } else {
+            h.write_u8(0);
+        }
+    } else {
+        h.write_u8(0);
+    }
+    h.write_u8(u8::from(zarr.unscale));
     h.write_usize(zarr.temporal_slices.len());
     for sl in zarr.temporal_slices {
         h.write_usize(sl.slice_idx);
@@ -551,8 +576,14 @@ fn zarr_dataset_id(zarr: &ZarrGpuSourceKey<'_>, srcs: &[&BandSource<'_>]) -> u64
     h.finish()
 }
 
-fn source_slab_key(cog_id: u64, ifd_idx: usize, band0: u16, src: &BandSource<'_>) -> Option<SlabKey> {
-    GpuBackend::cog_slab_key(cog_id, ifd_idx, band0, src)
+fn source_slab_key(
+    cog_id: u64,
+    ifd_idx: usize,
+    decode_mask: DecodeMask,
+    band0: u16,
+    src: &BandSource<'_>,
+) -> Option<SlabKey> {
+    GpuBackend::cog_slab_key(cog_id, ifd_idx, decode_mask, band0, src)
 }
 
 
@@ -739,6 +770,7 @@ impl GpuBackend {
     pub(crate) fn cog_slab_key(
         cog_id: u64,
         ifd_idx: usize,
+        decode_mask: DecodeMask,
         band0: u16,
         src: &BandSource<'_>,
     ) -> Option<SlabKey> {
@@ -749,6 +781,7 @@ impl GpuBackend {
             domain: SlabKey::DOMAIN_COG,
             dataset_id: fold_cog_overrides(cog_id, &[src]),
             ifd_idx: ifd_idx as u16,
+            decode_mask,
             band: band0,
             tx: src.tx0(),
             ty: src.ty0(),
@@ -773,6 +806,7 @@ impl GpuBackend {
             domain: SlabKey::DOMAIN_ZARR,
             dataset_id: zarr_dataset_id(zarr, &[src]),
             ifd_idx: 0,
+            decode_mask: DecodeMask::Apply,
             band: band0,
             tx: src.tx0(),
             ty: src.ty0(),
@@ -1135,6 +1169,7 @@ impl GpuBackend {
     pub(crate) fn multiband_key(
         cog_id: u64,
         ifd_idx: usize,
+        decode_mask: DecodeMask,
         bands_1based: &[u16],
         srcs: &[BandSource<'_>],
     ) -> Option<MultiBandSlabKey> {
@@ -1169,6 +1204,7 @@ impl GpuBackend {
             domain: SlabKey::DOMAIN_COG,
             dataset_id: fold_cog_overrides(cog_id, &src_refs),
             ifd_idx: ifd_idx as u16,
+            decode_mask,
             num_bands: srcs.len() as u8,
             bands,
             tx: s0.tx0(),
@@ -1212,6 +1248,7 @@ impl GpuBackend {
             domain: SlabKey::DOMAIN_ZARR,
             dataset_id: zarr_dataset_id(zarr, &src_refs),
             ifd_idx: 0,
+            decode_mask: DecodeMask::Apply,
             num_bands: srcs.len() as u8,
             bands,
             tx: s0.tx0(),

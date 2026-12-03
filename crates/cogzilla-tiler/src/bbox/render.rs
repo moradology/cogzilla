@@ -16,7 +16,7 @@ use crate::error::TilerError;
 use super::coord_map::BboxCoordMap;
 use super::core::BboxRenderRequest;
 use super::cpu_render::{render_cpu_raw_f32, render_cpu_rgba};
-use crate::exact_f64::fetch_blocks_for_mask_mode;
+use crate::exact_f64::{decode_mask_for_ifd, fetch_blocks_for_mask_mode};
 use super::geom::BboxGridGeom;
 use super::gpu_dispatch::GpuBboxDispatcher;
 use super::sampler::{BboxSampler, BboxSamplerParams};
@@ -294,10 +294,18 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     let ifd_tile_width = ifd.tile_width;
     let ifd_tile_height = ifd.tile_height;
     let num_cogs = cogs.len();
-    let gpu_ifd_idx = if !return_mask && cogzilla_io::ifd_has_alpha_or_mask(ifd) {
-        ifd_idx | 0x8000
+    let decode_mask = decode_mask_for_ifd(ifd, return_mask);
+    let asset_decode_masks: Vec<crate::DecodeMask> = if num_cogs > 1 {
+        cogs.iter()
+            .map(|c| {
+                c.index
+                    .ifds
+                    .get(ifd_idx)
+                    .map_or(decode_mask, |asset_ifd| decode_mask_for_ifd(asset_ifd, return_mask))
+            })
+            .collect()
     } else {
-        ifd_idx
+        Vec::new()
     };
     let band_scale_offsets: Vec<(f32, f32)> = if num_cogs > 1 {
         cogs.iter()
@@ -419,8 +427,9 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                     coords: coord_map.as_gpu_source(w, h),
                     primary_id,
                     asset_ids,
+                    asset_decode_masks: &asset_decode_masks,
                     ifd_idx,
-                    gpu_ifd_idx,
+                    decode_mask,
                     format: gpu_format,
                     return_mask,
                     custom_lut,
@@ -533,8 +542,9 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 coords: coord_map.as_gpu_source(w, h),
                 primary_id,
                 asset_ids,
+                asset_decode_masks: &asset_decode_masks,
                 ifd_idx,
-                gpu_ifd_idx,
+                decode_mask,
                 format,
                 return_mask,
                 custom_lut,
