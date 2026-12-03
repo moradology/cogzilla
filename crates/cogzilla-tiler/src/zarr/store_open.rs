@@ -376,7 +376,6 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
         return Ok(hit);
     }
 
-    let start_epoch = caches.hierarchies.clear_epoch();
     let _guard = caches.hierarchies.lock_inflight(&hkey).await;
     if let Some(hit) = caches.hierarchies.get_if(&hkey, |entry| {
         let vs = entry.virtual_store.as_ref()?;
@@ -389,6 +388,7 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
     }) {
         return Ok(hit);
     }
+    let start_epoch = caches.hierarchies.clear_epoch();
 
     let backing_arc: Arc<dyn ZarrStore> = Arc::new(backing);
     let ice = IcechunkStore::open_snapshot(backing_arc, &snapshot_id).await?;
@@ -612,7 +612,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                 return Ok(hit);
             }
 
-            let start_epoch = caches.hierarchies.clear_epoch();
             let _guard = caches.hierarchies.lock_inflight(url).await;
 
             if (!*is_remote || ttl > Duration::ZERO)
@@ -634,6 +633,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
             {
                 return Ok(hit);
             }
+            let start_epoch = caches.hierarchies.clear_epoch();
 
             let mut remote_validator = String::new();
             if *is_remote {

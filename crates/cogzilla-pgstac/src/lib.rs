@@ -925,8 +925,9 @@ impl PgStac {
     /// The installed pgSTAC version, which doubles as a connectivity check.
     pub async fn version(&self) -> Result<String, PgStacError> {
         let mut client = self.client().await?;
-        let row = client.query_one("SELECT get_version()", &[]).await?;
+        let res = client.query_one("SELECT get_version()", &[]).await;
         client.mark_clean();
+        let row = res?;
         row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))
     }
 
@@ -972,20 +973,23 @@ impl PgStac {
         metadata: &Value,
     ) -> Result<SearchRecord, PgStacError> {
         let mut client = self.client().await?;
-        // Older pgSTAC versions have no readonly(); they are never read-only.
-        if let Ok(row) = client.query_one("SELECT readonly()", &[]).await
-            && row.try_get::<_, bool>(0).unwrap_or(false)
-        {
-            client.mark_clean();
-            return Err(PgStacError::ReadOnly);
+        let res: Result<SearchRecord, PgStacError> = async {
+            // Older pgSTAC versions have no readonly(); they are never read-only.
+            if let Ok(row) = client.query_one("SELECT readonly()", &[]).await
+                && row.try_get::<_, bool>(0).unwrap_or(false)
+            {
+                return Err(PgStacError::ReadOnly);
+            }
+            let sql = format!(
+                "SELECT {SEARCH_COLUMNS} FROM search_query($1::jsonb, _metadata => $2::jsonb)"
+            );
+            let stmt = client.prepare_cached(&sql).await?;
+            let row = client.query_one(&stmt, &[search, metadata]).await?;
+            search_from_row(&row)
         }
-        let sql = format!(
-            "SELECT {SEARCH_COLUMNS} FROM search_query($1::jsonb, _metadata => $2::jsonb)"
-        );
-        let stmt = client.prepare_cached(&sql).await?;
-        let row = client.query_one(&stmt, &[search, metadata]).await?;
+        .await;
         client.mark_clean();
-        search_from_row(&row)
+        res
     }
 
     /// Compile a STAC search using pgSTAC's own SQL functions (`search_query`) inside a
@@ -998,15 +1002,33 @@ impl PgStac {
         metadata: &Value,
     ) -> Result<SearchRecord, PgStacError> {
         let mut client = self.client().await?;
-        let tx = client.transaction().await?;
-        tx.execute("SELECT set_config('pgstac.readonly', 'true', true)", &[]).await?;
-        let sql = format!(
-            "SELECT {SEARCH_COLUMNS} FROM search_query($1::jsonb, false, $2::jsonb)"
-        );
-        let stmt = tx.prepare_cached(&sql).await?;
-        let row = tx.query_one(&stmt, &[search, metadata]).await?;
-        tx.commit().await?;
+        let res: Result<tokio_postgres::Row, PgStacError> = async {
+            let tx = client.transaction().await?;
+            let q: Result<tokio_postgres::Row, PgStacError> = async {
+                tx.execute("SELECT set_config('pgstac.readonly', 'true', true)", &[])
+                    .await?;
+                let sql = format!(
+                    "SELECT {SEARCH_COLUMNS} FROM search_query($1::jsonb, false, $2::jsonb)"
+                );
+                let stmt = tx.prepare_cached(&sql).await?;
+                let row = tx.query_one(&stmt, &[search, metadata]).await?;
+                Ok(row)
+            }
+            .await;
+            match q {
+                Ok(row) => {
+                    tx.commit().await?;
+                    Ok(row)
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    Err(e)
+                }
+            }
+        }
+        .await;
         client.mark_clean();
+        let row = res?;
         search_from_row(&row)
     }
 
@@ -1066,11 +1088,18 @@ impl PgStac {
     /// has no item with that id.
     pub async fn get_item(&self, collection: &str, id: &str) -> Result<Option<Value>, PgStacError> {
         let mut client = self.client().await?;
-        let stmt = client.prepare_cached("SELECT get_item($1::text, $2::text)").await?;
-        let row = client.query_one(&stmt, &[&id, &collection]).await?;
+        let res: Result<Option<Value>, PgStacError> = async {
+            let stmt = client
+                .prepare_cached("SELECT get_item($1::text, $2::text)")
+                .await?;
+            let row = client.query_one(&stmt, &[&id, &collection]).await?;
+            let value: Option<Value> =
+                row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
+            Ok(value.filter(|v| !v.is_null()))
+        }
+        .await;
         client.mark_clean();
-        let value: Option<Value> = row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
-        Ok(value.filter(|v| !v.is_null()))
+        res
     }
 
     /// [`Self::get_item`] behind the time-limited cache. Only items that exist are remembered.
@@ -1093,24 +1122,34 @@ impl PgStac {
     /// A collection's JSON, or `None` when pgSTAC has no collection with that id.
     pub async fn get_collection(&self, id: &str) -> Result<Option<Value>, PgStacError> {
         let mut client = self.client().await?;
-        let stmt = client.prepare_cached("SELECT get_collection($1::text)").await?;
-        let row = client.query_one(&stmt, &[&id]).await?;
+        let res: Result<Option<Value>, PgStacError> = async {
+            let stmt = client
+                .prepare_cached("SELECT get_collection($1::text)")
+                .await?;
+            let row = client.query_one(&stmt, &[&id]).await?;
+            let value: Option<Value> =
+                row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
+            Ok(value.filter(|v| !v.is_null()))
+        }
+        .await;
         client.mark_clean();
-        let value: Option<Value> = row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
-        Ok(value.filter(|v| !v.is_null()))
+        res
     }
 
     /// Look a registered search up by its hash.
     pub async fn get_search(&self, hash: &str) -> Result<Option<SearchRecord>, PgStacError> {
         let mut client = self.client().await?;
-        let sql = format!("SELECT {SEARCH_COLUMNS} FROM searches WHERE hash = $1");
-        let stmt = client.prepare_cached(&sql).await?;
-        let row = client.query_opt(&stmt, &[&hash]).await?;
-        client.mark_clean();
-        match row {
-            Some(row) => search_from_row(&row).map(Some),
-            None => Ok(None),
+        let res: Result<Option<SearchRecord>, PgStacError> = async {
+            let sql = format!("SELECT {SEARCH_COLUMNS} FROM searches WHERE hash = $1");
+            let stmt = client.prepare_cached(&sql).await?;
+            match client.query_opt(&stmt, &[&hash]).await? {
+                Some(row) => search_from_row(&row).map(Some),
+                None => Ok(None),
+            }
         }
+        .await;
+        client.mark_clean();
+        res
     }
 
     /// [`Self::get_search`] behind the time-limited cache, for per-tile use. Only searches
@@ -1142,47 +1181,65 @@ impl PgStac {
         metadata: &[(String, String)],
     ) -> Result<(Vec<SearchRecord>, i64), PgStacError> {
         let mut client = self.client().await?;
-        // Nothing of the request is written into the SQL: the metadata asked for and the
-        // metadata keys sorted by are parameters, and the rest is fixed text. As in
-        // titiler-pgstac a metadata value is compared as text, whatever its JSON type.
-        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
-        let mut filter = String::from("WHERE metadata->>'type' = 'mosaic'");
-        for (key, value) in metadata {
-            params.push(key);
-            params.push(value);
-            filter.push_str(&format!(" AND metadata->>(${}::text) = ${}::text", params.len() - 1, params.len()));
-        }
-        // The statements differ with the request, so they are not kept: a client cannot
-        // grow the connection's statement cache by varying what it sorts and filters by.
-        let matched: i64 = client
-            .query_one(&format!("SELECT count(*) FROM searches {filter}"), &params)
-            .await?
-            .try_get(0)
-            .map_err(|e| PgStacError::Shape(e.to_string()))?;
-        let mut terms = Vec::with_capacity(order.len());
-        for term in order {
-            let column = match &term.field {
-                SearchField::LastUsed => "lastused".to_string(),
-                SearchField::UseCount => "usecount".to_string(),
-                SearchField::Metadata(key) => {
-                    params.push(key);
-                    format!("metadata->>(${}::text)", params.len())
-                }
+        let res: Result<(Vec<SearchRecord>, i64), PgStacError> = async {
+            // Nothing of the request is written into the SQL: the metadata asked for and the
+            // metadata keys sorted by are parameters, and the rest is fixed text. As in
+            // titiler-pgstac a metadata value is compared as text, whatever its JSON type.
+            let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
+            let mut filter = String::from("WHERE metadata->>'type' = 'mosaic'");
+            for (key, value) in metadata {
+                params.push(key);
+                params.push(value);
+                filter.push_str(&format!(
+                    " AND metadata->>(${}::text) = ${}::text",
+                    params.len() - 1,
+                    params.len()
+                ));
+            }
+            // The statements differ with the request, so they are not kept: a client cannot
+            // grow the connection's statement cache by varying what it sorts and filters by.
+            let matched: i64 = client
+                .query_one(&format!("SELECT count(*) FROM searches {filter}"), &params)
+                .await?
+                .try_get(0)
+                .map_err(|e| PgStacError::Shape(e.to_string()))?;
+            let mut terms = Vec::with_capacity(order.len());
+            for term in order {
+                let column = match &term.field {
+                    SearchField::LastUsed => "lastused".to_string(),
+                    SearchField::UseCount => "usecount".to_string(),
+                    SearchField::Metadata(key) => {
+                        params.push(key);
+                        format!("metadata->>(${}::text)", params.len())
+                    }
+                };
+                terms.push(format!(
+                    "{column} {}",
+                    if term.descending { "DESC" } else { "ASC" }
+                ));
+            }
+            let order_sql = if terms.is_empty() {
+                String::new()
+            } else {
+                format!("ORDER BY {}", terms.join(", "))
             };
-            terms.push(format!("{column} {}", if term.descending { "DESC" } else { "ASC" }));
+            let sql = format!(
+                "SELECT {SEARCH_COLUMNS} FROM searches {filter} {order_sql} LIMIT ${} OFFSET ${}",
+                params.len() + 1,
+                params.len() + 2
+            );
+            params.push(&limit);
+            params.push(&offset);
+            let rows = client.query(&sql, &params).await?;
+            let searches = rows
+                .iter()
+                .map(search_from_row)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((searches, matched))
         }
-        let order_sql = if terms.is_empty() { String::new() } else { format!("ORDER BY {}", terms.join(", ")) };
-        let sql = format!(
-            "SELECT {SEARCH_COLUMNS} FROM searches {filter} {order_sql} LIMIT ${} OFFSET ${}",
-            params.len() + 1,
-            params.len() + 2
-        );
-        params.push(&limit);
-        params.push(&offset);
-        let rows = client.query(&sql, &params).await?;
+        .await;
         client.mark_clean();
-        let searches = rows.iter().map(search_from_row).collect::<Result<Vec<_>, _>>()?;
-        Ok((searches, matched))
+        res
     }
 
     /// The items of a search that cover `geometry` (GeoJSON, WGS84), in the search's
@@ -1195,38 +1252,43 @@ impl PgStac {
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
         let load = || async {
             let mut client = self.client().await?;
-            let stmt = client
-                .prepare_cached(
-                    "SELECT geojsonsearch($1::jsonb, $2::text, $3::jsonb, $4::int, $5::int, \
-                     $6::text::interval, $7::bool, $8::bool)",
-                )
-                .await?;
-            let fields = serde_json::json!({ "include": ["assets", "id", "bbox", "collection"] });
-            let time_limit = format!("{} seconds", limits.time_limit_secs);
-            let row = client
-                .query_one(
-                    &stmt,
-                    &[
-                        geometry,
-                        &search_hash,
-                        &fields,
-                        &limits.scan_limit,
-                        &limits.items_limit,
-                        &time_limit,
-                        &limits.exitwhenfull,
-                        &limits.skipcovered,
-                    ],
-                )
-                .await?;
+            let res: Result<Arc<Vec<MosaicItem>>, PgStacError> = async {
+                let stmt = client
+                    .prepare_cached(
+                        "SELECT geojsonsearch($1::jsonb, $2::text, $3::jsonb, $4::int, $5::int, \
+                         $6::text::interval, $7::bool, $8::bool)",
+                    )
+                    .await?;
+                let fields =
+                    serde_json::json!({ "include": ["assets", "id", "bbox", "collection"] });
+                let time_limit = format!("{} seconds", limits.time_limit_secs);
+                let row = client
+                    .query_one(
+                        &stmt,
+                        &[
+                            geometry,
+                            &search_hash,
+                            &fields,
+                            &limits.scan_limit,
+                            &limits.items_limit,
+                            &time_limit,
+                            &limits.exitwhenfull,
+                            &limits.skipcovered,
+                        ],
+                    )
+                    .await?;
+                let collection: Value =
+                    row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
+                let items: Vec<MosaicItem> = collection
+                    .get("features")
+                    .and_then(Value::as_array)
+                    .map(|fs| fs.iter().filter_map(MosaicItem::from_feature).collect())
+                    .unwrap_or_default();
+                Ok(Arc::new(items))
+            }
+            .await;
             client.mark_clean();
-            let collection: Value =
-                row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
-            let items: Vec<MosaicItem> = collection
-                .get("features")
-                .and_then(Value::as_array)
-                .map(|fs| fs.iter().filter_map(MosaicItem::from_feature).collect())
-                .unwrap_or_default();
-            Ok(Arc::new(items))
+            res
         };
         match &self.items {
             Some(cache) => {
@@ -1255,10 +1317,9 @@ impl PgStac {
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
         let load = || async {
             let mut client = self.client().await?;
-            let items =
-                lean::reference_items_for_search(&mut client, search, geometry, limits).await?;
+            let res = lean::reference_items_for_search(&mut client, search, geometry, limits).await;
             client.mark_clean();
-            Ok(Arc::new(items))
+            Ok(Arc::new(res?))
         };
         match &self.items {
             Some(cache) => {
@@ -1451,26 +1512,29 @@ impl PgStac {
         grid: Option<SampleGrid>,
     ) -> Result<Option<Vec<MosaicItem>>, PgStacError> {
         let mut client = self.client().await?;
-        let plan = match self.plans.as_ref().and_then(|c| c.get(&search.hash)) {
-            Some(plan) => plan,
-            None => {
-                let start_epoch = self.plans.as_ref().map(TtlCache::clear_epoch);
-                let plan = Arc::new(lean::Plan::build(&mut client, search).await?);
-                if let (Some(cache), Some(epoch)) = (&self.plans, start_epoch) {
-                    cache.put_if_epoch(epoch, search.hash.clone(), plan.clone());
+        let res: Result<Option<Vec<MosaicItem>>, PgStacError> = async {
+            let plan = match self.plans.as_ref().and_then(|c| c.get(&search.hash)) {
+                Some(plan) => plan,
+                None => {
+                    let start_epoch = self.plans.as_ref().map(TtlCache::clear_epoch);
+                    let plan = Arc::new(lean::Plan::build(&mut client, search).await?);
+                    if let (Some(cache), Some(epoch)) = (&self.plans, start_epoch) {
+                        cache.put_if_epoch(epoch, search.hash.clone(), plan.clone());
+                    }
+                    plan
                 }
-                plan
-            }
-        };
-        let outcome = plan.items(&mut client, geometry, limits, assets, grid).await?;
-        client.mark_clean();
-        match outcome {
-            lean::Outcome::Items(items) => Ok(Some(items)),
-            lean::Outcome::Aside(why) => {
-                tracing::debug!(?why, "lean pgSTAC lookup stood aside");
-                Ok(None)
+            };
+            match plan.items(&mut client, geometry, limits, assets, grid).await? {
+                lean::Outcome::Items(items) => Ok(Some(items)),
+                lean::Outcome::Aside(why) => {
+                    tracing::debug!(?why, "lean pgSTAC lookup stood aside");
+                    Ok(None)
+                }
             }
         }
+        .await;
+        client.mark_clean();
+        res
     }
 }
 
@@ -2265,11 +2329,26 @@ mod tests {
 
         // Clean checkout returns conn #2 to the pool and reuses it via inner `recycle`.
         {
-            let conn = pool.get().await.unwrap();
+            let mut conn = pool.get().await.unwrap();
+            conn.abandoned = true;
             assert_eq!(**conn, 2);
             assert_eq!(pool.manager().inner.created.load(Ordering::Relaxed), 2);
             assert_eq!(pool.manager().inner.detached.load(Ordering::Relaxed), 1);
             assert_eq!(pool.manager().inner.recycled.load(Ordering::Relaxed), 1);
+            // Simulate an ordinary SQL error returning from the query block: `mark_clean()`
+            // still runs so the healthy connection is NOT retired on normal errors.
+            let res: Result<(), &'static str> = async { Err("bad cql") }.await;
+            conn.mark_clean();
+            assert!(res.is_err());
+        }
+
+        // Next checkout still reuses conn #2 after the ordinary error return.
+        {
+            let conn = pool.get().await.unwrap();
+            assert_eq!(**conn, 2);
+            assert_eq!(pool.manager().inner.created.load(Ordering::Relaxed), 2);
+            assert_eq!(pool.manager().inner.detached.load(Ordering::Relaxed), 1);
+            assert_eq!(pool.manager().inner.recycled.load(Ordering::Relaxed), 2);
         }
     }
 }

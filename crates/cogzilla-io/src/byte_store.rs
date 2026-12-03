@@ -826,6 +826,7 @@ pub struct FetchByteStore {
     local: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, Bytes>>>,
     known_sizes: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, (u64, KnownObjectSize)>>>,
     size_epoch: std::rc::Rc<std::cell::Cell<u64>>,
+    min_size_epoch: std::rc::Rc<std::cell::Cell<u64>>,
     telemetry: std::rc::Rc<std::cell::RefCell<FetchTelemetry>>,
 }
 
@@ -860,12 +861,12 @@ impl FetchByteStore {
     /// Register an in-memory byte buffer under `uri` (e.g. a drag-and-drop local file).
     pub fn register_local_bytes(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
         let key = uri.into();
-        self.known_sizes.borrow_mut().remove(&key);
+        self.invalidate_known_size(&key);
         self.local.borrow_mut().insert(key, bytes.into());
     }
 
     pub fn remove_local_bytes(&self, uri: &str) -> Option<Bytes> {
-        self.known_sizes.borrow_mut().remove(uri);
+        self.invalidate_known_size(uri);
         self.local.borrow_mut().remove(uri)
     }
 
@@ -883,7 +884,7 @@ impl FetchByteStore {
         etag: Option<&str>,
         last_modified: Option<&str>,
     ) {
-        if size == 0 {
+        if size == 0 || req_epoch < self.min_size_epoch.get() {
             return;
         }
         let mut map = self.known_sizes.borrow_mut();
@@ -892,6 +893,8 @@ impl FetchByteStore {
         }
         if map.len() >= MAX_KNOWN_OBJECT_SIZES && !map.contains_key(uri) {
             map.clear();
+            let floor = self.next_size_epoch();
+            self.min_size_epoch.set(floor);
         }
         map.insert(
             uri.to_string(),
@@ -907,6 +910,8 @@ impl FetchByteStore {
     }
 
     fn invalidate_known_size(&self, uri: &str) {
+        let floor = self.next_size_epoch();
+        self.min_size_epoch.set(floor);
         self.known_sizes.borrow_mut().remove(uri);
     }
 

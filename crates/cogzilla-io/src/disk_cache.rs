@@ -236,7 +236,7 @@ impl DiskBlockCache {
         let Ok(top) = fs::read_dir(&self.dir) else {
             return;
         };
-        let mut found: Vec<(u64, [u8; 16], u64)> = Vec::new();
+        let mut found: Vec<(u64, [u8; 16], u32)> = Vec::new();
         for sub in top.flatten() {
             let sub_path = sub.path();
             if !sub_path.is_dir() {
@@ -268,23 +268,24 @@ impl DiskBlockCache {
                 }
                 if let Ok(meta) = entry.metadata() {
                     let sz = meta.len();
+                    let Ok(sz_u32) = u32::try_from(sz) else {
+                        let _ = fs::remove_file(&p);
+                        continue;
+                    };
                     let mtime = meta
                         .modified()
                         .ok()
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
-                    found.push((mtime, key, sz));
+                    found.push((mtime, key, sz_u32));
                 }
             }
         }
         // Assign monotonically increasing logical stamps in mtime order so LRU survives restart
         found.sort_unstable_by_key(|(mtime, _, _)| *mtime);
         let mut total = 0u64;
-        for (_, key, sz) in found {
-            let Ok(sz_u32) = u32::try_from(sz) else {
-                continue;
-            };
+        for (_, key, sz_u32) in found {
             let stamp = self.tick();
             let generation = (self.entry_gen_seq.fetch_add(1, Ordering::Relaxed) as u32).max(1);
             self.entries.insert(
@@ -295,7 +296,7 @@ impl DiskBlockCache {
                     last_used: AtomicU64::new(stamp),
                 },
             );
-            total = total.saturating_add(sz);
+            total = total.saturating_add(u64::from(sz_u32));
         }
         self.budget.add(total);
     }
