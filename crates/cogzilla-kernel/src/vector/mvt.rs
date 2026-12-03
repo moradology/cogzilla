@@ -704,8 +704,12 @@ pub fn encode_polygons_mvt(
             ext.reverse();
         }
 
-        emit_ring_cmds(&ext, &mut cmds, &mut cx, &mut cy);
+        let ext_components = split_clip_bridge_rings(&ext, min_b.round() as i32, max_b.round() as i32);
+        if ext_components.is_empty() {
+            continue;
+        }
 
+        let mut sanitized_holes: Vec<Vec<[i32; 2]>> = Vec::new();
         for raw_hole in &poly[1..] {
             let clipped_hole = sutherland_hodgman_clip_ring(raw_hole, min_b, min_b, max_b, max_b);
             if clipped_hole.len() < 3 {
@@ -723,10 +727,233 @@ pub fn encode_polygons_mvt(
             if shoelace_2x_i64(&hole) > 0 {
                 hole.reverse();
             }
-            emit_ring_cmds(&hole, &mut cmds, &mut cx, &mut cy);
+            for mut h_comp in split_clip_bridge_rings(&hole, min_b.round() as i32, max_b.round() as i32) {
+                if shoelace_2x_i64(&h_comp) > 0 {
+                    h_comp.reverse();
+                }
+                if shoelace_2x_i64(&h_comp) < 0 {
+                    sanitized_holes.push(h_comp);
+                }
+            }
+        }
+
+        if ext_components.len() == 1 {
+            emit_ring_cmds(&ext_components[0], &mut cmds, &mut cx, &mut cy);
+            for hole in &sanitized_holes {
+                emit_ring_cmds(hole, &mut cmds, &mut cx, &mut cy);
+            }
+        } else {
+            // Multiple disjoint exterior components: assign each hole to the exterior component
+            // that contains all of its vertices (interior or boundary), falling back to any
+            // vertex inside/on the boundary so integer-snapped holes are never silently dropped.
+            let mut hole_owner: Vec<Option<usize>> = vec![None; sanitized_holes.len()];
+            for (hi, hole) in sanitized_holes.iter().enumerate() {
+                hole_owner[hi] = ext_components
+                    .iter()
+                    .position(|ext_c| hole.iter().all(|&p| point_in_or_on_int_ring(p, ext_c)))
+                    .or_else(|| {
+                        ext_components
+                            .iter()
+                            .position(|ext_c| hole.iter().any(|&p| point_in_or_on_int_ring(p, ext_c)))
+                    });
+            }
+            for (ei, ext_c) in ext_components.iter().enumerate() {
+                emit_ring_cmds(ext_c, &mut cmds, &mut cx, &mut cy);
+                for (hi, hole) in sanitized_holes.iter().enumerate() {
+                    if hole_owner[hi] == Some(ei) {
+                        emit_ring_cmds(hole, &mut cmds, &mut cx, &mut cy);
+                    }
+                }
+            }
         }
     }
     cmds
+}
+
+/// Split a Sutherland-Hodgman-clipped integer ring at zero-width retracing bridges along the
+/// clip box boundaries `[min_i, max_i] x [min_i, max_i]` into disjoint simple components.
+///
+/// When a concave polygon (e.g., a U-shape) is clipped to a rectangle by Sutherland-Hodgman,
+/// the output is a single ring with opposing collinear segments along the clip edge (e.g.,
+/// `(1,0)->(7,0)` overlapping `(5,0)->(3,0)`). Subdividing boundary edges at all incident
+/// boundary vertices, cancelling exact opposing pairs `(u->v)` / `(v->u)`, and tracing the
+/// remaining directed edges recovers the exact disjoint MVT components.
+fn split_clip_bridge_rings(ring: &[[i32; 2]], min_i: i32, max_i: i32) -> Vec<Vec<[i32; 2]>> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let n = ring.len();
+    if n < 3 {
+        return Vec::new();
+    }
+
+    // Fast path: check if any clip boundary carries both forward and backward edges.
+    let mut has_pos = [false; 4]; // 0: y==min, 1: y==max, 2: x==min, 3: x==max
+    let mut has_neg = [false; 4];
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        if a[1] == min_i && b[1] == min_i && a[0] != b[0] {
+            if b[0] > a[0] { has_pos[0] = true; } else { has_neg[0] = true; }
+        } else if a[1] == max_i && b[1] == max_i && a[0] != b[0] {
+            if b[0] > a[0] { has_pos[1] = true; } else { has_neg[1] = true; }
+        } else if a[0] == min_i && b[0] == min_i && a[1] != b[1] {
+            if b[1] > a[1] { has_pos[2] = true; } else { has_neg[2] = true; }
+        } else if a[0] == max_i && b[0] == max_i && a[1] != b[1] {
+            if b[1] > a[1] { has_pos[3] = true; } else { has_neg[3] = true; }
+        }
+    }
+    if !(0..4).any(|k| has_pos[k] && has_neg[k]) {
+        return vec![ring.to_vec()];
+    }
+
+    // Collect all ring vertices on each of the 4 clip boundaries for subdivision.
+    let mut on_y_min = BTreeSet::new();
+    let mut on_y_max = BTreeSet::new();
+    let mut on_x_min = BTreeSet::new();
+    let mut on_x_max = BTreeSet::new();
+    for &[x, y] in ring {
+        if y == min_i { on_y_min.insert(x); }
+        if y == max_i { on_y_max.insert(x); }
+        if x == min_i { on_x_min.insert(y); }
+        if x == max_i { on_x_max.insert(y); }
+    }
+
+    // Subdivide boundary edges and cancel opposing pairs `(u->v)` with `(v->u)`.
+    let mut edge_counts: BTreeMap<([i32; 2], [i32; 2]), usize> = BTreeMap::new();
+    let mut add_edge = |u: [i32; 2], v: [i32; 2]| {
+        if u == v {
+            return;
+        }
+        if let Some(cnt) = edge_counts.get_mut(&(v, u)) {
+            *cnt -= 1;
+            if *cnt == 0 {
+                edge_counts.remove(&(v, u));
+            }
+        } else {
+            *edge_counts.entry((u, v)).or_insert(0) += 1;
+        }
+    };
+
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        if a[1] == min_i && b[1] == min_i && a[0] != b[0] {
+            let (lo, hi) = (a[0].min(b[0]), a[0].max(b[0]));
+            let pts: Vec<i32> = on_y_min.range(lo..=hi).copied().collect();
+            if b[0] > a[0] {
+                for w in pts.windows(2) { add_edge([w[0], min_i], [w[1], min_i]); }
+            } else {
+                for w in pts.windows(2).rev() { add_edge([w[1], min_i], [w[0], min_i]); }
+            }
+        } else if a[1] == max_i && b[1] == max_i && a[0] != b[0] {
+            let (lo, hi) = (a[0].min(b[0]), a[0].max(b[0]));
+            let pts: Vec<i32> = on_y_max.range(lo..=hi).copied().collect();
+            if b[0] > a[0] {
+                for w in pts.windows(2) { add_edge([w[0], max_i], [w[1], max_i]); }
+            } else {
+                for w in pts.windows(2).rev() { add_edge([w[1], max_i], [w[0], max_i]); }
+            }
+        } else if a[0] == min_i && b[0] == min_i && a[1] != b[1] {
+            let (lo, hi) = (a[1].min(b[1]), a[1].max(b[1]));
+            let pts: Vec<i32> = on_x_min.range(lo..=hi).copied().collect();
+            if b[1] > a[1] {
+                for w in pts.windows(2) { add_edge([min_i, w[0]], [min_i, w[1]]); }
+            } else {
+                for w in pts.windows(2).rev() { add_edge([min_i, w[1]], [min_i, w[0]]); }
+            }
+        } else if a[0] == max_i && b[0] == max_i && a[1] != b[1] {
+            let (lo, hi) = (a[1].min(b[1]), a[1].max(b[1]));
+            let pts: Vec<i32> = on_x_max.range(lo..=hi).copied().collect();
+            if b[1] > a[1] {
+                for w in pts.windows(2) { add_edge([max_i, w[0]], [max_i, w[1]]); }
+            } else {
+                for w in pts.windows(2).rev() { add_edge([max_i, w[1]], [max_i, w[0]]); }
+            }
+        } else {
+            add_edge(a, b);
+        }
+    }
+
+    // Build adjacency list and trace closed loops.
+    let mut adj: BTreeMap<[i32; 2], Vec<[i32; 2]>> = BTreeMap::new();
+    let mut total_edges = 0usize;
+    for ((u, v), cnt) in edge_counts {
+        total_edges = total_edges.saturating_add(cnt);
+        let list = adj.entry(u).or_default();
+        for _ in 0..cnt {
+            list.push(v);
+        }
+    }
+
+    let max_steps = total_edges.saturating_add(1);
+    let mut out = Vec::new();
+    while let Some((&start, _)) = adj.iter().find(|(_, vs)| !vs.is_empty()) {
+        let mut loop_pts = vec![start];
+        let mut cur = start;
+        let mut guard = 0usize;
+        loop {
+            guard += 1;
+            if guard > max_steps {
+                break;
+            }
+            let next_opt = adj.get_mut(&cur).and_then(Vec::pop);
+            let Some(next) = next_opt else {
+                break;
+            };
+            if next == start {
+                break;
+            }
+            loop_pts.push(next);
+            cur = next;
+        }
+        let mut clean = sanitize_int_ring(&loop_pts);
+        if clean.len() >= 3 {
+            let area = shoelace_2x_i64(&clean);
+            if area != 0 {
+                if area < 0 {
+                    clean.reverse();
+                }
+                out.push(clean);
+            }
+        }
+    }
+    out
+}
+
+fn point_in_or_on_int_ring(pt: [i32; 2], ring: &[[i32; 2]]) -> bool {
+    let n = ring.len();
+    let px = f64::from(pt[0]);
+    let py = f64::from(pt[1]);
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        if ring[i] == pt {
+            return true;
+        }
+        // Exact integer point-on-segment check so vertices snapped onto a ring's edge are
+        // recognized as on the boundary (half-open ray-casting excludes right/top edges).
+        let cross = (i64::from(pt[0]) - i64::from(ring[j][0]))
+            * (i64::from(ring[i][1]) - i64::from(ring[j][1]))
+            - (i64::from(pt[1]) - i64::from(ring[j][1]))
+                * (i64::from(ring[i][0]) - i64::from(ring[j][0]));
+        if cross == 0
+            && pt[0] >= ring[i][0].min(ring[j][0])
+            && pt[0] <= ring[i][0].max(ring[j][0])
+            && pt[1] >= ring[i][1].min(ring[j][1])
+            && pt[1] <= ring[i][1].max(ring[j][1])
+        {
+            return true;
+        }
+        let xi = f64::from(ring[i][0]);
+        let yi = f64::from(ring[i][1]);
+        let xj = f64::from(ring[j][0]);
+        let yj = f64::from(ring[j][1]);
+        if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
 }
 
 fn emit_ring_cmds(ring: &[[i32; 2]], cmds: &mut Vec<u32>, cx: &mut i32, cy: &mut i32) {
