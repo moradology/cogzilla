@@ -186,7 +186,7 @@ pub struct IoMetrics {
     pub remote_bytes_fetched: AtomicU64,
 }
 
-/// Freshness outcome returned by [`CogStore::ensure_uris_fresh`] (and `CogBlockStore::ensure_uris_fresh`).
+/// Freshness outcome returned by `CogStore::ensure_uris_fresh` (and `CogBlockStore::ensure_uris_fresh`).
 ///
 /// Distinguishing `Unknown` (a URI was cold or evicted from the metadata cache) from `Fresh`
 /// prevents downstream encoded caches from approving stale derivatives when metadata eviction
