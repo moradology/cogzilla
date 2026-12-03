@@ -813,7 +813,11 @@ fn normalize_cf_name(s: &str) -> String {
 
 fn is_wgs84_like_datum_name(name: &str) -> bool {
     let norm = normalize_cf_name(name);
-    if norm.is_empty() {
+    // Empty or pyproj/GDAL's sentinel `"unknown"` / `"unnamed"` means no datum was named
+    // (standard `pyproj.CRS.to_cf()` output for WGS84/sphere grids); the ellipsoid gate still
+    // enforces WGS84/GRS80/sphere. Named unknown datums like `"Unknown Historical Datum"` stay
+    // rejected below.
+    if norm.is_empty() || matches!(norm.as_str(), "unknown" | "unnamed") {
         return true;
     }
     // Reject known historical non-WGS84 datums first.
@@ -2850,6 +2854,29 @@ mod tests {
         .unwrap_err();
         assert!(matches!(datum_err, ZarrError::UnsupportedCrs { .. }), "{datum_err:?}");
 
+        // 7b. pyproj.CRS.to_cf() sentinel `horizontal_datum_name: "unknown"` with WGS84/sphere
+        //     ellipsoid must be accepted, while `"unknown"` with a non-WGS84 ellipsoid (Airy 1830)
+        //     must still be refused.
+        let unknown_wgs84 = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "latitude_longitude",
+            "horizontal_datum_name": "unknown",
+            "semi_major_axis": 6_378_137.0,
+            "inverse_flattening": 298.257_223_563
+        }))
+        .await
+        .expect("pyproj unknown datum on WGS84 ellipsoid must resolve");
+        assert_eq!(unknown_wgs84.model, CrsModel::from_epsg(4326).unwrap());
+
+        let unknown_airy = resolve_cf_grid_mapping(serde_json::json!({
+            "grid_mapping_name": "latitude_longitude",
+            "horizontal_datum_name": "unknown",
+            "semi_major_axis": 6_377_563.396,
+            "inverse_flattening": 299.324_964_6
+        }))
+        .await
+        .unwrap_err();
+        assert!(matches!(unknown_airy, ZarrError::UnsupportedCrs { .. }), "{unknown_airy:?}");
+
         // 8. CF-only Airy 1830 WITH explicit 7-param towgs84 resolves to DatumShifted
         let airy_shifted = resolve_cf_grid_mapping(serde_json::json!({
             "grid_mapping_name": "transverse_mercator",
@@ -2984,6 +3011,8 @@ mod tests {
 
         // is_wgs84_like_datum_name & is_wgs84_like_ellipsoid_name
         assert!(is_wgs84_like_datum_name(""));
+        assert!(is_wgs84_like_datum_name("unknown"));
+        assert!(is_wgs84_like_datum_name("unnamed"));
         assert!(is_wgs84_like_datum_name("WGS_1984"));
         assert!(is_wgs84_like_datum_name("North American Datum 1983"));
         assert!(is_wgs84_like_datum_name("ETRS89"));
