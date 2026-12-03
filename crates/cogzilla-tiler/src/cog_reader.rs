@@ -12,13 +12,13 @@ use cogzilla_io::{MaybeSend, OpenedCog};
 #[cfg(not(target_arch = "wasm32"))]
 use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat, ResampleMode};
-use cogzilla_proj::{CrsModel, TileCoord, normalize_geographic_lon, tile_bounds_3857};
+use cogzilla_proj::{CrsModel, TileCoord, normalize_geographic_lon};
 #[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 use cogzilla_kernel::vector::ContourGrid;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
 
-use crate::bbox::{render_crs_bbox_style_with_ortho, render_crs_bbox_style_with_ortho_and_path};
+use crate::bbox::render_crs_bbox_style_with_ortho_and_path;
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
 use crate::cog::{BandRequest, TileDispatch, TilerContext};
@@ -231,60 +231,9 @@ pub(crate) fn fold_plan_unscale_for_cogs(
 }
 
 pub(crate) fn match_webmercator_xyz_tile(geobox: &GeoBox) -> Option<TileCoord> {
-    if !matches!(geobox.crs, CrsModel::Epsg3857) {
-        return None;
-    }
-    if geobox.width != geobox.height || (geobox.width != 256 && geobox.width != 512) {
-        return None;
-    }
-    if !geobox.affine.is_axis_aligned() || geobox.affine.a <= 0.0 || geobox.affine.e >= 0.0 {
-        return None;
-    }
-    const HALF_WORLD: f64 = cogzilla_proj::ORIGIN_SHIFT;
-    const FULL_WORLD: f64 = 2.0 * HALF_WORLD;
-    let span_x = geobox.affine.a * f64::from(geobox.width);
-    let span_y = (-geobox.affine.e) * f64::from(geobox.height);
-    if (span_x - span_y).abs() > span_x * 1e-6 || span_x <= 0.0 {
-        return None;
-    }
-    let tiles_f = FULL_WORLD / span_x;
-    let z_f = tiles_f.log2();
-    let z_round = z_f.round();
-    if !(0.0..=24.0).contains(&z_round) || (z_f - z_round).abs() > 1e-4 {
-        return None;
-    }
-    let z = z_round as u8;
-    let x_f = (geobox.affine.c + HALF_WORLD) / span_x;
-    let y_f = (HALF_WORLD - geobox.affine.f) / span_y;
-    let x_round = x_f.round();
-    let y_round = y_f.round();
-    let max_idx = (1u64 << z) as f64;
-    if x_round < 0.0
-        || y_round < 0.0
-        || x_round >= max_idx
-        || y_round >= max_idx
-        || (x_f - x_round).abs() > 1e-3
-        || (y_f - y_round).abs() > 1e-3
-    {
-        return None;
-    }
-    let tc = TileCoord {
-        z,
-        x: x_round as u32,
-        y: y_round as u32,
-    };
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tc);
-    let gb = geobox.bounds();
-    let tol = span_x * 1e-4;
-    if (gb[0] - min_x).abs() <= tol
-        && (gb[1] - min_y).abs() <= tol
-        && (gb[2] - max_x).abs() <= tol
-        && (gb[3] - max_y).abs() <= tol
-    {
-        Some(tc)
-    } else {
-        None
-    }
+    crate::plan::grid::ValidatedGrid::try_new(geobox)
+        .ok()
+        .and_then(|g| g.webmercator_xyz())
 }
 
 pub(crate) fn render_style_to_band_request(style: &RenderStyle) -> Result<BandRequest, TilerError> {
@@ -809,11 +758,13 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         let opts = opts.clone();
         let band_meta_builder = self.clone();
         async move {
+            let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
             let full = cog.index.full_res();
-            let bbox = geobox.bounds();
-            let w = geobox.width;
-            let h = geobox.height;
-            let pixels = (w as usize).saturating_mul(h as usize);
+            let bbox = grid.envelope();
+            let dst_affine = grid.general_affine();
+            let w = grid.width();
+            let h = grid.height();
+            let pixels = grid.pixel_count();
             let cog = ctx.store.with_nodata(&cog, opts.nodata_override);
             let nodata_f32 = normalize_nodata_override(&cog, opts.nodata_override);
 
@@ -842,42 +793,50 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     rescale: (0.0, 1.0),
                     colormap: ColormapName::Grayscale,
                 };
-                let (raw_re, raw_im) = futures_util::future::try_join(
-                    render_crs_bbox_style_with_ortho(
+                let ((raw_re, _), (raw_im, _)) = futures_util::future::try_join(
+                    crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
                         &ctx,
                         std::slice::from_ref(&cog),
-                        bbox,
-                        &geobox.crs,
-                        w,
-                        h,
-                        None,
-                        &req_re,
-                        opts.resample,
-                        OutputFormat::RawF32,
-                        nodata_f32,
-                        None,
-                        None,
-                        opts.return_mask,
-                        opts.unscale,
-                        &opts.ortho,
+                        &crate::bbox::BboxRenderRequest {
+                            bbox,
+                            dst_crs: &geobox.crs,
+                            native_preview: false,
+                            width: w,
+                            height: h,
+                            poly_mask: None,
+                            style: &req_re,
+                            resample: opts.resample,
+                            format: OutputFormat::RawF32,
+                            nodata_override: nodata_f32,
+                            custom_lut: None,
+                            color_formula: None,
+                            return_mask: opts.return_mask,
+                            unscale: opts.unscale,
+                            ortho: &opts.ortho,
+                        },
+                        dst_affine,
                     ),
-                    render_crs_bbox_style_with_ortho(
+                    crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
                         &ctx,
                         std::slice::from_ref(&cog),
-                        bbox,
-                        &geobox.crs,
-                        w,
-                        h,
-                        None,
-                        &req_im,
-                        opts.resample,
-                        OutputFormat::RawF32,
-                        nodata_f32,
-                        None,
-                        None,
-                        opts.return_mask,
-                        opts.unscale,
-                        &opts.ortho,
+                        &crate::bbox::BboxRenderRequest {
+                            bbox,
+                            dst_crs: &geobox.crs,
+                            native_preview: false,
+                            width: w,
+                            height: h,
+                            poly_mask: None,
+                            style: &req_im,
+                            resample: opts.resample,
+                            format: OutputFormat::RawF32,
+                            nodata_override: nodata_f32,
+                            custom_lut: None,
+                            color_formula: None,
+                            return_mask: opts.return_mask,
+                            unscale: opts.unscale,
+                            ortho: &opts.ortho,
+                        },
+                        dst_affine,
                     ),
                 )
                 .await?;
@@ -1052,7 +1011,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
             let raw = if matches!(style, RenderStyle::SingleBand { .. })
                 && nodata_f32.is_none()
                 && opts.ortho == OrthoOptions::default()
-                && let Some(tile) = match_webmercator_xyz_tile(&geobox)
+                && let Some(tile) = grid.webmercator_xyz()
             {
                 let dispatch = TileDispatch {
                     tile,
@@ -1066,25 +1025,30 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     .await?
                     .0
             } else {
-                render_crs_bbox_style_with_ortho(
+                crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
                     &ctx,
                     std::slice::from_ref(&cog),
-                    bbox,
-                    &geobox.crs,
-                    w,
-                    h,
-                    None,
-                    &style,
-                    opts.resample,
-                    OutputFormat::RawF32,
-                    nodata_f32,
-                    None,
-                    None,
-                    opts.return_mask,
-                    opts.unscale,
-                    &opts.ortho,
+                    &crate::bbox::BboxRenderRequest {
+                        bbox,
+                        dst_crs: &geobox.crs,
+                        native_preview: false,
+                        width: w,
+                        height: h,
+                        poly_mask: None,
+                        style: &style,
+                        resample: opts.resample,
+                        format: OutputFormat::RawF32,
+                        nodata_override: nodata_f32,
+                        custom_lut: None,
+                        color_formula: None,
+                        return_mask: opts.return_mask,
+                        unscale: opts.unscale,
+                        ortho: &opts.ortho,
+                    },
+                    dst_affine,
                 )
                 .await?
+                .0
             };
 
             let (slab, mask) =
@@ -1115,6 +1079,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         };
         let plan = plan.clone();
         async move {
+            let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
             let cog = ctx.store.with_nodata(&cog, plan.nodata_override);
             let effective_nodata = normalize_nodata_override(&cog, plan.nodata_override);
 
@@ -1302,11 +1267,11 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
             }
 
             // 4. General fused CRS bbox fast path (arbitrary CRS, non-square, buffered, rotated)
-            let (bytes, path) = render_crs_bbox_style_with_ortho_and_path(
+            let (bytes, path) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
                 &ctx,
                 std::slice::from_ref(&cog),
                 &crate::bbox::BboxRenderRequest {
-                    bbox: geobox.bounds(),
+                    bbox: grid.envelope(),
                     dst_crs: &geobox.crs,
                     native_preview: false,
                     width: geobox.width,
@@ -1322,6 +1287,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     unscale: plan.unscale,
                     ortho: &plan.ortho,
                 },
+                grid.general_affine(),
             )
             .await?;
             Ok(EncodedOutput {
@@ -2465,5 +2431,104 @@ mod tests {
             .unwrap();
         assert_eq!(nd_ov.values[0], None);
         assert!((nd_ov.values[1].unwrap() - 123.0).abs() < 1e-5);
+    }
+
+    #[tokio::test]
+    async fn cog_reader_read_respects_south_up_and_rotated_geobox_affines() {
+        use cogzilla_raster::Affine2D;
+        use cogzilla_tiff::geotiff::{
+            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
+        };
+
+        // 4x4 geographic COG covering lon [0, 4], lat [0, 4] (1 deg/px, north-up):
+        // source pixel (col=c, row=r) has center (c + 0.5, 4 - (r + 0.5)) and value r * 10 + c.
+        let mut vals = Vec::with_capacity(16);
+        for r in 0..4u32 {
+            for c in 0..4u32 {
+                vals.push((r * 10 + c) as f64);
+            }
+        }
+        let tiff = write_geotiff_typed_f64_with_nodata_and_options(
+            &vals,
+            1,
+            SampleType::Float32,
+            None,
+            GeoTiffGridSpec {
+                width: 4,
+                height: 4,
+                bbox: [0.0, 0.0, 4.0, 4.0],
+                epsg: 4326,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        );
+        let store = cogzilla_io::MemoryByteStore::new();
+        store.insert("mem://ramp.tif", tiff.to_vec());
+        let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+        let reader = CogReader::open(ctx, "mem://ramp.tif").await.unwrap();
+
+        let opts = ReadOpts {
+            resample: ResampleMode::Nearest,
+            ..ReadOpts::default()
+        };
+
+        // 1. South-up GeoBox: x = col, y = row (row 0 is southern edge y=0.5 -> source row 3).
+        let south_up = GeoBox::new(
+            CrsModel::Geographic,
+            Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 },
+            4,
+            4,
+        )
+        .unwrap();
+        let buf_su = reader.read(&south_up, &opts).await.unwrap();
+        assert_eq!(buf_su.geobox.affine, south_up.affine);
+        let su_data = buf_su.band_f32_slice(0).unwrap();
+        for r in 0..4usize {
+            for c in 0..4usize {
+                let expected = ((3 - r) * 10 + c) as f32;
+                let got = su_data[r * 4 + c];
+                assert!(
+                    (got - expected).abs() < 1e-4,
+                    "south-up ({c}, {r}): expected {expected}, got {got}"
+                );
+            }
+        }
+
+        // 2. 90-degree rotated (transposed) GeoBox:
+        //    x = row, y = 4 - col (so output (col, row) samples source (row, col)).
+        let rotated = GeoBox::new(
+            CrsModel::Geographic,
+            Affine2D { a: 0.0, b: 1.0, c: 0.0, d: -1.0, e: 0.0, f: 4.0 },
+            4,
+            4,
+        )
+        .unwrap();
+        let buf_rot = reader.read(&rotated, &opts).await.unwrap();
+        assert_eq!(buf_rot.geobox.affine, rotated.affine);
+        let rot_data = buf_rot.band_f32_slice(0).unwrap();
+        for r in 0..4usize {
+            for c in 0..4usize {
+                // pixel center (c + 0.5, r + 0.5) -> lon = r + 0.5 (src col = r), lat = 4 - (c + 0.5) (src row = c)
+                let expected = (c * 10 + r) as f32;
+                let got = rot_data[r * 4 + c];
+                assert!(
+                    (got - expected).abs() < 1e-4,
+                    "rotated ({c}, {r}): expected {expected}, got {got}"
+                );
+            }
+        }
+
+        // 3. Degenerate GeoBox is rejected before any I/O.
+        let bad = GeoBox {
+            crs: CrsModel::Geographic,
+            affine: Affine2D { a: 0.0, b: 0.0, c: 0.0, d: 0.0, e: -1.0, f: 4.0 },
+            width: 4,
+            height: 4,
+            epsg: Some(4326),
+        };
+        assert!(matches!(
+            reader.read(&bad, &opts).await,
+            Err(TilerError::BadRequest(_))
+        ));
     }
 }

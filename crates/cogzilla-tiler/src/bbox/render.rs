@@ -61,87 +61,13 @@ fn validate_and_collect_planar_bands(
     is_single_planar: bool,
 ) -> Result<Vec<u16>, TilerError> {
     let mut planar_bands = Vec::new();
-    let mut check_band = |b_1based: u16| -> Result<(), TilerError> {
-        let b0 = b_1based.saturating_sub(1);
-        if b_1based == 0 || b0 >= max_bands {
-            return Err(TilerError::BadRequest(format!(
-                "band {} out of range (dataset has {} bands)",
-                b_1based, max_bands
-            )));
-        }
+    bands.op_view().try_visit_source_bands(|b_1based| {
+        let b0 = crate::plan::stack::Band0::from_1based(b_1based, max_bands)?.as_u16();
         if is_single_planar && !planar_bands.contains(&b0) {
             planar_bands.push(b0);
         }
-        Ok(())
-    };
-    match bands {
-        RenderStyle::Dem { math: Some(prog), .. } | RenderStyle::Terrain { math: Some(prog), .. } => {
-            for &b in &prog.used_bands {
-                check_band(b)?;
-            }
-        }
-        RenderStyle::SingleBand { band_1based, .. }
-        | RenderStyle::Terrain { band_1based, .. }
-        | RenderStyle::Dem { band_1based, .. }
-        | RenderStyle::Complex { band_1based, .. } => check_band(*band_1based)?,
-        RenderStyle::Spectral { expr, bands_1based, .. } => {
-            for &b in &bands_1based[..expr.required_bands()] {
-                check_band(b)?;
-            }
-        }
-        RenderStyle::SarRgb { bands_1based, .. }
-        | RenderStyle::ComplexCoherence { bands_1based, .. } => {
-            check_band(bands_1based[0])?;
-            check_band(bands_1based[1])?;
-        }
-        RenderStyle::Rgb { bands_1based, .. } | RenderStyle::LuptonRgb { bands_1based, .. } => {
-            for &b in bands_1based {
-                check_band(b)?;
-            }
-        }
-        RenderStyle::Pansharpen {
-            bands_1based,
-            band_count,
-            ..
-        } => {
-            for &b in &bands_1based[..usize::from(*band_count)] {
-                check_band(b)?;
-            }
-        }
-        RenderStyle::ExprVm { prog, .. } => {
-            for &b in &prog.used_bands {
-                check_band(b)?;
-            }
-        }
-        RenderStyle::ExprRgb { progs, .. } => {
-            for prog in progs {
-                for &b in &prog.used_bands {
-                    check_band(b)?;
-                }
-            }
-        }
-        RenderStyle::ExprMulti { progs } => {
-            for prog in progs {
-                for &b in &prog.used_bands {
-                    check_band(b)?;
-                }
-            }
-        }
-        RenderStyle::MultiBand { bands_1based } | RenderStyle::Speckle { bands_1based, .. } => {
-            for &b in bands_1based {
-                check_band(b)?;
-            }
-        }
-        RenderStyle::Vector { band_1based, math, .. } => {
-            if let Some(prog) = math {
-                for &b in &prog.used_bands {
-                    check_band(b)?;
-                }
-            } else {
-                check_band(*band_1based)?;
-            }
-        }
-    }
+        Ok::<(), TilerError>(())
+    })?;
     Ok(planar_bands)
 }
 

@@ -59,8 +59,32 @@ pub(crate) async fn render_same_grid_bbox_with_ortho<S: CogBlockStore>(
     cogs: &[Arc<OpenedCog>],
     req: &BboxRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
-    match Box::pin(render_bbox_core_with_ortho_inner(engine, cogs, *req, None, true)).await? {
+    match Box::pin(render_bbox_core_with_ortho_inner(engine, cogs, *req, None, None, true)).await? {
         BboxRenderOutput::Bytes(b, _) => Ok(b),
+        BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
+    }
+}
+
+/// Render a single-COG or same-grid multi-COG bbox with an optional non-north-up destination
+/// affine (`Some(aff)` for south-up/rotated/sheared `GeoBox`, `None` for north-up `bbox`),
+/// returning both the encoded bytes and the executed [`crate::plan::RenderPath`].
+pub(crate) async fn render_same_grid_bbox_with_ortho_and_affine<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    req: &BboxRenderRequest<'_>,
+    dst_affine: Option<cogzilla_raster::Affine2D>,
+) -> Result<(Bytes, crate::plan::RenderPath), TilerError> {
+    match Box::pin(render_bbox_core_with_ortho_inner(
+        engine,
+        cogs,
+        *req,
+        dst_affine,
+        None,
+        true,
+    ))
+    .await?
+    {
+        BboxRenderOutput::Bytes(b, p) => Ok((b, p)),
         BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
 }
@@ -72,7 +96,8 @@ pub(crate) async fn render_same_grid_bbox_preleased<S: CogBlockStore>(
     cogs: &[Arc<OpenedCog>],
     req: &BboxRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
-    match Box::pin(render_bbox_core_with_ortho_inner(engine, cogs, *req, None, false)).await? {
+    match Box::pin(render_bbox_core_with_ortho_inner(engine, cogs, *req, None, None, false)).await?
+    {
         BboxRenderOutput::Bytes(b, _) => Ok(b),
         BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
@@ -145,13 +170,14 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
     req: BboxRenderRequest<'_>,
     fused_stats: Option<(&StatsOptions, &str)>,
 ) -> Result<BboxRenderOutput, TilerError> {
-    render_bbox_core_with_ortho_inner(engine, cogs, req, fused_stats, true).await
+    render_bbox_core_with_ortho_inner(engine, cogs, req, None, fused_stats, true).await
 }
 
 async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     mut req: BboxRenderRequest<'_>,
+    dst_affine: Option<cogzilla_raster::Affine2D>,
     fused_stats: Option<(&StatsOptions, &str)>,
     reserve_working_mem: bool,
 ) -> Result<BboxRenderOutput, TilerError> {
@@ -204,7 +230,8 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     // while leaving the hot 8-bit / f32 render path completely untouched (#619).
     // Compute the exact-f64 condition first so the working-memory reservation uses the exact same
     // predicate that selects `Vec<f64>` planes (#1759).
-    let exact_f64_bands: Option<Vec<u16>> = if !cogs.is_empty()
+    let exact_f64_bands: Option<Vec<u16>> = if dst_affine.is_none()
+        && !cogs.is_empty()
         && !unscale
         && color_formula.is_none()
         && crate::output::select::supports_exact_f64_resample(resample)
@@ -276,18 +303,12 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             let h_us = height.clamp(1, 4096) as usize;
             let n_px = w_us * h_us;
             let mut vals = Vec::with_capacity(b1.len() * n_px);
-            let mut kind = cogzilla_raster::SampleType::Float64;
-            let mut first_kind = true;
+            let mut dtype_rule = crate::array_type::DtypeRule::empty();
             for &band_1 in &b1 {
                 let slot = (band_1.saturating_sub(1) as usize).min(cogs.len() - 1);
                 let cog = &cogs[slot];
                 let st = cog.index.full_res().sample_type;
-                if first_kind {
-                    kind = st;
-                    first_kind = false;
-                } else {
-                    kind = crate::array_type::wider_type(kind, st);
-                }
+                dtype_rule.insert(st);
                 let plane_bytes = render_exact_f64_array_with_ortho(
                     engine,
                     cog,
@@ -326,6 +347,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                     crate::plan::RenderPath::FusedCpu,
                 ));
             }
+            let kind = dtype_rule.resolve().unwrap_or(cogzilla_raster::SampleType::Float64);
             let absent = crate::output::select::npy_absent_fill(
                 unscale,
                 return_mask,
@@ -371,7 +393,16 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         let idx = crate::ortho::select_rpc_ifd(&primary.index, &resolved.model, target_rx, target_ry);
         (crs, idx, dlx, dly, target_rx, target_ry)
     } else {
-        super::geom::select_ifd_for_bbox(engine, primary, bbox, dst_crs, native_preview, w, h)?
+        super::geom::select_ifd_for_bbox_with_affine(
+            engine,
+            primary,
+            bbox,
+            dst_affine,
+            dst_crs,
+            native_preview,
+            w,
+            h,
+        )?
     };
     if let Some(pm) = poly_mask {
         pm.check_work_budget(w.saturating_mul(h))?;
@@ -388,6 +419,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             crs: &crs,
             ifd_idx,
             bbox,
+            dst_affine,
             dst_crs,
             native_preview,
             w,

@@ -123,63 +123,30 @@ pub enum BandRequest {
 }
 
 impl BandRequest {
+    /// Zero-allocation borrowed operation view shared with [`crate::plan::RenderStyle`].
+    #[inline]
+    pub(crate) fn op_view(&self) -> crate::plan::op::StyleOpView<'_> {
+        crate::plan::op::StyleOpView::from_band_request(self)
+    }
+
     /// Output band count of this request (`3` for RGB/Terrain/SarRgb, `N` for multi-band, `1` otherwise).
+    #[inline]
     pub fn output_bands(&self) -> usize {
-        match self {
-            Self::Rgb { .. }
-            | Self::SarRgb { .. }
-            | Self::LuptonRgb { .. }
-            | Self::Pansharpen { .. }
-            | Self::Terrain { .. }
-            | Self::CustomExprRgb { .. } => 3,
-            Self::Dem { algorithm, .. } => algorithm.output_channels(),
-            Self::MultiBand { bands_1based } => bands_1based.len().max(1),
-            Self::CustomExprMulti { progs } => progs.len().max(1),
-            Self::Speckle {
-                post, bands_1based, ..
-            } => {
-                if matches!(post, Some(SpectralExpr::SarRgb)) {
-                    3
-                } else if post.is_some() {
-                    1
-                } else {
-                    bands_1based.len().max(1)
-                }
-            }
-            _ => 1,
-        }
+        self.op_view().output_bands()
     }
 
     /// Extra destination pixels around each side needed for spatial neighbourhood stencils
     /// (`Dem`, `Speckle`, `ComplexCoherence`, or `CustomExpr*` with focal/gradient operators).
+    #[inline]
     pub fn halo_out_px(&self) -> usize {
-        match self {
-            Self::Dem { algorithm, math, .. } | Self::Terrain { algorithm, math, .. } => {
-                algorithm.halo_pixels() as usize + math.as_ref().map_or(0, ExprProgram::halo_pixels)
-            }
-            Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
-            Self::ComplexCoherence { window, .. } => (*window as usize) / 2,
-            Self::CustomExpr { prog, .. } => prog.halo_pixels(),
-            Self::CustomExprRgb { progs, .. } => {
-                progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0)
-            }
-            Self::CustomExprMulti { progs } => {
-                progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0)
-            }
-            _ => 0,
-        }
+        self.op_view().halo_out_px(None)
     }
 
     /// Extra destination pixels around each side after resolving world-space DEM parameters
     /// (such as `Tpi { radius_m: Some(_) }`) against `pixel_size_m`.
+    #[inline]
     pub fn halo_out_px_for_pixel_size(&self, pixel_size_m: f64) -> usize {
-        match self {
-            Self::Dem { algorithm, math, .. } | Self::Terrain { algorithm, math, .. } => {
-                algorithm.halo_pixels_for_pixel_size(pixel_size_m) as usize
-                    + math.as_ref().map_or(0, ExprProgram::halo_pixels)
-            }
-            _ => self.halo_out_px(),
-        }
+        self.op_view().halo_out_px(Some(pixel_size_m))
     }
 }
 
@@ -212,29 +179,13 @@ pub(crate) struct TileDispatch<'a> {
 /// DEM algorithms, terrain encodings, spectral indices, SAR dB, and custom band-math expressions.
 #[inline]
 pub fn needs_source_unscale(bands: &BandRequest, format: OutputFormat) -> bool {
-    matches!(
-        format,
-        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
-    ) || !matches!(bands, BandRequest::Single { .. } | BandRequest::Rgb { .. })
+    bands.op_view().needs_source_unscale(format)
 }
 
 /// Whether `bands` draws one value per pixel under the grayscale map: a grey picture.
+#[inline]
 pub fn draws_one_grey_band(bands: &BandRequest) -> bool {
-    match bands {
-        BandRequest::Single { colormap: ColormapName::Grayscale, .. }
-        | BandRequest::Complex { colormap: ColormapName::Grayscale, .. }
-        | BandRequest::ComplexCoherence { colormap: ColormapName::Grayscale, .. }
-        | BandRequest::Spectral { colormap: ColormapName::Grayscale, .. }
-        | BandRequest::CustomExpr { colormap: ColormapName::Grayscale, .. }
-        | BandRequest::Dem { colormap: ColormapName::Grayscale, .. } => true,
-        BandRequest::Speckle {
-            post,
-            bands_1based,
-            colormap: ColormapName::Grayscale,
-            ..
-        } => !matches!(post, Some(SpectralExpr::SarRgb)) && (post.is_some() || bands_1based.len() == 1),
-        _ => false,
-    }
+    bands.op_view().draws_one_grey_band()
 }
 
 /// Wrap raw band-major little-endian `f32` tile bytes into the requested float output format.
