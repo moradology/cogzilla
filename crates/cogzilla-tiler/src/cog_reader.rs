@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 use bytes::Bytes;
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_io::{MaybeSend, OpenedCog};
@@ -12,6 +13,7 @@ use cogzilla_io::{MaybeSend, OpenedCog};
 use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord, normalize_geographic_lon, tile_bounds_3857};
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 use cogzilla_kernel::vector::ContourGrid;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
@@ -23,16 +25,18 @@ use crate::cog::{BandRequest, TileDispatch, TilerContext};
 use crate::encode::raster_content_type;
 use crate::error::TilerError;
 use crate::ortho::{OrthoOptions, cog_web_mercator_zoom_range_with_ortho};
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
+use crate::plan::VectorExtractMode;
 use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
     PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat,
-    VectorExtractMode,
 };
 use crate::point_batch::{CogPointSampleOptions, sample_cog_points_at_ifd_with_ortho};
 use crate::reader::{DatasetReader, json_to_band_stats};
 use crate::statistics::compute_statistics_with_options_and_ortho;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::vector::sample_cog_scalar_grid_with_ortho;
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 use crate::vector::{
     ContourExtractSpec as VectorContourSpec, VectorExtractMode as VecMode, expanded_corner_bbox,
     extract_vector_geojson, extract_vector_mvt,
@@ -657,6 +661,7 @@ pub(crate) fn raster_buffer_to_statistics(
 }
 
 /// Convert a public [`VectorExtractMode`] into the internal vector extraction engine enum.
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 #[inline]
 pub(crate) fn to_vector_extract_mode(mode: VectorExtractMode) -> VecMode {
     match mode {
@@ -684,6 +689,7 @@ pub(crate) fn vector_sample_geobox(
 }
 
 /// Parameters for [`encode_vector_grid`].
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EncodeVectorGridParams<'a> {
     pub(crate) target_geobox: &'a GeoBox,
@@ -698,6 +704,7 @@ pub(crate) struct EncodeVectorGridParams<'a> {
 }
 
 /// Build a [`ContourGrid`] from sampled scalar values and encode it as MVT or GeoJSON.
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 pub(crate) fn encode_vector_grid(
     grid_vals: Vec<f64>,
     params: &EncodeVectorGridParams<'_>,
