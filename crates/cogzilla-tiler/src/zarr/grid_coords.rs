@@ -113,7 +113,6 @@ pub(crate) fn axis_steps_1d(coords: &[f32], len: usize, src_dim: u32, fallback: 
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn diff_2d_axis(
     u: f32,
     v: f32,
