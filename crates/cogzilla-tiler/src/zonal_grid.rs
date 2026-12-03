@@ -37,6 +37,10 @@ pub fn shape_cover_counts(
 ) -> Result<Vec<u32>, String> {
     let polygons = &shape.polygons;
     let scale = scale.max(1);
+    match (scale as u64).checked_mul(scale as u64) {
+        Some(sq) if sq <= u32::MAX as u64 => {}
+        _ => return Err("cover_scale squared exceeds u32::MAX".to_string()),
+    }
     let fw = width
         .checked_mul(scale)
         .ok_or_else(|| "grid width * cover_scale overflows usize".to_string())?;
@@ -46,7 +50,11 @@ pub fn shape_cover_counts(
     let n_pixels = width
         .checked_mul(height)
         .ok_or_else(|| "grid width * height overflows usize".to_string())?;
-    let mut counts = vec![0u32; n_pixels];
+    let mut counts = Vec::new();
+    counts
+        .try_reserve_exact(n_pixels)
+        .map_err(|e| format!("failed to allocate cover counts buffer for {n_pixels} pixels: {e}"))?;
+    counts.resize(n_pixels, 0);
     if fw == 0 || fh == 0 {
         return Ok(counts);
     }
@@ -472,5 +480,11 @@ mod tests {
         assert_eq!(counts, [2, 4, 4, 4, 0, 2, 4, 4, 4, 0]);
         let one = [vec![square(0.5), square(1.5)]];
         assert_ne!(cover_counts(&one, 5, 2, 2).unwrap(), counts);
+    }
+
+    #[test]
+    fn rejects_cover_scale_whose_square_overflows_u32() {
+        let shape = GridShape::default();
+        assert!(shape_cover_counts(&shape, 1, 1, 65_536).is_err());
     }
 }

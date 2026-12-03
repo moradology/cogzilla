@@ -21,12 +21,12 @@
 //! |---|---|
 //! | Open and read a single COG | [`CogReader`], [`DatasetReader::read`], [`ReadOpts`], [`RasterBuffer`] |
 //! | Render a styled PNG/WebP/JPEG/NPY tile | [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
-//! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`], [`profile`] |
+//! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`] |
 //! | Read a multi-asset COG stack (RGB / SAR) | [`MultiCogReader`], [`BandSelection`] |
 //! | Read a Zarr v2/v3 spatiotemporal cube | `ZarrReader`, `ZarrOpenOpts`, `ZarrBandSelection` *(requires `zarr`)* |
 //! | Read a STAC item or multi-epoch stack | `StacReader`, `StacMultiEpochReader`, `StacItem` *(requires `stac`)* |
 //! | Stream and composite a scene mosaic | `MosaicReader`, `MosaicDiffReader`, `MosaicQuery` *(requires `mosaic`)*, [`Selection`] |
-//! | Compute dataset & polygon zonal statistics | [`compute_dataset_zone_stats`], [`compute_dataset_polygon_stats`], [`burn_zones_to_geobox`], [`zonal_grid`] |
+//! | Compute dataset & polygon zonal statistics | [`compute_dataset_zone_stats`], [`compute_dataset_polygon_stats`], [`burn_zones_to_geobox`] |
 //! | Configure stores, caches, and runtime context | [`TilerContext`], `CogStore` *(requires `native-io`)*, [`ByteStore`], [`GpuBackend`] |
 //! | Open and render raster/terrain PMTiles archives | `pmtiles` *(requires `pmtiles`)* |
 //! | Query supported raster/DEM algorithms & params | [`algorithms`], [`algorithm_math`], [`ALGORITHMS`], [`AlgorithmId`], [`array_type`] |
@@ -160,9 +160,7 @@ pub mod geo;
 pub mod ortho;
 #[cfg(feature = "pmtiles")]
 pub mod pmtiles;
-pub mod profile;
 pub mod vector;
-pub mod zonal_grid;
 
 // Server-compatibility bridge modules: hidden from public docs and only `pub` when
 // `feature = "server-compat"` is enabled (used exclusively by `cogzilla-server`).
@@ -182,6 +180,7 @@ server_compat_mod!(
     pgstac_ops,
     plan,
     point_batch,
+    profile,
     #[cfg(feature = "stac")]
     stac,
     statistics,
@@ -190,6 +189,7 @@ server_compat_mod!(
     #[allow(rustdoc::private_intra_doc_links)]
     zarr,
     zonal_ext,
+    zonal_grid,
 );
 
 /// Unified GPU backend module re-exporting `GpuBackend` (hardware or CPU stub) plus
