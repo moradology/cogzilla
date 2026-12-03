@@ -330,11 +330,10 @@ jobs:
           RUSTFLAGS="" cargo check -p cogzilla-wasm --target wasm32-unknown-unknown --locked
       - name: Test cogzilla-kernel horizon wasm32 simd128 under Node
         env:
-          RUSTFLAGS: "-C target-feature=+simd128"
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
         run: |
-          cargo install --locked wasm-bindgen-cli --version 0.2.130
-          cargo test -p cogzilla-kernel --locked --no-default-features --target wasm32-unknown-unknown --lib horizon
+          RUSTFLAGS="" cargo install --locked wasm-bindgen-cli --version 0.2.130
+          RUSTFLAGS="-C target-feature=+simd128" cargo test -p cogzilla-kernel --locked --no-default-features --target wasm32-unknown-unknown --lib horizon
       - name: Test WASM binary inspector and JS helpers
         run: |
           python3 -m unittest discover -s benches/wasm -p 'test_*.py' -v

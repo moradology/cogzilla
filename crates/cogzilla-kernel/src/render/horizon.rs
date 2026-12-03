@@ -304,6 +304,9 @@ fn plane_diffs_finite(elev: &[f32]) -> bool {
     let mut lo = f32::INFINITY;
     let mut hi = f32::NEG_INFINITY;
     for &v in elev {
+        if !v.is_finite() {
+            return false;
+        }
         if v < lo {
             lo = v;
         }
@@ -320,15 +323,22 @@ unsafe fn plane_diffs_finite_wasm(elev: &[f32]) -> bool {
     unsafe {
         let mut vmin = f32x4_splat(f32::INFINITY);
         let mut vmax = f32x4_splat(f32::NEG_INFINITY);
+        let mut vfin = f32x4_splat(0.0);
         let ptr = elev.as_ptr();
         let n = elev.len();
         let mut i = 0usize;
         while i + 8 <= n {
             let v0 = v128_load(ptr.add(i) as *const v128);
             let v1 = v128_load(ptr.add(i + 4) as *const v128);
+            vfin = f32x4_add(vfin, f32x4_add(f32x4_sub(v0, v0), f32x4_sub(v1, v1)));
             vmin = f32x4_pmin(vmin, f32x4_pmin(v0, v1));
             vmax = f32x4_pmax(vmax, f32x4_pmax(v0, v1));
             i += 8;
+        }
+        let mut fin_arr = [0.0f32; 4];
+        v128_store(fin_arr.as_mut_ptr() as *mut v128, vfin);
+        if !(fin_arr[0] + fin_arr[1] + fin_arr[2] + fin_arr[3]).is_finite() {
+            return false;
         }
         let mut lo_arr = [0.0f32; 4];
         let mut hi_arr = [0.0f32; 4];
@@ -338,6 +348,9 @@ unsafe fn plane_diffs_finite_wasm(elev: &[f32]) -> bool {
         let mut hi = hi_arr[0].max(hi_arr[1]).max(hi_arr[2]).max(hi_arr[3]);
         while i < n {
             let v = *ptr.add(i);
+            if !v.is_finite() {
+                return false;
+            }
             if v < lo {
                 lo = v;
             }
@@ -356,20 +369,28 @@ unsafe fn plane_diffs_finite_neon(elev: &[f32]) -> bool {
     unsafe {
         let mut vmin = vdupq_n_f32(f32::INFINITY);
         let mut vmax = vdupq_n_f32(f32::NEG_INFINITY);
+        let mut vfin = vdupq_n_f32(0.0);
         let ptr = elev.as_ptr();
         let n = elev.len();
         let mut i = 0usize;
         while i + 8 <= n {
             let v0 = vld1q_f32(ptr.add(i));
             let v1 = vld1q_f32(ptr.add(i + 4));
+            vfin = vaddq_f32(vfin, vaddq_f32(vsubq_f32(v0, v0), vsubq_f32(v1, v1)));
             vmin = vminq_f32(vmin, vminq_f32(v0, v1));
             vmax = vmaxq_f32(vmax, vmaxq_f32(v0, v1));
             i += 8;
+        }
+        if !vaddvq_f32(vfin).is_finite() {
+            return false;
         }
         let mut lo = vminvq_f32(vmin);
         let mut hi = vmaxvq_f32(vmax);
         while i < n {
             let v = *ptr.add(i);
+            if !v.is_finite() {
+                return false;
+            }
             if v < lo {
                 lo = v;
             }
@@ -389,15 +410,24 @@ unsafe fn plane_diffs_finite_avx2(elev: &[f32]) -> bool {
     unsafe {
         let mut vmin = _mm256_set1_ps(f32::INFINITY);
         let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
+        let mut vfin = _mm256_setzero_ps();
         let ptr = elev.as_ptr();
         let n = elev.len();
         let mut i = 0usize;
         while i + 16 <= n {
             let v0 = _mm256_loadu_ps(ptr.add(i));
             let v1 = _mm256_loadu_ps(ptr.add(i + 8));
+            let d0 = _mm256_sub_ps(v0, v0);
+            let d1 = _mm256_sub_ps(v1, v1);
+            vfin = _mm256_add_ps(vfin, _mm256_add_ps(d0, d1));
             vmin = _mm256_min_ps(vmin, _mm256_min_ps(v0, v1));
             vmax = _mm256_max_ps(vmax, _mm256_max_ps(v0, v1));
             i += 16;
+        }
+        let mut fin_arr = [0.0f32; 8];
+        _mm256_storeu_ps(fin_arr.as_mut_ptr(), vfin);
+        if !fin_arr.iter().copied().sum::<f32>().is_finite() {
+            return false;
         }
         let mut lo_arr = [0.0f32; 8];
         let mut hi_arr = [0.0f32; 8];
@@ -415,6 +445,9 @@ unsafe fn plane_diffs_finite_avx2(elev: &[f32]) -> bool {
         }
         while i < n {
             let v = *ptr.add(i);
+            if !v.is_finite() {
+                return false;
+            }
             if v < lo {
                 lo = v;
             }
@@ -546,7 +579,9 @@ fn eval_horizon_row_scalar(
                         let slope_tan = z_factor * (z_k - z_c) * tap.inv_dist_m;
                         max_tan = max_tan.max(slope_tan);
                     }
-                    if max_tan > 0.0 {
+                    if max_tan > 1e18 {
+                        sum_sin += 1.0;
+                    } else if max_tan > 0.0 {
                         sum_sin += max_tan / (1.0 + max_tan * max_tan).sqrt();
                     }
                 }
@@ -1451,6 +1486,7 @@ mod simd {
                             px += L;
                         }
                     } else {
+                        let sat_enabled = sat_tan.is_finite();
                         let v_sat = ops::splat(sat_tan);
                         let v_lit = ops::splat(lit_tan);
                         let mut buf = [0.0f32; L];
@@ -1467,18 +1503,18 @@ mod simd {
                                     chunk,
                                     max_tan,
                                 );
-                                if ops::all_true(ops::ge(max_tan, v_sat)) {
+                                if sat_enabled && ops::all_true(ops::ge(max_tan, v_sat)) {
                                     break;
                                 }
                             }
-                            if ops::all_true(ops::ge(max_tan, v_sat)) {
+                            if sat_enabled && ops::all_true(ops::ge(max_tan, v_sat)) {
                                 ops::store(out_ptr.add(px), v_zero);
                             } else if ops::all_true(ops::le(max_tan, v_lit)) {
                                 ops::store(out_ptr.add(px), v_one);
                             } else {
                                 ops::store(buf.as_mut_ptr(), max_tan);
                                 for (lane, &v) in buf.iter().enumerate() {
-                                    out_row[px + lane] = if v >= sat_tan {
+                                    out_row[px + lane] = if sat_enabled && v >= sat_tan {
                                         0.0
                                     } else if v <= lit_tan {
                                         1.0
@@ -1565,15 +1601,19 @@ fn eval_horizon_op_plane(
         }
     };
 
+    // Gate SIMD on verified finiteness of BOTH every elevation sample AND the full elevation
+    // range (`hi - lo`), so neither NaN samples (even when caller passed `all_finite = true`)
+    // nor overflowing elevation spans (`-3e38..+3e38`) can diverge from scalar IEEE semantics.
+    let use_flat_simd = use_flat_simd && plane_diffs_finite(&elev[..pad * ph]);
+
     let flat_rays_storage: Vec<FlatRay> = if use_flat_simd {
-        let all_diffs_finite = plane_diffs_finite(&elev[..pad * ph]);
         match op {
             HorizonOp::Svf { rays, z_factor } | HorizonOp::Openness { rays, z_factor, .. } => rays
                 .iter()
-                .map(|r| flatten_ray(r, pad, halo, z_factor, all_diffs_finite))
+                .map(|r| flatten_ray(r, pad, halo, z_factor, true))
                 .collect(),
             HorizonOp::Shadows { ray, z_factor, .. } => {
-                vec![flatten_ray(ray, pad, halo, z_factor, all_diffs_finite)]
+                vec![flatten_ray(ray, pad, halo, z_factor, true)]
             }
         }
     } else {
@@ -1715,9 +1755,9 @@ pub fn eval_horizon_plane_with_clean(
             // every finite center pixel (and NaN at non-finite centers). Hoisting this avoids
             // SIMD/scalar divergence and 1/dirs rounding drift (e.g. 630 * (1/7)).
             if steps == 0 {
-                if all_finite {
-                    return vec![90.0; nout];
-                }
+                // Always verify center finiteness even when `all_finite` is true (e.g. bilinear
+                // resampling of extreme ±3e38 finite inputs can produce an interior NaN while
+                // `sample_halo_plane_into` reports `halo_clean = true`).
                 let mut out = vec![f32::NAN; nout];
                 for py in 0..h {
                     let row_start = (py + halo) * pad + halo;
@@ -2353,7 +2393,73 @@ mod tests {
                         }
                     }
                 }
+                // Even if caller passes `all_finite = true` with a NaN center, center finiteness
+                // is still enforced on the zero-step path.
+                let out_dirty_clean_flag =
+                    eval_horizon_plane_with_clean(&dirty, w, h, halo, 30.0, 30.0, alg, true);
+                assert!(out_dirty_clean_flag[2 * w + 17].is_nan());
+                assert!(out_dirty_clean_flag[4 * w + 52].is_nan());
             }
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    fn horizon_svf_and_soft_shadow_extreme_slope_simd_scalar_parity() {
+        // 1) SVF with huge slopes (1e20) must not overflow scalar `max_tan^2` at the scalar tail.
+        let (w, h, halo) = (9usize, 1usize, 8usize);
+        let pad = w + 2 * halo;
+        let ph = h + 2 * halo;
+        let mut elev = vec![1e20f32; pad * ph];
+        for x in 0..pad {
+            elev[halo * pad + x] = 0.0;
+        }
+        let svf_alg = DemAlgorithm::Svf {
+            radius: 8,
+            directions: 8,
+            z_factor: 1.0,
+        };
+        let svf_simd = eval_horizon_plane_with_clean(&elev, w, h, halo, 1.0, 1.0, svf_alg, true);
+        let svf_scalar = eval_horizon_plane_with_clean(&elev, w, h, halo, 1.0, 1.0, svf_alg, false);
+        for i in 0..w {
+            assert!(
+                (svf_simd[i] - svf_scalar[i]).abs() < 1e-5,
+                "SVF extreme-slope mismatch at col {i}: simd={}, scalar={}",
+                svf_simd[i],
+                svf_scalar[i]
+            );
+            assert!(
+                (svf_simd[i] - 0.25).abs() < 1e-5,
+                "SVF extreme-slope expected 0.25 at col {i}, got {}",
+                svf_simd[i]
+            );
+        }
+
+        // 2) Soft shadow with disabled saturation (`altitude + penumbra/2 >= 90° => sat_tan = +Inf`)
+        //    must not treat `max_tan = +Inf` as saturated full shadow `0.0`.
+        let mut sh_elev = vec![-3e38f32; pad * ph];
+        for y in 0..halo {
+            for x in 0..pad {
+                sh_elev[y * pad + x] = 3e38f32;
+            }
+        }
+        let sh_alg = DemAlgorithm::Shadows {
+            azimuth_deg: 0.0,
+            altitude_deg: 89.0,
+            radius: 8,
+            z_factor: 1.0,
+            penumbra_deg: 4.0,
+        };
+        let sh_simd = eval_horizon_plane_with_clean(&sh_elev, w, h, halo, 1.0, 1.0, sh_alg, true);
+        let sh_scalar = eval_horizon_plane_with_clean(&sh_elev, w, h, halo, 1.0, 1.0, sh_alg, false);
+        for i in 0..w {
+            assert!(
+                (sh_simd[i] - sh_scalar[i]).abs() < 1e-5,
+                "soft-shadow +Inf sat_tan mismatch at col {i}: simd={}, scalar={}",
+                sh_simd[i],
+                sh_scalar[i]
+            );
+            assert!(sh_simd[i] > 0.1, "expected partial illumination, got {}", sh_simd[i]);
         }
     }
 
