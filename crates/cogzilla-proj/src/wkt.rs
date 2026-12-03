@@ -50,19 +50,26 @@ pub struct DeclaredCrsParams {
     pub linear_unit_m: Option<f64>,
 }
 
-/// Validate a WKT1/WKT2 CRS string's explicit parameters against `EPSG:<code>` and its resolved
-/// [`CrsModel`].
+/// Validate a WKT1/WKT2 CRS string's syntax and explicit parameters against `EPSG:<code>` and
+/// its resolved [`CrsModel`].
 ///
-/// Returns `Ok(())` when all explicitly declared parameters agree with `EPSG:<code>` (or when
-/// the WKT omits parameters and only names the CRS/code). Returns `Err(reason)` describing the
-/// contradiction when any explicit parameter (CRS kind, datum, ellipsoid, prime meridian,
-/// projection method, central meridian / origin / scale / false origins / parallels, or linear
-/// unit) contradicts `EPSG:<code>`.
+/// Returns `Ok(())` when the WKT parses cleanly with no trailing tokens and all explicitly
+/// declared parameters agree with `EPSG:<code>` (or when the WKT omits parameters and only names
+/// the CRS/code). Returns `Err(reason)` when the WKT is syntactically malformed or when any
+/// explicit parameter (CRS kind, datum, ellipsoid, prime meridian, projection method, central
+/// meridian / origin / scale / false origins / parallels, or linear unit) contradicts
+/// `EPSG:<code>`.
 pub fn validate_wkt_against_epsg(wkt: &str, code: u16, model: &CrsModel) -> Result<(), String> {
-    let Some(root) = parse_wkt_node(wkt) else {
-        return Ok(());
-    };
-    let params = extract_params_from_wkt_node(&root);
+    let root = parse_wkt(wkt)?;
+    validate_wkt_node_against_epsg(&root, code, model)
+}
+
+pub(crate) fn validate_wkt_node_against_epsg(
+    root: &WktNode<'_>,
+    code: u16,
+    model: &CrsModel,
+) -> Result<(), String> {
+    let params = extract_params_from_wkt_node(root);
     validate_crs_params_against_epsg(code, model, &params)
 }
 
@@ -1066,7 +1073,7 @@ fn classify_projection_method(name: &str) -> DeclaredMethod {
 const MAX_WKT_DEPTH: usize = 64;
 
 #[derive(Debug)]
-struct WktNode<'a> {
+pub(crate) struct WktNode<'a> {
     keyword: &'a str,
     args: Vec<WktArg<'a>>,
 }
@@ -1111,7 +1118,9 @@ impl<'a> WktNode<'a> {
             if child.keyword.eq_ignore_ascii_case("AUTHORITY")
                 || child.keyword.eq_ignore_ascii_case("ID")
             {
-                let auth = child.first_str()?;
+                let Some(auth) = child.first_str() else {
+                    continue;
+                };
                 if !auth.eq_ignore_ascii_case("EPSG") {
                     continue;
                 }
@@ -1127,6 +1136,38 @@ impl<'a> WktNode<'a> {
         }
         last
     }
+
+    pub(crate) fn top_level_epsg_code(&self) -> Option<u16> {
+        let mut last = None;
+        for child in self.children() {
+            if child.keyword.eq_ignore_ascii_case("AUTHORITY")
+                || child.keyword.eq_ignore_ascii_case("ID")
+            {
+                let Some(auth) = child.first_str() else {
+                    continue;
+                };
+                if !auth.eq_ignore_ascii_case("EPSG") {
+                    continue;
+                }
+                let code = match child.args.get(1) {
+                    Some(WktArg::Str(s)) => s.trim().parse::<u16>().ok(),
+                    Some(WktArg::Atom(s)) => s.trim().parse::<u16>().ok(),
+                    _ => None,
+                };
+                if let Some(c) = code.filter(|&c| c > 0 && !is_inner_epsg_component(c)) {
+                    last = Some(c);
+                }
+            }
+        }
+        last
+    }
+}
+
+fn is_inner_epsg_component(code: u16) -> bool {
+    // Reject inner-only unit/ellipsoid/datum/prime-meridian codes if passed as a bare fragment
+    // (6326=WGS84 datum, 7030=WGS84 ellip, 8901=Greenwich, 9001=metre, 9002=foot,
+    // 9003=US survey foot, 9102=degree, 9122=degree).
+    matches!(code, 6326 | 7030 | 8901 | 9001 | 9002 | 9003 | 9102 | 9122)
 }
 
 struct WktParser<'a> {
@@ -1231,6 +1272,9 @@ impl<'a> WktParser<'a> {
         while self.pos < self.bytes.len()
             && !matches!(self.bytes[self.pos], b',' | b']' | b')')
         {
+            if matches!(self.bytes[self.pos], b'[' | b'(' | b'"') {
+                return None;
+            }
             self.pos += 1;
         }
         let atom = self.src.get(start..self.pos)?.trim();
@@ -1272,9 +1316,16 @@ impl<'a> WktParser<'a> {
     }
 }
 
-fn parse_wkt_node(wkt: &str) -> Option<WktNode<'_>> {
+pub(crate) fn parse_wkt(wkt: &str) -> Result<WktNode<'_>, String> {
     let mut parser = WktParser::new(wkt);
-    parser.parse_node(0)
+    let root = parser
+        .parse_node(0)
+        .ok_or_else(|| "malformed or incomplete WKT node".to_string())?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err("unexpected trailing characters after WKT root node".to_string());
+    }
+    Ok(root)
 }
 
 fn extract_params_from_wkt_node(root: &WktNode<'_>) -> DeclaredCrsParams {
