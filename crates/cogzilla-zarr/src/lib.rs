@@ -1264,6 +1264,15 @@ impl ArrayMeta {
         };
 
         let attributes = v.get("attributes").map(object_map).unwrap_or_default();
+        let dimension_names = match dimension_names {
+            Some(names) => Some(names),
+            None => match attributes.get("_ARRAY_DIMENSIONS") {
+                Some(Value::Array(a)) if a.len() == shape.len() => {
+                    Some(a.iter().map(|n| n.as_str().map(str::to_string)).collect())
+                }
+                _ => None,
+            },
+        };
         let (dtype, cf_unsigned) = if has_unsupported_dtype {
             (dtype, false)
         } else {
@@ -2442,6 +2451,39 @@ mod tests {
         assert_eq!(m.fill_value, Some(f64::NEG_INFINITY));
         assert_eq!(m.codecs[0].name, "bytes");
         assert!(m.dtype.needs_f64());
+    }
+
+    #[test]
+    fn v3_falls_back_to_array_dimensions_attribute_when_dimension_names_omitted() {
+        let src = br#"{
+            "zarr_format": 3, "shape": [2, 4, 8, 8], "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 2, 4, 4]}},
+            "fill_value": "NaN",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "attributes": {"_ARRAY_DIMENSIONS": ["member", "time", "latitude", "longitude"]}
+        }"#;
+        let m = ArrayMeta::from_v3(src).unwrap();
+        assert_eq!(
+            m.dimension_names,
+            Some(vec![
+                Some("member".into()),
+                Some("time".into()),
+                Some("latitude".into()),
+                Some("longitude".into()),
+            ])
+        );
+
+        // Explicit top-level `dimension_names` still takes precedence over `_ARRAY_DIMENSIONS`.
+        let src_explicit = br#"{
+            "zarr_format": 3, "shape": [8, 8], "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
+            "fill_value": "NaN",
+            "dimension_names": ["y", "x"],
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"]}
+        }"#;
+        let m2 = ArrayMeta::from_v3(src_explicit).unwrap();
+        assert_eq!(m2.dimension_names, Some(vec![Some("y".into()), Some("x".into())]));
     }
 
     #[test]
