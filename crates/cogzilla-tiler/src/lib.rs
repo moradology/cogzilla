@@ -291,8 +291,8 @@ pub use cogzilla_zarr::FsStore;
 #[cfg(feature = "zarr")]
 pub use cogzilla_zarr::{
     ArrayMeta, ArrangedDims, CfTimeUnits, CoordValues, GroupView, IcechunkRef, SelectedVariable,
-    TemporalParams, TemporalSlice, ZarrCaps, ZarrError, ZarrErrorKind, ZarrGeo, ZarrHierarchy,
-    ZarrStore, read_coord_1d_values,
+    ShardIndexTail, TemporalParams, TemporalSlice, VirtualChunkResolver, ZarrCaps, ZarrError,
+    ZarrErrorKind, ZarrGeo, ZarrHierarchy, ZarrNode, ZarrStore, read_coord_1d_values,
 };
 #[cfg(feature = "parquet")]
 pub use cogzilla_zonal::wkb_to_zone_geometry;
