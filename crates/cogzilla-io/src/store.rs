@@ -49,9 +49,12 @@ fn decode_tile_rows_for_mode<const APPLY_MASK: bool>(
         ValiditySidecar::Mask(_)
     );
     if has_authoritative_mask && !ifd.layout.extra_samples.is_empty() {
-        let mut layout = ifd.layout.clone();
-        layout.extra_samples.clear();
-        decode_tile_rows_with_nodata(compressed, &layout, nodata, actual_rows)
+        cogzilla_codec::decode_tile_rows_ignoring_alpha_with_nodata(
+            compressed,
+            &ifd.layout,
+            nodata,
+            actual_rows,
+        )
     } else {
         decode_tile_rows_with_nodata(compressed, &ifd.layout, nodata, actual_rows)
     }

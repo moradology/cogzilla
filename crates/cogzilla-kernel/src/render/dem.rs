@@ -500,11 +500,10 @@ pub fn render_terrain_tile<const N: usize>(
 }
 
 /// Rescale denominator preserving sign for inverted stretches (`min > max`) and negative
-/// GDAL `scale` (when unscaling), while avoiding division by zero on degenerate `min == max`.
+/// GDAL `scale` (when unscaling), delegating to [`cogzilla_raster::safe_rescale_denom`].
 #[inline(always)]
 pub fn safe_rescale_denom(min: f32, max: f32) -> f32 {
-    let d = max - min;
-    if d.abs() < 1e-12 { 1e-12 } else { d }
+    cogzilla_raster::safe_rescale_denom(min, max)
 }
 
 /// numpy's gradient along one axis at a pixel `c` between `lo` and `hi`, in elevation per

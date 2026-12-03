@@ -88,6 +88,11 @@ pub async fn query_catalog_windows_with_assets(
     grid: Option<SampleGrid>,
     assets: &[String],
 ) -> Result<Vec<Vec<String>>, TilerError> {
+    if assets.len() > 1 {
+        return Err(TilerError::BadRequest(
+            "multi-asset selection (?assets=a&assets=b) is not supported on temporal catalog mosaics; specify a single asset".into(),
+        ));
+    }
     let mut out = Vec::with_capacity(windows.len());
     for (idx, w) in windows.iter().enumerate() {
         let win_grid = (w.selection == Selection::First).then_some(grid).flatten();

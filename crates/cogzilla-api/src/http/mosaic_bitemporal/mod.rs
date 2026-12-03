@@ -196,9 +196,10 @@ async fn render_temporal_mosaic_bbox(
     let eff_fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { fmt };
     let grid = SampleGrid::for_image(out_w.max(1), out_h.max(1), dst_epsg == 3857);
     let win_dts: Vec<String> = pq
-        .temporal_windows()
-        .map(|ws| ws.into_iter().map(|w| w.datetime).collect())
-        .unwrap_or_default();
+        .temporal_windows()?
+        .into_iter()
+        .map(|w| w.datetime)
+        .collect();
     let window_urls = cogzilla_tiler::mosaic::bitemporal::query_catalog_windows_with_assets(
         catalog,
         &windows,

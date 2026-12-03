@@ -562,13 +562,13 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
         }
         Bytes::from(raw)
     } else {
-        let absent = if unscale || return_mask {
-            None
-        } else {
+        let absent = crate::output::select::npy_absent_fill(
+            unscale,
+            return_mask,
             nodata_override
                 .or(cog.index.nodata_f64)
-                .or_else(|| cog.index.nodata.map(f64::from))
-        };
+                .or_else(|| cog.index.nodata.map(f64::from)),
+        );
         let round = crate::array_type::ArrayRule::Data {
             unscale,
             resampled: resample != ResampleMode::Nearest,
