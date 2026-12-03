@@ -85,20 +85,25 @@ pub fn scene_data_bands_and_dtype(cogs: &[Arc<OpenedCog>]) -> (u16, SampleType) 
     }
 }
 
-/// Concurrently probe up to 63 scene headers (bounded to 8 in-flight opens) to widen the
+/// Concurrently probe scene headers (bounded to 8 in-flight opens) to widen an optional
 /// initial sample type before choosing `f32` vs `f64` or 16-bit PNG output formats.
+/// Callers should cap the number of scenes before flattening into `uris`.
 pub async fn prescan_widest_sample_type<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     uris: Vec<String>,
-    initial: SampleType,
-) -> SampleType {
+    initial: Option<SampleType>,
+) -> Option<SampleType> {
     let mut widest = initial;
-    let mut stream = futures_util::stream::iter(uris.into_iter().take(63))
+    let mut stream = futures_util::stream::iter(uris)
         .map(|href| async move { tiler.open_cog(&href).await })
         .buffer_unordered(8);
     while let Some(res) = stream.next().await {
         if let Ok(cog) = res {
-            widest = wider_type(widest, cog.index.full_res().sample_type);
+            let st = cog.index.full_res().sample_type;
+            widest = Some(match widest {
+                Some(prev) => wider_type(prev, st),
+                None => st,
+            });
         }
     }
     widest

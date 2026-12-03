@@ -642,8 +642,10 @@ mod compat {
                 }
             }
             // If a fallback path produced RawF32 instead of Npy, encode it directly rather than
-            // silently returning a blank 16-bit PNG.
-            if let Some(n_px) = (w as usize).checked_mul(h as usize).filter(|&n| n > 0)
+            // silently returning a blank 16-bit PNG (skip when buffer starts with NPY magic so a
+            // non-f32 NPY header is never misinterpreted as float32 pixels).
+            if !data.starts_with(b"\x93NUMPY")
+                && let Some(n_px) = (w as usize).checked_mul(h as usize).filter(|&n| n > 0)
                 && let Some(row_bytes) = n_px.checked_mul(4)
             {
                 let n_bands = data.len() / row_bytes;

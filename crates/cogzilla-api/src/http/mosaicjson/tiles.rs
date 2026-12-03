@@ -244,13 +244,14 @@ pub(super) async fn render_mosaic_endpoint_tile(
                         || ct == crate::http::format::GEOTIFF_CONTENT_TYPE
                         || may_need_u16_png)
                 {
-                    let uris: Vec<String> = scenes.iter().skip(1).flat_map(|s| s.iter().cloned()).take(63).collect();
+                    let uris: Vec<String> = scenes.iter().skip(1).take(63).flat_map(|s| s.iter().cloned()).collect();
                     st = cogzilla_tiler::mosaic::render_ops::prescan_widest_sample_type(
                         &engine.tiler,
                         uris,
-                        st,
+                        Some(st),
                     )
-                    .await;
+                    .await
+                    .unwrap_or(st);
                 }
                 if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy)
                     || ct == crate::http::format::GEOTIFF_CONTENT_TYPE

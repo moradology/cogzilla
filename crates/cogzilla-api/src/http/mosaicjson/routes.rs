@@ -251,9 +251,10 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
             st = cogzilla_tiler::mosaic::render_ops::prescan_widest_sample_type(
                 &engine.tiler,
                 uris,
-                st,
+                Some(st),
             )
-            .await;
+            .await
+            .unwrap_or(st);
         }
         if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy)
             || ct == crate::http::format::GEOTIFF_CONTENT_TYPE

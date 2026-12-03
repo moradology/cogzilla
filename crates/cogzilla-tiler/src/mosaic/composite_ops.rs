@@ -168,11 +168,8 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             || ct == GEOTIFF_CONTENT_TYPE
             || (ct == "image/png" && !opts.unscale && !opts.has_custom_colormap && opts.color_formula.is_none()))
     {
-        let uris: Vec<String> = scenes.iter().flat_map(|s| s.iter().cloned()).take(63).collect();
-        Some(
-            crate::mosaic::render_ops::prescan_widest_sample_type(tiler, uris, SampleType::Uint8)
-                .await,
-        )
+        let uris: Vec<String> = scenes.iter().take(64).flat_map(|s| s.iter().cloned()).collect();
+        crate::mosaic::render_ops::prescan_widest_sample_type(tiler, uris, None).await
     } else {
         None
     };
