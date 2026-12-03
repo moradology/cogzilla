@@ -662,3 +662,159 @@ async fn zarr_error_handling_missing_store_invalid_variable_group_and_oob_read()
         "OOB read values must all be NaN"
     );
 }
+
+#[tokio::test]
+async fn zarr_render_preserves_utm_epsg_geokey_and_rejects_unsupported_style_and_honors_caps() {
+    let store = MemoryByteStore::new();
+    let values: [f32; 16] = std::array::from_fn(|i| 10.0 + i as f32 * 5.0);
+    insert_v2_2d_store(&store, "mem://v2_utm_1624.zarr", &values);
+    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+    let reader = ctx
+        .open_zarr(
+            "mem://v2_utm_1624.zarr",
+            Some("temp"),
+            None,
+            &ZarrOpenOpts::default_pinned(),
+        )
+        .await
+        .expect("open v2 store");
+
+    // Fixture covers lon 0..4, lat 0..4 -> UTM 31N = EPSG:32631.
+    let utm31 = CrsModel::from_epsg(32631).expect("EPSG:32631");
+    let (minx, miny) = utm31.from_lonlat_deg(0.5, 0.5);
+    let (maxx, maxy) = utm31.from_lonlat_deg(3.5, 3.5);
+    let utm_box = GeoBox::from_bbox_epsg([minx, miny, maxx, maxy], 32631, 4, 4)
+        .expect("utm geobox");
+    let tif_plan = RenderPlan::new(
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 200.0),
+            colormap: ColormapName::Grayscale,
+        },
+        TilerOutputFormat::GeoTiff(Default::default()),
+    );
+    let tif = reader
+        .render(&utm_box, &tif_plan)
+        .await
+        .expect("render utm geotiff");
+    assert_eq!(tif.content_type, "image/tiff; application=geotiff");
+    let parsed = cogzilla_tiff::parse_cog(&tif.bytes).expect("parse rendered geotiff");
+    assert_eq!(
+        parsed.epsg(),
+        Some(32631),
+        "projected UTM GeoTIFF must carry GeoKey 3072 == 32631, not 4326"
+    );
+
+    // 2. Unsupported RenderStyle (e.g. Rgb) returns explicit NotImplemented instead of silently falling back.
+    let rgb_plan = RenderPlan::new(
+        RenderStyle::Rgb {
+            bands_1based: [1, 1, 1],
+            rescale_min: [0.0; 3],
+            rescale_max: [255.0; 3],
+        },
+        TilerOutputFormat::Raster(OutputFormat::Png),
+    );
+    let err = reader.render(&utm_box, &rgb_plan).await.unwrap_err();
+    assert!(
+        matches!(err, TilerError::NotImplemented(_)),
+        "expected NotImplemented for RenderStyle::Rgb on ZarrReader, got {err:?}"
+    );
+
+    // 3. Per-reader ZarrCaps (1-byte chunk limit) must be enforced during render, not just read.
+    let mut tiny_caps = cogzilla_zarr::ZarrCaps::from_env();
+    tiny_caps.max_decoded_window_bytes = 1;
+    let capped_reader = ctx
+        .open_zarr(
+            "mem://v2_utm_1624.zarr",
+            Some("temp"),
+            None,
+            &ZarrOpenOpts {
+                caps: Some(tiny_caps),
+                ..ZarrOpenOpts::default_pinned()
+            },
+        )
+        .await
+        .expect("open capped store");
+    let png_plan = RenderPlan::new(
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 200.0),
+            colormap: ColormapName::Grayscale,
+        },
+        TilerOutputFormat::Raster(OutputFormat::Png),
+    );
+    assert!(
+        capped_reader.render(&utm_box, &png_plan).await.is_err(),
+        "per-reader max_chunk_bytes=1 must fail during render"
+    );
+}
+
+#[tokio::test]
+async fn zarr_render_tile_raster_honors_spec_expr_even_when_opts_flag_is_false() {
+    let store = MemoryByteStore::new();
+    let values: [f32; 16] = std::array::from_fn(|i| 10.0 + i as f32 * 5.0);
+    insert_v2_2d_store(&store, "mem://v2_expr_1624.zarr", &values);
+    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+    let reader = ctx
+        .open_zarr(
+            "mem://v2_expr_1624.zarr",
+            Some("temp"),
+            None,
+            &ZarrOpenOpts::default_pinned(),
+        )
+        .await
+        .expect("open v2 store");
+
+    let expr = ExprProgram::compile("b1 * 2").expect("compile b1 * 2");
+    // Deliberately leave opts.has_expression = false (default) while setting spec.expr = Some(...).
+    let opts = cogzilla_tiler::ZarrRenderOpts {
+        resample: cogzilla_kernel::ResampleMode::Nearest,
+        ..Default::default()
+    };
+    let spec_expr = cogzilla_tiler::ZarrRenderSpec {
+        expr: Some(expr),
+        ..Default::default()
+    };
+    let spec_plain = cogzilla_tiler::ZarrRenderSpec::default();
+    let bounds = [0.0, 0.0, 4.0, 4.0];
+    let coord = cogzilla_proj::TileCoord { z: 0, x: 0, y: 0 };
+
+    let plain_256 = reader
+        .render_tile_raster(
+            "WorldCRS84Quad",
+            4326,
+            coord,
+            &CrsModel::Geographic,
+            bounds,
+            256,
+            256,
+            0.0,
+            &opts,
+            &spec_plain,
+            OutputFormat::Npy,
+            "application/x-binary",
+        )
+        .await
+        .expect("plain 256 npy");
+    let doubled_256 = reader
+        .render_tile_raster(
+            "WorldCRS84Quad",
+            4326,
+            coord,
+            &CrsModel::Geographic,
+            bounds,
+            256,
+            256,
+            0.0,
+            &opts,
+            &spec_expr,
+            OutputFormat::Npy,
+            "application/x-binary",
+        )
+        .await
+        .expect("doubled 256 npy");
+    assert_ne!(
+        plain_256.bytes, doubled_256.bytes,
+        "256px fast-path must not drop spec.expr when opts.has_expression is false"
+    );
+}

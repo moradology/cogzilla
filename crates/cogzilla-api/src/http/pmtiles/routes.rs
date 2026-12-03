@@ -570,6 +570,29 @@ async fn handle_tile(
                 |data_bands, sample_type| {
                     let style = crate::http::band_request::build_render_style(pq, data_bands, sample_type)?;
                     let eff_fmt = geotiff_render_format(base_fmt, content_type, pq, None, &style, sample_type, false);
+                    if !matches!(
+                        eff_fmt,
+                        OutputFormat::RawF32
+                            | OutputFormat::RawF64
+                            | OutputFormat::Npy
+                            | OutputFormat::NpyF64
+                    ) {
+                        match style {
+                            cogzilla_tiler::RenderStyle::MultiBand { .. } => {
+                                return Err(TilerError::BadRequest(
+                                    "multi-band bidx (2 or 4..=15 bands) is only supported for numeric .tif, .npy, or .f32 output"
+                                        .into(),
+                                ));
+                            }
+                            cogzilla_tiler::RenderStyle::ExprMulti { .. } => {
+                                return Err(TilerError::BadRequest(
+                                    "multi-expression output (2 or 4..=15 expressions) is only supported for numeric .tif, .npy, or .f32 output"
+                                        .into(),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
                     let bands = crate::http::band_request::build_band_request_from_style(&style)?;
                     Ok((bands, eff_fmt))
                 },

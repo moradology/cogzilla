@@ -441,6 +441,14 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrRectScalarParams<'_, Z> {
 pub async fn render_zarr_rect_scalar_plane<Z: ZarrStore>(
     params: ZarrRectScalarParams<'_, Z>,
 ) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
+    let caps = ZarrCaps::from_env();
+    render_zarr_rect_scalar_plane_with_caps(params, &caps).await
+}
+
+pub(crate) async fn render_zarr_rect_scalar_plane_with_caps<Z: ZarrStore>(
+    params: ZarrRectScalarParams<'_, Z>,
+    caps: &ZarrCaps,
+) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
     let ZarrRectScalarParams {
         store,
         caches,
@@ -478,7 +486,6 @@ pub async fn render_zarr_rect_scalar_plane<Z: ZarrStore>(
         });
     };
 
-    let caps = ZarrCaps::from_env();
     let wb = read_zarr_window(&ZarrWindowReadParams {
         store,
         caches,
@@ -489,7 +496,7 @@ pub async fn render_zarr_rect_scalar_plane<Z: ZarrStore>(
         x1: built.wx1,
         y1: built.wy1,
         max_concurrency: 16,
-        caps: &caps,
+        caps,
         nodata: opts.nodata,
         unscale: opts.unscale,
         gpu,
@@ -560,6 +567,14 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrCoordsRenderParams<'_, Z> {
 pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
     params: &ZarrCoordsRenderParams<'_, Z>,
 ) -> Result<(Bytes, crate::plan::RenderPath), ZarrError> {
+    let caps = ZarrCaps::from_env();
+    render_zarr_coords_to_bytes_with_path_and_caps(params, &caps).await
+}
+
+pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>(
+    params: &ZarrCoordsRenderParams<'_, Z>,
+    caps: &ZarrCaps,
+) -> Result<(Bytes, crate::plan::RenderPath), ZarrError> {
     let ZarrCoordsRenderParams {
         gpu,
         stats,
@@ -580,6 +595,8 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
         spec,
         fmt,
     } = *params;
+    let norm_opts = crate::zarr::selection::normalize_render_opts(opts, spec);
+    let opts = &norm_opts;
     use crate::plan::RenderPath;
     if let Some(ZarrAlg::Vector(name)) = spec.alg {
         return Err(ZarrError::InvalidSelection {
@@ -608,7 +625,6 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
         });
     };
 
-    let caps = ZarrCaps::from_env();
     if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
         && spec.expr.is_none()
         && spec.alg.is_none()
@@ -627,7 +643,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
         )
         .with_slices(&sel_var.dims, pinned)
         .with_concurrency(16)
-        .with_caps(caps)
+        .with_caps(*caps)
         .read_chunk_window_exact_int64(store, opts.nodata)
         .await?;
         caches.record_exact_int64_window_metrics(&exact_win);
@@ -660,7 +676,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
         x1: built.wx1,
         y1: built.wy1,
         max_concurrency: 16,
-        caps: &caps,
+        caps,
         nodata: opts.nodata,
         unscale: opts.unscale,
         gpu: temporal_gpu,
@@ -762,7 +778,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
                 x1: halo_built.wx1,
                 y1: halo_built.wy1,
                 max_concurrency: 16,
-                caps: &caps,
+                caps,
                 nodata: opts.nodata,
                 unscale: opts.unscale,
                 gpu: temporal_gpu,

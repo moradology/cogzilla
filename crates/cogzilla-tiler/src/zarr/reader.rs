@@ -40,15 +40,14 @@ use super::ops::eval_scalar_plane_expr_f64;
 use super::render::{
     ZarrAlg, ZarrBandSelection, ZarrCoordsRenderParams, ZarrRectScalarParams, ZarrRenderOpts,
     ZarrRenderSpec, ZarrSelectionParams, ZarrWindowReadParams, configure_band_source,
-    read_zarr_window, render_zarr_coords_to_bytes_with_path, render_zarr_rect_scalar_plane,
-    resolve_zarr_selection,
+    read_zarr_window, resolve_zarr_selection,
 };
 use super::store_adapter::{ByteStoreZarrAdapter, ZarrByteStore, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_with_ref;
 use super::tile::{
     ZarrPointQueryParams, ZarrTileRenderParams, ZarrWholeStatsParams,
     compute_zarr_whole_stats_bands_json, compute_zarr_whole_stats_json,
-    query_zarr_point_bands_result, query_zarr_point_result, render_zarr_tile_raster_bytes_with_path,
+    query_zarr_point_bands_result, query_zarr_point_result,
 };
 use super::zonal::{
     ZarrMaskStatsParams, compute_zarr_mask_stats, compute_zarr_mask_stats_bands,
@@ -535,10 +534,6 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             geobox.clone()
         };
         let dst_bounds = target_geobox.bounds();
-        let dst_epsg = match &target_geobox.crs {
-            CrsModel::Epsg3857 => 3857u16,
-            _ => 4326u16,
-        };
         let out_w = target_geobox.width;
         let out_h = target_geobox.height;
 
@@ -571,23 +566,27 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             };
             render_opts.has_expression = render_spec.expr.is_some();
             let sel_var = self.asset.selected_variable();
-            let (plane, render_spec, _) = render_zarr_rect_scalar_plane(ZarrRectScalarParams {
-                store: &self.asset.store,
-                caches: &self.asset.caches,
-                sel_var: &sel_var,
-                geo: &self.asset.geo,
-                selection: &self.selection,
-                dst_crs: &target_geobox.crs,
-                dst_bounds,
-                out_w,
-                out_h,
-                opts: &render_opts,
-                spec: render_spec,
-                mode_override: None,
-                gpu: self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
-            })
-            .await
-            .map_err(TilerError::Zarr)?;
+            let (plane, render_spec, _) =
+                crate::zarr::render::render_zarr_rect_scalar_plane_with_caps(
+                    ZarrRectScalarParams {
+                        store: &self.asset.store,
+                        caches: &self.asset.caches,
+                        sel_var: &sel_var,
+                        geo: &self.asset.geo,
+                        selection: &self.selection,
+                        dst_crs: &target_geobox.crs,
+                        dst_bounds,
+                        out_w,
+                        out_h,
+                        opts: &render_opts,
+                        spec: render_spec,
+                        mode_override: None,
+                        gpu: self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
+                    },
+                    &self.asset.caps,
+                )
+                .await
+                .map_err(TilerError::Zarr)?;
             let vals = eval_scalar_plane_expr_f64(plane, &render_spec);
             let grid = cogzilla_kernel::vector::ContourGrid::from_pixel_centers(
                 dst_bounds,
@@ -733,44 +732,70 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 opts.colormap = *colormap;
                 opts.colormap_explicit = true;
             }
-            _ => {}
+            RenderStyle::Rgb { .. }
+            | RenderStyle::Spectral { .. }
+            | RenderStyle::SarRgb { .. }
+            | RenderStyle::LuptonRgb { .. }
+            | RenderStyle::MultiBand { .. }
+            | RenderStyle::ExprRgb { .. }
+            | RenderStyle::ExprMulti { .. }
+            | RenderStyle::Pansharpen { .. }
+            | RenderStyle::ComplexCoherence { .. }
+            | RenderStyle::Vector { .. } => {
+                return Err(TilerError::NotImplemented(format!(
+                    "ZarrReader::render does not support {:?}",
+                    plan.style
+                )));
+            }
         }
 
-        let (fmt, content_type) = match &plan.format {
+        let (fmt, content_type, requires_geotiff_epsg) = match &plan.format {
             TilerOutputFormat::GeoTiff(topt) => {
                 opts.tiff_options = *topt;
-                (OutputFormat::RawF32, "image/tiff; application=geotiff")
+                (OutputFormat::RawF32, "image/tiff; application=geotiff", true)
             }
-            TilerOutputFormat::Raster(f) => (*f, raster_content_type(*f)),
-            TilerOutputFormat::Auto => (OutputFormat::Png, "image/png"),
+            TilerOutputFormat::Raster(f) => (
+                *f,
+                raster_content_type(*f),
+                matches!(f, OutputFormat::RawF32 | OutputFormat::RawF64),
+            ),
+            TilerOutputFormat::Auto => (OutputFormat::Png, "image/png", false),
             TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => {
                 return Err(TilerError::BadRequest(
                     "vector format requires RenderStyle::Vector".into(),
                 ));
             }
         };
+        let dst_epsg = if requires_geotiff_epsg {
+            crate::reader::geobox_geotiff_epsg(&target_geobox)?
+        } else {
+            crate::reader::geobox_geotiff_epsg(&target_geobox).unwrap_or(4326)
+        };
 
         let sel_var = self.asset.selected_variable();
-        let (bytes, path) = render_zarr_coords_to_bytes_with_path(&ZarrCoordsRenderParams {
-            gpu: self.gpu.as_deref(),
-            stats: self.stats.as_deref(),
-            caches: &self.asset.caches,
-            store_url: &self.asset.store_url,
-            validator: &self.asset.validator,
-            store: &self.asset.store,
-            sel_var: &sel_var,
-            geo: &self.asset.geo,
-            selection: &self.selection,
-            dst_crs: &target_geobox.crs,
-            dst_bounds,
-            dst_epsg,
-            out_w,
-            out_h,
-            poly_mask: None,
-            opts: &opts,
-            spec: &spec,
-            fmt,
-        })
+        let (bytes, path) = crate::zarr::render::render_zarr_coords_to_bytes_with_path_and_caps(
+            &ZarrCoordsRenderParams {
+                gpu: self.gpu.as_deref(),
+                stats: self.stats.as_deref(),
+                caches: &self.asset.caches,
+                store_url: &self.asset.store_url,
+                validator: &self.asset.validator,
+                store: &self.asset.store,
+                sel_var: &sel_var,
+                geo: &self.asset.geo,
+                selection: &self.selection,
+                dst_crs: &target_geobox.crs,
+                dst_bounds,
+                dst_epsg,
+                out_w,
+                out_h,
+                poly_mask: None,
+                opts: &opts,
+                spec: &spec,
+                fmt,
+            },
+            &self.asset.caps,
+        )
         .await
         .map_err(TilerError::Zarr)?;
 
@@ -800,29 +825,33 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         content_type: &'static str,
     ) -> Result<EncodedOutput, ZarrError> {
         let sel_var = self.asset.selected_variable();
-        let (bytes, path) = render_zarr_tile_raster_bytes_with_path(&ZarrTileRenderParams {
-            gpu: self.gpu.as_deref(),
-            stats: self.stats.as_deref(),
-            caches: &self.asset.caches,
-            store_url: &self.asset.store_url,
-            validator: &self.asset.validator,
-            store: &self.asset.store,
-            sel_var: &sel_var,
-            geo: &self.asset.geo,
-            selection: &self.selection,
-            tms_id,
-            tms_epsg,
-            coord,
-            dst_crs,
-            tile_bounds,
-            tile_size,
-            out_dim,
-            buffer,
-            opts,
-            spec,
-            fmt,
-        })
-        .await?;
+        let (bytes, path) =
+            crate::zarr::tile::render_zarr_tile_raster_bytes_with_path_and_caps(
+                &ZarrTileRenderParams {
+                    gpu: self.gpu.as_deref(),
+                    stats: self.stats.as_deref(),
+                    caches: &self.asset.caches,
+                    store_url: &self.asset.store_url,
+                    validator: &self.asset.validator,
+                    store: &self.asset.store,
+                    sel_var: &sel_var,
+                    geo: &self.asset.geo,
+                    selection: &self.selection,
+                    tms_id,
+                    tms_epsg,
+                    coord,
+                    dst_crs,
+                    tile_bounds,
+                    tile_size,
+                    out_dim,
+                    buffer,
+                    opts,
+                    spec,
+                    fmt,
+                },
+                &self.asset.caps,
+            )
+            .await?;
         Ok(EncodedOutput {
             bytes,
             content_type,
@@ -847,26 +876,29 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         content_type: &'static str,
     ) -> Result<EncodedOutput, ZarrError> {
         let sel_var = self.asset.selected_variable();
-        let (bytes, path) = render_zarr_coords_to_bytes_with_path(&ZarrCoordsRenderParams {
-            gpu: self.gpu.as_deref(),
-            stats: self.stats.as_deref(),
-            caches: &self.asset.caches,
-            store_url: &self.asset.store_url,
-            validator: &self.asset.validator,
-            store: &self.asset.store,
-            sel_var: &sel_var,
-            geo: &self.asset.geo,
-            selection: &self.selection,
-            dst_crs,
-            dst_bounds,
-            dst_epsg,
-            out_w,
-            out_h,
-            poly_mask,
-            opts,
-            spec,
-            fmt,
-        })
+        let (bytes, path) = crate::zarr::render::render_zarr_coords_to_bytes_with_path_and_caps(
+            &ZarrCoordsRenderParams {
+                gpu: self.gpu.as_deref(),
+                stats: self.stats.as_deref(),
+                caches: &self.asset.caches,
+                store_url: &self.asset.store_url,
+                validator: &self.asset.validator,
+                store: &self.asset.store,
+                sel_var: &sel_var,
+                geo: &self.asset.geo,
+                selection: &self.selection,
+                dst_crs,
+                dst_bounds,
+                dst_epsg,
+                out_w,
+                out_h,
+                poly_mask,
+                opts,
+                spec,
+                fmt,
+            },
+            &self.asset.caps,
+        )
         .await?;
         Ok(EncodedOutput {
             bytes,
@@ -888,21 +920,24 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         resample_override: Option<ResampleMode>,
     ) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
         let sel_var = self.asset.selected_variable();
-        render_zarr_rect_scalar_plane(ZarrRectScalarParams {
-            store: &self.asset.store,
-            caches: &self.asset.caches,
-            sel_var: &sel_var,
-            geo: &self.asset.geo,
-            selection: &self.selection,
-            dst_crs,
-            dst_bounds,
-            out_w,
-            out_h,
-            opts,
-            spec,
-            mode_override: resample_override,
-            gpu: self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
-        })
+        crate::zarr::render::render_zarr_rect_scalar_plane_with_caps(
+            ZarrRectScalarParams {
+                store: &self.asset.store,
+                caches: &self.asset.caches,
+                sel_var: &sel_var,
+                geo: &self.asset.geo,
+                selection: &self.selection,
+                dst_crs,
+                dst_bounds,
+                out_w,
+                out_h,
+                opts,
+                spec,
+                mode_override: resample_override,
+                gpu: self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
+            },
+            &self.asset.caps,
+        )
         .await
     }
 
