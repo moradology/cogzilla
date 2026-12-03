@@ -634,6 +634,12 @@ impl AimdLimiter {
         }
         // Reserve the per-class window first via bounded CAS so a rejected Heavy request never
         // momentarily increments `total_in_flight` and transiently sheds a concurrent Tile (#1625).
+        //
+        // Intentional trade-off (#1676): a request that takes a class slot and then fails the
+        // aggregate cap below holds its class slot for a few nanoseconds until `abort_reserve()`,
+        // which can transiently shed a concurrent same-class request if an aggregate permit is
+        // freed in that window. Accepting this narrow lock-free window is deliberate rather than
+        // adding cross-counter locking or complex packed CAS loops.
         let win = self.window(class);
         if !win.try_reserve(self.epoch) {
             win.rejected_429.fetch_add(1, Ordering::Relaxed);
