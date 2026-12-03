@@ -418,3 +418,373 @@ pub(super) async fn resolve_stac_epochs_for_render(
     if clear_bidx { pq.bidx.clear(); }
     Ok(expanded)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::query::parse_query as parse_query_opt;
+    use crate::stac::stac_item_from_json;
+    use cogzilla_tiler::deps::proj::CrsModel;
+    use cogzilla_tiler::deps::raster::SampleType;
+    use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+    use std::path::PathBuf;
+
+    fn parse_query(raw: &str) -> ParsedQuery {
+        parse_query_opt((!raw.is_empty()).then_some(raw))
+    }
+
+    struct TempFile(PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn write_tiny_cog(tag: &str, bounds: [f64; 4], fill: f64) -> TempFile {
+        let path = std::env::temp_dir().join(format!(
+            "cogzilla_stac_helpers_{tag}_{}.tif",
+            std::process::id()
+        ));
+        let tif = write_geotiff_typed_f64(
+            &[fill; 16],
+            1,
+            SampleType::Uint8,
+            GeoTiffGridSpec::uncompressed(4, 4, bounds, 4326, false),
+        );
+        std::fs::write(&path, tif.as_ref()).expect("write synthetic cog");
+        TempFile(path)
+    }
+
+    fn item_json_with_assets(
+        id: &str,
+        bbox: [f64; 4],
+        red_href: &str,
+        nir_href: &str,
+        zarr_href: Option<&str>,
+    ) -> serde_json::Value {
+        let mut assets = serde_json::json!({
+            "red": {
+                "href": red_href,
+                "type": "image/tiff; application=geotiff; profile=cloud-optimized"
+            },
+            "red_dup": {
+                "href": red_href,
+                "type": "image/tiff; application=geotiff; profile=cloud-optimized"
+            },
+            "nir": {
+                "href": nir_href,
+                "type": "image/tiff; application=geotiff; profile=cloud-optimized"
+            }
+        });
+        if let Some(zh) = zarr_href {
+            assets["temp"] = serde_json::json!({
+                "href": zh,
+                "type": "application/vnd+zarr"
+            });
+        }
+        serde_json::json!({
+            "type": "Feature",
+            "stac_version": "1.0.0",
+            "id": id,
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[
+                    [bbox[0], bbox[1]], [bbox[2], bbox[1]],
+                    [bbox[2], bbox[3]], [bbox[0], bbox[3]], [bbox[0], bbox[1]]
+                ]]
+            },
+            "bbox": bbox,
+            "properties": { "datetime": "2025-06-01T00:00:00Z" },
+            "links": [],
+            "assets": assets
+        })
+    }
+
+    fn item_with_assets(
+        id: &str,
+        bbox: [f64; 4],
+        red_href: &str,
+        nir_href: &str,
+        zarr_href: Option<&str>,
+    ) -> Arc<StacItem> {
+        let json = item_json_with_assets(id, bbox, red_href, nir_href, zarr_href);
+        let base = std::env::temp_dir().join("cogzilla_stac_base_item.json");
+        Arc::new(stac_item_from_json(&json, &base.to_string_lossy()))
+    }
+
+    fn write_item_json(tag: &str, json: &serde_json::Value) -> TempFile {
+        let path = std::env::temp_dir().join(format!(
+            "cogzilla_stac_helpers_{tag}_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, serde_json::to_vec(json).unwrap()).expect("write synthetic stac item");
+        TempFile(path)
+    }
+
+    #[test]
+    fn push_unique_url_deduplicates_preserving_order() {
+        let mut urls = Vec::new();
+        push_unique_url(&mut urls, "https://a.example/1.tif");
+        push_unique_url(&mut urls, "https://a.example/2.tif");
+        push_unique_url(&mut urls, "https://a.example/1.tif");
+        push_unique_url(&mut urls, "https://a.example/3.tif");
+        assert_eq!(
+            urls,
+            vec![
+                "https://a.example/1.tif".to_string(),
+                "https://a.example/2.tif".to_string(),
+                "https://a.example/3.tif".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_stac_tile_assets_single_epoch_handles_cogs_zarr_dedup_expr_and_errors() {
+        let engine = TileEngine::new(1024 * 1024);
+        let item = item_with_assets(
+            "single-1",
+            [0.0, 0.0, 1.0, 1.0],
+            "https://example.com/red.tif",
+            "https://example.com/nir.tif",
+            Some("https://example.com/temp.zarr"),
+        );
+        let src = StacSource::Item(Arc::clone(&item));
+
+        // Duplicate href across red + red_dup is deduplicated in cog_urls
+        let pq_dup = parse_query("assets=red&assets=red_dup");
+        let plan_dup = plan_stac_tile_assets(&engine, &src, &pq_dup).await.unwrap();
+        assert_eq!(plan_dup.names, vec!["red", "red_dup"]);
+        assert!(plan_dup.multi_epoch_plan.is_none());
+        assert_eq!(plan_dup.cog_urls, vec!["https://example.com/red.tif"]);
+        assert!(plan_dup.zarr_urls.is_empty());
+
+        // Zarr asset goes to zarr_urls
+        let pq_zarr = parse_query("assets=temp");
+        let plan_zarr = plan_stac_tile_assets(&engine, &src, &pq_zarr).await.unwrap();
+        assert_eq!(plan_zarr.zarr_urls, vec!["https://example.com/temp.zarr"]);
+        assert!(plan_zarr.cog_urls.is_empty());
+
+        // Expression resolves referenced assets without explicit assets=
+        let pq_expr = parse_query("expression=(nir-red)/(nir+red)");
+        let plan_expr = plan_stac_tile_assets(&engine, &src, &pq_expr).await.unwrap();
+        assert_eq!(plan_expr.cog_urls.len(), 2);
+        assert!(plan_expr.cog_urls.contains(&"https://example.com/red.tif".to_string()));
+        assert!(plan_expr.cog_urls.contains(&"https://example.com/nir.tif".to_string()));
+
+        // Unknown asset name leaves cog_urls/zarr_urls empty; item with no assets errors when none requested
+        let pq_missing = parse_query("assets=does_not_exist");
+        let plan_missing = plan_stac_tile_assets(&engine, &src, &pq_missing).await.unwrap();
+        assert!(plan_missing.cog_urls.is_empty() && plan_missing.zarr_urls.is_empty());
+
+        let empty_json = serde_json::json!({
+            "type": "Feature",
+            "stac_version": "1.0.0",
+            "id": "empty",
+            "geometry": null,
+            "properties": {},
+            "links": [],
+            "assets": {}
+        });
+        let empty_item = Arc::new(stac_item_from_json(&empty_json, "/tmp/empty.json"));
+        let pq_empty = parse_query("");
+        assert!(plan_stac_tile_assets(&engine, &StacSource::Item(empty_item), &pq_empty).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn plan_stac_tile_assets_multi_epoch_loads_local_items_offline() {
+        let engine = TileEngine::new(1024 * 1024);
+        let j1 = item_json_with_assets(
+            "ep-1",
+            [0.0, 0.0, 1.0, 1.0],
+            "https://example.com/e1_red.tif",
+            "https://example.com/e1_nir.tif",
+            Some("https://example.com/e1_temp.zarr"),
+        );
+        let j2 = item_json_with_assets(
+            "ep-2",
+            [0.5, 0.5, 1.5, 1.5],
+            "https://example.com/e2_red.tif",
+            "https://example.com/e2_nir.tif",
+            Some("https://example.com/e2_temp.zarr"),
+        );
+        let f1 = write_item_json("multi_plan_1", &j1);
+        let f2 = write_item_json("multi_plan_2", &j2);
+
+        let src = StacSource::Urls(vec![
+            f1.0.to_string_lossy().into_owned(),
+            f2.0.to_string_lossy().into_owned(),
+        ]);
+        let pq = parse_query("assets=red&assets=temp");
+        let plan = plan_stac_tile_assets(&engine, &src, &pq).await.unwrap();
+        assert_eq!(plan.items.len(), 2);
+        assert!(plan.multi_epoch_plan.is_some());
+        assert_eq!(plan.cog_urls.len(), 2);
+        assert_eq!(plan.zarr_urls.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn open_stac_tile_plan_for_render_errors_when_multi_epoch_plan_missing() {
+        let engine = TileEngine::new(1024 * 1024);
+        let item1 = item_with_assets("e1", [0.0, 0.0, 1.0, 1.0], "a.tif", "b.tif", None);
+        let item2 = item_with_assets("e2", [0.0, 0.0, 1.0, 1.0], "c.tif", "d.tif", None);
+        let plan = SelectedStacTilePlan {
+            items: vec![item1, item2],
+            names: vec!["1:red".into(), "2:red".into()],
+            multi_epoch_plan: None,
+            zarr_urls: vec![],
+            cog_urls: vec![],
+        };
+        let mut pq = parse_query("assets=red");
+        let err = open_stac_tile_plan_for_render(&engine, plan, &mut pq, "stac", false)
+            .await
+            .expect_err("missing multi-epoch plan should error");
+        assert!(matches!(err, EngineError::BadRequest(ref s) if s.contains("multi-epoch plan missing")));
+    }
+
+    #[tokio::test]
+    async fn single_and_multi_epoch_cog_helpers_work_offline_with_synthetic_tiffs() {
+        let engine = TileEngine::new(8 * 1024 * 1024);
+        let cog1 = write_tiny_cog("ep1_red", [0.0, 0.0, 2.0, 2.0], 10.0);
+        let cog2 = write_tiny_cog("ep2_red", [1.0, 1.0, 3.0, 3.0], 20.0);
+        let href1 = cog1.0.to_string_lossy().into_owned();
+        let href2 = cog2.0.to_string_lossy().into_owned();
+
+        let item1 = item_with_assets("synth-1", [0.0, 0.0, 2.0, 2.0], &href1, &href1, None);
+
+        // Single-epoch resolve + plan + open + metadata/style/dims/resample helpers
+        let src1 = StacSource::Item(Arc::clone(&item1));
+        let mut pq1 = parse_query("assets=red&resampling=bilinear");
+        let expanded1 = resolve_stac_epochs_for_render(&engine, &src1, &mut pq1, "stac", false)
+            .await
+            .expect("single-epoch resolve");
+        assert_eq!(expanded1.assets.len(), 1);
+        assert_eq!(expanded1.slot_epochs, vec![1]);
+
+        let asset0 = &expanded1.assets[0];
+        let ortho = cogzilla_tiler::ortho::OrthoOptions::default();
+
+        // primary_resample & primary_query_dims_with_ortho
+        assert_eq!(primary_resample(&engine, &pq1, asset0, 4326), ResampleMode::Bilinear);
+        let dims = primary_query_dims_with_ortho(
+            &engine,
+            asset0,
+            &BboxDimsQuery {
+                wgs_bbox: [0.0, 0.0, 2.0, 2.0],
+                dst_bbox: [0.0, 0.0, 2.0, 2.0],
+                dst_crs: &CrsModel::Geographic,
+                q_w: Some(64),
+                q_h: Some(32),
+                max_dim: 256,
+                ortho: &ortho,
+            },
+        );
+        assert_eq!(dims, (64, 32));
+
+        // asset_info_json (default WGS84 + explicit EPSG:3857 bounds_crs)
+        let info_wgs = asset_info_json(&engine, asset0, None, &ortho).unwrap();
+        assert!(info_wgs.get("bounds").is_some());
+        let info_3857 = asset_info_json(&engine, asset0, Some(&(CrsModel::Epsg3857, 3857)), &ortho).unwrap();
+        assert!(info_3857.get("bounds").is_some());
+
+        // build_resolved_style_for_assets & target_grid_asset & stac_reader_from_assets
+        let spec = OutputStyleSpec {
+            default_bands: 1,
+            sample_type: SampleType::Uint8,
+            fmt: cogzilla_tiler::OutputFormat::Png,
+            ct: "image/png",
+            slot_bands: None,
+        };
+        let style = build_resolved_style_for_assets(&engine, &mut pq1, &expanded1.assets, &spec)
+            .await
+            .unwrap();
+        let grid_asset = target_grid_asset(&expanded1.assets, &style);
+        assert!(matches!(grid_asset, StacRasterAsset::Cog(_)));
+        let _reader = stac_reader_from_assets(
+            &engine,
+            &item1,
+            expanded1.names.clone(),
+            &expanded1.assets,
+            expanded1.slot_bands.clone(),
+            None,
+        );
+
+        // check_epochs_intersect_wgs84 short-circuits for <= 1 item
+        assert!(
+            check_epochs_intersect_wgs84(
+                &engine,
+                &[Arc::clone(&item1)],
+                &[],
+                &[],
+                &[1],
+                EpochFootprintMode::Union,
+                [100.0, 50.0, 101.0, 51.0],
+            )
+            .is_ok()
+        );
+
+        // Multi-epoch via local JSON files: plan -> open -> bounds -> overlap check
+        let j1 = item_json_with_assets("synth-1", [0.0, 0.0, 2.0, 2.0], &href1, &href1, None);
+        let j2 = item_json_with_assets("synth-2", [1.0, 1.0, 3.0, 3.0], &href2, &href2, None);
+        let f1 = write_item_json("synth_item_1", &j1);
+        let f2 = write_item_json("synth_item_2", &j2);
+        let src2 = StacSource::Urls(vec![
+            f1.0.to_string_lossy().into_owned(),
+            f2.0.to_string_lossy().into_owned(),
+        ]);
+
+        let mut pq2 = parse_query("assets=red");
+        let plan2 = plan_stac_tile_assets(&engine, &src2, &pq2).await.unwrap();
+        let expanded2 = open_stac_tile_plan_for_render(&engine, plan2, &mut pq2, "stac", false)
+            .await
+            .expect("multi-epoch open");
+        assert_eq!(expanded2.items.len(), 2);
+        assert_eq!(expanded2.assets.len(), 2);
+
+        let epoch_bounds = compute_epochs_wgs84_bounds(
+            &engine,
+            &expanded2.items,
+            Some((
+                &expanded2.assets,
+                &expanded2.slot_epochs,
+                &expanded2.referenced_epochs,
+                expanded2.footprint_mode,
+            )),
+            &pq2,
+        )
+        .await
+        .unwrap();
+        let expected_bounds = match expanded2.footprint_mode {
+            EpochFootprintMode::Intersection => [1.0, 1.0, 2.0, 2.0],
+            EpochFootprintMode::Union => [0.0, 0.0, 3.0, 3.0],
+        };
+        for (got, want) in epoch_bounds.iter().zip(expected_bounds.iter()) {
+            assert!((got - want).abs() < 1e-6, "got {epoch_bounds:?}, want {expected_bounds:?}");
+        }
+
+        // Overlapping query succeeds; disjoint query fails
+        assert!(
+            check_epochs_intersect_wgs84(
+                &engine,
+                &expanded2.items,
+                &expanded2.assets,
+                &expanded2.slot_epochs,
+                &expanded2.referenced_epochs,
+                expanded2.footprint_mode,
+                [0.5, 0.5, 1.5, 1.5],
+            )
+            .is_ok()
+        );
+        assert!(
+            check_epochs_intersect_wgs84(
+                &engine,
+                &expanded2.items,
+                &expanded2.assets,
+                &expanded2.slot_epochs,
+                &expanded2.referenced_epochs,
+                expanded2.footprint_mode,
+                [50.0, 50.0, 51.0, 51.0],
+            )
+            .is_err()
+        );
+    }
+}
