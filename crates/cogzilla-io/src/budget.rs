@@ -12,7 +12,8 @@
 //!   is sized by candidate count (64 to 256 per pass), not by a fixed number of shards, and each
 //!   pass drops the oldest 1/8 (small entries) to 1/64 (large entries) of the window's share of
 //!   the budget, so cost per eviction and occupancy do not depend on the host's shard count. A
-//!   window that yields zero evictions escalates to a full sweep, and
+//!   window that yields zero evictions escalates to a full sweep. Targets that do not implement
+//!   shard sampling fall back to full sweeps with 25% (`limit / 4`) hysteresis, and
 //! - a two-pass eviction loop: Pass 1 drops cold entries whose recency stamp has not advanced;
 //!   Pass 2 drops the oldest skipped entries unconditionally if concurrent reads touched every
 //!   candidate and the cache is still over budget (keeping memory/count strictly bounded under
@@ -95,7 +96,7 @@ impl ByteBudget {
             current: AtomicU64::new(0),
             max: AtomicU64::new(max_bytes),
             evicting: AtomicBool::new(false),
-            clock: AtomicU64::new(1),
+            clock: AtomicU64::new(0),
             shard_cursor: AtomicUsize::new(0),
             sample_window: AtomicUsize::new(1),
         }
@@ -124,9 +125,15 @@ impl ByteBudget {
     }
 
     /// Advance and return a monotonically increasing recency stamp (used on inserts/misses).
+    ///
+    /// Advances `clock` by 2 and returns `old + 1` (`new - 1`) so that:
+    /// - any prior [`Self::touch_hit`] (which reads `<= old`) is strictly older than this insert,
+    /// - any subsequent [`Self::touch_hit`] (which reads `new = old + 2`) is strictly newer than
+    ///   this insert, preserving LRU order between a hit and the preceding insert without tying
+    ///   with the next insert.
     #[inline(always)]
     pub fn touch(&self) -> u64 {
-        self.clock.fetch_add(1, Ordering::Relaxed)
+        self.clock.fetch_add(2, Ordering::Relaxed) + 1
     }
 
     /// Zero-write hot-hit stamp update: only writes to `entry_stamp` if the global clock has
@@ -187,6 +194,12 @@ impl ByteBudget {
         let track_atomic = target.current_usage().is_none();
 
         let mut exhausted_passes = 0u8;
+        // The insert that triggered this call took the newest stamp, `clock - 1` (strictly newer
+        // than any prior `touch_hit`, which took at most `clock - 2`). Pass 1 never removes an
+        // entry stamped at or after `protect_from`, across both inner passes and outer
+        // Dekker-handoff retries (each pass advances the clock, so recomputing it per pass or
+        // retry would expose the triggering entry).
+        let mut protect_from = self.clock.load(Ordering::Relaxed).saturating_sub(1);
 
         loop {
             let limit = limit_fn();
@@ -198,11 +211,6 @@ impl ByteBudget {
             // fence after `Reset::drop` so a racing writer and exiting evictor cannot both miss
             // each other.
             std::sync::atomic::fence(Ordering::SeqCst);
-            // The insert that triggered this call took the newest stamp, `clock - 1`. Pass 1
-            // never removes an entry stamped at or after it, however many passes this call
-            // runs (each pass advances the clock, so comparing against the per-pass clock would
-            // expose that entry from the second pass on).
-            let protect_from = self.clock.load(Ordering::Relaxed).saturating_sub(1);
             // Non-blocking guard: at most 1 worker evicts while all other workers stay lock-free.
             if self
                 .evicting
@@ -226,6 +234,7 @@ impl ByteBudget {
                 let mut sample_shards = self.sample_window.load(Ordering::Relaxed).max(1);
                 let mut total_shards_hint = 1usize;
                 let mut force_full_sweep = false;
+                let mut supports_sampling = true;
                 loop {
                     let limit = limit_fn();
                     let cur = usage();
@@ -234,52 +243,63 @@ impl ByteBudget {
                     }
                     let excess = cur - limit;
 
-                    let (mut candidates, used_full_sweep) = if force_full_sweep {
-                        (target.candidates(), true)
-                    } else {
-                        let start_shard = self
-                            .shard_cursor
-                            .fetch_add(sample_shards, Ordering::Relaxed);
-                        match target.sample_candidates(start_shard, sample_shards) {
-                            Some((cands, total_shards)) => {
-                                total_shards_hint = total_shards.max(1);
-                                let full = sample_shards >= total_shards_hint;
-                                if !full && cands.len() < MIN_SAMPLE_CANDIDATES {
-                                    sample_shards = (sample_shards * 2).min(total_shards_hint);
-                                    self.sample_window.store(sample_shards, Ordering::Relaxed);
-                                    continue;
+                    let (mut candidates, used_full_sweep) =
+                        if force_full_sweep || !supports_sampling {
+                            (target.candidates(), true)
+                        } else {
+                            let start_shard = self
+                                .shard_cursor
+                                .fetch_add(sample_shards, Ordering::Relaxed);
+                            match target.sample_candidates(start_shard, sample_shards) {
+                                Some((cands, total_shards)) => {
+                                    total_shards_hint = total_shards.max(1);
+                                    let full = sample_shards >= total_shards_hint;
+                                    if !full && cands.len() < MIN_SAMPLE_CANDIDATES {
+                                        sample_shards = (sample_shards * 2).min(total_shards_hint);
+                                        self.sample_window.store(sample_shards, Ordering::Relaxed);
+                                        continue;
+                                    }
+                                    if cands.len() > MAX_SAMPLE_CANDIDATES && sample_shards > 1 {
+                                        self.sample_window
+                                            .fetch_min(sample_shards / 2, Ordering::Relaxed);
+                                    }
+                                    (cands, full)
                                 }
-                                if cands.len() > MAX_SAMPLE_CANDIDATES && sample_shards > 1 {
-                                    self.sample_window
-                                        .store(sample_shards / 2, Ordering::Relaxed);
+                                None => {
+                                    supports_sampling = false;
+                                    (target.candidates(), true)
                                 }
-                                (cands, full)
                             }
-                            None => (target.candidates(), true),
-                        }
-                    };
+                        };
 
                     // Drop a fraction of the window's share of the budget; see `MIN_DROP_DIVISOR`.
-                    let window_shards = if used_full_sweep {
-                        total_shards_hint
+                    // Unsampled targets always pay for a full-cache scan, so they keep the
+                    // coarser 25% (`limit / 4`) hysteresis to avoid frequent full sweeps.
+                    let hysteresis = if supports_sampling {
+                        let window_shards = if used_full_sweep {
+                            total_shards_hint
+                        } else {
+                            sample_shards
+                        };
+                        let share = (u128::from(limit) * window_shards as u128
+                            / total_shards_hint as u128) as u64;
+                        let mean_entry = share / candidates.len().max(1) as u64;
+                        let divisor = (mean_entry / DROP_DIVISOR_UNIT)
+                            .clamp(MIN_DROP_DIVISOR, MAX_DROP_DIVISOR);
+                        share / divisor
                     } else {
-                        sample_shards
+                        limit / 4
                     };
-                    let share = (u128::from(limit) * window_shards as u128
-                        / total_shards_hint as u128) as u64;
-                    let mean_entry = share / candidates.len().max(1) as u64;
-                    let divisor =
-                        (mean_entry / DROP_DIVISOR_UNIT).clamp(MIN_DROP_DIVISOR, MAX_DROP_DIVISOR);
-                    let hysteresis = share / divisor;
                     let target_drop = excess.max(hysteresis).max(1);
 
                     if candidates.is_empty() {
                         exhausted = true;
                         break;
                     }
-                    // Advance the clock so a hit during this pass restamps its entry, which makes
-                    // `remove_if_cold` refuse it.
-                    self.clock.fetch_add(1, Ordering::Relaxed);
+                    // Advance the clock by 2 so a hit during this pass restamps its entry (making
+                    // `remove_if_cold` refuse it) and so refreshing `protect_from` to `clock - 1`
+                    // after a Pass-2 full sweep places all pre-pass entries below `protect_from`.
+                    self.clock.fetch_add(2, Ordering::Relaxed);
                     // Sort the full candidate sample so eviction recency is strictly oldest-first
                     // however much of the sample `target_drop` takes.
                     candidates.sort_unstable_by_key(|(stamp, _)| *stamp);
@@ -343,7 +363,17 @@ impl ByteBudget {
                         // Partial shard sample yielded 0 evictions (e.g. pinned entries in sampled
                         // shards); escalate directly to an exact full sweep before giving up.
                         force_full_sweep = true;
-                    } else if total_dropped < target_drop && !used_full_sweep {
+                    } else if used_full_sweep {
+                        // A full sweep made progress; return to sampled windows for any remaining
+                        // passes instead of staying stuck in full-sweep mode.
+                        force_full_sweep = false;
+                        if pass2_dropped > 0 {
+                            // Pass 2 ran on a full sweep, proving no evictable entries
+                            // `< protect_from` remain. Refresh `protect_from` so later passes
+                            // under sustained concurrent writes don't repeatedly stall on Pass 1.
+                            protect_from = self.clock.load(Ordering::Relaxed).saturating_sub(1);
+                        }
+                    } else if total_dropped < target_drop {
                         // Gently widen sample if one shard window wasn't enough to satisfy `target_drop`.
                         sample_shards = (sample_shards * 2).min(total_shards_hint);
                     }
@@ -1214,6 +1244,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     #[test]
     fn shard_sampled_eviction_falls_back_to_full_sweep_when_sample_pinned() {
         // Construct a sharded target where every entry in the first quarter of the shards is
@@ -1444,5 +1475,339 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn touch_hit_before_insert_does_not_tie_or_escalate_to_pass2() {
+        // After a 100% hit-rate burst where every existing entry is stamped via `touch_hit`,
+        // the next insert's `touch()` stamp must be strictly newer than all prior hits so
+        // Pass 1 evicts the prior entries and protects the new insert without escalating to Pass 2.
+        struct PassCountingTarget {
+            map: SyncMap<u64, TestEntry>,
+            budget: ByteBudget,
+            pass1_removals: AtomicUsize,
+            pass2_removals: AtomicUsize,
+        }
+
+        impl EvictTarget for PassCountingTarget {
+            type Key = u64;
+
+            fn candidates(&self) -> Vec<(u64, u64)> {
+                self.map
+                    .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), *k))
+            }
+
+            fn remove_if_cold(&self, key: &u64, expected_stamp: u64) -> Option<u64> {
+                let freed = self
+                    .map
+                    .remove_if(key, |_, v| {
+                        v.last_used.load(Ordering::Relaxed) == expected_stamp
+                    })
+                    .map(|(_, v)| v.bytes);
+                if freed.is_some() {
+                    self.pass1_removals.fetch_add(1, Ordering::Relaxed);
+                }
+                freed
+            }
+
+            fn remove_now(&self, key: &u64) -> Option<u64> {
+                let freed = self.map.remove(key).map(|(_, v)| v.bytes);
+                if freed.is_some() {
+                    self.pass2_removals.fetch_add(1, Ordering::Relaxed);
+                }
+                freed
+            }
+        }
+
+        let target = PassCountingTarget {
+            map: SyncMap::new(),
+            budget: ByteBudget::new(100),
+            pass1_removals: AtomicUsize::new(0),
+            pass2_removals: AtomicUsize::new(0),
+        };
+
+        for k in 0..10u64 {
+            let stamp = target.budget.touch();
+            target.budget.add(10);
+            target.map.insert(
+                k,
+                TestEntry {
+                    bytes: 10,
+                    last_used: AtomicU64::new(stamp),
+                },
+            );
+        }
+        // Hit every existing entry right before the triggering insert.
+        let mut max_hit_stamp = 0u64;
+        for k in 0..10u64 {
+            target.map.with_value(&k, |e| {
+                target.budget.touch_hit(&e.last_used);
+                max_hit_stamp = max_hit_stamp.max(e.last_used.load(Ordering::Relaxed));
+            });
+        }
+
+        // Insert a new entry that trips the budget.
+        let new_stamp = target.budget.touch();
+        assert!(
+            new_stamp > max_hit_stamp,
+            "new insert stamp ({new_stamp}) must be strictly greater than prior touch_hit stamp ({max_hit_stamp})"
+        );
+        target.budget.add(10);
+        target.map.insert(
+            999,
+            TestEntry {
+                bytes: 10,
+                last_used: AtomicU64::new(new_stamp),
+            },
+        );
+        target.budget.evict_to_budget(&target);
+
+        assert!(
+            target.map.contains_key(&999),
+            "triggering insert must survive eviction"
+        );
+        assert!(target.budget.current_bytes() <= target.budget.max_bytes());
+        assert!(
+            target.pass1_removals.load(Ordering::Relaxed) >= 1,
+            "expected Pass 1 to evict prior-hit entries"
+        );
+        assert_eq!(
+            target.pass2_removals.load(Ordering::Relaxed),
+            0,
+            "must not escalate to Pass 2 when prior entries were only hit before the insert"
+        );
+    }
+
+    #[test]
+    fn unsampled_large_entry_target_keeps_quarter_budget_hysteresis() {
+        // Targets that do not implement `sample_candidates` (returning `None`) always pay for a
+        // full sweep, so they keep 25% (`limit / 4`) hysteresis even for large entries.
+        const MIB: u64 = 1024 * 1024;
+        let limit = 64 * MIB;
+        let target = InstrumentedTarget::new(limit);
+        for k in 0..64u64 {
+            target.insert(k, MIB);
+        }
+        assert_eq!(target.budget.current_bytes(), limit);
+
+        // One more 1 MiB insert pushes usage to 65 MiB; `limit / 4` hysteresis = 16 MiB, so
+        // eviction must drop at least 16 MiB (leaving <= 49 MiB, not 64 MiB - 1 MiB).
+        target.insert(64, MIB);
+        assert!(
+            target.budget.current_bytes() <= limit - (limit / 4) + MIB,
+            "expected 25% hysteresis drop for unsampled target, got {} of {}",
+            target.budget.current_bytes(),
+            limit
+        );
+        assert_eq!(target.budget.current_bytes(), target.actual_bytes());
+        assert!(target.map.contains_key(&64));
+    }
+
+    #[test]
+    fn window_halving_never_persists_wider_window() {
+        // When `sample_shards` temporarily doubles locally within an eviction call (because a
+        // pass dropped < target_drop) and a later pass sees > MAX_SAMPLE_CANDIDATES, halving
+        // must use `fetch_min` so it never persists a window wider than `sample_window`.
+        struct HalvingTarget {
+            budget: ByteBudget,
+            calls: AtomicUsize,
+        }
+
+        impl EvictTarget for HalvingTarget {
+            type Key = u64;
+
+            fn candidates(&self) -> Vec<(u64, u64)> {
+                Vec::new()
+            }
+
+            fn sample_candidates(
+                &self,
+                _start_shard: usize,
+                shard_count: usize,
+            ) -> Option<SampledCandidates<u64>> {
+                let call = self.calls.fetch_add(1, Ordering::Relaxed);
+                let count = if call < 2 {
+                    // Return MIN_SAMPLE_CANDIDATES so it doesn't widen-and-continue,
+                    // then remove_if_cold will only drop 1 byte (< target_drop), causing
+                    // local `sample_shards` to double: 2 -> 4 -> 8.
+                    assert_eq!(shard_count, 2usize << call);
+                    MIN_SAMPLE_CANDIDATES
+                } else {
+                    // Local `sample_shards` is now 8 (> persisted 2). Returning > MAX_SAMPLE_CANDIDATES
+                    // triggers halving to `8 / 2 = 4`, which must NOT overwrite persisted `2`.
+                    assert_eq!(shard_count, 8);
+                    MAX_SAMPLE_CANDIDATES + 10
+                };
+                let cands = (0..count as u64).map(|k| (1u64, k)).collect();
+                Some((cands, 64))
+            }
+
+            fn remove_if_cold(&self, key: &u64, _expected_stamp: u64) -> Option<u64> {
+                let call = self.calls.load(Ordering::Relaxed);
+                if call <= 2 {
+                    // Drop only 1 byte on the first key so `0 < total_dropped < target_drop`.
+                    (*key == 0).then_some(1)
+                } else {
+                    // On call 3, drop enough to finish eviction.
+                    Some(1000)
+                }
+            }
+
+            fn remove_now(&self, _key: &u64) -> Option<u64> {
+                None
+            }
+        }
+
+        let target = HalvingTarget {
+            budget: ByteBudget::new(100),
+            calls: AtomicUsize::new(0),
+        };
+        target.budget.sample_window.store(2, Ordering::Relaxed);
+        // Advance clock so candidate stamp 1 < protect_from.
+        target.budget.touch();
+        target.budget.touch();
+        target.budget.add(500);
+
+        target.budget.evict_to_budget(&target);
+        assert_eq!(target.calls.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            target.budget.sample_window.load(Ordering::Relaxed),
+            2,
+            "halving a locally widened window must not persist a wider sample_window"
+        );
+
+        // Conversely, when `sample_window` is genuinely larger than `sample_shards / 2`,
+        // `fetch_min` must still shrink it.
+        struct ShrinkTarget {
+            budget: ByteBudget,
+        }
+        impl EvictTarget for ShrinkTarget {
+            type Key = u64;
+            fn candidates(&self) -> Vec<(u64, u64)> {
+                Vec::new()
+            }
+            fn sample_candidates(
+                &self,
+                _start_shard: usize,
+                shard_count: usize,
+            ) -> Option<SampledCandidates<u64>> {
+                assert_eq!(shard_count, 8);
+                let cands = (0..(MAX_SAMPLE_CANDIDATES + 10) as u64)
+                    .map(|k| (1u64, k))
+                    .collect();
+                Some((cands, 64))
+            }
+            fn remove_if_cold(&self, _key: &u64, _expected_stamp: u64) -> Option<u64> {
+                Some(1000)
+            }
+            fn remove_now(&self, _key: &u64) -> Option<u64> {
+                None
+            }
+        }
+        let shrink = ShrinkTarget {
+            budget: ByteBudget::new(100),
+        };
+        shrink.budget.sample_window.store(8, Ordering::Relaxed);
+        shrink.budget.touch();
+        shrink.budget.touch();
+        shrink.budget.add(500);
+        shrink.budget.evict_to_budget(&shrink);
+        assert_eq!(
+            shrink.budget.sample_window.load(Ordering::Relaxed),
+            4,
+            "sample_window should shrink from 8 to 4 when > MAX_SAMPLE_CANDIDATES are returned"
+        );
+    }
+
+    #[test]
+    fn full_sweep_progress_clears_sticky_flag_and_refreshes_protect_from_after_pass2() {
+        // Verify both parts of recovery after a full-sweep escalation:
+        // 1. Once a full sweep makes progress, `force_full_sweep` clears back to false so the
+        //    next iteration returns to `sample_candidates`.
+        // 2. When Pass 2 runs on that full sweep, `protect_from` refreshes so the next sampled
+        //    pass can evict via Pass 1 (`remove_if_cold`) instead of stalling again.
+        struct RecoveryTarget {
+            budget: ByteBudget,
+            sample_calls: AtomicUsize,
+            full_calls: AtomicUsize,
+            pass1_after_recovery: AtomicUsize,
+            protected_stamp: u64,
+        }
+
+        impl EvictTarget for RecoveryTarget {
+            type Key = u64;
+
+            fn candidates(&self) -> Vec<(u64, u64)> {
+                self.full_calls.fetch_add(1, Ordering::Relaxed);
+                // All entries are at `protected_stamp` (>= initial `protect_from`), so Pass 1
+                // skips them all and Pass 2 (`remove_now`) drops them.
+                (0..64u64).map(|k| (self.protected_stamp, k)).collect()
+            }
+
+            fn sample_candidates(
+                &self,
+                _start_shard: usize,
+                _shard_count: usize,
+            ) -> Option<SampledCandidates<u64>> {
+                let call = self.sample_calls.fetch_add(1, Ordering::Relaxed);
+                // Both sampled calls return entries at `protected_stamp`:
+                // - Call 0: `protected_stamp >= protect_from` -> 0 drops -> escalates to full sweep.
+                // - Call 1 (after full sweep Pass 2): `protect_from` was refreshed above
+                //   `protected_stamp`, so Pass 1 (`remove_if_cold`) succeeds!
+                let _ = call;
+                let cands = (0..MIN_SAMPLE_CANDIDATES as u64)
+                    .map(|k| (self.protected_stamp, k))
+                    .collect();
+                Some((cands, 64))
+            }
+
+            fn remove_if_cold(&self, _key: &u64, _expected_stamp: u64) -> Option<u64> {
+                self.pass1_after_recovery.fetch_add(1, Ordering::Relaxed);
+                Some(200)
+            }
+
+            fn remove_now(&self, key: &u64) -> Option<u64> {
+                // On the full sweep, drop one entry (100 bytes) while simulating a concurrent
+                // write that keeps usage above budget so the inner loop must run another pass.
+                if *key == 0 {
+                    // Simulate concurrent insert adding 50 bytes, leaving usage still > limit.
+                    self.budget.add(50);
+                    Some(100)
+                } else {
+                    None
+                }
+            }
+        }
+
+        let budget = ByteBudget::new(100);
+        // Triggering insert stamp == initial `protect_from`.
+        let protected_stamp = budget.touch();
+        budget.add(250);
+
+        let target = RecoveryTarget {
+            budget,
+            sample_calls: AtomicUsize::new(0),
+            full_calls: AtomicUsize::new(0),
+            pass1_after_recovery: AtomicUsize::new(0),
+            protected_stamp,
+        };
+
+        target.budget.evict_to_budget(&target);
+
+        assert_eq!(
+            target.full_calls.load(Ordering::Relaxed),
+            1,
+            "should run exactly one full sweep and then return to sampled windows"
+        );
+        assert_eq!(
+            target.sample_calls.load(Ordering::Relaxed),
+            2,
+            "should call sample_candidates before escalation and again after full-sweep progress"
+        );
+        assert!(
+            target.pass1_after_recovery.load(Ordering::Relaxed) >= 1,
+            "Pass 1 should succeed on the sampled pass after Pass 2 refreshed protect_from"
+        );
+        assert!(target.budget.current_bytes() <= target.budget.max_bytes());
     }
 }

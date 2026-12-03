@@ -838,15 +838,21 @@ mod tests {
         }
         assert_eq!(cache.current_bytes(), 16 * BLOCK_BYTES);
 
-        // The 17th block pushes the cache over its cap: the oldest eighth (2 blocks) goes.
+        // The 17th block pushes the cache over its cap: sharded caches drop the oldest eighth
+        // (2 blocks); single-shard builds fall back to a full sweep and drop a quarter (4 blocks).
+        let evicted: u32 = if cfg!(all(feature = "native-io", not(target_arch = "wasm32"))) {
+            2
+        } else {
+            4
+        };
         insert(&cache, 16);
-        for i in 0..2 {
+        for i in 0..evicted {
             assert!(!contains(&cache, i), "block {i} should have been evicted");
         }
-        for i in 2..=16 {
+        for i in evicted..=16 {
             assert!(contains(&cache, i), "block {i} should have been kept");
         }
-        assert_eq!(cache.current_bytes(), 15 * BLOCK_BYTES);
+        assert_eq!(cache.current_bytes(), (17 - evicted as usize) * BLOCK_BYTES);
     }
 
     #[test]
@@ -865,14 +871,22 @@ mod tests {
         for i in [0, 2, 3] {
             assert!(contains(&cache, i), "recently read block {i} was evicted");
         }
-        // The two coldest blocks are now 1 and 4.
-        for i in [1, 4] {
+        // Coldest blocks after touching 0, 2, 3 are 1, 4, 5, 6, ...
+        // Sharded caches drop the oldest eighth (2 blocks: 1, 4); single-shard builds drop a
+        // quarter (4 blocks: 1, 4, 5, 6).
+        let (evicted, kept): (&[u32], &[u32]) =
+            if cfg!(all(feature = "native-io", not(target_arch = "wasm32"))) {
+                (&[1, 4], &[5, 6])
+            } else {
+                (&[1, 4, 5, 6], &[7, 8])
+            };
+        for &i in evicted {
             assert!(!contains(&cache, i), "cold block {i} should have been evicted");
         }
-        for i in [5, 6] {
+        for &i in kept {
             assert!(contains(&cache, i), "block {i} should have been kept");
         }
-        assert_eq!(cache.current_bytes(), 15 * BLOCK_BYTES);
+        assert_eq!(cache.current_bytes(), (17 - evicted.len()) * BLOCK_BYTES);
     }
 
     #[test]
