@@ -231,6 +231,32 @@ impl<A> Default for MonoidScratch<A> {
     }
 }
 
+/// Maximum aggregate byte capacity retained in thread-local [`FOCAL_SCRATCH`] across all
+/// monoid scratch buffers (`4 MiB`). Keeps `512×512` radius-32 focal tiles zero-alloc while
+/// releasing oversized `4096`-wide bbox/export scratch on drop (#1686).
+const MAX_FOCAL_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+
+impl<T> MonoidScratch<T> {
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        (self.h_l.capacity()
+            + self.h_r.capacity()
+            + self.v_right.capacity()
+            + self.v_left.capacity()
+            + self.cur.capacity())
+            * std::mem::size_of::<T>()
+    }
+
+    #[inline]
+    fn release(&mut self) {
+        self.h_l = Vec::new();
+        self.h_r = Vec::new();
+        self.v_right = Vec::new();
+        self.v_left = Vec::new();
+        self.cur = Vec::new();
+    }
+}
+
 struct FocalScratch {
     f32_buf: MonoidScratch<f32>,
     mean_buf: MonoidScratch<MeanAcc>,
@@ -244,6 +270,31 @@ impl FocalScratch {
             mean_buf: MonoidScratch::default(),
             std_buf: MonoidScratch::default(),
         }
+    }
+
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        self.f32_buf.retained_bytes()
+            + self.mean_buf.retained_bytes()
+            + self.std_buf.retained_bytes()
+    }
+
+    #[inline]
+    fn trim_if_oversized(&mut self) {
+        if self.retained_bytes() > MAX_FOCAL_SCRATCH_BYTES {
+            self.f32_buf.release();
+            self.mean_buf.release();
+            self.std_buf.release();
+        }
+    }
+}
+
+struct FocalScratchGuard<'a>(std::cell::RefMut<'a, FocalScratch>);
+
+impl Drop for FocalScratchGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.trim_if_oversized();
     }
 }
 
@@ -416,20 +467,20 @@ pub fn eval_spatial_op(
     }
     match op {
         SpatialOp::FocalMax => FOCAL_SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            gil_werman_2d::<MaxMonoid>(src, out_w, out_h, radius, &mut guard.f32_buf, out);
+            let mut guard = FocalScratchGuard(cell.borrow_mut());
+            gil_werman_2d::<MaxMonoid>(src, out_w, out_h, radius, &mut guard.0.f32_buf, out);
         }),
         SpatialOp::FocalMin => FOCAL_SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            gil_werman_2d::<MinMonoid>(src, out_w, out_h, radius, &mut guard.f32_buf, out);
+            let mut guard = FocalScratchGuard(cell.borrow_mut());
+            gil_werman_2d::<MinMonoid>(src, out_w, out_h, radius, &mut guard.0.f32_buf, out);
         }),
         SpatialOp::FocalMean => FOCAL_SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            gil_werman_2d::<MeanMonoid>(src, out_w, out_h, radius, &mut guard.mean_buf, out);
+            let mut guard = FocalScratchGuard(cell.borrow_mut());
+            gil_werman_2d::<MeanMonoid>(src, out_w, out_h, radius, &mut guard.0.mean_buf, out);
         }),
         SpatialOp::FocalStd => FOCAL_SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            gil_werman_2d::<StdMonoid>(src, out_w, out_h, radius, &mut guard.std_buf, out);
+            let mut guard = FocalScratchGuard(cell.borrow_mut());
+            gil_werman_2d::<StdMonoid>(src, out_w, out_h, radius, &mut guard.0.std_buf, out);
         }),
         SpatialOp::Dx | SpatialOp::Dy | SpatialOp::Grad => {
             debug_assert_eq!(radius, 1);
@@ -441,6 +492,31 @@ pub fn eval_spatial_op(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focal_scratch_releases_oversized_buffers_after_wide_eval_1686() {
+        let out_w = 4096;
+        let out_h = 2;
+        let radius = 32;
+        let src = vec![1.0f32; (out_w + 2 * radius) * (out_h + 2 * radius)];
+        let mut out = vec![0.0f32; out_w * out_h];
+        eval_spatial_op(SpatialOp::FocalStd, &src, out_w, out_h, radius, &mut out);
+        let retained_after_wide = FOCAL_SCRATCH.with(|cell| cell.borrow().retained_bytes());
+        assert!(
+            retained_after_wide <= MAX_FOCAL_SCRATCH_BYTES,
+            "FOCAL_SCRATCH retained {retained_after_wide} B > cap {MAX_FOCAL_SCRATCH_BYTES}"
+        );
+        assert_eq!(retained_after_wide, 0);
+
+        // Normal tile call stays retained for zero-alloc reuse.
+        let tile_w = 64;
+        let tile_h = 64;
+        let tile_src = vec![2.0f32; (tile_w + 2) * (tile_h + 2)];
+        let mut tile_out = vec![0.0f32; tile_w * tile_h];
+        eval_spatial_op(SpatialOp::FocalStd, &tile_src, tile_w, tile_h, 1, &mut tile_out);
+        let retained_after_tile = FOCAL_SCRATCH.with(|cell| cell.borrow().retained_bytes());
+        assert!(retained_after_tile > 0 && retained_after_tile <= MAX_FOCAL_SCRATCH_BYTES);
+    }
 
     /// Simple deterministic xorshift32 PRNG for reproducible test planes.
     struct Rng(u32);

@@ -215,7 +215,11 @@ fn missing_terrain_tile(n: usize, missing: [u8; 4], format: OutputFormat) -> Byt
             return bytes.clone();
         }
         let bytes = encode_rgba_tile(&missing.repeat(n * n), n as u32, true, format);
-        *last = Some((n, missing, format, bytes.clone()));
+        // Only retain normal-sized tiles in thread-local cache so oversized exports still
+        // render without pinning multi-MiB buffers per worker thread (#1686).
+        if bytes.len() <= super::MAX_TLS_IMG_BYTES {
+            *last = Some((n, missing, format, bytes.clone()));
+        }
         bytes
     })
 }

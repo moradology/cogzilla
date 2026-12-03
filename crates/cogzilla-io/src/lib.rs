@@ -161,7 +161,7 @@ pub use budget::{
 };
 #[cfg(target_arch = "wasm32")]
 pub use byte_store::FetchByteStore;
-pub use byte_store::{ByteStore, MaybeSend, MaybeSync, MemoryByteStore};
+pub use byte_store::{ByteStore, MAX_BLOCKS_PER_REQUEST, MaybeSend, MaybeSync, MemoryByteStore};
 pub use cache::{
     BlockKey, InFlightBlock, InFlightGuard, LookupResult, RawBlockCache, SingleflightBlockCache,
     SingleflightNotified, SingleflightNotify,

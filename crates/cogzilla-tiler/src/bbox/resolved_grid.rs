@@ -172,11 +172,18 @@ pub async fn resolve_cog_grid_for_bbox<S: CogBlockStore>(
                 planar_bands.push(b0);
             }
         }
-        let mut indices = if is_single_planar {
-            Vec::with_capacity(grid_len * planar_bands.len().max(1))
+        let planned_blocks = if is_single_planar {
+            grid_len.saturating_mul(planar_bands.len().max(1))
         } else {
-            Vec::with_capacity(grid_len)
+            grid_len
         };
+        if planned_blocks > cogzilla_io::MAX_BLOCKS_PER_REQUEST {
+            return Err(TilerError::BadRequest(format!(
+                "bbox request spans {planned_blocks} source blocks, exceeding limit ({})",
+                cogzilla_io::MAX_BLOCKS_PER_REQUEST
+            )));
+        }
+        let mut indices = Vec::with_capacity(planned_blocks);
         if is_single_planar {
             for &band in &planar_bands {
                 for ty in geom.ty0..=geom.ty1 {
@@ -194,6 +201,12 @@ pub async fn resolve_cog_grid_for_bbox<S: CogBlockStore>(
         }
         vec![fetch_blocks_for_mask_mode(engine, &cogs[0], ifd_idx, &indices, return_mask).await?]
     } else {
+        if grid_len > cogzilla_io::MAX_BLOCKS_PER_REQUEST {
+            return Err(TilerError::BadRequest(format!(
+                "bbox request spans {grid_len} source blocks per asset, exceeding limit ({})",
+                cogzilla_io::MAX_BLOCKS_PER_REQUEST
+            )));
+        }
         let mut per_cog_indices: Vec<Vec<Option<u32>>> = Vec::with_capacity(cogs.len());
         for (slot, c) in cogs.iter().enumerate() {
             let b1 = src_bands_1based[slot];

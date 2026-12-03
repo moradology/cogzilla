@@ -665,6 +665,12 @@ impl<S: CogBlockStore> TilerContext<S> {
         self.cog_cache.clear();
     }
 
+    /// Number of currently cached opened COG handles.
+    #[inline]
+    pub fn cog_cache_len(&self) -> usize {
+        self.cog_cache.len()
+    }
+
     /// Evict only the cached handle, CRS model, and GPU slabs for a single invalidated URI/dataset (#1224).
     pub fn evict_cog_uri(&self, uri: &str, dataset_id: u64) {
         self.cog_cache.remove(uri);

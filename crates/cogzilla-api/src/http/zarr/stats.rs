@@ -135,8 +135,7 @@ pub(super) async fn handle_statistics(
         .await;
     }
 
-    let mut geojson: Value = serde_json::from_slice(&body_bytes)
-        .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
+    let mut geojson = crate::http::request_helpers::parse_bounded_geojson(&body_bytes)?;
     if geojson.get("type").and_then(Value::as_str) == Some("FeatureCollection") {
         let runner = ZarrMaskRunner {
             reader: Arc::clone(&reader),

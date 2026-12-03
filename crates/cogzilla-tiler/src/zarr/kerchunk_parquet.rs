@@ -446,37 +446,46 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             .map_err(|er| parquet_err(&footer.parq_key, er))?;
 
         let paths = match path_leaf.and_then(|li| decoded.remove(&li)) {
-            Some(dc) => dc
-                .into_flat_strings()
-                .map_err(|e| parquet_err(&footer.parq_key, e))?,
-            None => vec![None; n_rows],
+            Some(dc) => Some(
+                dc.into_flat_strings()
+                    .map_err(|e| parquet_err(&footer.parq_key, e))?,
+            ),
+            None => None,
         };
         let offsets = match offset_leaf.and_then(|li| decoded.remove(&li)) {
-            Some(dc) => dc
-                .into_flat_i64()
-                .map_err(|e| parquet_err(&footer.parq_key, e))?,
-            None => vec![None; n_rows],
+            Some(dc) => Some(
+                dc.into_flat_i64()
+                    .map_err(|e| parquet_err(&footer.parq_key, e))?,
+            ),
+            None => None,
         };
         let sizes = match size_leaf.and_then(|li| decoded.remove(&li)) {
-            Some(dc) => dc
-                .into_flat_i64()
-                .map_err(|e| parquet_err(&footer.parq_key, e))?,
-            None => vec![None; n_rows],
+            Some(dc) => Some(
+                dc.into_flat_i64()
+                    .map_err(|e| parquet_err(&footer.parq_key, e))?,
+            ),
+            None => None,
         };
         let raws = match raw_leaf.and_then(|li| decoded.remove(&li)) {
-            Some(dc) => dc
-                .take_flat_bytes()
-                .map_err(|e| parquet_err(&footer.parq_key, e))?,
-            None => vec![None; n_rows],
+            Some(dc) => Some(
+                dc.take_flat_bytes()
+                    .map_err(|e| parquet_err(&footer.parq_key, e))?,
+            ),
+            None => None,
         };
+
+        if paths.is_none() && raws.is_none() {
+            // No path or inline-raw column present: avoid allocating `n_rows` empty entries (#1688).
+            return Ok(Arc::new(Vec::new()));
+        }
 
         let mut uri_interner: HashMap<String, Arc<str>> = HashMap::new();
         let mut locations = Vec::with_capacity(n_rows);
         for i in 0..n_rows {
-            let p_opt = paths.get(i).and_then(|o| o.as_deref());
-            let off = offsets.get(i).and_then(|o| *o).unwrap_or(0);
-            let sz = sizes.get(i).and_then(|o| *o).unwrap_or(0);
-            let r_opt = raws.get(i).and_then(|o| o.as_ref());
+            let p_opt = paths.as_deref().and_then(|v| v.get(i)).and_then(|o| o.as_deref());
+            let off = offsets.as_deref().and_then(|v| v.get(i)).and_then(|o| *o).unwrap_or(0);
+            let sz = sizes.as_deref().and_then(|v| v.get(i)).and_then(|o| *o).unwrap_or(0);
+            let r_opt = raws.as_deref().and_then(|v| v.get(i)).and_then(|o| o.as_ref());
 
             if off < 0 || sz < 0 {
                 return Err(ZarrError::BadField {

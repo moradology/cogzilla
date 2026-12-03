@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use bytes::Bytes;
 use cogzilla_tiler::{
@@ -491,6 +491,9 @@ type EngineLock<T> = std::cell::RefCell<T>;
 #[cfg(not(target_arch = "wasm32"))]
 type EngineLock<T> = std::sync::RwLock<T>;
 
+/// Maximum number of `(url, variable, sel)` Zarr readers retained per [`WasmEngine`] (#1686).
+pub(crate) const MAX_WASM_OPENED_ZARR_ENTRIES: usize = 64;
+
 struct CachedZarr {
     reader: Arc<ZarrReader<WasmByteStore>>,
     meta: ZarrMetadata,
@@ -498,6 +501,7 @@ struct CachedZarr {
     /// skip `zarr_caches` invalidation when revalidation confirms the store has not advanced.
     resolved_fingerprint: Vec<(String, usize, String)>,
     fetched_at: FreshnessClock,
+    last_used: AtomicU64,
 }
 
 /// Process-wide monotonic non-zero handle allocator so handles never collide across `clear_caches()`
@@ -516,21 +520,53 @@ struct EngineTables {
     /// Generation-versioned aliases for `local://` drag-and-drop COGs so re-dropping a file
     /// with the same name cleanly invalidates `TilerContext`'s internal `cog_cache` & block cache.
     local_aliases: FxHashMap<String, String>,
-    local_generations: FxHashMap<String, u64>,
-    opened_cogs: FxHashSet<String>,
+    /// Monotonic engine-wide generation counter (never reset on `clear_caches()`) so re-dropped
+    /// local aliases stay unique without an unbounded per-name generation map (#1686).
+    next_local_gen: u64,
     opened_zarr: FxHashMap<(String, String, String), Arc<CachedZarr>>,
+    max_opened_zarr: usize,
+    zarr_lru_seq: u64,
     zarr_latest_ttl: Duration,
     compiled_render_opts: FxHashMap<u32, Arc<RenderOptions>>,
     compiled_zarr_opts: FxHashMap<u32, Arc<ZarrRenderOptions>>,
+}
+
+impl EngineTables {
+    fn next_zarr_seq(&mut self) -> u64 {
+        self.zarr_lru_seq = self.zarr_lru_seq.wrapping_add(1);
+        self.zarr_lru_seq
+    }
+
+    fn insert_opened_zarr(
+        &mut self,
+        key: (String, String, String),
+        entry: Arc<CachedZarr>,
+    ) {
+        self.opened_zarr.insert(key, entry);
+        let cap = self.max_opened_zarr.max(1);
+        while self.opened_zarr.len() > cap {
+            if let Some(evict_key) = self
+                .opened_zarr
+                .iter()
+                .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone())
+            {
+                self.opened_zarr.remove(&evict_key);
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 impl Default for EngineTables {
     fn default() -> Self {
         Self {
             local_aliases: FxHashMap::default(),
-            local_generations: FxHashMap::default(),
-            opened_cogs: FxHashSet::default(),
+            next_local_gen: 0,
             opened_zarr: FxHashMap::default(),
+            max_opened_zarr: MAX_WASM_OPENED_ZARR_ENTRIES,
+            zarr_lru_seq: 0,
             zarr_latest_ttl: DEFAULT_ZARR_LATEST_TTL,
             compiled_render_opts: FxHashMap::default(),
             compiled_zarr_opts: FxHashMap::default(),
@@ -666,11 +702,10 @@ impl WasmEngine {
 
     fn bump_local_alias(&self, name: &str) -> String {
         let (prev_alias, next_alias) = self.with_tables_mut(|t| {
-            let generation = t.local_generations.entry(name.to_string()).or_insert(0);
-            *generation += 1;
+            t.next_local_gen = t.next_local_gen.saturating_add(1);
+            let generation = t.next_local_gen;
             let next = format!("{name}#gen={generation}");
             let prev = t.local_aliases.insert(name.to_string(), next.clone());
-            t.opened_cogs.remove(name);
             (prev, next)
         });
         if let Some(old) = prev_alias {
@@ -700,9 +735,6 @@ impl WasmEngine {
         let reader = CogReader::open(Arc::clone(&self.ctx), &resolved)
             .await
             .map_err(WasmError::from)?;
-        self.with_tables_mut(|t| {
-            t.opened_cogs.insert(url.to_string());
-        });
         let info = reader.info();
         let epsg = reader
             .cog
@@ -832,12 +864,6 @@ impl WasmEngine {
             .await
             .map_err(WasmError::from)?;
 
-            self.with_tables_mut(|t| {
-                for u in &all_urls {
-                    t.opened_cogs.insert(u.clone());
-                }
-            });
-
             let band_count = opened_cogs
                 .first()
                 .map(|c| c.index.full_res().samples_per_pixel)
@@ -889,12 +915,6 @@ impl WasmEngine {
             .await
             .map_err(WasmError::from)?;
 
-            self.with_tables_mut(|t| {
-                for u in &all_urls {
-                    t.opened_cogs.insert(u.clone());
-                }
-            });
-
             let band_count = cogs
                 .first()
                 .map(|c| c.index.full_res().samples_per_pixel)
@@ -915,9 +935,6 @@ impl WasmEngine {
         let reader = CogReader::open(Arc::clone(&self.ctx), &resolved)
             .await
             .map_err(WasmError::from)?;
-        self.with_tables_mut(|t| {
-            t.opened_cogs.insert(url.to_string());
-        });
         let info = reader.info();
         let mut plan = build_render_plan(opts, info.band_count, 1).map_err(WasmError::bad_request)?;
         plan.format = TilerOutputFormat::Raster(format);
@@ -942,8 +959,13 @@ impl WasmEngine {
         let parsed_sel = split_zarr_sel_shorthands(sel);
         let is_dynamic = !parsed_sel.latest_dims.is_empty();
 
-        let (existing, latest_ttl) = self.with_tables(|t| {
-            (t.opened_zarr.get(&cache_key).cloned(), t.zarr_latest_ttl)
+        let (existing, latest_ttl) = self.with_tables_mut(|t| {
+            let entry = t.opened_zarr.get(&cache_key).cloned();
+            if let Some(ref e) = entry {
+                let seq = t.next_zarr_seq();
+                e.last_used.store(seq, Ordering::Relaxed);
+            }
+            (entry, t.zarr_latest_ttl)
         });
         if let Some(ref entry) = existing
             && (!is_dynamic || (latest_ttl > Duration::ZERO && entry.fetched_at.elapsed() < latest_ttl))
@@ -1102,19 +1124,24 @@ impl WasmEngine {
             if let Some(ref prev) = existing
                 && prev.resolved_fingerprint == resolved_fingerprint
             {
-                #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-                let refreshed = Arc::new(CachedZarr {
-                    reader: Arc::clone(&prev.reader),
-                    meta: prev.meta.clone(),
-                    resolved_fingerprint,
-                    fetched_at: FreshnessClock::now(),
-                });
-                self.with_tables_mut(|t| {
-                    t.opened_zarr.insert(cache_key, Arc::clone(&refreshed));
+                let refreshed = self.with_tables_mut(|t| {
+                    let seq = t.next_zarr_seq();
+                    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+                    let refreshed = Arc::new(CachedZarr {
+                        reader: Arc::clone(&prev.reader),
+                        meta: prev.meta.clone(),
+                        resolved_fingerprint,
+                        fetched_at: FreshnessClock::now(),
+                        last_used: AtomicU64::new(seq),
+                    });
+                    t.insert_opened_zarr(cache_key, Arc::clone(&refreshed));
+                    refreshed
                 });
                 return Ok(refreshed);
             }
-            if existing.is_some() || !self.ctx.zarr_caches.hierarchies.is_empty() {
+            if existing.is_some() || self.ctx.zarr_caches.hierarchies.contains(&base_url) {
+                // Fingerprint changed OR an evicted `latest` entry is reopening an already-cached
+                // store: clear Zarr caches so stale chunks/coords/geo are never served (#1686).
                 self.ctx.zarr_caches.clear();
             }
         }
@@ -1171,15 +1198,18 @@ impl WasmEngine {
             time_steps,
             selected_time_idx,
         };
-        #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-        let cached = Arc::new(CachedZarr {
-            reader,
-            meta,
-            resolved_fingerprint,
-            fetched_at: FreshnessClock::now(),
-        });
-        self.with_tables_mut(|t| {
-            t.opened_zarr.insert(cache_key, Arc::clone(&cached));
+        let cached = self.with_tables_mut(|t| {
+            let seq = t.next_zarr_seq();
+            #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+            let cached = Arc::new(CachedZarr {
+                reader,
+                meta,
+                resolved_fingerprint,
+                fetched_at: FreshnessClock::now(),
+                last_used: AtomicU64::new(seq),
+            });
+            t.insert_opened_zarr(cache_key, Arc::clone(&cached));
+            cached
         });
         Ok(cached)
     }
@@ -1377,10 +1407,10 @@ impl WasmEngine {
     /// Clear all registered in-memory `local://` COGs and opened-dataset caches.
     pub fn clear_caches(&self) {
         self.ctx.store.clear_local();
+        self.ctx.clear_cog_cache();
         self.ctx.zarr_caches.clear();
         self.with_tables_mut(|t| {
             t.local_aliases.clear();
-            t.opened_cogs.clear();
             t.opened_zarr.clear();
             t.compiled_render_opts.clear();
             t.compiled_zarr_opts.clear();
@@ -1389,8 +1419,8 @@ impl WasmEngine {
 
     /// Return live client-side cache & fetch telemetry.
     pub fn cache_stats(&self) -> WasmCacheStats {
-        let (opened_cogs, opened_zarr) =
-            self.with_tables(|t| (t.opened_cogs.len(), t.opened_zarr.len()));
+        let opened_cogs = self.ctx.cog_cache_len();
+        let opened_zarr = self.with_tables(|t| t.opened_zarr.len());
         let store_tel = self.ctx.store.snapshot_telemetry();
         let zarr_stats = self.ctx.zarr_caches.stats();
         let cog_block_bytes = self.ctx.block_cache.exact_ready_bytes();
@@ -1760,5 +1790,17 @@ mod tests {
             assert!(t.compiled_zarr_opts.contains_key(&zarr_opts));
             assert!(t.local_aliases.contains_key("local://keep.tif"));
         });
+    }
+
+    #[test]
+    fn local_alias_generation_stays_monotonic_and_bounded_across_clears_1686() {
+        let engine = WasmEngine::default();
+        let a1 = engine.bump_local_alias("local://a.tif");
+        let b1 = engine.bump_local_alias("local://b.tif");
+        assert_ne!(a1, b1);
+        engine.clear_caches();
+        engine.with_tables(|t| assert!(t.local_aliases.is_empty()));
+        let a2 = engine.bump_local_alias("local://a.tif");
+        assert_ne!(a1, a2, "generation must stay monotonic across clear_caches()");
     }
 }

@@ -912,8 +912,7 @@ where
     }
 
     let stats_opts = build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))?;
-    let mut geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
-        .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
+    let mut geojson = super::request_helpers::parse_bounded_geojson(&body_bytes)?;
     if geojson.get("type").and_then(|v| v.as_str()) == Some("FeatureCollection") {
         let fc_crs = match pq.coord_crs.as_ref() { Some(c) => Some(c.clone()), None => crate::stats::extract_geojson_crs(&geojson)? };
         let (eng_c, cog_c, opts_c, ortho_c) = (Arc::clone(engine), cogs[0].clone(), stats_opts.clone(), ortho.clone());
