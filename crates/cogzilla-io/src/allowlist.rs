@@ -129,11 +129,24 @@ impl UrlAllowlist {
     }
 }
 
+/// Error returned by [`strip_file_uri_prefix`] when a `file://` URI specifies a non-local host
+/// (anything other than an empty host `file:///...` or `file://localhost/...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NonLocalFileUriError;
+
+impl std::fmt::Display for NonLocalFileUriError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("non-local file:// URI host is not allowed")
+    }
+}
+
+impl std::error::Error for NonLocalFileUriError {}
+
 /// Normalize `file:///path` and `file://localhost/path` to `/path` (rejecting non-local hosts
 /// like `file://evil/share`). Returns `Ok(Some(path))` if `uri` is a local `file://` URI,
-/// `Ok(None)` if `uri` does not start with `file://`, or `Err(())` for a non-localhost `file://` host.
-#[allow(clippy::result_unit_err)]
-pub fn strip_file_uri_prefix(uri: &str) -> Result<Option<&str>, ()> {
+/// `Ok(None)` if `uri` does not start with `file://`, or `Err(NonLocalFileUriError)` for a
+/// non-localhost `file://` host.
+pub fn strip_file_uri_prefix(uri: &str) -> Result<Option<&str>, NonLocalFileUriError> {
     let Some(rest) = uri.strip_prefix("file://") else {
         return Ok(None);
     };
@@ -146,7 +159,7 @@ pub fn strip_file_uri_prefix(uri: &str) -> Result<Option<&str>, ()> {
     if rest.starts_with('/') {
         return Ok(Some(rest));
     }
-    Err(())
+    Err(NonLocalFileUriError)
 }
 
 /// Returns `true` if `uri` uses an explicit remote protocol (`http://`, `https://`, `s3://`,
@@ -274,7 +287,7 @@ pub(super) fn matches_any_prefix_with_opts(
     let (is_file_uri, normalized_uri) = match strip_file_uri_prefix(uri) {
         Ok(Some(local)) => (true, local),
         Ok(None) => (false, uri),
-        Err(()) => return false,
+        Err(NonLocalFileUriError) => return false,
     };
 
     // Unwrap GDAL `/vsicurl/http(s)://...` only for non-`file://` URIs so `file:///vsicurl/...`
@@ -770,8 +783,21 @@ mod tests {
             Ok(Some("/data/a.tif"))
         );
         assert_eq!(strip_file_uri_prefix("file://localhost"), Ok(Some("/")));
-        assert_eq!(strip_file_uri_prefix("file://otherhost/data/a.tif"), Err(()));
-        assert_eq!(strip_file_uri_prefix("file://"), Err(()));
+        assert_eq!(
+            strip_file_uri_prefix("file://otherhost/data/a.tif"),
+            Err(NonLocalFileUriError)
+        );
+        assert_eq!(strip_file_uri_prefix("file://"), Err(NonLocalFileUriError));
+        assert_eq!(
+            NonLocalFileUriError.to_string(),
+            "non-local file:// URI host is not allowed"
+        );
+        let boxed: Result<Option<&str>, Box<dyn std::error::Error>> =
+            (|| Ok(strip_file_uri_prefix("file://otherhost/data/a.tif")?))();
+        assert_eq!(
+            boxed.unwrap_err().to_string(),
+            "non-local file:// URI host is not allowed"
+        );
         assert_eq!(strip_file_uri_prefix("/data/a.tif"), Ok(None));
         assert_eq!(strip_file_uri_prefix("https://example.com/a.tif"), Ok(None));
 

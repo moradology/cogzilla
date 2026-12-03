@@ -239,7 +239,7 @@ pub(crate) fn local_file_stamp(uri: &str) -> Option<LocalFileStamp> {
     let path = match cogzilla_tiler::deps::io::strip_file_uri_prefix(uri) {
         Ok(Some(p)) => p,
         Ok(None) => uri,
-        Err(()) => return None,
+        Err(_) => return None,
     };
     let meta = std::fs::metadata(path).ok()?;
     #[cfg(unix)]

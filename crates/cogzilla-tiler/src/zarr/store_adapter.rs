@@ -942,7 +942,7 @@ impl<S: ZarrByteStore> ByteStoreZarrAdapter<S> {
             let local_path = match cogzilla_io::strip_file_uri_prefix(trimmed) {
                 Ok(Some(p)) => p,
                 Ok(None) => trimmed,
-                Err(()) => {
+                Err(_) => {
                     return Err(ZarrError::InvalidSelection {
                         detail: format!(
                             "invalid file:// URI {:?}",

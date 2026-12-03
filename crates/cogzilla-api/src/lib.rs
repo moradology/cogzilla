@@ -128,7 +128,7 @@ fn is_startup_geoparquet_source(path: &str) -> bool {
     let local = match cogzilla_tiler::deps::io::strip_file_uri_prefix(path) {
         Ok(Some(p)) => p,
         Ok(None) => path,
-        Err(()) => return false,
+        Err(_) => return false,
     };
     std::path::Path::new(local).is_dir()
 }
