@@ -366,6 +366,13 @@ impl<T: Sample> Fold<T> {
         self
     }
 
+    /// Downgrade `integer` to `false` when a heterogeneous mosaic pushes a floating-point scene
+    /// after an integer scene 0, preventing scene-order-dependent integer truncation.
+    #[inline]
+    pub fn set_non_integer(&mut self) {
+        self.integer = false;
+    }
+
     /// How many bands each scene must bring.
     pub fn bands(&self) -> usize {
         self.bands
@@ -1261,5 +1268,23 @@ mod tests {
     #[should_panic(expected = "use Fold::try_new")]
     fn fold_new_panics_on_quality_selection() {
         let _ = Fold::<f32>::new(Selection::QualityHigh, 2, 1, false);
+    }
+
+    #[test]
+    fn fold_set_non_integer_prevents_order_dependent_truncation() {
+        // Scene 0 is integer (1.0), scene 1 is float (2.5); mean must be 1.75 in both orders.
+        let mut int_first = Fold::<f32>::new(Selection::Mean, 1, 1, true);
+        int_first.add([1.0f32].into_iter());
+        int_first.set_non_integer();
+        int_first.add([2.5f32].into_iter());
+        let got_int_first = int_first.finish().unwrap();
+
+        let mut float_first = Fold::<f32>::new(Selection::Mean, 1, 1, false);
+        float_first.add([2.5f32].into_iter());
+        float_first.add([1.0f32].into_iter());
+        let got_float_first = float_first.finish().unwrap();
+
+        assert_eq!(got_int_first.values, vec![1.75]);
+        assert_eq!(got_int_first.values, got_float_first.values);
     }
 }

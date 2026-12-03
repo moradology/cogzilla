@@ -394,6 +394,14 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         if sel_bands.iter().any(|&b1| b1 > asset_ifd.samples_per_pixel) {
             continue;
         }
+        if matches!(
+            asset_ifd.sample_type,
+            cogzilla_raster::SampleType::Float16
+                | cogzilla_raster::SampleType::Float32
+                | cogzilla_raster::SampleType::Float64
+        ) {
+            fold.set_non_integer();
+        }
         taken += 1;
         Fold::<f32>::check_held_limit(method, taken, nb, win.n_px, max_fold_bytes, "max_size or band count")
             .map_err(catalog_err_to_tiler)?;
