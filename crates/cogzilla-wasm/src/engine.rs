@@ -941,7 +941,15 @@ impl WasmEngine {
             .map_err(WasmError::from)?;
         let info = reader.info();
         let mut plan = build_render_plan(opts, info.band_count, 1).map_err(WasmError::bad_request)?;
-        if opts.colormap_name.is_none()
+        if let Some(ref raw_cmap) = opts.custom_colormap {
+            let trimmed = raw_cmap.trim();
+            if !trimmed.is_empty() {
+                plan.custom_colormap = Some(
+                    CustomColormap::from_json_str(trimmed, opts.rescale.is_some())
+                        .map_err(WasmError::bad_request)?,
+                );
+            }
+        } else if opts.colormap_name.is_none()
             && opts.rescale.is_none()
             && matches!(plan.style, RenderStyle::SingleBand { .. })
             && let Some(ref pal) = reader.cog.index.color_map
@@ -1297,6 +1305,15 @@ impl WasmEngine {
         plan.resample = resample;
         plan.unscale = opts.unscale;
         plan.nodata_override = opts.nodata;
+        if let Some(ref raw_cmap) = opts.custom_colormap {
+            let trimmed = raw_cmap.trim();
+            if !trimmed.is_empty() {
+                plan.custom_colormap = Some(
+                    CustomColormap::from_json_str(trimmed, opts.rescale.is_some())
+                        .map_err(WasmError::bad_request)?,
+                );
+            }
+        }
 
         let out = opened
             .reader

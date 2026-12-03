@@ -46,6 +46,8 @@ pub struct RenderOptions {
     /// Colormap name (`viridis`, `inferno`, `magma`, `terrain`, `rdylgn`, `rdbu_r`, `gray`, ...).
     #[serde(alias = "colormap")]
     pub colormap_name: Option<String>,
+    /// Optional TiTiler-style custom JSON colormap (discrete `{"1":[255,0,0,255]}` or interval array).
+    pub custom_colormap: Option<String>,
     /// Rescale `[min, max]`.
     pub rescale: Option<[f32; 2]>,
     /// Per-channel RGB rescale `[[r_min, r_max], [g_min, g_max], [b_min, b_max]]`.
@@ -145,6 +147,8 @@ pub struct ZarrRenderOptions {
     pub nodata: Option<f64>,
     /// Apply CF `scale_factor` / `add_offset` unpacking before rescaling.
     pub unscale: bool,
+    /// Optional TiTiler-style custom JSON colormap.
+    pub custom_colormap: Option<String>,
 }
 
 /// Metadata returned by `open_zarr()` to JS / MapLibre.
