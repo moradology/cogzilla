@@ -9,7 +9,7 @@ use std::time::{Instant, SystemTime};
 use cogzilla_tiler::deps::io::{ByteBudget, CogStore, EvictTarget, OpenedCog};
 use cogzilla_tiler::deps::proj::CrsModel;
 use cogzilla_tiler::TilerContext;
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 
 pub use cogzilla_tiler::cog::{
     BandRequest, EngineStats, TileRequest, block_in_place_if_multithread, draws_one_grey_band,
@@ -328,16 +328,25 @@ pub struct MosaicJsonCacheEntry {
     pub content_hash: u64,
 }
 
+/// Unified registry entry for a named spatial catalog, keeping its live handle, backing source,
+/// startup protection flag, dynamic byte accounting, and monotonic registration generation in one
+/// map entry so updates and async refreshes cannot drift across separate maps (#1631).
+struct CatalogEntry {
+    catalog: Arc<dyn SceneCatalog>,
+    source: Option<NamedCatalogSource>,
+    is_startup: bool,
+    dynamic_bytes: Option<u64>,
+    generation: u64,
+}
+
 /// Server engine wrapping [`TilerContext<CogStore>`] + HTTP `TileCache`.
 pub struct TileEngine {
     pub tiler: Arc<TilerContext<CogStore>>,
     pub store: Arc<CogStore>,
     scenes: DashMap<String, Vec<Arc<OpenedCog>>, ahash::RandomState>,
-    catalogs: DashMap<String, Arc<dyn SceneCatalog>, ahash::RandomState>,
-    catalog_sources: DashMap<String, NamedCatalogSource, ahash::RandomState>,
+    catalogs: DashMap<String, CatalogEntry, ahash::RandomState>,
+    catalog_generation: AtomicU64,
     json_catalog_cache_epoch: AtomicU64,
-    startup_mosaics: DashSet<String, ahash::RandomState>,
-    dynamic_catalog_bytes: DashMap<String, u64, ahash::RandomState>,
     dynamic_catalog_total_bytes: AtomicU64,
     max_registered_mosaic_bytes: u64,
     catalog_registry_lock: std::sync::Mutex<()>,
@@ -370,10 +379,11 @@ impl Drop for TileEngine {
 
 impl std::fmt::Debug for TileEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let startup_mosaics = self.catalogs.iter().filter(|e| e.is_startup).count();
         f.debug_struct("TileEngine")
             .field("scenes", &self.scenes.len())
             .field("catalogs", &self.catalogs.len())
-            .field("startup_mosaics", &self.startup_mosaics.len())
+            .field("startup_mosaics", &startup_mosaics)
             .field("registered_mosaic_bytes", &self.registered_mosaic_bytes())
             .field("max_registered_mosaic_bytes", &self.max_registered_mosaic_bytes)
             .field("allow_overwrite_startup_mosaics", &self.allow_overwrite_startup_mosaics)
@@ -413,10 +423,8 @@ impl TileEngine {
             store,
             scenes: DashMap::with_hasher(ahash::RandomState::new()),
             catalogs: DashMap::with_hasher(ahash::RandomState::new()),
-            catalog_sources: DashMap::with_hasher(ahash::RandomState::new()),
+            catalog_generation: AtomicU64::new(0),
             json_catalog_cache_epoch: AtomicU64::new(0),
-            startup_mosaics: DashSet::with_hasher(ahash::RandomState::new()),
-            dynamic_catalog_bytes: DashMap::with_hasher(ahash::RandomState::new()),
             dynamic_catalog_total_bytes: AtomicU64::new(0),
             max_registered_mosaic_bytes: env_u64_positive(
                 MAX_REGISTERED_MOSAIC_BYTES_ENV,
@@ -518,7 +526,7 @@ impl TileEngine {
     /// Whether `name` was registered as a protected startup mosaic catalog.
     #[inline]
     pub fn is_startup_mosaic(&self, name: &str) -> bool {
-        self.startup_mosaics.contains(name)
+        self.catalogs.get(name).is_some_and(|e| e.is_startup)
     }
 
     /// Approximate cumulative memory bytes currently held by dynamically registered mosaic catalogs.
@@ -826,6 +834,10 @@ impl TileEngine {
         Ok(cat)
     }
 
+    fn next_catalog_generation(&self) -> u64 {
+        self.catalog_generation.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     fn register_startup_catalog_inner(
         &self,
         name: String,
@@ -836,20 +848,21 @@ impl TileEngine {
             .catalog_registry_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, old_bytes)) = self.dynamic_catalog_bytes.remove(&name) {
+        let generation = self.next_catalog_generation();
+        let prev = self.catalogs.insert(
+            name,
+            CatalogEntry {
+                catalog,
+                source,
+                is_startup: true,
+                dynamic_bytes: None,
+                generation,
+            },
+        );
+        if let Some(old_bytes) = prev.and_then(|e| e.dynamic_bytes) {
             self.dynamic_catalog_total_bytes
                 .fetch_sub(old_bytes, Ordering::AcqRel);
         }
-        self.startup_mosaics.insert(name.clone());
-        match source {
-            Some(src) => {
-                self.catalog_sources.insert(name.clone(), src);
-            }
-            None => {
-                self.catalog_sources.remove(&name);
-            }
-        }
-        self.catalogs.insert(name, catalog);
     }
 
     /// Dynamically register or replace a spatial catalog via HTTP `POST /mosaic/register`.
@@ -894,21 +907,18 @@ impl TileEngine {
             .catalog_registry_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.startup_mosaics.contains(&name) && !self.allow_overwrite_startup_mosaics {
+        let existing = self.catalogs.get(&name).map(|e| (e.is_startup, e.dynamic_bytes));
+        if existing.is_some_and(|(is_startup, _)| is_startup) && !self.allow_overwrite_startup_mosaics
+        {
             return Err(RegisterCatalogError::StartupProtected);
         }
-        let exists = self.catalogs.contains_key(&name);
-        if !exists && self.catalogs.len() >= DEFAULT_MAX_REGISTERED_MOSAIC_CATALOGS {
+        if existing.is_none() && self.catalogs.len() >= DEFAULT_MAX_REGISTERED_MOSAIC_CATALOGS {
             return Err(RegisterCatalogError::MaxCatalogsReached {
                 limit: DEFAULT_MAX_REGISTERED_MOSAIC_CATALOGS,
             });
         }
         let requested_bytes = approx_bytes.max(1);
-        let old_bytes = self
-            .dynamic_catalog_bytes
-            .get(&name)
-            .map(|v| *v)
-            .unwrap_or(0);
+        let old_bytes = existing.and_then(|(_, b)| b).unwrap_or(0);
         let current_bytes = self.dynamic_catalog_total_bytes.load(Ordering::Acquire);
         let next_bytes = current_bytes
             .saturating_sub(old_bytes)
@@ -920,17 +930,23 @@ impl TileEngine {
                 max_bytes: self.max_registered_mosaic_bytes,
             });
         }
-        let replaced = self.catalogs.insert(name.clone(), catalog).is_some();
-        match geoparquet_source {
-            Some((url, opts)) => {
-                self.catalog_sources
-                    .insert(name.clone(), NamedCatalogSource::Geoparquet { url, opts });
-            }
-            None => {
-                self.catalog_sources.remove(&name);
-            }
-        }
-        self.dynamic_catalog_bytes.insert(name, requested_bytes);
+        let is_startup = existing.is_some_and(|(s, _)| s);
+        let source = geoparquet_source
+            .map(|(url, opts)| NamedCatalogSource::Geoparquet { url, opts });
+        let generation = self.next_catalog_generation();
+        let replaced = self
+            .catalogs
+            .insert(
+                name,
+                CatalogEntry {
+                    catalog,
+                    source,
+                    is_startup,
+                    dynamic_bytes: Some(requested_bytes),
+                    generation,
+                },
+            )
+            .is_some();
         self.dynamic_catalog_total_bytes
             .store(next_bytes, Ordering::Release);
         Ok(replaced)
@@ -946,23 +962,23 @@ impl TileEngine {
             .catalog_registry_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.startup_mosaics.contains(name) && !self.allow_overwrite_startup_mosaics {
+        if self.catalogs.get(name).is_some_and(|e| e.is_startup)
+            && !self.allow_overwrite_startup_mosaics
+        {
             return Err(RegisterCatalogError::StartupProtected);
         }
-        let removed = self.catalogs.remove(name).is_some();
-        if removed {
-            self.startup_mosaics.remove(name);
-            self.catalog_sources.remove(name);
-            if let Some((_, old_bytes)) = self.dynamic_catalog_bytes.remove(name) {
-                self.dynamic_catalog_total_bytes
-                    .fetch_sub(old_bytes, Ordering::AcqRel);
-            }
+        let Some((_, removed)) = self.catalogs.remove(name) else {
+            return Ok(false);
+        };
+        if let Some(old_bytes) = removed.dynamic_bytes {
+            self.dynamic_catalog_total_bytes
+                .fetch_sub(old_bytes, Ordering::AcqRel);
         }
-        Ok(removed)
+        Ok(true)
     }
 
     pub fn get_catalog(&self, name: &str) -> Option<Arc<dyn SceneCatalog>> {
-        self.catalogs.get(name).map(|v| v.clone())
+        self.catalogs.get(name).map(|v| Arc::clone(&v.catalog))
     }
 
     /// Resolve a registered catalog by name, revalidating source-backed GeoParquet and JSON
@@ -973,7 +989,13 @@ impl TileEngine {
         &self,
         name: &str,
     ) -> Result<Option<Arc<dyn SceneCatalog>>, EngineError> {
-        let source = self.catalog_sources.get(name).map(|v| v.clone());
+        let entry = self
+            .catalogs
+            .get(name)
+            .map(|e| (Arc::clone(&e.catalog), e.source.clone(), e.generation));
+        let Some((catalog, source, generation)) = entry else {
+            return Ok(None);
+        };
         match source {
             Some(NamedCatalogSource::Geoparquet { url, opts }) => {
                 let cat = cogzilla_tiler::mosaic::catalog_ops::resolve_geoparquet_catalog_cached(
@@ -986,10 +1008,12 @@ impl TileEngine {
                 Ok(Some(cat as Arc<dyn SceneCatalog>))
             }
             Some(NamedCatalogSource::Json { uri, cached }) => {
-                let cat = self.resolve_json_catalog_cached(name, &uri, &cached).await?;
+                let cat = self
+                    .resolve_json_catalog_cached(name, &uri, &cached, generation)
+                    .await?;
                 Ok(Some(cat))
             }
-            None => Ok(self.get_catalog(name)),
+            None => Ok(Some(catalog)),
         }
     }
 
@@ -998,6 +1022,7 @@ impl TileEngine {
         name: &str,
         uri: &str,
         cached: &Arc<tokio::sync::RwLock<JsonCatalogCacheEntry>>,
+        expected_generation: u64,
     ) -> Result<Arc<dyn SceneCatalog>, EngineError> {
         let is_entry_fresh = |entry: &JsonCatalogCacheEntry, cur_epoch: u64| -> bool {
             if entry.cache_epoch != cur_epoch {
@@ -1066,17 +1091,16 @@ impl TileEngine {
                 };
                 guard.cache_epoch = cur_epoch;
                 guard.catalog = Arc::clone(&new_cat);
-                // Commit the refreshed catalog only if this exact registration still owns `name`
-                // so a concurrent delete/replace cannot be resurrected or overwritten (#1631).
+                // Commit the refreshed catalog only if this exact registration generation still
+                // owns `name` so a concurrent delete/replace cannot be resurrected or overwritten (#1631).
                 let _reg = self
                     .catalog_registry_lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let still_same_registration = self.catalog_sources.get(name).is_some_and(|src| {
-                    matches!(src.value(), NamedCatalogSource::Json { cached: cur, .. } if Arc::ptr_eq(cur, cached))
-                });
-                if still_same_registration {
-                    self.catalogs.insert(name.to_string(), Arc::clone(&new_cat));
+                if let Some(mut entry) = self.catalogs.get_mut(name)
+                    && entry.generation == expected_generation
+                {
+                    entry.catalog = Arc::clone(&new_cat);
                 }
                 Ok(new_cat)
             }
@@ -1317,5 +1341,133 @@ mod tests {
         // After dropping TileEngine, the weak registry entry is cleaned up.
         let after_drop = crate::http::zarr::zarr_caches_for_store(&store_a);
         assert!(!Arc::ptr_eq(&after_drop, &old_caches));
+    }
+
+    #[tokio::test]
+    async fn async_catalog_refresh_does_not_resurrect_deleted_or_overwrite_replaced_1631() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Notify;
+
+        let body_v1 = r#"{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"0":["https://example.com/v1.tif"]}}"#;
+        let body_v2 = r#"{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"0":["https://example.com/v2.tif"]}}"#;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let uri = format!("http://{addr}/catalog.json");
+
+        let pause_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fetch_started = Arc::new(Notify::new());
+        let release_fetch = Arc::new(Notify::new());
+        let serve_v2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let server = {
+            let pause_next = Arc::clone(&pause_next);
+            let fetch_started = Arc::clone(&fetch_started);
+            let release_fetch = Arc::clone(&release_fetch);
+            let serve_v2 = Arc::clone(&serve_v2);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    if pause_next.swap(false, Ordering::AcqRel) {
+                        fetch_started.notify_one();
+                        release_fetch.notified().await;
+                    }
+                    let body = if serve_v2.load(Ordering::Acquire) {
+                        body_v2
+                    } else {
+                        body_v1
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            })
+        };
+
+        let engine = Arc::new(
+            TileEngine::new(1024 * 1024).with_allow_overwrite_startup_mosaics(true),
+        );
+
+        // Case 1: Deleting a catalog while an async refresh is in flight must not resurrect it.
+        engine
+            .register_startup_json_catalog("live", uri.clone())
+            .await
+            .unwrap();
+        assert!(engine.get_catalog("live").is_some());
+        assert!(engine.is_startup_mosaic("live"));
+
+        engine.clear_caches();
+        serve_v2.store(true, Ordering::Release);
+        pause_next.store(true, Ordering::Release);
+
+        let refresh_task = {
+            let eng = Arc::clone(&engine);
+            tokio::spawn(async move { eng.resolve_catalog("live").await })
+        };
+        fetch_started.notified().await;
+
+        assert!(engine.unregister_dynamic_catalog("live").unwrap());
+        assert!(engine.get_catalog("live").is_none());
+        assert!(!engine.is_startup_mosaic("live"));
+
+        release_fetch.notify_one();
+        let _ = refresh_task.await.unwrap().unwrap();
+
+        assert!(
+            engine.get_catalog("live").is_none(),
+            "in-flight async refresh must not resurrect a deleted catalog"
+        );
+        assert!(engine.resolve_catalog("live").await.unwrap().is_none());
+        assert_eq!(engine.catalog_count(), 0);
+
+        // Case 2: Replacing a catalog while an async refresh is in flight must not overwrite the
+        // newer registration.
+        serve_v2.store(false, Ordering::Release);
+        engine
+            .register_startup_json_catalog("live", uri.clone())
+            .await
+            .unwrap();
+        engine.clear_caches();
+        serve_v2.store(true, Ordering::Release);
+        pause_next.store(true, Ordering::Release);
+
+        let refresh_task = {
+            let eng = Arc::clone(&engine);
+            tokio::spawn(async move { eng.resolve_catalog("live").await })
+        };
+        fetch_started.notified().await;
+
+        let replacement: Arc<dyn SceneCatalog> = dummy_mosaicjson();
+        assert!(
+            engine
+                .register_dynamic_catalog("live".into(), Arc::clone(&replacement), 128)
+                .unwrap()
+        );
+        assert_eq!(engine.registered_mosaic_bytes(), 128);
+
+        release_fetch.notify_one();
+        let _ = refresh_task.await.unwrap().unwrap();
+
+        let current = engine.get_catalog("live").expect("replacement must remain registered");
+        assert!(
+            Arc::ptr_eq(&current, &replacement),
+            "in-flight async refresh must not overwrite a concurrently replaced catalog"
+        );
+        let resolved = engine
+            .resolve_catalog("live")
+            .await
+            .unwrap()
+            .expect("replacement must remain resolvable");
+        assert!(Arc::ptr_eq(&resolved, &replacement));
+        assert_eq!(engine.registered_mosaic_bytes(), 128);
+
+        server.abort();
     }
 }

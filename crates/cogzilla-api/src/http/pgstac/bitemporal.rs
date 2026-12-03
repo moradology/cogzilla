@@ -33,7 +33,7 @@ use crate::http::parsing::{parse_ext_format, parse_y_scale_ext, reads_whole_numb
 use crate::http::query::ParsedQuery;
 use crate::http::responses::{attach_tile_geo_headers, to_http_response_cached};
 use crate::stats::{PolygonMask, extract_geojson_crs};
-use crate::tile_cache::{attach_cached_headers, push_redacted_asset_header};
+use crate::tile_cache::{TileHeaders, attach_cached_headers};
 
 use crate::pgstac_http::query_params::{error_parameter, extract_posted_geometries, own_size_error, parse_feature_or_fc_capped};
 use super::search::asset_hrefs;
@@ -291,14 +291,14 @@ async fn handle_temporal_tile(
         (pq_fmt.expr_raw, pq_fmt.algorithm) = (None, None);
         let (treq, ct) = build_tile_request(Some(&engine), &pq_fmt, &TileRequestParams { tile: TileCoord { z: tg.z, x: tg.x, y: tg.y }, scale_opt: scale, ext_opt: (!ext.is_empty()).then_some(ext), default_bands: 1, sample_type: SampleType::Float32 }, false, None)?;
         let (selected, used, _) = composite_pg_windows_raster(&engine, &pq_c, &rw, &per_win, &PgWindowRasterGrid { bbox: tg.buf_bbox, dst_crs: &tg.dst_crs, dst_epsg: tms_def.epsg, out_w: dim, out_h: dim, poly_mask: None }).await?;
-        let mut extra_headers = Vec::new();
-        push_redacted_asset_header(&mut extra_headers, "x-assets", &used);
+        let mut extra_headers = TileHeaders::new();
+        extra_headers.push_assets(&used);
         let fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { treq.format };
         let (bytes, out_ct) = encode_temporal_selected_output(selected, &TemporalOutputSpec { out_w: dim, out_h: dim, bbox: tg.buf_bbox, epsg: tms_def.epsg, fmt, ct, auto_fmt }, &pq_c)?;
         Ok((bytes, out_ct, extra_headers))
     }).await;
 
-    let extra_headers = cached.as_ref().ok().map(|t| Arc::clone(&t.extra_headers));
+    let extra_headers = cached.as_ref().ok().map(|t| (Arc::clone(&t.extra_headers), t.has_failed_assets()));
     let mut resp = to_http_response_cached(ctx.engine, cached, ctx.if_none_match);
     if tms_def.id == "WebMercatorQuad" {
         attach_tile_geo_headers(&mut resp, tms, tg.z, tg.x, tg.y, scale, &pq);
@@ -307,8 +307,8 @@ async fn handle_temporal_tile(
     } else {
         resp = placed_as(resp, tg.buf_bbox, tms_def.epsg, None);
     }
-    if let Some(extra) = extra_headers {
-        attach_cached_headers(&mut resp, &extra);
+    if let Some((extra, has_failed)) = extra_headers {
+        attach_cached_headers(&mut resp, &extra, has_failed);
     }
     Ok(resp)
 }

@@ -22,7 +22,7 @@ use crate::http::request_helpers::{ensure_sources_fresh_for_cache, open_first_mo
 use crate::http::responses::{attach_tile_geo_headers, error_to_http_response, json_error_resp, to_http_response, to_http_response_cached};
 use crate::http::stac_helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stats::{PolygonMask, WmtsParams, build_map_html, build_wmts_capabilities_multi};
-use crate::tile_cache::{attach_cached_headers, push_redacted_asset_header};
+use crate::tile_cache::{TileHeaders, attach_cached_headers};
 use hyper::{Request, StatusCode};
 use std::sync::Arc;
 use crate::api::build_register_response_json;
@@ -271,19 +271,19 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         let (out_dim, buf_bbox) = ((ts as f32 + 2.0 * pq.buffer).round() as u32, web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, ts));
         let mut failed = Vec::new();
         let b = render_mosaic_tile_styled(engine, &pq.urls, treq, pq, first_cog.index.color_map.is_some(), &mut failed).await?;
-        let mut extra_headers = Vec::new();
-        push_redacted_asset_header(&mut extra_headers, "x-failed-assets", &failed);
+        let mut extra_headers = TileHeaders::new();
+        extra_headers.push_failed_assets(&failed);
         let ok_assets: Vec<String> = pq.urls.iter().filter(|a| !failed.contains(a)).cloned().collect();
-        push_redacted_asset_header(&mut extra_headers, "x-assets", &ok_assets);
+        extra_headers.push_assets(&ok_assets);
         let geotiff_nodata = crate::http::ogc::resolve_geotiff_nodata(pq, Some(&first_cog));
         let (data, out_ct) = finalize_image_output_with_nodata(b, ct, fmt, auto_fmt, out_dim, out_dim, buf_bbox, 3857, pq.jpeg_quality, pq.return_mask, geotiff_nodata.as_deref(), pq.geotiff_write_options());
         Ok((mosaic_array_in_its_type(engine, array_asked(pq, segs.last()), &pq.urls, pq.pixel_selection, data).await, out_ct, extra_headers))
     }).await;
 
-    let extra_headers = cached.as_ref().ok().map(|t| Arc::clone(&t.extra_headers));
+    let extra_headers = cached.as_ref().ok().map(|t| (Arc::clone(&t.extra_headers), t.has_failed_assets()));
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
-    if let Some(extra) = extra_headers {
-        attach_cached_headers(&mut resp, &extra);
+    if let Some((extra, has_failed)) = extra_headers {
+        attach_cached_headers(&mut resp, &extra, has_failed);
     }
     attach_tile_geo_headers(&mut resp, "WebMercatorQuad", z, x, y, sc, pq);
     resp

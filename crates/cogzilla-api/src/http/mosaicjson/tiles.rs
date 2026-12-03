@@ -29,7 +29,7 @@ use std::sync::Arc;
 use cogzilla_tiler::mosaic::catalog_ops::{
     empty_mosaic_tile_bytes, empty_mosaic_tile_error,
 };
-use crate::tile_cache::{attach_cached_headers, push_redacted_asset_header};
+use crate::tile_cache::{TileHeaders, attach_cached_headers};
 use cogzilla_tiler::{RenderPath, RenderPlan, RenderStyle, TilerOutputFormat};
 use cogzilla_tiler::deps::tms::GeoBox;
 
@@ -201,12 +201,12 @@ pub(super) async fn render_mosaic_endpoint_tile(
                 if auto_fmt { treq.format = OutputFormat::RawRgba; }
                 if scenes.is_empty() {
                     let (bytes, ct) = handle_empty_mosaic_tile(&mosaic, &EmptyMosaicTileSpec { tms, tile, tile_wgs: wgs, empty_as_200, fmt: treq.format, ct, auto_fmt, out_dim, bbox: tb, epsg }, &treq.style, pq)?;
-                    return Ok((bytes, ct, Vec::new()));
+                    return Ok((bytes, ct, TileHeaders::default()));
                 }
                 let (data, used, failed) = render_mosaic_scenes_bbox_composite(engine, &scenes, &MosaicCompositeTarget { bbox: tb, dst_crs: &dst_crs, out_w: out_dim, out_h: out_dim, poly_mask: None, fmt: treq.format, ct: if auto_fmt { "application/octet-stream" } else { ct }, epsg }, pq).await?;
-                let mut extra_headers = Vec::new();
-                push_redacted_asset_header(&mut extra_headers, "x-assets", &used);
-                push_redacted_asset_header(&mut extra_headers, "x-failed-assets", &failed);
+                let mut extra_headers = TileHeaders::new();
+                extra_headers.push_assets(&used);
+                extra_headers.push_failed_assets(&failed);
                 if auto_fmt {
                     let (bytes, ct) = encode_auto_image(out_dim as usize, out_dim as usize, &data, pq.jpeg_quality, pq.return_mask);
                     return Ok((bytes, ct, extra_headers));
@@ -221,7 +221,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                     let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
                     let buf_bbox = web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, treq.tile_size);
                     let (bytes, ct) = handle_empty_mosaic_tile(&mosaic, &EmptyMosaicTileSpec { tms: "WebMercatorQuad", tile, tile_wgs, empty_as_200, fmt: treq.format, ct, auto_fmt, out_dim, bbox: buf_bbox, epsg: 3857 }, &treq.style, pq)?;
-                    return Ok((bytes, ct, Vec::new()));
+                    return Ok((bytes, ct, TileHeaders::default()));
                 }
 
                 let first_cogs = open_first_mosaic_scene_cogs(engine, &scenes).await?;
@@ -298,10 +298,10 @@ pub(super) async fn render_mosaic_endpoint_tile(
                 } else {
                     render_mosaic_scenes_styled(engine, &scenes, treq, pq, first_has_colormap, first_on_one_grid, &mut failed).await?
                 };
-                let mut extra_headers = Vec::new();
-                push_redacted_asset_header(&mut extra_headers, "x-failed-assets", &failed);
+                let mut extra_headers = TileHeaders::new();
+                extra_headers.push_failed_assets(&failed);
                 let ok_assets: Vec<String> = flat_used.iter().filter(|a| !failed.contains(a)).cloned().collect();
-                push_redacted_asset_header(&mut extra_headers, "x-assets", &ok_assets);
+                extra_headers.push_assets(&ok_assets);
                 let geotiff_nodata = crate::http::ogc::resolve_geotiff_nodata(pq, first_cogs.first().map(Arc::as_ref));
                 let (data, ct) = finalize_image_output_with_nodata(b, ct, fmt, auto_fmt, out_dim, out_dim, buf_bbox, 3857, pq.jpeg_quality, pq.return_mask, geotiff_nodata.as_deref(), pq.geotiff_write_options());
                 Ok((mosaic_array_in_its_type(engine, array_asked(pq, last_seg.as_ref()), &flat_used, pq.pixel_selection, data).await, ct, extra_headers))
@@ -309,10 +309,10 @@ pub(super) async fn render_mosaic_endpoint_tile(
         }
     }).await;
 
-    let extra_headers = cached.as_ref().ok().map(|t| Arc::clone(&t.extra_headers));
+    let extra_headers = cached.as_ref().ok().map(|t| (Arc::clone(&t.extra_headers), t.has_failed_assets()));
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
-    if let Some(extra) = extra_headers {
-        attach_cached_headers(&mut resp, &extra);
+    if let Some((extra, has_failed)) = extra_headers {
+        attach_cached_headers(&mut resp, &extra, has_failed);
     }
     attach_tile_geo_headers(&mut resp, tms, z, x, y, sc, pq);
     resp

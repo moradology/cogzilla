@@ -69,6 +69,33 @@ impl CachedTile {
     }
 }
 
+/// Extra response headers and explicit completeness metadata produced while rendering a tile.
+///
+/// Carrying `has_failed_assets` as structured data ensures [`TileCache`] and HTTP response
+/// helpers never have to re-parse serialized `x-failed-assets` header strings (#1631).
+#[derive(Clone, Debug, Default)]
+pub struct TileHeaders {
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub has_failed_assets: bool,
+}
+
+impl TileHeaders {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_assets(&mut self, items: &[String]) {
+        push_redacted_asset_header(&mut self.headers, "x-assets", items);
+    }
+
+    pub fn push_failed_assets(&mut self, items: &[String]) {
+        if !items.is_empty() {
+            self.has_failed_assets = true;
+            push_redacted_asset_header(&mut self.headers, "x-failed-assets", items);
+        }
+    }
+}
+
 /// Returns `true` if `extra_headers` contains a non-empty `x-failed-assets` header,
 /// indicating one or more upstream scenes failed during a partial/mosaic render.
 pub fn has_failed_assets(extra_headers: &[(HeaderName, HeaderValue)]) -> bool {
@@ -101,18 +128,19 @@ pub fn push_redacted_asset_header(
 }
 
 /// Attach cached extra response headers (e.g. `x-assets`, `x-failed-assets`) onto a `2xx`
-/// HTTP response. If `extra` carries a non-empty `x-failed-assets` header, enforces
-/// `Cache-Control: no-store` and strips any `ETag` so browsers and CDNs do not cache partial tiles.
+/// HTTP response. When `has_failed_assets` is `true`, enforces `Cache-Control: no-store`
+/// and strips any `ETag` so browsers and CDNs do not cache partial tiles.
 pub fn attach_cached_headers<B>(
     resp: &mut hyper::Response<B>,
     extra: &[(HeaderName, HeaderValue)],
+    has_failed_assets: bool,
 ) {
     if resp.status().is_success() {
         let map = resp.headers_mut();
         for (name, value) in extra {
             map.insert(name.clone(), value.clone());
         }
-        if has_failed_assets(extra) {
+        if has_failed_assets {
             map.insert(
                 hyper::header::CACHE_CONTROL,
                 HeaderValue::from_static("no-store"),
@@ -428,7 +456,7 @@ impl TileCache {
     {
         self.get_or_render_full(key, false, policy, || async move {
             let (bytes, ct) = render_fn().await?;
-            Ok((bytes, ct, None, Vec::new()))
+            Ok((bytes, ct, None, TileHeaders::default()))
         })
         .await
     }
@@ -446,14 +474,14 @@ impl TileCache {
     {
         self.get_or_render_full(key, true, CachePolicy::CacheAndCoalesce, || async move {
             let (bytes, ct) = render_fn().await?;
-            Ok((bytes, ct, None, Vec::new()))
+            Ok((bytes, ct, None, TileHeaders::default()))
         })
         .await
     }
 
     /// Like [`Self::get_or_render`], but lets `render_fn` return extra response headers
-    /// (e.g. `x-assets`, `x-failed-assets`) that are cached and broadcast to all singleflight
-    /// waiters and warm cache hits.
+    /// (e.g. `x-assets`, `x-failed-assets`) and explicit `has_failed_assets` metadata that are
+    /// cached and broadcast to all singleflight waiters and warm cache hits.
     pub async fn get_or_render_with_headers<F, Fut>(
         &self,
         key: String,
@@ -461,7 +489,7 @@ impl TileCache {
     ) -> Result<CachedTile, EngineError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(Bytes, &'static str, Vec<(HeaderName, HeaderValue)>), EngineError>>,
+        Fut: Future<Output = Result<(Bytes, &'static str, TileHeaders), EngineError>>,
     {
         self.get_or_render_full(key, false, CachePolicy::CacheAndCoalesce, || async move {
             let (bytes, ct, headers) = render_fn().await?;
@@ -520,13 +548,14 @@ impl TileCache {
     {
         self.get_or_render_full(key, false, policy, || async move {
             let (bytes, ct, etag_extra) = render_fn().await?;
-            Ok((bytes, ct, etag_extra, Vec::new()))
+            Ok((bytes, ct, etag_extra, TileHeaders::default()))
         })
         .await
     }
 
     /// Like [`Self::get_or_render_with_etag`], but also caches extra response headers
-    /// (e.g. `x-assets`, `x-failed-assets`) alongside the encoded tile and ETag.
+    /// (e.g. `x-assets`, `x-failed-assets`) and explicit `has_failed_assets` metadata alongside
+    /// the encoded tile and ETag.
     pub async fn get_or_render_with_etag_and_headers<F, Fut>(
         &self,
         key: String,
@@ -536,7 +565,7 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<
             Output = Result<
-                (Bytes, &'static str, Option<String>, Vec<(HeaderName, HeaderValue)>),
+                (Bytes, &'static str, Option<String>, TileHeaders),
                 EngineError,
             >,
         >,
@@ -557,7 +586,7 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<
             Output = Result<
-                (Bytes, &'static str, Option<String>, Vec<(HeaderName, HeaderValue)>),
+                (Bytes, &'static str, Option<String>, TileHeaders),
                 EngineError,
             >,
         >,
@@ -582,7 +611,7 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<
             Output = Result<
-                (Bytes, &'static str, Option<String>, Vec<(HeaderName, HeaderValue)>),
+                (Bytes, &'static str, Option<String>, TileHeaders),
                 EngineError,
             >,
         >,
@@ -601,7 +630,7 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<
             Output = Result<
-                (Bytes, &'static str, Option<String>, Vec<(HeaderName, HeaderValue)>),
+                (Bytes, &'static str, Option<String>, TileHeaders),
                 EngineError,
             >,
         >,
@@ -707,7 +736,7 @@ impl TileCache {
 
         match Box::pin(render_fn()).await {
             Ok((bytes, content_type, etag_extra, extra_headers)) => {
-                let has_failed = has_failed_assets(&extra_headers);
+                let has_failed = extra_headers.has_failed_assets;
                 let etag = (!has_failed && (force_etag || is_binary_content_type(content_type)))
                     .then(|| match etag_extra {
                         Some(extra) => compute_tile_etag(Some(&format!("{key}|{extra}")), &bytes),
@@ -718,7 +747,7 @@ impl TileCache {
                     content_type,
                     etag,
                     has_failed_assets: has_failed,
-                    extra_headers: Arc::from(extra_headers),
+                    extra_headers: Arc::from(extra_headers.headers),
                 };
                 if let Some((guard, slot_ref, start_epoch)) = singleflight {
                     // Wake all singleflight waiters immediately BEFORE any ready-cache LRU
@@ -1026,13 +1055,10 @@ mod tests {
     async fn singleflight_and_warm_hit_preserve_leader_response_headers() {
         let cache = Arc::new(TileCache::new(64 * 1024));
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut expected_headers = Vec::new();
-        push_redacted_asset_header(
-            &mut expected_headers,
-            "x-assets",
-            &["scene_a.tif".to_string(), "scene_b.tif".to_string()],
-        );
-        assert_eq!(expected_headers.len(), 1);
+        let mut expected_headers = TileHeaders::new();
+        expected_headers.push_assets(&["scene_a.tif".to_string(), "scene_b.tif".to_string()]);
+        assert_eq!(expected_headers.headers.len(), 1);
+        assert!(!expected_headers.has_failed_assets);
 
         let mut handles = Vec::new();
         for _ in 0..8 {
@@ -1056,7 +1082,7 @@ mod tests {
             assert_eq!(tile.content_type, "image/png");
             assert!(tile.etag.is_some());
             assert!(!tile.has_failed_assets());
-            assert_eq!(tile.extra_headers.as_ref(), expected_headers.as_slice());
+            assert_eq!(tile.extra_headers.as_ref(), expected_headers.headers.as_slice());
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(cache.coalesced.load(Ordering::Relaxed), 7);
@@ -1070,7 +1096,7 @@ mod tests {
             .unwrap();
         assert_eq!(warm.bytes.as_ref(), b"PNG_TILE");
         assert!(warm.etag.is_some());
-        assert_eq!(warm.extra_headers.as_ref(), expected_headers.as_slice());
+        assert_eq!(warm.extra_headers.as_ref(), expected_headers.headers.as_slice());
         assert_eq!(cache.hits.load(Ordering::Relaxed), 1);
     }
 
@@ -1116,18 +1142,11 @@ mod tests {
     async fn failed_assets_tile_coalesces_singleflight_but_is_not_cached() {
         let cache = Arc::new(TileCache::new(64 * 1024));
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut partial_headers = Vec::new();
-        push_redacted_asset_header(
-            &mut partial_headers,
-            "x-assets",
-            &["scene_ok.tif".to_string()],
-        );
-        push_redacted_asset_header(
-            &mut partial_headers,
-            "x-failed-assets",
-            &["scene_bad.tif".to_string()],
-        );
-        assert_eq!(partial_headers.len(), 2);
+        let mut partial_headers = TileHeaders::new();
+        partial_headers.push_assets(&["scene_ok.tif".to_string()]);
+        partial_headers.push_failed_assets(&["scene_bad.tif".to_string()]);
+        assert_eq!(partial_headers.headers.len(), 2);
+        assert!(partial_headers.has_failed_assets);
 
         // 1. Concurrent requests still coalesce via singleflight and receive the partial tile.
         let mut handles = Vec::new();
@@ -1150,7 +1169,7 @@ mod tests {
             assert_eq!(tile.bytes.as_ref(), b"HOLED_PNG");
             assert!(tile.has_failed_assets());
             assert!(tile.etag.is_none(), "partial tile must not carry an ETag");
-            assert_eq!(tile.extra_headers.as_ref(), partial_headers.as_slice());
+            assert_eq!(tile.extra_headers.as_ref(), partial_headers.headers.as_slice());
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(cache.coalesced.load(Ordering::Relaxed), 7);
@@ -1160,12 +1179,8 @@ mod tests {
         assert_eq!(cache.current_bytes(), 0);
 
         // 3. Once the upstream scene recovers, the next request re-renders and caches the complete tile.
-        let mut complete_headers = Vec::new();
-        push_redacted_asset_header(
-            &mut complete_headers,
-            "x-assets",
-            &["scene_ok.tif".to_string(), "scene_bad.tif".to_string()],
-        );
+        let mut complete_headers = TileHeaders::new();
+        complete_headers.push_assets(&["scene_ok.tif".to_string(), "scene_bad.tif".to_string()]);
         let recovered = cache
             .get_or_render_with_headers("partial_tile_k".into(), || {
                 let n = calls.clone();
@@ -1190,8 +1205,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(warm.bytes.as_ref(), b"COMPLETE_PNG");
-        assert_eq!(warm.extra_headers.as_ref(), complete_headers.as_slice());
+        assert_eq!(warm.extra_headers.as_ref(), complete_headers.headers.as_slice());
         assert_eq!(cache.hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn has_failed_assets_flag_controls_cacheability_without_header_parsing_1631() {
+        let cache = TileCache::new(64 * 1024);
+
+        // Explicit `has_failed_assets: true` skips caching and omits ETag even with no headers.
+        let tile = cache
+            .get_or_render_with_headers("flag_only_failed".into(), || async {
+                Ok((
+                    Bytes::from_static(b"PARTIAL"),
+                    "image/png",
+                    TileHeaders {
+                        headers: Vec::new(),
+                        has_failed_assets: true,
+                    },
+                ))
+            })
+            .await
+            .unwrap();
+        assert!(tile.has_failed_assets());
+        assert!(tile.etag.is_none());
+        assert!(cache.get("flag_only_failed").is_none());
     }
 
     #[tokio::test]

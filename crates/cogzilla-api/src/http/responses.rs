@@ -458,14 +458,14 @@ mod tests {
 
     #[tokio::test]
     async fn cached_tile_with_failed_assets_sets_no_store_and_omits_etag() {
-        use crate::tile_cache::{attach_cached_headers, push_redacted_asset_header};
+        use crate::tile_cache::{TileHeaders, attach_cached_headers};
 
         let engine = TileEngine::new(1024 * 1024);
 
-        // Partial tile with `x-failed-assets` must emit `Cache-Control: no-store` and no `ETag`.
-        let mut partial_headers = Vec::new();
-        push_redacted_asset_header(&mut partial_headers, "x-assets", &["ok.tif".to_string()]);
-        push_redacted_asset_header(&mut partial_headers, "x-failed-assets", &["bad.tif".to_string()]);
+        // Partial tile with failed assets must emit `Cache-Control: no-store` and no `ETag`.
+        let mut partial_headers = TileHeaders::new();
+        partial_headers.push_assets(&["ok.tif".to_string()]);
+        partial_headers.push_failed_assets(&["bad.tif".to_string()]);
         let partial_tile = engine
             .tile_cache
             .get_or_render_with_headers("mosaic/partial".into(), || async move {
@@ -474,8 +474,9 @@ mod tests {
             .await
             .unwrap();
         let extra = std::sync::Arc::clone(&partial_tile.extra_headers);
+        let partial_failed = partial_tile.has_failed_assets();
         let mut resp = to_http_response_cached(&engine, Ok(partial_tile.clone()), None);
-        attach_cached_headers(&mut resp, &extra);
+        attach_cached_headers(&mut resp, &extra, partial_failed);
 
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers().get(CACHE_CONTROL).unwrap(), "no-store");
@@ -489,9 +490,9 @@ mod tests {
         assert_eq!(resp_inm.headers().get(CACHE_CONTROL).unwrap(), "no-store");
         assert!(resp_inm.headers().get(ETAG).is_none());
 
-        // Normal tile without `x-failed-assets` still gets `ETag`, default `Cache-Control`, and 304.
-        let mut ok_headers = Vec::new();
-        push_redacted_asset_header(&mut ok_headers, "x-assets", &["ok.tif".to_string()]);
+        // Normal tile without failed assets still gets `ETag`, default `Cache-Control`, and 304.
+        let mut ok_headers = TileHeaders::new();
+        ok_headers.push_assets(&["ok.tif".to_string()]);
         let normal_tile = engine
             .tile_cache
             .get_or_render_with_headers("mosaic/complete".into(), || async move {
@@ -500,8 +501,9 @@ mod tests {
             .await
             .unwrap();
         let ok_extra = std::sync::Arc::clone(&normal_tile.extra_headers);
+        let ok_failed = normal_tile.has_failed_assets();
         let mut normal_resp = to_http_response_cached(&engine, Ok(normal_tile.clone()), None);
-        attach_cached_headers(&mut normal_resp, &ok_extra);
+        attach_cached_headers(&mut normal_resp, &ok_extra, ok_failed);
 
         assert_eq!(normal_resp.status(), StatusCode::OK);
         assert_eq!(normal_resp.headers().get(CACHE_CONTROL).unwrap(), cache_control_header());
