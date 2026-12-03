@@ -131,7 +131,6 @@ async fn prepare_cog_render(
         &cogs,
         style,
         &PreparedStyleSpec {
-            slot_bands: None,
             raw_fmt,
             ct,
             auto_fmt,

@@ -38,7 +38,6 @@ pub fn apply_unscale_cogs<A: StacAssetLike>(
 }
 
 #[cfg(not(feature = "server-compat"))]
-#[allow(dead_code)]
 pub(crate) fn apply_unscale_cogs<A: StacAssetLike>(
     bands: &mut RenderStyle,
     cogs: &[A],
