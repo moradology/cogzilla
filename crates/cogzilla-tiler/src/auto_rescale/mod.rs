@@ -192,16 +192,24 @@ impl AutoRescaleCache {
                 if let Some(hit) = self.get_cached(&key) {
                     return Ok(hit);
                 }
-                let (cell, is_owner) = self.inflight.entry_or_insert_with(
-                    key.clone(),
-                    || {
-                        Arc::new(InFlightSlot {
-                            notify: tokio::sync::Notify::new(),
-                            result: std::sync::Mutex::new(None),
-                        })
-                    },
-                    |cell, inserted| (Arc::clone(cell), inserted),
-                );
+                // Bind flight admission and `start_epoch` under `publish_lock.read()` so `clear()`
+                // (which holds `publish_lock.write()`) can never intervene between admitting the
+                // flight and snapshotting its epoch (#1663).
+                let (cell, is_owner, start_epoch) = {
+                    let _pub_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
+                    let epoch = self.clear_epoch.load(Ordering::Acquire);
+                    let (cell, is_owner) = self.inflight.entry_or_insert_with(
+                        key.clone(),
+                        || {
+                            Arc::new(InFlightSlot {
+                                notify: tokio::sync::Notify::new(),
+                                result: std::sync::Mutex::new(None),
+                            })
+                        },
+                        |cell, inserted| (Arc::clone(cell), inserted),
+                    );
+                    (cell, is_owner, epoch)
+                };
                 if is_owner {
                     let guard = InflightGuard {
                         map: &self.inflight,
@@ -209,7 +217,6 @@ impl AutoRescaleCache {
                         cell: Arc::clone(&cell),
                         completed: false,
                     };
-                    let start_epoch = self.clear_epoch.load(Ordering::Acquire);
                     let Some(f) = sample_fn.take() else {
                         return Err(TilerError::BadRequest(
                             "internal error: singleflight owner executed more than once".into(),

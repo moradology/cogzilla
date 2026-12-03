@@ -119,15 +119,18 @@ impl Future for PortableNotified<'_> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.as_mut().get_mut();
-        this.notify.with_state(|st| {
+        // Drop any replaced waker *after* releasing the state lock/RefCell borrow so a re-entrant
+        // waker destructor can never deadlock or trigger BorrowMutError (#1662).
+        let (poll_res, retired_waker) = this.notify.with_state(|st| {
             if st.generation != this.start_gen {
                 this.reg_id = None;
-                return Poll::Ready(());
+                return (Poll::Ready(()), None);
             }
+            let mut retired = None;
             if let Some(id) = this.reg_id {
                 if let Some((_, existing)) = st.wakers.iter_mut().find(|(eid, _)| *eid == id) {
                     if !existing.will_wake(cx.waker()) {
-                        *existing = cx.waker().clone();
+                        retired = Some(std::mem::replace(existing, cx.waker().clone()));
                     }
                 } else {
                     st.wakers.push((id, cx.waker().clone()));
@@ -138,8 +141,10 @@ impl Future for PortableNotified<'_> {
                 st.wakers.push((id, cx.waker().clone()));
                 this.reg_id = Some(id);
             }
-            Poll::Pending
-        })
+            (Poll::Pending, retired)
+        });
+        drop(retired_waker);
+        poll_res
     }
 }
 
@@ -147,9 +152,14 @@ impl Future for PortableNotified<'_> {
 impl Drop for PortableNotified<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.reg_id.take() {
-            self.notify.with_state(|st| {
-                st.wakers.retain(|(eid, _)| *eid != id);
+            // Move removed waker out and drop it outside the lock/RefCell borrow (#1662).
+            let removed = self.notify.with_state(|st| {
+                st.wakers
+                    .iter()
+                    .position(|(eid, _)| *eid == id)
+                    .map(|idx| st.wakers.swap_remove(idx).1)
             });
+            drop(removed);
         }
     }
 }
@@ -485,30 +495,32 @@ impl SingleflightBlockCache {
         tile: Arc<DecodedTile>,
     ) {
         let new_bytes = tile_bytes(&tile) as u64;
-        let now_bytes = self.budget.add(new_bytes);
         let stamp = self.tick();
-        let replaced = self
+        // Charge `new_bytes` inside the matching shard write lock so a detached completion never
+        // temporarily inflates `budget` or triggers unrelated evictions, while still adding before
+        // the Ready entry becomes visible to readers/evictors (#1662).
+        let now_bytes = self
             .map
             .with_value_mut(&key, |entry| match entry {
                 CacheEntry::InFlight(cur) if Arc::ptr_eq(cur, flight) => {
+                    let now = self.budget.add(new_bytes);
                     flight.set_outcome(Ok(tile.clone()));
                     *entry = CacheEntry::Ready {
                         tile: tile.clone(),
                         last_used: AtomicU64::new(stamp),
                     };
-                    true
+                    Some(now)
                 }
-                _ => false,
+                _ => None,
             })
-            .unwrap_or(false);
-        if !replaced {
-            self.budget.sub(new_bytes);
+            .flatten();
+        if now_bytes.is_none() {
             flight.set_outcome(Ok(tile));
         }
         flight.notify.notify_waiters();
-        if replaced {
+        if let Some(now) = now_bytes {
             let limit = self.effective_limit();
-            if now_bytes > limit {
+            if now > limit {
                 self.budget.evict_to_limit(self, limit);
             }
         }
@@ -1079,8 +1091,8 @@ mod tests {
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        // Simulate external detach + replacement by a second leader.
-        cache.abort(&key(10));
+        // Detach f1 directly from the map WITHOUT notifying waiters, then install a second leader.
+        let _ = cache.map.remove(&key(10));
         let LookupResult::Owner(f2) = cache.acquire(key(10)) else {
             panic!("expected second Owner");
         };

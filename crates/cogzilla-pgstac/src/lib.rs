@@ -513,6 +513,7 @@ struct TtlCacheState<V, E> {
     entries: std::collections::HashMap<String, TtlEntry<V>>,
     in_flight: std::collections::HashMap<String, Arc<InFlightSlot<V, E>>>,
     access_seq: u64,
+    clear_epoch: u64,
 }
 
 impl<V, E> Default for TtlCacheState<V, E> {
@@ -521,6 +522,7 @@ impl<V, E> Default for TtlCacheState<V, E> {
             entries: std::collections::HashMap::new(),
             in_flight: std::collections::HashMap::new(),
             access_seq: 0,
+            clear_epoch: 0,
         }
     }
 }
@@ -723,8 +725,20 @@ impl<V: Clone, E: ShareableError> TtlCache<V, E> {
         }
     }
 
+    fn clear_epoch(&self) -> u64 {
+        self.state.lock().clear_epoch
+    }
+
+    fn put_if_epoch(&self, expected_epoch: u64, key: String, value: V) {
+        let mut st = self.state.lock();
+        if st.clear_epoch == expected_epoch {
+            self.put_locked(&mut st, key, value);
+        }
+    }
+
     fn clear(&self) {
         let mut st = self.state.lock();
+        st.clear_epoch = st.clear_epoch.wrapping_add(1);
         st.entries.clear();
         // Detach pre-clear flights so post-clear callers start a fresh load and pre-clear loads
         // cannot publish stale values back into `entries` (#1663). `InFlightGuard::drop` still
@@ -921,9 +935,10 @@ impl PgStac {
         if let Some(hit) = self.searches.as_ref().and_then(|c| c.get(&key)) {
             return Ok(hit);
         }
+        let start_epoch = self.searches.as_ref().map(TtlCache::clear_epoch);
         let rec = Arc::new(self.compile_search(search, metadata).await?);
-        if let Some(cache) = &self.searches {
-            cache.put(key, rec.clone());
+        if let (Some(cache), Some(epoch)) = (&self.searches, start_epoch) {
+            cache.put_if_epoch(epoch, key, rec.clone());
         }
         Ok(rec)
     }
@@ -940,9 +955,10 @@ impl PgStac {
         if let Some(hit) = self.searches.as_ref().and_then(|c| c.get(&key)) {
             return Ok(hit);
         }
+        let start_epoch = self.searches.as_ref().map(TtlCache::clear_epoch);
         let rec = Arc::new(self.register_search(search, metadata).await?);
-        if let Some(cache) = &self.searches {
-            cache.put(key, rec.clone());
+        if let (Some(cache), Some(epoch)) = (&self.searches, start_epoch) {
+            cache.put_if_epoch(epoch, key, rec.clone());
         }
         Ok(rec)
     }
@@ -1013,12 +1029,13 @@ impl PgStac {
         if let Some(hit) = self.searches.as_ref().and_then(|c| c.get(hash)) {
             return Ok(Some(hit));
         }
+        let start_epoch = self.searches.as_ref().map(TtlCache::clear_epoch);
         let Some(found) = self.get_search(hash).await? else {
             return Ok(None);
         };
         let found = Arc::new(found);
-        if let Some(cache) = &self.searches {
-            cache.put(hash.to_string(), found.clone());
+        if let (Some(cache), Some(epoch)) = (&self.searches, start_epoch) {
+            cache.put_if_epoch(epoch, hash.to_string(), found.clone());
         }
         Ok(Some(found))
     }
@@ -1341,9 +1358,10 @@ impl PgStac {
         let plan = match self.plans.as_ref().and_then(|c| c.get(&search.hash)) {
             Some(plan) => plan,
             None => {
+                let start_epoch = self.plans.as_ref().map(TtlCache::clear_epoch);
                 let plan = Arc::new(lean::Plan::build(&mut client, search).await?);
-                if let Some(cache) = &self.plans {
-                    cache.put(search.hash.clone(), plan.clone());
+                if let (Some(cache), Some(epoch)) = (&self.plans, start_epoch) {
+                    cache.put_if_epoch(epoch, search.hash.clone(), plan.clone());
                 }
                 plan
             }

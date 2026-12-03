@@ -280,6 +280,8 @@ struct ZarrRefEntry {
 /// branches.
 pub struct ZarrRefCache {
     map: SyncMap<String, ZarrRefEntry>,
+    clear_epoch: AtomicU64,
+    publish_lock: std::sync::RwLock<()>,
     budget: ByteBudget,
 }
 
@@ -305,8 +307,30 @@ impl ZarrRefCache {
     pub(crate) fn with_capacity(max_entries: usize) -> Self {
         Self {
             map: SyncMap::new(),
+            clear_epoch: AtomicU64::new(0),
+            publish_lock: std::sync::RwLock::new(()),
             budget: ByteBudget::new(max_entries.max(1) as u64),
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_epoch(&self) -> u64 {
+        self.clear_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn insert_if_epoch(
+        &self,
+        expected_epoch: u64,
+        key: String,
+        snapshot_id: String,
+        immutable: bool,
+    ) -> bool {
+        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
+        if self.clear_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        self.insert(key, snapshot_id, immutable);
+        true
     }
 
     pub fn len(&self) -> usize {
@@ -349,6 +373,8 @@ impl ZarrRefCache {
     }
 
     pub fn clear(&self) {
+        let _guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
         self.map.clear();
     }
 }

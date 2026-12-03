@@ -349,11 +349,15 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
             if let Some(sid) = caches.refs.get_fresh(&rkey, backing.is_remote_store(), ttl) {
                 sid
             } else {
+                let ref_epoch = caches.refs.clear_epoch();
                 let uncached = backing.uncached();
                 let sid = cogzilla_zarr::icechunk::resolve_snapshot_id(&uncached, ice_ref).await?;
-                caches
-                    .refs
-                    .insert(rkey, sid.clone(), ice_ref.is_immutable());
+                caches.refs.insert_if_epoch(
+                    ref_epoch,
+                    rkey,
+                    sid.clone(),
+                    ice_ref.is_immutable(),
+                );
                 sid
             }
         }
@@ -372,8 +376,8 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
         return Ok(hit);
     }
 
-    let _guard = caches.hierarchies.lock_inflight(&hkey).await;
     let start_epoch = caches.hierarchies.clear_epoch();
+    let _guard = caches.hierarchies.lock_inflight(&hkey).await;
     if let Some(hit) = caches.hierarchies.get_if(&hkey, |entry| {
         let vs = entry.virtual_store.as_ref()?;
         caches.hierarchies.touch(entry);
@@ -485,7 +489,12 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                         reval.revalidate_refs().await;
                         let validator = effective_validator(cur_validator, Some(&reval));
                         if let Some(hit) = caches.hierarchies.get_mut_if(url, |entry| {
-                            if entry.base_validator != *cur_validator {
+                            if entry.base_validator != *cur_validator
+                                || !entry
+                                    .parquet_revalidator
+                                    .as_ref()
+                                    .is_some_and(|cur| Arc::ptr_eq(cur, &reval))
+                            {
                                 return None;
                             }
                             if entry.validator != validator {
@@ -603,8 +612,8 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                 return Ok(hit);
             }
 
-            let _guard = caches.hierarchies.lock_inflight(url).await;
             let start_epoch = caches.hierarchies.clear_epoch();
+            let _guard = caches.hierarchies.lock_inflight(url).await;
 
             if (!*is_remote || ttl > Duration::ZERO)
                 && let Some(hit) = caches.hierarchies.get_if(url, |entry| {
@@ -656,7 +665,12 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     reval.revalidate_refs().await;
                     let validator = effective_validator(&remote_validator, Some(&reval));
                     if let Some(hit) = caches.hierarchies.get_mut_if(url, |entry| {
-                        if entry.base_validator != remote_validator {
+                        if entry.base_validator != remote_validator
+                            || !entry
+                                .parquet_revalidator
+                                .as_ref()
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &reval))
+                        {
                             return None;
                         }
                         if entry.validator != validator {

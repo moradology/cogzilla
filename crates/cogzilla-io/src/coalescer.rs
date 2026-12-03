@@ -948,7 +948,7 @@ mod tests {
         // (2) runtime teardown after the flusher has entered its timer wait.
         for poll_flusher_once in [false, true] {
             let coalescer = Arc::new(RemoteRangeCoalescer::new(
-                Duration::from_secs(60),
+                Duration::from_millis(20),
                 64 * 1024,
                 4 * 1024 * 1024,
             ));
@@ -997,15 +997,17 @@ mod tests {
             assert!(r1[0].is_err());
             assert!(r2[0].is_err());
 
-            // A fresh request on runtime B must elect a new flusher and succeed cleanly.
-            let fresh_coalescer = RemoteRangeCoalescer::new(Duration::ZERO, 64 * 1024, 4 * 1024 * 1024);
+            // Reusing the *original* coalescer on runtime B must elect a new flusher and succeed cleanly.
             let ok = rt_b.block_on(async {
-                fresh_coalescer
-                    .fetch_ranges(99, src.clone(), None, &[(0, 4)], None)
-                    .await
+                tokio::time::timeout(
+                    Duration::from_millis(500),
+                    coalescer.fetch_ranges(99, src.clone(), None, &[(0, 4)], None),
+                )
+                .await
+                .expect("reused coalescer must elect a new flusher after teardown")
             });
             assert_eq!(ok[0].as_ref().unwrap().as_ref(), b"0123");
-            assert_eq!(fresh_coalescer.pending_len(), 0);
+            assert_eq!(coalescer.pending_len(), 0);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

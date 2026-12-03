@@ -1739,11 +1739,23 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                 }
                 match cache.peek_state(&key) {
                     Some(Ok(hit)) => {
+                        if let Some(Err(err)) = flight.take_outcome() {
+                            return Err(IoError::Shared(err));
+                        }
                         results[slot] = Some(hit);
                         break;
                     }
                     Some(Err(live_flight)) => {
                         if !Arc::ptr_eq(&flight, &live_flight) {
+                            if let Some(outcome) = flight.take_outcome() {
+                                match outcome {
+                                    Ok(hit) => {
+                                        results[slot] = Some(hit);
+                                        break;
+                                    }
+                                    Err(err) => return Err(IoError::Shared(err)),
+                                }
+                            }
                             Some(live_flight)
                         } else {
                             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -3850,11 +3862,6 @@ impl CogStore {
                 results[slot] = self.sparse_tile(cog, ifd_idx);
                 continue;
             }
-            let offset = ifd
-                .tile_offsets
-                .get(tile_idx as usize)
-                .copied()
-                .ok_or_else(|| IoError::Tiff(TiffError::Corrupt("tile index out of bounds")))?;
             if seen_owned.contains_key(&tile_idx) {
                 continue;
             }
@@ -3872,10 +3879,20 @@ impl CogStore {
                     results[slot] = Some(tile);
                 }
                 LookupResult::Owner(flight) => {
+                    // Arm the RAII guard immediately before any fallible lookup so warm hits
+                    // stay untouched while an out-of-bounds offset still aborts the slot (#1662).
+                    let guard = self.cache.guard(key, flight);
+                    let offset = ifd
+                        .tile_offsets
+                        .get(tile_idx as usize)
+                        .copied()
+                        .ok_or_else(|| {
+                            IoError::Tiff(TiffError::Corrupt("tile index out of bounds"))
+                        })?;
                     seen_owned.insert(tile_idx, slot);
                     owned.push(OwnedBlockSlot {
                         slot,
-                        guard: Some(self.cache.guard(key, flight)),
+                        guard: Some(guard),
                         offset,
                         count,
                     });
@@ -5220,11 +5237,23 @@ impl CogStore {
                     }
                     match self.cache.peek_state(&key) {
                         Some(Ok(hit)) => {
+                            if let Some(Err(err)) = flight.take_outcome() {
+                                return Err(IoError::Shared(err));
+                            }
                             results[slot] = Some(hit);
                             break;
                         }
                         Some(Err(live_flight)) => {
                             if !Arc::ptr_eq(&flight, &live_flight) {
+                                if let Some(outcome) = flight.take_outcome() {
+                                    match outcome {
+                                        Ok(hit) => {
+                                            results[slot] = Some(hit);
+                                            break;
+                                        }
+                                        Err(err) => return Err(IoError::Shared(err)),
+                                    }
+                                }
                                 Some(live_flight)
                             } else {
                                 let _upstream_wait = crate::allowlist::is_remote_uri(&cog.uri)
