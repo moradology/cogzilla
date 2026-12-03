@@ -158,7 +158,9 @@ impl ByteBudget {
         self.evict_with_limit(target, || limit);
     }
 
-    fn evict_with_limit<T: EvictTarget>(&self, target: &T, limit_fn: impl Fn() -> u64) {
+    /// Same as [`Self::evict_to_budget`], re-evaluating `limit_fn` on every check (including
+    /// after releasing the single-evictor guard) so concurrent budget shrinks are never missed.
+    pub fn evict_with_limit<T: EvictTarget>(&self, target: &T, limit_fn: impl Fn() -> u64) {
         let usage = || {
             target
                 .current_usage()
@@ -320,7 +322,7 @@ impl ByteBudget {
             // before re-reading `usage()` to close the lost-wakeup race where another thread
             // inserted while we were exiting `evict_to_limit`.
             std::sync::atomic::fence(Ordering::SeqCst);
-            if usage() <= limit {
+            if usage() <= limit_fn() {
                 return;
             }
             if exhausted {

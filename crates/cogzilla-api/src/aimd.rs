@@ -230,9 +230,12 @@ impl ClassWindow {
     #[inline]
     fn try_reserve(&self, epoch: Instant) -> bool {
         self.maybe_recover_idle(epoch);
-        let limit = self.limit.load(Ordering::Acquire);
         let mut cur = self.in_flight.load(Ordering::Acquire);
-        while cur < limit {
+        loop {
+            let limit = self.limit.load(Ordering::Acquire);
+            if cur >= limit {
+                return false;
+            }
             match self.in_flight.compare_exchange_weak(
                 cur,
                 cur + 1,
@@ -243,7 +246,6 @@ impl ClassWindow {
                 Err(actual) => cur = actual,
             }
         }
-        false
     }
 
     #[inline]

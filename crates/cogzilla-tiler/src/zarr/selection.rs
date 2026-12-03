@@ -214,10 +214,10 @@ pub(crate) fn normalize_render_opts(
     spec: &ZarrRenderSpec,
 ) -> ZarrRenderOpts {
     let mut normalized = opts.clone();
-    normalized.has_expression |= spec.expr.is_some();
-    normalized.has_algorithm |= spec.alg.is_some();
-    normalized.has_colormap_override |= spec.custom_cmap.is_some();
-    normalized.has_color_formula |= spec.color_formula.is_some();
+    normalized.has_expression = spec.expr.is_some();
+    normalized.has_algorithm = spec.alg.is_some();
+    normalized.has_colormap_override = spec.custom_cmap.is_some();
+    normalized.has_color_formula = spec.color_formula.is_some();
     normalized
 }
 

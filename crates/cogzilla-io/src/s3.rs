@@ -1672,10 +1672,11 @@ async fn list_s3_page(
         if let Some(p) = permit {
             p.on_success();
         }
+        let page = crate::xml::bucket_listing_page(&body, crate::xml::BucketListApi::V2, Some(prefix))?;
         if region_redirected {
             bucket_region_cache().insert(region_key.clone(), region.clone());
         }
-        return crate::xml::bucket_listing_page(&body, crate::xml::BucketListApi::V2, Some(prefix));
+        return Ok(page);
     }
 }
 

@@ -315,7 +315,8 @@ impl SingleflightBlockCache {
     /// preserving all `InFlight` singleflight flights and their waiters.
     pub fn set_max_bytes(&self, max_bytes: usize) {
         self.budget.set_max_bytes(max_bytes as u64);
-        self.budget.evict_to_limit(self, self.effective_limit());
+        self.budget
+            .evict_with_limit(self, || self.effective_limit());
     }
 
     #[inline(always)]

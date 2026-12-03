@@ -754,10 +754,15 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 opts.tiff_options = *topt;
                 (OutputFormat::RawF32, "image/tiff; application=geotiff", true)
             }
+            TilerOutputFormat::Raster(f @ (OutputFormat::RawF64 | OutputFormat::NpyF64)) => {
+                return Err(TilerError::NotImplemented(format!(
+                    "ZarrReader::render does not support {f:?} directly; use TilerOutputFormat::GeoTiff or OutputFormat::Npy"
+                )));
+            }
             TilerOutputFormat::Raster(f) => (
                 *f,
                 raster_content_type(*f),
-                matches!(f, OutputFormat::RawF32 | OutputFormat::RawF64),
+                matches!(f, OutputFormat::RawF32),
             ),
             TilerOutputFormat::Auto => (OutputFormat::Png, "image/png", false),
             TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => {

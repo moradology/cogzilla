@@ -532,7 +532,7 @@ pub(crate) async fn render_zarr_rect_scalar_plane_with_caps<Z: ZarrStore>(
     Ok((plane, spec, alg_halo))
 }
 
-/// Parameters for [`render_zarr_coords_to_bytes_with_path`].
+/// Parameters for coordinate-based Zarr raster rendering.
 pub struct ZarrCoordsRenderParams<'a, Z: ZarrStore> {
     pub gpu: Option<&'a GpuBackend>,
     pub stats: Option<&'a EngineStats>,

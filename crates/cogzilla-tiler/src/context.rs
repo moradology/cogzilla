@@ -763,8 +763,8 @@ impl<S: CogBlockStore> TilerContext<S> {
             .await
     }
 
-    /// Run a heavy synchronous CPU computation on the bounded bulk-compute lane (`50%` of total
-    /// CPU permits, `(total / 2).max(1)`, gated by the unified `cpu_render_sem`), offloading via
+    /// Run a heavy synchronous CPU computation on the bounded bulk-compute lane (`75%` of total
+    /// CPU permits, `(total * 3 / 4).max(1)`, gated by the unified `cpu_render_sem`), offloading via
     /// `block_in_place` on native multi-threaded Tokio runtimes and running inline on `wasm32`.
     pub async fn run_heavy_cpu<R>(&self, f: impl FnOnce() -> R) -> R {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

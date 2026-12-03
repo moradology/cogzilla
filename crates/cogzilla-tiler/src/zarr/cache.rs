@@ -971,7 +971,6 @@ impl ZarrShardIndexCache {
 /// decompression when distinct `?sel=` slices or overlapping tiles read from the same N-D chunk.
 pub struct ZarrDecodedChunkCache {
     inner: SingleflightLruCache<Arc<Vec<u8>>>,
-    enabled: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for ZarrDecodedChunkCache {
@@ -987,18 +986,16 @@ impl ZarrDecodedChunkCache {
     pub fn new(max_bytes: u64) -> Self {
         Self {
             inner: SingleflightLruCache::with_max_entry_bytes(max_bytes, 16 * 1024 * 1024),
-            enabled: std::sync::atomic::AtomicBool::new(max_bytes > 0),
         }
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
+        self.inner.max_bytes() > 0
     }
 
     /// Resize the decoded-chunk cache budget in place, evicting excess `Ready` entries while
     /// preserving in-flight singleflight locks.
     pub fn set_max_bytes(&self, max_bytes: u64) {
-        self.enabled.store(max_bytes > 0, Ordering::Release);
         self.inner.set_max_bytes(max_bytes);
     }
 

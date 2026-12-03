@@ -592,7 +592,7 @@ impl WasmEngine {
     }
 
     /// Resize the decoded-block, decoded-Zarr-chunk, and Zarr-shard-index caches in place
-    /// without resetting [`EngineTables`] (preserving registered `local://` sources, opened
+    /// without resetting internal engine tables (preserving registered `local://` sources, opened
     /// datasets, and compiled option handles) or disrupting in-flight singleflight waiters.
     pub fn set_block_cache_bytes(&self, block_cache_bytes: usize) -> usize {
         let budget = normalize_block_cache_bytes(block_cache_bytes);
