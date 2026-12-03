@@ -9,12 +9,13 @@
  * Then run against a built `cogzilla-wasm` web package:
  *   node benches/wasm/e2e_wasm_chrome_oracle.mjs \
  *     --pkg /path/to/pkg \
- *     --oracle-dir /tmp/cogzilla-wasm-chrome-oracles
+ *     --oracle-dir /tmp/cogzilla-wasm-chrome-oracles \
+ *     --fixtures-dir benches/fixtures
  */
 
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
-import { extname, join, resolve } from 'node:path';
+import { dirname, extname, join, resolve, sep } from 'node:path';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 
@@ -31,15 +32,20 @@ const MIME = {
 function parseArgs(argv) {
   const out = {
     pkg: resolve('examples/wasm-demo/pkg'),
-    oracleDir: '/tmp/cogzilla-wasm-chrome-oracles',
+    oracleDir: resolve('/tmp/cogzilla-wasm-chrome-oracles'),
+    fixturesDir: null,
     chrome: null,
     timeoutMs: 120_000,
   };
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === '--pkg' && argv[i + 1]) out.pkg = resolve(argv[++i]);
     else if (argv[i] === '--oracle-dir' && argv[i + 1]) out.oracleDir = resolve(argv[++i]);
+    else if (argv[i] === '--fixtures-dir' && argv[i + 1]) out.fixturesDir = resolve(argv[++i]);
     else if (argv[i] === '--chrome' && argv[i + 1]) out.chrome = argv[++i];
     else if (argv[i] === '--timeout-ms' && argv[i + 1]) out.timeoutMs = Number(argv[++i]);
+  }
+  if (!Number.isFinite(out.timeoutMs) || out.timeoutMs <= 0) {
+    throw new Error(`Invalid --timeout-ms: ${out.timeoutMs}`);
   }
   return out;
 }
@@ -58,77 +64,260 @@ function findChrome(override) {
   throw new Error('Could not find Chrome/Chromium binary. Pass --chrome /path/to/chrome.');
 }
 
+function isWithinRoot(candidatePath, rootDir) {
+  const r = resolve(rootDir);
+  const p = resolve(candidatePath);
+  return p === r || p.startsWith(r.endsWith(sep) ? r : r + sep);
+}
+
+function safeResolveUnder(rootDir, relPath) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(relPath);
+  } catch {
+    return null;
+  }
+  if (decoded.includes('\0')) return null;
+  const target = resolve(rootDir, decoded);
+  return isWithinRoot(target, rootDir) ? target : null;
+}
+
+function commonParentDir(paths) {
+  if (!paths.length) return null;
+  const split = paths.map((p) => resolve(p).split(sep));
+  const minLen = Math.min(...split.map((a) => a.length));
+  const common = [];
+  for (let i = 0; i < minLen; i++) {
+    const seg = split[0][i];
+    if (split.every((a) => a[i] === seg)) common.push(seg);
+    else break;
+  }
+  if (!common.length) return sep;
+  const joined = common.join(sep) || sep;
+  return joined === resolve(paths[0]) ? dirname(joined) : joined;
+}
+
+function parseByteRange(rangeHeader, total) {
+  const suf = /^bytes=-(\d+)$/.exec(rangeHeader);
+  if (suf) {
+    const n = Number(suf[1]);
+    if (!Number.isSafeInteger(n) || n <= 0 || total === 0) return null;
+    const start = Math.max(0, total - n);
+    return { start, end: total - 1 };
+  }
+  const m = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader);
+  if (!m) return null;
+  const start = Number(m[1]);
+  const end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return null;
+  if (start >= total || start > end) return null;
+  return { start, end };
+}
+
 const args = parseArgs(process.argv);
 const chromeBin = findChrome(args.chrome);
-const manifest = JSON.parse(readFileSync(join(args.oracleDir, 'manifest.json'), 'utf8'));
-const fileBySlug = new Map(manifest.map((m) => [m.slug, m.path]));
+const manifestPath = join(args.oracleDir, 'manifest.json');
+if (!existsSync(manifestPath)) {
+  console.error(`ERROR: manifest not found at ${manifestPath}`);
+  process.exit(1);
+}
+const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+if (!Array.isArray(manifest) || manifest.length === 0) {
+  console.error('ERROR: COG oracle manifest is empty');
+  process.exit(1);
+}
+const expectedTiles = manifest.reduce((acc, m) => acc + (Array.isArray(m.tiles) ? m.tiles.length : 0), 0);
+if (expectedTiles === 0) {
+  console.error('ERROR: COG oracle manifest contains 0 tiles');
+  process.exit(1);
+}
+
+const allowedFixtureRoot = args.fixturesDir
+  ? resolve(args.fixturesDir)
+  : commonParentDir(manifest.map((m) => m.path));
+const fileBySlug = new Map();
+for (const entry of manifest) {
+  const resolvedPath = resolve(entry.path);
+  if (!allowedFixtureRoot || !isWithinRoot(resolvedPath, allowedFixtureRoot)) {
+    console.error(`ERROR: manifest fixture path escapes allowed root (${allowedFixtureRoot}): ${entry.path}`);
+    process.exit(1);
+  }
+  fileBySlug.set(entry.slug, resolvedPath);
+}
+
+function readFileOrReplyError(res, filePath) {
+  try {
+    return readFileSync(filePath);
+  } catch (err) {
+    const status = err && err.code === 'ENOENT' ? 404 : 500;
+    res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end(status === 404 ? 'Not Found' : 'Internal Server Error');
+    return null;
+  }
+}
 
 function serveRange(req, res, filePath) {
-  const buf = readFileSync(filePath);
+  const buf = readFileOrReplyError(res, filePath);
+  if (!buf) return;
   const total = buf.byteLength;
   const h = { 'content-type': 'image/tiff', 'accept-ranges': 'bytes', etag: `"${total}"` };
-  if (req.method === 'HEAD') { res.writeHead(200, { ...h, 'content-length': String(total) }); res.end(); return; }
+  if (req.method === 'HEAD') {
+    res.writeHead(200, { ...h, 'content-length': String(total) });
+    res.end();
+    return;
+  }
   const range = req.headers.range;
-  if (!range) { res.writeHead(200, { ...h, 'content-length': String(total) }); res.end(buf); return; }
-  const m = /^bytes=(\d+)-(\d*)$/.exec(range);
-  const start = Number(m[1]), end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
-  if (start >= total) { res.writeHead(416, { ...h, 'content-range': `bytes */${total}` }); res.end(); return; }
-  const slice = buf.subarray(start, end + 1);
-  res.writeHead(206, { ...h, 'content-range': `bytes ${start}-${end}/${total}`, 'content-length': String(slice.byteLength) });
+  if (!range) {
+    res.writeHead(200, { ...h, 'content-length': String(total) });
+    res.end(buf);
+    return;
+  }
+  const parsed = parseByteRange(range, total);
+  if (!parsed) {
+    res.writeHead(416, { ...h, 'content-range': `bytes */${total}` });
+    res.end();
+    return;
+  }
+  const slice = buf.subarray(parsed.start, parsed.end + 1);
+  res.writeHead(206, {
+    ...h,
+    'content-range': `bytes ${parsed.start}-${parsed.end}/${total}`,
+    'content-length': String(slice.byteLength),
+  });
   res.end(slice);
 }
 
 const HTML = `<!doctype html><html><body><script type="module">
 import initWasm, * as wasm from '/pkg/cogzilla_wasm.js';
 
+const EXPECTED_BYTES = 256 * 256 * 4;
+
 function compareRgba(w, o) {
+  if (!w || !o || w.length !== EXPECTED_BYTES || o.length !== EXPECTED_BYTES) {
+    return {
+      lengthMismatch: true,
+      wLen: w ? w.length : -1,
+      oLen: o ? o.length : -1,
+    };
+  }
   const n = 256 * 256;
-  let alphaMismatch = 0, bothOpaque = 0, sumAbs = 0, maxDiff = 0;
+  let oracleOpaque = 0, wasmOpaque = 0, bothOpaque = 0;
+  let alphaDiffCount = 0, alphaSumAbs = 0, alphaMaxDiff = 0;
+  let rgbSumAbs = 0, rgbMaxDiff = 0;
   for (let i = 0; i < n; i++) {
     const k = i * 4;
-    const wa = w[k + 3] > 0, oa = o[k + 3] > 0;
-    if (wa !== oa) { alphaMismatch++; continue; }
+    const waVal = w[k + 3], oaVal = o[k + 3];
+    const wa = waVal > 0, oa = oaVal > 0;
+    if (oa) oracleOpaque++;
+    if (wa) wasmOpaque++;
+    const da = Math.abs(waVal - oaVal);
+    if (da > 0) {
+      alphaDiffCount++;
+      alphaSumAbs += da;
+      if (da > alphaMaxDiff) alphaMaxDiff = da;
+    }
     if (wa && oa) {
       bothOpaque++;
-      const dr = Math.abs(w[k] - o[k]), dg = Math.abs(w[k + 1] - o[k + 1]), db = Math.abs(w[k + 2] - o[k + 2]);
-      sumAbs += dr + dg + db;
+      const dr = Math.abs(w[k] - o[k]);
+      const dg = Math.abs(w[k + 1] - o[k + 1]);
+      const db = Math.abs(w[k + 2] - o[k + 2]);
+      rgbSumAbs += dr + dg + db;
       const md = Math.max(dr, dg, db);
-      if (md > maxDiff) maxDiff = md;
+      if (md > rgbMaxDiff) rgbMaxDiff = md;
     }
   }
+  const coverageLossPct = oracleOpaque > 0
+    ? +(((oracleOpaque - bothOpaque) / oracleOpaque) * 100).toFixed(3)
+    : (wasmOpaque > 0 ? 100 : 0);
   return {
+    lengthMismatch: false,
+    oracleOpaque,
+    wasmOpaque,
     bothOpaque,
-    alphaMismatchPct: +((alphaMismatch / n) * 100).toFixed(3),
-    rgbMae: bothOpaque ? +(sumAbs / (bothOpaque * 3)).toFixed(3) : 0,
-    rgbMaxDiff: maxDiff,
+    coverageLossPct,
+    alphaDiffCount,
+    alphaMismatchPct: +((alphaDiffCount / n) * 100).toFixed(3),
+    alphaMae: +(alphaSumAbs / n).toFixed(3),
+    alphaMaxDiff,
+    rgbMae: bothOpaque ? +(rgbSumAbs / (bothOpaque * 3)).toFixed(3) : 0,
+    rgbMaxDiff,
   };
+}
+
+async function fetchChecked(url) {
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    throw new Error('HTTP ' + resp.status + ' fetching ' + url);
+  }
+  return resp;
 }
 
 async function run() {
   await initWasm();
   const origin = location.origin;
-  const manifest = await (await fetch('/oracles/manifest.json')).json();
+  const manifest = await (await fetchChecked('/oracles/manifest.json')).json();
+  if (!Array.isArray(manifest) || manifest.length === 0) {
+    throw new Error('Empty manifest received by browser');
+  }
   const failures = [];
   let cogsChecked = 0, tilesChecked = 0;
+  const expectedTiles = manifest.reduce((acc, m) => acc + (Array.isArray(m.tiles) ? m.tiles.length : 0), 0);
 
   for (const entry of manifest) {
     cogsChecked++;
     const cogUrl = origin + '/cog/' + entry.slug + '.tif';
     try {
       const info = await wasm.open_cog(cogUrl);
-      const bDiff = Math.max(...[0, 1, 2, 3].map((i) => Math.abs((info.bounds?.[i] ?? NaN) - entry.meta.bounds[i])));
-      if (bDiff > 0.01 || info.bands !== entry.meta.band_count || info.width !== entry.meta.width || info.height !== entry.meta.height) {
+      const validBounds = Array.isArray(info.bounds)
+        && info.bounds.length === 4
+        && info.bounds.every((v) => typeof v === 'number' && Number.isFinite(v));
+      const bDiff = validBounds
+        ? Math.max(...[0, 1, 2, 3].map((i) => Math.abs(info.bounds[i] - entry.meta.bounds[i])))
+        : NaN;
+      if (
+        !validBounds
+        || !Number.isFinite(bDiff)
+        || bDiff > 0.01
+        || info.bands !== entry.meta.band_count
+        || info.width !== entry.meta.width
+        || info.height !== entry.meta.height
+      ) {
         failures.push({ kind: 'meta', key: entry.key, bDiff, wasm: info, oracle: entry.meta });
       }
       for (const t of entry.tiles) {
         tilesChecked++;
         const w = await wasm.render_tile_rgba(cogUrl, t.z, t.x, t.y, JSON.stringify(t.wasm_opts));
-        const o = new Uint8Array(await (await fetch('/oracles/' + t.rgba_file)).arrayBuffer());
+        const o = new Uint8Array(await (await fetchChecked('/oracles/' + t.rgba_file)).arrayBuffer());
         const cmp = compareRgba(w, o);
-        // Interior tiles must match within MAE <= 3.0; tiny edge wedges (narrow p2..p98 stretch) allow MAE <= 6.0
-        const maeLimit = t.role === 'interior' ? 3.0 : 6.0;
-        if (cmp.alphaMismatchPct > 1.0 || cmp.rgbMae > maeLimit) {
-          failures.push({ kind: 'pixel', key: entry.key, role: t.role, resamp: t.resamp, cmp });
+        if (cmp.lengthMismatch) {
+          failures.push({ kind: 'length', key: entry.key, role: t.role, resamp: t.resamp, cmp });
+          continue;
+        }
+        if (cmp.oracleOpaque > 0 && cmp.bothOpaque === 0) {
+          failures.push({ kind: 'empty_overlap', key: entry.key, role: t.role, resamp: t.resamp, cmp });
+          continue;
+        }
+
+        if (t.exact) {
+          if (cmp.rgbMaxDiff > 0 || cmp.alphaMaxDiff > 0 || cmp.alphaDiffCount > 0 || cmp.coverageLossPct > 0) {
+            failures.push({ kind: 'pixel_exact', key: entry.key, role: t.role, resamp: t.resamp, cmp });
+          }
+        } else {
+          const isEdge = t.role === 'edge';
+          const maeLimit = isEdge ? 2.5 : 1.5;
+          const maxDiffLimit = 64;
+          const covLossLimit = isEdge ? 25.0 : 1.5;
+          const alphaPctLimit = isEdge ? 1.0 : 0.6;
+          const alphaMaeLimit = isEdge ? 2.0 : 1.5;
+          if (
+            cmp.coverageLossPct > covLossLimit
+            || cmp.alphaMismatchPct > alphaPctLimit
+            || cmp.alphaMae > alphaMaeLimit
+            || cmp.rgbMae > maeLimit
+            || cmp.rgbMaxDiff > maxDiffLimit
+          ) {
+            failures.push({ kind: 'pixel', key: entry.key, role: t.role, resamp: t.resamp, cmp });
+          }
         }
       }
     } catch (e) {
@@ -137,57 +326,134 @@ async function run() {
     wasm.clear_caches();
   }
 
-  await fetch('/done', { method: 'POST', body: JSON.stringify({ cogsChecked, tilesChecked, failures }) });
+  if (cogsChecked !== manifest.length || tilesChecked === 0 || tilesChecked !== expectedTiles) {
+    failures.push({
+      kind: 'count_mismatch',
+      cogsChecked,
+      expectedCogs: manifest.length,
+      tilesChecked,
+      expectedTiles,
+    });
+  }
+
+  await fetch('/done', { method: 'POST', body: JSON.stringify({ cogsChecked, tilesChecked, expectedTiles, failures }) });
 }
 run().catch((e) => fetch('/done', { method: 'POST', body: JSON.stringify({ fatal: String(e?.stack || e) }) }));
 </script></body></html>`;
 
+let settled = false;
 let resolveDone;
 const donePromise = new Promise((r) => { resolveDone = r; });
+function settle(payload) {
+  if (!settled) {
+    settled = true;
+    resolveDone(payload);
+  }
+}
+
 const server = createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
-  if (url.pathname === '/') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(HTML); return; }
+  if (url.pathname === '/') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(HTML);
+    return;
+  }
   if (url.pathname === '/done') {
-    let body = ''; req.on('data', (c) => { body += c; });
-    req.on('end', () => { res.writeHead(200); res.end('ok'); resolveDone(JSON.parse(body)); });
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      res.writeHead(200);
+      res.end('ok');
+      try {
+        settle(JSON.parse(body));
+      } catch (e) {
+        settle({ fatal: `Malformed /done JSON: ${e?.message || e}` });
+      }
+    });
     return;
   }
   if (url.pathname.startsWith('/pkg/')) {
-    const p = join(args.pkg, url.pathname.slice(5));
+    const p = safeResolveUnder(args.pkg, url.pathname.slice(5));
+    if (!p) { res.writeHead(403); res.end('Forbidden'); return; }
+    const buf = readFileOrReplyError(res, p);
+    if (!buf) return;
     res.writeHead(200, { 'content-type': MIME[extname(p)] || 'application/octet-stream' });
-    res.end(readFileSync(p));
+    res.end(buf);
     return;
   }
   if (url.pathname.startsWith('/oracles/')) {
-    const p = join(args.oracleDir, url.pathname.slice(9));
+    const p = safeResolveUnder(args.oracleDir, url.pathname.slice(9));
+    if (!p) { res.writeHead(403); res.end('Forbidden'); return; }
+    const buf = readFileOrReplyError(res, p);
+    if (!buf) return;
     res.writeHead(200, { 'content-type': MIME[extname(p)] || 'application/octet-stream' });
-    res.end(readFileSync(p));
+    res.end(buf);
     return;
   }
   if (url.pathname.startsWith('/cog/')) {
-    const p = fileBySlug.get(url.pathname.slice(5).replace(/\.tif$/, ''));
-    if (!p || !existsSync(p)) { res.writeHead(404); res.end(); return; }
+    const slug = url.pathname.slice(5).replace(/\.tif$/, '');
+    const p = fileBySlug.get(slug);
+    if (!p || !isWithinRoot(p, allowedFixtureRoot) || !existsSync(p)) {
+      res.writeHead(404);
+      res.end('Not Found');
+      return;
+    }
     return serveRange(req, res, p);
   }
-  res.writeHead(404); res.end();
+  res.writeHead(404);
+  res.end('Not Found');
 });
 
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const { port } = server.address();
-const userDataDir = join(tmpdir(), `cogzilla-e2e-oracle-${Date.now()}`);
+const userDataDir = join(tmpdir(), `cogzilla-e2e-oracle-${process.pid}-${Date.now()}`);
 mkdirSync(userDataDir, { recursive: true });
-const chrome = spawn(chromeBin, [
+
+let chrome = null;
+let timeout = null;
+let cleanedUp = false;
+function cleanup() {
+  if (cleanedUp) return;
+  cleanedUp = true;
+  if (timeout) clearTimeout(timeout);
+  if (chrome && chrome.exitCode === null && !chrome.killed) {
+    try { chrome.kill('SIGKILL'); } catch {}
+  }
+  try { server.close(); } catch {}
+  try { rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+}
+
+process.on('SIGINT', () => { cleanup(); process.exit(130); });
+process.on('SIGTERM', () => { cleanup(); process.exit(143); });
+
+chrome = spawn(chromeBin, [
   '--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
   `--user-data-dir=${userDataDir}`, `http://127.0.0.1:${port}/`,
 ], { stdio: 'ignore' });
-const timeout = setTimeout(() => { chrome.kill('SIGKILL'); server.close(); console.error('TIMEOUT'); process.exit(1); }, args.timeoutMs);
+
+chrome.on('error', (err) => {
+  settle({ fatal: `Chrome spawn error: ${err?.message || err}` });
+});
+chrome.on('exit', (code, signal) => {
+  if (!settled) {
+    settle({ fatal: `Chrome exited early before /done (code=${code}, signal=${signal})` });
+  }
+});
+
+timeout = setTimeout(() => {
+  settle({ fatal: `TIMEOUT after ${args.timeoutMs}ms` });
+}, args.timeoutMs);
+
 const result = await donePromise;
-clearTimeout(timeout);
-chrome.kill('SIGKILL');
-server.close();
-try { rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+cleanup();
 
 console.log(JSON.stringify(result, null, 2));
-if (result.fatal || (result.failures && result.failures.length > 0)) {
+if (
+  result.fatal
+  || (result.failures && result.failures.length > 0)
+  || result.cogsChecked !== manifest.length
+  || !result.tilesChecked
+  || result.tilesChecked !== expectedTiles
+) {
   process.exit(1);
 }

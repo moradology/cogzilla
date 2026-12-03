@@ -614,6 +614,7 @@ async fn zarr_v3_open_shorthands_and_render_parity() {
                 rescale: Some([-25.0, 40.0]),
                 reproject: Some("bilinear".into()),
                 tms: None,
+                ..Default::default()
             },
         )
         .await
@@ -1002,6 +1003,7 @@ async fn zarr_v3_latest_resolves_most_recent_on_ascending_and_descending_numeric
         rescale: Some([0.0, 40.0]),
         reproject: Some("nearest".into()),
         tms: None,
+        ..Default::default()
     };
 
     // Numeric ascending: latest == index 2, pixel-identical to explicit newest timestamp.
@@ -1122,6 +1124,7 @@ async fn zarr_v3_latest_discovers_appended_slice_at_same_url_while_caching_immut
         rescale: Some([0.0, 40.0]),
         reproject: Some("nearest".into()),
         tms: None,
+        ..Default::default()
     };
 
     let meta_v1 = engine

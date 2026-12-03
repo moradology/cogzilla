@@ -290,20 +290,39 @@ pub fn resolve_tile_geobox(
         .map_err(|e| format!("invalid tile ({z}/{x}/{y}) for TMS '{id}': {e}"))
 }
 
-fn non_empty_trimmed(opt: Option<&str>) -> Option<String> {
-    opt.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+/// Maximum number of bands accepted in `bidx`/`bands` (matches server/tiler limit).
+const MAX_BIDX_BANDS: usize = 15;
+
+pub(crate) fn non_empty_trimmed(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
 }
 
 fn to_tiler_options(opts: &RenderOptions) -> Result<TilerRenderOptions, String> {
     if let Some(raw) = non_empty_trimmed(opts.curvature_kind.as_deref()) {
         raw.parse::<CurvatureKind>().map_err(|e| e.to_string())?;
     }
+    let bands = match opts.bidx.clone().map(BandIndexInput::into_vec) {
+        None => None,
+        Some(v) => {
+            if v.is_empty() {
+                return Err("bidx must contain at least one 1-based band index".to_string());
+            }
+            if v.len() > MAX_BIDX_BANDS {
+                return Err(format!(
+                    "bidx supports at most {MAX_BIDX_BANDS} bands, got {}",
+                    v.len()
+                ));
+            }
+            if v.contains(&0) {
+                return Err("bidx band indices are 1-based and must be >= 1 (got 0)".to_string());
+            }
+            Some(v)
+        }
+    };
     Ok(TilerRenderOptions {
-        bands: opts.bidx.clone().map(BandIndexInput::into_vec),
-        expression: non_empty_trimmed(opts.expression.as_deref()),
-        algorithm: non_empty_trimmed(opts.algorithm.as_deref()),
+        bands,
+        expression: non_empty_trimmed(opts.expression.as_deref()).map(str::to_string),
+        algorithm: non_empty_trimmed(opts.algorithm.as_deref()).map(str::to_string),
         dem: build_dem_params(opts),
         speckle_window: opts.window,
         speckle_looks: opts.looks,
@@ -312,11 +331,11 @@ fn to_tiler_options(opts: &RenderOptions) -> Result<TilerRenderOptions, String> 
         rescale_rgb: opts
             .rescale_rgb
             .map(|[r, g, b]| [(r[0], r[1]), (g[0], g[1]), (b[0], b[1])]),
-        colormap: non_empty_trimmed(opts.colormap_name.as_deref()),
-        color_formula: non_empty_trimmed(opts.color_formula.as_deref()),
+        colormap: non_empty_trimmed(opts.colormap_name.as_deref()).map(str::to_string),
+        color_formula: non_empty_trimmed(opts.color_formula.as_deref()).map(str::to_string),
         nodata: opts.nodata,
         unscale: opts.unscale,
-        resample: non_empty_trimmed(opts.reproject.as_deref()),
+        resample: non_empty_trimmed(opts.reproject.as_deref()).map(str::to_string),
         format: Some("png".to_string()),
         ..Default::default()
     })
@@ -976,5 +995,59 @@ mod tests {
         assert!(plan_m.unscale);
         assert_eq!(plan_m.nodata_override, Some(0.0));
         assert!(plan_m.color_formula.is_some());
+    }
+
+    #[test]
+    fn bidx_rejects_empty_zero_and_over_15_bands() {
+        for bad_json in [
+            r#"{"bidx":[]}"#,
+            r#"{"bands":[]}"#,
+            r#"{"bidx":0}"#,
+            r#"{"bidx":[0,1,2]}"#,
+            r#"{"bands":[1,0,3]}"#,
+            r#"{"bidx":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}"#,
+        ] {
+            let opts: RenderOptions = serde_json::from_str(bad_json).unwrap();
+            let err = build_render_plan(&opts, 16, 1).unwrap_err();
+            assert!(
+                err.contains("bidx"),
+                "expected bidx validation error for {bad_json}, got: {err}"
+            );
+            assert!(resolve_render_style(&opts, 16, 1).is_err());
+        }
+
+        // Exactly 15 1-based bands is accepted.
+        let max_valid: RenderOptions =
+            serde_json::from_str(r#"{"bidx":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}"#).unwrap();
+        let plan = build_render_plan(&max_valid, 16, 1).unwrap();
+        assert!(matches!(
+            plan.style,
+            RenderStyle::MultiBand { ref bands_1based } if bands_1based.len() == 15
+        ));
+    }
+
+    #[test]
+    fn non_empty_trimmed_normalizes_blank_and_padded_strings() {
+        assert_eq!(non_empty_trimmed(None), None);
+        assert_eq!(non_empty_trimmed(Some("")), None);
+        assert_eq!(non_empty_trimmed(Some("   \t\n ")), None);
+        assert_eq!(non_empty_trimmed(Some(" viridis ")), Some("viridis"));
+
+        let opts: RenderOptions = serde_json::from_str(
+            r#"{
+                "colormap_name": "  ",
+                "custom_colormap": " \t ",
+                "color_formula": "  ",
+                "reproject": " nearest "
+            }"#,
+        )
+        .unwrap();
+        let tiler_opts = to_tiler_options(&opts).unwrap();
+        assert_eq!(tiler_opts.colormap, None);
+        assert_eq!(tiler_opts.color_formula, None);
+        assert_eq!(tiler_opts.resample.as_deref(), Some("nearest"));
+        let plan = build_render_plan(&opts, 1, 1).unwrap();
+        assert_eq!(plan.resample, ResampleMode::Nearest);
+        assert!(plan.color_formula.is_none());
     }
 }

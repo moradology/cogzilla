@@ -14,14 +14,14 @@ use bytes::Bytes;
 use cogzilla_tiler::{
     CfTimeUnits, CogReader, ColormapName, CoordValues, CustomColormap, DatasetReader,
     InMemoryCatalog, IoError, MosaicQuery, MosaicReader, MultiCogReader, OpenedCog, OutputFormat,
-    RenderPlan, RenderStyle, SceneEntry, TilerContext, TilerError, TilerOutputFormat, ZarrCaches,
-    ZarrError, ZarrOpenOpts, ZarrReader, read_coord_1d_values, wgs84_bbox_to_3857,
+    RenderPlan, RenderStyle, ResampleMode, SceneEntry, TilerContext, TilerError, TilerOutputFormat,
+    ZarrCaches, ZarrError, ZarrOpenOpts, ZarrReader, read_coord_1d_values, wgs84_bbox_to_3857,
 };
 use futures_util::future::try_join_all;
 
 use crate::options::{
     CogMetadata, RenderOptions, WasmCacheStats, ZarrMetadata, ZarrRenderOptions, build_render_plan,
-    parse_colormap, parse_pixel_selection, parse_resample, resolve_tile_geobox,
+    non_empty_trimmed, parse_colormap, parse_pixel_selection, parse_resample, resolve_tile_geobox,
     split_zarr_sel_shorthands,
 };
 use crate::store::WasmByteStore;
@@ -520,6 +520,131 @@ fn next_option_handle() -> u32 {
     }
 }
 
+struct CompiledRenderOptions {
+    opts: RenderOptions,
+    custom_colormap: Option<CustomColormap>,
+}
+
+struct CompiledZarrOptions {
+    opts: ZarrRenderOptions,
+    custom_colormap: Option<CustomColormap>,
+}
+
+struct RenderCallOpts<'a> {
+    opts: &'a RenderOptions,
+    preparsed_custom_colormap: Option<&'a Option<CustomColormap>>,
+}
+
+struct ZarrCallOpts<'a> {
+    opts: &'a ZarrRenderOptions,
+    preparsed_custom_colormap: Option<&'a Option<CustomColormap>>,
+}
+
+/// Returns `true` when `style` produces a single scalar channel that can accept a custom colormap.
+fn supports_custom_colormap(style: &RenderStyle) -> bool {
+    match style {
+        RenderStyle::SingleBand { .. }
+        | RenderStyle::Spectral { .. }
+        | RenderStyle::ExprVm { .. }
+        | RenderStyle::Dem { .. }
+        | RenderStyle::Complex { .. }
+        | RenderStyle::ComplexCoherence { .. } => true,
+        RenderStyle::Speckle {
+            bands_1based,
+            post,
+            ..
+        } => post.is_none() && bands_1based.len() == 1,
+        RenderStyle::Rgb { .. }
+        | RenderStyle::SarRgb { .. }
+        | RenderStyle::LuptonRgb { .. }
+        | RenderStyle::ExprRgb { .. }
+        | RenderStyle::ExprMulti { .. }
+        | RenderStyle::MultiBand { .. }
+        | RenderStyle::Terrain { .. }
+        | RenderStyle::Pansharpen { .. }
+        | RenderStyle::Vector { .. } => false,
+    }
+}
+
+/// Normalize and parse an optional custom JSON colormap string.
+fn parse_custom_colormap(
+    raw: Option<&str>,
+    rescale_explicit: bool,
+) -> Result<Option<CustomColormap>, WasmError> {
+    match non_empty_trimmed(raw) {
+        None => Ok(None),
+        Some(trimmed) => CustomColormap::from_json_str(trimmed, rescale_explicit)
+            .map(Some)
+            .map_err(WasmError::bad_request),
+    }
+}
+
+/// Attach a parsed `custom_colormap` to `plan`, rejecting non-single-band styles.
+fn attach_custom_colormap(
+    plan: &mut RenderPlan,
+    custom_colormap: Option<&CustomColormap>,
+) -> Result<(), WasmError> {
+    if let Some(cmap) = custom_colormap {
+        if !supports_custom_colormap(&plan.style) {
+            return Err(WasmError::bad_request(
+                "custom_colormap cannot be applied to multi-band or RGB output",
+            ));
+        }
+        plan.custom_colormap = Some(cmap.clone());
+    }
+    Ok(())
+}
+
+/// Auto-apply an embedded TIFF RGBA palette when no explicit colormap/rescale was supplied and
+/// output is a single-band visual raster (skipping `RawF32`), forcing `ResampleMode::Nearest`
+/// unless `opts.reproject` was explicitly specified.
+fn apply_embedded_palette_if_applicable(
+    plan: &mut RenderPlan,
+    opts: &RenderOptions,
+    format: OutputFormat,
+    embedded_palette: Option<&[[u8; 4]]>,
+) {
+    if format == OutputFormat::RawF32 {
+        return;
+    }
+    if non_empty_trimmed(opts.custom_colormap.as_deref()).is_some()
+        || non_empty_trimmed(opts.colormap_name.as_deref()).is_some()
+        || opts.rescale.is_some()
+        || !matches!(plan.style, RenderStyle::SingleBand { .. })
+    {
+        return;
+    }
+    if let Some(pal) = embedded_palette {
+        plan.custom_colormap = Some(CustomColormap::from_rgba_palette(pal));
+        if non_empty_trimmed(opts.reproject.as_deref()).is_none() {
+            plan.resample = ResampleMode::Nearest;
+        }
+    }
+}
+
+/// Compute the default Zarr rescale window from CF `valid_min`/`valid_max`, transforming packed
+/// bounds through CF `scale_factor`/`add_offset` when `unscale` is enabled (ordering `(min, max)`
+/// when `scale_factor` is negative).
+fn resolve_zarr_default_rescale(
+    valid_min: Option<f64>,
+    valid_max: Option<f64>,
+    unscale: bool,
+    scale_offset: Option<(f64, f64)>,
+) -> (f32, f32) {
+    let raw_min = valid_min.unwrap_or(0.0);
+    let raw_max = valid_max.unwrap_or(1.0);
+    if unscale
+        && (valid_min.is_some() || valid_max.is_some())
+        && let Some((scale, offset)) = scale_offset
+    {
+        let a = valid_min.map(|v| v * scale + offset).unwrap_or(raw_min);
+        let b = valid_max.map(|v| v * scale + offset).unwrap_or(raw_max);
+        (a.min(b) as f32, a.max(b) as f32)
+    } else {
+        (raw_min as f32, raw_max as f32)
+    }
+}
+
 struct EngineTables {
     /// Generation-versioned aliases for `local://` drag-and-drop COGs so re-dropping a file
     /// with the same name cleanly invalidates `TilerContext`'s internal `cog_cache` & block cache.
@@ -531,8 +656,8 @@ struct EngineTables {
     max_opened_zarr: usize,
     zarr_lru_seq: u64,
     zarr_latest_ttl: Duration,
-    compiled_render_opts: FxHashMap<u32, Arc<RenderOptions>>,
-    compiled_zarr_opts: FxHashMap<u32, Arc<ZarrRenderOptions>>,
+    compiled_render_opts: FxHashMap<u32, Arc<CompiledRenderOptions>>,
+    compiled_zarr_opts: FxHashMap<u32, Arc<CompiledZarrOptions>>,
 }
 
 impl EngineTables {
@@ -769,8 +894,18 @@ impl WasmEngine {
         y: u32,
         opts: &RenderOptions,
     ) -> Result<Bytes, WasmError> {
-        self.render_tile_with_format(url, z, x, y, opts, OutputFormat::Png)
-            .await
+        self.render_tile_with_format(
+            url,
+            z,
+            x,
+            y,
+            RenderCallOpts {
+                opts,
+                preparsed_custom_colormap: None,
+            },
+            OutputFormat::Png,
+        )
+        .await
     }
 
     /// Render a 256×256 uncompressed RGBA8 tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL
@@ -783,8 +918,18 @@ impl WasmEngine {
         y: u32,
         opts: &RenderOptions,
     ) -> Result<Bytes, WasmError> {
-        self.render_tile_with_format(url, z, x, y, opts, OutputFormat::RawRgba)
-            .await
+        self.render_tile_with_format(
+            url,
+            z,
+            x,
+            y,
+            RenderCallOpts {
+                opts,
+                preparsed_custom_colormap: None,
+            },
+            OutputFormat::RawRgba,
+        )
+        .await
     }
 
     /// Render a 256×256 raw little-endian `f32` tile plane (`262,144` bytes per band, CHW order)
@@ -798,8 +943,18 @@ impl WasmEngine {
         y: u32,
         opts: &RenderOptions,
     ) -> Result<Bytes, WasmError> {
-        self.render_tile_with_format(url, z, x, y, opts, OutputFormat::RawF32)
-            .await
+        self.render_tile_with_format(
+            url,
+            z,
+            x,
+            y,
+            RenderCallOpts {
+                opts,
+                preparsed_custom_colormap: None,
+            },
+            OutputFormat::RawF32,
+        )
+        .await
     }
 
     /// Colorize a cached single-band `f32` tile plane (`NaN` = transparent) into uncompressed RGBA8
@@ -838,17 +993,30 @@ impl WasmEngine {
         z: u8,
         x: u32,
         y: u32,
-        opts: &RenderOptions,
+        call: RenderCallOpts<'_>,
         format: OutputFormat,
     ) -> Result<Bytes, WasmError> {
+        let RenderCallOpts {
+            opts,
+            preparsed_custom_colormap,
+        } = call;
         let geobox = resolve_tile_geobox(opts.tms.as_deref(), z, x, y, 256)
             .map_err(WasmError::bad_request)?;
-        // Validate enum options upfront so typos fail fast before any I/O.
+        // Validate options upfront so typos and invalid specs fail fast before any I/O.
         let pixel_selection = parse_pixel_selection(opts.pixel_selection.as_deref())
             .map_err(WasmError::bad_request)?;
         let _ = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
         let _ = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Grayscale)
             .map_err(WasmError::bad_request)?;
+        let parsed_cmap_owned;
+        let custom_colormap: Option<&CustomColormap> = match preparsed_custom_colormap {
+            Some(cached) => cached.as_ref(),
+            None => {
+                parsed_cmap_owned =
+                    parse_custom_colormap(opts.custom_colormap.as_deref(), opts.rescale.is_some())?;
+                parsed_cmap_owned.as_ref()
+            }
+        };
 
         // 0. Multi-scene mosaic path (`pixel_selection` + `extra_urls`) via `MosaicReader`.
         if let Some(method) = pixel_selection
@@ -895,6 +1063,7 @@ impl WasmEngine {
                 ..MosaicQuery::default()
             };
             let mut plan = build_render_plan(opts, band_count, 1).map_err(WasmError::bad_request)?;
+            attach_custom_colormap(&mut plan, custom_colormap)?;
             plan.format = TilerOutputFormat::Raster(format);
             let mosaic = MosaicReader::new(Arc::clone(&self.ctx), catalog, query);
             let out = mosaic
@@ -925,6 +1094,7 @@ impl WasmEngine {
                 .unwrap_or(1);
             let mut plan =
                 build_render_plan(opts, band_count, cogs.len()).map_err(WasmError::bad_request)?;
+            attach_custom_colormap(&mut plan, custom_colormap)?;
             plan.format = TilerOutputFormat::Raster(format);
             let out = MultiCogReader::new(Arc::clone(&self.ctx), cogs)
                 .render(&geobox, &plan)
@@ -941,21 +1111,13 @@ impl WasmEngine {
             .map_err(WasmError::from)?;
         let info = reader.info();
         let mut plan = build_render_plan(opts, info.band_count, 1).map_err(WasmError::bad_request)?;
-        if let Some(ref raw_cmap) = opts.custom_colormap {
-            let trimmed = raw_cmap.trim();
-            if !trimmed.is_empty() {
-                plan.custom_colormap = Some(
-                    CustomColormap::from_json_str(trimmed, opts.rescale.is_some())
-                        .map_err(WasmError::bad_request)?,
-                );
-            }
-        } else if opts.colormap_name.is_none()
-            && opts.rescale.is_none()
-            && matches!(plan.style, RenderStyle::SingleBand { .. })
-            && let Some(ref pal) = reader.cog.index.color_map
-        {
-            plan.custom_colormap = Some(CustomColormap::from_rgba_palette(pal));
-        }
+        attach_custom_colormap(&mut plan, custom_colormap)?;
+        apply_embedded_palette_if_applicable(
+            &mut plan,
+            opts,
+            format,
+            reader.cog.index.color_map.as_deref(),
+        );
         plan.format = TilerOutputFormat::Raster(format);
         let out = reader
             .render(&geobox, &plan)
@@ -1253,8 +1415,18 @@ impl WasmEngine {
         y: u32,
         opts: &ZarrRenderOptions,
     ) -> Result<Bytes, WasmError> {
-        self.render_zarr_tile_with_format(url, z, x, y, opts, OutputFormat::Png)
-            .await
+        self.render_zarr_tile_with_format(
+            url,
+            z,
+            x,
+            y,
+            ZarrCallOpts {
+                opts,
+                preparsed_custom_colormap: None,
+            },
+            OutputFormat::Png,
+        )
+        .await
     }
 
     /// Render a 256×256 uncompressed RGBA8 tile from a Zarr v2/v3 variable.
@@ -1266,8 +1438,18 @@ impl WasmEngine {
         y: u32,
         opts: &ZarrRenderOptions,
     ) -> Result<Bytes, WasmError> {
-        self.render_zarr_tile_with_format(url, z, x, y, opts, OutputFormat::RawRgba)
-            .await
+        self.render_zarr_tile_with_format(
+            url,
+            z,
+            x,
+            y,
+            ZarrCallOpts {
+                opts,
+                preparsed_custom_colormap: None,
+            },
+            OutputFormat::RawRgba,
+        )
+        .await
     }
 
     async fn render_zarr_tile_with_format(
@@ -1276,19 +1458,34 @@ impl WasmEngine {
         z: u8,
         x: u32,
         y: u32,
-        opts: &ZarrRenderOptions,
+        call: ZarrCallOpts<'_>,
         format: OutputFormat,
     ) -> Result<Bytes, WasmError> {
+        let ZarrCallOpts {
+            opts,
+            preparsed_custom_colormap,
+        } = call;
         let geobox = resolve_tile_geobox(opts.tms.as_deref(), z, x, y, 256)
             .map_err(WasmError::bad_request)?;
         let colormap = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Viridis)
             .map_err(WasmError::bad_request)?;
         let resample = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
+        let parsed_cmap_owned;
+        let custom_colormap: Option<&CustomColormap> = match preparsed_custom_colormap {
+            Some(cached) => cached.as_ref(),
+            None => {
+                parsed_cmap_owned =
+                    parse_custom_colormap(opts.custom_colormap.as_deref(), opts.rescale.is_some())?;
+                parsed_cmap_owned.as_ref()
+            }
+        };
 
         let opened = self.get_or_open_zarr(url, &opts.variable, &opts.sel).await?;
-        let default_rescale = (
-            opened.reader.asset.valid_min.unwrap_or(0.0) as f32,
-            opened.reader.asset.valid_max.unwrap_or(1.0) as f32,
+        let default_rescale = resolve_zarr_default_rescale(
+            opened.reader.asset.valid_min,
+            opened.reader.asset.valid_max,
+            opts.unscale,
+            opened.reader.asset.meta.scale_offset_f64(),
         );
         let rescale = opts
             .rescale
@@ -1305,15 +1502,7 @@ impl WasmEngine {
         plan.resample = resample;
         plan.unscale = opts.unscale;
         plan.nodata_override = opts.nodata;
-        if let Some(ref raw_cmap) = opts.custom_colormap {
-            let trimmed = raw_cmap.trim();
-            if !trimmed.is_empty() {
-                plan.custom_colormap = Some(
-                    CustomColormap::from_json_str(trimmed, opts.rescale.is_some())
-                        .map_err(WasmError::bad_request)?,
-                );
-            }
-        }
+        plan.custom_colormap = custom_colormap.cloned();
 
         let out = opened
             .reader
@@ -1324,17 +1513,26 @@ impl WasmEngine {
         Ok(out.bytes)
     }
 
-    /// Pre-validate and store [`RenderOptions`] under an integer handle so repeated tile renders
-    /// skip per-tile JSON parsing.
+    /// Pre-validate and store [`RenderOptions`] (plus any pre-parsed `custom_colormap`) under an
+    /// integer handle so repeated tile renders skip per-tile JSON parsing.
     pub fn compile_render_options(&self, opts: RenderOptions) -> Result<u32, WasmError> {
         let _ = parse_pixel_selection(opts.pixel_selection.as_deref())
             .map_err(WasmError::bad_request)?;
-        let _ = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
-        let _ = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Grayscale)
-            .map_err(WasmError::bad_request)?;
+        let plan = build_render_plan(&opts, 1, 1).map_err(WasmError::bad_request)?;
+        let custom_colormap =
+            parse_custom_colormap(opts.custom_colormap.as_deref(), opts.rescale.is_some())?;
+        if custom_colormap.is_some() && !supports_custom_colormap(&plan.style) {
+            return Err(WasmError::bad_request(
+                "custom_colormap cannot be applied to multi-band or RGB output",
+            ));
+        }
         let h = next_option_handle();
+        let compiled = Arc::new(CompiledRenderOptions {
+            opts,
+            custom_colormap,
+        });
         self.with_tables_mut(|t| {
-            t.compiled_render_opts.insert(h, Arc::new(opts));
+            t.compiled_render_opts.insert(h, compiled);
         });
         Ok(h)
     }
@@ -1353,10 +1551,21 @@ impl WasmEngine {
         y: u32,
         handle: u32,
     ) -> Result<Bytes, WasmError> {
-        let opts = self
+        let compiled = self
             .with_tables(|t| t.compiled_render_opts.get(&handle).cloned())
             .ok_or_else(|| WasmError::bad_request(format!("unknown render options handle {handle}")))?;
-        self.render_tile(url, z, x, y, &opts).await
+        self.render_tile_with_format(
+            url,
+            z,
+            x,
+            y,
+            RenderCallOpts {
+                opts: &compiled.opts,
+                preparsed_custom_colormap: Some(&compiled.custom_colormap),
+            },
+            OutputFormat::Png,
+        )
+        .await
     }
 
     pub async fn render_tile_rgba_with_handle(
@@ -1367,10 +1576,21 @@ impl WasmEngine {
         y: u32,
         handle: u32,
     ) -> Result<Bytes, WasmError> {
-        let opts = self
+        let compiled = self
             .with_tables(|t| t.compiled_render_opts.get(&handle).cloned())
             .ok_or_else(|| WasmError::bad_request(format!("unknown render options handle {handle}")))?;
-        self.render_tile_rgba(url, z, x, y, &opts).await
+        self.render_tile_with_format(
+            url,
+            z,
+            x,
+            y,
+            RenderCallOpts {
+                opts: &compiled.opts,
+                preparsed_custom_colormap: Some(&compiled.custom_colormap),
+            },
+            OutputFormat::RawRgba,
+        )
+        .await
     }
 
     pub async fn render_tile_f32_with_handle(
@@ -1381,21 +1601,38 @@ impl WasmEngine {
         y: u32,
         handle: u32,
     ) -> Result<Bytes, WasmError> {
-        let opts = self
+        let compiled = self
             .with_tables(|t| t.compiled_render_opts.get(&handle).cloned())
             .ok_or_else(|| WasmError::bad_request(format!("unknown render options handle {handle}")))?;
-        self.render_tile_f32(url, z, x, y, &opts).await
+        self.render_tile_with_format(
+            url,
+            z,
+            x,
+            y,
+            RenderCallOpts {
+                opts: &compiled.opts,
+                preparsed_custom_colormap: Some(&compiled.custom_colormap),
+            },
+            OutputFormat::RawF32,
+        )
+        .await
     }
 
-    /// Pre-validate and store [`ZarrRenderOptions`] under an integer handle so repeated Zarr tile
-    /// renders skip per-tile JSON parsing.
+    /// Pre-validate and store [`ZarrRenderOptions`] (plus any pre-parsed `custom_colormap`) under
+    /// an integer handle so repeated Zarr tile renders skip per-tile JSON parsing.
     pub fn compile_zarr_options(&self, opts: ZarrRenderOptions) -> Result<u32, WasmError> {
         let _ = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Viridis)
             .map_err(WasmError::bad_request)?;
         let _ = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
+        let custom_colormap =
+            parse_custom_colormap(opts.custom_colormap.as_deref(), opts.rescale.is_some())?;
         let h = next_option_handle();
+        let compiled = Arc::new(CompiledZarrOptions {
+            opts,
+            custom_colormap,
+        });
         self.with_tables_mut(|t| {
-            t.compiled_zarr_opts.insert(h, Arc::new(opts));
+            t.compiled_zarr_opts.insert(h, compiled);
         });
         Ok(h)
     }
@@ -1414,10 +1651,21 @@ impl WasmEngine {
         y: u32,
         handle: u32,
     ) -> Result<Bytes, WasmError> {
-        let opts = self
+        let compiled = self
             .with_tables(|t| t.compiled_zarr_opts.get(&handle).cloned())
             .ok_or_else(|| WasmError::bad_request(format!("unknown zarr options handle {handle}")))?;
-        self.render_zarr_tile(url, z, x, y, &opts).await
+        self.render_zarr_tile_with_format(
+            url,
+            z,
+            x,
+            y,
+            ZarrCallOpts {
+                opts: &compiled.opts,
+                preparsed_custom_colormap: Some(&compiled.custom_colormap),
+            },
+            OutputFormat::Png,
+        )
+        .await
     }
 
     pub async fn render_zarr_tile_rgba_with_handle(
@@ -1428,10 +1676,21 @@ impl WasmEngine {
         y: u32,
         handle: u32,
     ) -> Result<Bytes, WasmError> {
-        let opts = self
+        let compiled = self
             .with_tables(|t| t.compiled_zarr_opts.get(&handle).cloned())
             .ok_or_else(|| WasmError::bad_request(format!("unknown zarr options handle {handle}")))?;
-        self.render_zarr_tile_rgba(url, z, x, y, &opts).await
+        self.render_zarr_tile_with_format(
+            url,
+            z,
+            x,
+            y,
+            ZarrCallOpts {
+                opts: &compiled.opts,
+                preparsed_custom_colormap: Some(&compiled.custom_colormap),
+            },
+            OutputFormat::RawRgba,
+        )
+        .await
     }
 
     /// Clear all registered in-memory `local://` COGs and opened-dataset caches.
@@ -1871,5 +2130,236 @@ mod tests {
             limit: 256,
         }));
         assert_eq!(busy.code, WasmError::BAD_REQUEST);
+    }
+
+    #[test]
+    fn custom_colormap_parsing_normalization_and_style_rejection() {
+        // Valid discrete and interval colormaps parse cleanly; blank/empty returns None.
+        let discrete = parse_custom_colormap(Some(r#"{"1":[255,0,0,255]}"#), false)
+            .unwrap()
+            .expect("discrete custom_colormap");
+        assert!(matches!(discrete, CustomColormap::Discrete { direct_lookup: true, .. }));
+
+        let interval = parse_custom_colormap(Some(r#"[[[0,10],[0,255,0,255]]]"#), true)
+            .unwrap()
+            .expect("interval custom_colormap");
+        assert!(matches!(interval, CustomColormap::Intervals { direct_lookup: false, .. }));
+
+        assert!(parse_custom_colormap(None, false).unwrap().is_none());
+        assert!(parse_custom_colormap(Some(""), false).unwrap().is_none());
+        assert!(parse_custom_colormap(Some("   \n\t "), false).unwrap().is_none());
+
+        let invalid = parse_custom_colormap(Some("not json"), false).unwrap_err();
+        assert_eq!(invalid.code, WasmError::BAD_REQUEST);
+
+        // SingleBand accepts custom_colormap.
+        let mut single_plan = build_render_plan(&RenderOptions::default(), 1, 1).unwrap();
+        attach_custom_colormap(&mut single_plan, Some(&discrete)).unwrap();
+        assert!(single_plan.custom_colormap.is_some());
+
+        // Non-single-band styles reject custom_colormap with BAD_REQUEST.
+        let rgb_opts: RenderOptions = serde_json::from_str(r#"{"bidx":[1,2,3]}"#).unwrap();
+        let mut rgb_plan = build_render_plan(&rgb_opts, 4, 1).unwrap();
+        assert_eq!(
+            attach_custom_colormap(&mut rgb_plan, Some(&discrete))
+                .unwrap_err()
+                .code,
+            WasmError::BAD_REQUEST
+        );
+
+        let default_rgb_plan = build_render_plan(&RenderOptions::default(), 4, 1).unwrap();
+        assert!(!supports_custom_colormap(&default_rgb_plan.style));
+
+        let expr_rgb_opts: RenderOptions =
+            serde_json::from_str(r#"{"expression":"b1;b2;b3"}"#).unwrap();
+        let mut expr_rgb_plan = build_render_plan(&expr_rgb_opts, 3, 1).unwrap();
+        assert_eq!(
+            attach_custom_colormap(&mut expr_rgb_plan, Some(&discrete))
+                .unwrap_err()
+                .code,
+            WasmError::BAD_REQUEST
+        );
+
+        let sar_rgb_opts: RenderOptions =
+            serde_json::from_str(r#"{"expression":"sar_rgb"}"#).unwrap();
+        let mut sar_rgb_plan = build_render_plan(&sar_rgb_opts, 2, 1).unwrap();
+        assert_eq!(
+            attach_custom_colormap(&mut sar_rgb_plan, Some(&discrete))
+                .unwrap_err()
+                .code,
+            WasmError::BAD_REQUEST
+        );
+
+        let multiband_opts: RenderOptions = serde_json::from_str(r#"{"bidx":[1,2]}"#).unwrap();
+        let mut multiband_plan = build_render_plan(&multiband_opts, 4, 1).unwrap();
+        assert_eq!(
+            attach_custom_colormap(&mut multiband_plan, Some(&discrete))
+                .unwrap_err()
+                .code,
+            WasmError::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn compile_render_and_zarr_options_validate_upfront_and_cache_custom_colormap() {
+        let engine = WasmEngine::default();
+
+        // Reject invalid color_formula, custom_colormap, expression, bidx, and RGB+custom_colormap.
+        for bad_json in [
+            r#"{"color_formula":"NotAFormula 9"}"#,
+            r#"{"custom_colormap":"not json"}"#,
+            r#"{"expression":"b1+"}"#,
+            r#"{"bidx":[1,2],"colormap":"viridis"}"#,
+            r#"{"bidx":[1,2,3],"custom_colormap":"{\"1\":[255,0,0,255]}"}"#,
+            r#"{"expression":"sar_rgb","custom_colormap":"{\"1\":[255,0,0,255]}"}"#,
+            r#"{"bidx":0}"#,
+            r#"{"bidx":[]}"#,
+            r#"{"bidx":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}"#,
+        ] {
+            let opts: RenderOptions = serde_json::from_str(bad_json).unwrap();
+            let err = engine.compile_render_options(opts).unwrap_err();
+            assert_eq!(
+                err.code,
+                WasmError::BAD_REQUEST,
+                "expected BAD_REQUEST for {bad_json}"
+            );
+        }
+
+        // Valid custom_colormap is pre-parsed and cached in the compiled handle.
+        let valid_opts: RenderOptions = serde_json::from_str(
+            r#"{"bidx":1,"custom_colormap":"{\"1\":[255,0,0,255]}"}"#,
+        )
+        .unwrap();
+        let h = engine.compile_render_options(valid_opts).unwrap();
+        engine.with_tables(|t| {
+            let entry = t.compiled_render_opts.get(&h).expect("compiled handle");
+            assert!(entry.custom_colormap.is_some());
+        });
+
+        // Blank custom_colormap compiles cleanly to None.
+        let blank_opts: RenderOptions =
+            serde_json::from_str(r#"{"bidx":[1,2,3],"custom_colormap":"   "}"#).unwrap();
+        let hb = engine.compile_render_options(blank_opts).unwrap();
+        engine.with_tables(|t| {
+            let entry = t.compiled_render_opts.get(&hb).expect("compiled blank handle");
+            assert!(entry.custom_colormap.is_none());
+        });
+
+        // Zarr upfront validation and pre-parsing.
+        let bad_zarr: ZarrRenderOptions =
+            serde_json::from_str(r#"{"variable":"t2m","custom_colormap":"{bad"}"#).unwrap();
+        assert_eq!(
+            engine.compile_zarr_options(bad_zarr).unwrap_err().code,
+            WasmError::BAD_REQUEST
+        );
+
+        let good_zarr: ZarrRenderOptions = serde_json::from_str(
+            r#"{"variable":"t2m","custom_colormap":"{\"10\":[0,128,255,255]}"}"#,
+        )
+        .unwrap();
+        let zh = engine.compile_zarr_options(good_zarr).unwrap();
+        engine.with_tables(|t| {
+            let entry = t.compiled_zarr_opts.get(&zh).expect("compiled zarr handle");
+            assert!(entry.custom_colormap.is_some());
+        });
+    }
+
+    #[test]
+    fn embedded_palette_forces_nearest_by_default_and_skips_raw_f32() {
+        let palette = [[0u8, 0, 0, 255], [255, 0, 0, 255], [0, 255, 0, 255]];
+
+        // Default single-band PNG: applies palette and forces Nearest.
+        let default_opts = RenderOptions::default();
+        let mut plan = build_render_plan(&default_opts, 1, 1).unwrap();
+        apply_embedded_palette_if_applicable(&mut plan, &default_opts, OutputFormat::Png, Some(&palette));
+        assert!(plan.custom_colormap.is_some());
+        assert_eq!(plan.resample, ResampleMode::Nearest);
+
+        // Blank colormap_name / custom_colormap / reproject must NOT suppress palette or Nearest.
+        let blank_opts = RenderOptions {
+            colormap_name: Some("  ".into()),
+            custom_colormap: Some("".into()),
+            reproject: Some("  ".into()),
+            ..Default::default()
+        };
+        let mut blank_plan = build_render_plan(&blank_opts, 1, 1).unwrap();
+        apply_embedded_palette_if_applicable(
+            &mut blank_plan,
+            &blank_opts,
+            OutputFormat::RawRgba,
+            Some(&palette),
+        );
+        assert!(blank_plan.custom_colormap.is_some());
+        assert_eq!(blank_plan.resample, ResampleMode::Nearest);
+
+        // Explicit reproject is preserved even when palette is auto-applied.
+        let explicit_resamp = RenderOptions {
+            reproject: Some("bilinear".into()),
+            ..Default::default()
+        };
+        let mut resamp_plan = build_render_plan(&explicit_resamp, 1, 1).unwrap();
+        apply_embedded_palette_if_applicable(
+            &mut resamp_plan,
+            &explicit_resamp,
+            OutputFormat::Png,
+            Some(&palette),
+        );
+        assert!(resamp_plan.custom_colormap.is_some());
+        assert_eq!(resamp_plan.resample, ResampleMode::Bilinear);
+
+        // OutputFormat::RawF32 skips auto-palette and leaves resample unchanged.
+        let mut f32_plan = build_render_plan(&default_opts, 1, 1).unwrap();
+        let initial_resample = f32_plan.resample;
+        apply_embedded_palette_if_applicable(
+            &mut f32_plan,
+            &default_opts,
+            OutputFormat::RawF32,
+            Some(&palette),
+        );
+        assert!(f32_plan.custom_colormap.is_none());
+        assert_eq!(f32_plan.resample, initial_resample);
+
+        // Explicit rescale or colormap_name suppresses auto-palette.
+        let rescaled_opts = RenderOptions {
+            rescale: Some([0.0, 255.0]),
+            ..Default::default()
+        };
+        let mut rescaled_plan = build_render_plan(&rescaled_opts, 1, 1).unwrap();
+        apply_embedded_palette_if_applicable(
+            &mut rescaled_plan,
+            &rescaled_opts,
+            OutputFormat::Png,
+            Some(&palette),
+        );
+        assert!(rescaled_plan.custom_colormap.is_none());
+    }
+
+    #[test]
+    fn zarr_unscale_transforms_default_rescale_including_negative_scale() {
+        // Positive scale + offset
+        assert_eq!(
+            resolve_zarr_default_rescale(Some(0.0), Some(10_000.0), true, Some((0.01, 273.15))),
+            (273.15, 373.15)
+        );
+        // Negative scale orders (min, max) properly
+        assert_eq!(
+            resolve_zarr_default_rescale(Some(0.0), Some(100.0), true, Some((-0.5, 50.0))),
+            (0.0, 50.0)
+        );
+        // unscale=false leaves packed bounds intact
+        assert_eq!(
+            resolve_zarr_default_rescale(Some(0.0), Some(10_000.0), false, Some((0.01, 273.15))),
+            (0.0, 10_000.0)
+        );
+        // No scale_offset leaves bounds intact
+        assert_eq!(
+            resolve_zarr_default_rescale(Some(-10.0), Some(40.0), true, None),
+            (-10.0, 40.0)
+        );
+        // Missing valid_min/valid_max keeps generic (0.0, 1.0) fallback
+        assert_eq!(
+            resolve_zarr_default_rescale(None, None, true, Some((0.01, 273.15))),
+            (0.0, 1.0)
+        );
     }
 }
