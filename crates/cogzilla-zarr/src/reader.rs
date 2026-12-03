@@ -1493,18 +1493,6 @@ where
 
     if let Some(ref scfg) = sharding {
         let cache_decoded = store.has_decoded_chunk_cache();
-        let plane_plan = if !cache_decoded || decoded_chunk_bytes > MAX_CACHED_DECODED_CHUNK_BYTES {
-            PlaneSlicePlan::try_compile(
-                meta,
-                &scfg.inner_chunk_shape,
-                &scfg.inner_codecs,
-                dims.y_axis,
-                dims.x_axis,
-                &local_non_spatial,
-            )?
-        } else {
-            None
-        };
         let mut misses: Vec<(usize, u32, u32, String, Vec<u64>)> = Vec::with_capacity(jobs.len());
         for (slot, tx, ty) in jobs {
             let mut chunk_coords = base_chunk_coords.clone();
@@ -1557,52 +1545,57 @@ where
                 })
                 .collect();
 
-            let work = DecodeWork::new(&scfg.inner_codecs, fetched.len(), decoded_chunk_bytes);
-            let plan_ref = plane_plan.as_ref();
-            let results = decode_parallel(fetched, work, |(slot, tx, ty, cache_key, key, raw)| {
-                let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
-                let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
-                if let Some(plan) = plan_ref {
-                    let plane_bytes = plan.extract_plane_bytes(&raw, &key)?;
-                    let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
-                    return Ok::<_, ZarrError>((slot, cache_key, None, band));
-                }
-                let decoded_vec = decode_sharded_inner_chunk(meta, scfg, &raw, &key)?;
-                let plane_bytes = extract_2d_plane_nd(
-                    effective_chunk_shape,
-                    dtype,
-                    dims.y_axis,
-                    dims.x_axis,
-                    &local_non_spatial,
-                    &decoded_vec,
-                )?;
-                let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
-                let cached = cache_decoded.then(|| Arc::new(decoded_vec));
-                Ok::<_, ZarrError>((slot, cache_key, cached, band))
-            });
+            if !fetched.is_empty() {
+                let plane_plan =
+                    if !cache_decoded || decoded_chunk_bytes > MAX_CACHED_DECODED_CHUNK_BYTES {
+                        PlaneSlicePlan::try_compile(
+                            meta,
+                            &scfg.inner_chunk_shape,
+                            &scfg.inner_codecs,
+                            dims.y_axis,
+                            dims.x_axis,
+                            &local_non_spatial,
+                            &fetched[0].4,
+                        )?
+                    } else {
+                        None
+                    };
+                let work = DecodeWork::new(&scfg.inner_codecs, fetched.len(), decoded_chunk_bytes);
+                let plan_ref = plane_plan.as_ref();
+                let results =
+                    decode_parallel(fetched, work, |(slot, tx, ty, cache_key, key, raw)| {
+                        let valid_w = ifd_w.saturating_sub(tx.saturating_mul(tile_w)).min(tile_w);
+                        let valid_h = ifd_h.saturating_sub(ty.saturating_mul(tile_h)).min(tile_h);
+                        if let Some(plan) = plan_ref {
+                            let plane_bytes = plan.extract_plane_bytes(&raw, &key)?;
+                            let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
+                            return Ok::<_, ZarrError>((slot, cache_key, None, band));
+                        }
+                        let decoded_vec = decode_sharded_inner_chunk(meta, scfg, &raw, &key)?;
+                        let plane_bytes = extract_2d_plane_nd(
+                            effective_chunk_shape,
+                            dtype,
+                            dims.y_axis,
+                            dims.x_axis,
+                            &local_non_spatial,
+                            &decoded_vec,
+                        )?;
+                        let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
+                        let cached = cache_decoded.then(|| Arc::new(decoded_vec));
+                        Ok::<_, ZarrError>((slot, cache_key, cached, band))
+                    });
 
-            for result in results {
-                let (slot, cache_key, cached, band) = result?;
-                if let Some(decoded_bytes) = cached {
-                    store.put_decoded_chunk(&cache_key, decoded_bytes);
+                for result in results {
+                    let (slot, cache_key, cached, band) = result?;
+                    if let Some(decoded_bytes) = cached {
+                        store.put_decoded_chunk(&cache_key, decoded_bytes);
+                    }
+                    blocks[slot] = Some(band);
                 }
-                blocks[slot] = Some(band);
             }
         }
     } else {
         let cache_decoded = store.has_decoded_chunk_cache();
-        let plane_plan = if !cache_decoded || decoded_chunk_bytes > MAX_CACHED_DECODED_CHUNK_BYTES {
-            PlaneSlicePlan::try_compile(
-                meta,
-                &meta.chunk_shape,
-                &meta.codecs,
-                dims.y_axis,
-                dims.x_axis,
-                &local_non_spatial,
-            )?
-        } else {
-            None
-        };
         let mut miss_jobs: Vec<(usize, u32, u32)> = Vec::with_capacity(jobs.len());
         let mut miss_keys: Vec<String> = Vec::with_capacity(jobs.len());
         for (slot, tx, ty) in jobs {
@@ -1648,35 +1641,51 @@ where
                 .zip(payloads)
                 .filter_map(|(((slot, tx, ty), key), raw)| raw.map(|raw| (slot, tx, ty, key, raw)))
                 .collect();
-            let work = DecodeWork::new(&meta.codecs, fetched.len(), decoded_chunk_bytes);
-            let plan_ref = plane_plan.as_ref();
-            let results = decode_parallel(fetched, work, |(slot, tx, ty, key, raw)| {
-                let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
-                let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
-                if let Some(plan) = plan_ref {
-                    let plane_bytes = plan.extract_plane_bytes(&raw, &key)?;
+            if !fetched.is_empty() {
+                let plane_plan =
+                    if !cache_decoded || decoded_chunk_bytes > MAX_CACHED_DECODED_CHUNK_BYTES {
+                        PlaneSlicePlan::try_compile(
+                            meta,
+                            &meta.chunk_shape,
+                            &meta.codecs,
+                            dims.y_axis,
+                            dims.x_axis,
+                            &local_non_spatial,
+                            &fetched[0].3,
+                        )?
+                    } else {
+                        None
+                    };
+                let work = DecodeWork::new(&meta.codecs, fetched.len(), decoded_chunk_bytes);
+                let plan_ref = plane_plan.as_ref();
+                let results = decode_parallel(fetched, work, |(slot, tx, ty, key, raw)| {
+                    let valid_w = ifd_w.saturating_sub(tx.saturating_mul(tile_w)).min(tile_w);
+                    let valid_h = ifd_h.saturating_sub(ty.saturating_mul(tile_h)).min(tile_h);
+                    if let Some(plan) = plan_ref {
+                        let plane_bytes = plan.extract_plane_bytes(&raw, &key)?;
+                        let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
+                        return Ok::<_, ZarrError>((slot, key, None, band));
+                    }
+                    let decoded_vec = decode_chunk_bytes(meta, &raw, &key)?;
+                    let plane_bytes = extract_2d_plane_nd(
+                        effective_chunk_shape,
+                        dtype,
+                        dims.y_axis,
+                        dims.x_axis,
+                        &local_non_spatial,
+                        &decoded_vec,
+                    )?;
                     let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
-                    return Ok::<_, ZarrError>((slot, key, None, band));
+                    let cached = cache_decoded.then(|| Arc::new(decoded_vec));
+                    Ok::<_, ZarrError>((slot, key, cached, band))
+                });
+                for result in results {
+                    let (slot, key, cached, band) = result?;
+                    if let Some(decoded_bytes) = cached {
+                        store.put_decoded_chunk(&key, decoded_bytes);
+                    }
+                    blocks[slot] = Some(band);
                 }
-                let decoded_vec = decode_chunk_bytes(meta, &raw, &key)?;
-                let plane_bytes = extract_2d_plane_nd(
-                    effective_chunk_shape,
-                    dtype,
-                    dims.y_axis,
-                    dims.x_axis,
-                    &local_non_spatial,
-                    &decoded_vec,
-                )?;
-                let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
-                let cached = cache_decoded.then(|| Arc::new(decoded_vec));
-                Ok::<_, ZarrError>((slot, key, cached, band))
-            });
-            for result in results {
-                let (slot, key, cached, band) = result?;
-                if let Some(decoded_bytes) = cached {
-                    store.put_decoded_chunk(&key, decoded_bytes);
-                }
-                blocks[slot] = Some(band);
             }
         }
     }
@@ -5693,7 +5702,7 @@ mod tests {
         };
         let meta_2d = mk_meta(vec![8, 8], Endianness::Little, dense_codecs.clone(), None);
         assert!(
-            PlaneSlicePlan::try_compile(&meta_2d, &[8, 8], &meta_2d.codecs, 0, 1, &[])
+            PlaneSlicePlan::try_compile(&meta_2d, &[8, 8], &meta_2d.codecs, 0, 1, &[], "c/0/0")
                 .unwrap()
                 .is_none(),
             "2-D dense plane must use bulk path"
@@ -5707,6 +5716,7 @@ mod tests {
                 1,
                 2,
                 &[(0, 0)],
+                "c/0/0/0",
             )
             .unwrap()
             .is_none(),
@@ -5809,5 +5819,107 @@ mod tests {
             res.is_err(),
             "corrupt unread Blosc block must still fail under default whole-chunk validity"
         );
+
+        // 4) Overlong raw uncompressed chunk must be rejected (matching full-chunk decode).
+        let raw_codecs = vec![CodecSpec {
+            name: "bytes".into(),
+            configuration: serde_json::json!({ "endian": "little" }),
+        }];
+        let raw_meta = mk_meta(
+            vec![nt as u64, ny as u64, nx as u64],
+            Endianness::Little,
+            raw_codecs,
+            Some(vec!["time", "y", "x"]),
+        );
+        let mut overlong_wire = c_wire.clone();
+        overlong_wire.extend_from_slice(&[0u8; 4]);
+        let mut overlong_store = MemoryStore::new();
+        overlong_store.insert("over/c/0/0/0", overlong_wire);
+        let raw_dims = crate::select::arrange_dims(&raw_meta).unwrap();
+        assert!(
+            ChunkWindowRequest::new("over", &raw_meta, 0, 0, nx as u32, ny as u32)
+                .with_slices(&raw_dims, &[(0usize, 0)])
+                .read_chunk_window(&overlong_store)
+                .await
+                .is_err(),
+            "overlong raw chunk must fail pushdown identically to full decode"
+        );
+
+        // 5) Unwritten chunk exceeding 128 MiB decode cap with fill_value must return None
+        //    without tripping planner errors when nothing needs to be decoded.
+        let mut huge_meta = mk_meta(
+            vec![48, 1024, 1024],
+            Endianness::Little,
+            vec![CodecSpec {
+                name: "bytes".into(),
+                configuration: serde_json::json!({ "endian": "little" }),
+            }],
+            Some(vec!["time", "y", "x"]),
+        );
+        huge_meta.fill_value = Some(0.0);
+        let empty_store = MemoryStore::new();
+        let huge_dims = crate::select::arrange_dims(&huge_meta).unwrap();
+        let huge_wb = ChunkWindowRequest::new("empty", &huge_meta, 0, 0, 1024, 1024)
+            .with_slices(&huge_dims, &[(0usize, 0)])
+            .read_chunk_window(&empty_store)
+            .await
+            .unwrap();
+        assert!(huge_wb.blocks[0].is_none());
+
+        // 6) Repeated `bytes` stage must be declined by PlaneSlicePlan::try_compile.
+        let double_bytes = vec![
+            CodecSpec {
+                name: "bytes".into(),
+                configuration: serde_json::json!({ "endian": "big" }),
+            },
+            CodecSpec {
+                name: "bytes".into(),
+                configuration: serde_json::json!({ "endian": "big" }),
+            },
+        ];
+        let dbl_meta = mk_meta(
+            vec![nt as u64, ny as u64, nx as u64],
+            Endianness::Big,
+            double_bytes,
+            Some(vec!["time", "y", "x"]),
+        );
+        assert!(
+            PlaneSlicePlan::try_compile(
+                &dbl_meta,
+                &dbl_meta.chunk_shape,
+                &dbl_meta.codecs,
+                1,
+                2,
+                &[(0, 0)],
+                "c/0/0/0",
+            )
+            .unwrap()
+            .is_none(),
+            "repeated bytes stage must fall back to full decode"
+        );
+
+        // 7) Empty codec chain with Big endianness must match full decode (no spurious byte swap).
+        let mut empty_meta = mk_meta(
+            vec![2, 1, 1],
+            Endianness::Big,
+            vec![],
+            Some(vec!["time", "y", "x"]),
+        );
+        empty_meta.dtype = SampleType::Uint16;
+        let empty_plan = PlaneSlicePlan::try_compile(
+            &empty_meta,
+            &empty_meta.chunk_shape,
+            &empty_meta.codecs,
+            1,
+            2,
+            &[(0, 0)],
+            "0.0.0",
+        )
+        .unwrap()
+        .expect("non-dense empty-codec chunk compiles");
+        let raw_u16 = [0x00u8, 0x01u8, 0x00u8, 0x02u8];
+        let pushdown_bytes = empty_plan.extract_plane_bytes(&raw_u16, "0.0.0").unwrap();
+        let full_bytes = crate::codecs::decode_chunk_bytes(&empty_meta, &raw_u16, "0.0.0").unwrap();
+        assert_eq!(pushdown_bytes.as_ref(), &full_bytes[..2]);
     }
 }

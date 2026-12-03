@@ -1309,6 +1309,7 @@ impl PlaneSlicePlan {
         y_axis: usize,
         x_axis: usize,
         local_non_spatial: &[(usize, usize)],
+        chunk_key: &str,
     ) -> Result<Option<Self>, ZarrError> {
         let dtype = meta.numeric_dtype()?;
         // Byte-plane extraction supports all fixed-width numeric dtypes (including Int64/Uint64
@@ -1332,7 +1333,7 @@ impl PlaneSlicePlan {
         }
 
         let (logical_bytes, stages) =
-            resolve_stage_plan(meta, chunk_shape, codecs, "plane_slice_plan")?;
+            resolve_stage_plan(meta, chunk_shape, codecs, chunk_key)?;
         let rank = chunk_shape.len();
         if y_axis >= rank || x_axis >= rank || y_axis == x_axis {
             return Ok(None);
@@ -1343,6 +1344,7 @@ impl PlaneSlicePlan {
         let mut compressor: Option<PlaneCompressor> = None;
         let mut wire_endian = meta.endianness;
         let mut transpose_order: Option<Vec<usize>> = None;
+        let mut seen_bytes = false;
         let mut seen_bytes_or_array = false;
 
         // Inspect in decode order (reverse of encode order).
@@ -1374,6 +1376,12 @@ impl PlaneSlicePlan {
                     });
                 }
                 StageOp::Bytes(endian) => {
+                    if seen_bytes {
+                        // Decline repeated `bytes` stages so malformed double-swap chains stay
+                        // on the full decoder and match its exact behavior.
+                        return Ok(None);
+                    }
+                    seen_bytes = true;
                     seen_bytes_or_array = true;
                     wire_endian = *endian;
                 }
@@ -1436,7 +1444,7 @@ impl PlaneSlicePlan {
         }
 
         let needs_byte_swap =
-            dtype.component_bytes() > 1 && wire_endian != native_endian();
+            seen_bytes && dtype.component_bytes() > 1 && wire_endian != native_endian();
 
         Ok(Some(Self {
             outer_checksums,
@@ -1656,12 +1664,20 @@ impl PlaneSlicePlan {
                 if i_start > i_end {
                     continue;
                 }
-                for i in i_start..=i_end {
-                    let rel = (o_base + i * inner_stride) - b_lo;
-                    let dst_px = if outer_is_y { o * cw + i } else { i * cw + o };
-                    let dst_off = dst_px * elem_size;
-                    plane[dst_off..dst_off + elem_size]
-                        .copy_from_slice(&blk[rel..rel + elem_size]);
+                if inner_stride == elem_size && outer_is_y {
+                    let rel = (o_base + i_start * elem_size) - b_lo;
+                    let dst_off = (o * cw + i_start) * elem_size;
+                    let run_bytes = (i_end - i_start + 1) * elem_size;
+                    plane[dst_off..dst_off + run_bytes]
+                        .copy_from_slice(&blk[rel..rel + run_bytes]);
+                } else {
+                    for i in i_start..=i_end {
+                        let rel = (o_base + i * inner_stride) - b_lo;
+                        let dst_px = if outer_is_y { o * cw + i } else { i * cw + o };
+                        let dst_off = dst_px * elem_size;
+                        plane[dst_off..dst_off + elem_size]
+                            .copy_from_slice(&blk[rel..rel + elem_size]);
+                    }
                 }
             }
         }
@@ -1682,17 +1698,7 @@ impl PlaneSlicePlan {
         let payload = self.verify_outer_checksums(raw, chunk_key)?;
         match self.compressor {
             None => {
-                if payload.len() < self.wire_total_bytes {
-                    return Err(ZarrError::Codec {
-                        codec: "chunk".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!(
-                            "raw chunk len {} smaller than expected {}",
-                            payload.len(),
-                            self.wire_total_bytes
-                        ),
-                    });
-                }
+                ensure_exact_len(payload, self.wire_total_bytes, "chunk", chunk_key)?;
                 Ok(self.gather_plane_bytes(payload, self.base_bytes))
             }
             Some(PlaneCompressor::Blosc) => {
@@ -1701,12 +1707,12 @@ impl PlaneSlicePlan {
                     self.wire_total_bytes,
                     chunk_key,
                 )?;
-                if dec.nbytes() < self.wire_total_bytes {
+                if dec.nbytes() != self.wire_total_bytes {
                     return Err(ZarrError::Codec {
                         codec: "blosc".into(),
                         chunk_key: chunk_key.to_string(),
                         detail: format!(
-                            "decoded blosc chunk len {} smaller than expected {}",
+                            "decoded blosc chunk len {} does not match expected {}",
                             dec.nbytes(),
                             self.wire_total_bytes
                         ),
