@@ -117,9 +117,35 @@ function getValidator(headers) {
   return null;
 }
 
-function isNoStore(headers) {
+/**
+ * Parse a `Cache-Control` `max-age=<seconds>` directive into milliseconds, or `null` when absent
+ * or malformed. Negative values are clamped to `0`.
+ */
+export function parseMaxAgeMs(headers) {
   const cc = headers?.get('cache-control');
-  return typeof cc === 'string' && /\bno-store\b/i.test(cc);
+  if (typeof cc !== 'string' || !cc) return null;
+  const m = /(?:^|[,\s])max-age\s*=\s*"?(-?\d+)"?(?=$|[\s,;])/i.exec(cc);
+  if (!m) return null;
+  const secs = Number(m[1]);
+  if (!Number.isFinite(secs)) return null;
+  return Math.max(0, secs) * 1000;
+}
+
+/**
+ * Returns `true` when `Cache-Control` forbids caching or requires origin revalidation on every
+ * request (`no-store`, `no-cache`, `max-age=0`, `s-maxage=0`, or `must-revalidate` without a
+ * positive `max-age`).
+ */
+export function isNonReusable(headers) {
+  const cc = headers?.get('cache-control');
+  if (typeof cc !== 'string' || !cc) return false;
+  if (/\b(?:no-store|no-cache)\b/i.test(cc)) return true;
+  if (/(?:^|[,\s])(?:max-age|s-maxage)\s*=\s*"?0+"?(?=$|[\s,;])/i.test(cc)) return true;
+  if (/\bmust-revalidate\b/i.test(cc)) {
+    const maxAgeMs = parseMaxAgeMs(headers);
+    if (maxAgeMs === null || maxAgeMs <= 0) return true;
+  }
+  return false;
 }
 
 const CORS_SAFELISTED_GET_HEADERS = new Set([
@@ -254,18 +280,22 @@ export class SharedFetchPool {
     this._cache.set(key, entry);
   }
 
+  _deleteCacheKey(key, entry) {
+    this._cache.delete(key);
+    this._usedBytes -= entry.bytes.byteLength;
+    const set = this._urlSpans.get(entry.url);
+    if (set) {
+      set.delete(key);
+      if (set.size === 0) this._urlSpans.delete(entry.url);
+    }
+  }
+
   _evictToFit(incomingBytes) {
     if (incomingBytes > this.maxCacheBytes) return false;
     while (this._usedBytes + incomingBytes > this.maxCacheBytes && this._cache.size > 0) {
       const oldestKey = this._cache.keys().next().value;
       const oldest = this._cache.get(oldestKey);
-      this._cache.delete(oldestKey);
-      this._usedBytes -= oldest.bytes.byteLength;
-      const set = this._urlSpans.get(oldest.url);
-      if (set) {
-        set.delete(oldestKey);
-        if (set.size === 0) this._urlSpans.delete(oldest.url);
-      }
+      this._deleteCacheKey(oldestKey, oldest);
       this._stats.evictions += 1;
     }
     return true;
@@ -273,16 +303,54 @@ export class SharedFetchPool {
 
   _invalidateUrl(url) {
     const keys = this._urlSpans.get(url);
-    if (!keys) return;
+    if (!keys) return 0;
+    let removed = 0;
     for (const k of keys) {
       const entry = this._cache.get(k);
       if (entry) {
         this._usedBytes -= entry.bytes.byteLength;
         this._cache.delete(k);
         this._stats.versionInvalidations += 1;
+        removed += 1;
       }
     }
     this._urlSpans.delete(url);
+    return removed;
+  }
+
+  /**
+   * Evict all cached spans and version metadata for an exact URL.
+   * Returns the number of cached entries removed.
+   */
+  invalidateUrl(url) {
+    const removed = this._invalidateUrl(url);
+    this._urlVersion.delete(url);
+    return removed;
+  }
+
+  /**
+   * Evict all cached spans and version metadata for URLs starting with `prefix`
+   * (e.g. a Zarr store root URL before dynamic `latest` revalidation).
+   * Returns the total number of cached entries removed.
+   */
+  invalidatePrefix(prefix) {
+    if (!prefix) return 0;
+    let removed = 0;
+    for (const url of Array.from(this._urlSpans.keys())) {
+      if (url === prefix || url.startsWith(prefix)) {
+        removed += this.invalidateUrl(url);
+      }
+    }
+    for (const url of Array.from(this._urlVersion.keys())) {
+      if (url === prefix || url.startsWith(prefix)) {
+        this._urlVersion.delete(url);
+      }
+    }
+    return removed;
+  }
+
+  _isExpired(entry, nowMs) {
+    return entry.expiresAt != null && nowMs >= entry.expiresAt;
   }
 
   _lookupCache(url, rangeHeader, explicitRange, ifMatch = null, ifUnmodifiedSince = null) {
@@ -296,32 +364,41 @@ export class SharedFetchPool {
         !entry.etag.startsWith('W/') &&
         entry.etag === ifMatch);
 
+    const nowMs = this._now();
     const exactKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}`;
     const exact = this._cache.get(exactKey);
-    if (exact && matchesIfMatch(exact)) {
-      this._touch(exactKey, exact);
-      this._stats.cacheHitsExact += 1;
-      this._stats.bytesServedFromCache += exact.bytes.byteLength;
-      return {
-        bytes: exact.bytes,
-        status: exact.status,
-        start: exact.start,
-        end: exact.end,
-        total: exact.total,
-        etag: exact.etag,
-        lastModified: exact.lastModified,
-        contentType: exact.contentType,
-      };
+    if (exact) {
+      if (this._isExpired(exact, nowMs)) {
+        this._deleteCacheKey(exactKey, exact);
+      } else if (matchesIfMatch(exact)) {
+        this._touch(exactKey, exact);
+        this._stats.cacheHitsExact += 1;
+        this._stats.bytesServedFromCache += exact.bytes.byteLength;
+        return {
+          bytes: exact.bytes,
+          status: exact.status,
+          start: exact.start,
+          end: exact.end,
+          total: exact.total,
+          etag: exact.etag,
+          lastModified: exact.lastModified,
+          contentType: exact.contentType,
+        };
+      }
     }
 
     // Sub-range covering lookup: reuse bytes already downloaded inside a wider coalesced span
     if (explicitRange) {
       const spanKeys = this._urlSpans.get(url);
       if (spanKeys) {
-        for (const k of spanKeys) {
+        for (const k of Array.from(spanKeys)) {
           const entry = this._cache.get(k);
+          if (!entry) continue;
+          if (this._isExpired(entry, nowMs)) {
+            this._deleteCacheKey(k, entry);
+            continue;
+          }
           if (
-            entry &&
             matchesIfMatch(entry) &&
             entry.start !== null &&
             entry.end !== null &&
@@ -421,11 +498,19 @@ export class SharedFetchPool {
     const explicitRange = parseExplicitRange(rangeHeader);
     const ifMatch = reqHeaders.get('if-match')?.trim() || null;
     const ifUnmodifiedSince = reqHeaders.get('if-unmodified-since')?.trim() || null;
+    const cacheMode = init.cache || (isRequest ? input.cache : undefined);
+    const bypassCache =
+      cacheMode === 'reload' ||
+      cacheMode === 'no-cache' ||
+      cacheMode === 'no-store' ||
+      isNonReusable(reqHeaders);
 
     // 1. Check compressed-range cache (exact or covered sub-range)
-    const cached = this._lookupCache(url, rangeHeader, explicitRange, ifMatch, ifUnmodifiedSince);
-    if (cached) {
-      return this._buildResponse(cached);
+    if (!bypassCache) {
+      const cached = this._lookupCache(url, rangeHeader, explicitRange, ifMatch, ifUnmodifiedSince);
+      if (cached) {
+        return this._buildResponse(cached);
+      }
     }
 
     // 2. Optional pre-dispatch batching queue: if caller aborts during queueDelayMs,
@@ -448,18 +533,20 @@ export class SharedFetchPool {
         throw makeAbortError();
       }
       // Re-check cache after queue delay in case an earlier flight populated it
-      const cachedAfter = this._lookupCache(
-        url,
-        rangeHeader,
-        explicitRange,
-        ifMatch,
-        ifUnmodifiedSince
-      );
-      if (cachedAfter) return this._buildResponse(cachedAfter);
+      if (!bypassCache) {
+        const cachedAfter = this._lookupCache(
+          url,
+          rangeHeader,
+          explicitRange,
+          ifMatch,
+          ifUnmodifiedSince
+        );
+        if (cachedAfter) return this._buildResponse(cachedAfter);
+      }
     }
 
     // 3. Join an existing shared in-flight fetch or start a new one
-    const flightKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}\0${ifMatch || ''}\0${ifUnmodifiedSince || ''}`;
+    const flightKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}\0${ifMatch || ''}\0${ifUnmodifiedSince || ''}\0${bypassCache ? cacheMode || 'revalidate' : ''}`;
     const preflightKey = this.preflightGate ? computePreflightKey(url, reqHeaders) : null;
     let bypassPreflightGate = false;
 
@@ -488,14 +575,16 @@ export class SharedFetchPool {
         this._stats.prunedBeforeDispatch += 1;
         throw makeAbortError();
       }
-      const cachedAfterGate = this._lookupCache(
-        url,
-        rangeHeader,
-        explicitRange,
-        ifMatch,
-        ifUnmodifiedSince,
-      );
-      if (cachedAfterGate) return this._buildResponse(cachedAfterGate);
+      if (!bypassCache) {
+        const cachedAfterGate = this._lookupCache(
+          url,
+          rangeHeader,
+          explicitRange,
+          ifMatch,
+          ifUnmodifiedSince,
+        );
+        if (cachedAfterGate) return this._buildResponse(cachedAfterGate);
+      }
       // If the leader failed with a real network/CORS error (not abort), let the woken
       // waiters dispatch concurrently instead of serializing timeouts one by one.
       if (gateOutcome === 'failed') {
@@ -540,13 +629,17 @@ export class SharedFetchPool {
       };
 
       const forwardHeaders = new Headers(reqHeaders);
+      const forwardInit = {
+        method: 'GET',
+        headers: forwardHeaders,
+        signal: controller.signal,
+      };
+      if (cacheMode) {
+        forwardInit.cache = cacheMode;
+      }
       const promise = (async () => {
         try {
-          const resp = await this.baseFetch(url, {
-            method: 'GET',
-            headers: forwardHeaders,
-            signal: controller.signal,
-          });
+          const resp = await this.baseFetch(url, forwardInit);
           // Headers received -> browser has completed & cached the OPTIONS preflight.
           releaseGate('warmed');
           let buf;
@@ -561,6 +654,7 @@ export class SharedFetchPool {
             buf = new Uint8Array(await resp.arrayBuffer());
           }
           const cr = resp.status === 200 ? null : parseContentRange(resp.headers.get('content-range'));
+          const maxAgeMs = parseMaxAgeMs(resp.headers);
           const record = {
             url,
             start:
@@ -593,9 +687,16 @@ export class SharedFetchPool {
             lastModified: resp.headers.get('last-modified'),
             validator: getValidator(resp.headers),
             contentType: resp.headers.get('content-type'),
+            expiresAt: maxAgeMs !== null ? this._now() + maxAgeMs : null,
             capped200,
           };
-          if (!capped200 && (resp.status === 200 || resp.status === 206) && !isNoStore(resp.headers)) {
+          if (isNonReusable(resp.headers)) {
+            this._invalidateUrl(url);
+          } else if (
+            !capped200 &&
+            (resp.status === 200 || resp.status === 206) &&
+            cacheMode !== 'no-store'
+          ) {
             this._storeCache(url, rangeHeader, record);
           }
           return record;

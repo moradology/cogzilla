@@ -4,8 +4,10 @@ import {
   CogzillaWorkerPool,
   WorkerClient,
   defaultPoolSize,
+  hasDynamicLatestSelector,
   pickWorkerIndex,
 } from '../../examples/wasm-demo/worker-pool.js';
+import { SharedFetchPool } from '../../examples/wasm-demo/shared-fetch-pool.js';
 
 test('pickWorkerIndex keeps 2x2 tile super-blocks on the same worker', () => {
   const url = 'https://example.com/dem.tif';
@@ -547,5 +549,181 @@ test('compileOptions rejects if only compiled worker is draining when peer crash
   await assert.rejects(compiling, /No ready workers remained/);
   finishProbe();
   await recycling;
+  pool.terminate();
+});
+
+test('setZarrLatestTtlMs broadcasts to ready workers and reconciles onto late/replaced workers (#1819)', async () => {
+  let spawnCount = 0;
+  const workerLogs = [];
+
+  function makeWorker() {
+    const id = spawnCount++;
+    const log = [];
+    workerLogs.push(log);
+    return {
+      id,
+      terminated: false,
+      onmessage: null,
+      onerror: null,
+      postMessage(msg) {
+        if (this.terminated) return;
+        log.push(msg);
+        queueMicrotask(() => {
+          if (this.terminated) return;
+          this.onmessage?.({ data: { id: msg.id, ok: true, result: null } });
+        });
+      },
+      terminate() {
+        this.terminated = true;
+      },
+    };
+  }
+
+  const clients = [];
+  const pool = new CogzillaWorkerPool({
+    clients,
+    createClient: (onCrash) => new WorkerClient(makeWorker(), null, onCrash),
+  });
+  clients.push(pool._spawnClient(0), pool._spawnClient(1));
+
+  // Only worker 0 is ready initially
+  await pool._initAndSyncClient(clients[0], 0);
+  await pool.setZarrLatestTtlMs(0);
+
+  assert.ok(
+    workerLogs[0].some((m) => m.op === 'set_zarr_latest_ttl_ms' && m.ms === 0),
+    'ready worker 0 must receive broadcast set_zarr_latest_ttl_ms(0)',
+  );
+
+  // Worker 1 initializes after setZarrLatestTtlMs(0) -> must reconcile via init + _syncWorkerState
+  await pool._initAndSyncClient(clients[1], 1);
+  assert.equal(workerLogs[1][0].op, 'init');
+  assert.equal(workerLogs[1][0].zarrLatestTtlMs, 0);
+  assert.ok(
+    workerLogs[1].some((m) => m.op === 'set_zarr_latest_ttl_ms' && m.ms === 0),
+    'late-initializing worker 1 must reconcile set_zarr_latest_ttl_ms(0)',
+  );
+
+  // Update TTL to 5000ms and crash worker 0 -> replacement must reconcile 5000ms
+  await pool.setZarrLatestTtlMs(5000);
+  assert.equal(
+    workerLogs[0].filter((m) => m.op === 'set_zarr_latest_ttl_ms').at(-1).ms,
+    5000,
+  );
+  assert.equal(
+    workerLogs[1].filter((m) => m.op === 'set_zarr_latest_ttl_ms').at(-1).ms,
+    5000,
+  );
+
+  pool.clients[0].worker.onerror({ message: 'simulated crash' });
+  for (let i = 0; i < 20 && (spawnCount < 3 || pool.readyCount < 2); i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(spawnCount, 3);
+  assert.equal(pool.readyCount, 2);
+  assert.equal(workerLogs[2][0].zarrLatestTtlMs, 5000);
+  assert.ok(
+    workerLogs[2].some((m) => m.op === 'set_zarr_latest_ttl_ms' && m.ms === 5000),
+    'replacement worker must reconcile current zarrLatestTtlMs',
+  );
+
+  await assert.rejects(pool.setZarrLatestTtlMs(-1), RangeError);
+  await assert.rejects(pool.setZarrLatestTtlMs(Number.NaN), RangeError);
+
+  pool.terminate();
+});
+
+test('openZarr and renderTile with dynamic latest selector invalidate SharedFetchPool prefix on TTL expiry (#1819)', async () => {
+  assert.equal(hasDynamicLatestSelector('["time=latest"]'), true);
+  assert.equal(hasDynamicLatestSelector('["init_time = LATEST"]'), true);
+  assert.equal(hasDynamicLatestSelector('["time=2025-01-01"]'), false);
+  assert.equal(hasDynamicLatestSelector('[]'), false);
+
+  let clock = 10_000;
+  let originGen = 1;
+  let originCalls = 0;
+  const fetchPool = new SharedFetchPool({
+    now: () => clock,
+    baseFetch: async (url) => {
+      originCalls += 1;
+      // Intentionally omit Cache-Control to simulate origins that do not send max-age=0
+      return new Response(JSON.stringify({ url, gen: originGen }), { status: 200 });
+    },
+  });
+
+  const makeClient = () => ({
+    ready: true,
+    draining: false,
+    inFlightCount: 0,
+    _terminated: false,
+    callWithId(payload) {
+      return { id: 1, promise: this.call(payload) };
+    },
+    cancelRender() {},
+    async call(payload) {
+      if (payload.op === 'set_zarr_latest_ttl_ms') return null;
+      if (payload.op === 'compile_options') return 1;
+      if (payload.op === 'open_zarr') {
+        const resp = await fetchPool.fetch(`${payload.url}/.zmetadata`);
+        return resp.json();
+      }
+      if (payload.op === 'render_tile') {
+        const resp = await fetchPool.fetch(`${payload.url}/.zmetadata`);
+        const meta = await resp.json();
+        return new Uint8Array([meta.gen]).buffer;
+      }
+      return null;
+    },
+    terminate() {
+      this._terminated = true;
+    },
+  });
+
+  const pool = new CogzillaWorkerPool({
+    clients: [makeClient()],
+    fetchPool,
+    now: () => clock,
+  });
+
+  // Seed an unrelated URL in SharedFetchPool to verify prefix invalidation is scoped
+  await fetchPool.fetch('https://cdn.example/other.zarr/.zmetadata');
+  assert.equal(originCalls, 1);
+
+  // Gen 1 openZarr with time=latest
+  const m1 = await pool.openZarr('https://cdn.example/live.zarr', 'temp', '["time=latest"]');
+  assert.equal(m1.gen, 1);
+  assert.equal(originCalls, 2);
+
+  // Roll over origin to Gen 2: with default 60s TTL, within TTL window it reuses cache
+  originGen = 2;
+  clock += 10_000;
+  const m2 = await pool.openZarr('https://cdn.example/live.zarr', 'temp', '["time=latest"]');
+  assert.equal(m2.gen, 1, 'within TTL window, SharedFetchPool entry is reused');
+
+  // After TTL expires (>= 60s), openZarr invalidates live.zarr/ prefix and sees Gen 2
+  clock += 50_000;
+  const m3 = await pool.openZarr('https://cdn.example/live.zarr', 'temp', '["time=latest"]');
+  assert.equal(m3.gen, 2, 'after TTL expiry, openZarr must see rolled-over Gen 2 metadata');
+
+  // Unrelated store must still be cached in SharedFetchPool
+  const callsBeforeOther = originCalls;
+  await fetchPool.fetch('https://cdn.example/other.zarr/.zmetadata');
+  assert.equal(originCalls, callsBeforeOther, 'unrelated store must remain cached');
+
+  // With setZarrLatestTtlMs(0), renderTile with a dynamic Zarr handle invalidates on every rollover
+  await pool.setZarrLatestTtlMs(0);
+  const handle = await pool.compileOptions(
+    'zarr',
+    JSON.stringify({ variable: 'temp', sel: ['time=latest'] }),
+  );
+  originGen = 3;
+  const tile3 = new Uint8Array(await pool.renderTile('https://cdn.example/live.zarr', 0, 0, 0, handle));
+  assert.equal(tile3[0], 3, 'renderTile with dynamic latest handle and TTL=0 must see Gen 3');
+
+  // Non-dynamic selector does NOT invalidate cached metadata
+  originGen = 4;
+  const mStatic = await pool.openZarr('https://cdn.example/live.zarr', 'temp', '["time=2025-01-01"]');
+  assert.equal(mStatic.gen, 3, 'non-dynamic selector must reuse cached metadata');
+
   pool.terminate();
 });

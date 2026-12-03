@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   MAX_RANGE_FALLBACK_200_BYTES,
   SharedFetchPool,
+  isNonReusable,
+  parseMaxAgeMs,
   parseExplicitRange,
   parseContentRange,
 } from './shared-fetch-pool.js';
@@ -613,4 +615,73 @@ test('abort arriving immediately after gate release prunes waiter before origin 
   await assert.rejects(pWaiter, { name: 'AbortError' });
   assert.deepEqual(dispatched, ['bytes=0-3']);
   assert.equal(pool.stats().prunedBeforeDispatch, 1);
+});
+
+test('Cache-Control max-age=0, no-cache, no-store, and bare must-revalidate are never served stale', async () => {
+  assert.equal(isNonReusable(new Headers({ 'Cache-Control': 'max-age=0' })), true);
+  assert.equal(isNonReusable(new Headers({ 'Cache-Control': 'public, max-age=0, must-revalidate' })), true);
+  assert.equal(isNonReusable(new Headers({ 'Cache-Control': 'no-cache' })), true);
+  assert.equal(isNonReusable(new Headers({ 'Cache-Control': 'no-store' })), true);
+  assert.equal(isNonReusable(new Headers({ 'Cache-Control': 'must-revalidate' })), true);
+  assert.equal(isNonReusable(new Headers({ 'Cache-Control': 'public, max-age=60, must-revalidate' })), false);
+  assert.equal(parseMaxAgeMs(new Headers({ 'Cache-Control': 'public, max-age=60' })), 60_000);
+  assert.equal(parseMaxAgeMs(new Headers({ 'Cache-Control': 'max-age=0' })), 0);
+
+  for (const cc of ['max-age=0', 'no-cache', 'no-store', 'must-revalidate']) {
+    let gen = 0;
+    const pool = new SharedFetchPool({
+      baseFetch: async () => {
+        gen += 1;
+        return new Response(JSON.stringify({ gen }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': cc },
+        });
+      },
+    });
+    const r1 = await pool.fetch('https://cdn.example/store.zarr/.zmetadata');
+    const r2 = await pool.fetch('https://cdn.example/store.zarr/.zmetadata');
+    assert.deepEqual(await r1.json(), { gen: 1 }, `first fetch for ${cc}`);
+    assert.deepEqual(await r2.json(), { gen: 2 }, `second fetch must revalidate for ${cc}`);
+    assert.equal(pool.stats().usedBytes, 0, `must not cache response with ${cc}`);
+  }
+});
+
+test('positive max-age TTL expires cached entries and invalidateUrl/invalidatePrefix evict selectively', async () => {
+  let clock = 1_000;
+  let calls = 0;
+  const pool = new SharedFetchPool({
+    now: () => clock,
+    baseFetch: async (url) => {
+      calls += 1;
+      return new Response(JSON.stringify({ url, calls }), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(url.includes('ttl') ? { 'Cache-Control': 'public, max-age=5, must-revalidate' } : {}),
+        },
+      });
+    },
+  });
+
+  // Positive max-age=5: reused before 5s, revalidated at >= 5s
+  const t1 = await (await pool.fetch('https://cdn.example/ttl/.zmetadata')).json();
+  clock += 4_999;
+  const t2 = await (await pool.fetch('https://cdn.example/ttl/.zmetadata')).json();
+  assert.equal(t2.calls, t1.calls);
+  clock += 1;
+  const t3 = await (await pool.fetch('https://cdn.example/ttl/.zmetadata')).json();
+  assert.equal(t3.calls, t1.calls + 1);
+
+  // invalidatePrefix evicts only matching Zarr store URLs, leaving other stores intact
+  await pool.fetch('https://cdn.example/store-a.zarr/.zmetadata');
+  await pool.fetch('https://cdn.example/store-a.zarr/time/0');
+  await pool.fetch('https://cdn.example/store-b.zarr/.zmetadata');
+  const removed = pool.invalidatePrefix('https://cdn.example/store-a.zarr/');
+  assert.equal(removed, 2);
+
+  const callsBefore = calls;
+  await pool.fetch('https://cdn.example/store-b.zarr/.zmetadata');
+  assert.equal(calls, callsBefore, 'unrelated store must remain cached');
+  await pool.fetch('https://cdn.example/store-a.zarr/.zmetadata');
+  assert.equal(calls, callsBefore + 1, 'invalidated prefix must re-fetch from origin');
 });
