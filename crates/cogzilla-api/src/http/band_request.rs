@@ -293,5 +293,112 @@ mod tests {
         assert_eq!(default_rescale_for_dtype(SampleType::Int16, true), (-32768.0, 32767.0));
         assert_eq!(default_rescale_for_dtype(SampleType::Float32, true), (0.0, 1000.0));
         assert_eq!(default_rescale_for_dtype(SampleType::Float32, false), (0.0, 1.0));
+        assert_eq!(default_rescale_for_dtype(SampleType::Int8, true), (-128.0, 127.0));
+        assert_eq!(default_rescale_for_dtype(SampleType::Float64, false), (0.0, 1.0));
+    }
+
+    #[test]
+    fn to_style_inputs_forwards_resample_alias_custom_colormap_dem_and_speckle_fields() {
+        let pq_alias = parse_query(Some("resample=nearest"));
+        let inputs_alias = to_style_inputs(&pq_alias);
+        assert!(inputs_alias.has_explicit_resampling);
+        assert_eq!(inputs_alias.resample, ResampleMode::Nearest);
+
+        let pq_rich = parse_query(Some(
+            "colormap=%7B%220%22%3A%5B0%2C0%2C0%2C255%5D%7D&z_factor=2.5&multidirectional=true&cast_shadows=true&algorithm_params=%7B%22window%22%3A5%2C%22looks%22%3A4%2C%22to_db%22%3Atrue%2C%22dtype%22%3A%22uint16%22%7D&complex_mode=phase",
+        ));
+        let inputs = to_style_inputs(&pq_rich);
+        assert!(inputs.has_custom_colormap);
+        assert!((inputs.dem_params.z_factor - 2.5).abs() < 1e-6);
+        assert!(inputs.dem_params.multidirectional);
+        assert!(inputs.dem_params.cast_shadows);
+        assert_eq!(inputs.speckle_window, 5);
+        assert!((inputs.speckle_looks - 4.0).abs() < 1e-6);
+        assert!(inputs.speckle_to_db);
+        assert_eq!(inputs.cast_dtype, Some("uint16"));
+        assert!(inputs.complex_mode_error.is_none());
+
+        // Percentile rescale keeps has_any_rescale=true while numeric_rescale_pairs returns Err.
+        let pq_pct = parse_query(Some("rescale=p2,p98"));
+        let inputs_pct = to_style_inputs(&pq_pct);
+        assert!(inputs_pct.has_any_rescale);
+        assert!(inputs_pct.rescale_vals.is_err());
+    }
+
+    #[test]
+    fn build_render_style_and_band_request_cover_multiband_multiexpr_and_defaults() {
+        // Explicit 2-band and 4-band bidx -> MultiBand -> BandRequest::Multi.
+        let pq_2 = parse_query(Some("bidx=1,2"));
+        let style_2 = build_render_style(&pq_2, 4, SampleType::Uint16).unwrap();
+        assert!(matches!(style_2, RenderStyle::MultiBand { ref bands_1based, .. } if bands_1based == &[1, 2]));
+        let req_2 = build_band_request_from_style(&style_2).unwrap();
+        assert!(matches!(req_2, BandRequest::MultiBand { ref bands_1based } if bands_1based == &[1, 2]));
+
+        let pq_4 = parse_query(Some("bidx=4,3,2,1"));
+        let style_4 = build_render_style(&pq_4, 4, SampleType::Float32).unwrap();
+        assert!(matches!(style_4, RenderStyle::MultiBand { ref bands_1based, .. } if bands_1based == &[4, 3, 2, 1]));
+
+        // Multi-expression -> ExprMulti.
+        let pq_mexpr = parse_query(Some("expression=b1+b2;b1-b2"));
+        let style_mexpr = build_render_style(&pq_mexpr, 2, SampleType::Float32).unwrap();
+        assert!(matches!(style_mexpr, RenderStyle::ExprMulti { .. }));
+        let req_mexpr = build_band_request_from_style(&style_mexpr).unwrap();
+        assert!(matches!(req_mexpr, BandRequest::CustomExprMulti { .. }));
+
+        // Explicit single band on a multi-band dataset -> SingleBand { band_1based: 2 }.
+        let pq_b2 = parse_query(Some("bidx=2"));
+        let style_b2 = build_render_style(&pq_b2, 4, SampleType::Uint8).unwrap();
+        assert!(matches!(style_b2, RenderStyle::SingleBand { band_1based: 2, .. }));
+
+        // Default 4-band dataset without bidx selects RGB [1, 2, 3].
+        let pq_empty = parse_query(None);
+        let style_4def = build_render_style(&pq_empty, 4, SampleType::Uint8).unwrap();
+        assert!(matches!(style_4def, RenderStyle::Rgb { bands_1based: [1, 2, 3], .. }));
+    }
+
+    #[test]
+    fn algorithm_over_expression_preserves_explicit_rescale_and_populates_default() {
+        // Without explicit rescale: populates default rescale from composed algorithm.
+        let pq_auto = parse_query(Some("expression=b1+b2&algorithm=cast&cast_dtype=uint8"));
+        let composed_auto = algorithm_over_expression(&pq_auto, Some(SampleType::Float32))
+            .unwrap()
+            .expect("cast over expression should compose");
+        assert!(composed_auto.algorithm.is_none());
+        assert!(composed_auto.expr_raw.is_some());
+        assert_eq!(composed_auto.rescale, vec![RescaleSpec::Numeric(0.0, 255.0)]);
+
+        // With explicit rescale: preserves caller's rescale unchanged.
+        let pq_explicit = parse_query(Some("expression=b1+b2&algorithm=cast&cast_dtype=uint8&rescale=10,200"));
+        let composed_explicit = algorithm_over_expression(&pq_explicit, Some(SampleType::Float32))
+            .unwrap()
+            .expect("cast over expression should compose");
+        assert_eq!(composed_explicit.rescale, vec![RescaleSpec::Numeric(10.0, 200.0)]);
+    }
+
+    #[test]
+    fn aspect_preserving_dims_handles_landscape_portrait_degenerate_and_clamping() {
+        assert_eq!(aspect_preserving_dims([0.0, 0.0, 200.0, 100.0], 512), (512, 256));
+        assert_eq!(aspect_preserving_dims([0.0, 0.0, 100.0, 200.0], 512), (256, 512));
+        assert_eq!(aspect_preserving_dims([0.0, 0.0, 10.0, 10.0], 256), (256, 256));
+        // Degenerate zero-area bbox falls back to square.
+        assert_eq!(aspect_preserving_dims([5.0, 5.0, 5.0, 10.0], 128), (128, 128));
+        // Clamping to 1..=4096.
+        assert_eq!(aspect_preserving_dims([0.0, 0.0, 10.0, 10.0], 0), (1, 1));
+        assert_eq!(aspect_preserving_dims([0.0, 0.0, 10.0, 10.0], 9999), (4096, 4096));
+    }
+
+    #[test]
+    fn resolve_resample_defaults_to_nearest_and_to_auto_channel_query_defaults_cleanly() {
+        let pq_empty = parse_query(None);
+        assert_eq!(resolve_resample(None, &pq_empty, None, 3857), ResampleMode::Nearest);
+
+        let auto_empty = to_auto_channel_query(&pq_empty);
+        assert!(auto_empty.algorithm.is_none());
+        assert!(auto_empty.expr_raw.is_none());
+        assert!(auto_empty.bidx.is_empty());
+        assert!(auto_empty.cast_dtype.is_none());
+        assert!(!auto_empty.unscale);
+        assert!(auto_empty.nodata.is_none());
+        assert!(auto_empty.band_math_type.is_none());
     }
 }
