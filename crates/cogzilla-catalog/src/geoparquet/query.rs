@@ -333,9 +333,11 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                             .await?;
                         for (_, scene, polys_opt) in rows {
                             if let (Some(cov), Some(polys)) = (cover.as_mut(), polys_opt.as_ref()) {
-                                if cov.add(polys) == 0 {
-                                    continue;
-                                }
+                                // Preserve an unbroken ordered prefix (never skip an intermediate
+                                // scene `B` before `C` based on footprint alone, because `A` may
+                                // have nodata holes that `B` must fill before `C`), while still
+                                // stopping as soon as the prefix's footprints cover the tile.
+                                let _ = cov.add(polys);
                                 scenes_fast.push(scene);
                                 if cov.is_full() || scenes_fast.len() >= eff_scan_limit {
                                     break 'part_waves;
@@ -469,9 +471,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         let mut out = Vec::new();
         for (_, scene, polys_opt) in collected {
             if let (Some(cov), Some(polys)) = (cover.as_mut(), polys_opt.as_ref()) {
-                if cov.add(polys) == 0 {
-                    continue;
-                }
+                let _ = cov.add(polys);
                 out.push(scene);
                 if cov.is_full() || out.len() >= eff_scan_limit {
                     break;

@@ -140,6 +140,54 @@ fn mvt_clipping_concave_u_polygon_splits_into_two_disjoint_exteriors() {
 }
 
 #[test]
+fn mvt_clipping_point_contact_pinch_and_boundary_touching_hole_rotation_invariance() {
+    // 1. Point-contact pinch: vertex `(4,0)` lands strictly inside clip boundary edge `(1,0)->(7,0)`.
+    let pinch = vec![
+        [1.0, -2.0],
+        [7.0, -2.0],
+        [7.0, 6.0],
+        [6.0, 6.0],
+        [4.0, 0.0],
+        [2.0, 6.0],
+        [1.0, 6.0],
+        [1.0, -2.0],
+    ];
+    let pinch_cmds = encode_polygons_mvt(&[vec![pinch]], 8, 0);
+    let pinch_rings = decode_mvt_polygon_rings(&pinch_cmds);
+    assert_eq!(
+        pinch_rings.len(),
+        2,
+        "point-contact pinch along y=0 must split into 2 disjoint CW lobes, got {pinch_rings:?}"
+    );
+    for r in &pinch_rings {
+        assert!(shoelace_2x_i64(r) > 0, "each pinched lobe must be CW: {r:?}");
+    }
+
+    // 2. Widened U with a hole whose first vertex quantizes onto the bottom edge midpoint `(5, 10)`:
+    // emitting the hole must NOT depend on which vertex starts the hole ring!
+    let wide_u = vec![
+        [1.0, -2.0],
+        [15.0, -2.0],
+        [15.0, 10.0],
+        [11.0, 10.0],
+        [11.0, -1.0],
+        [9.0, -1.0],
+        [9.0, 10.0],
+        [1.0, 10.0],
+        [1.0, -2.0],
+    ];
+    let hole_v0 = vec![[5.0, 9.8], [6.0, 7.0], [4.0, 7.0], [5.0, 9.8]];
+    let hole_v1 = vec![[6.0, 7.0], [4.0, 7.0], [5.0, 9.8], [6.0, 7.0]];
+
+    let rings_v0 = decode_mvt_polygon_rings(&encode_polygons_mvt(&[vec![wide_u.clone(), hole_v0]], 16, 0));
+    let rings_v1 = decode_mvt_polygon_rings(&encode_polygons_mvt(&[vec![wide_u, hole_v1]], 16, 0));
+
+    let hole_count = |rs: &[Vec<[i32; 2]>]| rs.iter().filter(|r| shoelace_2x_i64(r) < 0).count();
+    assert_eq!(hole_count(&rings_v0), 1, "hole starting on quantized edge midpoint must be preserved: {rings_v0:?}");
+    assert_eq!(hole_count(&rings_v1), 1, "rotated hole must also be preserved: {rings_v1:?}");
+}
+
+#[test]
 fn polygonize_to_mvt_roundtrip_recovers_exact_cells_holes_and_nested_islands() {
     // 8x8 categorical grid:
     // - Class 1: outer ring [1..7, 1..7] with a 3x3 hole [2..5, 2..5]
