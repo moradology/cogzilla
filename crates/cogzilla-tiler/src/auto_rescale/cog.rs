@@ -26,8 +26,8 @@ pub fn cog_validator_tag(cog: &OpenedCog) -> String {
 #[inline]
 pub fn band_scale_offset(cog: &OpenedCog, band_1based: u16) -> (f64, f64) {
     let i = usize::from(band_1based.saturating_sub(1));
-    let sc = cog.index.scales.get(i).copied().unwrap_or(1.0) as f64;
-    let off = cog.index.offsets.get(i).copied().unwrap_or(0.0) as f64;
+    let sc = cog.index.band_scale_f64(i);
+    let off = cog.index.band_offset_f64(i);
     (sc, off)
 }
 

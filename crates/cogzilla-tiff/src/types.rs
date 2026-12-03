@@ -187,20 +187,48 @@ pub struct IfdMeta {
 }
 
 impl IfdMeta {
+    /// Total heap bytes retained by this IFD's variable-length metadata tables (`tile_offsets`,
+    /// `tile_byte_counts`, `extra_samples`, `jpeg_tables`, and their retained copies in `layout`).
+    #[inline]
+    pub fn retained_meta_bytes(&self) -> usize {
+        self.tile_offsets
+            .len()
+            .saturating_mul(std::mem::size_of::<u64>())
+            .saturating_add(
+                self.tile_byte_counts
+                    .len()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+            .saturating_add(
+                self.extra_samples
+                    .len()
+                    .saturating_mul(std::mem::size_of::<u16>()),
+            )
+            .saturating_add(
+                self.layout
+                    .extra_samples
+                    .len()
+                    .saturating_mul(std::mem::size_of::<u16>()),
+            )
+            .saturating_add(self.jpeg_tables.as_ref().map_or(0, |b| b.len()))
+            .saturating_add(self.layout.jpeg_tables.as_ref().map_or(0, |b| b.len()))
+    }
+
     /// Actual row count stored in block `tile_idx`.
     /// Tiled TIFFs always store `tile_height` rows per tile (padded on the bottom edge),
     /// whereas stripped TIFFs store `min(tile_height, height - strip_row * tile_height)`
     /// rows in the final strip of each plane.
     #[inline(always)]
     pub fn block_height(&self, tile_idx: u32) -> u32 {
-        if !self.is_stripped || self.tiles_across == 0 || self.tiles_down == 0 {
-            return self.tile_height;
+        let tile_height = self.layout.tile_height;
+        if !self.layout.is_stripped || self.tiles_across == 0 || self.tiles_down == 0 {
+            return tile_height;
         }
         let per_plane = self.tiles_across * self.tiles_down;
         let xy = tile_idx % per_plane;
         let ty = xy / self.tiles_across;
-        let y0 = ty.saturating_mul(self.tile_height);
-        self.height.saturating_sub(y0).min(self.tile_height).max(1)
+        let y0 = ty.saturating_mul(tile_height);
+        self.height.saturating_sub(y0).min(tile_height).max(1)
     }
 
     /// Tile linear index in `tile_offsets` / `tile_byte_counts`.
@@ -210,7 +238,7 @@ impl IfdMeta {
     pub fn tile_index(&self, tx: u32, ty: u32, band: u16) -> usize {
         let per_plane = (self.tiles_across as usize) * (self.tiles_down as usize);
         let xy = (ty as usize) * (self.tiles_across as usize) + (tx as usize);
-        match self.planar_config {
+        match self.layout.planar_config {
             PlanarConfig::Chunky => xy,
             PlanarConfig::Planar => (band as usize) * per_plane + xy,
         }
@@ -369,6 +397,40 @@ impl CogIndex {
     #[inline(always)]
     pub fn full_res(&self) -> &IfdMeta {
         &self.ifds[0]
+    }
+
+    /// Resolve the `f64` scale factor for 0-based `band`, using [`Self::scales_f64`] as the
+    /// primary precision source.
+    ///
+    /// Preserves compatibility with callers that manually construct or mutate only
+    /// [`Self::scales`]: falls back to `f64::from(self.scales[band])` when `scales_f64` has no
+    /// entry for `band` or still holds the default `1.0` while `scales[band]` was set to a
+    /// non-default value.
+    #[inline]
+    pub fn band_scale_f64(&self, band: usize) -> f64 {
+        match (self.scales_f64.get(band).copied(), self.scales.get(band).copied()) {
+            (Some(s64), Some(s32)) if s64 == 1.0 && s32 != 1.0 => f64::from(s32),
+            (Some(s64), _) => s64,
+            (None, Some(s32)) => f64::from(s32),
+            (None, None) => 1.0,
+        }
+    }
+
+    /// Resolve the `f64` additive offset for 0-based `band`, using [`Self::offsets_f64`] as the
+    /// primary precision source.
+    ///
+    /// Preserves compatibility with callers that manually construct or mutate only
+    /// [`Self::offsets`]: falls back to `f64::from(self.offsets[band])` when `offsets_f64` has no
+    /// entry for `band` or still holds the default `0.0` while `offsets[band]` was set to a
+    /// non-default value.
+    #[inline]
+    pub fn band_offset_f64(&self, band: usize) -> f64 {
+        match (self.offsets_f64.get(band).copied(), self.offsets.get(band).copied()) {
+            (Some(o64), Some(o32)) if o64 == 0.0 && o32 != 0.0 => f64::from(o32),
+            (Some(o64), _) => o64,
+            (None, Some(o32)) => f64::from(o32),
+            (None, None) => 0.0,
+        }
     }
 
     /// Select the best overview IFD for a target pixel resolution `(target_rx, target_ry)` in source CRS.

@@ -224,9 +224,9 @@ pub async fn warp_nearest<S: CogBlockStore>(
                 tx0, ty0, grid_w, grid_h, &blocks,
             );
             if unscale && post_nodata.is_none() {
-                let scale = cog.index.scales.get(band).copied().unwrap_or(1.0);
-                let offset = cog.index.offsets.get(band).copied().unwrap_or(0.0);
-                source = source.with_scale_offset(scale, offset);
+                let scale = cog.index.band_scale_f64(band);
+                let offset = cog.index.band_offset_f64(band);
+                source = source.with_scale_offset_f64(scale, offset);
             }
             planes.push(cells.iter().map(|&(col, row)| source.sample_checked(col, row)).collect::<Vec<f32>>());
         }
@@ -247,10 +247,10 @@ pub async fn warp_nearest<S: CogBlockStore>(
             }
             if unscale {
                 for (band, plane) in planes.iter_mut().enumerate() {
-                    let scale = cog.index.scales.get(band).copied().unwrap_or(1.0);
-                    let offset = cog.index.offsets.get(band).copied().unwrap_or(0.0);
+                    let scale = cog.index.band_scale_f64(band);
+                    let offset = cog.index.band_offset_f64(band);
                     if scale != 1.0 || offset != 0.0 {
-                        plane.iter_mut().for_each(|v| *v = *v * scale + offset);
+                        plane.iter_mut().for_each(|v| *v = (f64::from(*v) * scale + offset) as f32);
                     }
                 }
             }
@@ -297,9 +297,9 @@ pub async fn warp_nearest_f64<S: CogBlockStore>(
                 tx0, ty0, grid_w, grid_h, &blocks,
             );
             if unscale && post_nodata.is_none() {
-                let scale = cog.index.scales.get(band).copied().unwrap_or(1.0);
-                let offset = cog.index.offsets.get(band).copied().unwrap_or(0.0);
-                source = source.with_scale_offset(scale, offset);
+                let scale = cog.index.band_scale_f64(band);
+                let offset = cog.index.band_offset_f64(band);
+                source = source.with_scale_offset_f64(scale, offset);
             }
             planes.push(cells.iter().map(|&(col, row)| source.sample_f64_checked(col, row)).collect::<Vec<f64>>());
         }
@@ -320,8 +320,8 @@ pub async fn warp_nearest_f64<S: CogBlockStore>(
             }
             if unscale {
                 for (band, plane) in planes.iter_mut().enumerate() {
-                    let scale = f64::from(cog.index.scales.get(band).copied().unwrap_or(1.0));
-                    let offset = f64::from(cog.index.offsets.get(band).copied().unwrap_or(0.0));
+                    let scale = cog.index.band_scale_f64(band);
+                    let offset = cog.index.band_offset_f64(band);
                     if scale != 1.0 || offset != 0.0 {
                         plane.iter_mut().for_each(|v| *v = *v * scale + offset);
                     }

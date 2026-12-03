@@ -90,8 +90,8 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         .map(|&b| {
             let i = (b - 1) as usize;
             (
-                f64::from(cog.index.scales.get(i).copied().unwrap_or(1.0)),
-                f64::from(cog.index.offsets.get(i).copied().unwrap_or(0.0)),
+                cog.index.band_scale_f64(i),
+                cog.index.band_offset_f64(i),
             )
         })
         .collect();

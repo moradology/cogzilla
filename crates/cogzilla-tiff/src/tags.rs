@@ -48,6 +48,8 @@ pub const TAG_EXTRA_SAMPLES: u16 = 338;
 pub const TAG_SAMPLE_FORMAT: u16 = 339;
 /// `JPEGTables` (tag 347): shared JPEG quantization/Huffman tables.
 pub const TAG_JPEG_TABLES: u16 = 347;
+/// `YCbCrSubSampling` (tag 530): horizontal and vertical chroma subsampling factors `[horiz, vert]`.
+pub const TAG_YCBCR_SUBSAMPLING: u16 = 530;
 
 // ---------------------------------------------------------------------------
 // GeoTIFF, GDAL, LERC & RPC Tag IDs

@@ -1971,6 +1971,31 @@ fn decode_tile_rows_exact_impl(
     let recon_nodata_u64 = if defer_color_nodata { None } else { tile_nodata.u64 };
     let deferred_nodata = if defer_color_nodata { nodata_f64 } else { None };
 
+    // Non-JPEG YCbCr (Photometric=6): only 1x1-subsampled 8-bit chunky >=3-band tiles with
+    // byte-oriented encodings are converted via ITU-R BT.601; JPEG keeps its own color-aware
+    // decoder path. Reject unsupported combinations rather than returning raw YCbCr bytes as RGB.
+    let convert_non_jpeg_ycbcr = ifd.photometric == 6 && ifd.compression != Compression::Jpeg;
+    if convert_non_jpeg_ycbcr {
+        let supported_compression = matches!(
+            ifd.compression,
+            Compression::None
+                | Compression::Deflate
+                | Compression::Lzw
+                | Compression::Zstd
+                | Compression::PackBits
+        );
+        if !supported_compression
+            || ifd.sample_type != SampleType::Uint8
+            || ifd.planar_config != PlanarConfig::Chunky
+            || bands_in_tile < 3
+        {
+            return Err(CodecError::Unsupported(format!(
+                "non-JPEG YCbCr decoding requires 8-bit chunky >=3-band layout with None/Deflate/LZW/Zstd/PackBits compression (got {:?}, {:?}, {:?}, {} bands)",
+                ifd.compression, ifd.sample_type, ifd.planar_config, bands_in_tile
+            )));
+        }
+    }
+
     if ifd.compression == Compression::Jxl {
         #[cfg(feature = "jxl")]
         {
@@ -1998,9 +2023,10 @@ fn decode_tile_rows_exact_impl(
         validate_predictor_for_sample_type(ifd.predictor, ifd.sample_type)?;
     }
 
-    // Fast path: Uncompressed + Predictor::None avoids touching thread-local scratch completely!
+    // Fast path: Uncompressed + Predictor::None (non-YCbCr) avoids touching thread-local scratch completely!
     if ifd.compression == Compression::None
         && ifd.predictor == Predictor::None
+        && !convert_non_jpeg_ycbcr
         && compressed.len() >= expected_bytes
     {
         let mut bands = reconstruct_bands(
@@ -2454,7 +2480,7 @@ fn decode_tile_rows_exact_impl(
             }
         }
 
-        let (eff_byte_order, eff_predictor) = if matches!(
+        let (eff_byte_order, mut eff_predictor) = if matches!(
             ifd.compression,
             Compression::Lerc | Compression::LercDeflate | Compression::LercZstd
         ) {
@@ -2462,6 +2488,19 @@ fn decode_tile_rows_exact_impl(
         } else {
             (byte_order, ifd.predictor)
         };
+
+        if convert_non_jpeg_ycbcr {
+            if eff_predictor == Predictor::HorizontalInt {
+                let row_bytes = (ifd.tile_width as usize) * bands_in_tile;
+                for row in raw_slice.chunks_exact_mut(row_bytes) {
+                    for i in bands_in_tile..row_bytes {
+                        row[i] = row[i].wrapping_add(row[i - bands_in_tile]);
+                    }
+                }
+                eff_predictor = Predictor::None;
+            }
+            ycbcr_to_rgb_u8_inplace(raw_slice, bands_in_tile);
+        }
 
         let mut bands = reconstruct_bands(
             RawTileBuf::Mut(raw_slice),
@@ -2489,6 +2528,27 @@ fn decode_tile_rows_exact_impl(
         }
         Ok(tile)
     })
+}
+
+/// Convert interleaved 8-bit full-range ITU-R BT.601 YCbCr (1x1 subsampling, matching TIFF 6.0
+/// Section 21 / libtiff defaults: LumaRed=0.299, LumaGreen=0.587, LumaBlue=0.114,
+/// ReferenceBlackWhite=[0,255,128,255,128,255]) into RGB in-place, preserving any trailing
+/// extra channels (e.g. alpha) untouched.
+#[inline]
+fn ycbcr_to_rgb_u8_inplace(raw: &mut [u8], bands_in_tile: usize) {
+    for px in raw.chunks_exact_mut(bands_in_tile) {
+        let y = f64::from(px[0]);
+        let cb = f64::from(px[1]) - 128.0;
+        let cr = f64::from(px[2]) - 128.0;
+        let r = (y + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+        let g = (y - 0.344_136_286_201_022_14 * cb - 0.714_136_286_201_022_1 * cr)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let b = (y + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+        px[0] = r;
+        px[1] = g;
+        px[2] = b;
+    }
 }
 
 /// Return the 0-based alpha channel index from `ExtraSamples` (tag 338 = 1 or 2), supporting

@@ -1302,15 +1302,8 @@ impl BandStatsAcc {
         };
         let mut cat_observed: Vec<(f64, u64)> = Vec::new();
 
-        let n = hist.len();
-        for step in 0..n {
-            let k = if reverse { n - 1 - step } else { step };
-            let c = hist[k] as usize;
-            if c == 0 {
-                continue;
-            }
+        let mut flush_run = |v: f32, c: usize| {
             unique += 1;
-            let v = to_val(k);
             if let Some(ref mut cats) = categories {
                 let vf = v as f64;
                 cat_observed.push((vf, c as u64));
@@ -1341,6 +1334,36 @@ impl BandStatsAcc {
                 }
             }
             sum += (v as f64) * (c as f64);
+        };
+
+        // Coalesce adjacent histogram buckets whose scaled `f32` values collide (e.g. distinct
+        // raw integers with tiny `scale` rounding to the same `offset`) so `unique`, categorical
+        // counts, majority, and minority reflect the post-unscale distribution.
+        let mut pending: Option<(f32, usize)> = None;
+        let n = hist.len();
+        for step in 0..n {
+            let k = if reverse { n - 1 - step } else { step };
+            let c = hist[k] as usize;
+            if c == 0 {
+                continue;
+            }
+            let raw_v = to_val(k);
+            let v = if raw_v == 0.0 { 0.0 } else { raw_v };
+            match pending {
+                Some((pv, ref mut pc)) if pv.to_bits() == v.to_bits() => {
+                    *pc += c;
+                }
+                Some((pv, pc)) => {
+                    flush_run(pv, pc);
+                    pending = Some((v, c));
+                }
+                None => {
+                    pending = Some((v, c));
+                }
+            }
+        }
+        if let Some((pv, pc)) = pending {
+            flush_run(pv, pc);
         }
 
         let mean = sum / (valid_px as f64);
@@ -2276,5 +2299,30 @@ mod quantile_rank_tests {
         assert_eq!(cat_json["categories"]["4"], 1);
         assert_eq!(cat_json["categories"]["6"], 5);
         assert!(cat_json["categories"].get("8").is_none());
+
+        // 4. Integer histogram collision: distinct raw values [1, 2] with tiny scale=1e-20 and
+        //    offset=7 both round to 7.0f32 -> unique must be 1 and category "7" count must be 2.
+        let mut h_collide = [0u64; 256];
+        h_collide[1] = 1;
+        h_collide[2] = 1;
+        let collide_opts = StatsOptions {
+            categorical: true,
+            ..Default::default()
+        };
+        let collide_json = BandStatsAcc::HistU8(h_collide).finalize(&BandStatsFinalize {
+            denom_pixels: 2,
+            unscale: true,
+            scale: 1e-20,
+            offset: 7.0,
+            nodata_override: None,
+            description: "collide",
+            opts: &collide_opts,
+            dtype: None,
+        });
+        assert_eq!(collide_json["unique"], 1);
+        assert_eq!(collide_json["categories"]["7"], 2);
+        assert_eq!(collide_json["majority"], 7.0);
+        assert_eq!(collide_json["minority"], 7.0);
+        assert_eq!(collide_json["valid_pixels"], 2);
     }
 }

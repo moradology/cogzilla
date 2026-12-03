@@ -60,7 +60,7 @@ pub mod rpc;
 pub mod tags;
 pub mod types;
 
-pub use block::{DecodedTiffBand, TiffBlock};
+pub use block::{DecodedTiffBand, SidecarTileRange, TiffBlock, ValiditySidecar};
 pub use cogzilla_codec::{
     BlockDecodeOptions, BlockLayout, ByteOrder, CodecError, Compression, MaskBlockLayout,
     PlanarConfig, Predictor,

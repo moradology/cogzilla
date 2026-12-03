@@ -455,9 +455,9 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
                     )
                     .with_nodata_override(nodata_override);
                     if unscale {
-                        let sc = cog.index.scales.get(b0).copied().unwrap_or(1.0);
-                        let off = cog.index.offsets.get(b0).copied().unwrap_or(0.0);
-                        src = src.with_scale_offset(sc, off);
+                        let sc = cog.index.band_scale_f64(b0);
+                        let off = cog.index.band_offset_f64(b0);
+                        src = src.with_scale_offset_f64(sc, off);
                     }
                     let dst = &mut out_f64[bi * pixels..(bi + 1) * pixels];
                     for i in 0..pixels {
@@ -489,9 +489,9 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
                     )
                     .with_nodata_override(nodata_override);
                     if unscale {
-                        let sc = cog.index.scales.get(b0).copied().unwrap_or(1.0);
-                        let off = cog.index.offsets.get(b0).copied().unwrap_or(0.0);
-                        src = src.with_scale_offset(sc, off);
+                        let sc = cog.index.band_scale_f64(b0);
+                        let off = cog.index.band_offset_f64(b0);
+                        src = src.with_scale_offset_f64(sc, off);
                     }
                     let dst = &mut out_f64[bi * pixels..(bi + 1) * pixels];
                     for i in 0..pixels {
@@ -971,5 +971,145 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unmasked[0].as_ref().unwrap().bands[0].data.get_f64(0), 77.0);
+    }
+
+    #[tokio::test]
+    async fn parsed_tiff_f64_scale_precision_preserved_in_exact_f64_and_pgstac_warp_1698() {
+        use cogzilla_tiff::tags::*;
+
+        // >24 bits of mantissa precision so f32 rounding diverges from f64.
+        let scale_f64 = 1.000_000_123_456_789_f64;
+        let offset_f64 = 0.000_000_012_345_678_9_f64;
+        assert_ne!(f64::from(scale_f64 as f32), scale_f64);
+        let raw_val = 1000.0_f64;
+        let expected = raw_val * scale_f64 + offset_f64;
+        let lossy_f32_result = raw_val * f64::from(scale_f64 as f32) + f64::from(offset_f64 as f32);
+        assert!((expected - lossy_f32_result).abs() > 1e-6);
+
+        let xml = format!(
+            "<GDALMetadata>\
+             <Item name=\"SCALE\" sample=\"0\">{scale_f64:.17}</Item>\
+             <Item name=\"OFFSET\" sample=\"0\">{offset_f64:.17}</Item>\
+             </GDALMetadata>\0"
+        );
+        let raw_bytes: Vec<u8> = vec![raw_val; 4 * 4]
+            .into_iter()
+            .flat_map(f64::to_le_bytes)
+            .collect();
+
+        // Build a minimal georeferenced 4x4 Float64 TIFF (EPSG:4326, [0,0,4,4]) with GDAL_METADATA.
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        let n_entries: u16 = 15;
+        let ifd_end = 8 + 2 + (n_entries as usize) * 12 + 4;
+        let mut extra = Vec::new();
+        let data_off = (ifd_end + extra.len()) as u32;
+        extra.extend_from_slice(&raw_bytes);
+        let scale_off = (ifd_end + extra.len()) as u32;
+        for v in [1.0f64, 1.0, 0.0] {
+            extra.extend_from_slice(&v.to_le_bytes());
+        }
+        let tie_off = (ifd_end + extra.len()) as u32;
+        for v in [0.0f64, 0.0, 0.0, 0.0, 4.0, 0.0] {
+            extra.extend_from_slice(&v.to_le_bytes());
+        }
+        let gkd_off = (ifd_end + extra.len()) as u32;
+        for v in [1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326] {
+            extra.extend_from_slice(&v.to_le_bytes());
+        }
+        let xml_off = (ifd_end + extra.len()) as u32;
+        extra.extend_from_slice(xml.as_bytes());
+
+        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 4),
+            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 4),
+            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 64),
+            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
+            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
+            (TAG_STRIP_OFFSETS, TYPE_LONG, 1, data_off),
+            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
+            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 4),
+            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, raw_bytes.len() as u32),
+            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
+            (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 3), // IEEE float
+            (TAG_MODEL_PIXEL_SCALE, TYPE_DOUBLE, 3, scale_off),
+            (TAG_MODEL_TIEPOINT, TYPE_DOUBLE, 6, tie_off),
+            (TAG_GEO_KEY_DIRECTORY, TYPE_SHORT, 12, gkd_off),
+            (TAG_GDAL_METADATA, TYPE_ASCII, xml.len() as u32, xml_off),
+        ];
+        entries.sort_by_key(|e| e.0);
+        tiff.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, typ, cnt, val) in entries {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&typ.to_le_bytes());
+            tiff.extend_from_slice(&cnt.to_le_bytes());
+            tiff.extend_from_slice(&val.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(&extra);
+
+        let store = MemoryByteStore::new();
+        store.insert("mem://f64_scale_1698.tif", tiff);
+        let ctx = TilerContext::new(store, 1024 * 1024);
+        let cog = ctx.open_cog("mem://f64_scale_1698.tif").await.unwrap();
+        assert_eq!(cog.index.scales_f64[0], scale_f64);
+        assert_eq!(cog.index.offsets_f64[0], offset_f64);
+
+        // 1. exact_f64 path preserves full f64 scale/offset precision.
+        let ortho = crate::ortho::OrthoOptions::default();
+        let req = ExactF64RenderRequest {
+            bbox: [0.0, 0.0, 4.0, 4.0],
+            dst_crs: &CrsModel::Geographic,
+            native_preview: false,
+            width: 4,
+            height: 4,
+            poly_mask: None,
+            bands_1based: &[1],
+            resample: ResampleMode::Nearest,
+            nodata_override: None,
+            unscale: true,
+            out_kind: SampleType::Float64,
+            return_mask: true,
+            as_raw_f64: true,
+            allow_empty: false,
+            ortho: &ortho,
+        };
+        let out_raw = render_exact_f64_array_with_ortho(&ctx, &cog, &req)
+            .await
+            .unwrap();
+        let vals = decode_raw_f64(&out_raw);
+        assert_eq!(vals[0], expected);
+
+        // 2. pgstac_ops::warp_io::warp_nearest_f64 preserves full f64 scale/offset precision
+        //    both without post_nodata and with post_nodata.
+        let p_no_nd = crate::pgstac_ops::warp_io::WarpNearestParams {
+            cog: &cog,
+            crs: &CrsModel::Geographic,
+            bounds: [0.0, 0.0, 4.0, 4.0],
+            mercator: false,
+            size: (4, 4),
+            native: (4, 4),
+            path: crate::pgstac_ops::WarpPath::Direct,
+            unscale: true,
+            pool: false,
+            only: &[1],
+            every_pixel: true,
+            nodata: None,
+        };
+        let planes1 = crate::pgstac_ops::warp_io::warp_nearest_f64(&ctx, &p_no_nd)
+            .await
+            .unwrap();
+        assert_eq!(planes1[0][0], expected);
+
+        let p_with_nd = crate::pgstac_ops::warp_io::WarpNearestParams {
+            nodata: Some(-9999.0),
+            ..p_no_nd
+        };
+        let planes2 = crate::pgstac_ops::warp_io::warp_nearest_f64(&ctx, &p_with_nd)
+            .await
+            .unwrap();
+        assert_eq!(planes2[0][0], expected);
     }
 }

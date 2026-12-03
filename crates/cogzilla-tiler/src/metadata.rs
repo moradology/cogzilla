@@ -14,7 +14,8 @@ fn infer_colorinterp(full: &cogzilla_tiff::IfdMeta, has_color_map: bool) -> Vec<
     }
     let alpha_idx = cogzilla_codec::alpha_channel_index(count, &full.extra_samples);
     match full.photometric {
-        // RGB (2) or YCbCr (6)
+        // RGB (2) or YCbCr (6) — accepted YCbCr IFDs are always decoded to RGB by the codec
+        // (JPEG color-aware decode or ITU-R BT.601 1x1 conversion), so band order is R, G, B.
         2 | 6 if count >= 3 => (0..count)
             .map(|i| match i {
                 0 => "red",
@@ -708,5 +709,18 @@ mod tests {
             warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("Unsupported CRS"))),
             "expected Unsupported CRS warning, got {warnings:?}"
         );
+    }
+
+    #[test]
+    fn uncompressed_ycbcr_1x1_advertises_honest_rgb_colorinterp_1698() {
+        let mut cog_idx = (*synthetic_cog(9003, false, GeoKeys::default()).index).clone();
+        let mut ifd = cog_idx.ifds[0].clone();
+        ifd.photometric = 6;
+        ifd.samples_per_pixel = 3;
+        ifd.layout.photometric = 6;
+        ifd.layout.samples_per_pixel = 3;
+        cog_idx.ifds = std::sync::Arc::from([ifd]);
+        let colorinterp = infer_colorinterp(cog_idx.full_res(), false);
+        assert_eq!(colorinterp, vec!["red", "green", "blue"]);
     }
 }

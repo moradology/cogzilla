@@ -146,7 +146,7 @@ pub(super) fn compute_expression_statistics_cpu(
             let hist_bins = opts.histogram_bins.clamp(1, 1000);
             let n_tiles = (ifd.tiles_across * ifd.tiles_down) as usize;
             let eval_expr = |i: usize, expr_str: &str, prog: &cogzilla_kernel::ExprProgram| -> Option<(String, serde_json::Value)> {
-                type BandBlocksWithScale<'a> = (Vec<Option<&'a cogzilla_codec::DecodedBand>>, (f32, f32));
+                type BandBlocksWithScale<'a> = (Vec<Option<&'a cogzilla_codec::DecodedBand>>, (f64, f64));
                 let ref_vecs: Vec<BandBlocksWithScale<'_>> = prog
                     .used_bands
                     .iter()
@@ -154,8 +154,8 @@ pub(super) fn compute_expression_statistics_cpu(
                         let bi = b1.saturating_sub(1) as usize;
                         let so = if unscale {
                             (
-                                cog.index.scales.get(bi).copied().unwrap_or(1.0),
-                                cog.index.offsets.get(bi).copied().unwrap_or(0.0),
+                                cog.index.band_scale_f64(bi),
+                                cog.index.band_offset_f64(bi),
                             )
                         } else {
                             (1.0, 0.0)
@@ -178,7 +178,7 @@ pub(super) fn compute_expression_statistics_cpu(
                             blocks,
                         )
                         .with_nodata_override(nodata_override)
-                        .with_scale_offset(*sc, *off)
+                        .with_scale_offset_f64(*sc, *off)
                     })
                     .collect();
                 let cache_key = crate::gpu::GpuBackend::multiband_key(
@@ -316,9 +316,9 @@ pub(super) fn compute_expression_statistics_cpu(
                     break;
                 }
                 let v = if unscale {
-                    let sc = cog.index.scales.get(bi).copied().unwrap_or(1.0);
-                    let off = cog.index.offsets.get(bi).copied().unwrap_or(0.0);
-                    raw * sc + off
+                    let sc = cog.index.band_scale_f64(bi);
+                    let off = cog.index.band_offset_f64(bi);
+                    (f64::from(raw) * sc + off) as f32
                 } else {
                     raw
                 };

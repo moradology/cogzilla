@@ -928,6 +928,7 @@ struct RawIfdTags {
     lerc_additional: u32,
     predictor: Predictor,
     photometric: u16,
+    ycbcr_subsampling: Option<[u16; 2]>,
     extra_samples: Vec<u16>,
     jpeg_tables: Option<Box<[u8]>>,
     bits_per_sample: Option<Vec<u16>>,
@@ -961,6 +962,7 @@ impl Default for RawIfdTags {
             lerc_additional: 0,
             predictor: Predictor::None,
             photometric: 1,
+            ycbcr_subsampling: None,
             extra_samples: Vec::new(),
             jpeg_tables: None,
             bits_per_sample: None,
@@ -1118,6 +1120,12 @@ fn decode_ifd_tags(
                 };
             }
             TAG_PHOTOMETRIC => raw.photometric = to_u16(entry.read_u64_scalar(r)?)?,
+            TAG_YCBCR_SUBSAMPLING if entry.count == 2 => {
+                let vals = entry.read_typed_vec::<u16>(r)?;
+                if vals.len() == 2 {
+                    raw.ycbcr_subsampling = Some([vals[0], vals[1]]);
+                }
+            }
             TAG_COLOR_MAP
                 if is_first_image_ifd
                     && state.color_map.is_none()
@@ -1763,6 +1771,32 @@ fn parse_single_ifd(
         (Compression::Lerc, 2) => Compression::LercZstd,
         (c, _) => c,
     };
+    if raw.photometric == 6 && compression != Compression::Jpeg {
+        // Per TIFF 6.0 Section 21, omitted YCbCrSubSampling defaults to [2, 2].
+        // Non-JPEG YCbCr decoding converts 1x1 subsampled 8-bit chunky >=3-band samples to RGB
+        // via ITU-R BT.601; reject unsupported subsampling/layout/compression combinations rather
+        // than silently serving raw YCbCr bytes as RGB.
+        let subsampling = raw.ycbcr_subsampling.unwrap_or([2, 2]);
+        let supported_compression = matches!(
+            compression,
+            Compression::None
+                | Compression::Deflate
+                | Compression::Lzw
+                | Compression::Zstd
+                | Compression::PackBits
+        );
+        if subsampling != [1, 1]
+            || !supported_compression
+            || sample_type != SampleType::Uint8
+            || raw.planar_config != PlanarConfig::Chunky
+            || raw.samples_per_pixel < 3
+        {
+            return Err(TiffError::UnsupportedPhotometric {
+                code: raw.photometric,
+                name: photometric_name(raw.photometric),
+            });
+        }
+    }
     let jpeg_tables = if compression == Compression::Jpeg {
         if let Some(ref jt) = raw.jpeg_tables
             && jt.len() > MAX_JPEG_TABLES_BYTES
@@ -1773,22 +1807,6 @@ fn parse_single_ifd(
     } else {
         None
     };
-    let ifd_meta_bytes = tile_offsets
-        .len()
-        .saturating_mul(std::mem::size_of::<u64>())
-        .saturating_add(
-            tile_byte_counts
-                .len()
-                .saturating_mul(std::mem::size_of::<u32>()),
-        )
-        .saturating_add(
-            raw.extra_samples
-                .len()
-                .saturating_mul(std::mem::size_of::<u16>()),
-        )
-        .saturating_add(jpeg_tables.as_ref().map_or(0, |b| b.len()));
-    state.charge_meta_bytes(ifd_meta_bytes)?;
-
     let (pixel_to_crs, crs_to_pixel, gcp_poly) =
         extract_ifd_georef(state, raw.georef, raw.width, raw.height)?;
 
@@ -1806,8 +1824,7 @@ fn parse_single_ifd(
         jpeg_tables: jpeg_tables.clone(),
         is_stripped,
     };
-    state.ifd_offsets.push(current_ifd_offset);
-    state.ifds.push(IfdMeta {
+    let ifd = IfdMeta {
         width: raw.width,
         height: raw.height,
         tile_width,
@@ -1830,7 +1847,10 @@ fn parse_single_ifd(
         gcp_poly,
         tile_offsets,
         tile_byte_counts,
-    });
+    };
+    state.charge_meta_bytes(ifd.retained_meta_bytes())?;
+    state.ifd_offsets.push(current_ifd_offset);
+    state.ifds.push(ifd);
     Ok(())
 }
 
@@ -2429,12 +2449,13 @@ mod tests {
         buf.extend_from_slice(&8u32.to_le_bytes());
 
         let has_nodata = gdal_nodata.is_some();
+        let has_ycbcr_subsampling = photometric == 6;
         let spp: u16 = if matches!(photometric, 2 | 6 | 8..=10) {
             3
         } else {
             1
         };
-        let n_entries: u16 = 12 + u16::from(has_nodata);
+        let n_entries: u16 = 12 + u16::from(has_nodata) + u16::from(has_ycbcr_subsampling);
         let ifd_end = 8 + 2 + (n_entries as usize) * 12 + 4;
 
         let mut extra = Vec::new();
@@ -2481,6 +2502,10 @@ mod tests {
             (TAG_TILE_BYTE_COUNTS, TYPE_LONG, 1, tile_bytes as u32),
             (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 1),
         ];
+        if has_ycbcr_subsampling {
+            // [1, 1] as two little-endian u16 values packed inline into the 4-byte value field.
+            entries.push((TAG_YCBCR_SUBSAMPLING, TYPE_SHORT, 2, 0x0001_0001));
+        }
         if let Some(ne) = nodata_entry {
             entries.push(ne);
         }
@@ -3176,5 +3201,179 @@ mod tests {
             assert_eq!(s.value, SampleValue::F32(want));
             assert_eq!(s.valid, want != -9999.0);
         }
+    }
+
+    #[test]
+    fn uncompressed_ycbcr_1x1_decodes_bt601_and_rejects_unsupported_subsampling_1698() {
+        use cogzilla_raster::{BandIndex, SampleValue};
+
+        fn build_ycbcr_tiff(
+            compression: u16,
+            subsampling: Option<[u16; 2]>,
+            pixels: &[u8],
+        ) -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"II");
+            buf.extend_from_slice(&42u16.to_le_bytes());
+            buf.extend_from_slice(&8u32.to_le_bytes());
+
+            let n_entries: u16 = 12 + u16::from(subsampling.is_some());
+            let ifd_end = 8 + 2 + (n_entries as usize) * 12 + 4;
+            let mut extra = Vec::new();
+            let bps_off = (ifd_end + extra.len()) as u32;
+            extra.extend_from_slice(&8u16.to_le_bytes());
+            extra.extend_from_slice(&8u16.to_le_bytes());
+            extra.extend_from_slice(&8u16.to_le_bytes());
+            let tile_off = (ifd_end + extra.len()) as u32;
+            extra.extend_from_slice(pixels);
+
+            let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+                (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 2),
+                (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
+                (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 3, bps_off),
+                (TAG_COMPRESSION, TYPE_SHORT, 1, compression as u32),
+                (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 6), // YCbCr
+                (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 3),
+                (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
+                (TAG_TILE_WIDTH, TYPE_LONG, 1, 2),
+                (TAG_TILE_LENGTH, TYPE_LONG, 1, 1),
+                (TAG_TILE_OFFSETS, TYPE_LONG, 1, tile_off),
+                (TAG_TILE_BYTE_COUNTS, TYPE_LONG, 1, pixels.len() as u32),
+                (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 1),
+            ];
+            if let Some([h, v]) = subsampling {
+                let packed = u32::from_le_bytes([
+                    h as u8,
+                    (h >> 8) as u8,
+                    v as u8,
+                    (v >> 8) as u8,
+                ]);
+                entries.push((TAG_YCBCR_SUBSAMPLING, TYPE_SHORT, 2, packed));
+            }
+            entries.sort_by_key(|e| e.0);
+            buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (tag, typ, cnt, val) in entries {
+                buf.extend_from_slice(&tag.to_le_bytes());
+                buf.extend_from_slice(&typ.to_le_bytes());
+                buf.extend_from_slice(&cnt.to_le_bytes());
+                buf.extend_from_slice(&val.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&extra);
+            buf
+        }
+
+        // 1. 1x1 uncompressed YCbCr:
+        //    Pixel 0: neutral chroma Y=100, Cb=128, Cr=128 -> R=100, G=100, B=100
+        //    Pixel 1: red-ish Y=76, Cb=85, Cr=255 -> R=254, G=0, B=0 (ITU-R BT.601 / libtiff)
+        let ycbcr_pixels = [100u8, 128, 128, 76, 85, 255];
+        let tiff_1x1 = build_ycbcr_tiff(1, Some([1, 1]), &ycbcr_pixels);
+        let idx = parse_cog(&tiff_1x1).expect("1x1 uncompressed YCbCr must parse");
+        assert_eq!(idx.full_res().photometric, 6);
+
+        let r = idx
+            .block(0, (0, 0), BandIndex::new(1).unwrap())
+            .unwrap()
+            .unwrap()
+            .decode_from_slice(&tiff_1x1)
+            .unwrap();
+        let g = idx
+            .block(0, (0, 0), BandIndex::new(2).unwrap())
+            .unwrap()
+            .unwrap()
+            .decode_from_slice(&tiff_1x1)
+            .unwrap();
+        let b = idx
+            .block(0, (0, 0), BandIndex::new(3).unwrap())
+            .unwrap()
+            .unwrap()
+            .decode_from_slice(&tiff_1x1)
+            .unwrap();
+
+        // Neutral chroma pixel 0 -> R=G=B=Y=100 (NOT raw [100, 128, 128]!)
+        assert_eq!(r.sample(0).unwrap().value, SampleValue::U8(100));
+        assert_eq!(g.sample(0).unwrap().value, SampleValue::U8(100));
+        assert_eq!(b.sample(0).unwrap().value, SampleValue::U8(100));
+
+        // Chromatic pixel 1 -> R=254, G=0, B=0
+        assert_eq!(r.sample(1).unwrap().value, SampleValue::U8(254));
+        assert_eq!(g.sample(1).unwrap().value, SampleValue::U8(0));
+        assert_eq!(b.sample(1).unwrap().value, SampleValue::U8(0));
+
+        // 2. Uncompressed YCbCr with explicit 2x2 subsampling OR omitted tag (default [2, 2]) is rejected.
+        let tiff_2x2 = build_ycbcr_tiff(1, Some([2, 2]), &ycbcr_pixels);
+        assert!(matches!(
+            parse_cog(&tiff_2x2),
+            Err(TiffError::UnsupportedPhotometric { code: 6, .. })
+        ));
+        let tiff_default = build_ycbcr_tiff(1, None, &ycbcr_pixels);
+        assert!(matches!(
+            parse_cog(&tiff_default),
+            Err(TiffError::UnsupportedPhotometric { code: 6, .. })
+        ));
+
+        // 3. JPEG YCbCr with omitted/2x2 subsampling continues to parse cleanly.
+        let tiff_jpeg = build_ycbcr_tiff(7, Some([2, 2]), &ycbcr_pixels);
+        let idx_jpeg = parse_cog(&tiff_jpeg).expect("JPEG YCbCr with 2x2 subsampling must parse");
+        assert_eq!(idx_jpeg.full_res().compression, Compression::Jpeg);
+        assert_eq!(idx_jpeg.full_res().photometric, 6);
+    }
+
+    #[test]
+    fn abbreviated_jpeg_tables_retained_bytes_match_metadata_budget_accounting_1698() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+
+        let fake_tables = vec![0xABu8; 4096];
+        let n_entries: u16 = 13;
+        let ifd_end = 8 + 2 + (n_entries as usize) * 12 + 4;
+        let mut extra = Vec::new();
+
+        let bps_off = (ifd_end + extra.len()) as u32;
+        for _ in 0..4 {
+            extra.extend_from_slice(&8u16.to_le_bytes());
+        }
+        let tables_off = (ifd_end + extra.len()) as u32;
+        extra.extend_from_slice(&fake_tables);
+        let tile_off = (ifd_end + extra.len()) as u32;
+        extra.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xD9]);
+
+        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 16),
+            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 16),
+            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 4, bps_off),
+            (TAG_COMPRESSION, TYPE_SHORT, 1, 7), // JPEG
+            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 2), // RGB
+            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 4),
+            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
+            (TAG_TILE_WIDTH, TYPE_LONG, 1, 16),
+            (TAG_TILE_LENGTH, TYPE_LONG, 1, 16),
+            (TAG_TILE_OFFSETS, TYPE_LONG, 1, tile_off),
+            (TAG_TILE_BYTE_COUNTS, TYPE_LONG, 1, 4),
+            (TAG_EXTRA_SAMPLES, TYPE_SHORT, 1, 2),
+            (TAG_JPEG_TABLES, TYPE_UNDEFINED, fake_tables.len() as u32, tables_off),
+        ];
+        entries.sort_by_key(|e| e.0);
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, typ, cnt, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&extra);
+
+        let idx = parse_cog(&buf).expect("parse abbreviated JPEG TIFF");
+        let ifd = idx.full_res();
+        let expected_retained = std::mem::size_of::<u64>() // 1 tile offset
+            + std::mem::size_of::<u32>() // 1 tile byte count
+            + 2 * std::mem::size_of::<u16>() // extra_samples in IfdMeta + BlockLayout
+            + 2 * fake_tables.len(); // jpeg_tables in IfdMeta + BlockLayout
+        assert_eq!(ifd.retained_meta_bytes(), expected_retained);
+        assert_eq!(ifd.jpeg_tables.as_deref(), Some(fake_tables.as_slice()));
+        assert_eq!(ifd.layout.jpeg_tables.as_deref(), Some(fake_tables.as_slice()));
     }
 }
