@@ -231,6 +231,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                 let (mut treq, ct) = build_tile_request(Some(engine), pq, &TileRequestParams { tile, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st }, false, Some(&first_cogs[0]))?;
                 validate_mosaic_tile_params(pq, treq.tile_size)?;
                 if scenes.len() > 1
+                    && pq.pixel_selection != cogzilla_tiler::deps::kernel::pixel_selection::Selection::First
                     && (matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy)
                         || ct == crate::http::format::GEOTIFF_CONTENT_TYPE
                         || ct == "image/png")

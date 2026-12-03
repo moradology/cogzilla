@@ -118,6 +118,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     let mut failed_assets: Vec<String> = Vec::new();
 
     let prescanned_widest_st: Option<SampleType> = if scenes.len() > 1
+        && method != Selection::First
         && (matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy)
             || ct == GEOTIFF_CONTENT_TYPE
             || ct == "image/png")

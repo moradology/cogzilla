@@ -635,7 +635,7 @@ where
                         nodata: None,
                         custom_lut: None,
                         cf: None,
-                        return_mask: true,
+                        return_mask: opts.return_mask || scenes.len() > 1,
                         unscale: opts.unscale,
                     },
                 )
@@ -1006,7 +1006,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                             nodata: None,
                             custom_lut: None,
                             cf: None,
-                            return_mask: true,
+                            return_mask: opts.return_mask || scenes.len() > 1,
                             unscale: opts.unscale,
                         },
                     )
@@ -1142,7 +1142,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                             nodata: None,
                             custom_lut: None,
                             cf: None,
-                            return_mask: true,
+                            return_mask: opts.return_mask || scenes.len() > 1,
                             unscale: opts.unscale,
                         },
                     )
@@ -1250,7 +1250,7 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                         nodata: None,
                         custom_lut: scene_lut.as_ref(),
                         cf: opts.color_formula,
-                        return_mask: true,
+                        return_mask: opts.return_mask || scenes.len() > 1,
                         unscale: opts.unscale,
                     },
                 )

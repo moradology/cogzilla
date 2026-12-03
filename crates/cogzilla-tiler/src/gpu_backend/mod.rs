@@ -259,7 +259,7 @@ fn lut_supports_indexed_u8(rgb: &[[u8; 3]; 256]) -> bool {
             .abs_diff(w[1][0])
             .max(w[0][1].abs_diff(w[1][1]))
             .max(w[0][2].abs_diff(w[1][2]))
-            > 40
+            > 8
     })
 }
 
