@@ -483,6 +483,18 @@ impl ZarrHierarchyCache {
         self.inflight.clear();
     }
 
+    /// Remove a single cached hierarchy entry by store URL without flushing unrelated stores (#1686).
+    #[inline]
+    pub fn remove(&self, url: &str) {
+        self.map.remove(url);
+    }
+
+    /// Return whether a cached hierarchy entry exists for `url`.
+    #[inline]
+    pub fn contains(&self, url: &str) -> bool {
+        self.map.with_value(url, |_| ()).is_some()
+    }
+
     pub(crate) fn insert_if_epoch(
         &self,
         expected_epoch: u64,

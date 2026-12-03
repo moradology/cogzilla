@@ -288,16 +288,7 @@ impl ProjectedColumn {
     /// Decode the fetched byte slice for this column chunk into a [`DecodedColumn`].
     pub fn decode(&self, chunk_bytes: &[u8]) -> Result<DecodedColumn, ParquetError> {
         let decoded = decode_column_chunk(&self.leaf, &self.column_meta, chunk_bytes)?;
-        if self.leaf.max_rep_level == 0
-            && decoded.def_levels.len() as i64 != self.row_group_num_rows
-        {
-            return Err(ParquetError::Format(format!(
-                "Parquet scalar column '{}' decoded {} slots, expected {} rows",
-                self.leaf.path.join("."),
-                decoded.def_levels.len(),
-                self.row_group_num_rows
-            )));
-        }
+        crate::encoding::validate_scalar_cardinality(&self.leaf, &decoded, self.row_group_num_rows)?;
         Ok(decoded)
     }
 }

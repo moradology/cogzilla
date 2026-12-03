@@ -465,12 +465,35 @@ impl<'a> GroupView<'a> {
     }
 }
 
+/// Maximum number of discovered nodes during unconsolidated hierarchy discovery (#1687).
+pub const MAX_HIERARCHY_NODES: usize = 4_096;
+/// Maximum cumulative raw metadata bytes retained during unconsolidated hierarchy discovery (#1687).
+pub const MAX_HIERARCHY_METADATA_BYTES: usize = 64 * 1024 * 1024;
+
 async fn walk_v3_group(
     store: &dyn ZarrStore,
     prefix: &str,
     nodes: &mut BTreeMap<String, ZarrNode>,
 ) -> Result<(), ZarrError> {
+    walk_v3_group_bounded(
+        store,
+        prefix,
+        nodes,
+        MAX_HIERARCHY_NODES,
+        MAX_HIERARCHY_METADATA_BYTES,
+    )
+    .await
+}
+
+async fn walk_v3_group_bounded(
+    store: &dyn ZarrStore,
+    prefix: &str,
+    nodes: &mut BTreeMap<String, ZarrNode>,
+    max_nodes: usize,
+    max_meta_bytes: usize,
+) -> Result<(), ZarrError> {
     let mut stack = vec![prefix.to_string()];
+    let mut meta_bytes = 0usize;
     while let Some(dir) = stack.pop() {
         let Some(children) = store.list_dir(&dir).await? else {
             continue;
@@ -481,6 +504,21 @@ async fn walk_v3_group(
             let Some(raw) = store.get(&meta_key).await? else {
                 continue;
             };
+            if nodes.len() >= max_nodes {
+                return Err(ZarrError::CapExceeded {
+                    kind: "hierarchy nodes",
+                    computed: nodes.len() + 1,
+                    cap: max_nodes,
+                });
+            }
+            meta_bytes = meta_bytes.saturating_add(raw.len());
+            if meta_bytes > max_meta_bytes {
+                return Err(ZarrError::CapExceeded {
+                    kind: "hierarchy metadata bytes",
+                    computed: meta_bytes,
+                    cap: max_meta_bytes,
+                });
+            }
             let val: Value = serde_json::from_slice(&raw)?;
             let nt = val
                 .get("node_type")
@@ -513,7 +551,25 @@ async fn walk_v2_group(
     prefix: &str,
     nodes: &mut BTreeMap<String, ZarrNode>,
 ) -> Result<(), ZarrError> {
+    walk_v2_group_bounded(
+        store,
+        prefix,
+        nodes,
+        MAX_HIERARCHY_NODES,
+        MAX_HIERARCHY_METADATA_BYTES,
+    )
+    .await
+}
+
+async fn walk_v2_group_bounded(
+    store: &dyn ZarrStore,
+    prefix: &str,
+    nodes: &mut BTreeMap<String, ZarrNode>,
+    max_nodes: usize,
+    max_meta_bytes: usize,
+) -> Result<(), ZarrError> {
     let mut stack = vec![prefix.to_string()];
+    let mut meta_bytes = 0usize;
     while let Some(dir) = stack.pop() {
         let Some(children) = store.list_dir(&dir).await? else {
             continue;
@@ -522,14 +578,46 @@ async fn walk_v2_group(
             let child_path = join_path(&dir, &child);
             let zarray_key = join_path(&child_path, ".zarray");
             if let Some(raw) = store.get(&zarray_key).await? {
+                if nodes.len() >= max_nodes {
+                    return Err(ZarrError::CapExceeded {
+                        kind: "hierarchy nodes",
+                        computed: nodes.len() + 1,
+                        cap: max_nodes,
+                    });
+                }
                 let zattrs_key = join_path(&child_path, ".zattrs");
                 let zattrs = store.get(&zattrs_key).await?;
+                meta_bytes = meta_bytes
+                    .saturating_add(raw.len())
+                    .saturating_add(zattrs.as_ref().map_or(0, Vec::len));
+                if meta_bytes > max_meta_bytes {
+                    return Err(ZarrError::CapExceeded {
+                        kind: "hierarchy metadata bytes",
+                        computed: meta_bytes,
+                        cap: max_meta_bytes,
+                    });
+                }
                 let meta = ArrayMeta::from_v2_listed(&raw, zattrs.as_deref())?;
                 nodes.insert(child_path, ZarrNode::Array(meta));
                 continue;
             }
             let zgroup_key = join_path(&child_path, ".zgroup");
             if let Some(raw) = store.get(&zgroup_key).await? {
+                if nodes.len() >= max_nodes {
+                    return Err(ZarrError::CapExceeded {
+                        kind: "hierarchy nodes",
+                        computed: nodes.len() + 1,
+                        cap: max_nodes,
+                    });
+                }
+                meta_bytes = meta_bytes.saturating_add(raw.len());
+                if meta_bytes > max_meta_bytes {
+                    return Err(ZarrError::CapExceeded {
+                        kind: "hierarchy metadata bytes",
+                        computed: meta_bytes,
+                        cap: max_meta_bytes,
+                    });
+                }
                 validate_v2_group(&raw)?;
                 let attrs = fetch_v2_attrs(store, &child_path).await?;
                 nodes.insert(
@@ -1817,5 +1905,27 @@ mod tests {
                 "{err_rec}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn walk_v3_group_bounded_stops_at_node_and_byte_caps_1687() {
+        let mut store = MemoryStore::new();
+        let group_json = br#"{"zarr_format":3,"node_type":"group","attributes":{"pad":"0123456789abcdef"}}"#.to_vec();
+        store.insert("zarr.json", group_json.clone());
+        for i in 0..5 {
+            store.insert(format!("g{i}/zarr.json"), group_json.clone());
+        }
+        let mut nodes = BTreeMap::new();
+        let err = walk_v3_group_bounded(&store, "", &mut nodes, 2, 1024 * 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ZarrError::CapExceeded { kind: "hierarchy nodes", .. }));
+        assert_eq!(nodes.len(), 2);
+
+        let mut nodes2 = BTreeMap::new();
+        let err2 = walk_v3_group_bounded(&store, "", &mut nodes2, 100, group_json.len() + 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, ZarrError::CapExceeded { kind: "hierarchy metadata bytes", .. }));
     }
 }

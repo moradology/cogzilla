@@ -66,7 +66,52 @@ pub struct MosaicStatsOpts<'a> {
     pub quality_expr: Option<&'a str>,
 }
 
+use crate::mosaic::engine::catalog_err_to_tiler;
 use crate::plan::dims::resolve_query_dims_f64;
+
+/// Working-set cap for `Selection::First` `f64` mosaic outputs (`512 MiB`, matching pgSTAC's
+/// `MAX_WORKING_BYTES`) so valid 2048×2048 multi-band `NpyF64` exports succeed (#1689).
+const MAX_FIRST_F64_WORKING_BYTES: usize = 512 * 1024 * 1024;
+
+/// Preflight a mosaic scene's working-set memory budget BEFORE rendering pixels (#1689).
+///
+/// Only checks single-scene working bytes (leaving `held_bytes` enforcement post-render so scenes
+/// that miss the bbox or have mismatched band counts are skipped rather than falsely failing).
+fn preflight_mosaic_scene_working_budget(
+    method: Selection,
+    nb: usize,
+    total_px: usize,
+    is_f64: bool,
+    has_fill_mask: bool,
+    max_bytes: usize,
+    limit_hint: &str,
+) -> Result<(), TilerError> {
+    if nb == 0 || total_px == 0 {
+        return Ok(());
+    }
+    if method == Selection::First && is_f64 {
+        // Raw f64 scene + f64 accumulator (+ optional bool fill mask).
+        let mask_bytes = if has_fill_mask { total_px } else { 0 };
+        let required = nb
+            .saturating_mul(total_px)
+            .saturating_mul(16)
+            .saturating_add(mask_bytes);
+        if required > max_bytes {
+            return Err(TilerError::BadRequest(format!(
+                "mosaic f64 First working set ({required} bytes) exceeds {max_bytes}-byte limit; reduce {limit_hint}"
+            )));
+        }
+        return Ok(());
+    }
+    if is_f64 {
+        Fold::<f64>::check_working_limit(method, nb, total_px, max_bytes, limit_hint)
+            .map_err(catalog_err_to_tiler)?;
+    } else {
+        Fold::<f32>::check_working_limit(method, nb, total_px, max_bytes, limit_hint)
+            .map_err(catalog_err_to_tiler)?;
+    }
+    Ok(())
+}
 
 /// Composite up to 64 intersecting MosaicJSON or catalog scenes for `/mosaicjson/{bbox,feature}`,
 /// `/mosaic/{name}/{bbox,feature}`, and non-WebMercator tiles.
@@ -237,6 +282,16 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         if method == Selection::First
             && matches!(scene_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64)
         {
+            let planned_nb = default_raw_band_count(&bands, method).max(1);
+            preflight_mosaic_scene_working_budget(
+                Selection::First,
+                planned_nb,
+                total_px,
+                true,
+                true,
+                MAX_FIRST_F64_WORKING_BYTES,
+                "width, height, or band count",
+            )?;
             out_kind_f64 = Some(match out_kind_f64 {
                 Some(prev) => wider_type(prev, sample_type),
                 None => sample_type,
@@ -326,6 +381,16 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             continue;
         }
         if matches!(scene_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64) {
+            let planned_nb = default_raw_band_count(&bands, method).max(1);
+            preflight_mosaic_scene_working_budget(
+                method,
+                planned_nb,
+                total_px,
+                true,
+                false,
+                MAX_MEDIAN_BUFFER_BYTES,
+                "width, height, or band count",
+            )?;
             out_kind_f64 = Some(match out_kind_f64 {
                 Some(prev) => wider_type(prev, sample_type),
                 None => sample_type,
@@ -388,6 +453,16 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             continue;
         }
         if is_float_out || method != Selection::First {
+            let planned_nb = default_raw_band_count(&bands, method).max(1);
+            preflight_mosaic_scene_working_budget(
+                method,
+                planned_nb,
+                total_px,
+                false,
+                false,
+                MAX_MEDIAN_BUFFER_BYTES,
+                "width, height, or band count",
+            )?;
             let raw = match classify_scene_render_result(
                 render_scene_crs_bbox(
                     tiler,
@@ -942,6 +1017,21 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                 v
             }
         };
+        let planned_nb = default_raw_band_count(&bands, method).max(1);
+        let stats_cap = if method == Selection::First && scene_use_f64 {
+            MAX_FIRST_F64_WORKING_BYTES
+        } else {
+            MAX_MEDIAN_BUFFER_BYTES
+        };
+        preflight_mosaic_scene_working_budget(
+            method,
+            planned_nb,
+            total_px,
+            scene_use_f64,
+            false,
+            stats_cap,
+            "max_size, width, height, or band count",
+        )?;
         let raw = match classify_scene_render_result(
             render_scene_crs_bbox(
                 tiler,
@@ -1388,6 +1478,47 @@ mod tests {
     use serde_json::json;
 
     use crate::mosaic::catalog_ops::{CatalogFilterParams, ResolvedMosaic};
+
+    #[test]
+    fn preflight_mosaic_scene_budget_rejects_oversized_first_f64_and_folds_1689() {
+        // 4096x4096 x 3 bands x f64 First = 768 MiB + 16 MiB mask > 512 MiB cap.
+        let err = preflight_mosaic_scene_working_budget(
+            Selection::First,
+            3,
+            4096 * 4096,
+            true,
+            true,
+            MAX_FIRST_F64_WORKING_BYTES,
+            "width",
+        )
+        .unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(_)));
+
+        // 2048x2048 x 3 band f64 First (192 MiB + 4 MiB mask) fits 512 MiB cap.
+        preflight_mosaic_scene_working_budget(
+            Selection::First,
+            3,
+            2048 * 2048,
+            true,
+            true,
+            MAX_FIRST_F64_WORKING_BYTES,
+            "width",
+        )
+        .expect("2048x2048x3 First f64 fits cap");
+
+        // Mean working set (4 bands * 4096x4096 * f32 acc) exceeding 64 MiB cap is rejected before rendering.
+        let err_mean = preflight_mosaic_scene_working_budget(
+            Selection::Mean,
+            4,
+            4096 * 4096,
+            false,
+            false,
+            MAX_MEDIAN_BUFFER_BYTES,
+            "width",
+        )
+        .unwrap_err();
+        assert!(matches!(err_mean, TilerError::BadRequest(_)));
+    }
 
     fn make_f32_cog(
         planes: &[Vec<f32>],

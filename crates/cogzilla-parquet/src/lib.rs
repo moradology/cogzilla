@@ -258,13 +258,16 @@ pub fn decode_row_group_leaves<B: AsRef<[u8]>>(
                     plan.leaf_index
                 ))
             })?;
-        if leaf.max_rep_level == 0 && cm.num_values > rg.num_rows {
+        if leaf.max_rep_level == 0 && cm.num_values != rg.num_rows {
             return Err(ParquetError::Format(format!(
-                "Parquet column chunk num_values {} exceeds row group num_rows {}",
-                cm.num_values, rg.num_rows
+                "Parquet scalar column '{}' num_values {} does not match row group num_rows {}",
+                leaf.path.join("."),
+                cm.num_values,
+                rg.num_rows
             )));
         }
         let dc = decode_column_chunk(leaf, cm, raw.as_ref())?;
+        encoding::validate_scalar_cardinality(leaf, &dc, rg.num_rows)?;
         decoded.insert(plan.leaf_index, dc);
     }
     Ok(decoded)

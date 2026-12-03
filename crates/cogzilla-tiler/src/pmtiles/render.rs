@@ -33,6 +33,7 @@ use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;
 
+#[derive(Debug)]
 struct PmTilesGrid<T> {
     tile_px: u32,
     tile_size: u32,
@@ -54,17 +55,24 @@ struct PmTilesGridCenter {
     needs_neighbors: bool,
 }
 
-async fn assemble_pmtiles_grid<T, Fut, Fetch, Valid>(
+/// Maximum total decoded bytes allowed across a PMTiles center + neighbor grid (up to 3×3 tiles)
+/// before neighbor fetches or render materialization (#1689).
+pub const MAX_PMTILES_GRID_DECODED_BYTES: usize = 256 * 1024 * 1024;
+
+async fn assemble_pmtiles_grid<T, Fut, Fetch, Valid, SizeOf>(
     center: Arc<T>,
     meta: PmTilesGridCenter,
     params: &PmTilesRenderParams<'_>,
     mut fetch_neighbor: Fetch,
     is_valid_neighbor: Valid,
+    tile_bytes: SizeOf,
+    max_grid_bytes: usize,
 ) -> Result<PmTilesGrid<T>, TilerError>
 where
     Fetch: FnMut(u32, u32) -> Fut,
     Fut: std::future::Future<Output = Result<Option<Arc<T>>, TilerError>>,
     Valid: Fn(&T, u32) -> bool,
+    SizeOf: Fn(&T) -> usize,
 {
     let PmTilesGridCenter { center_w, center_h, x, y, n_tiles, needs_neighbors } = meta;
     let tile_px = center_w.max(1);
@@ -102,7 +110,17 @@ where
     let gx_center = x - tx0;
     let gy_center = y - ty0;
 
-    let mut items: Vec<Option<Arc<T>>> = vec![None; (grid_w * grid_h) as usize];
+    // Preflight decoded grid memory BEFORE fetching/decoding up to 8 neighbor tiles (#1689).
+    let grid_slots = (grid_w as usize).saturating_mul(grid_h as usize);
+    let center_bytes = tile_bytes(&center);
+    let est_grid_bytes = grid_slots.saturating_mul(center_bytes);
+    if est_grid_bytes > max_grid_bytes {
+        return Err(TilerError::BadRequest(format!(
+            "PMTiles {grid_w}x{grid_h} neighbor grid estimated decoded size ({est_grid_bytes} bytes) exceeds {max_grid_bytes}-byte limit"
+        )));
+    }
+
+    let mut items: Vec<Option<Arc<T>>> = vec![None; grid_slots];
     let mut futs = Vec::new();
     for ny in ty0..=ty1 {
         for nx in tx0..=tx1 {
@@ -115,10 +133,17 @@ where
             }
         }
     }
+    let mut actual_grid_bytes = center_bytes;
     for (slot, res) in join_all(futs).await {
         if let Some(item) = res?
             && is_valid_neighbor(&item, tile_px)
         {
+            actual_grid_bytes = actual_grid_bytes.saturating_add(tile_bytes(&item));
+            if actual_grid_bytes > max_grid_bytes {
+                return Err(TilerError::BadRequest(format!(
+                    "PMTiles neighbor grid decoded size ({actual_grid_bytes} bytes) exceeds {max_grid_bytes}-byte limit"
+                )));
+            }
             items[slot] = Some(item);
         }
     }
@@ -228,6 +253,8 @@ where
                 }
             },
             |b, px| b.width == px && b.height == px,
+            |b| b.data.byte_len(),
+            MAX_PMTILES_GRID_DECODED_BYTES,
         )
         .await?;
 
@@ -371,6 +398,8 @@ where
             async move { fetch_and_decode_raster(pmtiles, &arch, z, nx, ny, rm).await }
         },
         |t, px| t.bands.len() == n_channels && t.bands[0].width == px && t.bands[0].height == px,
+        |t| t.bands.iter().map(|b| b.data.byte_len()).sum(),
+        MAX_PMTILES_GRID_DECODED_BYTES,
     )
     .await?;
 
@@ -595,10 +624,11 @@ mod tests {
             &params,
             |_, _| async { Ok(None) },
             |_, _| true,
+            |_| 1024,
+            MAX_PMTILES_GRID_DECODED_BYTES,
         )
         .await
-        .err()
-        .expect("non-square should fail");
+        .expect_err("non-square should fail");
         assert!(matches!(err, TilerError::BadRequest(ref m) if m.contains("not square")));
 
         let mut big_buf_params = base_params();
@@ -618,10 +648,11 @@ mod tests {
             &big_buf_params,
             |_, _| async { Ok(None) },
             |_, _| true,
+            |_| 1024,
+            MAX_PMTILES_GRID_DECODED_BYTES,
         )
         .await
-        .err()
-        .expect("buffered > 4096 should fail");
+        .expect_err("buffered > 4096 should fail");
         assert!(matches!(err_buf, TilerError::BadRequest(ref m) if m.contains("out of allowed range")));
     }
 
@@ -651,6 +682,8 @@ mod tests {
                 }
             },
             |t, px| t.2 == px,
+            |_| 1024,
+            MAX_PMTILES_GRID_DECODED_BYTES,
         )
         .await
         .expect("1x1 grid");
@@ -678,6 +711,8 @@ mod tests {
                 Ok(Some(Arc::new((nx, ny, px))))
             },
             |t, px| t.2 == px,
+            |_| 1024,
+            MAX_PMTILES_GRID_DECODED_BYTES,
         )
         .await
         .expect("3x3 grid");
@@ -703,6 +738,8 @@ mod tests {
             &params,
             |nx, ny| async move { Ok(Some(Arc::new((nx, ny, 256u32)))) },
             |t, px| t.2 == px,
+            |_| 1024,
+            MAX_PMTILES_GRID_DECODED_BYTES,
         )
         .await
         .expect("corner 2x2 grid");
@@ -727,10 +764,11 @@ mod tests {
             &params,
             |_, _| async { Err(TilerError::BadGateway("neighbor io failure".into())) },
             |_, _| true,
+            |_| 1024,
+            MAX_PMTILES_GRID_DECODED_BYTES,
         )
         .await
-        .err()
-        .expect("neighbor error should propagate");
+        .expect_err("neighbor error should propagate");
         assert!(matches!(err, TilerError::BadGateway(_)));
     }
 
@@ -952,5 +990,42 @@ mod tests {
         let b3_val = f32::from_le_bytes(gen_out.raw_bytes[b3_off..b3_off + 4].try_into().unwrap());
         assert_eq!(b1_val, 100.0);
         assert_eq!(b3_val, 200.0);
+    }
+
+    #[tokio::test]
+    async fn assemble_pmtiles_grid_rejects_over_budget_before_neighbor_fetches_1689() {
+        let fetched = Arc::new(AtomicUsize::new(0));
+        let fetched_c = Arc::clone(&fetched);
+        let mut params = base_params();
+        params.max_ts = 1024;
+        params.resample = ResampleMode::Bilinear;
+        let center = Arc::new(vec![0u8; 1024]);
+        // 3x3 grid = 9 * 1024 = 9216 bytes > budget 4096 -> must fail with 0 neighbor fetches.
+        let err = assemble_pmtiles_grid(
+            center,
+            PmTilesGridCenter {
+                center_w: 256,
+                center_h: 256,
+                x: 1,
+                y: 1,
+                n_tiles: 4,
+                needs_neighbors: true,
+            },
+            &params,
+            move |_nx, _ny| {
+                let c = Arc::clone(&fetched_c);
+                async move {
+                    c.fetch_add(1, Ordering::Relaxed);
+                    Ok(Some(Arc::new(vec![0u8; 1024])))
+                }
+            },
+            |_, _| true,
+            |v| v.len(),
+            4096,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(_)));
+        assert_eq!(fetched.load(Ordering::Relaxed), 0);
     }
 }

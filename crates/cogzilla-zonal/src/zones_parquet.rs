@@ -1019,12 +1019,13 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
             let mut cols = self
                 .read_and_decode_leaves(rg_idx, &[bb.xmin, bb.ymin, bb.xmax, bb.ymax])
                 .await?;
-            let decode_f64 = |li: usize, map: &mut HashMap<usize, DecodedColumn>| -> Result<Vec<Option<f64>>, IoError> {
+            let decode_f64 = |li: usize, map: &mut HashMap<usize, DecodedColumn>| -> Result<Option<Vec<Option<f64>>>, IoError> {
                 match map.remove(&li) {
                     Some(dc) => dc
                         .into_flat_f64()
+                        .map(Some)
                         .map_err(|e| IoError::InvalidZone(format!("GeoParquet bbox decode error: {e}"))),
-                    None => Ok(vec![None; n_rows]),
+                    None => Ok(None),
                 }
             };
             let xmins = decode_f64(bb.xmin, &mut cols)?;
@@ -1032,37 +1033,45 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
             let xmaxs = decode_f64(bb.xmax, &mut cols)?;
             let ymaxs = decode_f64(bb.ymax, &mut cols)?;
 
-            let mut keep = Vec::new();
-            let mut row_bboxes = Vec::with_capacity(n_rows);
-            for r in 0..n_rows {
-                let rb = match (
-                    xmins.get(r).copied().flatten(),
-                    ymins.get(r).copied().flatten(),
-                    xmaxs.get(r).copied().flatten(),
-                    ymaxs.get(r).copied().flatten(),
-                ) {
-                    (Some(x0), Some(y0), Some(x1), Some(y1))
-                        if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() =>
-                    {
-                        Some([x0, y0, x1, y1])
-                    }
-                    _ => None,
-                };
-                if let Some(b) = rb {
-                    if bboxes_intersect(qb, b) {
+            if let (Some(xmins), Some(ymins), Some(xmaxs), Some(ymaxs)) =
+                (xmins, ymins, xmaxs, ymaxs)
+            {
+                let mut keep = Vec::new();
+                let mut row_bboxes = Vec::with_capacity(n_rows);
+                for r in 0..n_rows {
+                    let rb = match (
+                        xmins.get(r).copied().flatten(),
+                        ymins.get(r).copied().flatten(),
+                        xmaxs.get(r).copied().flatten(),
+                        ymaxs.get(r).copied().flatten(),
+                    ) {
+                        (Some(x0), Some(y0), Some(x1), Some(y1))
+                            if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() =>
+                        {
+                            Some([x0, y0, x1, y1])
+                        }
+                        _ => None,
+                    };
+                    if let Some(b) = rb {
+                        if bboxes_intersect(qb, b) {
+                            keep.push(r);
+                        }
+                    } else {
+                        // Missing/null row bbox: fall back to checking decoded geometry in Phase 2.
                         keep.push(r);
                     }
-                } else {
-                    // Missing/null row bbox: fall back to checking decoded geometry in Phase 2.
-                    keep.push(r);
+                    row_bboxes.push(rb);
                 }
-                row_bboxes.push(rb);
+                if keep.is_empty() {
+                    return Ok(());
+                }
+                bbox_checked_rows = Some(row_bboxes);
+                Some(keep)
+            } else {
+                // One or more bbox columns absent in this row group: skip pre-filter without
+                // allocating `n_rows` null placeholders (#1688).
+                None
             }
-            if keep.is_empty() {
-                return Ok(());
-            }
-            bbox_checked_rows = Some(row_bboxes);
-            Some(keep)
         } else {
             None
         };

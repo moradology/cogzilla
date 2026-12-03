@@ -797,6 +797,36 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
                 ),
             });
         }
+        // Reject oversized implicit coordinate-free time axes in `u64` (immune to wasm32 `usize`
+        // truncation) BEFORE allocating `(0..depth)` vectors and label maps (#1687).
+        const MAX_IMPLICIT_TEMPORAL_SLICES: u64 = 65_536;
+        let depth_u64 = sel_var.meta.shape[time_axis];
+        let caps = cogzilla_zarr::ZarrCaps::from_env();
+        let sharding = cogzilla_zarr::ShardingConfig::from_meta(sel_var.meta)?;
+        let time_chunk = sharding
+            .as_ref()
+            .and_then(|s| s.inner_chunk_shape.get(time_axis).copied())
+            .or_else(|| sel_var.meta.chunk_shape.get(time_axis).copied())
+            .unwrap_or(1)
+            .max(1);
+        let distinct_t_chunks = depth_u64.div_ceil(time_chunk);
+        let max_t_chunks = caps
+            .max_chunks_per_request
+            .max(caps.max_timeseries_chunks) as u64;
+        if distinct_t_chunks > max_t_chunks {
+            return Err(ZarrError::CapExceeded {
+                kind: "implicit temporal axis chunks",
+                computed: usize::try_from(distinct_t_chunks).unwrap_or(usize::MAX),
+                cap: max_t_chunks as usize,
+            });
+        }
+        if depth_u64 > MAX_IMPLICIT_TEMPORAL_SLICES {
+            return Err(ZarrError::CapExceeded {
+                kind: "implicit temporal axis length",
+                computed: usize::try_from(depth_u64).unwrap_or(usize::MAX),
+                cap: MAX_IMPLICIT_TEMPORAL_SLICES as usize,
+            });
+        }
         let pairs: Vec<(usize, f64)> = (0..depth)
             .map(|i| {
                 time_labels.insert(i, json!(i));

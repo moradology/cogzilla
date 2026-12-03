@@ -743,46 +743,6 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         }
     });
 
-    let mut streamed_chunky_tiles = None;
-    let mut band_bufs_f64: Vec<(u16, Vec<f64>)> = Vec::new();
-    let band_bufs: Vec<(u16, Vec<f32>)> = if stream_chunky && !is_planar {
-        streamed_chunky_tiles = Some(all_tiles);
-        Vec::new()
-    } else if use_f64 {
-        let per_band = win.blocks_x * win.blocks_y;
-        band_bufs_f64 = stitch_parallel(&sel_bands, win.n_px, &|bi, &b1| {
-            let b0 = (b1 - 1) as usize;
-            let (slice, band_in_tile) = if is_planar {
-                (&all_tiles[bi * per_band..(bi + 1) * per_band], 0)
-            } else {
-                (&all_tiles[..], b0)
-            };
-            (
-                b1,
-                win.stitch_tiles_f64(
-                    slice,
-                    band_in_tile,
-                    win.tw,
-                    win.th,
-                    eff_nodata_f64,
-                    scale_offset_f64(cog, b0, unscale),
-                ),
-            )
-        });
-        Vec::new()
-    } else {
-        let per_band = win.blocks_x * win.blocks_y;
-        stitch_parallel(&sel_bands, win.n_px, &|bi, &b1| {
-            let b0 = (b1 - 1) as usize;
-            let (slice, band_in_tile) = if is_planar {
-                (&all_tiles[bi * per_band..(bi + 1) * per_band], 0)
-            } else {
-                (&all_tiles[..], b0)
-            };
-            (b1, win.stitch_tiles(slice, band_in_tile, win.tw, win.th, eff_nodata, scale_offset(cog, b0, unscale)))
-        })
-    };
-
     let crs_owned = crs.clone();
     let p2c = ifd.pixel_to_crs;
     let mut opts_owned = opts.clone();
@@ -791,19 +751,77 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         opts_owned.hist_dtype.get_or_insert(band_dtype);
     }
     let band_descs: Vec<String> = sel_bands.iter().map(|&b1| band_description(cog, b1)).collect();
-    let band_scale_offs: Vec<Option<(f32, f32)>> = if stream_chunky && !use_f64 {
+    let band_scale_offs: Vec<Option<(f32, f32)>> = if !use_f64 {
         sel_bands.iter().map(|&b1| scale_offset(cog, (b1 - 1) as usize, unscale)).collect()
     } else {
         Vec::new()
     };
-    let band_scale_offs_f64: Vec<Option<(f64, f64)>> = if stream_chunky && use_f64 {
+    let band_scale_offs_f64: Vec<Option<(f64, f64)>> = if use_f64 {
         sel_bands.iter().map(|&b1| scale_offset_f64(cog, (b1 - 1) as usize, unscale)).collect()
     } else {
         Vec::new()
     };
+    let stitched_working_bytes = win
+        .n_px
+        .saturating_mul(sel_bands.len().max(1))
+        .saturating_mul(if use_f64 { 8 } else { 4 });
     let gpu_opt = engine.gpu.as_ref().map(Arc::clone);
     let gpu_stats_counter = Arc::clone(&engine.stats);
     let compute_cpu = move || -> serde_json::Value {
+        // Stitch retained planes INSIDE the heavy CPU permit so concurrent requests cannot
+        // allocate hundreds of MiB of f32/f64 planes while waiting for `heavy_cpu_sem` (#1690).
+        let mut streamed_chunky_tiles = None;
+        let mut band_bufs_f64: Vec<(u16, Vec<f64>)> = Vec::new();
+        let band_bufs: Vec<(u16, Vec<f32>)> = if stream_chunky && !is_planar {
+            streamed_chunky_tiles = Some(all_tiles);
+            Vec::new()
+        } else if use_f64 {
+            let per_band = win.blocks_x * win.blocks_y;
+            band_bufs_f64 = stitch_parallel(&sel_bands, win.n_px, &|bi, &b1| {
+                let b0 = (b1 - 1) as usize;
+                let (slice, band_in_tile) = if is_planar {
+                    (&all_tiles[bi * per_band..(bi + 1) * per_band], 0)
+                } else {
+                    (&all_tiles[..], b0)
+                };
+                (
+                    b1,
+                    win.stitch_tiles_f64(
+                        slice,
+                        band_in_tile,
+                        win.tw,
+                        win.th,
+                        eff_nodata_f64,
+                        band_scale_offs_f64[bi],
+                    ),
+                )
+            });
+            drop(all_tiles);
+            Vec::new()
+        } else {
+            let per_band = win.blocks_x * win.blocks_y;
+            let bufs = stitch_parallel(&sel_bands, win.n_px, &|bi, &b1| {
+                let b0 = (b1 - 1) as usize;
+                let (slice, band_in_tile) = if is_planar {
+                    (&all_tiles[bi * per_band..(bi + 1) * per_band], 0)
+                } else {
+                    (&all_tiles[..], b0)
+                };
+                (
+                    b1,
+                    win.stitch_tiles(
+                        slice,
+                        band_in_tile,
+                        win.tw,
+                        win.th,
+                        eff_nodata,
+                        band_scale_offs[bi],
+                    ),
+                )
+            });
+            drop(all_tiles);
+            bufs
+        };
         let geom = ExactGeomContext::build(&proj, &crs_owned, &p2c, 0.0);
         if let Some(ref exprs) = opts_owned.expressions {
             return geom.eval_expr_stats(
@@ -876,7 +894,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         serde_json::Value::Object(out)
     };
 
-    if win.n_px >= 65_536 {
+    if win.n_px >= 65_536 || stitched_working_bytes >= 256 * 1024 {
         Ok(Some(engine.run_heavy_cpu(compute_cpu).await))
     } else {
         Ok(Some(compute_cpu()))

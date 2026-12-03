@@ -187,7 +187,7 @@ pub const MAX_HEADER_DISCOVERY_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_HEADER_DISCOVERY_ITERS: u32 = 64;
 /// Per-request source block and byte caps enforced by both `CogStore` and generic `ByteStore`
 /// pipelines so a hostile overview-less TIFF cannot force unbounded block decodes or transfers.
-const MAX_BLOCKS_PER_REQUEST: usize = 512;
+use crate::byte_store::MAX_BLOCKS_PER_REQUEST;
 const MAX_DECODED_BYTES_PER_REQUEST: usize = 256 * 1024 * 1024;
 const MAX_COMPRESSED_TILE_BYTES: u32 = 64 * 1024 * 1024;
 const MAX_COMPRESSED_BYTES_PER_REQUEST: u64 = 256 * 1024 * 1024;

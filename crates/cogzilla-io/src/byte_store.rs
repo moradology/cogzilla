@@ -12,12 +12,68 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
 
-use crate::backend::{IoError, RangeResponse, RemoteValidator, TileByteReq, coalesce_ranges};
+use crate::backend::{
+    CoalescedSpan, IoError, RangeResponse, RemoteValidator, TileByteReq, coalesce_ranges,
+};
+
+/// Slice all requested items out of a fetched coalesced span response into `results`.
+///
+/// When `resp.total_size` is known, each item's expected length is clamped to
+/// `min(item.len, total.saturating_sub(item.offset))`: genuine EOF overlap returns the bytes up
+/// to EOF and items wholly past EOF return empty, while a response shorter than the known
+/// expected length fails with retryable [`IoError::Transport`] instead of silently returning
+/// truncated `Ok(Bytes)` (#1685). When `resp.total_size` is unknown (`None`), preserves the
+/// existing clean-EOF slicing convention.
+fn slice_coalesced_span_items(
+    uri: &str,
+    span: CoalescedSpan,
+    resp: &RangeResponse,
+    results: &mut [Bytes],
+) -> Result<(), IoError> {
+    let bytes = &resp.bytes;
+    for item in span.items {
+        let rel_start =
+            usize::try_from(item.offset.saturating_sub(span.start)).unwrap_or(usize::MAX);
+        let expected_len = match resp.total_size {
+            Some(total) => usize::try_from(
+                u64::from(item.len).min(total.saturating_sub(item.offset)),
+            )
+            .unwrap_or(usize::MAX),
+            None => item.len as usize,
+        };
+        if expected_len == 0 {
+            results[item.slot] = Bytes::new();
+            continue;
+        }
+        let rel_end = rel_start.saturating_add(expected_len);
+        if rel_start <= bytes.len() && rel_end <= bytes.len() {
+            results[item.slot] = bytes.slice(rel_start..rel_end);
+        } else if resp.total_size.is_none() {
+            let s = rel_start.min(bytes.len());
+            results[item.slot] = bytes.slice(s..bytes.len());
+        } else {
+            return Err(IoError::Transport(format!(
+                "short multi-range response for {}: item at offset {}..{} expected {expected_len} bytes (total_size={:?}), span {}..{} returned {} bytes",
+                crate::error::redact_http_url(uri),
+                item.offset,
+                item.offset.saturating_add(u64::from(item.len)),
+                resp.total_size,
+                span.start,
+                span.end,
+                bytes.len(),
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Default gap threshold for coalescing adjacent ranges in [`ByteStore::get_ranges`].
 pub const DEFAULT_RANGE_GAP_BYTES: u64 = 64 * 1024;
 /// Default maximum coalesced span length in [`ByteStore::get_ranges`].
 pub const DEFAULT_RANGE_MAX_SPAN_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum number of active source blocks permitted in a single raster block read (`CogStore` and
+/// `bbox` pre-allocation checks share this single constant).
+pub const MAX_BLOCKS_PER_REQUEST: usize = 512;
 /// Maximum `200 OK` body buffered when an origin ignores a `Range` request (`#1383`).
 ///
 /// Allows small COGs, Zarr shards, and metadata objects (`<= 4 MiB`) to succeed transparently
@@ -158,25 +214,14 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
                 async move {
                     let len = span.end.saturating_sub(span.start);
                     let resp = s.get_range(&u, span.start, len).await?;
-                    Ok::<_, IoError>((span, resp.bytes))
+                    Ok::<_, IoError>((span, resp))
                 }
             }))
             .buffer_unordered(concurrency);
 
             while let Some(res) = fetches.next().await {
-                let (span, bytes) = res?;
-                for item in span.items {
-                    let rel_start = usize::try_from(item.offset.saturating_sub(span.start))
-                        .unwrap_or(usize::MAX);
-                    let rel_end = rel_start.saturating_add(item.len as usize);
-                    if rel_start <= bytes.len() && rel_end <= bytes.len() {
-                        results[item.slot] = bytes.slice(rel_start..rel_end);
-                    } else if rel_start < bytes.len() {
-                        results[item.slot] = bytes.slice(rel_start..bytes.len());
-                    } else {
-                        results[item.slot] = Bytes::new();
-                    }
-                }
+                let (span, resp) = res?;
+                slice_coalesced_span_items(&uri_owned, span, &resp, &mut results)?;
             }
             Ok(results)
         }
@@ -234,25 +279,14 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
                     if let Some(ref pinned) = v {
                         pinned.check_response(&u, &resp)?;
                     }
-                    Ok::<_, IoError>((span, resp.bytes))
+                    Ok::<_, IoError>((span, resp))
                 }
             }))
             .buffer_unordered(concurrency);
 
             while let Some(res) = fetches.next().await {
-                let (span, bytes) = res?;
-                for item in span.items {
-                    let rel_start = usize::try_from(item.offset.saturating_sub(span.start))
-                        .unwrap_or(usize::MAX);
-                    let rel_end = rel_start.saturating_add(item.len as usize);
-                    if rel_start <= bytes.len() && rel_end <= bytes.len() {
-                        results[item.slot] = bytes.slice(rel_start..rel_end);
-                    } else if rel_start < bytes.len() {
-                        results[item.slot] = bytes.slice(rel_start..bytes.len());
-                    } else {
-                        results[item.slot] = Bytes::new();
-                    }
-                }
+                let (span, resp) = res?;
+                slice_coalesced_span_items(&uri_owned, span, &resp, &mut results)?;
             }
             Ok(results)
         }
@@ -2263,5 +2297,115 @@ mod tests {
         assert_eq!(ignored_range_200_cap(128 * 1024), DEFAULT_MAX_IGNORED_RANGE_200_BYTES);
         assert_eq!(ignored_range_200_cap(8 * 1024 * 1024), 8 * 1024 * 1024);
         assert_eq!(ignored_range_200_cap(u64::MAX), HARD_MAX_IGNORED_RANGE_200_BYTES);
+    }
+
+    #[derive(Clone)]
+    struct MockRangeStore {
+        resp: RangeResponse,
+    }
+
+    impl ByteStore for MockRangeStore {
+        async fn get_range(
+            &self,
+            _uri: &str,
+            _offset: u64,
+            _len: u64,
+        ) -> Result<RangeResponse, IoError> {
+            Ok(self.resp.clone())
+        }
+
+        async fn get_suffix(
+            &self,
+            _uri: &str,
+            _suffix_len: u64,
+        ) -> Result<Option<RangeResponse>, IoError> {
+            Ok(None)
+        }
+
+        async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
+            Ok(self.resp.total_size)
+        }
+
+        async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
+            Ok(self.resp.bytes.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn get_ranges_rejects_known_total_truncation_and_honors_eof_1685() {
+        let val = RemoteValidator {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+        let reqs = [
+            TileByteReq { slot: 0, offset: 4, len: 4 },
+            TileByteReq { slot: 1, offset: 10, len: 4 }, // overlaps EOF at 12 (expects 2)
+            TileByteReq { slot: 2, offset: 16, len: 4 }, // wholly past EOF (expects 0)
+        ];
+
+        // 1. Known total_size=12, full span 4..12 (8 bytes) returned -> exact slices + EOF clip + empty.
+        let ok_store = MockRangeStore {
+            resp: RangeResponse {
+                bytes: Bytes::from_static(b"456789ab"),
+                etag: Some("\"v1\"".into()),
+                last_modified: None,
+                total_size: Some(12),
+            },
+        };
+        for out in [
+            ok_store.get_ranges("https://ex/a", &reqs, 2).await.unwrap(),
+            ok_store
+                .get_ranges_validated("https://ex/a", &reqs, 2, Some(&val))
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(out[0].as_ref(), b"4567");
+            assert_eq!(out[1].as_ref(), b"ab");
+            assert!(out[2].is_empty());
+        }
+
+        // 2. Known total_size=12, truncated to 2 bytes -> retryable Transport error on both paths.
+        let trunc_store = MockRangeStore {
+            resp: RangeResponse {
+                bytes: Bytes::from_static(b"45"),
+                etag: Some("\"v1\"".into()),
+                last_modified: None,
+                total_size: Some(12),
+            },
+        };
+        let err = trunc_store
+            .get_ranges("https://user:pass@ex/a?sig=secret", &reqs[..1], 2)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IoError::Transport(_)));
+        assert!(
+            !err.to_string().contains("secret") && !err.to_string().contains("pass"),
+            "truncation error must redact credentials/query: {err}"
+        );
+        assert!(matches!(
+            trunc_store
+                .get_ranges_validated("https://ex/a", &reqs[..1], 2, Some(&val))
+                .await,
+            Err(IoError::Transport(_))
+        ));
+
+        // 3. Unknown total_size=None preserves clean-EOF short-slice convention.
+        let unknown_store = MockRangeStore {
+            resp: RangeResponse {
+                bytes: Bytes::from_static(b"45"),
+                etag: Some("\"v1\"".into()),
+                last_modified: None,
+                total_size: None,
+            },
+        };
+        for out in [
+            unknown_store.get_ranges("https://ex/a", &reqs[..1], 2).await.unwrap(),
+            unknown_store
+                .get_ranges_validated("https://ex/a", &reqs[..1], 2, Some(&val))
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(out[0].as_ref(), b"45");
+        }
     }
 }
