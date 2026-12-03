@@ -1208,11 +1208,11 @@ impl FetchByteStore {
         let store = self.clone();
         let uri_owned = uri.to_string();
         let val_owned = validator.cloned();
-        // RFC 9110 §13.1.1: `If-Match` requires strong ETag comparison; never send weak `W/` tags.
-        let etag_cond = validator
-            .and_then(|v| v.etag.as_deref())
-            .filter(|e| !e.trim_start().starts_with("W/"))
-            .map(str::to_string);
+        // Avoid sending `If-Match` in browser `fetch()`: it is not CORS-safelisted, so adding it
+        // after an initial `Range`-only header read splits Chromium's CORS preflight cache and
+        // triggers redundant `OPTIONS` preflights (and fails on hosts that only allow `Range`).
+        // Response `ETag` and `Last-Modified` are still verified via `pinned.check_response` below.
+        let etag_cond: Option<String> = None;
         if len == 0 {
             return Ok(RangeResponse {
                 bytes: Bytes::new(),

@@ -120,6 +120,59 @@ function isNoStore(headers) {
   return typeof cc === 'string' && /\bno-store\b/i.test(cc);
 }
 
+const CORS_SAFELISTED_GET_HEADERS = new Set([
+  'accept',
+  'accept-language',
+  'content-language',
+]);
+
+/**
+ * Compute a CORS preflight cache key `(url, sorted-non-safelisted-header-names)` for a GET
+ * request, or `null` when the request is same-origin or requires no CORS preflight.
+ */
+export function computePreflightKey(url, headers) {
+  if (typeof globalThis.location?.origin === 'string') {
+    try {
+      if (new URL(url).origin === globalThis.location.origin) {
+        return null;
+      }
+    } catch {
+      // Fall through for non-standard URLs
+    }
+  }
+  const names = [];
+  if (headers) {
+    for (const rawName of headers.keys()) {
+      const name = rawName.toLowerCase();
+      if (!CORS_SAFELISTED_GET_HEADERS.has(name)) {
+        names.push(name);
+      }
+    }
+  }
+  if (names.length === 0) return null;
+  names.sort();
+  return `${url}\0${names.join(',')}`;
+}
+
+function awaitWithAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(makeAbortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(makeAbortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (v) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(v);
+      },
+      (e) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(e);
+      },
+    );
+  });
+}
+
 /**
  * Shared fetch + ref-counted cancellation + byte-bounded compressed-span LRU cache.
  */
@@ -128,10 +181,12 @@ export class SharedFetchPool {
     baseFetch = globalThis.fetch.bind(globalThis),
     maxCacheBytes = DEFAULT_MAX_CACHE_BYTES,
     queueDelayMs = 0,
+    preflightGate = true,
   } = {}) {
     this.baseFetch = baseFetch;
     this.maxCacheBytes = maxCacheBytes;
     this.queueDelayMs = queueDelayMs;
+    this.preflightGate = preflightGate;
 
     // LRU map: cacheKey -> { url, start, end, total, bytes, etag, lastModified, validator, status, contentType }
     this._cache = new Map();
@@ -142,6 +197,11 @@ export class SharedFetchPool {
 
     // Active in-flight shared fetches: flightKey -> { consumers, controller }
     this._inFlight = new Map();
+    // CORS preflight warm-up gate: serializes the first request per `(url, header-set)`
+    // until response headers arrive so Chromium caches the OPTIONS preflight instead of
+    // firing redundant parallel preflights across a cold tile burst.
+    this._preflightWarm = new Set();
+    this._preflightGate = new Map();
 
     this._stats = {
       cacheHitsExact: 0,
@@ -151,6 +211,7 @@ export class SharedFetchPool {
       prunedBeforeDispatch: 0,
       abortedOriginFetches: 0,
       sharedFetchesPreserved: 0,
+      preflightGateWaits: 0,
       evictions: 0,
       versionInvalidations: 0,
       bytesServedFromCache: 0,
@@ -365,6 +426,37 @@ export class SharedFetchPool {
 
     // 3. Join an existing shared in-flight fetch or start a new one
     const flightKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}\0${ifMatch || ''}\0${ifUnmodifiedSince || ''}`;
+    const preflightKey = this.preflightGate ? computePreflightKey(url, reqHeaders) : null;
+
+    // 3a. CORS preflight warm-up gate: if a different range/request for the same
+    //     `(url, non-safelisted-headers)` is currently warming the browser's OPTIONS
+    //     preflight cache, wait for its headers to arrive before fanning out.
+    while (
+      preflightKey &&
+      !this._inFlight.has(flightKey) &&
+      !this._preflightWarm.has(preflightKey)
+    ) {
+      const gate = this._preflightGate.get(preflightKey);
+      if (!gate) break;
+      this._stats.preflightGateWaits += 1;
+      try {
+        await awaitWithAbort(gate, signal);
+      } catch (err) {
+        if (err?.name === 'AbortError') {
+          this._stats.prunedBeforeDispatch += 1;
+        }
+        throw err;
+      }
+      const cachedAfterGate = this._lookupCache(
+        url,
+        rangeHeader,
+        explicitRange,
+        ifMatch,
+        ifUnmodifiedSince,
+      );
+      if (cachedAfterGate) return this._buildResponse(cachedAfterGate);
+    }
+
     let flight = this._inFlight.get(flightKey);
     let isFollower = false;
 
@@ -372,6 +464,32 @@ export class SharedFetchPool {
       const controller = new AbortController();
       const consumers = new Set();
       this._stats.originDispatches += 1;
+
+      const isPreflightLeader = Boolean(
+        preflightKey &&
+          !this._preflightWarm.has(preflightKey) &&
+          !this._preflightGate.has(preflightKey),
+      );
+      let resolveGate = null;
+      let gatePromise = null;
+      if (isPreflightLeader) {
+        gatePromise = new Promise((resolve) => {
+          resolveGate = resolve;
+        });
+        this._preflightGate.set(preflightKey, gatePromise);
+      }
+      let gateReleased = false;
+      const releaseGate = (warmed) => {
+        if (!isPreflightLeader || gateReleased) return;
+        gateReleased = true;
+        if (warmed) {
+          this._preflightWarm.add(preflightKey);
+        }
+        if (this._preflightGate.get(preflightKey) === gatePromise) {
+          this._preflightGate.delete(preflightKey);
+        }
+        resolveGate?.();
+      };
 
       const forwardHeaders = new Headers(reqHeaders);
       const promise = (async () => {
@@ -381,6 +499,8 @@ export class SharedFetchPool {
             headers: forwardHeaders,
             signal: controller.signal,
           });
+          // Headers received -> browser has completed & cached the OPTIONS preflight.
+          releaseGate(true);
           let buf;
           let capped200 = false;
           let cappedContentLength = null;
@@ -432,6 +552,7 @@ export class SharedFetchPool {
           }
           return record;
         } finally {
+          releaseGate(false);
           this._inFlight.delete(flightKey);
         }
       })();

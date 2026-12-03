@@ -436,6 +436,21 @@ impl std::str::FromStr for SampleType {
     }
 }
 
+/// Single source of truth for the `[min, max]` linear rescale denominator shared by CPU kernels
+/// and GPU uniforms: guards `NaN` (`-> 1.0`), zero, and sub-`1e-20` spans (`-> 1e-20`) while
+/// preserving `±Inf` so `255.0 / denom == 0.0` maps finite samples to `0` consistently.
+#[inline(always)]
+pub fn safe_rescale_denom(min: f32, max: f32) -> f32 {
+    let d = max - min;
+    if d.is_nan() {
+        1.0
+    } else if d.abs() < 1e-20 {
+        1e-20
+    } else {
+        d
+    }
+}
+
 /// On-the-fly scalar/interferometric projection applied after Cartesian `(re, im)` resampling
 /// of complex SAR / InSAR datasets (`CInt16`, `CInt32`, `CFloat32`, `CFloat64`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -1457,5 +1472,16 @@ mod tests {
         assert_eq!(GpuPixelSelection::Mean.quantile(), 0.0);
         assert_eq!(GpuPixelSelection::Iqr.quantile(), 0.0);
         assert_eq!(GpuPixelSelection::Medoid.quantile(), 0.0);
+    }
+
+    #[test]
+    fn safe_rescale_denom_handles_tiny_nan_zero_and_infinite_spans() {
+        assert_eq!(safe_rescale_denom(0.0, 1e-15), 1e-15);
+        assert_eq!(safe_rescale_denom(5.0, 5.0), 1e-20);
+        assert_eq!(safe_rescale_denom(f32::NAN, 1.0), 1.0);
+        assert_eq!(safe_rescale_denom(0.0, f32::NAN), 1.0);
+        assert_eq!(safe_rescale_denom(-3e38, 3e38), f32::INFINITY);
+        assert_eq!(255.0 / safe_rescale_denom(-3e38, 3e38), 0.0);
+        assert_eq!(safe_rescale_denom(10.0, 2.0), -8.0);
     }
 }

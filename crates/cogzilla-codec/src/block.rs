@@ -4,7 +4,7 @@ use cogzilla_raster::{BandIndex, Sample, SampleType, SampleValue, Size};
 
 use crate::{
     BlockLayout, CodecError, DecodedBand, DecodedTile, PlanarConfig, TileNodata,
-    alpha_channel_index, decode_tile_rows_unmasked_with_nodata,
+    alpha_channel_index, decode_tile_rows_ignoring_alpha_with_nodata,
 };
 
 /// Options for [`decode_block`], carrying the actual stored row count, optional typed nodata,
@@ -201,8 +201,8 @@ pub fn decode_block(
 
     // Decode without substituting nodata or zero-alpha values with NaN so
     // `DecodedBlockBand::sample` preserves the exact native SampleValue while reporting
-    // `valid: false` separately.
-    let tile = decode_tile_rows_unmasked_with_nodata(
+    // `valid: false` separately, while preserving intrinsic LERC validity bitmaps.
+    let tile = decode_tile_rows_ignoring_alpha_with_nodata(
         bytes,
         layout,
         TileNodata::default(),

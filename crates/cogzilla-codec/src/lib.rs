@@ -1872,6 +1872,7 @@ pub fn decode_tile_rows_exact(
         TileNodata::from_f64(nodata_f64),
         actual_rows,
         true,
+        true,
     )
 }
 
@@ -1882,7 +1883,19 @@ pub fn decode_tile_rows_with_nodata(
     nodata: TileNodata,
     actual_rows: u32,
 ) -> Result<DecodedTile, CodecError> {
-    decode_tile_rows_exact_impl(compressed, layout, nodata, actual_rows, true)
+    decode_tile_rows_exact_impl(compressed, layout, nodata, actual_rows, true, true)
+}
+
+/// Like [`decode_tile_rows_with_nodata`], keeping LERC internal validity masks active while
+/// skipping `ExtraSamples` alpha masking (used when a separate TIFF mask IFD is authoritative,
+/// avoiding a per-tile `BlockLayout` clone).
+pub fn decode_tile_rows_ignoring_alpha_with_nodata(
+    compressed: &[u8],
+    layout: &BlockLayout,
+    nodata: TileNodata,
+    actual_rows: u32,
+) -> Result<DecodedTile, CodecError> {
+    decode_tile_rows_exact_impl(compressed, layout, nodata, actual_rows, false, true)
 }
 
 /// Like [`decode_tile_rows_exact`], but preserves underlying color samples behind `alpha == 0`
@@ -1899,6 +1912,7 @@ pub fn decode_tile_rows_exact_unmasked(
         TileNodata::from_f64(nodata_f64),
         actual_rows,
         false,
+        false,
     )
 }
 
@@ -1909,7 +1923,7 @@ pub fn decode_tile_rows_unmasked_with_nodata(
     nodata: TileNodata,
     actual_rows: u32,
 ) -> Result<DecodedTile, CodecError> {
-    decode_tile_rows_exact_impl(compressed, layout, nodata, actual_rows, false)
+    decode_tile_rows_exact_impl(compressed, layout, nodata, actual_rows, false, false)
 }
 
 fn decode_tile_rows_exact_impl(
@@ -1918,6 +1932,7 @@ fn decode_tile_rows_exact_impl(
     tile_nodata: TileNodata,
     actual_rows: u32,
     apply_alpha_mask: bool,
+    apply_lerc_mask: bool,
 ) -> Result<DecodedTile, CodecError> {
     let byte_order = ifd.byte_order;
     let nodata_f64 = tile_nodata.f64;
@@ -2527,7 +2542,7 @@ fn decode_tile_rows_exact_impl(
         // LERC NaN masking), not optional alpha masking, so always apply it even when chunky alpha
         // masking is deferred or handled by a sidecar.
         #[cfg(feature = "lerc")]
-        if let Some(ref m) = lerc_int_mask {
+        if apply_lerc_mask && let Some(ref m) = lerc_int_mask {
             apply_mask_to_tile(&mut tile, m);
         }
         Ok(tile)

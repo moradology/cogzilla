@@ -55,17 +55,27 @@ fn decode_tile_rows_for_mode<const APPLY_MASK: bool>(
         } else {
             nodata
         };
+    if !APPLY_MASK {
+        return decode_tile_rows_unmasked_with_nodata(
+            compressed,
+            &ifd.layout,
+            effective_nodata,
+            actual_rows,
+        );
+    }
     // When an internal transparency mask IFD governs validity, suppress chunky alpha masking
-    // during tile decode so the internal mask has exclusive precedence over conflicting alpha.
-    if APPLY_MASK && !matches!(ifd.validity_sidecar(true), ValiditySidecar::Mask(_)) {
-        decode_tile_rows_with_nodata(compressed, &ifd.layout, effective_nodata, actual_rows)
-    } else {
-        decode_tile_rows_unmasked_with_nodata(
+    // during tile decode (while preserving intrinsic LERC validity) so the internal mask has
+    // exclusive precedence over conflicting alpha.
+    let has_authoritative_mask = matches!(ifd.validity_sidecar(true), ValiditySidecar::Mask(_));
+    if has_authoritative_mask && !ifd.layout.extra_samples.is_empty() {
+        cogzilla_codec::decode_tile_rows_ignoring_alpha_with_nodata(
             compressed,
             &ifd.layout,
             effective_nodata,
             actual_rows,
         )
+    } else {
+        decode_tile_rows_with_nodata(compressed, &ifd.layout, effective_nodata, actual_rows)
     }
 }
 #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]

@@ -230,19 +230,28 @@ pub(super) async fn render_mosaic_endpoint_tile(
                 let first_on_one_grid = first_cogs.len() == 1 || cogzilla_tiler::mosaic::engine::on_one_grid(&first_cogs);
                 let (mut treq, ct) = build_tile_request(Some(engine), pq, &TileRequestParams { tile, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st }, false, Some(&first_cogs[0]))?;
                 validate_mosaic_tile_params(pq, treq.tile_size)?;
+                let may_need_u16_png = ct == "image/png"
+                    && !pq.unscale
+                    && pq.rescale.is_empty()
+                    && !pq.colormap_explicit
+                    && pq.custom_colormap_json.is_none()
+                    && pq.color_formula.is_none()
+                    && pq.algorithm.is_none()
+                    && pq.expr_raw.is_none();
                 if scenes.len() > 1
                     && pq.pixel_selection != cogzilla_tiler::deps::kernel::pixel_selection::Selection::First
                     && (matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy)
                         || ct == crate::http::format::GEOTIFF_CONTENT_TYPE
-                        || ct == "image/png")
+                        || may_need_u16_png)
                 {
-                    for later_scene in scenes.iter().skip(1).take(63) {
-                        for href in later_scene {
-                            if let Ok(cog) = engine.tiler.open_cog(href).await {
-                                st = cogzilla_tiler::array_type::wider_type(st, cog.index.full_res().sample_type);
-                            }
-                        }
-                    }
+                    let uris: Vec<String> = scenes.iter().skip(1).take(63).flat_map(|s| s.iter().cloned()).collect();
+                    st = cogzilla_tiler::mosaic::render_ops::prescan_widest_sample_type(
+                        &engine.tiler,
+                        uris,
+                        Some(st),
+                    )
+                    .await
+                    .unwrap_or(st);
                 }
                 if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy)
                     || ct == crate::http::format::GEOTIFF_CONTENT_TYPE
