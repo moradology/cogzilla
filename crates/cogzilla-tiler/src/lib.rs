@@ -22,6 +22,7 @@
 //! | Open and read a single COG | [`CogReader`], [`DatasetReader::read`], [`ReadOpts`], [`RasterBuffer`] |
 //! | Inspect COG metadata & structural validity | [`metadata`], [`metadata::build_cog_info_with_ortho`], [`metadata::build_cog_validate`] |
 //! | Render a styled PNG/WebP/JPEG/NPY tile | [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
+//! | Render arbitrary-CRS bboxes, previews & exact f64 arrays | [`bbox`], [`BboxRenderRequest`], [`bbox::render_crs_bbox_style_with_ortho`], [`bbox::render_native_preview_style`] |
 //! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`], [`point_batch`] |
 //! | Discretize geodesic & native raster profiles | [`profile`], [`profile::ProfileParams`], [`profile::discretize_geodesic_profile`] |
 //! | Read a multi-asset COG stack (RGB / SAR) | [`MultiCogReader`], [`BandSelection`] |
@@ -160,6 +161,7 @@ pub mod algorithm_math;
 pub mod algorithms;
 pub mod array_type;
 pub mod band_stats;
+pub mod bbox;
 pub mod contours;
 pub mod geo;
 pub mod metadata;
@@ -177,7 +179,6 @@ pub mod zonal_ext;
 server_compat_mod!(
     analytics,
     auto_rescale,
-    bbox,
     cog,
     encode,
     #[cfg(feature = "mosaic")]
