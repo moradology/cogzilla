@@ -6,7 +6,7 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::SpectralExpr;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::TilerContext;
+use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::point_batch::SampledPointMatrix;
 use crate::profile::{

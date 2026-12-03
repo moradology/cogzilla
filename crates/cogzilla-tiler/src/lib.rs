@@ -25,6 +25,7 @@
 //! | Render arbitrary-CRS bboxes, previews & exact f64 arrays | [`bbox`], [`BboxRenderRequest`], [`bbox::render_crs_bbox_style_with_ortho`], [`bbox::render_native_preview_style`] |
 //! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`], [`point_batch`] |
 //! | Discretize geodesic & native raster profiles | [`profile`], [`profile::ProfileParams`], [`profile::discretize_geodesic_profile`] |
+//! | Batch point/profile sampling & COG STAC/DEM analytics | [`analytics`], [`analytics::sample_cog_matrix`], [`analytics::apply_batch_expression`], [`analytics::build_cog_stac_item`] |
 //! | Read a multi-asset COG stack (RGB / SAR) | [`MultiCogReader`], [`BandSelection`] |
 //! | Read a Zarr v2/v3 spatiotemporal cube | `ZarrReader`, `ZarrOpenOpts`, `ZarrBandSelection` *(requires `zarr`)* |
 //! | Read a STAC item or multi-epoch stack | `StacReader`, `StacMultiEpochReader`, `StacItem` *(requires `stac`)* |
@@ -159,6 +160,7 @@ pub(crate) mod zonal_native;
 // Public domain modules.
 pub mod algorithm_math;
 pub mod algorithms;
+pub mod analytics;
 pub mod array_type;
 pub mod band_stats;
 pub mod bbox;
@@ -177,7 +179,6 @@ pub mod zonal_ext;
 // Server-compatibility bridge modules: hidden from public docs and only `pub` when
 // `feature = "server-compat"` is enabled (used exclusively by `cogzilla-server`).
 server_compat_mod!(
-    analytics,
     auto_rescale,
     cog,
     encode,
