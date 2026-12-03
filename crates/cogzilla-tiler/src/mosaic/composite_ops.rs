@@ -2715,7 +2715,10 @@ mod tests {
         );
 
         // Grid polygon-masked f64 fold stats for bottom-left [0, 0, 1, 1] (rows 2..4, cols 0..2):
-        // mean = base + 25.0 + 0.5 + 0.25 = 1_000_000_025.75 (vertical flip would yield 1_000_000_005.75).
+        // Row 2 covers lat [0.5, 1.0] (mean base + 20.75) and row 3 covers lat [0.0, 0.5]
+        // (mean base + 30.75); vertical flip would yield ~base + 5.75.
+        // With default area_weighted=true on a geographic grid, row 3 has slightly larger WGS84
+        // cell area than row 2, shifting the mean by +0.0001854 above the unweighted 25.75.
         let poly = rect_polygon_mask([0.0, 0.0, 1.0, 1.0]);
         let mut opts_poly = default_stats_opts(Selection::Mean);
         opts_poly.width = Some(4);
@@ -2733,9 +2736,33 @@ mod tests {
         .await
         .unwrap();
         let mean_poly = v_poly["b1"]["mean"].as_f64().unwrap();
+        let a_row2 = cogzilla_zonal::wgs84_geographic_cell_area_m2(0.0, 0.5, 0.5, 1.0);
+        let a_row3 = cogzilla_zonal::wgs84_geographic_cell_area_m2(0.0, 0.5, 0.0, 0.5);
+        let expected_weighted = base + (a_row2 * 20.75 + a_row3 * 30.75) / (a_row2 + a_row3);
         assert!(
-            (mean_poly - 1_000_000_025.75).abs() < 1e-6,
-            "expected exact f64 polygon mean 1_000_000_025.75, got {mean_poly}"
+            (mean_poly - expected_weighted).abs() < 1e-6,
+            "expected exact f64 area-weighted polygon mean {expected_weighted}, got {mean_poly}"
+        );
+
+        // With area_weighted=false, rows 2 and 3 have equal weight -> exact 1_000_000_025.75.
+        let mut unweighted_stats_opts = stats_opts.clone();
+        unweighted_stats_opts.area_weighted = false;
+        let (v_poly_unweighted, _) = compute_mosaic_scenes_statistics_with_fold(
+            &tiler,
+            &scenes,
+            bbox,
+            Some(&poly),
+            &opts_poly,
+            &unweighted_stats_opts,
+            |_, _| unreachable!(),
+            |_, _, _| (4, 4),
+        )
+        .await
+        .unwrap();
+        let mean_poly_unweighted = v_poly_unweighted["b1"]["mean"].as_f64().unwrap();
+        assert!(
+            (mean_poly_unweighted - 1_000_000_025.75).abs() < 1e-6,
+            "expected exact f64 unweighted polygon mean 1_000_000_025.75, got {mean_poly_unweighted}"
         );
     }
 
