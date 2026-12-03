@@ -788,14 +788,16 @@ export class SharedFetchPool {
             capped200,
           };
           if (this._getUrlGeneration(url) === dispatchGen) {
-            if (isNonReusable(resp.headers)) {
+            if (isNonReusable(resp.headers) || (expiresAt !== null && expiresAt <= nowAtStore)) {
               this.invalidateUrl(url);
             } else if (
               !capped200 &&
               (resp.status === 200 || resp.status === 206) &&
-              cacheMode !== 'no-store' &&
-              (expiresAt === null || expiresAt > nowAtStore)
+              cacheMode !== 'no-store'
             ) {
+              if (bypassCache) {
+                this._bumpUrlGeneration(url);
+              }
               this._storeCache(url, rangeHeader, record);
             }
           }

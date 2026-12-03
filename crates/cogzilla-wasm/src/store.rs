@@ -424,6 +424,7 @@ mod imp {
                 }
                 let inner = store.inner.clone();
                 if store.cache_reload {
+                    store.coalescer.range_cache().borrow_mut().invalidate_uri(&uri_owned);
                     store.telemetry.borrow_mut().cache_misses += 1;
                     let rr = inner
                         .get_range_validated_with_signal(
@@ -632,6 +633,7 @@ mod imp {
                 }
                 let inner = store.inner.clone();
                 if store.cache_reload {
+                    store.coalescer.range_cache().borrow_mut().invalidate_uri(&uri_owned);
                     store.telemetry.borrow_mut().cache_misses += 1;
                     let res = inner
                         .get_suffix_with_signal(&uri_owned, suffix_len, None)
@@ -676,6 +678,7 @@ mod imp {
                 }
                 let inner = store.inner.clone();
                 if store.cache_reload {
+                    store.coalescer.range_cache().borrow_mut().invalidate_uri(&uri_owned);
                     store.telemetry.borrow_mut().cache_misses += 1;
                     return inner.get_size_with_signal(&uri_owned, None).await;
                 }
@@ -717,6 +720,7 @@ mod imp {
                 }
                 let inner = store.inner.clone();
                 if store.cache_reload {
+                    store.coalescer.range_cache().borrow_mut().invalidate_uri(&uri_owned);
                     store.telemetry.borrow_mut().cache_misses += 1;
                     let bytes = inner
                         .get_bytes_capped_with_signal(&uri_owned, max_bytes, None)

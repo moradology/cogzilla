@@ -835,3 +835,64 @@ test('H3/L2/L3/L6: _urlVersion pruned on LRU eviction, prefix boundary guard, an
   await pool.fetch('https://cdn.example/nocache');
   assert.equal(pool._urlVersion.has('https://cdn.example/nocache'), false);
 });
+
+test('M1: reload receiving Age >= max-age evicts prior cached entry instead of leaving stale bytes', async () => {
+  let step = 0;
+  const pool = new SharedFetchPool({
+    baseFetch: async () => {
+      step += 1;
+      if (step === 1) {
+        return new Response(JSON.stringify({ gen: 1 }), { status: 200 });
+      }
+      if (step === 2) {
+        return new Response(JSON.stringify({ gen: 2 }), {
+          status: 200,
+          headers: { 'Cache-Control': 'public, max-age=60', Age: '60' },
+        });
+      }
+      return new Response(JSON.stringify({ gen: 3 }), { status: 200 });
+    },
+  });
+
+  const url = 'https://cdn.example/live.zarr/.zmetadata';
+  assert.deepEqual(await (await pool.fetch(url)).json(), { gen: 1 });
+  assert.deepEqual(await (await pool.fetch(url, { cache: 'reload' })).json(), { gen: 2 });
+
+  // Prior gen1 must have been evicted, so next normal fetch hits origin and gets gen3 (not gen1)
+  assert.deepEqual(await (await pool.fetch(url)).json(), { gen: 3 });
+  assert.equal(step, 3);
+});
+
+test('M2: concurrent normal fetch dispatched during in-flight reload cannot overwrite reload result', async () => {
+  const pending = [];
+  const pool = new SharedFetchPool({
+    baseFetch: (url, init) =>
+      new Promise((resolve) => {
+        pending.push({ url, cache: init.cache, resolve });
+      }),
+  });
+
+  const url = 'https://cdn.example/live.zarr/.zmetadata';
+  // Start a reload probe first (bumps generation 0:0 -> 0:1)
+  const pReload = pool.fetch(url, { cache: 'reload' });
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].cache, 'reload');
+
+  // While reload is still in flight, a normal fetch starts (also sees 0:1)
+  const pNormal = pool.fetch(url);
+  assert.equal(pending.length, 2);
+  assert.equal(pending[1].cache, undefined);
+
+  // Reload finishes first with gen2 and bumps generation on store (0:1 -> 0:2)
+  pending[0].resolve(new Response(JSON.stringify({ gen: 2 }), { status: 200 }));
+  assert.deepEqual(await (await pReload).json(), { gen: 2 });
+
+  // Concurrent normal fetch finishes second with stale gen1 — must NOT overwrite gen2 in cache
+  pending[1].resolve(new Response(JSON.stringify({ gen: 1 }), { status: 200 }));
+  assert.deepEqual(await (await pNormal).json(), { gen: 1 });
+
+  // Subsequent normal fetch must hit gen2 in cache (0 additional origin calls)
+  const after = await pool.fetch(url);
+  assert.deepEqual(await after.json(), { gen: 2 });
+  assert.equal(pending.length, 2);
+});
