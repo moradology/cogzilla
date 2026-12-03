@@ -113,8 +113,12 @@ where
         for href in scene {
             cogs.push(tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, p.nodata))?);
         }
-        if n == 0 {
+        if raw_reads.is_empty() {
             raw_reads = cogs.iter().map(|c| c.index.full_res().sample_type).collect();
+        } else {
+            for (slot, c) in raw_reads.iter_mut().zip(cogs.iter()) {
+                *slot = crate::array_type::wider_type(*slot, c.index.full_res().sample_type);
+            }
         }
         let full = cogs[0].index.full_res();
         if p.asset_as_band && full.samples_per_pixel > 1 {
@@ -173,10 +177,26 @@ where
         };
         if let Some(method) = p.selection.or((exact || raw_values).then_some(Selection::First)) {
             let count = value_bands(&bands);
+            let mut any_wide = raw_reads.iter().any(|st| st.needs_f64());
+            if n == 0 && raw_values && !p.unscale && !any_wide && p.scenes.len() > 1 {
+                for later_scene in p.scenes.iter().skip(1).take(63) {
+                    for href in later_scene {
+                        if let Ok(cog) = tiler.open_cog(href).await
+                            && cog.index.full_res().sample_type.needs_f64()
+                        {
+                            any_wide = true;
+                            break;
+                        }
+                    }
+                    if any_wide {
+                        break;
+                    }
+                }
+            }
             let use_f64 = raw_values
                 && !p.unscale
-                && raw_reads.iter().any(|st| st.needs_f64())
-                && matches!(resample, ResampleMode::Nearest | ResampleMode::Bilinear | ResampleMode::Average | ResampleMode::Mode)
+                && any_wide
+                && crate::output::select::supports_exact_f64_resample(resample)
                 && matches!(
                     bands,
                     BandRequest::Single { .. } | BandRequest::Rgb { .. } | BandRequest::MultiBand { .. }

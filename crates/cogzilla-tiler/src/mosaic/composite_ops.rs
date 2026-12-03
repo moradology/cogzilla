@@ -117,6 +117,28 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     let mut used_assets: Vec<String> = Vec::new();
     let mut failed_assets: Vec<String> = Vec::new();
 
+    let prescanned_widest_st: Option<SampleType> = if scenes.len() > 1
+        && (matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy)
+            || ct == GEOTIFF_CONTENT_TYPE
+            || ct == "image/png")
+    {
+        let mut widest: Option<SampleType> = None;
+        for scene in scenes.iter().take(64) {
+            for href in scene {
+                if let Ok(cog) = tiler.open_cog(href).await {
+                    let st = cog.index.full_res().sample_type;
+                    widest = Some(match widest {
+                        Some(prev) => wider_type(prev, st),
+                        None => st,
+                    });
+                }
+            }
+        }
+        widest
+    } else {
+        None
+    };
+
     for (scene_i, scene) in scenes.iter().enumerate() {
         if scene_i > 0 {
             tokio::task::consume_budget().await;
@@ -133,8 +155,9 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             continue;
         };
         let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
-        let mut bands = build_bands(data_bands, sample_type)?;
-        let scene_fmt = *eff_fmt.get_or_insert_with(|| resolve_scene_fmt(&cogs[0], &bands, sample_type));
+        let format_st = prescanned_widest_st.map_or(sample_type, |w| wider_type(w, sample_type));
+        let mut bands = build_bands(data_bands, format_st)?;
+        let scene_fmt = *eff_fmt.get_or_insert_with(|| resolve_scene_fmt(&cogs[0], &bands, format_st));
         let is_float_out = matches!(
             scene_fmt,
             OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
@@ -880,12 +903,39 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             .unwrap_or_else(|| RenderStyle::MultiBand {
                 bands_1based: selected_bidx.clone(),
             });
-        let scene_use_f64 = *use_f64.get_or_insert_with(|| {
-            sample_type.needs_f64()
-                && !opts.unscale
-                && opts.expr_raw.is_none()
-                && matches!(opts.resample, ResampleMode::Nearest | ResampleMode::Bilinear | ResampleMode::Average | ResampleMode::Mode)
-        });
+        let scene_use_f64 = match use_f64 {
+            Some(v) => v,
+            None => {
+                let mut any_wide = sample_type.needs_f64();
+                if !any_wide
+                    && !opts.unscale
+                    && opts.expr_raw.is_none()
+                    && crate::output::select::supports_exact_f64_resample(opts.resample)
+                    && scenes.len() > 1
+                {
+                    for later in scenes.iter().skip(1).take(63) {
+                        for href in later {
+                            if let Ok(cog) =
+                                tiler.open_cog(href).await
+                                && cog.index.full_res().sample_type.needs_f64()
+                            {
+                                any_wide = true;
+                                break;
+                            }
+                        }
+                        if any_wide {
+                            break;
+                        }
+                    }
+                }
+                let v = any_wide
+                    && !opts.unscale
+                    && opts.expr_raw.is_none()
+                    && crate::output::select::supports_exact_f64_resample(opts.resample);
+                use_f64 = Some(v);
+                v
+            }
+        };
         let raw = match classify_scene_render_result(
             render_scene_crs_bbox(
                 tiler,

@@ -318,7 +318,7 @@ async fn handle_registered_tile(
         let pq = &pq_tile;
         let (mut treq, ct) = build_tile_request(Some(engine), pq, &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st }, false, Some(&cogs[0]))?;
         if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
-            treq.format = geotiff_render_format(treq.format, ct, pq, Some(&cogs[0]), &treq.style, st, cogs.len() == 1);
+            treq.format = geotiff_render_format(treq.format, ct, pq, Some(&cogs[0]), &treq.style, st, true);
         }
         let auto_fmt = ext.is_none() && pq.format_param.is_none();
         if auto_fmt {

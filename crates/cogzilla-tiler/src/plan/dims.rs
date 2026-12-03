@@ -584,9 +584,9 @@ mod tests {
         apply_unscale_cogs(&mut single_slot2, &single, Some(&[2]));
         match single_slot2 {
             RenderStyle::SingleBand { rescale, .. } => {
-                // Band 2 of single has scale=10.0, offset=0.0 -> (10/10, 100/10) = (1.0, 10.0)
-                assert!((rescale.0 - 1.0).abs() < 1e-6, "got {:?}", rescale);
-                assert!((rescale.1 - 10.0).abs() < 1e-6, "got {:?}", rescale);
+                // Band 2 of single has scale=2.0, offset=10.0 -> ((10-10)/2, (100-10)/2) = (0.0, 45.0)
+                assert!((rescale.0 - 0.0).abs() < 1e-6, "got {:?}", rescale);
+                assert!((rescale.1 - 45.0).abs() < 1e-6, "got {:?}", rescale);
             }
             _ => panic!("expected SingleBand"),
         }

@@ -225,12 +225,27 @@ pub(super) async fn render_mosaic_endpoint_tile(
                 }
 
                 let first_cogs = open_first_mosaic_scene_cogs(engine, &scenes).await?;
-                let (db, st) = scene_data_bands_and_dtype(&first_cogs);
+                let (db, mut st) = scene_data_bands_and_dtype(&first_cogs);
                 let first_has_colormap = first_cogs.len() == 1 && first_cogs[0].index.color_map.is_some();
                 let first_on_one_grid = first_cogs.len() == 1 || cogzilla_tiler::mosaic::engine::on_one_grid(&first_cogs);
                 let (mut treq, ct) = build_tile_request(Some(engine), pq, &TileRequestParams { tile, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st }, false, Some(&first_cogs[0]))?;
                 validate_mosaic_tile_params(pq, treq.tile_size)?;
-                if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
+                if scenes.len() > 1
+                    && (matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy)
+                        || ct == crate::http::format::GEOTIFF_CONTENT_TYPE
+                        || ct == "image/png")
+                {
+                    for later_scene in scenes.iter().skip(1).take(63) {
+                        for href in later_scene {
+                            if let Ok(cog) = engine.tiler.open_cog(href).await {
+                                st = cogzilla_tiler::array_type::wider_type(st, cog.index.full_res().sample_type);
+                            }
+                        }
+                    }
+                }
+                if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy)
+                    || ct == crate::http::format::GEOTIFF_CONTENT_TYPE
+                {
                     treq.format = geotiff_render_format(treq.format, ct, pq, Some(&first_cogs[0]), &treq.style, st, true);
                 }
                 let ts = treq.tile_size;

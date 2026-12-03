@@ -537,11 +537,27 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
         }
         Bytes::from(raw)
     } else {
-        let absent = nodata_override
-            .or(cog.index.nodata_f64)
-            .or_else(|| cog.index.nodata.map(f64::from));
-        cogzilla_kernel::encode_npy_typed_f64(
-            &out_f64, n_bands, h, w, out_kind, absent, return_mask,
+        let absent = if unscale {
+            None
+        } else {
+            nodata_override
+                .or(cog.index.nodata_f64)
+                .or_else(|| cog.index.nodata.map(f64::from))
+        };
+        let round = crate::array_type::ArrayRule::Data {
+            unscale,
+            resampled: resample != ResampleMode::Nearest,
+        }
+        .rounding(out_kind);
+        cogzilla_kernel::encode_npy_typed_f64_with(
+            &out_f64,
+            n_bands,
+            h,
+            w,
+            out_kind,
+            absent,
+            return_mask,
+            |v| round.map_or(v, |f| f(v)),
         )
     };
     Ok(bytes)

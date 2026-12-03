@@ -680,8 +680,11 @@ impl PlanesTile {
                 ahead = (2 * MAX_PLANE_VALUES / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
                     .clamp(1, MOSAIC_SCENES_AHEAD);
             }
-            let (fold, _, _) = match &mut fold {
-                Some(fold) => fold,
+            let (fold, _, widest_acc) = match &mut fold {
+                Some(fold) => {
+                    fold.2 = wider_type(fold.2, item.widest);
+                    fold
+                }
                 None => {
                     let bands = item.bands.len();
                     if bands == 0 || (self.selection.by_last_band() && bands < 2) {
@@ -851,19 +854,18 @@ impl PlanesTile {
         }))
     }
 
-    async fn first_scene_needs_f64<S: CogBlockStore>(
+    async fn any_scene_needs_f64<S: CogBlockStore>(
         &self,
         tiler: &TilerContext<S>,
         scenes: &[Vec<String>],
     ) -> bool {
-        let Some(first) = scenes.first() else {
-            return false;
-        };
-        for href in first {
-            if let Ok(cog) = tiler.open_cog(href).await
-                && cog.index.full_res().sample_type.needs_f64()
-            {
-                return true;
+        for scene in scenes.iter().take(64) {
+            for href in scene {
+                if let Ok(cog) = tiler.open_cog(href).await
+                    && cog.index.full_res().sample_type.needs_f64()
+                {
+                    return true;
+                }
             }
         }
         false
@@ -891,7 +893,7 @@ impl PlanesTile {
         let shown = !look.rescale.is_empty() || look.mapped || look.custom.is_some() || look.formula.is_some();
         if let (Some((OutputFormat::Npy, content_type)), false) = (look.asked, shown)
             && !self.window.unscale()
-            && self.first_scene_needs_f64(tiler, scenes).await
+            && self.any_scene_needs_f64(tiler, scenes).await
             && let Some((selected, _sample_type, widest)) = self.mosaic_f64(tiler, scenes).await?
         {
             let math = self.expression.is_some() || self.assets.iter().any(|a| a.expression.is_some());

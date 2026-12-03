@@ -222,6 +222,23 @@ pub fn wants_f32_geotiff(
     }
 }
 
+/// Single source of truth for which [`ResampleMode`] variants are supported natively by the
+/// full-precision `f64` sampler (`sample_f64_scaled` / `sample_f64_general`).
+#[inline]
+pub fn supports_exact_f64_resample(mode: ResampleMode) -> bool {
+    matches!(
+        mode,
+        ResampleMode::Nearest
+            | ResampleMode::Bilinear
+            | ResampleMode::Cubic
+            | ResampleMode::CubicSpline
+            | ResampleMode::Lanczos
+            | ResampleMode::Gauss
+            | ResampleMode::Average
+            | ResampleMode::Mode
+    )
+}
+
 pub fn geotiff_render_format(
     fmt: OutputFormat,
     ct: &str,
@@ -237,9 +254,8 @@ pub fn geotiff_render_format(
         && !q.is_shown
         && q.algorithm.is_none()
         && !q.has_expr_raw
-        && q.buffer == 0.0
-        && matches!(q.resample, ResampleMode::Nearest | ResampleMode::Bilinear | ResampleMode::Average | ResampleMode::Mode)
-        && matches!(q.reproject, ResampleMode::Nearest | ResampleMode::Bilinear | ResampleMode::Average | ResampleMode::Mode)
+        && supports_exact_f64_resample(q.resample)
+        && supports_exact_f64_resample(q.reproject)
         && matches!(
             bands,
             RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. }

@@ -1608,3 +1608,41 @@ fn sample_f64_scaled_mode_and_average_preserve_wide_values_and_reduced_mode() {
         f1.to_bits()
     );
 }
+
+#[test]
+fn sample_f64_general_cubic_lanczos_and_bilinear_corner_1680() {
+    use cogzilla_codec::{BandData, DecodedBand};
+    use crate::render::{sample_f64_general, sample_f64_scaled};
+
+    // 8x8 impulse row [0,0,0,1,0,0,0,0]: at u=3.5, bilinear=0.5, cubic=0.5625, lanczos≈0.611413
+    let mut vals = Vec::with_capacity(64);
+    for _ in 0..8 {
+        vals.extend_from_slice(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+    let band = DecodedBand {
+        width: 8,
+        height: 8,
+        data: BandData::F64(vals.into_boxed_slice()),
+        stats: clean_stats(0.0, 1.0),
+    };
+    let blocks = [Some(&band)];
+    let src = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &blocks);
+    let bil = sample_f64_scaled(&src, 3.5, 3.5, 1.0, 1.0, ResampleMode::Bilinear);
+    let cub = sample_f64_scaled(&src, 3.5, 3.5, 1.0, 1.0, ResampleMode::Cubic);
+    let lan = sample_f64_scaled(&src, 3.5, 3.5, 1.0, 1.0, ResampleMode::Lanczos);
+    assert!((bil - 0.5).abs() < 1e-12, "bilinear={bil}");
+    assert!((cub - 0.5625).abs() < 1e-12, "cubic={cub}");
+    assert!((lan - 0.611_413_13).abs() < 1e-5, "lanczos={lan}");
+
+    // Valid corner upsampling at u=-0.4, v=-0.4 must match f32 (7.0, not NaN)
+    let cband = DecodedBand {
+        width: 8,
+        height: 8,
+        data: BandData::F64(vec![7.0; 64].into_boxed_slice()),
+        stats: clean_stats(7.0, 7.0),
+    };
+    let cblocks = [Some(&cband)];
+    let csrc = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &cblocks);
+    let corner = sample_f64_general(&csrc, -0.4, -0.4, ResampleMode::Bilinear);
+    assert!((corner - 7.0).abs() < 1e-12, "expected 7.0 at valid corner, got {corner}");
+}

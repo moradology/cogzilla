@@ -554,7 +554,7 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
     if cogs.is_empty()
         || req.unscale
         || req.color_formula.is_some()
-        || !matches!(req.resample, ResampleMode::Nearest | ResampleMode::Bilinear)
+        || !crate::output::select::supports_exact_f64_resample(req.resample)
         || !matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
     {
         return Ok(None);
@@ -1452,12 +1452,23 @@ mod tests {
             .is_none()
         );
 
-        // Guard: unsupported resample (Cubic) -> Ok(None)
+        // Cubic is now natively supported in exact f64 (#1680); Rms falls back -> Ok(None)
         assert!(
             try_render_exact_f64_multi_cog_bbox(
                 &ctx,
                 &[c1.clone(), c2.clone()],
                 &make_req(&multi_style, OutputFormat::RawF64, ResampleMode::Cubic, &ortho),
+                None,
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            try_render_exact_f64_multi_cog_bbox(
+                &ctx,
+                &[c1.clone(), c2.clone()],
+                &make_req(&multi_style, OutputFormat::RawF64, ResampleMode::Rms, &ortho),
                 None,
             )
             .await

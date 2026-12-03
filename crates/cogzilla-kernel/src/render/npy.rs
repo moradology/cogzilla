@@ -293,6 +293,21 @@ pub fn encode_npy_typed_f64(
     absent: Option<f64>,
     mask: bool,
 ) -> Bytes {
+    encode_npy_typed_f64_with(values, bands, height, width, kind, absent, mask, |v| v)
+}
+
+/// Like [`encode_npy_typed_f64`], applying `prepare` (e.g. GDAL integer rounding) to each
+/// non-NaN value before casting into `kind`.
+pub fn encode_npy_typed_f64_with(
+    values: &[f64],
+    bands: usize,
+    height: usize,
+    width: usize,
+    kind: SampleType,
+    absent: Option<f64>,
+    mask: bool,
+    prepare: impl Fn(f64) -> f64,
+) -> Bytes {
     let pixels = width * height;
     let planes = bands + usize::from(mask);
     let hdr = encode_npy_header(npy_descr(kind), &[planes, height, width]);
@@ -304,7 +319,9 @@ pub fn encode_npy_typed_f64(
         0.0
     });
     let data = &values[..(bands * pixels).min(values.len())];
-    let vals = data.iter().map(|&v| if v.is_nan() { absent } else { v });
+    let vals = data
+        .iter()
+        .map(|&v| if v.is_nan() { absent } else { prepare(v) });
     let mask_bits = mask.then(|| {
         (0..pixels).map(|i| {
             (0..bands).any(|band| data.get(band * pixels + i).is_some_and(|v| !v.is_nan()))
