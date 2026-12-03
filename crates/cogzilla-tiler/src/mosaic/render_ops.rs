@@ -296,6 +296,9 @@ pub(crate) fn push_raw_f32_scene_to_fold(
     if f.bands() != nb {
         return Ok(false);
     }
+    if !integer {
+        f.set_non_integer();
+    }
     *taken += 1;
     Fold::<f32>::check_held_limit(
         method,
@@ -381,6 +384,9 @@ pub(crate) fn push_raw_f64_scene_to_fold(
     };
     if f.bands() != nb {
         return Ok(false);
+    }
+    if !integer {
+        f.set_non_integer();
     }
     *taken += 1;
     Fold::<f64>::check_held_limit(

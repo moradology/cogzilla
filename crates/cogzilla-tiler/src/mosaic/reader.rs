@@ -391,25 +391,25 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             for item in batch_results.into_iter().flatten() {
                 let (flat, nb, st) = item;
                 scenes_evaluated += 1;
+                let integer = !opts.unscale
+                    && matches!(
+                        st,
+                        SampleType::Uint1
+                            | SampleType::Uint4
+                            | SampleType::Uint8
+                            | SampleType::Uint12
+                            | SampleType::Uint16
+                            | SampleType::Uint32
+                            | SampleType::Uint64
+                            | SampleType::Int8
+                            | SampleType::Int16
+                            | SampleType::Int32
+                            | SampleType::Int64
+                    );
                 let f = match fold.as_mut() {
                     Some(f) => f,
                     None => {
                         sample_type = st;
-                        let integer = !opts.unscale
-                            && matches!(
-                                st,
-                                SampleType::Uint1
-                                    | SampleType::Uint4
-                                    | SampleType::Uint8
-                                    | SampleType::Uint12
-                                    | SampleType::Uint16
-                                    | SampleType::Uint32
-                                    | SampleType::Uint64
-                                    | SampleType::Int8
-                                    | SampleType::Int16
-                                    | SampleType::Int32
-                                    | SampleType::Int64
-                            );
                         Fold::<f32>::check_working_limit(
                             method,
                             nb,
@@ -431,6 +431,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 };
                 if flat.len() != f.bands() * n_px {
                     continue;
+                }
+                if !integer {
+                    f.set_non_integer();
                 }
                 taken += 1;
                 Fold::<f32>::check_held_limit(
@@ -2817,5 +2820,103 @@ mod tests {
             matches!(only_oof_err, TilerError::NoContent),
             "expected NoContent, got {only_oof_err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn mosaic_reader_mixed_int_float_scene_order_does_not_truncate() {
+        use cogzilla_tiff::geotiff::{
+            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
+        };
+
+        let bounds = [-10.0, 40.0, -9.0, 41.0];
+        let bbox_3857 = wgs84_bbox_to_3857(bounds);
+        let store = MemoryByteStore::new();
+
+        // Scene A: UInt16 constant value 1
+        let u16_cog = write_geotiff(
+            &GeoTiffSpec {
+                width: 8,
+                height: 8,
+                bands: 1,
+                sample: GeoTiffSample::U16,
+                sample_format_tag: true,
+                layout: GeoTiffLayout::Chunky,
+                photometric: GeoTiffPhotometric::MinIsBlack,
+                extra_samples: &[],
+                nodata: None,
+                bbox: bounds,
+                epsg: 4326,
+            },
+            |buf| {
+                for _ in 0..64 {
+                    buf.extend_from_slice(&1u16.to_le_bytes());
+                }
+            },
+        )
+        .to_vec();
+
+        // Scene B: Float32 constant value 2.5
+        let f32_cog = write_geotiff(
+            &GeoTiffSpec {
+                width: 8,
+                height: 8,
+                bands: 1,
+                sample: GeoTiffSample::F32,
+                sample_format_tag: true,
+                layout: GeoTiffLayout::Chunky,
+                photometric: GeoTiffPhotometric::MinIsBlack,
+                extra_samples: &[],
+                nodata: None,
+                bbox: bounds,
+                epsg: 4326,
+            },
+            |buf| {
+                for _ in 0..64 {
+                    buf.extend_from_slice(&2.5f32.to_le_bytes());
+                }
+            },
+        )
+        .to_vec();
+
+        store.insert("mem://mixed/int.tif", u16_cog);
+        store.insert("mem://mixed/float.tif", f32_cog);
+        let ctx = Arc::new(TilerContext::new(store, 0));
+        let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 8, 8).unwrap();
+
+        let int_first = Arc::new(InMemoryCatalog::new(vec![
+            SceneEntry { uri: "mem://mixed/int.tif".into(), bbox_3857, priority: 2 },
+            SceneEntry { uri: "mem://mixed/float.tif".into(), bbox_3857, priority: 1 },
+        ]));
+        let float_first = Arc::new(InMemoryCatalog::new(vec![
+            SceneEntry { uri: "mem://mixed/float.tif".into(), bbox_3857, priority: 2 },
+            SceneEntry { uri: "mem://mixed/int.tif".into(), bbox_3857, priority: 1 },
+        ]));
+
+        let query = MosaicQuery {
+            pixel_selection: Selection::Mean,
+            ..Default::default()
+        };
+        let buf_int_first = MosaicReader::new(Arc::clone(&ctx), int_first, query.clone())
+            .read(&geobox, &ReadOpts::default())
+            .await
+            .expect("int-first read");
+        let buf_float_first = MosaicReader::new(Arc::clone(&ctx), float_first, query)
+            .read(&geobox, &ReadOpts::default())
+            .await
+            .expect("float-first read");
+
+        let vals_int_first = buf_int_first.band_to_f32(0).expect("band 0");
+        let vals_float_first = buf_float_first.band_to_f32(0).expect("band 0");
+        assert_eq!(vals_int_first.len(), 64);
+        for (&a, &b) in vals_int_first.iter().zip(vals_float_first.iter()) {
+            assert!(
+                (a - 1.75).abs() < 1e-5,
+                "int-first mean must not truncate to integer: got {a}, expected 1.75"
+            );
+            assert!(
+                (a - b).abs() < 1e-5,
+                "scene order changed mean output: int-first={a} vs float-first={b}"
+            );
+        }
     }
 }

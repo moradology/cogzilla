@@ -296,6 +296,7 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
             if nb == 0 {
                 continue;
             }
+            let integer = reads_whole_numbers(opts.unscale, &scene_bands, full.sample_type);
             let fold_ref = match &mut fold {
                 Some(f) => f,
                 None => {
@@ -312,7 +313,6 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
                         "temporal window tile_size, width, height, or band count",
                     )
                     .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
-                    let integer = reads_whole_numbers(opts.unscale, &scene_bands, full.sample_type);
                     let absent = opts.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
                     fold.insert(
                         Fold::try_new(
@@ -329,6 +329,9 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
             };
             if fold_ref.bands() != nb {
                 continue;
+            }
+            if !integer {
+                fold_ref.set_non_integer();
             }
             taken += 1;
             Fold::<f32>::check_held_limit(
