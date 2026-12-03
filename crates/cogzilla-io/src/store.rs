@@ -1499,8 +1499,8 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
             LookupResult::Hit(hit) => {
                 results[slot] = Some(hit);
             }
-            LookupResult::Owner => {
-                owned.push((slot, Some(cache.guard(key)), offset, count));
+            LookupResult::Owner(flight) => {
+                owned.push((slot, Some(cache.guard(key, flight)), offset, count));
             }
             LookupResult::Wait(flight) => {
                 waiting.push((slot, key, flight));
@@ -1739,11 +1739,23 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                 }
                 match cache.peek_state(&key) {
                     Some(Ok(hit)) => {
+                        if let Some(Err(err)) = flight.take_outcome() {
+                            return Err(IoError::Shared(err));
+                        }
                         results[slot] = Some(hit);
                         break;
                     }
                     Some(Err(live_flight)) => {
                         if !Arc::ptr_eq(&flight, &live_flight) {
+                            if let Some(outcome) = flight.take_outcome() {
+                                match outcome {
+                                    Ok(hit) => {
+                                        results[slot] = Some(hit);
+                                        break;
+                                    }
+                                    Err(err) => return Err(IoError::Shared(err)),
+                                }
+                            }
                             Some(live_flight)
                         } else {
                             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -1754,6 +1766,15 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                         }
                     }
                     None => {
+                        if let Some(outcome) = flight.take_outcome() {
+                            match outcome {
+                                Ok(hit) => {
+                                    results[slot] = Some(hit);
+                                    break;
+                                }
+                                Err(err) => return Err(IoError::Shared(err)),
+                            }
+                        }
                         let retry = Box::pin(fetch_cog_blocks_with_store::<S, APPLY_MASK>(
                             store,
                             cache,
@@ -2766,6 +2787,16 @@ impl CogStore {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_range_coalesce_window(mut self, window: Duration) -> Self {
+        self.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new(
+            window,
+            range_gap_threshold_bytes(),
+            MAX_COALESCED_SPAN,
+        ));
+        self
+    }
+
     /// Run a heavy synchronous CPU closure on Tokio's blocking pool gated by `heavy_cpu_sem`
     /// (`num_cpus` permits) so large blocks, full-dataset statistics, and large bbox crops never stall
     /// Tokio's async I/O reactor threads or oversubscribe the blocking pool.
@@ -3609,8 +3640,8 @@ impl CogStore {
             };
             match self.cache.acquire(key) {
                 LookupResult::Hit(hit) => out[slot] = Some(hit),
-                LookupResult::Owner => {
-                    let guard = self.cache.guard(key);
+                LookupResult::Owner(flight) => {
+                    let guard = self.cache.guard(key, flight);
                     let rows = ifd.block_height(tile_idx);
                     let decode_res: Result<DecodedTile, IoError> = (|| {
                         let Some(bytes) = cog_src.read_local_exact(offset, count)? else {
@@ -3846,7 +3877,10 @@ impl CogStore {
                 LookupResult::Hit(tile) => {
                     results[slot] = Some(tile);
                 }
-                LookupResult::Owner => {
+                LookupResult::Owner(flight) => {
+                    // Arm the RAII guard immediately before any fallible lookup so warm hits
+                    // stay untouched while an out-of-bounds offset still aborts the slot (#1662).
+                    let guard = self.cache.guard(key, flight);
                     let offset = ifd
                         .tile_offsets
                         .get(tile_idx as usize)
@@ -3857,7 +3891,7 @@ impl CogStore {
                     seen_owned.insert(tile_idx, slot);
                     owned.push(OwnedBlockSlot {
                         slot,
-                        guard: Some(self.cache.guard(key)),
+                        guard: Some(guard),
                         offset,
                         count,
                     });
@@ -4236,7 +4270,18 @@ impl CogStore {
             };
             disk_set.spawn(async move {
                 let permit = match sem {
-                    Some(s) => s.acquire_owned().await.ok(),
+                    Some(s) => match s.acquire_owned().await {
+                        Ok(p) => Some(p),
+                        Err(_) => {
+                            let err = Arc::new(IoError::Fs(std::io::Error::other(
+                                "heavy CPU semaphore closed",
+                            )));
+                            if let Some(guard) = item.guard {
+                                guard.fail(Arc::clone(&err));
+                            }
+                            return Err(Err(IoError::Shared(err)));
+                        }
+                    },
                     None => None,
                 };
                 let count = item.count;
@@ -4266,10 +4311,10 @@ impl CogStore {
                     if let Some(guard) = item.guard {
                         guard.complete(arc.clone());
                     }
-                    return Ok::<_, OwnedBlockSlot>((item.slot, arc));
+                    return Ok::<_, Result<OwnedBlockSlot, IoError>>((item.slot, arc));
                 }
                 // Corrupt/evicted disk entry: fail-open and refetch from remote!
-                Err(item)
+                Err(Ok(item))
             });
         };
         for cand in iter.by_ref().take(max_disk_conc) {
@@ -4280,8 +4325,11 @@ impl CogStore {
                 Ok(Ok((orig_slot, arc))) => {
                     results[orig_slot] = Some(arc);
                 }
-                Ok(Err(miss)) => {
+                Ok(Err(Ok(miss))) => {
                     owned.push(miss);
+                }
+                Ok(Err(Err(fatal))) => {
+                    return Err(fatal);
                 }
                 Err(e) => {
                     return Err(IoError::Fs(std::io::Error::other(format!(
@@ -5202,11 +5250,23 @@ impl CogStore {
                     }
                     match self.cache.peek_state(&key) {
                         Some(Ok(hit)) => {
+                            if let Some(Err(err)) = flight.take_outcome() {
+                                return Err(IoError::Shared(err));
+                            }
                             results[slot] = Some(hit);
                             break;
                         }
                         Some(Err(live_flight)) => {
                             if !Arc::ptr_eq(&flight, &live_flight) {
+                                if let Some(outcome) = flight.take_outcome() {
+                                    match outcome {
+                                        Ok(hit) => {
+                                            results[slot] = Some(hit);
+                                            break;
+                                        }
+                                        Err(err) => return Err(IoError::Shared(err)),
+                                    }
+                                }
                                 Some(live_flight)
                             } else {
                                 let _upstream_wait = crate::allowlist::is_remote_uri(&cog.uri)
@@ -5605,7 +5665,11 @@ impl CogStore {
         self.allowlist.check_url(uri)?;
         let source = self.open_source_unchecked(uri)?;
         let len = end.saturating_sub(start);
-        if self.range_coalescer.is_enabled() && len > 0 && len <= u32::MAX as u64 {
+        if !source.is_local()
+            && self.range_coalescer.is_enabled()
+            && len > 0
+            && len <= u32::MAX as u64
+        {
             // High bit separates URI-hashed keys (e.g. Zarr v3 shard objects) from sequential
             // `OpenedCog::id` values (`1, 2, 3...`).
             let key = ahash::RandomState::with_seeds(
@@ -5688,7 +5752,7 @@ impl CogStore {
 
         let source = self.open_source_unchecked(uri)?;
 
-        if ranges.len() == 1 && self.range_coalescer.is_enabled() {
+        if !source.is_local() && ranges.len() == 1 && self.range_coalescer.is_enabled() {
             let (offset, len) = to_offset_len(&ranges[0]);
             if len == 0 {
                 return Ok(vec![bytes::Bytes::new()]);
@@ -8070,5 +8134,30 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
         ));
         // Clear to avoid unused mut warning on `idx`.
         let _ = &mut idx;
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn probe_block_cache_missing_tile_offset_leaves_zero_inflight_1662() {
+        let store = CogStore::new(1024 * 1024);
+        let mut idx = parse_cog(&build_sparse_tiled_tiff(16, 8, 1)).unwrap();
+        // Mismatched tables: nonzero byte count at index 0, but empty tile_offsets.
+        let mut ifd = idx.ifds[0].clone();
+        ifd.tile_byte_counts = vec![16].into_boxed_slice();
+        ifd.tile_offsets = vec![].into_boxed_slice();
+        idx.ifds = Arc::from([ifd]);
+        let cog = OpenedCog::from_index(42, "mem://corrupt-1662.tif", idx);
+
+        // Both calls must fail immediately with bounds error and leave in_flight_count() == 0.
+        for attempt in 0..2 {
+            let res = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                store.get_blocks_unmasked(&cog, 0, &[Some(0)]),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("attempt {attempt} must not hang on abandoned InFlight slot"));
+            assert!(res.is_err(), "attempt {attempt} must return bounds error");
+            assert_eq!(store.cache.in_flight_count(), 0);
+        }
     }
 }

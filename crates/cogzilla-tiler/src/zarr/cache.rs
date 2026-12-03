@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-pub(crate) use cogzilla_io::FlightLock;
 use cogzilla_io::{
-    ByteBudget, EvictTarget, SampledCandidates, SingleflightLruCache, SyncMap, new_flight_lock,
+    ByteBudget, EvictTarget, FlightLockGuard, FlightLockRegistry, SampledCandidates,
+    SingleflightLruCache, SyncMap,
 };
 use cogzilla_zarr::{
     ArrayMeta, GroupView, MultiscalePyramid, TimeseriesTzSlab, ZarrError, ZarrGeo, ZarrHierarchy,
@@ -116,7 +116,7 @@ struct ZarrGeoEntry {
 /// and 2D curvilinear 16x16-patch BVH spatial indexes, #820) keyed by `(group_path, variable)`.
 pub struct ZarrGeoCache {
     map: SyncMap<(String, String), ZarrGeoEntry>,
-    inflight: SyncMap<(String, String), FlightLock>,
+    inflight: FlightLockRegistry<(String, String)>,
     /// Per-store-validator cache of discovered [`MultiscalePyramid`] keyed by `variable.unwrap_or("")` (#956).
     multiscales: SyncMap<String, Option<Arc<MultiscalePyramid>>>,
     budget: ByteBudget,
@@ -144,10 +144,15 @@ impl ZarrGeoCache {
     pub(crate) fn with_capacity(max_entries: usize) -> Self {
         Self {
             map: SyncMap::new(),
-            inflight: SyncMap::new(),
+            inflight: FlightLockRegistry::new(),
             multiscales: SyncMap::new(),
             budget: ByteBudget::new(max_entries.max(1) as u64),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inflight_len(&self) -> usize {
+        self.inflight.len()
     }
 
     pub fn len(&self) -> usize {
@@ -275,6 +280,8 @@ struct ZarrRefEntry {
 /// branches.
 pub struct ZarrRefCache {
     map: SyncMap<String, ZarrRefEntry>,
+    clear_epoch: AtomicU64,
+    publish_lock: std::sync::RwLock<()>,
     budget: ByteBudget,
 }
 
@@ -300,8 +307,30 @@ impl ZarrRefCache {
     pub(crate) fn with_capacity(max_entries: usize) -> Self {
         Self {
             map: SyncMap::new(),
+            clear_epoch: AtomicU64::new(0),
+            publish_lock: std::sync::RwLock::new(()),
             budget: ByteBudget::new(max_entries.max(1) as u64),
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_epoch(&self) -> u64 {
+        self.clear_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn insert_if_epoch(
+        &self,
+        expected_epoch: u64,
+        key: String,
+        snapshot_id: String,
+        immutable: bool,
+    ) -> bool {
+        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
+        if self.clear_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        self.insert(key, snapshot_id, immutable);
+        true
     }
 
     pub fn len(&self) -> usize {
@@ -344,6 +373,8 @@ impl ZarrRefCache {
     }
 
     pub fn clear(&self) {
+        let _guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
         self.map.clear();
     }
 }
@@ -392,7 +423,11 @@ impl EvictTarget for ZarrRefCache {
 /// `ByteBudget`/`EvictTarget`-bounded + singleflight-deduplicated Zarr hierarchy cache.
 pub struct ZarrHierarchyCache {
     map: SyncMap<String, CachedZarrStore>,
-    inflight: SyncMap<String, FlightLock>,
+    inflight: FlightLockRegistry<String>,
+    clear_epoch: AtomicU64,
+    /// Serializes miss-path epoch-checked publication (read lock) against `clear()` (write lock)
+    /// without touching the warm hit path (#1663).
+    publish_lock: std::sync::RwLock<()>,
     budget: ByteBudget,
 }
 
@@ -414,7 +449,9 @@ impl ZarrHierarchyCache {
     pub fn new() -> Self {
         Self {
             map: SyncMap::new(),
-            inflight: SyncMap::new(),
+            inflight: FlightLockRegistry::new(),
+            clear_epoch: AtomicU64::new(0),
+            publish_lock: std::sync::RwLock::new(()),
             budget: ByteBudget::new(1024),
         }
     }
@@ -430,19 +467,39 @@ impl ZarrHierarchyCache {
     }
 
     #[inline(always)]
+    pub fn inflight_len(&self) -> usize {
+        self.inflight.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_epoch(&self) -> u64 {
+        self.clear_epoch.load(Ordering::Acquire)
+    }
+
     pub fn clear(&self) {
+        let _guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
         self.map.clear();
         self.inflight.clear();
     }
 
-    pub(crate) fn acquire_lock(&self, url: &str) -> FlightLock {
-        self.inflight
-            .get_or_insert_with(url.to_string(), new_flight_lock)
+    pub(crate) fn insert_if_epoch(
+        &self,
+        expected_epoch: u64,
+        key: String,
+        entry: CachedZarrStore,
+        max_entries: usize,
+    ) -> bool {
+        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
+        if self.clear_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        self.insert_and_evict(key, entry, max_entries);
+        true
     }
 
-    pub(crate) fn release_lock(&self, url: &str, lock: &FlightLock) {
-        self.inflight
-            .remove_if(url, |_, v| Arc::ptr_eq(v, lock) && Arc::strong_count(v) <= 2);
+    pub(crate) async fn lock_inflight(&self, url: &str) -> FlightLockGuard<'_, String> {
+        self.inflight.lock(url.to_string()).await
     }
 
     #[inline(always)]
@@ -1264,16 +1321,8 @@ impl ZarrCaches {
             self.metrics.geo_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
-        let lock = gc
-            .inflight
-            .get_or_insert_with(key.clone(), new_flight_lock);
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        let _guard = lock.lock().await;
+        let _guard = gc.inflight.lock(key.clone()).await;
         if let Some(hit) = gc.get(&key) {
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            drop(_guard);
-            gc.inflight
-                .remove_if(&key, |_, v| Arc::ptr_eq(v, &lock) && Arc::strong_count(v) <= 2);
             self.metrics.geo_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
@@ -1281,19 +1330,14 @@ impl ZarrCaches {
             .geo_cache_misses
             .fetch_add(1, Ordering::Relaxed);
         let resolved = resolve_geo(store, group, meta).await;
-        let out = match resolved {
+        match resolved {
             Ok(geo) => {
                 let arc = Arc::new(geo);
                 gc.insert(key.clone(), Arc::clone(&arc));
                 Ok(arc)
             }
             Err(e) => Err(e),
-        };
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        drop(_guard);
-        gc.inflight
-            .remove_if(&key, |_, v| Arc::ptr_eq(v, &lock) && Arc::strong_count(v) <= 2);
-        out
+        }
     }
 }
 
@@ -1538,5 +1582,69 @@ mod tests {
         assert_eq!(cache.current_bytes(), 0);
         assert_eq!(cache.len(), 0);
         assert!(cache.is_empty());
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn zarr_hierarchy_and_geo_inflight_drop_prunes_registry_1661() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // 1. ZarrHierarchyCache: leader + unpolled follower drop prunes inflight to 0.
+        let hc = ZarrHierarchyCache::new();
+        let g1 = hc.lock_inflight("https://example.com/a.zarr").await;
+        assert_eq!(hc.inflight_len(), 1);
+        let mut f2 = Box::pin(hc.lock_inflight("https://example.com/a.zarr"));
+        assert!(matches!(f2.as_mut().poll(&mut cx), Poll::Pending));
+        drop(g1);
+        assert_eq!(hc.inflight_len(), 1);
+        drop(f2);
+        assert_eq!(hc.inflight_len(), 0);
+
+        // 2. ZarrGeoCache: leader + unpolled follower drop prunes inflight to 0.
+        let gc = ZarrGeoCache::new();
+        let g_geo = gc.inflight.lock(("".into(), "temp".into())).await;
+        assert_eq!(gc.inflight_len(), 1);
+        let mut f_geo = Box::pin(gc.inflight.lock(("".into(), "temp".into())));
+        assert!(matches!(f_geo.as_mut().poll(&mut cx), Poll::Pending));
+        drop(g_geo);
+        assert_eq!(gc.inflight_len(), 1);
+        drop(f_geo);
+        assert_eq!(gc.inflight_len(), 0);
+    }
+
+    #[test]
+    fn hierarchy_cache_pre_clear_insert_if_epoch_cannot_overwrite_v2_1663() {
+        let hc = ZarrHierarchyCache::new();
+        let mk_entry = |val: &str| CachedZarrStore {
+            hierarchy: Arc::new(ZarrHierarchy {
+                version: cogzilla_zarr::ZarrVersion::V3,
+                open_mode: cogzilla_zarr::OpenMode::V3Consolidated,
+                nodes: std::collections::BTreeMap::new(),
+            }),
+            virtual_store: None,
+            parquet_revalidator: None,
+            base_validator: val.to_string(),
+            validator: val.to_string(),
+            geo_cache: Arc::new(ZarrGeoCache::default()),
+            fetched_at: Timestamp::now(),
+            last_used: AtomicU64::new(1),
+        };
+
+        let epoch_v1 = hc.clear_epoch();
+        hc.clear();
+        let epoch_v2 = hc.clear_epoch();
+        assert_ne!(epoch_v1, epoch_v2);
+
+        // v2 publishes in the new epoch.
+        assert!(hc.insert_if_epoch(epoch_v2, "https://example.com/a.zarr".into(), mk_entry("v2"), 16));
+        // Late v1 attempts to publish with its stale epoch -> rejected, v2 preserved.
+        assert!(!hc.insert_if_epoch(epoch_v1, "https://example.com/a.zarr".into(), mk_entry("v1"), 16));
+        let got = hc
+            .get_if("https://example.com/a.zarr", |e| Some(e.validator.clone()))
+            .unwrap();
+        assert_eq!(got, "v2");
     }
 }

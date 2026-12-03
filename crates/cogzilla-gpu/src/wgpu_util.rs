@@ -503,12 +503,21 @@ impl GpuCompletionPoller {
             retire_staging_buffer(&self.device, staging_buf, &self.health);
             return Err(e);
         }
+        // RAII unmap guard declared BEFORE `mapped` so Rust drops `BufferView` first and then
+        // unconditionally unmaps `staging_buf` even if `f(&mapped)` panics/unwinds (#1666).
+        struct UnmapGuard<'a>(&'a wgpu::Buffer);
+        impl Drop for UnmapGuard<'_> {
+            fn drop(&mut self) {
+                self.0.unmap();
+            }
+        }
+        let _unmap = UnmapGuard(staging_buf);
         let out = {
             let slice = staging_buf.slice(..byte_len);
             let mapped = slice.get_mapped_range();
             f(&mapped)
         };
-        staging_buf.unmap();
+        drop(_unmap);
         Ok(out)
     }
 }

@@ -20,6 +20,7 @@
 //!   thundering herds).
 
 use std::future::Future;
+use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -402,39 +403,128 @@ impl ByteBudget {
     }
 }
 
-/// Target-agnostic singleflight async lock (`tokio::sync::Mutex` on `native-io`, no-op on `wasm32`).
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub type FlightLock = Arc<tokio::sync::Mutex<()>>;
-#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-pub type FlightLock = Arc<()>;
-
-#[inline]
-pub fn new_flight_lock() -> FlightLock {
+struct FlightSlot {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    {
-        Arc::new(tokio::sync::Mutex::new(()))
-    }
-    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-    {
-        Arc::new(())
+    mutex: Arc<tokio::sync::Mutex<()>>,
+    /// Number of active [`FlightLockGuard`] participants for this registered slot.
+    /// Incremented under the `SyncMap` shard write lock on admission and decremented under the
+    /// same shard write lock in `remove_if` on drop, so simultaneous departures and admissions
+    /// are strictly serialized and can never leak an idle entry (#1661).
+    participants: AtomicUsize,
+}
+
+impl FlightSlot {
+    fn new() -> Self {
+        Self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            mutex: Arc::new(tokio::sync::Mutex::new(())),
+            participants: AtomicUsize::new(1),
+        }
     }
 }
 
-struct FlightLockGuard<'a> {
+/// Drop-safe per-key singleflight lock registry (#1661).
+///
+/// Enrolls a participant and arms its [`FlightLockGuard`] *before* awaiting the per-key mutex,
+/// so cancelling either a leader or an unpolled queued follower always prunes the registry once
+/// the last participant drops.
+pub struct FlightLockRegistry<K: Eq + Hash + Clone> {
+    map: SyncMap<K, Arc<FlightSlot>>,
+}
+
+impl<K: Eq + Hash + Clone> Default for FlightLockRegistry<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: Eq + Hash + Clone> std::fmt::Debug for FlightLockRegistry<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlightLockRegistry")
+            .field("inflight", &self.map.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<K: Eq + Hash + Clone> FlightLockRegistry<K> {
+    pub fn new() -> Self {
+        Self { map: SyncMap::new() }
+    }
+
+    /// Enroll `key` with an RAII [`FlightLockGuard`] *before* awaiting the per-key mutex.
+    pub async fn lock(&self, key: K) -> FlightLockGuard<'_, K> {
+        let slot = self.map.acquire_or_insert(
+            key.clone(),
+            |existing| {
+                existing.participants.fetch_add(1, Ordering::Relaxed);
+                Arc::clone(existing)
+            },
+            || {
+                let s = Arc::new(FlightSlot::new());
+                (Arc::clone(&s), s)
+            },
+        );
+        #[cfg_attr(
+            not(all(feature = "native-io", not(target_arch = "wasm32"))),
+            allow(unused_mut)
+        )]
+        let mut guard = FlightLockGuard {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            mutex_guard: None,
+            registry: self,
+            key,
+            slot,
+        };
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            guard.mutex_guard = Some(Arc::clone(&guard.slot.mutex).lock_owned().await);
+        }
+        guard
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    #[inline(always)]
+    pub fn clear(&self) {
+        self.map.clear();
+    }
+}
+
+/// RAII guard for a singleflight key in [`FlightLockRegistry`].
+///
+/// Unlocks the per-key mutex first on drop and then decrements the slot's participant count
+/// under the shard write lock, removing the entry when the last participant departs.
+pub struct FlightLockGuard<'a, K: Eq + Hash + Clone> {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     mutex_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-    inflight: &'a SyncMap<Arc<str>, FlightLock>,
-    key: Arc<str>,
-    lock: FlightLock,
+    registry: &'a FlightLockRegistry<K>,
+    key: K,
+    slot: Arc<FlightSlot>,
 }
 
-impl Drop for FlightLockGuard<'_> {
+impl<K: Eq + Hash + Clone + std::fmt::Debug> std::fmt::Debug for FlightLockGuard<'_, K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlightLockGuard")
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<K: Eq + Hash + Clone> Drop for FlightLockGuard<'_, K> {
     fn drop(&mut self) {
-        // Release the mutex guard first so `Arc::strong_count` excludes the guard's Arc clone.
+        // Release the mutex guard first so queued followers can proceed immediately.
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         let _ = self.mutex_guard.take();
-        self.inflight.remove_if(&self.key, |_, v| {
-            Arc::ptr_eq(v, &self.lock) && Arc::strong_count(v) <= 2
+        self.registry.map.remove_if(&self.key, |_, v| {
+            Arc::ptr_eq(v, &self.slot) && v.participants.fetch_sub(1, Ordering::AcqRel) == 1
         });
     }
 }
@@ -449,10 +539,10 @@ struct LruEntry<V> {
 ///
 /// Backed by [`SyncMap`] and [`ByteBudget`]: hits stay lock-free (zero atomic RMWs under steady
 /// state via [`ByteBudget::touch_hit`]), concurrent misses on the same key serialize behind a
-/// per-key [`FlightLock`], and memory stays strictly bounded via two-pass LRU eviction.
+/// per-key [`FlightLockRegistry`], and memory stays strictly bounded via two-pass LRU eviction.
 pub struct SingleflightLruCache<V> {
     map: SyncMap<Arc<str>, LruEntry<V>>,
-    inflight: SyncMap<Arc<str>, FlightLock>,
+    inflight: FlightLockRegistry<Arc<str>>,
     budget: ByteBudget,
     max_entry_bytes: u64,
 }
@@ -476,7 +566,7 @@ impl<V> SingleflightLruCache<V> {
     pub fn with_max_entry_bytes(max_bytes: u64, max_entry_bytes: u64) -> Self {
         Self {
             map: SyncMap::new(),
-            inflight: SyncMap::new(),
+            inflight: FlightLockRegistry::new(),
             budget: ByteBudget::new(max_bytes),
             max_entry_bytes,
         }
@@ -514,27 +604,8 @@ impl<V> SingleflightLruCache<V> {
         }
     }
 
-    pub fn acquire_lock(&self, key: &Arc<str>) -> FlightLock {
-        self.inflight
-            .get_or_insert_with(Arc::clone(key), new_flight_lock)
-    }
-
-    pub fn release_lock(&self, key: &Arc<str>, lock: &FlightLock) {
-        self.inflight
-            .remove_if(key, |_, v| Arc::ptr_eq(v, lock) && Arc::strong_count(v) <= 2);
-    }
-
-    async fn lock_key(&self, key: Arc<str>) -> FlightLockGuard<'_> {
-        let lock = self.acquire_lock(&key);
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        let mutex_guard = Some(Arc::clone(&lock).lock_owned().await);
-        FlightLockGuard {
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            mutex_guard,
-            inflight: &self.inflight,
-            key,
-            lock,
-        }
+    async fn lock_key(&self, key: Arc<str>) -> FlightLockGuard<'_, Arc<str>> {
+        self.inflight.lock(key).await
     }
 
     /// Return the cached value for `key`, or run `fetch` under a per-key singleflight lock and
@@ -1809,5 +1880,98 @@ mod tests {
             "Pass 1 should succeed on the sampled pass after Pass 2 refreshed protect_from"
         );
         assert!(target.budget.current_bytes() <= target.budget.max_bytes());
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn singleflight_lru_leader_drop_then_unpolled_follower_prunes_inflight_1661() {
+        use std::task::{Context, Poll, Waker};
+
+        let cache: SingleflightLruCache<Vec<u8>> = SingleflightLruCache::new(1024);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // 1. Leader parks inside fetch().await; Follower parks at lock_owned().await.
+        let g1 = gate.clone();
+        let mut leader = Box::pin(cache.get_or_try_fetch(
+            "k1",
+            |_, v| v.len() as u64,
+            move || async move {
+                g1.notified().await;
+                Ok::<_, ()>(vec![1u8; 16])
+            },
+        ));
+        let mut follower = Box::pin(cache.get_or_try_fetch(
+            "k1",
+            |_, v| v.len() as u64,
+            || async { Ok::<_, ()>(vec![2u8; 16]) },
+        ));
+
+        assert!(matches!(leader.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(follower.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(cache.inflight_len(), 1);
+
+        // Drop leader first (unlocks mutex, follower still holds participant ref),
+        // then drop follower WITHOUT polling it again.
+        drop(leader);
+        assert_eq!(cache.inflight_len(), 1);
+        drop(follower);
+        assert_eq!(
+            cache.inflight_len(),
+            0,
+            "inflight entry must be pruned when unpolled follower drops"
+        );
+        assert_eq!(cache.current_bytes(), 0);
+
+        // 2. Surviving follower takes over cleanly when leader drops mid-fetch.
+        let g2 = gate.clone();
+        let mut leader2 = Box::pin(cache.get_or_try_fetch(
+            "k2",
+            |_, v| v.len() as u64,
+            move || async move {
+                g2.notified().await;
+                Ok::<_, ()>(vec![3u8; 16])
+            },
+        ));
+        let mut follower2 = Box::pin(cache.get_or_try_fetch(
+            "k2",
+            |_, v| v.len() as u64,
+            || async { Ok::<_, ()>(vec![4u8; 32]) },
+        ));
+        assert!(matches!(leader2.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(follower2.as_mut().poll(&mut cx), Poll::Pending));
+        drop(leader2);
+
+        let val = tokio::time::timeout(std::time::Duration::from_millis(200), follower2)
+            .await
+            .expect("surviving follower must take over after leader drop")
+            .unwrap();
+        assert_eq!(val, vec![4u8; 32]);
+        assert_eq!(cache.inflight_len(), 0);
+        assert_eq!(cache.current_bytes(), 32);
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn flight_lock_registry_simultaneous_departures_never_leak_1661() {
+        let reg = Arc::new(FlightLockRegistry::<String>::new());
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let r = reg.clone();
+            let b = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                for iter in 0..200 {
+                    let key = format!("k-{}", iter % 4);
+                    b.wait().await;
+                    let guard = r.lock(key).await;
+                    drop(guard);
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(reg.len(), 0);
     }
 }

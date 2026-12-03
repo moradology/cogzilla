@@ -994,8 +994,52 @@ where
                     chunk.to_vec()
                 };
 
-                let part_path = cfg.out_dir.join(format!("shard-{shard_idx:05}.tar.part"));
-                let file = std::fs::File::create(&part_path)?;
+                struct PartFileGuard {
+                    path: std::path::PathBuf,
+                    committed: bool,
+                }
+                impl Drop for PartFileGuard {
+                    fn drop(&mut self) {
+                        if !self.committed {
+                            let _ = std::fs::remove_file(&self.path);
+                        }
+                    }
+                }
+                static PART_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                // Arm `PartFileGuard` ONLY *after* exclusive `create_new` succeeds so an
+                // `AlreadyExists` error can never unlink a pre-existing file (#1667).
+                let (file, part_path) = {
+                    let mut attempts = 0u32;
+                    loop {
+                        let part_seq =
+                            PART_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let cand = cfg.out_dir.join(format!(
+                            "shard-{shard_idx:05}.tar.part.{}.{part_seq}",
+                            std::process::id()
+                        ));
+                        match std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&cand)
+                        {
+                            Ok(f) => break (f, cand),
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::AlreadyExists
+                                    && attempts < 8 =>
+                            {
+                                attempts += 1;
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                };
+                // Declare `part_guard` BEFORE `tw` so Rust closes/drops `tw` before `PartFileGuard::drop`
+                // unlinks `part_path` on async cancellation or error (#1667).
+                let mut part_guard = PartFileGuard {
+                    path: part_path.clone(),
+                    committed: false,
+                };
                 let mut tw = TarWriter::new(std::io::BufWriter::new(file));
                 for (name, data) in &kept_entries {
                     tw.write_entry(name, data)?;
@@ -1053,8 +1097,6 @@ where
                                     error: e.to_string(),
                                 });
                             } else {
-                                drop(tw);
-                                let _ = std::fs::remove_file(&part_path);
                                 return Err(e);
                             }
                         }
@@ -1065,16 +1107,10 @@ where
                     && (newly_emitted_in_shard > 0
                         || !final_path.exists()
                         || kept_entries.len() != existing_entries_len);
-                if need_write {
-                    tw.finish()?;
-                    std::fs::rename(&part_path, &final_path)?;
-                    summary.shards_written += 1;
-                } else {
-                    drop(tw);
-                    let _ = std::fs::remove_file(&part_path);
-                }
-
-                if !failed_ids.is_empty() {
+                let has_failures = !failed_ids.is_empty();
+                // Publish incomplete state *before* exposing a partial tar so `--resume` can
+                // never treat a partial shard as complete if writing the marker fails (#1667).
+                if has_failures {
                     let state = IncompleteShardState {
                         version: 1,
                         emitted_patch_ids: emitted_ids,
@@ -1083,7 +1119,16 @@ where
                     };
                     let bytes = serde_json::to_vec_pretty(&state)?;
                     write_atomic(&incomplete_path, &bytes)?;
-                } else if incomplete_path.exists() {
+                }
+                if need_write {
+                    tw.finish()?;
+                    std::fs::rename(&part_path, &final_path)?;
+                    part_guard.committed = true;
+                    summary.shards_written += 1;
+                } else {
+                    drop(tw);
+                }
+                if !has_failures && incomplete_path.exists() {
                     std::fs::remove_file(&incomplete_path)?;
                 }
             }

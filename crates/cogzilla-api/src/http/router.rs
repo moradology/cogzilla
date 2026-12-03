@@ -100,9 +100,17 @@ fn compress_body_sync(raw: &[u8], enc: PreferredEncoding) -> Option<(Vec<u8>, &'
     }
 }
 
-async fn compress_body(raw: Bytes, enc: PreferredEncoding) -> Option<(Vec<u8>, &'static str)> {
+async fn compress_body(
+    store: &cogzilla_tiler::deps::io::CogStore,
+    raw: Bytes,
+    enc: PreferredEncoding,
+) -> Option<(Vec<u8>, &'static str)> {
     if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
-        tokio::task::spawn_blocking(move || compress_body_sync(&raw, enc))
+        // Gate large-body compression through `heavy_cpu_sem` (moving the owned permit into
+        // `spawn_blocking`) so cancelled HTTP requests cannot accumulate unbounded background
+        // compression work (#1666).
+        store
+            .run_heavy_cpu(move || compress_body_sync(&raw, enc))
             .await
             .ok()
             .flatten()
@@ -375,7 +383,7 @@ where
             let raw = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
             let already_compressed_tiff = is_tiff && cogzilla_tiler::deps::tiff::geotiff::is_geotiff_compressed(&raw);
             let compressed = if !already_compressed_tiff && raw.len() >= 500 {
-                compress_body(raw.clone(), preferred_enc).await
+                compress_body(&engine.store, raw.clone(), preferred_enc).await
             } else {
                 None
             };
@@ -603,14 +611,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn compress_body_sync_and_async_respect_encoding_and_threshold() {
+        let store = cogzilla_tiler::deps::io::CogStore::new(1024 * 1024);
         let small = Bytes::from(vec![b'a'; 1024]);
         assert!(compress_body_sync(&small, PreferredEncoding::None).is_none());
-        let (gz, gz_name) = compress_body(small.clone(), PreferredEncoding::Gzip).await.unwrap();
+        let (gz, gz_name) = compress_body(&store, small.clone(), PreferredEncoding::Gzip).await.unwrap();
         assert_eq!(gz_name, "gzip");
         assert!(gz.len() < small.len());
 
         let large = Bytes::from(vec![b'b'; BLOCKING_COMPRESS_THRESHOLD + 256]);
-        let (br, br_name) = compress_body(large.clone(), PreferredEncoding::Brotli).await.unwrap();
+        let (br, br_name) = compress_body(&store, large.clone(), PreferredEncoding::Brotli).await.unwrap();
         assert_eq!(br_name, "br");
         assert!(br.len() < large.len());
     }

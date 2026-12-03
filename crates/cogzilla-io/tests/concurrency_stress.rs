@@ -235,8 +235,8 @@ async fn cache_thundering_herd_stays_bounded_and_exact() {
                 };
                 match c.acquire(key) {
                     LookupResult::Hit(_) => {}
-                    LookupResult::Owner => {
-                        let guard = c.guard(key);
+                    LookupResult::Owner(flight) => {
+                        let guard = c.guard(key, flight);
                         // Yield occasionally to widen the race window with waiters & evictors
                         if step % 5 == 0 {
                             tokio::task::yield_now().await;
@@ -331,8 +331,8 @@ async fn cache_all_hot_read_storm_still_enforces_cap() {
                     ifd_idx: 0,
                     tile_idx: (w * 13 + i) % 64,
                 };
-                if matches!(c.acquire(key), LookupResult::Owner) {
-                    let guard = c.guard(key);
+                if let LookupResult::Owner(flight) = c.acquire(key) {
+                    let guard = c.guard(key, flight);
                     guard.complete(make_test_tile(BLOCK_FLOATS, i as f32));
                 }
                 if i % 8 == 0 {

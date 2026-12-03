@@ -71,17 +71,15 @@ pub async fn open_pmtiles<S: CogBlockStore>(
         return Ok(existing);
     }
 
-    let lock = cache.acquire_lock(store_id, url);
-    let _guard = lock.lock().await;
+    let _guard = cache.lock_inflight(store_id, url).await;
     if let Some(existing) = cache.get_entry(store_id, url)
         && is_cached_archive_fresh(io, pmtiles, &existing).await?
     {
         cache.touch(&existing);
-        drop(_guard);
-        cache.release_lock(store_id, url, &lock);
         ensure_supported_archive_header(&existing.header)?;
         return Ok(existing);
     }
+    let start_epoch = cache.clear_epoch();
 
     let opened_res: Result<Arc<OpenedPmTiles>, TilerError> = async {
         let Some(source) = io.try_open_native_source(url)? else {
@@ -373,20 +371,15 @@ pub async fn open_pmtiles<S: CogBlockStore>(
                 .metrics
                 .archives_opened
                 .fetch_add(1, Ordering::Relaxed);
-            cache.insert_and_evict(
+            cache.insert_if_epoch(
+                start_epoch,
                 archive_cache_key(store_id, url),
                 Arc::clone(&arc),
                 io.max_open_uris(),
             );
-            drop(_guard);
-            cache.release_lock(store_id, url, &lock);
             Ok(arc)
         }
-        Err(e) => {
-            drop(_guard);
-            cache.release_lock(store_id, url, &lock);
-            Err(e)
-        }
+        Err(e) => Err(e),
     }
 }
 
@@ -932,5 +925,40 @@ mod tests {
 
         assert!(store_a.requests() > 0);
         assert!(store_a.bytes_read() > 0);
+    }
+
+    #[tokio::test]
+    async fn open_archive_drop_mid_fetch_prunes_inflight_1661() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        use tokio::net::TcpListener;
+
+        // Local TCP server that accepts a connection and stalls without replying.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let accepted_srv = accepted.clone();
+        let srv = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                accepted_srv.notify_one();
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let store = cogzilla_io::CogStore::new(1024 * 1024);
+        let pmtiles = PmTilesState::new();
+        let url = format!("http://{addr}/hung.pmtiles");
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let mut fut = Box::pin(open_pmtiles(&store, &pmtiles, &url));
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(pmtiles.archive_cache.inflight_len(), 1);
+        drop(fut);
+        assert_eq!(
+            pmtiles.archive_cache.inflight_len(),
+            0,
+            "dropping open_pmtiles mid-fetch must prune archive_cache.inflight"
+        );
+        srv.abort();
     }
 }
