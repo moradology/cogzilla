@@ -36,6 +36,9 @@ where
     if method != Method::GET {
         return crate::http::ogc::method_not_allowed_resp("GET, HEAD");
     }
+    if let Some(err) = pq.errors.first() {
+        return pmtiles_error_to_response(&TilerError::BadRequest(err.message.clone()));
+    }
     if let Some(ref err_msg) = pp.encoding_error {
         return pmtiles_error_to_response(&TilerError::BadRequest(err_msg.clone()));
     }

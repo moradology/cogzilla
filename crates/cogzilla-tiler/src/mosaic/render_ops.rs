@@ -546,7 +546,9 @@ where
     let mut first_lut: Option<CustomColormap> = None;
 
     let method = opts.pixel_selection;
+    let wide_f64 = matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64);
     let mut fold: Option<Fold> = None;
+    let mut fold_f64: Option<Fold<f64>> = None;
     let mut taken = 0usize;
     let mut any_ok = false;
     let mut last_err: Option<TilerError> = None;
@@ -558,7 +560,7 @@ where
         lut_info: (Arc<OpenedCog>, RenderStyle),
         step: Result<SceneRenderStep, TilerError>,
         integer: bool,
-        absent: f32,
+        absent: f64,
     }
     struct ScenePipelineOutcome {
         local_failed: Vec<String>,
@@ -622,7 +624,11 @@ where
                         poly_mask: None,
                         bands: &scene_bands,
                         resample,
-                        fmt: OutputFormat::RawF32,
+                        fmt: if wide_f64 {
+                            OutputFormat::RawF64
+                        } else {
+                            OutputFormat::RawF32
+                        },
                         nodata: None,
                         custom_lut: None,
                         cf: None,
@@ -638,8 +644,8 @@ where
             let integer = reads_whole_numbers(opts.unscale, &scene_bands, sample_type);
             let absent = opts
                 .nodata
-                .map(|v| v as f32)
-                .or(cogs[0].index.nodata)
+                .or(cogs[0].index.nodata_f64)
+                .or_else(|| cogs[0].index.nodata.map(f64::from))
                 .unwrap_or(0.0);
             let lut_info = (Arc::clone(&cogs[0]), scene_bands);
             Ok(ScenePipelineOutcome {
@@ -698,19 +704,36 @@ where
         match step? {
             SceneRenderStep::Rendered(raw) => {
                 any_ok = true;
-                push_raw_f32_scene_to_fold(
-                    &mut fold,
-                    &mut taken,
-                    &RawSceneFoldParams {
-                        raw: &raw,
-                        n_px,
-                        method,
-                        integer,
-                        absent,
-                        quality_expr: opts.quality_expr,
-                        limit_hint: "tile_size, buffer, or band count",
-                    },
-                )?;
+                if wide_f64 {
+                    push_raw_f64_scene_to_fold(
+                        &mut fold_f64,
+                        &mut taken,
+                        &RawSceneFoldF64Params {
+                            raw: &raw,
+                            expected_nb: default_raw_band_count(&scene_bands, Selection::First),
+                            n_px,
+                            method,
+                            integer,
+                            absent,
+                            quality_expr: opts.quality_expr,
+                            limit_hint: "tile_size, buffer, or band count",
+                        },
+                    )?;
+                } else {
+                    push_raw_f32_scene_to_fold(
+                        &mut fold,
+                        &mut taken,
+                        &RawSceneFoldParams {
+                            raw: &raw,
+                            n_px,
+                            method,
+                            integer,
+                            absent: absent as f32,
+                            quality_expr: opts.quality_expr,
+                            limit_hint: "tile_size, buffer, or band count",
+                        },
+                    )?;
+                }
             }
             SceneRenderStep::OutOfBounds => {
                 any_ok = true;
@@ -723,6 +746,35 @@ where
         && let Some(err) = last_err
     {
         return Err(err);
+    }
+    if wide_f64 {
+        let offload_cpu =
+            fold_f64.is_some() && n_px >= 256 * 256 && (method.holds_scenes() || n_px >= 512 * 512);
+        return block_in_place_if_multithread(offload_cpu, || {
+            let selected = fold_f64.and_then(Fold::finish).unwrap_or_else(|| {
+                let bands = default_raw_band_count(&treq.style, method);
+                Selected {
+                    bands,
+                    values: vec![f64::NAN; bands * n_px],
+                }
+            });
+            if matches!(treq.format, OutputFormat::NpyF64) {
+                return Ok(cogzilla_kernel::encode_npy_typed_f64(
+                    &selected.values,
+                    selected.bands,
+                    out_dim as usize,
+                    out_dim as usize,
+                    SampleType::Float64,
+                    None,
+                    opts.return_mask,
+                ));
+            }
+            let mut out = BytesMut::with_capacity(selected.values.len() * 8);
+            for v in selected.values {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out.freeze())
+        });
     }
     let gpu_selected: Option<Selected<f32>> = fold
         .as_ref()

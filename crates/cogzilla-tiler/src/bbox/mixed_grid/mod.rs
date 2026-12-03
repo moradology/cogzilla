@@ -554,7 +554,6 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
     if cogs.is_empty()
         || req.unscale
         || req.color_formula.is_some()
-        || !matches!(req.resample, ResampleMode::Nearest | ResampleMode::Bilinear)
         || !matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
     {
         return Ok(None);

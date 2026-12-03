@@ -7,7 +7,6 @@ use crate::http::mosaicjson::{MosaicEndpoint, mosaic_reader, query_scenes_wgs84,
 use cogzilla_tiler::deps::proj::TileCoord;
 use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::OutputFormat;
-use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator;
 use crate::engine::{EngineError, RegisterCatalogError, TileEngine};
 use crate::http::Resp;
@@ -215,7 +214,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         let (mut treq, ct) = build_tile_request(Some(engine), pq, &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st }, false, Some(&first_cog))?;
         validate_mosaic_tile_params(pq, treq.tile_size)?;
         if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
-            treq.format = geotiff_render_format(treq.format, ct, pq, Some(&first_cog), &treq.style, st, pq.pixel_selection == Selection::First);
+            treq.format = geotiff_render_format(treq.format, ct, pq, Some(&first_cog), &treq.style, st, true);
         }
         let auto_fmt = ext.is_none() && pq.format_param.is_none();
         if auto_fmt {
