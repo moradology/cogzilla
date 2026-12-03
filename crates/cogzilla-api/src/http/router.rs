@@ -503,4 +503,269 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn negotiate_encoding_preferences_quality_wildcards_and_invalid_q() {
+        assert_eq!(negotiate_encoding(std::iter::empty::<&str>()), PreferredEncoding::None);
+        assert_eq!(negotiate_encoding(["deflate, zstd"]), PreferredEncoding::None);
+        assert_eq!(negotiate_encoding(["br, gzip"]), PreferredEncoding::Brotli);
+        assert_eq!(negotiate_encoding(["gzip, br"]), PreferredEncoding::Brotli);
+        assert_eq!(negotiate_encoding(["x-gzip"]), PreferredEncoding::Gzip);
+        assert_eq!(negotiate_encoding(["BR;Q=0.5, GZIP;q=0.9"]), PreferredEncoding::Gzip);
+        assert_eq!(negotiate_encoding(["br;q=0, gzip;q=0.5"]), PreferredEncoding::Gzip);
+        assert_eq!(negotiate_encoding(["br;q=0, gzip;q=0, *"]), PreferredEncoding::None);
+        assert_eq!(negotiate_encoding(["*"]), PreferredEncoding::Gzip);
+        assert_eq!(negotiate_encoding(["br;q=0, *"]), PreferredEncoding::Gzip);
+        assert_eq!(negotiate_encoding(["gzip;q=0.5, identity;q=0.8"]), PreferredEncoding::None);
+        assert_eq!(negotiate_encoding(["gzip;q=0.5, identity;q=0.5"]), PreferredEncoding::Gzip);
+        // Invalid q-values are ignored rather than defaulting to 1.0.
+        assert_eq!(negotiate_encoding(["br;q=1.5, gzip;q=0.4"]), PreferredEncoding::Gzip);
+        assert_eq!(negotiate_encoding(["br;q=-0.1, br;q=NaN, br;q=abc"]), PreferredEncoding::None);
+        // Multiple header values combine using max quality per encoding.
+        assert_eq!(negotiate_encoding(["gzip;q=0.6", "br;q=0.2, br;q=0.8"]), PreferredEncoding::Brotli);
+    }
+
+    #[test]
+    fn is_compressible_content_type_matches_media_types_and_ignores_params() {
+        for ct in [
+            "text/plain",
+            "text/html; charset=utf-8",
+            "application/json",
+            "APPLICATION/JSON; charset=UTF-8",
+            "application/geo+json",
+            "application/vnd.mapbox-vector-tile",
+            "application/xml",
+            "application/vnd.oai.openapi+json",
+            "application/x-binary",
+            "application/octet-stream",
+            "image/tiff; application=geotiff",
+            "image/svg+xml",
+        ] {
+            assert!(is_compressible_content_type(ct), "expected {ct} to be compressible");
+        }
+        for ct in ["image/png", "image/jpeg", "image/webp", "application/pdf", ""] {
+            assert!(!is_compressible_content_type(ct), "expected {ct} not to be compressible");
+        }
+    }
+
+    #[test]
+    fn resolve_request_id_echoes_valid_and_replaces_invalid_or_missing() {
+        let mut hdrs = hyper::HeaderMap::new();
+        let gen1 = resolve_request_id(&hdrs);
+        let gen2 = resolve_request_id(&hdrs);
+        let s1 = gen1.to_str().unwrap();
+        let s2 = gen2.to_str().unwrap();
+        assert_eq!(s1.len(), 21);
+        assert_eq!(s1.as_bytes()[8], b'-');
+        assert!(s1[..8].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(s1[9..].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(s1, s2);
+
+        // Valid printable ASCII up to 128 bytes is echoed verbatim.
+        let valid = "req-abc_123.XYZ/42";
+        hdrs.insert(X_REQUEST_ID, HeaderValue::from_static(valid));
+        assert_eq!(resolve_request_id(&hdrs).to_str().unwrap(), valid);
+
+        let max_len = "a".repeat(128);
+        hdrs.insert(X_REQUEST_ID, HeaderValue::from_str(&max_len).unwrap());
+        assert_eq!(resolve_request_id(&hdrs).to_str().unwrap(), max_len);
+
+        // Empty, overlong (>128), or whitespace-containing values are replaced.
+        for bad in ["", &"a".repeat(129), "bad id with space"] {
+            hdrs.insert(X_REQUEST_ID, HeaderValue::from_str(bad).unwrap());
+            let resolved = resolve_request_id(&hdrs);
+            let rs = resolved.to_str().unwrap();
+            assert_ne!(rs, bad);
+            assert_eq!(rs.len(), 21);
+        }
+    }
+
+    #[test]
+    fn append_vary_accept_encoding_adds_once_case_insensitively() {
+        let mut hdrs = hyper::HeaderMap::new();
+        append_vary_accept_encoding(&mut hdrs);
+        assert_eq!(hdrs.get(VARY).unwrap(), "Accept-Encoding");
+
+        // Idempotent when already present.
+        append_vary_accept_encoding(&mut hdrs);
+        assert_eq!(hdrs.get(VARY).unwrap(), "Accept-Encoding");
+
+        // Appends to existing Vary tokens without clobbering.
+        hdrs.insert(VARY, HeaderValue::from_static("Accept"));
+        append_vary_accept_encoding(&mut hdrs);
+        assert_eq!(hdrs.get(VARY).unwrap(), "Accept, Accept-Encoding");
+
+        // Case-insensitive dedup.
+        hdrs.insert(VARY, HeaderValue::from_static("Origin, accept-encoding"));
+        append_vary_accept_encoding(&mut hdrs);
+        assert_eq!(hdrs.get(VARY).unwrap(), "Origin, accept-encoding");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compress_body_sync_and_async_respect_encoding_and_threshold() {
+        let small = Bytes::from(vec![b'a'; 1024]);
+        assert!(compress_body_sync(&small, PreferredEncoding::None).is_none());
+        let (gz, gz_name) = compress_body(small.clone(), PreferredEncoding::Gzip).await.unwrap();
+        assert_eq!(gz_name, "gzip");
+        assert!(gz.len() < small.len());
+
+        let large = Bytes::from(vec![b'b'; BLOCKING_COMPRESS_THRESHOLD + 256]);
+        let (br, br_name) = compress_body(large.clone(), PreferredEncoding::Brotli).await.unwrap();
+        assert_eq!(br_name, "br");
+        assert!(br.len() < large.len());
+    }
+
+    #[tokio::test]
+    async fn handle_request_attaches_standard_headers_and_skips_small_compression() {
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+        let resp = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/healthz")
+                .header(X_REQUEST_ID, "trace-12345")
+                .header(ACCEPT_ENCODING, "gzip")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(X_REQUEST_ID).unwrap(), "trace-12345");
+        assert!(resp.headers().get("server-timing").unwrap().to_str().unwrap().starts_with("total;dur="));
+        assert!(resp.headers().get(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS).is_some());
+        // /healthz is a small (<500B) JSON payload: not compressed, but Vary: Accept-Encoding is set.
+        assert!(resp.body().len() < 500);
+        assert!(resp.headers().get(CONTENT_ENCODING).is_none());
+        assert!(resp.headers().get(VARY).unwrap().to_str().unwrap().to_ascii_lowercase().contains("accept-encoding"));
+        // /healthz does not get the router's default Cache-Control.
+        assert!(resp.headers().get(CACHE_CONTROL).is_none());
+
+        // /openapi.json gets default Cache-Control on GET.
+        let spec = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder().method(Method::GET).uri("/openapi.json").body(Bytes::new()).unwrap(),
+        )
+        .await;
+        assert_eq!(spec.status(), StatusCode::OK);
+        assert!(spec.headers().get(CACHE_CONTROL).is_some());
+    }
+
+    #[tokio::test]
+    async fn handle_request_overload_returns_429_with_aimd_headers_and_bypasses_control_plane() {
+        use crate::aimd::WorkloadClass;
+
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+        let limit = engine.aimd.current_limit_for(WorkloadClass::Metadata);
+        if limit == 0 {
+            return;
+        }
+        let mut held = Vec::with_capacity(limit);
+        for _ in 0..limit {
+            if let Some(p) = engine.aimd.try_acquire_class(WorkloadClass::Metadata) {
+                held.push(p);
+            }
+        }
+        assert!(engine.aimd.try_acquire_class(WorkloadClass::Metadata).is_none());
+
+        // Normal metadata route sheds with 429 + AIMD headers.
+        let get_429 = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/openapi.json")
+                .header(X_REQUEST_ID, "overload-get")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(get_429.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(get_429.headers().get(hyper::header::RETRY_AFTER).unwrap(), "1");
+        assert_eq!(get_429.headers().get("x-cogzilla-aimd-limit").unwrap(), &limit.to_string());
+        assert_eq!(get_429.headers().get("x-cogzilla-aimd-class").unwrap(), "metadata");
+        assert_eq!(get_429.headers().get(X_REQUEST_ID).unwrap(), "overload-get");
+        assert!(get_429.headers().get(hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS).unwrap().to_str().unwrap().contains("Retry-After"));
+        assert!(!get_429.body().is_empty());
+
+        // HEAD 429 returns an empty body.
+        let head_429 = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/openapi.json")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(head_429.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(head_429.body().is_empty());
+
+        // Control-plane (/healthz) and OPTIONS bypass AIMD admission even while saturated.
+        let health = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder().method(Method::GET).uri("/healthz").body(Bytes::new()).unwrap(),
+        )
+        .await;
+        assert_eq!(health.status(), StatusCode::OK);
+
+        let opts = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder().method(Method::OPTIONS).uri("/openapi.json").body(Bytes::new()).unwrap(),
+        )
+        .await;
+        assert_ne!(opts.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn handle_request_html_security_headers_and_disable_html_ui_policy() {
+        let enabled = Arc::new(TileEngine::new(1024 * 1024));
+        let html_resp = handle_bytes_request(
+            Arc::clone(&enabled),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/conformance?f=html")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(html_resp.status(), StatusCode::OK);
+        assert!(html_resp.headers().get(CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("text/html"));
+        assert!(html_resp.headers().get("content-security-policy").is_some());
+        assert_eq!(html_resp.headers().get("x-content-type-options").unwrap(), "nosniff");
+        assert_eq!(html_resp.headers().get("x-frame-options").unwrap(), "SAMEORIGIN");
+        assert!(html_resp.headers().get(VARY).unwrap().to_str().unwrap().to_ascii_lowercase().contains("accept"));
+
+        let disabled = Arc::new(TileEngine::new(1024 * 1024).with_disable_html_ui(true));
+        let docs_resp = handle_bytes_request(
+            Arc::clone(&disabled),
+            Request::builder().method(Method::GET).uri("/docs").body(Bytes::new()).unwrap(),
+        )
+        .await;
+        assert_eq!(docs_resp.status(), StatusCode::NOT_FOUND);
+
+        // With HTML UI disabled, ?f=html returns 404 while JSON /conformance remains 200.
+        let conf_html_disabled = handle_bytes_request(
+            Arc::clone(&disabled),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/conformance?f=html")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(conf_html_disabled.status(), StatusCode::NOT_FOUND);
+
+        let conf_json = handle_bytes_request(
+            Arc::clone(&disabled),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/conformance")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(conf_json.status(), StatusCode::OK);
+        assert!(conf_json.headers().get(CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("application/json"));
+    }
 }
