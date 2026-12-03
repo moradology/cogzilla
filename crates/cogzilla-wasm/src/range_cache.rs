@@ -47,15 +47,24 @@ impl CachedSpan {
     }
 }
 
+/// Per-URI resident generation and its cached byte spans.
+///
+/// Storing the active `(etag, last_modified)` generation alongside its spans guarantees that
+/// version metadata and cached spans can never drift out of sync during eviction or insertion,
+/// and treats `(None, None)` as a distinct generation so tagged/untagged transitions invalidate
+/// stale overlapping bytes in either direction.
+struct UriEntry {
+    version: (Option<String>, Option<String>),
+    spans: Vec<CachedSpan>,
+}
+
 /// Byte-bounded LRU cache of compressed HTTP range spans.
 pub struct CompressedRangeCache {
     max_bytes: usize,
     used_bytes: usize,
     next_id: u64,
-    /// Per-URI cached spans (typically 1..64 spans per active dataset).
-    by_uri: FxHashMap<String, Vec<CachedSpan>>,
-    /// Latest observed `(etag, last_modified)` per URI for stale-version invalidation.
-    versions: FxHashMap<String, (Option<String>, Option<String>)>,
+    /// Per-URI resident generation and cached spans (typically 1..64 spans per active dataset).
+    by_uri: FxHashMap<String, UriEntry>,
     /// FIFO/LRU eviction queue of `(id, uri)` entries.
     lru: VecDeque<(u64, String)>,
     hits: u64,
@@ -76,7 +85,6 @@ impl CompressedRangeCache {
             used_bytes: 0,
             next_id: 1,
             by_uri: FxHashMap::default(),
-            versions: FxHashMap::default(),
             lru: VecDeque::new(),
             hits: 0,
             evictions: 0,
@@ -115,20 +123,18 @@ impl CompressedRangeCache {
 
     pub fn clear(&mut self) {
         self.by_uri.clear();
-        self.versions.clear();
         self.lru.clear();
         self.used_bytes = 0;
     }
 
     pub fn invalidate_uri(&mut self, uri: &str) {
-        if let Some(spans) = self.by_uri.remove(uri) {
-            for s in spans {
+        if let Some(entry) = self.by_uri.remove(uri) {
+            for s in entry.spans {
                 self.used_bytes = self.used_bytes.saturating_sub(s.bytes.len());
                 self.invalidations += 1;
             }
             self.lru.retain(|(_, u)| u != uri);
         }
-        self.versions.remove(uri);
     }
 
     /// Look up `[offset, offset + len)` in any cached span for `uri` matching `validator`.
@@ -143,8 +149,8 @@ impl CompressedRangeCache {
             return None;
         }
         let end = offset.checked_add(len)?;
-        let spans = self.by_uri.get_mut(uri)?;
-        let found = spans.iter_mut().find(|s| {
+        let entry = self.by_uri.get_mut(uri)?;
+        let found = entry.spans.iter_mut().find(|s| {
             s.start <= offset && end <= s.end && s.matches_validator(validator)
         })?;
 
@@ -178,41 +184,32 @@ impl CompressedRangeCache {
         start: u64,
         resp: &RangeResponse,
     ) {
-        // Always check validator changes first so even an oversized response invalidates stale
-        // spans from an older generation of the same URI.
-        let has_validator = resp.etag.is_some() || resp.last_modified.is_some();
-        if has_validator {
-            let incoming = (resp.etag.clone(), resp.last_modified.clone());
-            if let Some(prev) = self.versions.get(uri)
-                && prev != &incoming
-            {
-                self.invalidate_uri(uri);
-            }
-            let len = resp.bytes.len();
-            if self.max_bytes == 0 || len == 0 || len > self.max_bytes {
-                return;
-            }
-            self.versions.insert(uri.to_string(), incoming);
-        } else {
-            let len = resp.bytes.len();
-            if self.max_bytes == 0 || len == 0 || len > self.max_bytes {
-                return;
-            }
+        // Always check generation changes first so even an oversized or empty response invalidates
+        // stale spans from an older generation of the same URI (including tagged <-> untagged).
+        let incoming = (resp.etag.clone(), resp.last_modified.clone());
+        if let Some(entry) = self.by_uri.get(uri)
+            && entry.version != incoming
+        {
+            self.invalidate_uri(uri);
         }
+
         let len = resp.bytes.len();
+        if self.max_bytes == 0 || len == 0 || len > self.max_bytes {
+            return;
+        }
         let Some(end) = start.checked_add(len as u64) else {
             return;
         };
 
-        // Avoid storing duplicate identical span
-        if let Some(spans) = self.by_uri.get(uri)
-            && spans.iter().any(|s| s.start == start && s.end == end)
+        // Avoid storing duplicate identical span within the same resident generation.
+        if let Some(entry) = self.by_uri.get(uri)
+            && entry.spans.iter().any(|s| s.start == start && s.end == end)
         {
             return;
         }
 
         self.evict_to_fit(len);
-        if self.used_bytes + len > self.max_bytes {
+        if self.used_bytes > self.max_bytes - len {
             return;
         }
 
@@ -229,27 +226,34 @@ impl CompressedRangeCache {
             bytes: resp.bytes.clone(),
         };
         self.used_bytes += len;
-        self.by_uri.entry(uri.to_string()).or_default().push(span);
+        self.by_uri
+            .entry(uri.to_string())
+            .or_insert_with(|| UriEntry {
+                version: incoming,
+                spans: Vec::new(),
+            })
+            .spans
+            .push(span);
         self.lru.push_back((id, uri.to_string()));
     }
 
     fn evict_to_fit(&mut self, incoming_bytes: usize) {
-        while self.used_bytes.saturating_add(incoming_bytes) > self.max_bytes {
+        let target_used = self.max_bytes.saturating_sub(incoming_bytes);
+        while self.used_bytes > target_used {
             let Some((id, uri)) = self.lru.pop_front() else {
                 break;
             };
             let mut remove_uri = false;
-            if let Some(spans) = self.by_uri.get_mut(&uri) {
-                if let Some(pos) = spans.iter().position(|s| s.id == id) {
-                    let removed = spans.swap_remove(pos);
+            if let Some(entry) = self.by_uri.get_mut(&uri) {
+                if let Some(pos) = entry.spans.iter().position(|s| s.id == id) {
+                    let removed = entry.spans.swap_remove(pos);
                     self.used_bytes = self.used_bytes.saturating_sub(removed.bytes.len());
                     self.evictions += 1;
                 }
-                remove_uri = spans.is_empty();
+                remove_uri = entry.spans.is_empty();
             }
             if remove_uri {
                 self.by_uri.remove(&uri);
-                self.versions.remove(&uri);
             }
         }
     }
@@ -260,7 +264,7 @@ impl CompressedRangeCache {
         if self.lru.len() <= 256 {
             return;
         }
-        let live: usize = self.by_uri.values().map(Vec::len).sum();
+        let live: usize = self.by_uri.values().map(|e| e.spans.len()).sum();
         if self.lru.len() <= live.saturating_mul(4).max(256) {
             return;
         }
@@ -268,7 +272,7 @@ impl CompressedRangeCache {
         self.lru.retain(|(id, uri)| {
             by_uri
                 .get(uri)
-                .is_some_and(|spans| spans.iter().any(|s| s.id == *id))
+                .is_some_and(|e| e.spans.iter().any(|s| s.id == *id))
         });
     }
 }
@@ -611,7 +615,50 @@ mod tests {
             cache.insert(&uri, 0, &mk_resp(&[i as u8], Some("\"v1\"")));
         }
         assert_eq!(cache.used_bytes(), 1);
-        assert_eq!(cache.versions.len(), 1);
         assert_eq!(cache.by_uri.len(), 1);
+    }
+
+    #[test]
+    fn exact_capacity_eviction_preserves_version_and_invalidates_on_v2() {
+        // Reproduces #1623: 1-span cache with A(v1) -> B(v1) -> B(v2) on one URI.
+        let mut cache = CompressedRangeCache::new(4);
+        let uri = "https://ex/gen.tif";
+        cache.insert(uri, 0, &mk_resp(&[1, 1, 1, 1], Some("\"v1\"")));
+        // Evicts A(v1) and inserts B(v1) at exact capacity.
+        cache.insert(uri, 4, &mk_resp(&[2, 2, 2, 2], Some("\"v1\"")));
+        assert_eq!(cache.used_bytes(), 4);
+        assert_eq!(cache.get(uri, 4, 4, None).unwrap().bytes.as_ref(), &[2, 2, 2, 2]);
+
+        // Now B(v2) arrives for the exact same offset: must invalidate B(v1) and store B(v2).
+        cache.insert(uri, 4, &mk_resp(&[9, 9, 9, 9], Some("\"v2\"")));
+        assert_eq!(cache.used_bytes(), 4);
+        assert_eq!(cache.get(uri, 4, 4, None).unwrap().bytes.as_ref(), &[9, 9, 9, 9]);
+        let v2 = RemoteValidator {
+            etag: Some("\"v2\"".to_string()),
+            last_modified: None,
+        };
+        assert_eq!(cache.get(uri, 4, 4, Some(&v2)).unwrap().bytes.as_ref(), &[9, 9, 9, 9]);
+        let v1 = RemoteValidator {
+            etag: Some("\"v1\"".to_string()),
+            last_modified: None,
+        };
+        assert!(cache.get(uri, 4, 4, Some(&v1)).is_none());
+    }
+
+    #[test]
+    fn tagged_and_untagged_transitions_invalidate_overlapping_spans_in_both_orders() {
+        let mut cache = CompressedRangeCache::new(32);
+        let uri = "https://ex/mix.tif";
+
+        // Tagged -> untagged overlapping span must invalidate tagged span.
+        cache.insert(uri, 0, &mk_resp(&[1, 2, 3, 4, 5, 6, 7, 8], Some("\"v1\"")));
+        cache.insert(uri, 2, &mk_resp(&[9, 9, 9, 9], None));
+        assert!(cache.get(uri, 0, 2, None).is_none());
+        assert_eq!(cache.get(uri, 2, 4, None).unwrap().bytes.as_ref(), &[9, 9, 9, 9]);
+
+        // Untagged -> tagged overlapping span must invalidate untagged span.
+        cache.insert(uri, 4, &mk_resp(&[7, 7, 7, 7], Some("\"v2\"")));
+        assert!(cache.get(uri, 2, 2, None).is_none());
+        assert_eq!(cache.get(uri, 4, 4, None).unwrap().bytes.as_ref(), &[7, 7, 7, 7]);
     }
 }
