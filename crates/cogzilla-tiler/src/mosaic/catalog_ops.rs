@@ -599,21 +599,6 @@ pub fn build_mosaic_info_geojson(bounds: [f64; 4], props: Value) -> Value {
     })
 }
 
-/// Build base TileJSON 3.0.0 object for a mosaic.
-pub fn build_mosaic_tilejson(doc_version: &str, bounds: [f64; 4], minzoom: u8, maxzoom: u8) -> Value {
-    json!({
-        "tilejson": "3.0.0",
-        "version": doc_version,
-        "scheme": "xyz",
-        "tiles": [],
-        "minzoom": minzoom,
-        "maxzoom": maxzoom,
-        "bounds": bounds,
-        "center": [0.5 * (bounds[0] + bounds[2]), 0.5 * (bounds[1] + bounds[3]), minzoom],
-        "raster_layers": {},
-    })
-}
-
 /// Encode an empty mosaic tile payload for non-auto formats (PNG/JPEG/WebP/RawF32/Npy).
 pub fn empty_mosaic_tile_bytes(
     fmt: cogzilla_kernel::OutputFormat,
