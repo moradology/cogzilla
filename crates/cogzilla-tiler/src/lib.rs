@@ -158,9 +158,11 @@ pub(crate) mod gpu_impl;
 #[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 #[path = "gpu_stub.rs"]
 pub(crate) mod gpu_impl;
+pub(crate) mod cache_load;
 pub(crate) mod gpu_zonal;
 pub(crate) mod options;
 pub(crate) mod reader;
+pub(crate) mod work;
 pub(crate) mod zonal_native;
 
 // Public domain modules.

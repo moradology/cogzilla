@@ -651,7 +651,7 @@ pub(crate) struct OwnedRangeFlight<'a> {
     key: Arc<str>,
     flight: Arc<RangeFlight>,
     cache: &'a ZarrRemoteChunkCache,
-    start_epoch: u64,
+    ticket: crate::cache_load::RevisionTicket,
     finished: bool,
 }
 
@@ -679,7 +679,10 @@ impl OwnedRangeFlight<'_> {
                 .publish_lock
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.cache.clear_epoch.load(Ordering::Acquire) == self.start_epoch {
+            if self
+                .ticket
+                .matches_generation(self.cache.clear_epoch.load(Ordering::Acquire))
+            {
                 self.cache.put(Arc::clone(&self.key), compact.clone());
             }
         }
@@ -791,6 +794,7 @@ impl ZarrRemoteChunkCache {
             } else {
                 let (tx, _rx) = tokio::sync::watch::channel(None);
                 let flight = Arc::new(RangeFlight { tx });
+                let flight_id = Arc::as_ptr(&flight) as u64;
                 guard.insert(Arc::clone(key), Arc::clone(&flight));
                 self.range_flights_inflight.fetch_add(1, Ordering::Relaxed);
                 claims.push(RangeClaim::Owner(OwnedRangeFlight {
@@ -798,7 +802,7 @@ impl ZarrRemoteChunkCache {
                     key: Arc::clone(key),
                     flight,
                     cache: self,
-                    start_epoch,
+                    ticket: crate::cache_load::RevisionTicket::new(start_epoch, flight_id),
                     finished: false,
                 }));
             }
