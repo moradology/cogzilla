@@ -90,10 +90,10 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
         }
         "colormap" => {
             let dec = percent_decode(v);
-            let trimmed = dec.trim_start();
+            let trimmed = dec.trim();
             if trimmed.starts_with('{') || trimmed.starts_with('[') {
                 pq.custom_colormap_json = Some(dec);
-            } else if let Some(cm) = ColormapName::from_str_opt(&dec) {
+            } else if let Some(cm) = ColormapName::from_str_opt(trimmed) {
                 pq.colormap = cm;
                 pq.colormap_explicit = true;
             } else if dec.is_empty() {
@@ -109,7 +109,7 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
                 ));
             }
         }
-        "colormap_name" => match ColormapName::from_str_opt(&percent_decode(v)) {
+        "colormap_name" => match ColormapName::from_str_opt(percent_decode(v).trim()) {
             Some(cm) => { pq.colormap = cm; pq.colormap_explicit = true; pq.colormap_name_set = true; }
             None => bad("unknown colormap (see /colorMaps)"),
         },
@@ -168,7 +168,7 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
         "resample" | "resampling" | "reproject" => {
             let is_reproject = k == "reproject";
             let dst = if is_reproject { &mut pq.reproject } else { &mut pq.resample };
-            match parse_resample_mode(&percent_decode(v).to_ascii_lowercase()) {
+            match parse_resample_mode(&percent_decode(v).trim().to_ascii_lowercase()) {
                 Some(m) => *dst = m,
                 None => {
                     bad(if is_reproject { "unsupported reproject method" } else { "unsupported resampling method" });
@@ -233,8 +233,15 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
             _ => bad(&format!("expected {k} in 1..=4096")),
         },
         "tile_format" => {
-            let fmt = percent_decode(v).to_ascii_lowercase();
-            if parse_ext_format(&fmt, None, 85).is_ok() || matches!(fmt.as_str(), "mvt" | "pbf" | "geojson") {
+            let raw_fmt = percent_decode(v).trim().to_ascii_lowercase();
+            let fmt = match raw_fmt.as_str() {
+                "geotiff" => "tif".to_string(),
+                "raw_f32" => "f32".to_string(),
+                _ => raw_fmt,
+            };
+            if !fmt.is_empty()
+                && (parse_ext_format(&fmt, None, 85).is_ok() || matches!(fmt.as_str(), "mvt" | "pbf" | "geojson"))
+            {
                 pq.tile_format = Some(fmt);
             } else {
                 bad("unsupported tile_format (use png, webp, jpg, f32, npy, mvt, pbf, or geojson)");
@@ -270,18 +277,22 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
                 }
             }
         }
-        "pixel_selection" => match parse_pixel_selection(v) {
-            Some(ps) => pq.pixel_selection = ps,
-            None => pq_errors.push(QueryParseError::with_kind(
-                "pixel_selection",
-                QueryErrorKind::UnsupportedPixelSelection,
-                format!(
-                    "unsupported pixel_selection '{v}' (expected first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh, iqr, medoid, quality_high, quality_low, p1..p99, or percentile_1..percentile_99)"
-                ),
-            )),
-        },
+        "pixel_selection" => {
+            let dec = percent_decode(v);
+            match parse_pixel_selection(&dec) {
+                Some(ps) => pq.pixel_selection = ps,
+                None => pq_errors.push(QueryParseError::with_kind(
+                    "pixel_selection",
+                    QueryErrorKind::UnsupportedPixelSelection,
+                    format!(
+                        "unsupported pixel_selection '{dec}' (expected first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh, iqr, medoid, quality_high, quality_low, p1..p99, or percentile_1..percentile_99)"
+                    ),
+                )),
+            }
+        }
         "pixel_selection_a" | "pixel_selection_b" | "pixel_selection_c" | "pixel_selection_d" => {
-            match parse_pixel_selection(v) {
+            let dec = percent_decode(v);
+            match parse_pixel_selection(&dec) {
                 Some(ps) => match k {
                     "pixel_selection_a" => pq.pixel_selection_a = Some(ps),
                     "pixel_selection_b" => pq.pixel_selection_b = Some(ps),

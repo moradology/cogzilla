@@ -22,7 +22,7 @@ pub fn parse_ext_format(
     jpeg_quality: u8,
 ) -> Result<(OutputFormat, &'static str), TilerError> {
     match ext {
-        "png" | "pngraw" | "" => Ok((OutputFormat::Png, "image/png")),
+        "png" | "pngraw" => Ok((OutputFormat::Png, "image/png")),
         "tif" | "tiff" => Ok((OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE)),
         "webp" => Ok((
             OutputFormat::Webp {
@@ -33,6 +33,9 @@ pub fn parse_ext_format(
         "jpg" | "jpeg" => Ok((OutputFormat::Jpeg { quality: jpeg_quality }, "image/jpeg")),
         "f32" | "bin" | "raw" => Ok((OutputFormat::RawF32, "application/octet-stream")),
         "npy" => Ok((OutputFormat::Npy, "application/x-binary")),
+        "" => Err(TilerError::BadRequest(
+            "format must not be empty (use png, webp, jpg, f32, npy, or tif)".into(),
+        )),
         other => Err(TilerError::BadRequest(format!(
             "unsupported format '.{other}' (use .png, .webp, .jpg, or .f32)"
         ))),
@@ -644,7 +647,8 @@ mod tests {
     fn parse_ext_format_covers_supported_and_rejects_unknown() {
         assert_eq!(parse_ext_format("png", None, 85).unwrap(), (OutputFormat::Png, "image/png"));
         assert_eq!(parse_ext_format("pngraw", None, 85).unwrap(), (OutputFormat::Png, "image/png"));
-        assert_eq!(parse_ext_format("", None, 85).unwrap(), (OutputFormat::Png, "image/png"));
+        let empty_err = parse_ext_format("", None, 85).unwrap_err();
+        assert!(matches!(empty_err, TilerError::BadRequest(msg) if msg.contains("empty")));
         assert_eq!(
             parse_ext_format("tif", None, 85).unwrap(),
             (OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE)
