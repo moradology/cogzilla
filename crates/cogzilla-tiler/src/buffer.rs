@@ -132,7 +132,15 @@ impl RawChw {
             0
         };
         let hdr = cogzilla_kernel::encode_npy_header("<f8", &[planes, height, width]);
-        let mut out = BytesMut::with_capacity(hdr.len() + data_bytes + mask_bytes);
+        let total_bytes = hdr
+            .len()
+            .checked_add(data_bytes)
+            .and_then(|n| n.checked_add(mask_bytes))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| {
+                TilerError::BadRequest("CHW f64 NPY allocation exceeds addressable memory".into())
+            })?;
+        let mut out = BytesMut::with_capacity(total_bytes);
         out.put_slice(&hdr);
         for &chunk in self.bytes.as_chunks::<4>().0 {
             out.put_slice(&f64::from(f32::from_le_bytes(chunk)).to_le_bytes());

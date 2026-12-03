@@ -123,6 +123,12 @@ pub(super) fn wrap_raw_or_npy(
     format: OutputFormat,
     return_mask: bool,
 ) -> Result<Bytes, TilerError> {
+    if !matches!(
+        format,
+        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+    ) {
+        return Ok(raw);
+    }
     let shape = crate::buffer::ChwShape::new(nb, h, w);
     let raw_chw = crate::buffer::RawChw::from_f32_bytes(shape, raw)?;
     match format {

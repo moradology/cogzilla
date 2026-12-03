@@ -216,7 +216,11 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         && fused_stats.is_none()
         && matches!(
             format,
-            OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::RawRgba | OutputFormat::Npy
+            OutputFormat::Png
+                | OutputFormat::Webp { .. }
+                | OutputFormat::RawRgba
+                | OutputFormat::Npy
+                | OutputFormat::NpyF64
         )
         && let Some(alpha_idx) =
             cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples)
