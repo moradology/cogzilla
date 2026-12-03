@@ -416,9 +416,14 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             "mosaic width/height or band count",
                         )
                         .map_err(catalog_err_to_tiler)?;
-                        let f = Fold::<f32>::new(method, nb, n_px, integer)
-                            .with_quality_expr(self.query.quality_expr.as_deref())
-                            .map_err(catalog_err_to_tiler)?;
+                        let f = Fold::<f32>::try_new(
+                            method,
+                            nb,
+                            n_px,
+                            integer,
+                            self.query.quality_expr.as_deref(),
+                        )
+                        .map_err(catalog_err_to_tiler)?;
                         fold.insert(f)
                     }
                 };

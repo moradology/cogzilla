@@ -263,10 +263,9 @@ pub(crate) fn push_raw_f32_scene_to_fold(
             )
             .map_err(catalog_err_to_tiler)?;
             fold.insert(
-                Fold::new(method, nb, n_px, integer)
-                    .absent_as(absent)
-                    .with_quality_expr(quality_expr)
-                    .map_err(catalog_err_to_tiler)?,
+                Fold::try_new(method, nb, n_px, integer, quality_expr)
+                    .map_err(catalog_err_to_tiler)?
+                    .absent_as(absent),
             )
         }
     };
@@ -350,10 +349,9 @@ pub(crate) fn push_raw_f64_scene_to_fold(
             )
             .map_err(catalog_err_to_tiler)?;
             fold.insert(
-                Fold::<f64>::new(method, nb, n_px, integer)
-                    .absent_as(absent)
-                    .with_quality_expr(quality_expr)
-                    .map_err(catalog_err_to_tiler)?,
+                Fold::<f64>::try_new(method, nb, n_px, integer, quality_expr)
+                    .map_err(catalog_err_to_tiler)?
+                    .absent_as(absent),
             )
         }
     };

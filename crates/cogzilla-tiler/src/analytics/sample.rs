@@ -555,7 +555,8 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
 
     let mut out_rows: Vec<Vec<f64>> = Vec::with_capacity(n_pts);
     for (pt_i, scenes) in point_scene_order.iter().enumerate() {
-        let mut fold = Fold::<f64>::new(opts.pixel_selection, raw_nb, 1, false);
+        let mut fold = Fold::<f64>::try_new(opts.pixel_selection, raw_nb, 1, false, None)
+            .map_err(|e| TilerError::BadRequest(e.to_string()))?;
         if let Some(nd) = opts.nodata {
             fold = fold.absent_as(nd);
         }

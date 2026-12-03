@@ -254,8 +254,7 @@ pub fn fold_within_limits<T: Sample>(
         }));
     }
     check_working_bytes(Fold::<T>::working_bytes(method, bands, pixels))?;
-    Fold::new(method, bands, pixels, integer)
-        .with_quality_expr(quality_expr)
+    Fold::try_new(method, bands, pixels, integer, quality_expr)
         .map_err(|e| TilerError::BadRequest(e.to_string()))
 }
 

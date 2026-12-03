@@ -897,6 +897,12 @@ fn compute_max_depth(ops: &[Op]) -> Result<u8, String> {
     Ok(max_depth as u8)
 }
 
+/// Maximum aggregate retained byte capacity for thread-local `STAGE_SCRATCH` across all stage
+/// planes, `in_buf`, `row_stack`, and the outer `stage_planes` vector (4 MiB). Keeps typical
+/// `256×256` and `512×512` focal evaluations zero-allocation while releasing oversized buffers
+/// from large focal requests on exit (`#1629`).
+const MAX_STAGE_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+
 struct StageEvalScratch {
     stage_planes: Vec<Vec<f32>>,
     in_buf: Vec<f32>,
@@ -912,6 +918,34 @@ impl StageEvalScratch {
             row_stack: Vec::new(),
             row_out: [0.0f32; 64],
         }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        let planes_bytes: usize = self
+            .stage_planes
+            .iter()
+            .map(|p| p.capacity() * std::mem::size_of::<f32>())
+            .sum();
+        planes_bytes
+            + self.stage_planes.capacity() * std::mem::size_of::<Vec<f32>>()
+            + self.in_buf.capacity() * std::mem::size_of::<f32>()
+            + self.row_stack.capacity() * std::mem::size_of::<[f32; 64]>()
+    }
+
+    fn trim_to_budget(&mut self) {
+        if self.retained_bytes() > MAX_STAGE_SCRATCH_BYTES {
+            self.stage_planes = Vec::new();
+            self.in_buf = Vec::new();
+            self.row_stack = Vec::new();
+        }
+    }
+}
+
+struct StageScratchGuard<'a>(std::cell::RefMut<'a, StageEvalScratch>);
+
+impl Drop for StageScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.trim_to_budget();
     }
 }
 
@@ -1065,8 +1099,8 @@ impl ExprProgram {
 
         if self.stages.is_empty() {
             STAGE_SCRATCH.with(|cell| {
-                let mut sc = cell.borrow_mut();
-                let sc = &mut *sc;
+                let mut guard = StageScratchGuard(cell.borrow_mut());
+                let sc = &mut *guard.0;
                 eval_ops_rect(
                     &self.ops,
                     self.max_depth,
@@ -1094,8 +1128,8 @@ impl ExprProgram {
         }
 
         STAGE_SCRATCH.with(|cell| {
-            let mut sc = cell.borrow_mut();
-            let sc = &mut *sc;
+            let mut guard = StageScratchGuard(cell.borrow_mut());
+            let sc = &mut *guard.0;
             let n_stages = self.stages.len();
             if sc.stage_planes.len() < n_stages {
                 sc.stage_planes.resize_with(n_stages, Vec::new);
@@ -3629,5 +3663,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stage_scratch_is_bounded_after_oversized_focal_eval_1629() {
+        let prog = ExprProgram::compile("focal_mean(b1, 3)").unwrap();
+        let halo = prog.halo_pixels();
+        // 1200 x 1200 interior -> a single f32 stage plane is ~5.76 MiB (> 4 MiB budget).
+        let out_w = 1200usize;
+        let out_h = 1200usize;
+        let full_w = out_w + 2 * halo;
+        let full_h = out_h + 2 * halo;
+        let band = vec![1.0f32; full_w * full_h];
+        let mut out = vec![0.0f32; out_w * out_h];
+        prog.eval_plane_with_halo(&[band.as_slice()], full_w, full_h, &mut out);
+        assert_eq!(out[out_w + 1], 1.0);
+        let retained = STAGE_SCRATCH.with(|cell| cell.borrow().retained_bytes());
+        assert!(
+            retained <= MAX_STAGE_SCRATCH_BYTES,
+            "STAGE_SCRATCH retained {retained} bytes, exceeding cap {MAX_STAGE_SCRATCH_BYTES}"
+        );
     }
 }
