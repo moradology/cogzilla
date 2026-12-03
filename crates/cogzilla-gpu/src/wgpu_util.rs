@@ -1,6 +1,11 @@
 //! Shared `wgpu` bind-group-layout, pipeline, mapped-slab, readback, and rescale helpers.
 
-use crate::context::GpuError;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::context::{GpuError, GpuHealth};
 
 #[inline]
 pub(crate) fn bgl_uniform(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -189,34 +194,372 @@ where
     Ok(buffer)
 }
 
-/// Synchronously map `staging_buf[..byte_len]` for reading, invoke `f` on the mapped bytes,
-/// and unmap the buffer before returning.
-pub(crate) fn readback_staging_sync<R>(
+/// Default hardware readback timeout (30 s).
+pub(crate) const HARDWARE_READBACK_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default software-rasterizer (e.g. Mesa Lavapipe) readback timeout (120 s).
+pub(crate) const SOFTWARE_READBACK_TIMEOUT: Duration = Duration::from_secs(120);
+
+const POLL_INITIAL_BACKOFF: Duration = Duration::from_micros(100);
+const POLL_MAX_BACKOFF: Duration = Duration::from_millis(1);
+const WAIT_HEALTH_SLICE: Duration = Duration::from_millis(50);
+
+struct PollerState {
+    pending: usize,
+    /// Bumped whenever a new map registers so backoff resets immediately.
+    generation: u64,
+    shutdown: bool,
+}
+
+/// Single per-device completion worker that drives `wgpu::Device::poll(Maintain::Poll)`
+/// only while at least one `map_async` readback is pending.
+///
+/// Why this exists instead of per-call `device.poll(Maintain::Wait)`:
+/// - `Maintain::Wait` and `Maintain::WaitForSubmissionIndex` hold `wgpu-core`'s fence read lock
+///   against submit-side write locks (and Metal's HAL sleeps 1 ms per unsuccessful check),
+///   serializing unrelated GPU work and burning CPU across concurrent callers.
+/// - Parking indefinitely on a `Condvar` when `pending == 0` costs 0% CPU when idle, while
+///   waking immediately on map registration and polling with bounded interruptible backoff
+///   keeps single-request latency low without busy-spinning.
+///
+/// ## Deferred Optimization Note (Future PR 2 — Multi-Slot GPU Ring Scheduler)
+///
+/// We intentionally keep non-coalesced renderers (`GpuTileBatcher`, `GpuMosaicRenderer`,
+/// `GpuJpegEncoder`, `GpuWeightedStatsReducer`, `GpuStatsReducer`) at depth 1 for now.
+/// If end-to-end tile-server benchmarks later prove that depth-1 submission actually starves
+/// the GPU (after network I/O, decompression, and PNG/WebP encoding), implement pipelining
+/// with these constraints (learned from PR #1591 review + hardware profiling):
+/// 1. **Start with `GpuTileBatcher` only** — leave mosaic, JPEG, and weighted stats at depth 1
+///    until each earns its device/staging memory (depth 3 across all 4 pools costs ≥72 MiB before
+///    growth). Keep standalone statistics on `GpuStatsReducer::reduce_f32(&[f32], …)` directly
+///    (do NOT route standalone stats through `GpuCoalescer`, which adds a 4–16 MiB copy and
+///    grows tile staging buffers).
+/// 2. **Share compiled pipelines and allocate extra batch slots lazily under contention**,
+///    selecting an already-sized free slot (avoid blind free-list rotation that grows every slot)
+///    and charging retained capacity against a per-device scratch budget.
+/// 3. **Use targeted FIFO waiter handoff** — when a slot returns, grant it directly to the oldest
+///    queued waiter and wake only that waiter. Do NOT use `notify_all()` (thundering herd on
+///    64-thread Vulkan saturation) and do NOT mechanically swap `notify_all()` -> `notify_one()`
+///    on a ticketed queue (can stall if the wrong ticket wakes).
+/// 4. **Resolve `COGZILLA_GPU_RING_DEPTH` once at initialization** (`1..=4` clamp, update config
+///    docs + workspace duplicate-reader guard).
+/// 5. **Benchmark gate:** compare `main` vs completion-poller-only vs batch-ring on both Vulkan
+///    and Metal, gating on **CPU time per completed call** alongside p99 latency.
+pub(crate) struct GpuCompletionPoller {
+    device: Arc<wgpu::Device>,
+    health: Arc<GpuHealth>,
+    timeout: Duration,
+    state: Arc<(Mutex<PollerState>, Condvar)>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// RAII registration keeping `GpuCompletionPoller` active while a `map_async` is in flight.
+///
+/// State transitions (`0 = idle`, `1 = active`, `2 = released`) are serialized under
+/// `self.state`'s mutex so a synchronous `map_async` callback racing with `activate()` can
+/// never underflow `PollerState::pending` or leave it permanently incremented.
+pub(crate) struct PendingMapGuard {
+    state: Arc<(Mutex<PollerState>, Condvar)>,
+    phase: AtomicU8,
+}
+
+impl PendingMapGuard {
+    const IDLE: u8 = 0;
+    const ACTIVE: u8 = 1;
+    const RELEASED: u8 = 2;
+
+    fn new_inactive(state: Arc<(Mutex<PollerState>, Condvar)>) -> Arc<Self> {
+        Arc::new(Self {
+            state,
+            phase: AtomicU8::new(Self::IDLE),
+        })
+    }
+
+    /// Increment `pending` and wake the poller once `map_async` has been installed.
+    /// If the callback already fired and called `release()` before activation, this is a no-op.
+    pub(crate) fn activate(&self) {
+        if self.phase.load(Ordering::Acquire) != Self::IDLE {
+            return;
+        }
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self
+            .phase
+            .compare_exchange(Self::IDLE, Self::ACTIVE, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            st.pending = st.pending.saturating_add(1);
+            st.generation = st.generation.wrapping_add(1);
+            cv.notify_one();
+        }
+    }
+
+    /// Decrement the pending count early (from the `map_async` callback OR on waiter timeout/loss).
+    pub(crate) fn release(&self) {
+        if self.phase.load(Ordering::Acquire) == Self::RELEASED {
+            return;
+        }
+        let (lock, _cv) = &*self.state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = self.phase.swap(Self::RELEASED, Ordering::AcqRel);
+        if prev == Self::ACTIVE {
+            st.pending = st.pending.saturating_sub(1);
+        }
+    }
+}
+
+impl Drop for PendingMapGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl GpuCompletionPoller {
+    pub(crate) fn try_new(
+        device: Arc<wgpu::Device>,
+        health: Arc<GpuHealth>,
+        is_software: bool,
+    ) -> Result<Arc<Self>, GpuError> {
+        let timeout = if is_software {
+            SOFTWARE_READBACK_TIMEOUT
+        } else {
+            HARDWARE_READBACK_TIMEOUT
+        };
+        let state = Arc::new((
+            Mutex::new(PollerState {
+                pending: 0,
+                generation: 0,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_device = Arc::clone(&device);
+        let worker_state = Arc::clone(&state);
+        let worker = std::thread::Builder::new()
+            .name("cogzilla-gpu-poller".into())
+            .spawn(move || {
+                let (lock, cv) = &*worker_state;
+                let mut backoff = POLL_INITIAL_BACKOFF;
+                let mut last_gen = 0u64;
+                loop {
+                    let should_poll = {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while st.pending == 0 && !st.shutdown {
+                            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            backoff = POLL_INITIAL_BACKOFF;
+                        }
+                        if st.shutdown {
+                            break;
+                        }
+                        if st.generation != last_gen {
+                            last_gen = st.generation;
+                            backoff = POLL_INITIAL_BACKOFF;
+                        }
+                        st.pending > 0
+                    };
+                    if should_poll {
+                        worker_device.poll(wgpu::Maintain::Poll);
+                    }
+                    let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.shutdown {
+                        break;
+                    }
+                    if st.pending > 0 && st.generation == last_gen {
+                        let _ = cv.wait_timeout(st, backoff);
+                        backoff = (backoff * 2).min(POLL_MAX_BACKOFF);
+                    }
+                }
+            })
+            .map_err(|e| {
+                GpuError::DeviceError(format!("failed to spawn GPU completion poller thread: {e}"))
+            })?;
+
+        Ok(Arc::new(Self {
+            device,
+            health,
+            timeout,
+            state,
+            worker: Mutex::new(Some(worker)),
+        }))
+    }
+
+    #[inline]
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Create an inactive guard to pass into a `map_async` callback; call `guard.activate()`
+    /// immediately AFTER `slice.map_async(...)` so the first poll cannot race ahead of registration.
+    pub(crate) fn prepare_pending(&self) -> Arc<PendingMapGuard> {
+        PendingMapGuard::new_inactive(Arc::clone(&self.state))
+    }
+
+    /// Map `slice` for reading, driving progress via the shared completion poller with
+    /// deadline + device-health checks.
+    pub(crate) fn wait_map_async_with_timeout(
+        &self,
+        slice: &wgpu::BufferSlice<'_>,
+        timeout: Duration,
+    ) -> Result<(), GpuError> {
+        self.health.check()?;
+        let guard = self.prepare_pending();
+        let cb_guard = Arc::clone(&guard);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            cb_guard.release();
+            let _ = tx.send(res);
+        });
+        guard.activate();
+        let res = Self::wait_map_rx(&rx, timeout, &self.health);
+        // Always release on exit so a timed-out/lost waiter never leaves `pending > 0`
+        // while the callback's Arc clone is still held by wgpu.
+        guard.release();
+        res
+    }
+
+    /// Wait on a `map_async` completion channel with deadline + device-health checks.
+    pub(crate) fn wait_map_rx(
+        rx: &mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+        timeout: Duration,
+        health: &GpuHealth,
+    ) -> Result<(), GpuError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            health.check()?;
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    health.check()?;
+                    return Ok(());
+                }
+                Ok(Err(e)) => {
+                    health.check()?;
+                    return Err(GpuError::BufferMap(e.to_string()));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    health.check()?;
+                    return Err(GpuError::BufferMap(
+                        "GPU map_async callback dropped before completion".into(),
+                    ));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(GpuError::BufferMap(format!(
+                    "GPU staging readback timed out after {timeout:?}"
+                )));
+            }
+            let wait = (deadline - now).min(WAIT_HEALTH_SLICE);
+            match rx.recv_timeout(wait) {
+                Ok(Ok(())) => {
+                    // Recheck health after wake so explicit device teardown racing with
+                    // map completion cannot reach `get_mapped_range()` on a destroyed buffer.
+                    health.check()?;
+                    return Ok(());
+                }
+                Ok(Err(e)) => {
+                    health.check()?;
+                    return Err(GpuError::BufferMap(e.to_string()));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    health.check()?;
+                    return Err(GpuError::BufferMap(
+                        "GPU map_async callback dropped before completion".into(),
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        }
+    }
+
+    /// Synchronously map `staging_buf[..byte_len]` for reading via the shared completion poller,
+    /// invoke `f` on the mapped bytes, and unmap the buffer before returning.
+    ///
+    /// On timeout, device loss, or map error, the staging buffer is best-effort unmapped and
+    /// replaced with a freshly allocated buffer so a still-running submission can never satisfy
+    /// a subsequent request's `map_async` on the old buffer.
+    pub(crate) fn readback_staging<R>(
+        &self,
+        staging_buf: &mut wgpu::Buffer,
+        byte_len: u64,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, GpuError> {
+        let map_res = {
+            let slice = staging_buf.slice(..byte_len);
+            self.wait_map_async_with_timeout(&slice, self.timeout)
+        };
+        if let Err(e) = map_res {
+            retire_staging_buffer(&self.device, staging_buf, &self.health);
+            return Err(e);
+        }
+        let out = {
+            let slice = staging_buf.slice(..byte_len);
+            let mapped = slice.get_mapped_range();
+            f(&mapped)
+        };
+        staging_buf.unmap();
+        Ok(out)
+    }
+}
+
+/// Best-effort unmap and replace a timed-out or failed staging buffer with a fresh allocation
+/// of identical size/usage so an in-flight GPU submission can never satisfy a future request's
+/// `map_async` on the retired buffer. If replacement allocation fails (OOM/device loss), the
+/// old buffer is destroyed and the context is marked unhealthy so no future call can copy into
+/// a destroyed handle.
+pub(crate) fn retire_staging_buffer(
     device: &wgpu::Device,
-    staging_buf: &wgpu::Buffer,
+    staging_buf: &mut wgpu::Buffer,
+    health: &GpuHealth,
+) {
+    let size = staging_buf.size();
+    let usage = staging_buf.usage();
+    safe_unmap(device, staging_buf);
+    if let Ok(fresh) = create_buffer_checked(
+        device,
+        &wgpu::BufferDescriptor {
+            label: Some("cogzilla-staging-replacement"),
+            size,
+            usage,
+            mapped_at_creation: false,
+        },
+    ) {
+        *staging_buf = fresh;
+    } else {
+        staging_buf.destroy();
+        health.mark_unhealthy("GPU staging buffer replacement allocation failed");
+    }
+}
+
+impl Drop for GpuCompletionPoller {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.state;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Synchronously map `staging_buf[..byte_len]` for reading via `poller`, invoke `f` on the
+/// mapped bytes, and unmap the buffer before returning (retiring and replacing `staging_buf`
+/// on timeout or map failure).
+pub(crate) fn readback_staging_sync<R>(
+    poller: &GpuCompletionPoller,
+    staging_buf: &mut wgpu::Buffer,
     byte_len: u64,
     f: impl FnOnce(&[u8]) -> R,
 ) -> Result<R, GpuError> {
-    let slice = staging_buf.slice(..byte_len);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-    device.poll(wgpu::Maintain::Wait);
-    let map_res = rx
-        .recv()
-        .map_err(|e| GpuError::BufferMap(e.to_string()))
-        .and_then(|r| r.map_err(|e| GpuError::BufferMap(e.to_string())));
-    if let Err(e) = map_res {
-        safe_unmap(device, staging_buf);
-        return Err(e);
-    }
-    let out = {
-        let mapped = slice.get_mapped_range();
-        f(&mapped)
-    };
-    staging_buf.unmap();
-    Ok(out)
+    poller.readback_staging(staging_buf, byte_len, f)
 }
 
 /// Unpack 4-byte-padded `IndexedU8` GPU output rows into tightly packed `dst_w * dst_h` bytes
@@ -232,5 +575,72 @@ pub(crate) fn unpack_indexed_u8(raw: &[u8], dst_w: usize, dst_h: usize, words_pe
             out.extend_from_slice(&raw[start..start + dst_w]);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_map_rx_times_out_when_pending_through_deadline() {
+        let health = GpuHealth::new();
+        let (_tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let err = GpuCompletionPoller::wait_map_rx(&rx, Duration::from_millis(60), &health)
+            .expect_err("pending map must time out");
+        assert!(matches!(err, GpuError::BufferMap(_)), "got {err:?}");
+        assert!(start.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn wait_map_rx_fails_fast_on_device_loss_while_waiting() {
+        let health = Arc::new(GpuHealth::new());
+        let (_tx, rx) = mpsc::channel();
+        let h = Arc::clone(&health);
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            h.mark_unhealthy("simulated device loss");
+        });
+        let start = Instant::now();
+        let err = GpuCompletionPoller::wait_map_rx(&rx, Duration::from_secs(5), &health)
+            .expect_err("device loss must abort waiter");
+        killer.join().unwrap();
+        assert!(matches!(err, GpuError::DeviceLost(_)), "got {err:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "device loss took too long to wake waiter: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn pending_map_guard_handles_late_callback_after_drop() {
+        let state = Arc::new((
+            Mutex::new(PollerState {
+                pending: 0,
+                generation: 0,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let guard = PendingMapGuard::new_inactive(Arc::clone(&state));
+        guard.activate();
+        assert_eq!(state.0.lock().unwrap().pending, 1);
+        let late_cb_guard = Arc::clone(&guard);
+        // Simulate waiter timing out / cancelling and releasing the guard first.
+        guard.release();
+        assert_eq!(state.0.lock().unwrap().pending, 0);
+        // Late callback fires afterwards and calls release() + drops: must stay at 0 without underflow.
+        late_cb_guard.release();
+        drop(late_cb_guard);
+        drop(guard);
+        assert_eq!(state.0.lock().unwrap().pending, 0);
+
+        // Synchronous callback releasing before activate() must leave pending at 0.
+        let sync_guard = PendingMapGuard::new_inactive(Arc::clone(&state));
+        sync_guard.release();
+        sync_guard.activate();
+        assert_eq!(state.0.lock().unwrap().pending, 0);
     }
 }

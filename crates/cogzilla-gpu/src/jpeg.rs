@@ -4,12 +4,12 @@
 //! DCT -> quantization -> zigzag reordering onto a single WGSL compute pass (`jpeg_dct.wgsl`),
 //! then runs a zero-allocation table-driven Annex K Huffman bitstream writer on CPU.
 
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 
 use crate::context::{GpuContext, GpuError, GpuHealth};
-use crate::wgpu_util::{create_buffer_checked, safe_unmap};
+use crate::wgpu_util::create_buffer_checked;
 
 // Standard JPEG Annex K quantization tables (natural raster order)
 const STD_LUMA_Q: [u8; 64] = [
@@ -506,6 +506,7 @@ pub struct GpuJpegEncoder {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     health: Arc<GpuHealth>,
+    poller: Arc<crate::wgpu_util::GpuCompletionPoller>,
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
     params_buf: wgpu::Buffer,
@@ -514,6 +515,7 @@ pub struct GpuJpegEncoder {
     src_cap_bytes: usize,
     out_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
+    staging_valid: bool,
     out_cap_words: usize,
 }
 
@@ -531,6 +533,7 @@ impl GpuJpegEncoder {
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
         let health = ctx.health_handle();
+        let poller = ctx.poller();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-jpeg-dct-wgsl"),
@@ -582,6 +585,7 @@ impl GpuJpegEncoder {
             device,
             queue,
             health,
+            poller,
             bgl,
             pipeline,
             params_buf,
@@ -590,6 +594,7 @@ impl GpuJpegEncoder {
             src_cap_bytes,
             out_buf,
             staging_buf,
+            staging_valid: false,
             out_cap_words,
         }
     }
@@ -786,39 +791,34 @@ impl GpuJpegEncoder {
             pass.dispatch_workgroups(mcu_w, mcu_h, 1);
         }
         encoder.copy_buffer_to_buffer(&self.out_buf, 0, &self.staging_buf, 0, out_bytes);
+        self.staging_valid = true;
         Ok(out_bytes)
     }
 
     /// Map the JPEG staging buffer after submitting an encoder recorded with
     /// [`Self::record_encode_rgba8_from_buffer`] and emit the Baseline JFIF `.jpg` bytes.
     pub fn readback_jpeg(
-        &self,
+        &mut self,
         out_bytes: u64,
         width: u32,
         height: u32,
         quality: u8,
     ) -> Result<Vec<u8>, GpuError> {
         self.health.check()?;
-        let slice = self.staging_buf.slice(..out_bytes);
-        let (tx, rx) = mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        self.device.poll(wgpu::Maintain::Wait);
-        let map_res = rx
-            .recv()
-            .map_err(|e| GpuError::BufferMap(e.to_string()))
-            .and_then(|r| r.map_err(|e| GpuError::BufferMap(e.to_string())));
-        if let Err(e) = map_res {
-            safe_unmap(&self.device, &self.staging_buf);
-            return Err(e);
+        if !self.staging_valid {
+            return Err(GpuError::BufferMap(
+                "JPEG staging buffer has no valid recorded copy; re-encode required".into(),
+            ));
         }
-
-        let mapped = slice.get_mapped_range();
-        let jpg = huffman_encode_coeffs(&mapped, width, height, quality);
-        drop(mapped);
-        self.staging_buf.unmap();
-        Ok(jpg)
+        let res = self
+            .poller
+            .readback_staging(&mut self.staging_buf, out_bytes, |mapped| {
+                huffman_encode_coeffs(mapped, width, height, quality)
+            });
+        if res.is_err() {
+            self.staging_valid = false;
+        }
+        res
     }
 
     fn encode_rgba8_from_buffer_inner(

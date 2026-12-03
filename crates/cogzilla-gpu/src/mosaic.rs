@@ -216,6 +216,7 @@ pub struct GpuMosaicCompositor {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     health: Arc<GpuHealth>,
+    poller: Arc<crate::wgpu_util::GpuCompletionPoller>,
     bind_group_layout: wgpu::BindGroupLayout,
     f32_pipeline: wgpu::ComputePipeline,
     rgba8_pipeline: wgpu::ComputePipeline,
@@ -229,7 +230,7 @@ pub struct GpuMosaicCompositor {
     max_scene_bytes: u64,
     min_storage_align: u64,
     out_buf: wgpu::Buffer,
-    staging_buf: wgpu::Buffer,
+    staging_buf: std::sync::Mutex<wgpu::Buffer>,
     out_words_cap: usize,
 }
 
@@ -247,6 +248,7 @@ impl GpuMosaicCompositor {
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
         let health = ctx.health_handle();
+        let poller = ctx.poller();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-mosaic-wgsl"),
@@ -338,6 +340,7 @@ impl GpuMosaicCompositor {
             device,
             queue,
             health,
+            poller,
             bind_group_layout,
             f32_pipeline,
             rgba8_pipeline,
@@ -351,7 +354,7 @@ impl GpuMosaicCompositor {
             max_scene_bytes,
             min_storage_align,
             out_buf,
-            staging_buf,
+            staging_buf: std::sync::Mutex::new(staging_buf),
             out_words_cap: init_words,
         }
     }
@@ -420,7 +423,7 @@ impl GpuMosaicCompositor {
                 },
             )?;
             self.out_buf = out_buf;
-            self.staging_buf = staging_buf;
+            *self.staging_buf.get_mut().unwrap_or_else(|e| e.into_inner()) = staging_buf;
             self.out_words_cap = words;
         }
         Ok(())
@@ -1242,6 +1245,7 @@ impl GpuMosaicCompositor {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("cogzilla-mosaic-bands-enc"),
             });
+        let mut staging = self.staging_buf.lock().unwrap_or_else(|e| e.into_inner());
         for (b, binding) in bindings.iter().enumerate() {
             let bind_group = self.make_bind_group(binding.clone());
             {
@@ -1256,7 +1260,7 @@ impl GpuMosaicCompositor {
             encoder.copy_buffer_to_buffer(
                 &self.out_buf,
                 0,
-                &self.staging_buf,
+                &staging,
                 (b as u64) * band_bytes,
                 band_bytes,
             );
@@ -1264,8 +1268,8 @@ impl GpuMosaicCompositor {
         self.queue.submit(Some(encoder.finish()));
 
         crate::wgpu_util::readback_staging_sync(
-            &self.device,
-            &self.staging_buf,
+            &self.poller,
+            &mut staging,
             total_bytes,
             |mapped| {
                 let all_f32: &[f32] = bytemuck::cast_slice(mapped);
@@ -1318,6 +1322,7 @@ impl GpuMosaicCompositor {
         out_bytes: usize,
     ) -> Result<Vec<u8>, GpuError> {
         let bind_group = self.make_bind_group(scene_binding);
+        let mut staging = self.staging_buf.lock().unwrap_or_else(|e| e.into_inner());
 
         let mut encoder = self
             .device
@@ -1333,12 +1338,12 @@ impl GpuMosaicCompositor {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
-        encoder.copy_buffer_to_buffer(&self.out_buf, 0, &self.staging_buf, 0, out_bytes as u64);
+        encoder.copy_buffer_to_buffer(&self.out_buf, 0, &staging, 0, out_bytes as u64);
         self.queue.submit(Some(encoder.finish()));
 
         crate::wgpu_util::readback_staging_sync(
-            &self.device,
-            &self.staging_buf,
+            &self.poller,
+            &mut staging,
             out_bytes as u64,
             |mapped| mapped.to_vec(),
         )

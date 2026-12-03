@@ -80,6 +80,7 @@ pub struct GpuTemporalReducer {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     health: Arc<GpuHealth>,
+    poller: Arc<crate::wgpu_util::GpuCompletionPoller>,
     bgl: wgpu::BindGroupLayout,
     pipe_shift: wgpu::ComputePipeline,
     pipe_accum: wgpu::ComputePipeline,
@@ -115,6 +116,7 @@ impl GpuTemporalReducer {
         let device = Arc::clone(&ctx.device);
         let queue = Arc::clone(&ctx.queue);
         let health = ctx.health_handle();
+        let poller = ctx.poller();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-temporal-welford-wgsl"),
@@ -176,6 +178,7 @@ impl GpuTemporalReducer {
             device,
             queue,
             health,
+            poller,
             bgl,
             pipe_shift,
             pipe_accum,
@@ -628,7 +631,7 @@ impl GpuTemporalReducer {
         &mut self,
         state_buf: &wgpu::Buffer,
         out_buf: &wgpu::Buffer,
-        staging_buf: &wgpu::Buffer,
+        staging_buf: &mut wgpu::Buffer,
         op: TemporalOp,
         tw: u32,
         total_out_elems: usize,
@@ -679,7 +682,7 @@ impl GpuTemporalReducer {
         encoder.copy_buffer_to_buffer(out_buf, 0, staging_buf, 0, copy_bytes);
         self.queue.submit(Some(encoder.finish()));
 
-        readback_staging_sync(&self.device, staging_buf, copy_bytes, |raw| {
+        readback_staging_sync(&self.poller, staging_buf, copy_bytes, |raw| {
             raw.chunks_exact(4)
                 .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
                 .collect::<Vec<f32>>()
@@ -694,14 +697,19 @@ impl GpuTemporalReducer {
         tw: u32,
     ) -> Result<Vec<f32>, GpuError> {
         self.health.check()?;
-        self.finish_grid_into(
+        let mut staging_buf = grid.staging_buf.clone();
+        let res = self.finish_grid_into(
             &grid.state_buf,
             &grid.out_buf,
-            &grid.staging_buf,
+            &mut staging_buf,
             op,
             tw,
             grid.total_state_elems,
-        )
+        );
+        if matches!(res, Err(GpuError::BufferMap(_) | GpuError::DeviceLost(_))) {
+            grid.staging_buf.destroy();
+        }
+        res
     }
 
     /// Finalize all streaming spatial slots `(state_base, state_row_stride, vw, vh)` inside **ONE**
@@ -720,15 +728,19 @@ impl GpuTemporalReducer {
         self.ensure_state_and_out(total_out_elems, 1)?;
         let state_buf = self.state_buf.clone();
         let out_buf = self.out_buf.clone();
-        let staging_buf = self.staging_buf.clone();
-        self.finish_grid_into(
+        let mut staging_buf = self.staging_buf.clone();
+        let res = self.finish_grid_into(
             &state_buf,
             &out_buf,
-            &staging_buf,
+            &mut staging_buf,
             op,
             slots[0].1,
             total_out_elems,
-        )
+        );
+        if res.is_err() {
+            self.staging_buf = staging_buf;
+        }
+        res
     }
 
     /// 1-submit reduction of an in-memory 3D `(T, H, W)` slice stack into `[f32; width * height]`.
@@ -862,7 +874,7 @@ impl GpuTemporalReducer {
             encoder.copy_buffer_to_buffer(&self.out_buf, 0, &self.staging_buf, 0, copy_bytes);
             self.queue.submit(Some(encoder.finish()));
 
-            let out = readback_staging_sync(&self.device, &self.staging_buf, copy_bytes, |raw| {
+            let out = readback_staging_sync(&self.poller, &mut self.staging_buf, copy_bytes, |raw| {
                 raw.chunks_exact(4)
                     .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
                     .collect::<Vec<f32>>()
