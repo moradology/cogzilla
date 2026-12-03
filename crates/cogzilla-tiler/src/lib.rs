@@ -273,7 +273,7 @@ pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodedTile, OpennessKind,
     PansharpenMethod, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
 };
-pub use cogzilla_tiff::{Compression, Predictor, geotiff};
+pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, geotiff};
 pub use cogzilla_tms::{
     ALL_TMS, GeoBox, TmsDef, TmsError, auto_utm_epsg, lookup_tms, lookup_tms_or_err,
 };

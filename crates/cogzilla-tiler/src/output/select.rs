@@ -40,6 +40,10 @@ pub fn data_band_count(ifd: &cogzilla_tiff::IfdMeta) -> u16 {
 }
 
 /// Return the COG whose resolution, CRS, and bounds anchor the output target grid.
+///
+/// # Panics
+///
+/// Panics if `cogs` is empty.
 pub fn target_grid_cog<'a>(
     cogs: &'a [Arc<cogzilla_io::OpenedCog>],
     bands: &RenderStyle,
@@ -94,6 +98,8 @@ pub fn may_be_f32_array(data: &[u8]) -> bool {
 }
 
 /// An array the renderers wrote in float32, as `.npy` or as a GeoTIFF, rewritten in `kind`.
+///
+/// Returns `data` unchanged if `kind` is `None` or if decoding/retyping fails.
 pub fn array_in_its_type(
     data: Bytes,
     kind: Option<SampleType>,
@@ -105,6 +111,8 @@ pub fn array_in_its_type(
 
 /// [`array_in_its_type`], each value first rounded by `rounding` and put in `kind` as
 /// numpy's `astype` puts it ([`crate::array_type::astype`]).
+///
+/// Returns `data` unchanged if `kind` is `None` or if decoding/retyping fails.
 pub fn array_in_its_type_rounded(
     data: Bytes,
     kind: Option<SampleType>,
