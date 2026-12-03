@@ -636,7 +636,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                     })
                 }
                 _ => Err(TilerError::BadRequest(
-                    "RenderStyle::Vector requires TilerOutputFormat::Mvt or GeoJson".into(),
+                    "vector style requires MVT or GeoJSON output format".into(),
                 )),
             };
         }
@@ -736,7 +736,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             | RenderStyle::ComplexCoherence { .. }
             | RenderStyle::Vector { .. } => {
                 return Err(TilerError::NotImplemented(format!(
-                    "ZarrReader::render does not support {:?}",
+                    "Zarr render does not support style {:?}",
                     plan.style
                 )));
             }
@@ -793,14 +793,14 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             }
             TilerOutputFormat::Raster(f @ (OutputFormat::RawF64 | OutputFormat::NpyF64)) => {
                 return Err(TilerError::NotImplemented(format!(
-                    "ZarrReader::render does not support {f:?} directly; use TilerOutputFormat::GeoTiff or OutputFormat::Npy"
+                    "Zarr render does not support format '{f:?}' directly; use GeoTIFF or NPY"
                 )));
             }
             TilerOutputFormat::Raster(f) => (*f, raster_content_type(*f), false),
             TilerOutputFormat::Auto => (OutputFormat::Png, "image/png", false),
             TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => {
                 return Err(TilerError::BadRequest(
-                    "vector format requires RenderStyle::Vector".into(),
+                    "vector output format requires a vector style".into(),
                 ));
             }
         };

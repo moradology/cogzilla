@@ -434,7 +434,7 @@ pub(crate) fn render_style_to_band_request(style: &RenderStyle) -> Result<BandRe
         },
         RenderStyle::Vector { .. } => {
             return Err(TilerError::BadRequest(
-                "RenderStyle::Vector must be handled by the vector extraction path".into(),
+                "vector style must be handled by the vector extraction path".into(),
             ));
         }
     })
@@ -763,7 +763,7 @@ pub(crate) fn encode_vector_grid(
         )?,
         _ => {
             return Err(TilerError::BadRequest(
-                "RenderStyle::Vector requires TilerOutputFormat::Mvt or GeoJson".into(),
+                "vector style requires MVT or GeoJSON output format".into(),
             ));
         }
     };
@@ -933,7 +933,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 BandSelection::Indices(indices) => {
                     if indices.is_empty() {
                         return Err(TilerError::BadRequest(
-                            "BandSelection::Indices must be non-empty".into(),
+                            "band selection indices must be non-empty".into(),
                         ));
                     }
                     let meta = band_meta_builder.build_band_meta(indices);
@@ -1261,7 +1261,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 TilerOutputFormat::Auto => OutputFormat::Png,
                 _ => {
                     return Err(TilerError::BadRequest(
-                        "vector output format requires RenderStyle::Vector".into(),
+                        "vector output format requires a vector style".into(),
                     ));
                 }
             };
