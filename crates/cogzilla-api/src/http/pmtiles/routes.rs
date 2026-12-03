@@ -924,9 +924,9 @@ mod tests {
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(headers.get(ALLOW).unwrap(), "GET, HEAD");
 
-        // Invalid numeric query parameter -> 400 Bad Request
+        // Invalid numeric query parameter -> 422 Unprocessable Entity (unified with /cog, /stac, /zarr, #1682)
         let (status, _, _) = send_req(&engine, Method::GET, "/pmtiles/info?buffer=notanumber", None).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
         // Invalid terrain_encoding -> 400 Bad Request
         let (status, _, body) = send_req(&engine, Method::GET, "/pmtiles/info?terrain_encoding=bogus", None).await;
@@ -1022,11 +1022,21 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 for {bad_uri}");
         }
 
-        // WMTSCapabilities.xml with inverted minzoom/maxzoom and tile_scale=2
-        let (status, headers, body) = send_req(
+        // WMTSCapabilities.xml rejects inverted minzoom > maxzoom (#1682)
+        let (status, _, _) = send_req(
             &engine,
             Method::GET,
             &format!("/pmtiles/WMTSCapabilities.xml?url={png_url}&minzoom=3&maxzoom=1&tile_scale=2"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // WMTSCapabilities.xml with valid minzoom/maxzoom and tile_scale=2
+        let (status, headers, body) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/WMTSCapabilities.xml?url={png_url}&minzoom=1&maxzoom=3&tile_scale=2"),
             None,
         )
         .await;
