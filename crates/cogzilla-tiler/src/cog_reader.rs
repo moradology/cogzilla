@@ -81,70 +81,247 @@ impl<S: CogBlockStore> CogReader<S> {
     ) -> Result<(EncodedOutput, crate::dispatch::ExecutionReceipt), TilerError> {
         let _product =
             crate::output::product::ValidatedProduct::classify(&plan.style, &plan.format)?;
-        if plan.buffer_px == 0 {
-            let grid = crate::plan::grid::ValidatedGrid::try_new(geobox)?;
-            let cog = self.ctx.store.with_nodata(&self.cog, plan.nodata_override);
-            let effective_nodata = normalize_nodata_override(&cog, plan.nodata_override);
+        let geobox = if plan.buffer_px > 0 {
+            geobox.pad_pixels(plan.buffer_px).unwrap_or_else(|_| geobox.clone())
+        } else {
+            geobox.clone()
+        };
+        let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
+        let cog = self.ctx.store.with_nodata(&self.cog, plan.nodata_override);
+        let effective_nodata = normalize_nodata_override(&cog, plan.nodata_override);
 
-            if matches!(plan.format, TilerOutputFormat::Auto)
-                && let Some(out) =
-                    try_auto_jpeg_passthrough_inner(&self.ctx, &cog, geobox, plan, effective_nodata)
-                        .await?
-            {
-                return Ok((out, crate::dispatch::ExecutionReceipt::passthrough()));
-            }
-
-            if let TilerOutputFormat::Raster(raster_fmt) = plan.format {
-                let fast_check = crate::plan::XyzFastPathCheck {
-                    style: &plan.style,
-                    format: raster_fmt,
+        // 1. Vector extraction path (MVT 2.1 / GeoJSON contours, isobands, polygonize; #813)
+        #[cfg(target_arch = "wasm32")]
+        if matches!(plan.style, RenderStyle::Vector { .. }) {
+            return Err(TilerError::NotImplemented(
+                "vector tile extraction is not enabled on wasm32".into(),
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let RenderStyle::Vector {
+            band_1based,
+            math,
+            mode,
+            spec,
+            mvt_buffer,
+            corner_lattice,
+            ..
+        } = &plan.style
+        {
+            let tile_bbox = grid.require_north_up("CogReader::render(Vector)")?.bbox();
+            let band_req = match math {
+                Some(prog) => BandRequest::CustomExpr {
+                    prog: prog.clone(),
+                    rescale: (0.0, 1.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                None => BandRequest::Single {
+                    band_1based: *band_1based,
+                    rescale: (0.0, 1.0),
+                    colormap: ColormapName::Grayscale,
+                },
+            };
+            let (render_bbox, grid_w, grid_h) = if *corner_lattice {
+                let n = geobox.width.max(geobox.height);
+                let (exp_bbox, n_verts) = expanded_corner_bbox(tile_bbox, n);
+                (exp_bbox, n_verts, n_verts)
+            } else {
+                (tile_bbox, geobox.width, geobox.height)
+            };
+            let grid_vals = sample_cog_scalar_grid_with_ortho(
+                &self.ctx,
+                std::slice::from_ref(&cog),
+                &crate::vector::CogScalarGridRequest {
+                    render_bbox,
+                    grid_crs: &geobox.crs,
+                    width: grid_w,
+                    height: grid_h,
+                    bands: &band_req,
                     resample: plan.resample,
+                    nodata_override: effective_nodata,
                     unscale: plan.unscale,
-                    tile_size: geobox.width,
-                    has_buffer: false,
-                    has_nodata_override: effective_nodata.is_some(),
-                    has_custom_colormap: plan.custom_colormap.is_some(),
-                    has_color_formula: plan.color_formula.is_some(),
-                    return_mask: plan.return_mask,
-                    mosaic_mode: false,
-                };
-                let folded_style = fold_plan_unscale_for_cogs(
-                    &plan.style,
-                    plan.unscale,
-                    raster_fmt,
-                    std::slice::from_ref(&cog),
-                );
-                let eff_style: &RenderStyle = folded_style.as_deref().unwrap_or(&plan.style);
-                if fast_check.can_use_fast_path()
-                    && let Some(tile) = grid.webmercator_xyz()
-                {
-                    let dispatch = TileDispatch {
-                        tile,
-                        tile_size: geobox.width,
-                        style: eff_style,
-                        resample: plan.resample,
-                        format: raster_fmt,
-                        unscale: plan.unscale,
-                    };
-                    let (bytes, receipt) = self
-                        .ctx
-                        .render_tile_style_with_ortho_and_receipt(&cog, dispatch, &plan.ortho)
-                        .await?;
-                    return Ok((
-                        EncodedOutput {
-                            bytes,
-                            content_type: raster_content_type(raster_fmt),
-                            path: receipt.to_render_path(),
-                        },
-                        receipt,
-                    ));
-                }
-            }
+                    ortho: &plan.ortho,
+                },
+            )
+            .await?;
+            let out = encode_vector_grid(
+                grid_vals,
+                &EncodeVectorGridParams {
+                    target_geobox: &geobox,
+                    clip_bbox: tile_bbox,
+                    grid_w,
+                    grid_h,
+                    mode: *mode,
+                    spec,
+                    mvt_buffer: *mvt_buffer,
+                    corner_lattice: *corner_lattice,
+                    format: &plan.format,
+                },
+            )?;
+            let receipt = crate::dispatch::ExecutionReceipt::from_render_path(out.path);
+            return Ok((out, receipt));
         }
 
-        let out = self.render(geobox, plan).await?;
-        let receipt = crate::dispatch::ExecutionReceipt::from_render_path(out.path);
-        Ok((out, receipt))
+        // 2. GeoTIFF / COG output via cogzilla-kernel::geotiff (#850)
+        #[cfg(target_arch = "wasm32")]
+        if matches!(plan.format, TilerOutputFormat::GeoTiff(_)) {
+            return Err(TilerError::NotImplemented(
+                "GeoTIFF output encoding is not enabled on wasm32".into(),
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let TilerOutputFormat::GeoTiff(ref gt_opts) = plan.format {
+            let nu_bbox = grid.require_north_up("CogReader::render(GeoTiff)")?.bbox();
+            let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
+            let (raw, path) = render_crs_bbox_style_with_ortho_and_path(
+                &self.ctx,
+                std::slice::from_ref(&cog),
+                &crate::bbox::BboxRenderRequest {
+                    bbox: nu_bbox,
+                    dst_crs: &geobox.crs,
+                    native_preview: false,
+                    width: geobox.width,
+                    height: geobox.height,
+                    poly_mask: None,
+                    style: &plan.style,
+                    resample: plan.resample,
+                    format: OutputFormat::RawF32,
+                    nodata_override: effective_nodata,
+                    custom_lut: None,
+                    color_formula: None,
+                    return_mask: plan.return_mask,
+                    unscale: plan.unscale,
+                    ortho: &plan.ortho,
+                },
+            )
+            .await?;
+            let tif_bytes = write_geotiff_typed_f32_chw_with_options(
+                &raw,
+                SampleType::Float32,
+                None,
+                if plan.unscale {
+                    None
+                } else {
+                    plan.nodata_override
+                        .or(cog.index.nodata_f64)
+                        .or_else(|| cog.index.nodata.map(f64::from))
+                },
+                |v| v,
+                cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                    width: geobox.width,
+                    height: geobox.height,
+                    bbox: nu_bbox,
+                    epsg,
+                    return_mask: plan.return_mask,
+                    options: *gt_opts,
+                },
+            );
+            let receipt = crate::dispatch::ExecutionReceipt::from_render_path(path);
+            return Ok((
+                EncodedOutput {
+                    bytes: tif_bytes,
+                    content_type: "image/tiff; application=geotiff",
+                    path,
+                },
+                receipt,
+            ));
+        }
+
+        // 3. Zero-decode JPEG/WebP passthrough + fused single-pass SIMD/GPU XYZ tile fast path
+        if matches!(plan.format, TilerOutputFormat::Auto)
+            && let Some(out) =
+                try_auto_jpeg_passthrough_inner(&self.ctx, &cog, &geobox, plan, effective_nodata)
+                    .await?
+        {
+            return Ok((out, crate::dispatch::ExecutionReceipt::passthrough()));
+        }
+        let raster_fmt = match plan.format {
+            TilerOutputFormat::Raster(f) => f,
+            TilerOutputFormat::Auto => OutputFormat::Png,
+            _ => {
+                return Err(TilerError::BadRequest(
+                    "vector output format requires a vector style".into(),
+                ));
+            }
+        };
+        let fast_check = crate::plan::XyzFastPathCheck {
+            style: &plan.style,
+            format: raster_fmt,
+            resample: plan.resample,
+            unscale: plan.unscale,
+            tile_size: geobox.width,
+            has_buffer: plan.buffer_px != 0,
+            has_nodata_override: effective_nodata.is_some(),
+            has_custom_colormap: plan.custom_colormap.is_some(),
+            has_color_formula: plan.color_formula.is_some(),
+            return_mask: plan.return_mask,
+            mosaic_mode: false,
+        };
+        let folded_style = fold_plan_unscale_for_cogs(
+            &plan.style,
+            plan.unscale,
+            raster_fmt,
+            std::slice::from_ref(&cog),
+        );
+        let eff_style: &RenderStyle = folded_style.as_deref().unwrap_or(&plan.style);
+        if fast_check.can_use_fast_path()
+            && let Some(tile) = grid.webmercator_xyz()
+        {
+            let dispatch = TileDispatch {
+                tile,
+                tile_size: geobox.width,
+                style: eff_style,
+                resample: plan.resample,
+                format: raster_fmt,
+                unscale: plan.unscale,
+            };
+            let (bytes, receipt) = self
+                .ctx
+                .render_tile_style_with_ortho_and_receipt(&cog, dispatch, &plan.ortho)
+                .await?;
+            return Ok((
+                EncodedOutput {
+                    bytes,
+                    content_type: raster_content_type(raster_fmt),
+                    path: receipt.to_render_path(),
+                },
+                receipt,
+            ));
+        }
+
+        // 4. General fused CRS bbox fast path (arbitrary CRS, non-square, buffered, rotated)
+        let (bytes, path) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
+            &self.ctx,
+            std::slice::from_ref(&cog),
+            &crate::bbox::BboxRenderRequest {
+                bbox: grid.envelope(),
+                dst_crs: &geobox.crs,
+                native_preview: false,
+                width: geobox.width,
+                height: geobox.height,
+                poly_mask: None,
+                style: eff_style,
+                resample: plan.resample,
+                format: raster_fmt,
+                nodata_override: effective_nodata,
+                custom_lut: plan.custom_colormap.as_ref(),
+                color_formula: plan.color_formula.as_ref(),
+                return_mask: plan.return_mask,
+                unscale: plan.unscale,
+                ortho: &plan.ortho,
+            },
+            grid.general_affine(),
+        )
+        .await?;
+        let receipt = crate::dispatch::ExecutionReceipt::from_render_path(path);
+        Ok((
+            EncodedOutput {
+                bytes,
+                content_type: raster_content_type(raster_fmt),
+                path,
+            },
+            receipt,
+        ))
     }
 
     /// Try zero-decode JPEG passthrough for an `Auto`-format tile request (#954).
@@ -857,6 +1034,11 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                         | SampleType::CFloat64
                 )
             {
+                if w > 4096 || h > 4096 {
+                    return Err(TilerError::BadRequest(format!(
+                        "CogReader::read complex output dimensions {w}x{h} exceed 4096x4096 limit"
+                    )));
+                }
                 let req_re = RenderStyle::Complex {
                     band_1based,
                     mode: ComplexMode::Real,
@@ -916,6 +1098,14 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     ),
                 )
                 .await?;
+                let expected_bytes = pixels.saturating_mul(4);
+                if raw_re.len() != expected_bytes || raw_im.len() != expected_bytes {
+                    return Err(TilerError::BadRequest(format!(
+                        "complex component byte length mismatch: expected {expected_bytes}, got re={} im={}",
+                        raw_re.len(),
+                        raw_im.len()
+                    )));
+                }
                 let mut pairs = Vec::with_capacity(pixels);
                 let mut alpha = vec![255u8; pixels];
                 let mut any_invalid = false;
@@ -937,15 +1127,15 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 } else {
                     RasterMask::AllValid
                 };
-                return Ok(RasterBuffer {
+                return RasterBuffer::try_new(
                     geobox,
-                    storage: RasterStorage::ContiguousChw {
+                    RasterStorage::ContiguousChw {
                         bands: 1,
                         data: RasterPlanes::ComplexF32(pairs),
                     },
                     mask,
-                    band_meta: band_meta_builder.build_band_meta(&[band_1based]),
-                });
+                    band_meta_builder.build_band_meta(&[band_1based]),
+                );
             }
 
             let (style, out_bands, band_meta) = match &opts.bands {
@@ -1146,233 +1336,12 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         geobox: &GeoBox,
         plan: &RenderPlan,
     ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend {
-        let ctx = Arc::clone(&self.ctx);
-        let cog = Arc::clone(&self.cog);
-        let geobox = if plan.buffer_px > 0 {
-            geobox.pad_pixels(plan.buffer_px).unwrap_or_else(|_| geobox.clone())
-        } else {
-            geobox.clone()
-        };
+        let reader = self.clone();
+        let geobox = geobox.clone();
         let plan = plan.clone();
         async move {
-            let _product =
-                crate::output::product::ValidatedProduct::classify(&plan.style, &plan.format)?;
-            let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
-            let cog = ctx.store.with_nodata(&cog, plan.nodata_override);
-            let effective_nodata = normalize_nodata_override(&cog, plan.nodata_override);
-
-            // 1. Vector extraction path (MVT 2.1 / GeoJSON contours, isobands, polygonize; #813)
-            #[cfg(target_arch = "wasm32")]
-            if matches!(plan.style, RenderStyle::Vector { .. }) {
-                return Err(TilerError::NotImplemented(
-                    "vector tile extraction is not enabled on wasm32".into(),
-                ));
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if let RenderStyle::Vector {
-                band_1based,
-                math,
-                mode,
-                spec,
-                mvt_buffer,
-                corner_lattice,
-                ..
-            } = &plan.style
-            {
-                let band_req = match math {
-                    Some(prog) => BandRequest::CustomExpr {
-                        prog: prog.clone(),
-                        rescale: (0.0, 1.0),
-                        colormap: ColormapName::Grayscale,
-                    },
-                    None => BandRequest::Single {
-                        band_1based: *band_1based,
-                        rescale: (0.0, 1.0),
-                        colormap: ColormapName::Grayscale,
-                    },
-                };
-                let tile_bbox = geobox.bounds();
-                let (render_bbox, grid_w, grid_h) = if *corner_lattice {
-                    let n = geobox.width.max(geobox.height);
-                    let (exp_bbox, n_verts) = expanded_corner_bbox(tile_bbox, n);
-                    (exp_bbox, n_verts, n_verts)
-                } else {
-                    (tile_bbox, geobox.width, geobox.height)
-                };
-                let grid_vals = sample_cog_scalar_grid_with_ortho(
-                    &ctx,
-                    std::slice::from_ref(&cog),
-                    &crate::vector::CogScalarGridRequest {
-                        render_bbox,
-                        grid_crs: &geobox.crs,
-                        width: grid_w,
-                        height: grid_h,
-                        bands: &band_req,
-                        resample: plan.resample,
-                        nodata_override: effective_nodata,
-                        unscale: plan.unscale,
-                        ortho: &plan.ortho,
-                    },
-                )
-                .await?;
-                return encode_vector_grid(
-                    grid_vals,
-                    &EncodeVectorGridParams {
-                        target_geobox: &geobox,
-                        clip_bbox: tile_bbox,
-                        grid_w,
-                        grid_h,
-                        mode: *mode,
-                        spec,
-                        mvt_buffer: *mvt_buffer,
-                        corner_lattice: *corner_lattice,
-                        format: &plan.format,
-                    },
-                );
-            }
-
-            // 2. GeoTIFF / COG output via cogzilla-kernel::geotiff (#850)
-            #[cfg(target_arch = "wasm32")]
-            if matches!(plan.format, TilerOutputFormat::GeoTiff(_)) {
-                return Err(TilerError::NotImplemented(
-                    "GeoTIFF output encoding is not enabled on wasm32".into(),
-                ));
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if let TilerOutputFormat::GeoTiff(ref gt_opts) = plan.format {
-                let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
-                let (raw, path) = render_crs_bbox_style_with_ortho_and_path(
-                    &ctx,
-                    std::slice::from_ref(&cog),
-                    &crate::bbox::BboxRenderRequest {
-                        bbox: geobox.bounds(),
-                        dst_crs: &geobox.crs,
-                        native_preview: false,
-                        width: geobox.width,
-                        height: geobox.height,
-                        poly_mask: None,
-                        style: &plan.style,
-                        resample: plan.resample,
-                        format: OutputFormat::RawF32,
-                        nodata_override: effective_nodata,
-                        custom_lut: None,
-                        color_formula: None,
-                        return_mask: plan.return_mask,
-                        unscale: plan.unscale,
-                        ortho: &plan.ortho,
-                    },
-                )
-                .await?;
-                let tif_bytes = write_geotiff_typed_f32_chw_with_options(
-                    &raw,
-                    SampleType::Float32,
-                    None,
-                    if plan.unscale {
-                        None
-                    } else {
-                        plan.nodata_override
-                            .or(cog.index.nodata_f64)
-                            .or_else(|| cog.index.nodata.map(f64::from))
-                    },
-                    |v| v,
-                    cogzilla_tiff::geotiff::GeoTiffGridSpec {
-                        width: geobox.width,
-                        height: geobox.height,
-                        bbox: geobox.bounds(),
-                        epsg,
-                        return_mask: plan.return_mask,
-                        options: *gt_opts,
-                    },
-                );
-                return Ok(EncodedOutput {
-                    bytes: tif_bytes,
-                    content_type: "image/tiff; application=geotiff",
-                    path,
-                });
-            }
-
-            // 3. Zero-decode JPEG/WebP passthrough + fused single-pass SIMD/GPU XYZ tile fast path
-            if matches!(plan.format, TilerOutputFormat::Auto)
-                && let Some(out) =
-                    try_auto_jpeg_passthrough_inner(&ctx, &cog, &geobox, &plan, effective_nodata)
-                        .await?
-            {
-                return Ok(out);
-            }
-            let raster_fmt = match plan.format {
-                TilerOutputFormat::Raster(f) => f,
-                TilerOutputFormat::Auto => OutputFormat::Png,
-                _ => {
-                    return Err(TilerError::BadRequest(
-                        "vector output format requires a vector style".into(),
-                    ));
-                }
-            };
-            let fast_check = crate::plan::XyzFastPathCheck {
-                style: &plan.style,
-                format: raster_fmt,
-                resample: plan.resample,
-                unscale: plan.unscale,
-                tile_size: geobox.width,
-                has_buffer: plan.buffer_px != 0,
-                has_nodata_override: effective_nodata.is_some(),
-                has_custom_colormap: plan.custom_colormap.is_some(),
-                has_color_formula: plan.color_formula.is_some(),
-                return_mask: plan.return_mask,
-                mosaic_mode: false,
-            };
-            let folded_style = fold_plan_unscale_for_cogs(&plan.style, plan.unscale, raster_fmt, std::slice::from_ref(&cog));
-            let eff_style: &RenderStyle = folded_style.as_deref().unwrap_or(&plan.style);
-            if fast_check.can_use_fast_path()
-                && let Some(tile) = match_webmercator_xyz_tile(&geobox)
-            {
-                let dispatch = TileDispatch {
-                    tile,
-                    tile_size: geobox.width,
-                    style: eff_style,
-                    resample: plan.resample,
-                    format: raster_fmt,
-                    unscale: plan.unscale,
-                };
-                let (bytes, path) = ctx
-                    .render_tile_style_with_ortho_and_path(&cog, dispatch, &plan.ortho)
-                    .await?;
-                return Ok(EncodedOutput {
-                    bytes,
-                    content_type: raster_content_type(raster_fmt),
-                    path,
-                });
-            }
-
-            // 4. General fused CRS bbox fast path (arbitrary CRS, non-square, buffered, rotated)
-            let (bytes, path) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
-                &ctx,
-                std::slice::from_ref(&cog),
-                &crate::bbox::BboxRenderRequest {
-                    bbox: grid.envelope(),
-                    dst_crs: &geobox.crs,
-                    native_preview: false,
-                    width: geobox.width,
-                    height: geobox.height,
-                    poly_mask: None,
-                    style: eff_style,
-                    resample: plan.resample,
-                    format: raster_fmt,
-                    nodata_override: effective_nodata,
-                    custom_lut: plan.custom_colormap.as_ref(),
-                    color_formula: plan.color_formula.as_ref(),
-                    return_mask: plan.return_mask,
-                    unscale: plan.unscale,
-                    ortho: &plan.ortho,
-                },
-                grid.general_affine(),
-            )
-            .await?;
-            Ok(EncodedOutput {
-                bytes,
-                content_type: raster_content_type(raster_fmt),
-                path,
-            })
+            let (out, _receipt) = reader.render_with_receipt(&geobox, &plan).await?;
+            Ok(out)
         }
     }
 

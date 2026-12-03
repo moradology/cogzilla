@@ -15,7 +15,10 @@ use cogzilla_zonal::PolygonMask;
 use crate::block_store::CogBlockStore;
 use crate::cog::{TileRequest, TilerContext};
 use crate::error::TilerError;
-use crate::array_type::{default_rescale_for_dtype, wider_type};
+use crate::array_type::{DtypeRule, default_rescale_for_dtype};
+use crate::mosaic::fold::{
+    ClosedFold, FoldStep, OpenFold, initial_mosaic_ahead, ramp_mosaic_ahead,
+};
 use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, wanted_bands};
 
 use super::encoding::{
@@ -637,7 +640,12 @@ impl PlanesTile {
         }
         let parts = futures_util::future::try_join_all(reads).await?;
         let sample_type = parts.first().map_or(SampleType::Uint8, |(_, st, _)| *st);
-        let widest = parts.iter().map(|(_, st, _)| *st).reduce(wider_type).unwrap_or(sample_type);
+        let widest = parts
+            .iter()
+            .map(|(_, st, _)| *st)
+            .collect::<DtypeRule>()
+            .resolve()
+            .unwrap_or(sample_type);
         let integer = self.expression.is_none()
             && !self.window.unscale()
             && parts.iter().all(|(_, st, own)| *own && !matches!(st, SampleType::Float32 | SampleType::Float64));
@@ -664,9 +672,10 @@ impl PlanesTile {
         let mut reading: futures_util::stream::FuturesOrdered<Reading<'_, ItemBands>> =
             futures_util::stream::FuturesOrdered::new();
         let mut next = 0;
-        let mut fold: Option<(Fold, SampleType, SampleType)> = None;
+        let mut open_fold: Option<OpenFold<f32>> = None;
+        let mut closed_fold: Option<ClosedFold<f32>> = None;
         let small = matches!(self.window, Window::Tile(_)) && pixels <= 512 * 512;
-        let mut ahead = if small { MOSAIC_SCENES_AHEAD } else { 1 };
+        let mut ahead = initial_mosaic_ahead(self.selection, small, MOSAIC_SCENES_AHEAD);
         loop {
             while reading.len() < ahead && next < scenes.len() {
                 reading.push_back(Box::pin(self.item(tiler, &scenes[next])));
@@ -676,15 +685,14 @@ impl PlanesTile {
                 break;
             };
             let item = item?;
-            if !small {
-                ahead = (2 * MAX_PLANE_VALUES / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
-                    .clamp(1, MOSAIC_SCENES_AHEAD);
-            }
-            let (fold, _, _) = match &mut fold {
-                Some(fold) => {
-                    fold.2 = wider_type(fold.2, item.widest);
-                    fold
-                }
+            let max_ahead = if small {
+                MOSAIC_SCENES_AHEAD
+            } else {
+                (2 * MAX_PLANE_VALUES / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
+                    .clamp(1, MOSAIC_SCENES_AHEAD)
+            };
+            let open = match open_fold.take() {
+                Some(open) => open,
                 None => {
                     let bands = item.bands.len();
                     if bands == 0 || (self.selection.by_last_band() && bands < 2) {
@@ -701,26 +709,42 @@ impl PlanesTile {
                         item.integer,
                         true,
                     )?;
-                    fold.insert((new.absent_as(self.nodata.map(|v| v as f32).unwrap_or(0.0)), item.sample_type, item.widest))
+                    OpenFold::new(
+                        new.absent_as(self.nodata.map(|v| v as f32).unwrap_or(0.0)),
+                        item.sample_type,
+                        item.widest,
+                    )
                 }
             };
-            if item.bands.len() != fold.bands() {
+            if item.bands.len() != open.bands() {
                 return Err(TilerError::BadRequest(
                     "the items under the tile do not have the same number of bands".into(),
                 ));
             }
-            fold.add(item.bands.iter().flatten().copied());
             let left = match self.selection {
                 Selection::Count => 1,
-                method if method.by_last_band() => fold.bands() - 1,
-                _ => fold.bands(),
+                method if method.by_last_band() => open.bands() - 1,
+                _ => open.bands(),
             };
-            if fold.is_done() || (left > 3 && !self.array) {
-                break;
+            match open.push_scene(item.bands.iter().flatten().copied(), item.widest) {
+                FoldStep::Done(closed) => {
+                    closed_fold = Some(closed);
+                    break;
+                }
+                FoldStep::Continue(next_open) => {
+                    if left > 3 && !self.array {
+                        closed_fold = Some(next_open.close());
+                        break;
+                    }
+                    open_fold = Some(next_open);
+                    ahead = ramp_mosaic_ahead(ahead, max_ahead);
+                }
             }
         }
+        let closed = closed_fold.or_else(|| open_fold.map(OpenFold::close));
         let (w, h) = self.window.dims();
-        Ok(fold.and_then(|(fold, sample_type, widest)| {
+        Ok(closed.and_then(|c| {
+            let (fold, sample_type, widest) = c.into_parts();
             fold.try_gpu_composite(tiler, w, h)
                 .or_else(|| fold.finish())
                 .map(|selected| (selected, sample_type, widest))
@@ -769,7 +793,12 @@ impl PlanesTile {
         }
         let parts = futures_util::future::try_join_all(reads).await?;
         let sample_type = parts.first().map_or(SampleType::Uint8, |(_, st, _)| *st);
-        let widest = parts.iter().map(|(_, st, _)| *st).reduce(wider_type).unwrap_or(sample_type);
+        let widest = parts
+            .iter()
+            .map(|(_, st, _)| *st)
+            .collect::<DtypeRule>()
+            .resolve()
+            .unwrap_or(sample_type);
         let integer = self.expression.is_none()
             && !self.window.unscale()
             && parts.iter().all(|(_, st, own)| *own && !matches!(st, SampleType::Float32 | SampleType::Float64));
@@ -796,9 +825,10 @@ impl PlanesTile {
         let mut reading: futures_util::stream::FuturesOrdered<Reading<'_, ItemBandsF64>> =
             futures_util::stream::FuturesOrdered::new();
         let mut next = 0;
-        let mut fold: Option<(Fold<f64>, SampleType, SampleType)> = None;
+        let mut open_fold: Option<OpenFold<f64>> = None;
+        let mut closed_fold: Option<ClosedFold<f64>> = None;
         let small = matches!(self.window, Window::Tile(_)) && pixels <= 512 * 512;
-        let mut ahead = if small { MOSAIC_SCENES_AHEAD } else { 1 };
+        let mut ahead = initial_mosaic_ahead(self.selection, small, MOSAIC_SCENES_AHEAD);
         loop {
             while reading.len() < ahead && next < scenes.len() {
                 reading.push_back(Box::pin(self.item_f64(tiler, &scenes[next])));
@@ -808,12 +838,14 @@ impl PlanesTile {
                 break;
             };
             let item = item?;
-            if !small {
-                ahead = (2 * MAX_PLANE_VALUES / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
-                    .clamp(1, MOSAIC_SCENES_AHEAD);
-            }
-            let (fold, _, widest_acc) = match &mut fold {
-                Some(fold) => fold,
+            let max_ahead = if small {
+                MOSAIC_SCENES_AHEAD
+            } else {
+                (2 * MAX_PLANE_VALUES / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
+                    .clamp(1, MOSAIC_SCENES_AHEAD)
+            };
+            let open = match open_fold.take() {
+                Some(open) => open,
                 None => {
                     let bands = item.bands.len();
                     if bands == 0 || (self.selection.by_last_band() && bands < 2) {
@@ -830,26 +862,41 @@ impl PlanesTile {
                         item.integer,
                         true,
                     )?;
-                    fold.insert((new.absent_as(self.nodata.map_or(0.0, f64::from)), item.sample_type, item.widest))
+                    OpenFold::new(
+                        new.absent_as(self.nodata.map_or(0.0, f64::from)),
+                        item.sample_type,
+                        item.widest,
+                    )
                 }
             };
-            *widest_acc = wider_type(*widest_acc, item.widest);
-            if item.bands.len() != fold.bands() {
+            if item.bands.len() != open.bands() {
                 return Err(TilerError::BadRequest(
                     "the items under the tile do not have the same number of bands".into(),
                 ));
             }
-            fold.add(item.bands.iter().flatten().copied());
             let left = match self.selection {
                 Selection::Count => 1,
-                method if method.by_last_band() => fold.bands() - 1,
-                _ => fold.bands(),
+                method if method.by_last_band() => open.bands() - 1,
+                _ => open.bands(),
             };
-            if fold.is_done() || (left > 3 && !self.array) {
-                break;
+            match open.push_scene(item.bands.iter().flatten().copied(), item.widest) {
+                FoldStep::Done(closed) => {
+                    closed_fold = Some(closed);
+                    break;
+                }
+                FoldStep::Continue(next_open) => {
+                    if left > 3 && !self.array {
+                        closed_fold = Some(next_open.close());
+                        break;
+                    }
+                    open_fold = Some(next_open);
+                    ahead = ramp_mosaic_ahead(ahead, max_ahead);
+                }
             }
         }
-        Ok(fold.and_then(|(fold, sample_type, widest)| {
+        let closed = closed_fold.or_else(|| open_fold.map(OpenFold::close));
+        Ok(closed.and_then(|c| {
+            let (fold, sample_type, widest) = c.into_parts();
             fold.finish().map(|selected| (selected, sample_type, widest))
         }))
     }

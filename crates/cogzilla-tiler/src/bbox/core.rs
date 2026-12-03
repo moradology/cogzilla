@@ -230,6 +230,40 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     // while leaving the hot 8-bit / f32 render path completely untouched (#619).
     // Compute the exact-f64 condition first so the working-memory reservation uses the exact same
     // predicate that selects `Vec<f64>` planes (#1759).
+    if let Some(aff) = dst_affine {
+        if matches!(bands, RenderStyle::Dem { .. }) {
+            return Err(TilerError::NotImplemented(
+                "DEM derivative algorithms require a north-up axis-aligned GeoBox".into(),
+            ));
+        }
+        if !aff.is_axis_aligned()
+            && matches!(
+                resample,
+                ResampleMode::Average
+                    | ResampleMode::Mode
+                    | ResampleMode::Rms
+                    | ResampleMode::Min
+                    | ResampleMode::Max
+                    | ResampleMode::Med
+                    | ResampleMode::Q1
+                    | ResampleMode::Q3
+                    | ResampleMode::Sum
+                    | ResampleMode::Gauss
+            )
+        {
+            return Err(TilerError::NotImplemented(
+                "footprint resampling requires an axis-aligned GeoBox".into(),
+            ));
+        }
+        if matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64)
+            && !unscale
+            && cogs.iter().any(|c| c.index.full_res().sample_type.needs_f64())
+        {
+            return Err(TilerError::NotImplemented(
+                "exact f64 wide-dtype output requires a north-up axis-aligned GeoBox".into(),
+            ));
+        }
+    }
     let exact_f64_bands: Option<Vec<u16>> = if dst_affine.is_none()
         && !cogs.is_empty()
         && !unscale

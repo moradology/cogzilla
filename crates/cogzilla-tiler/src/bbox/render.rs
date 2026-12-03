@@ -60,6 +60,13 @@ fn validate_and_collect_planar_bands(
     max_bands: u16,
     is_single_planar: bool,
 ) -> Result<Vec<u16>, TilerError> {
+    if let RenderStyle::Pansharpen { band_count, .. } = bands
+        && !matches!(band_count, 4 | 5)
+    {
+        return Err(TilerError::BadRequest(format!(
+            "pansharpen requires 4 or 5 bands, got {band_count}"
+        )));
+    }
     let mut planar_bands = Vec::new();
     bands.op_view().try_visit_source_bands(|b_1based| {
         let b0 = crate::plan::stack::Band0::from_1based(b_1based, max_bands)?.as_u16();

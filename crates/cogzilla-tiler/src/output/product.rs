@@ -31,6 +31,13 @@ impl ValidatedProduct {
         style: &RenderStyle,
         format: &TilerOutputFormat,
     ) -> Result<Self, TilerError> {
+        if let RenderStyle::Pansharpen { band_count, .. } = style
+            && !matches!(band_count, 4 | 5)
+        {
+            return Err(TilerError::BadRequest(format!(
+                "pansharpen requires 4 or 5 bands, got {band_count}"
+            )));
+        }
         let is_vector_style = matches!(style, RenderStyle::Vector { .. });
         let is_multiband_numeric_only = matches!(
             style,

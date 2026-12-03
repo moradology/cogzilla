@@ -592,9 +592,11 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         } else {
             geobox.clone()
         };
-        let dst_bounds = target_geobox.bounds();
-        let out_w = target_geobox.width;
-        let out_h = target_geobox.height;
+        let grid = crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?;
+        let north_up = grid.require_north_up("ZarrReader::render")?;
+        let dst_bounds = north_up.bbox();
+        let out_w = grid.width();
+        let out_h = grid.height();
 
         // Vector extraction fast path (MVT 2.1 / GeoJSON contours, isobands, polygonize; #813).
         #[cfg(target_arch = "wasm32")]
