@@ -367,17 +367,13 @@ mod tests {
     }
 
     fn geo_ifd(
-        lon0: f64,
-        lat0: f64,
-        dlon: f64,
-        dlat: f64,
-        width: u32,
-        height: u32,
-        tile_w: u32,
-        tile_h: u32,
+        origin: (f64, f64),
+        step: (f64, f64),
+        dims: (u32, u32),
+        tile_dims: (u32, u32),
     ) -> IfdMeta {
-        let affine = Affine2D::from_gdal([lon0, dlon, 0.0, lat0, 0.0, dlat]);
-        make_ifd(width, height, tile_w, tile_h, affine)
+        let affine = Affine2D::from_gdal([origin.0, step.0, 0.0, origin.1, 0.0, step.1]);
+        make_ifd(dims.0, dims.1, tile_dims.0, tile_dims.1, affine)
     }
 
     fn rect_mask(min_lon: f64, min_lat: f64, max_lon: f64, max_lat: f64) -> PolygonMask {
@@ -430,7 +426,7 @@ mod tests {
     #[test]
     fn probe_rejects_disjoint_cardinal_directions() {
         // Tile covers lon [0, 10], lat [0, 10] (north-up: lat0 = 10, dlat = -1).
-        let ifd = geo_ifd(0.0, 10.0, 1.0, -1.0, 10, 10, 10, 10);
+        let ifd = geo_ifd((0.0, 10.0), (1.0, -1.0), (10, 10), (10, 10));
         let crs = CrsModel::Geographic;
 
         // 15% pad on 10° span is 1.5°; place polygons well beyond that in each direction.
@@ -448,7 +444,7 @@ mod tests {
     #[test]
     fn probe_accepts_overlapping_and_within_pad() {
         // Tile covers lon [0, 10], lat [0, 10]; pad = 1.5°.
-        let ifd = geo_ifd(0.0, 10.0, 1.0, -1.0, 10, 10, 10, 10);
+        let ifd = geo_ifd((0.0, 10.0), (1.0, -1.0), (10, 10), (10, 10));
         let crs = CrsModel::Geographic;
 
         let overlapping = rect_mask(4.0, 4.0, 6.0, 6.0);
@@ -485,7 +481,7 @@ mod tests {
         ));
 
         // Tiny tile (span = 1e-6°) exercises the 1e-4 minimum pad floor.
-        let tiny_ifd = geo_ifd(0.0, 1e-6, 1e-7, -1e-7, 10, 10, 10, 10);
+        let tiny_ifd = geo_ifd((0.0, 1e-6), (1e-7, -1e-7), (10, 10), (10, 10));
         let within_min_pad = rect_mask(5e-5, 0.0, 2e-4, 1e-5);
         let beyond_min_pad = rect_mask(5e-4, 0.0, 1e-3, 1e-5);
         assert!(!tile_probe_outside_polygon(
@@ -512,7 +508,7 @@ mod tests {
     fn probe_polar_guard_disables_rejection() {
         let crs = CrsModel::Geographic;
         // North polar tile reaching lat 88° (>= 85°).
-        let north_pole_ifd = geo_ifd(0.0, 88.0, 1.0, -1.0, 10, 8, 10, 8);
+        let north_pole_ifd = geo_ifd((0.0, 88.0), (1.0, -1.0), (10, 8), (10, 8));
         let equatorial_pm = rect_mask(0.0, -10.0, 10.0, 10.0);
         assert!(!tile_probe_outside_polygon(
             &north_pole_ifd,
@@ -525,7 +521,7 @@ mod tests {
         ));
 
         // South polar tile reaching lat -88° (<= -85°).
-        let south_pole_ifd = geo_ifd(0.0, -80.0, 1.0, -1.0, 10, 8, 10, 8);
+        let south_pole_ifd = geo_ifd((0.0, -80.0), (1.0, -1.0), (10, 8), (10, 8));
         assert!(!tile_probe_outside_polygon(
             &south_pole_ifd,
             &crs,
@@ -540,7 +536,7 @@ mod tests {
     #[test]
     fn probe_wide_lon_span_skips_lon_reject_but_keeps_lat_reject() {
         // Tile spans 140° of longitude (-10..130), lat [0, 10].
-        let ifd = geo_ifd(-10.0, 10.0, 14.0, -1.0, 10, 10, 10, 10);
+        let ifd = geo_ifd((-10.0, 10.0), (14.0, -1.0), (10, 10), (10, 10));
         let crs = CrsModel::Geographic;
 
         // Disjoint in longitude, overlapping in latitude -> lon reject skipped (lon_span >= 120).
@@ -633,7 +629,7 @@ mod tests {
     fn probe_respects_nonzero_tile_indices() {
         // 4×4 tiles of 16×16 px, 0.5°/px -> each tile spans 8°×8°.
         // Tile (tx=2, ty=1) covers lon [16, 24], lat [16, 24] (lat0=32 -> row 16..32 => lat 24..16).
-        let ifd = geo_ifd(0.0, 32.0, 0.5, -0.5, 64, 64, 16, 16);
+        let ifd = geo_ifd((0.0, 32.0), (0.5, -0.5), (64, 64), (16, 16));
         let crs = CrsModel::Geographic;
         let pm = rect_mask(18.0, 18.0, 22.0, 22.0);
 
@@ -648,7 +644,7 @@ mod tests {
 
     #[test]
     fn build_mask_full_tile_coverage() {
-        let ifd = geo_ifd(0.0, 32.0, 1.0, -1.0, 32, 32, 32, 32);
+        let ifd = geo_ifd((0.0, 32.0), (1.0, -1.0), (32, 32), (32, 32));
         let crs = CrsModel::Geographic;
         let pm = rect_mask(-5.0, -5.0, 40.0, 40.0);
 
@@ -662,7 +658,7 @@ mod tests {
     #[test]
     fn build_mask_partial_rect_exact_pixels_and_row_major_layout() {
         // 32×32 geographic tile: lon = lx + 0.5, lat = 32 - (ly + 0.5) = 31.5 - ly.
-        let ifd = geo_ifd(0.0, 32.0, 1.0, -1.0, 32, 32, 32, 32);
+        let ifd = geo_ifd((0.0, 32.0), (1.0, -1.0), (32, 32), (32, 32));
         let crs = CrsModel::Geographic;
         // lon in [5, 15] -> lx in 5..15 (10 cols)
         // lat in [10, 20] -> 31.5 - ly in [10, 20] -> ly in 12..22 (10 rows)
@@ -690,7 +686,7 @@ mod tests {
         let pm = rect_mask(2.0, 3.0, 18.0, 14.0);
 
         // Larger than STEP=16 and not divisible by 16.
-        let ifd = geo_ifd(0.0, 19.0, 1.0, -1.0, 25, 19, 25, 19);
+        let ifd = geo_ifd((0.0, 19.0), (1.0, -1.0), (25, 19), (25, 19));
         let (bits, count) =
             build_tile_polygon_mask(&ifd, &crs, &pm, 0, 0, 25, 19).expect("25x19 mask");
         let (exp_bits, exp_count) = exact_tile_mask(&ifd, &crs, &pm, 0, 0, 25, 19);
@@ -699,7 +695,7 @@ mod tests {
         assert_eq!(bits, exp_bits);
 
         // Smaller than STEP=16.
-        let small_ifd = geo_ifd(0.0, 10.0, 1.0, -1.0, 7, 5, 7, 5);
+        let small_ifd = geo_ifd((0.0, 10.0), (1.0, -1.0), (7, 5), (7, 5));
         let (s_bits, s_count) =
             build_tile_polygon_mask(&small_ifd, &crs, &pm, 0, 0, 7, 5).expect("7x5 mask");
         let (s_exp_bits, s_exp_count) = exact_tile_mask(&small_ifd, &crs, &pm, 0, 0, 7, 5);
@@ -710,7 +706,7 @@ mod tests {
 
     #[test]
     fn build_mask_zero_dimensions_and_empty_polygon_return_none() {
-        let ifd = geo_ifd(0.0, 16.0, 1.0, -1.0, 16, 16, 16, 16);
+        let ifd = geo_ifd((0.0, 16.0), (1.0, -1.0), (16, 16), (16, 16));
         let crs = CrsModel::Geographic;
         let pm = rect_mask(0.0, 0.0, 16.0, 16.0);
 
@@ -726,7 +722,7 @@ mod tests {
         // Tile covers lon [0, 10], lat [0, 10].
         // Polygon at lon [10.5, 15.0], lat [2.0, 8.0] is within the 1.5° probe pad,
         // so tile_probe_outside_polygon returns false, but coarse grid rejects it.
-        let ifd = geo_ifd(0.0, 10.0, 1.0, -1.0, 10, 10, 10, 10);
+        let ifd = geo_ifd((0.0, 10.0), (1.0, -1.0), (10, 10), (10, 10));
         let crs = CrsModel::Geographic;
         let pm = rect_mask(10.5, 2.0, 15.0, 8.0);
 
@@ -739,7 +735,7 @@ mod tests {
         // 16×16 tile covering lon [0, 16], lat [0, 16].
         // Tiny polygon strictly between pixel centers (pixel centers are at *.5):
         // lon [2.1, 2.4], lat [2.1, 2.4] contains no pixel center.
-        let ifd = geo_ifd(0.0, 16.0, 1.0, -1.0, 16, 16, 16, 16);
+        let ifd = geo_ifd((0.0, 16.0), (1.0, -1.0), (16, 16), (16, 16));
         let crs = CrsModel::Geographic;
         let tiny_pm = rect_mask(2.1, 2.1, 2.4, 2.4);
         assert!(build_tile_polygon_mask(&ifd, &crs, &tiny_pm, 0, 0, 16, 16).is_none());
@@ -759,13 +755,13 @@ mod tests {
             ]]
         });
         let l_pm = PolygonMask::from_geojson(&l_gj).expect("valid L polygon").0;
-        let small_tile = geo_ifd(0.0, 10.0, 1.0, -1.0, 10, 10, 10, 10);
+        let small_tile = geo_ifd((0.0, 10.0), (1.0, -1.0), (10, 10), (10, 10));
         assert!(build_tile_polygon_mask(&small_tile, &crs, &l_pm, 0, 0, 10, 10).is_none());
     }
 
     #[test]
     fn build_mask_polygon_with_hole_excludes_interior() {
-        let ifd = geo_ifd(0.0, 32.0, 1.0, -1.0, 32, 32, 32, 32);
+        let ifd = geo_ifd((0.0, 32.0), (1.0, -1.0), (32, 32), (32, 32));
         let crs = CrsModel::Geographic;
         let donut_gj = serde_json::json!({
             "type": "Polygon",
@@ -788,7 +784,7 @@ mod tests {
     fn build_mask_multipolygon_marks_disjoint_parts() {
         // 48×48 tile spans 3×3 coarse cells of 16 px; place two squares in opposite corners
         // so intermediate coarse cells exercise the cell-level bbox reject.
-        let ifd = geo_ifd(0.0, 48.0, 1.0, -1.0, 48, 48, 48, 48);
+        let ifd = geo_ifd((0.0, 48.0), (1.0, -1.0), (48, 48), (48, 48));
         let crs = CrsModel::Geographic;
         let mp_gj = serde_json::json!({
             "type": "MultiPolygon",
@@ -811,7 +807,7 @@ mod tests {
     fn build_mask_nonzero_tile_indices() {
         // 64×64 image with 16×16 tiles, 1°/px; tile (2, 1) covers lon [32, 48], lat [32, 48]
         // (lat0 = 64 -> rows 16..32 => lat 48..32).
-        let ifd = geo_ifd(0.0, 64.0, 1.0, -1.0, 64, 64, 16, 16);
+        let ifd = geo_ifd((0.0, 64.0), (1.0, -1.0), (64, 64), (16, 16));
         let crs = CrsModel::Geographic;
         let pm = rect_mask(35.0, 36.0, 45.0, 44.0);
 
@@ -1000,7 +996,7 @@ mod tests {
 
     #[test]
     fn strided_step_one_matches_full_mask() {
-        let ifd = geo_ifd(0.0, 24.0, 1.0, -1.0, 32, 24, 32, 24);
+        let ifd = geo_ifd((0.0, 24.0), (1.0, -1.0), (32, 24), (32, 24));
         let crs = CrsModel::Geographic;
         let donut_gj = serde_json::json!({
             "type": "Polygon",
@@ -1031,7 +1027,7 @@ mod tests {
 
     #[test]
     fn strided_step_and_offsets_exact_sampling() {
-        let ifd = geo_ifd(0.0, 20.0, 1.0, -1.0, 20, 17, 20, 17);
+        let ifd = geo_ifd((0.0, 20.0), (1.0, -1.0), (20, 17), (20, 17));
         let crs = CrsModel::Geographic;
         let pm = rect_mask(3.0, 4.0, 16.0, 15.0);
 
@@ -1071,7 +1067,7 @@ mod tests {
     #[test]
     fn strided_small_polygon_between_samples_returns_none() {
         // 1×1 pixel polygon covering only pixel (lx=1, ly=1) -> lon [1, 2], lat [14, 15].
-        let ifd = geo_ifd(0.0, 16.0, 1.0, -1.0, 16, 16, 16, 16);
+        let ifd = geo_ifd((0.0, 16.0), (1.0, -1.0), (16, 16), (16, 16));
         let crs = CrsModel::Geographic;
         let pm = rect_mask(1.0, 14.0, 2.0, 15.0);
 
@@ -1098,7 +1094,7 @@ mod tests {
 
     #[test]
     fn strided_disjoint_tile_and_empty_ranges_return_none() {
-        let ifd = geo_ifd(0.0, 16.0, 1.0, -1.0, 16, 16, 16, 16);
+        let ifd = geo_ifd((0.0, 16.0), (1.0, -1.0), (16, 16), (16, 16));
         let crs = CrsModel::Geographic;
 
         let disjoint_pm = rect_mask(50.0, 50.0, 60.0, 60.0);
