@@ -185,10 +185,10 @@ fn compress_deflate_level(data: &[u8], level: i32, gzip: bool) -> Result<Vec<u8>
     let mut out = vec![0u8; bound];
     let n = if gzip {
         comp.gzip_compress(data, &mut out)
-            .map_err(|e| CodecError::Deflate(format!("gzip compress error: {e:?}")))?
+            .map_err(|e| CodecError::Deflate(format!("gzip compress error: {e}")))?
     } else {
         comp.zlib_compress(data, &mut out)
-            .map_err(|e| CodecError::Deflate(format!("zlib compress error: {e:?}")))?
+            .map_err(|e| CodecError::Deflate(format!("zlib compress error: {e}")))?
     };
     out.truncate(n);
     Ok(out)
@@ -272,7 +272,8 @@ fn decompress_deflate_capped(
             }
             Err(e) => {
                 return Err(CodecError::Deflate(format!(
-                    "libdeflater {wrapper:?} error: {e:?}"
+                    "libdeflater {} error: {e}",
+                    wrapper.label()
                 )));
             }
         }
@@ -294,9 +295,9 @@ fn decompress_deflate_capped(
     let mut buf = [0u8; 8192];
     let mut read_capped = |reader: &mut dyn Read| -> Result<(), CodecError> {
         loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| CodecError::Deflate(format!("flate2 {wrapper:?} error: {e}")))?;
+            let n = reader.read(&mut buf).map_err(|e| {
+                CodecError::Deflate(format!("flate2 {} error: {e}", wrapper.label()))
+            })?;
             if n == 0 {
                 return Ok(());
             }
@@ -376,7 +377,7 @@ pub fn compress_gzip(input: &[u8]) -> Result<Vec<u8>, CodecError> {
     let mut out = vec![0u8; max_sz];
     let n = compressor
         .gzip_compress(input, &mut out)
-        .map_err(|e| CodecError::Deflate(format!("gzip compress error: {e:?}")))?;
+        .map_err(|e| CodecError::Deflate(format!("gzip compress error: {e}")))?;
     out.truncate(n);
     Ok(out)
 }
@@ -424,7 +425,7 @@ pub fn compress_zlib_into(src: &[u8], out: &mut Vec<u8>) -> Result<(), CodecErro
         out.resize(bound, 0);
         let n = comp
             .zlib_compress(src, out)
-            .map_err(|e| CodecError::Deflate(format!("zlib compress error: {e:?}")))?;
+            .map_err(|e| CodecError::Deflate(format!("zlib compress error: {e}")))?;
         out.truncate(n);
         Ok(())
     };
@@ -626,7 +627,7 @@ pub fn decompress_gzip_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec
                 }
                 cap = cap.saturating_mul(2).min(max_out_bytes);
             }
-            Err(e) => return Err(CodecError::Deflate(format!("gzip decompression failed: {e:?}"))),
+            Err(e) => return Err(CodecError::Deflate(format!("gzip decompression failed: {e}"))),
         }
     }
 }
@@ -828,6 +829,17 @@ pub enum DeflateWrapper {
     Raw,
 }
 
+#[cfg(feature = "deflate")]
+impl DeflateWrapper {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Gzip => "gzip",
+            Self::Zlib => "zlib",
+            Self::Raw => "raw deflate",
+        }
+    }
+}
+
 /// Reusable thread-local byte buffer exposed by [`with_codec_scratch`].
 #[derive(Debug)]
 pub struct CodecScratch<'a> {
@@ -949,7 +961,9 @@ pub fn inflate_into(
             DeflateWrapper::Zlib => state.deflate.zlib_decompress(src, dst),
             DeflateWrapper::Raw => state.deflate.deflate_decompress(src, dst),
         };
-        res.map_err(|e| CodecError::Deflate(format!("libdeflater {wrapper:?} error: {e:?}")))
+        res.map_err(|e| {
+            CodecError::Deflate(format!("libdeflater {} error: {e}", wrapper.label()))
+        })
     })
 }
 
@@ -971,7 +985,7 @@ pub fn inflate_into(
             while total < dst.len() {
                 let n = r
                     .read(&mut dst[total..])
-                    .map_err(|e| CodecError::Deflate(format!("flate2 Gzip error: {e}")))?;
+                    .map_err(|e| CodecError::Deflate(format!("flate2 gzip error: {e}")))?;
                 if n == 0 {
                     return Ok(total);
                 }
@@ -979,7 +993,7 @@ pub fn inflate_into(
             }
             let mut extra = [0u8; 1];
             if r.read(&mut extra)
-                .map_err(|e| CodecError::Deflate(format!("flate2 Gzip error: {e}")))?
+                .map_err(|e| CodecError::Deflate(format!("flate2 gzip error: {e}")))?
                 > 0
             {
                 return Err(CodecError::SizeMismatch {
@@ -994,13 +1008,16 @@ pub fn inflate_into(
             let mut dec = flate2::Decompress::new(zlib_header);
             let status = dec
                 .decompress(src, dst, flate2::FlushDecompress::Finish)
-                .map_err(|e| CodecError::Deflate(format!("flate2 {wrapper:?} error: {e}")))?;
+                .map_err(|e| {
+                    CodecError::Deflate(format!("flate2 {} error: {e}", wrapper.label()))
+                })?;
             let out_len = dec.total_out() as usize;
             if matches!(status, flate2::Status::StreamEnd) {
                 Ok(out_len)
             } else {
                 Err(CodecError::Deflate(format!(
-                    "flate2 {wrapper:?} incomplete stream or output buffer too small"
+                    "flate2 {} incomplete stream or output buffer too small",
+                    wrapper.label()
                 )))
             }
         }
@@ -1316,7 +1333,7 @@ pub fn decode_jpeg_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
         .set_max_height(16_384);
     let mut dec = zune_jpeg::JpegDecoder::new_with_options(src, opts);
     dec.decode_headers()
-        .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
+        .map_err(|e| CodecError::Jpeg(e.to_string()))?;
     let (jw, jh) = dec
         .dimensions()
         .ok_or_else(|| CodecError::Jpeg("JPEG header missing dimensions".into()))?;
@@ -1343,11 +1360,11 @@ pub fn decode_jpeg_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
     let out_len = dec.output_buffer_size().unwrap_or(expected);
     if out_len == expected {
         dec.decode_into(&mut pixels)
-            .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
+            .map_err(|e| CodecError::Jpeg(e.to_string()))?;
     } else {
         let decoded = dec
             .decode()
-            .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
+            .map_err(|e| CodecError::Jpeg(e.to_string()))?;
         if decoded.len() < expected {
             return Err(CodecError::Jpeg(format!(
                 "decoded JPEG buffer too small: {} < {expected}",
@@ -1390,7 +1407,7 @@ fn decode_jpeg_into_buf(
         .set_max_height(tile_h.next_multiple_of(16));
     let mut dec = zune_jpeg::JpegDecoder::new_with_options(jpeg_bytes, opts);
     dec.decode_headers()
-        .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
+        .map_err(|e| CodecError::Jpeg(e.to_string()))?;
     let out_cs = match (bands_in_tile, photometric) {
         (1, _) => ColorSpace::Luma,
         // Photometric=2 (RGB): match the stream's own input colorspace (RGB if an Adobe
@@ -1428,14 +1445,14 @@ fn decode_jpeg_into_buf(
         let out_len = dec.output_buffer_size().unwrap_or(expected_bytes);
         if out_len <= expected_bytes {
             dec.decode_into(&mut raw_slice[..out_len])
-                .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
+                .map_err(|e| CodecError::Jpeg(e.to_string()))?;
             if out_len < expected_bytes {
                 raw_slice[out_len..expected_bytes].fill(0);
             }
         } else {
             let pixels = dec
                 .decode()
-                .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
+                .map_err(|e| CodecError::Jpeg(e.to_string()))?;
             if pixels.len() < expected_bytes {
                 return Err(CodecError::Jpeg(format!(
                     "decoded JPEG buffer too small: {} < {expected_bytes}",
@@ -1448,7 +1465,7 @@ fn decode_jpeg_into_buf(
         // MCU-padded or narrower JPEG stream: copy row-by-row so rows don't shear.
         let pixels = dec
             .decode()
-            .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
+            .map_err(|e| CodecError::Jpeg(e.to_string()))?;
         let src_stride = jw * bands_in_tile;
         let dst_stride = tile_w * bands_in_tile;
         let copy_bytes = jw.min(tile_w) * bands_in_tile;
@@ -2121,7 +2138,7 @@ fn decode_tile_rows_exact_impl(
                     Err(e1) => st
                         .deflate
                         .deflate_decompress(compressed, raw_slice)
-                        .map_err(|_| CodecError::Deflate(format!("{e1:?}")))?,
+                        .map_err(|_| CodecError::Deflate(e1.to_string()))?,
                 };
                 #[cfg(not(all(feature = "deflate", feature = "c-codecs", not(target_arch = "wasm32"))))]
                 let written = inflate_into(compressed, raw_slice, DeflateWrapper::Zlib)
@@ -2275,7 +2292,7 @@ fn decode_tile_rows_exact_impl(
                                         }
                                         Err(_) => {
                                             return Err(CodecError::Lerc(format!(
-                                                "LERC_DEFLATE outer inflate failed: {e1:?}"
+                                                "LERC_DEFLATE outer inflate failed: {e1}"
                                             )));
                                         }
                                     },
@@ -3340,7 +3357,7 @@ pub fn decode_mask_tile_rows(
                         Err(e1) => st
                             .deflate
                             .deflate_decompress(compressed, dst)
-                            .map_err(|_| CodecError::Deflate(format!("{e1:?}")))?,
+                            .map_err(|_| CodecError::Deflate(e1.to_string()))?,
                     }
                 }
                 #[cfg(not(all(feature = "deflate", feature = "c-codecs", not(target_arch = "wasm32"))))]
@@ -4695,5 +4712,37 @@ mod tests {
 
         // Suppress unused variable warning when compiled with --no-default-features.
         let _ = &payload;
+    }
+
+    #[test]
+    fn corrupt_jpeg_and_deflate_errors_use_display_formatting() {
+        #[cfg(feature = "jpeg")]
+        {
+            let err = decode_jpeg_image(b"not a valid jpeg").unwrap_err();
+            let msg = err.to_string();
+            assert!(!msg.is_empty(), "JPEG error display should be non-empty");
+            assert!(
+                !msg.contains("FormatStatic(") && !msg.contains("Format(\""),
+                "JPEG error should use Display rather than Debug dump: {msg}"
+            );
+        }
+
+        #[cfg(feature = "deflate")]
+        {
+            // Valid zlib header (0x78, 0x9c) followed by corrupt compressed payload.
+            let corrupt_zlib = [0x78u8, 0x9c, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00];
+            let err = CompressionCodec::Deflate
+                .decompress(&corrupt_zlib, 64)
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(!msg.is_empty(), "Deflate error display should be non-empty");
+            assert!(
+                !msg.contains("BadData")
+                    && !msg.contains("InsufficientSpace")
+                    && !msg.contains("Zlib")
+                    && !msg.contains("Gzip"),
+                "Deflate error should use Display and lowercase wrapper label rather than Debug dump: {msg}"
+            );
+        }
     }
 }
