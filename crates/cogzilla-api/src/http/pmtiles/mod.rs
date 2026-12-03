@@ -725,4 +725,174 @@ mod tests {
         );
         swap_srv.abort();
     }
+
+    #[tokio::test]
+    async fn pmtiles_http_open_root_dir_source_changed_retries_tile_point_and_metadata() {
+        use crate::engine::TileEngine;
+        use crate::http::router::handle_request;
+        use cogzilla_tiler::deps::pmtiles::{
+            Compression, DirEntry, PmTilesBuilder, PmTilesHeader, SPECULATIVE_OPEN_BYTES,
+            TileType, encode_directory,
+        };
+        use http_body_util::{BodyExt, Full};
+        use hyper::{Method, Request};
+        use serde_json::{Value, json};
+        use std::sync::Arc;
+
+        // Build archive A whose root directory lies past SPECULATIVE_OPEN_BYTES (16 KiB)
+        // so `open_pmtiles` itself issues a second validated GET (If-Match) for the root dir.
+        let tile_a = make_terrainrgb_tile_png(8, 100.0);
+        let root_dir_a = encode_directory(
+            &[DirEntry {
+                tile_id: 0,
+                offset: 0,
+                length: tile_a.len() as u64,
+                run_length: 1,
+            }],
+            Compression::None,
+        )
+        .unwrap();
+        let meta_a = br#"{"name":"archive-a","encoding":"terrainrgb"}"#;
+        let root_dir_offset_a = SPECULATIVE_OPEN_BYTES + 4096;
+        let meta_offset_a = root_dir_offset_a + root_dir_a.len() as u64;
+        let tile_offset_a = meta_offset_a + meta_a.len() as u64;
+        let header_a = PmTilesHeader {
+            root_dir_offset: root_dir_offset_a,
+            root_dir_bytes: root_dir_a.len() as u64,
+            json_metadata_offset: meta_offset_a,
+            json_metadata_bytes: meta_a.len() as u64,
+            leaf_dirs_offset: 0,
+            leaf_dirs_bytes: 0,
+            tile_data_offset: tile_offset_a,
+            tile_data_bytes: tile_a.len() as u64,
+            addressed_tiles_count: 1,
+            tile_entries_count: 1,
+            tile_contents_count: 1,
+            clustered: true,
+            internal_compression: Compression::None,
+            tile_compression: Compression::None,
+            tile_type: TileType::Png,
+            min_zoom: 0,
+            max_zoom: 0,
+            min_lon_e7: -180_0000000,
+            min_lat_e7: -85_0000000,
+            max_lon_e7: 180_0000000,
+            max_lat_e7: 85_0000000,
+            center_zoom: 0,
+            center_lon_e7: 0,
+            center_lat_e7: 0,
+        };
+        let mut bytes_a = header_a.encode().to_vec();
+        bytes_a.resize(root_dir_offset_a as usize, 0);
+        bytes_a.extend_from_slice(&root_dir_a);
+        bytes_a.extend_from_slice(meta_a);
+        bytes_a.extend_from_slice(&tile_a);
+
+        // Archive B: distinct name and elevation.
+        let tile_b = make_terrainrgb_tile_png(8, 700.0);
+        let mut bb = PmTilesBuilder::new(TileType::Png)
+            .with_internal_compression(Compression::None)
+            .with_tile_compression(Compression::None)
+            .with_metadata(json!({ "name": "archive-b", "encoding": "terrainrgb" }));
+        bb.add_tile(0, 0, 0, tile_b.clone()).unwrap();
+        let bytes_b = bb.build().unwrap();
+
+        // 1. Metadata handler (/pmtiles/info) retries SourceChanged raised inside open_pmtiles.
+        let (url_info, srv_info) = spawn_swapping_pmtiles_http_server(
+            bytes_a.clone(),
+            "\"v1\"",
+            Some((bytes_b.clone(), "\"v2\"")),
+            0,
+        )
+        .await;
+        let resp_info = handle_request(
+            Arc::new(TileEngine::new(0)),
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/pmtiles/info?url={url_info}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_info.status(), StatusCode::OK);
+        let info_json: Value =
+            serde_json::from_slice(&resp_info.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(info_json["name"].as_str(), Some("archive-b"));
+        srv_info.abort();
+
+        // 2. Tile handler (/pmtiles/tiles/0/0/0.png) retries SourceChanged raised inside open_pmtiles.
+        let (url_tile, srv_tile) = spawn_swapping_pmtiles_http_server(
+            bytes_a.clone(),
+            "\"v1\"",
+            Some((bytes_b.clone(), "\"v2\"")),
+            0,
+        )
+        .await;
+        let resp_tile = handle_request(
+            Arc::new(TileEngine::new(0)),
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/pmtiles/tiles/0/0/0.png?url={url_tile}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_tile.status(), StatusCode::OK);
+        let got_tile = resp_tile.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(got_tile.as_ref(), tile_b.as_slice());
+        srv_tile.abort();
+
+        // 3. Point handler (/pmtiles/point/0,0) retries SourceChanged raised inside open_pmtiles.
+        let (url_point, srv_point) = spawn_swapping_pmtiles_http_server(
+            bytes_a.clone(),
+            "\"v1\"",
+            Some((bytes_b.clone(), "\"v2\"")),
+            0,
+        )
+        .await;
+        let resp_point = handle_request(
+            Arc::new(TileEngine::new(0)),
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/pmtiles/point/0,0?url={url_point}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_point.status(), StatusCode::OK);
+        let pt_json: Value =
+            serde_json::from_slice(&resp_point.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let elev = pt_json["values"][0].as_f64().unwrap();
+        assert!(
+            (elev - 700.0).abs() < 0.25,
+            "expected ~700 m from archive B, got {elev}"
+        );
+        srv_point.abort();
+
+        // 4. Map HTML handler (/pmtiles/map.html) retries SourceChanged raised inside open_pmtiles.
+        let (url_map, srv_map) = spawn_swapping_pmtiles_http_server(
+            bytes_a,
+            "\"v1\"",
+            Some((bytes_b, "\"v2\"")),
+            0,
+        )
+        .await;
+        let resp_map = handle_request(
+            Arc::new(TileEngine::new(0)),
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/pmtiles/map.html?url={url_map}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_map.status(), StatusCode::OK);
+        srv_map.abort();
+    }
 }

@@ -559,7 +559,9 @@ pub async fn fetch_passthrough_tile_with_retry<S: CogBlockStore>(
     match fetch_passthrough_tile(pmtiles, archive, z, x, y).await {
         Ok(bytes) => Ok(bytes),
         Err(e) if is_source_changed(&e) => {
-            pmtiles.archive_cache.remove_entry(io.store_id(), url.trim());
+            pmtiles
+                .archive_cache
+                .remove_if_same(io.store_id(), url.trim(), archive);
             let fresh = open_pmtiles(io, pmtiles, url).await?;
             fetch_passthrough_tile(pmtiles, &fresh, z, x, y).await
         }
@@ -668,7 +670,11 @@ pub async fn sample_pmtiles_point_elevation<S: CogBlockStore>(
     nodata: Option<f64>,
 ) -> Result<PmTilesPointSample, TilerError> {
     for attempt in 0..2 {
-        let archive = open_pmtiles(io, pmtiles, url).await?;
+        let archive = match open_pmtiles(io, pmtiles, url).await {
+            Ok(a) => a,
+            Err(e) if attempt == 0 && is_source_changed(&e) => continue,
+            Err(e) => return Err(e),
+        };
         if archive.header.tile_type == TileType::Mvt {
             return Err(TilerError::BadRequest(
                 "PMTiles archive contains MVT vector tiles; point sampling is only supported on raster and terrain archives".into(),
@@ -677,7 +683,9 @@ pub async fn sample_pmtiles_point_elevation<S: CogBlockStore>(
         let meta = match archive.metadata(pmtiles).await {
             Ok(m) => m,
             Err(e) if attempt == 0 && is_source_changed(&e) => {
-                pmtiles.archive_cache.remove_entry(io.store_id(), url.trim());
+                pmtiles
+                    .archive_cache
+                    .remove_if_same(io.store_id(), url.trim(), &archive);
                 continue;
             }
             Err(e) => return Err(e),
@@ -715,7 +723,9 @@ pub async fn sample_pmtiles_point_elevation<S: CogBlockStore>(
         let band = match fetch_and_decode_elevation(pmtiles, &archive, z, tx, ty, encoding).await {
             Ok(b) => b,
             Err(e) if attempt == 0 && is_source_changed(&e) => {
-                pmtiles.archive_cache.remove_entry(io.store_id(), url.trim());
+                pmtiles
+                    .archive_cache
+                    .remove_if_same(io.store_id(), url.trim(), &archive);
                 continue;
             }
             Err(e) => return Err(e),
@@ -1487,5 +1497,166 @@ mod tests {
             "retry must decode with B's terrainrgb encoding (~450 m), got {}",
             sample.elevation
         );
+    }
+
+    #[tokio::test]
+    async fn open_pmtiles_root_dir_source_changed_retries_in_point_query_and_preserves_b() {
+        use cogzilla_io::MemoryByteStore;
+        use cogzilla_kernel::OutputFormat;
+        use cogzilla_pmtiles::{PmTilesBuilder, encode_directory};
+        use std::sync::atomic::AtomicBool;
+
+        let make_terrainrgb_png = |elev_m: f64| -> Vec<u8> {
+            let units = ((elev_m + 10_000.0) * 10.0).round().clamp(0.0, 16_777_215.0) as u32;
+            let r = ((units >> 16) & 0xFF) as u8;
+            let g = ((units >> 8) & 0xFF) as u8;
+            let b = (units & 0xFF) as u8;
+            let mut px = Vec::with_capacity(4 * 4 * 4);
+            for _ in 0..16 {
+                px.extend_from_slice(&[r, g, b, 255]);
+            }
+            crate::encode_rgba_output(4, 4, &px, OutputFormat::Png, true).to_vec()
+        };
+
+        // Archive A: root directory sits past SPECULATIVE_OPEN_BYTES (16 KiB) so `open_pmtiles`
+        // must issue a second validated fetch for the root directory.
+        let tile_a = make_terrainrgb_png(100.0);
+        let root_dir_a = encode_directory(
+            &[DirEntry {
+                tile_id: 0,
+                offset: 0,
+                length: tile_a.len() as u64,
+                run_length: 1,
+            }],
+            Compression::None,
+        )
+        .unwrap();
+        let meta_a = br#"{"encoding":"terrainrgb"}"#;
+        let root_dir_offset_a = SPECULATIVE_OPEN_BYTES + 4096;
+        let meta_offset_a = root_dir_offset_a + root_dir_a.len() as u64;
+        let tile_offset_a = meta_offset_a + meta_a.len() as u64;
+        let header_a = PmTilesHeader {
+            root_dir_offset: root_dir_offset_a,
+            root_dir_bytes: root_dir_a.len() as u64,
+            json_metadata_offset: meta_offset_a,
+            json_metadata_bytes: meta_a.len() as u64,
+            leaf_dirs_offset: 0,
+            leaf_dirs_bytes: 0,
+            tile_data_offset: tile_offset_a,
+            tile_data_bytes: tile_a.len() as u64,
+            addressed_tiles_count: 1,
+            tile_entries_count: 1,
+            tile_contents_count: 1,
+            clustered: true,
+            internal_compression: Compression::None,
+            tile_compression: Compression::None,
+            tile_type: TileType::Png,
+            min_zoom: 0,
+            max_zoom: 0,
+            min_lon_e7: -180_0000000,
+            min_lat_e7: -85_0000000,
+            max_lon_e7: 180_0000000,
+            max_lat_e7: 85_0000000,
+            center_zoom: 0,
+            center_lon_e7: 0,
+            center_lat_e7: 0,
+        };
+        let mut bytes_a = header_a.encode().to_vec();
+        bytes_a.resize(root_dir_offset_a as usize, 0);
+        bytes_a.extend_from_slice(&root_dir_a);
+        bytes_a.extend_from_slice(meta_a);
+        bytes_a.extend_from_slice(&tile_a);
+
+        // Archive B: normal archive with 625 m elevation.
+        let mut bb = PmTilesBuilder::new(TileType::Png)
+            .with_internal_compression(Compression::None)
+            .with_tile_compression(Compression::None)
+            .with_metadata(serde_json::json!({ "encoding": "terrainrgb" }));
+        bb.add_tile(0, 0, 0, make_terrainrgb_png(625.0)).unwrap();
+        let bytes_b = bb.build().unwrap();
+
+        #[derive(Clone)]
+        struct SwapOnRootDirFetchStore {
+            inner: MemoryByteStore,
+            uri: String,
+            bytes_b: Bytes,
+            swapped: Arc<AtomicBool>,
+        }
+
+        impl ByteStore for SwapOnRootDirFetchStore {
+            fn get_range(
+                &self,
+                uri: &str,
+                offset: u64,
+                len: u64,
+            ) -> impl Future<Output = Result<RangeResponse, IoError>> + cogzilla_io::MaybeSend
+            {
+                self.inner.get_range(uri, offset, len)
+            }
+            fn get_range_validated(
+                &self,
+                uri: &str,
+                offset: u64,
+                len: u64,
+                validator: Option<&RemoteValidator>,
+            ) -> impl Future<Output = Result<RangeResponse, IoError>> + cogzilla_io::MaybeSend
+            {
+                if validator.is_some() && !self.swapped.swap(true, Ordering::SeqCst) {
+                    self.inner.insert(self.uri.clone(), self.bytes_b.clone());
+                }
+                self.inner.get_range_validated(uri, offset, len, validator)
+            }
+            fn get_suffix(
+                &self,
+                uri: &str,
+                suffix_len: u64,
+            ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + cogzilla_io::MaybeSend
+            {
+                self.inner.get_suffix(uri, suffix_len)
+            }
+            fn get_size(
+                &self,
+                uri: &str,
+            ) -> impl Future<Output = Result<Option<u64>, IoError>> + cogzilla_io::MaybeSend
+            {
+                self.inner.get_size(uri)
+            }
+            fn get_bytes_capped(
+                &self,
+                uri: &str,
+                max_bytes: usize,
+            ) -> impl Future<Output = Result<Bytes, IoError>> + cogzilla_io::MaybeSend {
+                self.inner.get_bytes_capped(uri, max_bytes)
+            }
+            fn store_id(&self) -> u64 {
+                self.inner.store_id()
+            }
+        }
+        impl CogBlockStore for SwapOnRootDirFetchStore {}
+
+        let uri = "mem://terrain/root-dir-swap.pmtiles";
+        let mem = MemoryByteStore::new();
+        mem.insert(uri, bytes_a);
+        let store = SwapOnRootDirFetchStore {
+            inner: mem,
+            uri: uri.to_string(),
+            bytes_b: Bytes::from(bytes_b),
+            swapped: Arc::new(AtomicBool::new(false)),
+        };
+        let pmtiles = PmTilesState::new();
+
+        // Point query must catch SourceChanged raised inside open_pmtiles (root dir fetch),
+        // retry once, and succeed with archive B.
+        let sample = sample_pmtiles_point_elevation(
+            &store, &pmtiles, uri, 0.0, 0.0, 0.0, 0.0, None, None, None,
+        )
+        .await
+        .expect("point query should retry SourceChanged from open_pmtiles root dir fetch");
+        assert!(
+            (sample.elevation - 625.0).abs() < 0.25,
+            "expected ~625 m from archive B, got {}",
+            sample.elevation
+        );
+        assert!(store.swapped.load(Ordering::SeqCst));
     }
 }

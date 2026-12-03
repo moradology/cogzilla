@@ -96,17 +96,24 @@ async fn open_archive_and_metadata(
     pmtiles: &PmTilesState,
     url: &str,
 ) -> Result<(Arc<OpenedPmTiles>, Arc<cogzilla_tiler::deps::pmtiles::PmTilesMetadata>), TilerError> {
-    let archive = open_pmtiles(io, pmtiles, url).await?;
-    match archive.metadata(pmtiles).await {
-        Ok(meta) => Ok((archive, meta)),
-        Err(e) if is_source_changed(&e) => {
-            pmtiles.archive_cache.remove_entry(io.store_id(), url.trim());
-            let fresh = open_pmtiles(io, pmtiles, url).await?;
-            let meta = fresh.metadata(pmtiles).await?;
-            Ok((fresh, meta))
+    for attempt in 0..2 {
+        let archive = match open_pmtiles(io, pmtiles, url).await {
+            Ok(a) => a,
+            Err(e) if attempt == 0 && is_source_changed(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        match archive.metadata(pmtiles).await {
+            Ok(meta) => return Ok((archive, meta)),
+            Err(e) if attempt == 0 && is_source_changed(&e) => {
+                pmtiles
+                    .archive_cache
+                    .remove_if_same(io.store_id(), url.trim(), &archive);
+                continue;
+            }
+            Err(e) => return Err(e),
         }
-        Err(e) => Err(e),
     }
+    unreachable!("metadata open loop returns on attempt 0 or 1")
 }
 
 async fn handle_info(
@@ -219,7 +226,11 @@ async fn handle_map_html(
     raw_query: &str,
 ) -> Result<super::super::Resp, TilerError> {
     require_pmtiles_tms(tms_id)?;
-    let _archive = open_pmtiles(io, pmtiles, url).await?;
+    let _archive = match open_pmtiles(io, pmtiles, url).await {
+        Ok(a) => a,
+        Err(e) if is_source_changed(&e) => open_pmtiles(io, pmtiles, url).await?,
+        Err(e) => return Err(e),
+    };
     let origin = crate::api::normalize_http_origin(host);
     let qs = if raw_query.is_empty() { String::new() } else { format!("?{raw_query}") };
     let html = build_map_html(&format!("{origin}/pmtiles/{tms_id}/tilejson.json{qs}"));
@@ -438,7 +449,11 @@ async fn handle_tile(
         .map_err(TilerError::BadRequest)?;
 
     for attempt in 0..2 {
-        let archive = open_pmtiles(&engine.store, pmtiles, url).await?;
+        let archive = match open_pmtiles(&engine.store, pmtiles, url).await {
+            Ok(a) => a,
+            Err(e) if attempt == 0 && is_source_changed(&e) => continue,
+            Err(e) => return Err(e),
+        };
         if !archive.header.tile_within_bounds(z, x, y) {
             return Err(TilerError::NotFound(format!(
                 "tile {z}/{x}/{y} is outside PMTiles archive zoom range ({}..={}) or bounds",
@@ -473,7 +488,7 @@ async fn handle_tile(
             {
                 pmtiles
                     .archive_cache
-                    .remove_entry(engine.store.store_id(), url.trim());
+                    .remove_if_same(engine.store.store_id(), url.trim(), &archive);
                 continue;
             }
             return finish_cached_tile(
@@ -501,7 +516,7 @@ async fn handle_tile(
                 Err(ref e) if attempt == 0 && is_source_changed(e) => {
                     pmtiles
                         .archive_cache
-                        .remove_entry(engine.store.store_id(), url.trim());
+                        .remove_if_same(engine.store.store_id(), url.trim(), &archive);
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -604,7 +619,7 @@ async fn handle_tile(
         {
             pmtiles
                 .archive_cache
-                .remove_entry(engine.store.store_id(), url.trim());
+                .remove_if_same(engine.store.store_id(), url.trim(), &archive);
             continue;
         }
 

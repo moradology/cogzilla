@@ -39,6 +39,18 @@ pub enum PmTilesFreshness {
         mtime: Option<std::time::SystemTime>,
         inode: u64,
     },
+    /// Backwards-compatible variant for remote backends carrying an `ETag` / `Last-Modified`
+    /// validator that can be revalidated after `remote_cache_ttl()` elapses.
+    /// Equivalent in freshness behavior to [`Self::Revalidatable`].
+    Remote {
+        validator: RemoteValidator,
+        opened_at: Instant,
+        last_checked_ms: AtomicU64,
+        revalidate_lock: tokio::sync::Mutex<()>,
+    },
+    /// Backwards-compatible variant for immutable cloud/object-store backends that never
+    /// require revalidation. Equivalent in freshness behavior to [`Self::Immutable`].
+    Cloud,
     /// Native remote or generic `ByteStore` backend carrying an `ETag` / `Last-Modified`
     /// validator that can be revalidated after `remote_cache_ttl()` elapses.
     Revalidatable {
@@ -172,7 +184,9 @@ impl OpenedPmTiles {
             Ok(resp) => Ok(resp.bytes),
             Err(e) => {
                 if matches!(e.root(), IoError::SourceChanged { .. }) {
-                    pmtiles.archive_cache.remove_entry(self.store_id, &self.url);
+                    pmtiles
+                        .archive_cache
+                        .remove_if_same(self.store_id, &self.url, self);
                 }
                 Err(e)
             }
@@ -268,6 +282,19 @@ impl PmTilesArchiveCache {
     pub fn remove_entry(&self, store_id: u64, url: &str) {
         let key = archive_cache_key(store_id, url);
         self.map.remove(&key);
+    }
+
+    /// Remove the cached entry for `(store_id, url)` only if it is the exact same
+    /// [`OpenedPmTiles`] instance as `expected` (by pointer identity).
+    ///
+    /// Prevents a late `SourceChanged` or stale freshness eviction for an older archive
+    /// instance `A` from removing a newer instance `B` that another request already installed.
+    pub fn remove_if_same(&self, store_id: u64, url: &str, expected: &OpenedPmTiles) -> bool {
+        let key = archive_cache_key(store_id, url);
+        let expected_ptr: *const OpenedPmTiles = expected;
+        self.map
+            .remove_if(&key, |_, v| std::ptr::eq(Arc::as_ptr(v), expected_ptr))
+            .is_some()
     }
 
     pub(crate) fn acquire_lock(&self, store_id: u64, url: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -477,7 +504,9 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
             let meta = match std::fs::metadata(path) {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    pmtiles.archive_cache.remove_entry(entry.store_id, &entry.url);
+                    pmtiles
+                        .archive_cache
+                        .remove_if_same(entry.store_id, &entry.url, entry);
                     return Err(TilerError::NotFound(entry.url.clone()));
                 }
                 Err(e) => return Err(TilerError::Io(IoError::Fs(e))),
@@ -486,11 +515,19 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
                 && meta.modified().ok() == *mtime
                 && file_inode(&meta) == *inode;
             if !unchanged {
-                pmtiles.archive_cache.remove_entry(entry.store_id, &entry.url);
+                pmtiles
+                    .archive_cache
+                    .remove_if_same(entry.store_id, &entry.url, entry);
             }
             Ok(unchanged)
         }
-        PmTilesFreshness::Revalidatable {
+        PmTilesFreshness::Remote {
+            validator,
+            opened_at,
+            last_checked_ms,
+            revalidate_lock,
+        }
+        | PmTilesFreshness::Revalidatable {
             validator,
             opened_at,
             last_checked_ms,
@@ -513,7 +550,9 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
                 return Ok(true);
             }
             if validator.etag.is_none() && validator.last_modified.is_none() {
-                pmtiles.archive_cache.remove_entry(entry.store_id, &entry.url);
+                pmtiles
+                    .archive_cache
+                    .remove_if_same(entry.store_id, &entry.url, entry);
                 return Ok(false);
             }
             match entry.backend.revalidate_remote(validator).await {
@@ -522,11 +561,15 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
                     Ok(true)
                 }
                 Ok(false) => {
-                    pmtiles.archive_cache.remove_entry(entry.store_id, &entry.url);
+                    pmtiles
+                        .archive_cache
+                        .remove_if_same(entry.store_id, &entry.url, entry);
                     Ok(false)
                 }
                 Err(e) => {
-                    pmtiles.archive_cache.remove_entry(entry.store_id, &entry.url);
+                    pmtiles
+                        .archive_cache
+                        .remove_if_same(entry.store_id, &entry.url, entry);
                     Err(TilerError::Io(e))
                 }
             }
@@ -536,10 +579,12 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
             if ttl > Duration::ZERO && opened_at.elapsed() < ttl {
                 return Ok(true);
             }
-            pmtiles.archive_cache.remove_entry(entry.store_id, &entry.url);
+            pmtiles
+                .archive_cache
+                .remove_if_same(entry.store_id, &entry.url, entry);
             Ok(false)
         }
-        PmTilesFreshness::Immutable => Ok(true),
+        PmTilesFreshness::Cloud | PmTilesFreshness::Immutable => Ok(true),
     }
 }
 
@@ -720,5 +765,138 @@ mod tests {
         cache.clear();
         assert_eq!(cache.current_bytes(), 0);
         assert!(cache.get("tile_a").is_none());
+    }
+
+    #[tokio::test]
+    async fn pmtiles_freshness_backwards_compatible_remote_and_cloud_variants() {
+        use cogzilla_io::MemoryByteStore;
+
+        struct ConstValidatorReader {
+            etag: Arc<std::sync::RwLock<Option<String>>>,
+        }
+
+        impl PmTilesRangeReader for ConstValidatorReader {
+            fn fetch_range_validated<'a>(
+                &'a self,
+                _start: u64,
+                _end: u64,
+                validator: Option<&'a RemoteValidator>,
+            ) -> Pin<Box<dyn Future<Output = Result<RangeResponse, IoError>> + Send + 'a>> {
+                let current = self.etag.read().unwrap().clone();
+                let expected = validator.and_then(|v| v.etag.clone());
+                Box::pin(async move {
+                    if let Some(exp) = expected
+                        && current.as_deref() != Some(exp.as_str())
+                    {
+                        return Err(IoError::SourceChanged {
+                            url: "mem://compat.pmtiles".into(),
+                        });
+                    }
+                    Ok(RangeResponse {
+                        bytes: Bytes::from_static(b"x"),
+                        total_size: Some(1),
+                        etag: current,
+                        last_modified: None,
+                    })
+                })
+            }
+        }
+
+        let store = MemoryByteStore::new();
+        let pmtiles = PmTilesState::new();
+        let uri = "mem://compat.pmtiles";
+
+        // 1. PmTilesFreshness::Cloud remains constructible and always fresh.
+        let cloud_entry = Arc::new(OpenedPmTiles {
+            store_id: store.store_id(),
+            url: uri.to_string(),
+            backend: PmTilesBackend::Generic(Arc::new(DummyRangeReader)),
+            header: dummy_header(),
+            root_dir: Vec::new(),
+            metadata: tokio::sync::OnceCell::new(),
+            validator: "cloud:v1".to_string(),
+            remote_validator: None,
+            freshness: PmTilesFreshness::Cloud,
+            last_used: AtomicU64::new(1),
+        });
+        assert!(
+            is_cached_archive_fresh(&store, &pmtiles, &cloud_entry)
+                .await
+                .expect("Cloud freshness check")
+        );
+
+        // 2. PmTilesFreshness::Remote remains constructible and revalidates when TTL == 0.
+        let live_etag = Arc::new(std::sync::RwLock::new(Some("\"v1\"".to_string())));
+        let rv = RemoteValidator {
+            etag: Some("\"v1\"".to_string()),
+            last_modified: None,
+        };
+        let remote_a = Arc::new(OpenedPmTiles {
+            store_id: store.store_id(),
+            url: uri.to_string(),
+            backend: PmTilesBackend::Generic(Arc::new(ConstValidatorReader {
+                etag: Arc::clone(&live_etag),
+            })),
+            header: dummy_header(),
+            root_dir: Vec::new(),
+            metadata: tokio::sync::OnceCell::new(),
+            validator: "http:\"v1\"::1".to_string(),
+            remote_validator: Some(rv.clone()),
+            freshness: PmTilesFreshness::Remote {
+                validator: rv,
+                opened_at: Instant::now(),
+                last_checked_ms: AtomicU64::new(0),
+                revalidate_lock: tokio::sync::Mutex::new(()),
+            },
+            last_used: AtomicU64::new(1),
+        });
+        pmtiles.archive_cache.insert_and_evict(
+            archive_cache_key(store.store_id(), uri),
+            Arc::clone(&remote_a),
+            16,
+        );
+        assert!(
+            is_cached_archive_fresh(&store, &pmtiles, &remote_a)
+                .await
+                .expect("Remote freshness check matches v1")
+        );
+        assert!(pmtiles.archive_cache.get_entry(store.store_id(), uri).is_some());
+
+        // 3. Instance-scoped eviction: install B, then trigger SourceChanged on late A -> B stays!
+        *live_etag.write().unwrap() = Some("\"v2\"".to_string());
+        let remote_b = dummy_opened(store.store_id(), uri, 2);
+        pmtiles.archive_cache.insert_and_evict(
+            archive_cache_key(store.store_id(), uri),
+            Arc::clone(&remote_b),
+            16,
+        );
+
+        let late_err = remote_a.fetch_range(&pmtiles, 0, 1).await.unwrap_err();
+        assert!(matches!(late_err.root(), IoError::SourceChanged { .. }));
+        let still_cached = pmtiles
+            .archive_cache
+            .get_entry(store.store_id(), uri)
+            .expect("late SourceChanged on A must not evict already-installed B");
+        assert!(Arc::ptr_eq(&still_cached, &remote_b));
+
+        // Freshness check on stale A also must not evict already-installed B.
+        assert!(
+            !is_cached_archive_fresh(&store, &pmtiles, &remote_a)
+                .await
+                .expect("Remote freshness check detects v1 -> v2 change")
+        );
+        let still_cached_after_freshness = pmtiles
+            .archive_cache
+            .get_entry(store.store_id(), uri)
+            .expect("stale freshness check on A must not evict B");
+        assert!(Arc::ptr_eq(&still_cached_after_freshness, &remote_b));
+
+        // Evicting B itself succeeds.
+        assert!(
+            pmtiles
+                .archive_cache
+                .remove_if_same(store.store_id(), uri, &remote_b)
+        );
+        assert!(pmtiles.archive_cache.get_entry(store.store_id(), uri).is_none());
     }
 }
