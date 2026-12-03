@@ -240,7 +240,11 @@ pub fn map_codec_err(err: cogzilla_codec::CodecError) -> TilerError {
 }
 
 pub fn is_source_changed(err: &TilerError) -> bool {
-    matches!(err, TilerError::Io(e) if matches!(e.root(), IoError::SourceChanged { .. }))
+    match err {
+        TilerError::Shared(inner) => is_source_changed(inner),
+        TilerError::Io(e) => matches!(e.root(), IoError::SourceChanged { .. }),
+        _ => false,
+    }
 }
 
 pub fn ensure_supported_archive_header(header: &PmTilesHeader) -> Result<(), TilerError> {

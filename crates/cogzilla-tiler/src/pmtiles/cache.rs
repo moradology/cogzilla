@@ -39,13 +39,21 @@ pub enum PmTilesFreshness {
         mtime: Option<std::time::SystemTime>,
         inode: u64,
     },
-    Remote {
+    /// Native remote or generic `ByteStore` backend carrying an `ETag` / `Last-Modified`
+    /// validator that can be revalidated after `remote_cache_ttl()` elapses.
+    Revalidatable {
         validator: RemoteValidator,
         opened_at: Instant,
         last_checked_ms: AtomicU64,
         revalidate_lock: tokio::sync::Mutex<()>,
     },
-    Cloud,
+    /// Generic `ByteStore` or remote backend without validators: reused only within
+    /// `remote_cache_ttl()` and evicted/reopened once the TTL is zero or expired.
+    Unversioned {
+        opened_at: Instant,
+    },
+    /// Explicitly immutable backend that never requires revalidation.
+    Immutable,
 }
 
 /// Type-erased byte-range reader backing an [`OpenedPmTiles`] opened from a generic [`cogzilla_io::ByteStore`].
@@ -56,6 +64,30 @@ pub trait PmTilesRangeReader: Send + Sync + 'static {
         end: u64,
         validator: Option<&'a RemoteValidator>,
     ) -> Pin<Box<dyn Future<Output = Result<RangeResponse, IoError>> + Send + 'a>>;
+
+    /// Revalidate a pinned [`RemoteValidator`] against the underlying store.
+    ///
+    /// Returns `Ok(true)` when the store confirms the validator still matches, `Ok(false)` when
+    /// the object changed (`SourceChanged`) or stopped returning a matching validator, and
+    /// `Err(_)` on transport/not-found failures.
+    fn revalidate<'a>(
+        &'a self,
+        validator: &'a RemoteValidator,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, IoError>> + Send + 'a>> {
+        let fut = self.fetch_range_validated(0, 1, Some(validator));
+        Box::pin(async move {
+            match fut.await {
+                Ok(resp) => {
+                    let matches = (validator.etag.is_some() && resp.etag == validator.etag)
+                        || (validator.last_modified.is_some()
+                            && resp.last_modified == validator.last_modified);
+                    Ok(matches)
+                }
+                Err(e) if matches!(e.root(), IoError::SourceChanged { .. }) => Ok(false),
+                Err(e) => Err(e),
+            }
+        })
+    }
 }
 
 /// Backing byte-range source for an [`OpenedPmTiles`].
@@ -93,7 +125,7 @@ impl PmTilesBackend {
     pub async fn revalidate_remote(&self, validator: &RemoteValidator) -> Result<bool, IoError> {
         match self {
             Self::Native(src) => src.revalidate_remote(validator).await,
-            Self::Generic(_) => Ok(true),
+            Self::Generic(reader) => reader.revalidate(validator).await,
         }
     }
 }
@@ -458,7 +490,7 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
             }
             Ok(unchanged)
         }
-        PmTilesFreshness::Remote {
+        PmTilesFreshness::Revalidatable {
             validator,
             opened_at,
             last_checked_ms,
@@ -499,7 +531,15 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
                 }
             }
         }
-        PmTilesFreshness::Cloud => Ok(true),
+        PmTilesFreshness::Unversioned { opened_at } => {
+            let ttl = io.remote_cache_ttl();
+            if ttl > Duration::ZERO && opened_at.elapsed() < ttl {
+                return Ok(true);
+            }
+            pmtiles.archive_cache.remove_entry(entry.store_id, &entry.url);
+            Ok(false)
+        }
+        PmTilesFreshness::Immutable => Ok(true),
     }
 }
 
@@ -561,7 +601,7 @@ mod tests {
             metadata: tokio::sync::OnceCell::new(),
             validator: "v1".to_string(),
             remote_validator: None,
-            freshness: PmTilesFreshness::Cloud,
+            freshness: PmTilesFreshness::Immutable,
             last_used: AtomicU64::new(stamp),
         })
     }

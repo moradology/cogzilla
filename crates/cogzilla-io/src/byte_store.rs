@@ -368,6 +368,13 @@ impl<T: ByteStore> ByteStore for Arc<T> {
 /// Process-unique counter for [`MemoryByteStore`] IDs (disjoint from `CogStore`'s low IDs).
 static NEXT_MEM_STORE_ID: AtomicU64 = AtomicU64::new(1 << 62);
 
+/// Versioned entry stored inside [`MemoryByteStore`].
+#[derive(Clone)]
+struct MemoryObject {
+    bytes: Bytes,
+    etag: String,
+}
+
 /// Deterministic in-memory [`ByteStore`] with built-in atomic request and byte counters.
 ///
 /// Works identically on native and `wasm32` targets without sockets or filesystem I/O.
@@ -375,14 +382,15 @@ static NEXT_MEM_STORE_ID: AtomicU64 = AtomicU64::new(1 << 62);
 pub struct MemoryByteStore {
     store_id: u64,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    objects: Arc<dashmap::DashMap<String, Bytes, ahash::RandomState>>,
+    objects: Arc<dashmap::DashMap<String, MemoryObject, ahash::RandomState>>,
     #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-    objects: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, Bytes>>>,
+    objects: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, MemoryObject>>>,
     #[cfg(all(
         not(all(feature = "native-io", not(target_arch = "wasm32"))),
         not(all(target_arch = "wasm32", not(target_feature = "atomics")))
     ))]
-    objects: Arc<std::sync::RwLock<rustc_hash::FxHashMap<String, Bytes>>>,
+    objects: Arc<std::sync::RwLock<rustc_hash::FxHashMap<String, MemoryObject>>>,
+    next_version: Arc<AtomicU64>,
     requests: Arc<AtomicU64>,
     bytes_read: Arc<AtomicU64>,
 }
@@ -426,6 +434,7 @@ impl MemoryByteStore {
                 not(all(target_arch = "wasm32", not(target_feature = "atomics")))
             ))]
             objects: Arc::new(std::sync::RwLock::new(rustc_hash::FxHashMap::default())),
+            next_version: Arc::new(AtomicU64::new(0)),
             requests: Arc::new(AtomicU64::new(0)),
             bytes_read: Arc::new(AtomicU64::new(0)),
         }
@@ -436,13 +445,18 @@ impl MemoryByteStore {
     }
 
     pub fn insert(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
+        let ver = self.next_version.fetch_add(1, Ordering::Relaxed) + 1;
+        let obj = MemoryObject {
+            bytes: bytes.into(),
+            etag: format!("\"mem-{ver}\""),
+        };
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         {
-            self.objects.insert(uri.into(), bytes.into());
+            self.objects.insert(uri.into(), obj);
         }
         #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         {
-            self.objects.borrow_mut().insert(uri.into(), bytes.into());
+            self.objects.borrow_mut().insert(uri.into(), obj);
         }
         #[cfg(all(
             not(all(feature = "native-io", not(target_arch = "wasm32"))),
@@ -452,18 +466,18 @@ impl MemoryByteStore {
             self.objects
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(uri.into(), bytes.into());
+                .insert(uri.into(), obj);
         }
     }
 
     pub fn remove(&self, uri: &str) -> Option<Bytes> {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         {
-            self.objects.remove(uri).map(|(_, v)| v)
+            self.objects.remove(uri).map(|(_, v)| v.bytes)
         }
         #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         {
-            self.objects.borrow_mut().remove(uri)
+            self.objects.borrow_mut().remove(uri).map(|v| v.bytes)
         }
         #[cfg(all(
             not(all(feature = "native-io", not(target_arch = "wasm32"))),
@@ -474,10 +488,11 @@ impl MemoryByteStore {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(uri)
+                .map(|v| v.bytes)
         }
     }
 
-    fn lookup(&self, uri: &str) -> Option<Bytes> {
+    fn lookup(&self, uri: &str) -> Option<MemoryObject> {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         {
             self.objects.get(uri).map(|v| v.value().clone())
@@ -524,12 +539,13 @@ impl ByteStore for MemoryByteStore {
         let uri_owned = uri.to_string();
         async move {
             store.requests.fetch_add(1, Ordering::Relaxed);
-            let Some(data) = store.lookup(&uri_owned) else {
+            let Some(obj) = store.lookup(&uri_owned) else {
                 return Err(IoError::HttpStatus {
                     status: 404,
                     url: uri_owned,
                 });
             };
+            let data = obj.bytes;
             let total = data.len() as u64;
             let s = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
             let e = usize::try_from(offset.saturating_add(len))
@@ -541,7 +557,7 @@ impl ByteStore for MemoryByteStore {
                 .fetch_add(slice.len() as u64, Ordering::Relaxed);
             Ok(RangeResponse {
                 bytes: slice,
-                etag: None,
+                etag: Some(obj.etag),
                 last_modified: None,
                 total_size: Some(total),
             })
@@ -557,17 +573,18 @@ impl ByteStore for MemoryByteStore {
         let uri_owned = uri.to_string();
         async move {
             store.requests.fetch_add(1, Ordering::Relaxed);
-            let Some(data) = store.lookup(&uri_owned) else {
+            let Some(obj) = store.lookup(&uri_owned) else {
                 return Err(IoError::HttpStatus {
                     status: 404,
                     url: uri_owned,
                 });
             };
+            let data = obj.bytes;
             let total = data.len() as u64;
             if suffix_len == 0 {
                 return Ok(Some(RangeResponse {
                     bytes: Bytes::new(),
-                    etag: None,
+                    etag: Some(obj.etag),
                     last_modified: None,
                     total_size: Some(total),
                 }));
@@ -579,7 +596,7 @@ impl ByteStore for MemoryByteStore {
                 .fetch_add(slice.len() as u64, Ordering::Relaxed);
             Ok(Some(RangeResponse {
                 bytes: slice,
-                etag: None,
+                etag: Some(obj.etag),
                 last_modified: None,
                 total_size: Some(total),
             }))
@@ -594,7 +611,7 @@ impl ByteStore for MemoryByteStore {
         let uri_owned = uri.to_string();
         async move {
             store.requests.fetch_add(1, Ordering::Relaxed);
-            Ok(store.lookup(&uri_owned).map(|b| b.len() as u64))
+            Ok(store.lookup(&uri_owned).map(|obj| obj.bytes.len() as u64))
         }
     }
 
@@ -607,12 +624,13 @@ impl ByteStore for MemoryByteStore {
         let uri_owned = uri.to_string();
         async move {
             store.requests.fetch_add(1, Ordering::Relaxed);
-            let Some(data) = store.lookup(&uri_owned) else {
+            let Some(obj) = store.lookup(&uri_owned) else {
                 return Err(IoError::HttpStatus {
                     status: 404,
                     url: uri_owned,
                 });
             };
+            let data = obj.bytes;
             if data.len() > max_bytes {
                 return Err(IoError::ResponseTooLarge {
                     limit: max_bytes,
