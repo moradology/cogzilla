@@ -27,21 +27,27 @@ pub use options::{
 };
 pub use store::{StoreTelemetrySnapshot, WasmByteStore};
 
-#[cfg(target_arch = "wasm32")]
-mod browser_bindings {
+/// Single-threaded cancelable render registry shared by `browser_bindings` and native unit tests (#1664).
+///
+/// Guarantees three ordering invariants:
+/// 1. `start()` registers `request_id` synchronously before returning the future so immediate
+///    same-stack `cancel(request_id)` returns `true`.
+/// 2. `cancel()` detaches `request_id` from the active map synchronously (while `CancelGuard::drop`
+///    verifies `Rc::ptr_eq`) so same-tick `request_id` reuse succeeds and repeated `cancel()` calls
+///    return `false`.
+/// 3. `select(cancel_fut, fut)` polls cancellation first so simultaneous readiness always rejects
+///    with abort instead of resolving with stale pixels.
+#[cfg(any(test, target_arch = "wasm32"))]
+mod cancel_registry {
     use std::cell::RefCell;
     use std::future::Future;
     use std::pin::Pin;
     use std::rc::Rc;
     use std::task::{Context, Poll, Waker};
 
-    use bytes::Bytes;
     use futures_util::future::{Either, select};
     use futures_util::pin_mut;
     use rustc_hash::FxHashMap;
-    use wasm_bindgen::prelude::*;
-
-    use crate::{RenderOptions, WasmEngine, WasmError, ZarrRenderOptions};
 
     struct CancelSlot {
         cancelled: bool,
@@ -49,6 +55,7 @@ mod browser_bindings {
     }
 
     type CancelSlotRc = Rc<RefCell<CancelSlot>>;
+    type ActiveMapRc = Rc<RefCell<FxHashMap<u32, CancelSlotRc>>>;
 
     struct CancelFuture {
         slot: CancelSlotRc,
@@ -69,28 +76,121 @@ mod browser_bindings {
     }
 
     struct CancelGuard {
+        active: ActiveMapRc,
         request_id: u32,
         slot: CancelSlotRc,
     }
 
     impl Drop for CancelGuard {
         fn drop(&mut self) {
-            ACTIVE_RENDERS.with(|cell| {
-                let mut map = cell.borrow_mut();
-                if map
-                    .get(&self.request_id)
-                    .is_some_and(|existing| Rc::ptr_eq(existing, &self.slot))
-                {
-                    map.remove(&self.request_id);
-                }
-            });
+            let mut map = self.active.borrow_mut();
+            if map
+                .get(&self.request_id)
+                .is_some_and(|existing| Rc::ptr_eq(existing, &self.slot))
+            {
+                map.remove(&self.request_id);
+            }
         }
     }
 
+    pub(crate) struct ActiveRenderRegistry {
+        active: ActiveMapRc,
+    }
+
+    impl ActiveRenderRegistry {
+        pub(crate) fn new() -> Self {
+            Self {
+                active: Rc::new(RefCell::new(FxHashMap::default())),
+            }
+        }
+
+        /// Synchronously register `request_id` and return the cancelable future, or `Err(())`
+        /// if another uncancelled render is already active with `request_id`.
+        pub(crate) fn start<F, T, E, A>(
+            &self,
+            request_id: u32,
+            fut: F,
+            make_abort: A,
+        ) -> Result<impl Future<Output = Result<T, E>> + use<F, T, E, A>, ()>
+        where
+            F: Future<Output = Result<T, E>>,
+            A: FnOnce() -> E,
+        {
+            let slot: CancelSlotRc = Rc::new(RefCell::new(CancelSlot {
+                cancelled: false,
+                waker: None,
+            }));
+            let registered = match self.active.borrow_mut().entry(request_id) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(Rc::clone(&slot));
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(_) => false,
+            };
+            if !registered {
+                return Err(());
+            }
+            let guard = CancelGuard {
+                active: Rc::clone(&self.active),
+                request_id,
+                slot: Rc::clone(&slot),
+            };
+            let cancel_fut = CancelFuture { slot };
+            Ok(async move {
+                let _guard = guard;
+                pin_mut!(cancel_fut);
+                pin_mut!(fut);
+                // Poll cancellation FIRST so if cancellation and render completion are both ready
+                // on the same resumption tick, cancellation always wins (#1664).
+                match select(cancel_fut, fut).await {
+                    Either::Left(((), _dropped_render_fut)) => Err(make_abort()),
+                    Either::Right((res, _)) => res,
+                }
+            })
+        }
+
+        /// Synchronously detach `request_id` from the active table, flag its slot cancelled, and
+        /// wake its task. Returns `true` iff an active render was found and cancelled.
+        pub(crate) fn cancel(&self, request_id: u32) -> bool {
+            let slot = self.active.borrow_mut().remove(&request_id);
+            if let Some(slot) = slot {
+                let waker = {
+                    let mut st = slot.borrow_mut();
+                    st.cancelled = true;
+                    st.waker.take()
+                };
+                if let Some(w) = waker {
+                    w.wake();
+                }
+                true
+            } else {
+                false
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn active_len(&self) -> usize {
+            self.active.borrow().len()
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod browser_bindings {
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::rc::Rc;
+
+    use bytes::Bytes;
+    use wasm_bindgen::prelude::*;
+    use wasm_bindgen_futures::future_to_promise;
+
+    use crate::cancel_registry::ActiveRenderRegistry;
+    use crate::{RenderOptions, WasmEngine, WasmError, ZarrRenderOptions};
+
     thread_local! {
         static ENGINE: RefCell<Rc<WasmEngine>> = RefCell::new(Rc::new(WasmEngine::default()));
-        static ACTIVE_RENDERS: RefCell<FxHashMap<u32, CancelSlotRc>> =
-            RefCell::new(FxHashMap::default());
+        static ACTIVE_RENDERS: ActiveRenderRegistry = ActiveRenderRegistry::new();
     }
 
     fn engine() -> Rc<WasmEngine> {
@@ -112,66 +212,32 @@ mod browser_bindings {
         js_err.into()
     }
 
-    async fn run_cancelable<F>(request_id: u32, fut: F) -> Result<js_sys::Uint8Array, JsValue>
+    fn start_cancelable<F>(request_id: u32, fut: F) -> js_sys::Promise
     where
-        F: Future<Output = Result<Bytes, WasmError>>,
+        F: Future<Output = Result<Bytes, WasmError>> + 'static,
     {
-        let slot: CancelSlotRc = Rc::new(RefCell::new(CancelSlot {
-            cancelled: false,
-            waker: None,
-        }));
-        let registered = ACTIVE_RENDERS.with(|cell| {
-            match cell.borrow_mut().entry(request_id) {
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(Rc::clone(&slot));
-                    true
-                }
-                std::collections::hash_map::Entry::Occupied(_) => false,
-            }
-        });
-        if !registered {
-            return Err(to_js_error(WasmError::bad_request(format!(
-                "duplicate active render request_id {request_id}"
-            ))));
-        }
-        let _guard = CancelGuard {
-            request_id,
-            slot: Rc::clone(&slot),
+        let mapped = async move {
+            let bytes = fut.await.map_err(to_js_error)?;
+            Ok(JsValue::from(js_sys::Uint8Array::from(bytes.as_ref())))
         };
-        let cancel_fut = CancelFuture { slot };
-        pin_mut!(fut);
-        pin_mut!(cancel_fut);
-        match select(fut, cancel_fut).await {
-            Either::Left((res, _)) => {
-                let bytes = res.map_err(to_js_error)?;
-                Ok(js_sys::Uint8Array::from(bytes.as_ref()))
-            }
-            Either::Right(((), _dropped_render_fut)) => Err(to_abort_error()),
+        match ACTIVE_RENDERS.with(|reg| reg.start(request_id, mapped, to_abort_error)) {
+            Ok(cancelable) => future_to_promise(cancelable),
+            Err(()) => js_sys::Promise::reject(&to_js_error(WasmError::bad_request(format!(
+                "duplicate active render request_id {request_id}"
+            )))),
         }
     }
 
     /// Cancel an in-flight cancelable tile render (`render_tile_with_handle_cancelable` /
-    /// `render_zarr_tile_with_handle_cancelable`) by `request_id` (`#1385`, `#1393`).
+    /// `render_zarr_tile_with_handle_cancelable`) by `request_id` (`#1385`, `#1393`, `#1664`).
     ///
-    /// Immediately drops the Rust render future at its next await point, pruning queued
-    /// coalescer ranges, decrementing shared `SpanFlight` refcounts (aborting the HTTP fetch
-    /// when the last consumer cancels), and skipping decode/encode CPU work for obsolete tiles.
+    /// Synchronously detaches `request_id` from `ACTIVE_RENDERS` (allowing immediate same-tick
+    /// reuse) and drops the Rust render future at its next await point, pruning queued coalescer
+    /// ranges, decrementing shared `SpanFlight` refcounts (aborting the HTTP fetch when the last
+    /// consumer cancels), and skipping decode/encode CPU work for obsolete tiles.
     #[wasm_bindgen]
     pub fn cancel_render(request_id: u32) -> bool {
-        let slot = ACTIVE_RENDERS.with(|cell| cell.borrow().get(&request_id).cloned());
-        if let Some(slot) = slot {
-            let waker = {
-                let mut st = slot.borrow_mut();
-                st.cancelled = true;
-                st.waker.take()
-            };
-            if let Some(w) = waker {
-                w.wake();
-            }
-            true
-        } else {
-            false
-        }
+        ACTIVE_RENDERS.with(|reg| reg.cancel(request_id))
     }
 
     fn to_js_error(err: WasmError) -> JsValue {
@@ -394,20 +460,19 @@ mod browser_bindings {
 
     /// Cancelable variant of [`render_tile_with_handle`] keyed by `request_id` (`#1385`, `#1393`).
     #[wasm_bindgen]
-    pub async fn render_tile_with_handle_cancelable(
+    pub fn render_tile_with_handle_cancelable(
         request_id: u32,
         url: String,
         z: u8,
         x: u32,
         y: u32,
         handle: u32,
-    ) -> Result<js_sys::Uint8Array, JsValue> {
+    ) -> js_sys::Promise {
         let eng = engine();
-        run_cancelable(
+        start_cancelable(
             request_id,
             async move { eng.render_tile_with_handle(&url, z, x, y, handle).await },
         )
-        .await
     }
 
     /// Render a 256×256 uncompressed RGBA8 tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL upload.
@@ -452,37 +517,35 @@ mod browser_bindings {
 
     /// Cancelable variant of [`render_tile_rgba_with_handle`] keyed by `request_id` (`#1385`, `#1393`, `#1520`).
     #[wasm_bindgen]
-    pub async fn render_tile_rgba_with_handle_cancelable(
+    pub fn render_tile_rgba_with_handle_cancelable(
         request_id: u32,
         url: String,
         z: u8,
         x: u32,
         y: u32,
         handle: u32,
-    ) -> Result<js_sys::Uint8Array, JsValue> {
+    ) -> js_sys::Promise {
         let eng = engine();
-        run_cancelable(request_id, async move {
+        start_cancelable(request_id, async move {
             eng.render_tile_rgba_with_handle(&url, z, x, y, handle).await
         })
-        .await
     }
 
     /// Render a 256×256 raw little-endian `f32` tile plane (`262,144` bytes per band) for WebGL2
     /// `R32F` textures or instant client-side re-styling via [`colorize_f32_tile_rgba`].
     #[wasm_bindgen]
-    pub async fn render_tile_f32_with_handle_cancelable(
+    pub fn render_tile_f32_with_handle_cancelable(
         request_id: u32,
         url: String,
         z: u8,
         x: u32,
         y: u32,
         handle: u32,
-    ) -> Result<js_sys::Uint8Array, JsValue> {
+    ) -> js_sys::Promise {
         let eng = engine();
-        run_cancelable(request_id, async move {
+        start_cancelable(request_id, async move {
             eng.render_tile_f32_with_handle(&url, z, x, y, handle).await
         })
-        .await
     }
 
     /// Re-style a cached single-band `f32` tile plane into uncompressed RGBA8 (`plane.len() * 4`
@@ -562,19 +625,18 @@ mod browser_bindings {
 
     /// Cancelable variant of [`render_zarr_tile_with_handle`] keyed by `request_id` (`#1385`, `#1393`).
     #[wasm_bindgen]
-    pub async fn render_zarr_tile_with_handle_cancelable(
+    pub fn render_zarr_tile_with_handle_cancelable(
         request_id: u32,
         url: String,
         z: u8,
         x: u32,
         y: u32,
         handle: u32,
-    ) -> Result<js_sys::Uint8Array, JsValue> {
+    ) -> js_sys::Promise {
         let eng = engine();
-        run_cancelable(request_id, async move {
+        start_cancelable(request_id, async move {
             eng.render_zarr_tile_with_handle(&url, z, x, y, handle).await
         })
-        .await
     }
 
     /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL upload.
@@ -619,20 +681,19 @@ mod browser_bindings {
 
     /// Cancelable variant of [`render_zarr_tile_rgba_with_handle`] keyed by `request_id` (`#1385`, `#1393`, `#1520`).
     #[wasm_bindgen]
-    pub async fn render_zarr_tile_rgba_with_handle_cancelable(
+    pub fn render_zarr_tile_rgba_with_handle_cancelable(
         request_id: u32,
         url: String,
         z: u8,
         x: u32,
         y: u32,
         handle: u32,
-    ) -> Result<js_sys::Uint8Array, JsValue> {
+    ) -> js_sys::Promise {
         let eng = engine();
-        run_cancelable(request_id, async move {
+        start_cancelable(request_id, async move {
             eng.render_zarr_tile_rgba_with_handle(&url, z, x, y, handle)
                 .await
         })
-        .await
     }
 
     /// Configure the freshness TTL (in milliseconds) for cached dynamic Zarr selectors
@@ -689,3 +750,81 @@ pub use browser_bindings::{
     set_compressed_range_cache_bytes, set_range_coalescer_config, set_range_coalescer_streaming,
     set_zarr_latest_ttl_ms,
 };
+
+#[cfg(test)]
+mod cancel_registry_tests {
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use crate::cancel_registry::ActiveRenderRegistry;
+
+    struct NoopWake;
+    impl Wake for NoopWake {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    #[test]
+    fn immediate_cancel_same_tick_reuse_and_cancel_biased_select_1664() {
+        let reg = ActiveRenderRegistry::new();
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+
+        // 1. Synchronous registration: cancel BEFORE first poll must return true and abort.
+        let mut f_imm = Box::pin(
+            reg.start(1, futures_util::future::pending::<Result<u32, &'static str>>(), || "aborted")
+                .expect("initial registration must succeed"),
+        );
+        assert_eq!(reg.active_len(), 1);
+        assert!(reg.cancel(1), "cancel before first poll must succeed");
+        assert!(!reg.cancel(1), "second cancel for same id must return false");
+        assert_eq!(reg.active_len(), 0);
+        assert_eq!(f_imm.as_mut().poll(&mut cx), Poll::Ready(Err("aborted")));
+        drop(f_imm);
+
+        // 2. Same-tick request_id reuse after cancel, BEFORE repolling the old future.
+        let mut f1 = Box::pin(
+            reg.start(7, futures_util::future::pending::<Result<u32, &'static str>>(), || "aborted")
+                .unwrap(),
+        );
+        assert!(matches!(f1.as_mut().poll(&mut cx), Poll::Pending));
+        // Live duplicate must still be rejected.
+        assert!(
+            reg.start(7, futures_util::future::pending::<Result<u32, &'static str>>(), || "aborted")
+                .is_err()
+        );
+        assert!(reg.cancel(7));
+        assert!(!reg.cancel(7));
+
+        // Reuse id 7 immediately without polling f1.
+        let mut f2 = Box::pin(
+            reg.start(7, futures_util::future::pending::<Result<u32, &'static str>>(), || "aborted")
+                .expect("same-tick reuse after cancel must succeed"),
+        );
+        assert!(matches!(f2.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(reg.active_len(), 1);
+
+        // Repoll and drop f1 (runs old CancelGuard::drop): must NOT remove f2.
+        assert_eq!(f1.as_mut().poll(&mut cx), Poll::Ready(Err("aborted")));
+        drop(f1);
+        assert_eq!(reg.active_len(), 1);
+        assert!(reg.cancel(7), "f2 must remain registered and cancelable");
+        assert_eq!(f2.as_mut().poll(&mut cx), Poll::Ready(Err("aborted")));
+        drop(f2);
+        assert_eq!(reg.active_len(), 0);
+
+        // 3. Simultaneous readiness: cancel_fut must beat an already-ready render future.
+        let mut f_ready = Box::pin(
+            reg.start(9, std::future::ready(Ok::<u32, &'static str>(42)), || "aborted")
+                .unwrap(),
+        );
+        assert!(reg.cancel(9));
+        assert_eq!(
+            f_ready.as_mut().poll(&mut cx),
+            Poll::Ready(Err("aborted")),
+            "cancelled render must reject with abort even when inner future is ready"
+        );
+        drop(f_ready);
+        assert_eq!(reg.active_len(), 0);
+    }
+}
