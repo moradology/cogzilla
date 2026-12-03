@@ -799,6 +799,13 @@ export class SharedFetchPool {
                 this._bumpUrlGeneration(url);
               }
               this._storeCache(url, rangeHeader, record);
+            } else if (
+              resp.status === 412 ||
+              (record.validator &&
+                this._urlVersion.has(url) &&
+                this._urlVersion.get(url) !== record.validator)
+            ) {
+              this.invalidateUrl(url);
             }
           }
           return record;

@@ -863,6 +863,37 @@ impl WasmEngine {
         self.ctx.store.invalidate_uri(uri);
     }
 
+    /// Evict only the URI(s) identified by `IoError::SourceChanged { url }` (preserving warm
+    /// caches for healthy inputs in Multi-COG / Mosaic stacks), falling back to evicting all
+    /// `resolved_urls` if the failing URI cannot be matched.
+    fn invalidate_source_changed_uris(&self, resolved_urls: &[String], err: &TilerError) {
+        fn extract_url(e: &TilerError) -> Option<&str> {
+            match e {
+                TilerError::Shared(inner) => extract_url(inner),
+                TilerError::Io(io) => match io.root() {
+                    IoError::SourceChanged { url } => Some(url.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        if let Some(failing) = extract_url(err) {
+            let mut matched = false;
+            for u in resolved_urls {
+                if u == failing || u.split(['?', '#']).next() == Some(failing) {
+                    self.invalidate_cog_uri(u);
+                    matched = true;
+                }
+            }
+            if matched {
+                return;
+            }
+        }
+        for u in resolved_urls {
+            self.invalidate_cog_uri(u);
+        }
+    }
+
     /// Open a remote (CORS-enabled) or registered local COG and return its bounds & metadata.
     pub async fn open_cog(&self, url: &str) -> Result<CogMetadata, WasmError> {
         let resolved = self.resolve_uri(url);
@@ -1048,9 +1079,7 @@ impl WasmEngine {
                 {
                     Ok(cogs) => cogs,
                     Err(err) if attempt == 0 && err.is_source_changed() => {
-                        for u in &resolved_urls {
-                            self.invalidate_cog_uri(u);
-                        }
+                        self.invalidate_source_changed_uris(&resolved_urls, &err);
                         continue;
                     }
                     Err(err) => return Err(WasmError::from(err)),
@@ -1093,9 +1122,7 @@ impl WasmEngine {
                         return Ok(out.bytes);
                     }
                     Err(err) if err.is_source_changed() => {
-                        for u in &resolved_urls {
-                            self.invalidate_cog_uri(u);
-                        }
+                        self.invalidate_source_changed_uris(&resolved_urls, &err);
                         if attempt == 0 {
                             continue;
                         }
@@ -1123,9 +1150,7 @@ impl WasmEngine {
                 {
                     Ok(cogs) => cogs,
                     Err(err) if attempt == 0 && err.is_source_changed() => {
-                        for u in &resolved_urls {
-                            self.invalidate_cog_uri(u);
-                        }
+                        self.invalidate_source_changed_uris(&resolved_urls, &err);
                         continue;
                     }
                     Err(err) => return Err(WasmError::from(err)),
@@ -1148,9 +1173,7 @@ impl WasmEngine {
                         return Ok(out.bytes);
                     }
                     Err(err) if err.is_source_changed() => {
-                        for u in &resolved_urls {
-                            self.invalidate_cog_uri(u);
-                        }
+                        self.invalidate_source_changed_uris(&resolved_urls, &err);
                         if attempt == 0 {
                             continue;
                         }

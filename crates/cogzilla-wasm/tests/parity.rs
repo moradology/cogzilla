@@ -1393,4 +1393,55 @@ async fn wasm_multi_cog_and_mosaic_self_heal_on_etag_rotation_1820() {
         "expected rotated highest mosaic >= 220, got {}",
         mosaic_rgba[center]
     );
+
+    // `pixel_selection: "first"` must NOT silently skip rotated higher-priority scene (#1820 P1).
+    let uri_e = "https://example.test/rot_first_e.tif";
+    let uri_f = "https://example.test/rot_first_f.tif";
+    store.insert_remote(uri_e, make_synthetic_geotiff(32, 32, 1, 20.0));
+    store.insert_remote(uri_f, make_synthetic_geotiff(32, 32, 1, 50.0));
+    engine.open_cog(uri_e).await.unwrap();
+    engine.open_cog(uri_f).await.unwrap();
+    store.insert_remote(uri_e, make_synthetic_geotiff(32, 32, 1, 200.0));
+    let first_opts = RenderOptions {
+        extra_urls: vec![uri_f.to_string()],
+        pixel_selection: Some("first".into()),
+        rescale: Some([0.0, 255.0]),
+        ..Default::default()
+    };
+    let first_rgba = engine
+        .render_tile_rgba(uri_e, 0, 0, 0, &first_opts)
+        .await
+        .expect("first-selection mosaic must self-heal rotated priority scene");
+    assert_eq!(first_rgba[center + 3], 255);
+    assert!(
+        first_rgba[center] >= 190,
+        "expected rotated first-selection scene >= 190 (not fallback 50), got {}",
+        first_rgba[center]
+    );
+
+    // Replacing a 1-band primary COG with a 3-band RGB COG must rebuild the mosaic RenderPlan (#1820 P1).
+    let uri_g = "https://example.test/rot_bands_g.tif";
+    let uri_h = "https://example.test/rot_bands_h.tif";
+    store.insert_remote(uri_g, make_synthetic_geotiff(32, 32, 1, 20.0));
+    store.insert_remote(uri_h, make_synthetic_geotiff(32, 32, 3, 10.0));
+    engine.open_cog(uri_g).await.unwrap();
+    engine.open_cog(uri_h).await.unwrap();
+    store.insert_remote(uri_g, make_synthetic_geotiff(32, 32, 3, 200.0));
+    let bands_opts = RenderOptions {
+        extra_urls: vec![uri_h.to_string()],
+        pixel_selection: Some("highest".into()),
+        rescale: Some([0.0, 255.0]),
+        ..Default::default()
+    };
+    let bands_rgba = engine
+        .render_tile_rgba(uri_g, 0, 0, 0, &bands_opts)
+        .await
+        .expect("mosaic must rebuild plan when primary rotates 1-band -> 3-band");
+    assert_eq!(bands_rgba[center + 3], 255);
+    // 3-band synthetic GeoTIFF has R=base, G=base+10, B=base+20 -> distinct RGB channels!
+    assert!(
+        bands_rgba[center + 1] > bands_rgba[center] && bands_rgba[center + 2] > bands_rgba[center + 1],
+        "expected distinct RGB channels after 1-band -> 3-band rotation, got {:?}",
+        &bands_rgba[center..center + 4]
+    );
 }

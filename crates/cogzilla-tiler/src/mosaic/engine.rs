@@ -63,7 +63,7 @@ enum SceneFailure {
 /// always abort immediately so a bad request returns 400/413/501 consistently across every
 /// mosaic tile, bbox, and pixel-selection path.
 pub(crate) fn is_skippable_scene_error(err: &TilerError) -> bool {
-    if err.is_fatal() {
+    if err.is_fatal() || err.is_source_changed() {
         return false;
     }
     match err {

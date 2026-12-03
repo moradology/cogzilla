@@ -377,15 +377,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 let ctx = Arc::clone(&self.ctx);
                 let opts = scene_read_opts.clone();
                 async move {
-                    let res = match Self::read_scene_planes(&ctx, hrefs, geobox, &opts).await {
-                        Err(e) if e.is_source_changed() => {
-                            for href in hrefs {
-                                ctx.evict_cog_by_uri(href);
-                            }
-                            Self::read_scene_planes(&ctx, hrefs, geobox, &opts).await
-                        }
-                        other => other,
-                    };
+                    let res = Self::read_scene_planes(&ctx, hrefs, geobox, &opts).await;
                     match res {
                         Ok(v) => Ok(Some(v)),
                         Err(e) if self.query.tolerate_asset_failure && is_skippable_scene_error(&e) => Ok(None),
