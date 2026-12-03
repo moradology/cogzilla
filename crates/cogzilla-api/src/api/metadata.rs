@@ -462,7 +462,9 @@ mod tests {
         };
         let xml = build_wmts_capabilities("WebMercatorQuad", 2, 12, &params);
         assert!(xml.contains("http://tiles.example.com/cog/WebMercatorQuad/WMTSCapabilities.xml?url=s3://b/a.tif&amp;tile_scale=2"));
-        assert!(xml.contains("http://tiles.example.com/cog/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}@2x.png?url=s3://b/a.tif&amp;rescale=0,100"));
+        assert!(xml.contains(
+            r#"<ResourceURL format="image/png" resourceType="tile" template="http://tiles.example.com/cog/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}@2x.png?url=s3://b/a.tif&amp;rescale=0,100"/>"#
+        ));
         assert!(xml.contains("<ows:Identifier>cogeo</ows:Identifier>"));
         assert!(xml.contains("<ows:Title>My COG</ows:Title>"));
     }
@@ -490,8 +492,12 @@ mod tests {
         assert!(xml.contains("<ows:Title>Scene_WorldCRS84Quad</ows:Title>"));
         assert!(xml.contains("<ows:Identifier>WebMercatorQuad</ows:Identifier>"));
         assert!(xml.contains("<ows:Identifier>WorldCRS84Quad</ows:Identifier>"));
-        assert!(xml.contains("image/jpeg"));
-        assert!(!xml.contains("@1x"));
+        assert!(xml.contains(
+            r#"<ResourceURL format="image/jpeg" resourceType="tile" template="https://tiles.example.com/stac/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}.jpeg"/>"#
+        ));
+        assert!(xml.contains(
+            r#"<ResourceURL format="image/jpeg" resourceType="tile" template="https://tiles.example.com/stac/tiles/WorldCRS84Quad/{TileMatrix}/{TileCol}/{TileRow}.jpeg"/>"#
+        ));
     }
 
     #[test]
@@ -610,8 +616,8 @@ mod tests {
                 use_epsg: true,
             },
         );
-        assert!(xml_min_scale.contains("image/webp"));
-        assert!(!xml_min_scale.contains("@0x"));
-        assert!(!xml_min_scale.contains("@1x"));
+        assert!(xml_min_scale.contains(
+            r#"<ResourceURL format="image/webp" resourceType="tile" template="http://localhost:8000/zarr/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}.webp"/>"#
+        ));
     }
 }

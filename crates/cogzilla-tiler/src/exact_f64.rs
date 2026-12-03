@@ -1078,7 +1078,8 @@ mod tests {
         assert_eq!(avg_vals.len(), 1);
         assert!((avg_vals[0] - 8.5).abs() < 1e-9, "got {}", avg_vals[0]);
 
-        // 4. Widened Bilinear downsampling 4x4 -> 1x1 produces a finite interpolated value.
+        // 4. Widened Bilinear downsampling 4x4 -> 1x1 on symmetric linear ramp 1..=16
+        // centered at (u=1.5, v=1.5) yields exact analytical value 8.5.
         let bilin_req = ExactF64RenderRequest {
             resample: ResampleMode::Bilinear,
             ..avg_req
@@ -1088,7 +1089,8 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert!(bilin_vals[0].is_finite());
+        assert_eq!(bilin_vals.len(), 1);
+        assert!((bilin_vals[0] - 8.5).abs() < 1e-9, "got {}", bilin_vals[0]);
 
         // 5. Native preview works on a non-georeferenced COG.
         let mut ungeo_index = (*cog.index).clone();
@@ -1832,11 +1834,22 @@ mod tests {
                 .unwrap(),
             );
             assert_eq!(ds.len(), 2);
-            assert!(ds[0].is_finite() && ds[1].is_finite(), "mode={mode:?} ds={ds:?}");
-            if mode == ResampleMode::Average {
-                // Mean of 2..=16 is 9.0; mean of 102..=116 is 109.0.
-                assert!((ds[0] - 9.0).abs() < 1e-9, "got {}", ds[0]);
-                assert!((ds[1] - 109.0).abs() < 1e-9, "got {}", ds[1]);
+            match mode {
+                ResampleMode::Average => {
+                    // Mean of 2..=16 is 9.0; mean of 102..=116 is 109.0.
+                    assert!((ds[0] - 9.0).abs() < 1e-9, "got {}", ds[0]);
+                    assert!((ds[1] - 109.0).abs() < 1e-9, "got {}", ds[1]);
+                }
+                ResampleMode::Bilinear => {
+                    // Widened bilinear at (u=1.5, v=1.5), scale=4: 1D weights [0.625, 0.875, 0.875, 0.625]
+                    // (total weight 9.0, weighted sum 76.5); removing nodata pixel (0,0) with weight
+                    // 0.625^2 = 0.390625 and value 1.0 leaves (76.5 - 0.390625) / (9.0 - 0.390625) = 4871/551.
+                    let expected_b1 = 4871.0 / 551.0;
+                    let expected_b2 = 100.0 + expected_b1;
+                    assert!((ds[0] - expected_b1).abs() < 1e-9, "got {}", ds[0]);
+                    assert!((ds[1] - expected_b2).abs() < 1e-9, "got {}", ds[1]);
+                }
+                _ => unreachable!(),
             }
         }
     }
