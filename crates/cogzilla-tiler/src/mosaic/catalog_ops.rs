@@ -131,7 +131,7 @@ impl CatalogFilterParams {
             filter_lang: self.filter_lang.clone(),
             scan_limit: self.scan_limit,
             sort_by_datetime: self.sort_by_datetime,
-            allow_coverage_pruning: self.allow_coverage_pruning,
+            allow_coverage_pruning: self.allow_coverage_pruning && grid.is_some(),
         }
     }
 }

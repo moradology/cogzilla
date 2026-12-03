@@ -238,23 +238,107 @@ pub fn arrange_dims(meta: &ArrayMeta) -> Result<ArrangedDims, ZarrError> {
     })
 }
 
-/// Extract `(valid_min, valid_max)` from CF attributes, carrying them out of `valid_range`
-/// `[min, max]` when only the range form is present.
-pub fn valid_min_max(meta: &ArrayMeta) -> (Option<f64>, Option<f64>) {
-    let mut vmin = meta.attributes.get("valid_min").and_then(Value::as_f64);
-    let mut vmax = meta.attributes.get("valid_max").and_then(Value::as_f64);
+/// Exact CF `valid_min`/`valid_max` bound that preserves full 64-bit integer precision
+/// above `2^53` (where `f64` loses 1-ULP integer precision).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ExactValidBound {
+    Int(i128),
+    Float(f64),
+}
+
+impl ExactValidBound {
+    fn from_json(v: &Value) -> Option<Self> {
+        if let Some(i) = v.as_i64() {
+            Some(Self::Int(i128::from(i)))
+        } else if let Some(u) = v.as_u64() {
+            Some(Self::Int(i128::from(u)))
+        } else {
+            v.as_f64().map(Self::Float)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_f64(self) -> f64 {
+        match self {
+            Self::Int(i) => i as f64,
+            Self::Float(f) => f,
+        }
+    }
+
+    /// Exact `v < self` for any `i64`/`u64` promoted to `i128`.
+    #[inline]
+    pub(crate) fn int_is_below(self, v: i128) -> bool {
+        match self {
+            Self::Int(lo) => v < lo,
+            Self::Float(lo) => {
+                if lo.is_nan() {
+                    false
+                } else if !lo.is_finite() {
+                    lo.is_sign_positive()
+                } else if lo >= 18_446_744_073_709_551_616.0 {
+                    // lo >= 2^64 > u64::MAX
+                    true
+                } else if lo < (i64::MIN as f64) {
+                    false
+                } else {
+                    v < (lo.ceil() as i128)
+                }
+            }
+        }
+    }
+
+    /// Exact `v > self` for any `i64`/`u64` promoted to `i128`.
+    #[inline]
+    pub(crate) fn int_is_above(self, v: i128) -> bool {
+        match self {
+            Self::Int(hi) => v > hi,
+            Self::Float(hi) => {
+                if hi.is_nan() {
+                    false
+                } else if !hi.is_finite() {
+                    hi.is_sign_negative()
+                } else if hi < (i64::MIN as f64) {
+                    true
+                } else if hi >= 18_446_744_073_709_551_616.0 {
+                    false
+                } else {
+                    v > (hi.floor() as i128)
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn exact_valid_min_max(
+    meta: &ArrayMeta,
+) -> (Option<ExactValidBound>, Option<ExactValidBound>) {
+    let mut vmin = meta
+        .attributes
+        .get("valid_min")
+        .and_then(ExactValidBound::from_json);
+    let mut vmax = meta
+        .attributes
+        .get("valid_max")
+        .and_then(ExactValidBound::from_json);
     if (vmin.is_none() || vmax.is_none())
         && let Some(range) = meta.attributes.get("valid_range").and_then(Value::as_array)
         && range.len() == 2
     {
         if vmin.is_none() {
-            vmin = range[0].as_f64();
+            vmin = ExactValidBound::from_json(&range[0]);
         }
         if vmax.is_none() {
-            vmax = range[1].as_f64();
+            vmax = ExactValidBound::from_json(&range[1]);
         }
     }
     (vmin, vmax)
+}
+
+/// Extract `(valid_min, valid_max)` from CF attributes, carrying them out of `valid_range`
+/// `[min, max]` when only the range form is present.
+pub fn valid_min_max(meta: &ArrayMeta) -> (Option<f64>, Option<f64>) {
+    let (vmin, vmax) = exact_valid_min_max(meta);
+    (vmin.map(ExactValidBound::as_f64), vmax.map(ExactValidBound::as_f64))
 }
 
 #[cfg(test)]
