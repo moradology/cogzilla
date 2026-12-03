@@ -844,25 +844,29 @@ impl TileEngine {
         catalog: Arc<dyn SceneCatalog>,
         source: Option<NamedCatalogSource>,
     ) {
-        let _guard = self
-            .catalog_registry_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let generation = self.next_catalog_generation();
-        let prev = self.catalogs.insert(
-            name,
-            CatalogEntry {
-                catalog,
-                source,
-                is_startup: true,
-                dynamic_bytes: None,
-                generation,
-            },
-        );
-        if let Some(old_bytes) = prev.and_then(|e| e.dynamic_bytes) {
-            self.dynamic_catalog_total_bytes
-                .fetch_sub(old_bytes, Ordering::AcqRel);
-        }
+        let displaced = {
+            let _guard = self
+                .catalog_registry_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let generation = self.next_catalog_generation();
+            let prev = self.catalogs.insert(
+                name,
+                CatalogEntry {
+                    catalog,
+                    source,
+                    is_startup: true,
+                    dynamic_bytes: None,
+                    generation,
+                },
+            );
+            if let Some(old_bytes) = prev.as_ref().and_then(|e| e.dynamic_bytes) {
+                self.dynamic_catalog_total_bytes
+                    .fetch_sub(old_bytes, Ordering::AcqRel);
+            }
+            prev
+        };
+        drop(displaced);
     }
 
     /// Dynamically register or replace a spatial catalog via HTTP `POST /mosaic/register`.
@@ -903,40 +907,47 @@ impl TileEngine {
             cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions,
         )>,
     ) -> Result<bool, RegisterCatalogError> {
-        let _guard = self
-            .catalog_registry_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let existing = self.catalogs.get(&name).map(|e| (e.is_startup, e.dynamic_bytes));
-        if existing.is_some_and(|(is_startup, _)| is_startup) && !self.allow_overwrite_startup_mosaics
-        {
-            return Err(RegisterCatalogError::StartupProtected);
-        }
-        if existing.is_none() && self.catalogs.len() >= DEFAULT_MAX_REGISTERED_MOSAIC_CATALOGS {
-            return Err(RegisterCatalogError::MaxCatalogsReached {
-                limit: DEFAULT_MAX_REGISTERED_MOSAIC_CATALOGS,
-            });
-        }
-        let requested_bytes = approx_bytes.max(1);
-        let old_bytes = existing.and_then(|(_, b)| b).unwrap_or(0);
-        let current_bytes = self.dynamic_catalog_total_bytes.load(Ordering::Acquire);
-        let next_bytes = current_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(requested_bytes);
-        if next_bytes > self.max_registered_mosaic_bytes {
-            return Err(RegisterCatalogError::MemoryBudgetExceeded {
-                requested_bytes,
-                current_bytes,
-                max_bytes: self.max_registered_mosaic_bytes,
-            });
-        }
-        let is_startup = existing.is_some_and(|(s, _)| s);
-        let source = geoparquet_source
-            .map(|(url, opts)| NamedCatalogSource::Geoparquet { url, opts });
-        let generation = self.next_catalog_generation();
-        let replaced = self
-            .catalogs
-            .insert(
+        let displaced = {
+            let _guard = self
+                .catalog_registry_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let existing = self.catalogs.get(&name).map(|e| (e.is_startup, e.dynamic_bytes));
+            if existing.is_some_and(|(is_startup, _)| is_startup)
+                && !self.allow_overwrite_startup_mosaics
+            {
+                return Err(RegisterCatalogError::StartupProtected);
+            }
+            if existing.is_none() && self.catalogs.len() >= DEFAULT_MAX_REGISTERED_MOSAIC_CATALOGS {
+                return Err(RegisterCatalogError::MaxCatalogsReached {
+                    limit: DEFAULT_MAX_REGISTERED_MOSAIC_CATALOGS,
+                });
+            }
+            let requested_bytes = approx_bytes.max(1);
+            let old_bytes = existing.and_then(|(_, b)| b).unwrap_or(0);
+            let current_bytes = self.dynamic_catalog_total_bytes.load(Ordering::Acquire);
+            let Some(next_bytes) = current_bytes
+                .saturating_sub(old_bytes)
+                .checked_add(requested_bytes)
+            else {
+                return Err(RegisterCatalogError::MemoryBudgetExceeded {
+                    requested_bytes,
+                    current_bytes,
+                    max_bytes: self.max_registered_mosaic_bytes,
+                });
+            };
+            if next_bytes > self.max_registered_mosaic_bytes {
+                return Err(RegisterCatalogError::MemoryBudgetExceeded {
+                    requested_bytes,
+                    current_bytes,
+                    max_bytes: self.max_registered_mosaic_bytes,
+                });
+            }
+            let is_startup = existing.is_some_and(|(s, _)| s);
+            let source = geoparquet_source
+                .map(|(url, opts)| NamedCatalogSource::Geoparquet { url, opts });
+            let generation = self.next_catalog_generation();
+            let prev = self.catalogs.insert(
                 name,
                 CatalogEntry {
                     catalog,
@@ -945,10 +956,13 @@ impl TileEngine {
                     dynamic_bytes: Some(requested_bytes),
                     generation,
                 },
-            )
-            .is_some();
-        self.dynamic_catalog_total_bytes
-            .store(next_bytes, Ordering::Release);
+            );
+            self.dynamic_catalog_total_bytes
+                .store(next_bytes, Ordering::Release);
+            prev
+        };
+        let replaced = displaced.is_some();
+        drop(displaced);
         Ok(replaced)
     }
 
@@ -958,22 +972,26 @@ impl TileEngine {
     /// existed, or `Err(RegisterCatalogError::StartupProtected)` if `name` is a protected startup
     /// catalog.
     pub fn unregister_dynamic_catalog(&self, name: &str) -> Result<bool, RegisterCatalogError> {
-        let _guard = self
-            .catalog_registry_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.catalogs.get(name).is_some_and(|e| e.is_startup)
-            && !self.allow_overwrite_startup_mosaics
-        {
-            return Err(RegisterCatalogError::StartupProtected);
-        }
-        let Some((_, removed)) = self.catalogs.remove(name) else {
-            return Ok(false);
+        let removed = {
+            let _guard = self
+                .catalog_registry_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.catalogs.get(name).is_some_and(|e| e.is_startup)
+                && !self.allow_overwrite_startup_mosaics
+            {
+                return Err(RegisterCatalogError::StartupProtected);
+            }
+            let Some((_, removed)) = self.catalogs.remove(name) else {
+                return Ok(false);
+            };
+            if let Some(old_bytes) = removed.dynamic_bytes {
+                self.dynamic_catalog_total_bytes
+                    .fetch_sub(old_bytes, Ordering::AcqRel);
+            }
+            removed
         };
-        if let Some(old_bytes) = removed.dynamic_bytes {
-            self.dynamic_catalog_total_bytes
-                .fetch_sub(old_bytes, Ordering::AcqRel);
-        }
+        drop(removed);
         Ok(true)
     }
 
@@ -1093,15 +1111,20 @@ impl TileEngine {
                 guard.catalog = Arc::clone(&new_cat);
                 // Commit the refreshed catalog only if this exact registration generation still
                 // owns `name` so a concurrent delete/replace cannot be resurrected or overwritten (#1631).
-                let _reg = self
-                    .catalog_registry_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(mut entry) = self.catalogs.get_mut(name)
-                    && entry.generation == expected_generation
-                {
-                    entry.catalog = Arc::clone(&new_cat);
-                }
+                let displaced = {
+                    let _reg = self
+                        .catalog_registry_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(mut entry) = self.catalogs.get_mut(name)
+                        && entry.generation == expected_generation
+                    {
+                        Some(std::mem::replace(&mut entry.catalog, Arc::clone(&new_cat)))
+                    } else {
+                        None
+                    }
+                };
+                drop(displaced);
                 Ok(new_cat)
             }
         }
@@ -1345,6 +1368,7 @@ mod tests {
 
     #[tokio::test]
     async fn async_catalog_refresh_does_not_resurrect_deleted_or_overwrite_replaced_1631() {
+        use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::sync::Notify;
 
@@ -1411,7 +1435,9 @@ mod tests {
             let eng = Arc::clone(&engine);
             tokio::spawn(async move { eng.resolve_catalog("live").await })
         };
-        fetch_started.notified().await;
+        tokio::time::timeout(Duration::from_secs(10), fetch_started.notified())
+            .await
+            .expect("refresh fetch did not start within 10s");
 
         assert!(engine.unregister_dynamic_catalog("live").unwrap());
         assert!(engine.get_catalog("live").is_none());
@@ -1442,7 +1468,9 @@ mod tests {
             let eng = Arc::clone(&engine);
             tokio::spawn(async move { eng.resolve_catalog("live").await })
         };
-        fetch_started.notified().await;
+        tokio::time::timeout(Duration::from_secs(10), fetch_started.notified())
+            .await
+            .expect("replacement refresh fetch did not start within 10s");
 
         let replacement: Arc<dyn SceneCatalog> = dummy_mosaicjson();
         assert!(

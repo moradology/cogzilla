@@ -602,59 +602,155 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let body_a = r#"{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"0":["https://example.com/rev_a.tif"]}}"#;
-        let body_b = r#"{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"0":["https://example.com/rev_b.tif"]}}"#;
+        let make_tif = |val: f64| -> Vec<u8> {
+            cogzilla_tiler::deps::tiff::geotiff::write_geotiff_typed_f64(
+                &[val; 16],
+                1,
+                cogzilla_tiler::deps::raster::SampleType::Uint8,
+                cogzilla_tiler::deps::tiff::geotiff::GeoTiffGridSpec::uncompressed(
+                    4,
+                    4,
+                    [-180.0, -85.0, 180.0, 85.0],
+                    4326,
+                    false,
+                ),
+            )
+            .to_vec()
+        };
+        let tif_a = Arc::new(make_tif(20.0));
+        let tif_b = Arc::new(make_tif(220.0));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let uri = format!("http://{addr}/shared-mosaic.json");
-        let hits = Arc::new(AtomicUsize::new(0));
+        let body_a = format!(
+            r#"{{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{{"":["http://{addr}/rev_a.tif"]}}}}"#
+        );
+        let body_b = format!(
+            r#"{{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{{"":["http://{addr}/rev_b.tif"]}}}}"#
+        );
+        let mosaic_hits = Arc::new(AtomicUsize::new(0));
 
         let server = {
-            let hits = Arc::clone(&hits);
+            let mosaic_hits = Arc::clone(&mosaic_hits);
+            let tif_a = Arc::clone(&tif_a);
+            let tif_b = Arc::clone(&tif_b);
             tokio::spawn(async move {
                 loop {
                     let Ok((mut stream, _)) = listener.accept().await else {
                         break;
                     };
                     let mut buf = [0u8; 4096];
-                    let _ = stream.read(&mut buf).await;
-                    let n = hits.fetch_add(1, Ordering::AcqRel);
-                    let body = if n == 0 { body_a } else { body_b };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut lines = req.lines();
+                    let first = lines.next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    let range_hdr = lines
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim().to_string());
+
+                    let (ct, payload): (&str, Vec<u8>) = match path {
+                        "/shared-mosaic.json" => {
+                            let hit = mosaic_hits.fetch_add(1, Ordering::AcqRel);
+                            let body = if hit == 0 { &body_a } else { &body_b };
+                            ("application/json", body.as_bytes().to_vec())
+                        }
+                        "/rev_a.tif" => ("image/tiff", tif_a.as_ref().clone()),
+                        "/rev_b.tif" => ("image/tiff", tif_b.as_ref().clone()),
+                        _ => {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            let _ = stream.shutdown().await;
+                            continue;
+                        }
+                    };
+
+                    let total = payload.len();
+                    let (status, extra_hdr, slice): (&str, String, &[u8]) = if let Some(range) =
+                        range_hdr.as_deref().and_then(|r| r.strip_prefix("bytes="))
+                    {
+                        let (s, e) = range.split_once('-').unwrap_or(("0", ""));
+                        let start: usize = s.parse().unwrap_or(0);
+                        let end: usize = e
+                            .parse::<usize>()
+                            .unwrap_or(total.saturating_sub(1))
+                            .min(total.saturating_sub(1));
+                        (
+                            "206 Partial Content",
+                            format!("Content-Range: bytes {start}-{end}/{total}\r\n"),
+                            &payload[start..=end],
+                        )
+                    } else {
+                        ("200 OK", String::new(), payload.as_slice())
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
                     );
-                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = stream.write_all(slice).await;
+                    }
                     let _ = stream.shutdown().await;
                 }
             })
         };
 
-        let engine_a = TileEngine::new(1024 * 1024);
-        let engine_b = TileEngine::new(1024 * 1024);
-        let endpoint = MosaicEndpoint::MosaicJson { url: Some(uri.clone()) };
+        let engine_a = Arc::new(TileEngine::with_store_and_tile_cache(
+            Arc::new(cogzilla_tiler::deps::io::CogStore::new(1024 * 1024)),
+            1024 * 1024,
+        ));
+        let engine_b = Arc::new(TileEngine::with_store_and_tile_cache(
+            Arc::new(cogzilla_tiler::deps::io::CogStore::new(1024 * 1024)),
+            1024 * 1024,
+        ));
 
-        let (_, source_id_a) = endpoint.resolve_with_source_id(&engine_a).await.unwrap();
-        let (_, source_id_b) = endpoint.resolve_with_source_id(&engine_b).await.unwrap();
-
-        let key_a = format!("/mosaicjson/tiles/WebMercatorQuad/0/0/0.png?url={uri}{source_id_a}");
-        let key_b = format!("/mosaicjson/tiles/WebMercatorQuad/0/0/0.png?url={uri}{source_id_b}");
+        let tile_req = format!("/mosaicjson/tiles/WebMercatorQuad/0/0/0.png?url={uri}");
+        let (st_a, _, tile_a) = send_req(&engine_a, Method::GET, &tile_req, Bytes::new()).await;
+        let (st_b, _, tile_b) = send_req(&engine_b, Method::GET, &tile_req, Bytes::new()).await;
+        assert_eq!(st_a, StatusCode::OK);
+        assert_eq!(st_b, StatusCode::OK);
         assert_ne!(
-            key_a, key_b,
-            "two TileEngine instances serving different revisions of the same MosaicJSON URI must produce distinct tile cache keys"
-        );
-        assert_ne!(
-            engine_a.mosaicjson_source_hash(&uri),
-            engine_b.mosaicjson_source_hash(&uri)
+            tile_a, tile_b,
+            "two TileEngine instances serving different revisions of the same MosaicJSON URI must render distinct tile bytes"
         );
 
-        // Repeated lookups on each engine stay pinned to that engine's cached revision (no cross-engine contamination).
-        let (_, source_id_a_cached) = endpoint.resolve_with_source_id(&engine_a).await.unwrap();
-        let (_, source_id_b_cached) = endpoint.resolve_with_source_id(&engine_b).await.unwrap();
-        assert_eq!(source_id_a_cached, source_id_a);
-        assert_eq!(source_id_b_cached, source_id_b);
-        assert_eq!(hits.load(Ordering::Acquire), 2);
+        let hash_a = engine_a
+            .mosaicjson_source_hash(&uri)
+            .expect("engine_a must cache its MosaicJSON revision hash");
+        let hash_b = engine_b
+            .mosaicjson_source_hash(&uri)
+            .expect("engine_b must cache its MosaicJSON revision hash");
+        assert_ne!(
+            hash_a, hash_b,
+            "two TileEngine instances serving different revisions must record distinct source hashes"
+        );
+
+        let key_a = format!("{tile_req}#mj={hash_a:016x}");
+        let key_b = format!("{tile_req}#mj={hash_b:016x}");
+        assert_ne!(key_a, key_b);
+        assert!(
+            engine_a.tile_cache.get(&key_a).is_some() && engine_a.tile_cache.get(&key_b).is_none(),
+            "engine_a tile cache must hold only its own revision key"
+        );
+        assert!(
+            engine_b.tile_cache.get(&key_b).is_some() && engine_b.tile_cache.get(&key_a).is_none(),
+            "engine_b tile cache must hold only its own revision key"
+        );
+
+        // Repeated requests hit each engine's own warm tile cache with no cross-engine contamination.
+        let (st_a2, _, tile_a2) = send_req(&engine_a, Method::GET, &tile_req, Bytes::new()).await;
+        let (st_b2, _, tile_b2) = send_req(&engine_b, Method::GET, &tile_req, Bytes::new()).await;
+        assert_eq!(st_a2, StatusCode::OK);
+        assert_eq!(st_b2, StatusCode::OK);
+        assert_eq!(tile_a2, tile_a);
+        assert_eq!(tile_b2, tile_b);
+        assert_eq!(mosaic_hits.load(Ordering::Acquire), 2);
 
         server.abort();
     }
