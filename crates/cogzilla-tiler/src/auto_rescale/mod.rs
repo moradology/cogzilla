@@ -335,10 +335,14 @@ pub fn range_from_sketch(
         if (max_v - min_v).abs() > 1e-6 {
             lo_f = f64_to_finite_f32(min_v);
             hi_f = f64_to_finite_f32(max_v);
-        } else {
+        }
+        if (hi_f - lo_f).abs() < 1e-6 {
             let eps = (lo_f.abs() * 1e-3).max(1.0);
             lo_f -= eps;
             hi_f += eps;
+            if !lo_f.is_finite() || !hi_f.is_finite() {
+                return fallback;
+            }
         }
     }
     (lo_f, hi_f)
@@ -607,6 +611,14 @@ mod key_tests {
             0.0,
         );
         assert_ne!(k_none, k_zero);
+    }
+
+    #[test]
+    fn range_from_sketch_widens_when_f64_spread_collapses_in_f32() {
+        let sorted = [16_777_216.0_f64, 16_777_217.0_f64];
+        let (lo, hi) = range_from_sketch(&sorted, 2.0, 98.0, (0.0, 1.0));
+        assert!(lo.is_finite() && hi.is_finite());
+        assert!(hi > lo, "expected non-degenerate range, got ({lo}, {hi})");
     }
 }
 

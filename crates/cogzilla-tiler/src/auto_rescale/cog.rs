@@ -94,7 +94,11 @@ impl AutoChannel {
     pub fn cache_key(&self, stack_sig: &str, unscale: bool, nodata: Option<f64>) -> String {
         let nd_key = super::nodata_key_fragment(nodata);
         let desc = match self {
-            Self::Band { cache_tag, .. } => cache_tag.clone(),
+            Self::Band {
+                stack_band_1based,
+                cache_tag,
+                ..
+            } => format!("b{stack_band_1based}:{cache_tag}"),
             Self::Spectral1 { expr, band_1based, .. } => format!("sp1:{expr:?}:b{band_1based}"),
             Self::Spectral2 { expr, bands, .. } => format!("sp2:{expr:?}:{}:{}", bands[0], bands[1]),
             Self::Spectral3 { expr, bands, .. } => {
@@ -117,7 +121,7 @@ pub fn resolve_stack_slot(
     slot_bands: Option<&[u16]>,
 ) -> Result<(usize, u16), TilerError> {
     if cogs.is_empty() {
-        return Err(TilerError::BadRequest("no dataset URL provided".into()));
+        return Err(TilerError::BadRequest("no COG datasets provided".into()));
     }
     if cogs.len() > 1 {
         let slot = usize::from(stack_band_1based.saturating_sub(1));
@@ -316,6 +320,11 @@ fn eval_channel_from_band_vals(ch: &AutoChannel, stack_vals: &[Option<f64>]) -> 
     out.is_finite().then_some(out)
 }
 
+/// Sample finite channel values from preloaded coarse overview blocks.
+///
+/// `preloaded[i]` must correspond to `cogs[i]`. The returned samples are unsorted; sort them
+/// (for example via [`super::AutoRescaleCache::get_or_sample`] or `slice::sort_by(f64::total_cmp)`)
+/// before passing them to [`super::range_from_sketch`].
 pub fn sample_channel_from_preloaded(
     ch: &AutoChannel,
     cogs: &[Arc<OpenedCog>],
@@ -347,7 +356,7 @@ pub fn sample_channel_from_preloaded(
     }
 
     if cogs.is_empty() {
-        return Err(TilerError::BadRequest("no dataset URL provided".into()));
+        return Err(TilerError::BadRequest("no COG datasets provided".into()));
     }
 
     let needed = ch.needed_stack_bands();
@@ -426,7 +435,7 @@ pub fn sample_channel_from_preloaded(
         let ref_crs = cogzilla_proj::CrsModel::from_geo_keys(&ref_cog.index.geo_keys)
             .map_err(|_| {
                 TilerError::BadRequest(
-                    "rescale=auto requires valid CRS georeferencing across heterogeneous-grid assets; supply numeric rescale=min,max".into(),
+                    "auto-rescale sampling requires valid CRS georeferencing across heterogeneous-grid COGs".into(),
                 )
             })?;
         slot_crs_models[ref_slot] = Some((ref_crs, true));
@@ -439,7 +448,7 @@ pub fn sample_channel_from_preloaded(
                 let s_crs = cogzilla_proj::CrsModel::from_geo_keys(&cogs[slot].index.geo_keys)
                     .map_err(|_| {
                         TilerError::BadRequest(
-                            "rescale=auto requires valid CRS georeferencing across heterogeneous-grid assets; supply numeric rescale=min,max".into(),
+                            "auto-rescale sampling requires valid CRS georeferencing across heterogeneous-grid COGs".into(),
                         )
                     })?;
                 slot_crs_models[slot] = Some((s_crs, same_crs));
@@ -574,7 +583,6 @@ pub fn sample_channel_from_preloaded(
 mod tests {
     use super::super::*;
     use super::{CoarseBlockSample, ExprProgram, OpenedCog, SpectralExpr};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn quantile_from_sorted_matches_linear_interpolation() {
@@ -872,9 +880,26 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn auto_channel_band_cache_key_discriminates_stack_band_even_with_same_tag() {
+        let b1 = AutoChannel::Band {
+            stack_band_1based: 1,
+            fallback: (0.0, 255.0),
+            cache_tag: String::new(),
+        };
+        let b2 = AutoChannel::Band {
+            stack_band_1based: 2,
+            fallback: (0.0, 255.0),
+            cache_tag: String::new(),
+        };
+        assert_ne!(b1.cache_key("sig", false, None), b2.cache_key("sig", false, None));
+    }
+
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     #[tokio::test]
     async fn singleflight_16_way_coalesces_to_one_sample_call() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
         let cache = Arc::new(AutoRescaleCache::new());
         let calls = Arc::new(AtomicU64::new(0));
         let mut handles = Vec::new();
