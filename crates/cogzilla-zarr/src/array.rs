@@ -13,7 +13,7 @@ use crate::reader::{
     resolve_exact_int64_nodata,
 };
 use crate::sel::{CfTimeUnits, SelDimSpec, SelMethod, resolve_sel_indices_values};
-use crate::select::{ArrangedDims, arrange_dims, valid_min_max};
+use crate::select::{ArrangedDims, ExactValidBound, arrange_dims, exact_valid_min_max};
 use crate::store::ZarrStore;
 use crate::{ArrayMeta, ShardingConfig, ZarrCaps, ZarrError, ZarrHierarchy, ZarrNode};
 
@@ -654,7 +654,7 @@ impl<'a> ZarrArray<'a> {
         let exact_int64_nodata = resolve_exact_int64_nodata(&self.meta);
         let nodata_values = self.meta.nodata_values();
         let complex_nodata = self.meta.complex_nodata_values();
-        let (valid_min, valid_max) = valid_min_max(&self.meta);
+        let (valid_min, valid_max) = exact_valid_min_max(&self.meta);
         let scale_offset = self.meta.scale_offset_f64();
 
         let len = raw.len();
@@ -995,39 +995,41 @@ fn compute_cf_validity(
     nodata_values: &[f64],
     complex_nodata: &[(f64, f64)],
     exact_int64_nodata: Option<&ExactInt64NodataList>,
-    valid_min: Option<f64>,
-    valid_max: Option<f64>,
+    valid_min: Option<ExactValidBound>,
+    valid_max: Option<ExactValidBound>,
     valid: &mut [bool],
 ) {
+    let valid_min_f64 = valid_min.map(ExactValidBound::as_f64);
+    let valid_max_f64 = valid_max.map(ExactValidBound::as_f64);
     match data {
         ZarrWindowData::U8(vals) => {
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min, valid_max);
+                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min_f64, valid_max_f64);
             }
         }
         ZarrWindowData::I8(vals) => {
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min, valid_max);
+                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min_f64, valid_max_f64);
             }
         }
         ZarrWindowData::U16(vals) => {
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min, valid_max);
+                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min_f64, valid_max_f64);
             }
         }
         ZarrWindowData::I16(vals) => {
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min, valid_max);
+                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min_f64, valid_max_f64);
             }
         }
         ZarrWindowData::U32(vals) => {
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min, valid_max);
+                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min_f64, valid_max_f64);
             }
         }
         ZarrWindowData::I32(vals) => {
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min, valid_max);
+                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min_f64, valid_max_f64);
             }
         }
         ZarrWindowData::I64(vals) => {
@@ -1039,9 +1041,9 @@ fn compute_cf_validity(
                 if exact.contains(v) {
                     *ok = false;
                 } else {
-                    let f = *v as f64;
-                    *ok = !valid_min.is_some_and(|lo| f < lo)
-                        && !valid_max.is_some_and(|hi| f > hi);
+                    let iv = i128::from(*v);
+                    *ok = !valid_min.is_some_and(|lo| lo.int_is_below(iv))
+                        && !valid_max.is_some_and(|hi| hi.int_is_above(iv));
                 }
             }
         }
@@ -1054,20 +1056,20 @@ fn compute_cf_validity(
                 if exact.contains(v) {
                     *ok = false;
                 } else {
-                    let f = *v as f64;
-                    *ok = !valid_min.is_some_and(|lo| f < lo)
-                        && !valid_max.is_some_and(|hi| f > hi);
+                    let iv = i128::from(*v);
+                    *ok = !valid_min.is_some_and(|lo| lo.int_is_below(iv))
+                        && !valid_max.is_some_and(|hi| hi.int_is_above(iv));
                 }
             }
         }
         ZarrWindowData::F32(vals) => {
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min, valid_max);
+                *ok = is_f64_valid(f64::from(*v), nodata_values, valid_min_f64, valid_max_f64);
             }
         }
         ZarrWindowData::F64(vals) => {
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = is_f64_valid(*v, nodata_values, valid_min, valid_max);
+                *ok = is_f64_valid(*v, nodata_values, valid_min_f64, valid_max_f64);
             }
         }
         ZarrWindowData::ComplexF32(vals) => {

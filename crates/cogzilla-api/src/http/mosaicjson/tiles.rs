@@ -192,7 +192,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
 
     let cache_key = format!("{path}?{raw_query}{source_id}");
 
-    let cached = engine.tile_cache.get_or_render_with_headers(cache_key, || async {
+    let cached = engine.tile_cache.get_or_render_with_headers(cache_key, || Box::pin(async {
         match plan {
             MosaicTilePlan::OtherTms { epsg, tb, dst_crs, wgs, scenes } => {
                 let (mut treq, ct) = build_tile_request_for_tms(Some(engine), pq, &TileRequestParams { tile, scale_opt: sc, ext_opt: ext, default_bands: empty_default_bands(pq), sample_type: cogzilla_tiler::deps::raster::SampleType::Uint8 }, tms, None, true)?;
@@ -267,36 +267,57 @@ pub(super) async fn render_mosaic_endpoint_tile(
                 let (fmt, out_dim) = (treq.format, (ts as f32 + 2.0 * pq.buffer).round() as u32);
                 let buf_bbox = web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, ts);
 
-                let mut failed = Vec::new();
-                let b = if first_on_one_grid
-                    && (!first_has_colormap || pq.colormap_explicit)
-                    && pq.custom_colormap_json.is_none()
-                    && pq.buffer == 0.0
-                    && let Some(wm) = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad")
-                    && let Ok(geobox) = GeoBox::from_tms_tile(wm, z, x, y, Some(ts))
-                {
-                    let reader = mosaic_reader(engine, &mosaic, pq);
-                    let plan = RenderPlan {
-                        style: treq.style.clone(),
-                        format: TilerOutputFormat::Raster(treq.format),
-                        resample: treq.resample,
-                        unscale: pq.unscale,
-                        nodata_override: pq.nodata,
-                        return_mask: pq.return_mask,
-                        buffer_px: 0,
-                        custom_colormap: None,
-                        color_formula: pq.parse_color_formula()?,
-                        ortho: pq.ortho_options(),
-                    };
-                    if let Some(report) = reader.try_render_fast_scenes(&scenes, &geobox, &plan).await? {
-                        debug_assert_ne!(report.output.path, RenderPath::Generic);
-                        failed = report.failed_assets;
-                        report.output.bytes
+                let mut cur_scenes = scenes;
+                let mut flat_used = flat_used;
+                let (b, failed) = loop {
+                    let mut failed = Vec::new();
+                    let b = if first_on_one_grid
+                        && (!first_has_colormap || pq.colormap_explicit)
+                        && pq.custom_colormap_json.is_none()
+                        && pq.buffer == 0.0
+                        && let Some(wm) = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad")
+                        && let Ok(geobox) = GeoBox::from_tms_tile(wm, z, x, y, Some(ts))
+                    {
+                        let reader = mosaic_reader(engine, &mosaic, pq);
+                        let plan = RenderPlan {
+                            style: treq.style.clone(),
+                            format: TilerOutputFormat::Raster(treq.format),
+                            resample: treq.resample,
+                            unscale: pq.unscale,
+                            nodata_override: pq.nodata,
+                            return_mask: pq.return_mask,
+                            buffer_px: 0,
+                            custom_colormap: None,
+                            color_formula: pq.parse_color_formula()?,
+                            ortho: pq.ortho_options(),
+                        };
+                        if let Some(report) = Box::pin(reader.try_render_fast_scenes(&cur_scenes, &geobox, &plan)).await? {
+                            debug_assert_ne!(report.output.path, RenderPath::Generic);
+                            failed = report.failed_assets;
+                            report.output.bytes
+                        } else {
+                            Box::pin(render_mosaic_scenes_styled(engine, &cur_scenes, treq.clone(), pq, first_has_colormap, first_on_one_grid, &mut failed)).await?
+                        }
                     } else {
-                        render_mosaic_scenes_styled(engine, &scenes, treq, pq, first_has_colormap, first_on_one_grid, &mut failed).await?
+                        Box::pin(render_mosaic_scenes_styled(engine, &cur_scenes, treq.clone(), pq, first_has_colormap, first_on_one_grid, &mut failed)).await?
+                    };
+                    // Two-phase coverage-pruning fallback for `Selection::First`:
+                    // Catalog footprint pruning avoids reading rear Parquet row groups when front
+                    // scenes fill 100% of pixels, but front scenes may contain nodata/cloud holes.
+                    // If any pixel remains unfilled, re-query without coverage pruning and re-render
+                    // only when additional rear scenes exist.
+                    if pq.pixel_selection == cogzilla_tiler::deps::kernel::pixel_selection::Selection::First
+                        && rendered_has_unfilled_pixels(fmt, &b, (out_dim as usize) * (out_dim as usize), pq.return_mask)
+                    {
+                        let (_, unpruned_scenes) = Box::pin(query_scenes_3857(&mosaic, buf_bbox, pq, None)).await?;
+                        if unpruned_scenes.len() > cur_scenes.len() {
+                            flat_used = flatten_grouped_hrefs(&unpruned_scenes);
+                            let _ = Box::pin(ensure_sources_fresh_for_cache(engine, &flat_used, pq.dem_url.as_deref())).await;
+                            cur_scenes = unpruned_scenes;
+                            continue;
+                        }
                     }
-                } else {
-                    render_mosaic_scenes_styled(engine, &scenes, treq, pq, first_has_colormap, first_on_one_grid, &mut failed).await?
+                    break (b, failed);
                 };
                 let mut extra_headers = TileHeaders::new();
                 extra_headers.push_failed_assets(&failed);
@@ -307,7 +328,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                 Ok((mosaic_array_in_its_type(engine, array_asked(pq, last_seg.as_ref()), &flat_used, pq.pixel_selection, data).await, ct, extra_headers))
             }
         }
-    }).await;
+    })).await;
 
     let extra_headers = cached.as_ref().ok().map(|t| (Arc::clone(&t.extra_headers), t.has_failed_assets()));
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
@@ -376,6 +397,80 @@ where
         return Ok(resp);
     }
     dispatch_geojson_stats(&body_bytes, pq.coord_crs.as_ref(), pq.return_geometry, ndjson, true, compute_for_mask).await
+}
+
+/// Returns `true` if a rendered mosaic tile still has at least one unfilled/nodata/transparent pixel.
+fn rendered_has_unfilled_pixels(
+    fmt: OutputFormat,
+    bytes: &[u8],
+    n_px: usize,
+    return_mask: bool,
+) -> bool {
+    if n_px == 0 || bytes.is_empty() {
+        return false;
+    }
+    match fmt {
+        OutputFormat::RawRgba => bytes.chunks_exact(4).any(|px| px[3] == 0),
+        OutputFormat::Png => {
+            if let Ok((_, _, rgba)) = cogzilla_tiler::deps::codec::decode_png_rgba(bytes) {
+                rgba.chunks_exact(4).any(|px| px[3] == 0)
+            } else {
+                false
+            }
+        }
+        OutputFormat::RawF32 => {
+            if return_mask && bytes.len() >= n_px * 4 && bytes.len().is_multiple_of(n_px * 4) {
+                let mask_off = bytes.len() - n_px * 4;
+                bytes[mask_off..].chunks_exact(4).any(|c| {
+                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    !v.is_finite() || v <= 0.0
+                })
+            } else {
+                bytes.chunks_exact(4).any(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_nan())
+            }
+        }
+        OutputFormat::RawF64 => {
+            if return_mask && bytes.len() >= n_px * 8 && bytes.len().is_multiple_of(n_px * 8) {
+                let mask_off = bytes.len() - n_px * 8;
+                bytes[mask_off..].chunks_exact(8).any(|c| {
+                    let v = f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+                    !v.is_finite() || v <= 0.0
+                })
+            } else {
+                bytes.chunks_exact(8).any(|c| {
+                    f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]).is_nan()
+                })
+            }
+        }
+        OutputFormat::Npy | OutputFormat::NpyF64 => {
+            if bytes.len() <= 10 || &bytes[0..6] != b"\x93NUMPY" {
+                return false;
+            }
+            let (hdr_len, hdr_start): (usize, usize) = if bytes[6] == 1 {
+                (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, 10)
+            } else if bytes.len() >= 12 {
+                (u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize, 12)
+            } else {
+                return false;
+            };
+            let data_start = hdr_start.saturating_add(hdr_len);
+            if data_start >= bytes.len() {
+                return false;
+            }
+            let data = &bytes[data_start..];
+            let is_f64 = matches!(fmt, OutputFormat::NpyF64)
+                || std::str::from_utf8(&bytes[hdr_start..data_start]).is_ok_and(|h| h.contains("<f8"));
+            if is_f64 {
+                rendered_has_unfilled_pixels(OutputFormat::RawF64, data, n_px, return_mask)
+            } else {
+                rendered_has_unfilled_pixels(OutputFormat::RawF32, data, n_px, return_mask)
+            }
+        }
+        // Conservative default for formats whose alpha/nodata mask is not cheaply inspected
+        // here (WebP, JPEG, GeoTIFF, JXL): assume unfilled pixels may remain so the caller
+        // falls back to the unpruned scene list rather than silently dropping rear scenes.
+        _ => true,
+    }
 }
 
 #[cfg(test)]

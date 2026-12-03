@@ -4,6 +4,7 @@
 mod common;
 
 mod geoparquet_cql2_1186_1187;
+mod geoparquet_first_valid_oracle;
 mod geoparquet_mosaic_e2e;
 mod geoparquet_pixel_selection_1188;
 mod mosaic_npy_f64_header_1278;
