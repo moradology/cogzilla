@@ -9,8 +9,6 @@ pub use cog_ops::{
     resolve_cog_map_crs_and_bboxes,
 };
 
-#[cfg(feature = "zarr")]
-pub use parse::prepare_zarr_profile;
 pub use parse::{
     apply_batch_expression, build_points_response_json, build_profile_response_json,
     discretize_cog_profile, parse_points_body, select_matrix_bands,

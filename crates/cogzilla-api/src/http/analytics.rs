@@ -15,10 +15,10 @@ use cogzilla_tiler::analytics::{
 use cogzilla_tiler::point_batch::{
     SampledPointMatrix, normalize_batch_coords, sample_cog_points_at_ifd,
 };
-use crate::api::parsing::parse_profile_params;
+use crate::api::parsing::{parse_profile_body, parse_profile_params};
 use cogzilla_tiler::profile::{
     DiscretizedProfile, MAX_PROFILE_OUTPUT_SAMPLES, ProfileParams, ProfileSampling,
-    discretize_geodesic_profile, normalize_profile_parts, parse_profile_body,
+    discretize_geodesic_profile, discretize_native_profile_zarr, normalize_profile_parts,
     select_cog_profile_ifd,
 };
 use cogzilla_tiler::deps::zarr::{ArrayMeta, ZarrGeo, ZarrStore};
@@ -368,7 +368,43 @@ pub(super) async fn handle_zarr_points_from_parts(
     ).await
 }
 
-pub(super) use tiler_analytics::prepare_zarr_profile;
+/// Discretize Zarr profile params + HTTP body and optionally pick multiscale resolution via `avg_step_m`.
+pub(super) fn prepare_zarr_profile(
+    params: ProfileParams,
+    coord_crs: Option<&CrsModel>,
+    base_geo: &ZarrGeo,
+    base_w: u32,
+    base_h: u32,
+    body_bytes: &[u8],
+) -> Result<(DiscretizedProfile, ResampleMode, Option<f64>), EngineError> {
+    let (raw_parts, is_multi, body_crs) = parse_profile_body(body_bytes)?;
+    let eff_crs = coord_crs.or(body_crs.as_ref());
+    let norm_parts = normalize_profile_parts(&raw_parts, eff_crs)?;
+
+    match params.sampling {
+        ProfileSampling::NativeGrid => {
+            let prof = discretize_native_profile_zarr(
+                &norm_parts,
+                is_multi,
+                base_geo,
+                base_w,
+                base_h,
+                MAX_PROFILE_OUTPUT_SAMPLES,
+            )?;
+            Ok((prof, params.resample, None))
+        }
+        sampling => {
+            let prof = discretize_geodesic_profile(
+                &norm_parts,
+                is_multi,
+                &sampling,
+                MAX_PROFILE_OUTPUT_SAMPLES,
+            )?;
+            let ds_m = prof.avg_step_m();
+            Ok((prof, params.resample, Some(ds_m)))
+        }
+    }
+}
 
 /// Complete Zarr profile sampling after `zarr::stats` resolves any multiscale array level.
 pub(super) async fn finish_zarr_profile(

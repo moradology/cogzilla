@@ -22,6 +22,7 @@
 //! | Open and read a single COG | [`CogReader`], [`DatasetReader::read`], [`ReadOpts`], [`RasterBuffer`] |
 //! | Render a styled PNG/WebP/JPEG/NPY tile | [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
 //! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`] |
+//! | Discretize geodesic & native raster profiles | [`profile`], [`profile::ProfileParams`], [`profile::discretize_geodesic_profile`] |
 //! | Read a multi-asset COG stack (RGB / SAR) | [`MultiCogReader`], [`BandSelection`] |
 //! | Read a Zarr v2/v3 spatiotemporal cube | `ZarrReader`, `ZarrOpenOpts`, `ZarrBandSelection` *(requires `zarr`)* |
 //! | Read a STAC item or multi-epoch stack | `StacReader`, `StacMultiEpochReader`, `StacItem` *(requires `stac`)* |
@@ -160,6 +161,7 @@ pub mod geo;
 pub mod ortho;
 #[cfg(feature = "pmtiles")]
 pub mod pmtiles;
+pub mod profile;
 pub mod vector;
 
 // Server-compatibility bridge modules: hidden from public docs and only `pub` when
@@ -180,7 +182,6 @@ server_compat_mod!(
     pgstac_ops,
     plan,
     point_batch,
-    profile,
     #[cfg(feature = "stac")]
     stac,
     statistics,
