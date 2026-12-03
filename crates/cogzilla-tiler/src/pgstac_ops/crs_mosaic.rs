@@ -519,3 +519,408 @@ pub fn compute_part_planes_dims<S: crate::block_store::CogBlockStore>(
     }
     Ok((w, h))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_kernel::ColormapName;
+    use cogzilla_tiff::geotiff::{
+        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_cog(
+        bands: usize,
+        w: u32,
+        h: u32,
+        bbox: [f64; 4],
+        epsg: u16,
+        kind: SampleType,
+        nodata: Option<f64>,
+        pixel_fn: impl Fn(usize, u32, u32) -> f64,
+    ) -> Vec<u8> {
+        let mut values = Vec::with_capacity(bands * (w as usize) * (h as usize));
+        for b in 0..bands {
+            for y in 0..h {
+                for x in 0..w {
+                    values.push(pixel_fn(b, x, y));
+                }
+            }
+        }
+        write_geotiff_typed_f64_with_nodata_and_options(
+            &values,
+            bands,
+            kind,
+            nodata,
+            GeoTiffGridSpec {
+                width: w,
+                height: h,
+                bbox,
+                epsg,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        )
+        .to_vec()
+    }
+
+    fn base_params<'a>(scenes: &'a [Vec<String>], bbox: [f64; 4], dst_crs: &'a CrsModel) -> CrsMosaicParams<'a> {
+        CrsMosaicParams {
+            scenes,
+            bbox,
+            dst_crs,
+            dst_epsg: 4326,
+            fixed_dims: Some((8, 8)),
+            size: PartSize::Query { max_size: None, width: Some(8), height: Some(8) },
+            mask: None,
+            asset_as_band: false,
+            resampling: ResampleMode::Nearest,
+            reproject: ResampleMode::Nearest,
+            selection: None,
+            quality_expr: None,
+            nodata: None,
+            unscale: false,
+            colormap_explicit: false,
+            custom_lut: None,
+            color_formula: None,
+            has_rescale: false,
+            want_array: false,
+            tiff: false,
+            has_algorithm: false,
+            format: None,
+            explicit_jpg: false,
+            jpeg_quality: 85,
+            return_mask: true,
+            geotiff_opts: GeoTiffWriteOptions::default(),
+            tiff_raw_values: false,
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn default_single_band_callbacks() -> CrsMosaicCallbacks<
+        impl FnMut(&OpenedCog, usize) -> Result<(BandRequest, bool, bool), TilerError>,
+        impl FnMut(&mut BandRequest, &[Arc<OpenedCog>]),
+        impl Fn(&BandRequest, &Selected, usize) -> Option<Vec<u8>>,
+        impl FnOnce(&[SampleType]) -> SampleType,
+    > {
+        CrsMosaicCallbacks {
+            build_bands: |cog: &OpenedCog, _n: usize| {
+                let st = cog.index.full_res().sample_type;
+                let whole = !matches!(st, SampleType::Float16 | SampleType::Float32 | SampleType::Float64);
+                let req = if cog.index.full_res().samples_per_pixel >= 3 {
+                    BandRequest::Rgb {
+                        bands_1based: [1, 2, 3],
+                        rescale_min: [0.0; 3],
+                        rescale_max: [255.0; 3],
+                    }
+                } else {
+                    BandRequest::Single {
+                        band_1based: 1,
+                        rescale: (0.0, 255.0),
+                        colormap: ColormapName::Grayscale,
+                    }
+                };
+                Ok((req, false, whole))
+            },
+            apply_unscale: |_req: &mut BandRequest, _cogs: &[Arc<OpenedCog>]| {},
+            paint_selected: |_req: &BandRequest, sel: &Selected, pixels: usize| {
+                let mut rgba = vec![0u8; pixels * 4];
+                if sel.bands >= 1 && sel.values.len() >= pixels {
+                    for i in 0..pixels {
+                        let v = sel.values[i];
+                        if v.is_finite() {
+                            let b = v.clamp(0.0, 255.0).round() as u8;
+                            rgba[i * 4] = b;
+                            rgba[i * 4 + 1] = b;
+                            rgba[i * 4 + 2] = b;
+                            rgba[i * 4 + 3] = 255;
+                        }
+                    }
+                }
+                Some(rgba)
+            },
+            resolve_raw_st: |reads: &[SampleType]| reads.first().copied().unwrap_or(SampleType::Float32),
+        }
+    }
+
+    #[test]
+    fn callbacks_debug_impl_formats() {
+        let cb = default_single_band_callbacks();
+        let dbg = format!("{cb:?}");
+        assert!(dbg.contains("CrsMosaicCallbacks"));
+    }
+
+    #[tokio::test]
+    async fn open_first_scene_cogs_detects_alpha_and_applies_nodata() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let uri_1b = "mem://crs_mosaic_open_1b.tif";
+        let uri_2b = "mem://crs_mosaic_open_2b.tif";
+        let uri_3b = "mem://crs_mosaic_open_3b.tif";
+        let uri_4b = "mem://crs_mosaic_open_4b.tif";
+        store.insert(uri_1b, make_cog(1, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 10.0));
+        store.insert(uri_2b, make_cog(2, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 20.0));
+        store.insert(uri_3b, make_cog(3, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 30.0));
+        store.insert(uri_4b, make_cog(4, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 40.0));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+
+        let (cogs1, alpha1) = open_first_scene_cogs(&tiler, &[uri_1b.into()], Some(0.0)).await.unwrap();
+        assert_eq!(cogs1.len(), 1);
+        assert!(!alpha1);
+        assert_eq!(cogs1[0].index.nodata, Some(0.0));
+
+        let (_, alpha2) = open_first_scene_cogs(&tiler, &[uri_2b.into()], None).await.unwrap();
+        assert!(alpha2);
+
+        let (_, alpha3) = open_first_scene_cogs(&tiler, &[uri_3b.into()], None).await.unwrap();
+        assert!(!alpha3);
+
+        let (_, alpha4) = open_first_scene_cogs(&tiler, &[uri_4b.into()], None).await.unwrap();
+        assert!(alpha4);
+
+        // Multi-asset scene with 1-band COGs -> alpha == false
+        let (multi, alpha_multi) =
+            open_first_scene_cogs(&tiler, &[uri_1b.into(), uri_1b.into()], None).await.unwrap();
+        assert_eq!(multi.len(), 2);
+        assert!(!alpha_multi);
+
+        // Missing URI fails
+        assert!(open_first_scene_cogs(&tiler, &["mem://crs_mosaic_missing.tif".into()], None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn compute_part_planes_dims_picks_finest_resolution_and_enforces_limit() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let uri_coarse = "mem://crs_mosaic_dims_coarse.tif";
+        let uri_fine = "mem://crs_mosaic_dims_fine.tif";
+        store.insert(uri_coarse, make_cog(1, 8, 8, bbox, 4326, SampleType::Uint8, None, |_, _, _| 1.0));
+        store.insert(uri_fine, make_cog(1, 32, 32, bbox, 4326, SampleType::Uint8, None, |_, _, _| 2.0));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+
+        let c_coarse = tiler.open_cog(uri_coarse).await.unwrap();
+        let c_fine = tiler.open_cog(uri_fine).await.unwrap();
+
+        let (wc, hc) = compute_part_planes_dims(
+            &tiler,
+            std::slice::from_ref(&c_coarse),
+            false,
+            PartSize::Query { max_size: None, width: None, height: None },
+            bbox,
+        )
+        .unwrap();
+        let (wf, hf) = compute_part_planes_dims(
+            &tiler,
+            &[c_coarse.clone(), c_fine.clone()],
+            false,
+            PartSize::Query { max_size: None, width: None, height: None },
+            bbox,
+        )
+        .unwrap();
+        assert_eq!((wc, hc), (8, 8));
+        assert_eq!((wf, hf), (32, 32));
+
+        // Exceeding MAX_PART_SIDE returns BadRequest
+        let err = compute_part_planes_dims(
+            &tiler,
+            &[c_fine],
+            false,
+            PartSize::Query { max_size: None, width: Some(MAX_PART_SIDE + 1), height: Some(16) },
+            bbox,
+        )
+        .expect_err("oversized part dims must fail");
+        assert!(matches!(err, TilerError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn render_crs_bbox_mosaic_validation_errors() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let uri_3b = "mem://crs_mosaic_val_3b.tif";
+        store.insert(uri_3b, make_cog(3, 8, 8, bbox, 4326, SampleType::Uint8, None, |_, _, _| 100.0));
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let scenes = vec![vec![uri_3b.to_string()]];
+
+        // Invalid color_formula
+        let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
+        p.color_formula = Some("NotARealFormula ???");
+        let err = render_crs_bbox_mosaic(&tiler, &p, default_single_band_callbacks())
+            .await
+            .expect_err("invalid color_formula must fail");
+        assert!(matches!(err, TilerError::BadRequest(_)));
+
+        // asset_as_band with multiband COG
+        let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
+        p.asset_as_band = true;
+        let err = render_crs_bbox_mosaic(&tiler, &p, default_single_band_callbacks())
+            .await
+            .expect_err("asset_as_band on multiband must fail");
+        assert!(matches!(err, TilerError::BadRequest(_)));
+
+        // Dynamic sizing exceeding MAX_PART_SIDE
+        let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
+        p.fixed_dims = None;
+        p.size = PartSize::Query { max_size: None, width: Some(MAX_PART_SIDE + 1), height: Some(16) };
+        let err = render_crs_bbox_mosaic(&tiler, &p, default_single_band_callbacks())
+            .await
+            .expect_err("dynamic dims exceeding MAX_PART_SIDE must fail");
+        assert!(matches!(err, TilerError::BadRequest(_)));
+
+        // Terrain guard: selection != None when paint_selected returns None
+        let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
+        p.selection = Some(Selection::Mean);
+        let cb = default_single_band_callbacks();
+        let cb_none_paint = CrsMosaicCallbacks {
+            build_bands: cb.build_bands,
+            apply_unscale: cb.apply_unscale,
+            paint_selected: |_req: &BandRequest, _sel: &Selected, _px: usize| None,
+            resolve_raw_st: cb.resolve_raw_st,
+        };
+        let err = render_crs_bbox_mosaic(&tiler, &p, cb_none_paint)
+            .await
+            .expect_err("selection with non-paintable terrain must fail");
+        assert!(matches!(err, TilerError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn render_crs_bbox_mosaic_rgba_compositing_formats_and_dynamic_dims() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let uri_left = "mem://crs_mosaic_rgba_left.tif";
+        let uri_right = "mem://crs_mosaic_rgba_right.tif";
+        // Left scene covers left half (x < 4), right half is nodata (0)
+        store.insert(
+            uri_left,
+            make_cog(3, 8, 8, bbox, 4326, SampleType::Uint8, Some(0.0), |b, x, _| {
+                if x < 4 { [200.0, 50.0, 50.0][b] } else { 0.0 }
+            }),
+        );
+        // Right scene covers right half (x >= 4), left half is nodata (0)
+        store.insert(
+            uri_right,
+            make_cog(3, 8, 8, bbox, 4326, SampleType::Uint8, Some(0.0), |b, x, _| {
+                if x >= 4 { [50.0, 200.0, 50.0][b] } else { 0.0 }
+            }),
+        );
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+
+        // Single partial scene with auto format -> transparent pixels -> PNG
+        let scenes_partial = vec![vec![uri_left.to_string()]];
+        let p_partial = base_params(&scenes_partial, bbox, &CrsModel::Geographic);
+        let (png_bytes, png_ct) = render_crs_bbox_mosaic(&tiler, &p_partial, default_single_band_callbacks())
+            .await
+            .expect("partial RGBA auto PNG");
+        assert_eq!(png_ct, "image/png");
+        assert_eq!(&png_bytes[..4], b"\x89PNG");
+
+        // Two complementary scenes fill canvas completely -> auto format picks JPEG
+        let scenes_both = vec![vec![uri_left.to_string()], vec![uri_right.to_string()]];
+        let p_both = base_params(&scenes_both, bbox, &CrsModel::Geographic);
+        let (jpg_bytes, jpg_ct) = render_crs_bbox_mosaic(&tiler, &p_both, default_single_band_callbacks())
+            .await
+            .expect("opaque RGBA auto JPEG");
+        assert_eq!(jpg_ct, "image/jpeg");
+        assert_eq!(&jpg_bytes[..2], b"\xff\xd8");
+
+        // explicit_jpg rewrites content-type to image/jpg
+        let mut p_jpg = base_params(&scenes_both, bbox, &CrsModel::Geographic);
+        p_jpg.format = Some((OutputFormat::Jpeg { quality: 80 }, "image/jpeg"));
+        p_jpg.explicit_jpg = true;
+        let (_, ct_jpg) = render_crs_bbox_mosaic(&tiler, &p_jpg, default_single_band_callbacks())
+            .await
+            .expect("explicit jpg");
+        assert_eq!(ct_jpg, "image/jpg");
+
+        // Visual array (want_array + has_rescale) outputs .npy uint8
+        let mut p_vis_npy = base_params(&scenes_both, bbox, &CrsModel::Geographic);
+        p_vis_npy.want_array = true;
+        p_vis_npy.has_rescale = true;
+        let (npy_bytes, npy_ct) = render_crs_bbox_mosaic(&tiler, &p_vis_npy, default_single_band_callbacks())
+            .await
+            .expect("visual npy");
+        assert_eq!(npy_ct, "application/x-binary");
+        assert_eq!(&npy_bytes[..6], b"\x93NUMPY");
+
+        // Dynamic sizing (fixed_dims: None) + GeoTIFF RGBA output
+        let mut p_tif = base_params(&scenes_both, bbox, &CrsModel::Geographic);
+        p_tif.fixed_dims = None;
+        p_tif.size = PartSize::Query { max_size: None, width: Some(8), height: Some(8) };
+        p_tif.format = Some((OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE));
+        p_tif.tiff = true;
+        let (tif_bytes, tif_ct) = render_crs_bbox_mosaic(&tiler, &p_tif, default_single_band_callbacks())
+            .await
+            .expect("geotiff rgba");
+        assert_eq!(tif_ct, GEOTIFF_CONTENT_TYPE);
+        assert!(tif_bytes.starts_with(b"II\x2a\x00") || tif_bytes.starts_with(b"MM\x00\x2a"));
+    }
+
+    #[tokio::test]
+    async fn render_crs_bbox_mosaic_selection_raw_npy_f64_and_geotiff() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let uri_a = "mem://crs_mosaic_sel_a.tif";
+        let uri_b = "mem://crs_mosaic_sel_b.tif";
+        let uri_f64 = "mem://crs_mosaic_sel_f64.tif";
+        store.insert(uri_a, make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| 20.0));
+        store.insert(uri_b, make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| 60.0));
+        // Value that requires f64 precision (> 2^24)
+        let exact_f64 = 1_000_000_000.25_f64;
+        store.insert(
+            uri_f64,
+            make_cog(1, 4, 4, bbox, 4326, SampleType::Float64, None, |_, _, _| exact_f64),
+        );
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+
+        // Selection::Mean painted to PNG
+        let scenes = vec![vec![uri_a.to_string()], vec![uri_b.to_string()]];
+        let mut p_png = base_params(&scenes, bbox, &CrsModel::Geographic);
+        p_png.selection = Some(Selection::Mean);
+        p_png.format = Some((OutputFormat::Png, "image/png"));
+        let (png, ct) = render_crs_bbox_mosaic(&tiler, &p_png, default_single_band_callbacks())
+            .await
+            .expect("mean selection PNG");
+        assert_eq!(ct, "image/png");
+        assert_eq!(&png[..4], b"\x89PNG");
+
+        // Selection::Mean raw .npy output
+        let mut p_npy = base_params(&scenes, bbox, &CrsModel::Geographic);
+        p_npy.selection = Some(Selection::Mean);
+        p_npy.want_array = true;
+        let (npy, ct_npy) = render_crs_bbox_mosaic(&tiler, &p_npy, default_single_band_callbacks())
+            .await
+            .expect("mean selection NPY");
+        assert_eq!(ct_npy, "application/x-binary");
+        assert_eq!(&npy[..6], b"\x93NUMPY");
+
+        // Raw GeoTIFF output via tiff_raw_values
+        let mut p_raw_tif = base_params(&scenes, bbox, &CrsModel::Geographic);
+        p_raw_tif.selection = Some(Selection::Highest);
+        p_raw_tif.tiff = true;
+        p_raw_tif.tiff_raw_values = true;
+        let (tif, ct_tif) = render_crs_bbox_mosaic(&tiler, &p_raw_tif, default_single_band_callbacks())
+            .await
+            .expect("highest selection raw GeoTIFF");
+        assert_eq!(ct_tif, GEOTIFF_CONTENT_TYPE);
+        assert!(tif.starts_with(b"II\x2a\x00") || tif.starts_with(b"MM\x00\x2a"));
+
+        // Float64 preservation path (use_f64 = true)
+        let scenes_f64 = vec![vec![uri_f64.to_string()]];
+        let mut p_f64 = base_params(&scenes_f64, bbox, &CrsModel::Geographic);
+        p_f64.fixed_dims = Some((4, 4));
+        p_f64.want_array = true;
+        p_f64.return_mask = false;
+        let (npy_f64, ct_f64) = render_crs_bbox_mosaic(&tiler, &p_f64, default_single_band_callbacks())
+            .await
+            .expect("f64 raw NPY");
+        assert_eq!(ct_f64, "application/x-binary");
+        assert_eq!(&npy_f64[..6], b"\x93NUMPY");
+        let hdr_len = u16::from_le_bytes([npy_f64[8], npy_f64[9]]) as usize;
+        let hdr = std::str::from_utf8(&npy_f64[10..10 + hdr_len]).unwrap();
+        assert!(hdr.contains("<f8"), "expected <f8 dtype in header: {hdr}");
+        let payload = &npy_f64[10 + hdr_len..];
+        let first_val = f64::from_le_bytes(payload[..8].try_into().unwrap());
+        assert_eq!(first_val, exact_f64);
+    }
+}

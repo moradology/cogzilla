@@ -135,7 +135,7 @@ fn with_budget_expr_cache<R>(f: impl FnOnce(&BoundedExprCache<(usize, String)>) 
 /// Match a trivial single-band reference expression: whitespace-trimmed `b<N>` where `<N>` is a
 /// positive 1-based integer (`>= 1`) with no leading zeros, operators, internal whitespace, or
 /// function calls. Case-sensitive (`b1` matches; `B1` does not).
-pub(crate) fn parse_trivial_band_ref(expr: &str) -> Option<usize> {
+fn parse_trivial_band_ref(expr: &str) -> Option<usize> {
     let rest = expr.trim().strip_prefix('b')?;
     if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -331,7 +331,7 @@ pub struct ComposedAlgorithmExpr {
 }
 
 /// The type of band math's outputs as numpy types them.
-pub fn band_math_output_type(
+pub(crate) fn band_math_output_type(
     band_math_type: Option<SampleType>,
     unscale: bool,
     parts: &[(String, String)],

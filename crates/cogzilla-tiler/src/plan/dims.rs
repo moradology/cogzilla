@@ -729,7 +729,7 @@ mod tests {
         );
 
         // Invalid CRS falls back to aspect_preserving_dims(dst_bbox, cap)
-        let mut bad_crs_cog = make_synthetic_cog(
+        let bad_crs_cog = make_synthetic_cog(
             1000,
             500,
             Affine2D {
@@ -746,7 +746,6 @@ mod tests {
                 ..GeoKeys::default()
             },
         );
-        bad_crs_cog.id = 2;
         assert_eq!(
             resolve_bbox_query_dims_with_ortho(
                 &tiler,

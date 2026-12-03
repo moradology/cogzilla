@@ -22,6 +22,9 @@
 //! | Open and read a single COG | [`CogReader`], [`DatasetReader::read`], [`ReadOpts`], [`RasterBuffer`] |
 //! | Inspect COG metadata & structural validity | [`metadata`], [`metadata::build_cog_info_with_ortho`], [`metadata::build_cog_validate`] |
 //! | Render a styled PNG/WebP/JPEG/NPY tile | [`plan`], [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
+//! | Paint rescaled pixel selections with colormaps & color formulas | [`style`], [`style::Paint`], [`style::rescale_byte`], [`style::formula_levels`] |
+//! | Estimate & cache overview-backed percentile rescale bounds | [`auto_rescale`], [`AutoRescaleCache`], [`auto_rescale::range_from_sketch`], [`auto_rescale::quantile_from_sorted`] |
+//! | Retype float32 NPY/GeoTIFF arrays & inspect band stacks | [`output`], [`output::array_in_its_type`], [`output::data_band_count`], [`output::target_grid_cog`] |
 //! | Render arbitrary-CRS bboxes, previews & exact f64 arrays | [`bbox`], [`BboxRenderRequest`], [`bbox::render_crs_bbox_style_with_ortho`], [`bbox::render_native_preview_style`] |
 //! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`], [`point_batch`] |
 //! | Discretize geodesic & native raster profiles | [`profile`], [`profile::ProfileParams`], [`profile::discretize_geodesic_profile`] |
@@ -163,6 +166,7 @@ pub mod algorithm_math;
 pub mod algorithms;
 pub mod analytics;
 pub mod array_type;
+pub mod auto_rescale;
 pub mod band_stats;
 pub mod bbox;
 pub mod contours;
@@ -170,12 +174,14 @@ pub mod geo;
 pub mod metadata;
 pub mod multi_cog;
 pub mod ortho;
+pub mod output;
 pub mod plan;
 #[cfg(feature = "pmtiles")]
 pub mod pmtiles;
 pub mod point_batch;
 pub mod profile;
 pub mod statistics;
+pub mod style;
 pub mod vector;
 pub mod zonal_ext;
 pub mod zonal_grid;
@@ -183,17 +189,14 @@ pub mod zonal_grid;
 // Server-compatibility bridge modules: hidden from public docs and only `pub` when
 // `feature = "server-compat"` is enabled (used exclusively by `cogzilla-server`).
 server_compat_mod!(
-    auto_rescale,
     cog,
     encode,
     #[cfg(feature = "mosaic")]
     mosaic,
-    output,
     #[cfg(feature = "mosaic")]
     pgstac_ops,
     #[cfg(feature = "stac")]
     stac,
-    style,
     #[cfg(feature = "zarr")]
     #[allow(rustdoc::private_intra_doc_links)]
     zarr,
@@ -262,9 +265,12 @@ pub use cogzilla_io::{
     coalesce_ranges,
 };
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
-pub use cogzilla_kernel::pixel_selection::Selection;
+pub use cogzilla_kernel::pixel_selection::{Selected, Selection};
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
-pub use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
+pub use cogzilla_kernel::{
+    ColorFormula, ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,
+    ResampleMode, SpectralExpr,
+};
 #[cfg(feature = "parquet")]
 pub use cogzilla_parquet as parquet;
 pub use cogzilla_proj::{CrsModel, ProjError, WEB_MERCATOR_MAX_LAT};
@@ -272,7 +278,7 @@ pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodedTile, OpennessKind,
     PansharpenMethod, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
 };
-pub use cogzilla_tiff::{Compression, Predictor, geotiff};
+pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, geotiff};
 pub use cogzilla_tms::{
     ALL_TMS, GeoBox, TmsDef, TmsError, auto_utm_epsg, lookup_tms, lookup_tms_or_err,
 };

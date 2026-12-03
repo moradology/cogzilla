@@ -46,7 +46,7 @@ c-codecs = [
     "cogzilla-catalog?/c-codecs",
 ]
 mozjpeg = ["cogzilla-kernel/mozjpeg"]
-gpu = ["dep:cogzilla-gpu", "dep:tokio"]
+gpu = ["dep:cogzilla-gpu", "dep:tokio", "dep:tracing"]
 parquet = ["dep:cogzilla-parquet", "cogzilla-zonal/parquet"]
 zarr = ["dep:cogzilla-zarr", "parquet"]
 pmtiles = ["dep:cogzilla-pmtiles"]
@@ -73,13 +73,13 @@ half.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cogzilla-gpu = { workspace = true, optional = true }
 dashmap = { workspace = true, optional = true }
 ahash = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio.workspace = true

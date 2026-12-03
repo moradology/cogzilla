@@ -791,3 +791,738 @@ pub fn encode_zarr_plane_with_halo_typed(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zarr::selection::TemporalPlan;
+    use cogzilla_kernel::{ColorFormula, CustomColormap, ExprProgram, SpeckleAlgorithm};
+    use cogzilla_raster::{BandData, BlockStats, DecodedBand};
+    use cogzilla_zarr::{ChunkWindow, TemporalOp, TemporalParams};
+
+    fn parse_npy(npy: &[u8]) -> (&str, &[u8]) {
+        assert!(npy.len() >= 10, "npy too short: {}", npy.len());
+        assert_eq!(&npy[..6], b"\x93NUMPY");
+        let hlen = u16::from_le_bytes([npy[8], npy[9]]) as usize;
+        let hdr = std::str::from_utf8(&npy[10..10 + hlen]).expect("valid utf8 npy header");
+        (hdr, &npy[10 + hlen..])
+    }
+
+    fn make_v3_meta(dtype_str: &str, scale_offset: Option<(f64, f64)>) -> ArrayMeta {
+        let attrs = match scale_offset {
+            Some((s, o)) => format!(r#"{{"scale_factor": {s}, "add_offset": {o}}}"#),
+            None => "{}".to_string(),
+        };
+        let fill = if dtype_str.starts_with("complex") {
+            "[0.0, 0.0]"
+        } else {
+            "0"
+        };
+        let json = format!(
+            r#"{{
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [4, 4],
+                "data_type": "{dtype_str}",
+                "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": [4, 4]}}}},
+                "chunk_key_encoding": {{"name": "default", "configuration": {{"separator": "/"}}}},
+                "fill_value": {fill},
+                "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}],
+                "attributes": {attrs}
+            }}"#
+        );
+        ArrayMeta::from_v3(json.as_bytes()).expect("valid v3 meta")
+    }
+
+    fn dummy_temporal_selection() -> ZarrBandSelection {
+        ZarrBandSelection::Temporal(TemporalPlan {
+            op: TemporalOp::Mean,
+            params: TemporalParams::default(),
+            time_axis: 0,
+            pinned: Vec::new(),
+            slices: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn zarr_exact_int64_dtype_covers_all_guards() {
+        let i64_plain = make_v3_meta("int64", None);
+        let u64_plain = make_v3_meta("uint64", None);
+        let i64_scaled = make_v3_meta("int64", Some((2.0, 1.0)));
+        let f32_meta = make_v3_meta("float32", None);
+        let single = ZarrBandSelection::Single(vec![]);
+        let temporal = dummy_temporal_selection();
+
+        let nearest = ZarrRenderOpts {
+            resample: ResampleMode::Nearest,
+            ..ZarrRenderOpts::default()
+        };
+        assert_eq!(
+            zarr_exact_int64_dtype(&i64_plain, &nearest, &single),
+            Some(SampleType::Int64)
+        );
+        assert_eq!(
+            zarr_exact_int64_dtype(&u64_plain, &nearest, &single),
+            Some(SampleType::Uint64)
+        );
+        assert_eq!(zarr_exact_int64_dtype(&f32_meta, &nearest, &single), None);
+        assert_eq!(zarr_exact_int64_dtype(&i64_plain, &nearest, &temporal), None);
+
+        // unscale with NO scale_offset still allowed; with scale_offset -> None
+        let unscale_opts = ZarrRenderOpts {
+            unscale: true,
+            ..nearest.clone()
+        };
+        assert_eq!(
+            zarr_exact_int64_dtype(&i64_plain, &unscale_opts, &single),
+            Some(SampleType::Int64)
+        );
+        assert_eq!(
+            zarr_exact_int64_dtype(&i64_scaled, &unscale_opts, &single),
+            None
+        );
+
+        // Every single disqualifying flag returns None
+        let cases = [
+            ZarrRenderOpts { resample: ResampleMode::Bilinear, ..nearest.clone() },
+            ZarrRenderOpts { has_expression: true, ..nearest.clone() },
+            ZarrRenderOpts { has_algorithm: true, ..nearest.clone() },
+            ZarrRenderOpts { rescale: Some((0.0, 10.0)), ..nearest.clone() },
+            ZarrRenderOpts { colormap_explicit: true, ..nearest.clone() },
+            ZarrRenderOpts { has_colormap_override: true, ..nearest.clone() },
+            ZarrRenderOpts { has_color_formula: true, ..nearest.clone() },
+        ];
+        for opts in &cases {
+            assert_eq!(zarr_exact_int64_dtype(&i64_plain, opts, &single), None);
+        }
+    }
+
+    #[test]
+    fn encode_zarr_exact_int64_plane_preserves_64bit_values_and_masks() {
+        let i64_vals = vec![i64::MIN, -9_007_199_254_740_993, 9_007_199_254_740_993, i64::MAX];
+        let valid = vec![true, false, true, true];
+        let plane_i64 = ZarrExactInt64Plane::I64 {
+            vals: i64_vals.clone(),
+            valid: valid.clone(),
+        };
+
+        // NPY without mask
+        let npy_nomask = encode_zarr_exact_int64_plane(&ZarrExactInt64EncodeParams {
+            plane: &plane_i64,
+            out_w: 2,
+            out_h: 2,
+            dst_bounds: [0.0, 0.0, 2.0, 2.0],
+            dst_epsg: 4326,
+            return_mask: false,
+            tiff_options: GeoTiffWriteOptions::default(),
+            fmt: OutputFormat::Npy,
+        });
+        let (hdr, body) = parse_npy(&npy_nomask);
+        assert!(hdr.contains("'<i8'"), "hdr={hdr}");
+        assert!(hdr.contains("(1, 2, 2)"), "hdr={hdr}");
+        let decoded: Vec<i64> = body
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(decoded, vec![i64::MIN, 0, 9_007_199_254_740_993, i64::MAX]);
+
+        // NPY with mask
+        let npy_mask = encode_zarr_exact_int64_plane(&ZarrExactInt64EncodeParams {
+            plane: &plane_i64,
+            out_w: 2,
+            out_h: 2,
+            dst_bounds: [0.0, 0.0, 2.0, 2.0],
+            dst_epsg: 4326,
+            return_mask: true,
+            tiff_options: GeoTiffWriteOptions::default(),
+            fmt: OutputFormat::Npy,
+        });
+        let (hdr, body) = parse_npy(&npy_mask);
+        assert!(hdr.contains("(2, 2, 2)"), "hdr={hdr}");
+        let decoded: Vec<i64> = body
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            decoded,
+            vec![
+                i64::MIN,
+                0,
+                9_007_199_254_740_993,
+                i64::MAX,
+                i64::MAX,
+                i64::MIN,
+                i64::MAX,
+                i64::MAX,
+            ]
+        );
+
+        // U64 with mask + GeoTIFF + unsupported PNG
+        let plane_u64 = ZarrExactInt64Plane::U64 {
+            vals: vec![0, 9_007_199_254_740_995, 42, u64::MAX],
+            valid: vec![false, true, true, true],
+        };
+        let npy_u64 = encode_zarr_exact_int64_plane(&ZarrExactInt64EncodeParams {
+            plane: &plane_u64,
+            out_w: 2,
+            out_h: 2,
+            dst_bounds: [0.0, 0.0, 2.0, 2.0],
+            dst_epsg: 4326,
+            return_mask: true,
+            tiff_options: GeoTiffWriteOptions::default(),
+            fmt: OutputFormat::Npy,
+        });
+        let (hdr_u, body_u) = parse_npy(&npy_u64);
+        assert!(hdr_u.contains("'<u8'"), "hdr={hdr_u}");
+        let decoded_u: Vec<u64> = body_u
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            decoded_u,
+            vec![0, 9_007_199_254_740_995, 42, u64::MAX, u64::MIN, u64::MAX, u64::MAX, u64::MAX]
+        );
+
+        let tif = encode_zarr_exact_int64_plane(&ZarrExactInt64EncodeParams {
+            plane: &plane_u64,
+            out_w: 2,
+            out_h: 2,
+            dst_bounds: [0.0, 0.0, 2.0, 2.0],
+            dst_epsg: 4326,
+            return_mask: false,
+            tiff_options: GeoTiffWriteOptions::default(),
+            fmt: OutputFormat::RawF32,
+        });
+        assert!(tif.len() > 8 && &tif[..2] == b"II");
+
+        let png_empty = encode_zarr_exact_int64_plane(&ZarrExactInt64EncodeParams {
+            plane: &plane_u64,
+            out_w: 2,
+            out_h: 2,
+            dst_bounds: [0.0, 0.0, 2.0, 2.0],
+            dst_epsg: 4326,
+            return_mask: false,
+            tiff_options: GeoTiffWriteOptions::default(),
+            fmt: OutputFormat::Png,
+        });
+        assert!(png_empty.is_empty());
+    }
+
+    #[test]
+    fn zarr_wide_f64_dtype_and_encode_zarr_f64_plane_handle_wide_cf_unscale_and_formats() {
+        let single = ZarrBandSelection::Single(vec![]);
+        let temporal = dummy_temporal_selection();
+        let default_opts = ZarrRenderOpts::default();
+
+        let f64_meta = make_v3_meta("float64", None);
+        let i32_meta = make_v3_meta("int32", None);
+        let f32_meta = make_v3_meta("float32", None);
+        let u16_scaled = make_v3_meta("uint16", Some((0.01, -273.15)));
+        let cf32_scaled = make_v3_meta("complex64", Some((2.0, 0.0)));
+
+        assert_eq!(
+            zarr_wide_f64_dtype(&f64_meta, &default_opts, &single),
+            Some(SampleType::Float64)
+        );
+        assert_eq!(
+            zarr_wide_f64_dtype(&i32_meta, &default_opts, &single),
+            Some(SampleType::Int32)
+        );
+        assert_eq!(zarr_wide_f64_dtype(&f32_meta, &default_opts, &single), None);
+        assert_eq!(zarr_wide_f64_dtype(&f64_meta, &default_opts, &temporal), None);
+
+        // CF unscale upgrades narrow non-complex dtype to Float64, but excludes complex
+        let unscale_opts = ZarrRenderOpts {
+            unscale: true,
+            ..default_opts.clone()
+        };
+        assert_eq!(
+            zarr_wide_f64_dtype(&u16_scaled, &unscale_opts, &single),
+            Some(SampleType::Float64)
+        );
+        assert_eq!(
+            zarr_wide_f64_dtype(&cf32_scaled, &unscale_opts, &single),
+            None
+        );
+
+        // Disqualifying flags return None
+        for opts in [
+            ZarrRenderOpts { has_expression: true, ..default_opts.clone() },
+            ZarrRenderOpts { has_algorithm: true, ..default_opts.clone() },
+            ZarrRenderOpts { rescale: Some((0.0, 1.0)), ..default_opts.clone() },
+            ZarrRenderOpts { colormap_explicit: true, ..default_opts.clone() },
+            ZarrRenderOpts { has_colormap_override: true, ..default_opts.clone() },
+            ZarrRenderOpts { has_color_formula: true, ..default_opts.clone() },
+        ] {
+            assert_eq!(zarr_wide_f64_dtype(&f64_meta, &opts, &single), None);
+        }
+
+        // encode_zarr_f64_plane: NPY, RawF32 (GeoTIFF), and unsupported Png
+        let vals = [1.25_f64, f64::NAN, -3.5, 42.0];
+        let npy = encode_zarr_f64_plane(&ZarrF64EncodeParams {
+            vals: &vals,
+            out_w: 2,
+            out_h: 2,
+            dst_bounds: [0.0, 0.0, 2.0, 2.0],
+            dst_epsg: 4326,
+            out_dtype: SampleType::Float64,
+            return_mask: true,
+            tiff_options: GeoTiffWriteOptions::default(),
+            fmt: OutputFormat::Npy,
+        });
+        let (hdr, body) = parse_npy(&npy);
+        assert!(hdr.contains("'<f8'"), "hdr={hdr}");
+        assert!(hdr.contains("(2, 2, 2)"), "hdr={hdr}");
+        assert_eq!(body.len(), 2 * 4 * 8);
+
+        let tif = encode_zarr_f64_plane(&ZarrF64EncodeParams {
+            vals: &vals,
+            out_w: 2,
+            out_h: 2,
+            dst_bounds: [0.0, 0.0, 2.0, 2.0],
+            dst_epsg: 4326,
+            out_dtype: SampleType::Float64,
+            return_mask: false,
+            tiff_options: GeoTiffWriteOptions::default(),
+            fmt: OutputFormat::RawF32,
+        });
+        assert!(tif.len() > 8 && &tif[..2] == b"II");
+
+        let empty = encode_zarr_f64_plane(&ZarrF64EncodeParams {
+            vals: &vals,
+            out_w: 2,
+            out_h: 2,
+            dst_bounds: [0.0, 0.0, 2.0, 2.0],
+            dst_epsg: 4326,
+            out_dtype: SampleType::Float64,
+            return_mask: false,
+            tiff_options: GeoTiffWriteOptions::default(),
+            fmt: OutputFormat::Png,
+        });
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn configure_band_source_toggles_scale_offset_by_unscale_and_temporal() {
+        let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(4);
+        slab.as_mut_slice().copy_from_slice(&[10.0, 20.0, 30.0, 40.0]);
+        let block = DecodedBand {
+            data: BandData::F32(slab),
+            width: 2,
+            height: 2,
+            stats: BlockStats {
+                all_nodata: false,
+                no_nodata: true,
+                min: 10.0,
+                max: 40.0,
+            },
+        };
+        let wb = ZarrWindowBlocks {
+            window: ChunkWindow {
+                ifd_w: 2,
+                ifd_h: 2,
+                tile_w: 2,
+                tile_h: 2,
+                tx0: 0,
+                ty0: 0,
+                grid_w: 1,
+                grid_h: 1,
+            },
+            blocks: vec![Some(block)],
+            scale_offset: Some((2.0, 5.0)),
+        };
+        let refs = wb.block_refs();
+        let single = ZarrBandSelection::Single(vec![]);
+        let temporal = dummy_temporal_selection();
+
+        // window_blocks_as_band_source applies scale_offset: 10 * 2 + 5 = 25
+        let raw_src = window_blocks_as_band_source(&wb, &refs);
+        assert!((raw_src.sample_f64_checked(0, 0) - 25.0).abs() < 1e-9);
+
+        // Single + unscale=false strips scale_offset -> raw 10.0
+        let src_no_unscale =
+            configure_band_source(&wb, &refs, SampleType::Float32, false, None, &single);
+        assert!((src_no_unscale.sample_f64_checked(0, 0) - 10.0).abs() < 1e-9);
+
+        // Single + unscale=true preserves scale_offset -> 25.0
+        let src_unscale =
+            configure_band_source(&wb, &refs, SampleType::Float32, true, None, &single);
+        assert!((src_unscale.sample_f64_checked(0, 0) - 25.0).abs() < 1e-9);
+
+        // Temporal + unscale=false preserves scale_offset -> 25.0
+        let src_temporal =
+            configure_band_source(&wb, &refs, SampleType::Float32, false, None, &temporal);
+        assert!((src_temporal.sample_f64_checked(0, 0) - 25.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn f32_plane_to_le_bytes_encode_zarr_npy_and_resolve_zarr_tif_dtype() {
+        let plane = [1.0f32, -2.5, f32::NAN, 42.0];
+        let le = f32_plane_to_le_bytes(&plane);
+        assert_eq!(le.len(), 16);
+        assert_eq!(f32::from_le_bytes(le[0..4].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(le[4..8].try_into().unwrap()), -2.5);
+        assert!(f32::from_le_bytes(le[8..12].try_into().unwrap()).is_nan());
+        assert_eq!(f32::from_le_bytes(le[12..16].try_into().unwrap()), 42.0);
+
+        let npy1 = encode_zarr_npy(&plane, 2, 2, false);
+        let (h1, b1) = parse_npy(&npy1);
+        assert!(h1.contains("'<f4'") && h1.contains("(1, 2, 2)"), "h1={h1}");
+        assert_eq!(b1.len(), 16);
+
+        let npy2 = encode_zarr_npy(&plane, 2, 2, true);
+        let (h2, b2) = parse_npy(&npy2);
+        assert!(h2.contains("(2, 2, 2)"), "h2={h2}");
+        assert_eq!(b2.len(), 32);
+
+        // resolve_zarr_tif_dtype mapping table
+        let opts = ZarrRenderOpts::default();
+        assert_eq!(resolve_zarr_tif_dtype(SampleType::Bool, &opts, None, false), SampleType::Uint8);
+        assert_eq!(resolve_zarr_tif_dtype(SampleType::Uint1, &opts, None, false), SampleType::Uint8);
+        assert_eq!(resolve_zarr_tif_dtype(SampleType::Uint4, &opts, None, false), SampleType::Uint8);
+        assert_eq!(resolve_zarr_tif_dtype(SampleType::Uint8, &opts, None, false), SampleType::Uint8);
+        assert_eq!(resolve_zarr_tif_dtype(SampleType::Int8, &opts, None, false), SampleType::Int8);
+        assert_eq!(resolve_zarr_tif_dtype(SampleType::Uint12, &opts, None, false), SampleType::Uint16);
+        assert_eq!(resolve_zarr_tif_dtype(SampleType::Uint16, &opts, None, false), SampleType::Uint16);
+        assert_eq!(resolve_zarr_tif_dtype(SampleType::Int16, &opts, None, false), SampleType::Int16);
+        assert_eq!(resolve_zarr_tif_dtype(SampleType::Uint32, &opts, None, false), SampleType::Uint32);
+        assert_eq!(resolve_zarr_tif_dtype(SampleType::Int32, &opts, None, false), SampleType::Int32);
+        assert_eq!(resolve_zarr_tif_dtype(SampleType::Float16, &opts, None, false), SampleType::Float32);
+        assert_eq!(resolve_zarr_tif_dtype(SampleType::Float64, &opts, None, false), SampleType::Float32);
+        assert_eq!(resolve_zarr_tif_dtype(SampleType::Uint64, &opts, None, false), SampleType::Float32);
+
+        // Temporal, unscale, complex_mode, expr, and alg all promote to Float32
+        assert_eq!(resolve_zarr_tif_dtype(SampleType::Uint8, &opts, None, true), SampleType::Float32);
+        let unscale_opts = ZarrRenderOpts { unscale: true, ..opts.clone() };
+        assert_eq!(
+            resolve_zarr_tif_dtype(SampleType::Uint8, &unscale_opts, None, false),
+            SampleType::Float32
+        );
+        let complex_opts = ZarrRenderOpts {
+            complex_mode: Some(ComplexMode::Phase),
+            ..opts.clone()
+        };
+        assert_eq!(
+            resolve_zarr_tif_dtype(SampleType::Uint8, &complex_opts, None, false),
+            SampleType::Float32
+        );
+        let spec_expr = ZarrRenderSpec {
+            expr: Some(ExprProgram::compile("b1 * 2").unwrap()),
+            ..ZarrRenderSpec::default()
+        };
+        assert_eq!(
+            resolve_zarr_tif_dtype(SampleType::Uint8, &opts, Some(&spec_expr), false),
+            SampleType::Float32
+        );
+        let spec_alg = ZarrRenderSpec {
+            alg: Some(ZarrAlg::Ceil),
+            ..ZarrRenderSpec::default()
+        };
+        assert_eq!(
+            resolve_zarr_tif_dtype(SampleType::Uint8, &opts, Some(&spec_alg), false),
+            SampleType::Float32
+        );
+    }
+
+    #[test]
+    fn encode_zarr_raw_tif_handles_float_and_typed_with_and_without_mask() {
+        let raw = f32_plane_to_le_bytes(&[10.0, f32::NAN, 30.0, 40.0]);
+        let opts_nomask = ZarrRenderOpts {
+            return_mask: false,
+            ..ZarrRenderOpts::default()
+        };
+        let opts_mask = ZarrRenderOpts {
+            return_mask: true,
+            ..ZarrRenderOpts::default()
+        };
+
+        for (kind, opts) in [
+            (SampleType::Float32, &opts_nomask),
+            (SampleType::Float32, &opts_mask),
+            (SampleType::Uint8, &opts_nomask),
+            (SampleType::Int16, &opts_mask),
+        ] {
+            let tif = encode_zarr_raw_tif(&raw, 2, 2, [0.0, 0.0, 2.0, 2.0], 4326, opts, kind);
+            assert!(tif.len() > 8 && &tif[..2] == b"II", "kind={kind:?}");
+        }
+    }
+
+    #[test]
+    fn zarr_ground_meters_dxy_scales_geographic_mercator_and_leaves_utm_in_meters() {
+        // scale_ground_meters = false returns raw pixel size
+        let (dx_raw, dy_raw) = zarr_ground_meters_dxy([0.0, 0.0, 10.0, 5.0], 4326, 10, 5, false, 1e-6);
+        assert!((dx_raw - 1.0).abs() < 1e-9);
+        assert!((dy_raw - 1.0).abs() < 1e-9);
+
+        // Geographic EPSG:4326 at equator vs 60 deg N
+        let (dx_eq, dy_eq) = zarr_ground_meters_dxy([0.0, -1.0, 2.0, 1.0], 4326, 2, 2, true, 1e-6);
+        let (dx_60, dy_60) = zarr_ground_meters_dxy([0.0, 59.0, 2.0, 61.0], 4326, 2, 2, true, 1e-6);
+        assert!(dx_eq > 100_000.0 && dy_eq > 100_000.0);
+        // At 60 deg N, east-west meters/deg is ~0.5 of equator while north-south stays ~equal
+        assert!((dx_60 / dx_eq - 0.5).abs() < 0.02);
+        assert!((dy_60 / dy_eq - 1.0).abs() < 0.02);
+
+        // EPSG:3857 scales by cos(lat) at mid_y
+        let (dx_m0, _) = zarr_ground_meters_dxy([0.0, 0.0, 100.0, 100.0], 3857, 10, 10, true, 1e-6);
+        let (dx_mhi, _) =
+            zarr_ground_meters_dxy([0.0, 6_000_000.0, 100.0, 6_000_100.0], 3857, 10, 10, true, 1e-6);
+        assert!((dx_m0 - 10.0).abs() < 1e-3);
+        assert!(dx_mhi < dx_m0 && dx_mhi > 4.0);
+
+        // Projected UTM (EPSG:32610) is already in meters -> unchanged
+        let (dx_utm, dy_utm) =
+            zarr_ground_meters_dxy([500_000.0, 4_000_000.0, 500_100.0, 4_000_200.0], 32610, 10, 20, true, 1e-6);
+        assert!((dx_utm - 10.0).abs() < 1e-9);
+        assert!((dy_utm - 10.0).abs() < 1e-9);
+
+        // Degenerate zero-size bbox respects min_clamp
+        let (dx_zero, dy_zero) = zarr_ground_meters_dxy([1.0, 1.0, 1.0, 1.0], 4326, 0, 0, true, 1e-3);
+        assert!(dx_zero >= 1e-3 && dy_zero >= 1e-3);
+    }
+
+    #[test]
+    fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
+        let plane = [1.2f32, 3.8, f32::NAN, -0.3];
+        let bounds = [0.0, 0.0, 2.0, 2.0];
+        let opts = ZarrRenderOpts {
+            return_mask: true,
+            ..ZarrRenderOpts::default()
+        };
+
+        // Ceil via unstyled NPY (return_mask=true: plane 0 has values with NaN->0, plane 1 has mask)
+        let spec_ceil = ZarrRenderSpec {
+            alg: Some(ZarrAlg::Ceil),
+            ..ZarrRenderSpec::default()
+        };
+        let npy_ceil = encode_zarr_plane_typed(
+            &plane, 2, 2, bounds, 4326, &opts, &spec_ceil, OutputFormat::Npy, SampleType::Float32, false,
+        );
+        let (_, body) = parse_npy(&npy_ceil);
+        let vals: Vec<f32> = body
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(vals[0], 2.0);
+        assert_eq!(vals[1], 4.0);
+        assert_eq!(vals[2], 0.0);
+        assert_eq!(vals[3], 0.0);
+        assert_eq!(&vals[4..8], &[f32::MAX, f32::MAX, f32::MIN, f32::MAX]);
+
+        // Floor via unstyled NPY
+        let spec_floor = ZarrRenderSpec {
+            alg: Some(ZarrAlg::Floor),
+            ..ZarrRenderSpec::default()
+        };
+        let npy_floor = encode_zarr_plane_typed(
+            &plane, 2, 2, bounds, 4326, &opts, &spec_floor, OutputFormat::Npy, SampleType::Float32, false,
+        );
+        let (_, body) = parse_npy(&npy_floor);
+        let vals: Vec<f32> = body
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(vals[0], 1.0);
+        assert_eq!(vals[1], 3.0);
+        assert_eq!(vals[2], 0.0);
+        assert_eq!(vals[3], -1.0);
+        assert_eq!(&vals[4..8], &[f32::MAX, f32::MAX, f32::MIN, f32::MAX]);
+
+        // Bitonal via unstyled NPY
+        let spec_bitonal = ZarrRenderSpec {
+            alg: Some(ZarrAlg::Bitonal { threshold: 2.0 }),
+            ..ZarrRenderSpec::default()
+        };
+        let npy_bit = encode_zarr_plane_typed(
+            &plane, 2, 2, bounds, 4326, &opts, &spec_bitonal, OutputFormat::Npy, SampleType::Float32, false,
+        );
+        let (_, body) = parse_npy(&npy_bit);
+        let vals: Vec<f32> = body
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(vals[0], 0.0);
+        assert_eq!(vals[1], 255.0);
+        assert_eq!(vals[2], 0.0);
+        assert_eq!(vals[3], 0.0);
+        assert_eq!(&vals[4..8], &[f32::MAX, f32::MAX, f32::MIN, f32::MAX]);
+
+        // Expression b1 * 2 + 1 via unstyled NPY
+        let spec_expr = ZarrRenderSpec {
+            expr: Some(ExprProgram::compile("b1 * 2 + 1").unwrap()),
+            ..ZarrRenderSpec::default()
+        };
+        let npy_expr = encode_zarr_plane_typed(
+            &plane, 2, 2, bounds, 4326, &opts, &spec_expr, OutputFormat::Npy, SampleType::Float32, false,
+        );
+        let (_, body) = parse_npy(&npy_expr);
+        let vals: Vec<f32> = body
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert!((vals[0] - 3.4).abs() < 1e-5);
+        assert!((vals[1] - 8.6).abs() < 1e-5);
+        assert_eq!(vals[2], 0.0);
+        assert!((vals[3] - 0.4).abs() < 1e-5);
+        assert_eq!(&vals[4..8], &[f32::MAX, f32::MAX, f32::MIN, f32::MAX]);
+
+        // Styled Grayscale NPY (with return_mask=true) -> |u1 with shape (2, 2, 2)
+        let grey_opts = ZarrRenderOpts {
+            rescale: Some((0.0, 4.0)),
+            colormap: ColormapName::Grayscale,
+            return_mask: true,
+            ..ZarrRenderOpts::default()
+        };
+        let npy_grey = encode_zarr_plane_typed(
+            &plane, 2, 2, bounds, 4326, &grey_opts, &ZarrRenderSpec::default(), OutputFormat::Npy, SampleType::Float32, false,
+        );
+        let (hdr_g, body_g) = parse_npy(&npy_grey);
+        assert!(hdr_g.contains("'|u1'") && hdr_g.contains("(2, 2, 2)"), "hdr={hdr_g}");
+        assert_eq!(body_g.len(), 8);
+        // Mask plane: pixel 2 (NaN) -> 0, others -> 255
+        assert_eq!(&body_g[4..8], &[255, 255, 0, 255]);
+
+        // Styled Viridis NPY -> 3-band RGB (+ optional mask) |u1
+        let viridis_opts = ZarrRenderOpts {
+            rescale: Some((0.0, 4.0)),
+            colormap: ColormapName::Viridis,
+            colormap_explicit: true,
+            return_mask: false,
+            ..ZarrRenderOpts::default()
+        };
+        let npy_rgb = encode_zarr_plane_typed(
+            &plane, 2, 2, bounds, 4326, &viridis_opts, &ZarrRenderSpec::default(), OutputFormat::Npy, SampleType::Float32, false,
+        );
+        let (hdr_rgb, body_rgb) = parse_npy(&npy_rgb);
+        assert!(hdr_rgb.contains("'|u1'") && hdr_rgb.contains("(3, 2, 2)"), "hdr={hdr_rgb}");
+        assert_eq!(body_rgb.len(), 12);
+
+        // Styled PNG with custom colormap + color formula, and styled RGBA GeoTIFF
+        let custom_spec = ZarrRenderSpec {
+            custom_cmap: Some(
+                CustomColormap::from_json_str(r#"{"0":[0,0,0,255],"255":[255,0,0,255]}"#, true)
+                    .unwrap(),
+            ),
+            color_formula: Some(ColorFormula::parse("Gamma RGB 1.2").unwrap()),
+            ..ZarrRenderSpec::default()
+        };
+        let png = encode_zarr_plane_typed(
+            &plane, 2, 2, bounds, 4326, &viridis_opts, &custom_spec, OutputFormat::Png, SampleType::Float32, false,
+        );
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let rgba_tif = encode_zarr_plane_typed(
+            &plane, 2, 2, bounds, 4326, &viridis_opts, &ZarrRenderSpec::default(), OutputFormat::RawF32, SampleType::Float32, false,
+        );
+        assert!(rgba_tif.len() > 8 && &rgba_tif[..2] == b"II");
+
+        // ComplexMode::Phase default colormap & rescale -> valid PNG
+        let phase_opts = ZarrRenderOpts {
+            complex_mode: Some(ComplexMode::Phase),
+            ..ZarrRenderOpts::default()
+        };
+        let phase_png = encode_zarr_plane_typed(
+            &[-3.0, 0.0, 1.5, 3.0], 2, 2, bounds, 4326, &phase_opts, &ZarrRenderSpec::default(), OutputFormat::Png, SampleType::CFloat32, false,
+        );
+        assert!(phase_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn encode_zarr_plane_with_halo_typed_handles_dem_shaded_relief_terrain_and_speckle() {
+        let bounds = [0.0, 0.0, 40.0, 40.0];
+        let opts = ZarrRenderOpts {
+            return_mask: false,
+            ..ZarrRenderOpts::default()
+        };
+
+        // 4x4 elevation ramp (16 pixels) for halo=0 algorithms
+        let elev_4x4: Vec<f32> = (0..16).map(|i| (i as f32) * 10.0).collect();
+
+        // 3x3 DEM stencil (Slope) with halo=0
+        let spec_slope = ZarrRenderSpec {
+            alg: Some(ZarrAlg::DemStencil {
+                alg: DemAlgorithm::Slope { z_factor: 1.0 },
+                default_rescale: (0.0, 90.0),
+                default_cmap: Some(ColormapName::Viridis),
+            }),
+            ..ZarrRenderSpec::default()
+        };
+        let npy_slope = encode_zarr_plane_with_halo_typed(
+            &elev_4x4, 4, 4, 0, bounds, 32610, &opts, &spec_slope, OutputFormat::Npy, SampleType::Float32, false,
+        );
+        let (h_s, b_s) = parse_npy(&npy_slope);
+        assert!(h_s.contains("(1, 4, 4)"), "h_s={h_s}");
+        assert_eq!(b_s.len(), 16 * 4);
+
+        // Windowed TPI with radius=2, normalize=true, halo=0 (exercises padding branch)
+        let spec_tpi = ZarrRenderSpec {
+            alg: Some(ZarrAlg::DemStencil {
+                alg: DemAlgorithm::Tpi {
+                    radius: 2,
+                    radius_m: None,
+                    normalize: true,
+                },
+                default_rescale: (-10.0, 10.0),
+                default_cmap: None,
+            }),
+            ..ZarrRenderSpec::default()
+        };
+        let npy_tpi = encode_zarr_plane_with_halo_typed(
+            &elev_4x4, 4, 4, 0, bounds, 32610, &opts, &spec_tpi, OutputFormat::Npy, SampleType::Float32, false,
+        );
+        let (_, b_tpi) = parse_npy(&npy_tpi);
+        assert_eq!(b_tpi.len(), 16 * 4);
+
+        // ShadedRelief (3x3 standard) -> PNG
+        let spec_sr = ZarrRenderSpec {
+            alg: Some(ZarrAlg::ShadedRelief {
+                alg: DemAlgorithm::ShadedRelief {
+                    azimuth_deg: 315.0,
+                    altitude_deg: 45.0,
+                    z_factor: 1.0,
+                    blend_intensity: 0.6,
+                    multidirectional: false,
+                    cast_shadows: false,
+                    ambient_svf: 0.0,
+                    shadow_radius: 0,
+                    penumbra_deg: 0.53,
+                },
+                default_rescale: (0.0, 200.0),
+            }),
+            ..ZarrRenderSpec::default()
+        };
+        let sr_png = encode_zarr_plane_with_halo_typed(
+            &elev_4x4, 4, 4, 0, bounds, 32610, &opts, &spec_sr, OutputFormat::Png, SampleType::Float32, false,
+        );
+        assert!(sr_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // TerrainRgb with nodata pixel -> PNG
+        let mut elev_with_nan = elev_4x4.clone();
+        elev_with_nan[0] = f32::NAN;
+        let spec_terrain = ZarrRenderSpec {
+            alg: Some(ZarrAlg::TerrainRgb(DemAlgorithm::TerrainRgb {
+                nodata_height: Some(0.0),
+            })),
+            ..ZarrRenderSpec::default()
+        };
+        let terrain_png = encode_zarr_plane_typed(
+            &elev_with_nan, 4, 4, bounds, 32610, &opts, &spec_terrain, OutputFormat::Png, SampleType::Float32, false,
+        );
+        assert!(terrain_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Speckle (Lee) standalone and paired with expr (exercises with_to_db(false) branch)
+        let sar_plane: Vec<f32> = (1..=16).map(|i| (i as f32) * 0.05).collect();
+        let spec_speckle = ZarrRenderSpec {
+            alg: Some(ZarrAlg::Speckle(SpeckleAlgorithm::Lee {
+                window: 3,
+                looks: 4.0,
+                to_db: true,
+            })),
+            expr: Some(ExprProgram::compile("b1").unwrap()),
+            ..ZarrRenderSpec::default()
+        };
+        let speckle_png = encode_zarr_plane_typed(
+            &sar_plane, 4, 4, bounds, 32610, &opts, &spec_speckle, OutputFormat::Png, SampleType::Float32, false,
+        );
+        assert!(speckle_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+}

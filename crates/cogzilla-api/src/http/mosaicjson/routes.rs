@@ -27,13 +27,33 @@ use hyper::{Request, StatusCode};
 use std::sync::Arc;
 use crate::api::build_register_response_json;
 use cogzilla_tiler::mosaic::catalog_ops::{
-    build_mosaic_bounds_json, build_mosaic_info_geojson, build_mosaic_tilejson,
+    build_mosaic_bounds_json, build_mosaic_info_geojson,
     extract_geoparquet_register_spec, query_mosaic_point_assets, query_mosaic_tile_assets,
     resolve_catalog_from_register_spec, resolve_geoparquet_catalog_cached,
     resolve_mosaic_bbox_grid, resolve_mosaic_feature_grid, validate_catalog_name,
     validate_dynamic_mosaic_tile_urls, validate_mosaicjson_bytes,
 };
 use cogzilla_tiler::{DatasetReader, PointOpts};
+
+/// Build base TileJSON 3.0.0 object for a mosaic.
+fn build_mosaic_tilejson(
+    doc_version: &str,
+    bounds: [f64; 4],
+    minzoom: u8,
+    maxzoom: u8,
+) -> serde_json::Value {
+    serde_json::json!({
+        "tilejson": "3.0.0",
+        "version": doc_version,
+        "scheme": "xyz",
+        "tiles": [],
+        "minzoom": minzoom,
+        "maxzoom": maxzoom,
+        "bounds": bounds,
+        "center": [0.5 * (bounds[0] + bounds[2]), 0.5 * (bounds[1] + bounds[3]), minzoom],
+        "raster_layers": {},
+    })
+}
 
 
 fn has_json_content_type(headers: &hyper::HeaderMap) -> bool {
@@ -859,5 +879,36 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert!(engine.get_catalog("cat_b").is_some());
+    }
+
+    #[test]
+    fn build_mosaic_tilejson_schema_and_fields() {
+        let bounds = [-122.5, 37.5, -121.5, 38.5];
+        let tj = build_mosaic_tilejson("1.2.3", bounds, 4, 14);
+
+        assert_eq!(tj["tilejson"], "3.0.0");
+        assert_eq!(tj["version"], "1.2.3");
+        assert_eq!(tj["scheme"], "xyz");
+        assert_eq!(tj["tiles"], serde_json::json!([]));
+        assert_eq!(tj["minzoom"], 4);
+        assert_eq!(tj["maxzoom"], 14);
+        assert_eq!(tj["bounds"], serde_json::json!([-122.5, 37.5, -121.5, 38.5]));
+        assert_eq!(tj["center"], serde_json::json!([-122.0, 38.0, 4]));
+        assert_eq!(tj["raster_layers"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn build_mosaic_tilejson_center_uses_midpoint_and_minzoom() {
+        let bounds = [-180.0, -85.0, 180.0, 85.0];
+        let tj = build_mosaic_tilejson("0.0.1", bounds, 0, 22);
+
+        assert_eq!(tj["tilejson"], "3.0.0");
+        assert_eq!(tj["version"], "0.0.1");
+        assert_eq!(tj["minzoom"], 0);
+        assert_eq!(tj["maxzoom"], 22);
+        assert_eq!(tj["center"], serde_json::json!([0.0, 0.0, 0]));
+
+        let asym = build_mosaic_tilejson("2.0.0", [10.0, -20.0, 30.0, 40.0], 6, 12);
+        assert_eq!(asym["center"], serde_json::json!([20.0, 10.0, 6]));
     }
 }
