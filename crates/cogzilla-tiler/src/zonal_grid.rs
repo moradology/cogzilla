@@ -1,9 +1,9 @@
-//! Statistics of the pixels under a polygon, the way rio-tiler computes them: a polygon
-//! burned onto the pixel grid by GDAL's all-touched rule, a coverage fraction per pixel
-//! from the same polygon burned on a finer grid, and coverage-weighted statistics delegated
-//! to [`cogzilla_zonal::compute_weighted_step_band_stats`].
-
-use serde_json::Value;
+//! Pixel-grid polygon, line, and point burning with sub-cell coverage counting
+//! (GDAL all-touched rule on a `scale` x `scale` sub-grid).
+//!
+//! Coverage counts produced by [`shape_cover_counts`] can be normalized by `scale * scale`
+//! and passed to [`cogzilla_zonal::compute_weighted_step_band_stats`] for rio-tiler-style
+//! coverage-weighted zonal statistics.
 
 /// A ring in pixel coordinates: `x` to the right, `y` down, one unit per pixel.
 pub type Ring = Vec<(f64, f64)>;
@@ -12,8 +12,11 @@ pub type Ring = Vec<(f64, f64)>;
 /// and its points.
 #[derive(Debug, Default)]
 pub struct GridShape {
+    /// Polygons, each represented as `[outer_ring, hole_1, ...]`.
     pub polygons: Vec<Vec<Ring>>,
+    /// Polylines in pixel coordinates.
     pub lines: Vec<Ring>,
+    /// Point locations in pixel coordinates.
     pub points: Vec<(f64, f64)>,
 }
 
@@ -274,81 +277,93 @@ fn burn_line(from: (f64, f64), to: (f64, f64), width: i64, height: i64, out: &mu
     }
 }
 
-/// The bins of a histogram: numpy's `bins` argument.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Bins {
-    Count(usize),
-    Edges(Vec<f64>),
-}
+#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
+mod compat {
+    use serde_json::Value;
 
-impl Default for Bins {
-    fn default() -> Self {
-        Self::Count(10)
+    /// The bins of a histogram: numpy's `bins` argument.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Bins {
+        Count(usize),
+        Edges(Vec<f64>),
     }
-}
 
-/// TiTiler's statistics and histogram options.
-#[derive(Debug, Clone)]
-pub struct StatsOptions {
-    pub categorical: bool,
-    pub categories: Vec<f64>,
-    pub percentiles: Vec<i64>,
-    pub bins: Bins,
-    pub range: Option<(f64, f64)>,
-}
-
-impl Default for StatsOptions {
-    fn default() -> Self {
-        Self {
-            categorical: false,
-            categories: Vec::new(),
-            percentiles: vec![2, 98],
-            bins: Bins::Count(10),
-            range: None,
+    impl Default for Bins {
+        fn default() -> Self {
+            Self::Count(10)
         }
     }
-}
 
-impl StatsOptions {
-    /// Convert into the canonical [`cogzilla_zonal::StatsOptions`].
-    pub fn to_zonal_options(&self) -> cogzilla_zonal::StatsOptions {
-        let (histogram_bins, histogram_edges) = match &self.bins {
-            Bins::Count(n) => (*n, None),
-            Bins::Edges(e) => (10, Some(e.clone())),
-        };
-        cogzilla_zonal::StatsOptions {
-            categorical: self.categorical,
-            categories: (!self.categories.is_empty()).then(|| self.categories.clone()),
-            percentiles: self.percentiles.iter().map(|&p| p as f64).collect(),
-            histogram_bins,
-            histogram_edges,
-            histogram_range: self.range,
-            ..cogzilla_zonal::StatsOptions::default()
+    /// TiTiler's statistics and histogram options.
+    #[derive(Debug, Clone)]
+    pub struct StatsOptions {
+        pub categorical: bool,
+        pub categories: Vec<f64>,
+        pub percentiles: Vec<i64>,
+        pub bins: Bins,
+        pub range: Option<(f64, f64)>,
+    }
+
+    impl Default for StatsOptions {
+        fn default() -> Self {
+            Self {
+                categorical: false,
+                categories: Vec::new(),
+                percentiles: vec![2, 98],
+                bins: Bins::Count(10),
+                range: None,
+            }
         }
+    }
+
+    impl StatsOptions {
+        /// Convert into the canonical [`cogzilla_zonal::StatsOptions`].
+        pub fn to_zonal_options(&self) -> cogzilla_zonal::StatsOptions {
+            let (histogram_bins, histogram_edges) = match &self.bins {
+                Bins::Count(n) => (*n, None),
+                Bins::Edges(e) => (10, Some(e.clone())),
+            };
+            cogzilla_zonal::StatsOptions {
+                categorical: self.categorical,
+                categories: (!self.categories.is_empty()).then(|| self.categories.clone()),
+                percentiles: self.percentiles.iter().map(|&p| p as f64).collect(),
+                histogram_bins,
+                histogram_edges,
+                histogram_range: self.range,
+                ..cogzilla_zonal::StatsOptions::default()
+            }
+        }
+    }
+
+    /// Compute rio-tiler-parity coverage-weighted band statistics via
+    /// [`cogzilla_zonal::compute_weighted_step_band_stats`].
+    pub fn band_statistics(
+        values: &[f64],
+        coverage: &[f32],
+        description: &str,
+        opts: &StatsOptions,
+    ) -> Value {
+        cogzilla_zonal::compute_weighted_step_band_stats(
+            values,
+            coverage,
+            description,
+            &opts.to_zonal_options(),
+        )
+        .to_json()
     }
 }
 
-/// Compute rio-tiler-parity coverage-weighted band statistics via
-/// [`cogzilla_zonal::compute_weighted_step_band_stats`].
-pub fn band_statistics(
-    values: &[f64],
-    coverage: &[f32],
-    description: &str,
-    opts: &StatsOptions,
-) -> Value {
-    cogzilla_zonal::compute_weighted_step_band_stats(
-        values,
-        coverage,
-        description,
-        &opts.to_zonal_options(),
-    )
-    .to_json()
-}
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
+pub use compat::{Bins, StatsOptions, band_statistics};
+#[cfg(not(feature = "server-compat"))]
+#[allow(unused_imports, dead_code, unreachable_pub)]
+pub(crate) use compat::{Bins, StatsOptions, band_statistics};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn grid(counts: &[u32], width: usize) -> Vec<String> {
         counts

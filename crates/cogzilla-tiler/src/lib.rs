@@ -33,6 +33,7 @@
 //! | Compute band statistics (CPU/GPU) & histograms | [`band_stats`], [`band_stats::compute_f32_band_stats_with_context`], [`compute_f32_band_stats`] |
 //! | Compute COG & polygon-masked statistics | [`statistics`], [`statistics::compute_statistics_with_options`], [`statistics::compute_statistics_with_options_and_ortho`] |
 //! | Compute dataset & polygon zonal statistics | [`zonal_ext`], [`compute_dataset_zone_stats`], [`compute_dataset_polygon_stats`], [`burn_zones_to_geobox`] |
+//! | Burn polygons, lines & points onto a pixel grid with sub-cell coverage | [`zonal_grid`], [`zonal_grid::GridShape`], [`zonal_grid::shape_cover_counts`] |
 //! | Configure stores, caches, and runtime context | [`TilerContext`], `CogStore` *(requires `native-io`)*, [`ByteStore`], [`GpuBackend`] |
 //! | Open and render raster/terrain PMTiles archives | `pmtiles` *(requires `pmtiles`)* |
 //! | Query supported raster/DEM algorithms & params | [`algorithms`], [`algorithm_math`], [`ALGORITHMS`], [`AlgorithmId`], [`array_type`] |
@@ -175,6 +176,7 @@ pub mod profile;
 pub mod statistics;
 pub mod vector;
 pub mod zonal_ext;
+pub mod zonal_grid;
 
 // Server-compatibility bridge modules: hidden from public docs and only `pub` when
 // `feature = "server-compat"` is enabled (used exclusively by `cogzilla-server`).
@@ -195,7 +197,6 @@ server_compat_mod!(
     #[cfg(feature = "zarr")]
     #[allow(rustdoc::private_intra_doc_links)]
     zarr,
-    zonal_grid,
 );
 
 /// Unified GPU backend module re-exporting `GpuBackend` (hardware or CPU stub) plus
