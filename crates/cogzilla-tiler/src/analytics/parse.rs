@@ -4,19 +4,13 @@
 use cogzilla_kernel::point_expr::Program as PointProgram;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::SpectralExpr;
-#[cfg(feature = "zarr")]
-use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
-#[cfg(feature = "zarr")]
-use cogzilla_zarr::ZarrGeo;
 use cogzilla_zonal::extract_geojson_crs;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::TilerError;
 use crate::point_batch::SampledPointMatrix;
-#[cfg(feature = "zarr")]
-use crate::profile::{discretize_native_profile_zarr, normalize_profile_parts, parse_profile_body};
 use crate::profile::{
     DiscretizedProfile, MAX_PROFILE_OUTPUT_SAMPLES, ProfileSampling, discretize_geodesic_profile,
     discretize_native_profile,
@@ -328,45 +322,6 @@ pub fn discretize_cog_profile<S: CogBlockStore>(
             )?;
             let step = p.avg_step_m();
             Ok((p, Some(step)))
-        }
-    }
-}
-
-/// Discretize Zarr profile params + body and optionally pick multiscale resolution via `avg_step_m`.
-#[cfg(feature = "zarr")]
-pub fn prepare_zarr_profile(
-    params: crate::profile::ProfileParams,
-    coord_crs: Option<&CrsModel>,
-    base_geo: &ZarrGeo,
-    base_w: u32,
-    base_h: u32,
-    body_bytes: &[u8],
-) -> Result<(DiscretizedProfile, ResampleMode, Option<f64>), TilerError> {
-    let (raw_parts, is_multi, body_crs) = parse_profile_body(body_bytes)?;
-    let eff_crs = coord_crs.or(body_crs.as_ref());
-    let norm_parts = normalize_profile_parts(&raw_parts, eff_crs)?;
-
-    match params.sampling {
-        ProfileSampling::NativeGrid => {
-            let prof = discretize_native_profile_zarr(
-                &norm_parts,
-                is_multi,
-                base_geo,
-                base_w,
-                base_h,
-                MAX_PROFILE_OUTPUT_SAMPLES,
-            )?;
-            Ok((prof, params.resample, None))
-        }
-        sampling => {
-            let prof = discretize_geodesic_profile(
-                &norm_parts,
-                is_multi,
-                &sampling,
-                MAX_PROFILE_OUTPUT_SAMPLES,
-            )?;
-            let ds_m = prof.avg_step_m();
-            Ok((prof, params.resample, Some(ds_m)))
         }
     }
 }

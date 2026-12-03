@@ -782,10 +782,154 @@ pub fn parse_profile_params(
     Ok(ProfileParams { sampling, resample })
 }
 
+fn extract_line_ring(val: &serde_json::Value, ctx: &str) -> Result<Vec<[f64; 2]>, TilerError> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| TilerError::BadRequest(format!("{ctx}: expected coordinate array")))?;
+    if arr.len() < 2 {
+        return Err(TilerError::BadRequest(format!(
+            "{ctx}: line geometry must contain at least 2 vertices (got {})",
+            arr.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, p) in arr.iter().enumerate() {
+        let pair = p.as_array().ok_or_else(|| {
+            TilerError::BadRequest(format!("{ctx}[{idx}]: expected [x, y] coordinate"))
+        })?;
+        if pair.len() < 2 {
+            return Err(TilerError::BadRequest(format!(
+                "{ctx}[{idx}]: expected at least 2 coordinate numbers"
+            )));
+        }
+        let x = pair[0].as_f64().ok_or_else(|| {
+            TilerError::BadRequest(format!("{ctx}[{idx}]: x coordinate must be numeric"))
+        })?;
+        let y = pair[1].as_f64().ok_or_else(|| {
+            TilerError::BadRequest(format!("{ctx}[{idx}]: y coordinate must be numeric"))
+        })?;
+        out.push([x, y]);
+    }
+    Ok(out)
+}
+
+/// Parsed GeoJSON polyline parts, multi-part flag, and optional CRS from [`parse_profile_body`].
+pub type ParsedProfileBody = (
+    Vec<Vec<[f64; 2]>>,
+    bool,
+    Option<cogzilla_tiler::deps::proj::CrsModel>,
+);
+
+/// Parse GeoJSON `LineString`, `MultiLineString`, or `Feature` wrapping one into polyline parts.
+pub fn parse_profile_body(body_bytes: &[u8]) -> Result<ParsedProfileBody, TilerError> {
+    use cogzilla_tiler::profile::MAX_PROFILE_INPUT_VERTICES;
+    use serde_json::Value;
+
+    if body_bytes.is_empty() {
+        return Err(TilerError::BadRequest(
+            "missing JSON payload: expected GeoJSON LineString, MultiLineString, or Feature"
+                .into(),
+        ));
+    }
+    let v: Value = serde_json::from_slice(body_bytes)
+        .map_err(|e| TilerError::BadRequest(format!("invalid JSON body: {e}")))?;
+    let body_crs = cogzilla_tiler::extract_geojson_crs(&v);
+    let geom = match v.get("type").and_then(Value::as_str) {
+        Some("Feature") => v.get("geometry").ok_or_else(|| {
+            TilerError::BadRequest("GeoJSON Feature missing 'geometry'".into())
+        })?,
+        Some("LineString" | "MultiLineString") => &v,
+        Some(other) => {
+            return Err(TilerError::BadRequest(format!(
+                "unsupported GeoJSON geometry type '{other}' for /profile (expected LineString, MultiLineString, or Feature)"
+            )));
+        }
+        None => {
+            return Err(TilerError::BadRequest(
+                "missing GeoJSON 'type' (expected LineString, MultiLineString, or Feature)".into(),
+            ));
+        }
+    };
+
+    let (parts, is_multi) = match geom.get("type").and_then(Value::as_str) {
+        Some("LineString") => {
+            let coords = geom.get("coordinates").ok_or_else(|| {
+                TilerError::BadRequest("LineString missing 'coordinates'".into())
+            })?;
+            (vec![extract_line_ring(coords, "LineString.coordinates")?], false)
+        }
+        Some("MultiLineString") => {
+            let lines = geom
+                .get("coordinates")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    TilerError::BadRequest("MultiLineString missing 'coordinates' array".into())
+                })?;
+            if lines.is_empty() {
+                return Err(TilerError::BadRequest(
+                    "MultiLineString 'coordinates' must contain at least one line".into(),
+                ));
+            }
+            let mut out = Vec::with_capacity(lines.len());
+            for (i, line) in lines.iter().enumerate() {
+                out.push(extract_line_ring(
+                    line,
+                    &format!("MultiLineString.coordinates[{i}]"),
+                )?);
+            }
+            (out, true)
+        }
+        Some(other) => {
+            return Err(TilerError::BadRequest(format!(
+                "unsupported geometry '{other}' in /profile (expected LineString or MultiLineString)"
+            )));
+        }
+        None => {
+            return Err(TilerError::BadRequest("GeoJSON geometry missing 'type'".into()));
+        }
+    };
+
+    let total_vertices: usize = parts.iter().map(Vec::len).sum();
+    if total_vertices > MAX_PROFILE_INPUT_VERTICES {
+        return Err(TilerError::BadRequest(format!(
+            "profile input vertex count {total_vertices} exceeds limit ({MAX_PROFILE_INPUT_VERTICES})"
+        )));
+    }
+
+    Ok((parts, is_multi, body_crs?))
+}
+
 #[cfg(test)]
 mod profile_param_tests {
     use super::*;
     use cogzilla_tiler::profile::ProfileSampling;
+
+    #[test]
+    fn parse_profile_body_accepts_linestring_multilinestring_and_feature() {
+        let (parts, is_multi, crs) =
+            parse_profile_body(br#"{"type":"LineString","coordinates":[[0,0],[1,1]]}"#).unwrap();
+        assert!(!is_multi);
+        assert!(crs.is_none());
+        assert_eq!(parts, vec![vec![[0.0, 0.0], [1.0, 1.0]]]);
+
+        let (parts, is_multi, _) = parse_profile_body(
+            br#"{"type":"MultiLineString","coordinates":[[[0,0],[1,0]],[[2,0],[3,0]]]}"#,
+        )
+        .unwrap();
+        assert!(is_multi);
+        assert_eq!(parts.len(), 2);
+
+        let (parts, is_multi, _) = parse_profile_body(
+            br#"{"type":"Feature","geometry":{"type":"LineString","coordinates":[[-10,40],[-9,41]]}}"#,
+        )
+        .unwrap();
+        assert!(!is_multi);
+        assert_eq!(parts, vec![vec![[-10.0, 40.0], [-9.0, 41.0]]]);
+
+        assert!(parse_profile_body(b"").is_err());
+        assert!(parse_profile_body(br#"{"type":"Point","coordinates":[0,0]}"#).is_err());
+        assert!(parse_profile_body(br#"{"type":"LineString","coordinates":[[0,0]]}"#).is_err());
+    }
 
     #[test]
     fn profile_param_parser_enforces_defaults_and_bounds() {

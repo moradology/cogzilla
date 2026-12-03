@@ -1,9 +1,7 @@
-//! Geodesic transect discretization and overview/multiscale resolution selection
-//! for `POST /*/profile` (#732).
+//! Geodesic transect discretization and overview/multiscale resolution selection.
 //!
-//! Shares the sparse Morton block-grouped coordinate sampler in `point_batch` and
+//! Pairs with the sparse Morton block-grouped coordinate sampler in `point_batch` and
 //! exact WGS84 ellipsoidal geodesic direct/inverse math in `cogzilla_proj::geodesic`.
-
 
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
@@ -13,11 +11,9 @@ use cogzilla_proj::{
 use cogzilla_raster::Affine2D;
 #[cfg(feature = "zarr")]
 use cogzilla_zarr::{MultiscaleLevel, MultiscalePyramid, ZarrGeo, ZarrHierarchy};
-use serde_json::Value;
 
 use crate::error::TilerError;
 
-use cogzilla_zonal::extract_geojson_crs;
 use super::point_batch::normalize_batch_coords;
 
 pub const DEFAULT_PROFILE_SAMPLES: usize = 256;
@@ -77,117 +73,7 @@ impl DiscretizedProfile {
     }
 }
 
-fn extract_line_ring(val: &Value, ctx: &str) -> Result<Vec<[f64; 2]>, TilerError> {
-    let arr = val
-        .as_array()
-        .ok_or_else(|| TilerError::BadRequest(format!("{ctx}: expected coordinate array")))?;
-    if arr.len() < 2 {
-        return Err(TilerError::BadRequest(format!(
-            "{ctx}: line geometry must contain at least 2 vertices (got {})",
-            arr.len()
-        )));
-    }
-    let mut out = Vec::with_capacity(arr.len());
-    for (idx, p) in arr.iter().enumerate() {
-        let pair = p.as_array().ok_or_else(|| {
-            TilerError::BadRequest(format!("{ctx}[{idx}]: expected [x, y] coordinate"))
-        })?;
-        if pair.len() < 2 {
-            return Err(TilerError::BadRequest(format!(
-                "{ctx}[{idx}]: expected at least 2 coordinate numbers"
-            )));
-        }
-        let x = pair[0].as_f64().ok_or_else(|| {
-            TilerError::BadRequest(format!("{ctx}[{idx}]: x coordinate must be numeric"))
-        })?;
-        let y = pair[1].as_f64().ok_or_else(|| {
-            TilerError::BadRequest(format!("{ctx}[{idx}]: y coordinate must be numeric"))
-        })?;
-        out.push([x, y]);
-    }
-    Ok(out)
-}
-
-/// Parsed GeoJSON polyline parts, multi-part flag, and optional CRS from [`parse_profile_body`].
-pub type ParsedProfileBody = (Vec<Vec<[f64; 2]>>, bool, Option<CrsModel>);
-
-/// Parse GeoJSON `LineString`, `MultiLineString`, or `Feature` wrapping one into polyline parts.
-pub fn parse_profile_body(body_bytes: &[u8]) -> Result<ParsedProfileBody, TilerError> {
-    if body_bytes.is_empty() {
-        return Err(TilerError::BadRequest(
-            "missing JSON payload: expected GeoJSON LineString, MultiLineString, or Feature"
-                .into(),
-        ));
-    }
-    let v: Value = serde_json::from_slice(body_bytes)
-        .map_err(|e| TilerError::BadRequest(format!("invalid JSON body: {e}")))?;
-    let body_crs = extract_geojson_crs(&v);
-    let geom = match v.get("type").and_then(Value::as_str) {
-        Some("Feature") => v.get("geometry").ok_or_else(|| {
-            TilerError::BadRequest("GeoJSON Feature missing 'geometry'".into())
-        })?,
-        Some("LineString" | "MultiLineString") => &v,
-        Some(other) => {
-            return Err(TilerError::BadRequest(format!(
-                "unsupported GeoJSON geometry type '{other}' for /profile (expected LineString, MultiLineString, or Feature)"
-            )));
-        }
-        None => {
-            return Err(TilerError::BadRequest(
-                "missing GeoJSON 'type' (expected LineString, MultiLineString, or Feature)".into(),
-            ));
-        }
-    };
-
-    let (parts, is_multi) = match geom.get("type").and_then(Value::as_str) {
-        Some("LineString") => {
-            let coords = geom.get("coordinates").ok_or_else(|| {
-                TilerError::BadRequest("LineString missing 'coordinates'".into())
-            })?;
-            (vec![extract_line_ring(coords, "LineString.coordinates")?], false)
-        }
-        Some("MultiLineString") => {
-            let lines = geom
-                .get("coordinates")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    TilerError::BadRequest("MultiLineString missing 'coordinates' array".into())
-                })?;
-            if lines.is_empty() {
-                return Err(TilerError::BadRequest(
-                    "MultiLineString 'coordinates' must contain at least one line".into(),
-                ));
-            }
-            let mut out = Vec::with_capacity(lines.len());
-            for (i, line) in lines.iter().enumerate() {
-                out.push(extract_line_ring(
-                    line,
-                    &format!("MultiLineString.coordinates[{i}]"),
-                )?);
-            }
-            (out, true)
-        }
-        Some(other) => {
-            return Err(TilerError::BadRequest(format!(
-                "unsupported geometry '{other}' in /profile (expected LineString or MultiLineString)"
-            )));
-        }
-        None => {
-            return Err(TilerError::BadRequest("GeoJSON geometry missing 'type'".into()));
-        }
-    };
-
-    let total_vertices: usize = parts.iter().map(Vec::len).sum();
-    if total_vertices > MAX_PROFILE_INPUT_VERTICES {
-        return Err(TilerError::BadRequest(format!(
-            "profile input vertex count {total_vertices} exceeds limit ({MAX_PROFILE_INPUT_VERTICES})"
-        )));
-    }
-
-    Ok((parts, is_multi, body_crs?))
-}
-
-/// Normalize every line vertex into WGS84 `(lon, lat)` honoring `coord_crs` and §1.7 rules.
+/// Normalize every line vertex into WGS84 `(lon, lat)` honoring `coord_crs`.
 pub fn normalize_profile_parts(
     parts: &[Vec<[f64; 2]>],
     coord_crs: Option<&CrsModel>,
