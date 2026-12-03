@@ -113,18 +113,34 @@ pub async fn open_scene_cogs<S: CogBlockStore>(
         let s = store.clone();
         let url = u.clone();
         js.spawn(async move {
-            let cog = s
+            let res = s
                 .open_cog(&url, next_block_store_cog_id())
                 .await
-                .map_err(|e| asset_fetch_error(&url, e))?;
-            Ok::<_, TilerError>((idx, cog))
+                .map_err(|e| asset_fetch_error(&url, e));
+            (idx, res)
         });
     }
     let mut slots: Vec<Option<Arc<OpenedCog>>> = vec![None; scene.len()];
+    let mut first_err: Option<(usize, TilerError)> = None;
     while let Some(res) = js.join_next().await {
-        let (idx, cog) = res
-            .map_err(|e| TilerError::BadGateway(format!("scene open task failed: {e}")))??;
-        slots[idx] = Some(store.with_nodata(&cog, nodata));
+        match res {
+            Ok((idx, Ok(cog))) => slots[idx] = Some(store.with_nodata(&cog, nodata)),
+            Ok((_, Err(e))) if e.is_fatal() => return Err(e),
+            Ok((idx, Err(e))) => {
+                if first_err.as_ref().is_none_or(|(best, _)| idx < *best) {
+                    first_err = Some((idx, e));
+                }
+            }
+            Err(e) => {
+                first_err.get_or_insert((
+                    usize::MAX,
+                    TilerError::BadGateway(format!("scene open task failed: {e}")),
+                ));
+            }
+        }
+    }
+    if let Some((_, err)) = first_err {
+        return Err(err);
     }
     Ok(slots.into_iter().flatten().collect())
 }
@@ -1914,5 +1930,74 @@ mod tests {
             }
             other => panic!("expected BadGateway for missing asset, got: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn open_scene_cogs_surfaces_fatal_error_over_earlier_recoverable_error() {
+        use cogzilla_io::{ByteStore, IoError, RangeResponse};
+
+        #[derive(Clone)]
+        struct SlowFatalStore;
+
+        impl ByteStore for SlowFatalStore {
+            async fn get_range(
+                &self,
+                uri: &str,
+                _offset: u64,
+                _len: u64,
+            ) -> Result<RangeResponse, IoError> {
+                if uri.contains("forbidden") {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    Err(IoError::Forbidden("ssrf blocked".into()))
+                } else {
+                    Err(IoError::HttpStatus {
+                        status: 404,
+                        url: uri.to_string(),
+                    })
+                }
+            }
+
+            async fn get_suffix(
+                &self,
+                _uri: &str,
+                _suffix_len: u64,
+            ) -> Result<Option<RangeResponse>, IoError> {
+                Ok(None)
+            }
+
+            async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
+                Ok(None)
+            }
+
+            async fn get_bytes_capped(
+                &self,
+                uri: &str,
+                _max_bytes: usize,
+            ) -> Result<Bytes, IoError> {
+                Err(IoError::HttpStatus {
+                    status: 404,
+                    url: uri.to_string(),
+                })
+            }
+        }
+
+        impl CogBlockStore for SlowFatalStore {}
+
+        // Asset 0 returns a fatal Forbidden error slower than asset 1's immediate 404;
+        // open_scene_cogs must not let the earlier recoverable error swallow the fatal error.
+        let err = open_scene_cogs(
+            &SlowFatalStore,
+            &[
+                "https://blocked.internal/forbidden.tif".to_string(),
+                "https://example.com/missing.tif".to_string(),
+            ],
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.is_fatal(),
+            "expected fatal Forbidden error to surface over earlier 404, got: {err:?}"
+        );
     }
 }
