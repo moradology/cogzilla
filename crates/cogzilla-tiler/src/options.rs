@@ -516,7 +516,10 @@ impl RenderOptions {
                 };
                 let bands_1based = match self.bands.as_deref() {
                     Some(b) if !b.is_empty() => b.to_vec(),
-                    _ => vec![1],
+                    _ => {
+                        let req = post.map_or(1usize, SpectralExpr::required_bands).max(1);
+                        (1..=req as u16).collect()
+                    }
                 };
                 BandSelection::Speckle {
                     bands_1based,
