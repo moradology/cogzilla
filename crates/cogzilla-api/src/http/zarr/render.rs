@@ -604,7 +604,7 @@ pub(super) async fn handle_tile(
         let cache_policy = if cache_ready {
             crate::tile_cache::CachePolicy::CacheAndCoalesce
         } else {
-            crate::tile_cache::CachePolicy::Bypass
+            crate::tile_cache::CachePolicy::CoalesceOnly
         };
         let rendered = engine
             .tile_cache
@@ -639,7 +639,7 @@ pub(super) async fn handle_tile(
     let cache_policy = if cache_ready {
         crate::tile_cache::CachePolicy::CacheAndCoalesce
     } else {
-        crate::tile_cache::CachePolicy::Bypass
+        crate::tile_cache::CachePolicy::CoalesceOnly
     };
     let rendered = engine
         .tile_cache
