@@ -373,6 +373,7 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
     }
 
     let _guard = caches.hierarchies.lock_inflight(&hkey).await;
+    let start_epoch = caches.hierarchies.clear_epoch();
     if let Some(hit) = caches.hierarchies.get_if(&hkey, |entry| {
         let vs = entry.virtual_store.as_ref()?;
         caches.hierarchies.touch(entry);
@@ -392,7 +393,8 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
     let validator = format!("icechunk:{snapshot_id}");
     caches.metrics.stores_opened.fetch_add(1, Ordering::Relaxed);
     let stamp = caches.hierarchies.next_stamp();
-    caches.hierarchies.insert_and_evict(
+    caches.hierarchies.insert_if_epoch(
+        start_epoch,
         hkey.clone(),
         CachedZarrStore {
             hierarchy: Arc::clone(&hierarchy),
@@ -503,6 +505,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     None => {}
                 }
             }
+            let start_epoch = caches.hierarchies.clear_epoch();
             let (out_store, hierarchy, virtual_store, parquet_revalidator, base_validator) =
                 if let Some(file_path) = single_file {
                     let base_validator = matched_validator
@@ -551,7 +554,8 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
             let validator = effective_validator(&base_validator, parquet_revalidator.as_ref());
             caches.metrics.stores_opened.fetch_add(1, Ordering::Relaxed);
             let stamp = caches.hierarchies.next_stamp();
-            caches.hierarchies.insert_and_evict(
+            caches.hierarchies.insert_if_epoch(
+                start_epoch,
                 url.to_string(),
                 CachedZarrStore {
                     hierarchy: Arc::clone(&hierarchy),
@@ -600,6 +604,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
             }
 
             let _guard = caches.hierarchies.lock_inflight(url).await;
+            let start_epoch = caches.hierarchies.clear_epoch();
 
             if (!*is_remote || ttl > Duration::ZERO)
                 && let Some(hit) = caches.hierarchies.get_if(url, |entry| {
@@ -735,7 +740,8 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                 None => scoped_adapter,
             };
             let stamp = caches.hierarchies.next_stamp();
-            caches.hierarchies.insert_and_evict(
+            caches.hierarchies.insert_if_epoch(
+                start_epoch,
                 url.to_string(),
                 CachedZarrStore {
                     hierarchy: Arc::clone(&hierarchy),

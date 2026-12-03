@@ -398,6 +398,10 @@ impl EvictTarget for ZarrRefCache {
 pub struct ZarrHierarchyCache {
     map: SyncMap<String, CachedZarrStore>,
     inflight: FlightLockRegistry<String>,
+    clear_epoch: AtomicU64,
+    /// Serializes miss-path epoch-checked publication (read lock) against `clear()` (write lock)
+    /// without touching the warm hit path (#1663).
+    publish_lock: std::sync::RwLock<()>,
     budget: ByteBudget,
 }
 
@@ -420,6 +424,8 @@ impl ZarrHierarchyCache {
         Self {
             map: SyncMap::new(),
             inflight: FlightLockRegistry::new(),
+            clear_epoch: AtomicU64::new(0),
+            publish_lock: std::sync::RwLock::new(()),
             budget: ByteBudget::new(1024),
         }
     }
@@ -440,9 +446,30 @@ impl ZarrHierarchyCache {
     }
 
     #[inline(always)]
+    pub(crate) fn clear_epoch(&self) -> u64 {
+        self.clear_epoch.load(Ordering::Acquire)
+    }
+
     pub fn clear(&self) {
+        let _guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
         self.map.clear();
         self.inflight.clear();
+    }
+
+    pub(crate) fn insert_if_epoch(
+        &self,
+        expected_epoch: u64,
+        key: String,
+        entry: CachedZarrStore,
+        max_entries: usize,
+    ) -> bool {
+        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
+        if self.clear_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        self.insert_and_evict(key, entry, max_entries);
+        true
     }
 
     pub(crate) async fn lock_inflight(&self, url: &str) -> FlightLockGuard<'_, String> {
@@ -1566,5 +1593,38 @@ mod tests {
         assert_eq!(gc.inflight_len(), 1);
         drop(f_geo);
         assert_eq!(gc.inflight_len(), 0);
+    }
+
+    #[test]
+    fn hierarchy_cache_pre_clear_insert_if_epoch_cannot_overwrite_v2_1663() {
+        let hc = ZarrHierarchyCache::new();
+        let mk_entry = |val: &str| CachedZarrStore {
+            hierarchy: Arc::new(ZarrHierarchy {
+                version: cogzilla_zarr::ZarrVersion::V3,
+                open_mode: cogzilla_zarr::OpenMode::V3Consolidated,
+                nodes: std::collections::BTreeMap::new(),
+            }),
+            virtual_store: None,
+            parquet_revalidator: None,
+            base_validator: val.to_string(),
+            validator: val.to_string(),
+            geo_cache: Arc::new(ZarrGeoCache::default()),
+            fetched_at: Timestamp::now(),
+            last_used: AtomicU64::new(1),
+        };
+
+        let epoch_v1 = hc.clear_epoch();
+        hc.clear();
+        let epoch_v2 = hc.clear_epoch();
+        assert_ne!(epoch_v1, epoch_v2);
+
+        // v2 publishes in the new epoch.
+        assert!(hc.insert_if_epoch(epoch_v2, "https://example.com/a.zarr".into(), mk_entry("v2"), 16));
+        // Late v1 attempts to publish with its stale epoch -> rejected, v2 preserved.
+        assert!(!hc.insert_if_epoch(epoch_v1, "https://example.com/a.zarr".into(), mk_entry("v1"), 16));
+        let got = hc
+            .get_if("https://example.com/a.zarr", |e| Some(e.validator.clone()))
+            .unwrap();
+        assert_eq!(got, "v2");
     }
 }

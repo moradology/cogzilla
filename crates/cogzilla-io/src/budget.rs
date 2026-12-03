@@ -464,6 +464,10 @@ impl<K: Eq + Hash + Clone> FlightLockRegistry<K> {
                 (Arc::clone(&s), s)
             },
         );
+        #[cfg_attr(
+            not(all(feature = "native-io", not(target_arch = "wasm32"))),
+            allow(unused_mut)
+        )]
         let mut guard = FlightLockGuard {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             mutex_guard: None,

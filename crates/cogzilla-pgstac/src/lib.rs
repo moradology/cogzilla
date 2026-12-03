@@ -686,7 +686,15 @@ impl<V: Clone, E: ShareableError> TtlCache<V, E> {
                     match load().await {
                         Ok(Some(value)) => {
                             let mut st = self.state.lock();
-                            self.put_locked(&mut st, key, value.clone());
+                            // Publish into `entries` only if this flight is still active (not
+                            // detached by a concurrent `clear()`, #1663).
+                            if st
+                                .in_flight
+                                .get(&key)
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &slot))
+                            {
+                                self.put_locked(&mut st, key, value.clone());
+                            }
                             *slot.outcome.lock() = Some(Ok(Some(value.clone())));
                             return Ok(Some(value));
                         }
@@ -716,7 +724,12 @@ impl<V: Clone, E: ShareableError> TtlCache<V, E> {
     }
 
     fn clear(&self) {
-        self.state.lock().entries.clear();
+        let mut st = self.state.lock();
+        st.entries.clear();
+        // Detach pre-clear flights so post-clear callers start a fresh load and pre-clear loads
+        // cannot publish stale values back into `entries` (#1663). `InFlightGuard::drop` still
+        // notifies pre-clear waiters unconditionally.
+        st.in_flight.clear();
     }
 
     fn len(&self) -> usize {
@@ -2008,5 +2021,62 @@ mod tests {
         assert_eq!(PgStacError::ForbiddenLocalAsset("x".into()).server_message(), None);
         let parse_err = "port=bad".parse::<tokio_postgres::Config>().unwrap_err();
         assert_eq!(PgStacError::Db(parse_err).server_message(), None);
+    }
+
+    #[tokio::test]
+    async fn ttl_cache_clear_detaches_inflight_and_blocks_stale_v1_publish_1663() {
+        let cache = Arc::new(TtlCache::<String, String>::new(Duration::from_secs(60), 16).unwrap());
+        let v1_started = Arc::new(tokio::sync::Notify::new());
+        let v1_release = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = Arc::clone(&cache);
+        let s1 = Arc::clone(&v1_started);
+        let r1 = Arc::clone(&v1_release);
+        let h_v1 = tokio::spawn(async move {
+            c1.get_or_try_init_opt("k".into(), move || {
+                let s1 = Arc::clone(&s1);
+                let r1 = Arc::clone(&r1);
+                async move {
+                    s1.notify_one();
+                    r1.notified().await;
+                    Ok(Some("v1".to_string()))
+                }
+            })
+            .await
+            .unwrap()
+        });
+
+        v1_started.notified().await;
+        // Pre-clear follower enrolls on v1's flight.
+        let c_wait = Arc::clone(&cache);
+        let h_wait = tokio::spawn(async move {
+            c_wait
+                .get_or_try_init_opt("k".into(), || async { Ok(Some("unexpected".to_string())) })
+                .await
+                .unwrap()
+        });
+        tokio::task::yield_now().await;
+
+        // Clear detaches v1's flight; post-clear v2 must NOT join v1 and publishes v2.
+        cache.clear();
+        let v2 = cache
+            .get_or_try_init_opt("k".into(), || async { Ok(Some("v2".to_string())) })
+            .await
+            .unwrap();
+        assert_eq!(v2.as_deref(), Some("v2"));
+
+        // Release v1 last: both v1 and its pre-clear waiter receive v1 without hanging,
+        // and the cached value remains v2.
+        v1_release.notify_one();
+        assert_eq!(h_v1.await.unwrap().as_deref(), Some("v1"));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(200), h_wait)
+                .await
+                .expect("pre-clear waiter must wake")
+                .unwrap()
+                .as_deref(),
+            Some("v1")
+        );
+        assert_eq!(cache.get("k").as_deref(), Some("v2"));
     }
 }
