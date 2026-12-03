@@ -1285,7 +1285,7 @@ impl FetchByteStore {
                     &uri_owned,
                     etag.as_deref(),
                     last_modified.as_deref(),
-                    etag_cond.is_some(),
+                    false,
                 )
                 .is_err()
         {

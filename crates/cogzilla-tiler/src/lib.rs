@@ -324,6 +324,7 @@ pub use crate::encode::{
 };
 pub use crate::engine_stats::EngineStats;
 pub use crate::error::{ErrorKind, TilerError, asset_fetch_error, tolerate_asset_failure};
+pub use cogzilla_raster::WorkError;
 pub use crate::gpu_impl::GpuBackend;
 #[cfg(feature = "mosaic")]
 pub use crate::mosaic::reader::{MosaicAssetPoint, MosaicRenderReport};

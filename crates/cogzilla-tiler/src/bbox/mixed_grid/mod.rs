@@ -17,7 +17,9 @@ use cogzilla_kernel::{
 use cogzilla_proj::CrsModel;
 use cogzilla_zonal::PolygonMask;
 
-use crate::bbox::core::{BboxRenderRequest, render_same_grid_bbox_with_ortho};
+use crate::bbox::core::{
+    BboxRenderRequest, render_same_grid_bbox_preleased, reserve_multi_asset_planes_working_mem,
+};
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
@@ -264,7 +266,7 @@ async fn sample_cog_slot_plane_mode<S: CogBlockStore>(
             colormap: ColormapName::Grayscale,
         },
     };
-    let raw = Box::pin(render_same_grid_bbox_with_ortho(
+    let raw = Box::pin(render_same_grid_bbox_preleased(
         ctx,
         &single_cog,
         &BboxRenderRequest {
@@ -324,7 +326,7 @@ async fn resolve_cog_expr_footprint_mask<S: CogBlockStore>(
             Some(pos) => pos,
             None => {
                 let single_cog = [Arc::clone(&cogs[slot])];
-                let raw = Box::pin(render_same_grid_bbox_with_ortho(
+                let raw = Box::pin(render_same_grid_bbox_preleased(
                     ctx,
                     &single_cog,
                     &BboxRenderRequest {
@@ -595,13 +597,8 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
     // Reserve peak working memory (stacked f64 bands + exact coordinate maps) before allocating (#1755).
     let mixed_est_bytes = cogzilla_raster::checked_working_bytes(&[bands_1based.len(), n_px, 8])
         .and_then(|b| b.checked_add((n_px as u64).saturating_mul(16)))
-        .ok_or_else(|| {
-            TilerError::Work(cogzilla_raster::WorkError::TooLarge {
-                needed: u64::MAX,
-                limit: ctx.working_mem.limit_bytes(),
-            })
-        })?;
-    let _mixed_lease = if mixed_est_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+        .ok_or_else(|| TilerError::Work(ctx.working_mem.reject_too_large(u64::MAX)))?;
+    let _mixed_lease = if mixed_est_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
         ctx.working_mem.try_acquire(mixed_est_bytes)?
     } else {
         cogzilla_raster::WorkingMemoryLease::inert()
@@ -814,6 +811,24 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
     let halo_poly_keep = (any_halo > 0)
         .then(|| poly_mask.map(|pm| pm.rasterize_all_touched(w, h, eff_bbox, eff_crs)))
         .flatten();
+
+    // Reserve aggregate working memory once at the request level before per-asset sub-renders
+    // so multi-asset requests exceeding the budget fail fast with `TooLarge` (413) instead of
+    // self-contending into retryable `Busy` (503) (#1759).
+    let (est_w, est_h, est_planes) = if let RenderStyle::ComplexCoherence { window, .. } = bands {
+        let halo = usize::from(*window) / 2;
+        (w + 2 * halo, h + 2 * halo, 4)
+    } else if any_halo > 0 {
+        (w + 2 * any_halo, h + 2 * any_halo, needed.len())
+    } else {
+        (w, h, needed.len())
+    };
+    let _req_lease = reserve_multi_asset_planes_working_mem(
+        &ctx.working_mem,
+        est_w,
+        est_h,
+        est_planes,
+    )?;
 
     if let RenderStyle::ComplexCoherence { bands_1based, window, .. } = bands {
         let halo = usize::from(*window) / 2;
@@ -1657,5 +1672,98 @@ mod tests {
         .await
         .unwrap();
         assert!(png_pan.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[tokio::test]
+    async fn multi_asset_over_budget_returns_too_large_not_busy_1759() {
+        let (ctx, c1, c2, c3, c4) = setup_mixed_cogs().await;
+        let budget = Arc::new(cogzilla_raster::WorkingMemoryBudget::new(64 * 1024 * 1024));
+        let ctx = ctx.with_working_mem(Arc::clone(&budget));
+        let ortho = OrthoOptions::default();
+        // 4 assets × 2048×2048 × 4 B × 2 = 128 MiB > 64 MiB budget.
+        // Must fail fast at the request level with TooLarge (413), never Busy (503).
+        let multi = RenderStyle::MultiBand {
+            bands_1based: vec![1, 2, 3, 4],
+        };
+        let req = BboxRenderRequest {
+            bbox: [0.0, 0.0, 8.0, 8.0],
+            dst_crs: &CrsModel::Geographic,
+            native_preview: false,
+            width: 2048,
+            height: 2048,
+            poly_mask: None,
+            style: &multi,
+            resample: ResampleMode::Nearest,
+            format: OutputFormat::RawF32,
+            nodata_override: None,
+            custom_lut: None,
+            color_formula: None,
+            return_mask: false,
+            unscale: false,
+            ortho: &ortho,
+        };
+        let err = render_mixed_grid_bbox_with_ortho(&ctx, &[c1, c2, c3, c4], &req, None)
+            .await
+            .expect_err("128 MiB multi-asset render must be rejected against 64 MiB budget");
+        assert!(
+            matches!(
+                err,
+                TilerError::Work(cogzilla_raster::WorkError::TooLarge {
+                    needed: 134_217_728,
+                    limit: 67_108_864,
+                })
+            ),
+            "expected WorkError::TooLarge (413), got {err:?}"
+        );
+        assert_eq!(budget.live_bytes(), 0);
+        assert_eq!(budget.snapshot().rejected_too_large, 1);
+        assert_eq!(budget.snapshot().rejected_busy, 0);
+    }
+
+    #[tokio::test]
+    async fn rendered_bbox_bytes_do_not_pin_working_memory_lease_1759() {
+        let (ctx, c1, _, _, _) = setup_mixed_cogs().await;
+        let budget = Arc::new(cogzilla_raster::WorkingMemoryBudget::new(64 * 1024 * 1024));
+        let ctx = ctx.with_working_mem(Arc::clone(&budget));
+        let ortho = OrthoOptions::default();
+        let style = RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        };
+        // 1536×1536 × 1 band × 4 B × 2 = 18 MiB > 8 MiB threshold -> acquires a real lease.
+        let req = BboxRenderRequest {
+            bbox: [0.0, 0.0, 8.0, 8.0],
+            dst_crs: &CrsModel::Geographic,
+            native_preview: false,
+            width: 1536,
+            height: 1536,
+            poly_mask: None,
+            style: &style,
+            resample: ResampleMode::Nearest,
+            format: OutputFormat::RawF32,
+            nodata_override: None,
+            custom_lut: None,
+            color_formula: None,
+            return_mask: false,
+            unscale: false,
+            ortho: &ortho,
+        };
+        let bytes = crate::bbox::core::render_same_grid_bbox_with_ortho(&ctx, &[c1], &req)
+            .await
+            .expect("18 MiB render must succeed against 64 MiB budget");
+        assert!(!bytes.is_empty());
+        assert!(
+            budget.peak_bytes() >= 18 * 1024 * 1024,
+            "render must have acquired a working-memory lease (peak={})",
+            budget.peak_bytes()
+        );
+        // While `bytes` is still alive (e.g. stored in TileCache), live_bytes must be 0.
+        assert_eq!(
+            budget.live_bytes(),
+            0,
+            "cached/returned render bytes must not hold a WorkingMemoryLease"
+        );
+        drop(bytes);
     }
 }

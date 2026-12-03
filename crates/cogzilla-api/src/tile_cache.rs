@@ -1443,4 +1443,28 @@ mod tests {
         assert_eq!(render_calls.load(Ordering::SeqCst), 2);
         assert_eq!(cache.ready.len(), 0);
     }
+
+    #[tokio::test]
+    async fn cached_tile_render_releases_working_memory_budget_1759() {
+        let budget = Arc::new(cogzilla_tiler::deps::raster::WorkingMemoryBudget::new(
+            64 * 1024 * 1024,
+        ));
+        let cache = TileCache::new(4 * 1024 * 1024);
+        let budget_c = Arc::clone(&budget);
+        let tile = cache
+            .get_or_render_with_etag("/cog/tiles/0/0/0.npy?url=mem://test.tif".to_string(), || async move {
+                let _lease = budget_c.try_acquire(16 * 1024 * 1024)?;
+                Ok((Bytes::from(vec![42u8; 64 * 1024]), "application/x-npy", None))
+            })
+            .await
+            .expect("cached tile render succeeds");
+        assert_eq!(tile.bytes.len(), 64 * 1024);
+        assert_eq!(cache.ready.len(), 1, "rendered tile must remain cached");
+        assert_eq!(budget.peak_bytes(), 16 * 1024 * 1024);
+        assert_eq!(
+            budget.live_bytes(),
+            0,
+            "live_bytes must return to 0 while tile stays resident in TileCache"
+        );
+    }
 }

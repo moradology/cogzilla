@@ -135,7 +135,6 @@ impl TilerError {
             Self::Work(w) => match w {
                 cogzilla_raster::WorkError::TooLarge { .. }
                 | cogzilla_raster::WorkError::Busy { .. } => ErrorKind::LimitExceeded,
-                cogzilla_raster::WorkError::Cancelled => ErrorKind::Timeout,
             },
         }
     }

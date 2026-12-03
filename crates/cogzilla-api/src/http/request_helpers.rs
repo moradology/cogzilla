@@ -448,7 +448,7 @@ where
             extras.push(extra);
         }
     } else {
-        const MAX_FC_BUSY_RETRIES_PER_FEATURE: u8 = 3;
+        const MAX_FC_BUSY_RETRIES_PER_FEATURE: u8 = 2;
         let compute = Arc::new(compute);
         let upstream_tracker = cogzilla_tiler::deps::io::current_upstream_wait_tracker();
         let mut set = tokio::task::JoinSet::new();

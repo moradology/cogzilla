@@ -734,54 +734,17 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     }
 
     // Reserve peak working memory (pinned decoded source tiles + retained stitched planes +
-    // polygon coverage mask) BEFORE issuing bulk COG tile fetches (#1755).
-    let is_planar_est = matches!(ifd.planar_config, PlanarConfig::Planar);
-    let elem_bytes_est: usize = if opts.expressions.is_none() && ifd.sample_type.needs_f64() {
-        8
-    } else {
-        4
-    };
-    let tile_px_est = (ifd.tile_width as usize).saturating_mul(ifd.tile_height as usize);
-    let tile_bands_est = if is_planar_est {
-        1
-    } else {
-        (ifd.samples_per_pixel as usize).max(1)
-    };
-    let n_fetch_blocks = win
-        .blocks_x
-        .saturating_mul(win.blocks_y)
-        .saturating_mul(block_mult);
-    // Decoded source tiles retain native sample width (`BandData::U8` = 1 B, `U16` = 2 B, etc.),
-    // whereas stitched planes materialize f32/f64 (`elem_bytes_est`).
-    let tile_sample_bytes = ifd.sample_type.bytes_per_sample().max(1);
-    let pinned_tiles_bytes = cogzilla_raster::checked_working_bytes(&[
-        n_fetch_blocks,
-        tile_px_est,
-        tile_bands_est,
-        tile_sample_bytes,
-    ])
-    .ok_or_else(|| {
-        TilerError::Work(cogzilla_raster::WorkError::TooLarge {
-            needed: u64::MAX,
-            limit: engine.working_mem.limit_bytes(),
-        })
-    })?;
-    // Even the streamed chunky path materializes one full band plane at a time (`n_px * elem_bytes`),
-    // and the exact coverage rasterizer (`coverage.rs`) allocates 3 × f64 arrays (24 B/px) while
-    // source tiles remain pinned (#1755).
-    let retained_planes_est = if stream_chunky && !is_planar_est {
-        1
-    } else {
-        sel_bands.len().max(1)
-    };
-    let stitched_est_bytes =
-        cogzilla_raster::checked_working_bytes(&[win.n_px, retained_planes_est, elem_bytes_est])
-            .unwrap_or(u64::MAX);
-    let coverage_est_bytes = (win.n_px as u64).saturating_mul(24);
-    let total_est_bytes = pinned_tiles_bytes
-        .saturating_add(stitched_est_bytes)
-        .saturating_add(coverage_est_bytes);
-    let work_lease = if total_est_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+    // polygon coverage mask) BEFORE issuing bulk COG tile fetches (#1755, #1759).
+    let total_est_bytes = estimate_native_zonal_working_bytes(
+        ifd,
+        &win,
+        block_mult,
+        sel_bands.len(),
+        stream_chunky,
+        opts.expressions.is_some(),
+    )
+    .ok_or_else(|| TilerError::Work(engine.working_mem.reject_too_large(u64::MAX)))?;
+    let work_lease = if total_est_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
         engine.working_mem.try_acquire(total_est_bytes)?
     } else {
         cogzilla_raster::WorkingMemoryLease::inert()
@@ -975,6 +938,53 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     Ok(Some(res.map_err(|e| TilerError::BadRequest(e.to_string()))?))
 }
 
+/// Estimate peak working bytes for native exact zonal statistics:
+/// pinned decoded source tiles (at native decoded sample width: 1 B for `u8`, 2 B for `u16`,
+/// 4 B for `f32`, 8 B for `f64`) + retained stitched planes + exact coverage mask (#1755, #1759).
+fn estimate_native_zonal_working_bytes(
+    ifd: &IfdMeta,
+    win: &TileWindow,
+    block_mult: usize,
+    sel_band_count: usize,
+    stream_chunky: bool,
+    has_expressions: bool,
+) -> Option<u64> {
+    let is_planar_est = matches!(ifd.planar_config, PlanarConfig::Planar);
+    let elem_bytes_est: usize = if !has_expressions && ifd.sample_type.needs_f64() {
+        8
+    } else {
+        4
+    };
+    let tile_px_est = (ifd.tile_width as usize).checked_mul(ifd.tile_height as usize)?;
+    let tile_bands_est = if is_planar_est {
+        1
+    } else {
+        (ifd.samples_per_pixel as usize).max(1)
+    };
+    let n_fetch_blocks = win
+        .blocks_x
+        .checked_mul(win.blocks_y)?
+        .checked_mul(block_mult)?;
+    let tile_sample_bytes = ifd.sample_type.bytes_per_sample().max(1);
+    let pinned_tiles_bytes = cogzilla_raster::checked_working_bytes(&[
+        n_fetch_blocks,
+        tile_px_est,
+        tile_bands_est,
+        tile_sample_bytes,
+    ])?;
+    let retained_planes_est = if stream_chunky && !is_planar_est {
+        1
+    } else {
+        sel_band_count.max(1)
+    };
+    let stitched_est_bytes =
+        cogzilla_raster::checked_working_bytes(&[win.n_px, retained_planes_est, elem_bytes_est])?;
+    let coverage_est_bytes = (win.n_px as u64).checked_mul(24)?;
+    pinned_tiles_bytes
+        .checked_add(stitched_est_bytes)?
+        .checked_add(coverage_est_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1160,5 +1170,94 @@ mod tests {
             (len_aff - len_gcp).abs() > 40.0,
             "affine approximation ({len_aff} m) should differ markedly from GCP warp ({len_gcp} m)"
         );
+    }
+
+    #[test]
+    fn zonal_working_bytes_sizes_pinned_tiles_by_native_sample_width_1759() {
+        let make_ifd = |sample_type: cogzilla_raster::SampleType| IfdMeta {
+            width: 8192,
+            height: 8192,
+            tile_width: 512,
+            tile_height: 512,
+            tiles_across: 16,
+            tiles_down: 16,
+            sample_type,
+            samples_per_pixel: 3,
+            planar_config: PlanarConfig::Chunky,
+            compression: cogzilla_codec::Compression::None,
+            predictor: cogzilla_codec::Predictor::None,
+            photometric: 2,
+            extra_samples: Vec::new(),
+            jpeg_tables: None,
+            mask_ifd: None,
+            is_stripped: false,
+            layout: cogzilla_codec::BlockLayout {
+                tile_width: 512,
+                tile_height: 512,
+                sample_type,
+                samples_per_pixel: 3,
+                planar_config: PlanarConfig::Chunky,
+                compression: cogzilla_codec::Compression::None,
+                predictor: cogzilla_codec::Predictor::None,
+                byte_order: cogzilla_codec::ByteOrder::Little,
+                photometric: 2,
+                extra_samples: Vec::new(),
+                jpeg_tables: None,
+                is_stripped: false,
+                ycbcr: None,
+            },
+            pixel_to_crs: Affine2D::from_gdal([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]),
+            crs_to_pixel: Affine2D::from_gdal([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]),
+            gcp_poly: None,
+            tile_offsets: Vec::new().into(),
+            tile_byte_counts: Vec::new().into(),
+        };
+        let win = TileWindow {
+            c0: 0,
+            c1: 1024,
+            r0: 0,
+            r1: 1024,
+            win_w: 1024,
+            n_px: 1024 * 1024,
+            tw: 512,
+            th: 512,
+            tx0: 0,
+            ty0: 0,
+            blocks_x: 2,
+            blocks_y: 2,
+        };
+        let est_u8 = estimate_native_zonal_working_bytes(
+            &make_ifd(cogzilla_raster::SampleType::Uint8),
+            &win,
+            1,
+            3,
+            true,
+            false,
+        )
+        .unwrap();
+        let est_u16 = estimate_native_zonal_working_bytes(
+            &make_ifd(cogzilla_raster::SampleType::Uint16),
+            &win,
+            1,
+            3,
+            true,
+            false,
+        )
+        .unwrap();
+        let est_f32 = estimate_native_zonal_working_bytes(
+            &make_ifd(cogzilla_raster::SampleType::Float32),
+            &win,
+            1,
+            3,
+            true,
+            false,
+        )
+        .unwrap();
+        // 4 tiles × 512² × 3 bands: u8 = 3 MiB, u16 = 6 MiB, f32 = 12 MiB
+        // + 1 stitched f32 plane (4 MiB) + coverage (24 MiB) = 28 MiB fixed overhead.
+        let mib = 1024 * 1024;
+        assert_eq!(est_u8, 31 * mib);
+        assert_eq!(est_u16, 34 * mib);
+        assert_eq!(est_f32, 40 * mib);
     }
 }

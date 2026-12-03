@@ -1015,6 +1015,12 @@ fn detect_linux_cgroup_mem_limit() -> Option<u64> {
 }
 
 /// Probe effective container / Lambda / host RAM in bytes without external crates or `unsafe`.
+///
+/// Checks `AWS_LAMBDA_FUNCTION_MEMORY_SIZE`, then on Linux walks `/proc/self/cgroup` ancestors
+/// up to `/sys/fs/cgroup` (taking the minimum finite `memory.max` / `memory.limit_in_bytes`),
+/// falling back to `/proc/meminfo`. On non-Linux hosts (macOS / Windows) without
+/// `AWS_LAMBDA_FUNCTION_MEMORY_SIZE`, returns `None` so [`compute_auto_working_mem_bytes`]
+/// applies the documented 2 GiB host-RAM fallback unless `COGZILLA_MAX_WORKING_MEM_MB` is set.
 pub fn detect_effective_ram_bytes() -> Option<u64> {
     // 1. AWS Lambda explicitly advertises its memory ceiling in MiB.
     if let Ok(raw) = std::env::var("AWS_LAMBDA_FUNCTION_MEMORY_SIZE")
