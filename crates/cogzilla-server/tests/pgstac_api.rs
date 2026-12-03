@@ -905,14 +905,26 @@ async fn lean_lookup_preserves_order_across_512_row_boundary_and_empty_leading_c
             "/collections/{cid}/bbox/6,44,8,46/assets?assets=visual&item_lookup=lean&items_limit={limit}&scan_limit=600&skipcovered=false&exitwhenfull=false"
         );
         let ref_path = format!(
-            "/collections/{cid}/bbox/6,44,8,46/assets?assets=visual&item_lookup=reference&items_limit={limit}&scan_limit=600&skipcovered=false&exitwhenfull=false"
+            "/collections/{cid}/bbox/6,44,8,46/assets?assets=visual&item_lookup=geojsonsearch&items_limit={limit}&scan_limit=600&skipcovered=false&exitwhenfull=false"
         );
-        let lean_pairs = extract_id_href(&http.get_json(&lean_path).await);
-        let ref_pairs = extract_id_href(&http.get_json(&ref_path).await);
+        let lean_json = http.get_json(&lean_path).await;
+        let ref_json = http.get_json(&ref_path).await;
+        // Prove lean actually served the response (lean items omit `bbox`, whereas
+        // `geojsonsearch` returns full items with `bbox`).
+        assert!(
+            lean_json
+                .as_array()
+                .expect("lean response must be JSON array")
+                .iter()
+                .all(|item| item.get("bbox").is_none()),
+            "expected lean path (no bbox field) at limit={limit}"
+        );
+        let lean_pairs = extract_id_href(&lean_json);
+        let ref_pairs = extract_id_href(&ref_json);
         assert_eq!(lean_pairs.len(), limit, "lean limit={limit} count mismatch");
         assert_eq!(
             lean_pairs, ref_pairs,
-            "lean vs reference ordered (id, href) mismatch at limit={limit} (crossing 512-row boundary)"
+            "lean vs geojsonsearch ordered (id, href) mismatch at limit={limit} (crossing 512-row boundary)"
         );
     }
 
@@ -923,15 +935,17 @@ async fn lean_lookup_preserves_order_across_512_row_boundary_and_empty_leading_c
         "expected compiled lean plan in cache_plans, got {pg_stats:?}"
     );
 
-    // Part 2: Empty leading time chunk -> insert newer row -> reuse cached plan at scan_limit=1.
+    // Clean up Part 1's June 2024 items BEFORE Part 2 so the June 2024 partition chunk is empty.
+    let _ = db.execute("SELECT pgstac.delete_collection($1)", &[&cid]).await;
+
+    // Part 2: Monthly-partitioned collection with an empty leading time chunk -> compile lean
+    // plan -> insert newer row into that leading chunk -> query with a distinct bbox (bypassing
+    // the 60s item cache) and verify exact parity with `geojsonsearch`.
     let cid_empty = "cogzilla-oracle-lean-empty-lead";
     let _ = db.execute("SELECT pgstac.delete_collection($1)", &[&cid_empty]).await;
-    upsert(
-        &db,
-        "upsert_collection",
-        &collection_doc(cid_empty, [5.0, 43.0, 9.0, 47.0], None),
-    )
-    .await;
+    let mut empty_col = collection_doc(cid_empty, [5.0, 43.0, 9.0, 47.0], None);
+    empty_col["partition_trunc"] = json!("month");
+    upsert(&db, "upsert_collection", &empty_col).await;
     upsert(
         &db,
         "upsert_item",
@@ -946,19 +960,20 @@ async fn lean_lookup_preserves_order_across_512_row_boundary_and_empty_leading_c
     )
     .await;
 
-    // Compile lean plan over 2024-05..2024-07 while the leading June/July chunk is empty.
-    let range_q = "assets=visual&datetime=2024-05-01T00:00:00Z/2024-07-31T23:59:59Z&items_limit=1&scan_limit=1&skipcovered=false&exitwhenfull=false";
-    let before = extract_id_href(
-        &http
-            .get_json(&format!(
-                "/collections/{cid_empty}/bbox/6,44,8,46/assets?item_lookup=lean&{range_q}"
-            ))
-            .await,
-    );
+    // Compile lean plan over 2024-05..2024-07 while the leading June/July chunks are empty.
+    // Use scan_limit=10 (> 1 row) so lean serves the response instead of standing aside on Limit.
+    let range_before = "assets=visual&datetime=2024-05-01T00:00:00Z/2024-07-31T23:59:59Z&items_limit=1&scan_limit=10&skipcovered=false&exitwhenfull=false";
+    let before_json = http
+        .get_json(&format!(
+            "/collections/{cid_empty}/bbox/6,44,8,46/assets?item_lookup=lean&{range_before}"
+        ))
+        .await;
+    let before = extract_id_href(&before_json);
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].0, "older-may");
 
-    // Insert a newer item into the previously empty leading June chunk, then re-query!
+    // Insert a newer item into the previously empty leading June chunk, then re-query with a
+    // distinct bbox (`6.01,44.01,7.99,45.99`) so the 60s item cache cannot short-circuit the plan.
     upsert(
         &db,
         "upsert_item",
@@ -973,25 +988,29 @@ async fn lean_lookup_preserves_order_across_512_row_boundary_and_empty_leading_c
     )
     .await;
 
+    let range_after = "assets=visual&datetime=2024-05-01T00:00:00Z/2024-07-31T23:59:59Z&items_limit=1&scan_limit=1&skipcovered=false&exitwhenfull=false";
     let lean_after = extract_id_href(
         &http
             .get_json(&format!(
-                "/collections/{cid_empty}/bbox/6,44,8,46/assets?item_lookup=lean&{range_q}"
+                "/collections/{cid_empty}/bbox/6.01,44.01,7.99,45.99/assets?item_lookup=lean&{range_after}"
             ))
             .await,
     );
     let ref_after = extract_id_href(
         &http
             .get_json(&format!(
-                "/collections/{cid_empty}/bbox/6,44,8,46/assets?item_lookup=reference&{range_q}"
+                "/collections/{cid_empty}/bbox/6.01,44.01,7.99,45.99/assets?item_lookup=geojsonsearch&{range_after}"
             ))
             .await,
     );
     assert_eq!(
         lean_after, ref_after,
-        "stale lean plan with newly populated leading chunk must match reference at scan_limit=1"
+        "stale lean plan with newly populated leading chunk must match geojsonsearch at scan_limit=1"
+    );
+    assert_eq!(
+        lean_after[0].0, "newer-june",
+        "newly inserted item in leading chunk must be returned"
     );
 
-    let _ = db.execute("SELECT pgstac.delete_collection($1)", &[&cid]).await;
     let _ = db.execute("SELECT pgstac.delete_collection($1)", &[&cid_empty]).await;
 }

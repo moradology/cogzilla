@@ -5546,9 +5546,9 @@ mod tests {
         ));
         state.in_flight_order.push_back(frame1);
 
-        // Poll until frame1 drains while frame0 stays held!
+        // Poll until frame1 drains while frame0 stays held (generous 10s budget for Lavapipe).
         let mut drained_f1 = 0usize;
-        for _ in 0..200 {
+        for _ in 0..2000 {
             drained_f1 += state.drain_completed(false);
             if drained_f1 > 0 {
                 break;
@@ -5588,24 +5588,23 @@ mod tests {
         assert!(state.in_flight_order.is_empty());
         assert_eq!(state.free_frames.len(), 2);
 
-        // Reuse a retired ring slot for final sentinel Job F (pop both slots so frame0 is reused).
-        let reuse_slot_1 = state.free_frames.pop_front().unwrap();
-        let reuse_slot_2 = state.free_frames.pop_front().unwrap();
-        assert!(
-            reuse_slot_1 == frame0 || reuse_slot_2 == frame0,
-            "retired frame0 must be recycled in free_frames"
-        );
-        state.free_frames.push_back(reuse_slot_2);
+        // Explicitly recycle retired `frame0` (which was pushed back after `frame1`) for final
+        // sentinel Job F so we prove frame0 itself is reusable with zero stale state.
+        let first_free = state.free_frames.pop_front().unwrap();
+        let second_free = state.free_frames.pop_front().unwrap();
+        assert_eq!(first_free, frame1, "frame1 drained first and should be front of free_frames");
+        assert_eq!(second_free, frame0, "frame0 drained second and should be recycled next");
+        state.free_frames.push_back(first_free);
         let (tx_f, rx_f) = mpsc::channel();
         assert!(state.submit_batch(
-            reuse_slot_1,
+            second_free,
             vec![PendingRequest {
                 job: make_job_f32(slab_f, 4),
                 reply: Box::new(move |r| { let _ = tx_f.send(r); }),
                 cancelled: None,
             }],
         ));
-        state.in_flight_order.push_back(reuse_slot_1);
+        state.in_flight_order.push_back(second_free);
         assert_eq!(state.drain_completed(true), 1);
         assert_eq!(
             rx_f.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
