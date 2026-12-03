@@ -28,6 +28,7 @@
 //! | Read a Zarr v2/v3 spatiotemporal cube | `ZarrReader`, `ZarrOpenOpts`, `ZarrBandSelection` *(requires `zarr`)* |
 //! | Read a STAC item or multi-epoch stack | `StacReader`, `StacMultiEpochReader`, `StacItem` *(requires `stac`)* |
 //! | Stream and composite a scene mosaic | `MosaicReader`, `MosaicDiffReader`, `MosaicQuery` *(requires `mosaic`)*, [`Selection`] |
+//! | Compute band statistics (CPU/GPU) & histograms | [`band_stats`], [`band_stats::compute_f32_band_stats_with_context`], [`compute_f32_band_stats`] |
 //! | Compute dataset & polygon zonal statistics | [`compute_dataset_zone_stats`], [`compute_dataset_polygon_stats`], [`burn_zones_to_geobox`] |
 //! | Configure stores, caches, and runtime context | [`TilerContext`], `CogStore` *(requires `native-io`)*, [`ByteStore`], [`GpuBackend`] |
 //! | Open and render raster/terrain PMTiles archives | `pmtiles` *(requires `pmtiles`)* |
@@ -157,6 +158,7 @@ pub(crate) mod zonal_native;
 pub mod algorithm_math;
 pub mod algorithms;
 pub mod array_type;
+pub mod band_stats;
 pub mod contours;
 pub mod geo;
 pub mod metadata;
@@ -172,7 +174,6 @@ pub mod vector;
 server_compat_mod!(
     analytics,
     auto_rescale,
-    band_stats,
     bbox,
     cog,
     encode,
