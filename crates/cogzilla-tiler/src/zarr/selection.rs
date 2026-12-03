@@ -180,10 +180,6 @@ pub struct ZarrRenderOpts {
     pub colormap_explicit: bool,
     pub return_mask: bool,
     pub tiff_options: GeoTiffWriteOptions,
-    pub has_expression: bool,
-    pub has_algorithm: bool,
-    pub has_colormap_override: bool,
-    pub has_color_formula: bool,
 }
 
 impl Default for ZarrRenderOpts {
@@ -198,27 +194,8 @@ impl Default for ZarrRenderOpts {
             colormap_explicit: false,
             return_mask: true,
             tiff_options: GeoTiffWriteOptions::default(),
-            has_expression: false,
-            has_algorithm: false,
-            has_colormap_override: false,
-            has_color_formula: false,
         }
     }
-}
-
-/// Normalize [`ZarrRenderOpts`] presence booleans from the authoritative [`ZarrRenderSpec`] so
-/// fast-path and wide-f64 shortcuts can never silently drop a requested expression, algorithm,
-/// custom colormap, or color formula when a caller leaves the redundant flags at their defaults.
-pub(crate) fn normalize_render_opts(
-    opts: &ZarrRenderOpts,
-    spec: &ZarrRenderSpec,
-) -> ZarrRenderOpts {
-    let mut normalized = opts.clone();
-    normalized.has_expression = spec.expr.is_some();
-    normalized.has_algorithm = spec.alg.is_some();
-    normalized.has_colormap_override = spec.custom_cmap.is_some();
-    normalized.has_color_formula = spec.color_formula.is_some();
-    normalized
 }
 
 /// Resolved temporal reduction plan along a single non-spatial dimension.
@@ -1191,7 +1168,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // ZarrRenderSpec::compile_single_band_expr & normalize_render_opts
+    // ZarrRenderSpec::compile_single_band_expr & ZarrRenderOpts::default
     // -----------------------------------------------------------------------
 
     #[test]
@@ -1225,7 +1202,7 @@ mod tests {
     }
 
     #[test]
-    fn render_opts_default_and_normalize_from_spec() {
+    fn render_opts_default_values() {
         let defaults = ZarrRenderOpts::default();
         assert!(!defaults.unscale);
         assert_eq!(defaults.nodata, None);
@@ -1235,51 +1212,6 @@ mod tests {
         assert_eq!(defaults.colormap, ColormapName::Grayscale);
         assert!(!defaults.colormap_explicit);
         assert!(defaults.return_mask);
-        assert!(!defaults.has_expression);
-        assert!(!defaults.has_algorithm);
-        assert!(!defaults.has_colormap_override);
-        assert!(!defaults.has_color_formula);
-
-        // Spec populates flags even when caller leaves opts flags false.
-        let spec = ZarrRenderSpec {
-            expr: Some(ZarrRenderSpec::compile_single_band_expr("b1 + 1.0").unwrap()),
-            alg: Some(ZarrAlg::Ceil),
-            custom_cmap: Some(CustomColormap::Linear {
-                stops: vec![(0.0, [0, 0, 0, 255])],
-                direct_lookup: false,
-            }),
-            color_formula: Some(ColorFormula::parse("gamma RGB 1.5").unwrap()),
-        };
-        let mut custom_opts = ZarrRenderOpts {
-            unscale: true,
-            nodata: Some(-999.0),
-            resample: ResampleMode::Nearest,
-            rescale: Some((0.0, 100.0)),
-            return_mask: false,
-            ..ZarrRenderOpts::default()
-        };
-        let norm = normalize_render_opts(&custom_opts, &spec);
-        assert!(norm.has_expression);
-        assert!(norm.has_algorithm);
-        assert!(norm.has_colormap_override);
-        assert!(norm.has_color_formula);
-        // Non-flag fields preserved.
-        assert!(norm.unscale);
-        assert_eq!(norm.nodata, Some(-999.0));
-        assert_eq!(norm.resample, ResampleMode::Nearest);
-        assert_eq!(norm.rescale, Some((0.0, 100.0)));
-        assert!(!norm.return_mask);
-
-        // Empty spec clears stale true flags on opts.
-        custom_opts.has_expression = true;
-        custom_opts.has_algorithm = true;
-        custom_opts.has_colormap_override = true;
-        custom_opts.has_color_formula = true;
-        let cleared = normalize_render_opts(&custom_opts, &ZarrRenderSpec::default());
-        assert!(!cleared.has_expression);
-        assert!(!cleared.has_algorithm);
-        assert!(!cleared.has_colormap_override);
-        assert!(!cleared.has_color_formula);
     }
 
     // -----------------------------------------------------------------------

@@ -596,8 +596,6 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
         spec,
         fmt,
     } = *params;
-    let norm_opts = crate::zarr::selection::normalize_render_opts(opts, spec);
-    let opts = &norm_opts;
     use crate::plan::RenderPath;
     if let Some(ZarrAlg::Vector(name)) = spec.alg {
         return Err(ZarrError::InvalidSelection {
@@ -627,11 +625,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
     };
 
     if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
-        && spec.expr.is_none()
-        && spec.alg.is_none()
-        && spec.custom_cmap.is_none()
-        && spec.color_formula.is_none()
-        && zarr_exact_int64_dtype(sel_var.meta, opts, selection).is_some()
+        && zarr_exact_int64_dtype(sel_var.meta, opts, spec, selection).is_some()
         && let ZarrBandSelection::Single(pinned) = selection
     {
         let exact_win = cogzilla_zarr::ChunkWindowRequest::new(
@@ -694,7 +688,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path_and_caps<Z: ZarrStore>
     );
 
     if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
-        && let Some(out_dtype) = zarr_wide_f64_dtype(sel_var.meta, opts, selection)
+        && let Some(out_dtype) = zarr_wide_f64_dtype(sel_var.meta, opts, spec, selection)
     {
         let vals = built.sample_plane_cpu_f64(&src, opts.resample);
         let eff_nodata = opts.nodata.or_else(|| sel_var.meta.effective_nodata());
@@ -1173,31 +1167,32 @@ mod tests {
         )
         .unwrap();
         let sel = ZarrBandSelection::Single(vec![]);
+        let spec = ZarrRenderSpec::default();
 
         let nearest = ZarrRenderOpts {
             resample: ResampleMode::Nearest,
             ..ZarrRenderOpts::default()
         };
-        assert_eq!(zarr_exact_int64_dtype(&meta, &nearest, &sel), Some(SampleType::Int64));
+        assert_eq!(zarr_exact_int64_dtype(&meta, &nearest, &spec, &sel), Some(SampleType::Int64));
 
         let bilinear = ZarrRenderOpts {
             resample: ResampleMode::Bilinear,
             ..ZarrRenderOpts::default()
         };
-        assert_eq!(zarr_exact_int64_dtype(&meta, &bilinear, &sel), None);
+        assert_eq!(zarr_exact_int64_dtype(&meta, &bilinear, &spec, &sel), None);
 
         let unscaled = ZarrRenderOpts {
             resample: ResampleMode::Nearest,
             unscale: true,
             ..ZarrRenderOpts::default()
         };
-        assert_eq!(zarr_exact_int64_dtype(&meta, &unscaled, &sel), None);
+        assert_eq!(zarr_exact_int64_dtype(&meta, &unscaled, &spec, &sel), None);
 
         let styled = ZarrRenderOpts {
             resample: ResampleMode::Nearest,
             rescale: Some((0.0, 100.0)),
             ..ZarrRenderOpts::default()
         };
-        assert_eq!(zarr_exact_int64_dtype(&meta, &styled, &sel), None);
+        assert_eq!(zarr_exact_int64_dtype(&meta, &styled, &spec, &sel), None);
     }
 }

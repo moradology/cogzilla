@@ -110,10 +110,6 @@ impl ZarrQuery {
             colormap_explicit: c.colormap_explicit,
             return_mask: c.return_mask,
             tiff_options: c.geotiff_write_options(),
-            has_expression: c.expr_raw.is_some(),
-            has_algorithm: c.algorithm.is_some(),
-            has_colormap_override: c.custom_colormap_json.is_some(),
-            has_color_formula: c.color_formula.is_some(),
         }
     }
     pub(super) fn validate_single_band_bidx(&self) -> Result<(), ZarrError> {

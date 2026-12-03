@@ -129,19 +129,17 @@ pub(crate) async fn render_zarr_tile_raster_bytes_with_path_and_caps<Z: ZarrStor
         spec,
         fmt,
     } = *params;
-    let norm_opts = crate::zarr::selection::normalize_render_opts(opts, spec);
-    let opts = &norm_opts;
-    let use_wide_f64 = zarr_wide_f64_dtype(sel_var.meta, opts, selection).is_some()
+    let use_wide_f64 = zarr_wide_f64_dtype(sel_var.meta, opts, spec, selection).is_some()
         && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32);
     let styled_array = matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy)
         && (opts.rescale.is_some()
             || opts.colormap_explicit
-            || opts.has_colormap_override
-            || opts.has_color_formula);
-    let needs_general = opts.has_algorithm
-        || opts.has_expression
-        || opts.has_color_formula
-        || opts.has_colormap_override
+            || spec.custom_cmap.is_some()
+            || spec.color_formula.is_some());
+    let needs_general = spec.alg.is_some()
+        || spec.expr.is_some()
+        || spec.color_formula.is_some()
+        || spec.custom_cmap.is_some()
         || buffer > 0.0
         || !opts.return_mask;
 
