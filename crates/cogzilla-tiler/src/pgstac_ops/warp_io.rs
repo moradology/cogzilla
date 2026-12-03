@@ -900,4 +900,862 @@ mod tests {
         assert_eq!(m64.len(), 1);
         assert!((m64[0][0] - base).abs() < 1e-9);
     }
+
+    fn with_scales_offsets(
+        cog: &OpenedCog,
+        new_id: u64,
+        scales: Vec<f64>,
+        offsets: Vec<f64>,
+    ) -> Arc<OpenedCog> {
+        let mut index = (*cog.index).clone();
+        index.scales = scales.iter().map(|&v| v as f32).collect();
+        index.offsets = offsets.iter().map(|&v| v as f32).collect();
+        index.scales_f64 = scales;
+        index.offsets_f64 = offsets;
+        Arc::new(OpenedCog::from_index(new_id, cog.uri.clone(), index))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_planar_uncompressed_cog(
+        id: u64,
+        uri: &str,
+        width: u32,
+        height: u32,
+        tile_width: u32,
+        tile_height: u32,
+        bands: u16,
+        bbox: [f64; 4],
+        tile_offsets: Vec<u64>,
+        tile_byte_counts: Vec<u32>,
+    ) -> Arc<OpenedCog> {
+        use cogzilla_tiff::{
+            Affine2D, BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta,
+            PlanarConfig, Predictor,
+        };
+        let res_x = (bbox[2] - bbox[0]) / f64::from(width);
+        let res_y = (bbox[3] - bbox[1]) / f64::from(height);
+        let pixel_to_crs = Affine2D {
+            a: res_x,
+            b: 0.0,
+            c: bbox[0],
+            d: 0.0,
+            e: -res_y,
+            f: bbox[3],
+        };
+        let crs_to_pixel = pixel_to_crs.invert().expect("invertible affine");
+        let tiles_across = width.div_ceil(tile_width);
+        let tiles_down = height.div_ceil(tile_height);
+        let ifd = IfdMeta {
+            width,
+            height,
+            tile_width,
+            tile_height,
+            tiles_across,
+            tiles_down,
+            sample_type: SampleType::Uint8,
+            samples_per_pixel: bands,
+            planar_config: PlanarConfig::Planar,
+            compression: Compression::None,
+            predictor: Predictor::None,
+            photometric: if bands >= 3 { 2 } else { 1 },
+            extra_samples: Vec::new(),
+            jpeg_tables: None,
+            mask_ifd: None,
+            is_stripped: false,
+            layout: BlockLayout {
+                tile_width,
+                tile_height,
+                sample_type: SampleType::Uint8,
+                samples_per_pixel: bands,
+                planar_config: PlanarConfig::Planar,
+                compression: Compression::None,
+                predictor: Predictor::None,
+                byte_order: ByteOrder::Little,
+                photometric: if bands >= 3 { 2 } else { 1 },
+                extra_samples: Vec::new(),
+                jpeg_tables: None,
+                is_stripped: false,
+                ycbcr: None,
+            },
+            pixel_to_crs,
+            crs_to_pixel,
+            gcp_poly: None,
+            tile_offsets: tile_offsets.into_boxed_slice(),
+            tile_byte_counts: tile_byte_counts.into_boxed_slice(),
+        };
+        let n_bands = usize::from(bands);
+        let index = CogIndex {
+            byte_order: ByteOrder::Little,
+            is_bigtiff: false,
+            is_georeferenced: true,
+            has_geo_transform: true,
+            has_rpc: false,
+            rpc: None,
+            main_ifd_offset: 8,
+            ifd_offsets: vec![8],
+            gcp_residual_px: None,
+            geo_keys: GeoKeys {
+                model_type: Some(2),
+                geographic_type: Some(4326),
+                ..GeoKeys::default()
+            },
+            nodata: None,
+            nodata_f64: None,
+            nodata_i64: None,
+            nodata_u64: None,
+            nodata_raw: None,
+            scales: vec![1.0; n_bands],
+            offsets: vec![0.0; n_bands],
+            scales_f64: vec![1.0; n_bands],
+            offsets_f64: vec![0.0; n_bands],
+            band_metadata: vec![Vec::new(); n_bands],
+            band_descriptions: vec![String::new(); n_bands],
+            color_map: None,
+            ifds: vec![ifd].into(),
+        };
+        Arc::new(OpenedCog::from_index(id, uri, index))
+    }
+
+    #[tokio::test]
+    async fn warp_nearest_and_f64_unscale_with_and_without_nodata_override() {
+        let store = MemoryByteStore::new();
+        // 2-band 4x4 Float32 COG on [0, 0, 4, 4] with own nodata = -999.0.
+        // Band 1: [NaN (-999), 1, 2, ..., 15]; Band 2: [10, 11, ..., 25].
+        let mut vals = Vec::with_capacity(32);
+        for i in 0..16 {
+            vals.push(if i == 0 { f64::NAN } else { i as f64 });
+        }
+        for i in 0..16 {
+            vals.push(10.0 + i as f64);
+        }
+        store.insert(
+            "mem://warp_io_unscale.tif",
+            make_cog(
+                &vals,
+                2,
+                4,
+                4,
+                SampleType::Float32,
+                Some(-999.0),
+                [0.0, 0.0, 4.0, 4.0],
+                4326,
+            ),
+        );
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let raw_cog = tiler.open_cog("mem://warp_io_unscale.tif").await.unwrap();
+        let cog = with_scales_offsets(&raw_cog, 9001, vec![0.5, 2.0], vec![10.0, -5.0]);
+        let crs = tiler.get_or_build_crs(&cog).unwrap();
+
+        // 1. unscale=true, nodata=None -> post_nodata is None, scale/offset applied in BandSource.
+        let p32 = warp_nearest(
+            &tiler,
+            &WarpNearestParams {
+                cog: &cog,
+                crs: &crs,
+                bounds: [0.0, 0.0, 4.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                native: (4, 4),
+                path: WarpPath::Direct,
+                unscale: true,
+                pool: false,
+                only: &[],
+                every_pixel: true,
+                nodata: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(p32[0][0].is_nan());
+        assert!((p32[0][4] - (4.0 * 0.5 + 10.0)).abs() < 1e-4);
+        assert!((p32[1][0] - (10.0 * 2.0 - 5.0)).abs() < 1e-4);
+
+        // 2. nodata matching own nodata (-999.0) also takes the post_nodata=None path.
+        let p64_same = warp_nearest_f64(
+            &tiler,
+            &WarpNearestParams {
+                cog: &cog,
+                crs: &crs,
+                bounds: [0.0, 0.0, 4.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                native: (4, 4),
+                path: WarpPath::Direct,
+                unscale: true,
+                pool: true,
+                only: &[],
+                every_pixel: true,
+                nodata: Some(-999.0),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(p64_same[0][0].is_nan());
+        assert!((p64_same[0][4] - 12.0).abs() < 1e-6);
+        assert!((p64_same[1][0] - 15.0).abs() < 1e-6);
+
+        // 3. Partial-overlap bounds [-1, 0, 3, 4] with unscale=true and nodata override = 2.0:
+        //    - col 0 of output is OOB (x in [-1, 0], col < 0) -> must stay NaN (not restored to -999).
+        //    - col 1, row 0 hits source (0, 0) which had own nodata -999 -> restored and unscaled: -999*0.5 + 10 = -489.5.
+        //    - col 3, row 0 hits source (2, 0) which has raw value 2.0 -> masked to NaN.
+        //    - col 2, row 0 hits source (1, 0) which has raw value 1.0 -> unscaled: 1*0.5 + 10 = 10.5.
+        let p32_ovr = warp_nearest(
+            &tiler,
+            &WarpNearestParams {
+                cog: &cog,
+                crs: &crs,
+                bounds: [-1.0, 0.0, 3.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                native: (4, 4),
+                path: WarpPath::Direct,
+                unscale: true,
+                pool: false,
+                only: &[],
+                every_pixel: true,
+                nodata: Some(2.0),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(p32_ovr[0][0].is_nan(), "OOB pixel must remain NaN under post_nodata");
+        assert!(p32_ovr[1][0].is_nan(), "OOB pixel must remain NaN in band 2");
+        assert!((p32_ovr[0][1] - (-489.5)).abs() < 1e-3);
+        assert!((p32_ovr[0][2] - 10.5).abs() < 1e-4);
+        assert!(p32_ovr[0][3].is_nan(), "overridden nodata pixel must be NaN");
+        assert!((p32_ovr[1][1] - 15.0).abs() < 1e-4);
+
+        let p64_ovr = warp_nearest_f64(
+            &tiler,
+            &WarpNearestParams {
+                cog: &cog,
+                crs: &crs,
+                bounds: [-1.0, 0.0, 3.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                native: (4, 4),
+                path: WarpPath::Direct,
+                unscale: true,
+                pool: true,
+                only: &[],
+                every_pixel: true,
+                nodata: Some(2.0),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(p64_ovr[0][0].is_nan());
+        assert!((p64_ovr[0][1] - (-489.5)).abs() < 1e-6);
+        assert!((p64_ovr[0][2] - 10.5).abs() < 1e-6);
+        assert!(p64_ovr[0][3].is_nan());
+        assert!((p64_ovr[1][1] - 15.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn warp_nearest_and_f64_planar_config_band_selection_and_working_bytes_limit() {
+        let store = MemoryByteStore::new();
+        // 3-band 4x4 Planar Uint8 COG stored as 3 separate 16-byte planes.
+        let mut raw = Vec::with_capacity(48);
+        raw.extend(0u8..16);
+        raw.extend(100u8..116);
+        raw.extend(200u8..216);
+        store.insert("mem://warp_io_planar.tif", raw);
+
+        let cog = make_planar_uncompressed_cog(
+            9101,
+            "mem://warp_io_planar.tif",
+            4,
+            4,
+            4,
+            4,
+            3,
+            [0.0, 0.0, 4.0, 4.0],
+            vec![0, 16, 32],
+            vec![16, 16, 16],
+        );
+        let tiler = TilerContext::new(store.clone(), 4 * 1024 * 1024);
+        let crs = tiler.get_or_build_crs(&cog).unwrap();
+
+        // All bands via warp_nearest
+        let all32 = warp_nearest(
+            &tiler,
+            &WarpNearestParams {
+                cog: &cog,
+                crs: &crs,
+                bounds: [0.0, 0.0, 4.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                native: (4, 4),
+                path: WarpPath::Direct,
+                unscale: false,
+                pool: false,
+                only: &[],
+                every_pixel: true,
+                nodata: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(all32.len(), 3);
+        assert_eq!(all32[0][5], 5.0);
+        assert_eq!(all32[1][5], 105.0);
+        assert_eq!(all32[2][5], 205.0);
+
+        // Single band selection (`only: &[2]`) skips fetching planes 0 and 2.
+        let only2_f32 = warp_nearest(
+            &tiler,
+            &WarpNearestParams {
+                cog: &cog,
+                crs: &crs,
+                bounds: [0.0, 0.0, 4.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                native: (4, 4),
+                path: WarpPath::Direct,
+                unscale: false,
+                pool: false,
+                only: &[2],
+                every_pixel: true,
+                nodata: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(only2_f32[0].is_empty());
+        assert_eq!(only2_f32[1][0], 100.0);
+        assert_eq!(only2_f32[1][15], 115.0);
+        assert!(only2_f32[2].is_empty());
+
+        // f64 planar read with band selection
+        let only3_f64 = warp_nearest_f64(
+            &tiler,
+            &WarpNearestParams {
+                cog: &cog,
+                crs: &crs,
+                bounds: [0.0, 0.0, 4.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                native: (4, 4),
+                path: WarpPath::Direct,
+                unscale: false,
+                pool: false,
+                only: &[3],
+                every_pixel: true,
+                nodata: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(only3_f64[0].is_empty());
+        assert!(only3_f64[1].is_empty());
+        assert_eq!(only3_f64[2][0], 200.0);
+        assert_eq!(only3_f64[2][15], 215.0);
+
+        // Planar working-bytes guard: 129 bands * 1024 * 1024 * 4 = 541_065_216 > MAX_WORKING_BYTES (512 MiB).
+        let bands = 129u16;
+        let huge_planar = make_planar_uncompressed_cog(
+            9102,
+            "mem://warp_io_planar_huge.tif",
+            1024,
+            1024,
+            1024,
+            1024,
+            bands,
+            [0.0, 0.0, 4.0, 4.0],
+            vec![0; usize::from(bands)],
+            vec![0; usize::from(bands)],
+        );
+        let err = warp_nearest(
+            &tiler,
+            &WarpNearestParams {
+                cog: &huge_planar,
+                crs: &crs,
+                bounds: [0.0, 0.0, 4.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                native: (1024, 1024),
+                path: WarpPath::Direct,
+                unscale: false,
+                pool: false,
+                only: &[],
+                every_pixel: false,
+                nodata: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, TilerError::BadRequest(msg) if msg.contains("bidx")),
+            "expected BadRequest mentioning bidx, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn warp_nearest_blocks_path_overviews_subsampling_upsampling_and_huge_grid_fallback() {
+        let store = MemoryByteStore::new();
+        // 64x64 tiled Float32 COG with 16x16 tiles and 2x overview pyramid (64x64 -> 32x32 -> 16x16).
+        // Pixel value = row * 100 + col so spatial orientation is verifiable.
+        let mut vals = Vec::with_capacity(64 * 64);
+        for r in 0..64 {
+            for c in 0..64 {
+                vals.push((r * 100 + c) as f64);
+            }
+        }
+        let bytes = write_geotiff_typed_f64_with_nodata_and_options(
+            &vals,
+            1,
+            SampleType::Float32,
+            None,
+            GeoTiffGridSpec {
+                width: 64,
+                height: 64,
+                bbox: [0.0, 0.0, 64.0, 64.0],
+                epsg: 4326,
+                return_mask: false,
+                options: GeoTiffWriteOptions {
+                    tile_size: Some(16),
+                    overviews: true,
+                    ..GeoTiffWriteOptions::default()
+                },
+            },
+        )
+        .to_vec();
+        store.insert("mem://warp_io_tiled_ovr.tif", bytes);
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let cog = tiler.open_cog("mem://warp_io_tiled_ovr.tif").await.unwrap();
+        assert!(cog.index.ifds.len() >= 2, "expected overview IFDs");
+        let crs = tiler.get_or_build_crs(&cog).unwrap();
+
+        // 1. Blocks path downsampling: size=(8, 8), native=(64, 64) -> selects overview (level > 0)
+        //    and exercises reduced grid subsampling (grid_w != width, grid_h != height).
+        let down = warp_nearest(
+            &tiler,
+            &WarpNearestParams {
+                cog: &cog,
+                crs: &crs,
+                bounds: [0.0, 0.0, 64.0, 64.0],
+                mercator: false,
+                size: (8, 8),
+                native: (64, 64),
+                path: WarpPath::Blocks,
+                unscale: false,
+                pool: false,
+                only: &[],
+                every_pixel: false,
+                nodata: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(down[0].len(), 64);
+        assert!(down[0].iter().all(|v| v.is_finite()));
+        // Top-left value should be much smaller than bottom-right value.
+        assert!(down[0][0] < 1000.0);
+        assert!(down[0][63] > 5000.0);
+
+        // 2. Blocks path upsampling: size=(16, 16), native=(8, 8) -> height > grid_h so
+        //    consecutive output rows reuse cached `row_positions` (`grid_row == worked_row`).
+        let up = warp_nearest(
+            &tiler,
+            &WarpNearestParams {
+                cog: &cog,
+                crs: &crs,
+                bounds: [0.0, 0.0, 64.0, 64.0],
+                mercator: false,
+                size: (16, 16),
+                native: (8, 8),
+                path: WarpPath::Blocks,
+                unscale: false,
+                pool: false,
+                only: &[],
+                every_pixel: false,
+                nodata: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(up[0].len(), 256);
+        assert!(up[0].iter().all(|v| v.is_finite()));
+        assert_eq!(up[0][0], up[0][1]);
+        assert_eq!(up[0][0], up[0][16]);
+
+        // 3. Blocks path huge native grid fallback: grid.0 > 16 * MAX_PART_SIDE falls back to Direct grid.
+        let fallback = warp_nearest(
+            &tiler,
+            &WarpNearestParams {
+                cog: &cog,
+                crs: &crs,
+                bounds: [0.0, 0.0, 64.0, 64.0],
+                mercator: false,
+                size: (4, 4),
+                native: (1_000_000, 1_000_000),
+                path: WarpPath::Blocks,
+                unscale: false,
+                pool: false,
+                only: &[],
+                every_pixel: false,
+                nodata: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback[0].len(), 16);
+        assert!(fallback[0].iter().all(|v| v.is_finite()));
+
+        // 4. Direct path across multiple tiles (4x4 tiles at full res).
+        let direct = warp_nearest(
+            &tiler,
+            &WarpNearestParams {
+                cog: &cog,
+                crs: &crs,
+                bounds: [0.0, 0.0, 64.0, 64.0],
+                mercator: false,
+                size: (64, 64),
+                native: (64, 64),
+                path: WarpPath::Direct,
+                unscale: false,
+                pool: false,
+                only: &[],
+                every_pixel: true,
+                nodata: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(direct[0].len(), 64 * 64);
+        assert_eq!(direct[0][0], 0.0);
+        assert_eq!(direct[0][63], 63.0);
+        assert_eq!(direct[0][63 * 64 + 63], 6363.0);
+    }
+
+    #[tokio::test]
+    async fn warp_nearest_and_f64_mercator_fast_path_cross_crs_int32_precision_and_nan_nodata() {
+        let store = MemoryByteStore::new();
+        let (x0, y0) = lonlat_to_mercator_m(0.0, 0.0);
+        let (x1, y1) = lonlat_to_mercator_m(4.0, 4.0);
+
+        // Int32 COG in EPSG:3857 with values > 2^24 (exceeding f32 exact integer precision).
+        let base_i32 = 100_000_001_f64;
+        let i32_vals: Vec<f64> = (0..16).map(|i| base_i32 + f64::from(i)).collect();
+        store.insert(
+            "mem://warp_io_3857_i32.tif",
+            make_cog(&i32_vals, 1, 4, 4, SampleType::Int32, None, [x0, y0, x1, y1], 3857),
+        );
+
+        // Float32 COG with own nodata = NaN.
+        let nan_vals: Vec<f64> = (0..16).map(|i| if i == 0 { f64::NAN } else { f64::from(i) }).collect();
+        store.insert(
+            "mem://warp_io_nan_nodata.tif",
+            make_cog(&nan_vals, 1, 4, 4, SampleType::Float32, Some(f64::NAN), [0.0, 0.0, 4.0, 4.0], 4326),
+        );
+
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let cog_3857 = tiler.open_cog("mem://warp_io_3857_i32.tif").await.unwrap();
+        let crs_3857 = tiler.get_or_build_crs(&cog_3857).unwrap();
+        assert!(matches!(crs_3857, CrsModel::Epsg3857));
+
+        // 1. EPSG:3857 + mercator=true fast path preserves exact Int32 values in f64.
+        let fast = warp_nearest_f64(
+            &tiler,
+            &WarpNearestParams {
+                cog: &cog_3857,
+                crs: &crs_3857,
+                bounds: [x0, y0, x1, y1],
+                mercator: true,
+                size: (4, 4),
+                native: (4, 4),
+                path: WarpPath::Direct,
+                unscale: false,
+                pool: false,
+                only: &[],
+                every_pixel: true,
+                nodata: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fast[0][0], base_i32);
+        assert_eq!(fast[0][1], base_i32 + 1.0);
+        assert_eq!(fast[0][15], base_i32 + 15.0);
+
+        // 2. EPSG:3857 COG warped to WGS84 grid (mercator=false).
+        let cross = warp_nearest(
+            &tiler,
+            &WarpNearestParams {
+                cog: &cog_3857,
+                crs: &crs_3857,
+                bounds: [0.0, 0.0, 4.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                native: (4, 4),
+                path: WarpPath::Direct,
+                unscale: false,
+                pool: false,
+                only: &[],
+                every_pixel: false,
+                nodata: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(cross[0].len(), 16);
+        assert!(cross[0].iter().all(|v| v.is_finite()));
+
+        // 3. warp_nearest_f64 rejects unrepresentable nodata for Int32.
+        let err = warp_nearest_f64(
+            &tiler,
+            &WarpNearestParams {
+                cog: &cog_3857,
+                crs: &crs_3857,
+                bounds: [x0, y0, x1, y1],
+                mercator: true,
+                size: (4, 4),
+                native: (4, 4),
+                path: WarpPath::Direct,
+                unscale: false,
+                pool: false,
+                only: &[],
+                every_pixel: false,
+                nodata: Some(1e15),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(_)));
+
+        // 4. Own nodata = NaN: nodata=Some(NaN) matches own; nodata=Some(5.0) keeps original NaN as NaN.
+        let cog_nan = tiler.open_cog("mem://warp_io_nan_nodata.tif").await.unwrap();
+        let crs_4326 = tiler.get_or_build_crs(&cog_nan).unwrap();
+        let same_nan = warp_nearest(
+            &tiler,
+            &WarpNearestParams {
+                cog: &cog_nan,
+                crs: &crs_4326,
+                bounds: [0.0, 0.0, 4.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                native: (4, 4),
+                path: WarpPath::Direct,
+                unscale: false,
+                pool: false,
+                only: &[],
+                every_pixel: true,
+                nodata: Some(f64::NAN),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(same_nan[0][0].is_nan());
+        assert_eq!(same_nan[0][5], 5.0);
+
+        let override_on_nan = warp_nearest_f64(
+            &tiler,
+            &WarpNearestParams {
+                cog: &cog_nan,
+                crs: &crs_4326,
+                bounds: [0.0, 0.0, 4.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                native: (4, 4),
+                path: WarpPath::Direct,
+                unscale: false,
+                pool: false,
+                only: &[],
+                every_pixel: true,
+                nodata: Some(5.0),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(override_on_nan[0][0].is_nan());
+        assert!(override_on_nan[0][5].is_nan());
+        assert_eq!(override_on_nan[0][6], 6.0);
+    }
+
+    #[tokio::test]
+    async fn resampled_planes_and_f64_unscale_nodata_mask_empty_bands_oob_and_errors() {
+        let store = MemoryByteStore::new();
+        let mut vals = Vec::with_capacity(32);
+        for i in 0..16 {
+            vals.push(f64::from(i));
+        }
+        for i in 0..16 {
+            vals.push(10.0 + f64::from(i));
+        }
+        store.insert(
+            "mem://warp_io_res_scaled.tif",
+            make_cog(&vals, 2, 4, 4, SampleType::Float64, None, [0.0, 0.0, 4.0, 4.0], 4326),
+        );
+        let u8_vals: Vec<f64> = (0..16).map(f64::from).collect();
+        store.insert(
+            "mem://warp_io_res_u8.tif",
+            make_cog(&u8_vals, 1, 4, 4, SampleType::Uint8, None, [0.0, 0.0, 4.0, 4.0], 4326),
+        );
+
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let raw_cog = tiler.open_cog("mem://warp_io_res_scaled.tif").await.unwrap();
+        let cog = with_scales_offsets(&raw_cog, 9201, vec![2.0, 0.5], vec![1.0, 100.0]);
+        let cog_u8 = tiler.open_cog("mem://warp_io_res_u8.tif").await.unwrap();
+
+        // 1. Empty bands slice returns empty Vec for both f32 and f64.
+        let empty32 = resampled_planes(
+            &tiler,
+            &ResampledPlanesParams {
+                cog: &cog,
+                bounds: [0.0, 0.0, 4.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                bands: &[],
+                shape: None,
+                resample: ResampleMode::Nearest,
+                unscale: false,
+                nodata: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(empty32.is_empty());
+
+        let empty64 = resampled_planes_f64(
+            &tiler,
+            &ResampledPlanesParams {
+                cog: &cog,
+                bounds: [0.0, 0.0, 4.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                bands: &[],
+                shape: None,
+                resample: ResampleMode::Nearest,
+                unscale: false,
+                nodata: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(empty64.is_empty());
+
+        // 2. unscale=true + nodata override on resampled_planes and resampled_planes_f64.
+        let u32_out = resampled_planes(
+            &tiler,
+            &ResampledPlanesParams {
+                cog: &cog,
+                bounds: [0.0, 0.0, 4.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                bands: &[1, 2],
+                shape: None,
+                resample: ResampleMode::Nearest,
+                unscale: true,
+                nodata: Some(3.0),
+            },
+        )
+        .await
+        .unwrap();
+        assert!((u32_out[0][0] - 1.0).abs() < 1e-4); // 0*2 + 1
+        assert!(u32_out[0][3].is_nan()); // raw 3.0 masked as nodata
+        assert!((u32_out[1][0] - 105.0).abs() < 1e-4); // 10*0.5 + 100
+
+        let u64_out = resampled_planes_f64(
+            &tiler,
+            &ResampledPlanesParams {
+                cog: &cog,
+                bounds: [0.0, 0.0, 4.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                bands: &[1, 2],
+                shape: None,
+                resample: ResampleMode::Nearest,
+                unscale: true,
+                nodata: Some(3.0),
+            },
+        )
+        .await
+        .unwrap();
+        assert!((u64_out[0][0] - 1.0).abs() < 1e-9);
+        assert!(u64_out[0][3].is_nan());
+        assert!((u64_out[1][0] - 105.0).abs() < 1e-9);
+
+        // 3. PolygonMask on resampled_planes_f64.
+        let poly = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[[0.0, 2.0], [2.0, 2.0], [2.0, 4.0], [0.0, 4.0], [0.0, 2.0]]]
+        });
+        let (mask, _) = PolygonMask::from_geojson_in_crs(&poly, None).unwrap();
+        let masked64 = resampled_planes_f64(
+            &tiler,
+            &ResampledPlanesParams {
+                cog: &cog,
+                bounds: [0.0, 0.0, 4.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                bands: &[2],
+                shape: Some(&mask),
+                resample: ResampleMode::Nearest,
+                unscale: false,
+                nodata: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(masked64[0][0].is_finite());
+        assert!(masked64[0][15].is_nan());
+
+        // 4. resampled_planes_f64 on Uint8 COG (covers f32->f64 fallback if renderer returns RawF32).
+        let u8_f64 = resampled_planes_f64(
+            &tiler,
+            &ResampledPlanesParams {
+                cog: &cog_u8,
+                bounds: [0.0, 0.0, 4.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                bands: &[1],
+                shape: None,
+                resample: ResampleMode::Nearest,
+                unscale: false,
+                nodata: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(u8_f64[0].len(), 16);
+        assert!((u8_f64[0][0] - 0.0).abs() < 1e-6);
+        assert!((u8_f64[0][15] - 15.0).abs() < 1e-6);
+
+        // 5. Out-of-bounds propagates TilerError::NotFound from the shared bbox renderer.
+        let oob64 = resampled_planes_f64(
+            &tiler,
+            &ResampledPlanesParams {
+                cog: &cog,
+                bounds: [40.0, 40.0, 44.0, 44.0],
+                mercator: false,
+                size: (3, 2),
+                bands: &[1],
+                shape: None,
+                resample: ResampleMode::Nearest,
+                unscale: false,
+                nodata: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(oob64, TilerError::NotFound(_)));
+
+        // 6. Invalid band index propagates error.
+        let bad_band = resampled_planes(
+            &tiler,
+            &ResampledPlanesParams {
+                cog: &cog,
+                bounds: [0.0, 0.0, 4.0, 4.0],
+                mercator: false,
+                size: (4, 4),
+                bands: &[99],
+                shape: None,
+                resample: ResampleMode::Nearest,
+                unscale: false,
+                nodata: None,
+            },
+        )
+        .await;
+        assert!(bad_band.is_err());
+    }
 }
