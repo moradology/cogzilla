@@ -173,17 +173,8 @@ pub fn max_decoded_bytes_per_sample(meta: &ArrayMeta) -> Result<usize, ZarrError
     Ok(max_bps)
 }
 
-fn parse_bytes_endian(cfg: &Value) -> Endianness {
-    cfg.get("endian")
-        .and_then(Value::as_str)
-        .map(|e| {
-            if e == "big" {
-                Endianness::Big
-            } else {
-                Endianness::Little
-            }
-        })
-        .unwrap_or(Endianness::Little)
+fn parse_bytes_endian(cfg: &Value) -> Result<Endianness, ZarrError> {
+    crate::parse_bytes_codec_endian(cfg, "codecs[].configuration.endian")
 }
 
 fn resolve_stage_plan(
@@ -240,7 +231,7 @@ fn resolve_stage_plan(
                 StageOp::BitShuffle(elem_size)
             }
             "bytes" => {
-                let endian = parse_bytes_endian(&codec.configuration);
+                let endian = parse_bytes_endian(&codec.configuration)?;
                 wire_endian = endian;
                 StageOp::Bytes(endian)
             }
@@ -684,18 +675,7 @@ pub fn decode_string_chunk(
             }
             "bytes" => {
                 if let (Some((_, swap_unit, _)), Some(exp)) = (fixed_spec, fixed_expected) {
-                    let endian = codec
-                        .configuration
-                        .get("endian")
-                        .and_then(Value::as_str)
-                        .map(|e| {
-                            if e == "big" {
-                                Endianness::Big
-                            } else {
-                                Endianness::Little
-                            }
-                        })
-                        .unwrap_or(Endianness::Little);
+                    let endian = parse_bytes_endian(&codec.configuration)?;
                     ensure_exact_len(&buf, exp, "bytes", chunk_key)?;
                     convert_endian_to_native(&mut buf, swap_unit, endian);
                     endian_handled = true;

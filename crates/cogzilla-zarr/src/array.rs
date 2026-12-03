@@ -352,6 +352,11 @@ impl<'a> ZarrArray<'a> {
         let norm_path = path.trim_matches('/').to_string();
         let meta = match hierarchy.array(&norm_path) {
             Some(m) => m.clone(),
+            None if hierarchy.is_unlistable() => {
+                return Err(ZarrError::UnsupportedOperation {
+                    detail: "Zarr store has no consolidated metadata and does not support directory listing; cannot enumerate group children".into(),
+                });
+            }
             None => {
                 let available = hierarchy
                     .nodes
@@ -623,26 +628,7 @@ impl<'a> ZarrArray<'a> {
         )
         .await?;
 
-        let exact_fill_i64 = if self.meta.dtype == SampleType::Int64 {
-            self.meta.storage_fill_i64()
-        } else {
-            None
-        };
-        let exact_fill_u64 = if self.meta.dtype == SampleType::Uint64 {
-            self.meta.storage_fill_u64()
-        } else {
-            None
-        };
-
-        let data = assemble_window_data(
-            &window,
-            &chunk_window,
-            &planes,
-            self.meta.dtype,
-            self.meta.fill_value,
-            exact_fill_i64,
-            exact_fill_u64,
-        )?;
+        let data = assemble_window_data(&window, &chunk_window, &planes, &self.meta)?;
 
         Ok(ZarrWindow {
             window,
@@ -765,11 +751,21 @@ fn assemble_window_data(
     window: &PixelWindow,
     cw: &ChunkWindow,
     planes: &[Option<Vec<u8>>],
-    dtype: SampleType,
-    fill_value: Option<f64>,
-    exact_fill_i64: Option<i64>,
-    exact_fill_u64: Option<u64>,
+    meta: &ArrayMeta,
 ) -> Result<ZarrWindowData, ZarrError> {
+    let dtype = meta.dtype;
+    let fill_value = meta.fill_value;
+    let exact_fill_i64 = if dtype == SampleType::Int64 {
+        meta.storage_fill_i64()
+    } else {
+        None
+    };
+    let exact_fill_u64 = if dtype == SampleType::Uint64 {
+        meta.storage_fill_u64()
+    } else {
+        None
+    };
+    let complex_fill = meta.storage_fill_complex();
     let out_w = window.width() as usize;
     let out_h = window.height() as usize;
     let total = out_w
@@ -924,7 +920,8 @@ fn assemble_window_data(
             Ok(ZarrWindowData::F64(out))
         }
         SampleType::CInt16 => {
-            let fill = (fv as f32, 0.0_f32);
+            let (re, im) = complex_fill.unwrap_or((fv, 0.0));
+            let fill = (re as f32, im as f32);
             let mut out = vec![fill; total];
             copy_into(&mut |dst_idx, bytes| {
                 for (i, c) in bytes.chunks_exact(4).enumerate() {
@@ -936,7 +933,8 @@ fn assemble_window_data(
             Ok(ZarrWindowData::ComplexF32(out))
         }
         SampleType::CFloat32 => {
-            let fill = (fv as f32, 0.0_f32);
+            let (re, im) = complex_fill.unwrap_or((fv, 0.0));
+            let fill = (re as f32, im as f32);
             let mut out = vec![fill; total];
             copy_into(&mut |dst_idx, bytes| {
                 for (i, c) in bytes.chunks_exact(8).enumerate() {
@@ -948,7 +946,7 @@ fn assemble_window_data(
             Ok(ZarrWindowData::ComplexF32(out))
         }
         SampleType::CInt32 => {
-            let fill = (fv, 0.0_f64);
+            let fill = complex_fill.unwrap_or((fv, 0.0));
             let mut out = vec![fill; total];
             copy_into(&mut |dst_idx, bytes| {
                 for (i, c) in bytes.chunks_exact(8).enumerate() {
@@ -960,7 +958,7 @@ fn assemble_window_data(
             Ok(ZarrWindowData::ComplexF64(out))
         }
         SampleType::CFloat64 => {
-            let fill = (fv, 0.0_f64);
+            let fill = complex_fill.unwrap_or((fv, 0.0));
             let mut out = vec![fill; total];
             copy_into(&mut |dst_idx, bytes| {
                 for (i, c) in bytes.chunks_exact(16).enumerate() {

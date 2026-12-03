@@ -41,9 +41,28 @@ pub struct ShardingConfig {
 impl ShardingConfig {
     /// Inspect `meta.codecs` and parse `sharding_indexed` if present.
     pub fn from_meta(meta: &ArrayMeta) -> Result<Option<Self>, ZarrError> {
-        let Some(spec) = meta.codecs.iter().find(|c| c.name == "sharding_indexed") else {
+        let Some((shard_pos, spec)) = meta
+            .codecs
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.name == "sharding_indexed")
+        else {
             return Ok(None);
         };
+        if meta.codecs.len() > 1 {
+            let others: Vec<&str> = meta
+                .codecs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != shard_pos)
+                .map(|(_, c)| c.name.as_str())
+                .collect();
+            return Err(ZarrError::UnsupportedOperation {
+                detail: format!(
+                    "outer codecs around sharding_indexed are not supported: {others:?}"
+                ),
+            });
+        }
         let cfg = &spec.configuration;
         let inner_chunk_shape = cfg
             .get("chunk_shape")
@@ -85,8 +104,24 @@ impl ShardingConfig {
         }
 
         let inner_codecs = parse_codec_list(cfg.get("codecs"), "sharding_indexed.codecs")?;
+        for c in &inner_codecs {
+            if c.name == "bytes" {
+                crate::parse_bytes_codec_endian(
+                    &c.configuration,
+                    "sharding_indexed.codecs[].configuration.endian",
+                )?;
+            }
+        }
         let index_codecs =
             parse_codec_list(cfg.get("index_codecs"), "sharding_indexed.index_codecs")?;
+        for c in &index_codecs {
+            if c.name == "bytes" {
+                crate::parse_bytes_codec_endian(
+                    &c.configuration,
+                    "sharding_indexed.index_codecs[].configuration.endian",
+                )?;
+            }
+        }
 
         let index_location = match cfg.get("index_location").and_then(Value::as_str) {
             None | Some("end") => IndexLocation::End,
@@ -411,7 +446,7 @@ pub(crate) async fn fetch_sharded_inner_chunk_raw(
     };
 
     let Some(shard_index) = index_cache.get_or_fetch(store, &shard_key, cfg).await? else {
-        return if meta.fill_value.is_some() {
+        return if meta.has_fill_value() {
             Ok(None)
         } else {
             Err(ZarrError::MissingChunk {
@@ -443,7 +478,7 @@ pub(crate) async fn fetch_sharded_inner_chunk_raw(
             })?;
     }
     let Some((offset, nbytes)) = shard_index.entries.get(flat).copied().flatten() else {
-        return if meta.fill_value.is_some() {
+        return if meta.has_fill_value() {
             Ok(None)
         } else {
             Err(ZarrError::MissingChunk {
@@ -575,7 +610,7 @@ pub(crate) async fn fetch_sharded_raw_batch(
         }
     }
 
-    let has_fill = meta.fill_value.is_some();
+    let has_fill = meta.has_fill_value();
     let concurrency = max_concurrency.max(1);
     let total_inner_chunks = cfg.inner_chunk_count();
     let uncompressed_shard_bytes = meta

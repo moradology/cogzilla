@@ -1479,7 +1479,7 @@ where
         local_non_spatial.push((ax, (idx % cd) as usize));
     }
 
-    let has_fill = meta.fill_value.is_some();
+    let has_fill = meta.has_fill_value();
     let prefix = array_prefix.trim_matches('/');
     let concurrency = max_concurrency.max(1);
     let index_cache = Arc::new(ShardIndexCache::new());
@@ -1770,6 +1770,7 @@ async fn fetch_nd_chunk_raw(
     idx: &[u64],
     has_fill: bool,
 ) -> Result<Option<(Vec<u8>, String)>, ZarrError> {
+    meta.require_readable()?;
     if let Some(scfg) = sharding {
         return fetch_sharded_inner_chunk_raw(store, prefix, meta, scfg, index_cache, idx).await;
     }
@@ -2025,7 +2026,7 @@ impl TemporalChunkPlan {
             nd_f16,
             nd_f16_values,
             scale_offset_f64,
-            has_fill: meta.fill_value.is_some(),
+            has_fill: meta.has_fill_value(),
             tz_groups,
         })
     }

@@ -1049,7 +1049,7 @@ pub async fn read_coord_1d_values_with_caps(
     let payloads = crate::virtual_store::fetch_chunk_payloads(
         store,
         &keys,
-        meta.fill_value.is_some(),
+        meta.has_fill_value(),
         16,
     )
     .await?;

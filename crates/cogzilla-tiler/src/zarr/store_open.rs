@@ -168,6 +168,7 @@ fn local_store_validator(root: &std::path::Path, hierarchy: &ZarrHierarchy) -> S
             let hash = local_zarr_meta_hash(&entries);
             format!("fs:v2walk:{hash:016x}:{}", entries.len())
         }
+        OpenMode::V2Unlistable | OpenMode::V3Unlistable => local_zarr_stale_validator(),
         OpenMode::V3Walked => {
             let Some(root_stamp) = local_path_stamp(&root.join("zarr.json")) else {
                 return "fs:none".to_string();

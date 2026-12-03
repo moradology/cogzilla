@@ -29,9 +29,15 @@ pub enum ZarrNode {
 pub enum OpenMode {
     V3Consolidated,
     V3Walked,
+    /// Unconsolidated v3 group on a store whose [`ZarrStore::list_dir`] returned `None`,
+    /// so child nodes could not be enumerated.
+    V3Unlistable,
     V3RootArray,
     V2Consolidated,
     V2Walked,
+    /// Unconsolidated v2 group on a store whose [`ZarrStore::list_dir`] returned `None`,
+    /// so child nodes could not be enumerated.
+    V2Unlistable,
     V2RootArray,
 }
 
@@ -89,14 +95,20 @@ impl ZarrHierarchy {
             let attrs = fetch_v2_attrs(store, "").await?;
             let mut nodes = BTreeMap::new();
             nodes.insert(String::new(), ZarrNode::Group(GroupMeta { attributes: attrs }));
-            walk_v2_group(store, "", &mut nodes).await?;
+            let listing_complete = walk_v2_group(store, "", &mut nodes).await?;
+            let open_mode = if listing_complete {
+                OpenMode::V2Walked
+            } else {
+                OpenMode::V2Unlistable
+            };
             tracing::debug!(
                 nodes = nodes.len(),
+                ?open_mode,
                 "opened Zarr v2 hierarchy by walking unconsolidated groups"
             );
             return Ok(ZarrHierarchy {
                 version: ZarrVersion::V2,
-                open_mode: OpenMode::V2Walked,
+                open_mode,
                 nodes,
             });
         }
@@ -201,14 +213,20 @@ impl ZarrHierarchy {
         }
 
         // Unconsolidated v3: walk child directories
-        walk_v3_group(store, "", &mut nodes).await?;
+        let listing_complete = walk_v3_group(store, "", &mut nodes).await?;
+        let open_mode = if listing_complete {
+            OpenMode::V3Walked
+        } else {
+            OpenMode::V3Unlistable
+        };
         tracing::debug!(
             nodes = nodes.len(),
+            ?open_mode,
             "opened Zarr v3 hierarchy by walking unconsolidated groups"
         );
         Ok(ZarrHierarchy {
             version: ZarrVersion::V3,
-            open_mode: OpenMode::V3Walked,
+            open_mode,
             nodes,
         })
     }
@@ -279,6 +297,18 @@ impl ZarrHierarchy {
         matches!(
             self.open_mode,
             OpenMode::V2Consolidated | OpenMode::V3Consolidated
+        )
+    }
+
+    /// True if the store has no consolidated metadata and directory listing was unsupported
+    /// (`ZarrStore::list_dir` returned `Ok(None)`), leaving the group hierarchy incomplete.
+    ///
+    /// A genuinely empty group on a listing-capable store returns `false` (its `open_mode` is
+    /// [`OpenMode::V2Walked`] or [`OpenMode::V3Walked`]).
+    pub fn is_unlistable(&self) -> bool {
+        matches!(
+            self.open_mode,
+            OpenMode::V2Unlistable | OpenMode::V3Unlistable
         )
     }
 
@@ -469,10 +499,12 @@ async fn walk_v3_group(
     store: &dyn ZarrStore,
     prefix: &str,
     nodes: &mut BTreeMap<String, ZarrNode>,
-) -> Result<(), ZarrError> {
+) -> Result<bool, ZarrError> {
+    let mut listing_complete = true;
     let mut stack = vec![prefix.to_string()];
     while let Some(dir) = stack.pop() {
         let Some(children) = store.list_dir(&dir).await? else {
+            listing_complete = false;
             continue;
         };
         for child in children {
@@ -505,17 +537,19 @@ async fn walk_v3_group(
             }
         }
     }
-    Ok(())
+    Ok(listing_complete)
 }
 
 async fn walk_v2_group(
     store: &dyn ZarrStore,
     prefix: &str,
     nodes: &mut BTreeMap<String, ZarrNode>,
-) -> Result<(), ZarrError> {
+) -> Result<bool, ZarrError> {
+    let mut listing_complete = true;
     let mut stack = vec![prefix.to_string()];
     while let Some(dir) = stack.pop() {
         let Some(children) = store.list_dir(&dir).await? else {
+            listing_complete = false;
             continue;
         };
         for child in children {
@@ -540,7 +574,7 @@ async fn walk_v2_group(
             }
         }
     }
-    Ok(())
+    Ok(listing_complete)
 }
 
 fn validate_v2_group(raw: &[u8]) -> Result<(), ZarrError> {

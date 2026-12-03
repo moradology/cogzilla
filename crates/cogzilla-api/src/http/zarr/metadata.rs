@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_tiler::DatasetReader;
-use cogzilla_tiler::deps::zarr::{ZarrError, select_variable};
+use cogzilla_tiler::deps::zarr::{ZarrError, ZarrHierarchy, select_variable};
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::Response;
@@ -79,11 +79,21 @@ pub(super) async fn handle_validate(
     Ok(json_ok(&body, "application/json"))
 }
 
+fn require_listable_hierarchy(hierarchy: &ZarrHierarchy) -> Result<(), ZarrError> {
+    if hierarchy.is_unlistable() {
+        return Err(ZarrError::UnsupportedOperation {
+            detail: "Zarr store has no consolidated metadata and does not support directory listing; cannot enumerate group children".into(),
+        });
+    }
+    Ok(())
+}
+
 pub(super) async fn handle_dataset_keys(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (_, hierarchy, _) = open_store_and_hierarchy(engine, q).await?;
+    require_listable_hierarchy(&hierarchy)?;
     Ok(json_ok(&json!(hierarchy.group(q.zp.group.as_deref())?.data_variables()), "application/json"))
 }
 
@@ -92,6 +102,7 @@ pub(super) async fn handle_dataset_dimensions(
     q: &ZarrQuery,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (_, hierarchy, _) = open_store_and_hierarchy(engine, q).await?;
+    require_listable_hierarchy(&hierarchy)?;
     Ok(json_ok(&json!(hierarchy.group(q.zp.group.as_deref())?.dimensions()), "application/json"))
 }
 
@@ -100,6 +111,7 @@ pub(super) async fn handle_dataset_dict(
     q: &ZarrQuery,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (_, hierarchy, _) = open_store_and_hierarchy(engine, q).await?;
+    require_listable_hierarchy(&hierarchy)?;
     let group = hierarchy.group(q.zp.group.as_deref())?;
     Ok(json_ok(&cogzilla_tiler::zarr::build_zarr_dataset_dict_json(&group), "application/json"))
 }

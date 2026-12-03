@@ -602,22 +602,49 @@ fn itoa(v: u64) -> String {
     v.to_string()
 }
 
-/// Typed Zarr storage `fill_value`, preserving exact 64-bit integer values above `2^53`.
+/// Typed Zarr storage `fill_value`, preserving exact 64-bit integer values above `2^53` and
+/// complex `(re, im)` pairs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StorageFillValue {
     Float(f64),
     Int64(i64),
     Uint64(u64),
+    Complex(f64, f64),
 }
 
 impl StorageFillValue {
     /// Lossy `f64` view of this storage fill value (used by float pipelines and legacy accessors).
+    /// For [`StorageFillValue::Complex`], returns the real component.
     #[inline]
     pub fn as_f64(self) -> f64 {
         match self {
             Self::Float(v) => v,
             Self::Int64(v) => v as f64,
             Self::Uint64(v) => v as f64,
+            Self::Complex(re, _) => re,
+        }
+    }
+
+    /// Scalar `f64` view when representable without discarding a nonzero imaginary part.
+    #[inline]
+    pub fn as_scalar_f64(self) -> Option<f64> {
+        match self {
+            Self::Float(v) => Some(v),
+            Self::Int64(v) => Some(v as f64),
+            Self::Uint64(v) => Some(v as f64),
+            Self::Complex(re, 0.0) => Some(re),
+            Self::Complex(_, _) => None,
+        }
+    }
+
+    /// Complex `(re, im)` view of this storage fill value.
+    #[inline]
+    pub fn as_complex(self) -> (f64, f64) {
+        match self {
+            Self::Complex(re, im) => (re, im),
+            Self::Float(v) => (v, 0.0),
+            Self::Int64(v) => (v as f64, 0.0),
+            Self::Uint64(v) => (v as f64, 0.0),
         }
     }
 
@@ -628,6 +655,7 @@ impl StorageFillValue {
             Self::Int64(v) => Some(v),
             Self::Uint64(v) => i64::try_from(v).ok(),
             Self::Float(v) => cogzilla_raster::exact_i64_from_f64(v),
+            Self::Complex(_, _) => None,
         }
     }
 
@@ -638,6 +666,7 @@ impl StorageFillValue {
             Self::Uint64(v) => Some(v),
             Self::Int64(v) => u64::try_from(v).ok(),
             Self::Float(v) => cogzilla_raster::exact_u64_from_f64(v),
+            Self::Complex(_, _) => None,
         }
     }
 }
@@ -694,6 +723,10 @@ pub struct UnreadableArray {
     /// When set, the array names a codec id this build does not implement, and
     /// [`ArrayMeta::require_readable`] returns [`ZarrError::UnsupportedCodecId`].
     pub unsupported_codec: Option<String>,
+    /// When set, the array uses an unsupported Zarr layout or encoding feature (such as a
+    /// non-`regular` `chunk_grid.name` or a custom `chunk_key_encoding.name`), and
+    /// [`ArrayMeta::require_readable`] returns [`ZarrError::UnsupportedOperation`].
+    pub unsupported_operation: Option<String>,
 }
 
 impl UnreadableArray {
@@ -703,6 +736,7 @@ impl UnreadableArray {
             detail,
             unsupported_dtype: None,
             unsupported_codec: None,
+            unsupported_operation: None,
         }
     }
 
@@ -712,6 +746,7 @@ impl UnreadableArray {
             detail: format!("unsupported codec id {codec} (accepted ids: {})", V2_CODEC_IDS.join(", ")),
             unsupported_dtype: None,
             unsupported_codec: Some(codec),
+            unsupported_operation: None,
         }
     }
 
@@ -721,6 +756,17 @@ impl UnreadableArray {
             detail: format!("unsupported data type {dtype_name}"),
             unsupported_dtype: Some(dtype_name),
             unsupported_codec: None,
+            unsupported_operation: None,
+        }
+    }
+
+    fn unsupported_operation(field: &'static str, detail: String) -> Self {
+        Self {
+            field,
+            detail: detail.clone(),
+            unsupported_dtype: None,
+            unsupported_codec: None,
+            unsupported_operation: Some(detail),
         }
     }
 }
@@ -744,8 +790,8 @@ impl ArrayMeta {
         Self::from_v2_value_listed(&v, attrs_val.as_ref())
     }
 
-    /// The error every read of this array returns, if its metadata (codec chain, data type, or
-    /// CF fill attributes) cannot be decoded.
+    /// The error every read of this array returns, if its metadata (codec chain, data type,
+    /// chunk layout/key encoding, or CF fill attributes) cannot be decoded.
     pub fn require_readable(&self) -> Result<(), ZarrError> {
         match self.unreadable.as_deref() {
             None => Ok(()),
@@ -757,6 +803,10 @@ impl ArrayMeta {
                         field: why.field,
                         codec: codec.clone(),
                         supported: V2_CODEC_IDS.join(", "),
+                    })
+                } else if let Some(detail) = &why.unsupported_operation {
+                    Err(ZarrError::UnsupportedOperation {
+                        detail: detail.clone(),
                     })
                 } else {
                     Err(ZarrError::BadField {
@@ -955,20 +1005,34 @@ impl ArrayMeta {
         }
         let fill_value_typed = if has_unsupported_dtype || string_dtype.is_some() {
             None
+        } else if let Some(fv) = v.get("fill_value") {
+            decode_storage_fill_value(fv, dtype, endianness, cf_unsigned).map_err(|detail| {
+                ZarrError::BadField {
+                    field: "fill_value",
+                    detail,
+                }
+            })?
         } else {
-            v.get("fill_value")
-                .and_then(|fv| {
-                    decode_storage_fill_value(fv, dtype, endianness, cf_unsigned)
-                        .ok()
-                        .flatten()
-                })
+            None
         };
-        let fill_value = fill_value_typed.map(StorageFillValue::as_f64);
+        let fill_value = fill_value_typed.and_then(StorageFillValue::as_scalar_f64);
         // xarray records dimension names in v2 stores under this attribute.
-        let dimension_names = attributes.get("_ARRAY_DIMENSIONS").and_then(|v| {
-            v.as_array()
-                .map(|a| a.iter().map(|n| n.as_str().map(str::to_string)).collect())
-        });
+        let dimension_names = match attributes.get("_ARRAY_DIMENSIONS") {
+            Some(Value::Array(a)) => {
+                if a.len() != shape.len() {
+                    return Err(ZarrError::BadField {
+                        field: "_ARRAY_DIMENSIONS",
+                        detail: format!(
+                            "_ARRAY_DIMENSIONS length {} does not match array rank {}",
+                            a.len(),
+                            shape.len()
+                        ),
+                    });
+                }
+                Some(a.iter().map(|n| n.as_str().map(str::to_string)).collect())
+            }
+            _ => None,
+        };
 
         Ok(ArrayMeta {
             version: ZarrVersion::V2,
@@ -1056,14 +1120,44 @@ impl ArrayMeta {
         let grid = v.get("chunk_grid").ok_or(ZarrError::MissingField {
             field: "chunk_grid",
         })?;
-        let chunk_shape = grid
-            .get("configuration")
-            .map(|c| u64_vec(c, "chunk_shape"))
-            .transpose()?
-            .ok_or(ZarrError::MissingField {
-                field: "chunk_grid.configuration.chunk_shape",
-            })?;
-        validate_shape_and_chunks(&shape, &chunk_shape)?;
+        let chunk_grid_name = match grid.get("name") {
+            None => {
+                return Err(ZarrError::MissingField {
+                    field: "chunk_grid.name",
+                });
+            }
+            Some(Value::String(s)) => s.as_str(),
+            Some(other) => {
+                return Err(ZarrError::BadField {
+                    field: "chunk_grid.name",
+                    detail: format!("expected chunk_grid.name string, got {other}"),
+                });
+            }
+        };
+        let chunk_shape = if chunk_grid_name == "regular" {
+            let cs = grid
+                .get("configuration")
+                .map(|c| u64_vec(c, "chunk_shape"))
+                .transpose()?
+                .ok_or(ZarrError::MissingField {
+                    field: "chunk_grid.configuration.chunk_shape",
+                })?;
+            validate_shape_and_chunks(&shape, &cs)?;
+            cs
+        } else {
+            unreadable.get_or_insert_with(|| {
+                UnreadableArray::unsupported_operation(
+                    "chunk_grid.name",
+                    format!(
+                        "unsupported chunk_grid {chunk_grid_name:?} (only \"regular\" is supported)"
+                    ),
+                )
+            });
+            grid.get("configuration")
+                .and_then(|c| u64_vec(c, "chunk_shape").ok())
+                .filter(|cs| cs.len() == shape.len() && cs.iter().all(|&d| d > 0))
+                .unwrap_or_else(|| shape.iter().map(|&d| d.max(1)).collect())
+        };
 
         let mut codecs = Vec::new();
         if let Some(list) = v.get("codecs").and_then(Value::as_array) {
@@ -1072,23 +1166,36 @@ impl ArrayMeta {
             }
         }
         // v3 states byte order in the `bytes` codec rather than in the dtype.
-        let endianness = codecs
-            .iter()
-            .find(|c| c.name == "bytes")
-            .and_then(|c| c.configuration.get("endian").and_then(Value::as_str))
-            .map(|e| {
-                if e == "big" {
-                    Endianness::Big
-                } else {
-                    Endianness::Little
+        let mut endianness = Endianness::Little;
+        let mut seen_bytes_endian = false;
+        for c in &codecs {
+            if c.name == "bytes" {
+                let parsed =
+                    parse_bytes_codec_endian(&c.configuration, "codecs[].configuration.endian")?;
+                if !seen_bytes_endian {
+                    endianness = parsed;
+                    seen_bytes_endian = true;
                 }
-            })
-            .unwrap_or(Endianness::Little);
+            }
+        }
 
         let chunk_key = match v.get("chunk_key_encoding") {
             None => ChunkKeyEncoding::Default { separator: '/' },
             Some(enc) => {
-                let name = enc.get("name").and_then(Value::as_str).unwrap_or("default");
+                let name = match enc.get("name") {
+                    None => {
+                        return Err(ZarrError::MissingField {
+                            field: "chunk_key_encoding.name",
+                        });
+                    }
+                    Some(Value::String(s)) => s.as_str(),
+                    Some(other) => {
+                        return Err(ZarrError::BadField {
+                            field: "chunk_key_encoding.name",
+                            detail: format!("expected chunk_key_encoding.name string, got {other}"),
+                        });
+                    }
+                };
                 let separator = enc
                     .get("configuration")
                     .and_then(|c| c.get("separator"))
@@ -1098,18 +1205,63 @@ impl ArrayMeta {
                     "v2" => ChunkKeyEncoding::V2 {
                         separator: separator.unwrap_or('.'),
                     },
-                    _ => ChunkKeyEncoding::Default {
+                    "default" => ChunkKeyEncoding::Default {
                         separator: separator.unwrap_or('/'),
                     },
+                    other => {
+                        unreadable.get_or_insert_with(|| {
+                            UnreadableArray::unsupported_operation(
+                                "chunk_key_encoding.name",
+                                format!(
+                                    "unsupported chunk_key_encoding {other:?} (supported: \"default\", \"v2\")"
+                                ),
+                            )
+                        });
+                        ChunkKeyEncoding::Default {
+                            separator: separator.unwrap_or('/'),
+                        }
+                    }
                 }
             }
         };
 
-        let dimension_names = v.get("dimension_names").and_then(Value::as_array).map(|a| {
-            a.iter()
-                .map(|n| n.as_str().map(str::to_string))
-                .collect::<Vec<_>>()
-        });
+        let dimension_names = match v.get("dimension_names") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(a)) => {
+                if a.len() != shape.len() {
+                    return Err(ZarrError::BadField {
+                        field: "dimension_names",
+                        detail: format!(
+                            "dimension_names length {} does not match array rank {}",
+                            a.len(),
+                            shape.len()
+                        ),
+                    });
+                }
+                let mut names = Vec::with_capacity(a.len());
+                for item in a {
+                    match item {
+                        Value::Null => names.push(None),
+                        Value::String(s) => names.push(Some(s.clone())),
+                        other => {
+                            return Err(ZarrError::BadField {
+                                field: "dimension_names",
+                                detail: format!(
+                                    "expected string or null in dimension_names, got {other}"
+                                ),
+                            });
+                        }
+                    }
+                }
+                Some(names)
+            }
+            Some(other) => {
+                return Err(ZarrError::BadField {
+                    field: "dimension_names",
+                    detail: format!("expected array or null for dimension_names, got {other}"),
+                });
+            }
+        };
 
         let attributes = v.get("attributes").map(object_map).unwrap_or_default();
         let (dtype, cf_unsigned) = if has_unsupported_dtype {
@@ -1124,15 +1276,17 @@ impl ArrayMeta {
         }
         let fill_value_typed = if has_unsupported_dtype || string_dtype.is_some() {
             None
+        } else if let Some(fv) = v.get("fill_value") {
+            decode_storage_fill_value(fv, dtype, endianness, cf_unsigned).map_err(|detail| {
+                ZarrError::BadField {
+                    field: "fill_value",
+                    detail,
+                }
+            })?
         } else {
-            v.get("fill_value")
-                .and_then(|fv| {
-                    decode_storage_fill_value(fv, dtype, endianness, cf_unsigned)
-                        .ok()
-                        .flatten()
-                })
+            None
         };
-        let fill_value = fill_value_typed.map(StorageFillValue::as_f64);
+        let fill_value = fill_value_typed.and_then(StorageFillValue::as_scalar_f64);
 
         Ok(ArrayMeta {
             version: ZarrVersion::V3,
@@ -1150,6 +1304,21 @@ impl ArrayMeta {
             unreadable: unreadable.map(Box::new),
             cf_unsigned,
         })
+    }
+
+    /// True when the array declares a storage `fill_value` (scalar or complex).
+    #[inline]
+    pub fn has_fill_value(&self) -> bool {
+        self.fill_value_typed.is_some() || self.fill_value.is_some()
+    }
+
+    /// Complex `(re, im)` storage `fill_value`, falling back to `(fill_value, 0.0)` for manually
+    /// constructed [`ArrayMeta`] fixtures.
+    #[inline]
+    pub fn storage_fill_complex(&self) -> Option<(f64, f64)> {
+        self.fill_value_typed
+            .map(StorageFillValue::as_complex)
+            .or_else(|| self.fill_value.map(|re| (re, 0.0)))
     }
 
     /// Exact signed 64-bit storage `fill_value` (preserving values with `|v| >= 2^53`), falling
@@ -1531,9 +1700,28 @@ fn validate_cf_fill_attrs(
     Ok(())
 }
 
+/// Parse and validate the optional `"endian"` field of a Zarr v3 `bytes` codec configuration.
+///
+/// Missing or `null` `"endian"` defaults to [`Endianness::Little`] (valid for single-byte dtypes);
+/// any value other than `"little"` or `"big"` is rejected with [`ZarrError::BadField`].
+pub(crate) fn parse_bytes_codec_endian(
+    cfg: &Value,
+    field: &'static str,
+) -> Result<Endianness, ZarrError> {
+    match cfg.get("endian") {
+        None | Some(Value::Null) => Ok(Endianness::Little),
+        Some(Value::String(s)) if s == "little" => Ok(Endianness::Little),
+        Some(Value::String(s)) if s == "big" => Ok(Endianness::Big),
+        Some(other) => Err(ZarrError::BadField {
+            field,
+            detail: format!("expected \"little\" or \"big\", got {other}"),
+        }),
+    }
+}
+
 /// Decode a Zarr storage `fill_value` into a typed [`StorageFillValue`], preserving exact
-/// 64-bit integer values (`Int64`/`Uint64`) across JSON numbers, numeric strings, and
-/// `_Unsigned` reinterpretation.
+/// 64-bit integer values (`Int64`/`Uint64`) and complex `(re, im)` pairs across JSON numbers,
+/// numeric strings, `[re, im]` arrays, and `_Unsigned` reinterpretation.
 fn decode_storage_fill_value(
     v: &Value,
     dtype: SampleType,
@@ -1544,6 +1732,30 @@ fn decode_storage_fill_value(
         return Ok(None);
     }
     match dtype {
+        SampleType::CFloat32 | SampleType::CFloat64 | SampleType::CInt16 | SampleType::CInt32 => {
+            let comp_dtype = match dtype {
+                SampleType::CFloat32 => SampleType::Float32,
+                SampleType::CFloat64 => SampleType::Float64,
+                SampleType::CInt16 => SampleType::Int16,
+                SampleType::CInt32 => SampleType::Int32,
+                _ => unreachable!(),
+            };
+            match v {
+                Value::Array(parts) if parts.len() == 2 => {
+                    let re = decode_fill_value(&parts[0], comp_dtype, endianness)?.ok_or_else(
+                        || "complex fill_value real component cannot be null".to_string(),
+                    )?;
+                    let im = decode_fill_value(&parts[1], comp_dtype, endianness)?.ok_or_else(
+                        || "complex fill_value imaginary component cannot be null".to_string(),
+                    )?;
+                    Ok(Some(StorageFillValue::Complex(re, im)))
+                }
+                other => Err(format!(
+                    "expected 2-element [re, im] array for {} fill_value, got {other}",
+                    dtype.numpy_name()
+                )),
+            }
+        }
         SampleType::Int64 => match v {
             Value::Number(n) => {
                 if let Some(i) = n.as_i64() {

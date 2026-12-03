@@ -92,6 +92,12 @@ pub fn select_variable<'a>(
         return build_selected(String::new(), String::new(), root_arr);
     }
 
+    if hierarchy.is_unlistable() {
+        return Err(ZarrError::UnsupportedOperation {
+            detail: "Zarr store has no consolidated metadata and does not support directory listing; cannot enumerate group children".into(),
+        });
+    }
+
     let group = hierarchy.group(group_path)?;
     select_variable_in_group(&group, variable)
 }
@@ -167,6 +173,17 @@ fn build_selected<'a>(
 pub fn arrange_dims(meta: &ArrayMeta) -> Result<ArrangedDims, ZarrError> {
     meta.require_renderable_rank()?;
     let rank = meta.rank();
+    if let Some(names) = &meta.dimension_names
+        && names.len() != rank
+    {
+        return Err(ZarrError::BadField {
+            field: "dimension_names",
+            detail: format!(
+                "dimension_names length {} does not match array rank {rank}",
+                names.len()
+            ),
+        });
+    }
     let dim_names: Vec<Option<String>> = meta
         .dimension_names
         .clone()
