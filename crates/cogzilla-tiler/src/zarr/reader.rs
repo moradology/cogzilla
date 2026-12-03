@@ -24,6 +24,7 @@ use crate::plan::{
     PointResult, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat,
 };
 use crate::reader::{DatasetReader, json_to_band_stats};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::vector::{
     ContourExtractSpec as VecContourSpec, VectorExtractMode as VecExtractMode,
     extract_vector_geojson, extract_vector_mvt,
@@ -36,6 +37,7 @@ use super::grid_plan::{wgs84_bounds_for_geo, zoom_range_for_zarr_geo};
 use super::metadata::{
     ZarrMultiscaleTileParams, resolve_default_multiscale_group, resolve_multiscale_group_for_tile,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use super::ops::eval_scalar_plane_expr_f64;
 use super::render::{
     ZarrAlg, ZarrBandSelection, ZarrCoordsRenderParams, ZarrRectScalarParams, ZarrRenderOpts,
@@ -68,7 +70,7 @@ fn finite_alpha_mask<T: Copy>(vals: &[T], is_finite: impl Fn(T) -> bool) -> Rast
 
 /// High-level Zarr dataset reader implementing [`DatasetReader`],
 /// multidimensional Zarr reads, and chunk-amortized [`Self::timeseries_at_points`] /
-/// [`Self::timeseries_over_zones`] APIs (#855).
+/// [`Self::timeseries_over_zones`] APIs.
 #[derive(Clone)]
 pub struct ZarrReader<S: ByteStore> {
     pub asset: Arc<OpenedZarrAsset<S>>,
@@ -213,8 +215,8 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         }))
     }
 
-    /// Open a [`ZarrReader<S>`] preserving exact [`ZarrError`] variants (e.g. for `/zarr/*` HTTP
-    /// status mapping). Respects `opts.default_multiscale` when resolving the active group.
+    /// Open a [`ZarrReader<S>`] preserving exact [`ZarrError`] variants.
+    /// Respects `opts.default_multiscale` when resolving the active group.
     #[allow(clippy::too_many_arguments)]
     pub async fn open_zarr(
         store: &S,
@@ -981,7 +983,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         .await
     }
 
-    /// Compute whole-array TiTiler statistics JSON across one or more `(band_name, selection)`
+    /// Compute whole-array band statistics JSON across one or more `(band_name, selection)`
     /// slices, optionally evaluating a pointwise `expression`.
     pub async fn whole_statistics_bands_json(
         &self,
@@ -1078,7 +1080,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         .await
     }
 
-    /// Compute whole-array TiTiler statistics JSON (`{ "b1": ... }`) using the GPU reducer when
+    /// Compute whole-array band statistics JSON (`{ "b1": ... }`) using the GPU reducer when
     /// available and supporting temporal reductions and wide `f64` dtypes.
     pub async fn whole_statistics_json(
         &self,
@@ -1472,7 +1474,8 @@ mod tests {
             "expected explicit unsupported CRS BadRequest, got {crs_err:?}"
         );
 
-        let (adapter, hierarchy, validator) = crate::zarr::open_store_and_hierarchy_url(
+        let (adapter, hierarchy, validator) =
+            super::super::store_open::open_store_and_hierarchy_url(
                 &mem,
                 &caches,
                 "mem://bad_crs.zarr",
