@@ -444,70 +444,18 @@ pub fn encode_zarr_plane_typed(
     )
 }
 
-/// Encode a sampled Zarr scalar plane (plus optional expression / algorithm) as raw
-/// little-endian `f32` bytes (`bands * out_w * out_h * 4` bytes, CHW order) for
-/// `TilerOutputFormat::Raster(OutputFormat::RawF32)`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn encode_zarr_plane_raw_f32(
-    plane: &[f32],
-    out_w: u32,
-    out_h: u32,
-    halo: usize,
-    dst_bounds: [f64; 4],
-    dst_epsg: u16,
-    opts: &ZarrRenderOpts,
-    spec: &ZarrRenderSpec,
-    src_dtype: SampleType,
-    is_temporal: bool,
-) -> Bytes {
-    if spec.alg.is_none() {
-        let final_plane: std::borrow::Cow<'_, [f32]> = if let Some(prog) = spec.expr.as_ref() {
-            std::borrow::Cow::Owned(
-                plane
-                    .iter()
-                    .map(|&v| if v.is_finite() { prog.eval(&[v]) } else { f32::NAN })
-                    .collect(),
-            )
-        } else {
-            std::borrow::Cow::Borrowed(plane)
-        };
-        return Bytes::from(f32_plane_to_le_bytes(&final_plane));
-    }
-    let mut npy_opts = opts.clone();
-    npy_opts.return_mask = false;
-    let mut npy_spec = spec.clone();
-    if !matches!(spec.alg, Some(ZarrAlg::ShadedRelief { .. })) {
-        npy_opts.rescale = None;
-        npy_opts.colormap_explicit = false;
-        npy_spec.custom_cmap = None;
-        npy_spec.color_formula = None;
-    }
-    let npy = encode_zarr_plane_with_halo_typed(
-        plane,
-        out_w,
-        out_h,
-        halo,
-        dst_bounds,
-        dst_epsg,
-        &npy_opts,
-        &npy_spec,
-        OutputFormat::Npy,
-        src_dtype,
-        is_temporal,
-    );
-    let data_start = npy.iter().position(|&b| b == b'\n').map_or(0, |p| p + 1);
-    let hdr = std::str::from_utf8(&npy[..data_start]).unwrap_or("");
-    if hdr.contains("'|u1'") {
-        let floats: Vec<f32> = npy[data_start..].iter().map(|&b| f32::from(b)).collect();
-        Bytes::from(f32_plane_to_le_bytes(&floats))
-    } else {
-        npy.slice(data_start..)
-    }
+enum ZarrEvaluatedPlane<'a> {
+    Rgba(Vec<u8>),
+    Scalar {
+        plane: std::borrow::Cow<'a, [f32]>,
+        default_rescale: (f32, f32),
+        default_cmap: Option<ColormapName>,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn encode_zarr_plane_with_halo_typed(
-    plane: &[f32],
+fn eval_zarr_plane_with_halo<'a>(
+    plane: &'a [f32],
     out_w: u32,
     out_h: u32,
     halo: usize,
@@ -515,10 +463,7 @@ pub fn encode_zarr_plane_with_halo_typed(
     dst_epsg: u16,
     opts: &ZarrRenderOpts,
     spec: &ZarrRenderSpec,
-    fmt: OutputFormat,
-    src_dtype: SampleType,
-    is_temporal: bool,
-) -> Bytes {
+) -> ZarrEvaluatedPlane<'a> {
     let w = out_w as usize;
     let h = out_h as usize;
     let rw = w + 2 * halo;
@@ -543,15 +488,21 @@ pub fn encode_zarr_plane_with_halo_typed(
         } else {
             (None, None)
         };
-    let linear_plane: &[f32] = speckle_pre.as_deref().unwrap_or(plane);
+    let linear_plane: std::borrow::Cow<'a, [f32]> = match speckle_pre {
+        Some(v) => std::borrow::Cow::Owned(v),
+        None => std::borrow::Cow::Borrowed(plane),
+    };
 
-    let expr_plane: Option<Vec<f32>> = spec.expr.as_ref().map(|prog| {
+    let base_plane: std::borrow::Cow<'a, [f32]> = if let Some(prog) = spec.expr.as_ref() {
+        std::borrow::Cow::Owned(
+            linear_plane
+                .iter()
+                .map(|&v| if v.is_finite() { prog.eval(&[v]) } else { f32::NAN })
+                .collect(),
+        )
+    } else {
         linear_plane
-            .iter()
-            .map(|&v| if v.is_finite() { prog.eval(&[v]) } else { f32::NAN })
-            .collect()
-    });
-    let base_plane: &[f32] = expr_plane.as_deref().unwrap_or(linear_plane);
+    };
 
     if let Some(ZarrAlg::ShadedRelief {
         alg,
@@ -578,7 +529,7 @@ pub fn encode_zarr_plane_with_halo_typed(
             let (dx, dy) = zarr_ground_meters_dxy(dst_bounds, dst_epsg, out_w, out_h, true, 1e-6);
             let all_fin = base_plane.iter().all(|v| v.is_finite());
             let h_rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
-                base_plane,
+                &base_plane,
                 cogzilla_kernel::HorizonPlaneGrid {
                     w,
                     h,
@@ -618,7 +569,7 @@ pub fn encode_zarr_plane_with_halo_typed(
         if let Some(ref cf) = spec.color_formula {
             cf.apply_buffer_in_place(&mut rgba, 4);
         }
-        return encode_rgba_for_format(&rgba, out_w, out_h, dst_bounds, dst_epsg, opts, fmt);
+        return ZarrEvaluatedPlane::Rgba(rgba);
     }
 
     let (derived_plane, default_rescale, default_cmap): (
@@ -642,7 +593,7 @@ pub fn encode_zarr_plane_with_halo_typed(
             {
                 let r = usize::from(radius);
                 let mut out = if halo == r {
-                    eval_tpi_windowed(base_plane, w, h, r)
+                    eval_tpi_windowed(&base_plane, w, h, r)
                 } else {
                     let (pad_w, pad_h) = (w + 2 * r, h + 2 * r);
                     let mut padded = vec![f32::NAN; pad_w * pad_h];
@@ -673,7 +624,7 @@ pub fn encode_zarr_plane_with_halo_typed(
                 );
                 if alg.is_horizon() {
                     let out = cogzilla_kernel::eval_horizon_plane(
-                        base_plane, w, h, halo, dx as f32, dy as f32, alg,
+                        &base_plane, w, h, halo, dx as f32, dy as f32, alg,
                     );
                     (Some(out), default_rescale, default_cmap)
                 } else {
@@ -758,7 +709,10 @@ pub fn encode_zarr_plane_with_halo_typed(
             }
         }
     };
-    let final_plane: &[f32] = derived_plane.as_deref().unwrap_or(base_plane);
+    let final_plane: std::borrow::Cow<'a, [f32]> = match derived_plane {
+        Some(v) => std::borrow::Cow::Owned(v),
+        None => base_plane,
+    };
 
     if let Some(ZarrAlg::TerrainRgb(alg)) = spec.alg {
         let mut rgba = vec![0u8; final_plane.len() * 4];
@@ -776,8 +730,78 @@ pub fn encode_zarr_plane_with_halo_typed(
         if let Some(ref cf) = spec.color_formula {
             cf.apply_buffer_in_place(&mut rgba, 4);
         }
-        return encode_rgba_for_format(&rgba, out_w, out_h, dst_bounds, dst_epsg, opts, fmt);
+        return ZarrEvaluatedPlane::Rgba(rgba);
     }
+
+    ZarrEvaluatedPlane::Scalar {
+        plane: final_plane,
+        default_rescale,
+        default_cmap,
+    }
+}
+
+/// Encode a sampled Zarr scalar plane (plus optional expression / algorithm) as raw
+/// little-endian `f32` bytes (`bands * out_w * out_h * 4` bytes, CHW order) for
+/// `TilerOutputFormat::Raster(OutputFormat::RawF32)` and HTTP `.f32`/`.raw`/`.bin` routes.
+///
+/// Preserves `f32::NAN` for missing/nodata pixels without round-tripping through NPY.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_zarr_plane_raw_f32(
+    plane: &[f32],
+    out_w: u32,
+    out_h: u32,
+    halo: usize,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    opts: &ZarrRenderOpts,
+    spec: &ZarrRenderSpec,
+) -> Bytes {
+    match eval_zarr_plane_with_halo(plane, out_w, out_h, halo, dst_bounds, dst_epsg, opts, spec) {
+        ZarrEvaluatedPlane::Rgba(rgba) => {
+            let npix = (out_w as usize) * (out_h as usize);
+            let mut planes = vec![f32::NAN; npix * 3];
+            for i in 0..npix {
+                if rgba[i * 4 + 3] > 0 {
+                    planes[i] = f32::from(rgba[i * 4]);
+                    planes[npix + i] = f32::from(rgba[i * 4 + 1]);
+                    planes[2 * npix + i] = f32::from(rgba[i * 4 + 2]);
+                }
+            }
+            Bytes::from(f32_plane_to_le_bytes(&planes))
+        }
+        ZarrEvaluatedPlane::Scalar { plane, .. } => Bytes::from(f32_plane_to_le_bytes(&plane)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_zarr_plane_with_halo_typed(
+    plane: &[f32],
+    out_w: u32,
+    out_h: u32,
+    halo: usize,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    opts: &ZarrRenderOpts,
+    spec: &ZarrRenderSpec,
+    fmt: OutputFormat,
+    src_dtype: SampleType,
+    is_temporal: bool,
+) -> Bytes {
+    let w = out_w as usize;
+    let h = out_h as usize;
+    let (final_plane, default_rescale, default_cmap) = match eval_zarr_plane_with_halo(
+        plane, out_w, out_h, halo, dst_bounds, dst_epsg, opts, spec,
+    ) {
+        ZarrEvaluatedPlane::Rgba(rgba) => {
+            return encode_rgba_for_format(&rgba, out_w, out_h, dst_bounds, dst_epsg, opts, fmt);
+        }
+        ZarrEvaluatedPlane::Scalar {
+            plane,
+            default_rescale,
+            default_cmap,
+        } => (plane, default_rescale, default_cmap),
+    };
+    let final_plane: &[f32] = &final_plane;
 
     let is_styled = opts.rescale.is_some()
         || opts.colormap_explicit

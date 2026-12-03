@@ -851,3 +851,120 @@ async fn zarr_render_tile_raster_honors_spec_expr_even_when_opts_flag_is_false()
         "256px fast-path must not drop spec.expr"
     );
 }
+
+#[tokio::test]
+async fn zarr_render_raw_f32_terrain_rgb_dem_nan_and_oob_parity() {
+    let mem = MemoryByteStore::new();
+    // 4x4 elevation ramp with a NaN/nodata pixel at (row=1, col=1) -> index 5.
+    let mut vals: [f32; 16] = std::array::from_fn(|i| 100.0 + (i as f32) * 25.0);
+    vals[5] = f32::NAN;
+    insert_v2_2d_store(&mem, "mem://v2_raw_f32_alg.zarr", &vals);
+    let ctx = TilerContext::new(mem, 4 * 1024 * 1024);
+
+    let reader = ctx
+        .open_zarr(
+            "mem://v2_raw_f32_alg.zarr",
+            Some("temp"),
+            None,
+            &ZarrOpenOpts::default_pinned(),
+        )
+        .await
+        .expect("open v2 store");
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4, 4)
+        .expect("geobox");
+
+    // 1. TerrainRgb (Terrarium) + RawF32 -> 3 * 4 * 4 * 4 = 192 LE f32 bytes (not 48 u8 bytes).
+    let mut terrain_plan = RenderPlan::new(
+        RenderStyle::Terrain {
+            band_1based: 1,
+            algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: None },
+            math: None,
+        },
+        TilerOutputFormat::Raster(OutputFormat::RawF32),
+    );
+    terrain_plan.resample = cogzilla_kernel::ResampleMode::Nearest;
+    let terrain = reader
+        .render(&geobox, &terrain_plan)
+        .await
+        .expect("render terrain raw f32");
+    assert_eq!(terrain.content_type, "application/octet-stream");
+    assert_eq!(
+        terrain.bytes.len(),
+        3 * 4 * 4 * 4,
+        "Terrarium RawF32 must be 3 CHW f32 planes (192 bytes)"
+    );
+    let tvals: Vec<f32> = terrain
+        .bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    // Pixel 0 is finite -> all 3 RGB channels finite in 0..=255.
+    for band in 0..3 {
+        let v = tvals[band * 16];
+        assert!(
+            v.is_finite() && (0.0..=255.0).contains(&v),
+            "expected finite Terrarium channel {band} in 0..=255, got {v}"
+        );
+    }
+    // Pixel 5 is NaN and nodata_height is None -> stays NaN across all 3 channels.
+    for band in 0..3 {
+        assert!(
+            tvals[band * 16 + 5].is_nan(),
+            "missing pixel must remain NaN in channel {band}, got {}",
+            tvals[band * 16 + 5]
+        );
+    }
+
+    // 2. DEM Slope + RawF32 -> preserves NaN for missing pixel (must not turn into 0.0).
+    let mut slope_plan = RenderPlan::new(
+        RenderStyle::Dem {
+            band_1based: 1,
+            algorithm: cogzilla_kernel::DemAlgorithm::Slope { z_factor: 1.0 },
+            rescale: (0.0, 90.0),
+            colormap: ColormapName::Viridis,
+            math: None,
+        },
+        TilerOutputFormat::Raster(OutputFormat::RawF32),
+    );
+    slope_plan.resample = cogzilla_kernel::ResampleMode::Nearest;
+    let slope = reader
+        .render(&geobox, &slope_plan)
+        .await
+        .expect("render slope raw f32");
+    assert_eq!(slope.content_type, "application/octet-stream");
+    assert_eq!(slope.bytes.len(), 4 * 4 * 4);
+    let svals: Vec<f32> = slope
+        .bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    assert!(
+        svals[5].is_nan(),
+        "DEM Slope on NaN pixel must preserve NaN, got {}",
+        svals[5]
+    );
+    // Pixel (row=2, col=2) = index 10 has a complete finite 3x3 neighborhood (except NW=5 is NaN),
+    // while pixel (row=3, col=3) = index 15 has finite neighbors (N=11, W=14, NW=10) -> finite slope.
+    assert!(
+        svals[15].is_finite(),
+        "expected finite slope at valid pixel 15, got {}",
+        svals[15]
+    );
+
+    // 3. Disjoint GeoBox on RawF32 returns OutOfBounds (parity with PNG/GeoTIFF).
+    let oob_geobox = GeoBox::from_bbox([100.0, 10.0, 104.0, 14.0], CrsModel::Geographic, 4, 4)
+        .expect("oob geobox");
+    let raw_plan = RenderPlan::new(
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 200.0),
+            colormap: ColormapName::Viridis,
+        },
+        TilerOutputFormat::Raster(OutputFormat::RawF32),
+    );
+    let err = reader.render(&oob_geobox, &raw_plan).await.unwrap_err();
+    assert!(
+        matches!(err, TilerError::Zarr(ZarrError::OutOfBounds { .. })),
+        "expected ZarrError::OutOfBounds for disjoint RawF32 render, got {err:?}"
+    );
+}

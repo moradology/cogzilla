@@ -743,7 +743,13 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         }
 
         if matches!(plan.format, TilerOutputFormat::Raster(OutputFormat::RawF32)) {
-            let dst_epsg = crate::reader::geobox_geotiff_epsg(&target_geobox).unwrap_or(4326);
+            let dst_epsg = crate::reader::geobox_geotiff_epsg(&target_geobox).unwrap_or_else(|_| {
+                if target_geobox.crs.is_geographic() {
+                    4326
+                } else {
+                    0
+                }
+            });
             let (plane, rem_spec, halo) = self
                 .render_scalar_plane(
                     &target_geobox.crs,
@@ -755,7 +761,14 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                     None,
                 )
                 .await
-                .map_err(TilerError::Zarr)?;
+                .map_err(|e| match e {
+                    ZarrError::NotFound { key }
+                        if key.contains("outside Zarr dataset bounds") =>
+                    {
+                        TilerError::Zarr(ZarrError::OutOfBounds { detail: key })
+                    }
+                    other => TilerError::Zarr(other),
+                })?;
             let bytes = crate::zarr::render_encode::encode_zarr_plane_raw_f32(
                 &plane,
                 out_w,
@@ -765,8 +778,6 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 dst_epsg,
                 &opts,
                 &rem_spec,
-                self.asset.dtype,
-                self.selection.is_temporal(),
             );
             return Ok(EncodedOutput {
                 bytes,
@@ -796,7 +807,13 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         let dst_epsg = if requires_geotiff_epsg {
             crate::reader::geobox_geotiff_epsg(&target_geobox)?
         } else {
-            crate::reader::geobox_geotiff_epsg(&target_geobox).unwrap_or(4326)
+            crate::reader::geobox_geotiff_epsg(&target_geobox).unwrap_or_else(|_| {
+                if target_geobox.crs.is_geographic() {
+                    4326
+                } else {
+                    0
+                }
+            })
         };
 
         let sel_var = self.asset.selected_variable();
