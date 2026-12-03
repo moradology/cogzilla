@@ -15,7 +15,7 @@ use crate::reader::{
 use crate::sel::{CfTimeUnits, SelDimSpec, SelMethod, resolve_sel_indices_values};
 use crate::select::{ArrangedDims, arrange_dims, valid_min_max};
 use crate::store::ZarrStore;
-use crate::{ArrayMeta, ShardingConfig, ZarrCaps, ZarrError, ZarrHierarchy, ZarrNode, ZarrVersion};
+use crate::{ArrayMeta, ShardingConfig, ZarrCaps, ZarrError, ZarrHierarchy, ZarrNode};
 
 /// A pinned non-spatial dimension on a [`ZarrArray`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -624,12 +624,12 @@ impl<'a> ZarrArray<'a> {
         .await?;
 
         let exact_fill_i64 = if self.meta.dtype == SampleType::Int64 {
-            resolve_exact_storage_fill_i64(self.store, &self.path, &self.meta).await
+            self.meta.storage_fill_i64()
         } else {
             None
         };
         let exact_fill_u64 = if self.meta.dtype == SampleType::Uint64 {
-            resolve_exact_storage_fill_u64(self.store, &self.path, &self.meta).await
+            self.meta.storage_fill_u64()
         } else {
             None
         };
@@ -665,8 +665,7 @@ impl<'a> ZarrArray<'a> {
     ///   (`raw * scale_factor + add_offset`) while invalid samples become `f64::NAN`.
     pub async fn read_cf_window(&self, window: PixelWindow) -> Result<ZarrWindow, ZarrError> {
         let raw = self.read_window(window).await?;
-        let exact_int64_nodata =
-            resolve_exact_int64_nodata(self.store, &self.path, &self.meta).await;
+        let exact_int64_nodata = resolve_exact_int64_nodata(&self.meta);
         let nodata_values = self.meta.nodata_values();
         let (valid_min, valid_max) = valid_min_max(&self.meta);
         let scale_offset = self.meta.scale_offset_f64();
@@ -760,65 +759,6 @@ fn parent_group_path(array_path: &str) -> &str {
         Some((parent, _)) => parent,
         None => "",
     }
-}
-
-async fn resolve_exact_storage_fill_i64(
-    store: &dyn ZarrStore,
-    prefix: &str,
-    meta: &ArrayMeta,
-) -> Option<i64> {
-    let fv = meta.fill_value?;
-    if fv.is_finite() && fv.abs() >= 9_007_199_254_740_992.0 {
-        let meta_file = match meta.version {
-            ZarrVersion::V2 => ".zarray",
-            ZarrVersion::V3 => "zarr.json",
-        };
-        let meta_key = if prefix.is_empty() {
-            meta_file.to_string()
-        } else {
-            format!("{prefix}/{meta_file}")
-        };
-        if let Ok(Some(raw)) = store.get(&meta_key).await
-            && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw)
-            && let Some(v) = parsed.get("fill_value").and_then(serde_json::Value::as_i64)
-        {
-            return Some(v);
-        }
-    }
-    cogzilla_raster::exact_i64_from_f64(fv)
-}
-
-async fn resolve_exact_storage_fill_u64(
-    store: &dyn ZarrStore,
-    prefix: &str,
-    meta: &ArrayMeta,
-) -> Option<u64> {
-    let fv = meta.fill_value?;
-    if fv.is_finite() && fv.abs() >= 9_007_199_254_740_992.0 {
-        let meta_file = match meta.version {
-            ZarrVersion::V2 => ".zarray",
-            ZarrVersion::V3 => "zarr.json",
-        };
-        let meta_key = if prefix.is_empty() {
-            meta_file.to_string()
-        } else {
-            format!("{prefix}/{meta_file}")
-        };
-        if let Ok(Some(raw)) = store.get(&meta_key).await
-            && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw)
-            && let Some(n) = parsed.get("fill_value")
-        {
-            if let Some(u) = n.as_u64() {
-                return Some(u);
-            }
-            if meta.cf_unsigned
-                && let Some(i) = n.as_i64()
-            {
-                return Some(i as u64);
-            }
-        }
-    }
-    cogzilla_raster::exact_u64_from_f64(fv)
 }
 
 fn assemble_window_data(

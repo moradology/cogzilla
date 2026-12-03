@@ -384,6 +384,36 @@ fn exact_int64_from_json(
                 })
             })
             .map(ExactInt64Nodata::U64),
+        (SampleType::Int64, serde_json::Value::String(s)) => s
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .or_else(|| s.trim().parse::<f64>().ok().and_then(exact_i64_from_f64))
+            .map(ExactInt64Nodata::I64),
+        (SampleType::Uint64, serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            trimmed
+                .parse::<u64>()
+                .ok()
+                .or_else(|| {
+                    if cf_unsigned {
+                        trimmed.parse::<i64>().ok().map(|i| i as u64)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    trimmed.parse::<f64>().ok().and_then(|f| {
+                        let f = if cf_unsigned {
+                            crate::reinterpret_unsigned_f64(f, SampleType::Uint64)
+                        } else {
+                            f
+                        };
+                        exact_u64_from_f64(f)
+                    })
+                })
+                .map(ExactInt64Nodata::U64)
+        }
         (SampleType::Int64, serde_json::Value::Bool(b)) => {
             Some(ExactInt64Nodata::I64(i64::from(*b)))
         }
@@ -434,11 +464,7 @@ impl ExactInt64NodataList {
     }
 }
 
-pub(crate) async fn resolve_exact_int64_nodata(
-    store: &dyn ZarrStore,
-    prefix: &str,
-    meta: &ArrayMeta,
-) -> Option<ExactInt64NodataList> {
+pub(crate) fn resolve_exact_int64_nodata(meta: &ArrayMeta) -> Option<ExactInt64NodataList> {
     let mut out = match meta.dtype {
         SampleType::Int64 => ExactInt64NodataList::I64(Vec::new()),
         SampleType::Uint64 => ExactInt64NodataList::U64(Vec::new()),
@@ -451,40 +477,21 @@ pub(crate) async fn resolve_exact_int64_nodata(
         .and_then(|v| exact_int64_from_json(v, meta.dtype, meta.cf_unsigned));
     if let Some(exact) = cf_fill {
         out.push(exact);
-    } else if meta.version == ZarrVersion::V2
-        && let Some(fv) = meta.fill_value
-    {
+    } else if meta.version == ZarrVersion::V2 {
         // In Zarr v2, `.zarray`'s `fill_value` is where xarray stores CF `_FillValue`.
         // In Zarr v3, `zarr.json`'s `fill_value` is mandatory and only describes unwritten chunks,
         // so it must not be treated as nodata for written samples unless CF `_FillValue` or
         // `missing_value` declares it (#1276).
         //
-        // For values with |fv| >= 2^53, `ArrayMeta::fill_value: Option<f64>` may have rounded the
-        // JSON integer; re-read the raw `.zarray` JSON from `store` when available so exact 64-bit
-        // fill values like `9007199254740993` or `u64::MAX` are preserved.
-        let mut resolved = None;
-        if fv.is_finite() && fv.abs() >= 9_007_199_254_740_992.0 {
-            let meta_key = if prefix.is_empty() {
-                ".zarray".to_string()
-            } else {
-                format!("{prefix}/.zarray")
-            };
-            if let Ok(Some(raw)) = store.get(&meta_key).await
-                && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw)
-                && let Some(exact) = parsed
-                    .get("fill_value")
-                    .filter(|v| !v.is_null())
-                    .and_then(|v| exact_int64_from_json(v, meta.dtype, meta.cf_unsigned))
-            {
-                resolved = Some(exact);
-            }
-        }
-        let fallback = resolved.or_else(|| match meta.dtype {
-            SampleType::Int64 => exact_i64_from_f64(fv).map(ExactInt64Nodata::I64),
-            SampleType::Uint64 => exact_u64_from_f64(fv).map(ExactInt64Nodata::U64),
+        // `ArrayMeta::fill_value_typed` preserves exact 64-bit integer storage fill values from
+        // the initial metadata parse (including consolidated-only v2 stores) with zero secondary
+        // `.zarray` re-reads (#1628).
+        let storage_exact = match meta.dtype {
+            SampleType::Int64 => meta.storage_fill_i64().map(ExactInt64Nodata::I64),
+            SampleType::Uint64 => meta.storage_fill_u64().map(ExactInt64Nodata::U64),
             _ => None,
-        });
-        if let Some(exact) = fallback {
+        };
+        if let Some(exact) = storage_exact {
             out.push(exact);
         }
     }
@@ -951,10 +958,9 @@ impl<'a> ChunkWindowRequest<'a> {
             }
         }
         let effective_override = nodata_override.or(self.nodata_override);
-        let prefix = self.array_prefix.trim_matches('/');
         // The override is masked in addition to the declared sentinels (see
         // `nodata_values_with_override`).
-        let exact_nodata = resolve_exact_int64_nodata(store, prefix, self.meta).await;
+        let exact_nodata = resolve_exact_int64_nodata(self.meta);
         let blocks = read_chunk_coords_with_slices_and_caps_map(
             store,
             &ChunkCoordsReadRequest {
@@ -1318,8 +1324,7 @@ async fn read_chunk_coords_with_slices_and_caps(
     // sentinels, then rio-tiler adds the override). Replacing them would hand back a CF fill
     // value as data. Absent/unwritten chunks remain `None`.
     let nodata_values = nodata_values_with_override(req.meta, req.nodata_override);
-    let prefix = req.array_prefix.trim_matches('/');
-    let mut exact_int64_nodata = resolve_exact_int64_nodata(store, prefix, req.meta).await;
+    let mut exact_int64_nodata = resolve_exact_int64_nodata(req.meta);
     if let Some(nd) = req.nodata_override {
         match dtype {
             SampleType::Int64 => {
@@ -3751,6 +3756,7 @@ mod tests {
             string_dtype: None,
             endianness: Endianness::Little,
             fill_value: fill,
+            fill_value_typed: None,
             codecs: vec![],
             chunk_key: ChunkKeyEncoding::Default { separator: '/' },
             dimension_names: Some(vec![Some("y".into()), Some("x".into())]),
@@ -4040,6 +4046,7 @@ mod tests {
             string_dtype: None,
             endianness: crate::Endianness::Little,
             fill_value: Some(f64::NAN),
+            fill_value_typed: None,
             codecs: vec![],
             chunk_key: crate::ChunkKeyEncoding::Default { separator: '/' },
             dimension_names: Some(vec![Some("time".into()), Some("y".into()), Some("x".into())]),
@@ -4164,6 +4171,7 @@ mod tests {
             string_dtype: None,
             endianness: Endianness::Little,
             fill_value: Some(f64::NAN),
+            fill_value_typed: None,
             codecs: vec![],
             chunk_key: ChunkKeyEncoding::Default { separator: '/' },
             dimension_names: Some(vec![
@@ -4222,6 +4230,7 @@ mod tests {
             string_dtype: None,
             endianness: Endianness::Little,
             fill_value: None,
+            fill_value_typed: None,
             codecs: vec![],
             chunk_key: ChunkKeyEncoding::V2 { separator: '.' },
             dimension_names: Some(vec![
@@ -4386,6 +4395,7 @@ mod tests {
             string_dtype: None,
             endianness: crate::Endianness::Little,
             fill_value: Some(f64::NAN),
+            fill_value_typed: None,
             codecs: vec![],
             chunk_key: crate::ChunkKeyEncoding::Default { separator: '/' },
             dimension_names: Some(vec![
@@ -5693,6 +5703,7 @@ mod tests {
             string_dtype: None,
             endianness,
             fill_value: None,
+            fill_value_typed: None,
             codecs,
             chunk_key: ChunkKeyEncoding::Default { separator: '/' },
             dimension_names: dim_names.map(|v| v.into_iter().map(|s| Some(s.to_string())).collect()),
@@ -5921,5 +5932,69 @@ mod tests {
         let pushdown_bytes = empty_plan.extract_plane_bytes(&raw_u16, "0.0.0").unwrap();
         let full_bytes = crate::codecs::decode_chunk_bytes(&empty_meta, &raw_u16, "0.0.0").unwrap();
         assert_eq!(pushdown_bytes.as_ref(), &full_bytes[..2]);
+    }
+
+    #[tokio::test]
+    async fn consolidated_only_v2_and_v3_exact_int64_storage_fill_1628() {
+        // Consolidated-only v2 store (NO per-array `.zarray` key in store!):
+        // fill_value = 2^53 + 1 = 9007199254740993, neighbor = 2^53 = 9007199254740992.
+        // Without typed storage fill on `ArrayMeta`, `f64` rounds 2^53+1 to 2^53 and
+        // either masks the valid neighbor or fails to mask the fill value!
+        let fill_i64: i64 = 9_007_199_254_740_993;
+        let valid_i64: i64 = 9_007_199_254_740_992;
+        let zmeta_v2 = serde_json::json!({
+            "zarr_consolidated_format": 1,
+            "metadata": {
+                ".zgroup": { "zarr_format": 2 },
+                "band/.zarray": {
+                    "zarr_format": 2,
+                    "shape": [2, 2],
+                    "chunks": [2, 2],
+                    "dtype": "<i8",
+                    "compressor": null,
+                    "fill_value": fill_i64,
+                    "order": "C",
+                    "filters": null
+                },
+                "band/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
+            }
+        });
+        let mut store = MemoryStore::default();
+        store.insert(".zmetadata", serde_json::to_vec(&zmeta_v2).unwrap());
+        let mut chunk_bytes = Vec::with_capacity(4 * 8);
+        for v in [fill_i64, valid_i64, valid_i64, fill_i64] {
+            chunk_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        store.insert("band/0.0", chunk_bytes);
+
+        let arr = crate::ZarrArray::open(&store, "band").await.unwrap();
+        assert_eq!(arr.meta().storage_fill_i64(), Some(fill_i64));
+        let win = arr
+            .read_cf_window(cogzilla_raster::PixelWindow::new(0..2, 0..2).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(win.validity(), Some(&[false, true, true, false][..]));
+
+        // Uint64 `u64::MAX` fill_value via numeric string in v2 + CF `_Unsigned` reinterpretation:
+        let u64_meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<u8","compressor":null,"fill_value":"18446744073709551615","order":"C","filters":null}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(u64_meta.storage_fill_u64(), Some(u64::MAX));
+        let u64_nodata = resolve_exact_int64_nodata(&u64_meta).unwrap();
+        assert!(matches!(u64_nodata, ExactInt64NodataList::U64(ref v) if v == &[u64::MAX]));
+
+        // Zarr v3 storage fill_value = 2^53+1 without CF `_FillValue`: unwritten chunk materializes
+        // exact 2^53+1, while written sample equal to 2^53+1 stays valid!
+        let v3_meta = ArrayMeta::from_v3(
+            br#"{"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"int64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":9007199254740993,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["y","x"],"attributes":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(v3_meta.storage_fill_i64(), Some(fill_i64));
+        assert!(
+            resolve_exact_int64_nodata(&v3_meta).is_none(),
+            "v3 storage fill_value alone must not mark written samples as nodata"
+        );
     }
 }

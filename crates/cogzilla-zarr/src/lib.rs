@@ -602,6 +602,46 @@ fn itoa(v: u64) -> String {
     v.to_string()
 }
 
+/// Typed Zarr storage `fill_value`, preserving exact 64-bit integer values above `2^53`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StorageFillValue {
+    Float(f64),
+    Int64(i64),
+    Uint64(u64),
+}
+
+impl StorageFillValue {
+    /// Lossy `f64` view of this storage fill value (used by float pipelines and legacy accessors).
+    #[inline]
+    pub fn as_f64(self) -> f64 {
+        match self {
+            Self::Float(v) => v,
+            Self::Int64(v) => v as f64,
+            Self::Uint64(v) => v as f64,
+        }
+    }
+
+    /// Exact `i64` storage fill value when representable as a signed 64-bit integer.
+    #[inline]
+    pub fn as_i64(self) -> Option<i64> {
+        match self {
+            Self::Int64(v) => Some(v),
+            Self::Uint64(v) => i64::try_from(v).ok(),
+            Self::Float(v) => cogzilla_raster::exact_i64_from_f64(v),
+        }
+    }
+
+    /// Exact `u64` storage fill value when representable as an unsigned 64-bit integer.
+    #[inline]
+    pub fn as_u64(self) -> Option<u64> {
+        match self {
+            Self::Uint64(v) => Some(v),
+            Self::Int64(v) => u64::try_from(v).ok(),
+            Self::Float(v) => cogzilla_raster::exact_u64_from_f64(v),
+        }
+    }
+}
+
 /// Everything needed to address and decode one Zarr array, from either specification version.
 #[derive(Debug, Clone)]
 pub struct ArrayMeta {
@@ -617,6 +657,9 @@ pub struct ArrayMeta {
     /// `None` where the store says `null`, which means "no fill value": a missing chunk is then an
     /// error rather than a hole.
     pub fill_value: Option<f64>,
+    /// Typed storage `fill_value` parsed once from `.zarray` / `zarr.json` (preserving exact
+    /// 64-bit integer fill values above `2^53` without secondary metadata re-reads).
+    pub fill_value_typed: Option<StorageFillValue>,
     /// Codec chain in encode order, outermost last. Numeric v2 arrays use the v3 chain shape.
     pub codecs: Vec<CodecSpec>,
     pub chunk_key: ChunkKeyEncoding,
@@ -910,17 +953,17 @@ impl ArrayMeta {
         {
             unreadable.get_or_insert(why);
         }
-        let raw_fill = if has_unsupported_dtype || string_dtype.is_some() {
+        let fill_value_typed = if has_unsupported_dtype || string_dtype.is_some() {
             None
         } else {
             v.get("fill_value")
-                .and_then(|fv| decode_fill_value(fv, dtype, endianness).ok().flatten())
+                .and_then(|fv| {
+                    decode_storage_fill_value(fv, dtype, endianness, cf_unsigned)
+                        .ok()
+                        .flatten()
+                })
         };
-        let fill_value = if cf_unsigned {
-            raw_fill.map(|fv| reinterpret_unsigned_f64(fv, dtype))
-        } else {
-            raw_fill
-        };
+        let fill_value = fill_value_typed.map(StorageFillValue::as_f64);
         // xarray records dimension names in v2 stores under this attribute.
         let dimension_names = attributes.get("_ARRAY_DIMENSIONS").and_then(|v| {
             v.as_array()
@@ -935,6 +978,7 @@ impl ArrayMeta {
             string_dtype,
             endianness,
             fill_value,
+            fill_value_typed,
             codecs,
             chunk_key: ChunkKeyEncoding::V2 { separator },
             dimension_names,
@@ -1078,17 +1122,17 @@ impl ArrayMeta {
         {
             unreadable.get_or_insert(why);
         }
-        let raw_fill = if has_unsupported_dtype || string_dtype.is_some() {
+        let fill_value_typed = if has_unsupported_dtype || string_dtype.is_some() {
             None
         } else {
             v.get("fill_value")
-                .and_then(|fv| decode_fill_value(fv, dtype, endianness).ok().flatten())
+                .and_then(|fv| {
+                    decode_storage_fill_value(fv, dtype, endianness, cf_unsigned)
+                        .ok()
+                        .flatten()
+                })
         };
-        let fill_value = if cf_unsigned {
-            raw_fill.map(|fv| reinterpret_unsigned_f64(fv, dtype))
-        } else {
-            raw_fill
-        };
+        let fill_value = fill_value_typed.map(StorageFillValue::as_f64);
 
         Ok(ArrayMeta {
             version: ZarrVersion::V3,
@@ -1098,6 +1142,7 @@ impl ArrayMeta {
             string_dtype,
             endianness,
             fill_value,
+            fill_value_typed,
             codecs,
             chunk_key,
             dimension_names,
@@ -1105,6 +1150,24 @@ impl ArrayMeta {
             unreadable: unreadable.map(Box::new),
             cf_unsigned,
         })
+    }
+
+    /// Exact signed 64-bit storage `fill_value` (preserving values with `|v| >= 2^53`), falling
+    /// back to `fill_value` for manually constructed [`ArrayMeta`] fixtures.
+    #[inline]
+    pub fn storage_fill_i64(&self) -> Option<i64> {
+        self.fill_value_typed
+            .and_then(StorageFillValue::as_i64)
+            .or_else(|| self.fill_value.and_then(cogzilla_raster::exact_i64_from_f64))
+    }
+
+    /// Exact unsigned 64-bit storage `fill_value` (preserving values `>= 2^53` up to `u64::MAX`),
+    /// falling back to `fill_value` for manually constructed [`ArrayMeta`] fixtures.
+    #[inline]
+    pub fn storage_fill_u64(&self) -> Option<u64> {
+        self.fill_value_typed
+            .and_then(StorageFillValue::as_u64)
+            .or_else(|| self.fill_value.and_then(cogzilla_raster::exact_u64_from_f64))
     }
 
     /// Number of chunks along each dimension, rounding up: the last chunk of a dimension may hang
@@ -1466,6 +1529,104 @@ fn validate_cf_fill_attrs(
         return Err(UnreadableArray::bad_field("missing_value", detail));
     }
     Ok(())
+}
+
+/// Decode a Zarr storage `fill_value` into a typed [`StorageFillValue`], preserving exact
+/// 64-bit integer values (`Int64`/`Uint64`) across JSON numbers, numeric strings, and
+/// `_Unsigned` reinterpretation.
+fn decode_storage_fill_value(
+    v: &Value,
+    dtype: SampleType,
+    endianness: Endianness,
+    cf_unsigned: bool,
+) -> Result<Option<StorageFillValue>, String> {
+    if matches!(v, Value::Null) {
+        return Ok(None);
+    }
+    match dtype {
+        SampleType::Int64 => match v {
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    return Ok(Some(StorageFillValue::Int64(i)));
+                }
+                if let Some(f) = n.as_f64() {
+                    if let Some(i) = cogzilla_raster::exact_i64_from_f64(f) {
+                        return Ok(Some(StorageFillValue::Int64(i)));
+                    }
+                    return Ok(Some(StorageFillValue::Float(f)));
+                }
+                Err(format!("numeric fill value {n} is out of range"))
+            }
+            Value::String(s) => {
+                if let Ok(i) = s.trim().parse::<i64>() {
+                    return Ok(Some(StorageFillValue::Int64(i)));
+                }
+                let f = decode_fill_value_str(s, dtype, endianness)?;
+                Ok(Some(
+                    cogzilla_raster::exact_i64_from_f64(f)
+                        .map_or(StorageFillValue::Float(f), StorageFillValue::Int64),
+                ))
+            }
+            Value::Bool(b) => Ok(Some(StorageFillValue::Int64(i64::from(*b)))),
+            other => Err(format!("cannot decode fill value {other}")),
+        },
+        SampleType::Uint64 => match v {
+            Value::Number(n) => {
+                if let Some(u) = n.as_u64() {
+                    return Ok(Some(StorageFillValue::Uint64(u)));
+                }
+                if cf_unsigned
+                    && let Some(i) = n.as_i64()
+                {
+                    return Ok(Some(StorageFillValue::Uint64(i as u64)));
+                }
+                if let Some(f) = n.as_f64() {
+                    let f = if cf_unsigned {
+                        reinterpret_unsigned_f64(f, SampleType::Uint64)
+                    } else {
+                        f
+                    };
+                    if let Some(u) = cogzilla_raster::exact_u64_from_f64(f) {
+                        return Ok(Some(StorageFillValue::Uint64(u)));
+                    }
+                    return Ok(Some(StorageFillValue::Float(f)));
+                }
+                Err(format!("numeric fill value {n} is out of range"))
+            }
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if let Ok(u) = trimmed.parse::<u64>() {
+                    return Ok(Some(StorageFillValue::Uint64(u)));
+                }
+                if cf_unsigned
+                    && let Ok(i) = trimmed.parse::<i64>()
+                {
+                    return Ok(Some(StorageFillValue::Uint64(i as u64)));
+                }
+                let f = decode_fill_value_str(s, dtype, endianness)?;
+                let f = if cf_unsigned {
+                    reinterpret_unsigned_f64(f, SampleType::Uint64)
+                } else {
+                    f
+                };
+                Ok(Some(
+                    cogzilla_raster::exact_u64_from_f64(f)
+                        .map_or(StorageFillValue::Float(f), StorageFillValue::Uint64),
+                ))
+            }
+            Value::Bool(b) => Ok(Some(StorageFillValue::Uint64(u64::from(*b)))),
+            other => Err(format!("cannot decode fill value {other}")),
+        },
+        _ => {
+            let raw = decode_fill_value(v, dtype, endianness)?;
+            let adjusted = if cf_unsigned {
+                raw.map(|fv| reinterpret_unsigned_f64(fv, dtype))
+            } else {
+                raw
+            };
+            Ok(adjusted.map(StorageFillValue::Float))
+        }
+    }
 }
 
 /// Decode a Zarr/CF fill value (`fill_value`, `_FillValue`, or one element of `missing_value`)

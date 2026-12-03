@@ -1142,6 +1142,7 @@ mod tests {
             string_dtype: None,
             endianness: Endianness::Little,
             fill_value: None,
+            fill_value_typed: None,
             codecs: vec![],
             chunk_key: ChunkKeyEncoding::Default { separator: '/' },
             dimension_names: Some(vec![Some("time".into())]),

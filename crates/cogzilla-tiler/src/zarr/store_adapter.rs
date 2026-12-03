@@ -1516,6 +1516,111 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 let caches = Arc::clone(caches);
                 let key_owned = key.to_string();
                 Box::pin(async move {
+                    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+                    {
+                        // Elect on the same canonical `(uri, cache_scope, suffix_bytes)` tail
+                        // flight as `get_shard_index_tail` so a single-shard footer read and a
+                        // speculative batch read never issue two cold suffix GETs (#1628).
+                        use super::cache::TailClaim;
+                        let canonical_key: Arc<str> = Arc::from(cache_key.as_str());
+                        loop {
+                            if let Some((footer, total_size)) =
+                                caches.shard_indexes.get(&canonical_key)
+                            {
+                                return Ok(Some((footer.to_vec(), total_size)));
+                            }
+                            match caches.shard_indexes.claim_tail_flight(&canonical_key) {
+                                TailClaim::Owner(flight) => {
+                                    if let Some((footer, total_size)) =
+                                        caches.shard_indexes.get(&canonical_key)
+                                    {
+                                        let start = total_size.saturating_sub(footer.len() as u64);
+                                        let out = footer.to_vec();
+                                        flight.finish(Ok(Some((footer, start, total_size))));
+                                        return Ok(Some((out, total_size)));
+                                    }
+                                    let fetched: Result<Option<(Bytes, u64)>, cogzilla_io::IoError> = async {
+                                        match store.zarr_fetch_suffix_with_size(&uri, suffix_bytes).await {
+                                            Ok(Some((bytes, total_size))) => {
+                                                caches.remote_chunks.record_size(&size_key, Some(total_size));
+                                                return Ok(Some((bytes, total_size)));
+                                            }
+                                            Ok(None) => {}
+                                            Err(err) => return Err(err),
+                                        }
+                                        let total_size_opt = match store.zarr_fetch_size(&uri).await {
+                                            Ok(sz) => {
+                                                caches.remote_chunks.record_size(&size_key, sz);
+                                                sz
+                                            }
+                                            Err(err) => return Err(err),
+                                        };
+                                        let Some(total_size) = total_size_opt else {
+                                            return Ok(None);
+                                        };
+                                        let start = total_size.saturating_sub(suffix_bytes);
+                                        let bytes = store.zarr_fetch_range(&uri, start, total_size).await?;
+                                        Ok(Some((bytes, total_size)))
+                                    }
+                                    .await;
+                                    match fetched {
+                                        Ok(Some((bytes, total_size))) => {
+                                            let start = total_size.saturating_sub(bytes.len() as u64);
+                                            caches.shard_indexes.put(
+                                                Arc::clone(&canonical_key),
+                                                bytes.clone(),
+                                                total_size,
+                                            );
+                                            let out = bytes.to_vec();
+                                            flight.finish(Ok(Some((bytes, start, total_size))));
+                                            return Ok(Some((out, total_size)));
+                                        }
+                                        Ok(None) => {
+                                            flight.finish(Ok(None));
+                                            return Ok(None);
+                                        }
+                                        Err(err) => {
+                                            let shared = Arc::new(err);
+                                            flight.finish(Err(Arc::clone(&shared)));
+                                            return map_io_err(
+                                                key_owned,
+                                                cogzilla_io::IoError::Shared(shared),
+                                            );
+                                        }
+                                    }
+                                }
+                                TailClaim::Follower(mut rx) => {
+                                    let outcome = loop {
+                                        if let Some(res) = rx.borrow().clone() {
+                                            break Some(res);
+                                        }
+                                        if rx.changed().await.is_err() {
+                                            break None;
+                                        }
+                                    };
+                                    match outcome {
+                                        Some(Ok(Some((tail, _start, total_size)))) => {
+                                            // A speculative winner may return a wider tail; slice
+                                            // the exact trailing `suffix_bytes` footer.
+                                            let keep = (tail.len() as u64).min(suffix_bytes) as usize;
+                                            let footer = tail.slice(tail.len() - keep..);
+                                            return Ok(Some((footer.to_vec(), total_size)));
+                                        }
+                                        Some(Ok(None)) => return Ok(None),
+                                        Some(Err(err)) => {
+                                            return map_io_err(
+                                                key_owned,
+                                                cogzilla_io::IoError::Shared(err),
+                                            );
+                                        }
+                                        // Owner cancelled before completing: retry election.
+                                        None => continue,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
                     caches
                         .shard_indexes
                         .get_or_fetch(&cache_key, || async {

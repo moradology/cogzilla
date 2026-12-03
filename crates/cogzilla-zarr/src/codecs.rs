@@ -1769,6 +1769,7 @@ mod tests {
             string_dtype: None,
             endianness: endian,
             fill_value: None,
+            fill_value_typed: None,
             codecs,
             chunk_key: ChunkKeyEncoding::Default { separator: '/' },
             dimension_names: None,

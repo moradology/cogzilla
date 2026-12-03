@@ -652,6 +652,7 @@ async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
         string_dtype: None,
         endianness: cogzilla_zarr::Endianness::Little,
         fill_value: Some(f64::NAN),
+            fill_value_typed: None,
         codecs: vec![],
         chunk_key: cogzilla_zarr::ChunkKeyEncoding::Default { separator: '/' },
         dimension_names: Some(vec![Some("time".into()), Some("y".into()), Some("x".into())]),

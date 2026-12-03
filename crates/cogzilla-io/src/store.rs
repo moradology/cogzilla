@@ -312,8 +312,41 @@ fn apply_sidecar_bytes_to_tile(
     Ok(())
 }
 
-/// Resolve internal `mask_ifd` and/or planar alpha-plane sidecar slices from a local mmap
-/// `CogSource` and apply them via [`apply_sidecar_bytes_to_tile`].
+/// Single source of truth for selecting which validity sidecar (if any) governs a COG IFD.
+///
+/// When `apply_mask` is true and a matching internal `mask_ifd` is present, that mask IFD
+/// exclusively governs validity (so a planar alpha band is neither fetched nor applied as a
+/// second validity mask, matching GDAL and ensuring `mask=255, alpha=0` remains valid).
+#[derive(Clone, Copy)]
+enum ValiditySidecar<'a> {
+    None,
+    Mask(&'a cogzilla_tiff::MaskIfdMeta),
+    PlanarAlpha(usize),
+}
+
+#[inline]
+fn select_validity_sidecar<'a>(
+    ifd: &'a IfdMeta,
+    apply_mask: bool,
+    alpha_plane: Option<usize>,
+) -> ValiditySidecar<'a> {
+    if !apply_mask {
+        return ValiditySidecar::None;
+    }
+    if let Some(mask_ifd) = ifd.mask_ifd.as_deref()
+        && mask_ifd.tile_width == ifd.tile_width
+        && mask_ifd.tile_height == ifd.tile_height
+    {
+        return ValiditySidecar::Mask(mask_ifd);
+    }
+    if let Some(ap) = alpha_plane {
+        return ValiditySidecar::PlanarAlpha(ap);
+    }
+    ValiditySidecar::None
+}
+
+/// Resolve the selected validity sidecar (`mask_ifd` or `planar_alpha`) from a local mmap
+/// `CogSource` and apply it via [`apply_sidecar_bytes_to_tile`].
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[inline]
 fn apply_local_sidecar_to_tile(
@@ -327,33 +360,28 @@ fn apply_local_sidecar_to_tile(
 ) -> Result<(), IoError> {
     let mut sparse_transparent = false;
     let mut mask_buf: Option<Vec<u8>> = None;
-    if let Some(mask_ifd) = ifd.mask_ifd.as_deref()
-        && mask_ifd.tile_width == ifd.tile_width
-        && mask_ifd.tile_height == ifd.tile_height
-    {
-        let per_plane = ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
-        let mask_idx = (tile_idx as usize) % per_plane;
-        match mask_tile_range(mask_ifd, mask_idx) {
-            SidecarTileRange::Present(moff, mlen) => {
-                let Some(mbytes) = cog_src.read_local_exact(moff, mlen)? else {
-                    return Err(IoError::Tiff(TiffError::NeedMoreBytes {
-                        required: moff.saturating_add(mlen as u64),
-                        available: 0,
-                    }));
-                };
-                mask_buf = Some(mbytes);
-            }
-            SidecarTileRange::SparseTransparent => {
-                sparse_transparent = true;
-            }
-            SidecarTileRange::NotApplicable => {}
-        }
-    }
     let mut alpha_buf: Option<Vec<u8>> = None;
-    if !sparse_transparent
-        && let Some(ap) = alpha_plane
-    {
-        match planar_alpha_tile_range(ifd, tile_idx, ap) {
+    match select_validity_sidecar(ifd, true, alpha_plane) {
+        ValiditySidecar::Mask(mask_ifd) => {
+            let per_plane = ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
+            let mask_idx = (tile_idx as usize) % per_plane;
+            match mask_tile_range(mask_ifd, mask_idx) {
+                SidecarTileRange::Present(moff, mlen) => {
+                    let Some(mbytes) = cog_src.read_local_exact(moff, mlen)? else {
+                        return Err(IoError::Tiff(TiffError::NeedMoreBytes {
+                            required: moff.saturating_add(mlen as u64),
+                            available: 0,
+                        }));
+                    };
+                    mask_buf = Some(mbytes);
+                }
+                SidecarTileRange::SparseTransparent => {
+                    sparse_transparent = true;
+                }
+                SidecarTileRange::NotApplicable => {}
+            }
+        }
+        ValiditySidecar::PlanarAlpha(ap) => match planar_alpha_tile_range(ifd, tile_idx, ap) {
             SidecarTileRange::Present(aoff, alen) => {
                 let Some(abytes) = cog_src.read_local_exact(aoff, alen)? else {
                     return Err(IoError::Tiff(TiffError::NeedMoreBytes {
@@ -367,7 +395,8 @@ fn apply_local_sidecar_to_tile(
                 sparse_transparent = true;
             }
             SidecarTileRange::NotApplicable => {}
-        }
+        },
+        ValiditySidecar::None => {}
     }
     apply_sidecar_bytes_to_tile(
         tile,
@@ -1468,18 +1497,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
     }
 
     if !owned.is_empty() {
-        let mask_ifd = if APPLY_MASK {
-            ifd.mask_ifd
-                .as_deref()
-                .filter(|m| m.tile_width == ifd.tile_width && m.tile_height == ifd.tile_height)
-        } else {
-            None
-        };
-        let alpha_plane = if APPLY_MASK {
-            planar_alpha_plane(ifd)
-        } else {
-            None
-        };
+        let sidecar = select_validity_sidecar(ifd, APPLY_MASK, planar_alpha_plane(ifd));
         let decoded_block_bytes = (ifd.tile_width as usize)
             .saturating_mul(ifd.tile_height as usize)
             .saturating_mul(ifd.samples_per_pixel.max(1) as usize)
@@ -1498,26 +1516,28 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                 tile_idx,
             };
 
-            if let Some(mifd) = mask_ifd {
-                let per_plane = ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
-                let mask_idx = (tile_idx as usize) % per_plane;
-                match mask_tile_range(mifd, mask_idx) {
-                    SidecarTileRange::SparseTransparent => {
-                        sparse_transparent[oi] = true;
-                        continue;
+            match sidecar {
+                ValiditySidecar::Mask(mifd) => {
+                    let per_plane =
+                        ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
+                    let mask_idx = (tile_idx as usize) % per_plane;
+                    match mask_tile_range(mifd, mask_idx) {
+                        SidecarTileRange::SparseTransparent => {
+                            sparse_transparent[oi] = true;
+                            continue;
+                        }
+                        SidecarTileRange::Present(moff, mlen) => {
+                            req_targets.push((oi, 1));
+                            reqs.push(TileByteReq {
+                                slot: req_targets.len() - 1,
+                                offset: moff,
+                                len: mlen,
+                            });
+                        }
+                        SidecarTileRange::NotApplicable => {}
                     }
-                    SidecarTileRange::Present(moff, mlen) => {
-                        req_targets.push((oi, 1));
-                        reqs.push(TileByteReq {
-                            slot: req_targets.len() - 1,
-                            offset: moff,
-                            len: mlen,
-                        });
-                    }
-                    SidecarTileRange::NotApplicable => {}
                 }
-            } else if let Some(ap) = alpha_plane {
-                match planar_alpha_tile_range(ifd, tile_idx, ap) {
+                ValiditySidecar::PlanarAlpha(ap) => match planar_alpha_tile_range(ifd, tile_idx, ap) {
                     SidecarTileRange::SparseTransparent => {
                         sparse_transparent[oi] = true;
                         continue;
@@ -1531,7 +1551,8 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                         });
                     }
                     SidecarTileRange::NotApplicable => {}
-                }
+                },
+                ValiditySidecar::None => {}
             }
 
             if let Some(rc) = raw_cache
@@ -4399,13 +4420,7 @@ impl CogStore {
         let mut reqs: Vec<TileByteReq> = Vec::with_capacity(n * 2);
         let mut sparse_transparent = vec![false; n];
 
-        let mask_ifd_opt = if APPLY_MASK {
-            ctx.ifd.mask_ifd.as_deref().filter(|m| {
-                m.tile_width == ctx.ifd.tile_width && m.tile_height == ctx.ifd.tile_height
-            })
-        } else {
-            None
-        };
+        let sidecar = select_validity_sidecar(ctx.ifd, APPLY_MASK, ctx.alpha_plane);
         let per_plane = ((ctx.ifd.tiles_across as usize) * (ctx.ifd.tiles_down as usize)).max(1);
 
         for (i, item) in owned.iter().enumerate() {
@@ -4419,36 +4434,39 @@ impl CogStore {
                 len: item.count,
             });
             if let Some(Some(tidx)) = ctx.tile_indices.get(item.slot) {
-                if let Some(mask_ifd) = mask_ifd_opt {
-                    let mask_idx = (*tidx as usize) % per_plane;
-                    match mask_tile_range(mask_ifd, mask_idx) {
-                        SidecarTileRange::Present(moff, mlen) => {
-                            reqs.push(TileByteReq {
-                                slot: n + i,
-                                offset: moff,
-                                len: mlen,
-                            });
+                match sidecar {
+                    ValiditySidecar::Mask(mask_ifd) => {
+                        let mask_idx = (*tidx as usize) % per_plane;
+                        match mask_tile_range(mask_ifd, mask_idx) {
+                            SidecarTileRange::Present(moff, mlen) => {
+                                reqs.push(TileByteReq {
+                                    slot: n + i,
+                                    offset: moff,
+                                    len: mlen,
+                                });
+                            }
+                            SidecarTileRange::SparseTransparent => {
+                                sparse_transparent[i] = true;
+                            }
+                            SidecarTileRange::NotApplicable => {}
                         }
-                        SidecarTileRange::SparseTransparent => {
-                            sparse_transparent[i] = true;
-                        }
-                        SidecarTileRange::NotApplicable => {}
                     }
-                }
-                if let Some(ap) = ctx.alpha_plane {
-                    match planar_alpha_tile_range(ctx.ifd, *tidx, ap) {
-                        SidecarTileRange::Present(aoff, alen) => {
-                            reqs.push(TileByteReq {
-                                slot: 2 * n + i,
-                                offset: aoff,
-                                len: alen,
-                            });
+                    ValiditySidecar::PlanarAlpha(ap) => {
+                        match planar_alpha_tile_range(ctx.ifd, *tidx, ap) {
+                            SidecarTileRange::Present(aoff, alen) => {
+                                reqs.push(TileByteReq {
+                                    slot: 2 * n + i,
+                                    offset: aoff,
+                                    len: alen,
+                                });
+                            }
+                            SidecarTileRange::SparseTransparent => {
+                                sparse_transparent[i] = true;
+                            }
+                            SidecarTileRange::NotApplicable => {}
                         }
-                        SidecarTileRange::SparseTransparent => {
-                            sparse_transparent[i] = true;
-                        }
-                        SidecarTileRange::NotApplicable => {}
                     }
+                    ValiditySidecar::None => {}
                 }
             }
         }
@@ -7955,5 +7973,54 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
             c2.disk_cache_uri().unwrap(),
             "two stores sharing a disk cache must not collide on validator-free first-open IDs"
         );
+    }
+
+    #[test]
+    fn select_validity_sidecar_prefers_internal_mask_exclusively_over_planar_alpha_1628() {
+        let mut idx = parse_cog(&build_sparse_tiled_tiff(16, 8, 1)).unwrap();
+        let mut ifd = idx.ifds[0].clone();
+        // No mask IFD -> selects PlanarAlpha when apply_mask=true, None when apply_mask=false.
+        assert!(matches!(
+            select_validity_sidecar(&ifd, true, Some(3)),
+            ValiditySidecar::PlanarAlpha(3)
+        ));
+        assert!(matches!(
+            select_validity_sidecar(&ifd, false, Some(3)),
+            ValiditySidecar::None
+        ));
+
+        // Attach matching internal mask IFD -> exclusively selects Mask even when alpha_plane is Some(3).
+        ifd.mask_ifd = Some(Box::new(cogzilla_tiff::MaskIfdMeta {
+            width: ifd.width,
+            height: ifd.height,
+            tile_width: ifd.tile_width,
+            tile_height: ifd.tile_height,
+            tiles_across: ifd.tiles_across,
+            tiles_down: ifd.tiles_down,
+            bits_per_sample: 8,
+            compression: cogzilla_tiff::Compression::None,
+            predictor: cogzilla_tiff::Predictor::None,
+            is_stripped: false,
+            tile_offsets: vec![0].into_boxed_slice(),
+            tile_byte_counts: vec![0].into_boxed_slice(),
+            layout: cogzilla_codec::MaskBlockLayout {
+                tile_width: ifd.tile_width,
+                tile_height: ifd.tile_height,
+                bits_per_sample: 8,
+                compression: cogzilla_tiff::Compression::None,
+                predictor: cogzilla_tiff::Predictor::None,
+            },
+        }));
+        assert!(matches!(
+            select_validity_sidecar(&ifd, true, Some(3)),
+            ValiditySidecar::Mask(_)
+        ));
+        // APPLY_MASK=false disables both mask and planar alpha.
+        assert!(matches!(
+            select_validity_sidecar(&ifd, false, Some(3)),
+            ValiditySidecar::None
+        ));
+        // Clear to avoid unused mut warning on `idx`.
+        let _ = &mut idx;
     }
 }

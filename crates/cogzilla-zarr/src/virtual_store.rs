@@ -505,6 +505,7 @@ mod tests {
             string_dtype: None,
             endianness: Endianness::Little,
             fill_value: Some(f64::NAN),
+            fill_value_typed: None,
             codecs: vec![CodecSpec {
                 name: "fletcher32".into(),
                 configuration: serde_json::Value::Null,
