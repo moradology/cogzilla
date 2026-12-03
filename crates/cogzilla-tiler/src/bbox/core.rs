@@ -114,6 +114,43 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
             _ => {}
         }
     }
+    // Reserve peak transient working memory (render planes + mask + encoded output overlap)
+    // upfront before bulk tile I/O and allocation (#1755).
+    let est_w = width.clamp(1, 4096) as usize;
+    let est_h = height.clamp(1, 4096) as usize;
+    let est_px = est_w.saturating_mul(est_h);
+    let est_bands: usize = match bands {
+        RenderStyle::Rgb { .. } => 3,
+        RenderStyle::MultiBand { bands_1based } => bands_1based.len().max(1),
+        RenderStyle::ExprMulti { progs } => progs.len().max(1),
+        _ => 1,
+    };
+    let est_elem_bytes: usize = match *format {
+        OutputFormat::RawF64 | OutputFormat::NpyF64 => 8,
+        _ => 4,
+    };
+    let render_plane_bytes = cogzilla_raster::checked_working_bytes(&[
+        est_px,
+        est_bands,
+        est_elem_bytes,
+    ])
+    .ok_or_else(|| {
+        TilerError::Work(cogzilla_raster::WorkError::TooLarge {
+            needed: u64::MAX,
+            limit: engine.working_mem.limit_bytes(),
+        })
+    })?;
+    let mask_bytes = if return_mask { est_px as u64 } else { 0 };
+    // 2× render planes covers simultaneous rendered slab + encoded output buffer overlap.
+    let est_working_bytes = render_plane_bytes
+        .saturating_mul(2)
+        .saturating_add(mask_bytes);
+    let work_lease = if est_working_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+        engine.working_mem.try_acquire(est_working_bytes)?
+    } else {
+        cogzilla_raster::WorkingMemoryLease::inert()
+    };
+
     // Exact f64 data path for wide sample types (`Uint32`, `Int32`, `Uint64`, `Int64`, `Float64`,
     // including promoted multi-asset integer stacks like `Uint16 + Int16 -> Int32`) on unstyled
     // `.npy` / `.tif` requests (single-COG and multi-COG stacks): bypasses `f32` quantization
@@ -155,7 +192,12 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
                     },
                 )
                 .await
-                .map(|b| BboxRenderOutput::Bytes(b, crate::plan::RenderPath::FusedCpu));
+                .map(|b| {
+                    BboxRenderOutput::Bytes(
+                        crate::context::attach_lease_to_bytes(b, work_lease),
+                        crate::plan::RenderPath::FusedCpu,
+                    )
+                });
             }
             let w_us = width.clamp(1, 4096) as usize;
             let h_us = height.clamp(1, 4096) as usize;
@@ -209,7 +251,7 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
                     out.put_slice(&v.to_le_bytes());
                 }
                 return Ok(BboxRenderOutput::Bytes(
-                    out.freeze(),
+                    crate::context::attach_lease_to_bytes(out.freeze(), work_lease),
                     crate::plan::RenderPath::FusedCpu,
                 ));
             }
@@ -226,15 +268,18 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
             }
             .rounding(kind);
             return Ok(BboxRenderOutput::Bytes(
-                cogzilla_kernel::encode_npy_typed_f64_with(
-                    &vals,
-                    b1.len(),
-                    h_us,
-                    w_us,
-                    kind,
-                    absent,
-                    return_mask,
-                    |v| round.map_or(v, |f| f(v)),
+                crate::context::attach_lease_to_bytes(
+                    cogzilla_kernel::encode_npy_typed_f64_with(
+                        &vals,
+                        b1.len(),
+                        h_us,
+                        w_us,
+                        kind,
+                        absent,
+                        return_mask,
+                        |v| round.map_or(v, |f| f(v)),
+                    ),
+                    work_lease,
                 ),
                 crate::plan::RenderPath::FusedCpu,
             ));
@@ -297,7 +342,7 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
         },
     )
     .await?;
-    render_bbox_with_geom(
+    let out = render_bbox_with_geom(
         engine,
         cogs,
         &req,
@@ -312,5 +357,11 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
         },
         fused_stats,
     )
-    .await
+    .await?;
+    Ok(match out {
+        BboxRenderOutput::Bytes(b, path) => {
+            BboxRenderOutput::Bytes(crate::context::attach_lease_to_bytes(b, work_lease), path)
+        }
+        other => other,
+    })
 }

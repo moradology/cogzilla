@@ -80,7 +80,8 @@ pub(crate) fn is_skippable_scene_error(err: &TilerError) -> bool {
         | TilerError::NotImplemented(_)
         | TilerError::MethodNotAllowed(_)
         | TilerError::Tms(_)
-        | TilerError::NoContent => false,
+        | TilerError::NoContent
+        | TilerError::Work(_) => false,
     }
 }
 

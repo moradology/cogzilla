@@ -1964,6 +1964,8 @@ pub struct CogStore {
     /// Bounds concurrent heavy CPU offloads (`spawn_blocking` for >2 MiB blocks, large stats/bbox)
     /// to `num_cpus` so pathological workloads never oversubscribe OS threads or starve Tokio I/O.
     pub heavy_cpu_sem: Arc<tokio::sync::Semaphore>,
+    /// Process-wide transient working-memory budget shared with `TilerContext` and HTTP handlers (#1746).
+    pub working_mem: Arc<cogzilla_raster::WorkingMemoryBudget>,
     pub client: reqwest::Client,
     /// Separate client with redirects disabled for S3/GCS/Azure so 307 region redirects are
     /// handled explicitly (with SigV4 re-signing) instead of failing the HTTP allowlist redirect hook.
@@ -2309,6 +2311,7 @@ pub struct CogStoreBuilder {
     range_coalescing: bool,
     custom_ca_pems: Vec<Vec<u8>>,
     upstream_limiter: Option<Arc<OriginLimiterPool>>,
+    working_mem: Option<Arc<cogzilla_raster::WorkingMemoryBudget>>,
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -2330,6 +2333,7 @@ impl CogStoreBuilder {
             range_coalescing: true,
             custom_ca_pems: Vec::new(),
             upstream_limiter: None,
+            working_mem: None,
         }
     }
 
@@ -2379,6 +2383,12 @@ impl CogStoreBuilder {
         self
     }
 
+    /// Attach a shared transient [`cogzilla_raster::WorkingMemoryBudget`] (#1746).
+    pub fn working_mem(mut self, budget: Arc<cogzilla_raster::WorkingMemoryBudget>) -> Self {
+        self.working_mem = Some(budget);
+        self
+    }
+
     /// Construct the [`CogStore`] with the configured options.
     pub fn build(self) -> CogStore {
         let mut store = if let Some(pool) = self.upstream_limiter {
@@ -2399,6 +2409,9 @@ impl CogStoreBuilder {
         }
         if let Some(allowlist) = self.allowlist {
             store = store.with_allowlist(allowlist);
+        }
+        if let Some(budget) = self.working_mem {
+            store = store.with_working_mem(budget);
         }
         if !self.range_coalescing {
             store = store.without_range_coalescing();
@@ -2580,6 +2593,7 @@ impl CogStore {
             )),
             upstream_limiter,
             heavy_cpu_sem: Arc::new(tokio::sync::Semaphore::new(heavy_permits)),
+            working_mem: Arc::new(cogzilla_raster::WorkingMemoryBudget::unlimited()),
             client,
             cloud_client,
             allowlist,
@@ -2707,6 +2721,15 @@ impl CogStore {
             range_gap_threshold_bytes(),
             MAX_COALESCED_SPAN,
         ));
+        self
+    }
+
+    /// Attach a shared transient [`cogzilla_raster::WorkingMemoryBudget`] to this store (#1746).
+    pub fn with_working_mem(
+        mut self,
+        budget: Arc<cogzilla_raster::WorkingMemoryBudget>,
+    ) -> Self {
+        self.working_mem = budget;
         self
     }
 

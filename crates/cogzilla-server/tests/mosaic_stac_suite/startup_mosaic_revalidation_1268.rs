@@ -72,6 +72,7 @@ fn boot_cfg_64mb() -> cogzilla_api::EngineBootConfig {
         tile_cache_mb: 64,
         disk_cache_mb: 0,
         disk_cache_dir: None,
+        max_working_mem_mb: None,
         trust_proxy_headers: false,
         public_url: None,
         disable_html_ui: false,

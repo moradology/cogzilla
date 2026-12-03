@@ -1,0 +1,518 @@
+//! Process-wide transient working-memory budgeting and synchronous cooperative cancellation.
+//!
+//! Kept `std`-only with zero dependencies so every crate in the workspace (`cogzilla-io`,
+//! `cogzilla-kernel`, `cogzilla-zonal`, `cogzilla-zarr`, `cogzilla-parquet`, `cogzilla-tiler`,
+//! `cogzilla-api`, `cogzilla-wasm`, `cogzilla-py`) can share one vocabulary for bounding transient
+//! allocations and checkpointing long CPU loops without depending on an async runtime.
+//!
+//! - [`WorkingMemoryBudget`] tracks live transient bytes with a lock-free atomic CAS loop and
+//!   fail-fast admission (`try_acquire`), returning typed [`WorkError::TooLarge`] (exceeds the
+//!   entire budget) or [`WorkError::Busy`] (transient headroom exhausted).
+//! - [`WorkingMemoryLease`] is a movable, non-cloneable RAII handle supporting in-place growth
+//!   ([`WorkingMemoryLease::try_grow_to`]), shrinking ([`WorkingMemoryLease::shrink_to`]),
+//!   zero-atomic credit transfer ([`WorkingMemoryLease::split_off`]), and automatic release on
+//!   `Drop`.
+//! - [`CancelTrigger`] / [`CancelProbe`] provide a lightweight, `Send + Sync` synchronous
+//!   cancellation signal for inner loops and blocking CPU workers.
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Typed failure returned by [`WorkingMemoryBudget`] admission and [`CancelProbe`] checkpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkError {
+    /// A single operation's estimated working-memory demand exceeds the entire configured budget.
+    TooLarge {
+        /// Bytes requested by the operation.
+        needed: u64,
+        /// Total configured working-memory budget in bytes.
+        limit: u64,
+    },
+    /// The operation fits within the total budget in isolation, but insufficient headroom is free.
+    Busy {
+        /// Bytes requested by the operation.
+        needed: u64,
+        /// Bytes currently free in the budget at the moment of rejection.
+        available: u64,
+        /// Total configured working-memory budget in bytes.
+        limit: u64,
+    },
+    /// The operation was cooperatively cancelled (client disconnect, timeout, or shutdown).
+    Cancelled,
+}
+
+impl fmt::Display for WorkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge { needed, limit } => write!(
+                f,
+                "working-memory demand ({needed} bytes) exceeds configured limit ({limit} bytes)"
+            ),
+            Self::Busy {
+                needed,
+                available,
+                limit,
+            } => write!(
+                f,
+                "working-memory budget busy: need {needed} bytes, {available} of {limit} bytes available"
+            ),
+            Self::Cancelled => f.write_str("operation cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for WorkError {}
+
+/// Point-in-time metrics snapshot for a [`WorkingMemoryBudget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WorkingMemorySnapshot {
+    /// Total configured budget in bytes (`u64::MAX` when unlimited).
+    pub limit_bytes: u64,
+    /// Bytes currently leased by live transient allocations.
+    pub live_bytes: u64,
+    /// High-water mark of `live_bytes` observed since budget creation.
+    pub peak_bytes: u64,
+    /// Cumulative number of [`WorkError::Busy`] rejections.
+    pub rejected_busy: u64,
+    /// Cumulative number of [`WorkError::TooLarge`] rejections.
+    pub rejected_too_large: u64,
+}
+
+/// Shared, lock-free transient working-memory budget.
+///
+/// Construct one budget per host process / engine pool and share the same `Arc<WorkingMemoryBudget>`
+/// across `CogStore`, `TilerContext`, and HTTP/Lambda/Python/WASM execution layers so all
+/// transient slabs, stitched planes, and large response buffers draw from one allowance.
+#[derive(Debug)]
+pub struct WorkingMemoryBudget {
+    limit_bytes: u64,
+    live_bytes: AtomicU64,
+    peak_bytes: AtomicU64,
+    rejected_busy: AtomicU64,
+    rejected_too_large: AtomicU64,
+}
+
+impl WorkingMemoryBudget {
+    /// Create a budget enforcing a hard ceiling of `limit_bytes`.
+    pub fn new(limit_bytes: u64) -> Self {
+        Self {
+            limit_bytes,
+            live_bytes: AtomicU64::new(0),
+            peak_bytes: AtomicU64::new(0),
+            rejected_busy: AtomicU64::new(0),
+            rejected_too_large: AtomicU64::new(0),
+        }
+    }
+
+    /// Create an unbounded budget (`limit_bytes == u64::MAX`) for standalone library callers or
+    /// tests that do not configure a host memory ceiling.
+    pub fn unlimited() -> Self {
+        Self::new(u64::MAX)
+    }
+
+    /// Total configured budget in bytes.
+    #[inline]
+    pub fn limit_bytes(&self) -> u64 {
+        self.limit_bytes
+    }
+
+    /// Whether this budget is unbounded (`u64::MAX`).
+    #[inline]
+    pub fn is_unlimited(&self) -> bool {
+        self.limit_bytes == u64::MAX
+    }
+
+    /// Bytes currently held by live [`WorkingMemoryLease`]s.
+    #[inline]
+    pub fn live_bytes(&self) -> u64 {
+        self.live_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Peak concurrent `live_bytes` observed since creation.
+    #[inline]
+    pub fn peak_bytes(&self) -> u64 {
+        self.peak_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Approximate free bytes currently available (`limit_bytes.saturating_sub(live_bytes)`).
+    #[inline]
+    pub fn available_bytes(&self) -> u64 {
+        self.limit_bytes.saturating_sub(self.live_bytes())
+    }
+
+    /// Capture a point-in-time metrics snapshot for `/metrics` and `/stats`.
+    pub fn snapshot(&self) -> WorkingMemorySnapshot {
+        WorkingMemorySnapshot {
+            limit_bytes: self.limit_bytes,
+            live_bytes: self.live_bytes.load(Ordering::Relaxed),
+            peak_bytes: self.peak_bytes.load(Ordering::Relaxed),
+            rejected_busy: self.rejected_busy.load(Ordering::Relaxed),
+            rejected_too_large: self.rejected_too_large.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Fail-fast reservation of `bytes` from this budget.
+    ///
+    /// - `bytes == 0` returns a zero-byte lease attached to this budget without touching atomics.
+    /// - `bytes > limit_bytes` increments `rejected_too_large` and returns [`WorkError::TooLarge`].
+    /// - Insufficient free headroom increments `rejected_busy` and returns [`WorkError::Busy`].
+    pub fn try_acquire(self: &Arc<Self>, bytes: u64) -> Result<WorkingMemoryLease, WorkError> {
+        if bytes == 0 {
+            return Ok(WorkingMemoryLease {
+                budget: Some(Arc::clone(self)),
+                bytes: 0,
+            });
+        }
+        self.try_reserve_delta(bytes, bytes)?;
+        Ok(WorkingMemoryLease {
+            budget: Some(Arc::clone(self)),
+            bytes,
+        })
+    }
+
+    fn try_reserve_delta(&self, delta: u64, total_needed: u64) -> Result<(), WorkError> {
+        if total_needed > self.limit_bytes {
+            self.rejected_too_large.fetch_add(1, Ordering::Relaxed);
+            return Err(WorkError::TooLarge {
+                needed: total_needed,
+                limit: self.limit_bytes,
+            });
+        }
+        let mut cur = self.live_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = cur.checked_add(delta) else {
+                self.rejected_busy.fetch_add(1, Ordering::Relaxed);
+                return Err(WorkError::Busy {
+                    needed: total_needed,
+                    available: self.limit_bytes.saturating_sub(cur),
+                    limit: self.limit_bytes,
+                });
+            };
+            if next > self.limit_bytes {
+                self.rejected_busy.fetch_add(1, Ordering::Relaxed);
+                return Err(WorkError::Busy {
+                    needed: total_needed,
+                    available: self.limit_bytes.saturating_sub(cur),
+                    limit: self.limit_bytes,
+                });
+            }
+            match self.live_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.peak_bytes.fetch_max(next, Ordering::Relaxed);
+                    return Ok(());
+                }
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    #[inline]
+    fn release(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let prev = self.live_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        debug_assert!(
+            prev >= bytes,
+            "WorkingMemoryBudget underflow: prev={prev}, release={bytes}"
+        );
+    }
+}
+
+/// Movable, non-cloneable RAII lease over bytes reserved from a [`WorkingMemoryBudget`].
+///
+/// Dropping a lease automatically returns its remaining bytes to the parent budget.
+#[derive(Debug)]
+pub struct WorkingMemoryLease {
+    budget: Option<Arc<WorkingMemoryBudget>>,
+    bytes: u64,
+}
+
+impl WorkingMemoryLease {
+    /// Inert zero-byte lease with no backing budget (for standalone/untracked callers).
+    #[inline]
+    pub const fn inert() -> Self {
+        Self {
+            budget: None,
+            bytes: 0,
+        }
+    }
+
+    /// Number of bytes currently held by this lease.
+    #[inline]
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Grow this lease to `target_bytes` by reserving only the delta (`target_bytes - self.bytes`).
+    ///
+    /// If `target_bytes <= self.bytes`, this is a no-op. On failure, the existing lease remains
+    /// intact with its original byte count.
+    pub fn try_grow_to(&mut self, target_bytes: u64) -> Result<(), WorkError> {
+        if target_bytes <= self.bytes {
+            return Ok(());
+        }
+        let delta = target_bytes - self.bytes;
+        if let Some(budget) = &self.budget {
+            budget.try_reserve_delta(delta, target_bytes)?;
+        }
+        self.bytes = target_bytes;
+        Ok(())
+    }
+
+    /// Shrink this lease to `target_bytes`, immediately returning freed capacity to the budget.
+    ///
+    /// Call only *after* dropping or shrinking the corresponding backing allocation.
+    pub fn shrink_to(&mut self, target_bytes: u64) {
+        if target_bytes >= self.bytes {
+            return;
+        }
+        let released = self.bytes - target_bytes;
+        self.bytes = target_bytes;
+        if let Some(budget) = &self.budget {
+            budget.release(released);
+        }
+    }
+
+    /// Transfer up to `bytes` of already-reserved credit into a new child lease without touching
+    /// global budget atomics.
+    pub fn split_off(&mut self, bytes: u64) -> Self {
+        let taken = bytes.min(self.bytes);
+        self.bytes -= taken;
+        Self {
+            budget: self.budget.as_ref().map(Arc::clone),
+            bytes: taken,
+        }
+    }
+
+    /// Explicitly release all bytes held by this lease (equivalent to `drop(self)`).
+    #[inline]
+    pub fn release(self) {
+        drop(self);
+    }
+}
+
+impl Drop for WorkingMemoryLease {
+    fn drop(&mut self) {
+        if self.bytes > 0
+            && let Some(budget) = &self.budget
+        {
+            budget.release(self.bytes);
+            self.bytes = 0;
+        }
+    }
+}
+
+/// Multiply a list of `usize` dimension/element factors in `u64` with overflow protection.
+#[inline]
+pub fn checked_working_bytes(factors: &[usize]) -> Option<u64> {
+    let mut acc: u64 = 1;
+    for &f in factors {
+        acc = acc.checked_mul(f as u64)?;
+    }
+    Some(acc)
+}
+
+/// Owner side of a synchronous cooperative cancellation signal.
+#[derive(Debug, Clone)]
+pub struct CancelTrigger {
+    flag: Arc<AtomicBool>,
+}
+
+impl Default for CancelTrigger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelTrigger {
+    /// Create a fresh, uncancelled trigger.
+    pub fn new() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Signal cancellation to all derived [`CancelProbe`]s.
+    #[inline]
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+    }
+
+    /// Return `true` if cancellation has been signalled.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    /// Create a cheap, clonable [`CancelProbe`] observing this trigger.
+    #[inline]
+    pub fn probe(&self) -> CancelProbe {
+        CancelProbe(Some(Arc::clone(&self.flag)))
+    }
+}
+
+/// Lightweight, runtime-agnostic cancellation probe for synchronous loops and blocking workers.
+#[derive(Debug, Clone, Default)]
+pub struct CancelProbe(Option<Arc<AtomicBool>>);
+
+impl CancelProbe {
+    /// Zero-cost probe that is never cancelled (no heap allocation, no atomic read).
+    #[inline]
+    pub const fn never() -> Self {
+        Self(None)
+    }
+
+    /// Return `true` if cancellation has been signalled.
+    #[inline(always)]
+    pub fn is_cancelled(&self) -> bool {
+        match &self.0 {
+            Some(flag) => flag.load(Ordering::Relaxed),
+            None => false,
+        }
+    }
+
+    /// Return `Err(WorkError::Cancelled)` if cancellation has been signalled.
+    #[inline(always)]
+    pub fn check(&self) -> Result<(), WorkError> {
+        if self.is_cancelled() {
+            Err(WorkError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn budget_acquire_grow_shrink_split_and_drop_invariants() {
+        let budget = Arc::new(WorkingMemoryBudget::new(1000));
+        assert_eq!(budget.limit_bytes(), 1000);
+        assert_eq!(budget.live_bytes(), 0);
+        assert_eq!(budget.available_bytes(), 1000);
+
+        // Zero-byte lease does not touch live_bytes, but can still grow against the budget.
+        let mut lease = budget.try_acquire(0).unwrap();
+        assert_eq!(lease.bytes(), 0);
+        assert_eq!(budget.live_bytes(), 0);
+
+        lease.try_grow_to(400).unwrap();
+        assert_eq!(lease.bytes(), 400);
+        assert_eq!(budget.live_bytes(), 400);
+        assert_eq!(budget.peak_bytes(), 400);
+
+        // Growing beyond total limit returns TooLarge and preserves existing 400 B lease.
+        let err = lease.try_grow_to(1001).unwrap_err();
+        assert_eq!(
+            err,
+            WorkError::TooLarge {
+                needed: 1001,
+                limit: 1000
+            }
+        );
+        assert_eq!(lease.bytes(), 400);
+        assert_eq!(budget.live_bytes(), 400);
+
+        // Second lease consumes remaining 600 B.
+        let lease2 = budget.try_acquire(600).unwrap();
+        assert_eq!(budget.live_bytes(), 1000);
+        assert_eq!(budget.peak_bytes(), 1000);
+
+        // Further reservation returns Busy with available == 0.
+        let busy = budget.try_acquire(1).unwrap_err();
+        assert_eq!(
+            busy,
+            WorkError::Busy {
+                needed: 1,
+                available: 0,
+                limit: 1000
+            }
+        );
+
+        // Split off transfers credit without changing live_bytes.
+        let child = lease.split_off(150);
+        assert_eq!(lease.bytes(), 250);
+        assert_eq!(child.bytes(), 150);
+        assert_eq!(budget.live_bytes(), 1000);
+
+        // Shrink returns freed bytes immediately.
+        lease.shrink_to(100);
+        assert_eq!(lease.bytes(), 100);
+        assert_eq!(budget.live_bytes(), 850);
+
+        drop(child);
+        assert_eq!(budget.live_bytes(), 700);
+        drop(lease);
+        assert_eq!(budget.live_bytes(), 600);
+        drop(lease2);
+        assert_eq!(budget.live_bytes(), 0);
+
+        let snap = budget.snapshot();
+        assert_eq!(snap.limit_bytes, 1000);
+        assert_eq!(snap.live_bytes, 0);
+        assert_eq!(snap.peak_bytes, 1000);
+        assert_eq!(snap.rejected_busy, 1);
+        assert_eq!(snap.rejected_too_large, 1);
+    }
+
+    #[test]
+    fn budget_concurrent_reservations_never_exceed_limit_or_leak() {
+        let budget = Arc::new(WorkingMemoryBudget::new(1024));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let b = Arc::clone(&budget);
+            handles.push(thread::spawn(move || {
+                for _ in 0..2000 {
+                    if let Ok(mut lease) = b.try_acquire(128) {
+                        assert!(b.live_bytes() <= 1024);
+                        let _ = lease.try_grow_to(256);
+                        assert!(b.live_bytes() <= 1024);
+                        let part = lease.split_off(64);
+                        lease.shrink_to(32);
+                        drop(part);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(budget.live_bytes(), 0);
+        assert!(budget.peak_bytes() <= 1024);
+    }
+
+    #[test]
+    fn cancel_trigger_and_probe_semantics() {
+        let never = CancelProbe::never();
+        assert!(!never.is_cancelled());
+        assert!(never.check().is_ok());
+
+        let trig = CancelTrigger::new();
+        let p1 = trig.probe();
+        let p2 = p1.clone();
+        assert!(!trig.is_cancelled());
+        assert!(p1.check().is_ok());
+        assert!(p2.check().is_ok());
+
+        trig.cancel();
+        assert!(trig.is_cancelled());
+        assert_eq!(p1.check(), Err(WorkError::Cancelled));
+        assert_eq!(p2.check(), Err(WorkError::Cancelled));
+    }
+
+    #[test]
+    fn checked_working_bytes_handles_normal_and_overflow() {
+        assert_eq!(checked_working_bytes(&[4096, 4096, 4]), Some(67_108_864));
+        assert_eq!(checked_working_bytes(&[usize::MAX, 2]), None);
+    }
+}

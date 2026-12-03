@@ -324,6 +324,23 @@ pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<By
         EngineError::BadRequest(msg) => json_error_full_resp(HttpErrorClass::ClientFault.status(), msg),
         EngineError::PayloadTooLarge(msg) => json_error_full_resp(StatusCode::PAYLOAD_TOO_LARGE, msg),
         EngineError::RequestTimeout(msg) => json_error_full_resp(StatusCode::REQUEST_TIMEOUT, msg),
+        EngineError::Work(work_err) => match work_err {
+            cogzilla_tiler::deps::raster::WorkError::TooLarge { .. } => {
+                json_error_full_resp(StatusCode::PAYLOAD_TOO_LARGE, &work_err.to_string())
+            }
+            cogzilla_tiler::deps::raster::WorkError::Busy { .. } => {
+                let mut resp = json_error_full_resp(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &work_err.to_string(),
+                );
+                resp.headers_mut()
+                    .insert(hyper::header::RETRY_AFTER, HeaderValue::from_static("1"));
+                resp
+            }
+            cogzilla_tiler::deps::raster::WorkError::Cancelled => {
+                json_error_full_resp(StatusCode::SERVICE_UNAVAILABLE, &work_err.to_string())
+            }
+        },
         EngineError::Proj(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
         EngineError::Tms(e @ cogzilla_tiler::deps::tms::TmsError::UnknownTileMatrixSet(_)) => {
             json_error_full_resp(HttpErrorClass::NotFound.status(), &e.to_string())
@@ -505,5 +522,29 @@ mod tests {
         assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(resp_304.headers().get(CACHE_CONTROL).unwrap(), cache_control_header());
         assert_eq!(resp_304.headers().get(ETAG).unwrap(), etag.as_str());
+    }
+
+    #[test]
+    fn work_error_maps_to_413_and_503_with_retry_after_1755() {
+        use cogzilla_tiler::deps::raster::WorkError;
+        let too_large = error_to_full_http_response(&EngineError::Work(WorkError::TooLarge {
+            needed: 512,
+            limit: 256,
+        }));
+        assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let busy = error_to_full_http_response(&EngineError::Work(WorkError::Busy {
+            needed: 128,
+            available: 64,
+            limit: 256,
+        }));
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            busy.headers().get(hyper::header::RETRY_AFTER).unwrap(),
+            "1"
+        );
+
+        let cancelled = error_to_full_http_response(&EngineError::Work(WorkError::Cancelled));
+        assert_eq!(cancelled.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

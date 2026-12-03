@@ -733,6 +733,54 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         }
     }
 
+    // Reserve peak working memory (pinned decoded source tiles + retained stitched planes +
+    // polygon coverage mask) BEFORE issuing bulk COG tile fetches (#1755).
+    let is_planar_est = matches!(ifd.planar_config, PlanarConfig::Planar);
+    let elem_bytes_est: usize = if opts.expressions.is_none() && ifd.sample_type.needs_f64() {
+        8
+    } else {
+        4
+    };
+    let tile_px_est = (ifd.tile_width as usize).saturating_mul(ifd.tile_height as usize);
+    let tile_bands_est = if is_planar_est {
+        1
+    } else {
+        (ifd.samples_per_pixel as usize).max(1)
+    };
+    let n_fetch_blocks = win
+        .blocks_x
+        .saturating_mul(win.blocks_y)
+        .saturating_mul(block_mult);
+    let pinned_tiles_bytes = cogzilla_raster::checked_working_bytes(&[
+        n_fetch_blocks,
+        tile_px_est,
+        tile_bands_est,
+        elem_bytes_est,
+    ])
+    .ok_or_else(|| {
+        TilerError::Work(cogzilla_raster::WorkError::TooLarge {
+            needed: u64::MAX,
+            limit: engine.working_mem.limit_bytes(),
+        })
+    })?;
+    let retained_planes_est = if stream_chunky && !is_planar_est {
+        0
+    } else {
+        sel_bands.len().max(1)
+    };
+    let stitched_est_bytes =
+        cogzilla_raster::checked_working_bytes(&[win.n_px, retained_planes_est, elem_bytes_est])
+            .unwrap_or(u64::MAX);
+    let coverage_est_bytes = (win.n_px as u64).saturating_mul(4);
+    let total_est_bytes = pinned_tiles_bytes
+        .saturating_add(stitched_est_bytes)
+        .saturating_add(coverage_est_bytes);
+    let work_lease = if total_est_bytes >= crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+        engine.working_mem.try_acquire(total_est_bytes)?
+    } else {
+        cogzilla_raster::WorkingMemoryLease::inert()
+    };
+
     let (all_tiles, is_planar) = win.fetch_cog_tiles(engine, cog, ifd_idx, &sel_bands).await?;
     let has_f64_band = all_tiles.iter().flatten().any(|t| {
         t.bands.iter().any(|b| {
@@ -786,6 +834,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     let gpu_stats_counter = Arc::clone(&engine.stats);
     let gcp_poly = ifd.gcp_poly.clone();
     let compute_cpu = move || -> Result<serde_json::Value, ZonalError> {
+        let _work_lease = work_lease;
         // Stitch retained planes INSIDE the heavy CPU permit so concurrent requests cannot
         // allocate hundreds of MiB of f32/f64 planes while waiting for `heavy_cpu_sem` (#1690).
         let mut streamed_chunky_tiles = None;

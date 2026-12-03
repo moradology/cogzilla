@@ -25,6 +25,9 @@ pub const CACHE_MB_ENV: &str = "COGZILLA_CACHE_MB";
 pub const TILE_CACHE_MB_ENV: &str = "COGZILLA_TILE_CACHE_MB";
 pub const DISK_CACHE_MB_ENV: &str = "COGZILLA_DISK_CACHE_MB";
 pub const DISK_CACHE_DIR_ENV: &str = "COGZILLA_DISK_CACHE_DIR";
+/// Process-wide transient working-memory budget in MiB (`0` = unlimited; unset = auto-sized from
+/// container cgroup / Lambda / host RAM minus cache budgets and runtime headroom) (#1746).
+pub const MAX_WORKING_MEM_MB_ENV: &str = "COGZILLA_MAX_WORKING_MEM_MB";
 pub const MOSAIC_ENV: &str = "COGZILLA_MOSAIC";
 /// Optional bearer / `X-Admin-Token` secret protecting `POST /admin/clear-cache`.
 ///
@@ -160,6 +163,7 @@ struct ConfigSources {
     tile_cache_mb: ConfigSource,
     disk_cache_mb: ConfigSource,
     disk_cache_dir: ConfigSource,
+    max_working_mem_mb: ConfigSource,
     mosaics: ConfigSource,
     admin_token: ConfigSource,
     trust_proxy_headers: ConfigSource,
@@ -187,6 +191,8 @@ pub struct Config {
     pub tile_cache_mb: usize,
     pub disk_cache_mb: u64,
     pub disk_cache_dir: Option<std::path::PathBuf>,
+    /// Optional explicit working-memory budget in MiB (`Some(0)` = unlimited, `None` = auto-sized).
+    pub max_working_mem_mb: Option<usize>,
     pub mosaics: Vec<String>,
     /// Optional secret token protecting `POST /admin/clear-cache` (from `COGZILLA_ADMIN_TOKEN`).
     pub admin_token: Option<String>,
@@ -224,6 +230,7 @@ impl fmt::Debug for Config {
             .field("tile_cache_mb", &self.tile_cache_mb)
             .field("disk_cache_mb", &self.disk_cache_mb)
             .field("disk_cache_dir", &self.disk_cache_dir)
+            .field("max_working_mem_mb", &self.max_working_mem_mb)
             .field("mosaics", &self.mosaics)
             .field("admin_token", &self.admin_token.as_ref().map(|_| "<redacted>"))
             .field("trust_proxy_headers", &self.trust_proxy_headers)
@@ -542,6 +549,21 @@ impl Config {
         } else {
             ConfigSource::Default
         };
+        let (max_working_mem_mb, max_working_mem_mb_src) = match get(MAX_WORKING_MEM_MB_ENV) {
+            Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
+                Ok(n) => (Some(n), ConfigSource::Env),
+                Err(_) => {
+                    warnings.push(ConfigWarning {
+                        var: MAX_WORKING_MEM_MB_ENV,
+                        raw,
+                        reason: "expected non-negative integer MiB (using auto-sized default)"
+                            .into(),
+                    });
+                    (None, ConfigSource::Default)
+                }
+            },
+            _ => (None, ConfigSource::Default),
+        };
         let mosaics: Vec<String> = get(MOSAIC_ENV)
             .map(|s| {
                 s.split(',')
@@ -609,6 +631,7 @@ impl Config {
             tile_cache_mb,
             disk_cache_mb,
             disk_cache_dir,
+            max_working_mem_mb,
             mosaics,
             admin_token,
             trust_proxy_headers,
@@ -634,6 +657,7 @@ impl Config {
                 tile_cache_mb: tile_cache_mb_src,
                 disk_cache_mb: disk_cache_mb_src,
                 disk_cache_dir: disk_cache_dir_src,
+                max_working_mem_mb: max_working_mem_mb_src,
                 mosaics: mosaics_src,
                 admin_token: admin_token_src,
                 trust_proxy_headers: trust_proxy_headers_src,
@@ -730,6 +754,7 @@ impl Config {
             tile_cache_mb: self.tile_cache_mb,
             disk_cache_mb: self.disk_cache_mb,
             disk_cache_dir: self.disk_cache_dir.clone(),
+            max_working_mem_mb: self.max_working_mem_mb,
             trust_proxy_headers: self.trust_proxy_headers,
             public_url: self.public_url.clone(),
             disable_html_ui: self.disable_html_ui,
@@ -831,6 +856,21 @@ impl Config {
                 self.sources.disk_cache_dir,
             ),
             (
+                MAX_WORKING_MEM_MB_ENV,
+                self.max_working_mem_mb.map_or_else(
+                    || {
+                        let auto_mb = resolve_working_mem_bytes(
+                            None,
+                            self.cache_mb,
+                            self.tile_cache_mb,
+                        ) / (1024 * 1024);
+                        format!("auto ({auto_mb} MiB)")
+                    },
+                    |mb| mb.to_string(),
+                ),
+                self.sources.max_working_mem_mb,
+            ),
+            (
                 MOSAIC_ENV,
                 if self.mosaics.is_empty() {
                     "none".into()
@@ -866,6 +906,96 @@ impl Config {
                 self.sources.disable_html_ui,
             ),
         ]
+    }
+}
+
+/// Fallback transient working-memory budget when effective host/container RAM cannot be probed
+/// (`2 GiB`).
+const DEFAULT_FALLBACK_WORKING_MEM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Upper clamp for auto-sized working-memory budgets (`16 GiB`).
+const MAX_AUTO_WORKING_MEM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Minimum floor for auto-sized working-memory budgets on tiny containers (`64 MiB`).
+const MIN_AUTO_WORKING_MEM_BYTES: u64 = 64 * 1024 * 1024;
+/// Nominal floor on `>= 1 GiB` hosts (`256 MiB`).
+const NORMAL_FLOOR_WORKING_MEM_BYTES: u64 = 256 * 1024 * 1024;
+/// Overhead allowance for auxiliary resident caches (raw block cache, Zarr/PMTiles/metadata).
+const AUX_RESIDENT_CACHE_RESERVE_MB: u64 = 128;
+
+/// Compute the auto-sized working-memory budget from an optional effective RAM reading (bytes)
+/// and configured resident cache sizes (`cache_mb`, `tile_cache_mb`).
+pub fn compute_auto_working_mem_bytes(
+    effective_ram_bytes: Option<u64>,
+    cache_mb: usize,
+    tile_cache_mb: usize,
+) -> u64 {
+    let Some(ram) = effective_ram_bytes.filter(|&r| r > 0) else {
+        return DEFAULT_FALLBACK_WORKING_MEM_BYTES;
+    };
+    let resident_reserve = (cache_mb as u64)
+        .saturating_add(tile_cache_mb as u64)
+        .saturating_add(AUX_RESIDENT_CACHE_RESERVE_MB)
+        .saturating_mul(1024 * 1024);
+    let headroom = ram.saturating_sub(resident_reserve);
+    let floor = (ram / 4).clamp(MIN_AUTO_WORKING_MEM_BYTES, NORMAL_FLOOR_WORKING_MEM_BYTES);
+    (headroom / 2).clamp(floor, MAX_AUTO_WORKING_MEM_BYTES)
+}
+
+/// Probe effective container / Lambda / host RAM in bytes without external crates or `unsafe`.
+pub fn detect_effective_ram_bytes() -> Option<u64> {
+    // 1. AWS Lambda explicitly advertises its memory ceiling in MiB.
+    if let Ok(raw) = std::env::var("AWS_LAMBDA_FUNCTION_MEMORY_SIZE")
+        && let Ok(mb) = raw.trim().parse::<u64>()
+        && mb > 0
+    {
+        return Some(mb.saturating_mul(1024 * 1024));
+    }
+    // 2. Linux cgroup v2 (`memory.max`), then cgroup v1 (`memory.limit_in_bytes`), then `/proc/meminfo`.
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
+            let trimmed = raw.trim();
+            if trimmed != "max"
+                && let Ok(bytes) = trimmed.parse::<u64>()
+                && bytes > 0
+                && bytes < (1u64 << 60)
+            {
+                return Some(bytes);
+            }
+        }
+        if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+            && let Ok(bytes) = raw.trim().parse::<u64>()
+            && bytes > 0
+            && bytes < (1u64 << 60)
+        {
+            return Some(bytes);
+        }
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    let kb_str = rest.split_whitespace().next().unwrap_or("");
+                    if let Ok(kb) = kb_str.parse::<u64>()
+                        && kb > 0
+                    {
+                        return Some(kb.saturating_mul(1024));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the process-wide working-memory budget in bytes from an optional explicit MiB override
+/// (`Some(0)` -> unlimited `u64::MAX`, `None` -> auto-sized from effective RAM).
+pub fn resolve_working_mem_bytes(
+    max_working_mem_mb: Option<usize>,
+    cache_mb: usize,
+    tile_cache_mb: usize,
+) -> u64 {
+    match max_working_mem_mb {
+        Some(0) => u64::MAX,
+        Some(mb) => (mb as u64).saturating_mul(1024 * 1024),
+        None => compute_auto_working_mem_bytes(detect_effective_ram_bytes(), cache_mb, tile_cache_mb),
     }
 }
 
@@ -1363,5 +1493,38 @@ mod tests {
             .find(|(k, _, _)| *k == DISABLE_HTML_UI_ENV)
             .unwrap();
         assert_eq!((entry.1.as_str(), entry.2), ("false", ConfigSource::Flag));
+    }
+
+    #[test]
+    fn working_memory_budget_env_and_auto_sizing_tiers_1755() {
+        let mib = 1024 * 1024;
+        // 512 MiB Lambda with 64 MiB cache -> (512 - 192)/2 = 160 MiB (>= 128 MiB floor).
+        assert_eq!(
+            compute_auto_working_mem_bytes(Some(512 * mib), 64, 0),
+            160 * mib
+        );
+        // 4 GiB container with 256 MiB cache -> (4096 - 384)/2 = 1856 MiB.
+        assert_eq!(
+            compute_auto_working_mem_bytes(Some(4096 * mib), 256, 0),
+            1856 * mib
+        );
+        // 128 GiB host clamps to 16 GiB ceiling.
+        assert_eq!(
+            compute_auto_working_mem_bytes(Some(128 * 1024 * mib), 256, 0),
+            16 * 1024 * mib
+        );
+        // Unknown RAM falls back to 2 GiB.
+        assert_eq!(
+            compute_auto_working_mem_bytes(None, 256, 0),
+            2048 * mib
+        );
+        // Explicit override & 0 (unlimited).
+        assert_eq!(resolve_working_mem_bytes(Some(2048), 256, 0), 2048 * mib);
+        assert_eq!(resolve_working_mem_bytes(Some(0), 256, 0), u64::MAX);
+
+        let (cfg, warnings) = lookup(&[(MAX_WORKING_MEM_MB_ENV, "2048")]);
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.max_working_mem_mb, Some(2048));
+        assert_eq!(cfg.engine_boot_config().max_working_mem_mb, Some(2048));
     }
 }

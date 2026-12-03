@@ -38,6 +38,8 @@ pub enum TilerError {
     #[error("method not allowed")]
     MethodNotAllowed(&'static str),
     #[error("{0}")]
+    Work(#[from] cogzilla_raster::WorkError),
+    #[error("{0}")]
     Shared(Arc<TilerError>),
 }
 
@@ -130,16 +132,22 @@ impl TilerError {
             Self::NotImplemented(_) | Self::MethodNotAllowed(_) => ErrorKind::Unsupported,
             Self::BadGateway(_) => ErrorKind::Upstream,
             Self::NoContent => ErrorKind::OutOfBounds,
+            Self::Work(w) => match w {
+                cogzilla_raster::WorkError::TooLarge { .. }
+                | cogzilla_raster::WorkError::Busy { .. } => ErrorKind::LimitExceeded,
+                cogzilla_raster::WorkError::Cancelled => ErrorKind::Timeout,
+            },
         }
     }
 
     /// True when this error must never be swallowed by a per-asset fallback
-    /// (e.g. an allowlist / SSRF refusal).
+    /// (e.g. an allowlist / SSRF refusal, working-memory denial, or cancellation).
     pub fn is_fatal(&self) -> bool {
         match self {
             Self::Io(io) => io.is_fatal(),
             #[cfg(feature = "zarr")]
             Self::Zarr(ZarrError::Forbidden(_) | ZarrError::UpstreamRefused { .. }) => true,
+            Self::Work(_) => true,
             Self::Shared(inner) => inner.is_fatal(),
             _ => false,
         }

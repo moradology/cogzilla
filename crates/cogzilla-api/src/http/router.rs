@@ -387,13 +387,34 @@ where
             let raw = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
             let already_compressed_tiff = is_tiff && cogzilla_tiler::deps::tiff::geotiff::is_geotiff_compressed(&raw);
             let compressed = if !already_compressed_tiff && raw.len() >= 500 {
-                // Keep the concurrency slot held through blocking compression without polluting
-                // AIMD handler RTT samples with gzip/Brotli compression time (#1691).
-                let owned_permit = aimd_permit.take().map(|mut p| {
-                    p.ignore_rtt();
-                    p.into_owned(Arc::clone(&engine))
-                });
-                compress_body(&engine.store, raw.clone(), preferred_enc, owned_permit).await
+                // Reserve transient working memory for large compression buffers; if the budget
+                // is saturated, skip compression gracefully rather than failing a rendered 200 (#1755).
+                let comp_lease = if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
+                    engine.tiler.working_mem.try_acquire(raw.len() as u64).ok()
+                } else {
+                    Some(cogzilla_tiler::deps::raster::WorkingMemoryLease::inert())
+                };
+                if let Some(lease) = comp_lease {
+                    // Keep the concurrency slot held through blocking compression without polluting
+                    // AIMD handler RTT samples with gzip/Brotli compression time (#1691).
+                    let owned_permit = aimd_permit.take().map(|mut p| {
+                        p.ignore_rtt();
+                        p.into_owned(Arc::clone(&engine))
+                    });
+                    compress_body(&engine.store, raw.clone(), preferred_enc, owned_permit)
+                        .await
+                        .map(|(enc_bytes, enc_name)| {
+                            (
+                                cogzilla_tiler::attach_lease_to_bytes(
+                                    Bytes::from(enc_bytes),
+                                    lease,
+                                ),
+                                enc_name,
+                            )
+                        })
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -403,7 +424,7 @@ where
                 if let Ok(hv) = HeaderValue::from_str(&enc_bytes.len().to_string()) {
                     parts.headers.insert(hyper::header::CONTENT_LENGTH, hv);
                 }
-                resp = Response::from_parts(parts, RespBody::Full(Full::new(Bytes::from(enc_bytes))));
+                resp = Response::from_parts(parts, RespBody::Full(Full::new(enc_bytes)));
             } else {
                 if !already_compressed_tiff {
                     append_vary_accept_encoding(&mut parts.headers);

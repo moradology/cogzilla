@@ -35,6 +35,9 @@ pub struct EngineBootConfig {
     pub tile_cache_mb: usize,
     pub disk_cache_mb: u64,
     pub disk_cache_dir: Option<std::path::PathBuf>,
+    /// Optional explicit transient working-memory budget in MiB (`Some(0)` = unlimited,
+    /// `None` = auto-sized at boot from container/host RAM) (#1746).
+    pub max_working_mem_mb: Option<usize>,
     /// Whether to honor `X-Forwarded-Host`, `X-Forwarded-Proto`, and `X-Forwarded-Prefix`
     /// when building absolute URLs (default `false`).
     pub trust_proxy_headers: bool,
@@ -588,7 +591,24 @@ impl TileEngine {
     /// Build a `TileEngine` from `EngineBootConfig`, opening the optional tier-2
     /// compressed-block disk cache if `disk_cache_mb > 0`.
     pub fn boot(cfg: EngineBootConfig) -> Arc<Self> {
-        let mut store = CogStore::new(cfg.cache_mb.saturating_mul(1024 * 1024));
+        let working_mem_bytes = crate::config::resolve_working_mem_bytes(
+            cfg.max_working_mem_mb,
+            cfg.cache_mb,
+            cfg.tile_cache_mb,
+        );
+        let working_mem = Arc::new(cogzilla_tiler::deps::raster::WorkingMemoryBudget::new(
+            working_mem_bytes,
+        ));
+        if working_mem.is_unlimited() {
+            tracing::info!("transient working-memory budget disabled (unlimited)");
+        } else {
+            tracing::info!(
+                working_mem_mb = working_mem_bytes / (1024 * 1024),
+                "configured transient working-memory budget"
+            );
+        }
+        let mut store = CogStore::new(cfg.cache_mb.saturating_mul(1024 * 1024))
+            .with_working_mem(working_mem);
         if cfg.disk_cache_mb > 0 {
             let dir = cfg
                 .disk_cache_dir
