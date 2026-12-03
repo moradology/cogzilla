@@ -1435,11 +1435,13 @@ impl WasmEngine {
             + (zarr_chunk_bytes / (64 * 1024)) as usize
             + usize::from(zarr_chunk_bytes > 0)
             + usize::from(zarr_stats.shard_index_cache_bytes > 0);
+        let block_hits = self.ctx.block_cache.hits.load(Ordering::Relaxed);
+        let block_misses = self.ctx.block_cache.misses.load(Ordering::Relaxed);
         WasmCacheStats {
             opened_cogs: opened_cogs + opened_zarr,
             cached_blocks: cog_blocks_est + zarr_cached_est,
-            cache_hits: store_tel.cache_hits + zarr_stats.geo_cache_hits,
-            cache_misses: store_tel.cache_misses + zarr_stats.geo_cache_misses,
+            cache_hits: block_hits + store_tel.cache_hits + zarr_stats.geo_cache_hits,
+            cache_misses: block_misses + store_tel.cache_misses + zarr_stats.geo_cache_misses,
             remote_bytes_fetched: store_tel.remote_bytes_fetched,
             tiles_rendered: self.tiles_rendered.load(Ordering::Relaxed),
         }
@@ -1802,5 +1804,19 @@ mod tests {
         engine.with_tables(|t| assert!(t.local_aliases.is_empty()));
         let a2 = engine.bump_local_alias("local://a.tif");
         assert_ne!(a1, a2, "generation must stay monotonic across clear_caches()");
+    }
+
+    #[test]
+    fn cache_stats_includes_decoded_block_cache_hits_and_misses() {
+        let engine = WasmEngine::default();
+        assert_eq!(engine.cache_stats().cache_hits, 0);
+        assert_eq!(engine.cache_stats().cache_misses, 0);
+
+        engine.ctx.block_cache.hits.fetch_add(7, Ordering::Relaxed);
+        engine.ctx.block_cache.misses.fetch_add(3, Ordering::Relaxed);
+
+        let stats = engine.cache_stats();
+        assert_eq!(stats.cache_hits, 7);
+        assert_eq!(stats.cache_misses, 3);
     }
 }

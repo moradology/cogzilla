@@ -418,6 +418,15 @@ mod imp {
                 if store.coalescer.config().enabled {
                     let coalescer = store.coalescer.clone();
                     let telemetry = Rc::clone(&store.telemetry);
+                    if let Some(hit) = coalescer.range_cache().borrow_mut().get(
+                        &uri_owned,
+                        offset,
+                        len,
+                        validator_owned.as_ref(),
+                    ) {
+                        telemetry.borrow_mut().cache_hits += 1;
+                        return Ok(hit);
+                    }
                     telemetry.borrow_mut().cache_misses += 1;
                     coalescer
                         .fetch_range(
