@@ -4,8 +4,6 @@
 use cogzilla_kernel::point_expr::Program as PointProgram;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::SpectralExpr;
-use cogzilla_proj::CrsModel;
-use cogzilla_zonal::extract_geojson_crs;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
@@ -28,135 +26,6 @@ pub(crate) fn names_in_expression(expr: &str, names: &[String]) -> bool {
         Ok(asset)
     });
     found.get()
-}
-
-/// Parse coordinate array from `POST /*/points` body:
-/// - `{"coordinates": [[x, y], ...]}`
-/// - GeoJSON `MultiPoint`, `Point`, `Feature`, or `FeatureCollection`
-///
-/// Also honors legacy GeoJSON `"crs"` member when `?coord_crs=` is omitted.
-pub fn parse_points_body(
-    body_bytes: &[u8],
-    max_batch_points: usize,
-) -> Result<(Vec<[f64; 2]>, Option<CrsModel>), TilerError> {
-    if body_bytes.is_empty() {
-        return Err(TilerError::BadRequest(
-            "expected JSON body with 'coordinates' array or GeoJSON Point/MultiPoint/FeatureCollection"
-                .into(),
-        ));
-    }
-    let val: serde_json::Value = serde_json::from_slice(body_bytes)
-        .map_err(|e| TilerError::BadRequest(format!("invalid JSON body: {e}")))?;
-    let body_crs = extract_geojson_crs(&val)?;
-
-    let parse_xy = |pair: &serde_json::Value, idx: usize| -> Result<[f64; 2], TilerError> {
-        let arr = pair.as_array().ok_or_else(|| {
-            TilerError::BadRequest(format!("coordinates[{idx}] must be an [x, y] array"))
-        })?;
-        if arr.len() < 2 {
-            return Err(TilerError::BadRequest(format!(
-                "coordinates[{idx}] must have at least 2 numeric elements"
-            )));
-        }
-        let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) else {
-            return Err(TilerError::BadRequest(format!(
-                "coordinates[{idx}] elements must be numeric"
-            )));
-        };
-        Ok([x, y])
-    };
-
-    let parse_coord_list =
-        |arr: &[serde_json::Value], out: &mut Vec<[f64; 2]>| -> Result<(), TilerError> {
-            if max_batch_points > 0 && out.len().saturating_add(arr.len()) > max_batch_points {
-                return Err(TilerError::BadRequest(format!(
-                    "batch point count exceeds maximum limit ({max_batch_points})"
-                )));
-            }
-            for (i, item) in arr.iter().enumerate() {
-                out.push(parse_xy(item, out.len() + i)?);
-            }
-            Ok(())
-        };
-
-    let mut coords = Vec::new();
-    match val.get("type").and_then(|v| v.as_str()) {
-        Some("Point") => {
-            let c = val.get("coordinates").ok_or_else(|| {
-                TilerError::BadRequest("GeoJSON Point missing 'coordinates'".into())
-            })?;
-            coords.push(parse_xy(c, 0)?);
-        }
-        Some("MultiPoint") => {
-            let list = val.get("coordinates").and_then(|v| v.as_array()).ok_or_else(|| {
-                TilerError::BadRequest("GeoJSON MultiPoint missing 'coordinates' array".into())
-            })?;
-            parse_coord_list(list, &mut coords)?;
-        }
-        Some("Feature") => {
-            let geom = val.get("geometry").ok_or_else(|| {
-                TilerError::BadRequest("GeoJSON Feature missing 'geometry'".into())
-            })?;
-            extract_geom_coords(geom, &parse_xy, &parse_coord_list, &mut coords)?;
-        }
-        Some("FeatureCollection") => {
-            let feats = val.get("features").and_then(|v| v.as_array()).ok_or_else(|| {
-                TilerError::BadRequest("GeoJSON FeatureCollection missing 'features' array".into())
-            })?;
-            for feat in feats {
-                let geom = feat.get("geometry").unwrap_or(feat);
-                extract_geom_coords(geom, &parse_xy, &parse_coord_list, &mut coords)?;
-            }
-        }
-        Some(other) => {
-            return Err(TilerError::BadRequest(format!(
-                "unsupported geometry type '{other}' for /points (expected Point, MultiPoint, FeatureCollection, or {{\"coordinates\": [...]}})"
-            )));
-        }
-        None => {
-            let list = val.get("coordinates").and_then(|v| v.as_array()).ok_or_else(|| {
-                TilerError::BadRequest(
-                    "body must contain 'coordinates': [[x, y], ...] or GeoJSON Point/MultiPoint/FeatureCollection"
-                        .into(),
-                )
-            })?;
-            parse_coord_list(list, &mut coords)?;
-        }
-    }
-
-    Ok((coords, body_crs))
-}
-
-fn extract_geom_coords(
-    geom: &serde_json::Value,
-    parse_xy: &impl Fn(&serde_json::Value, usize) -> Result<[f64; 2], TilerError>,
-    parse_coord_list: &impl Fn(&[serde_json::Value], &mut Vec<[f64; 2]>) -> Result<(), TilerError>,
-    out: &mut Vec<[f64; 2]>,
-) -> Result<(), TilerError> {
-    if geom.is_null() {
-        return Err(TilerError::BadRequest(
-            "null geometry not allowed in /points input".into(),
-        ));
-    }
-    match geom.get("type").and_then(|v| v.as_str()) {
-        Some("Point") => {
-            let c = geom.get("coordinates").ok_or_else(|| {
-                TilerError::BadRequest("GeoJSON Point missing 'coordinates'".into())
-            })?;
-            out.push(parse_xy(c, out.len())?);
-            Ok(())
-        }
-        Some("MultiPoint") => {
-            let list = geom.get("coordinates").and_then(|v| v.as_array()).ok_or_else(|| {
-                TilerError::BadRequest("GeoJSON MultiPoint missing 'coordinates' array".into())
-            })?;
-            parse_coord_list(list, out)
-        }
-        Some(other) => Err(TilerError::BadRequest(format!(
-            "unsupported Feature geometry '{other}' in /points (expected Point or MultiPoint)"
-        ))),
-        None => Err(TilerError::BadRequest("GeoJSON geometry missing 'type'".into())),
-    }
 }
 
 fn expand_batch_spectral_presets(expr: &str, n_bands: usize) -> Result<String, TilerError> {
@@ -343,62 +212,6 @@ mod tests {
             blocks_fetched: 1,
             in_bounds_points: in_bounds,
         }
-    }
-
-    #[test]
-    fn parse_points_body_accepts_coordinates_point_multipoint_feature_and_collection() {
-        let (c1, crs1) = parse_points_body(br#"{"coordinates":[[-10.0,40.0],[-9.5,40.5]]}"#, 10).unwrap();
-        assert_eq!(c1, vec![[-10.0, 40.0], [-9.5, 40.5]]);
-        assert!(crs1.is_none());
-
-        let (c2, _) = parse_points_body(br#"{"type":"Point","coordinates":[1.25,2.5]}"#, 10).unwrap();
-        assert_eq!(c2, vec![[1.25, 2.5]]);
-
-        let (c3, _) = parse_points_body(br#"{"type":"MultiPoint","coordinates":[[0,1],[2,3]]}"#, 10).unwrap();
-        assert_eq!(c3, vec![[0.0, 1.0], [2.0, 3.0]]);
-
-        let (c4, _) = parse_points_body(
-            br#"{"type":"Feature","geometry":{"type":"Point","coordinates":[5.0,6.0]}}"#,
-            10,
-        )
-        .unwrap();
-        assert_eq!(c4, vec![[5.0, 6.0]]);
-
-        let fc = br#"{
-            "type":"FeatureCollection",
-            "features":[
-                {"type":"Feature","geometry":{"type":"Point","coordinates":[1.0,2.0]}},
-                {"type":"Feature","geometry":{"type":"MultiPoint","coordinates":[[3.0,4.0],[5.0,6.0]]}}
-            ]
-        }"#;
-        let (c5, _) = parse_points_body(fc, 10).unwrap();
-        assert_eq!(c5, vec![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]);
-    }
-
-    #[test]
-    fn parse_points_body_rejects_empty_invalid_unsupported_and_over_limit() {
-        assert!(matches!(parse_points_body(b"", 10), Err(TilerError::BadRequest(_))));
-        assert!(matches!(parse_points_body(b"{bad", 10), Err(TilerError::BadRequest(_))));
-        assert!(matches!(
-            parse_points_body(br#"{"type":"Polygon","coordinates":[]}"#, 10),
-            Err(TilerError::BadRequest(_))
-        ));
-        assert!(matches!(
-            parse_points_body(br#"{"type":"Feature","geometry":null}"#, 10),
-            Err(TilerError::BadRequest(_))
-        ));
-        assert!(matches!(
-            parse_points_body(br#"{"coordinates":[[1.0]]}"#, 10),
-            Err(TilerError::BadRequest(_))
-        ));
-        assert!(matches!(
-            parse_points_body(br#"{"coordinates":[["a","b"]]}"#, 10),
-            Err(TilerError::BadRequest(_))
-        ));
-        assert!(matches!(
-            parse_points_body(br#"{"coordinates":[[0,0],[1,1],[2,2]]}"#, 2),
-            Err(TilerError::BadRequest(msg)) if msg.contains("maximum limit")
-        ));
     }
 
     #[test]

@@ -36,7 +36,7 @@ use crate::profile::select_cog_profile_ifd;
 #[cfg(feature = "stac")]
 use super::parse::names_in_expression;
 #[cfg(feature = "zarr")]
-use super::parse::{build_points_response_json, build_profile_response_json, parse_points_body};
+use super::parse::{build_points_response_json, build_profile_response_json};
 #[cfg(any(feature = "stac", feature = "mosaic"))]
 use super::parse::expression_parts;
 use super::parse::{apply_batch_expression, select_matrix_bands};
@@ -637,7 +637,7 @@ pub struct ZarrPointsJsonRequest<'a> {
     pub unscale: bool,
     pub nodata: Option<f64>,
     pub expression: Option<&'a str>,
-    pub body_bytes: &'a [u8],
+    pub raw_coords: &'a [[f64; 2]],
     pub max_batch_points: usize,
     pub max_batch_blocks: usize,
 }
@@ -658,12 +658,12 @@ pub async fn sample_zarr_points_json(
         req.y_axis,
         req.geo,
         &single,
+        req.raw_coords,
         req.coord_crs,
         req.resample,
         req.unscale,
         req.nodata,
         req.expression,
-        req.body_bytes,
         req.max_batch_points,
         req.max_batch_blocks,
         map_zarr_err,
@@ -682,19 +682,17 @@ pub async fn sample_zarr_points_bands_json(
     y_axis: usize,
     geo: &ZarrGeo,
     bands: &[(String, Option<u64>)],
+    raw_coords: &[[f64; 2]],
     coord_crs: Option<&CrsModel>,
     resample: ResampleMode,
     unscale: bool,
     nodata: Option<f64>,
     expression: Option<&str>,
-    body_bytes: &[u8],
     max_batch_points: usize,
     max_batch_blocks: usize,
     map_zarr_err: impl FnOnce(cogzilla_zarr::ZarrError) -> TilerError,
 ) -> Result<serde_json::Value, TilerError> {
-    let (raw_coords, body_crs) = parse_points_body(body_bytes, max_batch_points)?;
-    let eff_crs = coord_crs.or(body_crs.as_ref());
-    let lonlat_pts = normalize_batch_coords(&raw_coords, eff_crs, max_batch_points)?;
+    let lonlat_pts = normalize_batch_coords(raw_coords, coord_crs, max_batch_points)?;
     let mat = sample_zarr_points_bands(
         store,
         array_prefix,
@@ -712,7 +710,7 @@ pub async fn sample_zarr_points_bands_json(
     .await
     .map_err(map_zarr_err)?;
     let mat = apply_batch_expression(mat, expression)?;
-    Ok(build_points_response_json(&raw_coords, &mat))
+    Ok(build_points_response_json(raw_coords, &mat))
 }
 
 /// Request parameters for [`finish_zarr_profile_json`].

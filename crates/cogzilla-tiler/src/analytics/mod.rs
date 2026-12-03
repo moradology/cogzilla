@@ -11,7 +11,7 @@ pub use cog_ops::{
 
 pub use parse::{
     apply_batch_expression, build_points_response_json, build_profile_response_json,
-    discretize_cog_profile, parse_points_body, select_matrix_bands,
+    discretize_cog_profile, select_matrix_bands,
 };
 #[cfg(feature = "mosaic")]
 pub use sample::{MosaicSampleOpts, sample_mosaic_matrix};

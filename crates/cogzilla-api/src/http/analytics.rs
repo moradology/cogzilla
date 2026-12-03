@@ -8,7 +8,7 @@ use cogzilla_tiler::deps::catalog::catalog::SceneCatalog;
 use cogzilla_tiler::deps::kernel::ResampleMode;
 use cogzilla_tiler::deps::proj::CrsModel;
 use cogzilla_tiler::analytics::{
-    self as tiler_analytics, MosaicSampleOpts, StacSampleOpts, discretize_cog_profile,
+    MosaicSampleOpts, StacSampleOpts, discretize_cog_profile,
     finish_zarr_profile_bands_json, sample_cog_matrix, sample_mosaic_matrix, sample_stac_matrix,
     sample_zarr_points_bands_json,
 };
@@ -37,7 +37,7 @@ pub(super) use cogzilla_tiler::analytics::{
 };
 
 pub(super) fn parse_points_body(body_bytes: &[u8]) -> Result<(Vec<[f64; 2]>, Option<CrsModel>), EngineError> {
-    tiler_analytics::parse_points_body(body_bytes, crate::config::Config::global().max_batch_points)
+    crate::api::parsing::parse_points_body(body_bytes, crate::config::Config::global().max_batch_points)
 }
 
 type NormalizedPoints = (Vec<[f64; 2]>, Vec<(f64, f64)>);
@@ -361,9 +361,11 @@ pub(super) async fn handle_zarr_points_from_parts(
     body_bytes: &[u8],
 ) -> Result<serde_json::Value, EngineError> {
     let cfg = crate::config::Config::global();
+    let (raw_coords, body_crs) = parse_points_body(body_bytes)?;
+    let eff_crs = coord_crs.or(body_crs.as_ref());
     sample_zarr_points_bands_json(
         src.store, src.array_prefix, src.meta, src.x_axis, src.y_axis, src.geo, src.bands,
-        coord_crs, resample, unscale, nodata, expression, body_bytes,
+        &raw_coords, eff_crs, resample, unscale, nodata, expression,
         cfg.max_batch_points, cfg.max_batch_blocks, EngineError::from,
     ).await
 }
