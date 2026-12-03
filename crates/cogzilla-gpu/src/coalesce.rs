@@ -1382,7 +1382,8 @@ struct InFlightBatch {
     total_bytes: u64,
     map_rx: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
     ready: Arc<AtomicBool>,
-    _poller_guard: Arc<crate::wgpu_util::PendingMapGuard>,
+    poller_guard: Arc<crate::wgpu_util::PendingMapGuard>,
+    deadline: Instant,
 }
 
 struct RingFrame {
@@ -3929,7 +3930,7 @@ impl WorkerState {
         let (tx, map_rx) = mpsc::channel();
         let ready = Arc::new(AtomicBool::new(false));
         let ready_cb = Arc::clone(&ready);
-        let poller_guard = gpu.poller.register_pending();
+        let poller_guard = gpu.poller.prepare_pending();
         let cb_guard = Arc::clone(&poller_guard);
         let wake_cb = self.wake_tx.clone();
         slice.map_async(wgpu::MapMode::Read, move |res| {
@@ -3940,12 +3941,14 @@ impl WorkerState {
                 let _ = wtx.send(CoalescerMsg::FrameDone);
             }
         });
+        poller_guard.activate();
         frame.in_flight = Some(InFlightBatch {
             prepared,
             total_bytes,
             map_rx,
             ready,
-            _poller_guard: poller_guard,
+            poller_guard,
+            deadline: Instant::now() + gpu.readback_timeout,
         });
         true
     }
@@ -3963,6 +3966,9 @@ impl WorkerState {
     ) {
         let map_res =
             crate::wgpu_util::GpuCompletionPoller::wait_map_rx(&batch.map_rx, timeout, health);
+        // Always release the poller guard on exit so a timed-out/lost frame never leaves
+        // `GpuCompletionPoller` spinning while wgpu still owns the callback's Arc clone.
+        batch.poller_guard.release();
         match map_res {
             Err(e) => {
                 // Unmap (best-effort) and drop the staging buffer so the next batch submitted
@@ -3972,9 +3978,18 @@ impl WorkerState {
                     safe_unmap(device, &old_buf);
                 }
                 frame.staging_words_cap = 0;
-                let msg = e.to_string();
-                for job in batch.prepared {
-                    (job.reply)(Err(GpuError::BufferMap(msg.clone())));
+                match e {
+                    GpuError::DeviceLost(reason) => {
+                        for job in batch.prepared {
+                            (job.reply)(Err(GpuError::DeviceLost(reason.clone())));
+                        }
+                    }
+                    other => {
+                        let msg = other.to_string();
+                        for job in batch.prepared {
+                            (job.reply)(Err(GpuError::BufferMap(msg.clone())));
+                        }
+                    }
                 }
             }
             Ok(()) => {
@@ -4022,22 +4037,29 @@ impl WorkerState {
         }
     }
 
-    /// Drain completed in-flight ring frames. When `wait_oldest` is true and no frame is ready yet,
-    /// waits for the oldest in-flight frame's `map_async` callback (driven by `GpuCompletionPoller`)
-    /// without calling `device.poll(Maintain::Wait)`.
+    /// Drain completed, expired, or device-lost in-flight ring frames. When `wait_oldest` is
+    /// true and no frame is ready yet, waits up to the oldest frame's remaining deadline for
+    /// its `map_async` callback (driven by `GpuCompletionPoller`).
     fn drain_completed(&mut self, wait_oldest: bool) -> usize {
         if self.in_flight_order.is_empty() {
             return 0;
         }
-        self.gpu.device.poll(wgpu::Maintain::Poll);
         let mut drained = 0usize;
         while let Some(&oldest_idx) = self.in_flight_order.front() {
-            let is_ready = self.frames[oldest_idx]
+            let now = Instant::now();
+            let unhealthy = !self.gpu.health.is_healthy();
+            let (is_ready, expired, remaining) = self.frames[oldest_idx]
                 .in_flight
                 .as_ref()
-                .map(|b| b.ready.load(Ordering::Acquire))
-                .unwrap_or(true);
-            if !is_ready && !(drained == 0 && wait_oldest) {
+                .map(|b| {
+                    (
+                        b.ready.load(Ordering::Acquire),
+                        now >= b.deadline,
+                        b.deadline.saturating_duration_since(now),
+                    )
+                })
+                .unwrap_or((true, true, Duration::ZERO));
+            if !is_ready && !expired && !unhealthy && !(drained == 0 && wait_oldest) {
                 break;
             }
             self.in_flight_order.pop_front();
@@ -4047,7 +4069,7 @@ impl WorkerState {
                     &self.gpu.device,
                     frame,
                     batch,
-                    self.gpu.readback_timeout,
+                    remaining,
                     &self.gpu.health,
                 );
             }
@@ -4184,10 +4206,12 @@ impl GpuCoalescer {
                             &mut deferred,
                             prev,
                         );
+                    } else if disconnected {
+                        // Shutdown or sender disconnect observed and no deferred job remains:
+                        // exit the main loop so the post-loop drain finishes every in-flight
+                        // frame within its absolute deadline.
+                        break;
                     } else if state.in_flight_order.is_empty() {
-                        if disconnected {
-                            break;
-                        }
                         match rx.recv() {
                             Ok(CoalescerMsg::Job(first)) => {
                                 let _ = try_push_if_live(
@@ -4217,16 +4241,12 @@ impl GpuCoalescer {
                                 state.drain_completed(false);
                                 continue;
                             }
-                            Ok(CoalescerMsg::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                disconnected = true;
-                                state.drain_completed(true);
-                                continue;
+                            Ok(CoalescerMsg::Shutdown)
+                            | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                break;
                             }
                             Err(mpsc::RecvTimeoutError::Timeout) => {
                                 state.drain_completed(false);
-                                if !state.gpu.health.is_healthy() {
-                                    state.drain_completed(true);
-                                }
                                 continue;
                             }
                         }
@@ -4442,7 +4462,9 @@ impl Drop for GpuCoalescer {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(CoalescerMsg::Shutdown);
         }
-        if let Some(h) = self.worker.take() {
+        if let Some(h) = self.worker.take()
+            && h.thread().id() != std::thread::current().id()
+        {
             let _ = h.join();
         }
     }
@@ -5182,5 +5204,104 @@ mod tests {
             plan_nan_center.widened_scale(GpuColormapMode::Bilinear),
             (2.0, 2.0)
         );
+    }
+
+    #[test]
+    fn drain_completed_non_blocking_reaps_expired_stalled_frame_at_depth_2() {
+        let Ok(ctx) = GpuContext::new_default() else {
+            return;
+        };
+        let slab = Arc::new(
+            GpuSlab::upload(&ctx.device, &[1.0f32; 16], 4, 4, 4).expect("slab upload"),
+        );
+        let mut state = WorkerState::new(&ctx, 2);
+        let (tx, rx) = mpsc::channel();
+        let req = PendingRequest {
+            job: CoalescedJob::Colormap {
+                slab,
+                plan: OwnedCoordPlan::Separable1D {
+                    u: vec![0.0, 1.0, 2.0, 3.0],
+                    v: vec![0.0, 1.0, 2.0, 3.0],
+                },
+                mode: GpuColormapMode::Nearest,
+                rescale_min: 0.0,
+                rescale_max: 1.0,
+                lut_u32: [0xFF00_00FF; 256],
+                output: CoalescedOutput::Rgba8,
+            },
+            reply: Box::new(move |res| {
+                let _ = tx.send(res);
+            }),
+            cancelled: None,
+        };
+        let frame_idx = state.free_frames.pop_front().unwrap();
+        assert!(state.submit_batch(frame_idx, vec![req]));
+        state.in_flight_order.push_back(frame_idx);
+
+        // Simulate a permanently stalled frame with an already-expired deadline while another
+        // ring frame is still free (so the worker only calls `drain_completed(false)`).
+        let (_hold_tx, stalled_rx) = mpsc::channel();
+        {
+            let in_flight = state.frames[frame_idx].in_flight.as_mut().unwrap();
+            in_flight.map_rx = stalled_rx;
+            in_flight.ready.store(false, Ordering::Release);
+            in_flight.deadline = Instant::now() - Duration::from_millis(1);
+        }
+
+        assert_eq!(state.drain_completed(false), 1);
+        assert!(state.in_flight_order.is_empty());
+        assert_eq!(state.free_frames.len(), 2);
+        let err = rx.recv().unwrap().unwrap_err();
+        assert!(
+            matches!(err, GpuError::BufferMap(_)),
+            "expected BufferMap timeout on expired stalled frame, got {err:?}"
+        );
+        assert!(state.frames[frame_idx].staging_buf.is_none());
+    }
+
+    #[test]
+    fn coalescer_drop_drains_in_flight_frames_without_hanging() {
+        let Ok(ctx) = GpuContext::new_default() else {
+            return;
+        };
+        let slab = Arc::new(
+            GpuSlab::upload(&ctx.device, &[0.5f32; 16], 4, 4, 4).expect("slab upload"),
+        );
+        let coalescer = GpuCoalescer::new(&ctx, 4, 0);
+        let (tx, rx) = mpsc::channel();
+        coalescer
+            .submit_with_callback(
+                CoalescedJob::Colormap {
+                    slab,
+                    plan: OwnedCoordPlan::Separable1D {
+                        u: vec![0.0, 1.0, 2.0, 3.0],
+                        v: vec![0.0, 1.0, 2.0, 3.0],
+                    },
+                    mode: GpuColormapMode::Nearest,
+                    rescale_min: 0.0,
+                    rescale_max: 1.0,
+                    lut_u32: [0xFF00_00FF; 256],
+                    output: CoalescedOutput::Rgba8,
+                },
+                move |res| {
+                    let _ = tx.send(res);
+                },
+            )
+            .expect("submit");
+        // Immediately drop the coalescer on a helper thread while the frame is in flight so
+        // the 5s timeout bounds BOTH the worker join and the in-flight job reply.
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(coalescer);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("coalescer drop/join must not hang");
+        let bytes = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("in-flight job reply after drop")
+            .expect("job succeeded");
+        assert_eq!(bytes.len(), 4 * 4 * 4);
     }
 }

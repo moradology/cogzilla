@@ -270,11 +270,11 @@ impl GpuContext {
         }
 
         let device = Arc::new(device);
-        let poller = crate::wgpu_util::GpuCompletionPoller::new(
+        let poller = crate::wgpu_util::GpuCompletionPoller::try_new(
             Arc::clone(&device),
             Arc::clone(&health),
             info.is_software(),
-        );
+        )?;
 
         Ok(Self {
             device,

@@ -10,7 +10,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::expr::GpuInstr;
-use crate::wgpu_util::{create_buffer_checked, safe_unmap};
+use crate::wgpu_util::{create_buffer_checked, retire_staging_buffer};
 use crate::stats::{CDF_BINS, MAX_WG};
 
 /// Shared coverage mask, per-row area weights, and histogram/percentile options for
@@ -594,7 +594,7 @@ impl GpuWeightedStatsReducer {
     }
 
     fn execute_weighted_slots(
-        &self,
+        &mut self,
         p: ExecuteWeightedSlotsParams<'_>,
     ) -> Result<Vec<GpuWeightedBandStats>, GpuError> {
         let ExecuteWeightedSlotsParams {
@@ -665,12 +665,16 @@ impl GpuWeightedStatsReducer {
 
         let _sub_idx = self.queue.submit(Some(enc.finish()));
         let total_readback = per_band_bytes * (n_slots as u64);
-        let slice = self.staging_buf.slice(0..total_readback);
-        if let Err(e) = self.wait_map_async(&slice) {
-            safe_unmap(&self.device, &self.staging_buf);
+        let map_res = {
+            let slice = self.staging_buf.slice(0..total_readback);
+            self.wait_map_async(&slice)
+        };
+        if let Err(e) = map_res {
+            retire_staging_buffer(&self.device, &mut self.staging_buf, &self.health);
             return Err(e);
         }
 
+        let slice = self.staging_buf.slice(0..total_readback);
         let mapped = slice.get_mapped_range();
         let stride_bytes = per_band_bytes as usize;
         let mut results = Vec::with_capacity(n_slots);

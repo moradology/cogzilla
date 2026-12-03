@@ -396,7 +396,7 @@ impl GpuStatsReducer {
 
         crate::wgpu_util::readback_staging_sync(
             &self.poller,
-            &self.staging_buf,
+            &mut self.staging_buf,
             total_readback,
             |mapped| decode_stats_readback(mapped, len, n_bins as usize, hist_range, percentiles),
         )

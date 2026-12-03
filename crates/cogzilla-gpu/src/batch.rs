@@ -397,7 +397,7 @@ impl GpuTileBatcher {
 
         crate::wgpu_util::readback_staging_sync(
             &self.poller,
-            &self.staging_buf,
+            &mut self.staging_buf,
             out_bytes,
             |mapped| match output {
                 GpuPixelOutput::Rgba8 => mapped.to_vec(),
