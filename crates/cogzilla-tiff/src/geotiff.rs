@@ -2676,6 +2676,10 @@ pub fn retype_f32_geotiff_with_options(
         None => None,
     };
 
+    let nodata_fill = nodata_fill.filter(|&v| {
+        kind.storable_range()
+            .is_none_or(|(lo, hi)| v.is_finite() && v >= lo && v <= hi)
+    });
     let nodata_str = (!mask)
         .then_some(nodata_fill)
         .flatten()
@@ -3080,6 +3084,10 @@ pub fn write_geotiff_typed_f32_chw_with_options(
     let spp_us = spp as usize;
     let (photometric, extra) =
         derive_photometric_and_extra(data_spp, spp, kind, extra_alpha_band);
+    let nodata_fill = nodata_fill.filter(|&v| {
+        kind.storable_range()
+            .is_none_or(|(lo, hi)| v.is_finite() && v >= lo && v <= hi)
+    });
     let nodata_str = (!return_mask)
         .then_some(nodata_fill)
         .flatten()

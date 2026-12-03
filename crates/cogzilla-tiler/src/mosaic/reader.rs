@@ -917,6 +917,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     None => st,
                 });
             }
+            let folded_scene = (plan.unscale && !scene_style.needs_source_unscale(scene_fmt))
+                .then(|| {
+                    let mut s = Box::new(scene_style.as_ref().clone());
+                    crate::plan::dims::apply_unscale_cogs(&mut s, &cogs, None);
+                    s
+                });
+            let eff_scene_style: &RenderStyle = folded_scene.as_deref().unwrap_or(scene_style.as_ref());
             let render_res = if cogs.len() == 1 || on_one_grid(&cogs) {
                 render_crs_bbox_style_with_ortho(
                     &self.ctx,
@@ -926,7 +933,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     target_geobox.width,
                     target_geobox.height,
                     None,
-                    &scene_style,
+                    eff_scene_style,
                     plan.resample,
                     scene_fmt,
                     None,
@@ -1436,7 +1443,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 resample: plan.resample,
                 unscale: plan.unscale,
                 nodata_override: plan.nodata_override,
-                return_mask: plan.return_mask,
+                return_mask: true,
                 ortho: plan.ortho.clone(),
             };
             let (buf, _, gpu_used) = self.composite_geobox(&target_geobox, &read_opts).await?;

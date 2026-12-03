@@ -527,11 +527,6 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
         ref_names.unwrap_or_else(|| (vec!["b1".into()], vec!["b1".into()]))
     };
     let raw_nb = band_names.len().max(1);
-    if opts.pixel_selection.by_last_band() && raw_nb < 2 {
-        return Err(TilerError::BadRequest(
-            "lastbandlow/lastbandhigh pixel_selection requires at least 2 bands".into(),
-        ));
-    }
 
     let mut scene_local_pos: HashMap<String, HashMap<usize, usize>> = HashMap::new();
     for (url, idxs) in &asset_point_indices {
@@ -554,6 +549,11 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
         None
     };
     let fold_nb = expr_prog.as_ref().map_or(raw_nb, cogzilla_kernel::point_expr::Program::len);
+    if opts.pixel_selection.by_last_band() && fold_nb < 2 {
+        return Err(TilerError::BadRequest(
+            "lastbandlow/lastbandhigh pixel_selection requires at least 2 bands".into(),
+        ));
+    }
     let out_nb = if opts.pixel_selection == Selection::Count {
         band_names = vec!["count".into()];
         band_descriptions = vec!["count".into()];
@@ -589,6 +589,9 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                     let row = &mat.rows[local_i];
                     if row.len() == raw_nb {
                         if let Some(prog) = &expr_prog {
+                            if row.iter().all(|v| v.is_nan()) {
+                                continue;
+                            }
                             expr_row.clear();
                             for part in 0..prog.len() {
                                 expr_row.push(prog.eval(part, row));
@@ -619,6 +622,9 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                 }
                 if ok && stacked.len() == raw_nb {
                     if let Some(prog) = &expr_prog {
+                        if stacked.iter().all(|v| v.is_nan()) {
+                            continue;
+                        }
                         expr_row.clear();
                         for part in 0..prog.len() {
                             expr_row.push(prog.eval(part, &stacked));

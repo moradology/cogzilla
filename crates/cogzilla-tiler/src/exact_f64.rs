@@ -455,8 +455,20 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
                     )
                     .with_nodata_override(nodata_override);
                     if unscale {
-                        let sc = cog.index.scales_f64.get(b0).copied().unwrap_or(1.0);
-                        let off = cog.index.offsets_f64.get(b0).copied().unwrap_or(0.0);
+                        let sc = cog
+                            .index
+                            .scales_f64
+                            .get(b0)
+                            .copied()
+                            .or_else(|| cog.index.scales.get(b0).copied().map(f64::from))
+                            .unwrap_or(1.0);
+                        let off = cog
+                            .index
+                            .offsets_f64
+                            .get(b0)
+                            .copied()
+                            .or_else(|| cog.index.offsets.get(b0).copied().map(f64::from))
+                            .unwrap_or(0.0);
                         src = src.with_scale_offset_f64(sc, off);
                     }
                     let dst = &mut out_f64[bi * pixels..(bi + 1) * pixels];
@@ -489,8 +501,20 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
                     )
                     .with_nodata_override(nodata_override);
                     if unscale {
-                        let sc = cog.index.scales_f64.get(b0).copied().unwrap_or(1.0);
-                        let off = cog.index.offsets_f64.get(b0).copied().unwrap_or(0.0);
+                        let sc = cog
+                            .index
+                            .scales_f64
+                            .get(b0)
+                            .copied()
+                            .or_else(|| cog.index.scales.get(b0).copied().map(f64::from))
+                            .unwrap_or(1.0);
+                        let off = cog
+                            .index
+                            .offsets_f64
+                            .get(b0)
+                            .copied()
+                            .or_else(|| cog.index.offsets.get(b0).copied().map(f64::from))
+                            .unwrap_or(0.0);
                         src = src.with_scale_offset_f64(sc, off);
                     }
                     let dst = &mut out_f64[bi * pixels..(bi + 1) * pixels];
@@ -655,6 +679,8 @@ mod tests {
         let mut scaled_index = (*cog.index).clone();
         scaled_index.scales = vec![2.0];
         scaled_index.offsets = vec![10.0];
+        scaled_index.scales_f64 = vec![2.0];
+        scaled_index.offsets_f64 = vec![10.0];
         let scaled_cog = OpenedCog::from_index(501, cog.uri.clone(), scaled_index);
         let req_unscale = ExactF64RenderRequest {
             unscale: true,

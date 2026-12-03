@@ -41,14 +41,19 @@ fn decode_tile_rows_for_mode<const APPLY_MASK: bool>(
     nodata: TileNodata,
     actual_rows: u32,
 ) -> Result<DecodedTile, cogzilla_codec::CodecError> {
+    if !APPLY_MASK {
+        return decode_tile_rows_unmasked_with_nodata(compressed, &ifd.layout, nodata, actual_rows);
+    }
     let has_authoritative_mask = matches!(
-        select_validity_sidecar(ifd, APPLY_MASK, None),
+        select_validity_sidecar(ifd, true, None),
         ValiditySidecar::Mask(_)
     );
-    if APPLY_MASK && !has_authoritative_mask {
-        decode_tile_rows_with_nodata(compressed, &ifd.layout, nodata, actual_rows)
+    if has_authoritative_mask && !ifd.layout.extra_samples.is_empty() {
+        let mut layout = ifd.layout.clone();
+        layout.extra_samples.clear();
+        decode_tile_rows_with_nodata(compressed, &layout, nodata, actual_rows)
     } else {
-        decode_tile_rows_unmasked_with_nodata(compressed, &ifd.layout, nodata, actual_rows)
+        decode_tile_rows_with_nodata(compressed, &ifd.layout, nodata, actual_rows)
     }
 }
 #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]

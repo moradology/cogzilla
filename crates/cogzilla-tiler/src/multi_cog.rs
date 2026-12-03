@@ -1309,9 +1309,13 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     &raw,
                     cogzilla_raster::SampleType::Float32,
                     None,
-                    plan.nodata_override
-                        .or(cogs[0].index.nodata_f64)
-                        .or_else(|| cogs[0].index.nodata.map(f64::from)),
+                    if plan.unscale {
+                        None
+                    } else {
+                        plan.nodata_override
+                            .or(cogs[0].index.nodata_f64)
+                            .or_else(|| cogs[0].index.nodata.map(f64::from))
+                    },
                     |v| v,
                     cogzilla_tiff::geotiff::GeoTiffGridSpec {
                         width: geobox.width,

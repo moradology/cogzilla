@@ -1217,9 +1217,13 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     &raw,
                     SampleType::Float32,
                     None,
-                    plan.nodata_override
-                        .or(cog.index.nodata_f64)
-                        .or_else(|| cog.index.nodata.map(f64::from)),
+                    if plan.unscale {
+                        None
+                    } else {
+                        plan.nodata_override
+                            .or(cog.index.nodata_f64)
+                            .or_else(|| cog.index.nodata.map(f64::from))
+                    },
                     |v| v,
                     cogzilla_tiff::geotiff::GeoTiffGridSpec {
                         width: geobox.width,

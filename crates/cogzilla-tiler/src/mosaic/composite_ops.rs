@@ -471,21 +471,23 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 .unwrap_or(1);
             (nb, vec![f64::NAN; nb * total_px])
         });
-        if matches!(final_fmt, OutputFormat::NpyF64) && ct != GEOTIFF_CONTENT_TYPE {
+        if matches!(final_fmt, OutputFormat::NpyF64) {
             let kind = out_kind_f64.unwrap_or(SampleType::Float64);
-            return Ok((
-                cogzilla_kernel::encode_npy_typed_f64(
-                    &vals_f64,
-                    out_nb,
-                    out_h as usize,
-                    out_w as usize,
-                    kind,
-                    None,
-                    opts.return_mask,
-                ),
-                used_assets,
-                failed_assets,
-            ));
+            let npy = cogzilla_kernel::encode_npy_typed_f64(
+                &vals_f64,
+                out_nb,
+                out_h as usize,
+                out_w as usize,
+                kind,
+                if opts.unscale { None } else { opts.nodata },
+                opts.return_mask,
+            );
+            let out = if ct == GEOTIFF_CONTENT_TYPE {
+                wrap_output(npy, final_fmt, true)
+            } else {
+                npy
+            };
+            return Ok((out, used_assets, failed_assets));
         }
         let mut raw_buf = BytesMut::with_capacity(vals_f64.len() * 8);
         for v in vals_f64 {
@@ -622,7 +624,10 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 raw_buf.extend_from_slice(&v.to_le_bytes());
             }
             let raw = raw_buf.freeze();
-            if matches!(final_fmt, OutputFormat::Npy) && ct != GEOTIFF_CONTENT_TYPE {
+            if matches!(final_fmt, OutputFormat::Npy)
+                && ct != GEOTIFF_CONTENT_TYPE
+                && ct != "image/png"
+            {
                 return Ok((
                     cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
                         raw,

@@ -674,7 +674,11 @@ async fn handle_cog_preview(
             let d = r.render_bbox(engine, pq, BboxRenderTarget { bbox: nat_bbox, crs, w: out_w, h: out_h }, pq.resample).await?;
             (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
         } else {
-            let d = cogzilla_tiler::bbox::render_native_preview_style(&engine.tiler, &r.cogs, bbox, out_w, out_h, &r.render.style, pq.resample, r.render.fmt, effective_nodata_override(&r.cogs, pq.nodata), r.render.custom_lut.as_ref(), r.render.cf.as_ref(), pq.return_mask, pq.unscale).await?;
+            let mut preview_style = r.render.style.clone();
+            if pq.unscale && !preview_style.needs_source_unscale(r.render.fmt) {
+                apply_unscale_cogs(&mut preview_style, &r.cogs, None);
+            }
+            let d = cogzilla_tiler::bbox::render_native_preview_style(&engine.tiler, &r.cogs, bbox, out_w, out_h, &preview_style, pq.resample, r.render.fmt, effective_nodata_override(&r.cogs, pq.nodata), r.render.custom_lut.as_ref(), r.render.cf.as_ref(), pq.return_mask, pq.unscale).await?;
             (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
         }
     };
@@ -740,10 +744,12 @@ where
         resolve_bbox_query_dims_with_ortho(engine, grid_cog, &BboxDimsQuery { dst_crs: &dst_crs, wgs_bbox: bbox, dst_bbox: out_bbox, max_dim: effective_bbox_max_size(pq), q_w: pq.width, q_h: pq.height, ortho: &r.ortho })
     });
     let eff_nodata = effective_nodata_override(&r.cogs, pq.nodata);
-    let data = if pq.shape_mask && matches!(dst_crs, cogzilla_tiler::deps::proj::CrsModel::Geographic) {
-        cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho(&engine.tiler, &r.cogs, out_bbox, &cogzilla_tiler::deps::proj::CrsModel::Geographic, out_w, out_h, Some(&mask), &r.render.style, resample, r.render.fmt, eff_nodata, r.render.custom_lut.as_ref(), r.render.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
-    } else if pq.shape_mask {
-        cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho(&engine.tiler, &r.cogs, out_bbox, &dst_crs, out_w, out_h, Some(&mask), &r.render.style, resample, r.render.fmt, eff_nodata, r.render.custom_lut.as_ref(), r.render.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
+    let data = if pq.shape_mask {
+        let mut mask_style = r.render.style.clone();
+        if pq.unscale && !mask_style.needs_source_unscale(r.render.fmt) {
+            apply_unscale_cogs(&mut mask_style, &r.cogs, None);
+        }
+        cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho(&engine.tiler, &r.cogs, out_bbox, &dst_crs, out_w, out_h, Some(&mask), &mask_style, resample, r.render.fmt, eff_nodata, r.render.custom_lut.as_ref(), r.render.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
     } else {
         r.render_bbox(engine, pq, BboxRenderTarget { bbox: out_bbox, crs: dst_crs, w: out_w, h: out_h }, resample).await?
     };

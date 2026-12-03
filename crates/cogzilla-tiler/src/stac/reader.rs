@@ -538,17 +538,21 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                     slot_bands.as_deref(),
                 )
                 .await?;
-                let nodata = plan.nodata_override.or_else(|| {
-                    poly.first().and_then(|a| match a {
-                        StacRasterAsset::Cog(c) => {
-                            c.index.nodata_f64.or_else(|| c.index.nodata.map(f64::from))
-                        }
-                        #[cfg(feature = "zarr")]
-                        StacRasterAsset::Zarr(z) => z.meta.fill_value,
-                        #[cfg(not(feature = "zarr"))]
-                        StacRasterAsset::_Phantom(_, never) => match *never {},
+                let nodata = if plan.unscale {
+                    None
+                } else {
+                    plan.nodata_override.or_else(|| {
+                        poly.first().and_then(|a| match a {
+                            StacRasterAsset::Cog(c) => {
+                                c.index.nodata_f64.or_else(|| c.index.nodata.map(f64::from))
+                            }
+                            #[cfg(feature = "zarr")]
+                            StacRasterAsset::Zarr(z) => z.meta.effective_nodata(),
+                            #[cfg(not(feature = "zarr"))]
+                            StacRasterAsset::_Phantom(_, never) => match *never {},
+                        })
                     })
-                });
+                };
                 let grid_spec = cogzilla_tiff::geotiff::GeoTiffGridSpec {
                     width: target_geobox.width,
                     height: target_geobox.height,
