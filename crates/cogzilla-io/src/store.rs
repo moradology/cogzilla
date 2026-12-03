@@ -2529,10 +2529,21 @@ impl CogStore {
         )
     }
 
-    /// Return the per-origin [`AimdLimiter`] for `uri`.
+    /// Return the per-origin [`AimdLimiter`] for `uri`, using each backend's canonical
+    /// endpoint key so open, range, full read, and list always share one limiter (#1631).
     pub fn limiter_for_uri(&self, uri: &str) -> Arc<AimdLimiter> {
         let s3_ep = self.s3_cfg.as_ref().and_then(|c| c.endpoint_url.as_deref());
-        let origin = upstream_origin_key(uri, s3_ep, None, None);
+        let gcs_ep = if crate::cloud::parse_gcs_uri(uri).is_some() {
+            Some(crate::cloud::GcsConfig::from_env().endpoint)
+        } else {
+            None
+        };
+        let az_ep = if crate::cloud::parse_azure_uri(uri, None).is_some() {
+            crate::cloud::AzureConfig::from_env().endpoint_override
+        } else {
+            None
+        };
+        let origin = upstream_origin_key(uri, s3_ep, gcs_ep.as_deref(), az_ep.as_deref());
         self.upstream_limiter.for_origin(&origin)
     }
 

@@ -50,18 +50,22 @@ pub struct CachedTile {
     pub bytes: Bytes,
     pub content_type: &'static str,
     pub etag: Option<HeaderValue>,
+    /// Explicit completeness flag set at render time: `true` when one or more upstream assets
+    /// failed during a partial/mosaic render so caching, ETag, and `Cache-Control: no-store`
+    /// never depend on re-parsing diagnostic headers (#1631).
+    pub has_failed_assets: bool,
     /// Extra response metadata headers (e.g. `x-assets`, `x-failed-assets`) carried alongside
     /// the encoded tile so singleflight waiters and warm cache hits receive identical headers.
-    /// Tiles with a non-empty `x-failed-assets` header are broadcast to concurrent singleflight
-    /// waiters, but are never inserted into the warm tile cache.
+    /// Tiles with `has_failed_assets == true` are broadcast to concurrent singleflight waiters,
+    /// but are never inserted into the warm tile cache.
     pub extra_headers: Arc<[(HeaderName, HeaderValue)]>,
 }
 
 impl CachedTile {
-    /// Returns `true` when this tile was rendered with one or more failed upstream assets
-    /// (`x-failed-assets` header is present and non-empty).
+    /// Returns `true` when this tile was rendered with one or more failed upstream assets.
+    #[inline]
     pub fn has_failed_assets(&self) -> bool {
-        has_failed_assets(&self.extra_headers)
+        self.has_failed_assets
     }
 }
 
@@ -330,6 +334,7 @@ impl TileCache {
             bytes,
             content_type,
             etag: None,
+            has_failed_assets: false,
             extra_headers: Arc::from([]),
         };
         self.insert_ready(Arc::from(key), tile);
@@ -606,6 +611,7 @@ impl TileCache {
                         bytes,
                         content_type,
                         etag,
+                        has_failed_assets: has_failed,
                         extra_headers: Arc::from(extra_headers),
                     };
                     // Publish into `ready` BEFORE detaching `inflight` so a concurrent scoped

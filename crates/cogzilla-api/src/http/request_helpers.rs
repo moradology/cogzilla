@@ -95,10 +95,6 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-pub(super) fn mosaicjson_source_hash(uri: &str) -> Option<u64> {
-    crate::engine::mosaicjson_source_hash(uri)
-}
-
 pub(super) async fn load_mosaicjson(
     engine: &TileEngine,
     uri: &str,
@@ -490,7 +486,7 @@ mod tests {
         let engine = TileEngine::new(1024 * 1024);
         let cat1 = load_mosaicjson(&engine, uri).await.unwrap();
         assert_eq!(cat1.maxzoom, 4);
-        let hash1 = mosaicjson_source_hash(uri).expect("hash recorded on load");
+        let hash1 = engine.mosaicjson_source_hash(uri).expect("hash recorded on load");
 
         // Modify the local MosaicJSON in-place with updated maxzoom and tile list.
         let v2 = serde_json::json!({
@@ -509,7 +505,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(cat2.maxzoom, 8);
         assert_eq!(cat2.doc_version, "2.0.0-updated");
-        let hash2 = mosaicjson_source_hash(uri).expect("hash updated on reload");
+        let hash2 = engine.mosaicjson_source_hash(uri).expect("hash updated on reload");
         assert_ne!(hash1, hash2, "content hash must change when MosaicJSON changes");
     }
 

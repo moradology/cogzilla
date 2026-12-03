@@ -190,7 +190,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
         MosaicTilePlan::WebMercator { buf_bbox, scenes, flat_used }
     };
 
-    let source_id = endpoint.tile_cache_source_id(Some(&mosaic));
+    let source_id = endpoint.tile_cache_source_id(engine, Some(&mosaic));
     let cache_key = format!("{path}?{raw_query}{source_id}");
 
     let cached = engine.tile_cache.get_or_render_with_headers(cache_key, || async {
