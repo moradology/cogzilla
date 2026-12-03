@@ -6,7 +6,12 @@
 
 pub mod native;
 pub mod stream;
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
 pub mod zones;
+#[cfg(not(feature = "server-compat"))]
+#[allow(unused_imports, dead_code, unreachable_pub)]
+pub(crate) mod zones;
 
 #[cfg(feature = "mosaic")]
 pub use native::{MosaicFoldStatsParams, compute_native_exact_mosaic_fold_stats};

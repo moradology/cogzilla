@@ -29,7 +29,7 @@
 //! | Read a STAC item or multi-epoch stack | `StacReader`, `StacMultiEpochReader`, `StacItem` *(requires `stac`)* |
 //! | Stream and composite a scene mosaic | `MosaicReader`, `MosaicDiffReader`, `MosaicQuery` *(requires `mosaic`)*, [`Selection`] |
 //! | Compute band statistics (CPU/GPU) & histograms | [`band_stats`], [`band_stats::compute_f32_band_stats_with_context`], [`compute_f32_band_stats`] |
-//! | Compute COG & polygon-masked statistics | [`statistics`], [`statistics::compute_statistics_with_options`], [`statistics::options`] |
+//! | Compute COG & polygon-masked statistics | [`statistics`], [`statistics::compute_statistics_with_options`], [`statistics::compute_statistics_with_options_and_ortho`] |
 //! | Compute dataset & polygon zonal statistics | [`zonal_ext`], [`compute_dataset_zone_stats`], [`compute_dataset_polygon_stats`], [`burn_zones_to_geobox`] |
 //! | Configure stores, caches, and runtime context | [`TilerContext`], `CogStore` *(requires `native-io`)*, [`ByteStore`], [`GpuBackend`] |
 //! | Open and render raster/terrain PMTiles archives | `pmtiles` *(requires `pmtiles`)* |

@@ -2,7 +2,12 @@
 
 mod cpu;
 mod expr;
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
 pub mod options;
+#[cfg(not(feature = "server-compat"))]
+#[allow(unused_imports, dead_code, unreachable_pub)]
+pub(crate) mod options;
 mod polygon_mask;
 mod resampled;
 mod tiles;
