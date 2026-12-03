@@ -332,13 +332,14 @@ pub fn encode_npy_typed_f64_with(
     Bytes::from(out)
 }
 
-/// Encode exact CHW `i64` planes (`Option<i64>`, where `None` is nodata -> `0` with mask `i64::MIN`)
-/// as a `<i8` `.npy` payload without any `f64` round-trip.
+/// Encode exact CHW `i64` planes (`Option<i64>`, where `None` is filled with `absent.unwrap_or(0)`
+/// and mask `i64::MIN`) as a `<i8` `.npy` payload without any `f64` round-trip.
 pub fn encode_npy_exact_i64(
     values: &[Option<i64>],
     bands: usize,
     height: usize,
     width: usize,
+    absent: Option<i64>,
     mask: bool,
 ) -> Bytes {
     let pixels = width * height;
@@ -346,9 +347,10 @@ pub fn encode_npy_exact_i64(
     let hdr = encode_npy_header("<i8", &[planes, height, width]);
     let mut out = Vec::with_capacity(hdr.len() + planes * pixels * 8);
     out.extend_from_slice(&hdr);
+    let fill = absent.unwrap_or(0);
     let data = &values[..(bands * pixels).min(values.len())];
     for &v in data {
-        out.extend_from_slice(&v.unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(&v.unwrap_or(fill).to_le_bytes());
     }
     if mask {
         for i in 0..pixels {
@@ -360,13 +362,14 @@ pub fn encode_npy_exact_i64(
     Bytes::from(out)
 }
 
-/// Encode exact CHW `u64` planes (`Option<u64>`, where `None` is nodata -> `0` with mask `u64::MIN`)
-/// as a `<u8` `.npy` payload without any `f64` round-trip.
+/// Encode exact CHW `u64` planes (`Option<u64>`, where `None` is filled with `absent.unwrap_or(0)`
+/// and mask `u64::MIN`) as a `<u8` `.npy` payload without any `f64` round-trip.
 pub fn encode_npy_exact_u64(
     values: &[Option<u64>],
     bands: usize,
     height: usize,
     width: usize,
+    absent: Option<u64>,
     mask: bool,
 ) -> Bytes {
     let pixels = width * height;
@@ -374,9 +377,10 @@ pub fn encode_npy_exact_u64(
     let hdr = encode_npy_header("<u8", &[planes, height, width]);
     let mut out = Vec::with_capacity(hdr.len() + planes * pixels * 8);
     out.extend_from_slice(&hdr);
+    let fill = absent.unwrap_or(0);
     let data = &values[..(bands * pixels).min(values.len())];
     for &v in data {
-        out.extend_from_slice(&v.unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(&v.unwrap_or(fill).to_le_bytes());
     }
     if mask {
         for i in 0..pixels {
@@ -612,5 +616,28 @@ mod tests {
         assert!(out[5].is_nan());
         assert_eq!(out[6], f32::MAX);
         assert_eq!(out[7], f32::MIN);
+    }
+
+    #[test]
+    fn encode_npy_exact_i64_and_u64_preserve_absent_nodata_sentinel_1740() {
+        let sentinel_i64 = (1i64 << 53) + 1;
+        let val_i64 = (1i64 << 53) + 7;
+        let npy_i = encode_npy_exact_i64(&[Some(val_i64), None], 1, 1, 2, Some(sentinel_i64), false);
+        let body_i = npy_body(&npy_i);
+        let out_i: Vec<i64> = body_i
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(out_i, vec![val_i64, sentinel_i64]);
+
+        let sentinel_u64 = (1u64 << 53) + 1;
+        let val_u64 = (1u64 << 53) + 9;
+        let npy_u = encode_npy_exact_u64(&[Some(val_u64), None], 1, 1, 2, Some(sentinel_u64), false);
+        let body_u = npy_body(&npy_u);
+        let out_u: Vec<u64> = body_u
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(out_u, vec![val_u64, sentinel_u64]);
     }
 }
