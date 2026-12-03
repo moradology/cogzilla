@@ -3779,15 +3779,16 @@ async fn geoparquet_revision_pinning_detects_equal_size_and_moved_bounds_replace
         "expected SourceChanged, got {err2:?}"
     );
 
-    // While invalidated (before reopening C), single-file accessors must not fall back to A.
+    // While invalidated (before reopening C), single-file accessors retain the last-known
+    // metadata rather than reporting an empty catalog until the new epoch reopens.
     cat2.invalidate();
-    assert_eq!(cat2.bounds_wgs84(), None);
-    assert_eq!(cat2.len(), 0);
-    assert!(cat2.asset_names().is_empty());
+    assert_eq!(cat2.bounds_wgs84(), Some([0.0, 0.0, 10.0, 10.0]));
+    assert_eq!(cat2.len(), 1);
+    assert_eq!(cat2.asset_names(), vec!["visual"]);
     let info_mid = cat2.info_json();
-    assert!(info_mid["bounds"].is_null());
-    assert_eq!(info_mid["scenes"], 0);
-    assert!(info_mid.get("assets").is_none());
+    assert_eq!(info_mid["bounds"], serde_json::json!([0.0, 0.0, 10.0, 10.0]));
+    assert_eq!(info_mid["scenes"], 1);
+    assert_eq!(info_mid["assets"], serde_json::json!(["visual"]));
 
     assert!(
         cat2.query_wgs84([1.0, 1.0, 5.0, 5.0], None)

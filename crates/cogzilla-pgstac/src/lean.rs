@@ -31,10 +31,17 @@ type Bound = Timestamp<SystemTime>;
 const HREFS: &str = "ARRAY(SELECT content->'assets'->u.k->>'href' \
                      FROM unnest($3::text[]) WITH ORDINALITY AS u(k, n) ORDER BY u.n)";
 
-/// The item's `self` link href, if present in `content->'links'`.
-const SELF_HREF: &str = "(SELECT l->>'href' \
-                         FROM jsonb_array_elements(COALESCE(content->'links', '[]'::jsonb)) AS l \
-                         WHERE l->>'rel' = 'self' LIMIT 1)";
+/// The item's `self` link href, if present in `content->'links'`, evaluated only when at least
+/// one requested asset href in `$3` is relative (not an absolute URI scheme or `/vsi...` path).
+/// This avoids scanning `content->'links'` on the hot path where all asset hrefs are absolute.
+const SELF_HREF_WHEN_RELATIVE: &str = "CASE WHEN EXISTS ( \
+    SELECT 1 FROM unnest($3::text[]) AS u(k) \
+    WHERE content->'assets'->u.k->>'href' IS NOT NULL \
+      AND content->'assets'->u.k->>'href' !~* '^(https?|s3|gs|az|abfss?|file)://' \
+      AND content->'assets'->u.k->>'href' !~ '^/vsi' \
+) THEN (SELECT l->>'href' \
+        FROM jsonb_array_elements(COALESCE(content->'links', '[]'::jsonb)) AS l \
+        WHERE l->>'rel' = 'self' LIMIT 1) END";
 
 /// What a search compiles to, and the time chunks its items are walked in.
 pub(crate) struct Plan {
@@ -326,7 +333,7 @@ impl Plan {
         // hrefs ($7), because most walks end in it; later ones leave them for the few rows kept.
         let sql = format!(
             "SELECT id, collection, st_asbinary(geometry), CASE WHEN $7 THEN {HREFS} END, \
-             tableoid::regclass::text, CASE WHEN $7 THEN {SELF_HREF} END \
+             tableoid::regclass::text, CASE WHEN $7 THEN {SELF_HREF_WHEN_RELATIVE} END \
              FROM items WHERE {bounds}({where_clause} AND st_intersects(geometry, st_geomfromgeojson($1::text))) \
              ORDER BY {orderby} LIMIT $2 OFFSET $4"
         );
@@ -663,10 +670,11 @@ async fn owed_hrefs(
         if n > 0 {
             sql.push_str(" UNION ALL ");
         }
-        // `$3` in HREFS is the asset list; here it is the first parameter.
+        // `$3` in HREFS / SELF_HREF_WHEN_RELATIVE is the asset list; here it is the first parameter.
         let hrefs = HREFS.replace("$3", "$1");
+        let self_href = SELF_HREF_WHEN_RELATIVE.replace("$3", "$1");
         sql.push_str(&format!(
-            "SELECT {n}::int4, id, {hrefs}, {SELF_HREF} FROM {table} WHERE id = ANY(${})",
+            "SELECT {n}::int4, id, {hrefs}, {self_href} FROM {table} WHERE id = ANY(${})",
             n + 2
         ));
         params.push((ids, Type::TEXT_ARRAY));

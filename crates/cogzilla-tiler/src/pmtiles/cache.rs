@@ -90,10 +90,15 @@ pub trait PmTilesRangeReader: Send + Sync + 'static {
         Box::pin(async move {
             match fut.await {
                 Ok(resp) => {
-                    let matches = (validator.etag.is_some() && resp.etag == validator.etag)
-                        || (validator.last_modified.is_some()
-                            && resp.last_modified == validator.last_modified);
-                    Ok(matches)
+                    let etag_ok = validator
+                        .etag
+                        .as_ref()
+                        .is_none_or(|exp| resp.etag.as_ref() == Some(exp));
+                    let lm_ok = validator
+                        .last_modified
+                        .as_ref()
+                        .is_none_or(|exp| resp.last_modified.as_ref() == Some(exp));
+                    Ok(validator.is_present() && etag_ok && lm_ok)
                 }
                 Err(e) if matches!(e.root(), IoError::SourceChanged { .. }) => Ok(false),
                 Err(e) => Err(e),
@@ -898,5 +903,58 @@ mod tests {
                 .remove_if_same(store.store_id(), uri, &remote_b)
         );
         assert!(pmtiles.archive_cache.get_entry(store.store_id(), uri).is_none());
+    }
+
+    #[tokio::test]
+    async fn generic_revalidate_requires_all_pinned_validators_to_match() {
+        struct DualValidatorReader {
+            etag: Option<String>,
+            last_modified: Option<String>,
+        }
+        impl PmTilesRangeReader for DualValidatorReader {
+            fn fetch_range_validated<'a>(
+                &'a self,
+                _start: u64,
+                _end: u64,
+                _validator: Option<&'a RemoteValidator>,
+            ) -> Pin<Box<dyn Future<Output = Result<RangeResponse, IoError>> + Send + 'a>> {
+                let etag = self.etag.clone();
+                let last_modified = self.last_modified.clone();
+                Box::pin(async move {
+                    Ok(RangeResponse {
+                        bytes: Bytes::from_static(b"x"),
+                        etag,
+                        last_modified,
+                        total_size: Some(1),
+                    })
+                })
+            }
+        }
+
+        let pinned = RemoteValidator {
+            etag: Some("\"v1\"".to_string()),
+            last_modified: Some("Mon, 01 Jan 2025 00:00:00 GMT".to_string()),
+        };
+
+        // Both match -> Fresh (true).
+        let matching = DualValidatorReader {
+            etag: Some("\"v1\"".to_string()),
+            last_modified: Some("Mon, 01 Jan 2025 00:00:00 GMT".to_string()),
+        };
+        assert!(matching.revalidate(&pinned).await.unwrap());
+
+        // Same-second replacement: Last-Modified matches, ETag changed -> Changed (false).
+        let same_second_replaced = DualValidatorReader {
+            etag: Some("\"v2\"".to_string()),
+            last_modified: Some("Mon, 01 Jan 2025 00:00:00 GMT".to_string()),
+        };
+        assert!(!same_second_replaced.revalidate(&pinned).await.unwrap());
+
+        // ETag matches, Last-Modified changed -> Changed (false).
+        let lm_changed = DualValidatorReader {
+            etag: Some("\"v1\"".to_string()),
+            last_modified: Some("Mon, 01 Jan 2025 00:00:01 GMT".to_string()),
+        };
+        assert!(!lm_changed.revalidate(&pinned).await.unwrap());
     }
 }

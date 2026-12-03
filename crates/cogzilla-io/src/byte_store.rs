@@ -231,9 +231,6 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
                     let resp = s
                         .get_range_validated(&u, span.start, len, v.as_ref())
                         .await?;
-                    if let Some(ref pinned) = v {
-                        pinned.check_response(&u, &resp)?;
-                    }
                     Ok::<_, IoError>((span, resp.bytes))
                 }
             }))
@@ -1208,19 +1205,20 @@ impl ByteStore for FetchByteStore {
             let cr = headers.get("content-range").ok().flatten();
             let etag = headers.get("etag").ok().flatten();
             let last_modified = headers.get("last-modified").ok().flatten();
-            if let Some(ref pinned) = val_owned {
-                let probe = RangeResponse {
-                    bytes: Bytes::new(),
-                    etag: etag.clone(),
-                    last_modified: last_modified.clone(),
-                    total_size: None,
-                };
-                if pinned.check_response(&uri_owned, &probe).is_err() {
-                    store.invalidate_known_size(&uri_owned);
-                    return Err(IoError::SourceChanged {
-                        url: crate::backend::redact_http_url(&uri_owned),
-                    });
-                }
+            if let Some(ref pinned) = val_owned
+                && pinned
+                    .check_headers(
+                        &uri_owned,
+                        etag.as_deref(),
+                        last_modified.as_deref(),
+                        etag_cond.is_some(),
+                    )
+                    .is_err()
+            {
+                store.invalidate_known_size(&uri_owned);
+                return Err(IoError::SourceChanged {
+                    url: crate::backend::redact_http_url(&uri_owned),
+                });
             }
 
             if status == 206 {

@@ -1882,18 +1882,14 @@ async fn fetch_s3_inner(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             if let Some(v) = validator {
-                let etag_changed = matches!(
-                    (&v.etag, &resp_etag),
-                    (Some(exp), Some(got)) if exp != got
-                );
-                let lm_changed = matches!(
-                    (&v.last_modified, &resp_lm),
-                    (Some(exp), Some(got)) if exp != got
-                );
-                if etag_changed || lm_changed {
-                    return Err(IoError::SourceChanged {
-                        url: crate::error::redact_http_url(&url),
-                    });
+                let empty_body = resp.content_length() == Some(0);
+                if !(empty_body && resp_etag.is_none() && resp_lm.is_none()) {
+                    v.check_headers(
+                        &url,
+                        resp_etag.as_deref(),
+                        resp_lm.as_deref(),
+                        strong_etag.is_some(),
+                    )?;
                 }
             }
             let content_range_total = if status == 206 {

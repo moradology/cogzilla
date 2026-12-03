@@ -1898,20 +1898,14 @@ enum LeanProbeFailure<'a> {
     Transient,
 }
 
-/// Returns `true` only for permanent PostgreSQL schema / missing-object SQLSTATEs that mean
-/// `get_version()` (or the pgSTAC schema) does not exist. Transient server errors such as
-/// `QUERY_CANCELED` (`57014`), `ADMIN_SHUTDOWN` (`57P01`), `T_R_SERIALIZATION_FAILURE` (`40001`),
-/// or `T_R_DEADLOCK_DETECTED` (`40P01`) return `false` so `lean_checked` can recover.
+/// Returns `true` for permanent PostgreSQL server errors (including `42501` insufficient
+/// privilege, `42883` undefined function, `42P01` undefined table, `42703` undefined column,
+/// `3F000` invalid schema name, etc.) so `lean_checked` latches `false` instead of re-probing on
+/// every request. Only known-transient SQLSTATE classes (`08xxx` connection exception, `40xxx`
+/// transaction rollback, `53xxx` insufficient resources, `57xxx` operator intervention / query
+/// canceled / shutdown) return `false` so `lean_checked` stays unlatched and can recover.
 fn lean_version_sql_state_is_permanent(code: &tokio_postgres::error::SqlState) -> bool {
-    use tokio_postgres::error::SqlState;
-    matches!(
-        *code,
-        SqlState::UNDEFINED_FUNCTION
-            | SqlState::UNDEFINED_TABLE
-            | SqlState::UNDEFINED_COLUMN
-            | SqlState::UNDEFINED_OBJECT
-            | SqlState::INVALID_SCHEMA_NAME
-    )
+    !matches!(code.code().get(..2), Some("08" | "40" | "53" | "57"))
 }
 
 /// The lean lookup reads pgSTAC's tables directly, so it is on by default only for the
@@ -2938,8 +2932,10 @@ mod tests {
         assert!(pg.apply_lean_version_probe(Ok("0.10.0")));
         assert_eq!(pg.lean_checked.get(), Some(&true));
 
-        // 2. Permanent missing-function / undefined-object / schema errors MUST latch false.
+        // 2. Permanent server errors (missing function/object/schema, insufficient privilege, etc.)
+        // MUST latch false.
         for permanent in [
+            SqlState::INSUFFICIENT_PRIVILEGE,
             SqlState::UNDEFINED_FUNCTION,
             SqlState::UNDEFINED_TABLE,
             SqlState::UNDEFINED_COLUMN,

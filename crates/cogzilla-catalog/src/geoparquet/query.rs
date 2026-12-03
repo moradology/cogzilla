@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cogzilla_io::ByteStore;
 use cogzilla_parquet::{decode_row_group_leaves, plan_row_group_leaves};
-use crate::coverage::{Coverage, Polygon, SampleGrid, decode_wkb_checked};
+use crate::coverage::{Coverage, Polygon, SampleGrid, WkbDecodeError, decode_wkb_structured};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::CatalogError;
@@ -785,20 +785,30 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 }
                 Some(bb)
             } else if let Some(Some(wkb)) = wkbs.get(row) {
-                let decoded = decode_wkb_checked(wkb).map_err(|reason| {
-                    CatalogError::BadRequest(format!(
-                        "invalid WKB geometry in {:?} row group {rg_idx} row {row}: {reason}",
-                        part.uri
-                    ))
-                })?;
-                let Some(eb) = decoded.envelope else {
-                    continue;
-                };
-                if eb[2] < west || eb[0] > east || eb[3] < south || eb[1] > north {
-                    continue;
+                match decode_wkb_structured(wkb) {
+                    Ok(decoded) => {
+                        let Some(eb) = decoded.envelope else {
+                            continue;
+                        };
+                        if eb[2] < west || eb[0] > east || eb[3] < south || eb[1] > north {
+                            continue;
+                        }
+                        decoded_wkb_polys = Some(decoded.polygons);
+                        Some(eb)
+                    }
+                    Err(WkbDecodeError::UnsupportedType(_)) => {
+                        // Valid-but-unsupported ISO WKB geometry (e.g. curve/surface kind > 7):
+                        // do not fail the whole row group; fall back to unknown bbox/no polygon.
+                        decoded_wkb_polys = Some(Vec::new());
+                        None
+                    }
+                    Err(WkbDecodeError::Malformed(reason) | WkbDecodeError::NonFinite(reason)) => {
+                        return Err(CatalogError::BadRequest(format!(
+                            "invalid WKB geometry in {:?} row group {rg_idx} row {row}: {reason}",
+                            part.uri
+                        )));
+                    }
                 }
-                decoded_wkb_polys = Some(decoded.polygons);
-                Some(eb)
             } else {
                 None
             };
@@ -820,13 +830,20 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             let polys = if let Some(p) = decoded_wkb_polys {
                 (!p.is_empty()).then_some(p)
             } else if let Some(Some(wkb)) = wkbs.get(row) {
-                let decoded = decode_wkb_checked(wkb).map_err(|reason| {
-                    CatalogError::BadRequest(format!(
-                        "invalid WKB geometry in {:?} row group {rg_idx} row {row}: {reason}",
-                        part.uri
-                    ))
-                })?;
-                (!decoded.polygons.is_empty()).then_some(decoded.polygons)
+                match decode_wkb_structured(wkb) {
+                    Ok(decoded) => (!decoded.polygons.is_empty()).then_some(decoded.polygons),
+                    Err(WkbDecodeError::UnsupportedType(_) | WkbDecodeError::NonFinite(_)) => {
+                        // Valid row bbox already exists; fall back to no polygon coverage without
+                        // failing the whole row group.
+                        None
+                    }
+                    Err(WkbDecodeError::Malformed(reason)) => {
+                        return Err(CatalogError::BadRequest(format!(
+                            "invalid WKB geometry in {:?} row group {rg_idx} row {row}: {reason}",
+                            part.uri
+                        )));
+                    }
+                }
             } else {
                 effective_bbox.map(|[x0, y0, x1, y1]| {
                     vec![vec![vec![
@@ -1309,12 +1326,7 @@ mod tests {
         .await
         .unwrap();
         let epoch = cat.current_epoch();
-        let opened = epoch.opened_partitions[0]
-            .read()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .clone();
+        let opened = epoch.opened_partitions[0].get().unwrap().clone();
         let opened = opened.as_ref();
 
         // Collection stat pruning

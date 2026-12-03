@@ -4,6 +4,7 @@
 //! child process swaps in a freshly initialized `T` and intentionally leaks the inherited pre-fork
 //! allocation without locking or dropping it.
 
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 struct PidEntry<T> {
@@ -26,12 +27,21 @@ fn current_pid() -> u32 {
 /// Process-owned `'static` singleton that replaces itself lazily after `fork()`.
 pub(crate) struct ForkSafeStatic<T> {
     active: AtomicPtr<PidEntry<T>>,
+    _marker: PhantomData<T>,
 }
 
-impl<T> ForkSafeStatic<T> {
+// SAFETY: `ForkSafeStatic<T>` publishes a leaked `T` and hands out shared `&'static T`
+// references concurrently across threads, which is sound whenever `T: Send + Sync`.
+unsafe impl<T: Send + Sync> Sync for ForkSafeStatic<T> {}
+// SAFETY: Moving `ForkSafeStatic<T>` across threads transfers ownership of the atomic
+// pointer to a `PidEntry<T>`, which is sound whenever `T: Send + Sync`.
+unsafe impl<T: Send + Sync> Send for ForkSafeStatic<T> {}
+
+impl<T: Send + Sync> ForkSafeStatic<T> {
     pub(crate) const fn new() -> Self {
         Self {
             active: AtomicPtr::new(std::ptr::null_mut()),
+            _marker: PhantomData,
         }
     }
 

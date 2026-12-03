@@ -5590,7 +5590,7 @@ impl CogStore {
 
         let source = self.open_source_unchecked(uri)?;
 
-        if validator.is_none() && ranges.len() == 1 && self.range_coalescer.is_enabled() {
+        if ranges.len() == 1 && self.range_coalescer.is_enabled() {
             let (offset, len) = to_offset_len(&ranges[0]);
             if len == 0 {
                 return Ok(vec![bytes::Bytes::new()]);
@@ -5602,11 +5602,11 @@ impl CogStore {
                     0x94d0_49bb_1331_11eb,
                     0x517c_c1b7_2722_0a95,
                 )
-                .hash_one(uri)
+                .hash_one((uri, validator))
                     | (1u64 << 63);
                 let mut results = self
                     .range_coalescer
-                    .fetch_ranges(key, source, None, &[(offset, len as u32)], None)
+                    .fetch_ranges(key, source, validator.cloned(), &[(offset, len as u32)], None)
                     .await;
                 let res = results
                     .pop()
@@ -5651,11 +5651,10 @@ impl CogStore {
         if spans.len() <= 1 {
             for span in spans {
                 let bytes = if let Some(val) = validator {
-                    let rr = source
+                    source
                         .fetch_range_with_meta(span.start, span.end, Some(val))
-                        .await?;
-                    val.check_response(uri, &rr)?;
-                    rr.bytes
+                        .await?
+                        .bytes
                 } else {
                     source.fetch_range(span.start, span.end).await?
                 };
@@ -5668,17 +5667,14 @@ impl CogStore {
                 let src = source.clone();
                 let sem_cloned = std::sync::Arc::clone(&sem);
                 let val_cloned = validator.cloned();
-                let uri_owned = uri.to_string();
                 join_set.spawn(async move {
                     let _permit = sem_cloned.acquire_owned().await.map_err(|_| {
                         IoError::Fs(std::io::Error::other("range batch semaphore closed"))
                     })?;
                     let bytes = if let Some(ref val) = val_cloned {
-                        let rr = src
-                            .fetch_range_with_meta(span.start, span.end, Some(val))
-                            .await?;
-                        val.check_response(&uri_owned, &rr)?;
-                        rr.bytes
+                        src.fetch_range_with_meta(span.start, span.end, Some(val))
+                            .await?
+                            .bytes
                     } else {
                         src.fetch_range(span.start, span.end).await?
                     };
@@ -5722,11 +5718,10 @@ impl CogStore {
 
         for (slot, offset, len) in oversized {
             out[slot] = if let Some(val) = validator {
-                let rr = source
+                source
                     .fetch_range_with_meta(offset, offset + len, Some(val))
-                    .await?;
-                val.check_response(uri, &rr)?;
-                rr.bytes
+                    .await?
+                    .bytes
             } else {
                 source.fetch_range(offset, offset + len).await?
             };

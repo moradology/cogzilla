@@ -229,31 +229,155 @@ fn pread_up_to(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Res
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub(crate) fn local_file_etag(meta: &std::fs::Metadata) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LocalFileIdentity {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        format!(
-            "\"local:{}:{}:{}:{}:{}:{}:{}\"",
-            meta.dev(),
-            meta.ino(),
-            meta.len(),
-            meta.mtime(),
-            meta.mtime_nsec(),
-            meta.ctime(),
-            meta.ctime_nsec(),
-        )
-    }
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    #[cfg(unix)]
+    mtime: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
     #[cfg(not(unix))]
-    {
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        format!("\"local:{}:{mtime_ns}\"", meta.len())
+    mtime_ns: u128,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl LocalFileIdentity {
+    #[inline]
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                mtime: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            Self {
+                len: meta.len(),
+                mtime_ns,
+            }
+        }
     }
+
+    fn to_etag(self) -> String {
+        #[cfg(unix)]
+        {
+            format!(
+                "\"local:{}:{}:{}:{}:{}:{}:{}\"",
+                self.dev,
+                self.ino,
+                self.len,
+                self.mtime,
+                self.mtime_nsec,
+                self.ctime,
+                self.ctime_nsec,
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            format!("\"local:{}:{}\"", self.len, self.mtime_ns)
+        }
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn fetch_local_range(
+    file: &File,
+    initial_len: u64,
+    start: u64,
+    end: u64,
+    validator: Option<&RemoteValidator>,
+    want_etag: bool,
+) -> Result<RangeResponse, IoError> {
+    let meta_before = file.metadata()?;
+    let id_before = LocalFileIdentity::from_metadata(&meta_before);
+    let total_size = id_before.len;
+    let mut formatted_etag: Option<String> = None;
+    if let Some(v) = validator {
+        let etag = id_before.to_etag();
+        v.check_headers("local-file", Some(etag.as_str()), None, false)?;
+        formatted_etag = Some(etag);
+    }
+    if total_size < initial_len && end > total_size {
+        return Err(IoError::Fs(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!(
+                "local file truncated from {initial_len} to {total_size} bytes while reading [{start}, {end})"
+            ),
+        )));
+    }
+    if start >= total_size {
+        let etag = if want_etag {
+            Some(formatted_etag.unwrap_or_else(|| id_before.to_etag()))
+        } else {
+            None
+        };
+        return Ok(RangeResponse {
+            bytes: Bytes::new(),
+            etag,
+            last_modified: None,
+            total_size: Some(total_size),
+        });
+    }
+    let clamped_end = end.min(total_size);
+    let len = usize::try_from(clamped_end - start).map_err(|_| {
+        IoError::Fs(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "local range length exceeds addressable memory",
+        ))
+    })?;
+    let mut buf = vec![0u8; len];
+    let got = pread_up_to(file, &mut buf, start)?;
+    if got < len {
+        return Err(IoError::Fs(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!(
+                "local file truncated mid-read at offset {} while reading [{start}, {end})",
+                start.saturating_add(got as u64)
+            ),
+        )));
+    }
+    if validator.is_some() {
+        let meta_after = file.metadata()?;
+        let id_after = LocalFileIdentity::from_metadata(&meta_after);
+        if id_after != id_before {
+            return Err(IoError::SourceChanged {
+                url: "local-file".to_string(),
+            });
+        }
+    }
+    let etag = if want_etag {
+        Some(formatted_etag.unwrap_or_else(|| id_before.to_etag()))
+    } else {
+        None
+    };
+    Ok(RangeResponse {
+        bytes: Bytes::from(buf),
+        etag,
+        last_modified: None,
+        total_size: Some(total_size),
+    })
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -381,6 +505,12 @@ impl CogSource {
 
     /// Fetch a byte range `[start, end)` (exclusive end) from a remote source.
     pub async fn fetch_range(&self, start: u64, end: u64) -> Result<Bytes, IoError> {
+        if start >= end {
+            return Ok(Bytes::new());
+        }
+        if let Self::LocalFile { file, initial_len } = self {
+            return Ok(fetch_local_range(file, *initial_len, start, end, None, false)?.bytes);
+        }
         Ok(self.fetch_range_with_meta(start, end, None).await?.bytes)
     }
 
@@ -403,65 +533,7 @@ impl CogSource {
         }
         match self {
             Self::LocalFile { file, initial_len } => {
-                let meta_before = file.metadata()?;
-                let total_size = meta_before.len();
-                let etag_before = local_file_etag(&meta_before);
-                if let Some(v) = validator {
-                    let probe = RangeResponse {
-                        bytes: Bytes::new(),
-                        etag: Some(etag_before.clone()),
-                        last_modified: None,
-                        total_size: Some(total_size),
-                    };
-                    v.check_response("local-file", &probe)?;
-                }
-                if total_size < *initial_len && end > total_size {
-                    return Err(IoError::Fs(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        format!(
-                            "local file truncated from {initial_len} to {total_size} bytes while reading [{start}, {end})"
-                        ),
-                    )));
-                }
-                if start >= total_size {
-                    return Ok(RangeResponse {
-                        bytes: Bytes::new(),
-                        etag: Some(etag_before),
-                        last_modified: None,
-                        total_size: Some(total_size),
-                    });
-                }
-                let clamped_end = end.min(total_size);
-                let len = usize::try_from(clamped_end - start).map_err(|_| {
-                    IoError::Fs(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "local range length exceeds addressable memory",
-                    ))
-                })?;
-                let mut buf = vec![0u8; len];
-                let got = pread_up_to(file, &mut buf, start)?;
-                if got < len {
-                    return Err(IoError::Fs(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        format!(
-                            "local file truncated mid-read at offset {} while reading [{start}, {end})",
-                            start.saturating_add(got as u64)
-                        ),
-                    )));
-                }
-                let meta_after = file.metadata()?;
-                let etag_after = local_file_etag(&meta_after);
-                if etag_after != etag_before {
-                    return Err(IoError::SourceChanged {
-                        url: "local-file".to_string(),
-                    });
-                }
-                Ok(RangeResponse {
-                    bytes: Bytes::from(buf),
-                    etag: Some(etag_after),
-                    last_modified: None,
-                    total_size: Some(total_size),
-                })
+                fetch_local_range(file, *initial_len, start, end, validator, true)
             }
             Self::RemoteS3 {
                 bucket,
@@ -585,8 +657,8 @@ impl CogSource {
         match self {
             Self::LocalFile { file, .. } => {
                 let meta_before = file.metadata()?;
-                let total = meta_before.len();
-                let etag_before = local_file_etag(&meta_before);
+                let id_before = LocalFileIdentity::from_metadata(&meta_before);
+                let total = id_before.len;
                 let n = suffix_bytes.min(total);
                 let start = total - n;
                 let len = usize::try_from(n).map_err(|_| {
@@ -599,15 +671,15 @@ impl CogSource {
                 let got = pread_up_to(file, &mut buf, start)?;
                 buf.truncate(got);
                 let meta_after = file.metadata()?;
-                let etag_after = local_file_etag(&meta_after);
-                if etag_after != etag_before {
+                let id_after = LocalFileIdentity::from_metadata(&meta_after);
+                if id_after != id_before {
                     return Err(IoError::SourceChanged {
                         url: "local-file".to_string(),
                     });
                 }
                 Ok(Some(RangeResponse {
                     bytes: Bytes::from(buf),
-                    etag: Some(etag_after),
+                    etag: Some(id_after.to_etag()),
                     last_modified: None,
                     total_size: Some(total),
                 }))

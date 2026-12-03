@@ -705,6 +705,15 @@ pub(super) async fn handle_tile(
     }
 }
 
+/// Strip any internal mutable-store `#mgen:<seq>` cache-namespace suffix when building HTTP
+/// response ETags so an unchanged mutable Zarr store keeps a stable ETag across TTL renewals
+/// (while `compute_tile_etag` still hashes the rendered response bytes, so any chunk/pixel change
+/// immediately produces a new ETag).
+#[inline]
+fn stable_etag_validator(validator: &str) -> &str {
+    validator.split("#mgen:").next().unwrap_or(validator)
+}
+
 pub(super) async fn handle_get_contours(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
@@ -799,7 +808,10 @@ pub(super) async fn handle_get_contours(
         .map_err(tiler_err_to_zarr_err)?;
     debug_assert_ne!(out.path, RenderPath::Generic);
 
-    let etag_key = format!("zarr:contours:{out_w}x{out_h}?{raw_query}#{}", reader.asset.validator);
+    let etag_key = format!(
+        "zarr:contours:{out_w}x{out_h}?{raw_query}#{}",
+        stable_etag_validator(&reader.asset.validator)
+    );
     let mut resp = binary_ok_with_etag(out.bytes, vfmt.content_type(), &etag_key, if_none_match);
     crate::http::responses::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
     Ok(resp)
@@ -908,11 +920,12 @@ async fn handle_rect_common(
             )
         }
     };
+    let stable_val = stable_etag_validator(&reader.asset.validator);
     let etag_key = match auto_etag {
         Some(tag) => {
-            format!("{etag_prefix}:{out_w}x{out_h}?{raw_query}#{}|{tag}", reader.asset.validator)
+            format!("{etag_prefix}:{out_w}x{out_h}?{raw_query}#{stable_val}|{tag}")
         }
-        None => format!("{etag_prefix}:{out_w}x{out_h}?{raw_query}#{}", reader.asset.validator),
+        None => format!("{etag_prefix}:{out_w}x{out_h}?{raw_query}#{stable_val}"),
     };
     let body = render_zarr_via_reader(
         &reader,
