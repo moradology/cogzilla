@@ -1597,17 +1597,20 @@ mod tests {
         assert!(png_no_alpha.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_ne!(png_alpha, png_no_alpha, "return_mask should change PNG output");
 
-        let jpeg = render_same_grid_bbox_with_ortho(
-            &ctx,
-            std::slice::from_ref(&cog),
-            &BboxRenderRequest {
-                format: OutputFormat::Jpeg { quality: 85 },
-                ..req
-            },
-        )
-        .await
-        .unwrap();
-        assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+        #[cfg(any(feature = "full-codecs", feature = "mozjpeg"))]
+        {
+            let jpeg = render_same_grid_bbox_with_ortho(
+                &ctx,
+                std::slice::from_ref(&cog),
+                &BboxRenderRequest {
+                    format: OutputFormat::Jpeg { quality: 85 },
+                    ..req
+                },
+            )
+            .await
+            .unwrap();
+            assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+        }
 
         let rgba = render_same_grid_bbox_with_ortho(
             &ctx,
