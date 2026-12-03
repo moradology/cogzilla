@@ -1194,8 +1194,8 @@ mod tests {
         let big_i64_a = (1i64 << 55) + 7;
         let big_i64_b = -(1i64 << 56) - 19;
         let nodata_i64 = -9999i64;
-        let win_i64 = ZarrExactInt64Window {
-            window: ChunkWindow {
+        let win_i64 = ZarrExactInt64Window::new(
+            ChunkWindow {
                 ifd_w: 2,
                 ifd_h: 2,
                 tile_w: 2,
@@ -1205,8 +1205,8 @@ mod tests {
                 grid_w: 1,
                 grid_h: 1,
             },
-            dtype: SampleType::Int64,
-            blocks: vec![Some(ExactInt64Block {
+            SampleType::Int64,
+            vec![Some(ExactInt64Block {
                 data: ExactInt64BlockData::I64 {
                     data: vec![big_i64_a, nodata_i64, big_i64_b, 42].into_boxed_slice(),
                     nodata: vec![nodata_i64],
@@ -1215,7 +1215,7 @@ mod tests {
                 width: 2,
                 height: 2,
             })],
-        };
+        );
 
         let coords = ZarrRectCoords::SeparableMasked {
             u_cols: vec![0.0, 1.0],
@@ -1231,8 +1231,8 @@ mod tests {
         }
 
         let big_u64 = (1u64 << 60) + 13;
-        let win_u64 = ZarrExactInt64Window {
-            window: ChunkWindow {
+        let win_u64 = ZarrExactInt64Window::new(
+            ChunkWindow {
                 ifd_w: 2,
                 ifd_h: 1,
                 tile_w: 2,
@@ -1242,8 +1242,8 @@ mod tests {
                 grid_w: 1,
                 grid_h: 1,
             },
-            dtype: SampleType::Uint64,
-            blocks: vec![Some(ExactInt64Block {
+            SampleType::Uint64,
+            vec![Some(ExactInt64Block {
                 data: ExactInt64BlockData::U64 {
                     data: vec![big_u64, u64::MAX].into_boxed_slice(),
                     nodata: vec![u64::MAX],
@@ -1252,7 +1252,7 @@ mod tests {
                 width: 2,
                 height: 1,
             })],
-        };
+        );
         let sep = ZarrRectCoords::Separable {
             u_cols: vec![0.0, 1.0],
             v_rows: vec![0.0],

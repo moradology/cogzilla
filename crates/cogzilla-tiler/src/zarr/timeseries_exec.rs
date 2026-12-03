@@ -591,8 +591,8 @@ mod tests {
             store_prefix: asset.store_prefix.clone(),
             meta: &asset.meta,
             dims: asset.dims.clone(),
-            valid_min: None,
-            valid_max: None,
+            valid_min: asset.valid_min,
+            valid_max: asset.valid_max,
         };
         let store: Arc<dyn ZarrStore> = Arc::new(asset.store.clone());
         let plan = build_plan(asset);
@@ -719,8 +719,8 @@ mod tests {
             store_prefix: asset.store_prefix.clone(),
             meta: &asset.meta,
             dims: asset.dims.clone(),
-            valid_min: None,
-            valid_max: None,
+            valid_min: asset.valid_min,
+            valid_max: asset.valid_max,
         };
         let store: Arc<dyn ZarrStore> = Arc::new(asset.store.clone());
         let plan = build_plan(asset);
