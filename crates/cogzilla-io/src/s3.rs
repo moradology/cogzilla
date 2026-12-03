@@ -1377,6 +1377,9 @@ pub(crate) async fn revalidate_s3_object(
             if let Some(p) = permit {
                 p.on_success();
             }
+            if region_redirected {
+                bucket_region_cache().insert(region_key.clone(), region.clone());
+            }
             return Ok(true);
         }
         if status == 200 || status == 206 {
@@ -1395,6 +1398,9 @@ pub(crate) async fn revalidate_s3_object(
             if let Some(p) = permit {
                 p.on_success();
             }
+            if region_redirected {
+                bucket_region_cache().insert(region_key.clone(), region.clone());
+            }
             let unchanged = match (&validator.etag, &resp_etag) {
                 (Some(exp), Some(got)) => exp == got,
                 _ => match (&validator.last_modified, &resp_lm) {
@@ -1411,7 +1417,6 @@ pub(crate) async fn revalidate_s3_object(
         if let Some(discovered) =
             discover_s3_region_redirect(status, resp.headers(), &region, region_redirected)
         {
-            bucket_region_cache().insert(region_key.clone(), discovered.clone());
             region = discovered;
             region_redirected = true;
             drop(permit);
@@ -1600,7 +1605,6 @@ async fn list_s3_page(
         if let Some(new_region) =
             discover_s3_region_redirect(status, resp.headers(), &region, region_redirected)
         {
-            bucket_region_cache().insert(region_key.clone(), new_region.clone());
             region = new_region;
             region_redirected = true;
             drop(permit);
@@ -1667,6 +1671,9 @@ async fn list_s3_page(
         };
         if let Some(p) = permit {
             p.on_success();
+        }
+        if region_redirected {
+            bucket_region_cache().insert(region_key.clone(), region.clone());
         }
         return crate::xml::bucket_listing_page(&body, crate::xml::BucketListApi::V2, Some(prefix));
     }
@@ -1880,6 +1887,9 @@ async fn fetch_s3_inner(
                     if let Some(p) = permit {
                         p.on_success();
                     }
+                    if region_redirected {
+                        bucket_region_cache().insert(region_key.clone(), region.clone());
+                    }
                     if let Some(m) = metrics {
                         m.remote_bytes_fetched
                             .fetch_add(body.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1942,7 +1952,6 @@ async fn fetch_s3_inner(
         if let Some(discovered) =
             discover_s3_region_redirect(status, resp.headers(), &region, region_redirected)
         {
-            bucket_region_cache().insert(region_key.clone(), discovered.clone());
             region = discovered;
             region_redirected = true;
             drop(permit);
