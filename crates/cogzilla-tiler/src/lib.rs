@@ -26,7 +26,7 @@
 //! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`], [`point_batch`] |
 //! | Discretize geodesic & native raster profiles | [`profile`], [`profile::ProfileParams`], [`profile::discretize_geodesic_profile`] |
 //! | Batch point/profile sampling & COG STAC/DEM analytics | [`analytics`], [`analytics::sample_cog_matrix`], [`analytics::apply_batch_expression`], [`analytics::build_cog_stac_item`] |
-//! | Read a multi-asset COG stack (RGB / SAR) | [`MultiCogReader`], [`BandSelection`] |
+//! | Read a multi-asset COG stack (RGB / SAR) | [`multi_cog`], [`MultiCogReader`], [`BandSelection`], [`cogs_share_base_grid`], [`validate_multi_cog_grid`] |
 //! | Read a Zarr v2/v3 spatiotemporal cube | `ZarrReader`, `ZarrOpenOpts`, `ZarrBandSelection` *(requires `zarr`)* |
 //! | Read a STAC item or multi-epoch stack | `StacReader`, `StacMultiEpochReader`, `StacItem` *(requires `stac`)* |
 //! | Stream and composite a scene mosaic | `MosaicReader`, `MosaicDiffReader`, `MosaicQuery` *(requires `mosaic`)*, [`Selection`] |
@@ -168,6 +168,7 @@ pub mod bbox;
 pub mod contours;
 pub mod geo;
 pub mod metadata;
+pub mod multi_cog;
 pub mod ortho;
 #[cfg(feature = "pmtiles")]
 pub mod pmtiles;
@@ -186,7 +187,6 @@ server_compat_mod!(
     encode,
     #[cfg(feature = "mosaic")]
     mosaic,
-    multi_cog,
     output,
     #[cfg(feature = "mosaic")]
     pgstac_ops,

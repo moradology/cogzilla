@@ -13,12 +13,12 @@ use cogzilla_kernel::{
 use cogzilla_proj::tile_bounds_3857;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::{
-    BandRequest, TileDispatch, TileRequest, TilerContext, format_float_tile,
-    tile_fetch_range_for_plan,
-};
-use crate::plan::RenderStyle;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::cog::BandRequest;
+use crate::cog::{TileDispatch, TileRequest, format_float_tile, tile_fetch_range_for_plan};
+use crate::context::TilerContext;
 use crate::error::TilerError;
+use crate::plan::RenderStyle;
 
 /// Multi-COG reader handle over co-registered single-band assets (`[B4, B3, B2]`, `[VV, VH]`, etc.).
 #[derive(Clone)]
