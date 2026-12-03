@@ -302,6 +302,16 @@ where
             raster_buffer_to_evaluated(&spec.name, &buf)
         }
         ModalityKind::Stac => {
+            if spec
+                .sar_filter
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                return Err(MlError::InvalidArgument(format!(
+                    "modality '{}': sar_filter is not supported on STAC modalities (use cog or mosaic instead)",
+                    spec.name
+                )));
+            }
             let item_uri = if !spec.uri.trim().is_empty() {
                 spec.uri.as_str()
             } else if !patch_scenes.is_empty() {
@@ -319,7 +329,7 @@ where
                 spec.nodata,
             )
             .await?;
-            let opts = build_modality_read_opts(spec, false, true)?;
+            let opts = build_modality_read_opts(spec, false, false)?;
             let buf = reader.read(gbox, &opts).await?;
             raster_buffer_to_evaluated(&spec.name, &buf)
         }

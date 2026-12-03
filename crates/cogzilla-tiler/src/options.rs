@@ -149,6 +149,20 @@ fn compile_read_expr(raw: &str) -> Result<ExprProgram, TilerError> {
     Ok(compile_single_expr(raw)?.0)
 }
 
+fn resolve_speckle_bands(
+    explicit_bands: Option<&[u16]>,
+    default_single_band: u16,
+    post: Option<SpectralExpr>,
+) -> Vec<u16> {
+    match explicit_bands {
+        Some(b) if !b.is_empty() => b.to_vec(),
+        _ => match post {
+            Some(p) => (1..=p.required_bands() as u16).collect(),
+            None => vec![default_single_band],
+        },
+    }
+}
+
 /// Canonical front-end rendering and reading options converted into [`RenderPlan`] or
 /// [`ReadOpts`] via a single shared resolution path (#890).
 #[derive(Debug, Clone)]
@@ -300,16 +314,14 @@ impl RenderOptions {
                 let default_rescale = if to_db { (-25.0, 0.0) } else { (0.0, 1.0) };
                 let (rmin, rmax) = self.rescale.unwrap_or(default_rescale);
                 let colormap = explicit_colormap.unwrap_or(DEFAULT_COLORMAP);
-                let bands_1based = match self.bands.as_deref() {
-                    Some(b) if !b.is_empty() => b.to_vec(),
-                    _ => vec![band_1based],
-                };
                 let post = match expr_opt.filter(|s| !s.is_empty()) {
                     Some(raw) => Some(SpectralExpr::from_str_opt(raw).ok_or_else(|| {
                         TilerError::BadRequest(format!("unsupported post-speckle expression '{raw}'"))
                     })?),
                     None => None,
                 };
+                let bands_1based =
+                    resolve_speckle_bands(self.bands.as_deref(), band_1based, post);
                 return Ok(RenderStyle::Speckle {
                     bands_1based,
                     algorithm: speckle,
@@ -514,13 +526,7 @@ impl RenderOptions {
                     })?),
                     None => None,
                 };
-                let bands_1based = match self.bands.as_deref() {
-                    Some(b) if !b.is_empty() => b.to_vec(),
-                    _ => {
-                        let req = post.map_or(1usize, SpectralExpr::required_bands).max(1);
-                        (1..=req as u16).collect()
-                    }
-                };
+                let bands_1based = resolve_speckle_bands(self.bands.as_deref(), 1, post);
                 BandSelection::Speckle {
                     bands_1based,
                     algorithm,
@@ -962,6 +968,32 @@ mod tests {
                 ref bands_1based,
                 algorithm: SpeckleAlgorithm::GammaMap { window: 7, .. },
                 post: Some(SpectralExpr::SarRgb),
+            } if bands_1based == &[1, 2]
+        ));
+
+        // Speckle filter + post-speckle preset with no explicit bands must default to
+        // `required_bands()` identically in both `into_read_opts()` and `into_render_plan()`.
+        let speckle_default_opts = RenderOptions {
+            algorithm: Some("gamma_map".into()),
+            expression: Some("sar_rgb".into()),
+            ..Default::default()
+        };
+        let read_default = speckle_default_opts.into_read_opts().unwrap();
+        let render_default = speckle_default_opts.into_render_plan(|| 2).unwrap();
+        assert!(matches!(
+            read_default.bands,
+            BandSelection::Speckle {
+                ref bands_1based,
+                post: Some(SpectralExpr::SarRgb),
+                ..
+            } if bands_1based == &[1, 2]
+        ));
+        assert!(matches!(
+            render_default.style,
+            RenderStyle::Speckle {
+                ref bands_1based,
+                post: Some(SpectralExpr::SarRgb),
+                ..
             } if bands_1based == &[1, 2]
         ));
 
