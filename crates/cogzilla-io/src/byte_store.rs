@@ -136,7 +136,9 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
         len: u64,
     ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend;
 
-    /// Optional validator-aware range fetch (`If-Match` / ETag / Last-Modified check).
+    /// Optional validator-aware range fetch (response `ETag` / `Last-Modified` check; native
+    /// backends may also send `If-Match`, while browser `fetch()` relies on response-header
+    /// verification to avoid splitting CORS preflight caches).
     /// Default delegates to [`ByteStore::get_range`] and verifies any returned validators
     /// against `validator`.
     fn get_range_validated(
@@ -1163,7 +1165,6 @@ impl FetchByteStore {
         uri: &str,
         method: &str,
         range_header: Option<&str>,
-        if_match: Option<&str>,
         signal: Option<&wasm_bindgen::JsValue>,
     ) -> Result<web_sys::Request, IoError> {
         let init = web_sys::RequestInit::new();
@@ -1176,11 +1177,6 @@ impl FetchByteStore {
             headers
                 .set("Range", range)
                 .map_err(|e| IoError::Transport(format!("Headers::set Range failed: {e:?}")))?;
-        }
-        if let Some(etag) = if_match {
-            headers
-                .set("If-Match", etag)
-                .map_err(|e| IoError::Transport(format!("Headers::set If-Match failed: {e:?}")))?;
         }
         init.set_headers(&headers.into());
         if let Some(sig) = signal {
@@ -1197,6 +1193,11 @@ impl FetchByteStore {
 
     /// Fetch `[offset, offset + len)` with an optional `AbortSignal` (`JsValue`) so browser
     /// callers can cancel in-flight buffered/fallback fetches when all subscribers drop (#1665).
+    ///
+    /// Note: intentionally omits `If-Match` on browser `fetch()` because it is not CORS-safelisted
+    /// and splits Chromium's preflight cache between the initial `Range`-only header read and
+    /// subsequent tile reads; response `ETag` and `Last-Modified` are verified via
+    /// [`RemoteValidator::check_response`] below.
     pub async fn get_range_validated_with_signal(
         &self,
         uri: &str,
@@ -1208,11 +1209,6 @@ impl FetchByteStore {
         let store = self.clone();
         let uri_owned = uri.to_string();
         let val_owned = validator.cloned();
-        // Avoid sending `If-Match` in browser `fetch()`: it is not CORS-safelisted, so adding it
-        // after an initial `Range`-only header read splits Chromium's CORS preflight cache and
-        // triggers redundant `OPTIONS` preflights (and fails on hosts that only allow `Range`).
-        // Response `ETag` and `Last-Modified` are still verified via `pinned.check_response` below.
-        let etag_cond: Option<String> = None;
         if len == 0 {
             return Ok(RangeResponse {
                 bytes: Bytes::new(),
@@ -1251,7 +1247,6 @@ impl FetchByteStore {
             &uri_owned,
             "GET",
             Some(&range_hdr),
-            etag_cond.as_deref(),
             signal,
         )?;
         let resp = Self::fetch_request(&req).await?;
@@ -1417,7 +1412,7 @@ impl FetchByteStore {
             let expected_len = usize::try_from(end_incl - start + 1).unwrap_or(usize::MAX);
             store.telemetry.borrow_mut().requests += 1;
             let range_hdr = format!("bytes={start}-{end_incl}");
-            let req = Self::build_request_with_signal(&uri_owned, "GET", Some(&range_hdr), None, signal)?;
+            let req = Self::build_request_with_signal(&uri_owned, "GET", Some(&range_hdr), signal)?;
             let resp = Self::fetch_request(&req).await?;
             let status = resp.status();
             if status == 206 {
@@ -1489,7 +1484,7 @@ impl FetchByteStore {
 
         store.telemetry.borrow_mut().requests += 1;
         let range_hdr = format!("bytes=-{suffix_len}");
-        let req = Self::build_request_with_signal(&uri_owned, "GET", Some(&range_hdr), None, signal)?;
+        let req = Self::build_request_with_signal(&uri_owned, "GET", Some(&range_hdr), signal)?;
         let resp = Self::fetch_request(&req).await?;
         let status = resp.status();
         if status == 416 || status == 400 {
@@ -1577,7 +1572,7 @@ impl FetchByteStore {
         }
         store.telemetry.borrow_mut().requests += 1;
         let req_epoch = store.next_size_epoch();
-        let req = Self::build_request_with_signal(&uri_owned, "HEAD", None, None, signal)?;
+        let req = Self::build_request_with_signal(&uri_owned, "HEAD", None, signal)?;
         let resp = Self::fetch_request(&req).await?;
         let status = resp.status();
         if status == 404 {
@@ -1630,7 +1625,7 @@ impl FetchByteStore {
             return Ok(local);
         }
         store.telemetry.borrow_mut().requests += 1;
-        let req = Self::build_request_with_signal(&uri_owned, "GET", None, None, signal)?;
+        let req = Self::build_request_with_signal(&uri_owned, "GET", None, signal)?;
         let resp = Self::fetch_request(&req).await?;
         let status = resp.status();
         if !(200..300).contains(&status) {

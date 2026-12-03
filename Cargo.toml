@@ -163,6 +163,11 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
+[profile.ci-release]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+
 [profile.wasm-release]
 inherits = "release"
 opt-level = 3

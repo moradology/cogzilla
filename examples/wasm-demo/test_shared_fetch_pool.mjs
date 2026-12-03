@@ -480,3 +480,137 @@ test('aborted follower waiting on preflight gate is pruned; aborted leader promo
   assert.deepEqual(dispatched, ['bytes=0-3', 'bytes=20-23']);
   assert.equal(pool.stats().prunedBeforeDispatch, 1);
 });
+
+test('leader network failure releases waiting burst concurrently instead of serializing timeouts', async () => {
+  let rejectLeader;
+  const followerRejectors = [];
+  const dispatched = [];
+
+  const pool = new SharedFetchPool({
+    baseFetch: (_url, init) => {
+      const range = new Headers(init?.headers).get('range');
+      dispatched.push(range);
+      if (range === 'bytes=0-3') {
+        return new Promise((_resolve, reject) => {
+          rejectLeader = reject;
+        });
+      }
+      return new Promise((_resolve, reject) => {
+        followerRejectors.push(reject);
+      });
+    },
+  });
+
+  const p1 = pool.fetch('https://down.example/fail.tif', { headers: { Range: 'bytes=0-3' } });
+  const p2 = pool.fetch('https://down.example/fail.tif', { headers: { Range: 'bytes=10-13' } });
+  const p3 = pool.fetch('https://down.example/fail.tif', { headers: { Range: 'bytes=20-23' } });
+
+  await Promise.resolve();
+  assert.deepEqual(dispatched, ['bytes=0-3']);
+
+  // Leader fails with a real network/CORS error -> both followers must dispatch together
+  rejectLeader(new TypeError('Failed to fetch'));
+  await assert.rejects(p1, { name: 'TypeError' });
+
+  // Flush microtasks so woken waiters dispatch
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(dispatched, ['bytes=0-3', 'bytes=10-13', 'bytes=20-23']);
+  assert.equal(followerRejectors.length, 2);
+
+  for (const rej of followerRejectors) rej(new TypeError('Failed to fetch'));
+  await assert.rejects(p2, { name: 'TypeError' });
+  await assert.rejects(p3, { name: 'TypeError' });
+});
+
+test('preflight warm cache enforces TTL expiry, max entry cap, and clearCache reset', async () => {
+  let clock = 10_000;
+  let releaseHeaders = null;
+  const dispatched = [];
+
+  const pool = new SharedFetchPool({
+    now: () => clock,
+    preflightWarmTtlMs: 5_000,
+    maxPreflightWarmEntries: 2,
+    baseFetch: async (url, init) => {
+      const range = new Headers(init?.headers).get('range');
+      dispatched.push({ url, range });
+      if (releaseHeaders) {
+        const gate = releaseHeaders;
+        releaseHeaders = null;
+        await gate;
+      }
+      const r = parseExplicitRange(range);
+      return new Response(new Uint8Array(r.end - r.start + 1), {
+        status: 206,
+        headers: { 'Content-Range': `bytes ${r.start}-${r.end}/1000` },
+      });
+    },
+  });
+
+  // Warm url1 at t=10_000
+  await pool.fetch('https://s3.example/u1.tif', { headers: { Range: 'bytes=0-3' } });
+  // Advance past 5_000ms TTL -> next burst on u1 must re-gate
+  clock += 5_001;
+  let unlock;
+  releaseHeaders = new Promise((r) => {
+    unlock = r;
+  });
+  const p1 = pool.fetch('https://s3.example/u1.tif', { headers: { Range: 'bytes=10-13' } });
+  const p2 = pool.fetch('https://s3.example/u1.tif', { headers: { Range: 'bytes=20-23' } });
+  await Promise.resolve();
+  assert.equal(pool.stats().preflightGateWaits, 1);
+  unlock();
+  await Promise.all([p1, p2]);
+
+  // Size cap = 2: warming u2 and u3 evicts u1
+  await pool.fetch('https://s3.example/u2.tif', { headers: { Range: 'bytes=0-3' } });
+  await pool.fetch('https://s3.example/u3.tif', { headers: { Range: 'bytes=0-3' } });
+  assert.equal(pool._preflightWarm.size, 2);
+
+  // clearCache() clears warm entries too
+  pool.clearCache();
+  assert.equal(pool._preflightWarm.size, 0);
+});
+
+test('abort arriving immediately after gate release prunes waiter before origin dispatch', async () => {
+  let releaseLeader;
+  const dispatched = [];
+  const acWaiter = new AbortController();
+
+  const pool = new SharedFetchPool({
+    baseFetch: async (_url, init) => {
+      const range = new Headers(init?.headers).get('range');
+      dispatched.push(range);
+      if (range === 'bytes=0-3') {
+        await new Promise((resolve) => {
+          releaseLeader = resolve;
+        });
+      }
+      const r = parseExplicitRange(range);
+      return new Response(new Uint8Array(r.end - r.start + 1), {
+        status: 206,
+        headers: { 'Content-Range': `bytes ${r.start}-${r.end}/100` },
+      });
+    },
+  });
+
+  const pLeader = pool.fetch('https://s3.example/race.tif', { headers: { Range: 'bytes=0-3' } });
+  const pWaiter = pool.fetch('https://s3.example/race.tif', {
+    headers: { Range: 'bytes=10-13' },
+    signal: acWaiter.signal,
+  });
+
+  await Promise.resolve();
+  assert.deepEqual(dispatched, ['bytes=0-3']);
+
+  // Resolve leader headers, then abort waiter before the waiter's microtask resumes
+  releaseLeader();
+  await Promise.resolve();
+  acWaiter.abort();
+
+  await pLeader;
+  await assert.rejects(pWaiter, { name: 'AbortError' });
+  assert.deepEqual(dispatched, ['bytes=0-3']);
+  assert.equal(pool.stats().prunedBeforeDispatch, 1);
+});

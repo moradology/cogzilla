@@ -16,6 +16,8 @@
 
 export const DEFAULT_MAX_CACHE_BYTES = 32 * 1024 * 1024; // 32 MiB
 export const MAX_RANGE_FALLBACK_200_BYTES = 4 * 1024 * 1024; // Mirror WasmByteStore #1383 cap on 200 OK fallback
+export const DEFAULT_PREFLIGHT_WARM_TTL_MS = 5_000; // Matches Chromium's default 5 s CORS preflight cache TTL
+export const DEFAULT_MAX_PREFLIGHT_WARM_ENTRIES = 256;
 
 /**
  * Read a `200 OK` response body received for a `Range:` request with a hard `maxBytes` cap,
@@ -182,11 +184,17 @@ export class SharedFetchPool {
     maxCacheBytes = DEFAULT_MAX_CACHE_BYTES,
     queueDelayMs = 0,
     preflightGate = true,
+    preflightWarmTtlMs = DEFAULT_PREFLIGHT_WARM_TTL_MS,
+    maxPreflightWarmEntries = DEFAULT_MAX_PREFLIGHT_WARM_ENTRIES,
+    now = () => Date.now(),
   } = {}) {
     this.baseFetch = baseFetch;
     this.maxCacheBytes = maxCacheBytes;
     this.queueDelayMs = queueDelayMs;
     this.preflightGate = preflightGate;
+    this.preflightWarmTtlMs = preflightWarmTtlMs;
+    this.maxPreflightWarmEntries = maxPreflightWarmEntries;
+    this._now = now;
 
     // LRU map: cacheKey -> { url, start, end, total, bytes, etag, lastModified, validator, status, contentType }
     this._cache = new Map();
@@ -200,7 +208,8 @@ export class SharedFetchPool {
     // CORS preflight warm-up gate: serializes the first request per `(url, header-set)`
     // until response headers arrive so Chromium caches the OPTIONS preflight instead of
     // firing redundant parallel preflights across a cold tile burst.
-    this._preflightWarm = new Set();
+    // Bounded LRU + TTL map: preflightKey -> expiresAtMs.
+    this._preflightWarm = new Map();
     this._preflightGate = new Map();
 
     this._stats = {
@@ -217,6 +226,27 @@ export class SharedFetchPool {
       bytesServedFromCache: 0,
       bytesSavedByDedup: 0,
     };
+  }
+
+  _isPreflightWarm(key) {
+    if (this.preflightWarmTtlMs <= 0 || this.maxPreflightWarmEntries <= 0) return false;
+    const expiresAt = this._preflightWarm.get(key);
+    if (expiresAt === undefined) return false;
+    if (this._now() >= expiresAt) {
+      this._preflightWarm.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  _markPreflightWarm(key) {
+    if (this.preflightWarmTtlMs <= 0 || this.maxPreflightWarmEntries <= 0) return;
+    this._preflightWarm.delete(key);
+    this._preflightWarm.set(key, this._now() + this.preflightWarmTtlMs);
+    while (this._preflightWarm.size > this.maxPreflightWarmEntries) {
+      const oldestKey = this._preflightWarm.keys().next().value;
+      this._preflightWarm.delete(oldestKey);
+    }
   }
 
   _touch(key, entry) {
@@ -413,6 +443,10 @@ export class SharedFetchPool {
         };
         signal?.addEventListener('abort', onAbort, { once: true });
       });
+      if (signal?.aborted) {
+        this._stats.prunedBeforeDispatch += 1;
+        throw makeAbortError();
+      }
       // Re-check cache after queue delay in case an earlier flight populated it
       const cachedAfter = this._lookupCache(
         url,
@@ -427,25 +461,32 @@ export class SharedFetchPool {
     // 3. Join an existing shared in-flight fetch or start a new one
     const flightKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}\0${ifMatch || ''}\0${ifUnmodifiedSince || ''}`;
     const preflightKey = this.preflightGate ? computePreflightKey(url, reqHeaders) : null;
+    let bypassPreflightGate = false;
 
     // 3a. CORS preflight warm-up gate: if a different range/request for the same
     //     `(url, non-safelisted-headers)` is currently warming the browser's OPTIONS
     //     preflight cache, wait for its headers to arrive before fanning out.
     while (
       preflightKey &&
+      !bypassPreflightGate &&
       !this._inFlight.has(flightKey) &&
-      !this._preflightWarm.has(preflightKey)
+      !this._isPreflightWarm(preflightKey)
     ) {
       const gate = this._preflightGate.get(preflightKey);
       if (!gate) break;
       this._stats.preflightGateWaits += 1;
+      let gateOutcome;
       try {
-        await awaitWithAbort(gate, signal);
+        gateOutcome = await awaitWithAbort(gate, signal);
       } catch (err) {
         if (err?.name === 'AbortError') {
           this._stats.prunedBeforeDispatch += 1;
         }
         throw err;
+      }
+      if (signal?.aborted) {
+        this._stats.prunedBeforeDispatch += 1;
+        throw makeAbortError();
       }
       const cachedAfterGate = this._lookupCache(
         url,
@@ -455,6 +496,12 @@ export class SharedFetchPool {
         ifUnmodifiedSince,
       );
       if (cachedAfterGate) return this._buildResponse(cachedAfterGate);
+      // If the leader failed with a real network/CORS error (not abort), let the woken
+      // waiters dispatch concurrently instead of serializing timeouts one by one.
+      if (gateOutcome === 'failed') {
+        bypassPreflightGate = true;
+        break;
+      }
     }
 
     let flight = this._inFlight.get(flightKey);
@@ -467,7 +514,8 @@ export class SharedFetchPool {
 
       const isPreflightLeader = Boolean(
         preflightKey &&
-          !this._preflightWarm.has(preflightKey) &&
+          !bypassPreflightGate &&
+          !this._isPreflightWarm(preflightKey) &&
           !this._preflightGate.has(preflightKey),
       );
       let resolveGate = null;
@@ -479,16 +527,16 @@ export class SharedFetchPool {
         this._preflightGate.set(preflightKey, gatePromise);
       }
       let gateReleased = false;
-      const releaseGate = (warmed) => {
+      const releaseGate = (outcome) => {
         if (!isPreflightLeader || gateReleased) return;
         gateReleased = true;
-        if (warmed) {
-          this._preflightWarm.add(preflightKey);
+        if (outcome === 'warmed') {
+          this._markPreflightWarm(preflightKey);
         }
         if (this._preflightGate.get(preflightKey) === gatePromise) {
           this._preflightGate.delete(preflightKey);
         }
-        resolveGate?.();
+        resolveGate?.(outcome);
       };
 
       const forwardHeaders = new Headers(reqHeaders);
@@ -500,7 +548,7 @@ export class SharedFetchPool {
             signal: controller.signal,
           });
           // Headers received -> browser has completed & cached the OPTIONS preflight.
-          releaseGate(true);
+          releaseGate('warmed');
           let buf;
           let capped200 = false;
           let cappedContentLength = null;
@@ -551,8 +599,11 @@ export class SharedFetchPool {
             this._storeCache(url, rangeHeader, record);
           }
           return record;
+        } catch (err) {
+          releaseGate(controller.signal.aborted || err?.name === 'AbortError' ? 'aborted' : 'failed');
+          throw err;
         } finally {
-          releaseGate(false);
+          releaseGate('failed');
           this._inFlight.delete(flightKey);
         }
       })();
@@ -610,6 +661,7 @@ export class SharedFetchPool {
     this._cache.clear();
     this._urlSpans.clear();
     this._urlVersion.clear();
+    this._preflightWarm.clear();
     this._usedBytes = 0;
   }
 
