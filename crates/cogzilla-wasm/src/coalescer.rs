@@ -562,6 +562,22 @@ pub(crate) mod wasm_impl {
             .ok()
             .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
 
+        struct ReaderLockGuard {
+            reader: JsValue,
+            release_fn: Option<js_sys::Function>,
+        }
+        impl Drop for ReaderLockGuard {
+            fn drop(&mut self) {
+                if let Some(release) = self.release_fn.take() {
+                    let _ = release.call0(&self.reader);
+                }
+            }
+        }
+        let _lock_guard = ReaderLockGuard {
+            reader: reader.clone(),
+            release_fn,
+        };
+
         struct StreamSlot {
             start: u64,
             end: u64,
@@ -574,6 +590,9 @@ pub(crate) mod wasm_impl {
 
         let mut slots: Vec<StreamSlot> = Vec::with_capacity(span_waiters.len());
         for (req, w) in span_waiters {
+            if w.borrow().cancelled {
+                continue;
+            }
             let expected_len = total_size.map_or(u64::from(req.len), |t| {
                 u64::from(req.len).min(t.saturating_sub(req.offset))
             }) as usize;
@@ -698,9 +717,7 @@ pub(crate) mod wasm_impl {
             }
         }
 
-        if let Some(release) = release_fn {
-            let _ = release.call0(&reader);
-        }
+        drop(_lock_guard);
         if total_bytes_read > 0 {
             on_remote_bytes(total_bytes_read);
         }
@@ -779,6 +796,11 @@ pub(crate) mod wasm_impl {
         where
             F: Fn(u64) + Clone + 'static,
         {
+            if len > 0 && offset.checked_add(len).is_none() {
+                return Err(IoError::Transport(format!(
+                    "byte range overflow: offset={offset}, len={len}"
+                )));
+            }
             if let Some(hit) = self
                 .range_cache
                 .borrow_mut()
@@ -971,8 +993,17 @@ pub(crate) mod wasm_impl {
                         return;
                     }
                     let fetch_res = inner_c
-                        .get_range_validated(&uri_c, span_start, span_len, val_c.as_ref())
+                        .get_range_validated_with_signal(
+                            &uri_c,
+                            span_start,
+                            span_len,
+                            val_c.as_ref(),
+                            sig.as_ref(),
+                        )
                         .await;
+                    if flight.is_aborted() {
+                        return;
+                    }
                     match fetch_res {
                         Ok(rr) => {
                             finish_buffered_span(
