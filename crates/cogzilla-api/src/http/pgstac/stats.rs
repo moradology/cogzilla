@@ -102,7 +102,7 @@ pub(super) async fn mosaic_statistics(
         let mut algorithm = None;
         let index_math = match query_value(pairs, "algorithm").map(str::to_ascii_lowercase).as_deref() {
             None => None,
-            Some("normalizedindex") if query_value(pairs, "expression").is_none() => Some("(b2 - b1) / (b2 + b1)"),
+            Some("normalizedindex") if crate::pgstac_http::query_params::request_expression(pairs).is_none() => Some("(b2 - b1) / (b2 + b1)"),
             Some(name) => match BandAlgorithm::parse(name, query_value(pairs, "algorithm_params")) {
                 Ok(Some(a)) => { algorithm = Some(a); None }
                 Ok(None) => return Err(detail(StatusCode::BAD_REQUEST, format!("algorithm '{name}' is not supported on statistics routes (normalizedIndex is not with `expression`)"))),

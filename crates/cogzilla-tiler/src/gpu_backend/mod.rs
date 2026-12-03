@@ -243,7 +243,10 @@ fn is_rgba_format(format: OutputFormat) -> bool {
 /// route through `Rgba8` to prevent `-1` class shifts (#1684).
 fn lut_supports_indexed_u8(rgb: &[[u8; 3]; 256]) -> bool {
     let is_grayscale = rgb.iter().all(|c| c[0] == c[1] && c[1] == c[2]);
-    !is_grayscale && cogzilla_kernel::colormap::build_nodata_plte(rgb).1 == 1
+    let has_discrete_jump = rgb.windows(2).any(|w| {
+        w[0][0].abs_diff(w[1][0]).max(w[0][1].abs_diff(w[1][1])).max(w[0][2].abs_diff(w[1][2])) > 40
+    });
+    !is_grayscale && !has_discrete_jump && cogzilla_kernel::colormap::build_nodata_plte(rgb).1 == 1
 }
 
 fn styled_pixel_output(

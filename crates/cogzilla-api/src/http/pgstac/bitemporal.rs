@@ -87,7 +87,10 @@ async fn resolve_pg_windows(
     if any_window_quality && !pq_for_check.pixel_selection.accepts_quality_expr() {
         pq_for_check.quality_expr = None;
     }
-    let query = check_mosaic_query(&pq_for_check, pairs)?;
+    let mut query = check_mosaic_query(&pq_for_check, pairs)?;
+    if any_window_quality {
+        query.quality_expr = pq.quality_expr.clone();
+    }
     let expr_raw = pq.expr_raw.as_deref().ok_or_else(|| {
         bad_request("dual-window mosaic differencing requires ?expression= (e.g. t2_b1-t1_b1)".into())
     })?;

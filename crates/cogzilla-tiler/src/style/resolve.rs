@@ -1016,7 +1016,7 @@ pub fn build_render_style(
                 pq.bidx.len()
             )));
         }
-        if pq.colormap_explicit || pq.has_custom_colormap {
+        if (pq.colormap_explicit || pq.has_custom_colormap) && pq.bidx.len() != 2 {
             return Err(TilerError::BadRequest(
                 "colormap cannot be applied to multi-band output".into(),
             ));

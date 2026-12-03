@@ -91,10 +91,10 @@ pub(crate) fn create_compute_pipeline(
 #[inline]
 pub(crate) fn safe_range(min: f32, max: f32) -> f32 {
     let range = max - min;
-    if range.is_finite() && range.abs() >= 1e-12 {
-        range
-    } else {
+    if range.abs() < 1e-12 {
         1e-12
+    } else {
+        range
     }
 }
 

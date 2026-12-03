@@ -120,7 +120,10 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
                 Some(nd) => {
                     pq.nodata = Some(nd);
                     let trimmed = decoded.trim();
-                    let int_tok = trimmed.strip_suffix(".0").unwrap_or(trimmed);
+                    let int_tok = match trimmed.split_once('.') {
+                        Some((head, frac)) if !frac.is_empty() && frac.bytes().all(|b| b == b'0') => head,
+                        _ => trimmed,
+                    };
                     pq.nodata_i64 = int_tok.parse::<i64>().ok();
                     pq.nodata_u64 = int_tok.parse::<u64>().ok();
                 }

@@ -2652,9 +2652,12 @@ pub fn sample_f64_general(
                 let ry = y0 + (j as i32) - 2;
                 let wyj = wy[j];
                 for i in 0..6 {
+                    let w = wx[i] * wyj;
+                    if w == 0.0 {
+                        continue;
+                    }
                     let s = src.sample_f64_checked(x0 + (i as i32) - 2, ry);
                     if !s.is_nan() {
-                        let w = wx[i] * wyj;
                         sum += s * w;
                         wsum += w;
                     }

@@ -44,8 +44,12 @@ pub(super) async fn handle_info(
     )
     .await?;
     if let Some((dst, epsg)) = q.common.bounds_crs.as_ref() {
-        let proj_bounds = crate::http::geo::reproject_wgs84_bounds(wgs84, dst)
-            .map_err(|e| ZarrError::UnsupportedCrs { crs: format!("EPSG:{epsg}"), detail: e.to_string() })?;
+        let proj_bounds = if reader.asset.geo.crs.epsg == Some(*epsg) {
+            reader.asset.geo.bounds
+        } else {
+            crate::http::geo::reproject_wgs84_bounds(wgs84, dst)
+                .map_err(|e| ZarrError::UnsupportedCrs { crs: format!("EPSG:{epsg}"), detail: e.to_string() })?
+        };
         if let Some(obj) = info.as_object_mut() {
             obj.insert("bounds".into(), serde_json::json!(proj_bounds));
             obj.insert("crs".into(), serde_json::json!(crate::http::geo::crs_uri(*epsg)));

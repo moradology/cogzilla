@@ -856,8 +856,10 @@ async fn handle_rect_common(
     let (dst_crs, dst_epsg, dst_bounds, (out_w, out_h)) = match target {
         Some((crs, epsg, bounds)) => {
             let wh = dims.unwrap_or_else(|| {
-                let (dw, dh) = if let Some(ms) = q_res.max_size() {
+                let (dw, dh) = if let Some(ms) = q_res.max_size().filter(|&m| m > 0) {
                     crate::http::band_request::aspect_preserving_dims(bounds, ms)
+                } else if q_res.common.width.is_some() || q_res.common.height.is_some() {
+                    crate::http::band_request::aspect_preserving_dims(bounds, 256)
                 } else {
                     (256, 256)
                 };

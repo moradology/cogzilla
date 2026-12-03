@@ -123,7 +123,7 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
             if ((count & 1u) == 1u) {
                 return vals[mid];
             }
-            return 0.5 * (vals[mid - 1u] + vals[mid]);
+            return 0.5 * vals[mid - 1u] + 0.5 * vals[mid];
         }
         if (params.method == 7u) {
             return interp_sorted_quantile(&vals, count, params.quantile);

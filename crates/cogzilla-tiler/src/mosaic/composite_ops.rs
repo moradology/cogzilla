@@ -663,7 +663,12 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                     failed_assets,
                 ));
             }
-            return Ok((wrap_output(raw, final_fmt, true), used_assets, failed_assets));
+            let wrap_fmt = if ct == "image/png" && matches!(final_fmt, OutputFormat::Npy) {
+                OutputFormat::RawF32
+            } else {
+                final_fmt
+            };
+            return Ok((wrap_output(raw, wrap_fmt, true), used_assets, failed_assets));
         }
         let fallback_bands = RenderStyle::SingleBand {
             band_1based: 1,
