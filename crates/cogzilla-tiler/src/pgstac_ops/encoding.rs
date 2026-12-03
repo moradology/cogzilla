@@ -43,10 +43,10 @@ impl MosaicColormap {
             Value::Object(classes) => classes.len() == 256 && (0..256).all(|k| classes.contains_key(&k.to_string())),
             _ => false,
         };
-        Ok(Some(Self {
-            map: CustomColormap::from_json_str(json, false).map_err(TilerError::BadRequest)?,
-            every_byte,
-        }))
+        let Some(map) = CustomColormap::parse_opt(json, false, false).map_err(TilerError::BadRequest)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self { map, every_byte }))
     }
 
     /// The colour of a value, with the range `rescale` gave when it gave one.

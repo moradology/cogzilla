@@ -81,8 +81,9 @@ pub(super) async fn render_non_mercator_tms_tile(
         let _index = normalized_index_as_band_math(&mut pq, ext_opt);
         let query = check_mosaic_query(&pq, pairs)?;
         let custom_lut = pq.custom_colormap_json.as_deref()
-            .map(|j| cogzilla_tiler::deps::kernel::CustomColormap::from_json_str_with_type(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
-            .transpose().map_err(|e| detail(StatusCode::BAD_REQUEST, e))?;
+            .map(|j| cogzilla_tiler::deps::kernel::CustomColormap::parse_opt(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
+            .transpose().map_err(|e| detail(StatusCode::BAD_REQUEST, e))?
+            .flatten();
         let names = renderer_assets(&mut pq, &query)?;
         let explicit = ext_opt.map(str::to_string).or_else(|| pq.format_param.clone());
         let tiff = matches!(explicit.as_deref(), Some("tif" | "tiff"));

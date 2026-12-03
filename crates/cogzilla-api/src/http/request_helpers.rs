@@ -26,8 +26,7 @@ pub(super) fn resolve_custom_lut_opt(
     bands: &RenderStyle,
 ) -> Result<Option<CustomColormap>, EngineError> {
     if let Some(ref j) = pq.custom_colormap_json {
-        return CustomColormap::from_json_str_with_type(j, !pq.rescale.is_empty(), pq.colormap_type_linear)
-            .map(Some)
+        return CustomColormap::parse_opt(j, !pq.rescale.is_empty(), pq.colormap_type_linear)
             .map_err(EngineError::BadRequest);
     }
     if let Some(cog) = cog
@@ -780,6 +779,20 @@ mod tests {
             "colormap=%7B%220%22%3A%5B0%2C0%2C0%2C255%5D%2C%221%22%3A%5B255%2C255%2C255%2C255%5D%7D",
         ));
         assert!(resolve_custom_lut_opt(&pq_valid, None, &style).unwrap().is_some());
+
+        let pq_empty_obj = crate::http::query::parse_query(Some("colormap=%7B%7D"));
+        assert!(pq_empty_obj.custom_colormap_json.is_none());
+        assert!(resolve_custom_lut_opt(&pq_empty_obj, None, &style).unwrap().is_none());
+
+        let pq_empty_arr = crate::http::query::parse_query(Some("colormap=%5B%5D"));
+        assert!(pq_empty_arr.custom_colormap_json.is_none());
+        assert!(resolve_custom_lut_opt(&pq_empty_arr, None, &style).unwrap().is_none());
+
+        for empty in ["{}", "[]"] {
+            let mut pq_empty_raw = crate::http::query::parse_query(None);
+            pq_empty_raw.custom_colormap_json = Some(empty.into());
+            assert!(resolve_custom_lut_opt(&pq_empty_raw, None, &style).unwrap().is_none());
+        }
 
         let mut pq_invalid = crate::http::query::parse_query(None);
         pq_invalid.custom_colormap_json = Some("{not-valid-json".into());

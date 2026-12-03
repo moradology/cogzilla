@@ -2287,3 +2287,75 @@ async fn warm_tile_revalidates_after_uri_slot_lru_eviction_1626() {
         "warm tile must not be served stale after its source URI slot was evicted (#1626)"
     );
 }
+
+#[test]
+fn custom_colormap_empty_returns_200_and_malformed_returns_400() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let world = 20_037_508.342_789_244_f64;
+                let pid = std::process::id();
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let cog_path =
+                    std::env::temp_dir().join(format!("cogzilla_1849_cmap_{pid}_{nanos}.tif"));
+                let raw: Vec<u8> = (0..16 * 16).flat_map(|_| 42.0f32.to_le_bytes()).collect();
+                let bytes = cogzilla_tiler::deps::tiff::geotiff::encode_geotiff_f32(
+                    16,
+                    16,
+                    &raw,
+                    [-world, -world, world, world],
+                    3857,
+                    false,
+                );
+                std::fs::write(&cog_path, bytes).unwrap();
+                let url = cog_path.to_str().unwrap();
+                let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+
+                let base = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&rescale=0,100");
+                let (st_none, _, body_none) = get_req(&engine, &base).await;
+                let (st_obj, _, body_obj) =
+                    get_req(&engine, &format!("{base}&colormap=%7B%7D")).await;
+                let (st_arr, _, body_arr) =
+                    get_req(&engine, &format!("{base}&colormap=%5B%5D")).await;
+                let (st_bad, _, _) =
+                    get_req(&engine, &format!("{base}&colormap=%7B%22a%22%3A%22zz%22%7D")).await;
+                let _ = std::fs::remove_file(&cog_path);
+
+                assert_eq!(st_none, StatusCode::OK);
+                assert_eq!(
+                    st_obj,
+                    StatusCode::OK,
+                    "empty {{}} colormap must return 200 (TiTiler parity)"
+                );
+                assert_eq!(
+                    st_arr,
+                    StatusCode::OK,
+                    "empty [] colormap must return 200 (TiTiler parity)"
+                );
+                assert_eq!(
+                    body_obj, body_none,
+                    "empty {{}} colormap must render identically to no colormap"
+                );
+                assert_eq!(
+                    body_arr, body_none,
+                    "empty [] colormap must render identically to no colormap"
+                );
+                assert_eq!(
+                    st_bad,
+                    StatusCode::BAD_REQUEST,
+                    "malformed colormap must return 400"
+                );
+            });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

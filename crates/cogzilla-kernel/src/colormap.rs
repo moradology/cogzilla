@@ -1,33 +1,75 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-/// Parse a TiTiler JSON color value: `[r, g, b]` / `[r, g, b, a]` or `"#rrggbb"` / `"#rrggbbaa"`.
+/// Parse a single RGBA channel from JSON: integer or integral float in `0..=255`.
+fn parse_json_channel(v: &serde_json::Value) -> Option<u8> {
+    if let Some(u) = v.as_u64() {
+        return u8::try_from(u).ok();
+    }
+    let f = v.as_f64()?;
+    if f.is_finite() && f.fract() == 0.0 && (0.0..=255.0).contains(&f) {
+        Some(f as u8)
+    } else {
+        None
+    }
+}
+
+/// Parse a TiTiler JSON color value: `[r, g, b]` / `[r, g, b, a]` (integers or integral floats in
+/// `0..=255`) or hex `"#rgb"` / `"#rgba"` / `"#rrggbb"` / `"#rrggbbaa"`.
 fn parse_json_rgba(v: &serde_json::Value) -> Option<[u8; 4]> {
     if let Some(arr) = v.as_array() {
-        if arr.len() >= 3 {
-            let r = arr[0].as_u64().unwrap_or(0).min(255) as u8;
-            let g = arr[1].as_u64().unwrap_or(0).min(255) as u8;
-            let b = arr[2].as_u64().unwrap_or(0).min(255) as u8;
-            let a = arr.get(3).and_then(|x| x.as_u64()).unwrap_or(255).min(255) as u8;
+        if arr.len() == 3 || arr.len() == 4 {
+            let r = parse_json_channel(&arr[0])?;
+            let g = parse_json_channel(&arr[1])?;
+            let b = parse_json_channel(&arr[2])?;
+            let a = if arr.len() == 4 {
+                parse_json_channel(&arr[3])?
+            } else {
+                255
+            };
             return Some([r, g, b, a]);
         }
     } else if let Some(s) = v.as_str() {
-        let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
-        if (hex.len() == 6 || hex.len() == 8) && hex.is_ascii()
-            && let (Ok(r), Ok(g), Ok(b)) = (
-                u8::from_str_radix(&hex[0..2], 16),
-                u8::from_str_radix(&hex[2..4], 16),
-                u8::from_str_radix(&hex[4..6], 16),
-            ) {
+        let trimmed = s.trim();
+        let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        match hex.len() {
+            3 | 4 => {
+                let expand = |i: usize| -> Option<u8> {
+                    let nibble = u8::from_str_radix(&hex[i..i + 1], 16).ok()?;
+                    Some((nibble << 4) | nibble)
+                };
+                let r = expand(0)?;
+                let g = expand(1)?;
+                let b = expand(2)?;
+                let a = if hex.len() == 4 { expand(3)? } else { 255 };
+                return Some([r, g, b, a]);
+            }
+            6 | 8 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
                 let a = if hex.len() == 8 {
-                    u8::from_str_radix(&hex[6..8], 16).unwrap_or(255)
+                    u8::from_str_radix(&hex[6..8], 16).ok()?
                 } else {
                     255
                 };
                 return Some([r, g, b, a]);
             }
+            _ => {}
+        }
     }
     None
+}
+
+fn truncate_key_for_error(k: &str) -> std::borrow::Cow<'_, str> {
+    const MAX_CHARS: usize = 64;
+    match k.char_indices().nth(MAX_CHARS) {
+        Some((idx, _)) => std::borrow::Cow::Owned(format!("{}...", &k[..idx])),
+        None => std::borrow::Cow::Borrowed(k),
+    }
 }
 
 /// Custom JSON colormap supporting discrete class maps (`{"10": [r,g,b,a], ...}`),
@@ -74,54 +116,87 @@ impl CustomColormap {
         }
     }
 
-    /// Parse a TiTiler custom JSON colormap (object for discrete classes, array for intervals).
+    /// Parse a TiTiler custom JSON colormap (object for discrete classes, array for intervals),
+    /// returning `Err` on empty `{}` / `[]`. Use [`Self::parse_opt`] for TiTiler HTTP parity
+    /// where empty `{}` / `[]` means "no colormap".
     pub fn from_json_str(json_str: &str, rescale_explicit: bool) -> Result<Self, String> {
         Self::from_json_str_with_type(json_str, rescale_explicit, false)
     }
 
-    /// Parse a TiTiler custom JSON colormap with optional `colormap_type=linear` interpolation.
+    /// Parse a TiTiler custom JSON colormap with optional `colormap_type=linear` interpolation,
+    /// returning `Err` on empty `{}` / `[]`. Use [`Self::parse_opt`] for TiTiler HTTP parity
+    /// where empty `{}` / `[]` means "no colormap".
     pub fn from_json_str_with_type(
         json_str: &str,
         rescale_explicit: bool,
         linear: bool,
     ) -> Result<Self, String> {
+        Self::parse_opt(json_str, rescale_explicit, linear)?
+            .ok_or_else(|| "colormap JSON must contain at least one entry".to_string())
+    }
+
+    /// Parse a TiTiler custom JSON colormap with optional `colormap_type=linear` interpolation.
+    ///
+    /// Empty JSON objects (`{}`) and arrays (`[]`) return `Ok(None)`, matching TiTiler /
+    /// `rio-tiler` where an empty colormap means "no colormap". Malformed JSON or invalid
+    /// keys/colors/bounds return `Err`.
+    pub fn parse_opt(
+        json_str: &str,
+        rescale_explicit: bool,
+        linear: bool,
+    ) -> Result<Option<Self>, String> {
         let val: serde_json::Value =
             serde_json::from_str(json_str).map_err(|e| format!("invalid colormap JSON: {e}"))?;
         if let Some(obj) = val.as_object() {
+            if obj.is_empty() {
+                return Ok(None);
+            }
             if linear {
                 let mut stops: Vec<(f32, [u8; 4])> = Vec::with_capacity(obj.len());
                 for (k, v) in obj {
-                    let Ok(key) = k.trim().parse::<f32>() else {
-                        continue;
-                    };
+                    let key = k.trim().parse::<f32>().map_err(|_| {
+                        format!(
+                            "invalid linear colormap stop key '{}': expected a finite number",
+                            truncate_key_for_error(k)
+                        )
+                    })?;
                     if !key.is_finite() {
-                        continue;
+                        return Err(format!(
+                            "invalid linear colormap stop key '{}': expected a finite number",
+                            truncate_key_for_error(k)
+                        ));
                     }
-                    let Some(rgba) = parse_json_rgba(v) else {
-                        continue;
-                    };
+                    let rgba = parse_json_rgba(v).ok_or_else(|| {
+                        format!(
+                            "invalid color for colormap stop '{}': expected [r,g,b(,a)] or #rgb(a)/#rrggbb(aa)",
+                            truncate_key_for_error(k)
+                        )
+                    })?;
                     stops.push((key, rgba));
-                }
-                if stops.is_empty() {
-                    return Err("linear colormap JSON must contain at least one numeric stop".to_string());
                 }
                 stops.sort_by(|a, b| a.0.total_cmp(&b.0));
                 stops.dedup_by(|a, b| a.0 == b.0);
-                return Ok(Self::Linear {
+                return Ok(Some(Self::Linear {
                     stops,
                     direct_lookup: !rescale_explicit,
-                });
+                }));
             }
             let mut rgba_u32 = [0u32; 256];
             let mut rgb = [[0u8; 3]; 256];
             let mut extra = HashMap::new();
             for (k, v) in obj {
-                let Ok(key) = k.trim().parse::<i64>() else {
-                    continue;
-                };
-                let Some([r, g, b, a]) = parse_json_rgba(v) else {
-                    continue;
-                };
+                let key = k.trim().parse::<i64>().map_err(|_| {
+                    format!(
+                        "invalid discrete colormap key '{}': expected an integer",
+                        truncate_key_for_error(k)
+                    )
+                })?;
+                let [r, g, b, a] = parse_json_rgba(v).ok_or_else(|| {
+                    format!(
+                        "invalid color for colormap key '{}': expected [r,g,b(,a)] or #rgb(a)/#rrggbb(aa)",
+                        truncate_key_for_error(k)
+                    )
+                })?;
                 if (0..=255).contains(&key) {
                     let idx = key as usize;
                     rgb[idx] = [r, g, b];
@@ -130,12 +205,15 @@ impl CustomColormap {
                     extra.insert(key, [r, g, b, a]);
                 }
             }
-            Ok(Self::Discrete {
+            Ok(Some(Self::Discrete {
                 lut: Box::new(ColormapLut::new(rgba_u32, rgb)),
                 extra,
                 direct_lookup: !rescale_explicit,
-            })
+            }))
         } else if let Some(arr) = val.as_array() {
+            if arr.is_empty() {
+                return Ok(None);
+            }
             let mut intervals = Vec::with_capacity(arr.len());
             for item in arr {
                 let pair = item.as_array().ok_or_else(|| {
@@ -150,6 +228,8 @@ impl CustomColormap {
                 if bounds.len() != 2 {
                     return Err("interval colormap bounds must be [min, max]".to_string());
                 }
+                // Preserve ±inf when finite f64 sentinel bounds (e.g. -1e308 / 1.7976931348623157e308)
+                // overflow f32, so open-ended interval comparisons (`x >= lo && x < hi`) keep working.
                 let lo = bounds[0]
                     .as_f64()
                     .ok_or_else(|| "interval min must be a number".to_string())?
@@ -158,15 +238,18 @@ impl CustomColormap {
                     .as_f64()
                     .ok_or_else(|| "interval max must be a number".to_string())?
                     as f32;
+                if lo.is_nan() || hi.is_nan() {
+                    return Err("interval bounds must not be NaN".to_string());
+                }
                 let color = parse_json_rgba(&pair[1]).ok_or_else(|| {
-                    "interval color must be [r,g,b(,a)] or #rrggbb(aa)".to_string()
+                    "interval color must be [r,g,b(,a)] or #rgb(a)/#rrggbb(aa)".to_string()
                 })?;
                 intervals.push((lo, hi, color));
             }
-            Ok(Self::Intervals {
+            Ok(Some(Self::Intervals {
                 intervals,
                 direct_lookup: !rescale_explicit,
-            })
+            }))
         } else {
             Err(
                 "colormap JSON must be an object {idx: color} or interval array [[[min,max], color], ...]"
@@ -486,5 +569,92 @@ mod tests {
         assert_eq!(mid[1], 0);
         assert!((mid[2] as i32 - 128).abs() <= 1);
         assert_eq!(mid[3], 255);
+    }
+
+    #[test]
+    fn custom_colormap_empty_is_none_in_parse_opt_and_malformed_is_rejected() {
+        // Empty discrete, linear, and interval colormaps return Ok(None) via parse_opt (TiTiler parity).
+        assert!(CustomColormap::parse_opt("{}", false, false).unwrap().is_none());
+        assert!(CustomColormap::parse_opt("{ }", false, true).unwrap().is_none());
+        assert!(CustomColormap::parse_opt("[]", false, false).unwrap().is_none());
+
+        // Non-optional from_json_str* still rejects empty inputs.
+        let err = CustomColormap::from_json_str("{}", false).unwrap_err();
+        assert!(err.contains("at least one"), "unexpected error: {err}");
+        let err = CustomColormap::from_json_str_with_type("{}", false, true).unwrap_err();
+        assert!(err.contains("at least one"), "unexpected error: {err}");
+        let err = CustomColormap::from_json_str("[]", false).unwrap_err();
+        assert!(err.contains("at least one"), "unexpected error: {err}");
+
+        // Invalid keys, colors, channels, hex signs, and top-level types must error in both modes.
+        for bad in [
+            r#"{"a":"zz"}"#,
+            r##"{"0":"#0000ff","a":"#ff0000"}"##,
+            r#"{"0":"zz"}"#,
+            r#"{"0":null}"#,
+            r##"{"0":"#ff0000zz"}"##,
+            r##"{"0":"#+f+f+f"}"##,
+            r##"{"0":"#+f+f+f+f"}"##,
+            r##"{"0":"#12345"}"##,
+            r#"{"0":["a","b","c"]}"#,
+            r#"{"0":[1,2]}"#,
+            r#"{"0":[1,2,3,4,5]}"#,
+            r#"{"0":[-1,0,0]}"#,
+            r#"{"0":[-1.0,0,0]}"#,
+            r#"{"0":[256,0,0]}"#,
+            r#"{"0":[256.0,0,0]}"#,
+            r#"{"0":[127.5,0,0]}"#,
+            "42",
+            "null",
+            r#""viridis""#,
+        ] {
+            assert!(
+                CustomColormap::parse_opt(bad, false, false).is_err(),
+                "discrete should reject {bad}"
+            );
+            assert!(
+                CustomColormap::parse_opt(bad, false, true).is_err(),
+                "linear should reject {bad}"
+            );
+        }
+
+        // Linear mode also rejects non-finite stop keys.
+        for bad in [r##"{"NaN":"#ff0000"}"##, r##"{"inf":"#ff0000"}"##] {
+            assert!(
+                CustomColormap::parse_opt(bad, false, true).is_err(),
+                "linear should reject {bad}"
+            );
+        }
+
+        // Valid 3/4-channel RGB(A) arrays (including integral floats) and 3/4/6/8-digit hex parse cleanly.
+        let discrete = CustomColormap::parse_opt(
+            r##"{"1":[10,20,30],"2":"#112233","3":"#11223344","4":"#f0a","5":"#f0a8","6":"0f8","7":[255.0,0.0,128.0],"8":[10.0,20,30.0,255.0]}"##,
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(discrete.lookup(1.0, 0.0, 1.0), [10, 20, 30, 255]);
+        assert_eq!(discrete.lookup(2.0, 0.0, 1.0), [0x11, 0x22, 0x33, 255]);
+        assert_eq!(discrete.lookup(3.0, 0.0, 1.0), [0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(discrete.lookup(4.0, 0.0, 1.0), [0xff, 0x00, 0xaa, 255]);
+        assert_eq!(discrete.lookup(5.0, 0.0, 1.0), [0xff, 0x00, 0xaa, 0x88]);
+        assert_eq!(discrete.lookup(6.0, 0.0, 1.0), [0x00, 0xff, 0x88, 255]);
+        assert_eq!(discrete.lookup(7.0, 0.0, 1.0), [255, 0, 128, 255]);
+        assert_eq!(discrete.lookup(8.0, 0.0, 1.0), [10, 20, 30, 255]);
+
+        // Interval colormaps support 3/4/6/8-digit hex and float64 sentinel bounds that overflow f32 to ±inf.
+        let interval = CustomColormap::parse_opt(
+            r##"[[[-1e308,0],"#00f"],[[0,10],[10.0,20.0,30.0]],[[10,1.7976931348623157e308],"#f008"]]"##,
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(interval.lookup(f32::MIN, 0.0, 1.0), [0, 0, 255, 255]);
+        assert_eq!(interval.lookup(-1e30, 0.0, 1.0), [0, 0, 255, 255]);
+        assert_eq!(interval.lookup(5.0, 0.0, 1.0), [10, 20, 30, 255]);
+        assert_eq!(interval.lookup(1e30, 0.0, 1.0), [255, 0, 0, 0x88]);
+        assert_eq!(interval.lookup(f32::MAX, 0.0, 1.0), [255, 0, 0, 0x88]);
     }
 }
