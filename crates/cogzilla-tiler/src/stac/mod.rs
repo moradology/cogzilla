@@ -2,7 +2,7 @@
 //! readers with format-polymorphic COG + Zarr asset composition (#856).
 
 #[cfg(feature = "zarr")]
-pub(crate) use crate::zarr::ZarrByteStore;
+pub use crate::zarr::ZarrByteStore;
 
 #[cfg(not(feature = "zarr"))]
 pub trait ZarrByteStore: cogzilla_io::ByteStore {}
@@ -11,24 +11,65 @@ pub trait ZarrByteStore: cogzilla_io::ByteStore {}
 impl<T: cogzilla_io::ByteStore + ?Sized> ZarrByteStore for T {}
 
 pub mod assets;
-pub mod colormaps;
 pub mod item;
 pub mod multi_asset;
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub mod native_assets;
 pub mod reader;
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
+pub mod colormaps;
+#[cfg(not(feature = "server-compat"))]
+#[allow(unused_imports, dead_code, unreachable_pub)]
+pub(crate) mod colormaps;
+
+#[cfg(all(feature = "server-compat", feature = "native-io", not(target_arch = "wasm32")))]
+#[doc(hidden)]
+pub mod native_assets;
+#[cfg(all(not(feature = "server-compat"), feature = "native-io", not(target_arch = "wasm32")))]
+#[allow(unused_imports, dead_code, unreachable_pub)]
+pub(crate) mod native_assets;
+
+#[cfg(all(feature = "server-compat", feature = "native-io", not(target_arch = "wasm32")))]
+#[doc(hidden)]
 pub mod route_ops;
+#[cfg(all(not(feature = "server-compat"), feature = "native-io", not(target_arch = "wasm32")))]
+#[allow(unused_imports, dead_code, unreachable_pub)]
+pub(crate) mod route_ops;
+
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
 pub mod server_helpers;
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(not(feature = "server-compat"))]
+#[allow(unused_imports, dead_code, unreachable_pub)]
+pub(crate) mod server_helpers;
+
+#[cfg(all(feature = "server-compat", feature = "native-io", not(target_arch = "wasm32")))]
+#[doc(hidden)]
 pub mod server_ops;
+#[cfg(all(not(feature = "server-compat"), feature = "native-io", not(target_arch = "wasm32")))]
+#[allow(unused_imports, dead_code, unreachable_pub)]
+pub(crate) mod server_ops;
+
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
 pub mod server_render;
+#[cfg(not(feature = "server-compat"))]
+#[allow(unused_imports, dead_code, unreachable_pub)]
+pub(crate) mod server_render;
+
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
 pub mod tile_helpers;
+#[cfg(not(feature = "server-compat"))]
+#[allow(unused_imports, dead_code, unreachable_pub)]
+pub(crate) mod tile_helpers;
 
 pub use assets::{
     OpenStacAssetsOpts, ResolvedAssets, StacRasterAsset, finalize_multi_epoch_expr,
     multi_epoch_slot_epochs, open_multi_epoch_assets, open_stac_assets,
 };
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
 pub use colormaps::{
     AVAILABLE_COLORMAPS, get_colormap_image, get_colormap_json, get_colormap_png,
 };

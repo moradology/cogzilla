@@ -19,7 +19,7 @@ pub struct StacZarrSlotOpts {
     pub bidx_0based: Option<u64>,
 }
 
-/// Declarative per-asset selection entry (library counterpart to HTTP `AssetEntry`).
+/// Declarative per-asset selection entry for multi-asset and multi-epoch STAC planning.
 #[derive(Debug, Clone, Default)]
 pub struct AssetSpec {
     pub name: String,
