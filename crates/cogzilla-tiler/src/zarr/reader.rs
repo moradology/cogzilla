@@ -555,7 +555,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             ..
         } = &plan.style
         {
-            let mut render_opts = ZarrRenderOpts {
+            let render_opts = ZarrRenderOpts {
                 unscale: plan.unscale,
                 nodata: plan.nodata_override,
                 resample: plan.resample,
@@ -566,7 +566,6 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 expr: math.clone(),
                 ..ZarrRenderSpec::default()
             };
-            render_opts.has_expression = render_spec.expr.is_some();
             let sel_var = self.asset.selected_variable();
             let (plane, render_spec, _) =
                 crate::zarr::render::render_zarr_rect_scalar_plane_with_caps(
@@ -647,8 +646,6 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             nodata: plan.nodata_override,
             resample: plan.resample,
             return_mask: plan.return_mask,
-            has_colormap_override: plan.custom_colormap.is_some(),
-            has_color_formula: plan.color_formula.is_some(),
             ..ZarrRenderOpts::default()
         };
         let mut spec = ZarrRenderSpec {
@@ -671,7 +668,6 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 colormap,
             } => {
                 spec.expr = Some(prog.clone());
-                opts.has_expression = true;
                 opts.rescale = Some(*rescale);
                 opts.colormap = *colormap;
                 opts.colormap_explicit = true;
@@ -684,8 +680,6 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 ..
             } => {
                 spec.expr = math.clone();
-                opts.has_expression = spec.expr.is_some();
-                opts.has_algorithm = true;
                 spec.alg = Some(if matches!(algorithm, cogzilla_kernel::DemAlgorithm::ShadedRelief { .. }) {
                     ZarrAlg::ShadedRelief {
                         alg: *algorithm,
@@ -706,8 +700,6 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 algorithm, math, ..
             } => {
                 spec.expr = math.clone();
-                opts.has_expression = spec.expr.is_some();
-                opts.has_algorithm = true;
                 spec.alg = Some(ZarrAlg::TerrainRgb(*algorithm));
             }
             RenderStyle::Speckle {
@@ -717,7 +709,6 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 colormap,
                 ..
             } => {
-                opts.has_algorithm = true;
                 spec.alg = Some(ZarrAlg::Speckle(*algorithm));
                 opts.rescale = Some((rescale_min[0], rescale_max[0]));
                 opts.colormap = *colormap;
@@ -751,6 +742,39 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             }
         }
 
+        if matches!(plan.format, TilerOutputFormat::Raster(OutputFormat::RawF32)) {
+            let dst_epsg = crate::reader::geobox_geotiff_epsg(&target_geobox).unwrap_or(4326);
+            let (plane, rem_spec, halo) = self
+                .render_scalar_plane(
+                    &target_geobox.crs,
+                    dst_bounds,
+                    out_w,
+                    out_h,
+                    &opts,
+                    spec,
+                    None,
+                )
+                .await
+                .map_err(TilerError::Zarr)?;
+            let bytes = crate::zarr::render_encode::encode_zarr_plane_raw_f32(
+                &plane,
+                out_w,
+                out_h,
+                halo,
+                dst_bounds,
+                dst_epsg,
+                &opts,
+                &rem_spec,
+                self.asset.dtype,
+                self.selection.is_temporal(),
+            );
+            return Ok(EncodedOutput {
+                bytes,
+                content_type: raster_content_type(OutputFormat::RawF32),
+                path: crate::plan::RenderPath::FusedCpu,
+            });
+        }
+
         let (fmt, content_type, requires_geotiff_epsg) = match &plan.format {
             TilerOutputFormat::GeoTiff(topt) => {
                 opts.tiff_options = *topt;
@@ -761,11 +785,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                     "ZarrReader::render does not support {f:?} directly; use TilerOutputFormat::GeoTiff or OutputFormat::Npy"
                 )));
             }
-            TilerOutputFormat::Raster(f) => (
-                *f,
-                raster_content_type(*f),
-                matches!(f, OutputFormat::RawF32),
-            ),
+            TilerOutputFormat::Raster(f) => (*f, raster_content_type(*f), false),
             TilerOutputFormat::Auto => (OutputFormat::Png, "image/png", false),
             TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => {
                 return Err(TilerError::BadRequest(

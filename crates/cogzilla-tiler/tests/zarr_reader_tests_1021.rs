@@ -353,7 +353,7 @@ async fn zarr_render_png_raw_f32_and_format_validation() {
     assert_eq!(png.content_type, "image/png");
     assert!(png.bytes.starts_with(PNG_MAGIC));
 
-    // 2. Render RawF32 (Zarr renders RawF32 as an unstyled GeoTIFF payload)
+    // 2. Render RawF32 (raw little-endian float32 bytes: 1 band * 4 * 4 * 4 = 64 bytes)
     let raw_plan = RenderPlan::new(
         RenderStyle::SingleBand {
             band_1based: 1,
@@ -367,10 +367,43 @@ async fn zarr_render_png_raw_f32_and_format_validation() {
         .await
         .expect("render raw f32");
     assert_eq!(raw.content_type, "application/octet-stream");
+    assert_eq!(
+        raw.bytes.len(),
+        4 * 4 * 4,
+        "RawF32 output should be bands * w * h * 4 raw little-endian f32 bytes"
+    );
     assert!(
-        raw.bytes.starts_with(b"II*\0") || raw.bytes.starts_with(b"MM\0*"),
-        "RawF32 output should carry a valid TIFF header, got prefix {:?}",
-        &raw.bytes[..raw.bytes.len().min(8)]
+        !raw.bytes.starts_with(b"II*\0") && !raw.bytes.starts_with(b"MM\0*"),
+        "RawF32 output must be raw f32 bytes, not a TIFF container"
+    );
+    let raw_vals: Vec<f32> = raw
+        .bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    assert!(
+        raw_vals.iter().all(|v| v.is_finite()),
+        "expected finite float32 pixels, got {raw_vals:?}"
+    );
+
+    // 2a. Render GeoTiff (actual GeoTIFF bytes with image/tiff content-type)
+    let tif_plan = RenderPlan::new(
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 200.0),
+            colormap: ColormapName::Viridis,
+        },
+        TilerOutputFormat::GeoTiff(Default::default()),
+    );
+    let tif = reader
+        .render(&geobox, &tif_plan)
+        .await
+        .expect("render geotiff");
+    assert_eq!(tif.content_type, "image/tiff; application=geotiff");
+    assert!(
+        tif.bytes.starts_with(b"II*\0") || tif.bytes.starts_with(b"MM\0*"),
+        "GeoTiff output should carry a valid TIFF header, got prefix {:?}",
+        &tif.bytes[..tif.bytes.len().min(8)]
     );
 
     // 2b. Render Npy (raw unstyled float32 NumPy array)
@@ -766,7 +799,7 @@ async fn zarr_render_tile_raster_honors_spec_expr_even_when_opts_flag_is_false()
         .expect("open v2 store");
 
     let expr = ExprProgram::compile("b1 * 2").expect("compile b1 * 2");
-    // Deliberately leave opts.has_expression = false (default) while setting spec.expr = Some(...).
+    // Fast-path eligibility must derive directly from spec.expr.
     let opts = cogzilla_tiler::ZarrRenderOpts {
         resample: cogzilla_kernel::ResampleMode::Nearest,
         ..Default::default()
@@ -815,6 +848,6 @@ async fn zarr_render_tile_raster_honors_spec_expr_even_when_opts_flag_is_false()
         .expect("doubled 256 npy");
     assert_ne!(
         plain_256.bytes, doubled_256.bytes,
-        "256px fast-path must not drop spec.expr when opts.has_expression is false"
+        "256px fast-path must not drop spec.expr"
     );
 }

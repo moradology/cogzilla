@@ -27,17 +27,18 @@ use super::selection::{
 pub fn zarr_exact_int64_dtype(
     meta: &ArrayMeta,
     opts: &ZarrRenderOpts,
+    spec: &ZarrRenderSpec,
     selection: &ZarrBandSelection,
 ) -> Option<SampleType> {
     if !matches!(meta.dtype, SampleType::Int64 | SampleType::Uint64)
         || opts.resample != ResampleMode::Nearest
         || selection.is_temporal()
-        || opts.has_expression
-        || opts.has_algorithm
+        || spec.expr.is_some()
+        || spec.alg.is_some()
         || opts.rescale.is_some()
         || opts.colormap_explicit
-        || opts.has_colormap_override
-        || opts.has_color_formula
+        || spec.custom_cmap.is_some()
+        || spec.color_formula.is_some()
         || (opts.unscale && meta.scale_offset_f64().is_some())
     {
         return None;
@@ -125,18 +126,19 @@ pub fn encode_zarr_exact_int64_plane(params: &ZarrExactInt64EncodeParams<'_>) ->
 pub fn zarr_wide_f64_dtype(
     meta: &ArrayMeta,
     opts: &ZarrRenderOpts,
+    spec: &ZarrRenderSpec,
     selection: &ZarrBandSelection,
 ) -> Option<SampleType> {
     let has_cf_unscale =
         opts.unscale && !meta.dtype.is_complex() && meta.scale_offset_f64().is_some();
     if (!meta.dtype.needs_f64() && !has_cf_unscale)
         || selection.is_temporal()
-        || opts.has_expression
-        || opts.has_algorithm
+        || spec.expr.is_some()
+        || spec.alg.is_some()
         || opts.rescale.is_some()
         || opts.colormap_explicit
-        || opts.has_colormap_override
-        || opts.has_color_formula
+        || spec.custom_cmap.is_some()
+        || spec.color_formula.is_some()
     {
         return None;
     }
@@ -440,6 +442,67 @@ pub fn encode_zarr_plane_typed(
         src_dtype,
         is_temporal,
     )
+}
+
+/// Encode a sampled Zarr scalar plane (plus optional expression / algorithm) as raw
+/// little-endian `f32` bytes (`bands * out_w * out_h * 4` bytes, CHW order) for
+/// `TilerOutputFormat::Raster(OutputFormat::RawF32)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_zarr_plane_raw_f32(
+    plane: &[f32],
+    out_w: u32,
+    out_h: u32,
+    halo: usize,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    opts: &ZarrRenderOpts,
+    spec: &ZarrRenderSpec,
+    src_dtype: SampleType,
+    is_temporal: bool,
+) -> Bytes {
+    if spec.alg.is_none() {
+        let final_plane: std::borrow::Cow<'_, [f32]> = if let Some(prog) = spec.expr.as_ref() {
+            std::borrow::Cow::Owned(
+                plane
+                    .iter()
+                    .map(|&v| if v.is_finite() { prog.eval(&[v]) } else { f32::NAN })
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(plane)
+        };
+        return Bytes::from(f32_plane_to_le_bytes(&final_plane));
+    }
+    let mut npy_opts = opts.clone();
+    npy_opts.return_mask = false;
+    let mut npy_spec = spec.clone();
+    if !matches!(spec.alg, Some(ZarrAlg::ShadedRelief { .. })) {
+        npy_opts.rescale = None;
+        npy_opts.colormap_explicit = false;
+        npy_spec.custom_cmap = None;
+        npy_spec.color_formula = None;
+    }
+    let npy = encode_zarr_plane_with_halo_typed(
+        plane,
+        out_w,
+        out_h,
+        halo,
+        dst_bounds,
+        dst_epsg,
+        &npy_opts,
+        &npy_spec,
+        OutputFormat::Npy,
+        src_dtype,
+        is_temporal,
+    );
+    let data_start = npy.iter().position(|&b| b == b'\n').map_or(0, |p| p + 1);
+    let hdr = std::str::from_utf8(&npy[..data_start]).unwrap_or("");
+    if hdr.contains("'|u1'") {
+        let floats: Vec<f32> = npy[data_start..].iter().map(|&b| f32::from(b)).collect();
+        Bytes::from(f32_plane_to_le_bytes(&floats))
+    } else {
+        npy.slice(data_start..)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -857,16 +920,17 @@ mod tests {
             resample: ResampleMode::Nearest,
             ..ZarrRenderOpts::default()
         };
+        let empty_spec = ZarrRenderSpec::default();
         assert_eq!(
-            zarr_exact_int64_dtype(&i64_plain, &nearest, &single),
+            zarr_exact_int64_dtype(&i64_plain, &nearest, &empty_spec, &single),
             Some(SampleType::Int64)
         );
         assert_eq!(
-            zarr_exact_int64_dtype(&u64_plain, &nearest, &single),
+            zarr_exact_int64_dtype(&u64_plain, &nearest, &empty_spec, &single),
             Some(SampleType::Uint64)
         );
-        assert_eq!(zarr_exact_int64_dtype(&f32_meta, &nearest, &single), None);
-        assert_eq!(zarr_exact_int64_dtype(&i64_plain, &nearest, &temporal), None);
+        assert_eq!(zarr_exact_int64_dtype(&f32_meta, &nearest, &empty_spec, &single), None);
+        assert_eq!(zarr_exact_int64_dtype(&i64_plain, &nearest, &empty_spec, &temporal), None);
 
         // unscale with NO scale_offset still allowed; with scale_offset -> None
         let unscale_opts = ZarrRenderOpts {
@@ -874,26 +938,46 @@ mod tests {
             ..nearest.clone()
         };
         assert_eq!(
-            zarr_exact_int64_dtype(&i64_plain, &unscale_opts, &single),
+            zarr_exact_int64_dtype(&i64_plain, &unscale_opts, &empty_spec, &single),
             Some(SampleType::Int64)
         );
         assert_eq!(
-            zarr_exact_int64_dtype(&i64_scaled, &unscale_opts, &single),
+            zarr_exact_int64_dtype(&i64_scaled, &unscale_opts, &empty_spec, &single),
             None
         );
 
-        // Every single disqualifying flag returns None
-        let cases = [
+        // Every single disqualifying opts/spec combination returns None
+        let opt_cases = [
             ZarrRenderOpts { resample: ResampleMode::Bilinear, ..nearest.clone() },
-            ZarrRenderOpts { has_expression: true, ..nearest.clone() },
-            ZarrRenderOpts { has_algorithm: true, ..nearest.clone() },
             ZarrRenderOpts { rescale: Some((0.0, 10.0)), ..nearest.clone() },
             ZarrRenderOpts { colormap_explicit: true, ..nearest.clone() },
-            ZarrRenderOpts { has_colormap_override: true, ..nearest.clone() },
-            ZarrRenderOpts { has_color_formula: true, ..nearest.clone() },
         ];
-        for opts in &cases {
-            assert_eq!(zarr_exact_int64_dtype(&i64_plain, opts, &single), None);
+        for opts in &opt_cases {
+            assert_eq!(zarr_exact_int64_dtype(&i64_plain, opts, &empty_spec, &single), None);
+        }
+        let spec_cases = [
+            ZarrRenderSpec {
+                expr: Some(ZarrRenderSpec::compile_single_band_expr("b1 + 1.0").unwrap()),
+                ..ZarrRenderSpec::default()
+            },
+            ZarrRenderSpec {
+                alg: Some(ZarrAlg::Ceil),
+                ..ZarrRenderSpec::default()
+            },
+            ZarrRenderSpec {
+                custom_cmap: Some(cogzilla_kernel::CustomColormap::Linear {
+                    stops: vec![(0.0, [0, 0, 0, 255])],
+                    direct_lookup: false,
+                }),
+                ..ZarrRenderSpec::default()
+            },
+            ZarrRenderSpec {
+                color_formula: Some(cogzilla_kernel::ColorFormula::parse("gamma RGB 1.5").unwrap()),
+                ..ZarrRenderSpec::default()
+            },
+        ];
+        for spec in &spec_cases {
+            assert_eq!(zarr_exact_int64_dtype(&i64_plain, &nearest, spec, &single), None);
         }
     }
 
@@ -1013,6 +1097,7 @@ mod tests {
         let single = ZarrBandSelection::Single(vec![]);
         let temporal = dummy_temporal_selection();
         let default_opts = ZarrRenderOpts::default();
+        let empty_spec = ZarrRenderSpec::default();
 
         let f64_meta = make_v3_meta("float64", None);
         let i32_meta = make_v3_meta("int32", None);
@@ -1021,15 +1106,15 @@ mod tests {
         let cf32_scaled = make_v3_meta("complex64", Some((2.0, 0.0)));
 
         assert_eq!(
-            zarr_wide_f64_dtype(&f64_meta, &default_opts, &single),
+            zarr_wide_f64_dtype(&f64_meta, &default_opts, &empty_spec, &single),
             Some(SampleType::Float64)
         );
         assert_eq!(
-            zarr_wide_f64_dtype(&i32_meta, &default_opts, &single),
+            zarr_wide_f64_dtype(&i32_meta, &default_opts, &empty_spec, &single),
             Some(SampleType::Int32)
         );
-        assert_eq!(zarr_wide_f64_dtype(&f32_meta, &default_opts, &single), None);
-        assert_eq!(zarr_wide_f64_dtype(&f64_meta, &default_opts, &temporal), None);
+        assert_eq!(zarr_wide_f64_dtype(&f32_meta, &default_opts, &empty_spec, &single), None);
+        assert_eq!(zarr_wide_f64_dtype(&f64_meta, &default_opts, &empty_spec, &temporal), None);
 
         // CF unscale upgrades narrow non-complex dtype to Float64, but excludes complex
         let unscale_opts = ZarrRenderOpts {
@@ -1037,24 +1122,43 @@ mod tests {
             ..default_opts.clone()
         };
         assert_eq!(
-            zarr_wide_f64_dtype(&u16_scaled, &unscale_opts, &single),
+            zarr_wide_f64_dtype(&u16_scaled, &unscale_opts, &empty_spec, &single),
             Some(SampleType::Float64)
         );
         assert_eq!(
-            zarr_wide_f64_dtype(&cf32_scaled, &unscale_opts, &single),
+            zarr_wide_f64_dtype(&cf32_scaled, &unscale_opts, &empty_spec, &single),
             None
         );
 
-        // Disqualifying flags return None
+        // Disqualifying opts/spec combinations return None
         for opts in [
-            ZarrRenderOpts { has_expression: true, ..default_opts.clone() },
-            ZarrRenderOpts { has_algorithm: true, ..default_opts.clone() },
             ZarrRenderOpts { rescale: Some((0.0, 1.0)), ..default_opts.clone() },
             ZarrRenderOpts { colormap_explicit: true, ..default_opts.clone() },
-            ZarrRenderOpts { has_colormap_override: true, ..default_opts.clone() },
-            ZarrRenderOpts { has_color_formula: true, ..default_opts.clone() },
         ] {
-            assert_eq!(zarr_wide_f64_dtype(&f64_meta, &opts, &single), None);
+            assert_eq!(zarr_wide_f64_dtype(&f64_meta, &opts, &empty_spec, &single), None);
+        }
+        for spec in [
+            ZarrRenderSpec {
+                expr: Some(ZarrRenderSpec::compile_single_band_expr("b1 + 1.0").unwrap()),
+                ..ZarrRenderSpec::default()
+            },
+            ZarrRenderSpec {
+                alg: Some(ZarrAlg::Ceil),
+                ..ZarrRenderSpec::default()
+            },
+            ZarrRenderSpec {
+                custom_cmap: Some(cogzilla_kernel::CustomColormap::Linear {
+                    stops: vec![(0.0, [0, 0, 0, 255])],
+                    direct_lookup: false,
+                }),
+                ..ZarrRenderSpec::default()
+            },
+            ZarrRenderSpec {
+                color_formula: Some(cogzilla_kernel::ColorFormula::parse("gamma RGB 1.5").unwrap()),
+                ..ZarrRenderSpec::default()
+            },
+        ] {
+            assert_eq!(zarr_wide_f64_dtype(&f64_meta, &default_opts, &spec, &single), None);
         }
 
         // encode_zarr_f64_plane: NPY, RawF32 (GeoTIFF), and unsupported Png
