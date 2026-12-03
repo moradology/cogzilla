@@ -20,10 +20,38 @@ env:
   RUSTFLAGS: ""
 
 jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code || (github.event_name != 'pull_request' && 'true' || 'false') }}
+    steps:
+      # On pull requests, dorny/paths-filter queries the GitHub API directly
+      # without checking out the repository. Pure prose/asset PRs skip the
+      # heavy build/test jobs; pushes to main always run the full suite.
+      - name: Classify pull request changes
+        if: github.event_name == 'pull_request'
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            code:
+              - '**'
+              - '!docs/**'
+              - '!README.md'
+              - '!SECURITY.md'
+              - '!assets/**'
+
   test:
     name: Test
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # Preserve file/line backtraces while cutting DWARF debuginfo link and cache overhead.
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     # A throwaway pgSTAC database for the /searches HTTP tests, which skip themselves
     # when COGZILLA_TEST_DATABASE_URL is unset.
     services:
@@ -67,13 +95,54 @@ jobs:
           uv run --no-project --python 3.12 --with rasterio==1.5.2 --with numpy==2.5.5 benches/generate_landsat_sar_fixtures.py
           uv run --no-project --python 3.12 --with zarr==3.4.2 --with numcodecs==0.17.1 --with numpy==2.5.5 --with rasterio==1.5.2 benches/generate_zarr_fixtures.py
 
-      - run: cargo test --workspace --locked
+      # Build and run unit, binary, and integration tests without linking `test = false`
+      # examples (Clippy already checks `--all-targets`), then run doctests separately.
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace --lib --bins --tests --locked
         env:
           COGZILLA_TEST_DATABASE_URL: postgresql://username:password@127.0.0.1:5432/postgis
           RUST_MIN_STACK: "8388608"
+      - name: Run workspace doctests
+        run: cargo test --workspace --doc --locked
+        env:
+          RUST_MIN_STACK: "8388608"
+
+  test-cpu-only:
+    name: Test (CPU-only server)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cpu-only
+
+      - name: Restore fixtures
+        id: fixtures
+        uses: actions/cache@v4
+        with:
+          path: benches/fixtures
+          key: fixtures-r1.5.2-n2.5.5-z3.4.2-nc0.17.1-${{ hashFiles('benches/generate_fixtures.py', 'benches/generate_landsat_sar_fixtures.py', 'benches/generate_zarr_fixtures.py') }}
+      - uses: astral-sh/setup-uv@v5
+        if: steps.fixtures.outputs.cache-hit != 'true'
+      - name: Generate fixtures
+        if: steps.fixtures.outputs.cache-hit != 'true'
+        run: |
+          uv run --no-project --python 3.12 --with rasterio==1.5.2 --with numpy==2.5.5 benches/generate_fixtures.py
+          uv run --no-project --python 3.12 --with rasterio==1.5.2 --with numpy==2.5.5 benches/generate_landsat_sar_fixtures.py
+          uv run --no-project --python 3.12 --with zarr==3.4.2 --with numcodecs==0.17.1 --with numpy==2.5.5 --with rasterio==1.5.2 benches/generate_zarr_fixtures.py
 
       - name: Test CPU-only server (--no-default-features)
-        run: cargo test -p cogzilla-server --no-default-features --locked
+        run: |
+          cargo test -p cogzilla-server --no-default-features --lib --bins --tests --locked
+          cargo test -p cogzilla-server --no-default-features --doc --locked
         env:
           RUST_MIN_STACK: "8388608"
 
@@ -81,8 +150,12 @@ jobs:
   # lookup's test forces that lookup on, so its queries are exercised here too.
   pgstac-09:
     name: Test (pgSTAC 0.9)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     services:
       pgstac:
         image: ghcr.io/stac-utils/pgstac:v0.9.11
@@ -113,8 +186,12 @@ jobs:
 
   gpu-parity:
     name: GPU-vs-CPU Parity (Lavapipe)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -166,8 +243,12 @@ jobs:
 
   feature-matrix:
     name: Pure-Rust Feature Matrix
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -202,8 +283,12 @@ jobs:
 
   arm64-neon:
     name: ARM64 (NEON)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
+    env:
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -217,6 +302,8 @@ jobs:
 
   clippy:
     name: Clippy
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -251,6 +338,8 @@ jobs:
 
   msrv:
     name: MSRV (Rust 1.88)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -302,6 +391,8 @@ jobs:
 
   wasm32:
     name: WASM32 Build Check
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -311,6 +402,9 @@ jobs:
           toolchain: 1.100.1
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130
       - name: Check wasm32-clean crates and cogzilla-wasm (simd128)
         env:
           RUSTFLAGS: "-C target-feature=+simd128"
@@ -332,7 +426,6 @@ jobs:
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
         run: |
-          RUSTFLAGS="" cargo install --locked wasm-bindgen-cli --version 0.2.130
           RUSTFLAGS="-C target-feature=+simd128" cargo test -p cogzilla-kernel --locked --no-default-features --target wasm32-unknown-unknown --lib horizon
       - name: Test WASM binary inspector and JS helpers
         run: |
@@ -341,6 +434,8 @@ jobs:
 
   deny:
     name: Security & License Audit
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -352,6 +447,8 @@ jobs:
 
   docker:
     name: Docker build
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -363,10 +460,16 @@ jobs:
           push: false
           load: true
           tags: cogzilla:ci
+          build-args: |
+            CARGO_PROFILE=ci-release
+          cache-from: type=gha,scope=ci-docker
+          cache-to: type=gha,mode=max,scope=ci-docker
       - run: docker run --rm cogzilla:ci --help
 
   python:
     name: Python Bindings (maturin + pytest)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -375,13 +478,19 @@ jobs:
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: python-ci-release
       - uses: astral-sh/setup-uv@v5
-      - name: Run differential oracle library unit tests
-        run: uv run --no-project --python 3.12 --with numpy --with pillow --with rasterio --with httpx python -m unittest -v benches/test_oracle_lib.py
-      - name: Build cogzilla-py wheel and run pytest
+        with:
+          enable-cache: false
+      - name: Set up shared Python test environment
         run: |
           uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python maturin pytest numpy pyarrow pillow rasterio httpx
+      - name: Run differential oracle library unit tests
+        run: .venv/bin/python -m unittest -v benches/test_oracle_lib.py
+      - name: Build cogzilla-py wheel and run pytest
+        run: |
           export VIRTUAL_ENV="$PWD/.venv"
-          uv pip install --python .venv/bin/python maturin pytest numpy pyarrow
-          .venv/bin/maturin develop --manifest-path crates/cogzilla-py/Cargo.toml --release
+          .venv/bin/maturin develop --manifest-path crates/cogzilla-py/Cargo.toml --profile ci-release --locked
           .venv/bin/pytest -v crates/cogzilla-py/tests
