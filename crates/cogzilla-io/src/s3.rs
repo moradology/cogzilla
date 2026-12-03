@@ -1224,6 +1224,24 @@ pub(crate) async fn fetch_s3_suffix_with_size(
     Ok((rr.bytes, rr.total_size))
 }
 
+/// Extract a validated S3 bucket region redirect header (`x-amz-bucket-region`) on `301`/`307`/
+/// `400`/`403` when this request has not already followed a region redirect.
+fn discover_s3_region_redirect(
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+    current_region: &str,
+    region_redirected: bool,
+) -> Option<String> {
+    if region_redirected || !matches!(status, 301 | 307 | 400 | 403) {
+        return None;
+    }
+    headers
+        .get("x-amz-bucket-region")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| is_valid_aws_region(s) && s != current_region)
+}
+
 /// Revalidate a cached S3 object using a 1-byte `Range: bytes=0-0` conditional GET
 /// (`If-None-Match` or `If-Modified-Since`). Returns `Ok(true)` if unchanged (`304` or matching
 /// `ETag`/`Last-Modified`), `Ok(false)` if modified, or `Err` on HTTP/transport failure.
@@ -1390,14 +1408,8 @@ pub(crate) async fn revalidate_s3_object(
             return Ok(unchanged);
         }
 
-        if !region_redirected
-            && matches!(status, 301 | 307 | 400 | 403)
-            && let Some(discovered) = resp
-                .headers()
-                .get("x-amz-bucket-region")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| is_valid_aws_region(s) && s != &region)
+        if let Some(discovered) =
+            discover_s3_region_redirect(status, resp.headers(), &region, region_redirected)
         {
             bucket_region_cache().insert(region_key.clone(), discovered.clone());
             region = discovered;
@@ -1506,7 +1518,9 @@ async fn list_s3_page(
         .unwrap_or_else(|| Duration::from_secs(crate::limiter::DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS));
     let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
 
-    for attempt in 0..=cfg.max_retries {
+    let mut attempt = 0u32;
+    let mut region_redirected = false;
+    loop {
         let permit = match limiter {
             Some(l) => Some(l.acquire_until(overall_deadline).await?),
             None => None,
@@ -1567,6 +1581,7 @@ async fn list_s3_page(
                     )
                     .await
                 {
+                    attempt += 1;
                     continue;
                 }
                 return Err(crate::error::io_error_from_reqwest(e));
@@ -1582,16 +1597,13 @@ async fn list_s3_page(
             }
         };
         let status = resp.status().as_u16();
-        if (status == 400 || status == 301)
-            && cfg.endpoint_url.is_none()
-            && let Some(new_region) = resp
-                .headers()
-                .get("x-amz-bucket-region")
-                .and_then(|v| v.to_str().ok())
-                .filter(|r| is_valid_aws_region(r) && *r != region)
+        if let Some(new_region) =
+            discover_s3_region_redirect(status, resp.headers(), &region, region_redirected)
         {
-            bucket_region_cache().insert(region_key.clone(), new_region.to_string());
-            region = new_region.to_string();
+            bucket_region_cache().insert(region_key.clone(), new_region.clone());
+            region = new_region;
+            region_redirected = true;
+            drop(permit);
             continue;
         }
         if !resp.status().is_success() {
@@ -1616,6 +1628,7 @@ async fn list_s3_page(
                 )
                 .await
             {
+                attempt += 1;
                 continue;
             }
             let cred_err = if !cfg.no_sign_request
@@ -1657,7 +1670,6 @@ async fn list_s3_page(
         }
         return crate::xml::bucket_listing_page(&body, crate::xml::BucketListApi::V2, Some(prefix));
     }
-    unreachable!()
 }
 
 async fn fetch_s3_inner(
@@ -1927,20 +1939,15 @@ async fn fetch_s3_inner(
 
         // Automatic S3 bucket region discovery on 301 / 307 / 400 / 403 with `x-amz-bucket-region`.
         // Strictly validate region syntax to prevent SSRF/credential exfiltration via spoofed headers.
-        if !region_redirected && matches!(status, 301 | 307 | 400 | 403)
-            && let Some(discovered) = resp
-                .headers()
-                .get("x-amz-bucket-region")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| is_valid_aws_region(s) && s != &region)
-            {
-                bucket_region_cache().insert(region_key.clone(), discovered.clone());
-                region = discovered;
-                region_redirected = true;
-                drop(permit);
-                continue;
-            }
+        if let Some(discovered) =
+            discover_s3_region_redirect(status, resp.headers(), &region, region_redirected)
+        {
+            bucket_region_cache().insert(region_key.clone(), discovered.clone());
+            region = discovered;
+            region_redirected = true;
+            drop(permit);
+            continue;
+        }
 
         // Transient S3 retry (429 SlowDown, 500, 502, 503 ServiceUnavailable, 504).
         // Only explicit throttling (429 or 503 with Retry-After) shrinks the per-origin AIMD limit.

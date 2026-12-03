@@ -497,3 +497,110 @@ async fn s3_gives_up_after_max_retries_on_persistent_transport_errors() {
     .unwrap();
     assert!(src.fetch_range(0, 16).await.is_err());
 }
+
+#[tokio::test]
+async fn s3_list_region_redirect_succeeds_with_zero_max_retries() {
+    let seen_auths = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let auths = seen_auths.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+
+    let endpoint = spawn_mock_s3(move |req| {
+        let auth = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        auths.lock().push(auth);
+        let n = c.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            Response::builder()
+                .status(StatusCode::MOVED_PERMANENTLY)
+                .header("x-amz-bucket-region", "eu-west-1")
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        } else {
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from_static(
+                    br#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>prefix/a.tif</Key></Contents>
+</ListBucketResult>"#,
+                )))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let cfg = S3Config {
+        access_key: "AKIAIOSFODNN7EXAMPLE".to_string(),
+        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+        region: "us-east-1".to_string(),
+        endpoint_url: Some(endpoint),
+        force_path_style: true,
+        no_sign_request: false,
+        max_retries: 0,
+        ..Default::default()
+    };
+    let client = reqwest::Client::new();
+    let ctx = cogzilla_io::s3::S3RequestContext {
+        client: &client,
+        cfg: &cfg,
+        dynamic_creds: None,
+        limiter: None,
+        metrics: None,
+    };
+    let keys = cogzilla_io::s3::list_s3_prefix(&ctx, "redirect-zero-retry-bucket", "prefix/", 10)
+        .await
+        .expect("region redirect with max_retries=0 must succeed instead of hitting unreachable!()");
+    assert_eq!(keys, vec!["prefix/a.tif".to_string()]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let auths = seen_auths.lock();
+    assert!(auths[0].contains("/us-east-1/s3/aws4_request"));
+    assert!(auths[1].contains("/eu-west-1/s3/aws4_request"));
+}
+
+#[tokio::test]
+async fn s3_list_repeated_region_redirect_returns_http_error_instead_of_panicking() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+
+    let endpoint = spawn_mock_s3(move |_req| {
+        let n = c.fetch_add(1, Ordering::SeqCst);
+        let next_region = if n % 2 == 0 { "eu-west-1" } else { "ap-south-1" };
+        Response::builder()
+            .status(StatusCode::MOVED_PERMANENTLY)
+            .header("x-amz-bucket-region", next_region)
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    })
+    .await;
+
+    let cfg = S3Config {
+        region: "us-east-1".to_string(),
+        endpoint_url: Some(endpoint),
+        force_path_style: true,
+        no_sign_request: true,
+        max_retries: 0,
+        ..Default::default()
+    };
+    let client = reqwest::Client::new();
+    let ctx = cogzilla_io::s3::S3RequestContext {
+        client: &client,
+        cfg: &cfg,
+        dynamic_creds: None,
+        limiter: None,
+        metrics: None,
+    };
+    let err = cogzilla_io::s3::list_s3_prefix(&ctx, "redirect-loop-bucket", "prefix/", 10)
+        .await
+        .expect_err("repeated region redirect must return HttpStatus error");
+    assert!(
+        matches!(err, cogzilla_io::IoError::HttpStatus { status: 301, .. }),
+        "expected HttpStatus 301, got {err:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
