@@ -55,6 +55,9 @@ impl CachedSpan {
 /// stale overlapping bytes in either direction.
 struct UriEntry {
     version: (Option<String>, Option<String>),
+    /// Monotonic fetch epoch that established `version`; prevents an older in-flight
+    /// request from clobbering a newer generation that finished first.
+    version_epoch: u64,
     spans: Vec<CachedSpan>,
 }
 
@@ -63,6 +66,7 @@ pub struct CompressedRangeCache {
     max_bytes: usize,
     used_bytes: usize,
     next_id: u64,
+    next_epoch: u64,
     /// Per-URI resident generation and cached spans (typically 1..64 spans per active dataset).
     by_uri: FxHashMap<String, UriEntry>,
     /// FIFO/LRU eviction queue of `(id, uri)` entries.
@@ -84,12 +88,23 @@ impl CompressedRangeCache {
             max_bytes,
             used_bytes: 0,
             next_id: 1,
+            next_epoch: 1,
             by_uri: FxHashMap::default(),
             lru: VecDeque::new(),
             hits: 0,
             evictions: 0,
             invalidations: 0,
         }
+    }
+
+    /// Issue a monotonic fetch epoch when starting an origin range request.
+    ///
+    /// Pass the returned epoch to [`Self::insert_for_fetch`] when the request finishes so a
+    /// late-completing response from an older request cannot overwrite a newer generation.
+    pub fn begin_fetch(&mut self) -> u64 {
+        let ep = self.next_epoch;
+        self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+        ep
     }
 
     pub fn max_bytes(&self) -> usize {
@@ -178,11 +193,22 @@ impl CompressedRangeCache {
     }
 
     /// Insert a fetched compressed span `[start, start + bytes.len())` into the cache.
-    pub fn insert(
+    pub fn insert(&mut self, uri: &str, start: u64, resp: &RangeResponse) {
+        let fetch_epoch = self.begin_fetch();
+        self.insert_for_fetch(uri, start, resp, fetch_epoch);
+    }
+
+    /// Insert a fetched compressed span produced by a request that started at `fetch_epoch`.
+    ///
+    /// If a newer request (`version_epoch > fetch_epoch`) has already published a different
+    /// validator for `uri`, this stale completion is ignored so unpinned lookups never move
+    /// backward to an older generation.
+    pub fn insert_for_fetch(
         &mut self,
         uri: &str,
         start: u64,
         resp: &RangeResponse,
+        fetch_epoch: u64,
     ) {
         // Always check generation changes first so even an oversized or empty response invalidates
         // stale spans from an older generation of the same URI (including tagged <-> untagged).
@@ -190,6 +216,9 @@ impl CompressedRangeCache {
         if let Some(entry) = self.by_uri.get(uri)
             && entry.version != incoming
         {
+            if fetch_epoch < entry.version_epoch {
+                return;
+            }
             self.invalidate_uri(uri);
         }
 
@@ -226,14 +255,13 @@ impl CompressedRangeCache {
             bytes: resp.bytes.clone(),
         };
         self.used_bytes += len;
-        self.by_uri
-            .entry(uri.to_string())
-            .or_insert_with(|| UriEntry {
-                version: incoming,
-                spans: Vec::new(),
-            })
-            .spans
-            .push(span);
+        let entry = self.by_uri.entry(uri.to_string()).or_insert_with(|| UriEntry {
+            version: incoming,
+            version_epoch: fetch_epoch,
+            spans: Vec::new(),
+        });
+        entry.version_epoch = entry.version_epoch.max(fetch_epoch);
+        entry.spans.push(span);
         self.lru.push_back((id, uri.to_string()));
     }
 
@@ -660,5 +688,27 @@ mod tests {
         cache.insert(uri, 4, &mk_resp(&[7, 7, 7, 7], Some("\"v2\"")));
         assert!(cache.get(uri, 2, 2, None).is_none());
         assert_eq!(cache.get(uri, 4, 4, None).unwrap().bytes.as_ref(), &[7, 7, 7, 7]);
+    }
+
+    #[test]
+    fn late_older_fetch_cannot_clobber_newer_generation_1626() {
+        let mut cache = CompressedRangeCache::new(64);
+        let uri = "https://ex/race.tif";
+
+        let ep_old = cache.begin_fetch();
+        let ep_new = cache.begin_fetch();
+
+        // Newer fetch finishes first and publishes v2.
+        cache.insert_for_fetch(uri, 0, &mk_resp(&[2, 2, 2, 2], Some("\"v2\"")), ep_new);
+        assert_eq!(cache.get(uri, 0, 4, None).unwrap().bytes.as_ref(), &[2, 2, 2, 2]);
+
+        // Older fetch finishes last with v1: must NOT overwrite v2 or move unpinned lookups back!
+        cache.insert_for_fetch(uri, 0, &mk_resp(&[1, 1, 1, 1], Some("\"v1\"")), ep_old);
+        assert_eq!(cache.get(uri, 0, 4, None).unwrap().bytes.as_ref(), &[2, 2, 2, 2]);
+        let v1 = RemoteValidator {
+            etag: Some("\"v1\"".to_string()),
+            last_modified: None,
+        };
+        assert!(cache.get(uri, 0, 4, Some(&v1)).is_none());
     }
 }

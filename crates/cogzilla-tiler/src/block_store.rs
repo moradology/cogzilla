@@ -319,8 +319,8 @@ pub trait CogBlockStore: ByteStore {
     fn ensure_uris_fresh(
         &self,
         _uris: &[String],
-    ) -> impl Future<Output = Result<(), IoError>> + MaybeSend {
-        async { Ok(()) }
+    ) -> impl Future<Output = Result<cogzilla_io::UriFreshness, IoError>> + MaybeSend {
+        async { Ok(cogzilla_io::UriFreshness::Fresh) }
     }
 
     /// Perform an HTTP `POST` with a JSON request body and a hard response byte cap.
@@ -446,7 +446,7 @@ impl<T: CogBlockStore> CogBlockStore for Arc<T> {
     fn ensure_uris_fresh(
         &self,
         uris: &[String],
-    ) -> impl Future<Output = Result<(), IoError>> + MaybeSend {
+    ) -> impl Future<Output = Result<cogzilla_io::UriFreshness, IoError>> + MaybeSend {
         (**self).ensure_uris_fresh(uris)
     }
 
@@ -573,7 +573,7 @@ impl CogBlockStore for cogzilla_io::CogStore {
     fn ensure_uris_fresh(
         &self,
         uris: &[String],
-    ) -> impl Future<Output = Result<(), IoError>> + MaybeSend {
+    ) -> impl Future<Output = Result<cogzilla_io::UriFreshness, IoError>> + MaybeSend {
         cogzilla_io::CogStore::ensure_uris_fresh(self, uris)
     }
 

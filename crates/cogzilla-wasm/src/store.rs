@@ -120,9 +120,11 @@ mod imp {
 
     type FlightSlot<T> = (js_sys::Promise, Rc<RefCell<Option<Result<T, ClonedIoError>>>>);
 
+    type RangeFlightKey = (String, u64, u64, Option<String>, Option<String>);
+
     #[derive(Default)]
     struct InFlight {
-        ranges: FxHashMap<(String, u64, u64), FlightSlot<RangeResponse>>,
+        ranges: FxHashMap<RangeFlightKey, FlightSlot<RangeResponse>>,
         suffixes: FxHashMap<(String, u64), FlightSlot<Option<RangeResponse>>>,
         capped: FxHashMap<(String, usize), FlightSlot<Bytes>>,
         sizes: FxHashMap<String, FlightSlot<Option<u64>>>,
@@ -307,7 +309,7 @@ mod imp {
             uri: &str,
             offset: u64,
             len: u64,
-            validator: Option<&RemoteValidator>,
+            validator: Option<&cogzilla_tiler::RemoteValidator>,
         ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
             let store = self.clone();
             let uri_owned = uri.to_string();
@@ -335,7 +337,13 @@ mod imp {
                     });
                 }
                 let inner = store.inner.clone();
-                let key = (uri_owned.clone(), offset, len);
+                let key: RangeFlightKey = (
+                    uri_owned.clone(),
+                    offset,
+                    len,
+                    validator_owned.as_ref().and_then(|v| v.etag.clone()),
+                    validator_owned.as_ref().and_then(|v| v.last_modified.clone()),
+                );
                 if store.coalescer.config().enabled {
                     let coalescer = store.coalescer.clone();
                     let telemetry = Rc::clone(&store.telemetry);
@@ -381,8 +389,19 @@ mod imp {
             reqs: &[TileByteReq],
             max_concurrency: usize,
         ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
+            self.get_ranges_validated(uri, reqs, max_concurrency, None)
+        }
+
+        fn get_ranges_validated(
+            &self,
+            uri: &str,
+            reqs: &[TileByteReq],
+            max_concurrency: usize,
+            validator: Option<&RemoteValidator>,
+        ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
             let store = self.clone();
             let uri_owned = uri.to_string();
+            let val_owned = validator.cloned();
             let indexed: Vec<TileByteReq> = reqs
                 .iter()
                 .enumerate()
@@ -409,8 +428,11 @@ mod imp {
                     let futs = indexed.into_iter().map(|r| {
                         let s = store.clone();
                         let u = uri_owned.clone();
+                        let v = val_owned.clone();
                         async move {
-                            let rr = s.get_range(&u, r.offset, u64::from(r.len)).await?;
+                            let rr = s
+                                .get_range_validated(&u, r.offset, u64::from(r.len), v.as_ref())
+                                .await?;
                             Ok::<_, IoError>(rr.bytes)
                         }
                     });
@@ -423,9 +445,12 @@ mod imp {
                 let mut fetches = stream::iter(spans.into_iter().map(|span| {
                     let s = store.clone();
                     let u = uri_owned.clone();
+                    let v = val_owned.clone();
                     async move {
                         let len = span.end.saturating_sub(span.start);
-                        let resp = s.get_range(&u, span.start, len).await?;
+                        let resp = s
+                            .get_range_validated(&u, span.start, len, v.as_ref())
+                            .await?;
                         Ok::<_, IoError>((span, resp.bytes, resp.total_size))
                     }
                 }))
@@ -669,14 +694,28 @@ mod imp {
             offset: u64,
             len: u64,
         ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+            self.get_range_validated(uri, offset, len, None)
+        }
+
+        fn get_range_validated(
+            &self,
+            uri: &str,
+            offset: u64,
+            len: u64,
+            validator: Option<&cogzilla_tiler::RemoteValidator>,
+        ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
             let store = self.clone();
             let uri_owned = uri.to_string();
+            let val_owned = validator.cloned();
             async move {
                 if let Some(local) = store.lookup_local(&uri_owned) {
                     return Ok(slice_local_range(&local, offset, len));
                 }
                 store.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
-                let rr = store.inner.get_range(&uri_owned, offset, len).await?;
+                let rr = store
+                    .inner
+                    .get_range_validated(&uri_owned, offset, len, val_owned.as_ref())
+                    .await?;
                 store
                     .telemetry
                     .remote_bytes_fetched

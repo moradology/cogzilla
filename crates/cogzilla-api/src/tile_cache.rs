@@ -217,6 +217,12 @@ impl TileCache {
 
     pub fn clear(&self) {
         self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+        // Detach and mark all in-flight renders stale so post-clear callers never join a
+        // pre-clear render and pre-clear completions never repopulate `ready`.
+        self.inflight.retain(|_, slot| {
+            slot.stale.store(true, Ordering::Release);
+            false
+        });
         let mut removed = 0u64;
         self.ready.retain(|_, entry| {
             removed = removed.saturating_add(entry.byte_len as u64);
@@ -228,17 +234,21 @@ impl TileCache {
     }
 
     /// Evict cached tiles that may have been derived from any URI in `uris`, leaving unrelated
-    /// single-URI `/cog/` tiles cached (#1224). Also marks matching in-flight renders stale so
-    /// they do not re-populate the ready cache with pre-invalidation bytes.
+    /// single-URI `/cog/` tiles cached (#1224). Also marks and detaches matching in-flight renders
+    /// so post-invalidation callers start fresh renders and stale completions never repopulate
+    /// `ready`.
     pub fn evict_uris(&self, uris: &[&str]) {
         if uris.is_empty() {
             return;
         }
-        for entry in self.inflight.iter() {
-            if tile_key_affected_by_uris(entry.key(), uris) {
-                entry.value().stale.store(true, Ordering::Release);
+        self.inflight.retain(|key, slot| {
+            if tile_key_affected_by_uris(key, uris) {
+                slot.stale.store(true, Ordering::Release);
+                false
+            } else {
+                true
             }
-        }
+        });
         let mut removed = 0u64;
         self.ready.retain(|key, entry| {
             if tile_key_affected_by_uris(key, uris) {
@@ -500,7 +510,11 @@ impl TileCache {
 
         let key: Arc<str> = Arc::from(key);
 
-        // 2. Singleflight loop: either join an in-flight render or become the owner
+        // 2. Singleflight loop: either join an in-flight render or become the owner.
+        // When `cache_ready == false` (e.g. mutable local Zarr stores), bypass `self.inflight`
+        // as well so concurrent requests cannot join a stale in-flight render from an earlier
+        // source generation, while keeping a single `f().await` point to avoid doubling async
+        // future stack size.
         let mut render_opt = Some(render_fn);
         loop {
             // Re-check ready cache in case a previous owner just completed
@@ -515,10 +529,47 @@ impl TileCache {
                 return Ok(tile);
             }
 
-            let existing = {
+            let (guard, slot_ref, start_epoch) = if !cache_ready {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                (None, None, 0u64)
+            } else {
                 use dashmap::mapref::entry::Entry;
                 match self.inflight.entry(key.clone()) {
-                    Entry::Occupied(occ) => Some(occ.get().clone()),
+                    Entry::Occupied(occ) => {
+                        let slot = occ.get().clone();
+                        drop(occ);
+                        self.coalesced.fetch_add(1, Ordering::Relaxed);
+                        let notified = slot.notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+
+                        if let Some(res) = slot
+                            .result
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone()
+                        {
+                            return res.map_err(EngineError::Shared);
+                        }
+                        let still_present = self
+                            .inflight
+                            .get(&key)
+                            .map(|v| Arc::ptr_eq(v.value(), &slot))
+                            .unwrap_or(false);
+                        if still_present {
+                            notified.await;
+                        }
+                        if let Some(res) = slot
+                            .result
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone()
+                        {
+                            return res.map_err(EngineError::Shared);
+                        }
+                        // Owner cancelled without a result: loop to retry and become the new owner.
+                        continue;
+                    }
                     Entry::Vacant(vac) => {
                         let slot = Arc::new(InFlightSlot {
                             notify: Notify::new(),
@@ -537,83 +588,59 @@ impl TileCache {
                             completed: false,
                         };
                         let start_epoch = self.clear_epoch.load(Ordering::Acquire);
-                        let Some(f) = render_opt.take() else {
-                            return Err(EngineError::Io(cogzilla_tiler::deps::io::IoError::Fs(
-                                std::io::Error::other("render_fn already consumed"),
-                            )));
-                        };
-                        return match f().await {
-                            Ok((bytes, content_type, etag_extra, extra_headers)) => {
-                                let has_failed = has_failed_assets(&extra_headers);
-                                let etag = (!has_failed && (force_etag || is_binary_content_type(content_type))).then(|| match etag_extra {
-                                    Some(extra) => compute_tile_etag(Some(&format!("{key}|{extra}")), &bytes),
-                                    None => compute_tile_etag(Some(&key), &bytes),
-                                });
-                                let tile = CachedTile {
-                                    bytes,
-                                    content_type,
-                                    etag,
-                                    extra_headers: Arc::from(extra_headers),
-                                };
-                                // Wake all singleflight waiters immediately BEFORE any LRU eviction scan.
-                                guard.complete(Ok(tile.clone()));
-                                // Skip caching if `cache_ready` is false (e.g. local Zarr stores),
-                                // `clear()` or scoped `evict_uris()` fired while this render was
-                                // in flight, or any upstream scene failed (`x-failed-assets`), so
-                                // mutable local chunks or stale/failed tiles never poison the cache.
-                                if cache_ready
-                                    && !has_failed
-                                    && !slot_ref.stale.load(Ordering::Acquire)
-                                    && self.clear_epoch.load(Ordering::Acquire) == start_epoch
-                                {
-                                    self.insert_ready(key, tile.clone());
-                                }
-                                Ok(tile)
-                            }
-                            Err(e) => {
-                                let shared = Arc::new(e);
-                                guard.complete(Err(shared.clone()));
-                                Err(EngineError::Shared(shared))
-                            }
-                        };
+                        (Some(guard), Some(slot_ref), start_epoch)
                     }
                 }
             };
 
-            if let Some(slot) = existing {
-                self.coalesced.fetch_add(1, Ordering::Relaxed);
-                let notified = slot.notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-
-                // Re-check result after enabling notification to prevent lost wakeups.
-                if let Some(res) = slot
-                    .result
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone()
-                {
-                    return res.map_err(EngineError::Shared);
+            let Some(f) = render_opt.take() else {
+                return Err(EngineError::Io(cogzilla_tiler::deps::io::IoError::Fs(
+                    std::io::Error::other("render_fn already consumed"),
+                )));
+            };
+            return match f().await {
+                Ok((bytes, content_type, etag_extra, extra_headers)) => {
+                    let has_failed = has_failed_assets(&extra_headers);
+                    let etag = (!has_failed && (force_etag || is_binary_content_type(content_type)))
+                        .then(|| match etag_extra {
+                            Some(extra) => compute_tile_etag(Some(&format!("{key}|{extra}")), &bytes),
+                            None => compute_tile_etag(Some(&key), &bytes),
+                        });
+                    let tile = CachedTile {
+                        bytes,
+                        content_type,
+                        etag,
+                        extra_headers: Arc::from(extra_headers),
+                    };
+                    // Wake all singleflight waiters immediately BEFORE any LRU eviction scan.
+                    if let Some(guard) = guard {
+                        guard.complete(Ok(tile.clone()));
+                    }
+                    // Skip caching if `cache_ready` is false (e.g. local Zarr stores),
+                    // `clear()` or scoped `evict_uris()` fired while this render was
+                    // in flight, or any upstream scene failed (`x-failed-assets`), so
+                    // mutable local chunks or stale/failed tiles never poison the cache.
+                    if cache_ready
+                        && !has_failed
+                        && slot_ref
+                            .as_ref()
+                            .is_none_or(|s| !s.stale.load(Ordering::Acquire))
+                        && self.clear_epoch.load(Ordering::Acquire) == start_epoch
+                    {
+                        self.insert_ready(key, tile.clone());
+                    }
+                    Ok(tile)
                 }
-                // Also check if slot was already removed (cancelled owner).
-                let still_present = self
-                    .inflight
-                    .get(&key)
-                    .map(|v| Arc::ptr_eq(v.value(), &slot))
-                    .unwrap_or(false);
-                if still_present {
-                    notified.await;
+                Err(e) => {
+                    if let Some(guard) = guard {
+                        let shared = Arc::new(e);
+                        guard.complete(Err(shared.clone()));
+                        Err(EngineError::Shared(shared))
+                    } else {
+                        Err(e)
+                    }
                 }
-                if let Some(res) = slot
-                    .result
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone()
-                {
-                    return res.map_err(EngineError::Shared);
-                }
-                // Owner cancelled without a result: loop to retry and become the new owner.
-            }
+            };
         }
     }
 }
@@ -1118,5 +1145,60 @@ mod tests {
             "/cog/tiles/WebMercatorQuad/0/0/0.png?url=http%3A%2F%2Forigin-a%2F%FF.tif",
             &["http://origin-a/\u{FFFD}.tif"],
         ));
+    }
+
+    #[tokio::test]
+    async fn evict_uris_detaches_inflight_so_stale_completion_never_clobbers_fresh_tile_1626() {
+        let cache = Arc::new(TileCache::new(1024 * 1024));
+        let uri = "http://origin-a/scene.tif";
+        let key = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={uri}");
+
+        let started_a = Arc::new(tokio::sync::Notify::new());
+        let release_a = Arc::new(tokio::sync::Notify::new());
+
+        let c_a = Arc::clone(&cache);
+        let k_a = key.clone();
+        let s_a = Arc::clone(&started_a);
+        let r_a = Arc::clone(&release_a);
+        let task_a = tokio::spawn(async move {
+            c_a.get_or_render(k_a, || async move {
+                s_a.notify_one();
+                r_a.notified().await;
+                Ok((Bytes::from_static(b"OLD_A"), "image/png"))
+            })
+            .await
+            .unwrap()
+        });
+
+        started_a.notified().await;
+
+        // Source is replaced while A is in flight -> evict_uris detaches A's inflight slot.
+        cache.evict_uris(&[uri]);
+
+        // New caller B arrives after invalidation: must NOT join stale A, must render B.
+        let tile_b = cache
+            .get_or_render(key.clone(), || async {
+                Ok((Bytes::from_static(b"NEW_B"), "image/png"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(tile_b.bytes.as_ref(), b"NEW_B");
+
+        // Now let stale A finish LAST: it returns OLD_A to its own caller, but must NOT
+        // overwrite NEW_B in `ready`.
+        release_a.notify_one();
+        let tile_a = task_a.await.unwrap();
+        assert_eq!(tile_a.bytes.as_ref(), b"OLD_A");
+
+        // Subsequent warm lookup must serve NEW_B (and its ETag), never OLD_A.
+        let warm = cache
+            .get_or_render(key, || async {
+                panic!("expected warm hit for NEW_B, not a re-render");
+            })
+            .await
+            .unwrap();
+        assert_eq!(warm.bytes.as_ref(), b"NEW_B");
+        assert_eq!(warm.etag, tile_b.etag);
+        assert_ne!(warm.etag, tile_a.etag);
     }
 }

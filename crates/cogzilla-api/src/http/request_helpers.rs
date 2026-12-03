@@ -418,19 +418,48 @@ pub(crate) async fn ensure_sources_fresh_for_cache(
     uris: &[String],
     dem_url: Option<&str>,
 ) -> Result<(), cogzilla_tiler::deps::io::IoError> {
-    let mut first_err = if uris.is_empty() {
-        None
-    } else {
-        engine.store.ensure_uris_fresh(uris).await.err()
-    };
+    use cogzilla_tiler::deps::io::UriFreshness;
+    let mut first_err = None;
+    let mut need_evict = false;
+
+    if !uris.is_empty() {
+        match engine.store.ensure_uris_fresh(uris).await {
+            Ok(UriFreshness::Fresh) => {}
+            Ok(UriFreshness::Changed | UriFreshness::Unknown) => {
+                need_evict = true;
+            }
+            Err(e) => {
+                need_evict = true;
+                first_err = Some(e);
+            }
+        }
+    }
     if let Some(dem) = dem_url
         && !uris.iter().any(|u| u == dem)
-        && let Err(e) = engine.store.ensure_uris_fresh(&[dem.to_string()]).await
-        && first_err.is_none()
     {
-        first_err = Some(e);
+        match engine.store.ensure_uris_fresh(&[dem.to_string()]).await {
+            Ok(UriFreshness::Fresh) => {}
+            Ok(UriFreshness::Changed | UriFreshness::Unknown) => {
+                need_evict = true;
+            }
+            Err(e) => {
+                need_evict = true;
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
     }
     engine.sync_tile_cache_epoch();
+    if need_evict {
+        let mut all: Vec<&str> = uris.iter().map(String::as_str).collect();
+        if let Some(dem) = dem_url
+            && !all.contains(&dem)
+        {
+            all.push(dem);
+        }
+        engine.tile_cache.evict_uris(&all);
+    }
     first_err.map_or(Ok(()), Err)
 }
 

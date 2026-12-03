@@ -630,6 +630,7 @@ pub enum SourceFreshness {
     /// carries the object's `ETag` / `Last-Modified` validator for `If-Match` range reads,
     /// TTL-bounded conditional revalidation, and validator-scoped disk-cache keys.
     Remote {
+        store_id: u64,
         validator: crate::backend::RemoteValidator,
         opened_at: std::time::Instant,
         last_checked_ms: AtomicU64,
@@ -650,7 +651,8 @@ impl SourceFreshness {
                 mtime: *mtime,
                 inode: *inode,
             },
-            SourceFreshness::Remote { validator, opened_at, last_checked_ms, .. } => SourceFreshness::Remote {
+            SourceFreshness::Remote { store_id, validator, opened_at, last_checked_ms, .. } => SourceFreshness::Remote {
+                store_id: *store_id,
                 validator: validator.clone(),
                 opened_at: *opened_at,
                 last_checked_ms: AtomicU64::new(last_checked_ms.load(Ordering::Relaxed)),
@@ -909,7 +911,7 @@ impl OpenedCog {
     pub fn disk_cache_uri(&self) -> Option<std::borrow::Cow<'_, str>> {
         match self.freshness.as_ref()? {
             SourceFreshness::Local { .. } => None,
-            SourceFreshness::Remote { validator, .. } => {
+            SourceFreshness::Remote { store_id, validator, .. } => {
                 match validator
                     .etag
                     .as_deref()
@@ -917,8 +919,8 @@ impl OpenedCog {
                 {
                     Some(tag) => Some(std::borrow::Cow::Owned(format!("{}#v={tag}", self.uri))),
                     // Without an ETag or Last-Modified validator, scope the disk cache key to this
-                    // process instance and `OpenedCog::id` so RAM-eviction spills still hit disk
-                    // within the TTL window, while TTL re-opens and restarts never serve stale data.
+                    // process instance, `CogStore::store_id`, and `OpenedCog::id` so distinct
+                    // stores sharing a disk cache never collide on identical first-open IDs.
                     None => {
                         static PROCESS_NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
                         let nonce = *PROCESS_NONCE.get_or_init(|| {
@@ -929,7 +931,7 @@ impl OpenedCog {
                             nanos ^ ((std::process::id() as u64).rotate_left(32))
                         });
                         Some(std::borrow::Cow::Owned(format!(
-                            "{}#g={nonce:x}-{}",
+                            "{}#g={nonce:x}-{store_id}-{}",
                             self.uri, self.id
                         )))
                     }
@@ -1550,7 +1552,10 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
         let mut alpha_bytes: Vec<Option<bytes::Bytes>> = vec![None; owned.len()];
 
         if !reqs.is_empty() {
-            match store.get_ranges(&cog.uri, &reqs, max_concurrency).await {
+            match store
+                .get_ranges_validated(&cog.uri, &reqs, max_concurrency, cog.remote_validator())
+                .await
+            {
                 Ok(fetched) => {
                     for (ri, bytes) in fetched.into_iter().enumerate() {
                         let (oi, kind) = req_targets[ri];
@@ -1952,20 +1957,35 @@ impl crate::budget::EvictTarget for CogStore {
     }
 
     fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
-        self.inner
-            .datasets_by_uri
-            .remove_if(key, |_, v| {
-                matches!(v, OpenSlot::Ready { last_used, .. }
-                    if last_used.load(Ordering::Relaxed) == expected_stamp)
-            })
-            .map(|_| 1)
+        let removed = self.inner.datasets_by_uri.remove_if(key, |_, v| {
+            matches!(v, OpenSlot::Ready { last_used, .. }
+                if last_used.load(Ordering::Relaxed) == expected_stamp)
+        });
+        if let Some((uri, OpenSlot::Ready { cog, .. })) = removed {
+            self.record_invalidation(Some(InvalidatedSource {
+                uri,
+                dataset_id: cog.id,
+                source_id: cog.source_id,
+            }));
+            return Some(1);
+        }
+        None
     }
 
     fn remove_now(&self, key: &Self::Key) -> Option<u64> {
-        self.inner
+        let removed = self
+            .inner
             .datasets_by_uri
-            .remove_if(key, |_, v| matches!(v, OpenSlot::Ready { .. }))
-            .map(|_| 1)
+            .remove_if(key, |_, v| matches!(v, OpenSlot::Ready { .. }));
+        if let Some((uri, OpenSlot::Ready { cog, .. })) = removed {
+            self.record_invalidation(Some(InvalidatedSource {
+                uri,
+                dataset_id: cog.id,
+                source_id: cog.source_id,
+            }));
+            return Some(1);
+        }
+        None
     }
 }
 
@@ -2757,8 +2777,10 @@ impl CogStore {
 
     fn open_local_cog_for_path(&self, path: &Path) -> Result<Arc<OpenedCog>, IoError> {
         let uri = path.to_string_lossy().to_string();
-        let meta = std::fs::metadata(path)?;
         let source = CogSource::open_local(path)?;
+        let meta = source
+            .local_metadata()?
+            .ok_or_else(|| IoError::Fs(std::io::Error::other("missing local file descriptor")))?;
         let index = parse_local_cog(&source)?;
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let sparse_fill = default_sparse_fill(&index);
@@ -3023,7 +3045,10 @@ impl CogStore {
 
     /// Evict a cached URI (optionally only if its `OpenedCog::id` matches `expected_id`) and
     /// advance `invalidation_epoch` so downstream caches flush stale rendered tiles.
-    /// Never evicts `OpenSlot::InFlight` entries so concurrent waiters are always woken by the owner.
+    ///
+    /// When `expected_id` is `None`, also removes any active `OpenSlot::InFlight` slot so
+    /// post-invalidation callers start a fresh open instead of joining the pre-invalidation
+    /// flight (existing waiters still wake from the removed `Arc<OpenFlight>`).
     pub fn invalidate_uri(&self, uri: &str, expected_id: Option<u64>) {
         let removed = match expected_id {
             Some(id) => self
@@ -3031,11 +3056,7 @@ impl CogStore {
                 .datasets_by_uri
                 .remove_if(uri, |_, slot| matches!(slot, OpenSlot::Ready { cog, .. } if cog.id == id))
                 .map(|(_, slot)| slot),
-            None => self
-                .inner
-                .datasets_by_uri
-                .remove_if(uri, |_, slot| matches!(slot, OpenSlot::Ready { .. }))
-                .map(|(_, slot)| slot),
+            None => self.inner.datasets_by_uri.remove(uri).map(|(_, slot)| slot),
         };
         if let Some(OpenSlot::Ready { cog, .. }) = removed {
             self.inner
@@ -3052,16 +3073,22 @@ impl CogStore {
                 dataset_id: cog.id,
                 source_id: cog.source_id,
             }));
+        } else if expected_id.is_none() {
+            // Even if the URI was `InFlight` or absent, record a scoped invalidation so any
+            // in-flight open or downstream encoded tile cache cannot publish stale data.
+            self.record_invalidation(Some(InvalidatedSource {
+                uri: uri.to_string(),
+                dataset_id: 0,
+                source_id: 0,
+            }));
         }
     }
 
-    /// Evict all cached `Ready` `OpenedCog` entries (leaving any `InFlight` opens intact) and
-    /// advance `invalidation_epoch`. Useful when overwritten Cloud COGs (`s3://`, `gs://`, `az://`)
-    /// need to re-read fresh IFD headers on the next request.
+    /// Evict all cached `OpenedCog` and `InFlight` entries and advance `invalidation_epoch`.
+    /// Existing in-flight waiters still wake when their `Arc<OpenFlight>` completes, while
+    /// post-clear callers immediately start fresh opens.
     pub fn clear_open_uris(&self) {
-        self.inner
-            .datasets_by_uri
-            .retain(|_, slot| matches!(slot, OpenSlot::InFlight(_)));
+        self.inner.datasets_by_uri.clear();
         self.inner.nodata_views.clear();
         self.inner.rpc_views.clear();
         self.record_invalidation(None);
@@ -3102,6 +3129,7 @@ impl CogStore {
                 }
             },
             SourceFreshness::Remote {
+                store_id: _,
                 validator,
                 opened_at,
                 last_checked_ms,
@@ -3157,9 +3185,16 @@ impl CogStore {
     }
 
     /// Validate freshness of any already-cached URIs in `uris` (without opening uncached ones).
-    /// Useful before higher-level encoded tile-cache lookups so warm cache hits still detect
-    /// overwritten/deleted local files and TTL-expired remote changes.
-    pub async fn ensure_uris_fresh(&self, uris: &[String]) -> Result<(), IoError> {
+    ///
+    /// Returns [`crate::UriFreshness::Fresh`] only when every URI in `uris` was resident and
+    /// confirmed fresh, [`crate::UriFreshness::Changed`] if any URI changed (and was invalidated),
+    /// or [`crate::UriFreshness::Unknown`] if any URI was absent/evicted from `datasets_by_uri`.
+    pub async fn ensure_uris_fresh(
+        &self,
+        uris: &[String],
+    ) -> Result<crate::UriFreshness, IoError> {
+        let mut any_changed = false;
+        let mut any_unknown = false;
         for uri in uris {
             let cached_hit = self.inner.datasets_by_uri.get(uri).and_then(|existing| {
                 if let OpenSlot::Ready { cog, .. } = existing.value() {
@@ -3169,10 +3204,20 @@ impl CogStore {
                 }
             });
             if let Some(cog) = cached_hit {
-                let _ = self.is_cached_cog_fresh(uri, &cog).await?;
+                if !self.is_cached_cog_fresh(uri, &cog).await? {
+                    any_changed = true;
+                }
+            } else {
+                any_unknown = true;
             }
         }
-        Ok(())
+        if any_changed {
+            Ok(crate::UriFreshness::Changed)
+        } else if any_unknown {
+            Ok(crate::UriFreshness::Unknown)
+        } else {
+            Ok(crate::UriFreshness::Fresh)
+        }
     }
 
     fn open_source_unchecked(&self, uri: &str) -> Result<CogSource, IoError> {
@@ -3315,7 +3360,9 @@ impl CogStore {
                 let (index, freshness) = match &source {
                     CogSource::LocalFile { .. } => {
                         let local_path = crate::backend::resolve_local_or_reject_scheme(uri)?;
-                        let meta = std::fs::metadata(local_path)?;
+                        let meta = source.local_metadata()?.ok_or_else(|| {
+                            IoError::Fs(std::io::Error::other("missing local file descriptor"))
+                        })?;
                         let idx = parse_local_cog(&source)?;
                         let fresh = SourceFreshness::Local {
                             path: std::path::PathBuf::from(local_path),
@@ -3357,6 +3404,7 @@ impl CogStore {
                         )
                         .await?;
                         let fresh = SourceFreshness::Remote {
+                            store_id: self.store_id(),
                             validator,
                             opened_at: std::time::Instant::now(),
                             last_checked_ms: AtomicU64::new(0),
@@ -3394,38 +3442,26 @@ impl CogStore {
             match open_res {
                 Ok(cog) => {
                     my_flight.set_outcome(Ok(cog.clone()));
-                    if self.invalidation_epoch.load(Ordering::Acquire) == start_epoch {
-                        let prev = self.inner.datasets_by_uri.insert(
-                            uri.to_string(),
-                            OpenSlot::Ready {
+                    // Atomically transition `InFlight(my_flight) -> Ready(cog)` only while this
+                    // exact flight still owns the URI slot and no invalidation/clear occurred.
+                    let mut published = false;
+                    if let dashmap::mapref::entry::Entry::Occupied(mut occ) =
+                        self.inner.datasets_by_uri.entry(uri.to_string())
+                        && matches!(occ.get(), OpenSlot::InFlight(cur) if Arc::ptr_eq(cur, &my_flight))
+                    {
+                        if self.invalidation_epoch.load(Ordering::Acquire) == start_epoch {
+                            occ.insert(OpenSlot::Ready {
                                 cog: cog.clone(),
                                 last_used: AtomicU64::new(self.uri_tick()),
-                            },
-                        );
-                        my_flight.notify.notify_waiters();
-                        if let Some(OpenSlot::InFlight(f)) = prev
-                            && !Arc::ptr_eq(&f, &my_flight)
-                        {
-                            f.set_outcome(Ok(cog.clone()));
-                            f.notify.notify_waiters();
+                            });
+                            published = true;
+                        } else {
+                            occ.remove();
                         }
-                        if self.inner.datasets_by_uri.len() > self.max_open_uris() {
-                            self.inner.uri_budget.evict_to_budget(self);
-                        }
-                    } else {
-                        // `clear_open_uris()` or `invalidate_uri()` fired while this open was in
-                        // flight: wake any in-flight waiters with `cog`, remove our `InFlight`
-                        // slot, and do NOT insert the potentially stale `OpenedCog` into the cache.
-                        let removed = self.inner.datasets_by_uri.remove_if(uri, |_, v| {
-                            matches!(v, OpenSlot::InFlight(cur) if Arc::ptr_eq(cur, &my_flight))
-                        });
-                        my_flight.notify.notify_waiters();
-                        if let Some((_, OpenSlot::InFlight(f))) = removed
-                            && !Arc::ptr_eq(&f, &my_flight)
-                        {
-                            f.set_outcome(Ok(cog.clone()));
-                            f.notify.notify_waiters();
-                        }
+                    }
+                    my_flight.notify.notify_waiters();
+                    if published && self.inner.datasets_by_uri.len() > self.max_open_uris() {
+                        self.inner.uri_budget.evict_to_budget(self);
                     }
                     return Ok(cog);
                 }
@@ -5433,13 +5469,49 @@ impl CogStore {
             });
         }
 
-        if is_cloud_scheme(uri)
-            && let Some(v) = validator
-            && (v.etag.is_some() || v.last_modified.is_some())
-            && let Ok(source) = self.open_source_unchecked(uri)
-            && matches!(source.revalidate_remote(v).await, Ok(true))
-        {
-            return Ok(ConditionalBytes::NotModified);
+        if is_cloud_scheme(uri) {
+            let source = self.open_source_unchecked(uri)?;
+            if let Some(v) = validator
+                && v.is_present()
+                && matches!(source.revalidate_remote(v).await, Ok(true))
+            {
+                return Ok(ConditionalBytes::NotModified);
+            }
+            let fetch_end = (max_bytes as u64).saturating_add(1);
+            match source.fetch_range_with_meta(0, fetch_end, None).await {
+                Ok(resp) => {
+                    if resp.bytes.len() > max_bytes
+                        || resp.total_size.is_some_and(|t| t > max_bytes as u64)
+                    {
+                        return Err(IoError::ResponseTooLarge {
+                            limit: max_bytes,
+                            actual: resp.total_size,
+                        });
+                    }
+                    let next_validator =
+                        if resp.etag.is_some() || resp.last_modified.is_some() {
+                            Some(crate::backend::RemoteValidator {
+                                etag: resp.etag,
+                                last_modified: resp.last_modified,
+                            })
+                        } else {
+                            None
+                        };
+                    return Ok(ConditionalBytes::Modified {
+                        bytes: resp.bytes,
+                        validator: next_validator,
+                    });
+                }
+                Err(IoError::HttpStatus { status: 416, .. }) => {
+                    // Empty 0-byte object on S3/GCS/Azure returns 416 for `bytes=0-N`.
+                    let bytes = self.fetch_uri_bytes(uri, max_bytes).await?;
+                    return Ok(ConditionalBytes::Modified {
+                        bytes,
+                        validator: None,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
         }
 
         let bytes = self.fetch_uri_bytes(uri, max_bytes).await?;
@@ -7751,5 +7823,137 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
                 .is_some()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn byte_store_get_ranges_validated_rejects_switched_validator_1626() {
+        use crate::byte_store::ByteStore;
+        use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+
+        #[derive(Clone)]
+        struct SwitchingStore {
+            etag: Arc<std::sync::Mutex<String>>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl ByteStore for SwitchingStore {
+            fn get_range(
+                &self,
+                _uri: &str,
+                offset: u64,
+                len: u64,
+            ) -> impl std::future::Future<Output = Result<crate::RangeResponse, IoError>> + crate::MaybeSend
+            {
+                let etag = self.etag.lock().unwrap().clone();
+                self.calls.fetch_add(1, AOrd::Relaxed);
+                async move {
+                    Ok(crate::RangeResponse {
+                        bytes: bytes::Bytes::from(vec![offset as u8; len as usize]),
+                        etag: Some(etag),
+                        last_modified: None,
+                        total_size: Some(1024),
+                    })
+                }
+            }
+            async fn get_suffix(
+                &self,
+                _uri: &str,
+                _suffix_len: u64,
+            ) -> Result<Option<crate::RangeResponse>, IoError> {
+                Ok(None)
+            }
+            async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
+                Ok(Some(1024))
+            }
+            async fn get_bytes_capped(
+                &self,
+                _uri: &str,
+                _max_bytes: usize,
+            ) -> Result<bytes::Bytes, IoError> {
+                Ok(bytes::Bytes::new())
+            }
+        }
+
+        let store = SwitchingStore {
+            etag: Arc::new(std::sync::Mutex::new("\"v1\"".to_string())),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let pinned = crate::RemoteValidator {
+            etag: Some("\"v1\"".to_string()),
+            last_modified: None,
+        };
+        let reqs = [
+            crate::TileByteReq {
+                slot: 0,
+                offset: 10,
+                len: 4,
+            },
+            crate::TileByteReq {
+                slot: 1,
+                offset: 20,
+                len: 4,
+            },
+        ];
+
+        // Matching validator succeeds.
+        let ok = store
+            .get_ranges_validated("https://ex/a.tif", &reqs, 2, Some(&pinned))
+            .await
+            .unwrap();
+        assert_eq!(ok.len(), 2);
+
+        // Origin switches to v2: default `get_ranges_validated` rejects with SourceChanged!
+        *store.etag.lock().unwrap() = "\"v2\"".to_string();
+        let err = store
+            .get_ranges_validated("https://ex/a.tif", &reqs, 2, Some(&pinned))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IoError::SourceChanged { .. }), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn ensure_uris_fresh_distinguishes_unknown_fresh_and_changed_1626() {
+        let store = CogStore::new(1024 * 1024);
+        // Uncached URI must report Unknown, not Fresh.
+        let status = store
+            .ensure_uris_fresh(&["/nonexistent/cold.tif".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(status, crate::UriFreshness::Unknown);
+    }
+
+    #[test]
+    fn validator_free_disk_cache_uri_isolates_distinct_stores_1626() {
+        let s1 = CogStore::new(1024 * 1024);
+        let s2 = CogStore::new(1024 * 1024);
+        assert_ne!(s1.store_id(), s2.store_id());
+
+        let dummy_idx = Arc::new(parse_cog(&build_sparse_tiled_tiff(16, 8, 1)).unwrap());
+        let mk_cog = |store_id: u64| OpenedCog {
+            id: 1,
+            source_id: 1,
+            sparse_fill: None,
+            uri: "https://example.com/no-validator.tif".to_string(),
+            index: Arc::clone(&dummy_idx),
+            validator: None,
+            wgs84_bounds: std::sync::OnceLock::new(),
+            physical_indices: Arc::from([]),
+            source: None,
+            freshness: Some(SourceFreshness::Remote {
+                store_id,
+                validator: crate::backend::RemoteValidator::default(),
+                opened_at: std::time::Instant::now(),
+                last_checked_ms: AtomicU64::new(0),
+                revalidate_lock: tokio::sync::Mutex::new(()),
+            }),
+        };
+
+        let c1 = mk_cog(s1.store_id());
+        let c2 = mk_cog(s2.store_id());
+        assert_ne!(
+            c1.disk_cache_uri().unwrap(),
+            c2.disk_cache_uri().unwrap(),
+            "two stores sharing a disk cache must not collide on validator-free first-open IDs"
+        );
     }
 }

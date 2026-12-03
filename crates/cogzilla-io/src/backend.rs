@@ -239,6 +239,16 @@ impl CogSource {
         })
     }
 
+    /// Return `fstat` metadata from the open local file descriptor, or `Ok(None)` for remote
+    /// sources. Capturing freshness metadata from the opened FD eliminates the `stat`/`open`
+    /// TOCTOU window when a local file is atomically replaced via rename.
+    pub fn local_metadata(&self) -> Result<Option<std::fs::Metadata>, IoError> {
+        match self {
+            Self::LocalFile { file, .. } => Ok(Some(file.metadata()?)),
+            _ => Ok(None),
+        }
+    }
+
     pub fn open_remote(
         uri: &str,
         client: reqwest::Client,
