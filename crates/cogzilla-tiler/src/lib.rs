@@ -33,7 +33,7 @@
 //! | Batch point/profile sampling & COG STAC/DEM analytics | [`analytics`], [`analytics::sample_cog_matrix`], [`analytics::apply_batch_expression`], [`analytics::build_cog_stac_item`] |
 //! | Read a multi-asset COG stack (RGB / SAR) | [`multi_cog`], [`MultiCogReader`], [`BandSelection`], [`cogs_share_base_grid`], [`validate_multi_cog_grid`] |
 //! | Read a Zarr v2/v3 spatiotemporal cube | `ZarrReader`, `ZarrOpenOpts`, `ZarrBandSelection` *(requires `zarr`)* |
-//! | Read a STAC item or multi-epoch stack | `StacReader`, `StacMultiEpochReader`, `StacItem` *(requires `stac`)* |
+//! | Read a STAC item or multi-epoch stack | `stac`, `StacReader`, `StacMultiEpochReader`, `StacItem` *(requires `stac`)* |
 //! | Stream and composite a scene mosaic | `MosaicReader`, `MosaicDiffReader`, `MosaicQuery` *(requires `mosaic`)*, [`Selection`] |
 //! | Compute band statistics (CPU/GPU) & histograms | [`band_stats`], [`band_stats::compute_f32_band_stats_with_context`], [`compute_f32_band_stats`] |
 //! | Compute COG & polygon-masked statistics | [`statistics`], [`statistics::compute_statistics_with_options`], [`statistics::compute_statistics_with_options_and_ortho`] |
@@ -184,6 +184,8 @@ pub mod plan;
 pub mod pmtiles;
 pub mod point_batch;
 pub mod profile;
+#[cfg(feature = "stac")]
+pub mod stac;
 pub mod statistics;
 pub mod style;
 pub mod vector;
@@ -197,8 +199,6 @@ server_compat_mod!(
     mosaic,
     #[cfg(feature = "mosaic")]
     pgstac_ops,
-    #[cfg(feature = "stac")]
-    stac,
     #[cfg(feature = "zarr")]
     #[allow(rustdoc::private_intra_doc_links)]
     zarr,
@@ -247,6 +247,7 @@ pub mod deps {
 }
 
 pub use bytes::Bytes;
+pub use serde_json::Value as JsonValue;
 
 // Core vocabulary re-exports so embedders depending only on `cogzilla-tiler` can open a store,
 // construct a `GeoBox` and `RenderPlan`, and render/read/point/stats without extra crates.
@@ -278,9 +279,9 @@ pub use cogzilla_parquet as parquet;
 pub use cogzilla_proj::{CrsModel, ProjError, TileCoord, WEB_MERCATOR_MAX_LAT};
 pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodedTile, OpennessKind,
-    PansharpenMethod, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
+    PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
 };
-pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, geotiff};
+pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, RpcCoeffs, geotiff};
 pub use cogzilla_tms::{
     ALL_TMS, GeoBox, TmsDef, TmsError, auto_utm_epsg, lookup_tms, lookup_tms_or_err,
 };

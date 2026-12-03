@@ -173,7 +173,7 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: crate::stac::ZarrByteSt
 
 /// Parameters for footprint mask resolution across STAC asset slots.
 #[derive(Debug, Clone, Copy)]
-pub struct SlotFootprintParams<'a> {
+pub(crate) struct SlotFootprintParams<'a> {
     /// Effective bounding box in `eff_crs`.
     pub eff_bbox: [f64; 4],
     /// Effective coordinate reference system.
@@ -240,7 +240,7 @@ pub(crate) async fn sample_slot_footprint_with_mask_band<
 
 /// Combined slot footprint mask across all bands referenced by `prog`, using
 /// [`EpochFootprintMode::Union`] (OR) or [`EpochFootprintMode::Intersection`] (AND).
-pub async fn resolve_expr_footprint_mask_with_mode<
+pub(crate) async fn resolve_expr_footprint_mask_with_mode<
     S: CogBlockStore,
     Z: crate::stac::ZarrByteStore,
 >(
@@ -292,7 +292,7 @@ pub async fn resolve_expr_footprint_mask_with_mode<
 }
 
 /// Combined slot footprint OR-mask across all bands referenced by `prog`.
-pub async fn resolve_expr_footprint_mask<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
+pub(crate) async fn resolve_expr_footprint_mask<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
     ctx: &TilerContext<S>,
     assets: &[StacRasterAsset<Z>],
     prog: &ExprProgram,

@@ -476,9 +476,9 @@ pub const MAX_STAC_CACHE_ENTRIES: usize = 1024;
 
 /// Bounded concurrent LRU cache of parsed [`StacItem`] documents and their freshness validators.
 ///
-/// Held per [`crate::context::CatalogCaches`] (and [`crate::stac::native_assets`] callers) so
-/// distinct [`TilerContext`] instances are completely isolated, clearing the cache clears
-/// validators atomically, and inserts at capacity evict only the least-recently-used entry.
+/// Held per [`crate::CatalogCaches`] so distinct [`TilerContext`] instances are completely
+/// isolated, clearing the cache clears validators atomically, and inserts at capacity evict only
+/// the least-recently-used entry.
 pub type BoundedStacCache = crate::context::BoundedValidatedCache<StacItem, MAX_STAC_CACHE_ENTRIES>;
 
 /// Load (or hit `cache` for) a STAC Item JSON via `ByteStore::get_bytes_capped`, revalidating
