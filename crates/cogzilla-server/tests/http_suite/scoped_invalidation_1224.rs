@@ -208,3 +208,42 @@ async fn scoped_invalidation_drops_auto_rescale_sketches_of_the_source() {
     }
     srv.abort();
 }
+
+/// A cached tile whose request spelled a query key with a percent-escape (`%75rl=` is `url=`)
+/// must still be evicted when its source is overwritten.
+#[tokio::test]
+async fn overwritten_source_evicts_tile_requested_with_escaped_key() {
+    let srv = MockHttpRangeServer::start().await;
+    let base = TileCoord { z: 10, x: 163, y: 395 };
+    let url_b = srv.put("/b.tif", build_tiled_3857_cog(base, 512, 256, 111), "\"b-v1\"").await;
+
+    let mut store = CogStore::builder().cache_mb(32).build();
+    store.remote_cache_ttl = Duration::from_millis(250);
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(
+        Arc::new(store),
+        32 * 1024 * 1024,
+    ));
+
+    // `foo_url` is ignored by the request parser but looks like a source parameter to the
+    // tile cache's key scan, which is what used to hide the escaped `url` key from it.
+    let tile = format!("/cog/tiles/WebMercatorQuad/11/326/790.npy?%75rl={url_b}&foo_url=x");
+    let other = format!("/cog/tiles/WebMercatorQuad/11/327/791.npy?url={url_b}");
+
+    let r1 = get(&engine, &tile).await;
+    assert_eq!(r1.status, StatusCode::OK);
+    assert!(parse_u8_npy_band0(&r1.body).iter().all(|&p| p == 111));
+
+    srv.put("/b.tif", build_tiled_3857_cog(base, 512, 256, 222), "\"b-v2\"").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A request for the source after the TTL notices the change and invalidates it.
+    let r_other = get(&engine, &other).await;
+    assert!(parse_u8_npy_band0(&r_other.body).iter().all(|&p| p == 222));
+
+    let r2 = get(&engine, &tile).await;
+    assert_eq!(r2.status, StatusCode::OK);
+    assert!(
+        parse_u8_npy_band0(&r2.body).iter().all(|&p| p == 222),
+        "stale tile served after the source was overwritten"
+    );
+    srv.abort();
+}
