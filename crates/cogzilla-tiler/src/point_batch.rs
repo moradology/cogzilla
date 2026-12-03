@@ -15,7 +15,7 @@ use cogzilla_tiff::PlanarConfig;
 use cogzilla_zarr::{ZarrCaps, ZarrError, ZarrGeo, ZarrSparseChunks, ZarrStore};
 
 use crate::block_store::CogBlockStore;
-use crate::cog::TilerContext;
+use crate::context::TilerContext;
 use crate::error::TilerError;
 
 /// 2-D Morton Z-order space-filling key interleaving `(x, y)` 16-bit/32-bit coordinates so
