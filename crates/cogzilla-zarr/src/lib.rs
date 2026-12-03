@@ -1264,6 +1264,10 @@ impl ArrayMeta {
         };
 
         let attributes = v.get("attributes").map(object_map).unwrap_or_default();
+        let dimension_names = match dimension_names {
+            Some(names) => Some(names),
+            None => parse_v3_legacy_array_dimensions(&attributes, shape.len()),
+        };
         let (dtype, cf_unsigned) = if has_unsupported_dtype {
             (dtype, false)
         } else {
@@ -1794,6 +1798,35 @@ pub(crate) fn parse_bytes_codec_endian(
             detail: format!("expected \"little\" or \"big\", got {other}"),
         }),
     }
+}
+
+/// Parse xarray's legacy `attributes["_ARRAY_DIMENSIONS"]` hint for Zarr v3 arrays whose
+/// top-level `dimension_names` field is omitted or `null`.
+///
+/// Only accepts a non-empty, rank-matched array of distinct, non-empty strings; any malformed
+/// hint (non-string elements, empty strings, duplicates, wrong rank, or rank-0) is ignored in
+/// full so a corrupt attribute can never silently re-bind or transpose spatial axes.
+fn parse_v3_legacy_array_dimensions(
+    attributes: &BTreeMap<String, Value>,
+    rank: usize,
+) -> Option<Vec<Option<String>>> {
+    if rank == 0 {
+        return None;
+    }
+    let arr = attributes.get("_ARRAY_DIMENSIONS")?.as_array()?;
+    if arr.len() != rank {
+        return None;
+    }
+    let mut out = Vec::with_capacity(rank);
+    let mut seen = std::collections::HashSet::with_capacity(rank);
+    for item in arr {
+        let s = item.as_str()?;
+        if s.is_empty() || !seen.insert(s) {
+            return None;
+        }
+        out.push(Some(s.to_string()));
+    }
+    Some(out)
 }
 
 /// Validate that a decoded scalar `f64` fill value is an exact finite integer within the range
@@ -2442,6 +2475,88 @@ mod tests {
         assert_eq!(m.fill_value, Some(f64::NEG_INFINITY));
         assert_eq!(m.codecs[0].name, "bytes");
         assert!(m.dtype.needs_f64());
+    }
+
+    #[test]
+    fn v3_falls_back_to_array_dimensions_attribute_when_dimension_names_omitted() {
+        // Omitted `dimension_names` falls back to `_ARRAY_DIMENSIONS`.
+        let src = br#"{
+            "zarr_format": 3, "shape": [2, 4, 8, 8], "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 2, 4, 4]}},
+            "fill_value": "NaN",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "attributes": {"_ARRAY_DIMENSIONS": ["member", "time", "latitude", "longitude"]}
+        }"#;
+        let m = ArrayMeta::from_v3(src).unwrap();
+        assert_eq!(
+            m.dimension_names,
+            Some(vec![
+                Some("member".into()),
+                Some("time".into()),
+                Some("latitude".into()),
+                Some("longitude".into()),
+            ])
+        );
+
+        // Top-level `"dimension_names": null` also enters the fallback.
+        let src_null = br#"{
+            "zarr_format": 3, "shape": [2, 8, 8], "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 4, 4]}},
+            "fill_value": "NaN",
+            "dimension_names": null,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "attributes": {"_ARRAY_DIMENSIONS": ["time", "y", "x"]}
+        }"#;
+        let m_null = ArrayMeta::from_v3(src_null).unwrap();
+        assert_eq!(
+            m_null.dimension_names,
+            Some(vec![Some("time".into()), Some("y".into()), Some("x".into())])
+        );
+
+        // Explicit top-level `dimension_names` (including all-null `[null, null]`) wins in full.
+        let src_explicit = br#"{
+            "zarr_format": 3, "shape": [8, 8], "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
+            "fill_value": "NaN",
+            "dimension_names": ["y", "x"],
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"]}
+        }"#;
+        let m2 = ArrayMeta::from_v3(src_explicit).unwrap();
+        assert_eq!(m2.dimension_names, Some(vec![Some("y".into()), Some("x".into())]));
+
+        let src_all_null = br#"{
+            "zarr_format": 3, "shape": [4, 8, 8], "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 4, 4]}},
+            "fill_value": "NaN",
+            "dimension_names": [null, null, null],
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "attributes": {"_ARRAY_DIMENSIONS": ["time", "y", "x"]}
+        }"#;
+        let m_all_null = ArrayMeta::from_v3(src_all_null).unwrap();
+        assert_eq!(m_all_null.dimension_names, Some(vec![None, None, None]));
+
+        // Malformed legacy `_ARRAY_DIMENSIONS` hints (non-string, duplicate, empty string, wrong rank)
+        // are ignored in full so they cannot silently re-bind or transpose axes.
+        for bad_attr in [
+            r#"["x", "y", 17]"#,
+            r#"["time", "time", "x"]"#,
+            r#"["time", "", "x"]"#,
+            r#"["y", "x"]"#,
+            r#""not-an-array""#,
+        ] {
+            let src_bad = format!(
+                r#"{{
+                    "zarr_format": 3, "shape": [4, 3, 4], "data_type": "float32",
+                    "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": [2, 3, 4]}}}},
+                    "fill_value": "NaN",
+                    "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}],
+                    "attributes": {{"_ARRAY_DIMENSIONS": {bad_attr}}}
+                }}"#
+            );
+            let mb = ArrayMeta::from_v3(src_bad.as_bytes()).unwrap();
+            assert_eq!(mb.dimension_names, None, "bad _ARRAY_DIMENSIONS {bad_attr} must be ignored");
+        }
     }
 
     #[test]
