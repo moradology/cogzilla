@@ -157,6 +157,7 @@ mod imp {
         in_flight: Rc<RefCell<InFlight>>,
         telemetry: Rc<RefCell<Telemetry>>,
         coalescer: WasmRangeCoalescer,
+        cache_reload: bool,
     }
 
     async fn read_blob_slice(
@@ -185,6 +186,20 @@ mod imp {
     impl WasmByteStore {
         pub fn new() -> Self {
             Self::default()
+        }
+
+        /// Return a shallow clone that bypasses local range/in-flight caches and sets
+        /// `RequestInit.cache = "reload"` on every browser `fetch()` call.
+        pub fn with_cache_reload(&self) -> Self {
+            Self {
+                inner: self.inner.with_cache_reload(),
+                local: Rc::clone(&self.local),
+                local_blobs: Rc::clone(&self.local_blobs),
+                in_flight: Rc::clone(&self.in_flight),
+                telemetry: Rc::clone(&self.telemetry),
+                coalescer: self.coalescer.clone(),
+                cache_reload: true,
+            }
         }
 
         pub fn coalescer_config(&self) -> CoalescerConfig {
@@ -408,6 +423,24 @@ mod imp {
                     });
                 }
                 let inner = store.inner.clone();
+                if store.cache_reload {
+                    store.coalescer.range_cache().borrow_mut().invalidate_uri(&uri_owned);
+                    store.telemetry.borrow_mut().cache_misses += 1;
+                    let rr = inner
+                        .get_range_validated_with_signal(
+                            &uri_owned,
+                            offset,
+                            len,
+                            validator_owned.as_ref(),
+                            None,
+                        )
+                        .await?;
+                    let n = rr.bytes.len() as u64;
+                    if n > 0 {
+                        store.telemetry.borrow_mut().remote_bytes_fetched += n;
+                    }
+                    return Ok(rr);
+                }
                 let key: RangeFlightKey = (
                     uri_owned.clone(),
                     offset,
@@ -599,6 +632,20 @@ mod imp {
                     }));
                 }
                 let inner = store.inner.clone();
+                if store.cache_reload {
+                    store.coalescer.range_cache().borrow_mut().invalidate_uri(&uri_owned);
+                    store.telemetry.borrow_mut().cache_misses += 1;
+                    let res = inner
+                        .get_suffix_with_signal(&uri_owned, suffix_len, None)
+                        .await?;
+                    if let Some(ref rr) = res {
+                        let n = rr.bytes.len() as u64;
+                        if n > 0 {
+                            store.telemetry.borrow_mut().remote_bytes_fetched += n;
+                        }
+                    }
+                    return Ok(res);
+                }
                 let key = (uri_owned.clone(), suffix_len);
                 store
                     .singleflight(
@@ -630,6 +677,11 @@ mod imp {
                     return Ok(Some(blob.size().max(0.0) as u64));
                 }
                 let inner = store.inner.clone();
+                if store.cache_reload {
+                    store.coalescer.range_cache().borrow_mut().invalidate_uri(&uri_owned);
+                    store.telemetry.borrow_mut().cache_misses += 1;
+                    return inner.get_size_with_signal(&uri_owned, None).await;
+                }
                 let key = uri_owned.clone();
                 store
                     .singleflight(
@@ -667,6 +719,18 @@ mod imp {
                     return read_blob_slice(&blob, 0, total).await;
                 }
                 let inner = store.inner.clone();
+                if store.cache_reload {
+                    store.coalescer.range_cache().borrow_mut().invalidate_uri(&uri_owned);
+                    store.telemetry.borrow_mut().cache_misses += 1;
+                    let bytes = inner
+                        .get_bytes_capped_with_signal(&uri_owned, max_bytes, None)
+                        .await?;
+                    let n = bytes.len() as u64;
+                    if n > 0 {
+                        store.telemetry.borrow_mut().remote_bytes_fetched += n;
+                    }
+                    return Ok(bytes);
+                }
                 let key = (uri_owned.clone(), max_bytes);
                 store
                     .singleflight(
@@ -709,6 +773,8 @@ mod imp {
         local: Arc<RwLock<FxHashMap<String, Bytes>>>,
         telemetry: Arc<AtomicTelemetry>,
         coalescer_config: Arc<RwLock<CoalescerConfig>>,
+        cache_reload: bool,
+        reload_uris: Arc<RwLock<Vec<String>>>,
     }
 
     impl WasmByteStore {
@@ -718,7 +784,38 @@ mod imp {
                 local: Arc::new(RwLock::new(FxHashMap::default())),
                 telemetry: Arc::new(AtomicTelemetry::default()),
                 coalescer_config: Arc::new(RwLock::new(CoalescerConfig::default())),
+                cache_reload: false,
+                reload_uris: Arc::new(RwLock::new(Vec::new())),
             }
+        }
+
+        /// Return a shallow clone that marks fetches as `cache: "reload"` (recorded in
+        /// `reload_uris()` on host targets for unit testing).
+        pub fn with_cache_reload(&self) -> Self {
+            Self {
+                inner: self.inner.clone(),
+                local: Arc::clone(&self.local),
+                telemetry: Arc::clone(&self.telemetry),
+                coalescer_config: Arc::clone(&self.coalescer_config),
+                cache_reload: true,
+                reload_uris: Arc::clone(&self.reload_uris),
+            }
+        }
+
+        /// URIs fetched through a `with_cache_reload()` handle (host test helper).
+        pub fn reload_uris(&self) -> Vec<String> {
+            self.reload_uris
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+
+        /// Clear recorded `reload_uris` (host test helper).
+        pub fn clear_reload_uris(&self) {
+            self.reload_uris
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
 
         pub fn coalescer_config(&self) -> CoalescerConfig {
@@ -810,6 +907,13 @@ mod imp {
                 if let Some(local) = store.lookup_local(&uri_owned) {
                     return Ok(slice_local_range(&local, offset, len));
                 }
+                if store.cache_reload {
+                    store
+                        .reload_uris
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(uri_owned.clone());
+                }
                 store.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
                 let rr = store
                     .inner
@@ -834,6 +938,13 @@ mod imp {
                 if let Some(local) = store.lookup_local(&uri_owned) {
                     return Ok(Some(slice_local_suffix(&local, suffix_len)));
                 }
+                if store.cache_reload {
+                    store
+                        .reload_uris
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(uri_owned.clone());
+                }
                 store.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
                 let res = store.inner.get_suffix(&uri_owned, suffix_len).await?;
                 if let Some(ref rr) = res {
@@ -856,6 +967,13 @@ mod imp {
                 if let Some(local) = store.lookup_local(&uri_owned) {
                     return Ok(Some(local.len() as u64));
                 }
+                if store.cache_reload {
+                    store
+                        .reload_uris
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(uri_owned.clone());
+                }
                 store.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
                 store.inner.get_size(&uri_owned).await
             }
@@ -871,6 +989,13 @@ mod imp {
             async move {
                 if let Some(local) = store.lookup_local(&uri_owned) {
                     return check_local_capped(local, max_bytes);
+                }
+                if store.cache_reload {
+                    store
+                        .reload_uris
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(uri_owned.clone());
                 }
                 store.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
                 let bytes = store.inner.get_bytes_capped(&uri_owned, max_bytes).await?;

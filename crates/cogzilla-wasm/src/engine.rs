@@ -1162,9 +1162,13 @@ impl WasmEngine {
             // Expand WASM `dim=latest` / `dim=first` shorthands to coordinate values and
             // delegate all selector parsing and dimension pinning to `ZarrOpenOpts`.
             //
-            // For dynamic (`latest`) selectors, probe through a fresh temporary `ZarrCaches` so
-            // updated consolidated metadata (`zarr.json`/`.zmetadata`) and coordinate chunks at
-            // the same URL are never masked by stale entries in `self.ctx.zarr_caches` (#1150).
+            // For dynamic (`latest`) selectors:
+            // 1. Probe through a fresh temporary `ZarrCaches` so updated consolidated metadata
+            //    (`zarr.json`/`.zmetadata`) and coordinate chunks at the same URL are never
+            //    masked by stale entries in `self.ctx.zarr_caches` (#1150).
+            // 2. Use `with_cache_reload()` so metadata and coordinate probe fetches set
+            //    `RequestInit.cache = "reload"`, bypassing both `SharedFetchPool` and the
+            //    browser HTTP cache without wiping unrelated immutable data chunks (#1819).
             #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
             let probe_caches = if is_dynamic {
                 Some(Arc::new(ZarrCaches::with_budgets(4 * 1024 * 1024, 1024 * 1024)))
@@ -1172,8 +1176,13 @@ impl WasmEngine {
                 None
             };
             let caches_ref = probe_caches.as_ref().unwrap_or(&self.ctx.zarr_caches);
+            let probe_store = if is_dynamic {
+                self.ctx.store.with_cache_reload()
+            } else {
+                self.ctx.store.clone()
+            };
             let base_reader = ZarrReader::open(
-                &self.ctx.store,
+                &probe_store,
                 caches_ref,
                 None,
                 Some(Arc::clone(&self.ctx.stats)),

@@ -1151,13 +1151,18 @@ async fn zarr_v3_latest_discovers_appended_slice_at_same_url_while_caching_immut
         "repeated latest open within TTL must stay cached"
     );
 
-    // Immutable selector (no `latest`) also opens and caches cleanly.
+    // Immutable selector (no `latest`) also opens and caches cleanly without cache: "reload".
+    store.clear_reload_uris();
     let imm_sel = vec!["init_time=2023-11-15T04:13:20".to_string()];
     let meta_imm1 = engine
         .open_zarr(base, "temperature_2m", &imm_sel)
         .await
         .unwrap();
     assert_eq!((meta_imm1.time_steps, meta_imm1.selected_time_idx), (2, 1));
+    assert!(
+        store.reload_uris().is_empty(),
+        "static selector must not issue cache: reload fetches"
+    );
 
     // Append a 3rd time step (t2=35.0) at the exact same URL, updating consolidated metadata.
     seed_zarr_v3_numeric_time(&store, base, &[t0, t1, t2], &[5.0, 15.0, 35.0]);
@@ -1187,12 +1192,27 @@ async fn zarr_v3_latest_discovers_appended_slice_at_same_url_while_caching_immut
     );
 
     // Same WasmEngine session discovers the appended slice for `init_time=latest`:
-    // BOTH metadata (time_steps=3, selected_time_idx=2) AND rendered PNG pixels update!
+    // BOTH metadata (time_steps=3, selected_time_idx=2) AND rendered PNG pixels update,
+    // and the probe issues `cache: "reload"` on metadata + coordinate fetches (not data chunks).
+    store.clear_reload_uris();
     let meta_v2 = engine
         .open_zarr(base, "temperature_2m", &["init_time=latest".into()])
         .await
         .unwrap();
     assert_eq!((meta_v2.time_steps, meta_v2.selected_time_idx), (3, 2));
+    let reload_uris = store.reload_uris();
+    assert!(
+        reload_uris.iter().any(|u| u.ends_with("/zarr.json")),
+        "latest probe must fetch root zarr.json with cache: reload, got {reload_uris:?}"
+    );
+    assert!(
+        reload_uris.iter().any(|u| u.contains("/init_time/")),
+        "latest probe must fetch init_time coordinate with cache: reload, got {reload_uris:?}"
+    );
+    assert!(
+        !reload_uris.iter().any(|u| u.contains("/temperature_2m/c/")),
+        "latest probe must not fetch data chunks with cache: reload, got {reload_uris:?}"
+    );
 
     let png_v2 = engine
         .render_zarr_tile(base, 0, 0, 0, &render_latest)

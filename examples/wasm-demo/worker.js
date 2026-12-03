@@ -27,6 +27,8 @@ function installSharedFetchProxy() {
     hdrs.forEach((v, k) => {
       hdrObj[k] = v;
     });
+    const rawCache = init.cache !== undefined ? init.cache : (isReq ? input.cache : undefined);
+    const cache = rawCache && rawCache !== 'default' ? rawCache : undefined;
     const fetchId = nextFetchId++;
     return new Promise((resolve, reject) => {
       const onAbort = () => {
@@ -46,7 +48,14 @@ function installSharedFetchProxy() {
           reject(err);
         },
       });
-      self.postMessage({ type: 'proxy_fetch', fetchId, url, method, headers: hdrObj });
+      self.postMessage({
+        type: 'proxy_fetch',
+        fetchId,
+        url,
+        method,
+        headers: hdrObj,
+        ...(cache ? { cache } : {}),
+      });
     });
   };
 }
@@ -57,6 +66,7 @@ async function ensureInit(
   blockCacheBytes,
   useSharedFetch,
   compressedRangeCacheBytes,
+  zarrLatestTtlMs,
 ) {
   if (useSharedFetch) {
     installSharedFetchProxy();
@@ -78,6 +88,15 @@ async function ensureInit(
       typeof mod.set_compressed_range_cache_bytes === 'function'
     ) {
       mod.set_compressed_range_cache_bytes(compressedRangeCacheBytes);
+    }
+    if (
+      typeof zarrLatestTtlMs === 'number' &&
+      Number.isFinite(zarrLatestTtlMs) &&
+      zarrLatestTtlMs >= 0 &&
+      zarrLatestTtlMs <= 0xffff_ffff &&
+      typeof mod.set_zarr_latest_ttl_ms === 'function'
+    ) {
+      mod.set_zarr_latest_ttl_ms(Math.floor(zarrLatestTtlMs));
     }
     initialized = true;
   }
@@ -119,12 +138,13 @@ self.onmessage = async (event) => {
         msg.blockCacheBytes || 0,
         !!msg.useSharedFetch,
         msg.compressedRangeCacheBytes,
+        msg.zarrLatestTtlMs,
       );
       self.postMessage({ id, ok: true, result: null });
       return;
     }
 
-    await ensureInit(msg.jsUrl, null, 0, false, undefined);
+    await ensureInit(msg.jsUrl, null, 0, false);
 
     switch (op) {
       case 'open_cog': {
@@ -219,6 +239,13 @@ self.onmessage = async (event) => {
         } finally {
           if (typeof s.free === 'function') s.free();
         }
+        return;
+      }
+      case 'set_zarr_latest_ttl_ms': {
+        if (typeof mod.set_zarr_latest_ttl_ms === 'function') {
+          mod.set_zarr_latest_ttl_ms(msg.ms);
+        }
+        self.postMessage({ id, ok: true, result: null });
         return;
       }
       case 'clear_caches': {

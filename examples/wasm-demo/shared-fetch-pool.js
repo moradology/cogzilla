@@ -117,9 +117,83 @@ function getValidator(headers) {
   return null;
 }
 
-function isNoStore(headers) {
+const ALLOWED_CACHE_MODES = new Set([
+  'default',
+  'no-store',
+  'reload',
+  'no-cache',
+  'force-cache',
+]);
+
+/**
+ * Whitelist browser `RequestInit.cache` modes safe for cross-origin CORS fetches
+ * (specifically excluding `'only-if-cached'`, which throws on cross-origin requests).
+ */
+export function sanitizeCacheMode(mode) {
+  return typeof mode === 'string' && ALLOWED_CACHE_MODES.has(mode) ? mode : undefined;
+}
+
+/**
+ * Parse a `Cache-Control` `max-age=<seconds>` directive into milliseconds, or `null` when absent
+ * or malformed. Negative values are clamped to `0`. When multiple `max-age` directives appear,
+ * the minimum (most conservative) value wins.
+ */
+export function parseMaxAgeMs(headers) {
   const cc = headers?.get('cache-control');
-  return typeof cc === 'string' && /\bno-store\b/i.test(cc);
+  if (typeof cc !== 'string' || !cc) return null;
+  let minSecs = null;
+  const re = /(?:^|[,\s])max-age\s*=\s*"?(-?\d+)"?(?=$|[\s,;])/gi;
+  let m;
+  while ((m = re.exec(cc)) !== null) {
+    const secs = Number(m[1]);
+    if (!Number.isFinite(secs)) continue;
+    const clamped = Math.max(0, secs);
+    if (minSecs === null || clamped < minSecs) minSecs = clamped;
+  }
+  return minSecs !== null ? minSecs * 1000 : null;
+}
+
+/**
+ * Parse an HTTP `Age` header (non-negative delta-seconds per RFC 9111 §5.1) into milliseconds,
+ * returning `0` when absent or malformed.
+ */
+export function parseAgeMs(headers) {
+  const age = headers?.get('age');
+  if (typeof age !== 'string' || !age) return 0;
+  const trimmed = age.trim();
+  if (!/^\d+$/.test(trimmed)) return 0;
+  const secs = Number(trimmed);
+  return Number.isFinite(secs) && secs >= 0 ? secs * 1000 : 0;
+}
+
+/**
+ * Returns `true` when `Cache-Control` forbids caching or requires origin revalidation on every
+ * request (`no-store`, `no-cache`, `max-age<=0`, `s-maxage<=0`, or `must-revalidate` without a
+ * positive `max-age`). Treating `s-maxage=0` as non-reusable is intentionally conservative
+ * because `SharedFetchPool` acts as a cross-worker shared cache.
+ */
+export function isNonReusable(headers) {
+  const cc = headers?.get('cache-control');
+  if (typeof cc !== 'string' || !cc) return false;
+  if (/(?:^|[,\s])(?:no-store|no-cache)(?=$|[\s,;])/i.test(cc)) return true;
+  const ageRe = /(?:^|[,\s])(?:max-age|s-maxage)\s*=\s*"?(-?\d+)"?(?=$|[\s,;])/gi;
+  let m;
+  while ((m = ageRe.exec(cc)) !== null) {
+    if (Number(m[1]) <= 0) return true;
+  }
+  if (/(?:^|[,\s])must-revalidate(?=$|[\s,;])/i.test(cc)) {
+    const maxAgeMs = parseMaxAgeMs(headers);
+    if (maxAgeMs === null || maxAgeMs <= 0) return true;
+  }
+  return false;
+}
+
+function matchesUrlPrefix(url, prefix) {
+  if (url === prefix) return true;
+  if (!url.startsWith(prefix)) return false;
+  if (prefix.endsWith('/') || prefix.endsWith('?') || prefix.endsWith('#')) return true;
+  const next = url[prefix.length];
+  return next === '/' || next === '?' || next === '#';
 }
 
 const CORS_SAFELISTED_GET_HEADERS = new Set([
@@ -201,6 +275,11 @@ export class SharedFetchPool {
     // Per-URL list of cached range keys for sub-range covering lookups
     this._urlSpans = new Map();
     this._urlVersion = new Map();
+    // Per-URL generation counters (+ global epoch on clearCache) to prevent pre-invalidation
+    // or pre-reload in-flight requests from coalescing with newer requests or writing stale
+    // bytes back into `_cache` after a fresher reload completes.
+    this._globalGeneration = 0;
+    this._urlGeneration = new Map();
     this._usedBytes = 0;
 
     // Active in-flight shared fetches: flightKey -> { consumers, controller }
@@ -254,35 +333,110 @@ export class SharedFetchPool {
     this._cache.set(key, entry);
   }
 
+  _getUrlGeneration(url) {
+    return `${this._globalGeneration}:${this._urlGeneration.get(url) || 0}`;
+  }
+
+  _bumpUrlGeneration(url) {
+    const next = (this._urlGeneration.get(url) || 0) + 1;
+    this._urlGeneration.set(url, next);
+    if (this._urlGeneration.size > 4096 && this._inFlight.size === 0) {
+      this._globalGeneration += 1;
+      this._urlGeneration.clear();
+    }
+    return this._getUrlGeneration(url);
+  }
+
+  _deleteCacheKey(key, entry) {
+    this._cache.delete(key);
+    this._usedBytes -= entry.bytes.byteLength;
+    const set = this._urlSpans.get(entry.url);
+    if (set) {
+      set.delete(key);
+      if (set.size === 0) {
+        this._urlSpans.delete(entry.url);
+        this._urlVersion.delete(entry.url);
+      }
+    }
+  }
+
   _evictToFit(incomingBytes) {
     if (incomingBytes > this.maxCacheBytes) return false;
     while (this._usedBytes + incomingBytes > this.maxCacheBytes && this._cache.size > 0) {
       const oldestKey = this._cache.keys().next().value;
       const oldest = this._cache.get(oldestKey);
-      this._cache.delete(oldestKey);
-      this._usedBytes -= oldest.bytes.byteLength;
-      const set = this._urlSpans.get(oldest.url);
-      if (set) {
-        set.delete(oldestKey);
-        if (set.size === 0) this._urlSpans.delete(oldest.url);
-      }
+      this._deleteCacheKey(oldestKey, oldest);
       this._stats.evictions += 1;
     }
     return true;
   }
 
-  _invalidateUrl(url) {
+  _invalidateUrl(url, { countAsVersion = true } = {}) {
     const keys = this._urlSpans.get(url);
-    if (!keys) return;
+    if (!keys) return 0;
+    let removed = 0;
     for (const k of keys) {
       const entry = this._cache.get(k);
       if (entry) {
         this._usedBytes -= entry.bytes.byteLength;
         this._cache.delete(k);
-        this._stats.versionInvalidations += 1;
+        if (countAsVersion) {
+          this._stats.versionInvalidations += 1;
+        }
+        removed += 1;
       }
     }
     this._urlSpans.delete(url);
+    return removed;
+  }
+
+  /**
+   * Evict all cached spans and version metadata for an exact URL, and advance its generation
+   * so in-flight pre-invalidation requests cannot write stale bytes back or coalesce with
+   * subsequent requests. Returns the number of cached entries removed.
+   */
+  invalidateUrl(url) {
+    this._bumpUrlGeneration(url);
+    const removed = this._invalidateUrl(url, { countAsVersion: false });
+    this._urlVersion.delete(url);
+    return removed;
+  }
+
+  /**
+   * Evict all cached spans and version metadata for URLs matching `prefix` on a path/query
+   * boundary, and advance generations for matching cached and in-flight URLs.
+   * Returns the total number of cached entries removed.
+   */
+  invalidatePrefix(prefix) {
+    if (!prefix) return 0;
+    let removed = 0;
+    const bumped = new Set();
+    for (const url of Array.from(this._urlSpans.keys())) {
+      if (matchesUrlPrefix(url, prefix)) {
+        removed += this.invalidateUrl(url);
+        bumped.add(url);
+      }
+    }
+    for (const url of Array.from(this._urlVersion.keys())) {
+      if (matchesUrlPrefix(url, prefix)) {
+        this._urlVersion.delete(url);
+        if (!bumped.has(url)) {
+          this._bumpUrlGeneration(url);
+          bumped.add(url);
+        }
+      }
+    }
+    for (const flight of this._inFlight.values()) {
+      if (flight.url && !bumped.has(flight.url) && matchesUrlPrefix(flight.url, prefix)) {
+        this._bumpUrlGeneration(flight.url);
+        bumped.add(flight.url);
+      }
+    }
+    return removed;
+  }
+
+  _isExpired(entry, nowMs) {
+    return entry.expiresAt != null && nowMs >= entry.expiresAt;
   }
 
   _lookupCache(url, rangeHeader, explicitRange, ifMatch = null, ifUnmodifiedSince = null) {
@@ -296,32 +450,41 @@ export class SharedFetchPool {
         !entry.etag.startsWith('W/') &&
         entry.etag === ifMatch);
 
+    const nowMs = this._now();
     const exactKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}`;
     const exact = this._cache.get(exactKey);
-    if (exact && matchesIfMatch(exact)) {
-      this._touch(exactKey, exact);
-      this._stats.cacheHitsExact += 1;
-      this._stats.bytesServedFromCache += exact.bytes.byteLength;
-      return {
-        bytes: exact.bytes,
-        status: exact.status,
-        start: exact.start,
-        end: exact.end,
-        total: exact.total,
-        etag: exact.etag,
-        lastModified: exact.lastModified,
-        contentType: exact.contentType,
-      };
+    if (exact) {
+      if (this._isExpired(exact, nowMs)) {
+        this._deleteCacheKey(exactKey, exact);
+      } else if (matchesIfMatch(exact)) {
+        this._touch(exactKey, exact);
+        this._stats.cacheHitsExact += 1;
+        this._stats.bytesServedFromCache += exact.bytes.byteLength;
+        return {
+          bytes: exact.bytes,
+          status: exact.status,
+          start: exact.start,
+          end: exact.end,
+          total: exact.total,
+          etag: exact.etag,
+          lastModified: exact.lastModified,
+          contentType: exact.contentType,
+        };
+      }
     }
 
     // Sub-range covering lookup: reuse bytes already downloaded inside a wider coalesced span
     if (explicitRange) {
       const spanKeys = this._urlSpans.get(url);
       if (spanKeys) {
-        for (const k of spanKeys) {
+        for (const k of Array.from(spanKeys)) {
           const entry = this._cache.get(k);
+          if (!entry) continue;
+          if (this._isExpired(entry, nowMs)) {
+            this._deleteCacheKey(k, entry);
+            continue;
+          }
           if (
-            entry &&
             matchesIfMatch(entry) &&
             entry.start !== null &&
             entry.end !== null &&
@@ -421,11 +584,21 @@ export class SharedFetchPool {
     const explicitRange = parseExplicitRange(rangeHeader);
     const ifMatch = reqHeaders.get('if-match')?.trim() || null;
     const ifUnmodifiedSince = reqHeaders.get('if-unmodified-since')?.trim() || null;
+    const rawCacheMode =
+      init.cache !== undefined ? init.cache : isRequest ? input.cache : undefined;
+    const cacheMode = sanitizeCacheMode(rawCacheMode);
+    const bypassCache =
+      cacheMode === 'reload' ||
+      cacheMode === 'no-cache' ||
+      cacheMode === 'no-store' ||
+      isNonReusable(reqHeaders);
 
     // 1. Check compressed-range cache (exact or covered sub-range)
-    const cached = this._lookupCache(url, rangeHeader, explicitRange, ifMatch, ifUnmodifiedSince);
-    if (cached) {
-      return this._buildResponse(cached);
+    if (!bypassCache) {
+      const cached = this._lookupCache(url, rangeHeader, explicitRange, ifMatch, ifUnmodifiedSince);
+      if (cached) {
+        return this._buildResponse(cached);
+      }
     }
 
     // 2. Optional pre-dispatch batching queue: if caller aborts during queueDelayMs,
@@ -448,18 +621,21 @@ export class SharedFetchPool {
         throw makeAbortError();
       }
       // Re-check cache after queue delay in case an earlier flight populated it
-      const cachedAfter = this._lookupCache(
-        url,
-        rangeHeader,
-        explicitRange,
-        ifMatch,
-        ifUnmodifiedSince
-      );
-      if (cachedAfter) return this._buildResponse(cachedAfter);
+      if (!bypassCache) {
+        const cachedAfter = this._lookupCache(
+          url,
+          rangeHeader,
+          explicitRange,
+          ifMatch,
+          ifUnmodifiedSince
+        );
+        if (cachedAfter) return this._buildResponse(cachedAfter);
+      }
     }
 
     // 3. Join an existing shared in-flight fetch or start a new one
-    const flightKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}\0${ifMatch || ''}\0${ifUnmodifiedSince || ''}`;
+    const baseFlightKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}\0${ifMatch || ''}\0${ifUnmodifiedSince || ''}\0${bypassCache ? cacheMode || 'revalidate' : ''}`;
+    const makeFlightKey = (gen) => `${baseFlightKey}\0g${gen}`;
     const preflightKey = this.preflightGate ? computePreflightKey(url, reqHeaders) : null;
     let bypassPreflightGate = false;
 
@@ -469,7 +645,7 @@ export class SharedFetchPool {
     while (
       preflightKey &&
       !bypassPreflightGate &&
-      !this._inFlight.has(flightKey) &&
+      !this._inFlight.has(makeFlightKey(this._getUrlGeneration(url))) &&
       !this._isPreflightWarm(preflightKey)
     ) {
       const gate = this._preflightGate.get(preflightKey);
@@ -488,14 +664,16 @@ export class SharedFetchPool {
         this._stats.prunedBeforeDispatch += 1;
         throw makeAbortError();
       }
-      const cachedAfterGate = this._lookupCache(
-        url,
-        rangeHeader,
-        explicitRange,
-        ifMatch,
-        ifUnmodifiedSince,
-      );
-      if (cachedAfterGate) return this._buildResponse(cachedAfterGate);
+      if (!bypassCache) {
+        const cachedAfterGate = this._lookupCache(
+          url,
+          rangeHeader,
+          explicitRange,
+          ifMatch,
+          ifUnmodifiedSince,
+        );
+        if (cachedAfterGate) return this._buildResponse(cachedAfterGate);
+      }
       // If the leader failed with a real network/CORS error (not abort), let the woken
       // waiters dispatch concurrently instead of serializing timeouts one by one.
       if (gateOutcome === 'failed') {
@@ -504,6 +682,10 @@ export class SharedFetchPool {
       }
     }
 
+    const dispatchGen = bypassCache
+      ? this._bumpUrlGeneration(url)
+      : this._getUrlGeneration(url);
+    const flightKey = makeFlightKey(dispatchGen);
     let flight = this._inFlight.get(flightKey);
     let isFollower = false;
 
@@ -540,13 +722,17 @@ export class SharedFetchPool {
       };
 
       const forwardHeaders = new Headers(reqHeaders);
+      const forwardInit = {
+        method: 'GET',
+        headers: forwardHeaders,
+        signal: controller.signal,
+      };
+      if (cacheMode && cacheMode !== 'default') {
+        forwardInit.cache = cacheMode;
+      }
       const promise = (async () => {
         try {
-          const resp = await this.baseFetch(url, {
-            method: 'GET',
-            headers: forwardHeaders,
-            signal: controller.signal,
-          });
+          const resp = await this.baseFetch(url, forwardInit);
           // Headers received -> browser has completed & cached the OPTIONS preflight.
           releaseGate('warmed');
           let buf;
@@ -561,6 +747,11 @@ export class SharedFetchPool {
             buf = new Uint8Array(await resp.arrayBuffer());
           }
           const cr = resp.status === 200 ? null : parseContentRange(resp.headers.get('content-range'));
+          const maxAgeMs = parseMaxAgeMs(resp.headers);
+          const ageMs = maxAgeMs !== null ? parseAgeMs(resp.headers) : 0;
+          const nowAtStore = this._now();
+          const remainingFreshMs = maxAgeMs !== null ? Math.max(0, maxAgeMs - ageMs) : null;
+          const expiresAt = remainingFreshMs !== null ? nowAtStore + remainingFreshMs : null;
           const record = {
             url,
             start:
@@ -593,10 +784,22 @@ export class SharedFetchPool {
             lastModified: resp.headers.get('last-modified'),
             validator: getValidator(resp.headers),
             contentType: resp.headers.get('content-type'),
+            expiresAt,
             capped200,
           };
-          if (!capped200 && (resp.status === 200 || resp.status === 206) && !isNoStore(resp.headers)) {
-            this._storeCache(url, rangeHeader, record);
+          if (this._getUrlGeneration(url) === dispatchGen) {
+            if (isNonReusable(resp.headers) || (expiresAt !== null && expiresAt <= nowAtStore)) {
+              this.invalidateUrl(url);
+            } else if (
+              !capped200 &&
+              (resp.status === 200 || resp.status === 206) &&
+              cacheMode !== 'no-store'
+            ) {
+              if (bypassCache) {
+                this._bumpUrlGeneration(url);
+              }
+              this._storeCache(url, rangeHeader, record);
+            }
           }
           return record;
         } catch (err) {
@@ -604,11 +807,13 @@ export class SharedFetchPool {
           throw err;
         } finally {
           releaseGate('failed');
-          this._inFlight.delete(flightKey);
+          if (this._inFlight.get(flightKey) === flight) {
+            this._inFlight.delete(flightKey);
+          }
         }
       })();
 
-      flight = { consumers, controller, promise };
+      flight = { url, consumers, controller, promise };
       this._inFlight.set(flightKey, flight);
     } else {
       isFollower = true;
@@ -658,6 +863,8 @@ export class SharedFetchPool {
   }
 
   clearCache() {
+    this._globalGeneration += 1;
+    this._urlGeneration.clear();
     this._cache.clear();
     this._urlSpans.clear();
     this._urlVersion.clear();

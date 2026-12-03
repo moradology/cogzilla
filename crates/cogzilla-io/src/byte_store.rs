@@ -869,6 +869,7 @@ pub struct FetchByteStore {
     size_epoch: std::rc::Rc<std::cell::Cell<u64>>,
     min_size_epoch: std::rc::Rc<std::cell::Cell<u64>>,
     telemetry: std::rc::Rc<std::cell::RefCell<FetchTelemetry>>,
+    cache_reload: bool,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -897,6 +898,14 @@ impl std::fmt::Debug for FetchByteStore {
 impl FetchByteStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Return a shallow clone that sets `RequestInit.cache = "reload"` on every browser `fetch()`
+    /// call and skips cached `known_sizes` fast paths.
+    pub fn with_cache_reload(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.cache_reload = true;
+        cloned
     }
 
     /// Register an in-memory byte buffer under `uri` (e.g. a drag-and-drop local file).
@@ -1162,6 +1171,7 @@ impl FetchByteStore {
     }
 
     fn build_request_with_signal(
+        &self,
         uri: &str,
         method: &str,
         range_header: Option<&str>,
@@ -1170,6 +1180,9 @@ impl FetchByteStore {
         let init = web_sys::RequestInit::new();
         init.set_method(method);
         init.set_mode(web_sys::RequestMode::Cors);
+        if self.cache_reload {
+            init.set_cache(web_sys::RequestCache::Reload);
+        }
 
         let headers = web_sys::Headers::new()
             .map_err(|e| IoError::Transport(format!("Headers::new failed: {e:?}")))?;
@@ -1243,7 +1256,7 @@ impl FetchByteStore {
         let req_epoch = store.next_size_epoch();
         let end_incl = offset.saturating_add(len).saturating_sub(1);
         let range_hdr = format!("bytes={offset}-{end_incl}");
-        let req = Self::build_request_with_signal(
+        let req = store.build_request_with_signal(
             &uri_owned,
             "GET",
             Some(&range_hdr),
@@ -1401,18 +1414,22 @@ impl FetchByteStore {
         // `Content-Range`, `200 OK`, or `HEAD`, issue a CORS-safelisted `bytes=start-end`
         // range instead of `bytes=-N` to avoid an extra cross-origin `OPTIONS` preflight.
         let req_epoch = store.next_size_epoch();
-        let known_opt = store
-            .known_sizes
-            .borrow()
-            .get(&uri_owned)
-            .map(|(_, k)| k.clone());
+        let known_opt = if store.cache_reload {
+            None
+        } else {
+            store
+                .known_sizes
+                .borrow()
+                .get(&uri_owned)
+                .map(|(_, k)| k.clone())
+        };
         if let Some(known) = known_opt
             && let Some((start, end_incl)) = explicit_suffix_range(known.size, suffix_len)
         {
             let expected_len = usize::try_from(end_incl - start + 1).unwrap_or(usize::MAX);
             store.telemetry.borrow_mut().requests += 1;
             let range_hdr = format!("bytes={start}-{end_incl}");
-            let req = Self::build_request_with_signal(&uri_owned, "GET", Some(&range_hdr), signal)?;
+            let req = store.build_request_with_signal(&uri_owned, "GET", Some(&range_hdr), signal)?;
             let resp = Self::fetch_request(&req).await?;
             let status = resp.status();
             if status == 206 {
@@ -1484,7 +1501,7 @@ impl FetchByteStore {
 
         store.telemetry.borrow_mut().requests += 1;
         let range_hdr = format!("bytes=-{suffix_len}");
-        let req = Self::build_request_with_signal(&uri_owned, "GET", Some(&range_hdr), signal)?;
+        let req = store.build_request_with_signal(&uri_owned, "GET", Some(&range_hdr), signal)?;
         let resp = Self::fetch_request(&req).await?;
         let status = resp.status();
         if status == 416 || status == 400 {
@@ -1572,7 +1589,7 @@ impl FetchByteStore {
         }
         store.telemetry.borrow_mut().requests += 1;
         let req_epoch = store.next_size_epoch();
-        let req = Self::build_request_with_signal(&uri_owned, "HEAD", None, signal)?;
+        let req = store.build_request_with_signal(&uri_owned, "HEAD", None, signal)?;
         let resp = Self::fetch_request(&req).await?;
         let status = resp.status();
         if status == 404 {
@@ -1625,7 +1642,7 @@ impl FetchByteStore {
             return Ok(local);
         }
         store.telemetry.borrow_mut().requests += 1;
-        let req = Self::build_request_with_signal(&uri_owned, "GET", None, signal)?;
+        let req = store.build_request_with_signal(&uri_owned, "GET", None, signal)?;
         let resp = Self::fetch_request(&req).await?;
         let status = resp.status();
         if !(200..300).contains(&status) {
