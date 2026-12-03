@@ -11,20 +11,6 @@ use cogzilla_raster::SampleType;
 
 use crate::array_type::DtypeRule;
 
-/// Explicit stage at which a band-math expression executes relative to multi-scene pixel selection.
-///
-/// - [`Self::PerScene`]: evaluate the expression on each scene before feeding into [`OpenFold`]
-///   (e.g. `Mean(b1 * b1)` over scenes `[2, 4]` evaluates `[4, 16]` -> mean `10.0`). This is the
-///   canonical default across mosaic and pgSTAC routes.
-/// - [`Self::AfterSelection`]: reduce raw source bands across scenes first, then evaluate the
-///   expression on the reduced bands (e.g. `square(Mean(b1))` over `[2, 4]` -> `3.0² = 9.0`).
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExpressionStage {
-    PerScene,
-    AfterSelection,
-}
-
 /// Initial read-ahead concurrency window for a mosaic [`Selection`].
 ///
 /// Lazy [`Selection::First`] MUST start at `1` so a single full-coverage scene causes **zero**
@@ -148,9 +134,7 @@ mod tests {
     use cogzilla_kernel::pixel_selection::{Fold, Selection};
     use cogzilla_raster::SampleType;
 
-    use super::{
-        ExpressionStage, FoldStep, OpenFold, initial_mosaic_ahead, ramp_mosaic_ahead,
-    };
+    use super::{FoldStep, OpenFold, initial_mosaic_ahead, ramp_mosaic_ahead};
     use crate::array_type::DtypeRule;
     use crate::mosaic::engine::{composite_float_first, composite_rgba_first};
 
@@ -184,38 +168,19 @@ mod tests {
     }
 
     #[test]
-    fn expression_staging_mean_of_square_vs_square_of_mean() {
-        let scenes = [2.0f32, 4.0f32];
-        // PerScene: evaluate b1*b1 on each scene -> [4, 16] -> Mean = 10.0
-        let stage = ExpressionStage::PerScene;
-        assert_eq!(stage, ExpressionStage::PerScene);
+    fn per_scene_expression_staging_mean_of_square_equals_ten() {
+        // Canonical PerScene staging: b1*b1 on scenes [2, 4] -> [4, 16] -> Mean = 10.0.
         let fold = Fold::<f32>::new(Selection::Mean, 1, 1, false);
         let f32_rule = DtypeRule::of(SampleType::Float32);
         let mut open = OpenFold::new(fold, SampleType::Float32, f32_rule);
-        for v in scenes {
-            let sq = v * v;
-            open = match open.push_scene([sq].into_iter(), f32_rule) {
+        for v in [2.0f32, 4.0f32] {
+            open = match open.push_scene([v * v].into_iter(), f32_rule) {
                 FoldStep::Continue(next) => next,
                 FoldStep::Done(_) => unreachable!(),
             };
         }
         let (sel, _, _) = open.close().finish().unwrap();
         assert!((sel.values[0] - 10.0).abs() < 1e-6);
-
-        // AfterSelection: Mean([2, 4]) = 3.0 -> square = 9.0
-        let stage_after = ExpressionStage::AfterSelection;
-        assert_eq!(stage_after, ExpressionStage::AfterSelection);
-        let fold2 = Fold::<f32>::new(Selection::Mean, 1, 1, false);
-        let mut open2 = OpenFold::new(fold2, SampleType::Float32, f32_rule);
-        for v in scenes {
-            open2 = match open2.push_scene([v].into_iter(), f32_rule) {
-                FoldStep::Continue(next) => next,
-                FoldStep::Done(_) => unreachable!(),
-            };
-        }
-        let (sel2, _, _) = open2.close().finish().unwrap();
-        let after = sel2.values[0] * sel2.values[0];
-        assert!((after - 9.0).abs() < 1e-6);
     }
 
     #[test]

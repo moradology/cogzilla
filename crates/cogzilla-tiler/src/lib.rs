@@ -158,6 +158,7 @@ pub(crate) mod gpu_impl;
 #[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 #[path = "gpu_stub.rs"]
 pub(crate) mod gpu_impl;
+#[cfg(all(feature = "zarr", feature = "native-io", not(target_arch = "wasm32")))]
 pub(crate) mod cache_load;
 pub(crate) mod gpu_zonal;
 pub(crate) mod options;
