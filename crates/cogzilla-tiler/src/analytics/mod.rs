@@ -21,10 +21,10 @@ pub mod sample;
 #[allow(unused_imports, dead_code, unreachable_pub)]
 pub(crate) mod sample;
 
-pub use cog_ops::{
-    CogStacItemOpts, ResolvedCogMapBboxes, build_cog_stac_item, compute_cog_whole_dem_stats,
-    resolve_cog_map_crs_and_bboxes,
-};
+pub use cog_ops::{CogStacItemOpts, build_cog_stac_item, compute_cog_whole_dem_stats};
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
+pub use cog_ops::{ResolvedCogMapBboxes, resolve_cog_map_crs_and_bboxes};
 
 pub use parse::{apply_batch_expression, discretize_cog_profile, select_matrix_bands};
 #[cfg(feature = "server-compat")]
@@ -33,7 +33,8 @@ pub use parse::{build_points_response_json, build_profile_response_json};
 
 #[cfg(feature = "mosaic")]
 pub use sample::{MosaicSampleOpts, sample_mosaic_matrix};
-#[cfg(feature = "stac")]
+#[cfg(all(feature = "stac", feature = "server-compat"))]
+#[doc(hidden)]
 pub use sample::{StacSampleOpts, sample_stac_matrix};
 #[cfg(all(feature = "zarr", feature = "server-compat"))]
 #[doc(hidden)]
