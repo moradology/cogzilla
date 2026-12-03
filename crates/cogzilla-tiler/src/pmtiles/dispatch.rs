@@ -213,6 +213,14 @@ pub async fn dispatch_raster_n<const N: usize>(
             .map(|opt| opt.as_ref().and_then(|t| t.bands.get(b0)))
             .collect())
     };
+    let make_src_1based = |b: u16| -> Result<Vec<Option<&DecodedBand>>, TilerError> {
+        if b == 0 || (b as usize) > n_channels {
+            return Err(TilerError::BadRequest(format!(
+                "band {b} out of range (PMTiles tile has {n_channels} channels)"
+            )));
+        }
+        make_src((b - 1) as usize)
+    };
     fn wrap_src<'a>(
         refs: &'a [Option<&'a DecodedBand>],
         grid_w: u32,
@@ -288,7 +296,7 @@ pub async fn dispatch_raster_n<const N: usize>(
             };
             match expr.required_bands() {
                 1 => {
-                    let refs = make_src(bands_1based[0].saturating_sub(1) as usize)?;
+                    let refs = make_src_1based(bands_1based[0])?;
                     let src = band_src!(&refs);
                     Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
                         render_bandmath1::<N>(&plan, &src, *expr, &style)
@@ -296,8 +304,8 @@ pub async fn dispatch_raster_n<const N: usize>(
                     .await)
                 }
                 2 => {
-                    let a_refs = make_src(bands_1based[0].saturating_sub(1) as usize)?;
-                    let b_refs = make_src(bands_1based[1].saturating_sub(1) as usize)?;
+                    let a_refs = make_src_1based(bands_1based[0])?;
+                    let b_refs = make_src_1based(bands_1based[1])?;
                     let srcs = [band_src!(&a_refs), band_src!(&b_refs)];
                     Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
                         render_bandmath2::<N>(&plan, &srcs, *expr, &style)
@@ -305,20 +313,20 @@ pub async fn dispatch_raster_n<const N: usize>(
                     .await)
                 }
                 3 => {
-                    let a_refs = make_src(bands_1based[0].saturating_sub(1) as usize)?;
-                    let b_refs = make_src(bands_1based[1].saturating_sub(1) as usize)?;
-                    let c_refs = make_src(bands_1based[2].saturating_sub(1) as usize)?;
+                    let a_refs = make_src_1based(bands_1based[0])?;
+                    let b_refs = make_src_1based(bands_1based[1])?;
+                    let c_refs = make_src_1based(bands_1based[2])?;
                     let srcs = [band_src!(&a_refs), band_src!(&b_refs), band_src!(&c_refs)];
                     Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
                         render_bandmath3::<N>(&plan, &srcs, *expr, &style)
                     })
                     .await)
                 }
-                _ => {
-                    let a_refs = make_src(bands_1based[0].saturating_sub(1) as usize)?;
-                    let b_refs = make_src(bands_1based[1].saturating_sub(1) as usize)?;
-                    let c_refs = make_src(bands_1based[2].saturating_sub(1) as usize)?;
-                    let d_refs = make_src(bands_1based[3].saturating_sub(1) as usize)?;
+                4 => {
+                    let a_refs = make_src_1based(bands_1based[0])?;
+                    let b_refs = make_src_1based(bands_1based[1])?;
+                    let c_refs = make_src_1based(bands_1based[2])?;
+                    let d_refs = make_src_1based(bands_1based[3])?;
                     let srcs = [
                         band_src!(&a_refs),
                         band_src!(&b_refs),
@@ -330,6 +338,9 @@ pub async fn dispatch_raster_n<const N: usize>(
                     })
                     .await)
                 }
+                n => Err(TilerError::BadRequest(format!(
+                    "unsupported spectral expression band count {n}"
+                ))),
             }
         }
         BandRequest::SarRgb {
@@ -379,9 +390,15 @@ pub async fn dispatch_raster_n<const N: usize>(
             let mut ch_ref_vecs: [Vec<Vec<Option<&DecodedBand>>>; 3] =
                 [Vec::new(), Vec::new(), Vec::new()];
             for ch in 0..3 {
-                ch_ref_vecs[ch].reserve(progs[ch].used_bands.len());
-                for &b in &progs[ch].used_bands {
-                    ch_ref_vecs[ch].push(make_src(b.saturating_sub(1) as usize)?);
+                if progs[ch].used_bands.is_empty() {
+                    if n_channels > 0 {
+                        ch_ref_vecs[ch].push(make_src(0)?);
+                    }
+                } else {
+                    ch_ref_vecs[ch].reserve(progs[ch].used_bands.len());
+                    for &b in &progs[ch].used_bands {
+                        ch_ref_vecs[ch].push(make_src_1based(b)?);
+                    }
                 }
             }
             let ch_srcs: [Vec<_>; 3] = std::array::from_fn(|ch| {
@@ -1516,6 +1533,96 @@ mod tests {
         .await
         .expect_err("b5 in CustomExprRgb on 3-channel tile must fail");
         assert_bad_request(err, "band 5 out of range");
+    }
+
+    #[tokio::test]
+    async fn raster_custom_expr_rgb_constant_preserves_all_nodata_transparency() {
+        const N: usize = 16;
+        let sem = tokio::sync::Semaphore::new(4);
+        let const_req = BandRequest::CustomExprRgb {
+            progs: [
+                ExprProgram::compile("10.0").expect("valid const"),
+                ExprProgram::compile("20.0").expect("valid const"),
+                ExprProgram::compile("30.0").expect("valid const"),
+            ],
+            rescale_min: [0.0, 0.0, 0.0],
+            rescale_max: [255.0, 255.0, 255.0],
+        };
+
+        // On an all-nodata tile, constant CustomExprRgb must remain fully transparent (alpha == 0)
+        let nodata_tile = make_tile(vec![make_const_band(N as u32, f32::NAN)]);
+        let nodata_grid = [Some(nodata_tile)];
+        let rgba_nd = dispatch_raster_n::<N>(
+            &sem,
+            &RasterDispatchParams {
+                grid_tiles: &nodata_grid,
+                n_channels: 1,
+                bands: &const_req,
+                layout: single_layout(N as u32),
+                resample: ResampleMode::Nearest,
+                nodata_override: None,
+                format: OutputFormat::RawRgba,
+            },
+        )
+        .await
+        .expect("constant CustomExprRgb on all-nodata tile should succeed");
+        assert_eq!(rgba_nd.len(), N * N * 4);
+        assert!(
+            rgba_nd.chunks_exact(4).all(|px| px[3] == 0),
+            "constant CustomExprRgb on all-nodata tile must stay transparent"
+        );
+
+        // On a valid tile, constant CustomExprRgb renders [10, 20, 30, 255]
+        let valid_tile = make_tile(vec![make_const_band(N as u32, 1.0)]);
+        let valid_grid = [Some(valid_tile)];
+        let rgba_ok = dispatch_raster_n::<N>(
+            &sem,
+            &RasterDispatchParams {
+                grid_tiles: &valid_grid,
+                n_channels: 1,
+                bands: &const_req,
+                layout: single_layout(N as u32),
+                resample: ResampleMode::Nearest,
+                nodata_override: None,
+                format: OutputFormat::RawRgba,
+            },
+        )
+        .await
+        .expect("constant CustomExprRgb on valid tile should succeed");
+        assert_eq!(&rgba_ok[0..4], &[10, 20, 30, 255]);
+    }
+
+    #[tokio::test]
+    async fn raster_spectral_rejects_zero_band_index() {
+        const N: usize = 16;
+        let tile = make_tile(vec![
+            make_const_band(N as u32, 0.5),
+            make_const_band(N as u32, 0.3),
+        ]);
+        let grid = [Some(tile)];
+        let sem = tokio::sync::Semaphore::new(4);
+
+        let zero_req = BandRequest::Spectral {
+            expr: SpectralExpr::NormalizedDiff,
+            bands_1based: [0, 2, 1, 1],
+            rescale: (-1.0, 1.0),
+            colormap: ColormapName::Grayscale,
+        };
+        let err = dispatch_raster_n::<N>(
+            &sem,
+            &RasterDispatchParams {
+                grid_tiles: &grid,
+                n_channels: 2,
+                bands: &zero_req,
+                layout: single_layout(N as u32),
+                resample: ResampleMode::Nearest,
+                nodata_override: None,
+                format: OutputFormat::RawF32,
+            },
+        )
+        .await
+        .expect_err("band 0 must be rejected instead of mapping to band 1");
+        assert_bad_request(err, "band 0 out of range");
     }
 
     #[tokio::test]
