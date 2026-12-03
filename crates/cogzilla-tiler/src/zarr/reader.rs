@@ -412,17 +412,28 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                     "ZarrReader::read does not support BandSelection::Pansharpen".into(),
                 ));
             }
+            BandSelection::Speckle { post: Some(_), .. } => {
+                return Err(TilerError::NotImplemented(
+                    "ZarrReader::read does not support post-speckle spectral presets".into(),
+                ));
+            }
             BandSelection::All
             | BandSelection::Indices(_)
             | BandSelection::Expr(_)
             | BandSelection::Complex { .. }
-            | BandSelection::Speckle { .. } => {}
+            | BandSelection::Speckle { post: None, .. } => {}
         }
 
         let out_w = geobox.width;
         let out_h = geobox.height;
-        let n_px = (out_w as usize) * (out_h as usize);
         let halo = opts.bands.halo_pixels();
+        let pre_layout = crate::zarr::grid_coords::WindowLayout::new(
+            out_w as usize,
+            out_h as usize,
+            halo,
+        )
+        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
+        let n_px = pre_layout.core_len();
         let Some(built) = build_zarr_rect_coords(&ZarrRectCoordsParams {
             dst_crs: &geobox.crs,
             dst_bounds: geobox.bounds(),
