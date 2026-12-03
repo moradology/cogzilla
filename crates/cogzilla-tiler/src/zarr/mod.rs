@@ -533,4 +533,282 @@ mod tests {
             );
         }
     }
+
+    fn insert_v2_utm_store(
+        mem: &MemoryByteStore,
+        base: &str,
+        width: usize,
+        height: usize,
+        bbox: [f64; 4],
+    ) {
+        let dx = (bbox[2] - bbox[0]) / width as f64;
+        let dy = (bbox[3] - bbox[1]) / height as f64;
+        let xs: Vec<f64> = (0..width).map(|c| bbox[0] + (c as f64 + 0.5) * dx).collect();
+        let ys: Vec<f64> = (0..height).map(|r| bbox[3] - (r as f64 + 0.5) * dy).collect();
+        let vals = vec![42.0_f32; width * height];
+        let zmeta = json!({
+            "zarr_consolidated_format": 1,
+            "metadata": {
+                ".zgroup": { "zarr_format": 2 },
+                ".zattrs": {},
+                "x/.zarray": {
+                    "zarr_format": 2, "shape": [width], "chunks": [width],
+                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                },
+                "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "projection_x_coordinate" },
+                "y/.zarray": {
+                    "zarr_format": 2, "shape": [height], "chunks": [height],
+                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                },
+                "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "projection_y_coordinate" },
+                "band/.zarray": {
+                    "zarr_format": 2, "shape": [height, width], "chunks": [height, width],
+                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+                },
+                "band/.zattrs": {
+                    "_ARRAY_DIMENSIONS": ["y", "x"],
+                    "proj:code": "EPSG:32610"
+                }
+            }
+        });
+        mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
+        mem.insert(format!("{base}/x/0"), f64_le_bytes(&xs));
+        mem.insert(format!("{base}/y/0"), f64_le_bytes(&ys));
+        mem.insert(format!("{base}/band/0.0"), f32_le_bytes(&vals));
+    }
+
+    #[tokio::test]
+    async fn zarr_and_geotiff_line_length_is_physical_metres_and_resolution_invariant() {
+        use cogzilla_raster::SampleType;
+        use cogzilla_tiff::geotiff::{
+            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
+        };
+        use crate::zonal_native::compute_native_exact_polygon_stats;
+
+        let bbox = [500_000.0, 4_200_000.0, 500_600.0, 4_200_600.0];
+        let utm = CrsModel::from_epsg(32610).expect("UTM 10N");
+        let (lon0, lat0) = utm.to_lonlat_deg(500_120.0, 4_200_300.0);
+        let (lon1, lat1) = utm.to_lonlat_deg(500_420.0, 4_200_300.0);
+        let line_json = json!({
+            "type": "LineString",
+            "coordinates": [[lon0, lat0], [lon1, lat1]]
+        });
+        let (mask, _) = PolygonMask::from_geojson_in_crs(&line_json, None).expect("line mask");
+
+        let mem = MemoryByteStore::new();
+        insert_v2_utm_store(&mem, "mem://utm30.zarr", 20, 20, bbox);
+        insert_v2_utm_store(&mem, "mem://utm60.zarr", 10, 10, bbox);
+
+        let make_utm_cog = |w: u32, h: u32| -> Vec<u8> {
+            let vals = vec![42.0_f32; (w * h) as usize];
+            let raw = f32_le_bytes(&vals);
+            write_geotiff_typed_f32_chw_with_options(
+                &raw,
+                SampleType::Float32,
+                None,
+                None,
+                |v| v,
+                GeoTiffGridSpec {
+                    width: w,
+                    height: h,
+                    bbox,
+                    epsg: 32610,
+                    return_mask: false,
+                    options: GeoTiffWriteOptions::default(),
+                },
+            )
+            .to_vec()
+        };
+        mem.insert("mem://utm30.tif", make_utm_cog(20, 20));
+        mem.insert("mem://utm60.tif", make_utm_cog(10, 10));
+
+        let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
+        let opts = StatsOptions::default();
+
+        let zarr30 = ctx
+            .open_zarr("mem://utm30.zarr", Some("band"), None, &ZarrOpenOpts::default_pinned())
+            .await
+            .expect("open zarr 30m");
+        let zarr60 = ctx
+            .open_zarr("mem://utm60.zarr", Some("band"), None, &ZarrOpenOpts::default_pinned())
+            .await
+            .expect("open zarr 60m");
+
+        let z30_stats = zarr30
+            .mask_statistics_json(&mask, true, false, None, &opts, false)
+            .await
+            .expect("zarr 30m stats");
+        let z30_unweighted_stats = zarr30
+            .mask_statistics_json(&mask, false, false, None, &opts, false)
+            .await
+            .expect("zarr 30m unweighted stats");
+        let z60_stats = zarr60
+            .mask_statistics_json(&mask, true, false, None, &opts, false)
+            .await
+            .expect("zarr 60m stats");
+
+        let cog30 = ctx.open_cog("mem://utm30.tif").await.expect("open cog 30m");
+        let cog60 = ctx.open_cog("mem://utm60.tif").await.expect("open cog 60m");
+        let c30_stats = compute_native_exact_polygon_stats(
+            &ctx,
+            &cog30,
+            &utm,
+            &mask,
+            0,
+            false,
+            None,
+            &opts,
+        )
+        .await
+        .expect("cog 30m stats")
+        .expect("native cog 30m");
+        let c60_stats = compute_native_exact_polygon_stats(
+            &ctx,
+            &cog60,
+            &utm,
+            &mask,
+            0,
+            false,
+            None,
+            &opts,
+        )
+        .await
+        .expect("cog 60m stats")
+        .expect("native cog 60m");
+
+        let z30_len = z30_stats["b1"]["length"].as_f64().expect("zarr 30m length");
+        let z30_unw_len = z30_unweighted_stats["b1"]["length"]
+            .as_f64()
+            .expect("zarr 30m unweighted length");
+        let z60_len = z60_stats["b1"]["length"].as_f64().expect("zarr 60m length");
+        let c30_len = c30_stats["b1"]["length"].as_f64().expect("cog 30m length");
+        let c60_len = c60_stats["b1"]["length"].as_f64().expect("cog 60m length");
+
+        for (label, len) in [
+            ("zarr 30m", z30_len),
+            ("zarr 30m unweighted", z30_unw_len),
+            ("zarr 60m", z60_len),
+            ("cog 30m", c30_len),
+            ("cog 60m", c60_len),
+        ] {
+            assert!(
+                (len - 300.0).abs() < 1.0,
+                "{label} length expected ~300 m (physical metres, not pixels), got {len}"
+            );
+        }
+        assert!(
+            (z30_len - c30_len).abs() < 1e-6,
+            "Zarr 30m ({z30_len}) must match GeoTIFF 30m ({c30_len})"
+        );
+        assert!(
+            (z60_len - c60_len).abs() < 1e-6,
+            "Zarr 60m ({z60_len}) must match GeoTIFF 60m ({c60_len})"
+        );
+        assert!(
+            (z30_len - z60_len).abs() < 1e-2,
+            "line length must stay invariant across 30m ({z30_len}) vs 60m ({z60_len}) grids"
+        );
+        assert!(
+            (z30_len - z30_unw_len).abs() < 1e-9,
+            "unweighted line length ({z30_unw_len}) must still report physical metres ({z30_len})"
+        );
+    }
+
+    #[tokio::test]
+    async fn zarr_single_slice_and_streaming_timeseries_share_polygon_denominator() {
+        let mem = MemoryByteStore::new();
+        let base = "mem://poly_denom.zarr";
+        let zmeta = json!({
+            "zarr_consolidated_format": 1,
+            "metadata": {
+                ".zgroup": { "zarr_format": 2 },
+                ".zattrs": {},
+                "time/.zarray": {
+                    "zarr_format": 2, "shape": [1], "chunks": [1],
+                    "dtype": "<i8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                },
+                "time/.zattrs": {
+                    "_ARRAY_DIMENSIONS": ["time"],
+                    "standard_name": "time",
+                    "units": "days since 2024-01-01"
+                },
+                "x/.zarray": {
+                    "zarr_format": 2, "shape": [2], "chunks": [2],
+                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                },
+                "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
+                "y/.zarray": {
+                    "zarr_format": 2, "shape": [2], "chunks": [2],
+                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                },
+                "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
+                "val/.zarray": {
+                    "zarr_format": 2, "shape": [1, 2, 2], "chunks": [1, 2, 2],
+                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+                },
+                "val/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "y", "x"] }
+            }
+        });
+        mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
+        mem.insert(format!("{base}/time/0"), 0_i64.to_le_bytes().to_vec());
+        // Pixel (col=0, row=0) covers x in [0, 1], y in [1, 2] -> valid (10.0)
+        // Pixel (col=1, row=0) covers x in [1, 2], y in [1, 2] -> masked (NaN)
+        mem.insert(format!("{base}/x/0"), f64_le_bytes(&[0.5, 1.5]));
+        mem.insert(format!("{base}/y/0"), f64_le_bytes(&[1.5, 0.5]));
+        mem.insert(
+            format!("{base}/val/0.0.0"),
+            f32_le_bytes(&[10.0, f32::NAN, 20.0, 30.0]),
+        );
+
+        let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
+        let reader = ctx
+            .open_zarr(base, Some("val"), None, &ZarrOpenOpts::default_pinned())
+            .await
+            .expect("open zarr");
+
+        // Covers 1 whole valid pixel (1.0 px) + 1/4 of a masked pixel (0.25 px) = 1.25 px total.
+        let poly_json = json!({
+            "type": "Polygon",
+            "coordinates": [[[0.0, 1.0], [1.25, 1.0], [1.25, 2.0], [0.0, 2.0], [0.0, 1.0]]]
+        });
+        let (mask, _) = PolygonMask::from_geojson_in_crs(&poly_json, None).expect("poly mask");
+        let opts = StatsOptions::default();
+
+        let single = reader
+            .mask_statistics_json(&mask, false, false, None, &opts, false)
+            .await
+            .expect("single-slice stats");
+        let ts = reader
+            .timeseries_over_zones(&[], true, &[mask], false, None, false, &opts)
+            .await
+            .expect("1-timestep streaming timeseries");
+
+        assert_eq!(ts.times.len(), 1);
+        assert_eq!(ts.zones.len(), 1);
+        assert_eq!(ts.zones[0].len(), 1);
+
+        let single_vp = single["b1"]["valid_percent"].as_f64().unwrap();
+        let single_mp = single["b1"]["masked_pixels"].as_f64().unwrap();
+        let ts_vp = ts.zones[0][0]["valid_percent"].as_f64().unwrap();
+        let ts_mp = ts.zones[0][0]["masked_pixels"].as_f64().unwrap();
+
+        assert!(
+            (single_vp - 80.0).abs() < 1e-9,
+            "single-slice valid_percent expected 80.0, got {single_vp}"
+        );
+        assert!(
+            (single_mp - 0.25).abs() < 1e-9,
+            "single-slice masked_pixels expected 0.25, got {single_mp}"
+        );
+        assert!(
+            (ts_vp - 80.0).abs() < 1e-9,
+            "streaming timeseries valid_percent expected 80.0, got {ts_vp}"
+        );
+        assert!(
+            (ts_mp - 0.25).abs() < 1e-9,
+            "streaming timeseries masked_pixels expected 0.25, got {ts_mp}"
+        );
+        assert_eq!(single_vp, ts_vp);
+        assert_eq!(single_mp, ts_mp);
+    }
 }

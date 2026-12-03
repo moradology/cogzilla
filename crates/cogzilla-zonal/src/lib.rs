@@ -112,7 +112,8 @@ pub use self::coverage::{
     geo_ring_lon_shifts, geom_kind_for_mask, insert_empty_geom_fields, lonlat_to_dataset_crs,
     polygon_total_area_px, polygon_union_area_px, lon_period_px, PlanarParts, project_mask_to_ifd,
     rasterize_exact_coverage,
-    rasterize_line_geodesic_lengths_m, ring_area_px, ring_lon_shifts, snap_near_int,
+    rasterize_line_geodesic_lengths_m, rasterize_line_geodesic_lengths_m_with, ring_area_px,
+    ring_lon_shifts, snap_near_int,
     wgs84_authalic_q, wgs84_geographic_cell_area_m2, wgs84_radii_and_cos,
 };
 pub use self::crs::parse_coord_crs_with_epsg;
@@ -125,7 +126,8 @@ pub use self::polygon::{
     PolygonMask, extract_geojson_crs, zone_geometry_to_geojson, zone_value_to_json,
 };
 pub use self::reducers::{
-    StreamingZonalAcc, WeightedStatsParams, compute_exact_grid_polygon_stats,
+    PreparedZonalGeom, StreamingZonalAcc, WeightedGeom, WeightedStatsParams,
+    compute_exact_grid_polygon_stats,
     compute_exact_grid_polygon_stats_f64, compute_exact_grid_polygon_stats_in_crs,
     compute_exact_grid_polygon_stats_in_crs_f64, compute_weighted_band_stats_with_params,
     compute_weighted_f64_band_stats_with_params, sort_f32_radix,

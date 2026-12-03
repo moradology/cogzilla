@@ -84,21 +84,10 @@ pub fn wgs84_radii_and_cos(lat_deg: f64) -> (f64, f64, f64) {
     (rm, rn, phi.cos().abs())
 }
 
-/// WGS84 ellipsoidal arc length (metres) of a short segment between two pixel coordinates
-/// `(px0, py0)` and `(px1, py1)` using WGS84 meridional and prime-vertical radii of curvature.
+/// WGS84 ellipsoidal arc length (metres) of a short segment between two `(lon, lat)` degree
+/// coordinates using WGS84 meridional and prime-vertical radii of curvature.
 #[inline]
-fn wgs84_segment_length_m(
-    crs: &CrsModel,
-    p2c: &Affine2D,
-    px0: f64,
-    py0: f64,
-    px1: f64,
-    py1: f64,
-) -> f64 {
-    let (sx0, sy0) = p2c.forward(px0, py0);
-    let (sx1, sy1) = p2c.forward(px1, py1);
-    let (lo0, la0) = crs.to_lonlat_deg(sx0, sy0);
-    let (lo1, la1) = crs.to_lonlat_deg(sx1, sy1);
+fn wgs84_lonlat_segment_length_m(lo0: f64, la0: f64, lo1: f64, la1: f64) -> f64 {
     if !(lo0.is_finite() && la0.is_finite() && lo1.is_finite() && la1.is_finite()) {
         return 0.0;
     }
@@ -170,7 +159,7 @@ fn wgs84_projected_pixel_area_m2(crs: &CrsModel, p2c: &Affine2D, col: f64, row: 
 }
 
 /// Ellipsoidal pixel ground-area model over a native pixel window `[c0..c0+win_w) × [r0..r0+win_h)`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum PixelAreaModel {
     /// Constant area per pixel (variation `< 1e-6` across the window, e.g. small UTM polygon).
     /// Allows skipping per-pixel area weighting in mean/std/quantiles (zero overhead).
@@ -950,16 +939,19 @@ fn for_each_clipped_line_cell_segment(
 }
 
 /// Compute per-cell WGS84 geodesic segment lengths (metres) for `LineString` / `MultiLineString`
-/// features over `[c0..c0+win_w) × [r0..r0+win_h)`.
-pub fn rasterize_line_geodesic_lengths_m(
+/// features over `[c0..c0+win_w) × [r0..r0+win_h)` using a caller-supplied pixel-to-`(lon, lat)`
+/// mapping.
+pub fn rasterize_line_geodesic_lengths_m_with<F>(
     lines_px: &[Vec<(f64, f64)>],
-    crs: &CrsModel,
-    p2c: &Affine2D,
     c0: usize,
     r0: usize,
     win_w: usize,
     win_h: usize,
-) -> Vec<f64> {
+    mut pixel_to_lonlat: F,
+) -> Vec<f64>
+where
+    F: FnMut(f64, f64) -> (f64, f64),
+{
     let mut len_m = vec![0.0_f64; win_w * win_h];
     if win_w == 0 || win_h == 0 || lines_px.is_empty() {
         return len_m;
@@ -973,10 +965,29 @@ pub fn rasterize_line_geodesic_lengths_m(
         win_h,
         &mut t_breaks,
         |idx, ax, ay, bx, by, _seg_len| {
-            len_m[idx] += wgs84_segment_length_m(crs, p2c, ax, ay, bx, by);
+            let (lo0, la0) = pixel_to_lonlat(ax, ay);
+            let (lo1, la1) = pixel_to_lonlat(bx, by);
+            len_m[idx] += wgs84_lonlat_segment_length_m(lo0, la0, lo1, la1);
         },
     );
     len_m
+}
+
+/// Compute per-cell WGS84 geodesic segment lengths (metres) for `LineString` / `MultiLineString`
+/// features over `[c0..c0+win_w) × [r0..r0+win_h)` on an affine grid.
+pub fn rasterize_line_geodesic_lengths_m(
+    lines_px: &[Vec<(f64, f64)>],
+    crs: &CrsModel,
+    p2c: &Affine2D,
+    c0: usize,
+    r0: usize,
+    win_w: usize,
+    win_h: usize,
+) -> Vec<f64> {
+    rasterize_line_geodesic_lengths_m_with(lines_px, c0, r0, win_w, win_h, |px, py| {
+        let (sx, sy) = p2c.forward(px, py);
+        crs.to_lonlat_deg(sx, sy)
+    })
 }
 
 /// Exact shoelace area (in squared native IFD pixels) of a single polygon ring.

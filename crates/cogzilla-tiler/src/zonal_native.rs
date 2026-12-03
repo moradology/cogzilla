@@ -9,8 +9,8 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::{IfdMeta, PlanarConfig};
 use cogzilla_zonal::{
-    COV_EPS, HistDtype, PixelAreaModel, PolygonMask, ProjectedMaskWindow, StatsOptions,
-    WeightedStatsParams, ZonalGeomKind, compute_f32_band_stats,
+    COV_EPS, HistDtype, PixelAreaModel, PolygonMask, PreparedZonalGeom, ProjectedMaskWindow,
+    StatsOptions, WeightedStatsParams, ZonalGeomKind, compute_f32_band_stats,
     compute_weighted_band_stats_with_params, compute_weighted_f64_band_stats_with_params,
     geom_kind_for_mask, insert_empty_geom_fields, polygon_union_area_px, project_mask_to_ifd,
     rasterize_exact_coverage,
@@ -373,11 +373,8 @@ fn indexed_stats_object(vals: Vec<serde_json::Value>) -> serde_json::Value {
 /// Precomputed exact geometry coverage, ellipsoidal pixel area model, and geodesic line lengths
 /// for a native-grid zonal window.
 pub(crate) struct ExactGeomContext {
-    pub geom_kind: ZonalGeomKind,
-    pub total_poly_area_px: Option<f64>,
+    pub geom: PreparedZonalGeom,
     pub cov: Vec<f64>,
-    pub line_len_m: Option<Vec<f64>>,
-    pub area_model: PixelAreaModel,
     pub win_w: usize,
     pub win_h: usize,
     pub n_px: usize,
@@ -388,24 +385,17 @@ impl ExactGeomContext {
         proj: &ProjectedMaskWindow,
         crs: &CrsModel,
         p2c: &Affine2D,
-        non_poly_area: f64,
+        _non_poly_area: f64,
     ) -> Self {
         let (win_w, win_h) = (proj.c1 - proj.c0, proj.r1 - proj.r0);
-        let geom_kind = if !proj.polys_px.is_empty() {
-            ZonalGeomKind::Polygon
-        } else if !proj.lines_px.is_empty() {
-            ZonalGeomKind::Line
-        } else {
-            ZonalGeomKind::Point
-        };
         let cov = rasterize_exact_coverage(
             &proj.polys_px, &proj.lines_px, &proj.pts_px, proj.c0, proj.r0, win_w, win_h,
         );
-        let total_poly_area_px = (geom_kind == ZonalGeomKind::Polygon).then(|| {
+        let geom = if !proj.polys_px.is_empty() {
             let polygons_only = proj.lines_px.is_empty()
                 && proj.pts_px.is_empty()
                 && proj.planar.coverage_matches();
-            polygon_union_area_px(
+            let total_area_px = Some(polygon_union_area_px(
                 &proj.planar.polys_px,
                 proj.poly_area_px,
                 proj.planar.lon_period_px,
@@ -414,22 +404,30 @@ impl ExactGeomContext {
                 proj.r0,
                 win_w,
                 win_h,
-            )
-        });
-        let line_len_m = (geom_kind == ZonalGeomKind::Line).then(|| {
-            rasterize_line_geodesic_lengths_m(&proj.lines_px, crs, p2c, proj.c0, proj.r0, win_w, win_h)
-        });
-        let area_model = if geom_kind == ZonalGeomKind::Polygon {
-            PixelAreaModel::build(crs, p2c, proj.c0, proj.r0, win_w, win_h)
+            ));
+            let area_model = PixelAreaModel::build(crs, p2c, proj.c0, proj.r0, win_w, win_h);
+            PreparedZonalGeom::Polygon {
+                area_model,
+                total_area_px,
+            }
+        } else if !proj.lines_px.is_empty() {
+            PreparedZonalGeom::Line {
+                line_len_m: rasterize_line_geodesic_lengths_m(
+                    &proj.lines_px,
+                    crs,
+                    p2c,
+                    proj.c0,
+                    proj.r0,
+                    win_w,
+                    win_h,
+                ),
+            }
         } else {
-            PixelAreaModel::Constant(non_poly_area)
+            PreparedZonalGeom::Point
         };
         Self {
-            geom_kind,
-            total_poly_area_px,
+            geom,
             cov,
-            line_len_m,
-            area_model,
             win_w,
             win_h,
             n_px: win_w.saturating_mul(win_h),
@@ -441,11 +439,8 @@ impl ExactGeomContext {
             cov: &self.cov,
             win_w: self.win_w,
             win_h: self.win_h,
-            area_model: &self.area_model,
+            geom: self.geom.as_weighted_geom(),
             area_weighted: opts.area_weighted,
-            geom_kind: self.geom_kind,
-            line_len_m: self.line_len_m.as_deref(),
-            total_geom_area_px: self.total_poly_area_px,
             description: desc,
             opts,
         }
@@ -466,12 +461,16 @@ impl ExactGeomContext {
         pairs: &[(&str, &[f32])],
         opts: &StatsOptions,
     ) -> Option<Vec<serde_json::Value>> {
-        if self.geom_kind != ZonalGeomKind::Polygon {
+        let PreparedZonalGeom::Polygon {
+            area_model,
+            total_area_px,
+        } = &self.geom
+        else {
             return None;
-        }
+        };
         let vals = try_gpu_weighted_polygon_bands(
-            gpu?, pairs, &self.cov, self.win_w, self.win_h, &self.area_model,
-            self.total_poly_area_px, opts,
+            gpu?, pairs, &self.cov, self.win_w, self.win_h, area_model,
+            *total_area_px, opts,
         )?;
         stats.gpu_dispatches.fetch_add(vals.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Some(vals)
@@ -487,7 +486,10 @@ impl ExactGeomContext {
         gpu: Option<&GpuBackend>,
         stats: &EngineStats,
     ) -> serde_json::Value {
-        if self.geom_kind == ZonalGeomKind::Polygon
+        if let PreparedZonalGeom::Polygon {
+            area_model,
+            total_area_px,
+        } = &self.geom
             && let Some(gpu) = gpu
             && let Some(vals) = try_gpu_weighted_polygon_exprs(
                 gpu,
@@ -497,8 +499,8 @@ impl ExactGeomContext {
                     cov: &self.cov,
                     win_w: self.win_w,
                     win_h: self.win_h,
-                    area_model: &self.area_model,
-                    total_poly_area_px: self.total_poly_area_px,
+                    area_model,
+                    total_poly_area_px: *total_area_px,
                     opts,
                     band_dtype,
                 },
@@ -918,11 +920,11 @@ mod tests {
             blocks_y: 1,
         };
         let geom = ExactGeomContext {
-            geom_kind: ZonalGeomKind::Polygon,
-            total_poly_area_px: Some(6.0),
+            geom: PreparedZonalGeom::Polygon {
+                area_model: PixelAreaModel::Constant(1.0),
+                total_area_px: Some(6.0),
+            },
             cov: vec![1.0; 6],
-            line_len_m: None,
-            area_model: PixelAreaModel::Constant(1.0),
             win_w: 3,
             win_h: 2,
             n_px: 6,

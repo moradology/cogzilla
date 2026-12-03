@@ -9,12 +9,13 @@ use cogzilla_zarr::{
     ZarrGrid, ZarrStore,
 };
 use cogzilla_zonal::{
-    COV_EPS, HistDtype, PIXEL_SET_EPS, PixelAreaModel, PolygonMask, RingToPixelOpts, StatsOptions,
-    WeightedStatsParams, ZonalGeomKind, compute_weighted_band_stats_with_params,
-    compute_weighted_f64_band_stats_with_params, densify_ring_lonlat_to_pixel,
-    densify_ring_lonlat_with, lonlat_to_dataset_crs, polygon_total_area_px,
-    polygon_union_area_px, lon_period_px, rasterize_exact_coverage, PlanarParts, ring_lon_shifts, wgs84_geographic_cell_area_m2,
-    wgs84_radii_and_cos,
+    COV_EPS, HistDtype, PIXEL_SET_EPS, PixelAreaModel, PlanarParts, PolygonMask, PreparedZonalGeom,
+    RingToPixelOpts, StatsOptions, WeightedStatsParams, ZonalGeomKind,
+    compute_weighted_band_stats_with_params, compute_weighted_f64_band_stats_with_params,
+    densify_ring_lonlat_to_pixel, densify_ring_lonlat_with, lon_period_px, lonlat_to_dataset_crs,
+    polygon_total_area_px, polygon_union_area_px, rasterize_exact_coverage,
+    rasterize_line_geodesic_lengths_m, rasterize_line_geodesic_lengths_m_with, ring_lon_shifts,
+    wgs84_geographic_cell_area_m2, wgs84_radii_and_cos,
 };
 use serde_json::Value;
 
@@ -44,7 +45,7 @@ pub struct ZoneChunkSlot {
     pub in_set_count: usize,
 }
 
-/// Pre-rasterized exact analytical coverage & ellipsoidal area model for a Zarr zonal query,
+/// Pre-rasterized exact analytical coverage & physical geometry measures for a Zarr zonal query,
 /// shared between single-slice zonal stats and chunk-amortized zonal timeseries (#797).
 #[derive(Debug)]
 pub struct PreparedZarrZone {
@@ -53,9 +54,7 @@ pub struct PreparedZarrZone {
     pub win_w: usize,
     pub win_h: usize,
     pub cov: Vec<f64>,
-    pub area_model: PixelAreaModel,
-    pub geom_kind: ZonalGeomKind,
-    pub total_poly_area_px: Option<f64>,
+    pub geom: PreparedZonalGeom,
 }
 
 impl PreparedZarrZone {
@@ -156,18 +155,11 @@ impl PreparedZarrZone {
         let win_h = r1.saturating_sub(r0).max(1);
 
         let cov = rasterize_exact_coverage(&px_polys, &px_lines, &px_points, c0, r0, win_w, win_h);
-        let geom_kind = if !px_polys.is_empty() {
-            ZonalGeomKind::Polygon
-        } else if !px_lines.is_empty() {
-            ZonalGeomKind::Line
-        } else {
-            ZonalGeomKind::Point
-        };
-        let area_model = build_zarr_pixel_area_model(geo, c0, r0, win_w, win_h);
-        let total_poly_area_px = (geom_kind == ZonalGeomKind::Polygon).then(|| {
+        let geom = if !px_polys.is_empty() {
+            let area_model = build_zarr_pixel_area_model(geo, c0, r0, win_w, win_h);
             let polygons_only =
                 px_lines.is_empty() && px_points.is_empty() && planar.coverage_matches();
-            polygon_union_area_px(
+            let total_area_px = Some(polygon_union_area_px(
                 &planar.polys_px,
                 parts_area_px,
                 planar.lon_period_px,
@@ -176,18 +168,53 @@ impl PreparedZarrZone {
                 r0,
                 win_w,
                 win_h,
-            )
-        });
+            ));
+            PreparedZonalGeom::Polygon {
+                area_model,
+                total_area_px,
+            }
+        } else if !px_lines.is_empty() {
+            let line_len_m = rasterize_zarr_line_lengths_m(&px_lines, geo, c0, r0, win_w, win_h);
+            PreparedZonalGeom::Line { line_len_m }
+        } else {
+            PreparedZonalGeom::Point
+        };
         Ok(Some(Self {
             c0,
             r0,
             win_w,
             win_h,
             cov,
-            area_model,
-            geom_kind,
-            total_poly_area_px,
+            geom,
         }))
+    }
+
+    #[inline]
+    pub fn geom_kind(&self) -> ZonalGeomKind {
+        self.geom.kind()
+    }
+
+    #[inline]
+    pub fn total_poly_area_px(&self) -> Option<f64> {
+        self.geom.total_poly_area_px()
+    }
+
+    #[inline]
+    pub fn weighted_params<'a>(
+        &'a self,
+        area_weighted: bool,
+        description: &'a str,
+        opts: &'a StatsOptions,
+    ) -> WeightedStatsParams<'a> {
+        WeightedStatsParams {
+            cov: &self.cov,
+            win_w: self.win_w,
+            win_h: self.win_h,
+            geom: self.geom.as_weighted_geom(),
+            area_weighted,
+            description,
+            opts,
+        }
     }
 
     /// Group covered pixels (`cov > COV_EPS`) by `(tx, ty)` spatial chunk, pruning all
@@ -198,9 +225,11 @@ impl PreparedZarrZone {
         tile_h: usize,
         area_weighted: bool,
     ) -> Vec<ZoneChunkSlot> {
-        let use_area_w = self.geom_kind == ZonalGeomKind::Polygon
-            && area_weighted
-            && !self.area_model.is_constant();
+        let use_area_w = matches!(
+            &self.geom,
+            PreparedZonalGeom::Polygon { area_model, .. }
+                if area_weighted && !area_model.is_constant()
+        );
         let mut by_chunk: BTreeMap<(u32, u32), Vec<ZoneChunkPixel>> = BTreeMap::new();
         for dy in 0..self.win_h {
             let gy = self.r0 + dy;
@@ -208,19 +237,25 @@ impl PreparedZarrZone {
             let ly = gy % tile_h;
             let row_off = dy * self.win_w;
             for dx in 0..self.win_w {
-                let c = self.cov[row_off + dx];
+                let idx = row_off + dx;
+                let c = self.cov[idx];
                 if c <= COV_EPS {
                     continue;
                 }
                 let gx = self.c0 + dx;
                 let tx = (gx / tile_w) as u32;
                 let lx = gx % tile_w;
-                let area_m2 = if self.geom_kind == ZonalGeomKind::Polygon {
-                    c * self.area_model.area_at(dx, dy)
-                } else {
-                    0.0
+                let (area_m2, weight) = match &self.geom {
+                    PreparedZonalGeom::Polygon { area_model, .. } => {
+                        let a = c * area_model.area_at(dx, dy);
+                        (a, if use_area_w { a } else { c })
+                    }
+                    PreparedZonalGeom::Line { line_len_m } => {
+                        let lm = line_len_m[idx];
+                        (0.0, if area_weighted && lm > 0.0 { lm } else { c })
+                    }
+                    PreparedZonalGeom::Point => (0.0, c),
                 };
-                let weight = if use_area_w { area_m2 } else { c };
                 let in_pixel_set = c > PIXEL_SET_EPS;
                 by_chunk
                     .entry((ty, tx))
@@ -371,7 +406,10 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
         let mut out = serde_json::Map::with_capacity(exprs.len());
         for (i, (expr_name, prog)) in exprs.iter().enumerate() {
             let eval_pixels = crate::zarr::ops::eval_zarr_expr_plane(prog, &band_planes, win_len);
-            let stat = if zone.geom_kind == ZonalGeomKind::Polygon
+            let stat = if let PreparedZonalGeom::Polygon {
+                area_model,
+                total_area_px,
+            } = &zone.geom
                 && let Some(gpu) = gpu_backend
             {
                 let mut opts_eff = expr_opts.clone();
@@ -382,8 +420,8 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
                     &zone.cov,
                     zone.win_w,
                     zone.win_h,
-                    &zone.area_model,
-                    zone.total_poly_area_px,
+                    area_model,
+                    *total_area_px,
                     &opts_eff,
                 ) && vals.len() == 1
                 {
@@ -394,35 +432,13 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
                 } else {
                     compute_weighted_band_stats_with_params(
                         &eval_pixels,
-                        &WeightedStatsParams {
-                            cov: &zone.cov,
-                            win_w: zone.win_w,
-                            win_h: zone.win_h,
-                            area_model: &zone.area_model,
-                            area_weighted,
-                            geom_kind: zone.geom_kind,
-                            line_len_m: None,
-                            total_geom_area_px: zone.total_poly_area_px,
-                            description: expr_name,
-                            opts: &expr_opts,
-                        },
+                        &zone.weighted_params(area_weighted, expr_name, &expr_opts),
                     )
                 }
             } else {
                 compute_weighted_band_stats_with_params(
                     &eval_pixels,
-                    &WeightedStatsParams {
-                        cov: &zone.cov,
-                        win_w: zone.win_w,
-                        win_h: zone.win_h,
-                        area_model: &zone.area_model,
-                        area_weighted,
-                        geom_kind: zone.geom_kind,
-                        line_len_m: None,
-                        total_geom_area_px: zone.total_poly_area_px,
-                        description: expr_name,
-                        opts: &expr_opts,
-                    },
+                    &zone.weighted_params(area_weighted, expr_name, &expr_opts),
                 )
             };
             out.insert(format!("b{}", i + 1), stat);
@@ -464,18 +480,7 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
             }
             compute_weighted_f64_band_stats_with_params(
                 &pixels,
-                &WeightedStatsParams {
-                    cov: &zone.cov,
-                    win_w: zone.win_w,
-                    win_h: zone.win_h,
-                    area_model: &zone.area_model,
-                    area_weighted,
-                    geom_kind: zone.geom_kind,
-                    line_len_m: None,
-                    total_geom_area_px: zone.total_poly_area_px,
-                    description: var_name,
-                    opts,
-                },
+                &zone.weighted_params(area_weighted, var_name, opts),
             )
         } else {
             let mut pixels = Vec::with_capacity(win_len);
@@ -484,7 +489,10 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
                     pixels.push(src.sample_checked(c as i32, r as i32));
                 }
             }
-            if zone.geom_kind == ZonalGeomKind::Polygon
+            if let PreparedZonalGeom::Polygon {
+                area_model,
+                total_area_px,
+            } = &zone.geom
                 && let Some(gpu) = gpu_backend
             {
                 let mut opts_eff = opts.clone();
@@ -505,8 +513,8 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
                     &zone.cov,
                     zone.win_w,
                     zone.win_h,
-                    &zone.area_model,
-                    zone.total_poly_area_px,
+                    area_model,
+                    *total_area_px,
                     &opts_eff,
                 ) && vals.len() == 1
                 {
@@ -517,35 +525,13 @@ pub async fn compute_zarr_mask_stats_bands<Z: ZarrStore>(
                 } else {
                     compute_weighted_band_stats_with_params(
                         &pixels,
-                        &WeightedStatsParams {
-                            cov: &zone.cov,
-                            win_w: zone.win_w,
-                            win_h: zone.win_h,
-                            area_model: &zone.area_model,
-                            area_weighted,
-                            geom_kind: zone.geom_kind,
-                            line_len_m: None,
-                            total_geom_area_px: zone.total_poly_area_px,
-                            description: var_name,
-                            opts,
-                        },
+                        &zone.weighted_params(area_weighted, var_name, opts),
                     )
                 }
             } else {
                 compute_weighted_band_stats_with_params(
                     &pixels,
-                    &WeightedStatsParams {
-                        cov: &zone.cov,
-                        win_w: zone.win_w,
-                        win_h: zone.win_h,
-                        area_model: &zone.area_model,
-                        area_weighted,
-                        geom_kind: zone.geom_kind,
-                        line_len_m: None,
-                        total_geom_area_px: zone.total_poly_area_px,
-                        description: var_name,
-                        opts,
-                    },
+                    &zone.weighted_params(area_weighted, var_name, opts),
                 )
             }
         };
@@ -707,6 +693,29 @@ fn build_zarr_per_cell(
         return PixelAreaModel::Constant(mean_a);
     }
     PixelAreaModel::PerCell { vals, win_w }
+}
+
+/// Compute per-cell physical WGS84 geodesic line lengths (metres) over
+/// `[c0..c0+win_w) × [r0..r0+win_h)` for any [`ZarrGeo`] grid (`Regular`, `Rectilinear1D`,
+/// or `Curvilinear2D`).
+pub fn rasterize_zarr_line_lengths_m(
+    lines_px: &[Vec<(f64, f64)>],
+    geo: &ZarrGeo,
+    c0: usize,
+    r0: usize,
+    win_w: usize,
+    win_h: usize,
+) -> Vec<f64> {
+    if let Some(aff) = geo.regular_affine() {
+        return rasterize_line_geodesic_lengths_m(lines_px, &geo.crs.model, aff, c0, r0, win_w, win_h);
+    }
+    rasterize_line_geodesic_lengths_m_with(lines_px, c0, r0, win_w, win_h, |px, py| {
+        let (sx, sy) = geo.pixel_to_crs(px, py);
+        if !(sx.is_finite() && sy.is_finite()) {
+            return (f64::NAN, f64::NAN);
+        }
+        geo.crs.model.to_lonlat_deg(sx, sy)
+    })
 }
 
 /// Build a [`PixelAreaModel`] for any [`ZarrGeo`] grid over `[c0..c0+win_w, r0..r0+win_h)`.

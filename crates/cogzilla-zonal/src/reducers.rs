@@ -140,6 +140,96 @@ impl ZonalSample for f64 {
     }
 }
 
+/// Borrowed geometry kind and required physical measures for weighted zonal reduction.
+///
+/// Carrying per-cell physical lengths (`line_len_m`) inside [`Self::Line`] makes it impossible
+/// for a caller to omit them and silently publish pixel-space coverage as physical metres.
+#[derive(Debug, Clone, Copy)]
+pub enum WeightedGeom<'a> {
+    Polygon {
+        area_model: &'a PixelAreaModel,
+        total_area_px: Option<f64>,
+    },
+    Line {
+        /// Per-cell physical line lengths in metres (length `win_w * win_h`).
+        line_len_m: &'a [f64],
+    },
+    Point,
+}
+
+impl WeightedGeom<'_> {
+    #[inline]
+    pub fn kind(&self) -> ZonalGeomKind {
+        match self {
+            Self::Polygon { .. } => ZonalGeomKind::Polygon,
+            Self::Line { .. } => ZonalGeomKind::Line,
+            Self::Point => ZonalGeomKind::Point,
+        }
+    }
+
+    #[inline]
+    pub fn total_poly_area_px(&self) -> Option<f64> {
+        match self {
+            Self::Polygon { total_area_px, .. } => *total_area_px,
+            Self::Line { .. } | Self::Point => None,
+        }
+    }
+}
+
+/// Owned geometry kind and required physical measures for a prepared zonal window.
+///
+/// Carrying per-cell physical lengths (`line_len_m`) inside [`Self::Line`] guarantees that
+/// prepared line zones always hold physical metre lengths rather than falling back to
+/// pixel-space coverage.
+#[derive(Debug, Clone)]
+pub enum PreparedZonalGeom {
+    Polygon {
+        area_model: PixelAreaModel,
+        total_area_px: Option<f64>,
+    },
+    Line {
+        /// Per-cell physical line lengths in metres (length `win_w * win_h`).
+        line_len_m: Vec<f64>,
+    },
+    Point,
+}
+
+impl PreparedZonalGeom {
+    #[inline]
+    pub fn kind(&self) -> ZonalGeomKind {
+        match self {
+            Self::Polygon { .. } => ZonalGeomKind::Polygon,
+            Self::Line { .. } => ZonalGeomKind::Line,
+            Self::Point => ZonalGeomKind::Point,
+        }
+    }
+
+    #[inline]
+    pub fn total_poly_area_px(&self) -> Option<f64> {
+        match self {
+            Self::Polygon { total_area_px, .. } => *total_area_px,
+            Self::Line { .. } | Self::Point => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_weighted_geom(&self) -> WeightedGeom<'_> {
+        match self {
+            Self::Polygon {
+                area_model,
+                total_area_px,
+            } => WeightedGeom::Polygon {
+                area_model,
+                total_area_px: *total_area_px,
+            },
+            Self::Line { line_len_m } => WeightedGeom::Line {
+                line_len_m: line_len_m.as_slice(),
+            },
+            Self::Point => WeightedGeom::Point,
+        }
+    }
+}
+
 /// Geometry, weighting, and statistics configuration for weighted zonal band reducers
 /// ([`compute_weighted_band_stats_with_params`] and [`compute_weighted_f64_band_stats_with_params`]).
 #[derive(Debug, Clone, Copy)]
@@ -147,11 +237,8 @@ pub struct WeightedStatsParams<'a> {
     pub cov: &'a [f64],
     pub win_w: usize,
     pub win_h: usize,
-    pub area_model: &'a PixelAreaModel,
+    pub geom: WeightedGeom<'a>,
     pub area_weighted: bool,
-    pub geom_kind: ZonalGeomKind,
-    pub line_len_m: Option<&'a [f64]>,
-    pub total_geom_area_px: Option<f64>,
     pub description: &'a str,
     pub opts: &'a StatsOptions,
 }
@@ -191,20 +278,29 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
         cov,
         win_w,
         win_h,
-        area_model,
+        geom,
         area_weighted,
-        geom_kind,
-        line_len_m,
-        total_geom_area_px,
         description,
         opts,
     } = params;
-    let use_area_w = geom_kind == ZonalGeomKind::Polygon
-        && area_weighted
-        && !area_model.is_constant();
-    let const_poly_area = (geom_kind == ZonalGeomKind::Polygon && area_model.is_constant())
-        .then(|| area_model.area_at(0, 0));
-    let w_eq_c = !(use_area_w || geom_kind == ZonalGeomKind::Line && area_weighted && line_len_m.is_some());
+    let total = win_w * win_h;
+    if let WeightedGeom::Line { line_len_m } = geom {
+        assert!(
+            line_len_m.len() >= total,
+            "WeightedGeom::Line requires physical line_len_m of length >= {total}, got {}",
+            line_len_m.len()
+        );
+    }
+    let geom_kind = geom.kind();
+    let total_geom_area_px = geom.total_poly_area_px();
+    let use_area_w = matches!(geom, WeightedGeom::Polygon { area_model, .. } if area_weighted && !area_model.is_constant());
+    let const_poly_area = match geom {
+        WeightedGeom::Polygon { area_model, .. } if area_model.is_constant() => {
+            Some(area_model.area_at(0, 0))
+        }
+        _ => None,
+    };
+    let w_eq_c = !(use_area_w || (geom_kind == ZonalGeomKind::Line && area_weighted));
     let is_categorical =
         opts.categorical || opts.categories.as_ref().is_some_and(|c| !c.is_empty());
 
@@ -246,7 +342,6 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
         std::collections::BTreeMap::new();
 
     if w_eq_c {
-        let total = win_w * win_h;
         for i in 0..total {
             let c = cov[i];
             if c <= COV_EPS {
@@ -263,12 +358,16 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
                 continue;
             }
             let key_k = vs.to_sort_key();
-            if geom_kind == ZonalGeomKind::Polygon && const_poly_area.is_none() {
-                let dy = i / win_w;
-                let dx = i - dy * win_w;
-                area_valid_m2 += c * area_model.area_at(dx, dy);
-            } else if geom_kind == ZonalGeomKind::Line {
-                length_valid_m += line_len_m.map_or(c, |buf| buf[i]);
+            match geom {
+                WeightedGeom::Polygon { area_model, .. } if const_poly_area.is_none() => {
+                    let dy = i / win_w;
+                    let dx = i - dy * win_w;
+                    area_valid_m2 += c * area_model.area_at(dx, dy);
+                }
+                WeightedGeom::Line { line_len_m } => {
+                    length_valid_m += line_len_m[i];
+                }
+                _ => {}
             }
             valid_pixels_all += 1;
             count_cov += c;
@@ -307,7 +406,7 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
             if is_categorical {
                 let cell_area_m2 = if let Some(a_px) = const_poly_area {
                     c * a_px
-                } else if geom_kind == ZonalGeomKind::Polygon {
+                } else if let WeightedGeom::Polygon { area_model, .. } = geom {
                     let dy = i / win_w;
                     let dx = i - dy * win_w;
                     c * area_model.area_at(dx, dy)
@@ -351,19 +450,19 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
                     continue;
                 }
                 let mut cell_area_m2 = 0.0_f64;
-                let w = match geom_kind {
-                    ZonalGeomKind::Polygon => {
+                let w = match geom {
+                    WeightedGeom::Polygon { area_model, .. } => {
                         let a_px = area_model.area_at(dx, dy);
                         cell_area_m2 = c * a_px;
                         area_valid_m2 += cell_area_m2;
                         if use_area_w { cell_area_m2 } else { c }
                     }
-                    ZonalGeomKind::Line => {
-                        let lm = line_len_m.map_or(c, |buf| buf[i]);
+                    WeightedGeom::Line { line_len_m } => {
+                        let lm = line_len_m[i];
                         length_valid_m += lm;
                         if area_weighted && lm > 0.0 { lm } else { c }
                     }
-                    ZonalGeomKind::Point => c,
+                    WeightedGeom::Point => c,
                 };
                 valid_pixels_all += 1;
                 count_cov += c;
@@ -1182,38 +1281,39 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
     }
 
     let cov = rasterize_exact_coverage(&polys_px, &lines_px, &pts_px, 0, 0, win_w, win_h);
-    let line_len_m = if geom_kind == ZonalGeomKind::Line {
-        Some(rasterize_line_geodesic_lengths_m(
-            &lines_px,
-            grid_crs,
-            &p2c,
-            0,
-            0,
-            win_w,
-            win_h,
-        ))
-    } else {
-        None
+    let geom = match geom_kind {
+        ZonalGeomKind::Polygon => {
+            let area_model = PixelAreaModel::build(grid_crs, &p2c, 0, 0, win_w, win_h);
+            let polygons_only =
+                lines_px.is_empty() && pts_px.is_empty() && planar.coverage_matches();
+            let total_area_px = Some(polygon_union_area_px(
+                &planar.polys_px,
+                total_poly_area_px_val,
+                planar.lon_period_px,
+                polygons_only.then_some(&cov[..]),
+                0,
+                0,
+                win_w,
+                win_h,
+            ));
+            PreparedZonalGeom::Polygon {
+                area_model,
+                total_area_px,
+            }
+        }
+        ZonalGeomKind::Line => PreparedZonalGeom::Line {
+            line_len_m: rasterize_line_geodesic_lengths_m(
+                &lines_px,
+                grid_crs,
+                &p2c,
+                0,
+                0,
+                win_w,
+                win_h,
+            ),
+        },
+        ZonalGeomKind::Point => PreparedZonalGeom::Point,
     };
-    let area_model = if geom_kind == ZonalGeomKind::Polygon {
-        PixelAreaModel::build(grid_crs, &p2c, 0, 0, win_w, win_h)
-    } else {
-        PixelAreaModel::Constant(1.0)
-    };
-    let total_poly_area_px = (geom_kind == ZonalGeomKind::Polygon).then(|| {
-        let polygons_only =
-            lines_px.is_empty() && pts_px.is_empty() && planar.coverage_matches();
-        polygon_union_area_px(
-            &planar.polys_px,
-            total_poly_area_px_val,
-            planar.lon_period_px,
-            polygons_only.then_some(&cov[..]),
-            0,
-            0,
-            win_w,
-            win_h,
-        )
-    });
 
     let mut out = serde_json::Map::new();
     for &(key, desc, plane) in planes {
@@ -1225,11 +1325,8 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
                     cov: &cov,
                     win_w,
                     win_h,
-                    area_model: &area_model,
+                    geom: geom.as_weighted_geom(),
                     area_weighted: opts.area_weighted,
-                    geom_kind,
-                    line_len_m: line_len_m.as_deref(),
-                    total_geom_area_px: total_poly_area_px,
                     description: desc,
                     opts,
                 },
@@ -1345,11 +1442,11 @@ mod tests {
                 cov: &ct,
                 win_w: 1,
                 win_h: 1,
-                area_model: &PixelAreaModel::Constant(900.0),
+                geom: WeightedGeom::Polygon {
+                    area_model: &PixelAreaModel::Constant(900.0),
+                    total_area_px: None,
+                },
                 area_weighted: true,
-                geom_kind: ZonalGeomKind::Polygon,
-                line_len_m: None,
-                total_geom_area_px: None,
                 description: "b1",
                 opts: &StatsOptions::default(),
             },
@@ -1404,11 +1501,11 @@ mod tests {
                 cov: &cov,
                 win_w,
                 win_h,
-                area_model: &area_model,
+                geom: WeightedGeom::Polygon {
+                    area_model: &area_model,
+                    total_area_px: None,
+                },
                 area_weighted: true,
-                geom_kind: ZonalGeomKind::Polygon,
-                line_len_m: None,
-                total_geom_area_px: None,
                 description: "lat",
                 opts: &default_opts,
             },
@@ -1419,11 +1516,11 @@ mod tests {
                 cov: &cov,
                 win_w,
                 win_h,
-                area_model: &area_model,
+                geom: WeightedGeom::Polygon {
+                    area_model: &area_model,
+                    total_area_px: None,
+                },
                 area_weighted: false,
-                geom_kind: ZonalGeomKind::Polygon,
-                line_len_m: None,
-                total_geom_area_px: None,
                 description: "lat",
                 opts: &default_opts,
             },
@@ -1498,11 +1595,11 @@ mod tests {
                 cov: &cov,
                 win_w: win,
                 win_h: win,
-                area_model: &PixelAreaModel::Constant(900.0),
+                geom: WeightedGeom::Polygon {
+                    area_model: &PixelAreaModel::Constant(900.0),
+                    total_area_px: None,
+                },
                 area_weighted: true,
-                geom_kind: ZonalGeomKind::Polygon,
-                line_len_m: None,
-                total_geom_area_px: None,
                 description: "b1",
                 opts: &opts,
             },
@@ -1525,11 +1622,11 @@ mod tests {
                 cov: &cat_cov,
                 win_w: 40,
                 win_h: 40,
-                area_model: &PixelAreaModel::Constant(900.0),
+                geom: WeightedGeom::Polygon {
+                    area_model: &PixelAreaModel::Constant(900.0),
+                    total_area_px: None,
+                },
                 area_weighted: true,
-                geom_kind: ZonalGeomKind::Polygon,
-                line_len_m: None,
-                total_geom_area_px: None,
                 description: "b1",
                 opts: &cat_opts,
             },
@@ -1548,11 +1645,11 @@ mod tests {
                 cov: &cat_cov,
                 win_w: 40,
                 win_h: 40,
-                area_model: &PixelAreaModel::Constant(900.0),
+                geom: WeightedGeom::Polygon {
+                    area_model: &PixelAreaModel::Constant(900.0),
+                    total_area_px: None,
+                },
                 area_weighted: true,
-                geom_kind: ZonalGeomKind::Polygon,
-                line_len_m: None,
-                total_geom_area_px: None,
                 description: "b1",
                 opts: &cat_opts2,
             },
@@ -1576,11 +1673,8 @@ mod tests {
                 cov: &pt_cov,
                 win_w: 5,
                 win_h: 5,
-                area_model: &PixelAreaModel::Constant(0.0),
+                geom: WeightedGeom::Point,
                 area_weighted: true,
-                geom_kind: ZonalGeomKind::Point,
-                line_len_m: None,
-                total_geom_area_px: None,
                 description: "b1",
                 opts: &opts,
             },
@@ -1598,11 +1692,10 @@ mod tests {
                 cov: &line_cov,
                 win_w: 100,
                 win_h: 100,
-                area_model: &PixelAreaModel::Constant(0.0),
+                geom: WeightedGeom::Line {
+                    line_len_m: &line_len_m,
+                },
                 area_weighted: true,
-                geom_kind: ZonalGeomKind::Line,
-                line_len_m: Some(&line_len_m),
-                total_geom_area_px: None,
                 description: "b1",
                 opts: &opts,
             },
@@ -1655,11 +1748,11 @@ mod tests {
                 cov: &cov_unit,
                 win_w: 50,
                 win_h: 50,
-                area_model: &PixelAreaModel::Constant(900.0),
+                geom: WeightedGeom::Polygon {
+                    area_model: &PixelAreaModel::Constant(900.0),
+                    total_area_px: None,
+                },
                 area_weighted: true,
-                geom_kind: ZonalGeomKind::Polygon,
-                line_len_m: None,
-                total_geom_area_px: None,
                 description: "b1",
                 opts: &opts,
             },
@@ -1670,11 +1763,11 @@ mod tests {
                 cov: &cov_unit,
                 win_w: 50,
                 win_h: 50,
-                area_model: &PixelAreaModel::PerRow(vec![900.0; 50]),
+                geom: WeightedGeom::Polygon {
+                    area_model: &PixelAreaModel::PerRow(vec![900.0; 50]),
+                    total_area_px: None,
+                },
                 area_weighted: true,
-                geom_kind: ZonalGeomKind::Polygon,
-                line_len_m: None,
-                total_geom_area_px: None,
                 description: "b1",
                 opts: &opts,
             },
@@ -1707,11 +1800,11 @@ mod tests {
                 cov: &cov_frac,
                 win_w: 50,
                 win_h: 50,
-                area_model: &PixelAreaModel::Constant(900.0),
+                geom: WeightedGeom::Polygon {
+                    area_model: &PixelAreaModel::Constant(900.0),
+                    total_area_px: None,
+                },
                 area_weighted: true,
-                geom_kind: ZonalGeomKind::Polygon,
-                line_len_m: None,
-                total_geom_area_px: None,
                 description: "b1",
                 opts: &opts,
             },
@@ -1722,11 +1815,11 @@ mod tests {
                 cov: &cov_frac,
                 win_w: 50,
                 win_h: 50,
-                area_model: &PixelAreaModel::PerRow(vec![900.0; 50]),
+                geom: WeightedGeom::Polygon {
+                    area_model: &PixelAreaModel::PerRow(vec![900.0; 50]),
+                    total_area_px: None,
+                },
                 area_weighted: true,
-                geom_kind: ZonalGeomKind::Polygon,
-                line_len_m: None,
-                total_geom_area_px: None,
                 description: "b1",
                 opts: &opts,
             },
@@ -1750,11 +1843,11 @@ mod tests {
                 cov: &[1.0; 4],
                 win_w: 4,
                 win_h: 1,
-                area_model: &PixelAreaModel::Constant(1.0),
+                geom: WeightedGeom::Polygon {
+                    area_model: &PixelAreaModel::Constant(1.0),
+                    total_area_px: None,
+                },
                 area_weighted: false,
-                geom_kind: ZonalGeomKind::Polygon,
-                line_len_m: None,
-                total_geom_area_px: None,
                 description: "b1",
                 opts: &opts_h,
             },
@@ -1773,11 +1866,11 @@ mod tests {
                 cov: &[1.0; 2],
                 win_w: 2,
                 win_h: 1,
-                area_model: &PixelAreaModel::Constant(1.0),
+                geom: WeightedGeom::Polygon {
+                    area_model: &PixelAreaModel::Constant(1.0),
+                    total_area_px: None,
+                },
                 area_weighted: false,
-                geom_kind: ZonalGeomKind::Polygon,
-                line_len_m: None,
-                total_geom_area_px: None,
                 description: "b1",
                 opts: &opts,
             },
@@ -1839,11 +1932,11 @@ mod tests {
                 cov: &full_cov,
                 win_w: 2,
                 win_h: 2,
-                area_model: &PixelAreaModel::Constant(100.0),
+                geom: WeightedGeom::Polygon {
+                    area_model: &PixelAreaModel::Constant(100.0),
+                    total_area_px: Some(4.0),
+                },
                 area_weighted: true,
-                geom_kind: ZonalGeomKind::Polygon,
-                line_len_m: None,
-                total_geom_area_px: Some(4.0),
                 description: "b1",
                 opts: &opts,
             },
@@ -1860,11 +1953,10 @@ mod tests {
                 cov: &full_cov,
                 win_w: 2,
                 win_h: 2,
-                area_model: &PixelAreaModel::Constant(0.0),
+                geom: WeightedGeom::Line {
+                    line_len_m: &[10.0; 4],
+                },
                 area_weighted: true,
-                geom_kind: ZonalGeomKind::Line,
-                line_len_m: None,
-                total_geom_area_px: None,
                 description: "b1",
                 opts: &opts,
             },
@@ -1879,11 +1971,11 @@ mod tests {
                 cov: &[0.0; 4],
                 win_w: 2,
                 win_h: 2,
-                area_model: &PixelAreaModel::Constant(100.0),
+                geom: WeightedGeom::Polygon {
+                    area_model: &PixelAreaModel::Constant(100.0),
+                    total_area_px: None,
+                },
                 area_weighted: true,
-                geom_kind: ZonalGeomKind::Polygon,
-                line_len_m: None,
-                total_geom_area_px: None,
                 description: "b1",
                 opts: &opts,
             },
@@ -1899,11 +1991,11 @@ mod tests {
                 cov: &[0.25],
                 win_w: 1,
                 win_h: 1,
-                area_model: &PixelAreaModel::Constant(400.0),
+                geom: WeightedGeom::Polygon {
+                    area_model: &PixelAreaModel::Constant(400.0),
+                    total_area_px: Some(0.25),
+                },
                 area_weighted: true,
-                geom_kind: ZonalGeomKind::Polygon,
-                line_len_m: None,
-                total_geom_area_px: Some(0.25),
                 description: "id64",
                 opts: &opts,
             },
@@ -1926,11 +2018,11 @@ mod tests {
                 cov: &[0.5, 1.0],
                 win_w: 2,
                 win_h: 1,
-                area_model: &PixelAreaModel::Constant(100.0),
+                geom: WeightedGeom::Polygon {
+                    area_model: &PixelAreaModel::Constant(100.0),
+                    total_area_px: Some(1.5),
+                },
                 area_weighted: true,
-                geom_kind: ZonalGeomKind::Polygon,
-                line_len_m: None,
-                total_geom_area_px: Some(1.5),
                 description: "cat64",
                 opts: &cat_opts,
             },

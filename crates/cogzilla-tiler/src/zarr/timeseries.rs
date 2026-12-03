@@ -86,6 +86,9 @@ pub fn slice_time_label(labels: &HashMap<usize, Value>, slice_idx: usize) -> Val
 #[derive(Debug)]
 pub struct PreparedFeatureSlots {
     pub geom_kind: ZonalGeomKind,
+    /// Total union polygon area in native pixels (from [`PreparedZarrZone`]) for
+    /// polygon-relative `valid_percent` and `masked_pixels`, matching single-slice stats.
+    pub total_poly_area_px: Option<f64>,
     /// `(slab_slot_idx, ZoneChunkSlot)`
     pub slots: Vec<(usize, ZoneChunkSlot)>,
     pub is_empty: bool,
@@ -127,11 +130,13 @@ pub fn prepare_mask_slots(
     else {
         return Ok(PreparedFeatureSlots {
             geom_kind: ZonalGeomKind::Polygon,
+            total_poly_area_px: None,
             slots: Vec::new(),
             is_empty: true,
         });
     };
-    let geom_kind = zone.geom_kind;
+    let geom_kind = zone.geom_kind();
+    let total_poly_area_px = zone.total_poly_area_px();
     let chunk_slots = zone.active_chunk_slots(tile_w, tile_h, area_weighted);
     let mut mapped = Vec::with_capacity(chunk_slots.len());
     for cs in chunk_slots {
@@ -148,6 +153,7 @@ pub fn prepare_mask_slots(
     }
     Ok(PreparedFeatureSlots {
         geom_kind,
+        total_poly_area_px,
         slots: mapped,
         is_empty: false,
     })
@@ -213,7 +219,7 @@ pub fn eval_zone_slice_stats(
 ) -> Value {
     acc.reset();
     if feat.is_empty {
-        return acc.finalize_json(feat.geom_kind, None, var_name);
+        return acc.finalize_json(feat.geom_kind, feat.total_poly_area_px, var_name);
     }
     for (slab_slot, slot) in &feat.slots {
         let Some(bytes) = slab.chunks[*slab_slot].as_deref() else {
@@ -225,7 +231,7 @@ pub fn eval_zone_slice_stats(
             acc.push(y, px.cov, px.weight, px.area_m2, px.in_pixel_set);
         }
     }
-    acc.finalize_json(feat.geom_kind, None, var_name)
+    acc.finalize_json(feat.geom_kind, feat.total_poly_area_px, var_name)
 }
 
 /// Parameters for [`timeseries_at_points`].
@@ -455,7 +461,11 @@ pub async fn timeseries_over_zones(
             times.push(slice_time_label(&resolved.time_labels, slice_idx));
             for (zi, feat) in prepared.iter().enumerate() {
                 acc.reset();
-                out_zones[zi].push(acc.finalize_json(feat.geom_kind, None, var_name));
+                out_zones[zi].push(acc.finalize_json(
+                    feat.geom_kind,
+                    feat.total_poly_area_px,
+                    var_name,
+                ));
             }
         }
         return Ok(TimeseriesZonesOutput {
