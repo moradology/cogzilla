@@ -377,25 +377,29 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
         }
         return Ok(match exact_kind {
             cogzilla_raster::SampleType::Int64 => {
-                let absent = (!return_mask).then(|| {
-                    cog.index.nodata_i64.or_else(|| {
-                        nodata_override
-                            .or(cog.index.nodata_f64)
-                            .filter(|v| v.is_finite() && v.fract() == 0.0)
-                            .map(|v| v as i64)
+                let absent = (!return_mask)
+                    .then(|| match nodata_override {
+                        Some(nd) => cogzilla_raster::exact_i64_from_f64(nd),
+                        None => cog.index.nodata_i64.or_else(|| {
+                            cog.index
+                                .nodata_f64
+                                .and_then(cogzilla_raster::exact_i64_from_f64)
+                        }),
                     })
-                }).flatten();
+                    .flatten();
                 cogzilla_kernel::encode_npy_exact_i64(&out_i64, n_bands, h, w, absent, return_mask)
             }
             cogzilla_raster::SampleType::Uint64 => {
-                let absent = (!return_mask).then(|| {
-                    cog.index.nodata_u64.or_else(|| {
-                        nodata_override
-                            .or(cog.index.nodata_f64)
-                            .filter(|v| v.is_finite() && v.fract() == 0.0 && *v >= 0.0)
-                            .map(|v| v as u64)
+                let absent = (!return_mask)
+                    .then(|| match nodata_override {
+                        Some(nd) => cogzilla_raster::exact_u64_from_f64(nd),
+                        None => cog.index.nodata_u64.or_else(|| {
+                            cog.index
+                                .nodata_f64
+                                .and_then(cogzilla_raster::exact_u64_from_f64)
+                        }),
                     })
-                }).flatten();
+                    .flatten();
                 cogzilla_kernel::encode_npy_exact_u64(&out_u64, n_bands, h, w, absent, return_mask)
             }
             _ => unreachable!(),
@@ -850,6 +854,157 @@ mod tests {
             .collect();
         assert_eq!(&got_u64[0..4], &u64_b1);
         assert_eq!(&got_u64[4..8], &u64_b2);
+    }
+
+    #[tokio::test]
+    async fn int64_and_uint64_nodata_override_fill_and_unrepresentable_fallback() {
+        let store = MemoryByteStore::new();
+        // 2x2 Int64 with file GDAL_NODATA = -9999; pixel 0 is file nodata, pixel 1 is 42,
+        // pixels 2..4 are > 2^53.
+        let i64_vals = [-9999_i64, 42, (1_i64 << 53) + 5, (1_i64 << 53) + 7];
+        let i64_raw: Vec<u8> = i64_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        store.insert(
+            "mem://i64_nd.tif",
+            make_tif(
+                2,
+                2,
+                1,
+                GeoTiffSample::I64,
+                GeoTiffLayout::Chunky,
+                &[],
+                Some("-9999"),
+                [0.0, 0.0, 2.0, 2.0],
+                &i64_raw,
+            ),
+        );
+
+        // 2x2 Uint64 with file GDAL_NODATA = 9999; pixel 0 is file nodata, pixel 1 is 42,
+        // pixels 2..4 are > 2^53.
+        let u64_vals = [9999_u64, 42, (1_u64 << 53) + 5, (1_u64 << 53) + 7];
+        let u64_raw: Vec<u8> = u64_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        store.insert(
+            "mem://u64_nd.tif",
+            make_tif(
+                2,
+                2,
+                1,
+                GeoTiffSample::U64,
+                GeoTiffLayout::Chunky,
+                &[],
+                Some("9999"),
+                [0.0, 0.0, 2.0, 2.0],
+                &u64_raw,
+            ),
+        );
+
+        let ctx = TilerContext::new(store, 1024 * 1024);
+        let ortho = OrthoOptions::default();
+        let cog_i64 = ctx.open_cog("mem://i64_nd.tif").await.unwrap();
+        let cog_u64 = ctx.open_cog("mem://u64_nd.tif").await.unwrap();
+
+        let base_i64 = ExactF64RenderRequest {
+            bbox: [0.0, 0.0, 2.0, 2.0],
+            dst_crs: &CrsModel::Geographic,
+            native_preview: false,
+            width: 2,
+            height: 2,
+            poly_mask: None,
+            bands_1based: &[1],
+            resample: ResampleMode::Nearest,
+            nodata_override: None,
+            unscale: false,
+            out_kind: SampleType::Int64,
+            return_mask: false,
+            as_raw_f64: false,
+            allow_empty: false,
+            ortho: &ortho,
+        };
+
+        // 1. Int64 with nodata_override=42 (differs from file's -9999):
+        //    both masked pixels (file nodata and override=42) must fill with 42, not -9999.
+        let npy_i64_ovr = render_exact_f64_array_with_ortho(
+            &ctx,
+            &cog_i64,
+            &ExactF64RenderRequest {
+                nodata_override: Some(42.0),
+                ..base_i64
+            },
+        )
+        .await
+        .unwrap();
+        let (_, pay) = parse_npy(&npy_i64_ovr);
+        let got_i64_ovr: Vec<i64> = pay
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(got_i64_ovr, vec![42, 42, (1_i64 << 53) + 5, (1_i64 << 53) + 7]);
+
+        // 2. Int64 with unrepresentable nodata_override=1e30:
+        //    must NOT saturate to i64::MAX and must NOT fall back to file's -9999; fills with 0.
+        let npy_i64_big = render_exact_f64_array_with_ortho(
+            &ctx,
+            &cog_i64,
+            &ExactF64RenderRequest {
+                nodata_override: Some(1e30),
+                ..base_i64
+            },
+        )
+        .await
+        .unwrap();
+        let (_, pay) = parse_npy(&npy_i64_big);
+        let got_i64_big: Vec<i64> = pay
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(got_i64_big, vec![0, 42, (1_i64 << 53) + 5, (1_i64 << 53) + 7]);
+
+        let base_u64 = ExactF64RenderRequest {
+            out_kind: SampleType::Uint64,
+            ..base_i64
+        };
+
+        // 3. Uint64 with nodata_override=42 (differs from file's 9999): fills with 42.
+        let npy_u64_ovr = render_exact_f64_array_with_ortho(
+            &ctx,
+            &cog_u64,
+            &ExactF64RenderRequest {
+                nodata_override: Some(42.0),
+                ..base_u64
+            },
+        )
+        .await
+        .unwrap();
+        let (_, pay) = parse_npy(&npy_u64_ovr);
+        let got_u64_ovr: Vec<u64> = pay
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(got_u64_ovr, vec![42, 42, (1_u64 << 53) + 5, (1_u64 << 53) + 7]);
+
+        // 4. Uint64 with unrepresentable nodata_override=1e30 (and negative -1.0):
+        //    must NOT saturate to u64::MAX and must NOT fall back to 9999; fills with 0.
+        for bad_nd in [1e30_f64, -1.0_f64] {
+            let npy_u64_bad = render_exact_f64_array_with_ortho(
+                &ctx,
+                &cog_u64,
+                &ExactF64RenderRequest {
+                    nodata_override: Some(bad_nd),
+                    ..base_u64
+                },
+            )
+            .await
+            .unwrap();
+            let (_, pay) = parse_npy(&npy_u64_bad);
+            let got_u64_bad: Vec<u64> = pay
+                .chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(
+                got_u64_bad,
+                vec![0, 42, (1_u64 << 53) + 5, (1_u64 << 53) + 7],
+                "failed for bad_nd={bad_nd}"
+            );
+        }
     }
 
     #[tokio::test]
