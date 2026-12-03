@@ -484,10 +484,16 @@ async fn http_retries_connection_reset_mid_body() {
 
 #[tokio::test]
 async fn s3_gives_up_after_max_retries_on_persistent_transport_errors() {
-    // Nothing listens here: every attempt fails to connect, and the error must surface.
+    // Keep the listener bound for the entire test so no parallel test can reclaim
+    // this ephemeral port; immediately dropping each accepted stream guarantees a
+    // persistent transport error on every attempt.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener);
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
     let src = CogSource::open_remote(
         "s3://flaky-bucket/gone.tif",
         reqwest::Client::new(),
@@ -496,6 +502,7 @@ async fn s3_gives_up_after_max_retries_on_persistent_transport_errors() {
     )
     .unwrap();
     assert!(src.fetch_range(0, 16).await.is_err());
+    server.abort();
 }
 
 #[tokio::test]
