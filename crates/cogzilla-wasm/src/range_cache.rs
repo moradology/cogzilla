@@ -175,7 +175,7 @@ impl CompressedRangeCache {
         self.used_bytes = 0;
     }
 
-    pub fn invalidate_uri(&mut self, uri: &str) {
+    fn remove_uri_spans(&mut self, uri: &str) {
         if let Some(entry) = self.by_uri.remove(uri) {
             for s in entry.spans {
                 self.used_bytes = self.used_bytes.saturating_sub(s.bytes.len());
@@ -183,6 +183,15 @@ impl CompressedRangeCache {
             }
             self.lru.retain(|(_, u)| u != uri);
         }
+    }
+
+    pub fn invalidate_uri(&mut self, uri: &str) {
+        self.remove_uri_spans(uri);
+        // Advance a per-URI epoch barrier so any in-flight request started before this
+        // invalidation cannot re-publish stale bytes after returning (#1820).
+        let barrier = self.next_epoch;
+        self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+        self.record_recent_epoch(uri, barrier);
     }
 
     /// Look up `[offset, offset + len)` in any cached span for `uri` matching `validator`.
@@ -258,7 +267,7 @@ impl CompressedRangeCache {
             if fetch_epoch < entry.version_epoch {
                 return;
             }
-            self.invalidate_uri(uri);
+            self.remove_uri_spans(uri);
         }
 
         let len = resp.bytes.len();
@@ -610,6 +619,24 @@ mod tests {
         cache.insert("u", 10, &mk_resp(&[5, 6, 7, 8, 9, 10], None));
         assert_eq!(cache.used_bytes(), 10);
         assert_eq!(&cache.get("u", 10, 6, None).unwrap().bytes[..], &[5, 6, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn invalidate_uri_fences_pre_invalidation_inflight_insert_1820() {
+        let mut cache = CompressedRangeCache::new(128);
+        let stale_epoch = cache.begin_fetch();
+        cache.invalidate_uri("u1");
+        cache.insert_for_fetch("u1", 0, &mk_resp(&[0xAA; 10], Some("\"v1\"")), stale_epoch);
+        assert!(
+            cache.get("u1", 0, 10, None).is_none(),
+            "stale pre-invalidation fetch must not repopulate u1"
+        );
+        let fresh_epoch = cache.begin_fetch();
+        cache.insert_for_fetch("u1", 0, &mk_resp(&[0xBB; 10], Some("\"v2\"")), fresh_epoch);
+        assert_eq!(
+            cache.get("u1", 0, 10, None).unwrap().bytes.as_ref(),
+            &[0xBB; 10]
+        );
     }
 
     #[test]

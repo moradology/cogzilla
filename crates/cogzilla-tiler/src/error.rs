@@ -139,6 +139,19 @@ impl TilerError {
         }
     }
 
+    /// True when this error indicates an upstream object revision changed mid-read
+    /// (`HTTP 412`, `ETag` / `Last-Modified` mismatch), including through [`Self::Shared`]
+    /// and [`IoError::Shared`] wrappers.
+    pub fn is_source_changed(&self) -> bool {
+        match self {
+            Self::Shared(inner) => inner.is_source_changed(),
+            Self::Io(io) => matches!(io.root(), IoError::SourceChanged { .. }),
+            #[cfg(feature = "zarr")]
+            Self::Zarr(ZarrError::SourceChanged { .. }) => true,
+            _ => false,
+        }
+    }
+
     /// True when this error must never be swallowed by a per-asset fallback
     /// (e.g. an allowlist / SSRF refusal, working-memory denial, or cancellation).
     pub fn is_fatal(&self) -> bool {
