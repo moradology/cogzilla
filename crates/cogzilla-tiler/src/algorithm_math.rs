@@ -116,10 +116,30 @@ pub fn band_math(
             };
             format!("(b{b2} - b{b1}) / (b{b2} + b{b1})")
         }
-        "min" | "max" => bands[1..].iter().fold(format!("b{}", bands[0]), |acc, b| format!("{alg}({acc}, b{b})")),
-        "sum" => list(" + "),
-        "mean" => format!("({}) / {}", list(" + "), bands.len()),
-        "median" => format!("median({})", list(", ")),
+        "min" | "max" => {
+            let Some((&first, rest)) = bands.split_first() else {
+                return Err(format!("algorithm '{alg}' requires at least 1 band"));
+            };
+            rest.iter().fold(format!("b{first}"), |acc, b| format!("{alg}({acc}, b{b})"))
+        }
+        "sum" => {
+            if bands.is_empty() {
+                return Err("algorithm 'sum' requires at least 1 band".into());
+            }
+            list(" + ")
+        }
+        "mean" => {
+            if bands.is_empty() {
+                return Err("algorithm 'mean' requires at least 1 band".into());
+            }
+            format!("({}) / {}", list(" + "), bands.len())
+        }
+        "median" => {
+            if bands.is_empty() {
+                return Err("algorithm 'median' requires at least 1 band".into());
+            }
+            format!("median({})", list(", "))
+        }
         // A sample's spread, numpy's `ddof=1`: the population's scaled by n / (n - 1).
         "var" | "std" if bands.len() >= 2 => {
             let n = bands.len() as f64;
@@ -127,7 +147,12 @@ pub fn band_math(
             format!("{alg}({}) * {scale}", list(", "))
         }
         // One sample has no spread under `ddof=1`: numpy's NaN, which TiTiler masks.
-        "var" | "std" => format!("(b{0} - b{0}) / 0", bands[0]),
+        "var" | "std" => {
+            let Some(&first) = bands.first() else {
+                return Err(format!("algorithm '{alg}' requires at least 1 band"));
+            };
+            format!("(b{first} - b{first}) / 0")
+        }
         // TiTiler fails (a `500`) on fewer than three bands; its words, as a `400`.
         "grayscale" if rgb.is_none() => {
             return Err(format!("Cannot apply `grayscale` algorithm on image with {} bands.", bands.len()));
@@ -143,10 +168,23 @@ pub fn band_math(
             (Some([r, g, b]), Some(_)) => format!("trunc((b{r} * 299 + b{g} * 587 + b{b} * 114) / 1000)"),
         },
         "bitonal" => {
-            let src = rgb.map_or_else(|| format!("b{}", bands[0]), |rgb| format!("({})", luma(rgb)));
+            let src = match rgb {
+                Some(rgb) => format!("({})", luma(rgb)),
+                None => {
+                    let Some(&first) = bands.first() else {
+                        return Err("algorithm 'bitonal' requires at least 1 band".into());
+                    };
+                    format!("b{first}")
+                }
+            };
             format!("where({src} > {threshold}, 255, 0)")
         }
-        "cast" | "ceil" | "floor" => integer_band(alg, bands[0], whole, cast_dtype).0,
+        "cast" | "ceil" | "floor" => {
+            let Some(&first) = bands.first() else {
+                return Err(format!("algorithm '{alg}' requires at least 1 band"));
+            };
+            integer_band(alg, first, whole, cast_dtype).0
+        }
         _ => return Err(format!("algorithm '{alg}' is not band math")),
     })
 }
@@ -299,6 +337,9 @@ mod tests {
         assert_eq!(band_math("mean", &[1, 2], None, None, 0.0).unwrap(), "(b1 + b2) / 2");
         assert_eq!(band_math("bitonal", &[1], None, None, 127.0).unwrap(), "where(b1 > 127, 255, 0)");
         assert!(band_math("hillshade", &[1], None, None, 0.0).is_err());
+        for alg in ["normalizedindex", "min", "max", "sum", "mean", "median", "var", "std", "grayscale", "bitonal", "cast", "ceil", "floor"] {
+            assert!(band_math(alg, &[], None, None, 0.0).is_err(), "{alg} must reject empty bands");
+        }
     }
 
     #[test]

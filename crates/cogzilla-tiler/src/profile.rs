@@ -1,7 +1,7 @@
 //! Geodesic transect discretization and overview/multiscale resolution selection
 //! for `POST /*/profile` (#732).
 //!
-//! Shares the sparse Morton block-grouped coordinate sampler in [`super::point_batch`] and
+//! Shares the sparse Morton block-grouped coordinate sampler in `point_batch` and
 //! exact WGS84 ellipsoidal geodesic direct/inverse math in `cogzilla_proj::geodesic`.
 
 
@@ -353,6 +353,11 @@ pub fn discretize_geodesic_profile(
             }
         }
         ProfileSampling::StepMeters(step_m) => {
+            if !step_m.is_finite() || step_m <= 0.0 {
+                return Err(TilerError::BadRequest(format!(
+                    "step_m must be finite and > 0 (got {step_m})"
+                )));
+            }
             // Check upper-bound sample count BEFORE allocating!
             let mut est_samples = 0usize;
             for pg in &part_geoms {
@@ -363,9 +368,9 @@ pub fn discretize_geodesic_profile(
                         total_length_m
                     )));
                 }
-                est_samples = est_samples.saturating_add((steps as usize) + 2);
+                est_samples = est_samples.saturating_add((steps as usize).saturating_add(2));
             }
-            if est_samples > max_output_samples + part_geoms.len() {
+            if est_samples > max_output_samples.saturating_add(part_geoms.len()) {
                 return Err(TilerError::BadRequest(format!(
                     "step_m={step_m} along {:.1}m transect produces > {max_output_samples} samples",
                     total_length_m
@@ -1293,5 +1298,17 @@ mod tests {
             vec![10, 10]
         );
         assert!(leave_and_reenter.distances_m[0] < leave_and_reenter.distances_m[1]);
+    }
+
+    #[test]
+    fn discretize_step_meters_handles_usize_max_output_cap_without_overflow() {
+        let prof = discretize_geodesic_profile(
+            &[vec![(0.0, 0.0), (0.01, 0.0)]],
+            false,
+            &ProfileSampling::StepMeters(500.0),
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(prof.lonlat_pts.len() >= 2);
     }
 }

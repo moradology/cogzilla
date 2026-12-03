@@ -29,7 +29,7 @@
 //! | Compute dataset & polygon zonal statistics | [`compute_dataset_zone_stats`], [`compute_dataset_polygon_stats`], [`burn_zones_to_geobox`] |
 //! | Configure stores, caches, and runtime context | [`TilerContext`], `CogStore` *(requires `native-io`)*, [`ByteStore`], [`GpuBackend`] |
 //! | Open and render raster/terrain PMTiles archives | `pmtiles` *(requires `pmtiles`)* |
-//! | Query supported raster/DEM algorithms & params | [`algorithms`], [`ALGORITHMS`], [`AlgorithmId`], [`array_type`] |
+//! | Query supported raster/DEM algorithms & params | [`algorithms`], [`algorithm_math`], [`ALGORITHMS`], [`AlgorithmId`], [`array_type`] |
 //! | CRS/bbox reprojection & tile intersection | [`geo`] |
 //! | Orthorectify RPC scenes & extract vectors | [`ortho`], [`OrthoOptions`], [`vector`], [`contours`], [`ContourExtractSpec`], [`march_isobands`], [`polygonize_grid`] |
 //!
@@ -152,6 +152,7 @@ pub(crate) mod reader;
 pub(crate) mod zonal_native;
 
 // Public domain modules.
+pub mod algorithm_math;
 pub mod algorithms;
 pub mod array_type;
 pub mod contours;
@@ -164,7 +165,6 @@ pub mod vector;
 // Server-compatibility bridge modules: hidden from public docs and only `pub` when
 // `feature = "server-compat"` is enabled (used exclusively by `cogzilla-server`).
 server_compat_mod!(
-    algorithm_math,
     analytics,
     auto_rescale,
     band_stats,
