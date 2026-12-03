@@ -603,6 +603,7 @@ fn apply_embedded_palette_if_applicable(
     opts: &RenderOptions,
     format: OutputFormat,
     embedded_palette: Option<&[[u8; 4]]>,
+    build_colormap: impl FnOnce(&[[u8; 4]]) -> CustomColormap,
 ) {
     if format == OutputFormat::RawF32 {
         return;
@@ -615,7 +616,7 @@ fn apply_embedded_palette_if_applicable(
         return;
     }
     if let Some(pal) = embedded_palette {
-        plan.custom_colormap = Some(CustomColormap::from_rgba_palette(pal));
+        plan.custom_colormap = Some(build_colormap(pal));
         if non_empty_trimmed(opts.reproject.as_deref()).is_none() {
             plan.resample = ResampleMode::Nearest;
         }
@@ -658,6 +659,8 @@ struct EngineTables {
     zarr_latest_ttl: Duration,
     compiled_render_opts: FxHashMap<u32, Arc<CompiledRenderOptions>>,
     compiled_zarr_opts: FxHashMap<u32, Arc<CompiledZarrOptions>>,
+    /// Cached `CustomColormap` built from embedded TIFF RGBA palettes, keyed by `OpenedCog::id`.
+    embedded_palettes: FxHashMap<u64, CustomColormap>,
 }
 
 impl EngineTables {
@@ -699,6 +702,7 @@ impl Default for EngineTables {
             zarr_latest_ttl: DEFAULT_ZARR_LATEST_TTL,
             compiled_render_opts: FxHashMap::default(),
             compiled_zarr_opts: FxHashMap::default(),
+            embedded_palettes: FxHashMap::default(),
         }
     }
 }
@@ -1117,6 +1121,7 @@ impl WasmEngine {
             opts,
             format,
             reader.cog.index.color_map.as_deref(),
+            |pal| self.get_or_build_embedded_palette(reader.cog.id, pal),
         );
         plan.format = TilerOutputFormat::Raster(format);
         let out = reader
@@ -1712,7 +1717,21 @@ impl WasmEngine {
             t.opened_zarr.clear();
             t.compiled_render_opts.clear();
             t.compiled_zarr_opts.clear();
+            t.embedded_palettes.clear();
         });
+    }
+
+    fn get_or_build_embedded_palette(&self, cog_id: u64, palette: &[[u8; 4]]) -> CustomColormap {
+        if let Some(cached) = self.with_tables(|t| t.embedded_palettes.get(&cog_id).cloned()) {
+            return cached;
+        }
+        let built = CustomColormap::from_rgba_palette(palette);
+        self.with_tables_mut(|t| {
+            t.embedded_palettes
+                .entry(cog_id)
+                .or_insert_with(|| built.clone())
+                .clone()
+        })
     }
 
     /// Return live client-side cache & fetch telemetry.
@@ -2280,7 +2299,13 @@ mod tests {
         // Default single-band PNG: applies palette and forces Nearest.
         let default_opts = RenderOptions::default();
         let mut plan = build_render_plan(&default_opts, 1, 1).unwrap();
-        apply_embedded_palette_if_applicable(&mut plan, &default_opts, OutputFormat::Png, Some(&palette));
+        apply_embedded_palette_if_applicable(
+            &mut plan,
+            &default_opts,
+            OutputFormat::Png,
+            Some(&palette),
+            CustomColormap::from_rgba_palette,
+        );
         assert!(plan.custom_colormap.is_some());
         assert_eq!(plan.resample, ResampleMode::Nearest);
 
@@ -2297,6 +2322,7 @@ mod tests {
             &blank_opts,
             OutputFormat::RawRgba,
             Some(&palette),
+            CustomColormap::from_rgba_palette,
         );
         assert!(blank_plan.custom_colormap.is_some());
         assert_eq!(blank_plan.resample, ResampleMode::Nearest);
@@ -2312,6 +2338,7 @@ mod tests {
             &explicit_resamp,
             OutputFormat::Png,
             Some(&palette),
+            CustomColormap::from_rgba_palette,
         );
         assert!(resamp_plan.custom_colormap.is_some());
         assert_eq!(resamp_plan.resample, ResampleMode::Bilinear);
@@ -2324,6 +2351,7 @@ mod tests {
             &default_opts,
             OutputFormat::RawF32,
             Some(&palette),
+            CustomColormap::from_rgba_palette,
         );
         assert!(f32_plan.custom_colormap.is_none());
         assert_eq!(f32_plan.resample, initial_resample);
@@ -2339,8 +2367,122 @@ mod tests {
             &rescaled_opts,
             OutputFormat::Png,
             Some(&palette),
+            CustomColormap::from_rgba_palette,
         );
         assert!(rescaled_plan.custom_colormap.is_none());
+    }
+
+    #[test]
+    fn embedded_palette_cache_reuses_entries_by_cog_id_and_clears_on_clear_caches() {
+        let engine = WasmEngine::default();
+        let pal_red = [[10u8, 20, 30, 255], [255, 0, 0, 255]];
+        let pal_blue = [[10u8, 20, 30, 255], [0, 0, 255, 255]];
+
+        // RawF32 must not populate the embedded palette cache.
+        let default_opts = RenderOptions::default();
+        let mut f32_plan = build_render_plan(&default_opts, 1, 1).unwrap();
+        apply_embedded_palette_if_applicable(
+            &mut f32_plan,
+            &default_opts,
+            OutputFormat::RawF32,
+            Some(&pal_red),
+            |p| engine.get_or_build_embedded_palette(42, p),
+        );
+        engine.with_tables(|t| assert!(t.embedded_palettes.is_empty()));
+
+        // First PNG render for cog_id=42 builds and caches pal_red.
+        let mut plan1 = build_render_plan(&default_opts, 1, 1).unwrap();
+        apply_embedded_palette_if_applicable(
+            &mut plan1,
+            &default_opts,
+            OutputFormat::Png,
+            Some(&pal_red),
+            |p| engine.get_or_build_embedded_palette(42, p),
+        );
+        engine.with_tables(|t| {
+            assert_eq!(t.embedded_palettes.len(), 1);
+            assert!(t.embedded_palettes.contains_key(&42));
+        });
+        let rgba1 = match plan1.custom_colormap.as_ref().unwrap() {
+            CustomColormap::Discrete { lut, .. } => lut.rgb[1],
+            other => panic!("expected Discrete colormap, got {other:?}"),
+        };
+        assert_eq!(rgba1, [255, 0, 0]);
+
+        // Second lookup for cog_id=42 returns the cached entry without rebuilding.
+        let cached_hit = engine.get_or_build_embedded_palette(42, &pal_blue);
+        let hit_rgb = match cached_hit {
+            CustomColormap::Discrete { lut, .. } => lut.rgb[1],
+            other => panic!("expected Discrete colormap, got {other:?}"),
+        };
+        assert_eq!(
+            hit_rgb,
+            [255, 0, 0],
+            "cache hit must reuse previously built CustomColormap for cog_id=42"
+        );
+
+        // Distinct cog_id=99 builds and caches its own entry.
+        let other_cog = engine.get_or_build_embedded_palette(99, &pal_blue);
+        let other_rgb = match other_cog {
+            CustomColormap::Discrete { lut, .. } => lut.rgb[1],
+            other => panic!("expected Discrete colormap, got {other:?}"),
+        };
+        assert_eq!(other_rgb, [0, 0, 255]);
+        engine.with_tables(|t| assert_eq!(t.embedded_palettes.len(), 2));
+
+        // clear_caches() evicts all cached embedded palettes.
+        engine.clear_caches();
+        engine.with_tables(|t| assert!(t.embedded_palettes.is_empty()));
+
+        // After clear_caches(), cog_id=42 rebuilds cleanly with the new palette.
+        let rebuilt = engine.get_or_build_embedded_palette(42, &pal_blue);
+        let rebuilt_rgb = match rebuilt {
+            CustomColormap::Discrete { lut, .. } => lut.rgb[1],
+            other => panic!("expected Discrete colormap, got {other:?}"),
+        };
+        assert_eq!(rebuilt_rgb, [0, 0, 255]);
+    }
+
+    #[test]
+    fn compile_options_accepts_raw_json_object_and_array_custom_colormap() {
+        let engine = WasmEngine::default();
+
+        let obj_opts: RenderOptions =
+            serde_json::from_str(r#"{"bidx":1,"custom_colormap":{"1":[255,0,0,255]}}"#).unwrap();
+        let h_obj = engine.compile_render_options(obj_opts).unwrap();
+        engine.with_tables(|t| {
+            let entry = t.compiled_render_opts.get(&h_obj).unwrap();
+            assert!(matches!(
+                entry.custom_colormap,
+                Some(CustomColormap::Discrete { .. })
+            ));
+        });
+
+        let arr_opts: RenderOptions = serde_json::from_str(
+            r#"{"bidx":1,"custom_colormap":[[[0,10],[0,255,0,255]]]}"#,
+        )
+        .unwrap();
+        let h_arr = engine.compile_render_options(arr_opts).unwrap();
+        engine.with_tables(|t| {
+            let entry = t.compiled_render_opts.get(&h_arr).unwrap();
+            assert!(matches!(
+                entry.custom_colormap,
+                Some(CustomColormap::Intervals { .. })
+            ));
+        });
+
+        let z_obj: ZarrRenderOptions = serde_json::from_str(
+            r#"{"variable":"t2m","custom_colormap":{"10":[0,128,255,255]}}"#,
+        )
+        .unwrap();
+        let zh = engine.compile_zarr_options(z_obj).unwrap();
+        engine.with_tables(|t| {
+            let entry = t.compiled_zarr_opts.get(&zh).unwrap();
+            assert!(matches!(
+                entry.custom_colormap,
+                Some(CustomColormap::Discrete { .. })
+            ));
+        });
     }
 
     #[test]
