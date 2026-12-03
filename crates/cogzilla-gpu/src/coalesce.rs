@@ -5407,4 +5407,211 @@ mod tests {
             .expect("job succeeded");
         assert_eq!(bytes.len(), 4 * 4 * 4);
     }
+
+    /// Empirical Oracle #8: GPU coalescer job-routing, pre-encode cancellation, out-of-order
+    /// ring-frame completion, and retired slot reuse oracle.
+    ///
+    /// Gives every job a unique pixel pattern (including two same-family, same-size jobs) so
+    /// swapped results between siblings cannot hide, sandwiches a pre-encode cancelled job into
+    /// a mixed-size batch, holds frame 0 while draining frame 1 out of order, then verifies
+    /// actual slot reuse and zero leaked frames on a final sentinel job.
+    #[test]
+    fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
+        let Some(ctx) =
+            crate::context::test_gpu_context("coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse")
+        else {
+            return;
+        };
+
+        let make_unique_slab = |base: f32, dim: u32| -> Arc<GpuSlab> {
+            let mut data = Vec::with_capacity((dim * dim) as usize);
+            for r in 0..dim {
+                for c in 0..dim {
+                    data.push(base + (r as f32) * 10.0 + (c as f32));
+                }
+            }
+            Arc::new(GpuSlab::upload(&ctx.device, &data, dim, dim, dim).expect("slab upload"))
+        };
+
+        let make_job_f32 = |slab: Arc<GpuSlab>, dim: usize| CoalescedJob::Colormap {
+            slab,
+            plan: OwnedCoordPlan::Separable1D {
+                u: (0..dim).map(|i| i as f32).collect(),
+                v: (0..dim).map(|i| i as f32).collect(),
+            },
+            mode: GpuColormapMode::Nearest,
+            rescale_min: 0.0,
+            rescale_max: 1.0,
+            lut_u32: [0u32; 256],
+            output: CoalescedOutput::RawF32,
+        };
+
+        let lut = cogzilla_kernel::ColormapName::Viridis.lut();
+        let lut_u32 = pack_rgb_lut(&lut.rgb);
+        let make_job_idx8 = |slab: Arc<GpuSlab>, dim: usize| CoalescedJob::Colormap {
+            slab,
+            plan: OwnedCoordPlan::Separable1D {
+                u: (0..dim).map(|i| i as f32).collect(),
+                v: (0..dim).map(|i| i as f32).collect(),
+            },
+            mode: GpuColormapMode::Nearest,
+            rescale_min: 0.0,
+            rescale_max: 1000.0,
+            lut_u32,
+            output: CoalescedOutput::IndexedU8,
+        };
+
+        let slab_a = make_unique_slab(100.0, 4);
+        let slab_b = make_unique_slab(500.0, 4); // same family & same size as A, distinct values!
+        let slab_c = make_unique_slab(200.0, 8); // different size (8x8 IndexedU8)
+        let slab_d = make_unique_slab(900.0, 4); // cancelled pre-encode
+        let slab_e = make_unique_slab(300.0, 4); // frame 1 out-of-order batch
+        let slab_f = make_unique_slab(700.0, 4); // reused-slot sentinel
+
+        // Serial ground truth for each unique job.
+        let serial = GpuCoalescer::new(&ctx, 1, 0);
+        let ref_a = serial.submit(make_job_f32(Arc::clone(&slab_a), 4)).unwrap();
+        let ref_b = serial.submit(make_job_f32(Arc::clone(&slab_b), 4)).unwrap();
+        let ref_c = serial.submit(make_job_idx8(Arc::clone(&slab_c), 8)).unwrap();
+        let ref_e = serial.submit(make_job_f32(Arc::clone(&slab_e), 4)).unwrap();
+        let ref_f = serial.submit(make_job_f32(Arc::clone(&slab_f), 4)).unwrap();
+        assert_ne!(ref_a, ref_b, "sibling same-family jobs must have distinct outputs");
+
+        let mut state = WorkerState::new(&ctx, 2);
+        assert_eq!(state.free_frames.len(), 2);
+
+        let (tx_a, rx_a) = mpsc::channel();
+        let (tx_b, rx_b) = mpsc::channel();
+        let (tx_c, rx_c) = mpsc::channel();
+        let (tx_d, rx_d) = mpsc::channel();
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+
+        let batch0 = vec![
+            PendingRequest {
+                job: make_job_f32(slab_a, 4),
+                reply: Box::new(move |r| { let _ = tx_a.send(r); }),
+                cancelled: None,
+            },
+            PendingRequest {
+                job: make_job_f32(slab_d, 4),
+                reply: Box::new(move |r| { let _ = tx_d.send(r); }),
+                cancelled: Some(cancel_flag),
+            },
+            PendingRequest {
+                job: make_job_idx8(slab_c, 8),
+                reply: Box::new(move |r| { let _ = tx_c.send(r); }),
+                cancelled: None,
+            },
+            PendingRequest {
+                job: make_job_f32(slab_b, 4),
+                reply: Box::new(move |r| { let _ = tx_b.send(r); }),
+                cancelled: None,
+            },
+        ];
+
+        let frame0 = state.free_frames.pop_front().unwrap();
+        assert!(state.submit_batch(frame0, batch0), "batch0 must submit");
+        state.in_flight_order.push_back(frame0);
+
+        // Pre-encode cancelled job D must fail immediately with Cancelled (never corrupting A/B/C).
+        let err_d = rx_d
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancelled job reply")
+            .unwrap_err();
+        assert!(
+            matches!(err_d, GpuError::BufferMap(ref m) if m.contains("cancelled")),
+            "expected BufferMap(\"cancelled\") for pre-encode cancelled job D, got {err_d:?}"
+        );
+
+        // Hold frame0's completion notification so frame1 drains FIRST (out-of-order completion).
+        let saved_ready0 = Arc::clone(&state.frames[frame0].in_flight.as_ref().unwrap().ready);
+        let real_rx0 = {
+            let (_dummy_tx, dummy_rx) = mpsc::channel();
+            let in_flight = state.frames[frame0].in_flight.as_mut().unwrap();
+            in_flight.ready = Arc::new(AtomicBool::new(false));
+            std::mem::replace(&mut in_flight.map_rx, dummy_rx)
+        };
+
+        // Submit batch1 (Job E) on frame1 while frame0 is held.
+        let (tx_e, rx_e) = mpsc::channel();
+        let frame1 = state.free_frames.pop_front().unwrap();
+        assert_ne!(frame0, frame1);
+        assert!(state.submit_batch(
+            frame1,
+            vec![PendingRequest {
+                job: make_job_f32(slab_e, 4),
+                reply: Box::new(move |r| { let _ = tx_e.send(r); }),
+                cancelled: None,
+            }],
+        ));
+        state.in_flight_order.push_back(frame1);
+
+        // Poll until frame1 drains while frame0 stays held (generous 10s budget for Lavapipe).
+        let mut drained_f1 = 0usize;
+        for _ in 0..2000 {
+            drained_f1 += state.drain_completed(false);
+            if drained_f1 > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(drained_f1, 1, "frame1 must drain out-of-order while frame0 is held");
+        assert_eq!(
+            rx_e.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
+            ref_e,
+            "Job E on frame1 must receive its exact unique bytes"
+        );
+        assert_eq!(state.free_frames.len(), 1, "frame1 must be returned to free_frames");
+
+        // Now restore frame0's real readiness/receiver and drain frame0.
+        {
+            let in_flight = state.frames[frame0].in_flight.as_mut().unwrap();
+            in_flight.ready = saved_ready0;
+            in_flight.map_rx = real_rx0;
+        }
+        assert_eq!(state.drain_completed(true), 1, "frame0 must drain cleanly");
+        assert_eq!(
+            rx_a.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
+            ref_a,
+            "Job A must receive Job A's exact bytes (not sibling B)"
+        );
+        assert_eq!(
+            rx_b.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
+            ref_b,
+            "Job B must receive Job B's exact bytes (not sibling A)"
+        );
+        assert_eq!(
+            rx_c.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
+            ref_c,
+            "Job C (8x8 IndexedU8) must receive its exact bytes"
+        );
+        assert!(state.in_flight_order.is_empty());
+        assert_eq!(state.free_frames.len(), 2);
+
+        // Explicitly recycle retired `frame0` (which was pushed back after `frame1`) for final
+        // sentinel Job F so we prove frame0 itself is reusable with zero stale state.
+        let first_free = state.free_frames.pop_front().unwrap();
+        let second_free = state.free_frames.pop_front().unwrap();
+        assert_eq!(first_free, frame1, "frame1 drained first and should be front of free_frames");
+        assert_eq!(second_free, frame0, "frame0 drained second and should be recycled next");
+        state.free_frames.push_back(first_free);
+        let (tx_f, rx_f) = mpsc::channel();
+        assert!(state.submit_batch(
+            second_free,
+            vec![PendingRequest {
+                job: make_job_f32(slab_f, 4),
+                reply: Box::new(move |r| { let _ = tx_f.send(r); }),
+                cancelled: None,
+            }],
+        ));
+        state.in_flight_order.push_back(second_free);
+        assert_eq!(state.drain_completed(true), 1);
+        assert_eq!(
+            rx_f.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
+            ref_f,
+            "sentinel Job F on recycled slot must receive its exact bytes"
+        );
+        assert!(state.in_flight_order.is_empty());
+        assert_eq!(state.free_frames.len(), 2, "zero leaked ring frames after sentinel");
+    }
 }
