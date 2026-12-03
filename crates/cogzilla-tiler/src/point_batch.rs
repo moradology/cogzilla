@@ -350,6 +350,7 @@ pub(crate) fn collect_stencil_tiles_with(
     }
 }
 
+#[cfg(feature = "zarr")]
 pub(crate) fn collect_stencil_tiles(
     col_f: f64,
     row_f: f64,

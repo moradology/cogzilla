@@ -91,7 +91,7 @@ async fn point_values_inner(
         Some(Some(flag)) => flag,
         Some(None) => return Err(invalid_param("query", "asset_as_band", "Input should be a valid boolean")),
     };
-    let expression = query_value(pairs, "expression").map(str::to_string);
+    let expression = crate::pgstac_http::query_params::request_expression(pairs).map(str::to_string);
     let (lon, lat) = in_degrees(pq, pairs, x, y)?;
     let mut limits = parse_limits(pairs)?;
     limits.items_limit = limits.items_limit.min(MAX_SCENES_PER_POINT as i32);

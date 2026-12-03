@@ -233,7 +233,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> std::fmt::Debug for StacReader<S, Z> {
 }
 
 impl<S: CogBlockStore, Z: ZarrByteStore> StacReader<S, Z> {
-    /// Construct a [`StacReader`] from already-opened raster assets (preserving server caches,
+    /// Construct a [`StacReader`] from already-opened raster assets (preserving caches,
     /// Zarr selection options, and expanded per-slot band indices).
     pub fn from_opened(
         ctx: Arc<TilerContext<S>>,
@@ -268,7 +268,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> StacReader<S, Z> {
     }
 
     /// Sample every asset concurrently at `(lon, lat)`, preserving all bands of each asset
-    /// (needed by HTTP `/stac/point/{lon},{lat}` when assets are multi-band COGs).
+    /// (useful when assets are multi-band COGs).
     pub async fn point_per_asset(
         &self,
         lon: f64,
@@ -538,15 +538,21 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                     slot_bands.as_deref(),
                 )
                 .await?;
-                let nodata = poly.first().and_then(|a| match a {
-                    StacRasterAsset::Cog(c) => {
-                        c.index.nodata_f64.or_else(|| c.index.nodata.map(f64::from))
-                    }
-                    #[cfg(feature = "zarr")]
-                    StacRasterAsset::Zarr(_) => None,
-                    #[cfg(not(feature = "zarr"))]
-                    StacRasterAsset::_Phantom(_, never) => match *never {},
-                });
+                let nodata = if plan.unscale {
+                    None
+                } else {
+                    plan.nodata_override.or_else(|| {
+                        poly.first().and_then(|a| match a {
+                            StacRasterAsset::Cog(c) => {
+                                c.index.nodata_f64.or_else(|| c.index.nodata.map(f64::from))
+                            }
+                            #[cfg(feature = "zarr")]
+                            StacRasterAsset::Zarr(z) => z.meta.effective_nodata(),
+                            #[cfg(not(feature = "zarr"))]
+                            StacRasterAsset::_Phantom(_, never) => match *never {},
+                        })
+                    })
+                };
                 let grid_spec = cogzilla_tiff::geotiff::GeoTiffGridSpec {
                     width: target_geobox.width,
                     height: target_geobox.height,
@@ -604,6 +610,37 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                     ));
                 }
             };
+            let folded_style = (plan.unscale
+                && !plan.style.needs_source_unscale(out_fmt)
+                && !poly.is_empty())
+            .then(|| {
+                let mut s = Box::new(plan.style.clone());
+                let sb = slot_bands.as_deref();
+                s.fold_unscale(|b1| {
+                    let i = b1.saturating_sub(1) as usize;
+                    let (slot, band) = if let Some(sb) = sb {
+                        let slot = i.min(poly.len() - 1);
+                        let band = sb.get(slot).map_or(0, |b| usize::from(b.saturating_sub(1)));
+                        (slot, band)
+                    } else if poly.len() > 1 {
+                        (i.min(poly.len() - 1), 0)
+                    } else {
+                        (0, i)
+                    };
+                    match &poly[slot] {
+                        StacRasterAsset::Cog(c) => (
+                            c.index.scales.get(band).copied().unwrap_or(1.0),
+                            c.index.offsets.get(band).copied().unwrap_or(0.0),
+                        ),
+                        #[cfg(feature = "zarr")]
+                        StacRasterAsset::Zarr(z) => z.meta.scale_offset().unwrap_or((1.0, 0.0)),
+                        #[cfg(not(feature = "zarr"))]
+                        StacRasterAsset::_Phantom(_, never) => match *never {},
+                    }
+                });
+                s
+            });
+            let eff_style: &RenderStyle = folded_style.as_deref().unwrap_or(&plan.style);
             let bytes = render_mixed_raster_bbox_with_ortho(
                 &ctx,
                 &poly,
@@ -614,7 +651,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                     width: target_geobox.width,
                     height: target_geobox.height,
                     poly_mask: None,
-                    style: &plan.style,
+                    style: eff_style,
                     resample: plan.resample,
                     format: out_fmt,
                     nodata_override: plan.nodata_override,
@@ -934,6 +971,950 @@ impl<S: CogBlockStore + ZarrByteStore> DatasetReader for StacMultiEpochReader<S>
             )
             .await?;
             Ok(raster_buffer_to_statistics(&buf, &opts.stats))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_info(bounds: [f64; 4], sample_type: SampleType, width: u32, height: u32) -> DatasetInfo {
+        DatasetInfo {
+            bounds_wgs84: bounds,
+            minzoom: 2,
+            maxzoom: 12,
+            width,
+            height,
+            band_count: 1,
+            sample_type,
+            nodata: Some(-9999.0),
+            band_descriptions: vec!["raw".into()],
+            crs: Some(CrsModel::Geographic),
+        }
+    }
+
+    #[test]
+    fn combine_asset_infos_union_intersection_and_fallbacks() {
+        let a = sample_info([0.0, 10.0, 20.0, 30.0], SampleType::Uint16, 64, 64);
+        let b = sample_info([10.0, 15.0, 30.0, 25.0], SampleType::Float32, 32, 32);
+        let names = vec!["red".to_string(), "nir".to_string()];
+
+        let union = combine_asset_infos(
+            vec![a.clone(), b.clone()],
+            &names,
+            Some([-1.0, -1.0, 1.0, 1.0]),
+            EpochFootprintMode::Union,
+        );
+        assert_eq!(union.bounds_wgs84, [0.0, 10.0, 30.0, 30.0]);
+        assert_eq!(union.band_count, 2);
+        assert_eq!(union.band_descriptions, names);
+        assert_eq!(union.sample_type, SampleType::Uint16);
+        assert_eq!((union.width, union.height), (64, 64));
+
+        let inter = combine_asset_infos(
+            vec![a, b],
+            &names,
+            None,
+            EpochFootprintMode::Intersection,
+        );
+        assert_eq!(inter.bounds_wgs84, [10.0, 15.0, 20.0, 25.0]);
+        assert_eq!(inter.band_count, 2);
+
+        let fallback = combine_asset_infos(
+            vec![],
+            &[],
+            Some([-5.0, -4.0, 5.0, 4.0]),
+            EpochFootprintMode::Union,
+        );
+        assert_eq!(fallback.bounds_wgs84, [-5.0, -4.0, 5.0, 4.0]);
+        assert_eq!(fallback.band_count, 0);
+        assert_eq!((fallback.minzoom, fallback.maxzoom), (0, 24));
+        assert_eq!(fallback.sample_type, SampleType::Float32);
+
+        let global_default = combine_asset_infos(vec![], &[], None, EpochFootprintMode::Union);
+        assert_eq!(global_default.bounds_wgs84, [-180.0, -90.0, 180.0, 90.0]);
+    }
+
+    #[test]
+    fn apply_rewritten_expr_selection_handles_single_multi_existing_and_errors() {
+        let mut bands = BandSelection::All;
+        apply_rewritten_expr_selection(None, &mut bands).unwrap();
+        assert!(matches!(bands, BandSelection::All));
+
+        apply_rewritten_expr_selection(Some("b1 + b2"), &mut bands).unwrap();
+        assert!(matches!(bands, BandSelection::Expr(_)));
+
+        // Non-All selection must not be overwritten.
+        let mut explicit = BandSelection::Indices(vec![1]);
+        apply_rewritten_expr_selection(Some("b1 * 2"), &mut explicit).unwrap();
+        assert!(matches!(explicit, BandSelection::Indices(ref v) if v == &[1]));
+
+        // Multi-part semicolon expression becomes ExprMulti.
+        let mut multi = BandSelection::All;
+        apply_rewritten_expr_selection(Some("b1 + b2; b2 - b1"), &mut multi).unwrap();
+        assert!(matches!(multi, BandSelection::ExprMulti(ref v) if v.len() == 2));
+
+        // Invalid expression returns BadRequest.
+        let mut bad = BandSelection::All;
+        let err = apply_rewritten_expr_selection(Some("b1 + ("), &mut bad).unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(_)));
+    }
+
+    #[test]
+    fn apply_multi_epoch_expr_info_updates_band_metadata() {
+        let base = sample_info([0.0, 0.0, 1.0, 1.0], SampleType::Uint16, 16, 16);
+
+        let unchanged = apply_multi_epoch_expr_info(base.clone(), None);
+        assert_eq!(unchanged.band_count, 1);
+        assert_eq!(unchanged.sample_type, SampleType::Uint16);
+        assert_eq!(unchanged.band_descriptions, vec!["raw"]);
+
+        let single = apply_multi_epoch_expr_info(base.clone(), Some("b2 - b1"));
+        assert_eq!(single.band_count, 1);
+        assert_eq!(single.sample_type, SampleType::Float32);
+        assert_eq!(single.band_descriptions, vec!["b1"]);
+
+        let multi = apply_multi_epoch_expr_info(base, Some("b2 - b1; b1 + b2"));
+        assert_eq!(multi.band_count, 2);
+        assert_eq!(multi.sample_type, SampleType::Float32);
+        assert_eq!(multi.band_descriptions, vec!["b1", "b2"]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod async_tests {
+        use super::*;
+        use crate::plan::{ContourExtractSpec, VectorExtractMode};
+        use cogzilla_io::MemoryByteStore;
+        use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
+        use cogzilla_tiff::geotiff::{
+            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
+        };
+        use cogzilla_zonal::StatCount;
+
+        fn make_cog_f32(w: u32, h: u32, bounds: [f64; 4], band_vals: &[f32]) -> Vec<u8> {
+            let n = (w * h) as usize;
+            let mut raw = Vec::with_capacity(band_vals.len() * n * 4);
+            for &v in band_vals {
+                for _ in 0..n {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            write_geotiff_typed_f32_chw_with_options(
+                &raw,
+                SampleType::Float32,
+                None,
+                None,
+                |v| v,
+                GeoTiffGridSpec {
+                    width: w,
+                    height: h,
+                    bbox: bounds,
+                    epsg: 4326,
+                    return_mask: false,
+                    options: GeoTiffWriteOptions::default(),
+                },
+            )
+            .to_vec()
+        }
+
+        fn make_ramp_cog_f32(w: u32, h: u32, bounds: [f64; 4]) -> Vec<u8> {
+            let mut raw = Vec::with_capacity((w * h) as usize * 4);
+            for y in 0..h {
+                for x in 0..w {
+                    let v = (x + y * 2) as f32;
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            write_geotiff_typed_f32_chw_with_options(
+                &raw,
+                SampleType::Float32,
+                None,
+                None,
+                |v| v,
+                GeoTiffGridSpec {
+                    width: w,
+                    height: h,
+                    bbox: bounds,
+                    epsg: 4326,
+                    return_mask: false,
+                    options: GeoTiffWriteOptions::default(),
+                },
+            )
+            .to_vec()
+        }
+
+        fn make_cog_f64(w: u32, h: u32, bounds: [f64; 4], val: f64) -> Vec<u8> {
+            let vals = vec![val; (w * h) as usize];
+            write_geotiff_typed_f64_with_nodata_and_options(
+                &vals,
+                1,
+                SampleType::Float64,
+                None,
+                GeoTiffGridSpec {
+                    width: w,
+                    height: h,
+                    bbox: bounds,
+                    epsg: 4326,
+                    return_mask: false,
+                    options: GeoTiffWriteOptions::default(),
+                },
+            )
+            .to_vec()
+        }
+
+        #[cfg(feature = "zarr")]
+        fn insert_const_zarr_v2(store: &MemoryByteStore, base: &str, bounds: [f64; 4], value: f32) {
+            let zmeta = serde_json::json!({
+                "zarr_consolidated_format": 1,
+                "metadata": {
+                    ".zgroup": { "zarr_format": 2 },
+                    ".zattrs": {},
+                    "x/.zarray": {
+                        "zarr_format": 2, "shape": [4], "chunks": [4],
+                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                    },
+                    "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
+                    "y/.zarray": {
+                        "zarr_format": 2, "shape": [4], "chunks": [4],
+                        "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                    },
+                    "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
+                    "temp/.zarray": {
+                        "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
+                        "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+                    },
+                    "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
+                }
+            });
+            store.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
+            let dx = (bounds[2] - bounds[0]) / 4.0;
+            let dy = (bounds[3] - bounds[1]) / 4.0;
+            let xs: Vec<u8> = (0..4)
+                .flat_map(|i| (bounds[0] + (i as f64 + 0.5) * dx).to_le_bytes())
+                .collect();
+            let ys: Vec<u8> = (0..4)
+                .flat_map(|i| (bounds[3] - (i as f64 + 0.5) * dy).to_le_bytes())
+                .collect();
+            let data: Vec<u8> = std::iter::repeat_n(value, 16)
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            store.insert(format!("{base}/x/0"), xs);
+            store.insert(format!("{base}/y/0"), ys);
+            store.insert(format!("{base}/temp/0.0"), data);
+        }
+
+        #[tokio::test]
+        async fn compute_assets_info_with_ortho_validates_bounds() {
+            let ctx = Arc::new(TilerContext::new(MemoryByteStore::new(), 4 * 1024 * 1024));
+            let empty: Vec<StacRasterAsset<MemoryByteStore>> = Vec::new();
+            let ortho = crate::ortho::OrthoOptions::default();
+
+            let err = compute_assets_info_with_ortho(
+                &ctx,
+                &empty,
+                &[],
+                None,
+                EpochFootprintMode::Union,
+                &ortho,
+            )
+            .unwrap_err();
+            assert!(matches!(err, TilerError::BadRequest(_)));
+
+            // Inverted latitude bounds (miny >= maxy) must fail.
+            let err_inv = compute_assets_info_with_ortho(
+                &ctx,
+                &empty,
+                &[],
+                Some([0.0, 10.0, 5.0, 10.0]),
+                EpochFootprintMode::Union,
+                &ortho,
+            )
+            .unwrap_err();
+            assert!(matches!(err_inv, TilerError::BadRequest(_)));
+
+            // Non-finite bounds must fail.
+            let err_nan = compute_assets_info_with_ortho(
+                &ctx,
+                &empty,
+                &[],
+                Some([0.0, f64::NAN, 5.0, 10.0]),
+                EpochFootprintMode::Union,
+                &ortho,
+            )
+            .unwrap_err();
+            assert!(matches!(err_nan, TilerError::BadRequest(_)));
+
+            // Valid fallback bbox succeeds.
+            let ok = compute_assets_info_with_ortho(
+                &ctx,
+                &empty,
+                &[],
+                Some([0.0, 1.0, 2.0, 3.0]),
+                EpochFootprintMode::Union,
+                &ortho,
+            )
+            .unwrap();
+            assert_eq!(ok.bounds_wgs84, [0.0, 1.0, 2.0, 3.0]);
+        }
+
+        #[tokio::test]
+        async fn stac_reader_single_cog_read_render_point_and_stats() {
+            let bounds = [10.0, 20.0, 11.0, 21.0];
+            let store = MemoryByteStore::new();
+            store.insert(
+                "mem://stac-reader-single/b1.tif",
+                make_cog_f32(16, 16, bounds, &[42.0, 84.0]),
+            );
+            let item = serde_json::json!({
+                "type": "Feature",
+                "id": "stac-reader-single-item",
+                "bbox": bounds,
+                "assets": {
+                    "spectral": { "href": "./b1.tif", "type": "image/tiff; application=geotiff" }
+                }
+            });
+            store.insert(
+                "mem://stac-reader-single/item.json",
+                item.to_string().into_bytes(),
+            );
+
+            let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+            let reader = StacReader::open(
+                Arc::clone(&ctx),
+                "mem://stac-reader-single/item.json",
+                &["spectral".into()],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+            assert!(format!("{reader:?}").contains("stac-reader-single-item"));
+            assert_eq!(reader.rewritten_expr(), None);
+
+            let info = reader.info();
+            let try_info = reader.try_info().unwrap();
+            assert_eq!(info.bounds_wgs84, try_info.bounds_wgs84);
+            assert_eq!(info.band_count, 1);
+            assert_eq!(info.band_descriptions, vec!["spectral"]);
+
+            let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 8, 8).unwrap();
+            let buf = reader.read(&geobox, &ReadOpts::default()).await.unwrap();
+            assert_eq!((buf.width(), buf.height(), buf.bands()), (8, 8, 2));
+            assert!((buf.band_to_f32(0).unwrap()[0] - 42.0).abs() < 1e-3);
+            assert!((buf.band_to_f32(1).unwrap()[0] - 84.0).abs() < 1e-3);
+
+            // Single-COG render delegates directly to CogReader.
+            let png = reader
+                .render(
+                    &geobox,
+                    &RenderPlan::new(
+                        RenderStyle::SingleBand {
+                            band_1based: 1,
+                            rescale: (0.0, 100.0),
+                            colormap: ColormapName::Viridis,
+                        },
+                        TilerOutputFormat::Raster(OutputFormat::Png),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(png.content_type, "image/png");
+            assert!(png.bytes.starts_with(b"\x89PNG"));
+
+            // point() returns first band (slot default 1), while point_per_asset() preserves all bands.
+            let pt = reader.point(10.5, 20.5, &PointOpts::default()).await.unwrap();
+            assert_eq!(pt.band_names, vec!["spectral"]);
+            assert!((pt.values[0].unwrap() - 42.0).abs() < 1e-3);
+
+            let per_asset = reader
+                .point_per_asset(10.5, 20.5, &PointOpts::default())
+                .await
+                .unwrap();
+            assert_eq!(per_asset.len(), 1);
+            assert_eq!(per_asset[0].values.len(), 2);
+            assert!((per_asset[0].values[0].unwrap() - 42.0).abs() < 1e-3);
+            assert!((per_asset[0].values[1].unwrap() - 84.0).abs() < 1e-3);
+
+            // Multi-band COG without slot_bands prefixes statistics keys as `{name}_{band_key}`.
+            let stats = reader.statistics(&DatasetStatsOpts::default()).await.unwrap();
+            let s1 = stats.bands.get("spectral_b1").expect("spectral_b1");
+            let s2 = stats.bands.get("spectral_b2").expect("spectral_b2");
+            assert!((s1.mean.unwrap() - 42.0).abs() < 1e-3);
+            assert!((s2.mean.unwrap() - 84.0).abs() < 1e-3);
+        }
+
+        #[tokio::test]
+        async fn stac_reader_slot_bands_remapping_covers_geotiff_vector_auto_and_errors() {
+            let bounds = [2.0, 3.0, 3.0, 4.0];
+            let store = MemoryByteStore::new();
+            store.insert(
+                "mem://stac-reader-slots/multi.tif",
+                make_cog_f32(16, 16, bounds, &[15.0, 75.0]),
+            );
+            store.insert(
+                "mem://stac-reader-slots/ramp.tif",
+                make_ramp_cog_f32(16, 16, bounds),
+            );
+            let item = serde_json::json!({
+                "type": "Feature",
+                "id": "stac-reader-slots-item",
+                "bbox": bounds,
+                "assets": {
+                    "multi": { "href": "./multi.tif", "type": "image/tiff; application=geotiff" },
+                    "ramp": { "href": "./ramp.tif", "type": "image/tiff; application=geotiff" }
+                }
+            });
+            store.insert(
+                "mem://stac-reader-slots/item.json",
+                item.to_string().into_bytes(),
+            );
+
+            let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+            let parsed = load_stac_item(&ctx, "mem://stac-reader-slots/item.json")
+                .await
+                .unwrap();
+
+            // Select band 2 of `multi` and band 1 of `ramp` via explicit `slot_bands`.
+            let reader = StacReader::from_item_with_opts(
+                Arc::clone(&ctx),
+                parsed,
+                &["multi".into(), "ramp".into()],
+                Some(vec![2, 1]),
+                &crate::stac::assets::OpenStacAssetsOpts {
+                    slot_zarr_opts: &[],
+                    top_variable: None,
+                    top_group: None,
+                    expr_raw: None,
+                    nodata: None,
+                },
+            )
+            .await
+            .unwrap();
+
+            let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 8, 8).unwrap();
+            let buf = reader
+                .read(
+                    &geobox,
+                    &ReadOpts {
+                        resample: ResampleMode::Nearest,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(buf.bands(), 2);
+            // Slot 0 picked band 2 of `multi` = 75.0.
+            assert!((buf.band_to_f32(0).unwrap()[0] - 75.0).abs() < 1e-3);
+
+            // Auto format with buffer_px > 0 exercises padded geobox + polymorphic render path.
+            let mut auto_plan = RenderPlan::new(
+                RenderStyle::SingleBand {
+                    band_1based: 1,
+                    rescale: (0.0, 100.0),
+                    colormap: ColormapName::Viridis,
+                },
+                TilerOutputFormat::Auto,
+            );
+            auto_plan.buffer_px = 2;
+            let auto_out = reader.render(&geobox, &auto_plan).await.unwrap();
+            assert_eq!(auto_out.content_type, "image/png");
+            assert!(auto_out.bytes.starts_with(b"\x89PNG"));
+
+            // GeoTIFF output path over polymorphic slot_bands.
+            let gt_out = reader
+                .render(
+                    &geobox,
+                    &RenderPlan::new(
+                        RenderStyle::SingleBand {
+                            band_1based: 1,
+                            rescale: (0.0, 100.0),
+                            colormap: ColormapName::Grayscale,
+                        },
+                        TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(gt_out.content_type, "image/tiff; application=geotiff");
+            assert!(
+                gt_out.bytes.starts_with(b"II*\0") || gt_out.bytes.starts_with(b"MM\0*"),
+                "expected valid TIFF header"
+            );
+
+            // Vector contours over slot 2 (`ramp`).
+            let vec_out = reader
+                .render(
+                    &geobox,
+                    &RenderPlan::new(
+                        RenderStyle::Vector {
+                            band_1based: 2,
+                            math: None,
+                            mode: VectorExtractMode::Contours,
+                            spec: ContourExtractSpec {
+                                increment: 5.0,
+                                minz: Some(5.0),
+                                maxz: Some(35.0),
+                                max_levels: 16,
+                            },
+                            mvt_extent: 4096,
+                            mvt_buffer: 0,
+                            corner_lattice: false,
+                        },
+                        TilerOutputFormat::GeoJson,
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(vec_out.content_type, "application/geo+json");
+            let gj: serde_json::Value = serde_json::from_slice(&vec_out.bytes).unwrap();
+            assert_eq!(gj["type"], "FeatureCollection");
+
+            // Vector output format with non-vector style returns BadRequest.
+            let bad_fmt = reader
+                .render(
+                    &geobox,
+                    &RenderPlan::new(
+                        RenderStyle::SingleBand {
+                            band_1based: 1,
+                            rescale: (0.0, 100.0),
+                            colormap: ColormapName::Grayscale,
+                        },
+                        TilerOutputFormat::GeoJson,
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(bad_fmt, TilerError::BadRequest(_)));
+
+            // Point respects slot_bands (band 2 of `multi` = 75.0).
+            let pt = reader.point(2.5, 3.5, &PointOpts::default()).await.unwrap();
+            assert!((pt.values[0].unwrap() - 75.0).abs() < 1e-3);
+
+            // Statistics with slot_bands keys directly by asset name using selected band.
+            let stats = reader.statistics(&DatasetStatsOpts::default()).await.unwrap();
+            let m_stat = stats.bands.get("multi").expect("multi band 2 stat");
+            assert!((m_stat.mean.unwrap() - 75.0).abs() < 1e-3);
+            assert!(stats.bands.contains_key("ramp"));
+        }
+
+        #[tokio::test]
+        async fn stac_reader_multi_cog_union_bounds_expr_and_wide_f64_geotiff() {
+            let b_left = [0.0, 0.0, 2.0, 2.0];
+            let b_right = [1.0, 0.0, 3.0, 2.0];
+            let store = MemoryByteStore::new();
+            store.insert(
+                "mem://stac-reader-multi/red.tif",
+                make_cog_f32(16, 16, b_left, &[100.0]),
+            );
+            store.insert(
+                "mem://stac-reader-multi/nir.tif",
+                make_cog_f32(16, 16, b_right, &[300.0]),
+            );
+            store.insert(
+                "mem://stac-reader-multi/wide.tif",
+                make_cog_f64(8, 8, b_left, 1_000_000.25),
+            );
+            let item = serde_json::json!({
+                "type": "Feature",
+                "id": "stac-reader-multi-item",
+                "bbox": [0.0, 0.0, 3.0, 2.0],
+                "assets": {
+                    "red": { "href": "./red.tif", "type": "image/tiff; application=geotiff" },
+                    "nir": { "href": "./nir.tif", "type": "image/tiff; application=geotiff" },
+                    "wide": { "href": "./wide.tif", "type": "image/tiff; application=geotiff" }
+                }
+            });
+            store.insert(
+                "mem://stac-reader-multi/item.json",
+                item.to_string().into_bytes(),
+            );
+
+            let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+            let reader = StacReader::open(
+                Arc::clone(&ctx),
+                "mem://stac-reader-multi/item.json",
+                &["nir".into(), "red".into()],
+                Some("(nir - red) / (nir + red)"),
+                None,
+            )
+            .await
+            .unwrap();
+
+            assert!(reader.rewritten_expr().is_some());
+            let info = reader.info();
+            assert_eq!(info.bounds_wgs84, [0.0, 0.0, 3.0, 2.0]);
+            assert_eq!(info.band_count, 2);
+
+            // Multi-COG render delegates to MultiCogReader.
+            let overlap = GeoBox::from_bbox([1.0, 0.0, 2.0, 2.0], CrsModel::Geographic, 8, 8).unwrap();
+            let png = reader
+                .render(
+                    &overlap,
+                    &RenderPlan::new(
+                        RenderStyle::SingleBand {
+                            band_1based: 1,
+                            rescale: (0.0, 400.0),
+                            colormap: ColormapName::Grayscale,
+                        },
+                        TilerOutputFormat::Raster(OutputFormat::Png),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(png.content_type, "image/png");
+            assert!(png.bytes.starts_with(b"\x89PNG"));
+
+            // Read applies rewritten NDVI expression = (300 - 100) / (300 + 100) = 0.5.
+            let buf = reader
+                .read(
+                    &overlap,
+                    &ReadOpts {
+                        resample: ResampleMode::Nearest,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert!((buf.band_to_f32(0).unwrap()[0] - 0.5).abs() < 1e-4);
+
+            // Single-band COGs without slot_bands key statistics directly by asset name.
+            let stats = reader.statistics(&DatasetStatsOpts::default()).await.unwrap();
+            assert!((stats.bands["red"].mean.unwrap() - 100.0).abs() < 1e-3);
+            assert!((stats.bands["nir"].mean.unwrap() - 300.0).abs() < 1e-3);
+
+            // Float64 COG with explicit slot_bands exercises `use_wide_f64` GeoTIFF output branch.
+            let parsed = load_stac_item(&ctx, "mem://stac-reader-multi/item.json")
+                .await
+                .unwrap();
+            let wide_reader = StacReader::from_item_with_opts(
+                Arc::clone(&ctx),
+                parsed,
+                &["wide".into()],
+                Some(vec![1]),
+                &crate::stac::assets::OpenStacAssetsOpts {
+                    slot_zarr_opts: &[],
+                    top_variable: None,
+                    top_group: None,
+                    expr_raw: None,
+                    nodata: None,
+                },
+            )
+            .await
+            .unwrap();
+            let wide_box = GeoBox::from_bbox(b_left, CrsModel::Geographic, 4, 4).unwrap();
+            let gt = wide_reader
+                .render(
+                    &wide_box,
+                    &RenderPlan::new(
+                        RenderStyle::SingleBand {
+                            band_1based: 1,
+                            rescale: (0.0, 1.0),
+                            colormap: ColormapName::Grayscale,
+                        },
+                        TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(gt.content_type, "image/tiff; application=geotiff");
+            assert!(gt.bytes.starts_with(b"II*\0") || gt.bytes.starts_with(b"MM\0*"));
+        }
+
+        #[cfg(feature = "zarr")]
+        #[tokio::test]
+        async fn stac_reader_mixed_cog_and_zarr_read_render_point_and_stats() {
+            let bounds = [-5.0, 35.0, -4.0, 36.0];
+            let store = MemoryByteStore::new();
+            store.insert(
+                "mem://stac-reader-mixed/cog.tif",
+                make_cog_f32(8, 8, bounds, &[50.0]),
+            );
+            insert_const_zarr_v2(&store, "mem://stac-reader-mixed/era5.zarr", bounds, 20.0);
+            let item = serde_json::json!({
+                "type": "Feature",
+                "id": "stac-reader-mixed-item",
+                "bbox": bounds,
+                "assets": {
+                    "cog": { "href": "./cog.tif", "type": "image/tiff; application=geotiff" },
+                    "zarr": { "href": "mem://stac-reader-mixed/era5.zarr", "type": "application/vnd+zarr" }
+                }
+            });
+            store.insert(
+                "mem://stac-reader-mixed/item.json",
+                item.to_string().into_bytes(),
+            );
+
+            let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+            let reader = StacReader::open(
+                Arc::clone(&ctx),
+                "mem://stac-reader-mixed/item.json",
+                &["cog".into(), "zarr".into()],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+            let info = reader.info();
+            assert_eq!(info.band_count, 2);
+            assert_eq!(info.band_descriptions, vec!["cog", "zarr"]);
+
+            let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 8, 8).unwrap();
+            let buf = reader.read(&geobox, &ReadOpts::default()).await.unwrap();
+            assert_eq!(buf.bands(), 2);
+            assert!((buf.band_to_f32(0).unwrap()[0] - 50.0).abs() < 1e-3);
+            assert!((buf.band_to_f32(1).unwrap()[0] - 20.0).abs() < 1e-3);
+
+            // Render PNG & GeoTIFF over mixed COG+Zarr assets.
+            let png = reader
+                .render(
+                    &geobox,
+                    &RenderPlan::new(
+                        RenderStyle::SingleBand {
+                            band_1based: 2,
+                            rescale: (0.0, 50.0),
+                            colormap: ColormapName::Viridis,
+                        },
+                        TilerOutputFormat::Raster(OutputFormat::Png),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert!(png.bytes.starts_with(b"\x89PNG"));
+
+            let gt = reader
+                .render(
+                    &geobox,
+                    &RenderPlan::new(
+                        RenderStyle::SingleBand {
+                            band_1based: 2,
+                            rescale: (0.0, 50.0),
+                            colormap: ColormapName::Grayscale,
+                        },
+                        TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(gt.content_type, "image/tiff; application=geotiff");
+            assert!(gt.bytes.starts_with(b"II*\0") || gt.bytes.starts_with(b"MM\0*"));
+
+            // Point & point_per_asset & statistics.
+            let pt = reader.point(-4.5, 35.5, &PointOpts::default()).await.unwrap();
+            assert_eq!(pt.values.len(), 2);
+            assert!((pt.values[0].unwrap() - 50.0).abs() < 1e-3);
+            assert!((pt.values[1].unwrap() - 20.0).abs() < 1e-3);
+
+            let per_asset = reader
+                .point_per_asset(-4.5, 35.5, &PointOpts::default())
+                .await
+                .unwrap();
+            assert_eq!(per_asset.len(), 2);
+            assert!((per_asset[1].values[0].unwrap() - 20.0).abs() < 1e-3);
+
+            let stats = reader.statistics(&DatasetStatsOpts::default()).await.unwrap();
+            assert!((stats.bands["cog"].mean.unwrap() - 50.0).abs() < 1e-3);
+            assert!((stats.bands["zarr"].mean.unwrap() - 20.0).abs() < 1e-3);
+        }
+
+        #[tokio::test]
+        async fn stac_multi_epoch_reader_intersection_and_where_union_and_raw_slots() {
+            let b1 = [0.0, 0.0, 2.0, 2.0];
+            let b2 = [1.0, 0.0, 3.0, 2.0];
+            let store = MemoryByteStore::new();
+            store.insert(
+                "mem://stac-me/t1_val.tif",
+                make_cog_f32(16, 16, b1, &[10.0]),
+            );
+            // Left quarter of t2 ([1.0, 1.5)) is NaN (nodata); remaining [1.5, 3.0) is 35.0.
+            let mut t2_raw = Vec::with_capacity(16 * 16 * 4);
+            for _y in 0..16 {
+                for x in 0..16 {
+                    let v = if x < 4 { f32::NAN } else { 35.0 };
+                    t2_raw.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            let t2_bytes = write_geotiff_typed_f32_chw_with_options(
+                &t2_raw,
+                SampleType::Float32,
+                None,
+                None,
+                |v| v,
+                GeoTiffGridSpec {
+                    width: 16,
+                    height: 16,
+                    bbox: b2,
+                    epsg: 4326,
+                    return_mask: false,
+                    options: GeoTiffWriteOptions::default(),
+                },
+            )
+            .to_vec();
+            store.insert("mem://stac-me/t2_val.tif", t2_bytes);
+            let item1 = serde_json::json!({
+                "type": "Feature",
+                "id": "stac-me-t1",
+                "bbox": b1,
+                "assets": {
+                    "val": { "href": "./t1_val.tif", "type": "image/tiff; application=geotiff" }
+                }
+            });
+            let item2 = serde_json::json!({
+                "type": "Feature",
+                "id": "stac-me-t2",
+                "bbox": b2,
+                "assets": {
+                    "val": { "href": "./t2_val.tif", "type": "image/tiff; application=geotiff" }
+                }
+            });
+            store.insert("mem://stac-me/item1.json", item1.to_string().into_bytes());
+            store.insert("mem://stac-me/item2.json", item2.to_string().into_bytes());
+
+            let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+            let uris = vec![
+                "mem://stac-me/item1.json".to_string(),
+                "mem://stac-me/item2.json".to_string(),
+            ];
+            let specs = vec![AssetSpec::named("val")];
+
+            // 1. Standard difference expression uses Intersection mode.
+            let diff_reader = StacMultiEpochReader::open(
+                Arc::clone(&ctx),
+                &uris,
+                &StacMultiEpochOpenOpts {
+                    asset_specs: &specs,
+                    asset_bidx_by_name: &[],
+                    expr_raw: Some("t2_val - t1_val"),
+                    top_bidx: &[],
+                    nodata: None,
+                    asset_as_band: true,
+                },
+            )
+            .await
+            .unwrap();
+
+            assert!(format!("{diff_reader:?}").contains("StacMultiEpochReader"));
+            assert_eq!(diff_reader.footprint_mode(), EpochFootprintMode::Intersection);
+            assert!(diff_reader.rewritten_expr().is_some());
+
+            let info = diff_reader.info();
+            let try_info = diff_reader.try_info().unwrap();
+            assert_eq!(info.bounds_wgs84, [1.0, 0.0, 2.0, 2.0]);
+            assert_eq!(try_info.bounds_wgs84, [1.0, 0.0, 2.0, 2.0]);
+            assert_eq!(info.band_count, 1);
+            assert_eq!(info.band_descriptions, vec!["b1"]);
+
+            let overlap = GeoBox::from_bbox([1.0, 0.0, 2.0, 2.0], CrsModel::Geographic, 8, 8).unwrap();
+            let buf = diff_reader
+                .read(
+                    &overlap,
+                    &ReadOpts {
+                        resample: ResampleMode::Nearest,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let diff_vals = buf.band_to_f32(0).unwrap();
+            assert!(diff_vals[0].is_nan(), "left half of overlap has NaN in t2");
+            assert!((diff_vals[7] - 25.0).abs() < 1e-3);
+
+            let png = diff_reader
+                .render(
+                    &overlap,
+                    &RenderPlan::new(
+                        RenderStyle::SingleBand {
+                            band_1based: 1,
+                            rescale: (0.0, 50.0),
+                            colormap: ColormapName::Viridis,
+                        },
+                        TilerOutputFormat::Raster(OutputFormat::Png),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(png.content_type, "image/png");
+            assert!(png.bytes.starts_with(b"\x89PNG"));
+
+            // Point inside valid overlap evaluates to 35 - 10 = 25.
+            let pt_in = diff_reader
+                .point(1.75, 1.0, &PointOpts::default())
+                .await
+                .unwrap();
+            assert_eq!(pt_in.band_names, vec!["b1"]);
+            assert!((pt_in.values[0].unwrap() - 25.0).abs() < 1e-3);
+
+            // Point inside overlap where t2 is NaN yields None for non-where expression.
+            let pt_nan = diff_reader
+                .point(1.25, 1.0, &PointOpts::default())
+                .await
+                .unwrap();
+            assert_eq!(pt_nan.values, vec![None]);
+
+            // Point completely outside t2 bounds returns NotFound.
+            let pt_oob = diff_reader
+                .point(0.5, 1.0, &PointOpts::default())
+                .await
+                .unwrap_err();
+            assert!(matches!(pt_oob, TilerError::NotFound(_)));
+
+            let stats = diff_reader
+                .statistics(&DatasetStatsOpts::default())
+                .await
+                .unwrap();
+            let b1_stat = stats.bands.get("b1").expect("b1 stats");
+            assert!(matches!(b1_stat.valid_pixels, StatCount::Int(n) if n > 0));
+            assert!((b1_stat.mean.unwrap() - 25.0).abs() < 1e-2);
+
+            // 2. `where(...)` expression switches to Union mode and allows NaN slots in point().
+            let where_reader = StacMultiEpochReader::open(
+                Arc::clone(&ctx),
+                &uris,
+                &StacMultiEpochOpenOpts {
+                    asset_specs: &specs,
+                    asset_bidx_by_name: &[],
+                    expr_raw: Some("where(isfinite(t2_val), t2_val, t1_val)"),
+                    top_bidx: &[],
+                    nodata: None,
+                    asset_as_band: true,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(where_reader.footprint_mode(), EpochFootprintMode::Union);
+            assert_eq!(where_reader.info().bounds_wgs84, [0.0, 0.0, 3.0, 2.0]);
+            // At (1.25, 1.0), t2_val is NaN, so `where` falls back to t1_val = 10.0.
+            let pt_fallback = where_reader
+                .point(1.25, 1.0, &PointOpts::default())
+                .await
+                .unwrap();
+            assert!((pt_fallback.values[0].unwrap() - 10.0).abs() < 1e-3);
+
+            // 3. Raw multi-epoch slots without expression return per-slot point values.
+            let raw_reader = StacMultiEpochReader::open(
+                Arc::clone(&ctx),
+                &uris,
+                &StacMultiEpochOpenOpts {
+                    asset_specs: &specs,
+                    asset_bidx_by_name: &[],
+                    expr_raw: None,
+                    top_bidx: &[],
+                    nodata: None,
+                    asset_as_band: true,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(raw_reader.rewritten_expr(), None);
+            let pt_raw = raw_reader
+                .point(1.75, 1.0, &PointOpts::default())
+                .await
+                .unwrap();
+            assert_eq!(pt_raw.values.len(), 2);
+            assert!((pt_raw.values[0].unwrap() - 10.0).abs() < 1e-3);
+            assert!((pt_raw.values[1].unwrap() - 35.0).abs() < 1e-3);
         }
     }
 }

@@ -142,7 +142,12 @@ pub(super) fn check_mosaic_query(pq: &ParsedQuery, pairs: &[(String, String)]) -
         assets: raw.assets.into_iter().map(|(name, indexes, expression)| AssetSpec { name, indexes, expression }).collect(),
         asset_as_band: raw.asset_as_band, limits: raw.limits, lookup: raw.lookup, selection,
         quality_expr: pq.quality_expr.clone(),
-        resampling: parse_resample(pairs, "resampling")?, reproject: parse_resample(pairs, "reproject")?,
+        resampling: if query_value(pairs, "resampling").is_some() {
+            parse_resample(pairs, "resampling")?
+        } else {
+            parse_resample(pairs, "resample")?
+        },
+        reproject: parse_resample(pairs, "reproject")?,
     })
 }
 

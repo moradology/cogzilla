@@ -14,7 +14,7 @@ use cogzilla_tiler::deps::kernel::OutputFormat;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
 use crate::http::array_resolve::{ArrayAsked, finalize_image_output, geotiff_stage_options, stac_tile_in_its_type};
-use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
+use crate::http::band_request::resolve_resample;
 use crate::http::format::{data_band_count, geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type};
 use crate::http::ogc::{TileRequestParams, build_resolved_tile_request_for_tms, build_tile_request_for_tms};
 use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
@@ -141,7 +141,6 @@ pub(super) async fn handle_tile(
                 (tr, ct, None)
             };
             let ct = if item_route && ext == Some("jpg") { "image/jpg" } else { ct };
-            if pq_stac.unscale { apply_unscale_cogs(&mut treq.style, &r.assets, slot_bands.as_deref()); }
             if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
                 treq.format = geotiff_render_format(treq.format, ct, &pq_stac, first_cog, &treq.style, st, all_cog);
             }
@@ -150,7 +149,7 @@ pub(super) async fn handle_tile(
                 r.footprint_mode, tms, coord, pq_stac.buffer, treq.tile_size, &ortho,
             )?;
             if auto_fmt { treq.format = OutputFormat::RawRgba; }
-            else if wants_u16_png(treq.format, ct, &pq_stac, first_cog, &treq.style, st) { treq.format = OutputFormat::RawF32; }
+            else if wants_u16_png(treq.format, ct, &pq_stac, first_cog, &treq.style, st) { treq.format = cogzilla_tiler::output::select::u16_png_render_format(first_cog, pq_stac.return_mask); }
             let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &treq.style)?;
             let cf = pq_stac.parse_color_formula()?;
             let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)

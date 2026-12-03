@@ -1,54 +1,60 @@
-//! Output format selection, GeoTIFF/16-bit PNG wrapping, and array retyping helpers.
+//! Array retyping, band-stack naming, and target-grid selection helpers.
 
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_tiff::geotiff::{
-    GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
-};
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_raster::SampleType;
+use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 
-use crate::plan::RenderStyle;
-use crate::array_type::{astype, wider_type};
-use crate::error::TilerError;
 use crate::algorithm_math::expression_parts;
+use crate::array_type::astype;
+use crate::plan::RenderStyle;
 
-pub use crate::encode::{GEOTIFF_CONTENT_TYPE, png_of_16_bits};
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
+pub use crate::encode::GEOTIFF_CONTENT_TYPE;
+#[cfg(not(feature = "server-compat"))]
+#[allow(unused_imports)]
+pub(crate) use crate::encode::GEOTIFF_CONTENT_TYPE;
 
-pub fn parse_ext_format(
-    ext: &str,
-    webp_quality: Option<f32>,
-    jpeg_quality: u8,
-) -> Result<(OutputFormat, &'static str), TilerError> {
-    match ext {
-        "png" | "pngraw" => Ok((OutputFormat::Png, "image/png")),
-        "tif" | "tiff" => Ok((OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE)),
-        "webp" => Ok((
-            OutputFormat::Webp {
-                quality: webp_quality,
-            },
-            "image/webp",
-        )),
-        "jpg" | "jpeg" => Ok((OutputFormat::Jpeg { quality: jpeg_quality }, "image/jpeg")),
-        "f32" | "bin" | "raw" => Ok((OutputFormat::RawF32, "application/octet-stream")),
-        "npy" => Ok((OutputFormat::Npy, "application/x-binary")),
-        "" => Err(TilerError::BadRequest(
-            "format must not be empty (use png, webp, jpg, f32, npy, or tif)".into(),
-        )),
-        other => Err(TilerError::BadRequest(format!(
-            "unsupported format '.{other}' (use .png, .webp, .jpg, or .f32)"
-        ))),
-    }
-}
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
+pub use compat::{
+    OutputInputs, StacAssetLike, geotiff_render_format, parse_ext_format, reads_type,
+    render_output_format, u16_png_render_format, wants_f32_geotiff, wants_u16_png,
+    widest_sample_type, wrap_geotiff_fmt,
+};
+#[cfg(not(feature = "server-compat"))]
+#[allow(unused_imports)]
+pub(crate) use compat::{
+    OutputInputs, StacAssetLike, geotiff_render_format, parse_ext_format, reads_type,
+    render_output_format, u16_png_render_format, wants_f32_geotiff, wants_u16_png,
+    widest_sample_type, wrap_geotiff_fmt,
+};
 
-/// The type that holds every band of `assets` as read.
-pub fn reads_type<A: StacAssetLike>(assets: &[A]) -> SampleType {
-    assets
-        .iter()
-        .map(StacAssetLike::asset_sample_type)
-        .reduce(wider_type)
-        .unwrap_or(SampleType::Float32)
+/// Single source of truth for which [`ResampleMode`] variants are supported natively by the
+/// full-precision `f64` sampler (`sample_f64_scaled` / `sample_f64_general`).
+#[inline]
+pub fn supports_exact_f64_resample(mode: ResampleMode) -> bool {
+    matches!(
+        mode,
+        ResampleMode::Nearest
+            | ResampleMode::Bilinear
+            | ResampleMode::Cubic
+            | ResampleMode::CubicSpline
+            | ResampleMode::Lanczos
+            | ResampleMode::Gauss
+            | ResampleMode::Average
+            | ResampleMode::Mode
+            | ResampleMode::Rms
+            | ResampleMode::Min
+            | ResampleMode::Max
+            | ResampleMode::Med
+            | ResampleMode::Q1
+            | ResampleMode::Q3
+            | ResampleMode::Sum
+    )
 }
 
 /// Number of non-alpha data bands in a TIFF IFD.
@@ -59,82 +65,11 @@ pub fn data_band_count(ifd: &cogzilla_tiff::IfdMeta) -> u16 {
     spp.saturating_sub(alpha).max(1)
 }
 
-/// Format-agnostic interface shared by `Arc<OpenedCog>` and `StacRasterAsset` so STAC
-/// band stacking, scale/offset adjustment, and array typing work once across COGs & Zarr (#715).
-pub trait StacAssetLike: Clone {
-    fn asset_band_count(&self) -> u16;
-    fn asset_sample_type(&self) -> SampleType;
-    fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32);
-    fn asset_nodata_f64(&self) -> Option<f64>;
-    fn asset_as_cog(&self) -> Option<&cogzilla_io::OpenedCog>;
-}
-
-impl StacAssetLike for Arc<cogzilla_io::OpenedCog> {
-    fn asset_band_count(&self) -> u16 {
-        data_band_count(self.index.full_res())
-    }
-    fn asset_sample_type(&self) -> SampleType {
-        self.index.full_res().sample_type
-    }
-    fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32) {
-        (
-            self.index.scales.get(band_0based).copied().unwrap_or(1.0),
-            self.index.offsets.get(band_0based).copied().unwrap_or(0.0),
-        )
-    }
-    fn asset_nodata_f64(&self) -> Option<f64> {
-        self.index.nodata_f64.or_else(|| self.index.nodata.map(f64::from))
-    }
-    fn asset_as_cog(&self) -> Option<&cogzilla_io::OpenedCog> {
-        Some(self)
-    }
-}
-
-#[cfg(all(feature = "stac", feature = "native-io", not(target_arch = "wasm32")))]
-impl StacAssetLike for crate::stac::native_assets::NativeStacAsset {
-    fn asset_band_count(&self) -> u16 {
-        self.band_count()
-    }
-    fn asset_sample_type(&self) -> SampleType {
-        self.sample_type()
-    }
-    fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32) {
-        match self {
-            crate::stac::native_assets::NativeStacAsset::Cog(cog) => {
-                cog.asset_scale_offset(band_0based)
-            }
-            #[cfg(feature = "zarr")]
-            crate::stac::native_assets::NativeStacAsset::Zarr(z) => {
-                z.meta.scale_offset().unwrap_or((1.0, 0.0))
-            }
-            #[cfg(not(feature = "zarr"))]
-            crate::stac::native_assets::NativeStacAsset::_Phantom(_, never) => match *never {},
-        }
-    }
-    fn asset_nodata_f64(&self) -> Option<f64> {
-        match self {
-            crate::stac::native_assets::NativeStacAsset::Cog(cog) => cog.asset_nodata_f64(),
-            #[cfg(feature = "zarr")]
-            crate::stac::native_assets::NativeStacAsset::Zarr(z) => z.meta.effective_nodata(),
-            #[cfg(not(feature = "zarr"))]
-            crate::stac::native_assets::NativeStacAsset::_Phantom(_, never) => match *never {},
-        }
-    }
-    fn asset_as_cog(&self) -> Option<&cogzilla_io::OpenedCog> {
-        self.as_cog().map(|c| c.as_ref())
-    }
-}
-
-/// Return the widest `SampleType` across one or more stacked COGs / Zarr assets (matching numpy band stacking).
-pub fn widest_sample_type<A: StacAssetLike>(assets: &[A]) -> SampleType {
-    assets
-        .iter()
-        .map(StacAssetLike::asset_sample_type)
-        .reduce(wider_type)
-        .unwrap_or(SampleType::Uint8)
-}
-
 /// Return the COG whose resolution, CRS, and bounds anchor the output target grid.
+///
+/// # Panics
+///
+/// Panics if `cogs` is empty.
 pub fn target_grid_cog<'a>(
     cogs: &'a [Arc<cogzilla_io::OpenedCog>],
     bands: &RenderStyle,
@@ -153,150 +88,83 @@ pub fn target_grid_cog<'a>(
     &cogs[0]
 }
 
-/// Borrowed view of query fields needed for output format selection.
-#[derive(Debug, Clone, Copy)]
-pub struct OutputInputs<'a> {
-    pub unscale: bool,
-    pub has_rescale: bool,
-    pub colormap_explicit: bool,
-    pub has_custom_colormap: bool,
-    pub has_color_formula: bool,
-    pub is_shown: bool,
-    pub algorithm: Option<&'a str>,
-    pub has_expr_raw: bool,
-    pub buffer: f32,
-    pub resample: ResampleMode,
-    pub reproject: ResampleMode,
-    pub return_mask: bool,
-    pub has_embedded_palette: bool,
+/// Build per-band labels for a multi-asset stack from asset `names`, per-asset band `bands`
+/// counts, and per-asset `(expression, selected_bands)` `options`.
+pub fn item_stack_names(
+    names: &[String],
+    bands: &[u16],
+    options: &[(Option<String>, Option<Vec<u16>>)],
+    as_band: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for ((name, &count), (own, chosen)) in names.iter().zip(bands).zip(options) {
+        if as_band {
+            out.push(name.clone());
+            continue;
+        }
+        match own {
+            Some(own) => out.extend(expression_parts(own).map(|part| format!("{name}_{part}"))),
+            None => {
+                let read: Vec<u16> = chosen.clone().unwrap_or_else(|| (1..=count).collect());
+                out.extend(read.iter().map(|k| format!("{name}_b{k}")));
+            }
+        }
+    }
+    out
 }
 
-/// Return true when a `.tif`/`.tiff` request should emit a native IEEE Float32 GeoTIFF
-/// (`SampleFormat=3`, `GDAL_NODATA="nan"`) instead of an 8-bit visual RGB/RGBA GeoTIFF.
-pub fn wants_f32_geotiff(
-    ct: &str,
-    q: &OutputInputs<'_>,
-    source_cog: Option<&cogzilla_io::OpenedCog>,
-    bands: &RenderStyle,
-    sample_type: SampleType,
-) -> bool {
-    if ct != GEOTIFF_CONTENT_TYPE {
-        return false;
-    }
-    if q.has_rescale || q.colormap_explicit || q.has_custom_colormap || q.has_color_formula {
-        return false;
-    }
-    match bands {
-        RenderStyle::Terrain { .. } => false,
-        RenderStyle::Dem { algorithm, .. } => {
-            if let Some(name) = q.algorithm
-                && let Some(def) = crate::algorithms::lookup_algorithm(name)
-            {
-                return !def.out_dtype.is_uint8();
-            }
-            !matches!(
-                algorithm,
-                cogzilla_kernel::DemAlgorithm::Hillshade { .. }
-                    | cogzilla_kernel::DemAlgorithm::MultidirectionalHillshade { .. }
-                    | cogzilla_kernel::DemAlgorithm::Contours { .. }
-            )
-        }
-        RenderStyle::SingleBand { .. } => {
-            q.unscale
-                || (source_cog.is_none_or(|c| c.index.color_map.is_none())
-                    && !matches!(sample_type, SampleType::Uint8))
-        }
-        RenderStyle::Rgb { .. } | RenderStyle::Pansharpen { .. } => {
-            q.unscale || !matches!(sample_type, SampleType::Uint8)
-        }
-        RenderStyle::ExprVm { .. }
-        | RenderStyle::ExprRgb { .. }
-        | RenderStyle::ExprMulti { .. }
-        | RenderStyle::MultiBand { .. }
-        | RenderStyle::Speckle { .. }
-        | RenderStyle::Complex { .. }
-        | RenderStyle::ComplexCoherence { .. }
-        | RenderStyle::Spectral { .. }
-        | RenderStyle::SarRgb { .. } => true,
-        RenderStyle::LuptonRgb { .. } | RenderStyle::Vector { .. } => false,
-    }
+/// Whether `data` may be an array the renderers wrote in float32: a float32 `.npy`, or a
+/// GeoTIFF (Classic or BigTIFF, whose samples [`array_in_its_type`] reads before retyping).
+pub fn may_be_f32_array(data: &[u8]) -> bool {
+    let npy = data.starts_with(b"\x93NUMPY")
+        && data
+            .get(10..80)
+            .is_some_and(|dict| dict.windows(4).any(|w| w == b"<f4'"));
+    npy || data.starts_with(b"II*\0") || data.starts_with(b"II+\0")
 }
 
-pub fn geotiff_render_format(
-    fmt: OutputFormat,
-    ct: &str,
-    q: &OutputInputs<'_>,
-    source_cog: Option<&cogzilla_io::OpenedCog>,
-    bands: &RenderStyle,
-    sample_type: SampleType,
-    allow_f64: bool,
-) -> OutputFormat {
-    let can_exact_f64 = allow_f64
-        && sample_type.needs_f64()
-        && !q.unscale
-        && !q.is_shown
-        && q.algorithm.is_none()
-        && !q.has_expr_raw
-        && q.buffer == 0.0
-        && matches!(q.resample, ResampleMode::Nearest | ResampleMode::Bilinear | ResampleMode::Average | ResampleMode::Mode)
-        && matches!(q.reproject, ResampleMode::Nearest | ResampleMode::Bilinear | ResampleMode::Average | ResampleMode::Mode)
-        && matches!(
-            bands,
-            RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. }
-        );
-    if wants_f32_geotiff(ct, q, source_cog, bands, sample_type) {
-        if can_exact_f64 {
-            if matches!(sample_type, SampleType::Int64 | SampleType::Uint64)
-                && q.resample == ResampleMode::Nearest
-                && q.reproject == ResampleMode::Nearest
-            {
-                OutputFormat::NpyF64
-            } else {
-                OutputFormat::RawF64
-            }
-        } else if q.return_mask
-            && source_cog.is_some_and(|c| {
-                let full = c.index.full_res();
-                cogzilla_codec::alpha_channel_index(
-                    full.samples_per_pixel as usize,
-                    &full.extra_samples,
-                )
-                .is_some()
-            })
-        {
-            OutputFormat::Npy
-        } else {
-            OutputFormat::RawF32
-        }
-    } else if fmt == OutputFormat::Npy && can_exact_f64 {
-        OutputFormat::NpyF64
+/// An array the renderers wrote in float32, as `.npy` or as a GeoTIFF, rewritten in `kind`.
+///
+/// Returns `data` unchanged if `kind` is `None` or if decoding/retyping fails.
+pub fn array_in_its_type(
+    data: Bytes,
+    kind: Option<SampleType>,
+    mask: bool,
+    tiff_options: GeoTiffWriteOptions,
+) -> Bytes {
+    array_in_its_type_rounded(data, kind, mask, None, None, tiff_options)
+}
+
+/// [`array_in_its_type`], each value first rounded by `rounding` and put in `kind` as
+/// numpy's `astype` puts it ([`crate::array_type::astype`]).
+///
+/// Returns `data` unchanged if `kind` is `None` or if decoding/retyping fails.
+pub fn array_in_its_type_rounded(
+    data: Bytes,
+    kind: Option<SampleType>,
+    mask: bool,
+    nodata_fill: Option<f64>,
+    rounding: Option<fn(f64) -> f64>,
+    tiff_options: GeoTiffWriteOptions,
+) -> Bytes {
+    let Some(kind) = kind else { return data };
+    let prepare = |v: f64| match rounding {
+        Some(round) => astype(kind, round(v)),
+        None => v,
+    };
+    let typed = if data.starts_with(b"II*\0") || data.starts_with(b"II+\0") {
+        cogzilla_tiff::geotiff::retype_f32_geotiff_with_options(
+            &data,
+            kind,
+            mask,
+            nodata_fill,
+            prepare,
+            tiff_options,
+        )
     } else {
-        fmt
-    }
-}
-
-/// Return true when an unrescaled `Uint16` `.png` request should emit a 16-bit PNG
-/// matching TiTiler / GDAL's PNG driver instead of downscaling to 8-bit.
-pub fn wants_u16_png(
-    fmt: OutputFormat,
-    ct: &str,
-    q: &OutputInputs<'_>,
-    bands: &RenderStyle,
-    sample_type: SampleType,
-) -> bool {
-    fmt == OutputFormat::Png
-        && ct == "image/png"
-        && matches!(sample_type, SampleType::Uint12 | SampleType::Uint16)
-        && !q.unscale
-        && !q.has_rescale
-        && !q.colormap_explicit
-        && !q.has_custom_colormap
-        && !q.has_color_formula
-        && q.algorithm.is_none()
-        && !q.has_expr_raw
-        && !q.has_embedded_palette
-        && matches!(bands, RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. })
-        && (bands.output_bands() + usize::from(q.return_mask)) <= 4
+        cogzilla_kernel::retype_f32_npy_with(&data, kind, mask, nodata_fill, prepare)
+    };
+    typed.unwrap_or(data)
 }
 
 /// Returns `Some(max_sample)` when `cog` is a single-band unsigned >8-bit (`Uint12` / `Uint16`)
@@ -349,184 +217,453 @@ pub(crate) fn apply_miniswhite_visual_rescale(
     rescale
 }
 
-pub fn render_output_format(
-    fmt: OutputFormat,
-    ct: &str,
-    q: &OutputInputs<'_>,
-    source_cog: Option<&cogzilla_io::OpenedCog>,
-    bands: &RenderStyle,
-    sample_type: SampleType,
-    allow_f64: bool,
-) -> OutputFormat {
-    if wants_u16_png(fmt, ct, q, bands, sample_type)
-        && source_cog.is_none_or(|c| miniswhite_visual_max(c).is_none())
-    {
-        OutputFormat::RawF32
-    } else {
-        geotiff_render_format(fmt, ct, q, source_cog, bands, sample_type, allow_f64)
-    }
-}
+#[cfg_attr(not(feature = "server-compat"), allow(dead_code, unreachable_pub))]
+mod compat {
+    use std::sync::Arc;
 
-#[allow(clippy::too_many_arguments)]
-pub fn wrap_geotiff_fmt(
-    data: Bytes,
-    ct: &'static str,
-    fmt: OutputFormat,
-    w: u32,
-    h: u32,
-    bbox: [f64; 4],
-    epsg: u16,
-    return_mask: bool,
-    tiff_options: GeoTiffWriteOptions,
-) -> Bytes {
-    if ct == GEOTIFF_CONTENT_TYPE {
-        if matches!(fmt, OutputFormat::NpyF64) {
-            cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_options(
-                &data,
-                bbox,
-                epsg,
-                return_mask,
-                tiff_options,
+    use bytes::Bytes;
+    use cogzilla_kernel::{OutputFormat, ResampleMode};
+    use cogzilla_raster::SampleType;
+    use cogzilla_tiff::geotiff::{
+        GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
+    };
+
+    use super::{data_band_count, miniswhite_visual_max, supports_exact_f64_resample};
+    use crate::array_type::wider_type;
+    use crate::encode::{GEOTIFF_CONTENT_TYPE, png_of_16_bits};
+    use crate::error::TilerError;
+    use crate::plan::RenderStyle;
+
+    pub fn parse_ext_format(
+        ext: &str,
+        webp_quality: Option<f32>,
+        jpeg_quality: u8,
+    ) -> Result<(OutputFormat, &'static str), TilerError> {
+        match ext {
+            "png" | "pngraw" => Ok((OutputFormat::Png, "image/png")),
+            "tif" | "tiff" => Ok((OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE)),
+            "webp" => Ok((
+                OutputFormat::Webp {
+                    quality: webp_quality,
+                },
+                "image/webp",
+            )),
+            "jpg" | "jpeg" => Ok((OutputFormat::Jpeg { quality: jpeg_quality }, "image/jpeg")),
+            "f32" | "bin" | "raw" => Ok((OutputFormat::RawF32, "application/octet-stream")),
+            "npy" => Ok((OutputFormat::Npy, "application/x-binary")),
+            "" => Err(TilerError::BadRequest(
+                "format must not be empty (use png, webp, jpg, f32, npy, or tif)".into(),
+            )),
+            other => Err(TilerError::BadRequest(format!(
+                "unsupported format '.{other}' (use .png, .webp, .jpg, or .f32)"
+            ))),
+        }
+    }
+
+    /// The type that holds every band of `assets` as read.
+    pub fn reads_type<A: StacAssetLike>(assets: &[A]) -> SampleType {
+        assets
+            .iter()
+            .map(StacAssetLike::asset_sample_type)
+            .reduce(wider_type)
+            .unwrap_or(SampleType::Float32)
+    }
+
+    /// Format-agnostic interface shared by `Arc<OpenedCog>` and `StacRasterAsset` so STAC
+    /// band stacking, scale/offset adjustment, and array typing work once across COGs & Zarr (#715).
+    pub trait StacAssetLike: Clone {
+        fn asset_band_count(&self) -> u16;
+        fn asset_sample_type(&self) -> SampleType;
+        fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32);
+        fn asset_nodata_f64(&self) -> Option<f64>;
+        fn asset_as_cog(&self) -> Option<&cogzilla_io::OpenedCog>;
+    }
+
+    impl StacAssetLike for Arc<cogzilla_io::OpenedCog> {
+        fn asset_band_count(&self) -> u16 {
+            data_band_count(self.index.full_res())
+        }
+        fn asset_sample_type(&self) -> SampleType {
+            self.index.full_res().sample_type
+        }
+        fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32) {
+            (
+                self.index.scales.get(band_0based).copied().unwrap_or(1.0),
+                self.index.offsets.get(band_0based).copied().unwrap_or(0.0),
             )
-            .unwrap_or_default()
-        } else if matches!(fmt, OutputFormat::RawF64) {
-            let n_px = (w as usize).saturating_mul(h as usize).max(1);
-            let n_bands = (data.len() / (n_px * 8)).max(1);
-            let vals: Vec<f64> = data
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|&c| f64::from_le_bytes(c))
-                .collect();
-            cogzilla_tiff::geotiff::write_geotiff_typed_f64_with_options(
-                &vals,
-                n_bands,
-                SampleType::Float64,
-                cogzilla_tiff::geotiff::GeoTiffGridSpec {
-                    width: w,
-                    height: h,
+        }
+        fn asset_nodata_f64(&self) -> Option<f64> {
+            self.index.nodata_f64.or_else(|| self.index.nodata.map(f64::from))
+        }
+        fn asset_as_cog(&self) -> Option<&cogzilla_io::OpenedCog> {
+            Some(self)
+        }
+    }
+
+    #[cfg(all(feature = "stac", feature = "native-io", not(target_arch = "wasm32")))]
+    impl StacAssetLike for crate::stac::native_assets::NativeStacAsset {
+        fn asset_band_count(&self) -> u16 {
+            self.band_count()
+        }
+        fn asset_sample_type(&self) -> SampleType {
+            self.sample_type()
+        }
+        fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32) {
+            match self {
+                crate::stac::native_assets::NativeStacAsset::Cog(cog) => {
+                    cog.asset_scale_offset(band_0based)
+                }
+                #[cfg(feature = "zarr")]
+                crate::stac::native_assets::NativeStacAsset::Zarr(z) => {
+                    z.meta.scale_offset().unwrap_or((1.0, 0.0))
+                }
+                #[cfg(not(feature = "zarr"))]
+                crate::stac::native_assets::NativeStacAsset::_Phantom(_, never) => match *never {},
+            }
+        }
+        fn asset_nodata_f64(&self) -> Option<f64> {
+            match self {
+                crate::stac::native_assets::NativeStacAsset::Cog(cog) => cog.asset_nodata_f64(),
+                #[cfg(feature = "zarr")]
+                crate::stac::native_assets::NativeStacAsset::Zarr(z) => z.meta.effective_nodata(),
+                #[cfg(not(feature = "zarr"))]
+                crate::stac::native_assets::NativeStacAsset::_Phantom(_, never) => match *never {},
+            }
+        }
+        fn asset_as_cog(&self) -> Option<&cogzilla_io::OpenedCog> {
+            self.as_cog().map(|c| c.as_ref())
+        }
+    }
+
+    /// Return the widest `SampleType` across one or more stacked COGs / Zarr assets (matching numpy band stacking).
+    pub fn widest_sample_type<A: StacAssetLike>(assets: &[A]) -> SampleType {
+        assets
+            .iter()
+            .map(StacAssetLike::asset_sample_type)
+            .reduce(wider_type)
+            .unwrap_or(SampleType::Uint8)
+    }
+
+    /// Borrowed view of query fields needed for output format selection.
+    #[derive(Debug, Clone, Copy)]
+    pub struct OutputInputs<'a> {
+        pub unscale: bool,
+        pub has_rescale: bool,
+        pub colormap_explicit: bool,
+        pub has_custom_colormap: bool,
+        pub has_color_formula: bool,
+        pub is_shown: bool,
+        pub algorithm: Option<&'a str>,
+        pub has_expr_raw: bool,
+        pub buffer: f32,
+        pub resample: ResampleMode,
+        pub reproject: ResampleMode,
+        pub return_mask: bool,
+        pub has_embedded_palette: bool,
+    }
+
+    /// Return true when a `.tif`/`.tiff` request should emit a native IEEE Float32 GeoTIFF
+    /// (`SampleFormat=3`, `GDAL_NODATA="nan"`) instead of an 8-bit visual RGB/RGBA GeoTIFF.
+    pub fn wants_f32_geotiff(
+        ct: &str,
+        q: &OutputInputs<'_>,
+        source_cog: Option<&cogzilla_io::OpenedCog>,
+        bands: &RenderStyle,
+        sample_type: SampleType,
+    ) -> bool {
+        if ct != GEOTIFF_CONTENT_TYPE {
+            return false;
+        }
+        if q.has_rescale || q.colormap_explicit || q.has_custom_colormap || q.has_color_formula {
+            return false;
+        }
+        match bands {
+            RenderStyle::Terrain { .. } => false,
+            RenderStyle::Dem { algorithm, .. } => {
+                if let Some(name) = q.algorithm
+                    && let Some(def) = crate::algorithms::lookup_algorithm(name)
+                {
+                    return !def.out_dtype.is_uint8();
+                }
+                !matches!(
+                    algorithm,
+                    cogzilla_kernel::DemAlgorithm::Hillshade { .. }
+                        | cogzilla_kernel::DemAlgorithm::MultidirectionalHillshade { .. }
+                        | cogzilla_kernel::DemAlgorithm::Contours { .. }
+                )
+            }
+            RenderStyle::SingleBand { .. } => {
+                q.unscale
+                    || (source_cog.is_none_or(|c| c.index.color_map.is_none())
+                        && !matches!(sample_type, SampleType::Uint8))
+            }
+            RenderStyle::Rgb { .. } | RenderStyle::Pansharpen { .. } => {
+                q.unscale || !matches!(sample_type, SampleType::Uint8)
+            }
+            RenderStyle::ExprVm { .. }
+            | RenderStyle::ExprRgb { .. }
+            | RenderStyle::ExprMulti { .. }
+            | RenderStyle::MultiBand { .. }
+            | RenderStyle::Speckle { .. }
+            | RenderStyle::Complex { .. }
+            | RenderStyle::ComplexCoherence { .. }
+            | RenderStyle::Spectral { .. }
+            | RenderStyle::SarRgb { .. } => true,
+            RenderStyle::LuptonRgb { .. } | RenderStyle::Vector { .. } => false,
+        }
+    }
+
+    pub fn geotiff_render_format(
+        fmt: OutputFormat,
+        ct: &str,
+        q: &OutputInputs<'_>,
+        source_cog: Option<&cogzilla_io::OpenedCog>,
+        bands: &RenderStyle,
+        sample_type: SampleType,
+        allow_f64: bool,
+    ) -> OutputFormat {
+        let can_exact_f64 = allow_f64
+            && sample_type.needs_f64()
+            && !q.unscale
+            && !q.is_shown
+            && q.algorithm.is_none()
+            && !q.has_expr_raw
+            && supports_exact_f64_resample(q.resample)
+            && supports_exact_f64_resample(q.reproject)
+            && matches!(
+                bands,
+                RenderStyle::SingleBand { .. }
+                    | RenderStyle::Rgb { .. }
+                    | RenderStyle::MultiBand { .. }
+            );
+        if wants_f32_geotiff(ct, q, source_cog, bands, sample_type) {
+            if can_exact_f64 {
+                if matches!(sample_type, SampleType::Int64 | SampleType::Uint64)
+                    && q.resample == ResampleMode::Nearest
+                    && q.reproject == ResampleMode::Nearest
+                {
+                    OutputFormat::NpyF64
+                } else {
+                    OutputFormat::RawF64
+                }
+            } else if q.return_mask
+                && source_cog.is_some_and(|c| {
+                    let full = c.index.full_res();
+                    cogzilla_codec::alpha_channel_index(
+                        full.samples_per_pixel as usize,
+                        &full.extra_samples,
+                    )
+                    .is_some()
+                })
+            {
+                OutputFormat::Npy
+            } else {
+                OutputFormat::RawF32
+            }
+        } else if fmt == OutputFormat::Npy && can_exact_f64 {
+            OutputFormat::NpyF64
+        } else {
+            fmt
+        }
+    }
+
+    /// Return true when an unrescaled `Uint16` `.png` request should emit a 16-bit PNG
+    /// matching TiTiler / GDAL's PNG driver instead of downscaling to 8-bit.
+    pub fn wants_u16_png(
+        fmt: OutputFormat,
+        ct: &str,
+        q: &OutputInputs<'_>,
+        bands: &RenderStyle,
+        sample_type: SampleType,
+    ) -> bool {
+        fmt == OutputFormat::Png
+            && ct == "image/png"
+            && matches!(sample_type, SampleType::Uint12 | SampleType::Uint16)
+            && !q.unscale
+            && !q.has_rescale
+            && !q.colormap_explicit
+            && !q.has_custom_colormap
+            && !q.has_color_formula
+            && q.algorithm.is_none()
+            && !q.has_expr_raw
+            && !q.has_embedded_palette
+            && matches!(bands, RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. })
+            && (bands.output_bands() + usize::from(q.return_mask)) <= 4
+    }
+
+    /// Intermediate render format for 16-bit PNG output: uses [`OutputFormat::Npy`] when
+    /// `return_mask` is enabled on a source with an alpha band so continuous 16-bit alpha
+    /// (`1..=65534`) is preserved instead of binarized, and [`OutputFormat::RawF32`] otherwise.
+    pub fn u16_png_render_format(
+        source_cog: Option<&cogzilla_io::OpenedCog>,
+        return_mask: bool,
+    ) -> OutputFormat {
+        let has_alpha = return_mask
+            && source_cog.is_some_and(|c| {
+                let full = c.index.full_res();
+                cogzilla_codec::alpha_channel_index(
+                    full.samples_per_pixel as usize,
+                    &full.extra_samples,
+                )
+                .is_some()
+            });
+        if has_alpha {
+            OutputFormat::Npy
+        } else {
+            OutputFormat::RawF32
+        }
+    }
+
+    pub fn render_output_format(
+        fmt: OutputFormat,
+        ct: &str,
+        q: &OutputInputs<'_>,
+        source_cog: Option<&cogzilla_io::OpenedCog>,
+        bands: &RenderStyle,
+        sample_type: SampleType,
+        allow_f64: bool,
+    ) -> OutputFormat {
+        if wants_u16_png(fmt, ct, q, bands, sample_type)
+            && source_cog.is_none_or(|c| miniswhite_visual_max(c).is_none())
+        {
+            u16_png_render_format(source_cog, q.return_mask)
+        } else {
+            geotiff_render_format(fmt, ct, q, source_cog, bands, sample_type, allow_f64)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn wrap_geotiff_fmt(
+        data: Bytes,
+        ct: &'static str,
+        fmt: OutputFormat,
+        w: u32,
+        h: u32,
+        bbox: [f64; 4],
+        epsg: u16,
+        return_mask: bool,
+        tiff_options: GeoTiffWriteOptions,
+    ) -> Bytes {
+        if ct == GEOTIFF_CONTENT_TYPE {
+            if matches!(fmt, OutputFormat::NpyF64) {
+                cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_options(
+                    &data,
                     bbox,
                     epsg,
                     return_mask,
-                    options: tiff_options,
-                },
-            )
-        } else if matches!(fmt, OutputFormat::Npy) {
-            if let Some(tif) = cogzilla_tiff::geotiff::encode_geotiff_from_f32_npy_with_options(
-                &data,
-                bbox,
-                epsg,
-                return_mask,
-                tiff_options,
-            ) {
-                return tif;
-            }
-            encode_geotiff_f32_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
-        } else if matches!(fmt, OutputFormat::RawF32) {
-            encode_geotiff_f32_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
-        } else {
-            encode_geotiff_rgba_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
-        }
-    } else if ct == "image/png" && matches!(fmt, OutputFormat::RawF32) {
-        if let Some(n_px) = (w as usize).checked_mul(h as usize).filter(|&n| n > 0)
-            && let Some(row_bytes) = n_px.checked_mul(4)
-        {
-            let n_bands = data.len() / row_bytes;
-            if n_bands >= 1
-                && data.len() == n_bands * row_bytes
-                && (n_bands + usize::from(return_mask)) <= 4
-            {
-                let vals: Vec<f32> = data
-                    .as_chunks::<4>()
+                    tiff_options,
+                )
+                .unwrap_or_default()
+            } else if matches!(fmt, OutputFormat::RawF64) {
+                let n_px = (w as usize).saturating_mul(h as usize).max(1);
+                let n_bands = (data.len() / (n_px * 8)).max(1);
+                let vals: Vec<f64> = data
+                    .as_chunks::<8>()
                     .0
                     .iter()
-                    .map(|&c| f32::from_le_bytes(c))
+                    .map(|&c| f64::from_le_bytes(c))
                     .collect();
-                return png_of_16_bits(&vals, n_bands, w as usize, h as usize, return_mask);
+                cogzilla_tiff::geotiff::write_geotiff_typed_f64_with_options(
+                    &vals,
+                    n_bands,
+                    SampleType::Float64,
+                    cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                        width: w,
+                        height: h,
+                        bbox,
+                        epsg,
+                        return_mask,
+                        options: tiff_options,
+                    },
+                )
+            } else if matches!(fmt, OutputFormat::Npy) {
+                if let Some(tif) = cogzilla_tiff::geotiff::encode_geotiff_from_f32_npy_with_options(
+                    &data,
+                    bbox,
+                    epsg,
+                    return_mask,
+                    tiff_options,
+                ) {
+                    return tif;
+                }
+                encode_geotiff_f32_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
+            } else if matches!(fmt, OutputFormat::RawF32) {
+                encode_geotiff_f32_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
+            } else {
+                encode_geotiff_rgba_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
             }
-        }
-        debug_assert!(
-            false,
-            "wrap_geotiff_fmt: unexpected RawF32 buffer length {} for {}x{} 16-bit PNG",
-            data.len(),
-            w,
-            h
-        );
-        png_of_16_bits(&[], 1, w.max(1) as usize, h.max(1) as usize, return_mask)
-    } else {
-        data
-    }
-}
-
-pub fn item_stack_names(
-    names: &[String],
-    bands: &[u16],
-    options: &[(Option<String>, Option<Vec<u16>>)],
-    as_band: bool,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    for ((name, &count), (own, chosen)) in names.iter().zip(bands).zip(options) {
-        if as_band {
-            out.push(name.clone());
-            continue;
-        }
-        match own {
-            Some(own) => out.extend(expression_parts(own).map(|part| format!("{name}_{part}"))),
-            None => {
-                let read: Vec<u16> = chosen.clone().unwrap_or_else(|| (1..=count).collect());
-                out.extend(read.iter().map(|k| format!("{name}_b{k}")));
+        } else if ct == "image/png" && matches!(fmt, OutputFormat::Npy) {
+            if let Some((shape, start)) = cogzilla_raster::f32_npy_shape(&data)
+                && let [planes, nh, nw] = shape[..]
+                && nh == h as usize
+                && nw == w as usize
+                && planes >= 1
+            {
+                let n_px = nh * nw;
+                let body = &data[start..];
+                if body.len() == planes * n_px * 4 {
+                    let vals: Vec<f32> = body
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| f32::from_le_bytes(c))
+                        .collect();
+                    let has_alpha_plane = return_mask && planes > 1;
+                    let n_bands = planes - usize::from(has_alpha_plane);
+                    if n_bands >= 1 && (n_bands + usize::from(return_mask)) <= 4 {
+                        let alpha_plane = has_alpha_plane.then(|| &vals[n_bands * n_px..]);
+                        return crate::encode::png_of_16_bits_with_alpha(
+                            &vals[..n_bands * n_px],
+                            n_bands,
+                            nw,
+                            nh,
+                            alpha_plane,
+                            return_mask,
+                        );
+                    }
+                }
             }
+            png_of_16_bits(&[], 1, w.max(1) as usize, h.max(1) as usize, return_mask)
+        } else if ct == "image/png" && matches!(fmt, OutputFormat::RawF32) {
+            if let Some(n_px) = (w as usize).checked_mul(h as usize).filter(|&n| n > 0)
+                && let Some(row_bytes) = n_px.checked_mul(4)
+            {
+                let n_bands = data.len() / row_bytes;
+                if n_bands >= 1
+                    && data.len() == n_bands * row_bytes
+                    && (n_bands + usize::from(return_mask)) <= 4
+                {
+                    let vals: Vec<f32> = data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| f32::from_le_bytes(c))
+                        .collect();
+                    return png_of_16_bits(&vals, n_bands, w as usize, h as usize, return_mask);
+                }
+            }
+            debug_assert!(
+                false,
+                "wrap_geotiff_fmt: unexpected RawF32 buffer length {} for {}x{} 16-bit PNG",
+                data.len(),
+                w,
+                h
+            );
+            png_of_16_bits(&[], 1, w.max(1) as usize, h.max(1) as usize, return_mask)
+        } else {
+            data
         }
     }
-    out
-}
-
-/// Whether `data` may be an array the renderers wrote in float32: a float32 `.npy`, or a
-/// GeoTIFF (Classic or BigTIFF, whose samples [`array_in_its_type`] reads before retyping).
-pub fn may_be_f32_array(data: &[u8]) -> bool {
-    let npy = data.starts_with(b"\x93NUMPY")
-        && data
-            .get(10..80)
-            .is_some_and(|dict| dict.windows(4).any(|w| w == b"<f4'"));
-    npy || data.starts_with(b"II*\0") || data.starts_with(b"II+\0")
-}
-
-/// An array the renderers wrote in float32, as `.npy` or as a GeoTIFF, rewritten in `kind`.
-pub fn array_in_its_type(
-    data: Bytes,
-    kind: Option<SampleType>,
-    mask: bool,
-    tiff_options: GeoTiffWriteOptions,
-) -> Bytes {
-    array_in_its_type_rounded(data, kind, mask, None, None, tiff_options)
-}
-
-/// [`array_in_its_type`], each value first rounded by `rounding` and put in `kind` as
-/// numpy's `astype` puts it ([`crate::array_type::astype`]).
-pub fn array_in_its_type_rounded(
-    data: Bytes,
-    kind: Option<SampleType>,
-    mask: bool,
-    nodata_fill: Option<f64>,
-    rounding: Option<fn(f64) -> f64>,
-    tiff_options: GeoTiffWriteOptions,
-) -> Bytes {
-    let Some(kind) = kind else { return data };
-    let prepare = |v: f64| match rounding {
-        Some(round) => astype(kind, round(v)),
-        None => v,
-    };
-    let typed = if data.starts_with(b"II*\0") || data.starts_with(b"II+\0") {
-        cogzilla_tiff::geotiff::retype_f32_geotiff_with_options(&data, kind, mask, nodata_fill, prepare, tiff_options)
-    } else {
-        cogzilla_kernel::retype_f32_npy_with(&data, kind, mask, nodata_fill, prepare)
-    };
-    typed.unwrap_or(data)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cogzilla_kernel::ResampleMode;
+    use cogzilla_tiff::geotiff::{
+        encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
+    };
+    use crate::error::TilerError;
 
     #[test]
     fn wide_dtypes_select_exact_f64_for_mode_and_average() {
@@ -834,6 +971,26 @@ mod tests {
         let u16_f32: Vec<u8> = [0.0f32, 1000.0, 32768.0, 65535.0].iter().flat_map(|v| v.to_le_bytes()).collect();
         let png16 = wrap_geotiff_fmt(Bytes::from(u16_f32), "image/png", OutputFormat::RawF32, 2, 2, bbox, 4326, false, opts);
         assert!(png16.starts_with(b"\x89PNG"));
+
+        // Npy + image/png with continuous alpha preserves intermediate 16-bit alpha (#1675)
+        let raw_1px: Vec<u8> = [1234.0f32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let alpha_1px = [32768.0f32 * (255.0 / 65535.0)];
+        let npy_alpha = cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
+            Bytes::from(raw_1px),
+            1,
+            1,
+            1,
+            Some(&alpha_1px),
+            true,
+        );
+        let png16_alpha = wrap_geotiff_fmt(npy_alpha, "image/png", OutputFormat::Npy, 1, 1, bbox, 4326, true, opts);
+        let expected = crate::encode::png_of_16_bits_with_alpha(&[1234.0], 1, 1, 1, Some(&alpha_1px), true);
+        let binary = crate::encode::png_of_16_bits(&[1234.0], 1, 1, 1, true);
+        assert!(png16_alpha.starts_with(b"\x89PNG"));
+        assert_eq!(png16_alpha[24], 16, "16-bit PNG depth");
+        assert_eq!(png16_alpha[25], 4, "Grayscale+Alpha color type");
+        assert_eq!(png16_alpha, expected);
+        assert_ne!(png16_alpha, binary, "partial alpha must not binarize to 65535");
 
         // Non-GeoTIFF / non-RawF32 passes through untouched
         let raw_pass = Bytes::from_static(b"passthrough");

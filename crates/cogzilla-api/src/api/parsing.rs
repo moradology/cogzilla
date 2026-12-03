@@ -204,7 +204,7 @@ pub fn route_supports_pixel_selection(segs: &[&str]) -> bool {
 pub fn route_applies_algorithm(segs: &[&str]) -> bool {
     let norm = normalize_mosaic_segs(segs);
     let segs = norm.as_ref();
-    if !matches!(segs.first(), Some(&("cog" | "stac" | "mosaicjson" | "mosaic"))) {
+    if !matches!(segs.first(), Some(&("cog" | "stac" | "mosaicjson" | "mosaic" | "pmtiles"))) {
         return false;
     }
     let named = |route: &str| {
@@ -335,7 +335,7 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
     let family = segs.first().copied().unwrap_or("");
     if !matches!(
         family,
-        "cog" | "stac" | "mosaicjson" | "mosaic" | "tiles" | "colorMaps" | "zarr"
+        "cog" | "stac" | "mosaicjson" | "mosaic" | "tiles" | "colorMaps" | "zarr" | "pmtiles"
     ) {
         return Ok(());
     }
@@ -388,7 +388,7 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
         QueryParseError::with_kind(k.to_string(), QueryErrorKind::UnsupportedParam, msg)
     };
     let has = |names: &[&str]| pq.keys.iter().find(|k| names.contains(&k.as_str())).map(String::as_str);
-    let is_dataset_family = matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic" | "zarr");
+    let is_dataset_family = matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic" | "zarr" | "pmtiles");
     let route = |name: &str| {
         is_dataset_family
             && segs

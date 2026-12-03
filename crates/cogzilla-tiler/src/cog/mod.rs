@@ -1,4 +1,4 @@
-//! Core COG tiler context, tile request types, and tile rendering pipeline.
+//! Core COG tile request types, band selection, and tile rendering helpers.
 
 mod context;
 mod passthrough;
@@ -13,11 +13,20 @@ use cogzilla_kernel::{
 };
 use cogzilla_proj::{CoordPlan, TileCoord};
 
-#[cfg(any(feature = "stac", feature = "mosaic"))]
-pub use crate::context::CatalogCaches;
-pub use crate::context::TilerContext;
+pub(crate) use crate::context::TilerContext;
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
 pub use crate::engine_stats::EngineStats;
+#[cfg(not(feature = "server-compat"))]
+pub(crate) use crate::engine_stats::EngineStats;
 
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
+pub use compat::block_in_place_if_multithread;
+#[cfg(not(feature = "server-compat"))]
+pub(crate) use compat::block_in_place_if_multithread;
+
+/// Band selection and styling specification for COG tile rendering.
 #[derive(Debug, Clone)]
 pub enum BandRequest {
     Single {
@@ -70,8 +79,8 @@ pub enum BandRequest {
         /// output, as rio-tiler gives a terrain algorithm the expression's results.
         math: Option<ExprProgram>,
     },
-    /// Arbitrary N-band semicolon-separated custom expressions (e.g. 2-band or 4..=15-band)
-    /// for scientific `.tif`/`.npy`/`.npz`/`.f32` output.
+    /// Arbitrary N-band custom expression stack (one [`ExprProgram`] per output band,
+    /// laid out in band-major `(C, H, W)` order).
     CustomExprMulti {
         progs: Vec<ExprProgram>,
     },
@@ -84,7 +93,7 @@ pub enum BandRequest {
         rescale_min: [f32; 3],
         rescale_max: [f32; 3],
     },
-    /// Arbitrary N-band selection (e.g. 2-band or 4..=15-band) for scientific `.tif`/`.npy`/`.f32` output.
+    /// Arbitrary N-band 1-based band selection laid out in band-major `(C, H, W)` order.
     MultiBand {
         bands_1based: Vec<u16>,
     },
@@ -174,9 +183,12 @@ impl BandRequest {
     }
 }
 
+/// Parameters for rendering a single Web Mercator XYZ tile from an opened COG.
 #[derive(Debug, Clone)]
 pub struct TileRequest {
     pub tile: TileCoord,
+    /// Output tile edge length in pixels. `256` is supported on all targets; `512` is supported
+    /// on native targets only (compiled out on `wasm32`).
     pub tile_size: u32,
     pub bands: BandRequest,
     pub resample: ResampleMode,
@@ -195,9 +207,9 @@ pub(crate) struct TileDispatch<'a> {
     pub unscale: bool,
 }
 
-/// Returns `true` when `?unscale=true` must be applied per-sample in `BandSource` (rather than
-/// being zero-cost folded into `Single`/`Rgb` rescale bounds): raw float output (`.npy`), DEM
-/// algorithms, terrain encodings, spectral indices, SAR dB, and custom band-math expressions.
+/// Returns `true` when band unscaling (applying TIFF scale and offset) must be applied per-sample
+/// rather than folded into `Single`/`Rgb` rescale bounds: raw float output (`.npy`/`.f32`/`.f64`),
+/// DEM algorithms, terrain encodings, spectral indices, SAR dB, and custom band-math expressions.
 #[inline]
 pub fn needs_source_unscale(bands: &BandRequest, format: OutputFormat) -> bool {
     matches!(
@@ -225,9 +237,15 @@ pub fn draws_one_grey_band(bands: &BandRequest) -> bool {
     }
 }
 
-/// Wrap raw band-major little-endian `f32` tile bytes into the requested float output format
-/// (`RawF32`, `Npy`, `RawF64`, or `NpyF64`) so float64 requests on multi-COG/mosaic paths never
-/// fall through to RGBA8.
+/// Wrap raw band-major little-endian `f32` tile bytes into the requested float output format.
+///
+/// Expects `raw_f32` to contain `bands * tile_size * tile_size * 4` bytes in `(C, H, W)` layout.
+/// - [`OutputFormat::Npy`] wraps the `f32` planes in a NumPy `.npy` array with an appended
+///   validity mask plane (`bands + 1` planes total).
+/// - [`OutputFormat::RawF64`] widens each `f32` sample to little-endian `f64`.
+/// - [`OutputFormat::NpyF64`] widens to `f64` and encodes a NumPy `.npy` array with an appended
+///   validity mask plane (`bands + 1` planes total).
+/// - [`OutputFormat::RawF32`] and all other variants return `raw_f32` unchanged.
 pub fn format_float_tile(raw_f32: Bytes, bands: usize, tile_size: u32, fmt: OutputFormat) -> Bytes {
     match fmt {
         OutputFormat::Npy => cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
@@ -264,43 +282,46 @@ pub fn format_float_tile(raw_f32: Bytes, bands: usize, tile_size: u32, fmt: Outp
     }
 }
 
-/// Run a synchronous CPU-heavy closure via `tokio::task::block_in_place` when `should_offload` is
-/// true and we are on a multi-threaded Tokio worker thread. Falls back to inline execution inside
-/// a `tokio::task::LocalSet`, non-worker threads, `wasm32`, or `!native-io`.
-#[inline]
-pub fn block_in_place_if_multithread<R>(should_offload: bool, f: impl FnOnce() -> R) -> R {
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    {
-        if should_offload
-            && tokio::runtime::Handle::try_current()
-                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+#[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
+mod compat {
+    /// Run a synchronous CPU-heavy closure via `tokio::task::block_in_place` when `should_offload` is
+    /// true and we are on a multi-threaded Tokio worker thread. Falls back to inline execution inside
+    /// a `tokio::task::LocalSet`, non-worker threads, `wasm32`, or `!native-io`.
+    #[inline]
+    pub fn block_in_place_if_multithread<R>(should_offload: bool, f: impl FnOnce() -> R) -> R {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         {
-            let mut f = Some(f);
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tokio::task::block_in_place(|| f.take().map(|func| func()))
-            }));
-            match res {
-                Ok(Some(val)) => return val,
-                Ok(None) => unreachable!("closure taken once inside block_in_place"),
-                Err(payload) => {
-                    if let Some(func) = f.take() {
-                        // `tokio::task::block_in_place` panicked before invoking `f`
-                        // (for example inside a `LocalSet` or `Handle::enter` on a non-worker
-                        // thread). Fall back to running `f` inline.
-                        return func();
+            if should_offload
+                && tokio::runtime::Handle::try_current()
+                    .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            {
+                let mut f = Some(f);
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    tokio::task::block_in_place(|| f.take().map(|func| func()))
+                }));
+                match res {
+                    Ok(Some(val)) => return val,
+                    Ok(None) => unreachable!("closure taken once inside block_in_place"),
+                    Err(payload) => {
+                        if let Some(func) = f.take() {
+                            // `tokio::task::block_in_place` panicked before invoking `f`
+                            // (for example inside a `LocalSet` or `Handle::enter` on a non-worker
+                            // thread). Fall back to running `f` inline.
+                            return func();
+                        }
+                        std::panic::resume_unwind(payload);
                     }
-                    std::panic::resume_unwind(payload);
                 }
             }
         }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        let _ = should_offload;
+        f()
     }
-    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-    let _ = should_offload;
-    f()
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub fn default_cpu_render_permits() -> usize {
+pub(crate) fn default_cpu_render_permits() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
@@ -309,7 +330,7 @@ pub fn default_cpu_render_permits() -> usize {
 /// Run a synchronous CPU tile render gated by `sem` on native multi-threaded Tokio runtimes.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[inline]
-pub async fn run_cpu_render_with_semaphore<R>(
+pub(crate) async fn run_cpu_render_with_semaphore<R>(
     sem: &tokio::sync::Semaphore,
     n: usize,
     resample: ResampleMode,
@@ -324,10 +345,10 @@ pub async fn run_cpu_render_with_semaphore<R>(
 
 /// Unconditionally gate and offload a potentially heavy synchronous CPU render (such as
 /// `expr_vm` tile evaluation) off Tokio async worker threads so unbounded per-pixel work
-/// at `256x256` cannot starve `/healthz` or fast warm tiles.
+/// at `256x256` cannot starve health checks or fast warm tiles.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[inline]
-pub async fn run_heavy_cpu_render_with_semaphore<R>(
+pub(crate) async fn run_heavy_cpu_render_with_semaphore<R>(
     sem: &tokio::sync::Semaphore,
     f: impl FnOnce() -> R,
 ) -> R {
@@ -358,7 +379,7 @@ pub fn resample_fetch_margin(resample: ResampleMode, halo_out_px: usize) -> (i32
 /// Compute the inclusive source tile range `(tx0, tx1, ty0, ty1)` required to sample `plan`
 /// under `resample` (using `coord_plan_scale` for footprint modes, widened kernels, and
 /// multi-pixel `halo_out_px` extrapolation across internal COG block boundaries).
-pub fn tile_fetch_range_for_plan<const N: usize>(
+pub(crate) fn tile_fetch_range_for_plan<const N: usize>(
     plan: &CoordPlan<N>,
     resample: ResampleMode,
     halo_out_px: usize,

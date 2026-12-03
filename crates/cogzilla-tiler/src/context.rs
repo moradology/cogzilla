@@ -309,7 +309,7 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
         self.map.contains_key(key)
     }
 
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) fn has_validator(&self, key: &str) -> bool {
         self.map
             .with_value(key, |entry| entry.validator.is_some())

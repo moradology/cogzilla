@@ -11732,7 +11732,7 @@ def main() -> int:
                 ("PARITY W72 GEOTIFF 3-band uint16 tile .tif (MinIsBlack)", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w67_stac_scaled'].parent / 'w67_ms_hetero_scale_u16.tif')}", None, "geotiff"),
                 ("PARITY W72 GEOTIFF 3-band float32 tile .tif (MinIsBlack)", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w33_planar_f32_zstd_p3'])}", None, "geotiff"),
                 ("PARITY W72 GEOTIFF 3-band uint8 return_mask=false .tif (RGB)", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w43_rgb_nodata'])}&return_mask=false", None, "geotiff"),
-                ("PARITY W72 GEOTIFF 3-band uint16 return_mask=false .tif (MinIsBlack)", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w67_stac_scaled'].parent / 'w67_ms_hetero_scale_u16.tif')}&return_mask=false", None, "geotiff"),
+                ("BETTER W72 GEOTIFF 3-band uint16 return_mask=false .tif (cw preserves GDAL_NODATA=0, tt drops)", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w67_stac_scaled'].parent / 'w67_ms_hetero_scale_u16.tif')}&return_mask=false", None, "better_w72_u16_return_mask_false_nodata"),
                 ("PARITY W72 INFO.GEOJSON internal 1-bit mask float32", "GET", f"/cog/info.geojson?url={q(s['w55_f32_imask'])}", None, "info_geojson_w23"),
                 ("PARITY W72 INFO.GEOJSON NBITS=12 nodata=4095 scaled", "GET", f"/cog/info.geojson?url={q(s['w67_nbits12_nodata_scaled'])}", None, "info_geojson_w23"),
                 ("PARITY W72 INFO.GEOJSON ROT90 (a=0,e=0)", "GET", f"/cog/info.geojson?url={q(s['w69_rot90_4326'])}", None, "info_geojson_w23"),
@@ -11972,7 +11972,7 @@ def main() -> int:
                 ("PARITY W91 SEMITRANS-U16 tile .tif (continuous u16 alpha)", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w81_semitrans_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "geotiff"),
                 ("PARITY W91 SEMITRANS-U16 /bbox 64x64.tif (continuous u16 alpha)", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(s['w81_semitrans_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "geotiff"),
                 ("PARITY W91 SEMITRANS-U16 /preview 64 .tif (continuous u16 alpha)", "GET", f"/cog/preview.tif?url={q(s['w81_semitrans_rgba_u16'])}&max_size=64&bidx=1&bidx=2&bidx=3", None, "geotiff"),
-                ("PARITY W91 SEMITRANS-U16 tile .png (16-bit no-rescale)", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w81_semitrans_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "png"),
+                ("BETTER W91 SEMITRANS-U16 tile .png (16-bit continuous alpha; tt binarizes)", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w81_semitrans_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "better_w91_semitrans_u16_png16"),
                 ("PARITY W91 ASSOC-ALPHA-U8 (ExtraSamples=1) tile .png", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w91_assoc_alpha_u8'])}&bidx=1&bidx=2&bidx=3", None, "png"),
                 ("PARITY W91 ASSOC-ALPHA-U8 (ExtraSamples=1) tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w91_assoc_alpha_u8'])}&bidx=1&bidx=2&bidx=3", None, "npy"),
                 ("PARITY W91 ASSOC-ALPHA-U8 (ExtraSamples=1) tile .tif", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w91_assoc_alpha_u8'])}&bidx=1&bidx=2&bidx=3", None, "geotiff"),
@@ -13115,6 +13115,55 @@ def main() -> int:
                             and tt_tr_a > 10
                         )
                         detail = f"opaque_MAE={op_mae:.2f} translucent_px={int(tr.sum())} cw_rgb_mean={cw_tr_mean:.1f} vs tt_rgb_max={tt_tr_max} alpha_lvls={cw_tr_a}/{tt_tr_a}"
+                    elif kind == "better_w91_semitrans_u16_png16":
+                        ac = np.array(Image.open(io.BytesIO(r_cw.content)).convert("RGBA"))
+                        at = np.array(Image.open(io.BytesIO(r_tt.content)).convert("RGBA"))
+                        is_16bit_rgba = (
+                            r_cw.content.startswith(b"\x89PNG\r\n\x1a\n")
+                            and len(r_cw.content) > 26
+                            and r_cw.content[24] == 16
+                            and r_cw.content[25] == 6
+                        )
+                        valid = ac[:, :, 3] > 0
+                        mask_eq = float((valid == (at[:, :, 3] > 0)).mean()) * 100.0
+                        rgb_mae = float(np.abs(ac[valid, :3].astype(float) - at[valid, :3].astype(float)).mean()) if valid.any() else 999.0
+                        cw_tr = (ac[:, :, 3] > 0) & (ac[:, :, 3] < 255)
+                        cw_a_lvls = len(np.unique(ac[cw_tr, 3]))
+                        tt_a_lvls = len(np.unique(at[valid, 3]))
+                        ok = (
+                            is_16bit_rgba
+                            and ac.shape == at.shape
+                            and mask_eq >= 99.5
+                            and rgb_mae < 1.0
+                            and int(cw_tr.sum()) > 1000
+                            and cw_a_lvls > 10
+                            and tt_a_lvls <= 2
+                        )
+                        detail = f"16bit={is_16bit_rgba} mask={mask_eq:.2f}% rgb_MAE={rgb_mae:.2f} cw_tr_lvls={cw_a_lvls} vs tt_valid_a_lvls={tt_a_lvls}"
+                    elif kind == "better_w72_u16_return_mask_false_nodata":
+                        with rasterio.MemoryFile(r_cw.content) as mcw, mcw.open() as dcw:
+                            acw = dcw.read()
+                            cw_nodata = dcw.nodata
+                            cw_mask = dcw.dataset_mask() > 0
+                            cw_count = dcw.count
+                            cw_dtype = str(dcw.dtypes[0])
+                        with rasterio.MemoryFile(r_tt.content) as mtt, mtt.open() as dtt:
+                            att = dtt.read()
+                            tt_nodata = dtt.nodata
+                            tt_mask = dtt.dataset_mask() > 0
+                            tt_count = dtt.count
+                            tt_dtype = str(dtt.dtypes[0])
+                        cw_valid_pct = float(cw_mask.mean()) * 100.0
+                        tt_valid_pct = float(tt_mask.mean()) * 100.0
+                        mae = float(np.abs(acw[:, cw_mask].astype(float) - att[:, cw_mask].astype(float)).mean()) if cw_mask.any() else 999.0
+                        ok = (
+                            cw_count == 3 and tt_count == 3
+                            and cw_dtype == "uint16" and tt_dtype == "uint16"
+                            and cw_nodata == 0.0 and tt_nodata is None
+                            and 80.0 < cw_valid_pct < 95.0 and tt_valid_pct == 100.0
+                            and mae < 1.0
+                        )
+                        detail = f"cw_nodata={cw_nodata}({cw_valid_pct:.2f}%) vs tt_nodata={tt_nodata}({tt_valid_pct:.2f}%) MAE={mae:.2f}"
                     elif kind == "better_w79_rgbn_alpha_ndvi_png":
                         ac = np.array(Image.open(io.BytesIO(r_cw.content)).convert("RGBA"))
                         at = np.array(Image.open(io.BytesIO(r_tt.content)).convert("RGBA"))

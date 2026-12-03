@@ -1376,7 +1376,11 @@ mod tests {
             .filter(|v| v.is_finite())
             .collect();
         if vals.is_empty() {
-            return f32::NAN;
+            return if matches!(method, GpuPixelSelection::Count) {
+                0.0
+            } else {
+                f32::NAN
+            };
         }
         match method {
             GpuPixelSelection::First => vals[0],
@@ -1510,6 +1514,25 @@ mod tests {
             assert_eq!(mask_err, 0, "{method:?}: nodata mask mismatch");
             assert!(max_err <= 1e-3, "{method:?}: max err {max_err} > 1e-3");
         }
+
+        // 1-band Medoid tie-break: [16777218, 16777220, 16777216, 16777222] has exact median
+        // 16777219, so earliest central scene (16777218) must win instead of float-rounded 16777220 (#1684).
+        let p0 = [16_777_218.0f32];
+        let p1 = [16_777_220.0f32];
+        let p2 = [16_777_216.0f32];
+        let p3 = [16_777_222.0f32];
+        let tie_stack = comp.upload_scenes(&[&p0, &p1, &p2, &p3], 1, 1).unwrap();
+        let MosaicCompositeResult::F32(medoid_out) = comp
+            .composite(
+                MosaicUpload::Staged(&tie_stack),
+                GpuPixelSelection::Medoid,
+                MosaicOutput::F32,
+            )
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(medoid_out, vec![16_777_218.0f32]);
     }
 
     #[test]

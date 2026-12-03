@@ -909,6 +909,34 @@ mod npy_typed_tests {
     }
 
     #[test]
+    fn retype_f32_npy_return_mask_false_fills_nodata_1670() {
+        let raw: Vec<u8> = [0.0f32, f32::NAN, 7.0f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let f32_npy = crate::render::npy::wrap_raw_f32_as_npy_with_mask(
+            bytes::Bytes::from(raw),
+            1,
+            1,
+            3,
+            false,
+        );
+        let retyped = crate::render::npy::retype_f32_npy_with(
+            &f32_npy,
+            SampleType::Int16,
+            false,
+            Some(-9999.0),
+            |v| v,
+        )
+        .unwrap();
+        let (_, _, _, data_start) = super::super::tests::npy_typed_tests::parse(&retyped);
+        assert_eq!(
+            &retyped[data_start..],
+            [0i16.to_le_bytes(), (-9999i16).to_le_bytes(), 7i16.to_le_bytes()].concat().as_slice()
+        );
+    }
+
+    #[test]
     fn floats_hold_infinities_to_the_largest_finite_number() {
         let values = [f32::INFINITY, f32::NEG_INFINITY];
         assert_eq!(body(&values, SampleType::Float32, None, false), [f32::MAX.to_le_bytes(), f32::MIN.to_le_bytes()].concat());
@@ -1579,4 +1607,42 @@ fn sample_f64_scaled_mode_and_average_preserve_wide_values_and_reduced_mode() {
         sample_f64_scaled(&fsrc, 0.5, 0.5, 2.0, 2.0, ResampleMode::Mode).to_bits(),
         f1.to_bits()
     );
+}
+
+#[test]
+fn sample_f64_general_cubic_lanczos_and_bilinear_corner_1680() {
+    use cogzilla_codec::{BandData, DecodedBand};
+    use crate::render::{sample_f64_general, sample_f64_scaled};
+
+    // 8x8 impulse row [0,0,0,1,0,0,0,0]: at u=3.5, bilinear=0.5, cubic=0.5625, lanczos≈0.611413
+    let mut vals = Vec::with_capacity(64);
+    for _ in 0..8 {
+        vals.extend_from_slice(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+    let band = DecodedBand {
+        width: 8,
+        height: 8,
+        data: BandData::F64(vals.into_boxed_slice()),
+        stats: clean_stats(0.0, 1.0),
+    };
+    let blocks = [Some(&band)];
+    let src = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &blocks);
+    let bil = sample_f64_scaled(&src, 3.5, 3.5, 1.0, 1.0, ResampleMode::Bilinear);
+    let cub = sample_f64_scaled(&src, 3.5, 3.5, 1.0, 1.0, ResampleMode::Cubic);
+    let lan = sample_f64_scaled(&src, 3.5, 3.5, 1.0, 1.0, ResampleMode::Lanczos);
+    assert!((bil - 0.5).abs() < 1e-12, "bilinear={bil}");
+    assert!((cub - 0.5625).abs() < 1e-12, "cubic={cub}");
+    assert!((lan - 0.611_413_13).abs() < 1e-5, "lanczos={lan}");
+
+    // Valid corner upsampling at u=-0.4, v=-0.4 must match f32 (7.0, not NaN)
+    let cband = DecodedBand {
+        width: 8,
+        height: 8,
+        data: BandData::F64(vec![7.0; 64].into_boxed_slice()),
+        stats: clean_stats(7.0, 7.0),
+    };
+    let cblocks = [Some(&cband)];
+    let csrc = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &cblocks);
+    let corner = sample_f64_general(&csrc, -0.4, -0.4, ResampleMode::Bilinear);
+    assert!((corner - 7.0).abs() < 1e-12, "expected 7.0 at valid corner, got {corner}");
 }

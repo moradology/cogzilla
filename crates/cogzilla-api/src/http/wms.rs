@@ -1020,4 +1020,439 @@ mod tests {
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert!(std::str::from_utf8(&body).unwrap().contains("code=\"InvalidPoint\""));
     }
+
+    struct TempTif {
+        path: std::path::PathBuf,
+    }
+
+    impl TempTif {
+        fn create(
+            epsg: u16,
+            bounds: [f64; 4],
+            bands: usize,
+            sample_type: SampleType,
+            values: &[f64],
+            w: u32,
+            h: u32,
+        ) -> Self {
+            use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "cogzilla_wms_unit_{}_{id}.tif",
+                std::process::id()
+            ));
+            let tif = write_geotiff_typed_f64(
+                values,
+                bands,
+                sample_type,
+                GeoTiffGridSpec::uncompressed(w, h, bounds, epsg, false),
+            );
+            std::fs::write(&path, tif.as_ref()).unwrap();
+            Self { path }
+        }
+
+        fn url(&self) -> String {
+            self.path.to_string_lossy().to_string()
+        }
+    }
+
+    impl Drop for TempTif {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn parse_getmap_request_swaps_northing_first_projected_crs_and_accepts_crs84_variants() {
+        // WMS 1.3.0 + EPSG:3035 (ETRS89-LAEA, northing-first) swaps (northing, easting) -> (easting, northing).
+        assert!(wms_projected_crs_is_northing_first(3035));
+        let mut laea130 = valid_getmap_130();
+        laea130.crs = Some("EPSG:3035");
+        laea130.bbox = Some("2000000,3000000,2500000,3500000");
+        let req130 = unwrap_ok(parse_getmap_request(&laea130));
+        assert_eq!(req130.bbox, [3000000.0, 2000000.0, 3500000.0, 2500000.0]);
+        assert_eq!(req130.dst_epsg, 3035);
+
+        // WMS 1.1.1 + EPSG:3035 keeps (easting, northing) order.
+        let mut laea111 = laea130;
+        laea111.is_wms_130 = false;
+        let req111 = unwrap_ok(parse_getmap_request(&laea111));
+        assert_eq!(req111.bbox, [2000000.0, 3000000.0, 2500000.0, 3500000.0]);
+
+        // CRS84 URI/URN/short variants all set is_crs84 and preserve (lon, lat) in 1.3.0.
+        for crs84_name in [
+            "crs84",
+            "OGC:CRS84",
+            "http://www.opengis.net/def/crs/OGC/1.3/CRS84",
+        ] {
+            let mut p = valid_getmap_130();
+            p.crs = Some(crs84_name);
+            p.bbox = Some("-5,10,5,20");
+            let req = unwrap_ok(parse_getmap_request(&p));
+            assert!(req.is_crs84, "expected is_crs84 for {crs84_name}");
+            assert_eq!(req.bbox, [-5.0, 10.0, 5.0, 20.0]);
+        }
+
+        // Invalid HEIGHT values and 5-element BBOX are rejected.
+        for bad_h in [None, Some("0"), Some("4097"), Some("abc")] {
+            let mut p = valid_getmap_130();
+            p.height = bad_h;
+            assert!(parse_getmap_request(&p).is_err(), "expected height {bad_h:?} to fail");
+        }
+        let mut p = valid_getmap_130();
+        p.bbox = Some("1,2,3,4,5");
+        assert!(parse_getmap_request(&p).is_err());
+    }
+
+    #[test]
+    fn parse_feature_info_request_rejects_missing_or_non_numeric_coords_and_none_layers() {
+        let fmt = WMS_INFO_FORMATS[0];
+
+        // QUERY_LAYERS = None -> uncoded fault.
+        let err = parse_feature_info_request(&FeatureInfoParams {
+            is_wms_130: true,
+            query_layers: None,
+            info_format: Some(fmt),
+            column: ("I", Some("0")),
+            row: ("J", Some("0")),
+            width: 8,
+            height: 8,
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err.code, None);
+        assert!(err.message.contains("QUERY_LAYERS"));
+
+        // Missing I or J -> uncoded fault naming the missing axis.
+        let err_i = parse_feature_info_request(&FeatureInfoParams {
+            is_wms_130: true,
+            query_layers: Some(WMS_COG_LAYER),
+            info_format: Some(fmt),
+            column: ("I", None),
+            row: ("J", Some("0")),
+            width: 8,
+            height: 8,
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err_i.code, None);
+        assert!(err_i.message.contains("requires I"));
+
+        let err_j = parse_feature_info_request(&FeatureInfoParams {
+            is_wms_130: false,
+            query_layers: Some(WMS_COG_LAYER),
+            info_format: None,
+            column: ("X", Some("0")),
+            row: ("Y", None),
+            width: 8,
+            height: 8,
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err_j.code, None);
+        assert!(err_j.message.contains("requires Y"));
+
+        // Non-numeric and negative J -> InvalidPoint in 1.3.0, uncoded in 1.1.1.
+        for bad in ["abc", "-1", "8"] {
+            let err130 = parse_feature_info_request(&FeatureInfoParams {
+                is_wms_130: true,
+                query_layers: Some(WMS_COG_LAYER),
+                info_format: Some(fmt),
+                column: ("I", Some("0")),
+                row: ("J", Some(bad)),
+                width: 8,
+                height: 8,
+            })
+            .err()
+            .unwrap();
+            assert_eq!(err130.code, Some("InvalidPoint"));
+
+            let err111 = parse_feature_info_request(&FeatureInfoParams {
+                is_wms_130: false,
+                query_layers: Some(WMS_COG_LAYER),
+                info_format: None,
+                column: ("X", Some("0")),
+                row: ("Y", Some(bad)),
+                width: 8,
+                height: 8,
+            })
+            .err()
+            .unwrap();
+            assert_eq!(err111.code, None);
+        }
+    }
+
+    #[test]
+    fn feature_info_text_handles_float16_complex_and_large_integers() {
+        let doc = serde_json::json!({ "values": [7.0, -2.5, 1.0e16] });
+        assert_eq!(feature_info_text(&doc, SampleType::Float16), "7.0,-2.5,10000000000000000.0");
+        assert_eq!(feature_info_text(&doc, SampleType::CFloat32), "7.0,-2.5,10000000000000000.0");
+        assert_eq!(feature_info_text(&doc, SampleType::CFloat64), "7.0,-2.5,10000000000000000.0");
+        // For integer sample types, >= 9.0e15 falls back to float formatting.
+        assert_eq!(feature_info_text(&doc, SampleType::Int32), "7,-2.5,10000000000000000.0");
+    }
+
+    #[tokio::test]
+    async fn wms_native_crs_and_check_crs_is_offered_cover_geographic_and_projected() {
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+
+        // Geographic EPSG:4326 -> latitude_first = true.
+        let tif_4326 = TempTif::create(4326, [-10.0, -5.0, 10.0, 5.0], 1, SampleType::Uint8, &[10.0; 16], 4, 4);
+        let cog_4326 = open_query_urls(&engine, &[tif_4326.url()], None).await.unwrap().pop().unwrap();
+        let native_4326 = wms_native_crs(&cog_4326).unwrap();
+        assert_eq!(native_4326.epsg, 4326);
+        assert!(native_4326.latitude_first);
+        assert_eq!(native_4326.bounds, [-10.0, -5.0, 10.0, 5.0]);
+
+        // Case-insensitive + whitespace-trimmed CRS matching.
+        assert!(check_crs_is_offered(" epsg:4326 ", &cog_4326, WmsVersion::V1_3_0).is_ok());
+        assert!(check_crs_is_offered("CRS:84", &cog_4326, WmsVersion::V1_3_0).is_ok());
+        // CRS:84 is not offered in WMS 1.1.1 -> InvalidSRS.
+        let err_crs84_111 = check_crs_is_offered("CRS:84", &cog_4326, WmsVersion::V1_1_1).unwrap_err();
+        assert_eq!(err_crs84_111.code, Some("InvalidSRS"));
+        // Unoffered UTM zone -> InvalidCRS in 1.3.0, InvalidSRS in 1.1.1.
+        let err_utm_130 = check_crs_is_offered("EPSG:32610", &cog_4326, WmsVersion::V1_3_0).unwrap_err();
+        assert_eq!(err_utm_130.code, Some("InvalidCRS"));
+        let err_utm_111 = check_crs_is_offered("EPSG:32610", &cog_4326, WmsVersion::V1_1_1).unwrap_err();
+        assert_eq!(err_utm_111.code, Some("InvalidSRS"));
+
+        // Easting-first projected EPSG:32610 -> latitude_first = false, and EPSG:32610 is offered for it.
+        let tif_utm = TempTif::create(
+            32610,
+            [500_000.0, 4_100_000.0, 504_000.0, 4_104_000.0],
+            1,
+            SampleType::Uint8,
+            &[20.0; 16],
+            4,
+            4,
+        );
+        let cog_utm = open_query_urls(&engine, &[tif_utm.url()], None).await.unwrap().pop().unwrap();
+        let native_utm = wms_native_crs(&cog_utm).unwrap();
+        assert_eq!(native_utm.epsg, 32610);
+        assert!(!native_utm.latitude_first);
+        assert!(check_crs_is_offered("EPSG:32610", &cog_utm, WmsVersion::V1_3_0).is_ok());
+        assert!(check_crs_is_offered("EPSG:32610", &cog_utm, WmsVersion::V1_1_1).is_ok());
+
+        // Northing-first projected EPSG:3035 -> latitude_first = true.
+        let tif_3035 = TempTif::create(
+            3035,
+            [3_000_000.0, 2_000_000.0, 3_004_000.0, 2_004_000.0],
+            1,
+            SampleType::Uint8,
+            &[30.0; 16],
+            4,
+            4,
+        );
+        let cog_3035 = open_query_urls(&engine, &[tif_3035.url()], None).await.unwrap().pop().unwrap();
+        let native_3035 = wms_native_crs(&cog_3035).unwrap();
+        assert_eq!(native_3035.epsg, 3035);
+        assert!(native_3035.latitude_first);
+    }
+
+    #[tokio::test]
+    async fn handle_cog_wms_getcapabilities_supports_130_111_wmtver_formats_and_etag() {
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let tif = TempTif::create(4326, [-10.0, -5.0, 10.0, 5.0], 1, SampleType::Uint8, &[42.0; 16], 4, 4);
+        let url = tif.url();
+
+        // 1.3.0 default content type is text/xml.
+        let q130 = format!("REQUEST=GetCapabilities&SERVICE=WMS&VERSION=1.3.0&url={url}");
+        let pq = parse_query(Some(&q130));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q130, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "text/xml");
+        let xml = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(xml.contains("<WMS_Capabilities"));
+        assert!(xml.contains("<Name>cog</Name>"));
+
+        // Wildcard If-None-Match returns 304 Not Modified.
+        let resp_304 = handle_cog_wms(&engine, "http://example.test", &q130, &pq, Some("*")).await;
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+
+        // 1.3.0 FORMAT=application/xml -> application/xml; unsupported FORMAT -> text/xml fallback.
+        let q_app_xml = format!("REQUEST=GetCapabilities&SERVICE=WMS&VERSION=1.3.0&FORMAT=application/xml&url={url}");
+        let pq = parse_query(Some(&q_app_xml));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q_app_xml, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "application/xml");
+
+        let q_fallback = format!("REQUEST=GetCapabilities&SERVICE=WMS&VERSION=1.3.0&FORMAT=text/plain&url={url}");
+        let pq = parse_query(Some(&q_fallback));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q_fallback, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "text/xml");
+
+        // 1.1.1 returns application/vnd.ogc.wms_xml with WMT_MS_Capabilities.
+        let q111 = format!("REQUEST=GetCapabilities&SERVICE=WMS&VERSION=1.1.1&url={url}");
+        let pq = parse_query(Some(&q111));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q111, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "application/vnd.ogc.wms_xml");
+        let xml111 = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(xml111.contains("<WMT_MS_Capabilities"));
+
+        // WMS 1.0.0 deprecated form REQUEST=capabilities + WMTVER=1.1.1 without SERVICE=WMS.
+        let q100 = format!("REQUEST=capabilities&WMTVER=1.1.1&url={url}");
+        let pq = parse_query(Some(&q100));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q100, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "application/vnd.ogc.wms_xml");
+
+        // VERSION takes precedence over WMTVER when both are supplied.
+        let q_both = format!("REQUEST=GetCapabilities&SERVICE=WMS&VERSION=1.3.0&WMTVER=1.1.1&url={url}");
+        let pq = parse_query(Some(&q_both));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q_both, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "text/xml");
+
+        // Invalid VERSION returns 400 ServiceException.
+        let q_bad_ver = format!("REQUEST=GetCapabilities&SERVICE=WMS&VERSION=bad&url={url}");
+        let pq = parse_query(Some(&q_bad_ver));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q_bad_ver, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn handle_cog_wms_getmap_renders_png_geotiff_opaque_transparent_and_blank_oob() {
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let tif = TempTif::create(4326, [0.0, 0.0, 10.0, 10.0], 1, SampleType::Uint8, &[120.0; 16], 4, 4);
+        let url = tif.url();
+
+        // 1.3.0 opaque PNG with custom BGCOLOR and geo headers.
+        let q_png = format!(
+            "REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX=0,0,10,10&WIDTH=8&HEIGHT=8&FORMAT=image/png&BGCOLOR=0x112233&url={url}"
+        );
+        let pq = parse_query(Some(&q_png));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q_png, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "image/png");
+        assert_eq!(resp.headers().get("content-bbox").unwrap(), "0,0,10,10");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 1.3.0 transparent PNG.
+        let q_trans = format!(
+            "REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX=0,0,10,10&WIDTH=8&HEIGHT=8&FORMAT=image/png&TRANSPARENT=TRUE&url={url}"
+        );
+        let pq = parse_query(Some(&q_trans));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q_trans, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "image/png");
+
+        // 1.3.0 GeoTIFF returns exact MIME type "image/tiff" (WMS 1.3.0 §6.10).
+        let q_tiff = format!(
+            "REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX=0,0,10,10&WIDTH=8&HEIGHT=8&FORMAT=image/tiff&url={url}"
+        );
+        let pq = parse_query(Some(&q_tiff));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q_tiff, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "image/tiff");
+        let tiff_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(tiff_bytes.starts_with(b"II*\0") || tiff_bytes.starts_with(b"MM\0*"));
+
+        // WMS 1.1.1 deprecated REQUEST=map with SRS=EPSG:4326.
+        let q_111 = format!(
+            "REQUEST=map&VERSION=1.1.1&LAYERS=cog&STYLES=&SRS=EPSG:4326&BBOX=0,0,10,10&WIDTH=8&HEIGHT=8&FORMAT=image/png&url={url}"
+        );
+        let pq = parse_query(Some(&q_111));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q_111, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "image/png");
+
+        // Out-of-bounds BBOX returns a 200 blank PNG and a 200 blank GeoTIFF.
+        let q_oob_png = format!(
+            "REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX=50,50,60,60&WIDTH=8&HEIGHT=8&FORMAT=image/png&url={url}"
+        );
+        let pq = parse_query(Some(&q_oob_png));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q_oob_png, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "image/png");
+        let oob_png = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(oob_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let q_oob_tiff = format!(
+            "REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX=50,50,60,60&WIDTH=4&HEIGHT=4&FORMAT=image/tiff&url={url}"
+        );
+        let pq = parse_query(Some(&q_oob_tiff));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q_oob_tiff, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "image/tiff");
+
+        // Unoffered CRS returns 400 with InvalidCRS (1.3.0) or InvalidSRS (1.1.1).
+        let q_unoffered = format!(
+            "REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=EPSG:32610&BBOX=500000,4100000,504000,4104000&WIDTH=8&HEIGHT=8&FORMAT=image/png&url={url}"
+        );
+        let pq = parse_query(Some(&q_unoffered));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q_unoffered, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(std::str::from_utf8(&body).unwrap().contains("code=\"InvalidCRS\""));
+
+        // Invalid VERSION on GetMap returns 400 ServiceException.
+        let q_bad_ver = format!(
+            "REQUEST=GetMap&VERSION=nope&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX=0,0,10,10&WIDTH=8&HEIGHT=8&FORMAT=image/png&url={url}"
+        );
+        let pq = parse_query(Some(&q_bad_ver));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q_bad_ver, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn handle_cog_wms_getfeatureinfo_returns_pixel_values_expressions_and_oob_nans() {
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let tif = TempTif::create(4326, [0.0, 0.0, 10.0, 10.0], 1, SampleType::Uint8, &[42.0; 16], 4, 4);
+        let url = tif.url();
+        let info_fmt = WMS_INFO_FORMATS[0];
+
+        // 1.3.0 GetFeatureInfo inside dataset bounds returns exact pixel value.
+        let q130 = format!(
+            "REQUEST=GetFeatureInfo&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX=0,0,10,10&WIDTH=4&HEIGHT=4&FORMAT=image/png&QUERY_LAYERS=cog&INFO_FORMAT={info_fmt}&I=1&J=1&url={url}"
+        );
+        let pq = parse_query(Some(&q130));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q130, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), info_fmt);
+        let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert_eq!(body, "42");
+
+        // 1.1.1 GetFeatureInfo with omitted INFO_FORMAT defaults to WMS_INFO_FORMATS[0].
+        let q111 = format!(
+            "REQUEST=GetFeatureInfo&VERSION=1.1.1&LAYERS=cog&STYLES=&SRS=EPSG:4326&BBOX=0,0,10,10&WIDTH=4&HEIGHT=4&FORMAT=image/png&QUERY_LAYERS=cog&X=1&Y=1&url={url}"
+        );
+        let pq = parse_query(Some(&q111));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q111, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), info_fmt);
+        let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert_eq!(body, "42");
+
+        // Expression with two bands formats as Float64.
+        let q_expr = format!(
+            "REQUEST=GetFeatureInfo&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX=0,0,10,10&WIDTH=4&HEIGHT=4&FORMAT=image/png&QUERY_LAYERS=cog&INFO_FORMAT={info_fmt}&I=1&J=1&expression=b1;b1*2&url={url}"
+        );
+        let pq = parse_query(Some(&q_expr));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q_expr, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert_eq!(body, "42.0,84.0");
+
+        // Outside dataset bounds returns "nan" for 1-band and "nan,nan" for 2-part expression.
+        let q_oob = format!(
+            "REQUEST=GetFeatureInfo&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX=50,50,60,60&WIDTH=4&HEIGHT=4&FORMAT=image/png&QUERY_LAYERS=cog&INFO_FORMAT={info_fmt}&I=1&J=1&url={url}"
+        );
+        let pq = parse_query(Some(&q_oob));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q_oob, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert_eq!(body, "nan");
+
+        let q_oob_expr = format!("{q_oob}&expression=b1;b1*2");
+        let pq = parse_query(Some(&q_oob_expr));
+        let resp = handle_cog_wms(&engine, "http://example.test", &q_oob_expr, &pq, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert_eq!(body, "nan,nan");
+    }
 }

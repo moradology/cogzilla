@@ -19,7 +19,7 @@ use crate::http::geo::{bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonla
 use crate::http::ogc::{FinalizeOutputSpec, OgcTilesetParams, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams, apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, effective_bbox_max_size, finalize_prepared_render_style, reads_type, utc_now_rfc3339};
 use crate::http::parsing::{apply_info_bounds_crs_with_native, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_wxh_ext, parse_y_scale_ext, percent_decode, project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{ensure_sources_fresh_for_cache, open_query_urls, parse_feature_mask_or_null, plain_resp, read_limited_body, resolve_custom_lut, run_feature_collection_stats};
+use crate::http::request_helpers::{ensure_sources_fresh_for_cache, open_query_urls, open_query_urls_exact, parse_feature_mask_or_null, plain_resp, read_limited_body, resolve_custom_lut, run_feature_collection_stats};
 use crate::http::responses::{TileGeoOpts, attach_geo_headers, attach_tile_geo_headers_opts, error_to_http_response, to_http_response, to_http_response_cached};
 use crate::http::stac_helpers::resolve_bbox_dst_crs;
 use crate::http::wms::handle_cog_wms;
@@ -121,7 +121,7 @@ async fn prepare_cog_render(
     engine: &TileEngine, pq: &mut ParsedQuery, ext_opt: Option<&str>, auto_fmt: bool,
 ) -> Result<PreparedCogRender, EngineError> {
     let ortho = pq.ortho_options();
-    let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
+    let cogs = open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
     let (raw_fmt, ct) = parse_ext_format(ext_opt.or(pq.format_param.as_deref()).unwrap_or("png"), pq.webp_quality, pq.jpeg_quality)?;
     let st = widest_sample_type(&cogs);
@@ -137,7 +137,7 @@ async fn prepare_cog_render(
             auto_fmt,
             sample_type: st,
             primary_cog: Some(&cogs[0]),
-            single_source: cogs.len() == 1,
+            single_source: true,
         },
     )?;
     Ok(PreparedCogRender { cogs, render, ortho })
@@ -393,7 +393,7 @@ async fn render_cog_raster_tile(
     parsed_xyz: Option<ParsedTileXyz<'_>>,
     cog_has_typed_retype: bool,
 ) -> Result<(Bytes, &'static str, Option<String>), EngineError> {
-    let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
+    let cogs = open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let Some(((z, x), (y, sc, ext))) = parsed_xyz else {
         return Err(EngineError::BadRequest("invalid z/x/y tile coord".into()));
     };
@@ -404,9 +404,6 @@ async fn render_cog_raster_tile(
         &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st },
         tms, true,
     ).await?;
-    if pq.unscale {
-        apply_unscale_cogs(&mut treq.style, &cogs, None);
-    }
     if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
         treq.format = geotiff_render_format(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st, true);
     }
@@ -427,7 +424,7 @@ async fn render_cog_raster_tile(
     if auto_fmt {
         treq.format = OutputFormat::RawRgba;
     } else if wants_u16_png(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st) {
-        treq.format = OutputFormat::RawF32;
+        treq.format = cogzilla_tiler::output::select::u16_png_render_format(Some(&cogs[0]), pq.return_mask);
     }
     let custom_lut = resolve_custom_lut(&pq, &cogs[0], &treq.style)?;
     let cf = pq.parse_color_formula()?;
@@ -591,7 +588,7 @@ async fn handle_cog_wmts(
 }
 
 async fn handle_cog_point(engine: &Arc<TileEngine>, pq: &ParsedQuery, coord: &str) -> Result<(Bytes, &'static str), EngineError> {
-    let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
+    let cogs = open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let Some((x, y)) = parse_point_coord(coord) else {
         return Err(EngineError::BadRequest("expected /cog/point/{lon},{lat}".into()));
     };
@@ -677,7 +674,11 @@ async fn handle_cog_preview(
             let d = r.render_bbox(engine, pq, BboxRenderTarget { bbox: nat_bbox, crs, w: out_w, h: out_h }, pq.resample).await?;
             (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
         } else {
-            let d = cogzilla_tiler::bbox::render_native_preview_style(&engine.tiler, &r.cogs, bbox, out_w, out_h, &r.render.style, pq.resample, r.render.fmt, effective_nodata_override(&r.cogs, pq.nodata), r.render.custom_lut.as_ref(), r.render.cf.as_ref(), pq.return_mask, pq.unscale).await?;
+            let mut preview_style = r.render.style.clone();
+            if pq.unscale && !preview_style.needs_source_unscale(r.render.fmt) {
+                apply_unscale_cogs(&mut preview_style, &r.cogs, None);
+            }
+            let d = cogzilla_tiler::bbox::render_native_preview_style(&engine.tiler, &r.cogs, bbox, out_w, out_h, &preview_style, pq.resample, r.render.fmt, effective_nodata_override(&r.cogs, pq.nodata), r.render.custom_lut.as_ref(), r.render.cf.as_ref(), pq.return_mask, pq.unscale).await?;
             (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
         }
     };
@@ -743,10 +744,12 @@ where
         resolve_bbox_query_dims_with_ortho(engine, grid_cog, &BboxDimsQuery { dst_crs: &dst_crs, wgs_bbox: bbox, dst_bbox: out_bbox, max_dim: effective_bbox_max_size(pq), q_w: pq.width, q_h: pq.height, ortho: &r.ortho })
     });
     let eff_nodata = effective_nodata_override(&r.cogs, pq.nodata);
-    let data = if pq.shape_mask && matches!(dst_crs, cogzilla_tiler::deps::proj::CrsModel::Geographic) {
-        cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho(&engine.tiler, &r.cogs, out_bbox, &cogzilla_tiler::deps::proj::CrsModel::Geographic, out_w, out_h, Some(&mask), &r.render.style, resample, r.render.fmt, eff_nodata, r.render.custom_lut.as_ref(), r.render.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
-    } else if pq.shape_mask {
-        cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho(&engine.tiler, &r.cogs, out_bbox, &dst_crs, out_w, out_h, Some(&mask), &r.render.style, resample, r.render.fmt, eff_nodata, r.render.custom_lut.as_ref(), r.render.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
+    let data = if pq.shape_mask {
+        let mut mask_style = r.render.style.clone();
+        if pq.unscale && !mask_style.needs_source_unscale(r.render.fmt) {
+            apply_unscale_cogs(&mut mask_style, &r.cogs, None);
+        }
+        cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho(&engine.tiler, &r.cogs, out_bbox, &dst_crs, out_w, out_h, Some(&mask), &mask_style, resample, r.render.fmt, eff_nodata, r.render.custom_lut.as_ref(), r.render.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
     } else {
         r.render_bbox(engine, pq, BboxRenderTarget { bbox: out_bbox, crs: dst_crs, w: out_w, h: out_h }, resample).await?
     };
@@ -766,7 +769,7 @@ async fn compute_whole_cog_statistics_json(
     engine: &Arc<TileEngine>,
     pq: &ParsedQuery,
 ) -> Result<(Bytes, &'static str), EngineError> {
-    let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
+    let cogs = open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let full = cogs[0].index.full_res();
     let db = data_band_count(full);
     let dem_def = pq.algorithm.as_deref().and_then(cogzilla_tiler::algorithms::lookup_algorithm);
@@ -857,7 +860,7 @@ where
         return Ok(plain_resp(StatusCode::OK, bytes, ct));
     }
 
-    let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
+    let cogs = open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let full = cogs[0].index.full_res();
     let db = data_band_count(full);
     let dem_def = pq.algorithm.as_deref().and_then(cogzilla_tiler::algorithms::lookup_algorithm);

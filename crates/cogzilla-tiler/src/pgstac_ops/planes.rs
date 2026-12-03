@@ -681,7 +681,10 @@ impl PlanesTile {
                     .clamp(1, MOSAIC_SCENES_AHEAD);
             }
             let (fold, _, _) = match &mut fold {
-                Some(fold) => fold,
+                Some(fold) => {
+                    fold.2 = wider_type(fold.2, item.widest);
+                    fold
+                }
                 None => {
                     let bands = item.bands.len();
                     if bands == 0 || (self.selection.by_last_band() && bands < 2) {
@@ -851,19 +854,18 @@ impl PlanesTile {
         }))
     }
 
-    async fn first_scene_needs_f64<S: CogBlockStore>(
+    async fn any_scene_needs_f64<S: CogBlockStore>(
         &self,
         tiler: &TilerContext<S>,
         scenes: &[Vec<String>],
     ) -> bool {
-        let Some(first) = scenes.first() else {
-            return false;
-        };
-        for href in first {
-            if let Ok(cog) = tiler.open_cog(href).await
-                && cog.index.full_res().sample_type.needs_f64()
-            {
-                return true;
+        for scene in scenes.iter().take(64) {
+            for href in scene {
+                if let Ok(cog) = tiler.open_cog(href).await
+                    && cog.index.full_res().sample_type.needs_f64()
+                {
+                    return true;
+                }
             }
         }
         false
@@ -891,7 +893,7 @@ impl PlanesTile {
         let shown = !look.rescale.is_empty() || look.mapped || look.custom.is_some() || look.formula.is_some();
         if let (Some((OutputFormat::Npy, content_type)), false) = (look.asked, shown)
             && !self.window.unscale()
-            && self.first_scene_needs_f64(tiler, scenes).await
+            && self.any_scene_needs_f64(tiler, scenes).await
             && let Some((selected, _sample_type, widest)) = self.mosaic_f64(tiler, scenes).await?
         {
             let math = self.expression.is_some() || self.assets.iter().any(|a| a.expression.is_some());
@@ -929,7 +931,7 @@ impl PlanesTile {
                     None if full => "JPEG",
                     None => "PNG",
                 };
-                if look.custom.is_some() && selected.bands != 1 {
+                if (look.custom.is_some() || look.mapped) && selected.bands != 1 {
                     return Err(TilerError::BadRequest("Source data must be 1 band".into()));
                 }
                 let shown = !look.rescale.is_empty() || look.mapped || look.custom.is_some() || look.formula.is_some();
@@ -1014,5 +1016,651 @@ impl PlanesTile {
                 grey,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_proj::TileCoord;
+    use cogzilla_tiff::geotiff::{
+        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
+    };
+
+    use crate::cog::BandRequest;
+    use crate::pgstac_ops::tms_ops::burn_polygon_mask;
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_typed_cog(
+        bands: usize,
+        w: u32,
+        h: u32,
+        bbox: [f64; 4],
+        epsg: u16,
+        kind: SampleType,
+        nodata: Option<f64>,
+        pixel_fn: impl Fn(usize, u32, u32) -> f64,
+    ) -> Vec<u8> {
+        let mut values = Vec::with_capacity(bands * (w as usize) * (h as usize));
+        for b in 0..bands {
+            for y in 0..h {
+                for x in 0..w {
+                    values.push(pixel_fn(b, x, y));
+                }
+            }
+        }
+        write_geotiff_typed_f64_with_nodata_and_options(
+            &values,
+            bands,
+            kind,
+            nodata,
+            GeoTiffGridSpec {
+                width: w,
+                height: h,
+                bbox,
+                epsg,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        )
+        .to_vec()
+    }
+
+    fn make_part_window(bbox: [f64; 4], width: u32, height: u32, mask: Option<PartMask>, unscale: bool) -> Window {
+        Window::Part {
+            bbox,
+            mercator: false,
+            width,
+            height,
+            size: PartSize::Query {
+                max_size: None,
+                width: Some(width),
+                height: Some(height),
+            },
+            mask,
+            burn_mask: burn_polygon_mask,
+            unscale,
+        }
+    }
+
+    fn make_planes_tile(assets: Vec<AssetSpec>, window: Window) -> PlanesTile {
+        PlanesTile {
+            assets,
+            as_band: false,
+            expression: None,
+            selection: Selection::First,
+            quality_expr: None,
+            resampling: ResampleMode::Nearest,
+            reproject: ResampleMode::Nearest,
+            window,
+            nodata: None,
+            array: false,
+            pool: false,
+            index: false,
+        }
+    }
+
+    fn default_look<'a>() -> Look<'a> {
+        Look {
+            rescale: &[],
+            colormap: ColormapName::Grayscale,
+            custom: None,
+            formula: None,
+            asked: None,
+            jpeg_quality: 85,
+            return_mask: true,
+            mapped: false,
+        }
+    }
+
+    fn make_tile_request(z: u8, x: u32, y: u32, tile_size: u32, unscale: bool) -> TileRequest {
+        TileRequest {
+            tile: TileCoord { z, x, y },
+            tile_size,
+            bands: BandRequest::Single {
+                band_1based: 1,
+                rescale: (0.0, 255.0),
+                colormap: ColormapName::Grayscale,
+            },
+            resample: ResampleMode::Nearest,
+            format: OutputFormat::Png,
+            unscale,
+        }
+    }
+
+    #[test]
+    fn window_dims_pixels_and_unscale() {
+        let tile_win = Window::Tile(make_tile_request(4, 5, 6, 128, true));
+        assert_eq!(tile_win.dims(), (128, 128));
+        assert_eq!(tile_win.pixels(), 128 * 128);
+        assert!(tile_win.unscale());
+
+        let part_win = make_part_window([0.0, 0.0, 1.0, 1.0], 16, 10, None, false);
+        assert_eq!(part_win.dims(), (16, 10));
+        assert_eq!(part_win.pixels(), 160);
+        assert!(!part_win.unscale());
+    }
+
+    #[tokio::test]
+    async fn window_read_part_nearest_bilinear_oob_mask_and_max_values() {
+        let store = MemoryByteStore::new();
+        let uri = "mem://pgstac_planes_window_read.tif";
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        store.insert(
+            uri,
+            make_typed_cog(2, 8, 8, bbox, 4326, SampleType::Uint8, None, |b, _, _| {
+                if b == 0 { 10.0 } else { 200.0 }
+            }),
+        );
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+
+        // Nearest read selects requested band
+        let win = make_part_window(bbox, 4, 4, None, false);
+        let (planes, st) = win
+            .read(
+                &tiler,
+                &WindowReadParams {
+                    href: uri,
+                    bands_1based: &[2],
+                    resampling: ResampleMode::Nearest,
+                    reproject: ResampleMode::Nearest,
+                    max_values: MAX_PLANE_VALUES,
+                    pool: false,
+                    nodata: None,
+                },
+            )
+            .await
+            .expect("nearest read");
+        assert_eq!(st, SampleType::Uint8);
+        assert_eq!(planes.len(), 1);
+        assert_eq!(planes[0].len(), 16);
+        assert!(planes[0].iter().all(|&v| (v - 200.0).abs() < 1e-3));
+
+        // Bilinear read (takes resampled_planes path)
+        let (planes_bi, _) = win
+            .read(
+                &tiler,
+                &WindowReadParams {
+                    href: uri,
+                    bands_1based: &[1],
+                    resampling: ResampleMode::Bilinear,
+                    reproject: ResampleMode::Bilinear,
+                    max_values: MAX_PLANE_VALUES,
+                    pool: false,
+                    nodata: None,
+                },
+            )
+            .await
+            .expect("bilinear read");
+        assert_eq!(planes_bi.len(), 1);
+        assert!(planes_bi[0].iter().all(|&v| (v - 10.0).abs() < 1e-3));
+
+        // Out-of-bounds bbox returns all-NaN planes rather than failing
+        let oob_win = make_part_window([50.0, 50.0, 51.0, 51.0], 4, 4, None, false);
+        let (oob_planes, _) = oob_win
+            .read(
+                &tiler,
+                &WindowReadParams {
+                    href: uri,
+                    bands_1based: &[1],
+                    resampling: ResampleMode::Nearest,
+                    reproject: ResampleMode::Nearest,
+                    max_values: MAX_PLANE_VALUES,
+                    pool: false,
+                    nodata: None,
+                },
+            )
+            .await
+            .expect("oob read");
+        assert!(oob_planes[0].iter().all(|v| v.is_nan()));
+
+        // Exceeding max_values returns BadRequest
+        let too_big = win
+            .read(
+                &tiler,
+                &WindowReadParams {
+                    href: uri,
+                    bands_1based: &[1, 2],
+                    resampling: ResampleMode::Nearest,
+                    reproject: ResampleMode::Nearest,
+                    max_values: 8,
+                    pool: false,
+                    nodata: None,
+                },
+            )
+            .await
+            .expect_err("max_values exceeded");
+        assert!(matches!(too_big, TilerError::BadRequest(_)));
+
+        // Polygon mask zeroes out exterior pixels to NaN and caches burned mask in OnceCell
+        static BURN_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn counting_burn(
+            m: &PolygonMask,
+            b: [f64; 4],
+            dims: (usize, usize),
+            merc: bool,
+        ) -> Result<Vec<bool>, TilerError> {
+            BURN_CALLS.fetch_add(1, Ordering::SeqCst);
+            burn_polygon_mask(m, b, dims, merc)
+        }
+        let (poly, _) = PolygonMask::from_geojson(&serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0], [0.0, 0.0]]]
+        }))
+        .expect("polygon");
+        let masked_win = Window::Part {
+            bbox,
+            mercator: false,
+            width: 4,
+            height: 4,
+            size: PartSize::Query {
+                max_size: None,
+                width: Some(4),
+                height: Some(4),
+            },
+            mask: Some((Arc::new(poly), tokio::sync::OnceCell::new())),
+            burn_mask: counting_burn,
+            unscale: false,
+        };
+        let params = WindowReadParams {
+            href: uri,
+            bands_1based: &[1],
+            resampling: ResampleMode::Nearest,
+            reproject: ResampleMode::Nearest,
+            max_values: MAX_PLANE_VALUES,
+            pool: false,
+            nodata: None,
+        };
+        let (masked_1, _) = masked_win.read(&tiler, &params).await.expect("masked read 1");
+        let (masked_2, _) = masked_win.read(&tiler, &params).await.expect("masked read 2");
+        assert_eq!(BURN_CALLS.load(Ordering::SeqCst), 1, "OnceCell must cache mask burn");
+        let valid_count = masked_1[0].iter().filter(|v| !v.is_nan()).count();
+        assert!(valid_count > 0 && valid_count < 16, "expected partial mask, got {valid_count}/16");
+        assert_eq!(
+            masked_2[0].iter().filter(|v| !v.is_nan()).count(),
+            valid_count
+        );
+    }
+
+    #[tokio::test]
+    async fn window_read_tile_and_read_f64_precision() {
+        let store = MemoryByteStore::new();
+        let uri_3857 = "mem://pgstac_planes_tile_3857.tif";
+        let tile = TileCoord { z: 2, x: 1, y: 1 };
+        let (w, s, e, n) = tile_bounds_3857(tile);
+        store.insert(
+            uri_3857,
+            make_typed_cog(1, 16, 16, [w, s, e, n], 3857, SampleType::Uint8, None, |_, _, _| 77.0),
+        );
+
+        let uri_f64 = "mem://pgstac_planes_f64_prec.tif";
+        let exact_val = 1_000_000_000.125_f64;
+        store.insert(
+            uri_f64,
+            make_typed_cog(1, 8, 8, [0.0, 0.0, 1.0, 1.0], 4326, SampleType::Float64, None, |_, _, _| {
+                exact_val
+            }),
+        );
+
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+
+        // Window::Tile nearest read
+        let tile_win = Window::Tile(make_tile_request(2, 1, 1, 16, false));
+        let (tile_planes, st) = tile_win
+            .read(
+                &tiler,
+                &WindowReadParams {
+                    href: uri_3857,
+                    bands_1based: &[1],
+                    resampling: ResampleMode::Nearest,
+                    reproject: ResampleMode::Nearest,
+                    max_values: MAX_PLANE_VALUES,
+                    pool: false,
+                    nodata: None,
+                },
+            )
+            .await
+            .expect("tile read");
+        assert_eq!(st, SampleType::Uint8);
+        assert_eq!(tile_planes[0].len(), 16 * 16);
+        assert!(tile_planes[0].iter().all(|&v| (v - 77.0).abs() < 1e-3));
+
+        // Window::Tile max_values guard
+        let tile_err = tile_win
+            .read(
+                &tiler,
+                &WindowReadParams {
+                    href: uri_3857,
+                    bands_1based: &[1],
+                    resampling: ResampleMode::Nearest,
+                    reproject: ResampleMode::Nearest,
+                    max_values: 10,
+                    pool: false,
+                    nodata: None,
+                },
+            )
+            .await
+            .expect_err("tile max_values");
+        assert!(matches!(tile_err, TilerError::BadRequest(_)));
+
+        // Window::read_f64 preserves precision beyond f32's 24-bit significand
+        let f64_win = make_part_window([0.0, 0.0, 1.0, 1.0], 4, 4, None, false);
+        let (planes_f64, st64) = f64_win
+            .read_f64(
+                &tiler,
+                &WindowReadParams {
+                    href: uri_f64,
+                    bands_1based: &[1],
+                    resampling: ResampleMode::Nearest,
+                    reproject: ResampleMode::Nearest,
+                    max_values: MAX_PLANE_VALUES,
+                    pool: false,
+                    nodata: None,
+                },
+            )
+            .await
+            .expect("read_f64");
+        assert_eq!(st64, SampleType::Float64);
+        assert!(planes_f64[0].iter().all(|&v| (v - exact_val).abs() == 0.0));
+    }
+
+    #[tokio::test]
+    async fn planes_tile_asset_and_item_stacking_math_and_guards() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let uri_u8 = "mem://pgstac_planes_item_u8.tif";
+        let uri_u16 = "mem://pgstac_planes_item_u16.tif";
+        let uri_multi = "mem://pgstac_planes_item_multi.tif";
+        store.insert(
+            uri_u8,
+            make_typed_cog(1, 8, 8, bbox, 4326, SampleType::Uint8, None, |_, _, _| 10.0),
+        );
+        store.insert(
+            uri_u16,
+            make_typed_cog(1, 8, 8, bbox, 4326, SampleType::Uint16, None, |_, _, _| 300.0),
+        );
+        store.insert(
+            uri_multi,
+            make_typed_cog(3, 8, 8, bbox, 4326, SampleType::Uint8, None, |b, _, _| {
+                (b as f64 + 1.0) * 5.0
+            }),
+        );
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+
+        // Stacking two integer assets tracks widest = Uint16 and integer = true
+        let pt = make_planes_tile(
+            vec![
+                AssetSpec { name: "a".into(), indexes: None, expression: None },
+                AssetSpec { name: "b".into(), indexes: None, expression: None },
+            ],
+            make_part_window(bbox, 4, 4, None, false),
+        );
+        let item = pt
+            .item(&tiler, &[uri_u8.into(), uri_u16.into()])
+            .await
+            .expect("stacked item");
+        assert_eq!(item.stacked, 2);
+        assert_eq!(item.bands.len(), 2);
+        assert_eq!(item.sample_type, SampleType::Uint8);
+        assert_eq!(item.widest, SampleType::Uint16);
+        assert!(item.integer);
+
+        // Top-level expression combines bands and sets integer = false
+        let mut pt_expr = make_planes_tile(
+            vec![
+                AssetSpec { name: "a".into(), indexes: None, expression: None },
+                AssetSpec { name: "b".into(), indexes: None, expression: None },
+            ],
+            make_part_window(bbox, 4, 4, None, false),
+        );
+        pt_expr.expression = Some("b1 + b2".into());
+        let expr_item = pt_expr
+            .item(&tiler, &[uri_u8.into(), uri_u16.into()])
+            .await
+            .expect("expr item");
+        assert_eq!(expr_item.bands.len(), 1);
+        assert!(!expr_item.integer);
+        assert!(expr_item.bands[0].iter().all(|&v| (v - 310.0).abs() < 1e-3));
+
+        // as_band = true rejects multi-band asset
+        let mut pt_as_band = make_planes_tile(
+            vec![AssetSpec { name: "m".into(), indexes: None, expression: None }],
+            make_part_window(bbox, 4, 4, None, false),
+        );
+        pt_as_band.as_band = true;
+        let err = pt_as_band
+            .asset(&tiler, uri_multi, &pt_as_band.assets[0])
+            .await
+            .expect_err("as_band multiband");
+        assert!(matches!(err, TilerError::BadRequest(_)));
+
+        // Exceeding MAX_BANDS_PER_ITEM returns BadRequest
+        let too_many_specs: Vec<AssetSpec> = (0..=MAX_BANDS_PER_ITEM)
+            .map(|i| AssetSpec { name: format!("a{i}"), indexes: None, expression: None })
+            .collect();
+        let too_many_hrefs: Vec<String> = (0..=MAX_BANDS_PER_ITEM).map(|_| uri_u8.into()).collect();
+        let pt_many = make_planes_tile(too_many_specs, make_part_window(bbox, 2, 2, None, false));
+        let many_err = pt_many
+            .item(&tiler, &too_many_hrefs)
+            .await
+            .expect_err("exceeds MAX_BANDS_PER_ITEM");
+        assert!(matches!(many_err, TilerError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn planes_tile_mosaic_compositing_and_validation() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let uri_s1 = "mem://pgstac_planes_mosaic_s1.tif";
+        let uri_s2 = "mem://pgstac_planes_mosaic_s2.tif";
+        let uri_2b = "mem://pgstac_planes_mosaic_2b.tif";
+
+        // Scene 1: left half = 20, right half = nodata (0.0)
+        store.insert(
+            uri_s1,
+            make_typed_cog(1, 8, 8, bbox, 4326, SampleType::Uint8, Some(0.0), |_, x, _| {
+                if x < 4 { 20.0 } else { 0.0 }
+            }),
+        );
+        // Scene 2: full coverage = 80
+        store.insert(
+            uri_s2,
+            make_typed_cog(1, 8, 8, bbox, 4326, SampleType::Uint8, Some(0.0), |_, _, _| 80.0),
+        );
+        // 3-band scene for mismatch test
+        store.insert(
+            uri_2b,
+            make_typed_cog(3, 8, 8, bbox, 4326, SampleType::Uint8, None, |_, _, _| 50.0),
+        );
+
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let spec = vec![AssetSpec { name: "data".into(), indexes: None, expression: None }];
+
+        // Empty scenes -> Ok(None)
+        let pt_first = make_planes_tile(spec.clone(), make_part_window(bbox, 4, 4, None, false));
+        assert!(pt_first.mosaic(&tiler, &[]).await.expect("empty").is_none());
+
+        // Selection::First fills gaps in scene 1 from scene 2
+        let (sel_first, st, widest) = pt_first
+            .mosaic(&tiler, &[vec![uri_s1.into()], vec![uri_s2.into()]])
+            .await
+            .expect("first mosaic")
+            .expect("some selected");
+        assert_eq!(st, SampleType::Uint8);
+        assert_eq!(widest, SampleType::Uint8);
+        assert_eq!(sel_first.bands, 1);
+        assert_eq!(sel_first.values.len(), 16);
+        let count_20 = sel_first.values.iter().filter(|&&v| (v - 20.0).abs() < 1e-3).count();
+        let count_80 = sel_first.values.iter().filter(|&&v| (v - 80.0).abs() < 1e-3).count();
+        assert_eq!(count_20, 8);
+        assert_eq!(count_80, 8);
+
+        // Selection::Highest picks 80 everywhere
+        let mut pt_high = make_planes_tile(spec.clone(), make_part_window(bbox, 4, 4, None, false));
+        pt_high.selection = Selection::Highest;
+        let (sel_high, _, _) = pt_high
+            .mosaic(&tiler, &[vec![uri_s1.into()], vec![uri_s2.into()]])
+            .await
+            .expect("highest mosaic")
+            .expect("some");
+        assert!(sel_high.values.iter().all(|&v| (v - 80.0).abs() < 1e-3));
+
+        // Selection::LastBandHigh on 1-band items returns BadRequest
+        let mut pt_lb = make_planes_tile(spec.clone(), make_part_window(bbox, 4, 4, None, false));
+        pt_lb.selection = Selection::LastBandHigh;
+        let lb_err = pt_lb
+            .mosaic(&tiler, &[vec![uri_s2.into()]])
+            .await
+            .expect_err("last_band needs >= 2 bands");
+        assert!(matches!(lb_err, TilerError::BadRequest(_)));
+
+        // Band count mismatch across scenes returns BadRequest (use Highest so scene 2 is read)
+        let mut pt_mis = make_planes_tile(spec, make_part_window(bbox, 4, 4, None, false));
+        pt_mis.selection = Selection::Highest;
+        let mis_err = pt_mis
+            .mosaic(&tiler, &[vec![uri_s2.into()], vec![uri_2b.into()]])
+            .await
+            .expect_err("band count mismatch");
+        assert!(matches!(mis_err, TilerError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn planes_tile_picture_formats_and_error_guards() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let uri_rgb = "mem://pgstac_planes_pic_rgb.tif";
+        let uri_partial = "mem://pgstac_planes_pic_partial.tif";
+        let uri_u16 = "mem://pgstac_planes_pic_u16.tif";
+        let uri_f64 = "mem://pgstac_planes_pic_f64.tif";
+
+        store.insert(
+            uri_rgb,
+            make_typed_cog(3, 8, 8, bbox, 4326, SampleType::Uint8, None, |b, _, _| {
+                (b as f64 + 1.0) * 60.0
+            }),
+        );
+        store.insert(
+            uri_partial,
+            make_typed_cog(1, 8, 8, bbox, 4326, SampleType::Uint8, Some(0.0), |_, x, _| {
+                if x < 4 { 120.0 } else { 0.0 }
+            }),
+        );
+        store.insert(
+            uri_u16,
+            make_typed_cog(1, 8, 8, bbox, 4326, SampleType::Uint16, None, |_, _, _| 1000.0),
+        );
+        store.insert(
+            uri_f64,
+            make_typed_cog(1, 8, 8, bbox, 4326, SampleType::Float64, None, |_, _, _| {
+                123_456_789.5
+            }),
+        );
+
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        let spec = vec![AssetSpec { name: "data".into(), indexes: None, expression: None }];
+        let resolve_kind = |st: SampleType, math: bool| if math { SampleType::Float32 } else { st };
+
+        // 1. Non-plain per-asset expression is rejected upfront
+        let pt_nonplain = make_planes_tile(
+            vec![AssetSpec {
+                name: "data".into(),
+                indexes: None,
+                expression: Some("where(b1 > 0, b1, 0)".into()),
+            }],
+            make_part_window(bbox, 4, 4, None, false),
+        );
+        let np_err = pt_nonplain
+            .picture(&tiler, &[vec![uri_partial.into()]], 4, 4, &default_look(), resolve_kind)
+            .await
+            .expect_err("non-plain expr rejected");
+        assert!(matches!(np_err, TilerError::BadRequest(_)));
+
+        // 2. Empty scenes -> transparent PNG
+        let pt = make_planes_tile(spec.clone(), make_part_window(bbox, 4, 4, None, false));
+        let (empty_bytes, ct) = pt
+            .picture(&tiler, &[], 4, 4, &default_look(), resolve_kind)
+            .await
+            .expect("empty picture");
+        assert_eq!(ct, "image/png");
+        assert!(empty_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 3. Auto format: full-coverage RGB -> JPEG; partial-coverage -> PNG
+        let (jpeg_bytes, ct_jpeg) = pt
+            .picture(&tiler, &[vec![uri_rgb.into()]], 4, 4, &default_look(), resolve_kind)
+            .await
+            .expect("auto jpeg");
+        assert_eq!(ct_jpeg, "image/jpeg");
+        assert!(jpeg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        let (png_bytes, ct_png) = pt
+            .picture(&tiler, &[vec![uri_partial.into()]], 4, 4, &default_look(), resolve_kind)
+            .await
+            .expect("auto png");
+        assert_eq!(ct_png, "image/png");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 4. 16-bit PNG path for Uint16 when unshown
+        let mut look_png = default_look();
+        look_png.asked = Some((OutputFormat::Png, "image/png"));
+        let (png16, ct16) = pt
+            .picture(&tiler, &[vec![uri_u16.into()]], 4, 4, &look_png, resolve_kind)
+            .await
+            .expect("16-bit png");
+        assert_eq!(ct16, "image/png");
+        assert!(png16.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 5. Float64 NPY takes mosaic_f64 path and emits f8 NPY header
+        let mut look_npy = default_look();
+        look_npy.asked = Some((OutputFormat::Npy, "application/x-binary"));
+        let (npy_f64, ct_npy) = pt
+            .picture(&tiler, &[vec![uri_f64.into()]], 4, 4, &look_npy, resolve_kind)
+            .await
+            .expect("f64 npy");
+        assert_eq!(ct_npy, "application/x-binary");
+        assert!(npy_f64.starts_with(b"\x93NUMPY"));
+        let header = String::from_utf8_lossy(&npy_f64[..128.min(npy_f64.len())]);
+        assert!(header.contains("<f8"), "expected f64 dtype in NPY header: {header}");
+
+        // 6. Rescaled NPY writes uint8 NPY
+        let mut look_npy_rescaled = default_look();
+        look_npy_rescaled.asked = Some((OutputFormat::Npy, "application/x-binary"));
+        look_npy_rescaled.rescale = &[(0.0, 255.0)];
+        let (npy_u8, _) = pt
+            .picture(&tiler, &[vec![uri_partial.into()]], 4, 4, &look_npy_rescaled, resolve_kind)
+            .await
+            .expect("rescaled npy");
+        assert!(npy_u8.starts_with(b"\x93NUMPY"));
+
+        // 7. Custom colormap on 3-band source returns BadRequest
+        let cmap = MosaicColormap::parse(r#"{"1": [255, 0, 0, 255]}"#)
+            .expect("parse cmap")
+            .expect("non-empty cmap");
+        let mut look_cmap = default_look();
+        look_cmap.custom = Some(&cmap);
+        let cmap_err = pt
+            .picture(&tiler, &[vec![uri_rgb.into()]], 4, 4, &look_cmap, resolve_kind)
+            .await
+            .expect_err("custom cmap on 3-band");
+        assert!(matches!(cmap_err, TilerError::BadRequest(_)));
+
+        // 8. 2-band mosaic encoded as JPEG returns BadRequest
+        let pt_2b = make_planes_tile(
+            vec![AssetSpec {
+                name: "data".into(),
+                indexes: Some(vec![1, 2]),
+                expression: None,
+            }],
+            make_part_window(bbox, 4, 4, None, false),
+        );
+        let mut look_jpeg = default_look();
+        look_jpeg.asked = Some((OutputFormat::Jpeg { quality: 85 }, "image/jpeg"));
+        let jpeg2_err = pt_2b
+            .picture(&tiler, &[vec![uri_rgb.into()]], 4, 4, &look_jpeg, resolve_kind)
+            .await
+            .expect_err("2-band jpeg");
+        assert!(matches!(jpeg2_err, TilerError::BadRequest(_)));
     }
 }

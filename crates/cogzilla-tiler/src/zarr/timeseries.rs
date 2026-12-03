@@ -806,3 +806,766 @@ impl PreparedZonesTimeseries {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_zarr::{
+        MemoryStore, TemporalSlabSlice, ZarrHierarchy, resolve_geo, select_variable,
+    };
+
+    /// Build a 3D `(time=3, y=4, x=4)` Zarr v3 store with chunk shape `(2, 2, 2)`,
+    /// covering WGS84 lon `[0.0, 4.0]` (x centers 0.5..3.5) and lat `[0.0, 4.0]` (y centers 3.5..0.5).
+    /// Pixel `(t, row, col)` has value `(t + 1) * 100 + row * 10 + col` as `f32`, except
+    /// `(t=1, row=0, col=0)` which is `-9999.0` (the `_FillValue` nodata).
+    fn build_3d_zarr_v3_store() -> MemoryStore {
+        let mut store = MemoryStore::new();
+        store.insert(
+            "zarr.json",
+            br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#.to_vec(),
+        );
+        let var_json = br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [3, 4, 4],
+            "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": -9999.0,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["time", "y", "x"],
+            "attributes": {"_FillValue": -9999.0}
+        }"#;
+        store.insert("temp/zarr.json", var_json.to_vec());
+
+        // Write all 2 * 2 * 2 = 8 chunks (tz in 0..2, ty in 0..2, tx in 0..2).
+        for tz in 0usize..2 {
+            for ty in 0usize..2 {
+                for tx in 0usize..2 {
+                    let mut buf = Vec::with_capacity(2 * 2 * 2 * 4);
+                    for lt in 0usize..2 {
+                        let t = tz * 2 + lt;
+                        for ly in 0usize..2 {
+                            let row = ty * 2 + ly;
+                            for lx in 0usize..2 {
+                                let col = tx * 2 + lx;
+                                let v: f32 = if t >= 3 || (t == 1 && row == 0 && col == 0) {
+                                    -9999.0
+                                } else {
+                                    ((t + 1) * 100 + row * 10 + col) as f32
+                                };
+                                buf.extend_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                    }
+                    store.insert(format!("temp/c/{tz}/{ty}/{tx}"), buf);
+                }
+            }
+        }
+
+        let time_json = br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [3],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": "NaN",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["time"],
+            "attributes": {}
+        }"#;
+        store.insert("time/zarr.json", time_json.to_vec());
+        store.insert(
+            "time/c/0",
+            [0.0f64, 1.0, 2.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+
+        let y_json = br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [4],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": "NaN",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y"],
+            "attributes": {"standard_name": "latitude", "units": "degrees_north"}
+        }"#;
+        store.insert("y/zarr.json", y_json.to_vec());
+        store.insert(
+            "y/c/0",
+            [3.5f64, 2.5, 1.5, 0.5]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+
+        let x_json = br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [4],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": "NaN",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["x"],
+            "attributes": {"standard_name": "longitude", "units": "degrees_east"}
+        }"#;
+        store.insert("x/zarr.json", x_json.to_vec());
+        store.insert(
+            "x/c/0",
+            [0.5f64, 1.5, 2.5, 3.5]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+
+        store
+    }
+
+    fn make_resolved_temporal_axis() -> ResolvedTemporalAxis {
+        let mut time_labels = HashMap::new();
+        time_labels.insert(0, json!("2024-01-01T00:00:00Z"));
+        time_labels.insert(1, json!("2024-01-02T00:00:00Z"));
+        // Intentionally omit index 2 to exercise numeric slice_idx fallback.
+        ResolvedTemporalAxis {
+            time_axis: 0,
+            time_dim_name: "time".to_string(),
+            pinned: Vec::new(),
+            raw_slices: vec![(0, 0.0), (1, 1.0), (2, 2.0)],
+            time_labels,
+            cf_time: None,
+        }
+    }
+
+    fn poly_geojson(minx: f64, miny: f64, maxx: f64, maxy: f64) -> Value {
+        json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [minx, miny],
+                [maxx, miny],
+                [maxx, maxy],
+                [minx, maxy],
+                [minx, miny]
+            ]]
+        })
+    }
+
+    #[test]
+    fn slice_time_label_and_f64_to_json_handle_present_missing_and_non_finite() {
+        let mut labels = HashMap::new();
+        labels.insert(0, json!("2024-01-01"));
+        labels.insert(3, json!(1704067200));
+        assert_eq!(slice_time_label(&labels, 0), json!("2024-01-01"));
+        assert_eq!(slice_time_label(&labels, 3), json!(1704067200));
+        assert_eq!(slice_time_label(&labels, 7), json!(7));
+
+        assert_eq!(f64_to_json(0.0), json!(0.0));
+        assert_eq!(f64_to_json(-42.5), json!(-42.5));
+        assert_eq!(f64_to_json(f64::NAN), Value::Null);
+        assert_eq!(f64_to_json(f64::INFINITY), Value::Null);
+        assert_eq!(f64_to_json(f64::NEG_INFINITY), Value::Null);
+    }
+
+    #[test]
+    fn is_points_geojson_classifies_all_geojson_variants() {
+        // Bare coordinates object without "type"
+        assert!(is_points_geojson(&json!({"coordinates": [1.0, 2.0]})));
+        // Point & MultiPoint
+        assert!(is_points_geojson(
+            &json!({"type": "Point", "coordinates": [1.0, 2.0]})
+        ));
+        assert!(is_points_geojson(
+            &json!({"type": "MultiPoint", "coordinates": [[1.0, 2.0], [3.0, 4.0]]})
+        ));
+        // Feature wrapping Point / MultiPoint vs Polygon / missing geometry
+        assert!(is_points_geojson(&json!({
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [0.0, 0.0]}
+        })));
+        assert!(is_points_geojson(&json!({
+            "type": "Feature",
+            "geometry": {"type": "MultiPoint", "coordinates": [[0.0, 0.0]]}
+        })));
+        assert!(!is_points_geojson(&json!({
+            "type": "Feature",
+            "geometry": poly_geojson(0.0, 0.0, 1.0, 1.0)
+        })));
+        assert!(!is_points_geojson(&json!({"type": "Feature"})));
+
+        // FeatureCollection: all points (Feature-wrapped and bare) -> true
+        assert!(is_points_geojson(&json!({
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "geometry": {"type": "Point", "coordinates": [0.0, 0.0]}},
+                {"type": "MultiPoint", "coordinates": [[1.0, 1.0]]}
+            ]
+        })));
+        // FeatureCollection: empty or mixed with Polygon -> false
+        assert!(!is_points_geojson(&json!({
+            "type": "FeatureCollection",
+            "features": []
+        })));
+        assert!(!is_points_geojson(&json!({
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "geometry": {"type": "Point", "coordinates": [0.0, 0.0]}},
+                {"type": "Feature", "geometry": poly_geojson(0.0, 0.0, 1.0, 1.0)}
+            ]
+        })));
+
+        // Non-point geometries and arbitrary values
+        assert!(!is_points_geojson(&poly_geojson(0.0, 0.0, 1.0, 1.0)));
+        assert!(!is_points_geojson(
+            &json!({"type": "LineString", "coordinates": [[0.0, 0.0], [1.0, 1.0]]})
+        ));
+        assert!(!is_points_geojson(&json!({})));
+        assert!(!is_points_geojson(&Value::Null));
+    }
+
+    #[tokio::test]
+    async fn build_timeseries_plan_succeeds_and_rejects_empty_slices() {
+        let store = build_3d_zarr_v3_store();
+        let hier = ZarrHierarchy::open(&store).await.unwrap();
+        let sel_var = select_variable(&hier, None, Some("temp")).unwrap();
+        let resolved = make_resolved_temporal_axis();
+
+        let plan = build_timeseries_plan(
+            sel_var.meta,
+            &sel_var.dims,
+            &resolved,
+            Some(-9999.0),
+            false,
+        )
+        .expect("valid plan");
+        assert_eq!(plan.time_axis, 0);
+        assert_eq!(plan.effective_chunk_shape, vec![2, 2, 2]);
+        assert_eq!(plan.nodata, Some(-9999.0));
+
+        // Empty raw_slices must fail normalization
+        let mut empty_resolved = resolved.clone();
+        empty_resolved.raw_slices.clear();
+        assert!(
+            build_timeseries_plan(sel_var.meta, &sel_var.dims, &empty_resolved, None, false)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_slots_and_eval_zone_slice_stats_dedup_chunks_and_handle_empty_or_missing() {
+        let store = build_3d_zarr_v3_store();
+        let hier = ZarrHierarchy::open(&store).await.unwrap();
+        let group = hier.group(None).unwrap();
+        let sel_var = select_variable(&hier, None, Some("temp")).unwrap();
+        let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
+        let resolved = make_resolved_temporal_axis();
+        let plan = build_timeseries_plan(
+            sel_var.meta,
+            &sel_var.dims,
+            &resolved,
+            Some(-9999.0),
+            false,
+        )
+        .unwrap();
+
+        let mut active_map = BTreeMap::new();
+        let mut active_chunks = Vec::new();
+
+        // Two polygons both inside chunk (0, 0) covering [0..2, 2..4]
+        let f1 = prepare_feature_slots(
+            &ZarrFeatureSlotParams {
+                meta: sel_var.meta,
+                sel_var: &sel_var,
+                geo: &geo,
+                geojson: &poly_geojson(0.0, 2.0, 2.0, 4.0),
+                coord_crs_model: None,
+                area_weighted: false,
+                empty_if_outside: false,
+                tile_w: 2,
+                tile_h: 2,
+            },
+            &mut active_map,
+            &mut active_chunks,
+        )
+        .unwrap();
+        assert!(!f1.is_empty);
+        assert_eq!(active_chunks, vec![(0, 0)]);
+
+        let f2 = prepare_feature_slots(
+            &ZarrFeatureSlotParams {
+                meta: sel_var.meta,
+                sel_var: &sel_var,
+                geo: &geo,
+                geojson: &poly_geojson(0.0, 3.0, 1.0, 4.0),
+                coord_crs_model: None,
+                area_weighted: false,
+                empty_if_outside: false,
+                tile_w: 2,
+                tile_h: 2,
+            },
+            &mut active_map,
+            &mut active_chunks,
+        )
+        .unwrap();
+        assert!(!f2.is_empty);
+        // Chunk (0, 0) was reused without duplicating!
+        assert_eq!(active_chunks, vec![(0, 0)]);
+        assert_eq!(f2.slots[0].0, 0);
+
+        // Outside polygon with empty_if_outside = true -> is_empty: true
+        let outside_ok = prepare_feature_slots(
+            &ZarrFeatureSlotParams {
+                meta: sel_var.meta,
+                sel_var: &sel_var,
+                geo: &geo,
+                geojson: &poly_geojson(50.0, 50.0, 51.0, 51.0),
+                coord_crs_model: None,
+                area_weighted: false,
+                empty_if_outside: true,
+                tile_w: 2,
+                tile_h: 2,
+            },
+            &mut active_map,
+            &mut active_chunks,
+        )
+        .unwrap();
+        assert!(outside_ok.is_empty);
+        assert!(outside_ok.slots.is_empty());
+
+        // Outside polygon with empty_if_outside = false -> NotFound
+        let outside_err = prepare_feature_slots(
+            &ZarrFeatureSlotParams {
+                meta: sel_var.meta,
+                sel_var: &sel_var,
+                geo: &geo,
+                geojson: &poly_geojson(50.0, 50.0, 51.0, 51.0),
+                coord_crs_model: None,
+                area_weighted: false,
+                empty_if_outside: false,
+                tile_w: 2,
+                tile_h: 2,
+            },
+            &mut active_map,
+            &mut active_chunks,
+        );
+        assert!(matches!(outside_err, Err(TilerError::NotFound(_))));
+
+        // Invalid GeoJSON -> BadRequest
+        let bad_gj = prepare_feature_slots(
+            &ZarrFeatureSlotParams {
+                meta: sel_var.meta,
+                sel_var: &sel_var,
+                geo: &geo,
+                geojson: &json!({"type": "NotAGeometry"}),
+                coord_crs_model: None,
+                area_weighted: false,
+                empty_if_outside: true,
+                tile_w: 2,
+                tile_h: 2,
+            },
+            &mut active_map,
+            &mut active_chunks,
+        );
+        assert!(matches!(bad_gj, Err(TilerError::BadRequest(_))));
+
+        // Evaluate stats against a synthetic slab with missing chunk (None) vs populated chunk
+        let mut acc = StreamingZonalAcc::new();
+        let empty_slab = TimeseriesTzSlab {
+            tz_pos: 0,
+            tz: 0,
+            slices: vec![TemporalSlabSlice {
+                slice_idx: 0,
+                lz: 0,
+                t_val: 0.0,
+                is_last: true,
+            }],
+            chunks: vec![None],
+        };
+        let empty_feat_stats = eval_zone_slice_stats(&outside_ok, &empty_slab, &plan, 0, "temp", &mut acc);
+        assert_eq!(empty_feat_stats["count"].as_u64(), Some(0));
+
+        let missing_chunk_stats = eval_zone_slice_stats(&f1, &empty_slab, &plan, 0, "temp", &mut acc);
+        assert_eq!(missing_chunk_stats["count"].as_u64(), Some(0));
+
+        // Populate chunk (0, 0) at tz=0 with [100, 101, 110, 111] at lz=0
+        let chunk_bytes = store.get("temp/c/0/0/0").await.unwrap().unwrap().to_vec();
+        let pop_slab = TimeseriesTzSlab {
+            tz_pos: 0,
+            tz: 0,
+            slices: vec![TemporalSlabSlice {
+                slice_idx: 0,
+                lz: 0,
+                t_val: 0.0,
+                is_last: true,
+            }],
+            chunks: vec![Some(chunk_bytes)],
+        };
+        let pop_stats = eval_zone_slice_stats(&f1, &pop_slab, &plan, 0, "temp", &mut acc);
+        assert_eq!(pop_stats["count"].as_f64(), Some(4.0));
+        assert_eq!(pop_stats["min"].as_f64(), Some(100.0));
+        assert_eq!(pop_stats["max"].as_f64(), Some(111.0));
+        assert_eq!(pop_stats["sum"].as_f64(), Some(422.0));
+    }
+
+    #[tokio::test]
+    async fn prepared_point_timeseries_handles_single_batch_crs_errors_and_eval() {
+        let store = build_3d_zarr_v3_store();
+        let hier = ZarrHierarchy::open(&store).await.unwrap();
+        let group = hier.group(None).unwrap();
+        let sel_var = select_variable(&hier, None, Some("temp")).unwrap();
+        let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
+        let resolved = make_resolved_temporal_axis();
+        let plan = build_timeseries_plan(
+            sel_var.meta,
+            &sel_var.dims,
+            &resolved,
+            Some(-9999.0),
+            false,
+        )
+        .unwrap();
+
+        // Single point at pixel center (col=0, row=0) -> lon=0.5, lat=3.5
+        let single = PreparedPointTimeseries::prepare_single(
+            sel_var.meta,
+            &sel_var.dims,
+            &geo,
+            0.5,
+            3.5,
+            None,
+            PointResample::Nearest,
+        )
+        .unwrap();
+        assert_eq!(single.active_chunks, vec![(0, 0)]);
+        assert_eq!(single.chunk_to_slot.get(&(0, 0)), Some(&0));
+
+        // Single point via EPSG:3857 reprojection
+        let (mx, my) = CrsModel::Epsg3857.from_lonlat_deg(0.5, 3.5);
+        let single_3857 = PreparedPointTimeseries::prepare_single(
+            sel_var.meta,
+            &sel_var.dims,
+            &geo,
+            mx,
+            my,
+            Some(3857),
+            PointResample::Nearest,
+        )
+        .unwrap();
+        assert_eq!(single_3857.active_chunks, vec![(0, 0)]);
+
+        // Invalid EPSG -> BadRequest
+        assert!(matches!(
+            PreparedPointTimeseries::prepare_single(
+                sel_var.meta,
+                &sel_var.dims,
+                &geo,
+                0.5,
+                3.5,
+                Some(65534),
+                PointResample::Nearest,
+            ),
+            Err(TilerError::BadRequest(_))
+        ));
+
+        // Out-of-bounds point & non-finite longitude -> NotFound
+        assert!(matches!(
+            PreparedPointTimeseries::prepare_single(
+                sel_var.meta,
+                &sel_var.dims,
+                &geo,
+                50.0,
+                50.0,
+                None,
+                PointResample::Nearest,
+            ),
+            Err(TilerError::NotFound(_))
+        ));
+        assert!(matches!(
+            PreparedPointTimeseries::prepare_single(
+                sel_var.meta,
+                &sel_var.dims,
+                &geo,
+                f64::NAN,
+                3.5,
+                None,
+                PointResample::Nearest,
+            ),
+            Err(TilerError::NotFound(_))
+        ));
+
+        // Batch with in-bounds + out-of-bounds + bilinear midpoint
+        let batch = PreparedPointTimeseries::prepare_batch(
+            sel_var.meta,
+            &sel_var.dims,
+            &geo,
+            &[(0.5, 3.5), (1.0, 3.0), (99.0, 99.0)],
+            PointResample::Bilinear,
+        )
+        .unwrap();
+        assert!(batch.pixel_coords[0].is_some());
+        assert!(batch.pixel_coords[1].is_some());
+        assert!(batch.pixel_coords[2].is_none());
+
+        let chunk_00 = store.get("temp/c/0/0/0").await.unwrap().unwrap().to_vec();
+        let slab = TimeseriesTzSlab {
+            tz_pos: 0,
+            tz: 0,
+            slices: vec![TemporalSlabSlice {
+                slice_idx: 0,
+                lz: 0,
+                t_val: 0.0,
+                is_last: false,
+            }],
+            chunks: vec![Some(chunk_00)],
+        };
+        assert_eq!(single.eval_single_json(&slab, &plan, 0), json!(100.0));
+        // At lz=1, pixel (0,0) is nodata (-9999.0) -> null
+        assert_eq!(single.eval_single_json(&slab, &plan, 1), Value::Null);
+
+        let batch_vals = batch.eval_batch_json(&slab, &plan, 0);
+        assert_eq!(batch_vals.len(), 3);
+        assert_eq!(batch_vals[0], json!(100.0));
+        // Midpoint of (100, 101, 110, 111) = 105.5
+        assert!((batch_vals[1].as_f64().unwrap() - 105.5).abs() < 1e-6);
+        assert_eq!(batch_vals[2], Value::Null);
+
+        // Missing chunk yields null
+        let missing_slab = TimeseriesTzSlab {
+            tz_pos: 0,
+            tz: 0,
+            slices: Vec::new(),
+            chunks: vec![None],
+        };
+        assert_eq!(single.eval_single_json(&missing_slab, &plan, 0), Value::Null);
+    }
+
+    #[tokio::test]
+    async fn prepared_zones_timeseries_handles_single_feature_and_feature_collection() {
+        let store = build_3d_zarr_v3_store();
+        let hier = ZarrHierarchy::open(&store).await.unwrap();
+        let group = hier.group(None).unwrap();
+        let sel_var = select_variable(&hier, None, Some("temp")).unwrap();
+        let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
+        let resolved = make_resolved_temporal_axis();
+        let plan = build_timeseries_plan(
+            sel_var.meta,
+            &sel_var.dims,
+            &resolved,
+            Some(-9999.0),
+            false,
+        )
+        .unwrap();
+
+        // Single polygon (not FeatureCollection)
+        let single = PreparedZonesTimeseries::prepare(
+            &sel_var,
+            &geo,
+            &plan,
+            &poly_geojson(0.0, 2.0, 2.0, 4.0),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!single.is_fc);
+        assert_eq!(single.features_slots.len(), 1);
+        assert!(single.fc_meta.is_empty());
+        assert_eq!(single.active_chunks, vec![(0, 0)]);
+
+        // FeatureCollection with 2 in-bounds (one sharing chunk) + 1 outside feature
+        let fc = json!({
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "id": "z1",
+                    "properties": {"name": "top-left"},
+                    "geometry": poly_geojson(0.0, 2.0, 2.0, 4.0)
+                },
+                {
+                    "type": "Feature",
+                    "geometry": poly_geojson(2.0, 0.0, 4.0, 2.0)
+                },
+                {
+                    "type": "Feature",
+                    "id": 99,
+                    "properties": {"name": "outside"},
+                    "geometry": poly_geojson(50.0, 50.0, 51.0, 51.0)
+                }
+            ]
+        });
+        let prep_fc = PreparedZonesTimeseries::prepare(&sel_var, &geo, &plan, &fc, None, false)
+            .unwrap();
+        assert!(prep_fc.is_fc);
+        assert_eq!(prep_fc.features_slots.len(), 3);
+        assert!(!prep_fc.features_slots[0].is_empty);
+        assert!(!prep_fc.features_slots[1].is_empty);
+        assert!(prep_fc.features_slots[2].is_empty);
+        assert_eq!(prep_fc.active_chunks, vec![(0, 0), (1, 1)]);
+        assert_eq!(prep_fc.fc_meta[0], (Some(json!("z1")), json!({"name": "top-left"})));
+        assert_eq!(prep_fc.fc_meta[1], (None, json!({})));
+        assert_eq!(prep_fc.fc_meta[2], (Some(json!(99)), json!({"name": "outside"})));
+
+        // FeatureCollection missing 'features' -> BadRequest
+        let bad_fc = json!({"type": "FeatureCollection"});
+        assert!(matches!(
+            PreparedZonesTimeseries::prepare(&sel_var, &geo, &plan, &bad_fc, None, false),
+            Err(TilerError::BadRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn timeseries_at_points_extracts_exact_values_and_handles_all_outside() {
+        let store = Arc::new(build_3d_zarr_v3_store());
+        let hier = ZarrHierarchy::open(store.as_ref()).await.unwrap();
+        let group = hier.group(None).unwrap();
+        let sel_var = select_variable(&hier, None, Some("temp")).unwrap();
+        let geo = resolve_geo(store.as_ref(), &group, sel_var.meta).await.unwrap();
+        let resolved = make_resolved_temporal_axis();
+        let caches = ZarrCaches::new();
+
+        // Points: (0.5, 3.5) -> row=0, col=0 (nodata at t=1);
+        //         (3.5, 0.5) -> row=3, col=3;
+        //         (80.0, 80.0) -> outside bounds.
+        let out = timeseries_at_points(ZarrPointsTimeseriesParams {
+            store: Arc::clone(&store) as Arc<dyn ZarrStore>,
+            caches: &caches,
+            store_prefix: sel_var.store_prefix.clone(),
+            var_name: "temp",
+            meta: Arc::new(sel_var.meta.clone()),
+            dims: &sel_var.dims,
+            geo: &geo,
+            resolved: &resolved,
+            points_lonlat: &[(0.5, 3.5), (3.5, 0.5), (80.0, 80.0)],
+            nodata: Some(-9999.0),
+            unscale: false,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(out.variable, "temp");
+        assert_eq!(out.time_dimension, "time");
+        assert_eq!(
+            out.times,
+            vec![
+                json!("2024-01-01T00:00:00Z"),
+                json!("2024-01-02T00:00:00Z"),
+                json!(2),
+            ]
+        );
+        assert_eq!(out.series.len(), 3);
+        assert_eq!(out.series[0].coordinates, [0.5, 3.5]);
+        assert_eq!(out.series[0].values, vec![Some(100.0), None, Some(300.0)]);
+        assert_eq!(out.series[1].values, vec![Some(133.0), Some(233.0), Some(333.0)]);
+        assert_eq!(out.series[2].values, vec![None, None, None]);
+
+        // All points outside -> fast path with all None values
+        let all_out = timeseries_at_points(ZarrPointsTimeseriesParams {
+            store: Arc::clone(&store) as Arc<dyn ZarrStore>,
+            caches: &caches,
+            store_prefix: sel_var.store_prefix.clone(),
+            var_name: "temp",
+            meta: Arc::new(sel_var.meta.clone()),
+            dims: &sel_var.dims,
+            geo: &geo,
+            resolved: &resolved,
+            points_lonlat: &[(80.0, 80.0), (-50.0, -50.0)],
+            nodata: Some(-9999.0),
+            unscale: false,
+        })
+        .await
+        .unwrap();
+        assert_eq!(all_out.times.len(), 3);
+        assert_eq!(all_out.series[0].values, vec![None, None, None]);
+        assert_eq!(all_out.series[1].values, vec![None, None, None]);
+    }
+
+    #[tokio::test]
+    async fn timeseries_over_zones_extracts_exact_zonal_stats_and_handles_all_outside() {
+        let store = Arc::new(build_3d_zarr_v3_store());
+        let hier = ZarrHierarchy::open(store.as_ref()).await.unwrap();
+        let group = hier.group(None).unwrap();
+        let sel_var = select_variable(&hier, None, Some("temp")).unwrap();
+        let geo = resolve_geo(store.as_ref(), &group, sel_var.meta).await.unwrap();
+        let resolved = make_resolved_temporal_axis();
+        let caches = ZarrCaches::new();
+
+        let (z_tl, _) =
+            PolygonMask::from_geojson_in_crs(&poly_geojson(0.0, 2.0, 2.0, 4.0), None).unwrap();
+        let (z_br, _) =
+            PolygonMask::from_geojson_in_crs(&poly_geojson(2.0, 0.0, 4.0, 2.0), None).unwrap();
+        let (z_out, _) =
+            PolygonMask::from_geojson_in_crs(&poly_geojson(50.0, 50.0, 51.0, 51.0), None).unwrap();
+        let stats_opts = StatsOptions::default();
+
+        let out = timeseries_over_zones(ZarrZonesTimeseriesParams {
+            store: Arc::clone(&store) as Arc<dyn ZarrStore>,
+            caches: &caches,
+            store_prefix: sel_var.store_prefix.clone(),
+            var_name: "temp",
+            meta: Arc::new(sel_var.meta.clone()),
+            dims: &sel_var.dims,
+            geo: &geo,
+            resolved: &resolved,
+            zones: &[z_tl, z_br, z_out.clone()],
+            area_weighted: false,
+            nodata: Some(-9999.0),
+            unscale: false,
+            stats_opts: &stats_opts,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(out.variable, "temp");
+        assert_eq!(out.time_dimension, "time");
+        assert_eq!(out.times.len(), 3);
+        assert_eq!(out.zones.len(), 3);
+
+        // Top-left zone (rows 0..2, cols 0..2):
+        // t=0: [100, 101, 110, 111] -> count 4, sum 422
+        assert_eq!(out.zones[0][0]["count"].as_f64(), Some(4.0));
+        assert_eq!(out.zones[0][0]["sum"].as_f64(), Some(422.0));
+        // t=1: (0,0) is nodata -> [201, 210, 211] -> count 3, min 201, max 211
+        assert_eq!(out.zones[0][1]["count"].as_f64(), Some(3.0));
+        assert_eq!(out.zones[0][1]["min"].as_f64(), Some(201.0));
+        assert_eq!(out.zones[0][1]["max"].as_f64(), Some(211.0));
+        // t=2: [300, 301, 310, 311] -> count 4, min 300, max 311
+        assert_eq!(out.zones[0][2]["count"].as_f64(), Some(4.0));
+        assert_eq!(out.zones[0][2]["min"].as_f64(), Some(300.0));
+
+        // Bottom-right zone (rows 2..4, cols 2..4) at t=0: [122, 123, 132, 133] -> count 4, sum 510
+        assert_eq!(out.zones[1][0]["count"].as_f64(), Some(4.0));
+        assert_eq!(out.zones[1][0]["sum"].as_f64(), Some(510.0));
+
+        // Outside zone has count 0 at every slice
+        for s in 0..3 {
+            assert_eq!(out.zones[2][s]["count"].as_u64(), Some(0));
+        }
+
+        // All zones outside -> fast path
+        let all_out = timeseries_over_zones(ZarrZonesTimeseriesParams {
+            store: Arc::clone(&store) as Arc<dyn ZarrStore>,
+            caches: &caches,
+            store_prefix: sel_var.store_prefix.clone(),
+            var_name: "temp",
+            meta: Arc::new(sel_var.meta.clone()),
+            dims: &sel_var.dims,
+            geo: &geo,
+            resolved: &resolved,
+            zones: &[z_out],
+            area_weighted: true,
+            nodata: Some(-9999.0),
+            unscale: false,
+            stats_opts: &stats_opts,
+        })
+        .await
+        .unwrap();
+        assert_eq!(all_out.times.len(), 3);
+        assert_eq!(all_out.zones[0].len(), 3);
+        assert_eq!(all_out.zones[0][0]["count"].as_u64(), Some(0));
+    }
+}

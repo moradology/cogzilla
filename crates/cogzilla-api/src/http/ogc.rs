@@ -102,6 +102,7 @@ fn keep_algorithm_bands(
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OutputStyleSpec<'a> {
+    #[allow(dead_code)]
     pub(super) slot_bands: Option<&'a [u16]>,
     pub(super) default_bands: u16,
     pub(super) sample_type: cogzilla_tiler::deps::raster::SampleType,
@@ -192,6 +193,7 @@ pub(super) struct FinalizeOutputSpec {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PreparedStyleSpec<'a> {
+    #[allow(dead_code)]
     pub(super) slot_bands: Option<&'a [u16]>,
     pub(super) raw_fmt: OutputFormat,
     pub(super) ct: &'static str,
@@ -252,8 +254,8 @@ impl PreparedRenderStyle {
 
 pub(super) fn finalize_prepared_render_style<A: crate::http::format::StacAssetLike>(
     pq: &ParsedQuery,
-    assets: &[A],
-    mut style: RenderStyle,
+    _assets: &[A],
+    style: RenderStyle,
     spec: &PreparedStyleSpec<'_>,
 ) -> Result<PreparedRenderStyle, EngineError> {
     let fmt = if spec.auto_fmt {
@@ -269,9 +271,6 @@ pub(super) fn finalize_prepared_render_style<A: crate::http::format::StacAssetLi
             spec.single_source,
         )
     };
-    if pq.unscale {
-        crate::http::band_request::apply_unscale_cogs(&mut style, assets, spec.slot_bands);
-    }
     let custom_lut = crate::http::request_helpers::resolve_custom_lut_opt(pq, spec.primary_cog, &style)?;
     let cf = pq.parse_color_formula()?;
     Ok(PreparedRenderStyle {
@@ -650,5 +649,264 @@ mod tests {
             Some(SampleType::Float32),
         );
         assert!(bad_compiled.is_err());
+    }
+
+    struct TempTif {
+        path: std::path::PathBuf,
+    }
+
+    impl TempTif {
+        fn create(
+            bands: usize,
+            sample_type: SampleType,
+            values: &[f64],
+            w: u32,
+            h: u32,
+        ) -> Self {
+            use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "cogzilla_ogc_unit_{}_{id}.tif",
+                std::process::id()
+            ));
+            let tif = write_geotiff_typed_f64(
+                values,
+                bands,
+                sample_type,
+                GeoTiffGridSpec::uncompressed(w, h, [0.0, 0.0, 10.0, 10.0], 4326, false),
+            );
+            std::fs::write(&path, tif.as_ref()).unwrap();
+            Self { path }
+        }
+
+        fn url(&self) -> String {
+            self.path.to_string_lossy().to_string()
+        }
+    }
+
+    impl Drop for TempTif {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn build_style_for_output_respects_hints_that_disable_multiband_upgrade() {
+        // Explicit colormap on a 4-band dataset without bidx is rejected (cannot apply to 3-band RGB).
+        let pq_cm = parse_query(Some("colormap_name=viridis"));
+        let err_cm = build_style_for_output(
+            &pq_cm,
+            4,
+            SampleType::Uint8,
+            OutputFormat::RawF32,
+            "image/tiff; application=geotiff",
+        )
+        .unwrap_err();
+        assert!(matches!(err_cm, EngineError::BadRequest(_)));
+
+        // When explicit rescale, expression, or color_formula is set on a 4-band
+        // GeoTIFF request, maybe_upgrade_multiband_default does not auto-upgrade to all 4 bands.
+        for qs in [
+            "rescale=0,100",
+            "expression=b1",
+            "color_formula=Gamma RGB 1.2",
+        ] {
+            let pq = parse_query(Some(qs));
+            let style = build_style_for_output(
+                &pq,
+                4,
+                SampleType::Uint8,
+                OutputFormat::RawRgba,
+                "image/tiff; application=geotiff",
+            )
+            .unwrap();
+            assert_ne!(
+                style.output_bands(),
+                4,
+                "expected query {qs:?} not to auto-upgrade to 4 bands"
+            );
+        }
+    }
+
+    #[test]
+    fn build_stats_options_forwards_histogram_categories_dims_and_rejects_bad_expr() {
+        let pq = parse_query(Some(
+            "histogram_bins=0,50,100&histogram_range=0,100&c=1,2&width=64&height=32&max_size=0",
+        ));
+        let opts = build_stats_options(&pq, false).unwrap();
+        assert_eq!(opts.histogram_edges.as_deref(), Some(&[0.0, 50.0, 100.0][..]));
+        assert_eq!(opts.histogram_range, Some((0.0, 100.0)));
+        assert_eq!(opts.categories, Some(vec![1.0, 2.0]));
+        assert_eq!(opts.width, Some(64));
+        assert_eq!(opts.height, Some(32));
+
+        let pq_bad_expr = parse_query(Some("expression=b1 + *"));
+        assert!(build_stats_options(&pq_bad_expr, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn finalize_prepared_render_style_handles_non_auto_fmt_unscale_and_custom_colormap() {
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let tif = TempTif::create(1, SampleType::Uint8, &[10.0; 16], 4, 4);
+        let cogs = crate::http::request_helpers::open_query_urls(&engine, &[tif.url()], None)
+            .await
+            .unwrap();
+
+        // Non-auto PNG format + unscale=true + custom colormap JSON.
+        let pq = parse_query(Some(
+            "unscale=true&colormap=%7B%220%22%3A%5B0%2C0%2C0%2C255%5D%2C%22255%22%3A%5B255%2C255%2C255%2C255%5D%7D",
+        ));
+        let style = build_style_for_output(&pq, 1, SampleType::Uint8, OutputFormat::Png, "image/png").unwrap();
+        let prepared = finalize_prepared_render_style(
+            &pq,
+            &cogs,
+            style.clone(),
+            &PreparedStyleSpec {
+                slot_bands: Some(&[1]),
+                raw_fmt: OutputFormat::Png,
+                ct: "image/png",
+                auto_fmt: false,
+                sample_type: SampleType::Uint8,
+                primary_cog: Some(&cogs[0]),
+                single_source: true,
+            },
+        )
+        .unwrap();
+        assert!(!prepared.auto_fmt);
+        assert_eq!(prepared.fmt, OutputFormat::Png);
+        assert!(prepared.custom_lut.is_some());
+
+        // Malformed custom colormap JSON returns BadRequest.
+        let pq_bad_cm = parse_query(Some("colormap=%7Bnot-valid-json"));
+        let err = finalize_prepared_render_style(
+            &pq_bad_cm,
+            &cogs,
+            style,
+            &PreparedStyleSpec {
+                slot_bands: None,
+                raw_fmt: OutputFormat::Png,
+                ct: "image/png",
+                auto_fmt: false,
+                sample_type: SampleType::Uint8,
+                primary_cog: Some(&cogs[0]),
+                single_source: true,
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(err, EngineError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn build_resolved_style_for_output_resolves_auto_rescale_and_slot_bands() {
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let tif = TempTif::create(
+            1,
+            SampleType::Float32,
+            &[
+                10.0, 20.0, 30.0, 40.0,
+                15.0, 25.0, 35.0, 45.0,
+                12.0, 22.0, 32.0, 42.0,
+                18.0, 28.0, 38.0, 48.0,
+            ],
+            4,
+            4,
+        );
+        let cogs = crate::http::request_helpers::open_query_urls(&engine, &[tif.url()], None)
+            .await
+            .unwrap();
+
+        let mut pq = parse_query(Some("rescale=auto"));
+        let style = build_resolved_style_for_output(
+            &engine,
+            &mut pq,
+            &cogs,
+            &OutputStyleSpec {
+                slot_bands: Some(&[1]),
+                default_bands: 1,
+                sample_type: SampleType::Float32,
+                fmt: OutputFormat::Png,
+                ct: "image/png",
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(style.output_bands(), 1);
+        assert!(!pq.rescale.is_empty(), "expected auto rescale to populate pq.rescale");
+    }
+
+    #[tokio::test]
+    async fn build_resolved_tile_request_for_tms_handles_scale_typed_arrays_and_errors() {
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+        let tif = TempTif::create(1, SampleType::Uint8, &[50.0; 16], 4, 4);
+        let cogs = crate::http::request_helpers::open_query_urls(&engine, &[tif.url()], None)
+            .await
+            .unwrap();
+
+        // Valid WebMercatorQuad with scale=2 -> 512px PNG.
+        let mut pq = parse_query(None);
+        let (treq, ct, _etag_extra) = build_resolved_tile_request_for_tms(
+            &engine,
+            &mut pq,
+            &cogs,
+            None,
+            &TileRequestParams {
+                tile: TileCoord { z: 1, x: 0, y: 0 },
+                scale_opt: Some(2),
+                ext_opt: Some("png"),
+                default_bands: 1,
+                sample_type: SampleType::Uint8,
+            },
+            "WebMercatorQuad",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ct, "image/png");
+        assert_eq!(treq.tile_size, 512);
+
+        // Valid WorldCRS84Quad with typed_arrays=true and npy extension.
+        let mut pq_npy = parse_query(None);
+        let (_treq_npy, ct_npy, _) = build_resolved_tile_request_for_tms(
+            &engine,
+            &mut pq_npy,
+            &cogs,
+            Some(&[1]),
+            &TileRequestParams {
+                tile: TileCoord { z: 0, x: 0, y: 0 },
+                scale_opt: None,
+                ext_opt: Some("npy"),
+                default_bands: 1,
+                sample_type: SampleType::Uint8,
+            },
+            "WorldCRS84Quad",
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ct_npy, "application/x-binary");
+
+        // Invalid extension fails before opening/rescaling.
+        let mut pq_bad = parse_query(None);
+        let err = build_resolved_tile_request_for_tms(
+            &engine,
+            &mut pq_bad,
+            &cogs,
+            None,
+            &TileRequestParams {
+                tile: TileCoord { z: 1, x: 0, y: 0 },
+                scale_opt: None,
+                ext_opt: Some("not_a_real_ext"),
+                default_bands: 1,
+                sample_type: SampleType::Uint8,
+            },
+            "WebMercatorQuad",
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, EngineError::BadRequest(_)));
     }
 }

@@ -274,7 +274,7 @@ pub const MAX_GEOPARQUET_CACHE_ENTRIES: usize = 64;
 /// Bounded concurrent LRU cache of opened [`GeoparquetCatalog`] handles and their freshness
 /// validators.
 ///
-/// Held per [`crate::context::CatalogCaches`] (and standalone callers) so distinct
+/// Held per [`crate::CatalogCaches`] (and standalone callers) so distinct
 /// [`TilerContext`] instances are completely isolated, clearing the cache clears validators
 /// atomically, and inserts at capacity evict only the least-recently-used entry.
 pub type BoundedGeoparquetCache<S = cogzilla_io::CogStore> =
@@ -596,21 +596,6 @@ pub fn build_mosaic_info_geojson(bounds: [f64; 4], props: Value) -> Value {
             "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]
         },
         "properties": props
-    })
-}
-
-/// Build base TileJSON 3.0.0 object for a mosaic.
-pub fn build_mosaic_tilejson(doc_version: &str, bounds: [f64; 4], minzoom: u8, maxzoom: u8) -> Value {
-    json!({
-        "tilejson": "3.0.0",
-        "version": doc_version,
-        "scheme": "xyz",
-        "tiles": [],
-        "minzoom": minzoom,
-        "maxzoom": maxzoom,
-        "bounds": bounds,
-        "center": [0.5 * (bounds[0] + bounds[2]), 0.5 * (bounds[1] + bounds[3]), minzoom],
-        "raster_layers": {},
     })
 }
 

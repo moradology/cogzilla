@@ -2434,15 +2434,31 @@ fn write_typed_sample_stream(
         nan_to_zero_for_int,
         continuous_mask,
     } = cfg;
+    let is_float = matches!(
+        kind,
+        cogzilla_raster::SampleType::Float16
+            | cogzilla_raster::SampleType::Float32
+            | cogzilla_raster::SampleType::Float64
+            | cogzilla_raster::SampleType::CFloat32
+            | cogzilla_raster::SampleType::CFloat64
+    );
     macro_rules! put_binary_mask {
         ($t:ty, $cast:expr) => {{
             let cast = $cast;
             for i in 0..total_samples {
                 let v = read_sample(i);
                 let x: $t = if !is_mask(i) {
-                    let mask_sample = (mask && v.is_nan()).then(|| read_mask_for(i));
-                    let val = cogzilla_raster::retype_value_with_mask(v, mask_sample, nodata_fill);
-                    let val = if nan_to_zero_for_int && val.is_nan() { 0.0 } else { val };
+                    let val = if !mask && v.is_nan() {
+                        nodata_fill.unwrap_or(v)
+                    } else {
+                        let mask_sample = (mask && v.is_nan()).then(|| read_mask_for(i));
+                        cogzilla_raster::retype_value_with_mask(v, mask_sample, nodata_fill)
+                    };
+                    let val = if nan_to_zero_for_int && !is_float && val.is_nan() {
+                        0.0
+                    } else {
+                        val
+                    };
                     cast(prepare(val))
                 } else if cogzilla_raster::is_valid_mask_sample(v) {
                     <$t>::MAX
@@ -2460,9 +2476,17 @@ fn write_typed_sample_stream(
             for i in 0..total_samples {
                 let v = read_sample(i);
                 let x: $t = if !is_mask(i) {
-                    let mask_sample = (mask && v.is_nan()).then(|| read_mask_for(i));
-                    let val = cogzilla_raster::retype_value_with_mask(v, mask_sample, nodata_fill);
-                    let val = if nan_to_zero_for_int && val.is_nan() { 0.0 } else { val };
+                    let val = if !mask && v.is_nan() {
+                        nodata_fill.unwrap_or(v)
+                    } else {
+                        let mask_sample = (mask && v.is_nan()).then(|| read_mask_for(i));
+                        cogzilla_raster::retype_value_with_mask(v, mask_sample, nodata_fill)
+                    };
+                    let val = if nan_to_zero_for_int && !is_float && val.is_nan() {
+                        0.0
+                    } else {
+                        val
+                    };
                     cast(prepare(val))
                 } else if continuous_mask {
                     mask_cast(v)
@@ -2652,6 +2676,14 @@ pub fn retype_f32_geotiff_with_options(
         None => None,
     };
 
+    let nodata_fill = nodata_fill.filter(|&v| {
+        kind.storable_range()
+            .is_none_or(|(lo, hi)| v.is_finite() && v >= lo && v <= hi)
+    });
+    let nodata_str = (!mask)
+        .then_some(nodata_fill)
+        .flatten()
+        .map(|v| format!("{v}"));
     let spec = GeoTiffSpec {
         width,
         height,
@@ -2661,7 +2693,7 @@ pub fn retype_f32_geotiff_with_options(
         layout,
         photometric,
         extra_samples: &extra,
-        nodata: None,
+        nodata: nodata_str.as_deref(),
         bbox: [0.0; 4],
         epsg,
     };
@@ -3052,6 +3084,14 @@ pub fn write_geotiff_typed_f32_chw_with_options(
     let spp_us = spp as usize;
     let (photometric, extra) =
         derive_photometric_and_extra(data_spp, spp, kind, extra_alpha_band);
+    let nodata_fill = nodata_fill.filter(|&v| {
+        kind.storable_range()
+            .is_none_or(|(lo, hi)| v.is_finite() && v >= lo && v <= hi)
+    });
+    let nodata_str = (!return_mask)
+        .then_some(nodata_fill)
+        .flatten()
+        .map(|v| format!("{v}"));
     let spec = GeoTiffSpec {
         width,
         height,
@@ -3061,7 +3101,7 @@ pub fn write_geotiff_typed_f32_chw_with_options(
         layout: GeoTiffLayout::Chunky,
         photometric,
         extra_samples: &extra,
-        nodata: None,
+        nodata: nodata_str.as_deref(),
         bbox,
         epsg,
     };
@@ -6422,5 +6462,75 @@ mod cog_compressed_tests {
         assert_eq!(dec.sample(1).unwrap().value, SampleValue::I32(-9999));
         assert_eq!(dec.sample(2).unwrap().value, SampleValue::I32(-42));
         assert_eq!(dec.sample(3).unwrap().value, SampleValue::I32(-9999));
+    }
+
+    #[test]
+    fn write_geotiff_typed_f64_preserves_float64_nan_1670() {
+        use cogzilla_raster::{BandIndex, SampleValue};
+        let vals = [1.5_f64, f64::NAN, -3.25, f64::NAN];
+        let tiff = write_geotiff_typed_f64_with_options(
+            &vals,
+            1,
+            SampleType::Float64,
+            GeoTiffGridSpec::uncompressed(2, 2, [0.0, 0.0, 2.0, 2.0], 4326, false),
+        );
+        let cog = parse_cog(&tiff).unwrap();
+        let blk = cog.block(0, (0, 0), BandIndex::new(1).unwrap()).unwrap().unwrap();
+        let dec = blk.decode_from_slice(&tiff).unwrap();
+        assert_eq!(dec.sample(0).unwrap().value, SampleValue::F64(1.5));
+        assert!(matches!(dec.sample(1).unwrap().value, SampleValue::F64(v) if v.is_nan()));
+        assert_eq!(dec.sample(2).unwrap().value, SampleValue::F64(-3.25));
+        assert!(matches!(dec.sample(3).unwrap().value, SampleValue::F64(v) if v.is_nan()));
+    }
+
+    #[test]
+    fn retype_and_chw_geotiff_return_mask_false_preserves_nodata_and_tag_1670() {
+        use cogzilla_raster::{BandIndex, SampleValue};
+        let raw_f32: Vec<u8> = [0.0f32, f32::NAN, 7.0f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let grid = GeoTiffGridSpec::uncompressed(3, 1, [0.0, 0.0, 3.0, 1.0], 4326, false);
+        let chw_tif = write_geotiff_typed_f32_chw_with_options(
+            &raw_f32,
+            SampleType::Int16,
+            None,
+            Some(-9999.0),
+            |v| v,
+            grid,
+        );
+        let cog = parse_cog(&chw_tif).unwrap();
+        assert_eq!(cog.nodata_f64, Some(-9999.0));
+        let blk = cog.block(0, (0, 0), BandIndex::new(1).unwrap()).unwrap().unwrap();
+        let dec = blk.decode_from_slice(&chw_tif).unwrap();
+        assert_eq!(dec.sample(0).unwrap().value, SampleValue::I16(0));
+        assert_eq!(dec.sample(1).unwrap().value, SampleValue::I16(-9999));
+        assert_eq!(dec.sample(2).unwrap().value, SampleValue::I16(7));
+
+        let f32_tif = encode_geotiff_f32_with_options(
+            3,
+            1,
+            &raw_f32,
+            [0.0, 0.0, 3.0, 1.0],
+            4326,
+            false,
+            GeoTiffWriteOptions::default(),
+        );
+        let retyped = retype_f32_geotiff_with_options(
+            &f32_tif,
+            SampleType::Int16,
+            false,
+            Some(-9999.0),
+            |v| v,
+            GeoTiffWriteOptions::default(),
+        )
+        .unwrap();
+        let cog2 = parse_cog(&retyped).unwrap();
+        assert_eq!(cog2.nodata_f64, Some(-9999.0));
+        let blk2 = cog2.block(0, (0, 0), BandIndex::new(1).unwrap()).unwrap().unwrap();
+        let dec2 = blk2.decode_from_slice(&retyped).unwrap();
+        assert_eq!(dec2.sample(0).unwrap().value, SampleValue::I16(0));
+        assert_eq!(dec2.sample(1).unwrap().value, SampleValue::I16(-9999));
+        assert_eq!(dec2.sample(2).unwrap().value, SampleValue::I16(7));
     }
 }

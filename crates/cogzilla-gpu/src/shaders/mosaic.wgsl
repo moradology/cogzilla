@@ -105,7 +105,7 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
         var count: u32 = 0u;
         for (var s: u32 = 0u; s < n; s = s + 1u) {
             let v = scene_planes[base_off + s * params.plane_stride + px_idx];
-            if (is_finite_f32(v)) {
+            if (!is_nan_f32(v) && (params.method == 4u || is_finite_f32(v))) {
                 var j = count;
                 while (j > 0u && vals[j - 1u] > v) {
                     vals[j] = vals[j - 1u];
@@ -123,7 +123,7 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
             if ((count & 1u) == 1u) {
                 return vals[mid];
             }
-            return 0.5 * (vals[mid - 1u] + vals[mid]);
+            return 0.5 * vals[mid - 1u] + 0.5 * vals[mid];
         }
         if (params.method == 7u) {
             return interp_sorted_quantile(&vals, count, params.quantile);
@@ -133,24 +133,21 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
             let p75 = interp_sorted_quantile(&vals, count, 0.75);
             return max(p75 - p25, 0.0);
         }
-        // params.method == 9u (1-band Medoid): earliest scene closest to median
-        let m = interp_sorted_quantile(&vals, count, 0.5);
-        var best_d = 0.0;
-        var best_v = vals[0];
-        var found = false;
+        // params.method == 9u (1-band Medoid): earliest original scene equal to a central order
+        // statistic (exact tie-break without float-rounded median drift, #1684).
+        let mid = count >> 1u;
+        if ((count & 1u) == 1u) {
+            return vals[mid];
+        }
+        let lo = vals[mid - 1u];
+        let hi = vals[mid];
         for (var s: u32 = 0u; s < n; s = s + 1u) {
             let v = scene_planes[base_off + s * params.plane_stride + px_idx];
-            if (is_finite_f32(v)) {
-                let diff = v - m;
-                let d = diff * diff;
-                if (!found || d < best_d) {
-                    best_d = d;
-                    best_v = v;
-                    found = true;
-                }
+            if (is_finite_f32(v) && (v == lo || v == hi)) {
+                return v;
             }
         }
-        return best_v;
+        return lo;
     }
 
     if (params.method == 5u) {
@@ -183,7 +180,7 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
                 count += 1u;
             }
         }
-        return select(nan_f32(), f32(count), count > 0u);
+        return f32(count);
     }
 
     return nan_f32();
@@ -238,8 +235,8 @@ fn mosaic_select_indexed_u8(@builtin(global_invocation_id) gid: vec3<u32>) {
             let val = select_pixel(row_off + px);
             var idx: u32 = 0u;
             if (is_finite_f32(val)) {
-                let scaled = clamp((val - params.rescale_min) * params.inv_range_254, 0.0, 254.0);
-                idx = 1u + u32(scaled);
+                let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
+                idx = max(1u, u32(scaled));
             }
             packed = packed | ((idx & 0xffu) << (k * 8u));
         }

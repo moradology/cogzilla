@@ -27,8 +27,7 @@ use super::{
 };
 
 /// Render a multi-asset request where each slot in `cogs` selects a specific 1-based band
-/// from `asset_bands` (for multi-asset STAC `?asset_bidx=a|2&asset_bidx=b|1`), with explicit
-/// RPC00B height / DEM orthorectification options.
+/// from `asset_bands`, with explicit RPC00B height / DEM orthorectification options.
 pub async fn render_multi_asset_bbox_with_ortho<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],

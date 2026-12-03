@@ -361,3 +361,603 @@ pub(super) fn extract_row_assets(
         }
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_parquet::{LeafColumn, LogicalType, TimeUnit};
+    use serde_json::json;
+
+    fn make_leaf(
+        leaf_index: usize,
+        path: &[&str],
+        physical_type: PhysicalType,
+        logical_type: Option<LogicalType>,
+        converted_type: Option<i32>,
+    ) -> LeafColumn {
+        LeafColumn {
+            leaf_index,
+            path: path.iter().map(|s| (*s).to_string()).collect(),
+            physical_type,
+            type_length: None,
+            max_def_level: 1,
+            max_rep_level: 0,
+            converted_type,
+            logical_type,
+        }
+    }
+
+    fn make_meta(leaves: Vec<LeafColumn>) -> FileMetaData {
+        FileMetaData {
+            version: 2,
+            schema: Vec::new(),
+            leaves,
+            num_rows: 0,
+            row_groups: Vec::new(),
+            key_value_metadata: HashMap::new(),
+            column_orders: Vec::new(),
+        }
+    }
+
+    fn flat_strings(vals: Vec<Option<&str>>) -> DecodedColumn {
+        let mut def_levels = Vec::with_capacity(vals.len());
+        let mut bytes = Vec::new();
+        for v in vals {
+            match v {
+                Some(s) => {
+                    def_levels.push(1);
+                    bytes.push(s.as_bytes().to_vec());
+                }
+                None => def_levels.push(0),
+            }
+        }
+        DecodedColumn {
+            max_def_level: 1,
+            max_rep_level: 0,
+            def_levels,
+            rep_levels: Vec::new(),
+            values: TypedValues::ByteArray(bytes),
+        }
+    }
+
+    #[test]
+    fn parse_bbox4_ordered_validates_shape_and_ordering() {
+        assert_eq!(
+            parse_bbox4_ordered(&json!([-10.5, -20.0, 15.25, 30.0])),
+            Some([-10.5, -20.0, 15.25, 30.0])
+        );
+        // Point bbox (west == east, south == north) is allowed
+        assert_eq!(
+            parse_bbox4_ordered(&json!([1.0, 2.0, 1.0, 2.0])),
+            Some([1.0, 2.0, 1.0, 2.0])
+        );
+        // Reversed X or Y rejected
+        assert_eq!(parse_bbox4_ordered(&json!([10.0, 0.0, -10.0, 5.0])), None);
+        assert_eq!(parse_bbox4_ordered(&json!([0.0, 10.0, 5.0, -10.0])), None);
+        // Wrong arity / non-numeric / non-array rejected
+        assert_eq!(parse_bbox4_ordered(&json!([0.0, 1.0, 2.0])), None);
+        assert_eq!(parse_bbox4_ordered(&json!([0.0, 1.0, 2.0, 3.0, 4.0])), None);
+        assert_eq!(parse_bbox4_ordered(&json!(["0", 1, 2, 3])), None);
+        assert_eq!(parse_bbox4_ordered(&json!({"xmin": 0})), None);
+    }
+
+    #[test]
+    fn detect_asset_schema_covers_all_variants_and_precedence() {
+        // 1a) Standard MAP<STRING, STRUCT<href>> via key_value
+        let meta_kv = make_meta(vec![
+            make_leaf(0, &["assets", "key_value", "key"], PhysicalType::ByteArray, None, None),
+            make_leaf(
+                1,
+                &["assets", "key_value", "value", "href"],
+                PhysicalType::ByteArray,
+                None,
+                None,
+            ),
+            make_leaf(2, &["href"], PhysicalType::ByteArray, None, None),
+        ]);
+        match detect_asset_schema(&meta_kv).unwrap() {
+            AssetSchema::Map {
+                key_leaf,
+                href_leaf,
+            } => {
+                assert_eq!(key_leaf, 0);
+                assert_eq!(href_leaf, 1);
+            }
+            other => panic!("expected Map, got {other:?}"),
+        }
+
+        // 1b) Alternate MAP path via assets.map.{key, value.href}
+        let meta_map = make_meta(vec![
+            make_leaf(3, &["assets", "map", "key"], PhysicalType::ByteArray, None, None),
+            make_leaf(
+                4,
+                &["assets", "map", "value", "href"],
+                PhysicalType::ByteArray,
+                None,
+                None,
+            ),
+        ]);
+        match detect_asset_schema(&meta_map).unwrap() {
+            AssetSchema::Map {
+                key_leaf,
+                href_leaf,
+            } => {
+                assert_eq!(key_leaf, 3);
+                assert_eq!(href_leaf, 4);
+            }
+            other => panic!("expected Map, got {other:?}"),
+        }
+
+        // 2) STRUCT<asset: STRUCT<href>> ordered with DEFAULT_ASSET_PRIORITY first,
+        // ignoring non-href sibling leaves and deeper paths.
+        let meta_struct = make_meta(vec![
+            make_leaf(0, &["assets", "custom_b", "href"], PhysicalType::ByteArray, None, None),
+            make_leaf(1, &["assets", "visual", "type"], PhysicalType::ByteArray, None, None),
+            make_leaf(2, &["assets", "data", "href"], PhysicalType::ByteArray, None, None),
+            make_leaf(3, &["assets", "visual", "href"], PhysicalType::ByteArray, None, None),
+            make_leaf(4, &["assets", "custom_a", "href"], PhysicalType::ByteArray, None, None),
+            make_leaf(
+                5,
+                &["assets", "nested", "extra", "href"],
+                PhysicalType::ByteArray,
+                None,
+                None,
+            ),
+        ]);
+        match detect_asset_schema(&meta_struct).unwrap() {
+            AssetSchema::StructHrefs(cols) => {
+                assert_eq!(
+                    cols,
+                    vec![
+                        ("visual".to_string(), 3),
+                        ("data".to_string(), 2),
+                        ("custom_b".to_string(), 0),
+                        ("custom_a".to_string(), 4),
+                    ]
+                );
+            }
+            other => panic!("expected StructHrefs, got {other:?}"),
+        }
+
+        // 3) JSON string 'assets' column (only when ByteArray)
+        let meta_json = make_meta(vec![make_leaf(
+            7,
+            &["assets"],
+            PhysicalType::ByteArray,
+            None,
+            None,
+        )]);
+        assert!(matches!(
+            detect_asset_schema(&meta_json).unwrap(),
+            AssetSchema::JsonString(7)
+        ));
+
+        // Non-ByteArray 'assets' falls through to 'url'
+        let meta_url = make_meta(vec![
+            make_leaf(0, &["assets"], PhysicalType::Int64, None, None),
+            make_leaf(2, &["url"], PhysicalType::ByteArray, None, None),
+        ]);
+        assert!(matches!(
+            detect_asset_schema(&meta_url).unwrap(),
+            AssetSchema::DirectHref(2)
+        ));
+
+        // 'href' beats 'url'
+        let meta_href = make_meta(vec![
+            make_leaf(1, &["url"], PhysicalType::ByteArray, None, None),
+            make_leaf(5, &["href"], PhysicalType::ByteArray, None, None),
+        ]);
+        assert!(matches!(
+            detect_asset_schema(&meta_href).unwrap(),
+            AssetSchema::DirectHref(5)
+        ));
+
+        // Missing or wrong-typed columns return BadRequest
+        let meta_none = make_meta(vec![
+            make_leaf(0, &["href"], PhysicalType::Int32, None, None),
+            make_leaf(1, &["id"], PhysicalType::ByteArray, None, None),
+        ]);
+        let err = detect_asset_schema(&meta_none).unwrap_err();
+        assert!(matches!(err, CatalogError::BadRequest(_)));
+    }
+
+    #[test]
+    fn decode_datetime_intervals_column_strings_and_open_bounds() {
+        let leaf = make_leaf(0, &["datetime"], PhysicalType::ByteArray, None, None);
+        let dc = flat_strings(vec![
+            Some("2024-06-15T12:00:00Z"),
+            Some("2024-06-15"),
+            Some("2024-06-01T00:00:00Z/2024-06-02T00:00:00Z"),
+            Some("2024-06-01T00:00:00Z/.."),
+            Some("../2024-06-02T00:00:00Z"),
+            Some("../.."),
+            Some("not-a-date"),
+            None,
+        ]);
+        let out = decode_datetime_intervals_column(dc, &leaf, 8).unwrap();
+        assert_eq!(out.len(), 8);
+
+        // Instant
+        let (t0_lo, t0_hi) = out[0].unwrap();
+        assert_eq!(t0_lo, t0_hi);
+
+        // Date-only spans a full day minus 1 ns
+        let (d_lo, d_hi) = out[1].unwrap();
+        assert_eq!(d_hi - d_lo, NS_PER_DAY - 1);
+
+        // Closed interval
+        let (iv_lo, iv_hi) = out[2].unwrap();
+        assert_eq!(iv_hi - iv_lo, NS_PER_DAY);
+
+        // Open-ended start collapses to (lo, lo)
+        assert_eq!(out[3], Some((iv_lo, iv_lo)));
+        // Open-ended end collapses to (hi, hi)
+        assert_eq!(out[4], Some((iv_hi, iv_hi)));
+        // Unbounded, invalid, and null all yield None
+        assert_eq!(out[5], None);
+        assert_eq!(out[6], None);
+        assert_eq!(out[7], None);
+    }
+
+    #[test]
+    fn decode_datetime_intervals_column_ints_dates_and_heuristics() {
+        // Explicit timestamp unit (micros)
+        let ts_leaf = make_leaf(
+            0,
+            &["datetime"],
+            PhysicalType::Int64,
+            Some(LogicalType::Timestamp {
+                is_adjusted_to_utc: true,
+                unit: TimeUnit::Micros,
+            }),
+            None,
+        );
+        let dc_ts = DecodedColumn {
+            max_def_level: 1,
+            max_rep_level: 0,
+            def_levels: vec![1, 0, 1],
+            rep_levels: Vec::new(),
+            values: TypedValues::Int64(vec![1_000, -500]),
+        };
+        let out_ts = decode_datetime_intervals_column(dc_ts, &ts_leaf, 3).unwrap();
+        assert_eq!(
+            out_ts,
+            vec![
+                Some((1_000_000, 1_000_000)),
+                None,
+                Some((-500_000, -500_000)),
+            ]
+        );
+
+        // Parquet DATE (Int32 days since epoch)
+        let date_leaf = make_leaf(
+            1,
+            &["date"],
+            PhysicalType::Int32,
+            Some(LogicalType::Date),
+            None,
+        );
+        let dc_date = DecodedColumn {
+            max_def_level: 1,
+            max_rep_level: 0,
+            def_levels: vec![1, 1, 0],
+            rep_levels: Vec::new(),
+            values: TypedValues::Int32(vec![0, -1]),
+        };
+        let out_date = decode_datetime_intervals_column(dc_date, &date_leaf, 3).unwrap();
+        assert_eq!(
+            out_date,
+            vec![
+                Some((0, NS_PER_DAY - 1)),
+                Some((-NS_PER_DAY, -1)),
+                None,
+            ]
+        );
+
+        // Untagged legacy Int64 heuristic: >= 1e16 -> ns, >= 1e13 -> us, else ms
+        let untagged_leaf = make_leaf(2, &["datetime"], PhysicalType::Int64, None, None);
+        let ns_val: i64 = 1_700_000_000_000_000_000;
+        let us_val: i64 = 1_700_000_000_000_000;
+        let ms_val: i64 = 1_700_000_000_000;
+        let neg_ms_val: i64 = -1_000;
+        let dc_heur = DecodedColumn {
+            max_def_level: 0,
+            max_rep_level: 0,
+            def_levels: vec![0, 0, 0, 0],
+            rep_levels: Vec::new(),
+            values: TypedValues::Int64(vec![ns_val, us_val, ms_val, neg_ms_val]),
+        };
+        let out_heur = decode_datetime_intervals_column(dc_heur, &untagged_leaf, 4).unwrap();
+        assert_eq!(
+            out_heur,
+            vec![
+                Some((ns_val as i128, ns_val as i128)),
+                Some(((us_val as i128) * 1_000, (us_val as i128) * 1_000)),
+                Some(((ms_val as i128) * 1_000_000, (ms_val as i128) * 1_000_000)),
+                Some(((neg_ms_val as i128) * 1_000_000, (neg_ms_val as i128) * 1_000_000)),
+            ]
+        );
+
+        // Unsupported physical type yields vec![None; n_rows]
+        let bool_leaf = make_leaf(3, &["flag"], PhysicalType::Boolean, None, None);
+        let dc_bool = DecodedColumn {
+            max_def_level: 0,
+            max_rep_level: 0,
+            def_levels: vec![0, 0],
+            rep_levels: Vec::new(),
+            values: TypedValues::Boolean(vec![true, false]),
+        };
+        assert_eq!(
+            decode_datetime_intervals_column(dc_bool, &bool_leaf, 2).unwrap(),
+            vec![None, None]
+        );
+    }
+
+    #[test]
+    fn decoded_column_to_row_values_covers_all_types_nulls_and_padding() {
+        // Boolean + trailing padding to n_rows
+        let bool_leaf = make_leaf(0, &["b"], PhysicalType::Boolean, None, None);
+        let dc_bool = DecodedColumn {
+            max_def_level: 1,
+            max_rep_level: 0,
+            def_levels: vec![1, 0, 1],
+            rep_levels: Vec::new(),
+            values: TypedValues::Boolean(vec![true, false]),
+        };
+        assert_eq!(
+            decoded_column_to_row_values(&dc_bool, &bool_leaf, 5).unwrap(),
+            vec![
+                RowValue::Bool(true),
+                RowValue::Null,
+                RowValue::Bool(false),
+                RowValue::Null,
+                RowValue::Null,
+            ]
+        );
+
+        // Int32: signed, unsigned, and date
+        let i32_signed = make_leaf(1, &["i"], PhysicalType::Int32, None, None);
+        let i32_unsigned = make_leaf(
+            2,
+            &["u"],
+            PhysicalType::Int32,
+            Some(LogicalType::Integer {
+                bit_width: 32,
+                is_signed: false,
+            }),
+            None,
+        );
+        let i32_date = make_leaf(3, &["d"], PhysicalType::Int32, Some(LogicalType::Date), None);
+        let dc_i32 = DecodedColumn {
+            max_def_level: 1,
+            max_rep_level: 0,
+            def_levels: vec![1, 0, 1],
+            rep_levels: Vec::new(),
+            values: TypedValues::Int32(vec![-1, 10]),
+        };
+        assert_eq!(
+            decoded_column_to_row_values(&dc_i32, &i32_signed, 3).unwrap(),
+            vec![RowValue::Int(-1), RowValue::Null, RowValue::Int(10)]
+        );
+        assert_eq!(
+            decoded_column_to_row_values(&dc_i32, &i32_unsigned, 3).unwrap(),
+            vec![
+                RowValue::Int(u32::MAX as i64),
+                RowValue::Null,
+                RowValue::Int(10),
+            ]
+        );
+        assert_eq!(
+            decoded_column_to_row_values(&dc_i32, &i32_date, 3).unwrap(),
+            vec![
+                RowValue::TimestampNs(-NS_PER_DAY),
+                RowValue::Null,
+                RowValue::TimestampNs(10 * NS_PER_DAY),
+            ]
+        );
+
+        // Int64: plain int vs timestamp (converted_type = 9 -> Millis)
+        let i64_plain = make_leaf(4, &["x"], PhysicalType::Int64, None, None);
+        let i64_ts = make_leaf(5, &["ts"], PhysicalType::Int64, None, Some(9));
+        let dc_i64 = DecodedColumn {
+            max_def_level: 1,
+            max_rep_level: 0,
+            def_levels: vec![1, 0],
+            rep_levels: Vec::new(),
+            values: TypedValues::Int64(vec![42]),
+        };
+        assert_eq!(
+            decoded_column_to_row_values(&dc_i64, &i64_plain, 2).unwrap(),
+            vec![RowValue::Int(42), RowValue::Null]
+        );
+        assert_eq!(
+            decoded_column_to_row_values(&dc_i64, &i64_ts, 2).unwrap(),
+            vec![RowValue::TimestampNs(42_000_000), RowValue::Null]
+        );
+
+        // Float & Double
+        let f_leaf = make_leaf(6, &["f"], PhysicalType::Float, None, None);
+        let dc_f = DecodedColumn {
+            max_def_level: 1,
+            max_rep_level: 0,
+            def_levels: vec![1, 0],
+            rep_levels: Vec::new(),
+            values: TypedValues::Float(vec![1.5]),
+        };
+        assert_eq!(
+            decoded_column_to_row_values(&dc_f, &f_leaf, 2).unwrap(),
+            vec![RowValue::Float(1.5), RowValue::Null]
+        );
+
+        let d_leaf = make_leaf(7, &["d"], PhysicalType::Double, None, None);
+        let dc_d = DecodedColumn {
+            max_def_level: 1,
+            max_rep_level: 0,
+            def_levels: vec![0, 1],
+            rep_levels: Vec::new(),
+            values: TypedValues::Double(vec![-3.25]),
+        };
+        assert_eq!(
+            decoded_column_to_row_values(&dc_d, &d_leaf, 2).unwrap(),
+            vec![RowValue::Null, RowValue::Float(-3.25)]
+        );
+
+        // ByteArray: valid UTF-8, invalid UTF-8 falls back to empty string, null -> Null
+        let s_leaf = make_leaf(8, &["s"], PhysicalType::ByteArray, None, None);
+        let dc_s = DecodedColumn {
+            max_def_level: 1,
+            max_rep_level: 0,
+            def_levels: vec![1, 1, 0],
+            rep_levels: Vec::new(),
+            values: TypedValues::ByteArray(vec![b"hello".to_vec(), vec![0xff, 0xfe]]),
+        };
+        assert_eq!(
+            decoded_column_to_row_values(&dc_s, &s_leaf, 3).unwrap(),
+            vec![
+                RowValue::Str("hello".into()),
+                RowValue::Str(String::new()),
+                RowValue::Null,
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_row_assets_map_struct_json_and_direct_href() {
+        // 1) Map schema with 3 rows: row 0 has 2 assets (one empty href skipped), row 1 empty, row 2 has 1 asset
+        let key_col = DecodedColumn {
+            max_def_level: 2,
+            max_rep_level: 1,
+            def_levels: vec![2, 2, 0, 2],
+            rep_levels: vec![0, 1, 0, 0],
+            values: TypedValues::ByteArray(vec![
+                b"visual".to_vec(),
+                b"empty".to_vec(),
+                b"nir".to_vec(),
+            ]),
+        };
+        let href_col = DecodedColumn {
+            max_def_level: 3,
+            max_rep_level: 1,
+            def_levels: vec![3, 3, 0, 3],
+            rep_levels: vec![0, 1, 0, 0],
+            values: TypedValues::ByteArray(vec![
+                b"s3://b/v.tif".to_vec(),
+                b"".to_vec(),
+                b"s3://b/n.tif".to_vec(),
+            ]),
+        };
+        let mut map_cols = HashMap::from([(0usize, key_col), (1usize, href_col)]);
+        let map_assets = extract_row_assets(
+            &AssetSchema::Map {
+                key_leaf: 0,
+                href_leaf: 1,
+            },
+            &[],
+            &mut map_cols,
+            3,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(map_assets.len(), 3);
+        assert_eq!(
+            map_assets[0],
+            BTreeMap::from([("visual".into(), "s3://b/v.tif".into())])
+        );
+        assert!(map_assets[1].is_empty());
+        assert_eq!(
+            map_assets[2],
+            BTreeMap::from([("nir".into(), "s3://b/n.tif".into())])
+        );
+
+        // 2) StructHrefs schema with nulls, empty href, and a missing projected column
+        let projected = vec![
+            ("visual".to_string(), 10usize),
+            ("red".to_string(), 11usize),
+            ("missing".to_string(), 12usize),
+        ];
+        let mut struct_cols = HashMap::from([
+            (10, flat_strings(vec![Some("s3://b/v0.tif"), Some("")])),
+            (11, flat_strings(vec![None, Some("s3://b/r1.tif")])),
+        ]);
+        let struct_assets = extract_row_assets(
+            &AssetSchema::StructHrefs(projected.clone()),
+            &projected,
+            &mut struct_cols,
+            2,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            struct_assets[0],
+            BTreeMap::from([("visual".into(), "s3://b/v0.tif".into())])
+        );
+        assert_eq!(
+            struct_assets[1],
+            BTreeMap::from([("red".into(), "s3://b/r1.tif".into())])
+        );
+
+        // 3a) JsonString schema with wanted=[] extracts all valid non-empty hrefs
+        let row0_json = r#"{"visual":{"href":"s3://b/v.tif"},"extra":{"href":"s3://b/e.tif"},"blank":{"href":""}}"#;
+        let mut json_cols = HashMap::from([(
+            20usize,
+            flat_strings(vec![Some(row0_json), Some("not-json"), Some("[1,2]"), None]),
+        )]);
+        let json_all = extract_row_assets(&AssetSchema::JsonString(20), &[], &mut json_cols, 4, &[])
+            .unwrap();
+        assert_eq!(
+            json_all[0],
+            BTreeMap::from([
+                ("extra".into(), "s3://b/e.tif".into()),
+                ("visual".into(), "s3://b/v.tif".into()),
+            ])
+        );
+        assert!(json_all[1].is_empty());
+        assert!(json_all[2].is_empty());
+        assert!(json_all[3].is_empty());
+
+        // 3b) JsonString schema with explicit wanted filters to requested keys only
+        let mut json_cols_w = HashMap::from([(20usize, flat_strings(vec![Some(row0_json)]))]);
+        let json_filtered = extract_row_assets(
+            &AssetSchema::JsonString(20),
+            &[],
+            &mut json_cols_w,
+            1,
+            &["extra".to_string(), "absent".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            json_filtered[0],
+            BTreeMap::from([("extra".into(), "s3://b/e.tif".into())])
+        );
+
+        // 4) DirectHref schema: default key "data", or wanted[0] when provided
+        let mut direct_cols = HashMap::from([(
+            30usize,
+            flat_strings(vec![Some("s3://b/scene.tif"), Some(""), None]),
+        )]);
+        let direct_default =
+            extract_row_assets(&AssetSchema::DirectHref(30), &[], &mut direct_cols, 3, &[])
+                .unwrap();
+        assert_eq!(
+            direct_default[0],
+            BTreeMap::from([("data".into(), "s3://b/scene.tif".into())])
+        );
+        assert!(direct_default[1].is_empty());
+        assert!(direct_default[2].is_empty());
+
+        let mut direct_cols_named =
+            HashMap::from([(30usize, flat_strings(vec![Some("s3://b/scene.tif")]))]);
+        let direct_named = extract_row_assets(
+            &AssetSchema::DirectHref(30),
+            &[],
+            &mut direct_cols_named,
+            1,
+            &["visual".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            direct_named[0],
+            BTreeMap::from([("visual".into(), "s3://b/scene.tif".into())])
+        );
+    }
+
+}

@@ -302,7 +302,10 @@ pub(crate) fn empty_band_stats_json(
 }
 
 /// Build an empty single-band (`"b1"`) statistics JSON object with `"area": null`.
-#[cfg(any(feature = "zarr", feature = "mosaic"))]
+#[cfg(any(
+    feature = "zarr",
+    all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32"))
+))]
 pub(crate) fn empty_single_band_stats_json(
     desc: &str,
     opts: &StatsOptions,

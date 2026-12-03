@@ -262,7 +262,7 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
 
     let deliver_span = |span: crate::backend::CoalescedSpan,
                         res: Result<Bytes, IoError>,
-                        senders: &mut [Option<RangeResultSender>],
+                        mut span_senders: Vec<(TileByteReq, RangeResultSender)>,
                         gap_stashes: &[GapStashTarget]| {
         match res {
             Ok(data) => {
@@ -271,10 +271,7 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
                         stash_gap_blocks(gs, &span, &data);
                     }
                 }
-                for item in span.items {
-                    let Some(tx) = senders[item.slot].take() else {
-                        continue;
-                    };
+                for (item, tx) in span_senders.drain(..) {
                     if tx.is_closed() {
                         continue;
                     }
@@ -301,22 +298,40 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
             }
             Err(e) => {
                 let shared = Arc::new(e);
-                for item in span.items {
-                    if let Some(tx) = senders[item.slot].take() {
-                        let _ = tx.send(Err(shared.clone()));
-                    }
+                for (_, tx) in span_senders.drain(..) {
+                    let _ = tx.send(Err(shared.clone()));
                 }
             }
         }
     };
 
+    let take_span_senders =
+        |span: &crate::backend::CoalescedSpan,
+         senders: &mut [Option<RangeResultSender>]|
+         -> Vec<(TileByteReq, RangeResultSender)> {
+            let mut out = Vec::with_capacity(span.items.len());
+            for item in &span.items {
+                if let Some(tx) = senders[item.slot].take() {
+                    out.push((*item, tx));
+                }
+            }
+            out
+        };
+
     if spans.len() == 1 {
         if let Some(span) = spans.into_iter().next() {
-            let res = source
-                .fetch_range_with_meta(span.start, span.end, validator.as_ref())
-                .await
-                .map(|r| r.bytes);
-            deliver_span(span, res, &mut senders, &gap_stashes);
+            let mut span_senders = take_span_senders(&span, &mut senders);
+            if let Some(res) = fetch_span_cancellable(
+                &source,
+                span.start,
+                span.end,
+                validator.as_ref(),
+                &mut span_senders,
+            )
+            .await
+            {
+                deliver_span(span, res, span_senders, &gap_stashes);
+            }
         }
         return;
     }
@@ -325,19 +340,51 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
     for span in spans {
         let src = source.clone();
         let rv = validator.clone();
+        let mut span_senders = take_span_senders(&span, &mut senders);
         join_set.spawn(async move {
-            let res = src
-                .fetch_range_with_meta(span.start, span.end, rv.as_ref())
-                .await
-                .map(|r| r.bytes);
-            (span, res)
+            let res = fetch_span_cancellable(
+                &src,
+                span.start,
+                span.end,
+                rv.as_ref(),
+                &mut span_senders,
+            )
+            .await;
+            (span, res, span_senders)
         });
     }
 
     while let Some(joined) = join_set.join_next().await {
-        if let Ok((span, res)) = joined {
-            deliver_span(span, res, &mut senders, &gap_stashes);
+        if let Ok((span, Some(res), span_senders)) = joined {
+            deliver_span(span, res, span_senders, &gap_stashes);
         }
+    }
+}
+
+/// Fetch a coalesced byte span while watching all caller `oneshot::Sender`s.
+/// If every caller waiting on this span cancels mid-flight, drops the upstream
+/// `fetch_range_with_meta` future immediately so the HTTP Range GET is aborted.
+async fn fetch_span_cancellable(
+    source: &CogSource,
+    start: u64,
+    end: u64,
+    validator: Option<&RemoteValidator>,
+    span_senders: &mut [(TileByteReq, RangeResultSender)],
+) -> Option<Result<Bytes, IoError>> {
+    if span_senders.iter().all(|(_, tx)| tx.is_closed()) {
+        return None;
+    }
+    let all_closed = async {
+        for (_, tx) in span_senders.iter_mut() {
+            tx.closed().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        res = source.fetch_range_with_meta(start, end, validator) => {
+            Some(res.map(|r| r.bytes))
+        }
+        () = all_closed => None,
     }
 }
 
@@ -705,6 +752,130 @@ mod tests {
             assert!(matches!(e.root(), IoError::HttpStatus { status: 404, .. }));
         }
         assert_eq!(coalescer.pending_len(), 0);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn coalescer_aborts_inflight_range_get_when_all_callers_cancel() {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let aborts = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let payload = Arc::new(vec![0x5Au8; 64 * 1024]);
+
+        let aborts_srv = aborts.clone();
+        let started_srv = started.clone();
+        let payload_srv = payload.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let ab = aborts_srv.clone();
+                let st = started_srv.clone();
+                let p = payload_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (mut start, mut end) = (0usize, p.len() - 1);
+                    for line in req.lines() {
+                        if let Some(rest) = line
+                            .strip_prefix("range: bytes=")
+                            .or_else(|| line.strip_prefix("Range: bytes="))
+                            && let Some((s, e)) = rest.split_once('-')
+                        {
+                            start = s.parse().unwrap();
+                            end = e.parse::<usize>().unwrap().min(p.len() - 1);
+                        }
+                    }
+                    let body = &p[start..=end];
+                    let mut hdr = Vec::new();
+                    write!(
+                        hdr,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p.len(),
+                        body.len()
+                    )
+                    .unwrap();
+                    if sock.write_all(&hdr).await.is_err() {
+                        ab.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    }
+                    st.notify_waiters();
+                    // Trickle 1 KiB every 15ms so caller cancellation occurs mid-flight.
+                    for chunk in body.chunks(1024) {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        if sock.write_all(chunk).await.is_err() {
+                            ab.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let metrics = Arc::new(crate::backend::IoMetrics::default());
+        let src = CogSource::open_remote(
+            &format!("http://{addr}/trickle.tif"),
+            client,
+            None,
+            metrics,
+        )
+        .unwrap();
+
+        let coalescer = Arc::new(RemoteRangeCoalescer::new(
+            Duration::from_millis(2),
+            64 * 1024,
+            4 * 1024 * 1024,
+        ));
+
+        // 1. All callers cancel mid-flight -> upstream socket must be aborted promptly.
+        let c1 = coalescer.clone();
+        let s1 = src.clone();
+        let h1 = tokio::spawn(async move {
+            c1.fetch_ranges(200, s1, None, &[(0, 32 * 1024)], None).await
+        });
+        started.notified().await;
+        h1.abort();
+        let _ = h1.await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while aborts.load(Ordering::SeqCst) < 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            aborts.load(Ordering::SeqCst),
+            1,
+            "mid-flight range GET must abort when all callers cancel"
+        );
+
+        // 2. One of two coalesced callers cancels mid-flight -> survivor still gets full bytes.
+        let c_a = coalescer.clone();
+        let s_a = src.clone();
+        let h_cancel = tokio::spawn(async move {
+            c_a.fetch_ranges(201, s_a, None, &[(0, 2048)], None).await
+        });
+        let c_b = coalescer.clone();
+        let s_b = src.clone();
+        let h_live = tokio::spawn(async move {
+            c_b.fetch_ranges(201, s_b, None, &[(2048, 2048)], None).await
+        });
+        started.notified().await;
+        h_cancel.abort();
+        let _ = h_cancel.await;
+        let res = h_live.await.unwrap();
+        assert_eq!(res[0].as_ref().unwrap().len(), 2048);
+        assert_eq!(
+            aborts.load(Ordering::SeqCst),
+            1,
+            "surviving caller must keep the in-flight range GET alive"
+        );
 
         srv.abort();
     }

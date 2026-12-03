@@ -114,10 +114,22 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
             None => bad("unknown colormap (see /colorMaps)"),
         },
         "color_formula" => pq.color_formula = Some(percent_decode(v)),
-        "nodata" => match parse_nodata_value(&percent_decode(v)) {
-            Some(nd) => pq.nodata = Some(nd),
-            None => bad("expected a number, nan, inf, or -inf"),
-        },
+        "nodata" => {
+            let decoded = percent_decode(v);
+            match parse_nodata_value(&decoded) {
+                Some(nd) => {
+                    pq.nodata = Some(nd);
+                    let trimmed = decoded.trim();
+                    let int_tok = match trimmed.split_once('.') {
+                        Some((head, frac)) if !frac.is_empty() && frac.bytes().all(|b| b == b'0') => head,
+                        _ => trimmed,
+                    };
+                    pq.nodata_i64 = int_tok.parse::<i64>().ok();
+                    pq.nodata_u64 = int_tok.parse::<u64>().ok();
+                }
+                None => bad("expected a number, nan, inf, or -inf"),
+            }
+        }
         "unscale" => set_bool(&mut pq.unscale, v, &mut bad),
         "strict" => set_bool(&mut pq.strict, v, &mut bad),
         "return_mask" => set_bool(&mut pq.return_mask, v, &mut bad),

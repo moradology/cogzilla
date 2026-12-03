@@ -27,13 +27,33 @@ use hyper::{Request, StatusCode};
 use std::sync::Arc;
 use crate::api::build_register_response_json;
 use cogzilla_tiler::mosaic::catalog_ops::{
-    build_mosaic_bounds_json, build_mosaic_info_geojson, build_mosaic_tilejson,
+    build_mosaic_bounds_json, build_mosaic_info_geojson,
     extract_geoparquet_register_spec, query_mosaic_point_assets, query_mosaic_tile_assets,
     resolve_catalog_from_register_spec, resolve_geoparquet_catalog_cached,
     resolve_mosaic_bbox_grid, resolve_mosaic_feature_grid, validate_catalog_name,
     validate_dynamic_mosaic_tile_urls, validate_mosaicjson_bytes,
 };
 use cogzilla_tiler::{DatasetReader, PointOpts};
+
+/// Build base TileJSON 3.0.0 object for a mosaic.
+fn build_mosaic_tilejson(
+    doc_version: &str,
+    bounds: [f64; 4],
+    minzoom: u8,
+    maxzoom: u8,
+) -> serde_json::Value {
+    serde_json::json!({
+        "tilejson": "3.0.0",
+        "version": doc_version,
+        "scheme": "xyz",
+        "tiles": [],
+        "minzoom": minzoom,
+        "maxzoom": maxzoom,
+        "bounds": bounds,
+        "center": [0.5 * (bounds[0] + bounds[2]), 0.5 * (bounds[1] + bounds[3]), minzoom],
+        "raster_layers": {},
+    })
+}
 
 
 fn has_json_content_type(headers: &hyper::HeaderMap) -> bool {
@@ -210,10 +230,24 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
 
     let cached = engine.tile_cache.get_or_render_with_headers(format!("{path}?{raw_query}"), || async {
         let first_cog = open_first_mosaic_cog(engine, &pq.urls).await?;
-        let (db, st) = (data_band_count(first_cog.index.full_res()), first_cog.index.full_res().sample_type);
+        let (db, mut st) = (data_band_count(first_cog.index.full_res()), first_cog.index.full_res().sample_type);
         let (mut treq, ct) = build_tile_request(Some(engine), pq, &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st }, false, Some(&first_cog))?;
         validate_mosaic_tile_params(pq, treq.tile_size)?;
-        if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
+        if pq.urls.len() > 1
+            && pq.pixel_selection != cogzilla_tiler::deps::kernel::pixel_selection::Selection::First
+            && (matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy)
+                || ct == crate::http::format::GEOTIFF_CONTENT_TYPE
+                || ct == "image/png")
+        {
+            for href in pq.urls.iter().skip(1).take(63) {
+                if let Ok(cog) = engine.tiler.open_cog(href).await {
+                    st = cogzilla_tiler::array_type::wider_type(st, cog.index.full_res().sample_type);
+                }
+            }
+        }
+        if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy)
+            || ct == crate::http::format::GEOTIFF_CONTENT_TYPE
+        {
             treq.format = geotiff_render_format(treq.format, ct, pq, Some(&first_cog), &treq.style, st, true);
         }
         let auto_fmt = ext.is_none() && pq.format_param.is_none();
@@ -846,5 +880,512 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert!(engine.get_catalog("cat_b").is_some());
+    }
+
+    #[test]
+    fn build_mosaic_tilejson_schema_and_fields() {
+        let bounds = [-122.5, 37.5, -121.5, 38.5];
+        let tj = build_mosaic_tilejson("1.2.3", bounds, 4, 14);
+
+        assert_eq!(tj["tilejson"], "3.0.0");
+        assert_eq!(tj["version"], "1.2.3");
+        assert_eq!(tj["scheme"], "xyz");
+        assert_eq!(tj["tiles"], serde_json::json!([]));
+        assert_eq!(tj["minzoom"], 4);
+        assert_eq!(tj["maxzoom"], 14);
+        assert_eq!(tj["bounds"], serde_json::json!([-122.5, 37.5, -121.5, 38.5]));
+        assert_eq!(tj["center"], serde_json::json!([-122.0, 38.0, 4]));
+        assert_eq!(tj["raster_layers"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn build_mosaic_tilejson_center_uses_midpoint_and_minzoom() {
+        let bounds = [-180.0, -85.0, 180.0, 85.0];
+        let tj = build_mosaic_tilejson("0.0.1", bounds, 0, 22);
+
+        assert_eq!(tj["tilejson"], "3.0.0");
+        assert_eq!(tj["version"], "0.0.1");
+        assert_eq!(tj["minzoom"], 0);
+        assert_eq!(tj["maxzoom"], 22);
+        assert_eq!(tj["center"], serde_json::json!([0.0, 0.0, 0]));
+
+        let asym = build_mosaic_tilejson("2.0.0", [10.0, -20.0, 30.0, 40.0], 6, 12);
+        assert_eq!(asym["center"], serde_json::json!([20.0, 10.0, 6]));
+    }
+
+    fn engine_with_demo_catalog() -> Arc<TileEngine> {
+        let engine = Arc::new(TileEngine::new(1024 * 1024).with_trust_proxy_headers(true));
+        let cat = Arc::new(
+            MosaicJsonCatalog::from_json_str(
+                r#"{"mosaicjson":"0.0.3","version":"1.0.0","minzoom":1,"maxzoom":6,"quadkey_zoom":0,"bounds":[-10.0,-5.0,10.0,5.0],"tiles":{"":["https://example.com/demo.tif"]}}"#,
+            )
+            .expect("valid demo MosaicJSON"),
+        );
+        engine.register_catalog("demo", cat);
+        engine
+    }
+
+    #[test]
+    fn has_json_content_type_handles_case_parameters_and_missing_headers() {
+        let mut hdrs = hyper::HeaderMap::new();
+        assert!(!has_json_content_type(&hdrs));
+
+        hdrs.insert(CONTENT_TYPE, hyper::header::HeaderValue::from_static("application/json"));
+        assert!(has_json_content_type(&hdrs));
+
+        hdrs.insert(CONTENT_TYPE, hyper::header::HeaderValue::from_static("APPLICATION/JSON; charset=utf-8"));
+        assert!(has_json_content_type(&hdrs));
+
+        hdrs.insert(CONTENT_TYPE, hyper::header::HeaderValue::from_static("text/plain"));
+        assert!(!has_json_content_type(&hdrs));
+    }
+
+    #[tokio::test]
+    async fn register_validation_errors_and_response_shape() {
+        let engine = Arc::new(TileEngine::new(1024 * 1024).with_trust_proxy_headers(true));
+
+        // Invalid JSON body -> 400 Bad Request.
+        let (st, _, _) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/register",
+            &[("content-type", "application/json")],
+            Bytes::from_static(b"{not-json"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Missing or invalid catalog names -> 400 Bad Request.
+        for bad_body in [
+            serde_json::json!({}),
+            serde_json::json!({"name": "../escape"}),
+            serde_json::json!({"name": "register"}),
+            serde_json::json!({"name": "tiles"}),
+        ] {
+            let (st, _, _) = send_req(
+                &engine,
+                Method::POST,
+                "/mosaic/register",
+                &[("content-type", "application/json")],
+                Bytes::from(bad_body.to_string()),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "body={bad_body}");
+        }
+
+        // Valid registration respects X-Forwarded-Prefix when proxy headers are trusted.
+        let (st, hdrs, body) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/register",
+            &[
+                ("content-type", "application/json"),
+                ("x-forwarded-prefix", "/proxy"),
+            ],
+            sample_mosaic_payload("reg_ok"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "application/json");
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["name"], "reg_ok");
+        assert!(v.to_string().contains("/proxy/mosaic/reg_ok"));
+
+        // DELETE returns Cache-Control: no-store and deleted=true JSON body.
+        let (st, hdrs, body) =
+            send_req(&engine, Method::DELETE, "/mosaic/reg_ok", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdrs.get(hyper::header::CACHE_CONTROL).unwrap(), "no-store");
+        let del: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(del, serde_json::json!({ "name": "reg_ok", "deleted": true }));
+    }
+
+    #[tokio::test]
+    async fn validate_endpoint_accepts_valid_mosaicjson_and_rejects_invalid_payloads() {
+        let engine = engine_with_demo_catalog();
+        let valid_with_null = Bytes::from(
+            serde_json::json!({
+                "mosaicjson": "0.0.3",
+                "name": null,
+                "version": "1.0.0",
+                "minzoom": 0,
+                "maxzoom": 4,
+                "quadkey_zoom": 0,
+                "bounds": [-180.0, -85.0, 180.0, 85.0],
+                "tiles": { "0": ["https://example.com/a.tif"] }
+            })
+            .to_string(),
+        );
+
+        for uri in ["/mosaicjson/validate", "/mosaic/demo/validate"] {
+            let (st, hdrs, body) = send_req(
+                &engine,
+                Method::POST,
+                uri,
+                &[("content-type", "application/json")],
+                valid_with_null.clone(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "uri={uri}");
+            assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "application/json");
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["mosaicjson"], "0.0.3");
+            assert!(v.get("name").is_none(), "null fields should be stripped");
+        }
+
+        // Invalid JSON -> 400.
+        let (st, _, _) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaicjson/validate",
+            &[("content-type", "application/json")],
+            Bytes::from_static(b"not json"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Missing required MosaicJSON fields -> 400.
+        let (st, _, _) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaicjson/validate",
+            &[("content-type", "application/json")],
+            Bytes::from_static(br#"{"hello":"world"}"#),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // GET /mosaicjson/validate -> 405 Method Not Allowed with Allow: POST.
+        let (st, hdrs, _) = send_req(&engine, Method::GET, "/mosaicjson/validate", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(hdrs.get(hyper::header::ALLOW).unwrap(), "POST");
+    }
+
+    #[tokio::test]
+    async fn info_root_and_info_geojson_routes_offline() {
+        let engine = engine_with_demo_catalog();
+
+        // Root catalog endpoint.
+        let (st, hdrs, body) = send_req(&engine, Method::GET, "/mosaic/demo", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "application/json");
+        let root: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(root["bounds"], serde_json::json!([-10.0, -5.0, 10.0, 5.0]));
+
+        // /info default WGS84.
+        let (st, _, body) = send_req(&engine, Method::GET, "/mosaic/demo/info", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::OK);
+        let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(info["minzoom"], 1);
+        assert_eq!(info["maxzoom"], 6);
+        assert_eq!(info["bounds"], serde_json::json!([-10.0, -5.0, 10.0, 5.0]));
+
+        // /info with crs=EPSG:3857 reprojects bounds.
+        let (st, _, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/demo/info?crs=EPSG:3857",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let info_3857: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let b = info_3857["bounds"].as_array().unwrap();
+        assert!(b[0].as_f64().unwrap() < -1_000_000.0);
+        assert!(b[2].as_f64().unwrap() > 1_000_000.0);
+
+        // /info.geojson returns GeoJSON Feature with Polygon geometry.
+        let (st, hdrs, body) =
+            send_req(&engine, Method::GET, "/mosaic/demo/info.geojson", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "application/geo+json");
+        let gj: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(gj["type"], "Feature");
+        assert_eq!(gj["geometry"]["type"], "Polygon");
+        assert_eq!(gj["properties"]["minzoom"], 1);
+
+        // Missing catalog -> 404; /mosaicjson/info without ?url= -> 400.
+        let (st, _, _) = send_req(&engine, Method::GET, "/mosaic/missing/info", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _, _) = send_req(&engine, Method::GET, "/mosaicjson/info", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn bounds_route_default_and_custom_crs_and_404() {
+        let engine = engine_with_demo_catalog();
+
+        let (st, hdrs, body) = send_req(&engine, Method::GET, "/mosaic/demo/bounds", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "application/json");
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["bounds"], serde_json::json!([-10.0, -5.0, 10.0, 5.0]));
+
+        let (st, _, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/demo/bounds?crs=EPSG:3857",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let v3857: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let b = v3857["bounds"].as_array().unwrap();
+        assert!(b[0].as_f64().unwrap() < -1_000_000.0);
+        assert!(b[2].as_f64().unwrap() > 1_000_000.0);
+
+        let (st, _, _) = send_req(&engine, Method::GET, "/mosaic/missing/bounds", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn tilejson_routes_default_explicit_tms_overrides_and_404() {
+        let engine = engine_with_demo_catalog();
+
+        let (st, hdrs, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/demo/tilejson.json",
+            &[("host", "tiles.test")],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "application/json");
+        let tj: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(tj["tilejson"], "3.0.0");
+        assert_eq!(tj["minzoom"], 1);
+        assert_eq!(tj["maxzoom"], 6);
+        assert!(tj["tiles"][0]
+            .as_str()
+            .unwrap()
+            .contains("/mosaic/demo/tiles/WebMercatorQuad/{z}/{x}/{y}"));
+
+        let (st, _, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/demo/WorldCRS84Quad/tilejson.json?minzoom=2&maxzoom=5",
+            &[("host", "tiles.test")],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let tj_crs84: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(tj_crs84["minzoom"], 2);
+        assert_eq!(tj_crs84["maxzoom"], 5);
+        assert!(tj_crs84["tiles"][0]
+            .as_str()
+            .unwrap()
+            .contains("/mosaic/demo/tiles/WorldCRS84Quad/{z}/{x}/{y}"));
+
+        let (st, _, _) =
+            send_req(&engine, Method::GET, "/mosaic/missing/tilejson.json", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn wmts_capabilities_routes_multi_tms_explicit_tms_and_errors() {
+        let engine = engine_with_demo_catalog();
+
+        let (st, hdrs, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/demo/WMTSCapabilities.xml",
+            &[("host", "tiles.test")],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "application/xml");
+        let xml = String::from_utf8_lossy(&body);
+        assert!(xml.contains("<Capabilities"));
+        assert!(xml.contains("demo"));
+
+        let (st, hdrs, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/demo/WebMercatorQuad/WMTSCapabilities.xml",
+            &[("host", "tiles.test")],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "application/xml");
+        let xml = String::from_utf8_lossy(&body);
+        assert!(xml.contains("WebMercatorQuad"));
+        assert!(xml.contains("demo"));
+
+        let (st, _, _) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/demo/UnknownTMS/WMTSCapabilities.xml",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let (st, _, _) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/missing/WMTSCapabilities.xml",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn map_html_and_viewer_routes_and_missing_catalog_404() {
+        let engine = engine_with_demo_catalog();
+
+        for uri in ["/mosaic/demo/map.html", "/mosaic/demo/viewer"] {
+            let (st, hdrs, body) = send_req(&engine, Method::GET, uri, &[], Bytes::new()).await;
+            assert_eq!(st, StatusCode::OK, "uri={uri}");
+            assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "text/html; charset=utf-8");
+            let html = String::from_utf8_lossy(&body);
+            assert!(html.contains("/mosaic/demo/WebMercatorQuad/tilejson.json"));
+        }
+
+        let (st, _, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/demo/WorldCRS84Quad/map.html?bidx=1",
+            &[("x-forwarded-prefix", "/app")],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let html = String::from_utf8_lossy(&body);
+        assert!(html.contains("/app/mosaic/demo/WorldCRS84Quad/tilejson.json?bidx=1"));
+
+        // Unknown named catalog -> 404.
+        let (st, _, _) = send_req(&engine, Method::GET, "/mosaic/missing/map.html", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // /mosaicjson/map.html works without ?url= (renders viewer pointing at tilejson).
+        let (st, _, body) = send_req(&engine, Method::GET, "/mosaicjson/map.html", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body).contains("/mosaicjson/WebMercatorQuad/tilejson.json"));
+    }
+
+    #[tokio::test]
+    async fn ogc_tilesets_list_and_single_tms_routes() {
+        let engine = engine_with_demo_catalog();
+
+        let (st, hdrs, body) = send_req(&engine, Method::GET, "/mosaic/demo/tiles", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "application/json");
+        let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(list["tilesets"].as_array().is_some_and(|a| !a.is_empty()));
+
+        let (st, _, body) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaic/demo/tiles/WebMercatorQuad",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let ts: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(ts.get("tileMatrixSetURI").is_some() || ts.get("crs").is_some());
+
+        let (st, _, _) =
+            send_req(&engine, Method::GET, "/mosaic/demo/tiles/NoSuchTms", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // /mosaicjson/tiles and /mosaicjson/tiles/{tms} tolerate missing ?url= via resolve_optional.
+        let (st, _, body) = send_req(&engine, Method::GET, "/mosaicjson/tiles", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::OK);
+        let mj_list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(mj_list["tilesets"].as_array().is_some_and(|a| !a.is_empty()));
+
+        let (st, _, _) = send_req(
+            &engine,
+            Method::GET,
+            "/mosaicjson/tiles/WebMercatorQuad",
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn asset_listing_and_query_error_routes_offline() {
+        let engine = engine_with_demo_catalog();
+
+        for uri in [
+            "/mosaic/demo/assets",
+            "/mosaic/demo/assets?bbox=-10,-5,10,5",
+            "/mosaic/demo/bbox/-10,-5,10,5/assets",
+            "/mosaic/demo/point/0,0/assets",
+            "/mosaic/demo/tiles/0/0/0/assets",
+            "/mosaic/demo/tiles/WebMercatorQuad/0/0/0/assets",
+            "/mosaic/demo/0/0/0/assets",
+        ] {
+            let (st, hdrs, body) = send_req(&engine, Method::GET, uri, &[], Bytes::new()).await;
+            assert_eq!(st, StatusCode::OK, "uri={uri}, body={}", String::from_utf8_lossy(&body));
+            assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "application/json");
+            let arr: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(arr, serde_json::json!(["https://example.com/demo.tif"]), "uri={uri}");
+        }
+
+        for bad_uri in [
+            "/mosaic/demo/bbox/not_a_bbox/assets",
+            "/mosaic/demo/point/not_a_coord/assets",
+            "/mosaic/demo/tiles/badz/0/0/assets",
+        ] {
+            let (st, _, _) = send_req(&engine, Method::GET, bad_uri, &[], Bytes::new()).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "bad_uri={bad_uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn route_error_404_405_and_dynamic_tiles_validation_paths() {
+        let engine = engine_with_demo_catalog();
+
+        // Unknown subroute -> 404.
+        let (st, _, _) =
+            send_req(&engine, Method::GET, "/mosaic/demo/no_such_route", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Malformed point/bbox coordinates and invalid feature JSON -> 400.
+        let (st, _, _) =
+            send_req(&engine, Method::GET, "/mosaic/demo/point/bad_coord", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, _) =
+            send_req(&engine, Method::GET, "/mosaic/demo/bbox/bad_bbox", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, _) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/demo/feature",
+            &[("content-type", "application/json")],
+            Bytes::from_static(b"{invalid-geojson"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Dynamic /mosaic/tiles coordinate and missing-url validation -> 400.
+        let (st, _, _) =
+            send_req(&engine, Method::GET, "/mosaic/tiles/bad/path", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, _) =
+            send_req(&engine, Method::GET, "/mosaic/tiles/0/0/0.png", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Wrong HTTP method on GET route -> 405 with Allow header.
+        let (st, hdrs, _) =
+            send_req(&engine, Method::POST, "/mosaic/demo/bounds", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(hdrs.get(hyper::header::ALLOW).unwrap(), "GET, HEAD");
     }
 }

@@ -15,7 +15,7 @@ fn lin_to_srgb_u32(u: f32) -> u32 {
     } else {
         s = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
     }
-    return u32(clamp(round(s * 255.0), 0.0, 255.0));
+    return u32(clamp(s, 0.0, 1.0) * 255.0);
 }
 
 fn lab_f(t: f32) -> f32 {

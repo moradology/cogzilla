@@ -41,6 +41,11 @@ where
     if let Some(err_msg) = pp.first_error() {
         return pmtiles_error_to_response(&TilerError::BadRequest(err_msg.to_string()));
     }
+    if pq.unscale {
+        return pmtiles_error_to_response(&TilerError::BadRequest(
+            "unscale=true is not supported on /pmtiles (PMTiles tiles have no scale/offset metadata)".into(),
+        ));
+    }
     let url = pq.urls.last().map(String::as_str).unwrap_or("");
     let pmtiles = &engine.tiler.pmtiles;
     let res = match sub {
@@ -639,4 +644,576 @@ async fn handle_tile(
         );
     }
     unreachable!("tile handler loop returns on attempt 0 or 1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::query::parse_query;
+    use crate::http::router::handle_request;
+    use crate::tile_cache::CachedTile;
+    use cogzilla_tiler::deps::pmtiles::{PmTilesBuilder, PmTilesMetadata, TerrainEncoding, TileType};
+    use cogzilla_tiler::encode::encode_rgba_output;
+    use http_body_util::BodyExt;
+    use hyper::Request;
+    use hyper::header::ALLOW;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempPmTiles {
+        path: PathBuf,
+    }
+
+    impl TempPmTiles {
+        fn write(tag: &str, bytes: &[u8]) -> Self {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "cogzilla_pmtiles_routes_{tag}_{}_{seq}.pmtiles",
+                std::process::id()
+            ));
+            std::fs::write(&path, bytes).expect("write temp pmtiles");
+            Self { path }
+        }
+
+        fn url(&self) -> &str {
+            self.path.to_str().expect("utf-8 temp path")
+        }
+    }
+
+    impl Drop for TempPmTiles {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn solid_rgba_png(dim: usize, rgba: [u8; 4]) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity(dim * dim * 4);
+        for _ in 0..(dim * dim) {
+            pixels.extend_from_slice(&rgba);
+        }
+        encode_rgba_output(dim, dim, &pixels, OutputFormat::Png, true).to_vec()
+    }
+
+    async fn send_req(
+        engine: &Arc<TileEngine>,
+        method: Method,
+        uri: &str,
+        if_none_match: Option<&str>,
+    ) -> (StatusCode, hyper::HeaderMap, Bytes) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(inm) = if_none_match {
+            builder = builder.header("if-none-match", inm);
+        }
+        let req = builder.body(Full::new(Bytes::new())).expect("build request");
+        let resp = handle_request(Arc::clone(engine), req)
+            .await
+            .expect("handle_request");
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        (status, headers, body)
+    }
+
+    #[test]
+    fn require_pmtiles_tms_accepts_web_mercator_and_rejects_others() {
+        assert!(require_pmtiles_tms("WebMercatorQuad").is_ok());
+
+        let err_other = require_pmtiles_tms("WorldCRS84Quad").unwrap_err();
+        match err_other {
+            TilerError::BadRequest(msg) => {
+                assert!(msg.contains("only support WebMercatorQuad"), "unexpected msg: {msg}");
+            }
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+
+        let err_unknown = require_pmtiles_tms("NonExistentQuad99").unwrap_err();
+        match err_unknown {
+            TilerError::BadRequest(msg) => {
+                assert!(msg.contains("is not supported"), "unexpected msg: {msg}");
+            }
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn attach_optional_meta_respects_include_name_and_skips_none() {
+        let meta = PmTilesMetadata {
+            name: Some("My Archive".into()),
+            description: Some("Synthetic description".into()),
+            attribution: Some("Test Attribution".into()),
+            vector_layers: Some(json!([{"id": "roads"}])),
+            ..PmTilesMetadata::default()
+        };
+
+        let mut with_name = json!({"driver": "PMTiles"});
+        attach_optional_meta(&mut with_name, &meta, true);
+        assert_eq!(with_name["name"], json!("My Archive"));
+        assert_eq!(with_name["description"], json!("Synthetic description"));
+        assert_eq!(with_name["attribution"], json!("Test Attribution"));
+        assert_eq!(with_name["vector_layers"], json!([{"id": "roads"}]));
+
+        let mut without_name = json!({"name": "fallback"});
+        attach_optional_meta(&mut without_name, &meta, false);
+        assert_eq!(without_name["name"], json!("fallback"));
+        assert_eq!(without_name["description"], json!("Synthetic description"));
+        assert_eq!(without_name["attribution"], json!("Test Attribution"));
+        assert_eq!(without_name["vector_layers"], json!([{"id": "roads"}]));
+
+        let empty_meta = PmTilesMetadata::default();
+        let mut untouched = json!({"driver": "PMTiles"});
+        attach_optional_meta(&mut untouched, &empty_meta, true);
+        assert_eq!(untouched, json!({"driver": "PMTiles"}));
+    }
+
+    #[test]
+    fn has_explicit_tilesize_detects_all_size_and_scale_keys() {
+        for qs in ["tile_size=512", "tilesize=256", "size=128", "scale=2"] {
+            let pq = parse_query(Some(qs));
+            assert!(has_explicit_tilesize(&pq), "expected true for '{qs}'");
+        }
+        for qs in ["", "url=foo.pmtiles", "buffer=4&rescale=0,255"] {
+            let pq = parse_query((!qs.is_empty()).then_some(qs));
+            assert!(!has_explicit_tilesize(&pq), "expected false for '{qs}'");
+        }
+    }
+
+    #[tokio::test]
+    async fn can_zero_decode_passthrough_checks_format_and_all_disqualifiers() {
+        let mut png_builder = PmTilesBuilder::new(TileType::Png);
+        png_builder.add_tile(0, 0, 0, solid_rgba_png(2, [10, 20, 30, 255])).unwrap();
+        let png_file = TempPmTiles::write("passthrough_png", &png_builder.build().unwrap());
+
+        let mut mvt_builder = PmTilesBuilder::new(TileType::Mvt);
+        mvt_builder.add_tile(0, 0, 0, vec![0x1a, 0x00]).unwrap();
+        let mvt_file = TempPmTiles::write("passthrough_mvt", &mvt_builder.build().unwrap());
+
+        let engine = TileEngine::new(0);
+        let png_arch = open_pmtiles(&engine.store, &engine.tiler.pmtiles, png_file.url())
+            .await
+            .unwrap();
+        let mvt_arch = open_pmtiles(&engine.store, &engine.tiler.pmtiles, mvt_file.url())
+            .await
+            .unwrap();
+
+        let empty_pq = parse_query(None);
+        let default_pp = PmTilesParams::default();
+
+        // Allowed passthrough cases
+        assert!(can_zero_decode_passthrough(&png_arch, None, None, &empty_pq, &default_pp));
+        assert!(can_zero_decode_passthrough(&png_arch, Some(1), Some("png"), &empty_pq, &default_pp));
+        assert!(can_zero_decode_passthrough(&png_arch, None, Some("PNG"), &empty_pq, &default_pp));
+        assert!(can_zero_decode_passthrough(
+            &png_arch,
+            None,
+            None,
+            &parse_query(Some("format=png")),
+            &default_pp
+        ));
+        assert!(can_zero_decode_passthrough(&mvt_arch, None, None, &empty_pq, &default_pp));
+        assert!(can_zero_decode_passthrough(&mvt_arch, None, Some("pbf"), &empty_pq, &default_pp));
+        assert!(can_zero_decode_passthrough(&mvt_arch, None, Some("mvt"), &empty_pq, &default_pp));
+
+        // Mismatched format
+        assert!(!can_zero_decode_passthrough(&png_arch, None, Some("webp"), &empty_pq, &default_pp));
+        assert!(!can_zero_decode_passthrough(
+            &png_arch,
+            None,
+            None,
+            &parse_query(Some("format=jpeg")),
+            &default_pp
+        ));
+
+        // Scale != 1 disqualifies passthrough
+        assert!(!can_zero_decode_passthrough(&png_arch, Some(2), Some("png"), &empty_pq, &default_pp));
+
+        // Terrain encoding param disqualifies passthrough
+        let terrain_pp = PmTilesParams {
+            terrain_encoding: Some(TerrainEncoding::Terrarium),
+            ..PmTilesParams::default()
+        };
+        assert!(!can_zero_decode_passthrough(&png_arch, None, Some("png"), &empty_pq, &terrain_pp));
+
+        // Each query-level processing option disqualifies passthrough
+        let disqualifying_queries = [
+            "tile_size=256",
+            "tilesize=256",
+            "size=256",
+            "scale=1",
+            "buffer=4",
+            "algorithm=hillshade",
+            "expression=b1*2",
+            "rescale=0,255",
+            "colormap_name=viridis",
+            "colormap=%7B%220%22%3A%5B0%2C0%2C0%2C255%5D%7D",
+            "color_formula=Gamma%20R%201.5",
+            "nodata=0",
+            "unscale=true",
+            "bidx=1",
+            "return_mask=false",
+            "resampling=bilinear",
+            "reproject=cubic",
+        ];
+        for qs in disqualifying_queries {
+            let pq = parse_query(Some(qs));
+            assert!(
+                !can_zero_decode_passthrough(&png_arch, None, Some("png"), &pq, &default_pp),
+                "query '{qs}' should disqualify zero-decode passthrough"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_resp_with_etag_and_finish_cached_tile_handle_200_304_and_errors() {
+        let engine = TileEngine::new(0);
+        let pq = parse_query(None);
+        let payload = Bytes::from_static(b"synthetic-tile-bytes");
+
+        let make_cached = |bytes: Bytes| CachedTile {
+            bytes,
+            content_type: "image/png",
+            etag: None,
+            has_failed_assets: false,
+            extra_headers: Arc::from([]),
+        };
+
+        let meta_200 = PmTileCacheMeta {
+            validator: "etag-v1",
+            tms_id: "WebMercatorQuad",
+            z: 1,
+            x: 0,
+            y: 0,
+            scale_opt: None,
+            if_none_match: None,
+        };
+        let resp_200 = finish_cached_tile(&engine, Ok(make_cached(payload.clone())), &meta_200, &pq).unwrap();
+        assert_eq!(resp_200.status(), StatusCode::OK);
+        assert_eq!(resp_200.headers().get(CONTENT_TYPE).unwrap(), "image/png");
+        assert_eq!(resp_200.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "*");
+        assert!(resp_200.headers().contains_key(CACHE_CONTROL));
+        let etag = resp_200.headers().get(ETAG).unwrap().to_str().unwrap().to_owned();
+        let body_200 = resp_200.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body_200, payload);
+        assert_eq!(engine.stats.tiles_served.load(Ordering::Relaxed), 1);
+        assert_eq!(engine.stats.http_304_not_modified.load(Ordering::Relaxed), 0);
+
+        // Matching If-None-Match -> 304 Not Modified with empty body
+        let meta_304 = PmTileCacheMeta { if_none_match: Some(&etag), ..meta_200 };
+        let resp_304 = finish_cached_tile(&engine, Ok(make_cached(payload.clone())), &meta_304, &pq).unwrap();
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(resp_304.headers().get(ETAG).unwrap(), etag.as_str());
+        assert_eq!(resp_304.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "*");
+        let body_304 = resp_304.into_body().collect().await.unwrap().to_bytes();
+        assert!(body_304.is_empty());
+        assert_eq!(engine.stats.tiles_served.load(Ordering::Relaxed), 2);
+        assert_eq!(engine.stats.http_304_not_modified.load(Ordering::Relaxed), 1);
+
+        // Non-matching If-None-Match -> 200 OK without incrementing 304 counter
+        let meta_miss = PmTileCacheMeta { if_none_match: Some("\"different\""), ..meta_200 };
+        let resp_miss = finish_cached_tile(&engine, Ok(make_cached(payload)), &meta_miss, &pq).unwrap();
+        assert_eq!(resp_miss.status(), StatusCode::OK);
+        assert_eq!(engine.stats.http_304_not_modified.load(Ordering::Relaxed), 1);
+
+        // Error propagates without incrementing tiles_served
+        let before = engine.stats.tiles_served.load(Ordering::Relaxed);
+        let err = finish_cached_tile(&engine, Err(EngineError::NotFound("missing".into())), &meta_200, &pq)
+            .unwrap_err();
+        assert!(matches!(err, TilerError::NotFound(_)));
+        assert_eq!(engine.stats.tiles_served.load(Ordering::Relaxed), before);
+    }
+
+    #[tokio::test]
+    async fn handle_rejects_non_get_query_errors_encoding_error_and_unknown_routes() {
+        let engine = Arc::new(TileEngine::new(0));
+
+        // Non-GET -> 405 with Allow: GET, HEAD
+        let (status, headers, _) = send_req(&engine, Method::POST, "/pmtiles/info", None).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(headers.get(ALLOW).unwrap(), "GET, HEAD");
+
+        // Invalid numeric query parameter -> 422 Unprocessable Entity (unified with /cog, /stac, /zarr, #1682)
+        let (status, _, _) = send_req(&engine, Method::GET, "/pmtiles/info?buffer=notanumber", None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Invalid terrain_encoding -> 400 Bad Request
+        let (status, _, body) = send_req(&engine, Method::GET, "/pmtiles/info?terrain_encoding=bogus", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            std::str::from_utf8(&body).unwrap().contains("terrain_encoding"),
+            "expected terrain_encoding error message"
+        );
+
+        // Unknown PMTiles sub-route -> 404 Not Found
+        let (status, _, _) = send_req(&engine, Method::GET, "/pmtiles/no/such/route", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn handle_bounds_tilejson_wmts_and_map_html_end_to_end() {
+        let mut png_builder = PmTilesBuilder::new(TileType::Png).with_metadata(json!({
+            "name": "test-raster",
+            "description": "synthetic png archive",
+            "attribution": "cogzilla-tests",
+            "bounds": [-10.0, 40.0, 10.0, 55.0],
+            "center": [0.0, 47.5, 2]
+        }));
+        png_builder.add_tile(1, 0, 0, solid_rgba_png(4, [20, 40, 60, 255])).unwrap();
+        png_builder.add_tile(3, 4, 2, solid_rgba_png(4, [20, 40, 60, 255])).unwrap();
+        let png_file = TempPmTiles::write("routes_meta_png", &png_builder.build().unwrap());
+
+        let mut mvt_builder = PmTilesBuilder::new(TileType::Mvt).with_metadata(json!({
+            "name": "test-vector",
+            "vector_layers": [{"id": "buildings", "fields": {}}]
+        }));
+        mvt_builder.add_tile(0, 0, 0, vec![0x1a, 0x00]).unwrap();
+        let mvt_file = TempPmTiles::write("routes_meta_mvt", &mvt_builder.build().unwrap());
+
+        let engine = Arc::new(TileEngine::new(0));
+        let png_url = png_file.url();
+        let mvt_url = mvt_file.url();
+
+        // /pmtiles/bounds (default CRS84 and reprojected EPSG:3857)
+        let (status, _, body) = send_req(&engine, Method::GET, &format!("/pmtiles/bounds?url={png_url}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let bounds_doc: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(bounds_doc["bounds"], json!([-10.0, 40.0, 10.0, 55.0]));
+
+        let (status, _, body) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/bounds?url={png_url}&crs=EPSG:3857"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let bounds_3857: Value = serde_json::from_slice(&body).unwrap();
+        assert!(bounds_3857["bounds"][0].as_f64().unwrap() < -1_000_000.0);
+
+        // /pmtiles/tilejson.json and explicit TMS
+        for uri in [
+            format!("/pmtiles/tilejson.json?url={png_url}"),
+            format!("/pmtiles/WebMercatorQuad/tilejson.json?url={png_url}"),
+        ] {
+            let (status, _, body) = send_req(&engine, Method::GET, &uri, None).await;
+            assert_eq!(status, StatusCode::OK, "GET {uri}");
+            let tj: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(tj["tilejson"], json!("3.0.0"));
+            assert_eq!(tj["name"], json!("test-raster"));
+            assert_eq!(tj["description"], json!("synthetic png archive"));
+            assert_eq!(tj["attribution"], json!("cogzilla-tests"));
+            assert_eq!(tj["minzoom"], json!(1));
+            assert_eq!(tj["maxzoom"], json!(3));
+            let tile_tpl = tj["tiles"][0].as_str().unwrap();
+            assert!(tile_tpl.contains("/pmtiles/tiles/WebMercatorQuad/{z}/{x}/{y}"), "tile_tpl={tile_tpl}");
+        }
+
+        // MVT tilejson defaults tile template to .mvt and includes vector_layers
+        let (status, _, body) =
+            send_req(&engine, Method::GET, &format!("/pmtiles/tilejson.json?url={mvt_url}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let mvt_tj: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(mvt_tj["vector_layers"][0]["id"], json!("buildings"));
+        assert!(
+            mvt_tj["tiles"][0].as_str().unwrap().contains("{y}.mvt"),
+            "expected .mvt in MVT tilejson template: {}",
+            mvt_tj["tiles"][0]
+        );
+
+        // Unsupported TMS on tilejson, WMTS, map.html -> 400
+        for bad_uri in [
+            format!("/pmtiles/WorldCRS84Quad/tilejson.json?url={png_url}"),
+            format!("/pmtiles/WorldCRS84Quad/WMTSCapabilities.xml?url={png_url}"),
+            format!("/pmtiles/WorldCRS84Quad/map.html?url={png_url}"),
+        ] {
+            let (status, _, _) = send_req(&engine, Method::GET, &bad_uri, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 for {bad_uri}");
+        }
+
+        // WMTSCapabilities.xml rejects inverted minzoom > maxzoom (#1682)
+        let (status, _, _) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/WMTSCapabilities.xml?url={png_url}&minzoom=3&maxzoom=1&tile_scale=2"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // WMTSCapabilities.xml with valid minzoom/maxzoom and tile_scale=2
+        let (status, headers, body) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/WMTSCapabilities.xml?url={png_url}&minzoom=1&maxzoom=3&tile_scale=2"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(CONTENT_TYPE).unwrap(), "application/xml");
+        let xml = std::str::from_utf8(&body).unwrap();
+        assert!(xml.contains("<Capabilities"));
+        assert!(xml.contains("test-raster"));
+        assert!(xml.contains("@2x.png"), "expected @2x.png in WMTS XML: {xml}");
+
+        // map.html embeds the tilejson URL with query string
+        let (status, headers, body) =
+            send_req(&engine, Method::GET, &format!("/pmtiles/map.html?url={png_url}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(CONTENT_TYPE).unwrap(), "text/html; charset=utf-8");
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains("/pmtiles/WebMercatorQuad/tilejson.json?url="));
+    }
+
+    #[tokio::test]
+    async fn handle_tile_validation_passthrough_304_and_decoded_paths() {
+        let tile_png = solid_rgba_png(4, [100, 150, 200, 255]);
+        let mut builder = PmTilesBuilder::new(TileType::Png).with_metadata(json!({
+            "name": "tile-path-test"
+        }));
+        builder.add_tile(1, 0, 0, tile_png.clone()).unwrap();
+        let file = TempPmTiles::write("routes_tile", &builder.build().unwrap());
+        let url = file.url();
+        let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+
+        // Validation errors -> 400
+        for bad_uri in [
+            format!("/pmtiles/tiles/bad/0/0.png?url={url}"),
+            format!("/pmtiles/tiles/1/0/notay.png?url={url}"),
+            format!("/pmtiles/tiles/1/0/0@5x.png?url={url}"),
+            format!("/pmtiles/tiles/1/0/0@0x.png?url={url}"),
+            format!("/pmtiles/tiles/WorldCRS84Quad/1/0/0.png?url={url}"),
+        ] {
+            let (status, _, _) = send_req(&engine, Method::GET, &bad_uri, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 for {bad_uri}");
+        }
+
+        // Direct handle_tile guard for out-of-range / non-finite buffer -> BadRequest
+        for bad_buf in [-1.0_f32, 300.0_f32, f32::NAN] {
+            let mut bad_pq = parse_query(None);
+            bad_pq.buffer = bad_buf;
+            let err_buf = handle_tile(
+                &engine,
+                &PmTileRoute {
+                    url,
+                    path: "/pmtiles/tiles/1/0/0.png",
+                    tms_id: "WebMercatorQuad",
+                    zs: "1",
+                    xs: "0",
+                    ys: "0.png",
+                    raw_query: "",
+                    if_none_match: None,
+                },
+                &bad_pq,
+                &PmTilesParams::default(),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err_buf, TilerError::BadRequest(_)), "expected BadRequest for buffer={bad_buf}");
+        }
+
+        // Outside archive zoom range -> 404
+        let (status, _, _) = send_req(&engine, Method::GET, &format!("/pmtiles/tiles/5/0/0.png?url={url}"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Zero-decode passthrough fast path -> exact bytes, ETag, passthrough_hits == 1
+        let tile_uri = format!("/pmtiles/tiles/1/0/0.png?url={url}");
+        let (status, headers, body) = send_req(&engine, Method::GET, &tile_uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(CONTENT_TYPE).unwrap(), "image/png");
+        assert_eq!(body.as_ref(), tile_png.as_slice());
+        assert_eq!(engine.stats.passthrough_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(engine.stats.tiles_served.load(Ordering::Relaxed), 1);
+        let etag = headers.get(ETAG).unwrap().to_str().unwrap().to_owned();
+
+        // Repeat with matching If-None-Match -> 304 Not Modified
+        let (status, _, body_304) = send_req(&engine, Method::GET, &tile_uri, Some(&etag)).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body_304.is_empty());
+        assert_eq!(engine.stats.http_304_not_modified.load(Ordering::Relaxed), 1);
+
+        // Decoded path: DEM algorithm without terrain_encoding -> 400
+        let (status, _, body) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/tiles/1/0/0.png?url={url}&algorithm=hillshade"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(std::str::from_utf8(&body).unwrap().contains("requires terrain PMTiles encoding"));
+
+        // Decoded path: multi-band bidx on PNG -> 400
+        let (status, _, body) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/tiles/1/0/0.png?url={url}&bidx=1,2"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(std::str::from_utf8(&body).unwrap().contains("multi-band bidx"));
+
+        // Decoded path: multi-expression on PNG -> 400
+        let (status, _, body) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/tiles/1/0/0.png?url={url}&expression=b1;b2"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(std::str::from_utf8(&body).unwrap().contains("multi-expression output"));
+
+        // Decoded path: rescale=0,255 -> 200 OK with valid PNG bytes
+        let (status, headers, body) = send_req(
+            &engine,
+            Method::GET,
+            &format!("/pmtiles/tiles/1/0/0.png?url={url}&rescale=0,255"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(CONTENT_TYPE).unwrap(), "image/png");
+        assert!(body.starts_with(b"\x89PNG"));
+    }
+
+    #[tokio::test]
+    async fn handle_point_validation_and_terrarium_elevation_sampling() {
+        // Terrarium elevation = (R * 256 + G + B / 256) - 32768.
+        // R=128, G=100, B=0 => 32768 + 100 - 32768 = 100.0 m.
+        let terrain_png = solid_rgba_png(4, [128, 100, 0, 255]);
+        let mut builder = PmTilesBuilder::new(TileType::Png).with_metadata(json!({
+            "name": "terrarium-dem",
+            "terrain_encoding": "terrarium"
+        }));
+        builder.add_tile(1, 0, 0, terrain_png).unwrap();
+        let file = TempPmTiles::write("routes_point", &builder.build().unwrap());
+        let url = file.url();
+        let engine = Arc::new(TileEngine::new(0));
+
+        // Malformed coordinate -> 400
+        let (status, _, _) = send_req(&engine, Method::GET, &format!("/pmtiles/point/not-a-coord?url={url}"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Latitude beyond WebMercator limits -> 404
+        let (status, _, _) = send_req(&engine, Method::GET, &format!("/pmtiles/point/0,89.9?url={url}"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Valid point inside z=1, x=0, y=0 (lon in [-180, 0], lat in [0, 85.05])
+        let (status, _, body) =
+            send_req(&engine, Method::GET, &format!("/pmtiles/point/-90,45?url={url}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let pt: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pt["coordinates"], json!([-90.0, 45.0]));
+        assert_eq!(pt["band_names"], json!(["b1"]));
+        assert_eq!(pt["band_descriptions"], json!(["elevation_m"]));
+        assert_eq!(pt["zoom"], json!(1));
+        let elev = pt["values"][0].as_f64().expect("finite elevation");
+        assert!((elev - 100.0).abs() < 1e-3, "expected ~100.0m, got {elev}");
+    }
 }

@@ -237,6 +237,32 @@ fn is_rgba_format(format: OutputFormat) -> bool {
     )
 }
 
+/// True iff the 256-entry colormap LUT can be emitted via `IndexedU8` (`max(1, floor(t * 255))`).
+/// - Grayscale routes through `Rgba8` (CPU emits unmerged L/LA PNG).
+/// - When `nodata_merged == 1` (including qualitative colormaps like `accent`), `max(1, v)` is
+///   bit-for-bit identical to CPU `nodata_index(v, 1)`.
+/// - When `nodata_merged > 1`, `max(1, v)` differs by `-1` bin for `1 <= v < nodata_merged`;
+///   allow smooth ramps (`Viridis`, `Plasma`, `Terrain`, `Ndvi`) where adjacent bins differ
+///   slightly, and route discrete palettes with a sharp jump before `nodata_merged` through
+///   `Rgba8` to prevent class-boundary color shifts (#1684).
+fn lut_supports_indexed_u8(rgb: &[[u8; 3]; 256]) -> bool {
+    let is_grayscale = rgb.iter().all(|c| c[0] == c[1] && c[1] == c[2]);
+    if is_grayscale {
+        return false;
+    }
+    let nodata_merged = cogzilla_kernel::colormap::build_nodata_plte(rgb).1;
+    if nodata_merged == 1 {
+        return true;
+    }
+    !rgb[..usize::from(nodata_merged)].windows(2).any(|w| {
+        w[0][0]
+            .abs_diff(w[1][0])
+            .max(w[0][1].abs_diff(w[1][1]))
+            .max(w[0][2].abs_diff(w[1][2]))
+            > 8
+    })
+}
+
 fn styled_pixel_output(
     format: OutputFormat,
     return_mask: bool,
@@ -250,6 +276,15 @@ fn styled_pixel_output(
         | OutputFormat::RawRgba => Some(GpuPixelOutput::Rgba8),
         _ => None,
     }
+}
+
+fn styled_pixel_output_for_lut(
+    format: OutputFormat,
+    return_mask: bool,
+    force_rgba: bool,
+    rgb: &[[u8; 3]; 256],
+) -> Option<GpuPixelOutput> {
+    styled_pixel_output(format, return_mask, force_rgba || !lut_supports_indexed_u8(rgb))
 }
 
 fn build_plte_nodata(rgb: &[[u8; 3]; 256]) -> [u8; 768] {
