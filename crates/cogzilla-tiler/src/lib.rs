@@ -22,6 +22,7 @@
 //! | Open and read a single COG | [`CogReader`], [`DatasetReader::read`], [`ReadOpts`], [`RasterBuffer`] |
 //! | Inspect COG metadata & structural validity | [`metadata`], [`metadata::build_cog_info_with_ortho`], [`metadata::build_cog_validate`] |
 //! | Render a styled PNG/WebP/JPEG/NPY tile | [`plan`], [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
+//! | Render XYZ tiles & batches from an opened COG | [`cog`], [`TileRequest`], [`BandRequest`], [`TilerContext::render_tile_with_ortho`], [`TilerContext::render_tiles_batch`] |
 //! | Encode RGBA, 16-bit PNG, NumPy `.npy` & GeoTIFF buffers | [`encode`], [`encode::encode_rgba_output`], [`encode::png_of_16_bits`], [`encode::npy_as_geotiff`] |
 //! | Paint rescaled pixel selections with colormaps & color formulas | [`style`], [`style::Paint`], [`style::rescale_byte`], [`style::formula_levels`] |
 //! | Estimate & cache overview-backed percentile rescale bounds | [`auto_rescale`], [`AutoRescaleCache`], [`auto_rescale::range_from_sketch`], [`auto_rescale::quantile_from_sorted`] |
@@ -32,8 +33,8 @@
 //! | Batch point/profile sampling & COG STAC/DEM analytics | [`analytics`], [`analytics::sample_cog_matrix`], [`analytics::apply_batch_expression`], [`analytics::build_cog_stac_item`] |
 //! | Read a multi-asset COG stack (RGB / SAR) | [`multi_cog`], [`MultiCogReader`], [`BandSelection`], [`cogs_share_base_grid`], [`validate_multi_cog_grid`] |
 //! | Read a Zarr v2/v3 spatiotemporal cube | `ZarrReader`, `ZarrOpenOpts`, `ZarrBandSelection` *(requires `zarr`)* |
-//! | Read a STAC item or multi-epoch stack | `StacReader`, `StacMultiEpochReader`, `StacItem` *(requires `stac`)* |
-//! | Stream and composite a scene mosaic | `MosaicReader`, `MosaicDiffReader`, `MosaicQuery` *(requires `mosaic`)*, [`Selection`] |
+//! | Read a STAC item or multi-epoch stack | `stac`, `StacReader`, `StacMultiEpochReader`, `StacItem` *(requires `stac`)* |
+//! | Stream and composite a scene mosaic | `mosaic`, `MosaicReader`, `MosaicDiffReader`, `MosaicQuery` *(requires `mosaic`)*, [`Selection`] |
 //! | Compute band statistics (CPU/GPU) & histograms | [`band_stats`], [`band_stats::compute_f32_band_stats_with_context`], [`compute_f32_band_stats`] |
 //! | Compute COG & polygon-masked statistics | [`statistics`], [`statistics::compute_statistics_with_options`], [`statistics::compute_statistics_with_options_and_ortho`] |
 //! | Compute dataset & polygon zonal statistics | [`zonal_ext`], [`compute_dataset_zone_stats`], [`compute_dataset_polygon_stats`], [`burn_zones_to_geobox`] |
@@ -170,10 +171,13 @@ pub mod array_type;
 pub mod auto_rescale;
 pub mod band_stats;
 pub mod bbox;
+pub mod cog;
 pub mod contours;
 pub mod encode;
 pub mod geo;
 pub mod metadata;
+#[cfg(feature = "mosaic")]
+pub mod mosaic;
 pub mod multi_cog;
 pub mod ortho;
 pub mod output;
@@ -182,6 +186,8 @@ pub mod plan;
 pub mod pmtiles;
 pub mod point_batch;
 pub mod profile;
+#[cfg(feature = "stac")]
+pub mod stac;
 pub mod statistics;
 pub mod style;
 pub mod vector;
@@ -191,13 +197,8 @@ pub mod zonal_grid;
 // Server-compatibility bridge modules: hidden from public docs and only `pub` when
 // `feature = "server-compat"` is enabled (used exclusively by `cogzilla-server`).
 server_compat_mod!(
-    cog,
-    #[cfg(feature = "mosaic")]
-    mosaic,
     #[cfg(feature = "mosaic")]
     pgstac_ops,
-    #[cfg(feature = "stac")]
-    stac,
     #[cfg(feature = "zarr")]
     #[allow(rustdoc::private_intra_doc_links)]
     zarr,
@@ -246,6 +247,7 @@ pub mod deps {
 }
 
 pub use bytes::Bytes;
+pub use serde_json::Value as JsonValue;
 
 // Core vocabulary re-exports so embedders depending only on `cogzilla-tiler` can open a store,
 // construct a `GeoBox` and `RenderPlan`, and render/read/point/stats without extra crates.
@@ -266,20 +268,22 @@ pub use cogzilla_io::{
     coalesce_ranges,
 };
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
-pub use cogzilla_kernel::pixel_selection::{Selected, Selection};
+pub use cogzilla_kernel::pixel_selection::{
+    Fold, PixelSelectionError, Sample, Selected, Selection,
+};
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
 pub use cogzilla_kernel::{
     ColorFormula, ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,
-    ResampleMode, SpectralExpr,
+    PansharpenParams, ResampleMode, SpectralExpr,
 };
 #[cfg(feature = "parquet")]
 pub use cogzilla_parquet as parquet;
-pub use cogzilla_proj::{CrsModel, ProjError, WEB_MERCATOR_MAX_LAT};
+pub use cogzilla_proj::{CrsModel, ProjError, TileCoord, WEB_MERCATOR_MAX_LAT};
 pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodedTile, OpennessKind,
-    PansharpenMethod, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
+    PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
 };
-pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, geotiff};
+pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, RpcCoeffs, geotiff};
 pub use cogzilla_tms::{
     ALL_TMS, GeoBox, TmsDef, TmsError, auto_utm_epsg, lookup_tms, lookup_tms_or_err,
 };

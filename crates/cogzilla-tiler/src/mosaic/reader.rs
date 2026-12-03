@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use cogzilla_catalog::{CatalogQuery, SceneCatalog, wgs84_bbox_to_3857};
+#[cfg(not(target_arch = "wasm32"))]
 use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat};
@@ -15,9 +16,9 @@ use crate::bbox::render_crs_bbox_style_with_ortho;
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
 use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
-use crate::cog_reader::{
-    CogReader, encode_vector_grid, raster_buffer_to_statistics, vector_sample_geobox,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::cog_reader::{encode_vector_grid, vector_sample_geobox};
+use crate::cog_reader::{CogReader, raster_buffer_to_statistics};
 use crate::encode::{encode_mosaic_rgba_output, raster_content_type};
 use crate::error::TilerError;
 use crate::mosaic::engine::{
@@ -29,7 +30,9 @@ use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
     PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat,
 };
-use crate::reader::{DatasetReader, geobox_geotiff_epsg, render_via_read};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::reader::geobox_geotiff_epsg;
+use crate::reader::{DatasetReader, render_via_read};
 use crate::stac::item::{
     EpochFootprintMode, MAX_STAC_EPOCHS, inspect_temporal_window_expr, rewrite_temporal_window_expr,
 };
@@ -93,7 +96,7 @@ impl Default for MosaicQuery {
 }
 
 /// Result of a fast-path [`MosaicReader::try_render_fast_scenes`] call, including any failed
-/// asset URLs for HTTP `X-Failed-Assets` reporting.
+/// asset URLs skipped during compositing.
 #[derive(Debug, Clone)]
 pub struct MosaicRenderReport {
     /// Encoded tile payload, MIME content type, and execution path.
@@ -102,8 +105,7 @@ pub struct MosaicRenderReport {
     pub failed_assets: Vec<String>,
 }
 
-/// Per-scene point sample returned by [`MosaicReader::point_assets`] (for TiTiler
-/// `/mosaicjson/point/{lon},{lat}` parity).
+/// Per-scene point sample returned by [`MosaicReader::point_assets`].
 #[derive(Debug, Clone)]
 pub struct MosaicAssetPoint {
     /// Scene identifier (STAC item ID, or joined asset href when ID is absent).
@@ -603,9 +605,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
     }
 
     /// Fast-path front-to-back WebMercator XYZ tile render over pre-resolved `scenes`, preserving
-    /// zero-decode JPEG/WebP passthrough, GPU/SIMD per-scene rendering, `color_formula`,
-    /// `!return_mask`, and `X-Failed-Assets` reporting. Returns `Ok(None)` when the request
-    /// requires the general pixel-selection / bbox fold renderer.
+    /// zero-decode JPEG/WebP passthrough, GPU/SIMD per-scene rendering, `color_formula`, and
+    /// failed-asset reporting. Returns `Ok(None)` when the request requires the general
+    /// pixel-selection / bbox fold renderer (for example `scenes.len() > 64`, non-`First`
+    /// selection, `!return_mask`, or non-XYZ geoboxes).
     pub async fn try_render_fast_scenes(
         &self,
         scenes: &[Vec<String>],
@@ -617,6 +620,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         if self.query.pixel_selection != Selection::First
             || self.query.quality_expr.is_some()
             || plan.ortho.is_explicitly_requested()
+            || scenes.len() > crate::mosaic::engine::MAX_MOSAIC_SCENES_PER_TILE
         {
             return Ok(None);
         }
@@ -672,9 +676,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             format: if needs_rgba_post { OutputFormat::RawRgba } else { fmt },
             unscale: plan.unscale,
         };
-        let (raw, failed_assets) = self
+        let (raw, failed_assets, path) = self
             .ctx
-            .render_mosaic_scenes_style_with_report(scenes, dispatch)
+            .render_mosaic_scenes_style_with_report_and_path(scenes, dispatch)
             .await?;
         let bytes = if needs_rgba_post {
             let dim = geobox.width as usize;
@@ -692,15 +696,14 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             output: EncodedOutput {
                 bytes,
                 content_type: crate::encode::raster_content_type(fmt),
-                path: RenderPath::FusedCpu,
+                path,
             },
             failed_assets,
         }))
     }
 
     /// Sample each intersecting scene at `(lon, lat)` (with pre-computed WebMercator `(mx, my)`),
-    /// returning per-scene point values via [`CogReader::point`] (for TiTiler `/mosaicjson/point`
-    /// parity).
+    /// returning per-scene point values via [`CogReader::point`].
     pub async fn point_assets(
         &self,
         lon: f64,
@@ -1531,7 +1534,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
     }
 }
 
-/// One temporal window specification (`datetime_a..d`) for [`MosaicDiffReader`].
+/// One temporal window specification for [`MosaicDiffReader`].
 #[derive(Debug, Clone)]
 pub struct MosaicWindowSpec {
     /// RFC 3339 timestamp or `"start/end"` interval for this temporal window.
@@ -1553,7 +1556,7 @@ impl MosaicWindowSpec {
     }
 }
 
-/// Multi-window (`2..=4` ordered windows `datetime_a..d`) mosaic change-detection reader
+/// Multi-window (`2..=4` ordered temporal windows) mosaic change-detection reader
 /// supporting `t1_`..`t4_` `ExprVM` change expressions (`dNBR`, `dNDVI`, `where(...)` `Union` mode)
 /// over any [`SceneCatalog`] (including `cogzilla_catalog::GeoparquetCatalog`).
 pub struct MosaicDiffReader<S: CogBlockStore, C: SceneCatalog + ?Sized = dyn SceneCatalog> {

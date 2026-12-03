@@ -1001,7 +1001,7 @@ mod tests {
     use crate::algorithms::{ALGORITHMS, AlgorithmId};
     use crate::auto_rescale::AutoRescaleCache;
     #[cfg(any(feature = "stac", feature = "mosaic"))]
-    use crate::cog::CatalogCaches;
+    use crate::context::CatalogCaches;
     use crate::cog::{EngineStats, TilerContext};
     #[cfg(feature = "mosaic")]
     use crate::mosaic::MosaicQuery;

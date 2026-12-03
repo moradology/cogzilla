@@ -233,7 +233,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> std::fmt::Debug for StacReader<S, Z> {
 }
 
 impl<S: CogBlockStore, Z: ZarrByteStore> StacReader<S, Z> {
-    /// Construct a [`StacReader`] from already-opened raster assets (preserving server caches,
+    /// Construct a [`StacReader`] from already-opened raster assets (preserving caches,
     /// Zarr selection options, and expanded per-slot band indices).
     pub fn from_opened(
         ctx: Arc<TilerContext<S>>,
@@ -268,7 +268,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> StacReader<S, Z> {
     }
 
     /// Sample every asset concurrently at `(lon, lat)`, preserving all bands of each asset
-    /// (needed by HTTP `/stac/point/{lon},{lat}` when assets are multi-band COGs).
+    /// (useful when assets are multi-band COGs).
     pub async fn point_per_asset(
         &self,
         lon: f64,
