@@ -331,7 +331,7 @@ pub fn apply_array_asked<Q, A: StacAssetLike>(
                 _ => rule.kind(&reads, expression_override.or(expression.as_deref())),
             };
             let rounding = kind.and_then(|k| rule.rounding(k));
-            let nodata_fill = if matches!(rule, ArrayRule::Data { .. })
+            let nodata_fill = if matches!(rule, ArrayRule::Data { unscale: false, .. })
                 && expression_override.or(expression.as_deref()).is_none()
             {
                 query_nodata.or_else(|| assets[0].asset_nodata_f64())
@@ -721,6 +721,44 @@ mod tests {
             |_, _, _| Some(Bytes::from_static(b"painted")),
         );
         assert_eq!(painted, Bytes::from_static(b"painted"));
+    }
+
+    #[test]
+    fn apply_array_asked_unscale_return_mask_false_preserves_nan_nodata() {
+        // When unscale=true and return_mask=false, invalid pixels must remain NaN instead of
+        // being filled with the raw pre-unscale integer nodata sentinel.
+        let npy = make_f32_npy(&[vec![1.5, f32::NAN, 3.25, 4.0]], 2, 2);
+        let assets = [MockAsset { sample_type: SampleType::Int16, nodata: Some(-9999.0) }];
+
+        let q_unscale = MockQuery { unscale: true, ..MockQuery::default() };
+        let asked = build_array_asked(
+            &q_unscale,
+            Some(&"a.npy"),
+            vec![],
+            None,
+            false,
+            None,
+            Some(-9999.0),
+            None,
+        );
+        let out = apply_array_asked(
+            asked,
+            &assets,
+            None,
+            npy,
+            |_| GeoTiffWriteOptions::default(),
+            |_, _, _| None,
+        );
+        assert!(out.windows(4).any(|w| w == b"<f4'"), "unscaled Int16 promotes to float32");
+        let tail = &out[out.len() - 16..];
+        let vals: Vec<f32> = tail
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(vals[0], 1.5);
+        assert!(vals[1].is_nan(), "expected NaN for invalid pixel under unscale=true, got {}", vals[1]);
+        assert_eq!(vals[2], 3.25);
+        assert_eq!(vals[3], 4.0);
     }
 
     #[tokio::test]
