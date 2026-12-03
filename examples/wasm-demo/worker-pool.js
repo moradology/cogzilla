@@ -6,8 +6,8 @@ import { SharedFetchPool } from './shared-fetch-pool.js';
  *
  * - Compiles the `.wasm` binary once on the main thread via `WebAssembly.compileStreaming`
  *   and shares the compiled `WebAssembly.Module` across all workers.
- * - Start-on-first-ready-worker (`#1409`): resolves `create()` as soon as worker 0 is ready
- *   while workers `1..N-1` finish instantiating in the background (cutting cold-start ready
+ * - Start-on-first-ready-worker (`#1409`): resolves `create()` as soon as any worker is ready
+ *   while remaining workers finish instantiating in the background (cutting cold-start ready
  *   time and avoiding duplicate origin fetches across cold workers).
  * - Divides the aggregate decoded-block cache budget (`64 MiB / N`) across workers (`#1409`).
  * - Shares a main-thread `SharedFetchPool` across all workers (`#1385`) to eliminate
@@ -60,11 +60,13 @@ async function compileWasmOnce(wasmUrl) {
 }
 
 class WorkerClient {
-  constructor(worker, fetchPool) {
+  constructor(worker, fetchPool, onCrash = null) {
     this.worker = worker;
     this.fetchPool = fetchPool;
+    this._onCrash = onCrash;
     this.ready = false;
     this.draining = false;
+    this._terminated = false;
     this.nextId = 1;
     this.pending = new Map();
     this.fetchControllers = new Map();
@@ -91,9 +93,21 @@ class WorkerClient {
       else entry.reject(new Error(error || 'Worker error'));
     };
     worker.onerror = (event) => {
-      const err = new Error(event.message || 'Worker runtime error');
+      if (this._terminated) return;
+      this._terminated = true;
+      this.ready = false;
+      this.draining = false;
+      for (const ac of this.fetchControllers.values()) ac.abort();
+      this.fetchControllers.clear();
+      const err = new Error(event?.message || 'Worker runtime error');
       for (const entry of this.pending.values()) entry.reject(err);
       this.pending.clear();
+      try {
+        this.worker.terminate();
+      } catch {
+        // Ignore terminate errors on already-crashed workers
+      }
+      if (this._onCrash) this._onCrash(this, err);
     };
   }
 
@@ -145,19 +159,31 @@ class WorkerClient {
   }
 
   callWithId(payload, transfer = []) {
+    if (this._terminated) {
+      return { id: 0, promise: Promise.reject(new Error('Worker terminated')) };
+    }
     const id = this.nextId++;
     const promise = new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.worker.postMessage({ ...payload, id }, transfer);
+      try {
+        this.worker.postMessage({ ...payload, id }, transfer);
+      } catch (err) {
+        this.pending.delete(id);
+        reject(err);
+      }
     });
     return { id, promise };
   }
 
   cancelRender(targetId) {
+    if (this._terminated) return;
     this.worker.postMessage({ op: 'cancel_render', targetId });
   }
 
   terminate() {
+    this._terminated = true;
+    this.ready = false;
+    this.draining = false;
     for (const ac of this.fetchControllers.values()) ac.abort();
     this.fetchControllers.clear();
     this.worker.terminate();
@@ -166,6 +192,8 @@ class WorkerClient {
     this.pending.clear();
   }
 }
+
+export { WorkerClient };
 
 export class CogzillaWorkerPool {
   constructor({
@@ -176,6 +204,7 @@ export class CogzillaWorkerPool {
     blockCacheBytes,
     compressedRangeCacheBytes,
     fetchPool,
+    createClient = null,
   }) {
     this.clients = clients;
     this._workerUrl = workerUrl;
@@ -184,10 +213,24 @@ export class CogzillaWorkerPool {
     this._blockCacheBytes = blockCacheBytes;
     this._compressedRangeCacheBytes = compressedRangeCacheBytes;
     this._fetchPool = fetchPool;
+    this._createClient =
+      createClient ||
+      ((onCrash) =>
+        new WorkerClient(
+          new Worker(this._workerUrl, { type: 'module' }),
+          this._fetchPool,
+          onCrash,
+        ));
+    this._terminated = false;
+    this._replacingSlots = new Set();
+    this._crashHistory = new Map(); // slotIdx -> { count, windowStart }
+    this._stateEpoch = 0;
+    this._clearEpoch = 0;
     this._localCogs = new Map(); // vurl -> Uint8Array (non-Blob fallback)
     this._localFiles = new Map(); // vurl -> Blob (zero linear-memory copy)
     this._compiledOptions = new Set(); // active poolHandle objects
     this._readyPromise = Promise.resolve();
+    this._compilePending = new WeakMap(); // poolHandle -> Map<client, Promise>
   }
 
   get size() {
@@ -234,20 +277,6 @@ export class CogzillaWorkerPool {
           : Math.max(1024 * 1024, Math.floor((16 * 1024 * 1024) / count));
 
     const clients = [];
-    for (let i = 0; i < count; i++) {
-      const worker = new Worker(workerUrl, { type: 'module' });
-      clients.push(new WorkerClient(worker, fetchPool));
-    }
-
-    const initMsg = {
-      op: 'init',
-      jsUrl,
-      module: compiled,
-      blockCacheBytes,
-      compressedRangeCacheBytes: perWorkerCompressedBytes,
-      useSharedFetch: !!fetchPool,
-    };
-
     const pool = new CogzillaWorkerPool({
       clients,
       workerUrl,
@@ -259,48 +288,223 @@ export class CogzillaWorkerPool {
     });
 
     try {
-      // Wait for worker 0 first so the first viewport can start immediately (#1409)
-      await clients[0].call(initMsg);
-      clients[0].ready = true;
+      for (let i = 0; i < count; i++) {
+        clients.push(pool._spawnClient(i));
+      }
     } catch (err) {
-      for (const c of clients) c.terminate();
+      pool.terminate();
       throw err;
     }
 
-    const restPromises = clients.slice(1).map(async (c, offset) => {
-      const idx = offset + 1;
-      await c.call(initMsg);
-      await pool._syncWorkerState(c, idx);
-      c.ready = true;
-    });
-    pool._readyPromise = Promise.all(restPromises).then(() => undefined);
+    const initPromises = clients.map((c, idx) => pool._initAndSyncClient(c, idx));
+    pool._readyPromise = Promise.allSettled(initPromises).then(() => undefined);
 
-    if (!startOnFirstReady) {
-      await pool._readyPromise;
+    if (startOnFirstReady) {
+      try {
+        // Resolve as soon as ANY worker initializes (no Worker 0 startup SPOF).
+        await Promise.any(initPromises);
+      } catch (err) {
+        pool.terminate();
+        throw err instanceof AggregateError ? err.errors[0] : err;
+      }
+    } else {
+      const results = await Promise.allSettled(initPromises);
+      if (!pool.clients.some((c) => c.ready && !c._terminated)) {
+        pool.terminate();
+        const firstErr = results.find((r) => r.status === 'rejected')?.reason;
+        throw firstErr || new Error('All workers failed to initialize');
+      }
     }
     return pool;
   }
 
-  async _syncWorkerState(client, idx) {
-    for (const [vurl, u8] of this._localCogs.entries()) {
-      const copy = u8.slice();
-      await client.call({ op: 'register_local_cog', vurl, bytes: copy }, [copy.buffer]);
+  _initMessage() {
+    return {
+      op: 'init',
+      jsUrl: this._jsUrl,
+      module: this._compiled,
+      blockCacheBytes: this._blockCacheBytes,
+      compressedRangeCacheBytes: this._compressedRangeCacheBytes,
+      useSharedFetch: !!this._fetchPool,
+    };
+  }
+
+  _spawnClient(idx) {
+    return this._createClient((deadClient) => {
+      void this._handleWorkerCrash(idx, deadClient);
+    });
+  }
+
+  async _initAndSyncClient(client, idx) {
+    try {
+      await client.call(this._initMessage());
+      await this._syncWorkerState(client, idx, { markReady: true });
+      if (this._terminated || client._terminated || this.clients[idx] !== client) {
+        client.ready = false;
+        client.draining = false;
+        client.terminate();
+        return;
+      }
+    } catch (err) {
+      client.ready = false;
+      client.draining = false;
+      try {
+        client.terminate();
+      } catch {
+        // Ignore terminate error on failed worker
+      }
+      throw err;
     }
-    for (const [vurl, file] of this._localFiles.entries()) {
-      await client.call({ op: 'register_local_file', vurl, file });
-    }
+  }
+
+  async _handleWorkerCrash(idx, deadClient) {
+    if (this._terminated || this.clients[idx] !== deadClient) return;
     for (const poolHandle of this._compiledOptions) {
-      const h = await client.call({
-        op: 'compile_options',
-        kind: poolHandle.kind,
-        optsJson: poolHandle.optsJson,
-      });
-      poolHandle.handles[idx] = h;
+      poolHandle.handles[idx] = null;
+    }
+    // Only auto-replace workers that have completed initial startup; startup failures are
+    // handled directly by `create()` / `whenAllReady()` without spawning untracked workers.
+    if (!deadClient._everReady) return;
+    if (this._replacingSlots.has(idx)) return;
+
+    // Bound automatic respawns per slot (max 3 crashes per 10 s window) to prevent
+    // infinite worker-creation loops on deterministic post-startup crashes.
+    const MAX_CRASH_RETRIES = 3;
+    const CRASH_WINDOW_MS = 10_000;
+    const recordCrash = () => {
+      const now = Date.now();
+      let hist = this._crashHistory.get(idx);
+      if (!hist || now - hist.windowStart > CRASH_WINDOW_MS) {
+        hist = { count: 0, windowStart: now };
+      }
+      hist.count += 1;
+      this._crashHistory.set(idx, hist);
+      return hist.count;
+    };
+
+    const attempt = recordCrash();
+    if (attempt > MAX_CRASH_RETRIES) return;
+
+    this._replacingSlots.add(idx);
+    try {
+      if (attempt > 1) {
+        await new Promise((r) => setTimeout(r, 25 * attempt));
+        if (this._terminated || this.clients[idx] !== deadClient) return;
+      }
+      for (const poolHandle of this._compiledOptions) {
+        poolHandle.handles[idx] = null;
+      }
+      const fresh = this._spawnClient(idx);
+      this.clients[idx] = fresh;
+      await this._initAndSyncClient(fresh, idx);
+    } catch {
+      // Replacement failed during init/sync: record the replacement failure, clear any partial
+      // handles written during replay, and leave the slot cleanly retired.
+      recordCrash();
+      for (const poolHandle of this._compiledOptions) {
+        poolHandle.handles[idx] = null;
+      }
+    } finally {
+      this._replacingSlots.delete(idx);
+    }
+  }
+
+  _ensureCompiledOnClient(client, idx, poolHandle) {
+    if (poolHandle._dropped || !this._compiledOptions.has(poolHandle)) {
+      return Promise.resolve(null);
+    }
+    if (poolHandle.handles[idx] != null) return Promise.resolve(poolHandle.handles[idx]);
+    let byClient = this._compilePending.get(poolHandle);
+    if (!byClient) {
+      byClient = new WeakMap();
+      this._compilePending.set(poolHandle, byClient);
+    }
+    let pending = byClient.get(client);
+    if (!pending) {
+      pending = client
+        .call({
+          op: 'compile_options',
+          kind: poolHandle.kind,
+          optsJson: poolHandle.optsJson,
+        })
+        .then((h) => {
+          if (
+            !poolHandle._dropped &&
+            this.clients[idx] === client &&
+            this._compiledOptions.has(poolHandle)
+          ) {
+            poolHandle.handles[idx] = h;
+          } else if (h != null) {
+            // Option was dropped or worker replaced while compile was in flight; dispose leak.
+            client.call({ op: 'drop_options', kind: poolHandle.kind, handle: h }).catch(() => {});
+          }
+          return h;
+        })
+        .finally(() => {
+          byClient.delete(client);
+        });
+      byClient.set(client, pending);
+    }
+    return pending;
+  }
+
+  async _syncWorkerState(client, idx, { markReady = false, clearDraining = false } = {}) {
+    // Incrementally sync local files/COGs and compiled options until `_stateEpoch` stabilizes.
+    // Only send `clear_caches` when `_clearEpoch` advances so concurrent file/option additions
+    // converge cleanly without clearing and replaying already-synced state.
+    let syncedEpoch = -1;
+    let syncedClearEpoch = this._clearEpoch;
+    const syncedCogs = new Map();
+    const syncedFiles = new Map();
+    const syncedOptions = new Set();
+    while (syncedEpoch !== this._stateEpoch) {
+      if (this._terminated || client._terminated || this.clients[idx] !== client) return;
+      const targetEpoch = this._stateEpoch;
+      if (this._clearEpoch !== syncedClearEpoch) {
+        const nextClearEpoch = this._clearEpoch;
+        await client.call({ op: 'clear_caches' });
+        syncedClearEpoch = nextClearEpoch;
+        syncedCogs.clear();
+        syncedFiles.clear();
+        syncedOptions.clear();
+        for (const poolHandle of this._compiledOptions) {
+          poolHandle.handles[idx] = null;
+        }
+      }
+      for (const [vurl, u8] of Array.from(this._localCogs.entries())) {
+        if (syncedCogs.get(vurl) === u8) continue;
+        const copy = u8.slice();
+        await client.call({ op: 'register_local_cog', vurl, bytes: copy }, [copy.buffer]);
+        syncedCogs.set(vurl, u8);
+      }
+      for (const [vurl, file] of Array.from(this._localFiles.entries())) {
+        if (syncedFiles.get(vurl) === file) continue;
+        await client.call({ op: 'register_local_file', vurl, file });
+        syncedFiles.set(vurl, file);
+      }
+      for (const poolHandle of Array.from(this._compiledOptions)) {
+        if (syncedOptions.has(poolHandle) && poolHandle.handles[idx] != null) continue;
+        await this._ensureCompiledOnClient(client, idx, poolHandle);
+        syncedOptions.add(poolHandle);
+      }
+      syncedEpoch = targetEpoch;
+    }
+    // Transition readiness/draining synchronously after the epoch check with zero intervening
+    // microtasks so concurrent state mutations cannot slip into the gap.
+    if (this._terminated || client._terminated || this.clients[idx] !== client) return;
+    if (markReady) {
+      client.draining = false;
+      client.ready = true;
+      client._everReady = true;
+    } else if (clearDraining) {
+      client.draining = false;
     }
   }
 
   _firstReadyClient() {
-    return this.clients.find((c) => c.ready && !c.draining) || this.clients[0];
+    const ready = this.clients.find((c) => c.ready && !c.draining);
+    if (!ready) throw new Error('No ready workers available');
+    return ready;
   }
 
   async openCog(url) {
@@ -312,6 +516,7 @@ export class CogzillaWorkerPool {
   }
 
   async registerLocalCog(vurl, bytes) {
+    if (this._terminated) throw new Error('Worker pool terminated');
     const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     // Prefer a single Blob shared across all workers via Blob.slice() so multi-MB local COGs
     // stay out of every worker's WASM linear memory (avoiding N× permanent linear-memory copies).
@@ -320,10 +525,11 @@ export class CogzillaWorkerPool {
       return;
     }
     this._localCogs.set(vurl, u8);
-    // Send to every current worker (ignoring rejections if a draining worker is terminated
-    // mid-flight, since `_syncWorkerState` replays `_localCogs` onto its replacement).
+    this._stateEpoch += 1;
+    // Send to every ready non-draining worker (draining/initializing workers pick it up via `_syncWorkerState`).
     await Promise.all(
       this.clients.map((c) => {
+        if (!c.ready || c.draining) return Promise.resolve();
         const copy = u8.slice();
         return c
           .call({ op: 'register_local_cog', vurl, bytes: copy }, [copy.buffer])
@@ -340,40 +546,100 @@ export class CogzillaWorkerPool {
    * worker reads only the requested COG byte ranges via `Blob.slice()`.
    */
   async registerLocalFile(vurl, file) {
+    if (this._terminated) throw new Error('Worker pool terminated');
     this._localFiles.set(vurl, file);
-    // Send to every current worker (ignoring rejections only if a draining worker is terminated
-    // mid-flight, since `_syncWorkerState` replays `_localFiles` onto its replacement).
+    this._stateEpoch += 1;
+    // Send to every ready non-draining worker (draining/initializing/retired workers are skipped;
+    // initializing/replacing workers replay `_localFiles` via `_syncWorkerState`).
     await Promise.all(
-      this.clients.map((c) =>
-        c.call({ op: 'register_local_file', vurl, file }).catch((err) => {
+      this.clients.map((c) => {
+        if (!c.ready || c.draining) return Promise.resolve();
+        return c.call({ op: 'register_local_file', vurl, file }).catch((err) => {
           if (c.draining || !c.ready) return;
           throw err;
-        }),
-      ),
+        });
+      }),
     );
   }
 
   async compileOptions(kind, optsJson) {
+    const firstIdx = this.clients.findIndex((c) => c.ready && !c.draining);
+    if (firstIdx < 0) {
+      throw new Error('No ready workers available to compile options');
+    }
     const handles = new Array(this.clients.length).fill(null);
-    await Promise.all(
-      this.clients.map(async (c, idx) => {
-        if (!c.ready) return;
-        handles[idx] = await c.call({ op: 'compile_options', kind, optsJson });
-      }),
-    );
     const poolHandle = { kind, optsJson, handles };
+
+    // Validate on the first ready worker BEFORE publishing into `_compiledOptions`, so
+    // malformed options JSON can never enter another worker's startup replay and retire it.
+    const firstClient = this.clients[firstIdx];
+    const clearEpoch = this._clearEpoch;
+    const h0 = await firstClient.call({ op: 'compile_options', kind, optsJson });
+    if (this._clearEpoch !== clearEpoch) {
+      if (h0 != null && !firstClient._terminated) {
+        firstClient.call({ op: 'drop_options', kind, handle: h0 }).catch(() => {});
+      }
+      throw new Error('Render options invalidated by clearCaches during compilation');
+    }
+    if (this._terminated || firstClient._terminated || this.clients[firstIdx] !== firstClient) {
+      if (h0 != null && !firstClient._terminated) {
+        firstClient.call({ op: 'drop_options', kind, handle: h0 }).catch(() => {});
+      }
+      throw new Error('Worker terminated while compiling options');
+    }
+    poolHandle.handles[firstIdx] = h0;
+
+    // Publish so any late-initializing or recycling worker picks up `poolHandle` during replay.
     this._compiledOptions.add(poolHandle);
+    this._stateEpoch += 1;
+    try {
+      await Promise.all(
+        this.clients.map(async (c, idx) => {
+          if (idx === firstIdx && poolHandle.handles[idx] != null) return;
+          if (!c.ready || c.draining) return;
+          try {
+            await this._ensureCompiledOnClient(c, idx, poolHandle);
+          } catch (err) {
+            if (c.draining || !c.ready || c._terminated || this.clients[idx] !== c) return;
+            throw err;
+          }
+        }),
+      );
+    } catch (err) {
+      await this.dropOptions(poolHandle);
+      throw err;
+    }
+    if (poolHandle._dropped) {
+      throw new Error('Render options invalidated by clearCaches during compilation');
+    }
+    if (
+      !poolHandle.handles.some(
+        (h, i) =>
+          h != null &&
+          this.clients[i]?.ready &&
+          !this.clients[i]?.draining &&
+          !this.clients[i]?._terminated,
+      )
+    ) {
+      await this.dropOptions(poolHandle);
+      throw new Error('No ready workers remained after compiling options');
+    }
     return poolHandle;
   }
 
   async dropOptions(poolHandle) {
-    if (!poolHandle || !poolHandle.handles) return;
+    if (!poolHandle || !poolHandle.handles || poolHandle._dropped) return;
+    poolHandle._dropped = true;
     this._compiledOptions.delete(poolHandle);
+    this._stateEpoch += 1;
+    const snapshot = poolHandle.handles.slice();
+    poolHandle.handles.fill(null);
     await Promise.all(
       this.clients.map((c, idx) => {
-        if (!c.ready || poolHandle.handles[idx] == null) return Promise.resolve();
+        const h = snapshot[idx];
+        if (c._terminated || h == null) return Promise.resolve();
         return c
-          .call({ op: 'drop_options', kind: poolHandle.kind, handle: poolHandle.handles[idx] })
+          .call({ op: 'drop_options', kind: poolHandle.kind, handle: h })
           .catch(() => {});
       }),
     );
@@ -394,7 +660,10 @@ export class CogzillaWorkerPool {
       const fallback = this.clients.findIndex(
         (c, i) => c.ready && !c.draining && poolHandle.handles[i] != null,
       );
-      idx = fallback >= 0 ? fallback : 0;
+      if (fallback < 0) {
+        throw new Error('No ready workers available with compiled render options');
+      }
+      idx = fallback;
     }
     const handle = poolHandle.handles[idx];
     const { id: reqId, promise: p } = this.clients[idx].callWithId({
@@ -464,29 +733,55 @@ export class CogzillaWorkerPool {
       if (this.clients.filter((w) => w.ready && !w.draining).length <= minReadyToKeep) continue;
       // Exclude from new dispatch BEFORE awaiting `cache_stats` to prevent termination races
       c.draining = true;
-      const st = await c.call({ op: 'cache_stats' }).catch(() => null);
-      if (!st || (st.memory_bytes || 0) <= maxWorkerBytes || c.inFlightCount > 0) {
+      const epochBeforeProbe = this._stateEpoch;
+      let replaced = false;
+      try {
+        const st = await c.call({ op: 'cache_stats' }).catch(() => null);
+        // Recheck peer availability AFTER awaiting `cache_stats` so we never terminate
+        // the last healthy worker if a peer crashed while we were probing.
+        const healthyPeers = this.clients.filter((w) => w.ready && !w.draining).length;
+        if (
+          !st ||
+          (st.memory_bytes || 0) <= maxWorkerBytes ||
+          c.inFlightCount > 0 ||
+          healthyPeers < minReadyToKeep
+        ) {
+          if (this._stateEpoch !== epochBeforeProbe && this.clients[i] === c && c.ready) {
+            try {
+              await this._syncWorkerState(c, i, { clearDraining: true });
+            } catch {
+              // Replay failed after probe: worker state is stale, so retire it rather than
+              // returning it to the routable pool.
+              if (this.clients[i] === c) {
+                c.ready = false;
+                c.draining = false;
+                c.terminate();
+                for (const poolHandle of this._compiledOptions) {
+                  poolHandle.handles[i] = null;
+                }
+              }
+            }
+          } else {
+            c.draining = false;
+          }
+          continue;
+        }
+        c.ready = false;
         c.draining = false;
-        continue;
+        c.terminate();
+        for (const poolHandle of this._compiledOptions) {
+          poolHandle.handles[i] = null;
+        }
+        const fresh = this._spawnClient(i);
+        this.clients[i] = fresh;
+        replaced = true;
+        await this._initAndSyncClient(fresh, i);
+        recycled += 1;
+      } catch {
+        if (!replaced && this.clients[i] === c) {
+          c.draining = false;
+        }
       }
-      c.ready = false;
-      c.terminate();
-      const fresh = new WorkerClient(
-        new Worker(this._workerUrl, { type: 'module' }),
-        this._fetchPool,
-      );
-      this.clients[i] = fresh;
-      await fresh.call({
-        op: 'init',
-        jsUrl: this._jsUrl,
-        module: this._compiled,
-        blockCacheBytes: this._blockCacheBytes,
-        compressedRangeCacheBytes: this._compressedRangeCacheBytes,
-        useSharedFetch: !!this._fetchPool,
-      });
-      await this._syncWorkerState(fresh, i);
-      fresh.ready = true;
-      recycled += 1;
     }
     return recycled;
   }
@@ -516,13 +811,29 @@ export class CogzillaWorkerPool {
   async clearCaches() {
     this._localFiles.clear();
     this._localCogs.clear();
+    for (const poolHandle of this._compiledOptions) {
+      poolHandle._dropped = true;
+      poolHandle.handles.fill(null);
+    }
+    this._compiledOptions.clear();
+    this._stateEpoch += 1;
+    this._clearEpoch += 1;
     this._fetchPool?.clearCache();
-    await Promise.all(
-      this.clients.filter((c) => c.ready).map((c) => c.call({ op: 'clear_caches' })),
-    );
+    // Dispatch worker `clear_caches` messages synchronously BEFORE any `await` so
+    // subsequent `compileOptions`/`registerLocalFile` calls cannot race ahead of the clear.
+    const workerClears = this.clients
+      .filter((c) => c.ready && !c._terminated)
+      .map((c) =>
+        c.call({ op: 'clear_caches' }).catch((err) => {
+          if (!c.ready || c._terminated) return;
+          throw err;
+        }),
+      );
+    await Promise.all(workerClears);
   }
 
   terminate() {
+    this._terminated = true;
     for (const c of this.clients) c.terminate();
   }
 }
