@@ -22,6 +22,7 @@
 //! | Open and read a single COG | [`CogReader`], [`DatasetReader::read`], [`ReadOpts`], [`RasterBuffer`] |
 //! | Inspect COG metadata & structural validity | [`metadata`], [`metadata::build_cog_info_with_ortho`], [`metadata::build_cog_validate`] |
 //! | Render a styled PNG/WebP/JPEG/NPY tile | [`plan`], [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
+//! | Render XYZ tiles & batches from an opened COG | [`cog`], [`TileRequest`], [`BandRequest`], [`TilerContext::render_tile_with_ortho`], [`TilerContext::render_tiles_batch`] |
 //! | Encode RGBA, 16-bit PNG, NumPy `.npy` & GeoTIFF buffers | [`encode`], [`encode::encode_rgba_output`], [`encode::png_of_16_bits`], [`encode::npy_as_geotiff`] |
 //! | Paint rescaled pixel selections with colormaps & color formulas | [`style`], [`style::Paint`], [`style::rescale_byte`], [`style::formula_levels`] |
 //! | Estimate & cache overview-backed percentile rescale bounds | [`auto_rescale`], [`AutoRescaleCache`], [`auto_rescale::range_from_sketch`], [`auto_rescale::quantile_from_sorted`] |
@@ -170,6 +171,7 @@ pub mod array_type;
 pub mod auto_rescale;
 pub mod band_stats;
 pub mod bbox;
+pub mod cog;
 pub mod contours;
 pub mod encode;
 pub mod geo;
@@ -191,7 +193,6 @@ pub mod zonal_grid;
 // Server-compatibility bridge modules: hidden from public docs and only `pub` when
 // `feature = "server-compat"` is enabled (used exclusively by `cogzilla-server`).
 server_compat_mod!(
-    cog,
     #[cfg(feature = "mosaic")]
     mosaic,
     #[cfg(feature = "mosaic")]
@@ -270,11 +271,11 @@ pub use cogzilla_kernel::pixel_selection::{Selected, Selection};
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
 pub use cogzilla_kernel::{
     ColorFormula, ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,
-    ResampleMode, SpectralExpr,
+    PansharpenParams, ResampleMode, SpectralExpr,
 };
 #[cfg(feature = "parquet")]
 pub use cogzilla_parquet as parquet;
-pub use cogzilla_proj::{CrsModel, ProjError, WEB_MERCATOR_MAX_LAT};
+pub use cogzilla_proj::{CrsModel, ProjError, TileCoord, WEB_MERCATOR_MAX_LAT};
 pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodedTile, OpennessKind,
     PansharpenMethod, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
