@@ -34,7 +34,7 @@
 //! | Read a multi-asset COG stack (RGB / SAR) | [`multi_cog`], [`MultiCogReader`], [`BandSelection`], [`cogs_share_base_grid`], [`validate_multi_cog_grid`] |
 //! | Read a Zarr v2/v3 spatiotemporal cube | `ZarrReader`, `ZarrOpenOpts`, `ZarrBandSelection` *(requires `zarr`)* |
 //! | Read a STAC item or multi-epoch stack | `stac`, `StacReader`, `StacMultiEpochReader`, `StacItem` *(requires `stac`)* |
-//! | Stream and composite a scene mosaic | `MosaicReader`, `MosaicDiffReader`, `MosaicQuery` *(requires `mosaic`)*, [`Selection`] |
+//! | Stream and composite a scene mosaic | `mosaic`, `MosaicReader`, `MosaicDiffReader`, `MosaicQuery` *(requires `mosaic`)*, [`Selection`] |
 //! | Compute band statistics (CPU/GPU) & histograms | [`band_stats`], [`band_stats::compute_f32_band_stats_with_context`], [`compute_f32_band_stats`] |
 //! | Compute COG & polygon-masked statistics | [`statistics`], [`statistics::compute_statistics_with_options`], [`statistics::compute_statistics_with_options_and_ortho`] |
 //! | Compute dataset & polygon zonal statistics | [`zonal_ext`], [`compute_dataset_zone_stats`], [`compute_dataset_polygon_stats`], [`burn_zones_to_geobox`] |
@@ -176,6 +176,8 @@ pub mod contours;
 pub mod encode;
 pub mod geo;
 pub mod metadata;
+#[cfg(feature = "mosaic")]
+pub mod mosaic;
 pub mod multi_cog;
 pub mod ortho;
 pub mod output;
@@ -195,8 +197,6 @@ pub mod zonal_grid;
 // Server-compatibility bridge modules: hidden from public docs and only `pub` when
 // `feature = "server-compat"` is enabled (used exclusively by `cogzilla-server`).
 server_compat_mod!(
-    #[cfg(feature = "mosaic")]
-    mosaic,
     #[cfg(feature = "mosaic")]
     pgstac_ops,
     #[cfg(feature = "zarr")]
@@ -268,7 +268,9 @@ pub use cogzilla_io::{
     coalesce_ranges,
 };
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
-pub use cogzilla_kernel::pixel_selection::{Selected, Selection};
+pub use cogzilla_kernel::pixel_selection::{
+    Fold, PixelSelectionError, Sample, Selected, Selection,
+};
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
 pub use cogzilla_kernel::{
     ColorFormula, ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,
