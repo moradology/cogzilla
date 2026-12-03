@@ -12,11 +12,11 @@ use cogzilla_tiler::metadata::{build_cog_info_geojson_with_ortho, build_cog_info
 use cogzilla_tiler::statistics::compute_statistics_with_options_and_ortho;
 use crate::engine::{BandRequest, EngineError, TileEngine};
 use crate::http::{RequestCtx, Resp};
-use crate::http::array_resolve::{ArrayAsked, array_asked, cog_array_in_its_type, cog_tile_in_its_type, finalize_image_output, geotiff_stage_options};
+use crate::http::array_resolve::{ArrayAsked, array_asked, cog_array_in_its_type, cog_tile_in_its_type, finalize_image_output_with_nodata, geotiff_stage_options};
 use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, aspect_preserving_dims, build_band_request_from_style, build_render_style, resolve_bbox_query_dims_with_ortho, resolve_resample};
-use crate::http::format::{GEOTIFF_CONTENT_TYPE, data_band_count, geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type, wrap_geotiff_fmt};
+use crate::http::format::{GEOTIFF_CONTENT_TYPE, data_band_count, geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type, wrap_geotiff_fmt_with_nodata};
 use crate::http::geo::{bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat, dataset_native_crs_and_bounds_with_ortho, reproject_wgs84_bounds, tile_intersects_cog_with_ortho};
-use crate::http::ogc::{FinalizeOutputSpec, OgcTilesetParams, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams, apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, effective_bbox_max_size, finalize_prepared_render_style, reads_type, utc_now_rfc3339};
+use crate::http::ogc::{FinalizeOutputSpec, OgcTilesetParams, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams, apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, effective_bbox_max_size, finalize_prepared_render_style, reads_type, resolve_geotiff_nodata, utc_now_rfc3339};
 use crate::http::parsing::{apply_info_bounds_crs_with_native, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_wxh_ext, parse_y_scale_ext, percent_decode, project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{ensure_sources_fresh_for_cache, open_query_urls, open_query_urls_exact, parse_feature_mask_or_null, plain_resp, read_limited_body, resolve_custom_lut, run_feature_collection_stats};
@@ -472,9 +472,11 @@ async fn render_cog_raster_tile(
         plan.format = TilerOutputFormat::Raster(treq.format);
     }
     let data = render_cogs_with_plan(engine, &cogs, &geobox, &plan).await?;
-    let (out_bytes, out_ct) = finalize_image_output(
+    let geotiff_nodata = resolve_geotiff_nodata(&pq, cogs.first().map(Arc::as_ref));
+    let (out_bytes, out_ct) = finalize_image_output_with_nodata(
         data, ct, treq.format, auto_fmt, out_dim, out_dim, out_bbox, tms_def.epsg,
-        pq.jpeg_quality, pq.return_mask, geotiff_stage_options(&pq, treq.format, ct, cog_has_typed_retype),
+        pq.jpeg_quality, pq.return_mask, geotiff_nodata.as_deref(),
+        geotiff_stage_options(&pq, treq.format, ct, cog_has_typed_retype),
     );
     Ok((out_bytes, out_ct, auto_etag))
 }
@@ -542,9 +544,10 @@ async fn handle_cog_map(
     };
     let resample = resolve_resample(Some(engine), pq, Some(&r.cogs[0]), dst_epsg.unwrap_or(0));
     let data = r.render_bbox(engine, pq, BboxRenderTarget { bbox: out_bbox, crs: dst_crs, w: out_w, h: out_h }, resample).await?;
-    let data = wrap_geotiff_fmt(
+    let data = wrap_geotiff_fmt_with_nodata(
         data, r.render.ct, r.render.fmt, out_w, out_h, out_bbox, dst_epsg.unwrap_or(4326),
-        pq.return_mask, geotiff_stage_options(pq, r.render.fmt, r.render.ct, cog_has_typed_retype),
+        pq.return_mask, r.render.geotiff_nodata.as_deref(),
+        geotiff_stage_options(pq, r.render.fmt, r.render.ct, cog_has_typed_retype),
     );
     *geo_meta = Some((out_bbox, dst_epsg, false));
     Ok((data, r.render.ct))

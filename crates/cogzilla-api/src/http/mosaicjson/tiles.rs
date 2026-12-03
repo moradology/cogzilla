@@ -9,7 +9,7 @@ use cogzilla_tiler::deps::kernel::OutputFormat;
 use cogzilla_tiler::deps::proj::TileCoord;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
-use crate::http::array_resolve::{array_asked, attach_x_assets, finalize_image_output, mosaic_array_in_its_type};
+use crate::http::array_resolve::{array_asked, attach_x_assets, finalize_image_output_with_nodata, mosaic_array_in_its_type};
 use crate::http::format::{geotiff_render_format, wants_u16_png, wrap_geotiff_fmt};
 use crate::http::geo::bbox_to_wgs84;
 use crate::http::mosaic_composite::{
@@ -302,7 +302,8 @@ pub(super) async fn render_mosaic_endpoint_tile(
                 push_redacted_asset_header(&mut extra_headers, "x-failed-assets", &failed);
                 let ok_assets: Vec<String> = flat_used.iter().filter(|a| !failed.contains(a)).cloned().collect();
                 push_redacted_asset_header(&mut extra_headers, "x-assets", &ok_assets);
-                let (data, ct) = finalize_image_output(b, ct, fmt, auto_fmt, out_dim, out_dim, buf_bbox, 3857, pq.jpeg_quality, pq.return_mask, pq.geotiff_write_options());
+                let geotiff_nodata = crate::http::ogc::resolve_geotiff_nodata(pq, first_cogs.first().map(Arc::as_ref));
+                let (data, ct) = finalize_image_output_with_nodata(b, ct, fmt, auto_fmt, out_dim, out_dim, buf_bbox, 3857, pq.jpeg_quality, pq.return_mask, geotiff_nodata.as_deref(), pq.geotiff_write_options());
                 Ok((mosaic_array_in_its_type(engine, array_asked(pq, last_seg.as_ref()), &flat_used, pq.pixel_selection, data).await, ct, extra_headers))
             }
         }

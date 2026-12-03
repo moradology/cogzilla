@@ -23,14 +23,14 @@ pub(crate) use crate::encode::GEOTIFF_CONTENT_TYPE;
 pub use compat::{
     OutputInputs, StacAssetLike, geotiff_render_format, parse_ext_format, reads_type,
     render_output_format, u16_png_render_format, wants_f32_geotiff, wants_u16_png,
-    widest_sample_type, wrap_geotiff_fmt,
+    widest_sample_type, wrap_geotiff_fmt, wrap_geotiff_fmt_with_nodata,
 };
 #[cfg(not(feature = "server-compat"))]
 #[allow(unused_imports)]
 pub(crate) use compat::{
     OutputInputs, StacAssetLike, geotiff_render_format, parse_ext_format, reads_type,
     render_output_format, u16_png_render_format, wants_f32_geotiff, wants_u16_png,
-    widest_sample_type, wrap_geotiff_fmt,
+    widest_sample_type, wrap_geotiff_fmt, wrap_geotiff_fmt_with_nodata,
 };
 
 /// Single source of truth for the `absent` fill value passed to typed `.npy` encoders:
@@ -559,13 +559,30 @@ mod compat {
         return_mask: bool,
         tiff_options: GeoTiffWriteOptions,
     ) -> Bytes {
+        wrap_geotiff_fmt_with_nodata(data, ct, fmt, w, h, bbox, epsg, return_mask, None, tiff_options)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn wrap_geotiff_fmt_with_nodata(
+        data: Bytes,
+        ct: &'static str,
+        fmt: OutputFormat,
+        w: u32,
+        h: u32,
+        bbox: [f64; 4],
+        epsg: u16,
+        return_mask: bool,
+        nodata: Option<&str>,
+        tiff_options: GeoTiffWriteOptions,
+    ) -> Bytes {
         if ct == GEOTIFF_CONTENT_TYPE {
             if matches!(fmt, OutputFormat::NpyF64) {
-                cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_options(
+                cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_nodata_and_options(
                     &data,
                     bbox,
                     epsg,
                     return_mask,
+                    nodata,
                     tiff_options,
                 )
                 .unwrap_or_default()
@@ -599,6 +616,19 @@ mod compat {
                     return_mask,
                     tiff_options,
                 ) {
+                    return tif;
+                }
+                if data.starts_with(b"\x93NUMPY")
+                    && let Some(tif) =
+                        cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_nodata_and_options(
+                            &data,
+                            bbox,
+                            epsg,
+                            return_mask,
+                            nodata,
+                            tiff_options,
+                        )
+                {
                     return tif;
                 }
                 encode_geotiff_f32_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)

@@ -179,6 +179,36 @@ pub(super) struct PreparedRenderStyle {
     pub(super) auto_fmt: bool,
     pub(super) custom_lut: Option<cogzilla_tiler::deps::kernel::CustomColormap>,
     pub(super) cf: Option<cogzilla_tiler::deps::kernel::ColorFormula>,
+    pub(super) geotiff_nodata: Option<String>,
+}
+
+/// Resolve the exact `GDAL_NODATA` tag string (preserving 64-bit integer sentinels `> 2^53`)
+/// for GeoTIFF outputs when `return_mask=false`, `unscale=false`, and no band-math expression
+/// is active.
+pub(super) fn resolve_geotiff_nodata(
+    pq: &ParsedQuery,
+    primary_cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
+) -> Option<String> {
+    if pq.return_mask || pq.unscale || pq.expr_raw.is_some() {
+        return None;
+    }
+    if let Some(v) = pq.nodata_i64 {
+        return Some(v.to_string());
+    }
+    if let Some(v) = pq.nodata_u64 {
+        return Some(v.to_string());
+    }
+    if let Some(v) = pq.nodata {
+        return Some(format!("{v}"));
+    }
+    let cog = primary_cog?;
+    if let Some(v) = cog.index.nodata_i64 {
+        return Some(v.to_string());
+    }
+    if let Some(v) = cog.index.nodata_u64 {
+        return Some(v.to_string());
+    }
+    cog.index.nodata_f64.map(|v| format!("{v}"))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -232,7 +262,7 @@ impl PreparedRenderStyle {
         spec: FinalizeOutputSpec,
         geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
     ) -> (Bytes, &'static str) {
-        let out = crate::http::array_resolve::finalize_image_output(
+        let out = crate::http::array_resolve::finalize_image_output_with_nodata(
             data,
             self.ct,
             self.fmt,
@@ -243,6 +273,7 @@ impl PreparedRenderStyle {
             spec.out_epsg,
             pq.jpeg_quality,
             pq.return_mask,
+            self.geotiff_nodata.as_deref(),
             crate::http::array_resolve::geotiff_stage_options(pq, self.fmt, self.ct, spec.has_typed_retype),
         );
         if spec.set_geo_meta {
@@ -273,6 +304,7 @@ pub(super) fn finalize_prepared_render_style<A: crate::http::format::StacAssetLi
     };
     let custom_lut = crate::http::request_helpers::resolve_custom_lut_opt(pq, spec.primary_cog, &style)?;
     let cf = pq.parse_color_formula()?;
+    let geotiff_nodata = resolve_geotiff_nodata(pq, spec.primary_cog);
     Ok(PreparedRenderStyle {
         style,
         fmt,
@@ -280,6 +312,7 @@ pub(super) fn finalize_prepared_render_style<A: crate::http::format::StacAssetLi
         auto_fmt: spec.auto_fmt,
         custom_lut,
         cf,
+        geotiff_nodata,
     })
 }
 
@@ -908,5 +941,48 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, EngineError::BadRequest(_)));
+    }
+
+    #[test]
+    fn resolve_geotiff_nodata_and_finalize_output_propagate_gdal_nodata() {
+        let pq_i64 = parse_query(Some("nodata=9007199254740993&return_mask=false"));
+        assert_eq!(resolve_geotiff_nodata(&pq_i64, None).as_deref(), Some("9007199254740993"));
+        assert_eq!(resolve_geotiff_nodata(&parse_query(Some("nodata=-9999&return_mask=true")), None), None);
+        assert_eq!(resolve_geotiff_nodata(&parse_query(Some("nodata=-9999&return_mask=false&unscale=true")), None), None);
+        assert_eq!(resolve_geotiff_nodata(&parse_query(Some("nodata=-9999&return_mask=false&expression=b1*2")), None), None);
+
+        let prepared = PreparedRenderStyle {
+            style: RenderStyle::SingleBand {
+                band_1based: 1,
+                rescale: (0.0, 255.0),
+                colormap: cogzilla_tiler::deps::kernel::ColormapName::Grayscale,
+            },
+            fmt: OutputFormat::NpyF64,
+            ct: crate::http::format::GEOTIFF_CONTENT_TYPE,
+            auto_fmt: false,
+            custom_lut: None,
+            cf: None,
+            geotiff_nodata: resolve_geotiff_nodata(&pq_i64, None),
+        };
+        let mut npy = cogzilla_tiler::deps::kernel::encode_npy_header("<i8", &[1, 2, 2]);
+        npy.extend_from_slice(&9_007_199_254_740_993i64.to_le_bytes().repeat(4));
+        let mut geo_meta = None;
+        let (tif, ct) = prepared.finalize_output(
+            &pq_i64,
+            Bytes::from(npy),
+            FinalizeOutputSpec {
+                out_w: 2,
+                out_h: 2,
+                out_bbox: [0.0, 0.0, 1.0, 1.0],
+                out_epsg: 4326,
+                has_typed_retype: false,
+                set_geo_meta: true,
+            },
+            &mut geo_meta,
+        );
+        assert_eq!(ct, crate::http::format::GEOTIFF_CONTENT_TYPE);
+        let idx = cogzilla_tiler::deps::tiff::parse_cog(&tif).expect("parse geotiff");
+        assert_eq!(idx.nodata_i64, Some(9_007_199_254_740_993));
+        assert_eq!(geo_meta, Some(([0.0, 0.0, 1.0, 1.0], Some(4326), false)));
     }
 }
