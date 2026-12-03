@@ -255,7 +255,12 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                 "footprint resampling requires an axis-aligned GeoBox".into(),
             ));
         }
-        if matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64)
+        if matches!(format, OutputFormat::NpyF64) && !unscale {
+            return Err(TilerError::NotImplemented(
+                "typed NpyF64 output requires a north-up axis-aligned GeoBox".into(),
+            ));
+        }
+        if matches!(format, OutputFormat::RawF64)
             && !unscale
             && cogs.iter().any(|c| c.index.full_res().sample_type.needs_f64())
         {
@@ -339,7 +344,8 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             let mut vals = Vec::with_capacity(b1.len() * n_px);
             let mut dtype_rule = crate::array_type::DtypeRule::empty();
             for &band_1 in &b1 {
-                let slot = (band_1.saturating_sub(1) as usize).min(cogs.len() - 1);
+                let slot =
+                    crate::plan::stack::Band0::from_1based(band_1, cogs.len() as u16)?.as_usize();
                 let cog = &cogs[slot];
                 let st = cog.index.full_res().sample_type;
                 dtype_rule.insert(st);
@@ -414,7 +420,13 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     let h = height.clamp(1, 4096) as usize;
     let primary = &cogs[0];
     let rpc_ctx = if !native_preview {
-        crate::ortho::resolve_cog_rpc(primary, ortho)?
+        let resolved = crate::ortho::resolve_cog_rpc(primary, ortho)?;
+        if resolved.is_some() && dst_affine.is_some() {
+            return Err(TilerError::NotImplemented(
+                "RPC orthorectification requires a north-up axis-aligned GeoBox".into(),
+            ));
+        }
+        resolved
     } else {
         None
     };

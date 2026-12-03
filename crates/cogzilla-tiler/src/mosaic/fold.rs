@@ -79,15 +79,16 @@ pub(crate) struct ClosedFold<T: Sample> {
 }
 
 impl<T: Sample> OpenFold<T> {
-    /// Wrap a newly constructed [`Fold<T>`] seeded with the first scene's [`SampleType`].
+    /// Wrap a newly constructed [`Fold<T>`] seeded with the first scene's [`SampleType`] and
+    /// uncollapsed [`DtypeRule`] bitset.
     #[inline]
-    pub(crate) fn new(fold: Fold<T>, first_st: SampleType, widest_st: SampleType) -> Self {
-        let mut dtype_rule = DtypeRule::of(first_st);
-        dtype_rule.insert(widest_st);
+    pub(crate) fn new(fold: Fold<T>, first_st: SampleType, dtype_rule: DtypeRule) -> Self {
+        let mut rule = DtypeRule::of(first_st);
+        rule = rule.merge(dtype_rule);
         Self {
             fold,
             first_st,
-            dtype_rule,
+            dtype_rule: rule,
         }
     }
 
@@ -97,14 +98,15 @@ impl<T: Sample> OpenFold<T> {
         self.fold.bands()
     }
 
-    /// Push one scene's band-major samples into the fold, consuming `self` and transitioning to
-    /// [`FoldStep::Done`] as soon as the reduction reaches completion.
+    /// Push one scene's band-major samples and uncollapsed [`DtypeRule`] bitset into the fold,
+    /// consuming `self` and transitioning to [`FoldStep::Done`] as soon as the reduction reaches
+    /// completion.
     pub(crate) fn push_scene(
         mut self,
         samples: impl Iterator<Item = T>,
-        scene_widest: SampleType,
+        scene_rule: DtypeRule,
     ) -> FoldStep<T> {
-        self.dtype_rule.insert(scene_widest);
+        self.dtype_rule = self.dtype_rule.merge(scene_rule);
         self.fold.add(samples);
         if self.fold.is_done() {
             FoldStep::Done(self.close())
@@ -149,28 +151,34 @@ mod tests {
     use super::{
         ExpressionStage, FoldStep, OpenFold, initial_mosaic_ahead, ramp_mosaic_ahead,
     };
+    use crate::array_type::DtypeRule;
     use crate::mosaic::engine::{composite_float_first, composite_rgba_first};
 
     #[test]
     fn open_fold_transitions_to_done_on_full_first_coverage_and_promotes_dtype_associatively() {
         let fold = Fold::<f32>::new(Selection::First, 1, 4, true);
-        let open = OpenFold::new(fold, SampleType::Uint16, SampleType::Uint16);
+        let mut s1_rule = DtypeRule::of(SampleType::Uint16);
+        s1_rule.insert(SampleType::Int16);
+        let open = OpenFold::new(fold, SampleType::Uint16, s1_rule);
 
-        // Partial scene (2 of 4 valid) stays Continue.
-        let open = match open.push_scene([10.0, f32::NAN, 30.0, f32::NAN].into_iter(), SampleType::Int16) {
+        // Partial scene (2 of 4 valid) with mixed [Uint16, Int16] stays Continue.
+        let open = match open.push_scene([10.0, f32::NAN, 30.0, f32::NAN].into_iter(), s1_rule) {
             FoldStep::Continue(next) => next,
             FoldStep::Done(_) => panic!("partial coverage must not finish"),
         };
 
-        // Second scene fills remaining pixels -> transitions to Done (impossible to push more).
-        let closed = match open.push_scene([99.0, 20.0, 99.0, 40.0].into_iter(), SampleType::Float32) {
+        // Second scene is Float32 and fills remaining pixels -> transitions to Done.
+        let closed = match open.push_scene(
+            [99.0, 20.0, 99.0, 40.0].into_iter(),
+            DtypeRule::of(SampleType::Float32),
+        ) {
             FoldStep::Done(closed) => closed,
             FoldStep::Continue(_) => panic!("full coverage must transition to Done"),
         };
 
         let (sel, first_st, widest_st) = closed.finish().unwrap();
         assert_eq!(first_st, SampleType::Uint16);
-        // Associative DtypeRule: [Uint16, Int16, Float32] -> Float32 (not Float64!).
+        // Associative DtypeRule across grouped scenes: ([Uint16, Int16]) + [Float32] -> Float32!
         assert_eq!(widest_st, SampleType::Float32);
         assert_eq!(sel.values, vec![10.0, 20.0, 30.0, 40.0]);
     }
@@ -182,10 +190,11 @@ mod tests {
         let stage = ExpressionStage::PerScene;
         assert_eq!(stage, ExpressionStage::PerScene);
         let fold = Fold::<f32>::new(Selection::Mean, 1, 1, false);
-        let mut open = OpenFold::new(fold, SampleType::Float32, SampleType::Float32);
+        let f32_rule = DtypeRule::of(SampleType::Float32);
+        let mut open = OpenFold::new(fold, SampleType::Float32, f32_rule);
         for v in scenes {
             let sq = v * v;
-            open = match open.push_scene([sq].into_iter(), SampleType::Float32) {
+            open = match open.push_scene([sq].into_iter(), f32_rule) {
                 FoldStep::Continue(next) => next,
                 FoldStep::Done(_) => unreachable!(),
             };
@@ -197,9 +206,9 @@ mod tests {
         let stage_after = ExpressionStage::AfterSelection;
         assert_eq!(stage_after, ExpressionStage::AfterSelection);
         let fold2 = Fold::<f32>::new(Selection::Mean, 1, 1, false);
-        let mut open2 = OpenFold::new(fold2, SampleType::Float32, SampleType::Float32);
+        let mut open2 = OpenFold::new(fold2, SampleType::Float32, f32_rule);
         for v in scenes {
-            open2 = match open2.push_scene([v].into_iter(), SampleType::Float32) {
+            open2 = match open2.push_scene([v].into_iter(), f32_rule) {
                 FoldStep::Continue(next) => next,
                 FoldStep::Done(_) => unreachable!(),
             };

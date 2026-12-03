@@ -832,6 +832,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
     let max_c = (ifd.width as i32 - 1).max(0);
     let max_r = (ifd.height as i32 - 1).max(0);
     let widen_kernel = resample != ResampleMode::Nearest
+        && dst_affine.is_none_or(|a| a.is_axis_aligned())
         && cogzilla_kernel::kernel_widens(resample, footprint_sx, footprint_sy);
     let (c0, c1, r0, r1) = if empty_but_overlapping {
         (0u32, 0u32, 0u32, 0u32)

@@ -389,9 +389,29 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
 
             let mut done = false;
             for item in batch_results.into_iter().flatten() {
-                let (flat, nb, st) = item;
+                let (flat_raw, mut nb, mut st) = item;
                 scenes_evaluated += 1;
-                let integer = !opts.unscale
+                let expr_flat: Option<Vec<f32>> = if let Some(ref progs) = post_exprs {
+                    if flat_raw.len() != nb * n_px {
+                        continue;
+                    }
+                    let src_planes: Vec<Vec<f32>> = (0..nb)
+                        .map(|b| flat_raw.as_slice()[b * n_px..(b + 1) * n_px].to_vec())
+                        .collect();
+                    let mut out_flat = Vec::with_capacity(progs.len() * n_px);
+                    for prog in progs {
+                        let p = eval_expr_on_planes(prog, &src_planes, n_px)?;
+                        out_flat.extend_from_slice(&p);
+                    }
+                    nb = progs.len();
+                    st = SampleType::Float32;
+                    Some(out_flat)
+                } else {
+                    None
+                };
+                let flat_slice: &[f32] = expr_flat.as_deref().unwrap_or(flat_raw.as_slice());
+                let integer = expr_flat.is_none()
+                    && !opts.unscale
                     && matches!(
                         st,
                         SampleType::Uint1
@@ -429,7 +449,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         fold.insert(f)
                     }
                 };
-                if flat.len() != f.bands() * n_px {
+                if flat_slice.len() != f.bands() * n_px {
                     continue;
                 }
                 if !integer {
@@ -445,7 +465,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     "mosaic max_scenes or tile size",
                 )
                 .map_err(catalog_err_to_tiler)?;
-                f.add(flat.as_slice().iter().copied());
+                f.add(flat_slice.iter().copied());
                 if f.is_done() {
                     done = true;
                     break;
@@ -523,7 +543,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             ));
         }
 
-        let (mut planes, mut metas): (Vec<Vec<f32>>, Vec<BandMeta>) = match selected {
+        let (planes, mut metas): (Vec<Vec<f32>>, Vec<BandMeta>) = match selected {
             Some(Selected { bands, values }) => {
                 let mut ps = Vec::with_capacity(bands);
                 let mut ms = Vec::with_capacity(bands);
@@ -541,30 +561,29 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 }
                 (ps, ms)
             }
-            None => (
-                vec![vec![f32::NAN; n_px]],
-                vec![BandMeta {
-                    name: "b1".to_string(),
-                    source_sample_type: SampleType::Float32,
-                    ..Default::default()
-                }],
-            ),
+            None => {
+                let nb = post_exprs.as_ref().map_or(1, |p| p.len().max(1));
+                (
+                    vec![vec![f32::NAN; n_px]; nb],
+                    (0..nb)
+                        .map(|i| BandMeta {
+                            name: format!("b{}", i + 1),
+                            source_sample_type: SampleType::Float32,
+                            ..Default::default()
+                        })
+                        .collect(),
+                )
+            }
         };
 
         if let Some(progs) = post_exprs {
-            let mut expr_planes = Vec::with_capacity(progs.len());
-            let mut expr_metas = Vec::with_capacity(progs.len());
-            for (ei, prog) in progs.iter().enumerate() {
-                let p = eval_expr_on_planes(prog, &planes, n_px)?;
-                expr_planes.push(p);
-                expr_metas.push(BandMeta {
+            metas = (0..progs.len())
+                .map(|ei| BandMeta {
                     name: format!("expr{}", ei + 1),
                     source_sample_type: SampleType::Float32,
                     ..Default::default()
-                });
-            }
-            planes = expr_planes;
-            metas = expr_metas;
+                })
+                .collect();
         }
 
         let mut alpha = vec![255u8; n_px];

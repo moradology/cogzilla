@@ -18,6 +18,7 @@ use cogzilla_kernel::vector::ContourGrid;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::bbox::render_crs_bbox_style_with_ortho_and_path;
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};

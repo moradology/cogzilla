@@ -107,7 +107,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let mut vals = Vec::with_capacity(b1.len() * n_px);
                 let mut dtype_rule = crate::array_type::DtypeRule::empty();
                 for &band_1 in &b1 {
-                    let slot = (band_1.saturating_sub(1) as usize).min(cogs.len() - 1);
+                    let slot = crate::plan::stack::Band0::from_1based(band_1, cogs.len() as u16)?
+                        .as_usize();
                     let cog = &cogs[slot];
                     let st = cog.index.full_res().sample_type;
                     dtype_rule.insert(st);

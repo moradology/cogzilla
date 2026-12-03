@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_kernel::pixel_selection::{Selected, Selection};
 use cogzilla_kernel::point_expr::Program;
 use cogzilla_kernel::{ColorFormula, ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, tile_bounds_3857};
@@ -87,6 +87,7 @@ pub struct ItemBands {
     pub integer: bool,
     pub sample_type: SampleType,
     pub widest: SampleType,
+    pub(crate) dtype_rule: DtypeRule,
 }
 
 /// What one asset brings: its planes, its sample type, and whether they are its own numbers.
@@ -98,7 +99,7 @@ struct ItemBandsF64 {
     stacked: usize,
     integer: bool,
     sample_type: SampleType,
-    widest: SampleType,
+    dtype_rule: DtypeRule,
 }
 
 type AssetReadF64 = (Vec<Vec<f64>>, SampleType, bool);
@@ -640,12 +641,8 @@ impl PlanesTile {
         }
         let parts = futures_util::future::try_join_all(reads).await?;
         let sample_type = parts.first().map_or(SampleType::Uint8, |(_, st, _)| *st);
-        let widest = parts
-            .iter()
-            .map(|(_, st, _)| *st)
-            .collect::<DtypeRule>()
-            .resolve()
-            .unwrap_or(sample_type);
+        let dtype_rule: DtypeRule = parts.iter().map(|(_, st, _)| *st).collect();
+        let widest = dtype_rule.resolve().unwrap_or(sample_type);
         let integer = self.expression.is_none()
             && !self.window.unscale()
             && parts.iter().all(|(_, st, own)| *own && !matches!(st, SampleType::Float32 | SampleType::Float64));
@@ -659,7 +656,7 @@ impl PlanesTile {
         if let Some(expression) = &self.expression {
             bands = band_math(expression, &bands)?;
         }
-        Ok(ItemBands { bands, stacked, integer, sample_type, widest })
+        Ok(ItemBands { bands, stacked, integer, sample_type, widest, dtype_rule })
     }
 
     pub async fn mosaic<S: CogBlockStore>(
@@ -712,7 +709,7 @@ impl PlanesTile {
                     OpenFold::new(
                         new.absent_as(self.nodata.map(|v| v as f32).unwrap_or(0.0)),
                         item.sample_type,
-                        item.widest,
+                        item.dtype_rule,
                     )
                 }
             };
@@ -726,7 +723,7 @@ impl PlanesTile {
                 method if method.by_last_band() => open.bands() - 1,
                 _ => open.bands(),
             };
-            match open.push_scene(item.bands.iter().flatten().copied(), item.widest) {
+            match open.push_scene(item.bands.iter().flatten().copied(), item.dtype_rule) {
                 FoldStep::Done(closed) => {
                     closed_fold = Some(closed);
                     break;
@@ -793,12 +790,7 @@ impl PlanesTile {
         }
         let parts = futures_util::future::try_join_all(reads).await?;
         let sample_type = parts.first().map_or(SampleType::Uint8, |(_, st, _)| *st);
-        let widest = parts
-            .iter()
-            .map(|(_, st, _)| *st)
-            .collect::<DtypeRule>()
-            .resolve()
-            .unwrap_or(sample_type);
+        let dtype_rule: DtypeRule = parts.iter().map(|(_, st, _)| *st).collect();
         let integer = self.expression.is_none()
             && !self.window.unscale()
             && parts.iter().all(|(_, st, own)| *own && !matches!(st, SampleType::Float32 | SampleType::Float64));
@@ -812,7 +804,7 @@ impl PlanesTile {
         if let Some(expression) = &self.expression {
             bands = band_math_f64(expression, &bands)?;
         }
-        Ok(ItemBandsF64 { bands, stacked, integer, sample_type, widest })
+        Ok(ItemBandsF64 { bands, stacked, integer, sample_type, dtype_rule })
     }
 
     async fn mosaic_f64<S: CogBlockStore>(
@@ -865,7 +857,7 @@ impl PlanesTile {
                     OpenFold::new(
                         new.absent_as(self.nodata.map_or(0.0, f64::from)),
                         item.sample_type,
-                        item.widest,
+                        item.dtype_rule,
                     )
                 }
             };
@@ -879,7 +871,7 @@ impl PlanesTile {
                 method if method.by_last_band() => open.bands() - 1,
                 _ => open.bands(),
             };
-            match open.push_scene(item.bands.iter().flatten().copied(), item.widest) {
+            match open.push_scene(item.bands.iter().flatten().copied(), item.dtype_rule) {
                 FoldStep::Done(closed) => {
                     closed_fold = Some(closed);
                     break;

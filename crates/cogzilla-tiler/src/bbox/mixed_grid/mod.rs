@@ -207,6 +207,11 @@ pub(crate) fn collect_needed_bands(bands: &RenderStyle, max_b: u16) -> Result<Ve
             push_slice(bands_1based)?;
         }
         RenderStyle::Pansharpen { bands_1based, band_count, .. } => {
+            if !matches!(band_count, 4 | 5) {
+                return Err(TilerError::BadRequest(format!(
+                    "pansharpen requires 4 or 5 bands, got {band_count}"
+                )));
+            }
             push_slice(&bands_1based[..usize::from(*band_count)])?;
         }
         RenderStyle::Vector { band_1based, math, .. } => {

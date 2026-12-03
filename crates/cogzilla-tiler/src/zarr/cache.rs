@@ -671,22 +671,34 @@ impl OwnedRangeFlight<'_> {
     }
 
     pub(crate) fn finish_ok(mut self, compact: Bytes) {
-        // Guard ready-cache publication with `publish_lock.read()` + `clear_epoch` so a pre-clear
-        // flight finishing after `clear()` can never republish stale bytes into `inner` (#1703).
+        // Guard ready-cache publication with `publish_lock.read()` + BOTH generation AND active
+        // flight identity in `self.stripe` (matching `clear()`'s `publish_lock.write()` -> stripe
+        // lock order), so a leader detached by a concurrent `clear()` sweep can never overwrite a
+        // replacement flight's cached value (#1703, #1842).
         {
             let _publish_guard = self
                 .cache
                 .publish_lock
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self
-                .ticket
-                .matches_generation(self.cache.clear_epoch.load(Ordering::Acquire))
+            let mut stripe_guard = self
+                .stripe
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let is_active_leader = stripe_guard
+                .get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight));
+            if is_active_leader
+                && self
+                    .ticket
+                    .matches_generation(self.cache.clear_epoch.load(Ordering::Acquire))
             {
                 self.cache.put(Arc::clone(&self.key), compact.clone());
             }
+            if is_active_leader && stripe_guard.remove(&self.key).is_some() {
+                self.cache.range_flights_inflight.fetch_sub(1, Ordering::Relaxed);
+            }
         }
-        self.remove_from_stripe();
         let _ = self.flight.tx.send(Some(Ok(Some(compact))));
         self.finished = true;
     }
