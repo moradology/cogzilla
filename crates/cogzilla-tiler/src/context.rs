@@ -541,6 +541,31 @@ impl<S: CogBlockStore> TilerContext<S> {
         raw_block_cache: Arc<RawBlockCache>,
     ) -> Self {
         let gpu = crate::gpu::GpuBackend::try_init(256 * 1024 * 1024);
+        Self::with_caches_and_gpu(store, block_cache, raw_block_cache, gpu)
+    }
+
+    /// [`Self::new`] with the GPU backend chosen by the caller: `None` for CPU only, or a
+    /// backend shared with another context. No backend is initialised here, so a caller that
+    /// would replace [`Self::gpu`] anyway does not pay for building and dropping one.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+    pub fn new_with_gpu(
+        store: S,
+        cache_max_bytes: usize,
+        gpu: Option<Arc<crate::gpu::GpuBackend>>,
+    ) -> Self {
+        let block_cache = Arc::new(SingleflightBlockCache::new(cache_max_bytes));
+        let raw_block_cache = Arc::new(RawBlockCache::new(32 * 1024 * 1024));
+        Self::with_caches_and_gpu(store, block_cache, raw_block_cache, gpu)
+    }
+
+    /// [`Self::with_caches`] with the GPU backend chosen by the caller.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+    pub fn with_caches_and_gpu(
+        store: S,
+        block_cache: Arc<SingleflightBlockCache>,
+        raw_block_cache: Arc<RawBlockCache>,
+        gpu: Option<Arc<crate::gpu::GpuBackend>>,
+    ) -> Self {
         Self {
             store,
             block_cache,

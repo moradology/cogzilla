@@ -156,10 +156,11 @@ impl ContextInner {
         }
         let cog_store = Arc::new(cog_store);
         let py_store = PyByteStore::native(Arc::clone(&cog_store));
-        let mut tiler = TilerContext::new(py_store, cache_bytes);
-        if !gpu {
-            tiler.gpu = None;
-        }
+        let tiler = if gpu {
+            TilerContext::new(py_store, cache_bytes)
+        } else {
+            TilerContext::new_with_gpu(py_store, cache_bytes, None)
+        };
         #[cfg(feature = "gpu")]
         if gpu && tiler.gpu.is_none() {
             return Err(
