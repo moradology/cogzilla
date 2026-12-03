@@ -2284,3 +2284,11 @@ async fn geoparquet_coverage_pruning_opt_in_and_query_cache_isolation_1188() {
         ]
     );
 }
+
+#[test]
+fn build_rich_stac_geoparquet_handles_empty_row_group() {
+    let (bytes, spans) = build_rich_stac_geoparquet(&[vec![]], false);
+    assert_eq!(spans.len(), 1);
+    assert!(bytes.starts_with(PARQUET_MAGIC));
+    assert!(bytes.ends_with(PARQUET_MAGIC));
+}
