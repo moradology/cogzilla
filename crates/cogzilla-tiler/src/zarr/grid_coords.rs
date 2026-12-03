@@ -545,9 +545,239 @@ pub enum ZarrExactInt64Plane {
     U64 { vals: Vec<u64>, valid: Vec<bool> },
 }
 
+/// Validation error returned when constructing a [`WindowLayout`], [`PaddedPlane`], or
+/// [`CorePlane`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowLayoutError {
+    /// Dimension or stride arithmetic overflowed `usize`.
+    Overflow {
+        core_w: usize,
+        core_h: usize,
+        halo: usize,
+    },
+    /// Supplied slice length did not match the layout's exact required element count.
+    LengthMismatch { expected: usize, actual: usize },
+    /// Halo does not match what the caller or algorithm requires.
+    HaloMismatch { expected: usize, actual: usize },
+}
+
+impl std::fmt::Display for WindowLayoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Overflow {
+                core_w,
+                core_h,
+                halo,
+            } => write!(
+                f,
+                "window layout overflow for core {core_w}x{core_h} with halo {halo}"
+            ),
+            Self::LengthMismatch { expected, actual } => {
+                write!(f, "window plane length mismatch: expected {expected}, got {actual}")
+            }
+            Self::HaloMismatch { expected, actual } => {
+                write!(f, "window halo mismatch: expected {expected}, got {actual}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for WindowLayoutError {}
+
+/// Checked spatial layout of a halo-padded sampled plane and its cropped core output.
+///
+/// Guarantees checked arithmetic so `sampled_w = core_w + 2 * halo`, `sampled_h = core_h + 2 * halo`,
+/// dense row `stride == sampled_w`, and both `sampled_len()` and `core_len()` fit in `usize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowLayout {
+    core_w: usize,
+    core_h: usize,
+    halo: usize,
+    sampled_w: usize,
+    sampled_h: usize,
+    stride: usize,
+    sampled_len: usize,
+    core_len: usize,
+}
+
+impl WindowLayout {
+    /// Construct a validated dense row-major layout where `sampled = core + 2 * halo` and
+    /// `stride == sampled_w`.
+    pub fn new(core_w: usize, core_h: usize, halo: usize) -> Result<Self, WindowLayoutError> {
+        let overflow = || WindowLayoutError::Overflow {
+            core_w,
+            core_h,
+            halo,
+        };
+        let two_halo = halo.checked_mul(2).ok_or_else(overflow)?;
+        let sampled_w = core_w.checked_add(two_halo).ok_or_else(overflow)?;
+        let sampled_h = core_h.checked_add(two_halo).ok_or_else(overflow)?;
+        let sampled_len = sampled_w.checked_mul(sampled_h).ok_or_else(overflow)?;
+        let core_len = core_w.checked_mul(core_h).ok_or_else(overflow)?;
+        Ok(Self {
+            core_w,
+            core_h,
+            halo,
+            sampled_w,
+            sampled_h,
+            stride: sampled_w,
+            sampled_len,
+            core_len,
+        })
+    }
+
+    /// Core (cropped) output width in pixels.
+    #[inline]
+    pub const fn core_w(&self) -> usize {
+        self.core_w
+    }
+
+    /// Core (cropped) output height in pixels.
+    #[inline]
+    pub const fn core_h(&self) -> usize {
+        self.core_h
+    }
+
+    /// Symmetric halo radius in pixels around the core output.
+    #[inline]
+    pub const fn halo(&self) -> usize {
+        self.halo
+    }
+
+    /// Sampled (padded) width in pixels (`core_w + 2 * halo`).
+    #[inline]
+    pub const fn sampled_w(&self) -> usize {
+        self.sampled_w
+    }
+
+    /// Sampled (padded) height in pixels (`core_h + 2 * halo`).
+    #[inline]
+    pub const fn sampled_h(&self) -> usize {
+        self.sampled_h
+    }
+
+    /// Dense row stride of the sampled plane (`sampled_w`).
+    #[inline]
+    pub const fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// Exact element count of the sampled (padded) plane (`sampled_w * sampled_h`).
+    #[inline]
+    pub const fn sampled_len(&self) -> usize {
+        self.sampled_len
+    }
+
+    /// Exact element count of the core output plane (`core_w * core_h`).
+    #[inline]
+    pub const fn core_len(&self) -> usize {
+        self.core_len
+    }
+}
+
+/// Borrowed halo-padded `f32` plane validated against its [`WindowLayout`].
+#[derive(Debug, Clone, Copy)]
+pub struct PaddedPlane<'a> {
+    data: &'a [f32],
+    layout: WindowLayout,
+}
+
+impl<'a> PaddedPlane<'a> {
+    /// Wrap `data` after verifying `data.len() == layout.sampled_len()`.
+    pub fn new(data: &'a [f32], layout: WindowLayout) -> Result<Self, WindowLayoutError> {
+        if data.len() != layout.sampled_len() {
+            return Err(WindowLayoutError::LengthMismatch {
+                expected: layout.sampled_len(),
+                actual: data.len(),
+            });
+        }
+        Ok(Self { data, layout })
+    }
+
+    /// Wrap `data` after verifying both `layout.halo() == expected_halo` and exact slice length.
+    pub fn with_halo(
+        data: &'a [f32],
+        layout: WindowLayout,
+        expected_halo: usize,
+    ) -> Result<Self, WindowLayoutError> {
+        if layout.halo() != expected_halo {
+            return Err(WindowLayoutError::HaloMismatch {
+                expected: expected_halo,
+                actual: layout.halo(),
+            });
+        }
+        Self::new(data, layout)
+    }
+
+    /// Validated sampled slice of length `layout.sampled_len()`.
+    #[inline]
+    pub const fn as_slice(&self) -> &'a [f32] {
+        self.data
+    }
+
+    /// Checked layout describing this plane.
+    #[inline]
+    pub const fn layout(&self) -> WindowLayout {
+        self.layout
+    }
+}
+
+/// Owned core output `f32` plane sized to `layout.core_len()`.
+#[derive(Debug, Clone)]
+pub struct CorePlane {
+    data: Vec<f32>,
+    layout: WindowLayout,
+}
+
+impl CorePlane {
+    /// Allocate a `NaN`-filled core buffer of exact length `layout.core_len()`.
+    pub fn new_nan(layout: WindowLayout) -> Self {
+        Self {
+            data: vec![f32::NAN; layout.core_len()],
+            layout,
+        }
+    }
+
+    /// Wrap an existing buffer after verifying `data.len() == layout.core_len()`.
+    pub fn from_vec(data: Vec<f32>, layout: WindowLayout) -> Result<Self, WindowLayoutError> {
+        if data.len() != layout.core_len() {
+            return Err(WindowLayoutError::LengthMismatch {
+                expected: layout.core_len(),
+                actual: data.len(),
+            });
+        }
+        Ok(Self { data, layout })
+    }
+
+    /// Checked layout describing this plane.
+    #[inline]
+    pub const fn layout(&self) -> WindowLayout {
+        self.layout
+    }
+
+    /// Core output slice of length `layout.core_len()`.
+    #[inline]
+    pub fn as_slice(&self) -> &[f32] {
+        &self.data
+    }
+
+    /// Mutable core output slice of length `layout.core_len()`.
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [f32] {
+        &mut self.data
+    }
+
+    /// Consume the wrapper and return the backing `Vec<f32>`.
+    #[inline]
+    pub fn into_vec(self) -> Vec<f32> {
+        self.data
+    }
+}
+
 #[derive(Debug)]
 pub struct BuiltZarrRectCoords {
     pub coords: ZarrRectCoords,
+    pub layout: WindowLayout,
     pub grid_w: usize,
     pub grid_h: usize,
     pub wx0: u32,
@@ -650,6 +880,11 @@ pub fn build_zarr_rect_coords(
         poly_mask,
         resample,
     } = *params;
+    let layout = WindowLayout::new(out_w as usize, out_h as usize, halo).map_err(|e| {
+        cogzilla_zarr::ZarrError::InvalidSelection {
+            detail: e.to_string(),
+        }
+    })?;
     let Some(plan) = plan_zarr_rect_uv(&ZarrRectUvParams {
         geo,
         dst_crs,
@@ -663,8 +898,8 @@ pub fn build_zarr_rect_coords(
     }) else {
         return Ok(None);
     };
-    let grid_w = (out_w as usize) + 2 * halo;
-    let grid_h = (out_h as usize) + 2 * halo;
+    let grid_w = layout.sampled_w();
+    let grid_h = layout.sampled_h();
     let lon_wrap_shift = geo.lon_0_360;
     let fallback_scale = if grid_w <= 1 || grid_h <= 1 {
         estimate_fallback_scale(geo, dst_crs, dst_bounds, out_w, out_h)
@@ -708,6 +943,7 @@ pub fn build_zarr_rect_coords(
     wy1 = wy1.saturating_add(extra_y).min(geo.height);
     Ok(Some(BuiltZarrRectCoords {
         coords,
+        layout,
         grid_w,
         grid_h,
         wx0,
@@ -1080,6 +1316,92 @@ mod tests {
         assert_eq!(p32.len(), 1);
         assert_eq!(p64.len(), 1);
         assert!(p32[0].is_finite() && (p32[0] as f64 - p64[0]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn window_layout_validates_dimensions_slices_halos_and_overflow() {
+        let layout = WindowLayout::new(4, 3, 1).expect("valid 4x3 halo=1 layout");
+        assert_eq!(layout.core_w(), 4);
+        assert_eq!(layout.core_h(), 3);
+        assert_eq!(layout.halo(), 1);
+        assert_eq!(layout.sampled_w(), 6);
+        assert_eq!(layout.sampled_h(), 5);
+        assert_eq!(layout.stride(), 6);
+        assert_eq!(layout.sampled_len(), 30);
+        assert_eq!(layout.core_len(), 12);
+
+        // Overflow checks: 2*halo overflow, core+2*halo overflow, and area multiplication overflow.
+        assert!(matches!(
+            WindowLayout::new(1, 1, usize::MAX / 2 + 1),
+            Err(WindowLayoutError::Overflow { .. })
+        ));
+        assert!(matches!(
+            WindowLayout::new(usize::MAX, 1, 1),
+            Err(WindowLayoutError::Overflow { .. })
+        ));
+        assert!(matches!(
+            WindowLayout::new(usize::MAX / 2, 3, 0),
+            Err(WindowLayoutError::Overflow { .. })
+        ));
+
+        // PaddedPlane rejects short and oversized slices as well as halo mismatch.
+        let short = vec![0.0_f32; 29];
+        assert_eq!(
+            PaddedPlane::new(&short, layout).unwrap_err(),
+            WindowLayoutError::LengthMismatch {
+                expected: 30,
+                actual: 29,
+            }
+        );
+        let long = vec![0.0_f32; 31];
+        assert_eq!(
+            PaddedPlane::new(&long, layout).unwrap_err(),
+            WindowLayoutError::LengthMismatch {
+                expected: 30,
+                actual: 31,
+            }
+        );
+        let exact = vec![1.0_f32; 30];
+        assert_eq!(
+            PaddedPlane::with_halo(&exact, layout, 2).unwrap_err(),
+            WindowLayoutError::HaloMismatch {
+                expected: 2,
+                actual: 1,
+            }
+        );
+        let padded = PaddedPlane::with_halo(&exact, layout, 1).expect("valid padded plane");
+        assert_eq!(padded.as_slice().len(), 30);
+        assert_eq!(padded.layout(), layout);
+
+        // CorePlane validates length on from_vec and allocates exact core_len on new_nan.
+        let core_nan = CorePlane::new_nan(layout);
+        assert_eq!(core_nan.as_slice().len(), 12);
+        assert!(core_nan.as_slice().iter().all(|v| v.is_nan()));
+        assert_eq!(
+            CorePlane::from_vec(vec![0.0_f32; 11], layout).unwrap_err(),
+            WindowLayoutError::LengthMismatch {
+                expected: 12,
+                actual: 11,
+            }
+        );
+
+        // BuiltZarrRectCoords carries the checked WindowLayout matching grid_w/grid_h.
+        let geo = regular_geo_wgs84(10, 5, 0.0, 5.0, 1.0, -1.0, false);
+        let built = build_zarr_rect_coords(&ZarrRectCoordsParams {
+            dst_crs: &CrsModel::Geographic,
+            dst_bounds: [1.0, 1.0, 5.0, 4.0],
+            geo: &geo,
+            out_w: 4,
+            out_h: 3,
+            halo: 1,
+            poly_mask: None,
+            resample: ResampleMode::Nearest,
+        })
+        .expect("ok")
+        .expect("built");
+        assert_eq!(built.layout, layout);
+        assert_eq!(built.grid_w, built.layout.sampled_w());
+        assert_eq!(built.grid_h, built.layout.sampled_h());
     }
 }
 
