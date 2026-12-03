@@ -15,7 +15,7 @@ use cogzilla_tiff::PlanarConfig;
 use cogzilla_zarr::{ZarrCaps, ZarrError, ZarrGeo, ZarrSparseChunks, ZarrStore};
 
 use crate::block_store::CogBlockStore;
-use crate::cog::TilerContext;
+use crate::context::TilerContext;
 use crate::error::TilerError;
 
 /// 2-D Morton Z-order space-filling key interleaving `(x, y)` 16-bit/32-bit coordinates so
@@ -797,10 +797,42 @@ impl ZarrPointProjection {
             .as_ref()
             .map(|s| s.inner_chunk_shape.as_slice())
             .unwrap_or(&meta.chunk_shape);
-        let ifd_w = meta.shape[x_axis] as i64;
-        let ifd_h = meta.shape[y_axis] as i64;
-        let tile_w = (eff_chunk_shape[x_axis] as u32).max(1);
-        let tile_h = (eff_chunk_shape[y_axis] as u32).max(1);
+        let ifd_w = *meta
+            .shape
+            .get(x_axis)
+            .ok_or_else(|| ZarrError::InvalidSelection {
+                detail: format!(
+                    "x_axis {x_axis} out of range for array shape of rank {}",
+                    meta.shape.len()
+                ),
+            })? as i64;
+        let ifd_h = *meta
+            .shape
+            .get(y_axis)
+            .ok_or_else(|| ZarrError::InvalidSelection {
+                detail: format!(
+                    "y_axis {y_axis} out of range for array shape of rank {}",
+                    meta.shape.len()
+                ),
+            })? as i64;
+        let tile_w = (*eff_chunk_shape
+            .get(x_axis)
+            .ok_or_else(|| ZarrError::InvalidSelection {
+                detail: format!(
+                    "x_axis {x_axis} out of range for chunk shape of rank {}",
+                    eff_chunk_shape.len()
+                ),
+            })? as u32)
+            .max(1);
+        let tile_h = (*eff_chunk_shape
+            .get(y_axis)
+            .ok_or_else(|| ZarrError::InvalidSelection {
+                detail: format!(
+                    "y_axis {y_axis} out of range for chunk shape of rank {}",
+                    eff_chunk_shape.len()
+                ),
+            })? as u32)
+            .max(1);
         Ok(Self {
             geo: geo.clone(),
             ifd_w,
@@ -1095,5 +1127,64 @@ mod tests {
         assert_eq!(v.len(), 12);
         assert_eq!(v[0], (0, 1));
         assert_eq!(v[11], (11, 12));
+    }
+
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn zarr_point_projection_rejects_out_of_bounds_axes() {
+        use cogzilla_raster::{Affine2D, SampleType};
+        use cogzilla_zarr::{ArrayMeta, ChunkKeyEncoding, Endianness, ZarrCrs, ZarrGrid, ZarrVersion};
+
+        let mut meta = ArrayMeta {
+            version: ZarrVersion::V3,
+            shape: vec![64, 128],
+            chunk_shape: vec![16, 32],
+            dtype: SampleType::Float32,
+            string_dtype: None,
+            endianness: Endianness::Little,
+            fill_value: Some(f64::NAN),
+            codecs: vec![],
+            chunk_key: ChunkKeyEncoding::Default { separator: '/' },
+            dimension_names: Some(vec![Some("y".into()), Some("x".into())]),
+            attributes: Default::default(),
+            unreadable: None,
+            cf_unsigned: false,
+        };
+        let geo = ZarrGeo {
+            crs: ZarrCrs {
+                model: CrsModel::Geographic,
+                epsg: Some(4326),
+                description: "EPSG:4326".into(),
+            },
+            grid: ZarrGrid::Regular(Affine2D::from_gdal([0.0, 1.0, 0.0, 0.0, 0.0, -1.0])),
+            width: 128,
+            height: 64,
+            bounds: [0.0, -64.0, 128.0, 0.0],
+            x_dim: "x".into(),
+            y_dim: "y".into(),
+            lon_0_360: false,
+            lon_wrap_shift: 0,
+        };
+
+        // In-bounds axes succeed.
+        let proj = ZarrPointProjection::new(&meta, 1, 0, &geo).unwrap();
+        assert_eq!((proj.ifd_w, proj.ifd_h, proj.tile_w, proj.tile_h), (128, 64, 32, 16));
+
+        // Out-of-bounds x_axis or y_axis against shape returns InvalidSelection.
+        assert!(matches!(
+            ZarrPointProjection::new(&meta, 2, 0, &geo),
+            Err(ZarrError::InvalidSelection { .. })
+        ));
+        assert!(matches!(
+            ZarrPointProjection::new(&meta, 1, 2, &geo),
+            Err(ZarrError::InvalidSelection { .. })
+        ));
+
+        // Out-of-bounds axis against effective chunk_shape returns InvalidSelection.
+        meta.chunk_shape = vec![16];
+        assert!(matches!(
+            ZarrPointProjection::new(&meta, 1, 0, &geo),
+            Err(ZarrError::InvalidSelection { .. })
+        ));
     }
 }

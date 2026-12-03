@@ -21,7 +21,7 @@
 //! |---|---|
 //! | Open and read a single COG | [`CogReader`], [`DatasetReader::read`], [`ReadOpts`], [`RasterBuffer`] |
 //! | Render a styled PNG/WebP/JPEG/NPY tile | [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
-//! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`] |
+//! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`], [`point_batch`] |
 //! | Discretize geodesic & native raster profiles | [`profile`], [`profile::ProfileParams`], [`profile::discretize_geodesic_profile`] |
 //! | Read a multi-asset COG stack (RGB / SAR) | [`MultiCogReader`], [`BandSelection`] |
 //! | Read a Zarr v2/v3 spatiotemporal cube | `ZarrReader`, `ZarrOpenOpts`, `ZarrBandSelection` *(requires `zarr`)* |
@@ -161,6 +161,7 @@ pub mod geo;
 pub mod ortho;
 #[cfg(feature = "pmtiles")]
 pub mod pmtiles;
+pub mod point_batch;
 pub mod profile;
 pub mod vector;
 
@@ -181,7 +182,6 @@ server_compat_mod!(
     #[cfg(feature = "mosaic")]
     pgstac_ops,
     plan,
-    point_batch,
     #[cfg(feature = "stac")]
     stac,
     statistics,
