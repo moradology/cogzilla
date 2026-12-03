@@ -37,8 +37,16 @@ pub fn shape_cover_counts(
 ) -> Result<Vec<u32>, String> {
     let polygons = &shape.polygons;
     let scale = scale.max(1);
-    let (fw, fh) = (width * scale, height * scale);
-    let mut counts = vec![0u32; width * height];
+    let fw = width
+        .checked_mul(scale)
+        .ok_or_else(|| "grid width * cover_scale overflows usize".to_string())?;
+    let fh = height
+        .checked_mul(scale)
+        .ok_or_else(|| "grid height * cover_scale overflows usize".to_string())?;
+    let n_pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| "grid width * height overflows usize".to_string())?;
+    let mut counts = vec![0u32; n_pixels];
     if fw == 0 || fh == 0 {
         return Ok(counts);
     }

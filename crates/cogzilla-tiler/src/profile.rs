@@ -1,7 +1,7 @@
 //! Geodesic transect discretization and overview/multiscale resolution selection
 //! for `POST /*/profile` (#732).
 //!
-//! Shares the sparse Morton block-grouped coordinate sampler in [`super::point_batch`] and
+//! Shares the sparse Morton block-grouped coordinate sampler in `point_batch` and
 //! exact WGS84 ellipsoidal geodesic direct/inverse math in `cogzilla_proj::geodesic`.
 
 
@@ -353,6 +353,11 @@ pub fn discretize_geodesic_profile(
             }
         }
         ProfileSampling::StepMeters(step_m) => {
+            if !step_m.is_finite() || step_m <= 0.0 {
+                return Err(TilerError::BadRequest(format!(
+                    "step_m must be finite and > 0 (got {step_m})"
+                )));
+            }
             // Check upper-bound sample count BEFORE allocating!
             let mut est_samples = 0usize;
             for pg in &part_geoms {
