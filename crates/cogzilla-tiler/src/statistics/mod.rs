@@ -18,7 +18,8 @@ use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::bbox::{render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho};
 use crate::block_store::CogBlockStore;
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::BandRequest;
+use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::geo::native_bbox_dims_in_crs;
 

@@ -16,7 +16,8 @@ use cogzilla_zonal::{
 use futures_util::future::try_join_all;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::{TilerContext, block_in_place_if_multithread};
+use crate::cog::block_in_place_if_multithread;
+use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::bbox::grid::validate_multi_cog_grid;
 #[cfg(feature = "mosaic")]
