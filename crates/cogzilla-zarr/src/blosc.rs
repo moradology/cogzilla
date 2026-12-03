@@ -134,14 +134,25 @@ impl<'a> BloscBlockDecoder<'a> {
                 ),
             ));
         }
+        if (hdr.flags & BLOSC_DODELTA) != 0 {
+            // Blosc 1.x reserves bit 0x08 and c-blosc rejects it; reject consistently across
+            // both full and block-level decoding rather than silently applying incompatible math.
+            return Err(blosc_err(
+                chunk_key,
+                "unsupported blosc delta filter flag (0x08) in Blosc 1.x stream",
+            ));
+        }
         if hdr.nbytes == 0 || (hdr.flags & BLOSC_MEMCPYED) != 0 {
             if (hdr.flags & BLOSC_MEMCPYED) != 0 {
-                let end = BLOSC_MIN_HEADER_LEN + hdr.nbytes;
-                if end > src.len() {
+                let end = BLOSC_MIN_HEADER_LEN
+                    .checked_add(hdr.nbytes)
+                    .ok_or_else(|| blosc_err(chunk_key, "blosc memcpy length overflow"))?;
+                if hdr.cbytes != end || end > src.len() {
                     return Err(blosc_err(
                         chunk_key,
                         format!(
-                            "truncated blosc memcpy payload (need {end}, have {})",
+                            "inconsistent blosc memcpy payload (need cbytes={end}, got cbytes={}, src_len={})",
+                            hdr.cbytes,
                             src.len()
                         ),
                     ));
@@ -803,6 +814,21 @@ mod tests {
         assert_eq!(out, [77u8; 64]);
         assert!(dec.decode_block_into(1, &mut out, &mut scratch, "c/0").is_err());
         assert!(dec.decode_block_into(0, &mut out[..16], &mut scratch, "c/0").is_err());
+
+        // Memcpy frame with inconsistent cbytes (smaller than 16 + nbytes) must be rejected
+        // rather than reading trailing buffer bytes past cbytes.
+        let mut bad_memcpy = vec![2, 1, BLOSC_MEMCPYED, 1];
+        for value in [8u32, 8, 20 /* != 16 + 8 */, 0] {
+            bad_memcpy.extend_from_slice(&value.to_le_bytes());
+        }
+        bad_memcpy.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(BloscBlockDecoder::open(&bad_memcpy, 8, "c/0").is_err());
+
+        // Blosc 1.x reserved delta flag (0x08) must be rejected consistently.
+        let mut delta_frame = zstd.clone();
+        delta_frame[2] |= BLOSC_DODELTA;
+        assert!(BloscBlockDecoder::open(&delta_frame, 64, "c/0").is_err());
+        assert!(decompress_blosc(&delta_frame, 64, "c/0").is_err());
     }
 
     #[test]
