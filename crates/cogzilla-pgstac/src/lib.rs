@@ -335,6 +335,94 @@ pub fn is_remote_uri(uri: &str) -> bool {
         || trimmed.starts_with("/vsiaz/")
 }
 
+/// Classification of an item's `self_href` base for relative asset resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssetBase<'a> {
+    /// `http://host[:port][/path]` or `https://host[:port][/path]`.
+    Http { scheme: &'a str, origin: &'a str, path: &'a str },
+    /// Object-store or other scheme-with-authority URI (`s3://bucket[/key]`, `gs://...`,
+    /// `az://...`, `abfs://...`, `abfss://...`, `file://[host]/path`, etc.).
+    AuthorityUri { origin: &'a str, path: &'a str },
+    /// Local filesystem path (`/dir/item.json`).
+    Filesystem { path: &'a str },
+}
+
+fn classify_asset_base(base: &str) -> Option<AssetBase<'_>> {
+    let base = base.split(['?', '#']).next().unwrap_or(base);
+    if let Some(scheme_end) = base.find("://") {
+        let scheme = &base[..scheme_end];
+        if scheme.is_empty() {
+            return None;
+        }
+        let after_scheme = scheme_end + 3;
+        let rest = &base[after_scheme..];
+        let (origin, path) = match rest.find('/') {
+            Some(at) => (&base[..after_scheme + at], &rest[at..]),
+            None => (base, ""),
+        };
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            if origin.len() == after_scheme {
+                return None;
+            }
+            Some(AssetBase::Http { scheme, origin, path })
+        } else {
+            // `file:///path` legitimately has an empty host before `/`; object-store URIs
+            // like `s3://bucket/...` require a non-empty bucket/authority.
+            if !scheme.eq_ignore_ascii_case("file") && origin.len() == after_scheme {
+                return None;
+            }
+            Some(AssetBase::AuthorityUri { origin, path })
+        }
+    } else if base.starts_with('/') {
+        Some(AssetBase::Filesystem { path: base })
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_valid_self_href(href: &str) -> bool {
+    classify_asset_base(href).is_some()
+}
+
+fn normalize_joined_path(base_path: &str, href_path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    if !href_path.starts_with('/') {
+        let base_dir = match base_path.rfind('/') {
+            Some(idx) => &base_path[..idx],
+            None => "",
+        };
+        for seg in base_dir.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    segments.pop();
+                }
+                other => segments.push(other),
+            }
+        }
+    }
+    for seg in href_path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let trailing_slash = href_path.ends_with('/')
+        || href_path == "."
+        || href_path == ".."
+        || href_path.ends_with("/.")
+        || href_path.ends_with("/..");
+    let mut joined = String::from("/");
+    joined.push_str(&segments.join("/"));
+    if trailing_slash && !segments.is_empty() {
+        joined.push('/');
+    }
+    joined
+}
+
 impl MosaicItem {
     fn from_feature(feature: &Value) -> Option<Self> {
         let id = feature.get("id")?.as_str()?.to_string();
@@ -366,7 +454,7 @@ impl MosaicItem {
             .and_then(Value::as_array)
             .and_then(|links| links.iter().find(|l| l.get("rel").and_then(Value::as_str) == Some("self")))
             .and_then(|l| l.get("href")?.as_str())
-            .filter(|h| href_is_absolute(h))
+            .filter(|h| is_valid_self_href(h))
             .map(str::to_string);
         Some(Self {
             id,
@@ -378,7 +466,8 @@ impl MosaicItem {
     }
 
     /// The `href` of one asset, if the item has it. A relative href is resolved against the
-    /// item's `self` link; with no such link there is nowhere it is relative to, and the
+    /// item's `self` link (classified as HTTP(S) URL, object-store/authority URI, or local
+    /// filesystem path); with no such link there is nowhere it is relative to, and the
     /// item is taken not to have the asset rather than resolving against the process working directory.
     pub fn asset_href(&self, key: &str) -> Option<std::borrow::Cow<'_, str>> {
         let href = self.assets.get(key)?.get("href")?.as_str()?;
@@ -389,15 +478,27 @@ impl MosaicItem {
             // A path from the root is a file of this machine when the item says no more.
             return href.starts_with('/').then(|| href.into());
         };
-        let base = base.split(['?', '#']).next().unwrap_or(base);
-        if href.starts_with('/') {
-            // From the root of wherever the item is.
-            let after_scheme = base.find("://")? + 3;
-            let origin = base[after_scheme..].find('/').map_or(base, |at| &base[..after_scheme + at]);
-            return Some(format!("{origin}{href}").into());
+        let base_kind = classify_asset_base(base)?;
+        if href.starts_with("//") {
+            return match base_kind {
+                AssetBase::Http { scheme, .. } => Some(format!("{scheme}:{href}").into()),
+                AssetBase::AuthorityUri { .. } | AssetBase::Filesystem { .. } => None,
+            };
         }
-        let folder = &base[..=base.rfind('/')?];
-        Some(format!("{folder}{}", href.trim_start_matches("./")).into())
+        let (href_path, href_suffix) = match href.find(['?', '#']) {
+            Some(at) => (&href[..at], &href[at..]),
+            None => (href, ""),
+        };
+        match base_kind {
+            AssetBase::Http { origin, path, .. } | AssetBase::AuthorityUri { origin, path } => {
+                let normalized = normalize_joined_path(path, href_path);
+                Some(format!("{origin}{normalized}{href_suffix}").into())
+            }
+            AssetBase::Filesystem { path } => {
+                let normalized = normalize_joined_path(path, href_path);
+                Some(format!("{normalized}{href_suffix}").into())
+            }
+        }
     }
 
     /// Reject local filesystem / `file://` asset hrefs when the item's `self` link is remote.
@@ -509,31 +610,33 @@ struct InFlightSlot<V, E> {
     outcome: Mutex<Option<Result<Option<V>, E>>>,
 }
 
-struct TtlCacheState<V, E> {
-    entries: std::collections::HashMap<String, TtlEntry<V>>,
-    in_flight: std::collections::HashMap<String, Arc<InFlightSlot<V, E>>>,
+struct TtlCacheState<K, V, E> {
+    entries: std::collections::HashMap<K, TtlEntry<V>>,
+    in_flight: std::collections::HashMap<K, Arc<InFlightSlot<V, E>>>,
     access_seq: u64,
+    epoch: u64,
 }
 
-impl<V, E> Default for TtlCacheState<V, E> {
+impl<K, V, E> Default for TtlCacheState<K, V, E> {
     fn default() -> Self {
         Self {
             entries: std::collections::HashMap::new(),
             in_flight: std::collections::HashMap::new(),
             access_seq: 0,
+            epoch: 0,
         }
     }
 }
 
 /// Drop guard that removes a singleflight key and wakes waiting followers even if the
 /// leader future is cancelled or returns an error.
-struct InFlightGuard<'a, V, E> {
-    state: &'a Mutex<TtlCacheState<V, E>>,
-    key: String,
+struct InFlightGuard<'a, K: Eq + std::hash::Hash, V, E> {
+    state: &'a Mutex<TtlCacheState<K, V, E>>,
+    key: K,
     slot: Arc<InFlightSlot<V, E>>,
 }
 
-impl<V, E> Drop for InFlightGuard<'_, V, E> {
+impl<K: Eq + std::hash::Hash, V, E> Drop for InFlightGuard<'_, K, V, E> {
     fn drop(&mut self) {
         let mut st = self.state.lock();
         if st.in_flight.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
@@ -544,16 +647,16 @@ impl<V, E> Drop for InFlightGuard<'_, V, E> {
     }
 }
 
-/// A bounded, time-limited LRU memo with per-key async singleflight, standing in for
-/// titiler-pgstac's `TTLCache` so repeated or concurrent requests for a tile do not
-/// stampede Postgres.
-struct TtlCache<V, E = PgStacError> {
+/// A bounded, time-limited LRU memo with per-key async singleflight and invalidation-epoch
+/// gating, standing in for titiler-pgstac's `TTLCache` so repeated or concurrent requests for a
+/// tile do not stampede Postgres and pre-clear loads cannot republish after [`Self::clear`].
+struct TtlCache<K, V, E = PgStacError> {
     ttl: Duration,
     max_entries: usize,
-    state: Mutex<TtlCacheState<V, E>>,
+    state: Mutex<TtlCacheState<K, V, E>>,
 }
 
-impl<V: Clone, E: ShareableError> TtlCache<V, E> {
+impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V, E> {
     fn new(ttl: Duration, max_entries: usize) -> Option<Self> {
         (!ttl.is_zero() && max_entries > 0).then(|| Self {
             ttl,
@@ -569,10 +672,27 @@ impl<V: Clone, E: ShareableError> TtlCache<V, E> {
         Self::new(Duration::from_secs(config.cache_ttl_secs), config.cache_max_entries)
     }
 
-    fn get(&self, key: &str) -> Option<V> {
+    #[cfg(test)]
+    fn get<Q>(&self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + std::hash::Hash + ?Sized,
+    {
+        self.get_with_epoch(key).0
+    }
+
+    /// Look up `key` and capture the cache's current invalidation epoch under the same lock,
+    /// so a caller performing a direct `get -> await -> put` fill can pass the captured epoch
+    /// to [`Self::put_if_epoch`] and never republish stale pre-clear data.
+    fn get_with_epoch<Q>(&self, key: &Q) -> (Option<V>, u64)
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + std::hash::Hash + ?Sized,
+    {
         let mut st = self.state.lock();
+        let epoch = st.epoch;
         let next_seq = st.access_seq.wrapping_add(1);
-        match st.entries.get_mut(key) {
+        let hit = match st.entries.get_mut(key) {
             Some(entry) if entry.inserted_at.elapsed() < self.ttl => {
                 entry.last_used_seq = next_seq;
                 let value = entry.value.clone();
@@ -584,10 +704,11 @@ impl<V: Clone, E: ShareableError> TtlCache<V, E> {
                 None
             }
             None => None,
-        }
+        };
+        (hit, epoch)
     }
 
-    fn put_locked(&self, st: &mut TtlCacheState<V, E>, key: String, value: V) {
+    fn put_locked(&self, st: &mut TtlCacheState<K, V, E>, key: K, value: V) {
         let now = Instant::now();
         st.access_seq = st.access_seq.wrapping_add(1);
         let seq = st.access_seq;
@@ -615,13 +736,25 @@ impl<V: Clone, E: ShareableError> TtlCache<V, E> {
         st.entries.insert(key, TtlEntry { inserted_at: now, last_used_seq: seq, value });
     }
 
-    fn put(&self, key: String, value: V) {
+    #[cfg(test)]
+    fn put(&self, key: K, value: V) {
         let mut st = self.state.lock();
         self.put_locked(&mut st, key, value);
     }
 
+    /// Insert `value` only if the cache has not been cleared since `expected_epoch` was captured.
+    /// Returns `true` if inserted, `false` if discarded as stale.
+    fn put_if_epoch(&self, key: K, value: V, expected_epoch: u64) -> bool {
+        let mut st = self.state.lock();
+        if st.epoch != expected_epoch {
+            return false;
+        }
+        self.put_locked(&mut st, key, value);
+        true
+    }
+
     /// Look up `key`, coalescing concurrent misses on the same key into one `load` call.
-    async fn get_or_try_init<F, Fut>(&self, key: String, mut load: F) -> Result<V, E>
+    async fn get_or_try_init<F, Fut>(&self, key: K, mut load: F) -> Result<V, E>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<V, E>>,
@@ -644,8 +777,9 @@ impl<V: Clone, E: ShareableError> TtlCache<V, E> {
     /// Both `Ok(None)` misses and `Err(e)` failures are shared with already-queued waiters for the
     /// same flight (without caching them) so bursts do not serialize N sequential backend queries
     /// or N sequential timeouts. If the leader future is cancelled before completing, a waiter
-    /// promotes to leader and retries.
-    async fn get_or_try_init_opt<F, Fut>(&self, key: String, mut load: F) -> Result<Option<V>, E>
+    /// promotes to leader and retries. If [`Self::clear`] runs while a load is in flight, its
+    /// singleflight slot is detached and its result is not published into the post-clear cache.
+    async fn get_or_try_init_opt<F, Fut>(&self, key: K, mut load: F) -> Result<Option<V>, E>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<Option<V>, E>>,
@@ -672,12 +806,13 @@ impl<V: Clone, E: ShareableError> TtlCache<V, E> {
                         notify: Arc::new(tokio::sync::Notify::new()),
                         outcome: Mutex::new(None),
                     });
+                    let observed_epoch = st.epoch;
                     st.in_flight.insert(key.clone(), Arc::clone(&slot));
-                    Ok(slot)
+                    Ok((slot, observed_epoch))
                 }
             };
             match wait_or_lead {
-                Ok(slot) => {
+                Ok((slot, observed_epoch)) => {
                     let _guard = InFlightGuard {
                         state: &self.state,
                         key: key.clone(),
@@ -686,7 +821,9 @@ impl<V: Clone, E: ShareableError> TtlCache<V, E> {
                     match load().await {
                         Ok(Some(value)) => {
                             let mut st = self.state.lock();
-                            self.put_locked(&mut st, key, value.clone());
+                            if st.epoch == observed_epoch {
+                                self.put_locked(&mut st, key, value.clone());
+                            }
                             *slot.outcome.lock() = Some(Ok(Some(value.clone())));
                             return Ok(Some(value));
                         }
@@ -716,7 +853,13 @@ impl<V: Clone, E: ShareableError> TtlCache<V, E> {
     }
 
     fn clear(&self) {
-        self.state.lock().entries.clear();
+        let mut st = self.state.lock();
+        st.epoch = st.epoch.wrapping_add(1);
+        st.entries.clear();
+        // Detach pre-clear in-flight slots so post-clear callers start fresh loads instead of
+        // coalescing onto pre-clear work. Existing leaders still wake their own pre-clear waiters
+        // via their `InFlightGuard` without disturbing any new post-clear slot for the same key.
+        st.in_flight.clear();
     }
 
     fn len(&self) -> usize {
@@ -748,14 +891,125 @@ impl PgStacStats {
     }
 }
 
+/// Serialize a JSON value canonically with recursively sorted object keys so semantically
+/// equivalent search and metadata payloads always produce identical cache identities.
+pub fn canonical_json(value: &Value) -> String {
+    fn write_canonical(out: &mut String, value: &Value) {
+        match value {
+            Value::Null => out.push_str("null"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Number(n) => out.push_str(&n.to_string()),
+            Value::String(s) => {
+                if let Ok(encoded) = serde_json::to_string(s) {
+                    out.push_str(&encoded);
+                }
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_canonical(out, item);
+                }
+                out.push(']');
+            }
+            Value::Object(map) => {
+                let mut entries: Vec<(&str, &Value)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_unstable_by_key(|(a, _)| *a);
+                out.push('{');
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if let Ok(encoded) = serde_json::to_string(k) {
+                        out.push_str(&encoded);
+                    }
+                    out.push(':');
+                    write_canonical(out, v);
+                }
+                out.push('}');
+            }
+        }
+    }
+    let mut out = String::new();
+    write_canonical(&mut out, value);
+    out
+}
+
+/// Typed search-cache key separating registered hash lookups from compiled and derived searches
+/// so no string prefix (e.g. `"compile|k"`) can collide across namespaces.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum SearchCacheKey {
+    RegisteredHash(String),
+    Compiled {
+        key: String,
+        canonical_search: String,
+        canonical_metadata: String,
+    },
+    RegisteredDerived {
+        key: String,
+        canonical_search: String,
+        canonical_metadata: String,
+    },
+}
+
+/// Distinct namespaces for cached mosaic item lists so registered vs. compiled and geometry vs.
+/// pixel lookups can never collide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ItemCacheNamespace {
+    RegisteredGeometry,
+    CompiledGeometry,
+    RegisteredPixels,
+    CompiledPixels,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ItemCacheKey {
+    namespace: ItemCacheNamespace,
+    search_key: String,
+    limits: SearchLimits,
+    grid: Option<(u32, u32, bool)>,
+    assets: Vec<String>,
+    geometry: String,
+}
+
+impl ItemCacheKey {
+    fn new(
+        namespace: ItemCacheNamespace,
+        search_key: &str,
+        limits: SearchLimits,
+        grid: Option<SampleGrid>,
+        assets: &[String],
+        geometry: &Value,
+    ) -> Self {
+        Self {
+            namespace,
+            search_key: search_key.to_string(),
+            limits,
+            grid: grid.map(|g| (g.cols, g.rows, g.mercator_rows)),
+            assets: assets.to_vec(),
+            geometry: canonical_json(geometry),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PlanCacheKey {
+    hash: String,
+    where_clause: Option<String>,
+    orderby: Option<String>,
+}
+
 /// A pooled connection to one pgSTAC database.
 pub struct PgStac {
     pool: Pool,
-    items: Option<TtlCache<Arc<Vec<MosaicItem>>>>,
-    searches: Option<TtlCache<Arc<SearchRecord>>>,
-    collections: Option<TtlCache<Arc<Value>>>,
-    item_docs: Option<TtlCache<Arc<Value>>>,
-    plans: Option<TtlCache<Arc<lean::Plan>>>,
+    items: Option<TtlCache<ItemCacheKey, Arc<Vec<MosaicItem>>>>,
+    searches: Option<TtlCache<SearchCacheKey, Arc<SearchRecord>>>,
+    collections: Option<TtlCache<String, Arc<Value>>>,
+    item_docs: Option<TtlCache<(String, String), Arc<Value>>>,
+    plans: Option<TtlCache<PlanCacheKey, Arc<lean::Plan>>>,
     lean_mode: LeanMode,
     /// Whether the installed pgSTAC is a version the lean lookup was checked against.
     lean_checked: tokio::sync::OnceCell<bool>,
@@ -896,40 +1150,51 @@ impl PgStac {
 
     /// [`Self::compile_search`] behind the bounded time-limited in-memory cache, for searches
     /// derived from read-only requests (e.g. a collection's mosaic or temporal window) without
-    /// persisting rows to `pgstac.searches`. `key` must unambiguously identify the search and
-    /// metadata.
+    /// persisting rows to `pgstac.searches`. `key` plus canonical `(search, metadata)` identify
+    /// the cached compiled record.
     pub async fn compile_search_cached(
         &self,
         key: &str,
         search: &Value,
         metadata: &Value,
     ) -> Result<Arc<SearchRecord>, PgStacError> {
-        let key = format!("compile|{key}");
-        if let Some(hit) = self.searches.as_ref().and_then(|c| c.get(&key)) {
+        let cache_key = SearchCacheKey::Compiled {
+            key: key.to_string(),
+            canonical_search: canonical_json(search),
+            canonical_metadata: canonical_json(metadata),
+        };
+        let cached = self.searches.as_ref().map(|c| c.get_with_epoch(&cache_key));
+        if let Some((Some(hit), _)) = cached {
             return Ok(hit);
         }
         let rec = Arc::new(self.compile_search(search, metadata).await?);
-        if let Some(cache) = &self.searches {
-            cache.put(key, rec.clone());
+        if let (Some(cache), Some((_, epoch))) = (&self.searches, cached) {
+            cache.put_if_epoch(cache_key, rec.clone(), epoch);
         }
         Ok(rec)
     }
 
     /// [`Self::register_search`] behind the time-limited cache, for searches that are
-    /// derived from the request on every call. `key` must identify the search and metadata.
+    /// derived from the request on every call. `key` plus canonical `(search, metadata)` identify
+    /// the cached record.
     pub async fn register_search_cached(
         &self,
         key: &str,
         search: &Value,
         metadata: &Value,
     ) -> Result<Arc<SearchRecord>, PgStacError> {
-        let key = format!("register|{key}");
-        if let Some(hit) = self.searches.as_ref().and_then(|c| c.get(&key)) {
+        let cache_key = SearchCacheKey::RegisteredDerived {
+            key: key.to_string(),
+            canonical_search: canonical_json(search),
+            canonical_metadata: canonical_json(metadata),
+        };
+        let cached = self.searches.as_ref().map(|c| c.get_with_epoch(&cache_key));
+        if let Some((Some(hit), _)) = cached {
             return Ok(hit);
         }
         let rec = Arc::new(self.register_search(search, metadata).await?);
-        if let Some(cache) = &self.searches {
-            cache.put(key, rec.clone());
+        if let (Some(cache), Some((_, epoch))) = (&self.searches, cached) {
+            cache.put_if_epoch(cache_key, rec.clone(), epoch);
         }
         Ok(rec)
     }
@@ -963,9 +1228,9 @@ impl PgStac {
         let load = || async { Ok(self.get_item(collection, id).await?.map(Arc::new)) };
         match &self.item_docs {
             Some(cache) => {
-                // A NUL cannot occur in either id, so the key is unambiguous.
-                let key = format!("{collection}\0{id}");
-                cache.get_or_try_init_opt(key, load).await
+                cache
+                    .get_or_try_init_opt((collection.to_string(), id.to_string()), load)
+                    .await
             }
             None => load().await,
         }
@@ -997,15 +1262,17 @@ impl PgStac {
         &self,
         hash: &str,
     ) -> Result<Option<Arc<SearchRecord>>, PgStacError> {
-        if let Some(hit) = self.searches.as_ref().and_then(|c| c.get(hash)) {
+        let cache_key = SearchCacheKey::RegisteredHash(hash.to_string());
+        let cached = self.searches.as_ref().map(|c| c.get_with_epoch(&cache_key));
+        if let Some((Some(hit), _)) = cached {
             return Ok(Some(hit));
         }
         let Some(found) = self.get_search(hash).await? else {
             return Ok(None);
         };
         let found = Arc::new(found);
-        if let Some(cache) = &self.searches {
-            cache.put(hash.to_string(), found.clone());
+        if let (Some(cache), Some((_, epoch))) = (&self.searches, cached) {
+            cache.put_if_epoch(cache_key, found.clone(), epoch);
         }
         Ok(Some(found))
     }
@@ -1077,7 +1344,8 @@ impl PgStac {
                      $6::text::interval, $7::bool, $8::bool)",
                 )
                 .await?;
-            let fields = serde_json::json!({ "include": ["assets", "id", "bbox", "collection"] });
+            let fields =
+                serde_json::json!({ "include": ["assets", "id", "bbox", "collection", "links"] });
             let time_limit = format!("{} seconds", limits.time_limit_secs);
             let row = client
                 .query_one(
@@ -1105,13 +1373,13 @@ impl PgStac {
         };
         match &self.items {
             Some(cache) => {
-                let key = format!(
-                    "{search_hash}|{}|{}|{}|{}|{}|{geometry}",
-                    limits.scan_limit,
-                    limits.items_limit,
-                    limits.time_limit_secs,
-                    limits.exitwhenfull,
-                    limits.skipcovered
+                let key = ItemCacheKey::new(
+                    ItemCacheNamespace::RegisteredGeometry,
+                    search_hash,
+                    limits,
+                    None,
+                    &[],
+                    geometry,
                 );
                 cache.get_or_try_init(key, load).await
             }
@@ -1136,14 +1404,13 @@ impl PgStac {
         };
         match &self.items {
             Some(cache) => {
-                let key = format!(
-                    "ref|{}|{}|{}|{}|{}|{}|{geometry}",
-                    search.hash,
-                    limits.scan_limit,
-                    limits.items_limit,
-                    limits.time_limit_secs,
-                    limits.exitwhenfull,
-                    limits.skipcovered
+                let key = ItemCacheKey::new(
+                    ItemCacheNamespace::CompiledGeometry,
+                    &search.hash,
+                    limits,
+                    None,
+                    &[],
+                    geometry,
                 );
                 cache.get_or_try_init(key, load).await
             }
@@ -1199,14 +1466,13 @@ impl PgStac {
         };
         match &self.items {
             Some(cache) => {
-                let key = format!(
-                    "lean|{}|{}|{}|{}|{}|{}|{grid:?}|{assets:?}|{geometry}",
-                    search.hash,
-                    limits.scan_limit,
-                    limits.items_limit,
-                    limits.time_limit_secs,
-                    limits.exitwhenfull,
-                    limits.skipcovered
+                let key = ItemCacheKey::new(
+                    ItemCacheNamespace::CompiledPixels,
+                    &search.hash,
+                    limits,
+                    grid,
+                    assets,
+                    geometry,
                 );
                 cache.get_or_try_init(key, load).await
             }
@@ -1266,13 +1532,13 @@ impl PgStac {
         // lean lookup cannot answer does not walk again on every repeat.
         match &self.items {
             Some(cache) => {
-                let key = format!(
-                    "lean|{search_hash}|{}|{}|{}|{}|{}|{grid:?}|{assets:?}|{geometry}",
-                    limits.scan_limit,
-                    limits.items_limit,
-                    limits.time_limit_secs,
-                    limits.exitwhenfull,
-                    limits.skipcovered
+                let key = ItemCacheKey::new(
+                    ItemCacheNamespace::RegisteredPixels,
+                    search_hash,
+                    limits,
+                    grid,
+                    assets,
+                    geometry,
                 );
                 cache.get_or_try_init(key, load).await
             }
@@ -1282,17 +1548,45 @@ impl PgStac {
 
     /// Whether the installed pgSTAC is a version the lean lookup was checked against. A
     /// version that cannot be read is not one, and the reference path serves the request.
+    ///
+    /// Transient PostgreSQL errors (query cancellation, shutdown, serialization/deadlock,
+    /// connection/timeout failures) fall back to the reference path for the current request
+    /// without permanently latching `lean_checked = false`.
     async fn lean_checked(&self) -> bool {
         if let Some(known) = self.lean_checked.get() {
             return *known;
         }
-        let (checked, settled) = match self.version().await {
-            Ok(version) => (lean_checked_version(&version), true),
-            // The database answered and there is no version to read: that will not change.
-            Err(PgStacError::Shape(_)) => (false, true),
-            Err(PgStacError::Db(e)) if e.as_db_error().is_some() => (false, true),
-            // The database could not be reached: ask again next time.
-            Err(_) => (false, false),
+        let probe = self.version().await;
+        match &probe {
+            Ok(version) => self.apply_lean_version_probe(Ok(version.as_str())),
+            Err(PgStacError::Shape(_)) => {
+                self.apply_lean_version_probe(Err(LeanProbeFailure::Shape))
+            }
+            Err(PgStacError::Db(e)) => match e.as_db_error() {
+                Some(db) => {
+                    self.apply_lean_version_probe(Err(LeanProbeFailure::SqlState(db.code())))
+                }
+                None => self.apply_lean_version_probe(Err(LeanProbeFailure::Transient)),
+            },
+            Err(_) => self.apply_lean_version_probe(Err(LeanProbeFailure::Transient)),
+        }
+    }
+
+    fn apply_lean_version_probe(&self, result: Result<&str, LeanProbeFailure<'_>>) -> bool {
+        if let Some(known) = self.lean_checked.get() {
+            return *known;
+        }
+        let (checked, settled) = match result {
+            Ok(version) => (lean_checked_version(version), true),
+            // The database answered with an unexpected result shape: that will not change.
+            Err(LeanProbeFailure::Shape) => (false, true),
+            // Permanent missing-function / undefined-object / schema error: latch false.
+            Err(LeanProbeFailure::SqlState(code)) if lean_version_sql_state_is_permanent(code) => {
+                (false, true)
+            }
+            // Transient server or transport error (query_canceled, shutdown, deadlock, timeout,
+            // connection failure): fall back for this call and probe again next time.
+            Err(LeanProbeFailure::SqlState(_) | LeanProbeFailure::Transient) => (false, false),
         };
         if settled {
             let _ = self.lean_checked.set(checked);
@@ -1325,12 +1619,18 @@ impl PgStac {
         grid: Option<SampleGrid>,
     ) -> Result<Option<Vec<MosaicItem>>, PgStacError> {
         let mut client = self.client().await?;
-        let plan = match self.plans.as_ref().and_then(|c| c.get(&search.hash)) {
-            Some(plan) => plan,
-            None => {
+        let plan_key = PlanCacheKey {
+            hash: search.hash.clone(),
+            where_clause: search.where_clause.clone(),
+            orderby: search.orderby.clone(),
+        };
+        let cached_plan = self.plans.as_ref().map(|c| c.get_with_epoch(&plan_key));
+        let plan = match cached_plan {
+            Some((Some(plan), _)) => plan,
+            other => {
                 let plan = Arc::new(lean::Plan::build(&mut client, search).await?);
-                if let Some(cache) = &self.plans {
-                    cache.put(search.hash.clone(), plan.clone());
+                if let (Some(cache), Some((_, epoch))) = (&self.plans, other) {
+                    cache.put_if_epoch(plan_key, plan.clone(), epoch);
                 }
                 plan
             }
@@ -1343,6 +1643,28 @@ impl PgStac {
             }
         }
     }
+}
+
+enum LeanProbeFailure<'a> {
+    Shape,
+    SqlState(&'a tokio_postgres::error::SqlState),
+    Transient,
+}
+
+/// Returns `true` only for permanent PostgreSQL schema / missing-object SQLSTATEs that mean
+/// `get_version()` (or the pgSTAC schema) does not exist. Transient server errors such as
+/// `QUERY_CANCELED` (`57014`), `ADMIN_SHUTDOWN` (`57P01`), `T_R_SERIALIZATION_FAILURE` (`40001`),
+/// or `T_R_DEADLOCK_DETECTED` (`40P01`) return `false` so `lean_checked` can recover.
+fn lean_version_sql_state_is_permanent(code: &tokio_postgres::error::SqlState) -> bool {
+    use tokio_postgres::error::SqlState;
+    matches!(
+        *code,
+        SqlState::UNDEFINED_FUNCTION
+            | SqlState::UNDEFINED_TABLE
+            | SqlState::UNDEFINED_COLUMN
+            | SqlState::UNDEFINED_OBJECT
+            | SqlState::INVALID_SCHEMA_NAME
+    )
 }
 
 /// The lean lookup reads pgSTAC's tables directly, so it is on by default only for the
@@ -1396,7 +1718,7 @@ mod tests {
 
     #[test]
     fn item_cache_expires_and_stays_bounded() {
-        let cache = TtlCache::<_, ()>::new(Duration::from_millis(30), 2).unwrap();
+        let cache = TtlCache::<String, _, ()>::new(Duration::from_millis(30), 2).unwrap();
         let v: Arc<Vec<MosaicItem>> = Arc::new(Vec::new());
         cache.put("a".into(), v.clone());
         cache.put("b".into(), v.clone());
@@ -1439,7 +1761,7 @@ mod tests {
 
     #[test]
     fn ttl_cache_clear_and_len() {
-        let cache = TtlCache::<_, ()>::new(Duration::from_secs(60), 8).unwrap();
+        let cache = TtlCache::<String, _, ()>::new(Duration::from_secs(60), 8).unwrap();
         assert_eq!(cache.len(), 0);
         cache.put("k1".into(), 1usize);
         cache.put("k2".into(), 2usize);
@@ -1451,7 +1773,7 @@ mod tests {
 
     #[test]
     fn ttl_cache_lru_preserves_hot_working_set_above_capacity() {
-        let cache = TtlCache::<_, ()>::new(Duration::from_secs(60), 512).unwrap();
+        let cache = TtlCache::<String, _, ()>::new(Duration::from_secs(60), 512).unwrap();
         for i in 0..512 {
             cache.put(format!("tile-{i}"), i);
         }
@@ -1470,7 +1792,8 @@ mod tests {
     async fn ttl_cache_singleflight_coalesces_concurrent_misses_and_handles_leader_cancel() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let cache = Arc::new(TtlCache::<usize, ()>::new(Duration::from_secs(60), 64).unwrap());
+        let cache =
+            Arc::new(TtlCache::<String, usize, ()>::new(Duration::from_secs(60), 64).unwrap());
         let loads = Arc::new(AtomicUsize::new(0));
 
         // 1. 64 concurrent misses on the same key must execute only 1 loader call.
@@ -1530,7 +1853,8 @@ mod tests {
 
         // 1. Concurrent callers on a failing key share the leader's error in one round-trip
         //    instead of serializing N sequential timeouts, and errors are not cached.
-        let err_cache = Arc::new(TtlCache::<usize, String>::new(Duration::from_secs(60), 16).unwrap());
+        let err_cache =
+            Arc::new(TtlCache::<String, usize, String>::new(Duration::from_secs(60), 16).unwrap());
         let err_loads = Arc::new(AtomicUsize::new(0));
         let mut err_handles = Vec::with_capacity(16);
         for _ in 0..16 {
@@ -1555,7 +1879,8 @@ mod tests {
         assert_eq!(err_cache.len(), 0, "errors must not be cached");
 
         // 2. Concurrent callers on a None miss in get_or_try_init_opt share None without caching.
-        let opt_cache = Arc::new(TtlCache::<usize, String>::new(Duration::from_secs(60), 16).unwrap());
+        let opt_cache =
+            Arc::new(TtlCache::<String, usize, String>::new(Duration::from_secs(60), 16).unwrap());
         let opt_loads = Arc::new(AtomicUsize::new(0));
         let mut opt_handles = Vec::with_capacity(16);
         for _ in 0..16 {
@@ -1639,7 +1964,7 @@ mod tests {
         ]))
         .unwrap()
         .unwrap();
-        let cache = TtlCache::<usize>::from_config(&cfg).expect("cache should be enabled");
+        let cache = TtlCache::<String, usize>::from_config(&cfg).expect("cache should be enabled");
         assert_eq!(cache.ttl, Duration::from_secs(12));
         assert_eq!(cache.max_entries, 3);
         cache.put("k1".into(), 1);
@@ -1655,15 +1980,15 @@ mod tests {
         // Disabled via flag, zero TTL, or zero capacity produces None.
         let mut disabled = cfg.clone();
         disabled.cache_disabled = true;
-        assert!(TtlCache::<usize>::from_config(&disabled).is_none());
+        assert!(TtlCache::<String, usize>::from_config(&disabled).is_none());
 
         let mut zero_ttl = cfg.clone();
         zero_ttl.cache_ttl_secs = 0;
-        assert!(TtlCache::<usize>::from_config(&zero_ttl).is_none());
+        assert!(TtlCache::<String, usize>::from_config(&zero_ttl).is_none());
 
         let mut zero_cap = cfg.clone();
         zero_cap.cache_max_entries = 0;
-        assert!(TtlCache::<usize>::from_config(&zero_cap).is_none());
+        assert!(TtlCache::<String, usize>::from_config(&zero_cap).is_none());
 
         // PgStac::new wires cache settings from PgStacConfig directly.
         let pg_enabled = PgStac::new(cfg).unwrap();
@@ -2008,5 +2333,333 @@ mod tests {
         assert_eq!(PgStacError::ForbiddenLocalAsset("x".into()).server_message(), None);
         let parse_err = "port=bad".parse::<tokio_postgres::Config>().unwrap_err();
         assert_eq!(PgStacError::Db(parse_err).server_message(), None);
+    }
+
+    #[tokio::test]
+    async fn issue_1704_ttl_cache_epoch_gates_singleflight_and_direct_fills_across_clear() {
+        // 1. Singleflight path: pause loader A, clear(), run B on same key, release A last.
+        //    Post-clear callers and cache must see B, never stale A.
+        let cache =
+            Arc::new(TtlCache::<String, &'static str, ()>::new(Duration::from_secs(60), 16).unwrap());
+        let a_started = Arc::new(tokio::sync::Notify::new());
+        let release_a = Arc::new(tokio::sync::Notify::new());
+
+        let c_a = Arc::clone(&cache);
+        let s_a = Arc::clone(&a_started);
+        let r_a = Arc::clone(&release_a);
+        let task_a = tokio::spawn(async move {
+            c_a.get_or_try_init("k".into(), || {
+                let s = Arc::clone(&s_a);
+                let r = Arc::clone(&r_a);
+                async move {
+                    s.notify_one();
+                    r.notified().await;
+                    Ok("A")
+                }
+            })
+            .await
+            .unwrap()
+        });
+
+        a_started.notified().await;
+        // Clear detaches A's in-flight slot and advances the epoch.
+        cache.clear();
+
+        // Post-clear loader B must NOT coalesce onto A and must publish B.
+        let b_res = cache
+            .get_or_try_init("k".into(), || async { Ok("B") })
+            .await
+            .unwrap();
+        assert_eq!(b_res, "B");
+        assert_eq!(cache.get("k"), Some("B"));
+
+        // Release pre-clear loader A last: A completes for its own caller, but must NOT overwrite B.
+        release_a.notify_one();
+        assert_eq!(task_a.await.unwrap(), "A");
+        assert_eq!(cache.get("k"), Some("B"));
+
+        // 2. Direct get_with_epoch -> await -> put_if_epoch fill path:
+        //    capture epoch for A, clear(), run B and put_if_epoch, release A last.
+        let (hit_a, epoch_a) = cache.get_with_epoch("direct");
+        assert!(hit_a.is_none());
+
+        cache.clear();
+
+        let (hit_b, epoch_b) = cache.get_with_epoch("direct");
+        assert!(hit_b.is_none());
+        assert_ne!(epoch_a, epoch_b);
+        assert!(cache.put_if_epoch("direct".into(), "B", epoch_b));
+        assert_eq!(cache.get("direct"), Some("B"));
+
+        // Pre-clear A attempts to publish with stale epoch_a: must be rejected.
+        assert!(!cache.put_if_epoch("direct".into(), "A", epoch_a));
+        assert_eq!(cache.get("direct"), Some("B"));
+    }
+
+    #[test]
+    fn issue_1704_typed_search_and_item_cache_namespaces_cannot_collide() {
+        let cfg = PgStacConfig::from_lookup(&|k| match k {
+            "PGHOST" => Some("127.0.0.1".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let pg = PgStac::new(cfg).unwrap();
+        let searches = pg.searches.as_ref().unwrap();
+        let items = pg.items.as_ref().unwrap();
+
+        let rec_a = Arc::new(SearchRecord {
+            hash: "compiled-hash".into(),
+            search: serde_json::json!({ "collections": ["col-a"] }),
+            where_clause: None,
+            orderby: None,
+            lastused: None,
+            usecount: None,
+            metadata: serde_json::json!({ "bounds": [-10.0, -10.0, 10.0, 10.0] }),
+        });
+
+        // 1. Lookup of "compile|k" as registered hash gives the same result (None) before and
+        //    after warming compiled key "k".
+        let reg_key = SearchCacheKey::RegisteredHash("compile|k".into());
+        assert!(searches.get(&reg_key).is_none());
+
+        let comp_key = SearchCacheKey::Compiled {
+            key: "k".into(),
+            canonical_search: canonical_json(&rec_a.search),
+            canonical_metadata: canonical_json(&rec_a.metadata),
+        };
+        searches.put(comp_key.clone(), Arc::clone(&rec_a));
+        assert_eq!(searches.get(&comp_key).as_deref(), Some(rec_a.as_ref()));
+        assert!(
+            searches.get(&reg_key).is_none(),
+            "warming compiled key `k` must not populate registered hash `compile|k`"
+        );
+
+        // 2. Changing only metadata (e.g. bounds or render defaults) with the same caller key
+        //    produces a distinct compiled SearchCacheKey.
+        let meta_changed = serde_json::json!({ "bounds": [-20.0, -20.0, 20.0, 20.0] });
+        let comp_key_bounds_changed = SearchCacheKey::Compiled {
+            key: "k".into(),
+            canonical_search: canonical_json(&rec_a.search),
+            canonical_metadata: canonical_json(&meta_changed),
+        };
+        assert_ne!(comp_key, comp_key_bounds_changed);
+        assert!(searches.get(&comp_key_bounds_changed).is_none());
+
+        // 3. items_for_pixels (RegisteredPixels) and items_for_search_pixels (CompiledPixels)
+        //    with identical hash, limits, grid, assets, and geometry cannot collide.
+        let geom = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]
+        });
+        let limits = SearchLimits::default();
+        let grid = SampleGrid::for_image(256, 256, true);
+        let assets = vec!["visual".to_string()];
+
+        let reg_pixels_key = ItemCacheKey::new(
+            ItemCacheNamespace::RegisteredPixels,
+            "same-hash",
+            limits,
+            grid,
+            &assets,
+            &geom,
+        );
+        let comp_pixels_key = ItemCacheKey::new(
+            ItemCacheNamespace::CompiledPixels,
+            "same-hash",
+            limits,
+            grid,
+            &assets,
+            &geom,
+        );
+        assert_ne!(reg_pixels_key, comp_pixels_key);
+
+        let reg_items = Arc::new(vec![MosaicItem {
+            id: "from-registered".into(),
+            collection: None,
+            bbox: None,
+            assets: Default::default(),
+            self_href: None,
+        }]);
+        let comp_items = Arc::new(vec![MosaicItem {
+            id: "from-compiled".into(),
+            collection: None,
+            bbox: None,
+            assets: Default::default(),
+            self_href: None,
+        }]);
+        items.put(reg_pixels_key.clone(), Arc::clone(&reg_items));
+        items.put(comp_pixels_key.clone(), Arc::clone(&comp_items));
+        assert_eq!(items.get(&reg_pixels_key).unwrap()[0].id, "from-registered");
+        assert_eq!(items.get(&comp_pixels_key).unwrap()[0].id, "from-compiled");
+
+        // RegisteredGeometry and CompiledGeometry also stay disjoint even with a "ref|" prefix.
+        let reg_geom_key = ItemCacheKey::new(
+            ItemCacheNamespace::RegisteredGeometry,
+            "ref|same-hash",
+            limits,
+            None,
+            &[],
+            &geom,
+        );
+        let comp_geom_key = ItemCacheKey::new(
+            ItemCacheNamespace::CompiledGeometry,
+            "same-hash",
+            limits,
+            None,
+            &[],
+            &geom,
+        );
+        assert_ne!(reg_geom_key, comp_geom_key);
+    }
+
+    #[test]
+    fn issue_1704_lean_checked_recovers_from_transient_sql_errors_and_latches_permanent() {
+        use tokio_postgres::error::SqlState;
+
+        let new_pg = || {
+            let cfg = PgStacConfig::from_lookup(&|k| match k {
+                "PGHOST" => Some("127.0.0.1".into()),
+                _ => None,
+            })
+            .unwrap()
+            .unwrap();
+            PgStac::new(cfg).unwrap()
+        };
+
+        // 1. Transient server & transport errors must NOT permanently latch lean_checked = false.
+        let pg = new_pg();
+        for transient in [
+            SqlState::QUERY_CANCELED,
+            SqlState::ADMIN_SHUTDOWN,
+            SqlState::CRASH_SHUTDOWN,
+            SqlState::CANNOT_CONNECT_NOW,
+            SqlState::T_R_SERIALIZATION_FAILURE,
+            SqlState::T_R_DEADLOCK_DETECTED,
+            SqlState::TOO_MANY_CONNECTIONS,
+            SqlState::CONNECTION_FAILURE,
+        ] {
+            assert!(!lean_version_sql_state_is_permanent(&transient), "{transient:?}");
+            assert!(!pg.apply_lean_version_probe(Err(LeanProbeFailure::SqlState(&transient))));
+            assert_eq!(pg.lean_checked.get(), None, "{transient:?} must not latch lean_checked");
+        }
+        assert!(!pg.apply_lean_version_probe(Err(LeanProbeFailure::Transient)));
+        assert_eq!(pg.lean_checked.get(), None);
+
+        // Once the transient failure clears, a valid pgSTAC version enables and latches lean path.
+        assert!(pg.apply_lean_version_probe(Ok("0.10.0")));
+        assert_eq!(pg.lean_checked.get(), Some(&true));
+
+        // 2. Permanent missing-function / undefined-object / schema errors MUST latch false.
+        for permanent in [
+            SqlState::UNDEFINED_FUNCTION,
+            SqlState::UNDEFINED_TABLE,
+            SqlState::UNDEFINED_COLUMN,
+            SqlState::UNDEFINED_OBJECT,
+            SqlState::INVALID_SCHEMA_NAME,
+        ] {
+            assert!(lean_version_sql_state_is_permanent(&permanent), "{permanent:?}");
+            let pg_perm = new_pg();
+            assert!(!pg_perm.apply_lean_version_probe(Err(LeanProbeFailure::SqlState(&permanent))));
+            assert_eq!(
+                pg_perm.lean_checked.get(),
+                Some(&false),
+                "{permanent:?} must permanently latch lean_checked = false"
+            );
+            // Subsequent probe stays latched false.
+            assert!(!pg_perm.apply_lean_version_probe(Ok("0.10.0")));
+        }
+
+        // Shape error also latches false.
+        let pg_shape = new_pg();
+        assert!(!pg_shape.apply_lean_version_probe(Err(LeanProbeFailure::Shape)));
+        assert_eq!(pg_shape.lean_checked.get(), Some(&false));
+    }
+
+    #[test]
+    fn issue_1704_asset_href_resolves_host_only_nested_root_object_store_and_local_bases() {
+        let make = |self_href: Option<&str>, href: &str| MosaicItem {
+            id: "i1".into(),
+            collection: None,
+            bbox: None,
+            assets: BTreeMap::from([("a".into(), serde_json::json!({ "href": href }))]),
+            self_href: self_href.map(str::to_string),
+        };
+
+        // 1. Host-only HTTP(S) URL: must NOT corrupt into "https://tile.tif".
+        assert_eq!(
+            make(Some("https://catalog.example"), "tile.tif").asset_href("a").as_deref(),
+            Some("https://catalog.example/tile.tif")
+        );
+        assert_eq!(
+            make(Some("https://catalog.example"), "./sub/tile.tif").asset_href("a").as_deref(),
+            Some("https://catalog.example/sub/tile.tif")
+        );
+        assert_eq!(
+            make(Some("https://catalog.example/"), "tile.tif").asset_href("a").as_deref(),
+            Some("https://catalog.example/tile.tif")
+        );
+
+        // 2. Nested HTTP(S) URL with ../ and query/fragment preservation.
+        assert_eq!(
+            make(Some("https://catalog.example/a/b/item.json?sig=old"), "../c/tile.tif?v=2#f")
+                .asset_href("a")
+                .as_deref(),
+            Some("https://catalog.example/a/c/tile.tif?v=2#f")
+        );
+        assert_eq!(
+            make(Some("https://catalog.example/a/item.json"), "../../../../tile.tif")
+                .asset_href("a")
+                .as_deref(),
+            Some("https://catalog.example/tile.tif")
+        );
+
+        // 3. Root-relative href against HTTP(S) base.
+        assert_eq!(
+            make(Some("https://catalog.example/a/b/item.json"), "/x/y/../z.tif")
+                .asset_href("a")
+                .as_deref(),
+            Some("https://catalog.example/x/z.tif")
+        );
+
+        // 4. Object-store URIs (s3://, gs://, az://): nested, bucket-only, ../, and root-relative.
+        assert_eq!(
+            make(Some("s3://bucket/dir/sub/item.json"), "../tile.tif").asset_href("a").as_deref(),
+            Some("s3://bucket/dir/tile.tif")
+        );
+        assert_eq!(
+            make(Some("s3://bucket"), "tile.tif").asset_href("a").as_deref(),
+            Some("s3://bucket/tile.tif")
+        );
+        assert_eq!(
+            make(Some("gs://bucket/prefix/item.json"), "/top/tile.tif").asset_href("a").as_deref(),
+            Some("gs://bucket/top/tile.tif")
+        );
+        assert_eq!(
+            make(Some("az://container/a/b/item.json"), "../../c.tif").asset_href("a").as_deref(),
+            Some("az://container/c.tif")
+        );
+
+        // 5. Local filesystem base (both plain absolute path and file:// URI).
+        assert_eq!(
+            make(Some("/mnt/stac/col/item.json"), "../data/tile.tif").asset_href("a").as_deref(),
+            Some("/mnt/stac/data/tile.tif")
+        );
+        assert_eq!(
+            make(Some("/mnt/stac/col/item.json"), "/abs/tile.tif").asset_href("a").as_deref(),
+            Some("/abs/tile.tif")
+        );
+        assert_eq!(
+            make(Some("file:///mnt/stac/col/item.json"), "../data/tile.tif")
+                .asset_href("a")
+                .as_deref(),
+            Some("file:///mnt/stac/data/tile.tif")
+        );
+        assert_eq!(
+            make(Some("file:///mnt/stac/col/item.json"), "/abs/tile.tif")
+                .asset_href("a")
+                .as_deref(),
+            Some("file:///abs/tile.tif")
+        );
     }
 }
