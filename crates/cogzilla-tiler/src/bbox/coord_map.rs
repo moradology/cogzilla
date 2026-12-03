@@ -185,7 +185,7 @@ impl BboxCoordMap {
         }
     }
 
-    pub fn as_gpu_source(&self, w: usize, h: usize) -> crate::gpu::BboxCoordSource<'_> {
+    pub(super) fn as_gpu_source(&self, w: usize, h: usize) -> crate::gpu::BboxCoordSource<'_> {
         match self {
             Self::Separable { u_cols, v_rows } => {
                 crate::gpu::BboxCoordSource::Separable {

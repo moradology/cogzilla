@@ -29,7 +29,8 @@ use cogzilla_zonal::{PolygonMask, StatsOptions};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::block_store::CogBlockStore;
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::BandRequest;
+use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::plan::RenderStyle;
 
@@ -541,7 +542,8 @@ mod tests {
         GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
     };
 
-    use crate::cog::{BandRequest, TilerContext};
+    use crate::cog::BandRequest;
+    use crate::context::TilerContext;
     use crate::error::TilerError;
     use crate::ortho::OrthoOptions;
 
