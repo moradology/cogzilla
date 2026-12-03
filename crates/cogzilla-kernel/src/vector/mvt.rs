@@ -743,14 +743,24 @@ pub fn encode_polygons_mvt(
                 emit_ring_cmds(hole, &mut cmds, &mut cx, &mut cy);
             }
         } else {
-            // Multiple disjoint exterior components: emit each exterior followed by any holes
-            // whose first vertex lies inside (or on the boundary of) that component.
-            let mut used_hole = vec![false; sanitized_holes.len()];
-            for ext_c in &ext_components {
+            // Multiple disjoint exterior components: assign each hole to the exterior component
+            // that contains all of its vertices (interior or boundary), falling back to any
+            // vertex inside/on the boundary so integer-snapped holes are never silently dropped.
+            let mut hole_owner: Vec<Option<usize>> = vec![None; sanitized_holes.len()];
+            for (hi, hole) in sanitized_holes.iter().enumerate() {
+                hole_owner[hi] = ext_components
+                    .iter()
+                    .position(|ext_c| hole.iter().all(|&p| point_in_or_on_int_ring(p, ext_c)))
+                    .or_else(|| {
+                        ext_components
+                            .iter()
+                            .position(|ext_c| hole.iter().any(|&p| point_in_or_on_int_ring(p, ext_c)))
+                    });
+            }
+            for (ei, ext_c) in ext_components.iter().enumerate() {
                 emit_ring_cmds(ext_c, &mut cmds, &mut cx, &mut cy);
                 for (hi, hole) in sanitized_holes.iter().enumerate() {
-                    if !used_hole[hi] && point_in_or_on_int_ring(hole[0], ext_c) {
-                        used_hole[hi] = true;
+                    if hole_owner[hi] == Some(ei) {
                         emit_ring_cmds(hole, &mut cmds, &mut cx, &mut cy);
                     }
                 }
@@ -866,13 +876,16 @@ fn split_clip_bridge_rings(ring: &[[i32; 2]], min_i: i32, max_i: i32) -> Vec<Vec
 
     // Build adjacency list and trace closed loops.
     let mut adj: BTreeMap<[i32; 2], Vec<[i32; 2]>> = BTreeMap::new();
+    let mut total_edges = 0usize;
     for ((u, v), cnt) in edge_counts {
+        total_edges = total_edges.saturating_add(cnt);
         let list = adj.entry(u).or_default();
         for _ in 0..cnt {
             list.push(v);
         }
     }
 
+    let max_steps = total_edges.saturating_add(1);
     let mut out = Vec::new();
     while let Some((&start, _)) = adj.iter().find(|(_, vs)| !vs.is_empty()) {
         let mut loop_pts = vec![start];
@@ -880,7 +893,7 @@ fn split_clip_bridge_rings(ring: &[[i32; 2]], min_i: i32, max_i: i32) -> Vec<Vec
         let mut guard = 0usize;
         loop {
             guard += 1;
-            if guard > 100_000 {
+            if guard > max_steps {
                 break;
             }
             let next_opt = adj.get_mut(&cur).and_then(Vec::pop);
@@ -915,6 +928,20 @@ fn point_in_or_on_int_ring(pt: [i32; 2], ring: &[[i32; 2]]) -> bool {
     let mut j = n - 1;
     for i in 0..n {
         if ring[i] == pt {
+            return true;
+        }
+        // Exact integer point-on-segment check so vertices snapped onto a ring's edge are
+        // recognized as on the boundary (half-open ray-casting excludes right/top edges).
+        let cross = (i64::from(pt[0]) - i64::from(ring[j][0]))
+            * (i64::from(ring[i][1]) - i64::from(ring[j][1]))
+            - (i64::from(pt[1]) - i64::from(ring[j][1]))
+                * (i64::from(ring[i][0]) - i64::from(ring[j][0]));
+        if cross == 0
+            && pt[0] >= ring[i][0].min(ring[j][0])
+            && pt[0] <= ring[i][0].max(ring[j][0])
+            && pt[1] >= ring[i][1].min(ring[j][1])
+            && pt[1] <= ring[i][1].max(ring[j][1])
+        {
             return true;
         }
         let xi = f64::from(ring[i][0]);

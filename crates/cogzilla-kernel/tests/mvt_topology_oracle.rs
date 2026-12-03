@@ -234,3 +234,74 @@ fn polygonize_to_mvt_roundtrip_recovers_exact_cells_holes_and_nested_islands() {
         }
     }
 }
+
+#[test]
+fn mvt_u_clip_handles_over_100k_vertex_ring_without_shredding() {
+    // Build a U-shaped polygon whose bottom bar extends above y=0 (into y=-10) so clipping to
+    // [0, 60_000] splits it into 2 arms, with >110k distinct integer vertices along the arms.
+    let extent = 60_000u32;
+    let mut ext = Vec::with_capacity(112_000);
+    // Left arm outer edge going down (y = 0 -> 55_000) with 55_000 steps
+    for y in 0..=55_000 {
+        ext.push([1000.0 + (y % 2) as f64, y as f64]);
+    }
+    ext.push([10_000.0, 55_000.0]);
+    // Left arm inner edge going up (y = 55_000 -> 1000) with 54_000 steps
+    for y in (1000..=55_000).rev() {
+        ext.push([10_000.0 - (y % 2) as f64, y as f64]);
+    }
+    // Bridge outside clip box (y = -10) over to right arm
+    ext.push([10_000.0, -10.0]);
+    ext.push([40_000.0, -10.0]);
+    ext.push([40_000.0, 55_000.0]);
+    ext.push([50_000.0, 55_000.0]);
+    ext.push([50_000.0, -20.0]);
+    ext.push([1000.0, -20.0]);
+
+    let cmds = encode_polygons_mvt(&[vec![ext]], extent, 0);
+    let rings = decode_mvt_polygon_rings(&cmds);
+    assert_eq!(
+        rings.len(),
+        2,
+        "110k-vertex U-ring must split into exactly 2 clean exterior arms, got {} rings",
+        rings.len()
+    );
+    for ring in &rings {
+        assert!(shoelace_2x_i64(ring) > 0, "each arm must be CW exterior");
+    }
+}
+
+#[test]
+fn mvt_u_clip_preserves_hole_whose_first_vertex_snaps_onto_arm_edge() {
+    // U-shape clipped at y=0 into left arm [1..=3, 0..=7] and right arm [5..=7, 0..=7].
+    // The hole inside the left arm has its first vertex at x=2.8, which rounds to x=3 (on the
+    // arm's right vertical edge). Point-on-segment boundary matching must keep this hole.
+    let poly = vec![
+        vec![
+            [1.0, -2.0],
+            [7.0, -2.0],
+            [7.0, 7.0],
+            [5.0, 7.0],
+            [5.0, -1.0],
+            [3.0, -1.0],
+            [3.0, 7.0],
+            [1.0, 7.0],
+        ],
+        vec![
+            [2.8, 3.0], // rounds to (3, 3), right on the left arm's vertical edge x=3!
+            [2.8, 5.0],
+            [1.6, 5.0],
+            [1.6, 3.0],
+        ],
+    ];
+    let cmds = encode_polygons_mvt(&[poly], 8, 0);
+    let rings = decode_mvt_polygon_rings(&cmds);
+    let exteriors: Vec<_> = rings.iter().filter(|r| shoelace_2x_i64(r) > 0).collect();
+    let holes: Vec<_> = rings.iter().filter(|r| shoelace_2x_i64(r) < 0).collect();
+    assert_eq!(exteriors.len(), 2, "expected 2 split exterior arms, got {rings:?}");
+    assert_eq!(
+        holes.len(),
+        1,
+        "edge-snapped hole must not be silently dropped, got {rings:?}"
+    );
+}
