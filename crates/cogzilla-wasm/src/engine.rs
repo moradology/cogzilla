@@ -14,8 +14,8 @@ use bytes::Bytes;
 use cogzilla_tiler::{
     CfTimeUnits, CogReader, ColormapName, CoordValues, DatasetReader, InMemoryCatalog, IoError,
     MosaicQuery, MosaicReader, MultiCogReader, OpenedCog, OutputFormat, RenderPlan, RenderStyle,
-    SceneEntry, TilerContext, TilerError, TilerOutputFormat, ZarrCaches, ZarrError, ZarrOpenOpts,
-    ZarrReader, read_coord_1d_values, wgs84_bbox_to_3857,
+    SceneEntry, TilerContext, TilerError, TilerOutputFormat, WorkError, ZarrCaches, ZarrError,
+    ZarrOpenOpts, ZarrReader, read_coord_1d_values, wgs84_bbox_to_3857,
 };
 use futures_util::future::try_join_all;
 
@@ -125,9 +125,8 @@ impl WasmError {
             TilerError::NotImplemented(_) | TilerError::MethodNotAllowed(_) => Self::UNSUPPORTED,
             TilerError::RequestTimeout(_) | TilerError::BadGateway(_) => Self::IO_ERROR,
             TilerError::Work(w) => match w {
-                cogzilla_tiler::deps::raster::WorkError::TooLarge { .. }
-                | cogzilla_tiler::deps::raster::WorkError::Busy { .. } => Self::BAD_REQUEST,
-                cogzilla_tiler::deps::raster::WorkError::Cancelled => Self::IO_ERROR,
+                WorkError::TooLarge { .. } | WorkError::Busy { .. } => Self::BAD_REQUEST,
+                WorkError::Cancelled => Self::IO_ERROR,
             },
             TilerError::Io(io) => Self::classify_io(io),
             TilerError::Zarr(z) => Self::classify_zarr(z),

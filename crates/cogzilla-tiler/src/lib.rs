@@ -280,7 +280,8 @@ pub use cogzilla_parquet as parquet;
 pub use cogzilla_proj::{Crs, CrsModel, ProjError, TileCoord, WEB_MERCATOR_MAX_LAT};
 pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodedTile, OpennessKind,
-    PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
+    PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, WorkError,
+    bboxes_intersect,
 };
 pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, RpcCoeffs, geotiff};
 pub use cogzilla_tms::{
