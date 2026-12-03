@@ -1,8 +1,192 @@
 //! Contiguous `(C, H, W)` typed raster cube (`RasterBuffer`) aligned to a [`GeoBox`].
 
+use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
+
+use crate::error::TilerError;
+
+/// Validated `(C, H, W)` raster cube dimensions with checked byte-length arithmetic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChwShape {
+    pub bands: usize,
+    pub height: usize,
+    pub width: usize,
+}
+
+impl ChwShape {
+    pub(crate) const fn new(bands: usize, height: usize, width: usize) -> Self {
+        Self {
+            bands,
+            height,
+            width,
+        }
+    }
+
+    pub(crate) fn pixels(self) -> Option<usize> {
+        self.height.checked_mul(self.width)
+    }
+
+    pub(crate) fn samples(self) -> Option<usize> {
+        self.bands.checked_mul(self.pixels()?)
+    }
+
+    pub(crate) fn byte_len(self, scalar_bytes: usize) -> Option<usize> {
+        self.samples()?.checked_mul(scalar_bytes)
+    }
+
+    pub(crate) fn validate_byte_len(
+        self,
+        scalar_bytes: usize,
+        actual_bytes: usize,
+    ) -> Result<usize, TilerError> {
+        let expected = self.byte_len(scalar_bytes).ok_or_else(|| {
+            TilerError::BadRequest(format!(
+                "CHW raster byte length overflow ({}x{}x{} x {scalar_bytes}B)",
+                self.bands, self.height, self.width
+            ))
+        })?;
+        if actual_bytes != expected {
+            return Err(TilerError::BadRequest(format!(
+                "CHW raster byte length mismatch: expected {expected} bytes ({}x{}x{} x {scalar_bytes}B), got {actual_bytes}",
+                self.bands, self.height, self.width
+            )));
+        }
+        Ok(expected)
+    }
+}
+
+/// Raw little-endian `(C, H, W)` buffer whose byte length has been validated against its
+/// [`ChwShape`] and `scalar_bytes`.
+#[derive(Debug, Clone)]
+pub(crate) struct RawChw {
+    pub shape: ChwShape,
+    pub scalar_bytes: usize,
+    pub bytes: Bytes,
+}
+
+impl RawChw {
+    pub(crate) fn new(
+        shape: ChwShape,
+        scalar_bytes: usize,
+        bytes: Bytes,
+    ) -> Result<Self, TilerError> {
+        shape.validate_byte_len(scalar_bytes, bytes.len())?;
+        Ok(Self {
+            shape,
+            scalar_bytes,
+            bytes,
+        })
+    }
+
+    pub(crate) fn from_f32_bytes(shape: ChwShape, bytes: Bytes) -> Result<Self, TilerError> {
+        Self::new(shape, 4, bytes)
+    }
+
+    pub(crate) fn widen_f32_to_f64(&self) -> Result<Self, TilerError> {
+        if self.scalar_bytes != 4 {
+            return Err(TilerError::BadRequest(format!(
+                "cannot widen {}-byte RawChw as f32",
+                self.scalar_bytes
+            )));
+        }
+        let out_bytes = self.shape.byte_len(8).ok_or_else(|| {
+            TilerError::BadRequest("CHW f64 raster byte length overflow".into())
+        })?;
+        let mut out = BytesMut::with_capacity(out_bytes);
+        for &chunk in self.bytes.as_chunks::<4>().0 {
+            out.put_slice(&f64::from(f32::from_le_bytes(chunk)).to_le_bytes());
+        }
+        Self::new(self.shape, 8, out.freeze())
+    }
+
+    /// Widen validated `f32` CHW bytes directly into a NumPy v1.0 `<f8` `.npy` payload,
+    /// preserving optional continuous `0.0..=255.0` alpha mask values when `return_mask` is `true`.
+    pub(crate) fn encode_npy_f64_with_alpha_mask(
+        &self,
+        alpha_mask: Option<&[f32]>,
+        return_mask: bool,
+    ) -> Result<Bytes, TilerError> {
+        if self.scalar_bytes != 4 {
+            return Err(TilerError::BadRequest(format!(
+                "cannot encode {}-byte RawChw as widened f64 NPY",
+                self.scalar_bytes
+            )));
+        }
+        let bands = self.shape.bands;
+        let height = self.shape.height;
+        let width = self.shape.width;
+        let n_px = self.shape.pixels().ok_or_else(|| {
+            TilerError::BadRequest("CHW raster pixel count overflow".into())
+        })?;
+        let data_bytes = self.shape.byte_len(8).ok_or_else(|| {
+            TilerError::BadRequest("CHW f64 raster byte length overflow".into())
+        })?;
+        let planes = bands + usize::from(return_mask);
+        let mask_bytes = if return_mask {
+            n_px.checked_mul(8).ok_or_else(|| {
+                TilerError::BadRequest("CHW f64 mask byte length overflow".into())
+            })?
+        } else {
+            0
+        };
+        let hdr = cogzilla_kernel::encode_npy_header("<f8", &[planes, height, width]);
+        let total_bytes = hdr
+            .len()
+            .checked_add(data_bytes)
+            .and_then(|n| n.checked_add(mask_bytes))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| {
+                TilerError::BadRequest("CHW f64 NPY allocation exceeds addressable memory".into())
+            })?;
+        let mut out = BytesMut::with_capacity(total_bytes);
+        out.put_slice(&hdr);
+        for &chunk in self.bytes.as_chunks::<4>().0 {
+            out.put_slice(&f64::from(f32::from_le_bytes(chunk)).to_le_bytes());
+        }
+        if return_mask {
+            let plane_bytes = n_px * 4;
+            let valid_le = 255.0f64.to_le_bytes();
+            let zero_le = 0.0f64.to_le_bytes();
+            for px in 0..n_px {
+                let px_off = px * 4;
+                let mut any_valid = false;
+                for b in 0..bands {
+                    let off = b * plane_bytes + px_off;
+                    let v = f32::from_le_bytes([
+                        self.bytes[off],
+                        self.bytes[off + 1],
+                        self.bytes[off + 2],
+                        self.bytes[off + 3],
+                    ]);
+                    if v.is_finite() {
+                        any_valid = true;
+                        break;
+                    }
+                }
+                if !any_valid {
+                    out.put_slice(&zero_le);
+                } else if let Some(alpha) = alpha_mask {
+                    let a = alpha.get(px).copied().unwrap_or(0.0);
+                    let clamped = if a.is_finite() && a > 0.0 {
+                        a.clamp(0.0, 255.0)
+                    } else {
+                        0.0
+                    };
+                    out.put_slice(&f64::from(clamped).to_le_bytes());
+                } else {
+                    out.put_slice(&valid_le);
+                }
+            }
+        }
+        Ok(out.freeze())
+    }
+
+    pub(crate) fn into_bytes(self) -> Bytes {
+        self.bytes
+    }
+}
 
 /// Single contiguous `(C, H, W)` typed allocation for homogeneous multi-band reads,
 /// guaranteeing zero-copy handoff to `cogzilla-py` (`PyArray3`, `__dlpack__`; #859)
@@ -113,6 +297,41 @@ impl RasterPlanes {
         })
     }
 
+    /// Copy a single band's slice `[band * pixels .. (band + 1) * pixels]` as `Vec<f64>`,
+    /// preserving full 64-bit floating-point and 32-bit integer precision without `f32` round-trip.
+    pub fn band_to_f64(&self, band: usize, pixels: usize) -> Option<Vec<f64>> {
+        let start = band.checked_mul(pixels)?;
+        let end = start.checked_add(pixels)?;
+        if end > self.len() {
+            return None;
+        }
+        Some(match self {
+            Self::Bool(v) => v[start..end]
+                .iter()
+                .map(|&x| if x != 0 { 1.0 } else { 0.0 })
+                .collect(),
+            Self::U8(v) => v[start..end].iter().map(|&x| f64::from(x)).collect(),
+            Self::I8(v) => v[start..end].iter().map(|&x| f64::from(x)).collect(),
+            Self::U16(v) => v[start..end].iter().map(|&x| f64::from(x)).collect(),
+            Self::I16(v) => v[start..end].iter().map(|&x| f64::from(x)).collect(),
+            Self::U32(v) => v[start..end].iter().map(|&x| f64::from(x)).collect(),
+            Self::I32(v) => v[start..end].iter().map(|&x| f64::from(x)).collect(),
+            Self::U64(v) => v[start..end].iter().map(|&x| x as f64).collect(),
+            Self::I64(v) => v[start..end].iter().map(|&x| x as f64).collect(),
+            Self::F16(v) => v[start..end].iter().map(|&x| f64::from(x.to_f32())).collect(),
+            Self::F32(s) => s.as_slice()[start..end]
+                .iter()
+                .map(|&x| f64::from(x))
+                .collect(),
+            Self::F64(v) => v[start..end].to_vec(),
+            Self::ComplexF32(v) => v[start..end]
+                .iter()
+                .map(|&[r, i]| f64::from(r).hypot(f64::from(i)))
+                .collect(),
+            Self::ComplexF64(v) => v[start..end].iter().map(|&[r, i]| r.hypot(i)).collect(),
+        })
+    }
+
     /// Zero-copy `&[f32]` view of band `band` when the underlying storage is `F32`.
     pub fn band_f32_slice(&self, band: usize, pixels: usize) -> Option<&[f32]> {
         let Self::F32(s) = self else {
@@ -194,6 +413,22 @@ impl BandBuffer {
                 .collect(),
         }
     }
+    pub fn to_f64_magnitude(&self) -> Vec<f64> {
+        match self {
+            Self::Scalar(p) => p.band_to_f64(0, p.len()).unwrap_or_default(),
+            Self::ComplexF32 { re, im } => re
+                .as_slice()
+                .iter()
+                .zip(im.as_slice().iter())
+                .map(|(&r, &i)| f64::from(r).hypot(f64::from(i)))
+                .collect(),
+            Self::ComplexF64 { re, im } => re
+                .iter()
+                .zip(im.iter())
+                .map(|(&r, &i)| r.hypot(i))
+                .collect(),
+        }
+    }
 }
 
 /// Storage backing a [`RasterBuffer`]: single contiguous `(C, H, W)` allocation when homogeneous,
@@ -243,6 +478,13 @@ impl RasterStorage {
         match self {
             Self::ContiguousChw { data, .. } => data.band_to_f32(band, pixels),
             Self::Heterogeneous(v) => Some(v.get(band)?.to_f32_magnitude()),
+        }
+    }
+
+    pub fn band_to_f64(&self, band: usize, pixels: usize) -> Option<Vec<f64>> {
+        match self {
+            Self::ContiguousChw { data, .. } => data.band_to_f64(band, pixels),
+            Self::Heterogeneous(v) => Some(v.get(band)?.to_f64_magnitude()),
         }
     }
 }
@@ -341,6 +583,10 @@ impl RasterBuffer {
 
     pub fn band_to_f32(&self, band: usize) -> Option<Vec<f32>> {
         self.storage.band_to_f32(band, self.pixels())
+    }
+
+    pub fn band_to_f64(&self, band: usize) -> Option<Vec<f64>> {
+        self.storage.band_to_f64(band, self.pixels())
     }
 }
 
@@ -608,5 +854,66 @@ mod tests {
             Some(vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0])
         );
         assert_eq!(buf.band_f32_slice(2), None);
+    }
+
+    #[test]
+    fn chw_shape_and_raw_chw_validate_and_widen() {
+        let shape = ChwShape::new(2, 2, 3);
+        assert_eq!(shape.pixels(), Some(6));
+        assert_eq!(shape.samples(), Some(12));
+        assert_eq!(shape.byte_len(4), Some(48));
+        assert_eq!(shape.byte_len(8), Some(96));
+        assert_eq!(shape.validate_byte_len(8, 96).unwrap(), 96);
+        assert!(shape.validate_byte_len(8, 48).is_err());
+
+        // Overflow must return None / Err rather than wrapping.
+        let huge = ChwShape::new(usize::MAX, 2, 2);
+        assert_eq!(huge.byte_len(8), None);
+        assert!(huge.validate_byte_len(8, 0).is_err());
+
+        let f32_vals: Vec<f32> = (1..=12).map(|v| v as f32 + 0.25).collect();
+        let raw_f32 = Bytes::from_iter(f32_vals.iter().flat_map(|v| v.to_le_bytes()));
+        let chw = RawChw::from_f32_bytes(shape, raw_f32).unwrap();
+        let widened = chw.widen_f32_to_f64().unwrap();
+        assert_eq!(widened.scalar_bytes, 8);
+        assert_eq!(widened.bytes.len(), 96);
+        let decoded: Vec<f64> = widened
+            .bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| f64::from_le_bytes(c))
+            .collect();
+        let expected: Vec<f64> = f32_vals.iter().map(|&v| f64::from(v)).collect();
+        assert_eq!(decoded, expected);
+
+        // Continuous alpha mask preserved in widened <f8 NPY
+        let alpha = [255.0f32, 128.0, 64.0, 0.0, 200.0, 10.0];
+        let npy = chw
+            .encode_npy_f64_with_alpha_mask(Some(&alpha), true)
+            .unwrap();
+        assert!(npy.starts_with(b"\x93NUMPY"));
+        let hdr_len = u16::from_le_bytes([npy[8], npy[9]]) as usize;
+        let hdr = std::str::from_utf8(&npy[10..10 + hdr_len]).unwrap();
+        assert!(hdr.contains("<f8"), "expected <f8 header, got: {hdr}");
+        assert!(hdr.contains("(3, 2, 3)"), "expected (3, 2, 3), got: {hdr}");
+        let body = &npy[10 + hdr_len..];
+        assert_eq!(body.len(), 3 * 6 * 8);
+        let mask_vals: Vec<f64> = body[12 * 8..]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| f64::from_le_bytes(c))
+            .collect();
+        assert_eq!(mask_vals, vec![255.0, 128.0, 64.0, 0.0, 200.0, 10.0]);
+    }
+
+    #[test]
+    fn band_to_f64_preserves_f64_precision_bit_exact() {
+        let precise = 1.0_f64 + 2.0_f64.powi(-40);
+        let planes = RasterPlanes::F64(vec![precise, -precise]);
+        let got = planes.band_to_f64(0, 2).unwrap();
+        assert_eq!(got[0].to_bits(), precise.to_bits());
+        assert_eq!(got[1].to_bits(), (-precise).to_bits());
     }
 }

@@ -122,19 +122,32 @@ pub(super) fn wrap_raw_or_npy(
     h: usize,
     format: OutputFormat,
     return_mask: bool,
-) -> Bytes {
+) -> Result<Bytes, TilerError> {
+    if !matches!(
+        format,
+        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+    ) {
+        return Ok(raw);
+    }
+    let shape = crate::buffer::ChwShape::new(nb, h, w);
+    let raw_chw = crate::buffer::RawChw::from_f32_bytes(shape, raw)?;
     match format {
-        OutputFormat::Npy => {
-            cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(raw, nb, h as u32, w as u32, return_mask)
-        }
+        OutputFormat::Npy => Ok(cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
+            raw_chw.into_bytes(),
+            nb,
+            h as u32,
+            w as u32,
+            return_mask,
+        )),
         OutputFormat::NpyF64 => {
-            let vals: Vec<f64> = raw
+            let vals: Vec<f64> = raw_chw
+                .bytes
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .map(|&c| f64::from(f32::from_le_bytes(c)))
                 .collect();
-            cogzilla_kernel::encode_npy_typed_f64(
+            Ok(cogzilla_kernel::encode_npy_typed_f64(
                 &vals,
                 nb,
                 h,
@@ -142,16 +155,10 @@ pub(super) fn wrap_raw_or_npy(
                 cogzilla_raster::SampleType::Float64,
                 None,
                 return_mask,
-            )
+            ))
         }
-        OutputFormat::RawF64 => {
-            let mut out = bytes::BytesMut::with_capacity(raw.len() * 2);
-            for &c in raw.as_chunks::<4>().0 {
-                out.extend_from_slice(&f64::from(f32::from_le_bytes(c)).to_le_bytes());
-            }
-            out.freeze()
-        }
-        _ => raw,
+        OutputFormat::RawF64 => Ok(raw_chw.widen_f32_to_f64()?.into_bytes()),
+        _ => Ok(raw_chw.into_bytes()),
     }
 }
 
@@ -640,12 +647,10 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
             },
         ))
         .await?;
-        if plane_bytes.len() == n_px * 8 {
-            for &chunk in plane_bytes.as_chunks::<8>().0 {
-                vals.push(f64::from_le_bytes(chunk));
-            }
-        } else {
-            vals.resize(vals.len() + n_px, f64::NAN);
+        crate::buffer::ChwShape::new(1, h_us, w_us)
+            .validate_byte_len(8, plane_bytes.len())?;
+        for &chunk in plane_bytes.as_chunks::<8>().0 {
+            vals.push(f64::from_le_bytes(chunk));
         }
     }
 
@@ -1173,10 +1178,11 @@ mod tests {
                 .flat_map(f32::to_le_bytes),
         );
         assert_eq!(
-            wrap_raw_or_npy(raw_f32.clone(), 1, 2, 2, OutputFormat::RawF32, false),
+            wrap_raw_or_npy(raw_f32.clone(), 1, 2, 2, OutputFormat::RawF32, false).unwrap(),
             raw_f32
         );
-        let raw_f64 = wrap_raw_or_npy(raw_f32.clone(), 1, 2, 2, OutputFormat::RawF64, false);
+        let raw_f64 =
+            wrap_raw_or_npy(raw_f32.clone(), 1, 2, 2, OutputFormat::RawF64, false).unwrap();
         assert_eq!(raw_f64.len(), 32);
         let f64_vals: Vec<f64> = raw_f64
             .as_chunks::<8>()
@@ -1186,10 +1192,14 @@ mod tests {
             .collect();
         assert_eq!(f64_vals, vec![1.0, 2.5, -3.0, 4.0]);
 
-        let npy = wrap_raw_or_npy(raw_f32.clone(), 1, 2, 2, OutputFormat::Npy, false);
+        let npy = wrap_raw_or_npy(raw_f32.clone(), 1, 2, 2, OutputFormat::Npy, false).unwrap();
         assert!(npy.starts_with(b"\x93NUMPY"));
-        let npy_f64 = wrap_raw_or_npy(raw_f32, 1, 2, 2, OutputFormat::NpyF64, false);
+        let npy_f64 = wrap_raw_or_npy(raw_f32.clone(), 1, 2, 2, OutputFormat::NpyF64, false).unwrap();
         assert!(npy_f64.starts_with(b"\x93NUMPY"));
+        assert!(
+            wrap_raw_or_npy(raw_f32.slice(..8), 1, 2, 2, OutputFormat::RawF64, false).is_err(),
+            "mismatched CHW byte length must return an error"
+        );
     }
 
     #[test]

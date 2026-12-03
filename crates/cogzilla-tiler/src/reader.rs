@@ -495,29 +495,29 @@ pub fn encode_raster_buffer(
     let h = buf.height();
     let n = buf.pixels();
     let c = buf.bands().max(1);
-    let mut planes: Vec<Vec<f32>> = Vec::with_capacity(c);
-    for b in 0..c {
-        let p = buf
-            .band_to_f32(b)
-            .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))?;
-        planes.push(p);
-    }
-    let plane_refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-    let alpha = buf.mask.to_alpha_vec(n);
 
-    match &plan.format {
-        TilerOutputFormat::GeoTiff(_) => unreachable!("handled above"),
-        TilerOutputFormat::Raster(OutputFormat::Npy) => Ok(EncodedOutput {
-            bytes: encode_npy_f32_planes(&plane_refs, w, h),
-            content_type: raster_content_type(OutputFormat::Npy),
-            path: RenderPath::Generic,
-        }),
-        TilerOutputFormat::Raster(OutputFormat::NpyF64) => {
-            let mut vals = Vec::with_capacity(c * n);
-            for p in &plane_refs {
-                vals.extend(p.iter().map(|&v| f64::from(v)));
+    if let TilerOutputFormat::Raster(fmt @ (OutputFormat::RawF64 | OutputFormat::NpyF64)) =
+        &plan.format
+    {
+        let shape = crate::buffer::ChwShape::new(c, h, w);
+        let total_samples = shape
+            .samples()
+            .ok_or_else(|| TilerError::BadRequest("CHW raster sample count overflow".into()))?;
+        let mut vals = Vec::with_capacity(total_samples);
+        for b in 0..c {
+            let p = buf
+                .band_to_f64(b)
+                .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))?;
+            if p.len() != n {
+                return Err(TilerError::BadRequest(format!(
+                    "band plane {b} length mismatch: expected {n} samples, got {}",
+                    p.len()
+                )));
             }
-            Ok(EncodedOutput {
+            vals.extend_from_slice(&p);
+        }
+        return match fmt {
+            OutputFormat::NpyF64 => Ok(EncodedOutput {
                 bytes: cogzilla_kernel::encode_npy_typed_f64(
                     &vals,
                     c,
@@ -529,8 +529,45 @@ pub fn encode_raster_buffer(
                 ),
                 content_type: raster_content_type(OutputFormat::NpyF64),
                 path: RenderPath::Generic,
-            })
+            }),
+            OutputFormat::RawF64 => {
+                let out_bytes = shape.byte_len(8).ok_or_else(|| {
+                    TilerError::BadRequest("CHW f64 raster byte length overflow".into())
+                })?;
+                let mut out = Vec::with_capacity(out_bytes);
+                for &v in &vals {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                Ok(EncodedOutput {
+                    bytes: bytes::Bytes::from(out),
+                    content_type: raster_content_type(OutputFormat::RawF64),
+                    path: RenderPath::Generic,
+                })
+            }
+            _ => unreachable!(),
+        };
+    }
+
+    let mut planes: Vec<Vec<f32>> = Vec::with_capacity(c);
+    for b in 0..c {
+        let p = buf
+            .band_to_f32(b)
+            .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))?;
+        planes.push(p);
+    }
+    let plane_refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+    let alpha = buf.mask.to_alpha_vec(n);
+
+    match &plan.format {
+        TilerOutputFormat::GeoTiff(_)
+        | TilerOutputFormat::Raster(OutputFormat::RawF64 | OutputFormat::NpyF64) => {
+            unreachable!("handled above")
         }
+        TilerOutputFormat::Raster(OutputFormat::Npy) => Ok(EncodedOutput {
+            bytes: encode_npy_f32_planes(&plane_refs, w, h),
+            content_type: raster_content_type(OutputFormat::Npy),
+            path: RenderPath::Generic,
+        }),
         TilerOutputFormat::Raster(OutputFormat::RawF32) => {
             let mut out = Vec::with_capacity(c * n * 4);
             for p in &plane_refs {
@@ -541,19 +578,6 @@ pub fn encode_raster_buffer(
             Ok(EncodedOutput {
                 bytes: bytes::Bytes::from(out),
                 content_type: raster_content_type(OutputFormat::RawF32),
-                path: RenderPath::Generic,
-            })
-        }
-        TilerOutputFormat::Raster(OutputFormat::RawF64) => {
-            let mut out = Vec::with_capacity(c * n * 8);
-            for p in &plane_refs {
-                for &v in *p {
-                    out.extend_from_slice(&f64::from(v).to_le_bytes());
-                }
-            }
-            Ok(EncodedOutput {
-                bytes: bytes::Bytes::from(out),
-                content_type: raster_content_type(OutputFormat::RawF64),
                 path: RenderPath::Generic,
             })
         }
@@ -1106,5 +1130,112 @@ mod tests {
             (p.a, p.b, p.c, p.d, p.e, p.f),
             (2.0, 0.5, 10.0, 0.25, -3.0, 20.0)
         );
+    }
+
+    #[tokio::test]
+    async fn raw_f64_and_npy_f64_preserve_f64_precision_through_cog_reader_and_encode_raster_buffer() {
+        use std::sync::Arc;
+        use cogzilla_io::MemoryByteStore;
+        use cogzilla_raster::SampleType;
+        use cogzilla_tiff::geotiff::{
+            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
+        };
+        use crate::cog::TilerContext;
+        use crate::cog_reader::CogReader;
+
+        let precise = 1.0_f64 + 2.0_f64.powi(-40);
+        assert_ne!(f64::from(precise as f32).to_bits(), precise.to_bits());
+
+        let vals = vec![precise, precise + 1.0, precise + 2.0, precise + 3.0];
+        let cog_bytes = write_geotiff_typed_f64_with_nodata_and_options(
+            &vals,
+            1,
+            SampleType::Float64,
+            None,
+            GeoTiffGridSpec {
+                width: 2,
+                height: 2,
+                bbox: [0.0, 0.0, 2.0, 2.0],
+                epsg: 4326,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        )
+        .to_vec();
+
+        let store = MemoryByteStore::new();
+        store.insert("mem://precise_f64.tif", cog_bytes);
+        let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+        let reader = CogReader::open(ctx, "mem://precise_f64.tif").await.unwrap();
+        let geobox = GeoBox::from_bbox([0.0, 0.0, 2.0, 2.0], CrsModel::Geographic, 2, 2).unwrap();
+
+        let raw_plan = RenderPlan::new(
+            RenderStyle::SingleBand {
+                band_1based: 1,
+                rescale: (0.0, 1.0),
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+            },
+            TilerOutputFormat::Raster(OutputFormat::RawF64),
+        );
+        let rendered = reader.render(&geobox, &raw_plan).await.unwrap();
+        assert_eq!(rendered.bytes.len(), 4 * 8);
+        let rendered_vals: Vec<u64> = rendered
+            .bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| f64::from_le_bytes(c).to_bits())
+            .collect();
+        let expected_bits: Vec<u64> = vals.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(rendered_vals, expected_bits);
+
+        let npy_plan = RenderPlan::new(
+            RenderStyle::MultiBand {
+                bands_1based: vec![1],
+            },
+            TilerOutputFormat::Raster(OutputFormat::NpyF64),
+        );
+
+        // Both ContiguousChw and Heterogeneous RasterPlanes::F64 must preserve 1 + 2^-40 bit-exact.
+        for storage in [
+            RasterStorage::ContiguousChw {
+                bands: 1,
+                data: RasterPlanes::F64(vals.clone()),
+            },
+            RasterStorage::Heterogeneous(vec![BandBuffer::Scalar(RasterPlanes::F64(vals.clone()))]),
+        ] {
+            let buf = RasterBuffer {
+                geobox: geobox.clone(),
+                storage,
+                mask: RasterMask::AllValid,
+                band_meta: vec![BandMeta::default()],
+            };
+
+            let raw_out = encode_raster_buffer(&buf, &raw_plan).unwrap();
+            assert_eq!(raw_out.bytes.len(), 4 * 8);
+            let raw_bits: Vec<u64> = raw_out
+                .bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| f64::from_le_bytes(c).to_bits())
+                .collect();
+            assert_eq!(raw_bits, expected_bits);
+
+            let npy_out = encode_raster_buffer(&buf, &npy_plan).unwrap();
+            assert!(npy_out.bytes.starts_with(b"\x93NUMPY"));
+            let hdr_len = u16::from_le_bytes([npy_out.bytes[8], npy_out.bytes[9]]) as usize;
+            let hdr = std::str::from_utf8(&npy_out.bytes[10..10 + hdr_len]).unwrap();
+            assert!(hdr.contains("<f8"), "expected <f8 header, got: {hdr}");
+            let body = &npy_out.bytes[10 + hdr_len..];
+            assert_eq!(body.len(), 2 * 4 * 8);
+            let npy_bits: Vec<u64> = body[..4 * 8]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| f64::from_le_bytes(c).to_bits())
+                .collect();
+            assert_eq!(npy_bits, expected_bits);
+        }
     }
 }

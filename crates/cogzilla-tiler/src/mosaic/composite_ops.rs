@@ -322,48 +322,25 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             if total_px == 0 {
                 continue;
             }
-            let expected_nb = default_raw_band_count(&bands, method);
-            let (nb, is_f64) = if expected_nb > 0 && raw.len() == expected_nb * total_px * 8 {
-                (expected_nb, true)
-            } else if expected_nb > 0 && raw.len() == expected_nb * total_px * 4 {
-                (expected_nb, false)
-            } else if raw.len() >= total_px * 8 && raw.len().is_multiple_of(total_px * 8) {
-                (raw.len() / (total_px * 8), true)
-            } else if raw.len() >= total_px * 4 && raw.len().is_multiple_of(total_px * 4) {
-                (raw.len() / (total_px * 4), false)
-            } else {
-                continue;
-            };
-            if nb == 0 {
-                continue;
-            }
+            let expected_nb = bands.output_bands().max(1);
+            crate::buffer::ChwShape::new(expected_nb, out_h as usize, out_w as usize)
+                .validate_byte_len(8, raw.len())?;
             if filled_mask_f64.is_empty() {
                 filled_mask_f64.resize(total_px, false);
             }
-            let (acc_nb, acc) =
-                acc_f64.get_or_insert_with(|| (nb, vec![f64::NAN; nb * total_px]));
-            if *acc_nb != nb {
+            let (acc_nb, acc) = acc_f64
+                .get_or_insert_with(|| (expected_nb, vec![f64::NAN; expected_nb * total_px]));
+            if *acc_nb != expected_nb {
                 continue;
             }
-            if is_f64 {
-                composite_float_first::<f64, f64>(
-                    acc,
-                    &mut filled_mask_f64,
-                    &raw,
-                    nb,
-                    total_px,
-                    &mut filled,
-                );
-            } else {
-                composite_float_first::<f32, f64>(
-                    acc,
-                    &mut filled_mask_f64,
-                    &raw,
-                    nb,
-                    total_px,
-                    &mut filled,
-                );
-            }
+            composite_float_first::<f64, f64>(
+                acc,
+                &mut filled_mask_f64,
+                &raw,
+                expected_nb,
+                total_px,
+                &mut filled,
+            );
             if filled >= total_px {
                 break;
             }
@@ -424,7 +401,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 &mut taken,
                 &RawSceneFoldF64Params {
                     raw: &raw,
-                    expected_nb: default_raw_band_count(&bands, method),
+                    expected_nb: bands.output_bands().max(1),
                     n_px: total_px,
                     method,
                     integer,
@@ -1066,7 +1043,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                 &mut taken,
                 &RawSceneFoldF64Params {
                     raw: &raw,
-                    expected_nb: default_raw_band_count(&bands, method),
+                    expected_nb: bands.output_bands().max(1),
                     n_px: total_px,
                     method,
                     integer,

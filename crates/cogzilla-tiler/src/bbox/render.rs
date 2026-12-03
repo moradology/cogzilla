@@ -26,6 +26,35 @@ pub(super) enum BboxRenderOutput {
     Stats(serde_json::Value),
 }
 
+fn encode_f32_float_sink(
+    raw: Bytes,
+    bands: usize,
+    height: usize,
+    width: usize,
+    format: OutputFormat,
+    continuous_alpha: Option<&[f32]>,
+    return_mask: bool,
+) -> Result<Bytes, TilerError> {
+    let shape = crate::buffer::ChwShape::new(bands, height, width);
+    let raw_chw = crate::buffer::RawChw::from_f32_bytes(shape, raw)?;
+    match format {
+        OutputFormat::RawF32 => Ok(raw_chw.into_bytes()),
+        OutputFormat::Npy => Ok(cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
+            raw_chw.into_bytes(),
+            bands,
+            height as u32,
+            width as u32,
+            continuous_alpha,
+            return_mask,
+        )),
+        OutputFormat::RawF64 => Ok(raw_chw.widen_f32_to_f64()?.into_bytes()),
+        OutputFormat::NpyF64 => raw_chw.encode_npy_f64_with_alpha_mask(continuous_alpha, return_mask),
+        other => Err(TilerError::BadRequest(format!(
+            "unexpected non-float format {other:?} in float sink"
+        ))),
+    }
+}
+
 fn validate_and_collect_planar_bands(
     bands: &RenderStyle,
     max_bands: u16,
@@ -187,7 +216,11 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         && fused_stats.is_none()
         && matches!(
             format,
-            OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::RawRgba | OutputFormat::Npy
+            OutputFormat::Png
+                | OutputFormat::Webp { .. }
+                | OutputFormat::RawRgba
+                | OutputFormat::Npy
+                | OutputFormat::NpyF64
         )
         && let Some(alpha_idx) =
             cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples)
@@ -336,7 +369,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                            custom_lut: Option<&CustomColormap>,
                            color_formula: Option<&ColorFormula>,
                            fused_stats: Option<(&StatsOptions, &str)>|
-          -> BboxRenderOutput {
+          -> Result<BboxRenderOutput, TilerError> {
         let apply_source_unscale = unscale
             && (bands.needs_source_unscale(format)
                 || custom_lut.is_some_and(CustomColormap::uses_direct_lookup));
@@ -370,7 +403,15 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         });
         let continuous_alpha = sampler.sample_continuous_alpha(alpha_band_info);
 
-        if matches!(format, OutputFormat::RawF32 | OutputFormat::Npy) {
+        if matches!(
+            format,
+            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+        ) {
+            let gpu_format = match format {
+                OutputFormat::RawF64 => OutputFormat::RawF32,
+                OutputFormat::NpyF64 => OutputFormat::Npy,
+                other => other,
+            };
             if let Some((ref gpu, ref stats, primary_id, ref asset_ids)) = gpu_ctx {
                 let dispatcher = GpuBboxDispatcher {
                     gpu,
@@ -380,12 +421,12 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                     asset_ids,
                     ifd_idx,
                     gpu_ifd_idx,
-                    format,
+                    format: gpu_format,
                     return_mask,
                     custom_lut,
                     color_formula,
                 };
-                if format == OutputFormat::RawF32
+                if matches!(format, OutputFormat::RawF32 | OutputFormat::RawF64)
                     && let Some((sopts, desc)) = fused_stats
                     && !sopts.categorical
                     && sopts.histogram_edges.is_none()
@@ -400,53 +441,47 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                         stats
                             .gpu_dispatches
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        return BboxRenderOutput::Stats(gpu_band_stats_to_json(
+                        return Ok(BboxRenderOutput::Stats(gpu_band_stats_to_json(
                             &gs,
                             w * h,
                             desc,
                             sopts,
                             sopts.hist_dtype.unwrap_or(HistDtype::Float32),
                             None,
-                        ));
+                        )));
                     }
                 }
                 if let Some(raw) = dispatcher.try_f32(bands) {
                     stats
                         .gpu_dispatches
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return BboxRenderOutput::Bytes(
-                        if format == OutputFormat::Npy {
-                            cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
-                                raw,
-                                bands.output_bands(),
-                                h as u32,
-                                w as u32,
-                                continuous_alpha.as_deref(),
-                                return_mask,
-                            )
-                        } else {
-                            raw
-                        },
+                    return Ok(BboxRenderOutput::Bytes(
+                        encode_f32_float_sink(
+                            raw,
+                            bands.output_bands(),
+                            h,
+                            w,
+                            format,
+                            continuous_alpha.as_deref(),
+                            return_mask,
+                        )?,
                         crate::plan::RenderPath::Gpu,
-                    );
+                    ));
                 }
             }
             let raw = render_cpu_raw_f32(&sampler, bands, custom_lut);
-            return BboxRenderOutput::Bytes(
-                if format == OutputFormat::Npy {
-                    cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
-                        raw,
-                        bands.output_bands(),
-                        h as u32,
-                        w as u32,
-                        continuous_alpha.as_deref(),
-                        return_mask,
-                    )
-                } else {
-                    raw
-                },
+            return Ok(BboxRenderOutput::Bytes(
+                encode_f32_float_sink(
+                    raw,
+                    bands.output_bands(),
+                    h,
+                    w,
+                    format,
+                    continuous_alpha.as_deref(),
+                    return_mask,
+                )?,
                 crate::plan::RenderPath::FusedCpu,
-            );
+            ));
         }
 
         let visual_bands: std::borrow::Cow<'_, RenderStyle> = match bands {
@@ -509,11 +544,11 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 stats
                     .gpu_dispatches
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return BboxRenderOutput::Bytes(bytes, crate::plan::RenderPath::Gpu);
+                return Ok(BboxRenderOutput::Bytes(bytes, crate::plan::RenderPath::Gpu));
             }
         }
 
-        BboxRenderOutput::Bytes(
+        Ok(BboxRenderOutput::Bytes(
             render_cpu_rgba(
                 &sampler,
                 &visual_bands,
@@ -524,7 +559,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 continuous_alpha.as_deref(),
             ),
             crate::plan::RenderPath::FusedCpu,
-        )
+        ))
     };
 
     if w * h > 512 * 512 {
@@ -532,7 +567,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         let lut_owned = custom_lut.cloned();
         let cf_owned = color_formula.cloned();
         let stats_owned = fused_stats.map(|(o, d)| (o.clone(), d.to_string()));
-        let out = engine
+        engine
             .run_heavy_cpu(move || {
                 render_cpu(
                     coord_map,
@@ -543,17 +578,16 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                     stats_owned.as_ref().map(|(o, d)| (o, d.as_str())),
                 )
             })
-            .await;
-        Ok(out)
+            .await
     } else {
-        Ok(render_cpu(
+        render_cpu(
             coord_map,
             cog_tiles,
             bands,
             custom_lut,
             color_formula,
             fused_stats,
-        ))
+        )
     }
 }
 

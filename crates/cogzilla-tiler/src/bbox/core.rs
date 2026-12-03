@@ -99,28 +99,7 @@ pub(crate) fn reserve_multi_asset_planes_working_mem(
 
 /// Output band count produced by a [`RenderStyle`] for working-memory estimation (#1759).
 pub(crate) fn render_style_output_bands(style: &RenderStyle) -> usize {
-    match style {
-        RenderStyle::Rgb { .. }
-        | RenderStyle::SarRgb { .. }
-        | RenderStyle::LuptonRgb { .. }
-        | RenderStyle::ExprRgb { .. }
-        | RenderStyle::Pansharpen { .. } => 3,
-        RenderStyle::MultiBand { bands_1based } => bands_1based.len().max(1),
-        RenderStyle::ExprMulti { progs } => progs.len().max(1),
-        RenderStyle::Speckle { bands_1based, post, .. } => match post {
-            Some(cogzilla_kernel::SpectralExpr::SarRgb) => 3,
-            Some(_) => 1,
-            None => bands_1based.len().max(1),
-        },
-        RenderStyle::SingleBand { .. }
-        | RenderStyle::Spectral { .. }
-        | RenderStyle::ExprVm { .. }
-        | RenderStyle::Dem { .. }
-        | RenderStyle::Terrain { .. }
-        | RenderStyle::Complex { .. }
-        | RenderStyle::ComplexCoherence { .. }
-        | RenderStyle::Vector { .. } => 1,
-    }
+    style.output_bands().max(1)
 }
 
 /// Estimate peak transient working bytes for a bbox render (`None` on `u64` overflow).
@@ -129,6 +108,7 @@ pub(crate) fn estimate_bbox_working_bytes(
     height: u32,
     style: &RenderStyle,
     use_exact_f64: bool,
+    widen_to_f64: bool,
     return_mask: bool,
 ) -> Option<u64> {
     let est_w = width.clamp(1, 4096) as usize;
@@ -146,8 +126,15 @@ pub(crate) fn estimate_bbox_working_bytes(
         0
     };
     // 2× render planes covers simultaneous rendered slab + encoded output buffer overlap.
+    // When widening f32 compute output to RawF64/NpyF64, the f32 slab (4 B/sample) and
+    // widened f64 output (8 B/sample) overlap simultaneously (3× f32 plane bytes).
+    let overlap_mult: u64 = if !use_exact_f64 && widen_to_f64 {
+        3
+    } else {
+        2
+    };
     render_plane_bytes
-        .checked_mul(2)?
+        .checked_mul(overlap_mult)?
         .checked_add(mask_bytes)?
         .checked_add(coord_map_bytes)
 }
@@ -177,7 +164,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         poly_mask,
         style: bands,
         resample,
-        ref mut format,
+        format,
         nodata_override,
         custom_lut: _,
         color_formula,
@@ -194,7 +181,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     if !native_preview {
         *bbox = crate::geo::normalize_render_bbox(*bbox, dst_crs)?;
     }
-    if !matches!(*format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64) {
+    if !matches!(format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64) {
         match bands {
             RenderStyle::MultiBand { bands_1based } => {
                 return Err(TilerError::BadRequest(format!(
@@ -221,7 +208,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         && !unscale
         && color_formula.is_none()
         && crate::output::select::supports_exact_f64_resample(resample)
-        && matches!(*format, OutputFormat::RawF64 | OutputFormat::NpyF64)
+        && matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64)
     {
         match bands {
             RenderStyle::SingleBand { band_1based, .. } => Some(vec![*band_1based]),
@@ -236,11 +223,15 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     // Reserve peak transient working memory (render planes + mask + encoded output overlap)
     // upfront before bulk tile I/O and allocation (#1755, #1759).
     let _work_lease = if reserve_working_mem {
+        let use_exact_f64 = exact_f64_bands.is_some();
+        let widen_to_f64 =
+            !use_exact_f64 && matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64);
         let est_working_bytes = estimate_bbox_working_bytes(
             width,
             height,
             bands,
-            exact_f64_bands.is_some(),
+            use_exact_f64,
+            widen_to_f64,
             return_mask,
         )
         .ok_or_else(|| TilerError::Work(engine.working_mem.reject_too_large(u64::MAX)))?;
@@ -273,7 +264,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                         unscale,
                         out_kind: kind,
                         return_mask,
-                        as_raw_f64: matches!(*format, OutputFormat::RawF64),
+                        as_raw_f64: matches!(format, OutputFormat::RawF64),
                         allow_empty: false,
                         ortho,
                     },
@@ -319,15 +310,13 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
                     },
                 )
                 .await?;
-                if plane_bytes.len() == n_px * 8 {
-                    for &chunk in plane_bytes.as_chunks::<8>().0 {
-                        vals.push(f64::from_le_bytes(chunk));
-                    }
-                } else {
-                    vals.resize(vals.len() + n_px, f64::NAN);
+                crate::buffer::ChwShape::new(1, h_us, w_us)
+                    .validate_byte_len(8, plane_bytes.len())?;
+                for &chunk in plane_bytes.as_chunks::<8>().0 {
+                    vals.push(f64::from_le_bytes(chunk));
                 }
             }
-            if *format == OutputFormat::RawF64 {
+            if format == OutputFormat::RawF64 {
                 let mut out = BytesMut::with_capacity(vals.len() * 8);
                 for v in vals {
                     out.put_slice(&v.to_le_bytes());
@@ -364,12 +353,6 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             ));
         }
     }
-    // Never fall through to the RGBA path with `RawF64` / `NpyF64`.
-    *format = match *format {
-        OutputFormat::RawF64 => OutputFormat::RawF32,
-        OutputFormat::NpyF64 => OutputFormat::Npy,
-        other => other,
-    };
     let bbox = *bbox;
     let w = width.clamp(1, 4096) as usize;
     let h = height.clamp(1, 4096) as usize;
@@ -595,9 +578,9 @@ mod tests {
         let four_band = RenderStyle::MultiBand {
             bands_1based: vec![1, 2, 3, 4],
         };
-        let t256 = estimate_bbox_working_bytes(256, 256, &rgb, false, false).unwrap();
-        let t512_rgb = estimate_bbox_working_bytes(512, 512, &rgb, false, false).unwrap();
-        let t512_4b = estimate_bbox_working_bytes(512, 512, &four_band, false, false).unwrap();
+        let t256 = estimate_bbox_working_bytes(256, 256, &rgb, false, false, false).unwrap();
+        let t512_rgb = estimate_bbox_working_bytes(512, 512, &rgb, false, false, false).unwrap();
+        let t512_4b = estimate_bbox_working_bytes(512, 512, &four_band, false, false, false).unwrap();
         assert!(t256 <= crate::context::WORKING_MEM_RESERVE_THRESHOLD);
         assert!(t512_rgb <= crate::context::WORKING_MEM_RESERVE_THRESHOLD);
         assert!(
@@ -662,10 +645,16 @@ mod tests {
         let four_band = RenderStyle::MultiBand {
             bands_1based: vec![1, 2, 3, 4],
         };
-        let f32_est = estimate_bbox_working_bytes(1024, 1024, &four_band, false, false).unwrap();
-        let f64_est = estimate_bbox_working_bytes(1024, 1024, &four_band, true, false).unwrap();
+        let f32_est =
+            estimate_bbox_working_bytes(1024, 1024, &four_band, false, false, false).unwrap();
+        let widen_est =
+            estimate_bbox_working_bytes(1024, 1024, &four_band, false, true, false).unwrap();
+        let f64_est =
+            estimate_bbox_working_bytes(1024, 1024, &four_band, true, false, false).unwrap();
         // f32: 1024^2 * 4 * 4 * 2 = 32 MiB
         assert_eq!(f32_est, 32 * 1024 * 1024);
+        // f32->f64 widen: 1024^2 * 4 * 4 * 3 = 48 MiB (16 MiB f32 slab + 32 MiB widened f64 output)
+        assert_eq!(widen_est, 48 * 1024 * 1024);
         // f64: 1024^2 * 4 * 8 * 2 (64 MiB) + 1024^2 * 16 (16 MiB coord maps) = 80 MiB
         assert_eq!(f64_est, 80 * 1024 * 1024);
     }
@@ -777,7 +766,7 @@ mod tests {
                 },
                 math: None,
             }),
-            1
+            3
         );
         assert_eq!(
             render_style_output_bands(&RenderStyle::Complex {
@@ -815,15 +804,36 @@ mod tests {
     fn estimate_bbox_working_bytes_clamps_dims_and_accounts_for_mask_and_exact_f64() {
         let style = single_style(1);
         // 0x0 clamps to 1x1: 1 * 1 * 4 * 2 = 8 B (+1 B for mask)
-        assert_eq!(estimate_bbox_working_bytes(0, 0, &style, false, false), Some(8));
-        assert_eq!(estimate_bbox_working_bytes(0, 0, &style, false, true), Some(9));
+        assert_eq!(
+            estimate_bbox_working_bytes(0, 0, &style, false, false, false),
+            Some(8)
+        );
+        assert_eq!(
+            estimate_bbox_working_bytes(0, 0, &style, false, false, true),
+            Some(9)
+        );
+        // Widening f32 -> f64 on 1x1: 1 * 1 * 4 * 3 = 12 B (+1 B for mask)
+        assert_eq!(
+            estimate_bbox_working_bytes(0, 0, &style, false, true, false),
+            Some(12)
+        );
+        assert_eq!(
+            estimate_bbox_working_bytes(0, 0, &style, false, true, true),
+            Some(13)
+        );
         // Exact f64 on 1x1: 1 * 1 * 8 * 2 + 16 = 32 B (+1 B for mask)
-        assert_eq!(estimate_bbox_working_bytes(0, 0, &style, true, false), Some(32));
-        assert_eq!(estimate_bbox_working_bytes(0, 0, &style, true, true), Some(33));
+        assert_eq!(
+            estimate_bbox_working_bytes(0, 0, &style, true, false, false),
+            Some(32)
+        );
+        assert_eq!(
+            estimate_bbox_working_bytes(0, 0, &style, true, false, true),
+            Some(33)
+        );
         // Dimensions > 4096 clamp to 4096
         assert_eq!(
-            estimate_bbox_working_bytes(9999, 8192, &style, false, true),
-            estimate_bbox_working_bytes(4096, 4096, &style, false, true)
+            estimate_bbox_working_bytes(9999, 8192, &style, false, false, true),
+            estimate_bbox_working_bytes(4096, 4096, &style, false, false, true)
         );
     }
 
@@ -1251,7 +1261,17 @@ mod tests {
         let style = single_style(1);
         let ortho = OrthoOptions::default();
 
-        // unscale=true bypasses exact_f64 and downgrades RawF64 -> RawF32 (4*4*4 = 64 bytes)
+        let expected_vals = ramp_values(4, 4);
+        let decode_f64 = |raw: &[u8]| -> Vec<f64> {
+            assert_eq!(raw.len(), 4 * 4 * 8);
+            raw.as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| f64::from_le_bytes(c))
+                .collect()
+        };
+
+        // unscale=true bypasses exact_f64, computes in f32, and widens to true RawF64 (4*4*8 = 128 bytes)
         let unscale_req = BboxRenderRequest {
             unscale: true,
             ..default_req(
@@ -1268,9 +1288,9 @@ mod tests {
             render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog), &unscale_req)
                 .await
                 .unwrap();
-        assert_eq!(raw_unscale.len(), 4 * 4 * 4);
+        assert_eq!(decode_f64(&raw_unscale), expected_vals);
 
-        // color_formula.is_some() bypasses exact_f64 -> RawF32
+        // color_formula.is_some() bypasses exact_f64, computes in f32, and widens to true RawF64 (128 bytes)
         let cf = ColorFormula::parse("Gamma RGB 2.0").unwrap();
         let cf_req = BboxRenderRequest {
             color_formula: Some(&cf),
@@ -1287,9 +1307,9 @@ mod tests {
         let raw_cf = render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog), &cf_req)
             .await
             .unwrap();
-        assert_eq!(raw_cf.len(), 4 * 4 * 4);
+        assert_eq!(decode_f64(&raw_cf), expected_vals);
 
-        // ExprVm style bypasses exact_f64 -> NpyF64 downgrades to Npy (<f4)
+        // ExprVm style (`b1 + 1`) bypasses exact_f64, computes in f32, and widens to <f8 NpyF64 and 8B RawF64
         let expr = RenderStyle::ExprVm {
             prog: ExprProgram::compile("b1 + 1").unwrap(),
             rescale: (0.0, 255.0),
@@ -1309,9 +1329,25 @@ mod tests {
             .unwrap();
         let header = npy_header_str(&npy);
         assert!(
-            header.contains("<f4"),
-            "NpyF64 fallback should downgrade to <f4, got: {header}"
+            header.contains("<f8"),
+            "NpyF64 fallback should widen to <f8, got: {header}"
         );
+
+        let expr_raw_req = default_req(
+            [0.0, 0.0, 4.0, 4.0],
+            &CrsModel::Geographic,
+            4,
+            4,
+            &expr,
+            OutputFormat::RawF64,
+            &ortho,
+        );
+        let raw_expr =
+            render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog), &expr_raw_req)
+                .await
+                .unwrap();
+        let expected_plus_one: Vec<f64> = expected_vals.iter().map(|v| v + 1.0).collect();
+        assert_eq!(decode_f64(&raw_expr), expected_plus_one);
     }
 
     #[tokio::test]
