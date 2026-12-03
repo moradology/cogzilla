@@ -1295,6 +1295,8 @@ impl WasmEngine {
             TilerOutputFormat::Raster(format),
         );
         plan.resample = resample;
+        plan.unscale = opts.unscale;
+        plan.nodata_override = opts.nodata;
 
         let out = opened
             .reader

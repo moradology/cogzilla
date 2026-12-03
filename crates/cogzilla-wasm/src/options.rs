@@ -141,6 +141,10 @@ pub struct ZarrRenderOptions {
     pub reproject: Option<String>,
     /// Optional TileMatrixSet identifier (defaults to `WebMercatorQuad`).
     pub tms: Option<String>,
+    /// Optional nodata override value.
+    pub nodata: Option<f64>,
+    /// Apply CF `scale_factor` / `add_offset` unpacking before rescaling.
+    pub unscale: bool,
 }
 
 /// Metadata returned by `open_zarr()` to JS / MapLibre.
