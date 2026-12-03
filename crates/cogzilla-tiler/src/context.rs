@@ -460,6 +460,42 @@ impl CatalogCaches {
     }
 }
 
+/// Minimum estimated working-memory footprint before reserving from [`cogzilla_raster::WorkingMemoryBudget`].
+///
+/// Set to `8 MiB` so ordinary 256×256 and 512×512 map tiles (including 512² RGB fallback tiles
+/// at `6 MiB` peak estimate) stay completely free of budget atomic traffic and can never be shed
+/// by concurrent heavy `/bbox`, `/feature`, or `/statistics` bursts (#1755).
+pub const WORKING_MEM_RESERVE_THRESHOLD: u64 = 8 * 1024 * 1024;
+
+struct LeasedBytesOwner<T> {
+    inner: T,
+    _lease: cogzilla_raster::WorkingMemoryLease,
+}
+
+impl<T: AsRef<[u8]>> AsRef<[u8]> for LeasedBytesOwner<T> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.inner.as_ref()
+    }
+}
+
+/// Zero-copy wrapper attaching a [`cogzilla_raster::WorkingMemoryLease`] (shrunk to `bytes.len()`)
+/// to a [`Bytes`] buffer so live memory stays charged until Hyper or downstream callers drop the
+/// last clone (#1755).
+pub fn attach_lease_to_bytes(
+    bytes: Bytes,
+    mut lease: cogzilla_raster::WorkingMemoryLease,
+) -> Bytes {
+    if lease.bytes() == 0 || bytes.is_empty() {
+        return bytes;
+    }
+    lease.shrink_to(bytes.len() as u64);
+    Bytes::from_owner(LeasedBytesOwner {
+        inner: bytes,
+        _lease: lease,
+    })
+}
+
 /// Shared execution context for `cogzilla-tiler` readers (`CogReader<S>`, `MultiCogReader<S>`,
 /// `ZarrReader<S>`, `StacReader<S>`, and `MosaicReader<S, C>`).
 pub struct TilerContext<S: CogBlockStore> {
@@ -485,6 +521,8 @@ pub struct TilerContext<S: CogBlockStore> {
     /// block interactive tile renders (`run_cpu_render`), or starve Tokio async worker threads.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     heavy_lane_sem: Arc<tokio::sync::Semaphore>,
+    /// Shared transient working-memory budget (#1746).
+    pub working_mem: Arc<cogzilla_raster::WorkingMemoryBudget>,
 }
 
 impl<S: CogBlockStore> std::fmt::Debug for TilerContext<S> {
@@ -508,8 +546,10 @@ impl TilerContext<cogzilla_io::CogStore> {
         let block_cache = Arc::clone(&store.cache);
         let raw_block_cache = Arc::clone(&store.raw_cache);
         let shared_heavy_sem = Arc::clone(&store.heavy_cpu_sem);
+        let shared_working_mem = Arc::clone(&store.working_mem);
         let mut ctx = Self::with_caches(store, block_cache, raw_block_cache);
         ctx.heavy_lane_sem = shared_heavy_sem;
+        ctx.working_mem = shared_working_mem;
         ctx
     }
 }
@@ -580,6 +620,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             heavy_lane_sem: Arc::new(tokio::sync::Semaphore::new(
                 cogzilla_io::heavy_lane_permits(default_cpu_render_permits()),
             )),
+            working_mem: Arc::new(cogzilla_raster::WorkingMemoryBudget::unlimited()),
         }
     }
 
@@ -603,6 +644,15 @@ impl<S: CogBlockStore> TilerContext<S> {
             ));
         }
         ctx
+    }
+
+    /// Attach a shared transient [`cogzilla_raster::WorkingMemoryBudget`] to this context (#1746).
+    pub fn with_working_mem(
+        mut self,
+        budget: Arc<cogzilla_raster::WorkingMemoryBudget>,
+    ) -> Self {
+        self.working_mem = budget;
+        self
     }
 
     /// Configure the maximum number of concurrent heavy CPU tile renders for this context.
@@ -1030,5 +1080,23 @@ mod runtime_tests {
             .run_cpu_render(512, ResampleMode::Cubic, || 99u32)
             .await;
         assert_eq!(val, 99);
+    }
+
+    #[test]
+    fn attach_lease_to_bytes_retains_output_charge_until_last_clone_drops_1755() {
+        let budget = Arc::new(cogzilla_raster::WorkingMemoryBudget::new(4096));
+        let lease = budget.try_acquire(2048).unwrap();
+        assert_eq!(budget.live_bytes(), 2048);
+
+        let bytes = attach_lease_to_bytes(Bytes::from(vec![7u8; 512]), lease);
+        assert_eq!(bytes.len(), 512);
+        // Shrunk immediately from 2048 B peak to 512 B output size.
+        assert_eq!(budget.live_bytes(), 512);
+
+        let clone = bytes.clone();
+        drop(bytes);
+        assert_eq!(budget.live_bytes(), 512, "charge stays live while clone exists");
+        drop(clone);
+        assert_eq!(budget.live_bytes(), 0, "charge releases when last clone drops");
     }
 }

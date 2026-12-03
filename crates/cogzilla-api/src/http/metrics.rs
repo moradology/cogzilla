@@ -67,6 +67,7 @@ struct GpuSnapshot {
 struct MetricsSnapshot {
     core: [MetricEntry; 17],
     aimd: [MetricEntry; 12],
+    working_memory: [MetricEntry; 5],
     disk_cache: Option<DiskCacheSnapshot>,
     gpu: Option<GpuSnapshot>,
     #[cfg(feature = "pgstac")]
@@ -259,6 +260,40 @@ impl MetricsSnapshot {
             ),
         ];
 
+        let wm = engine.tiler.working_mem.snapshot();
+        let working_memory = [
+            MetricEntry::gauge(
+                "limit_bytes",
+                "cogzilla_working_memory_limit_bytes",
+                "Configured process-wide transient working-memory budget in bytes.",
+                if wm.limit_bytes == u64::MAX { 0 } else { wm.limit_bytes },
+            ),
+            MetricEntry::gauge(
+                "live_bytes",
+                "cogzilla_working_memory_live_bytes",
+                "Currently leased transient working-memory bytes.",
+                wm.live_bytes,
+            ),
+            MetricEntry::gauge(
+                "peak_bytes",
+                "cogzilla_working_memory_peak_bytes",
+                "High-water mark of leased transient working-memory bytes.",
+                wm.peak_bytes,
+            ),
+            MetricEntry::counter(
+                "rejected_busy",
+                "cogzilla_working_memory_rejected_busy_total",
+                "Total working-memory reservation attempts denied due to transient budget pressure.",
+                wm.rejected_busy,
+            ),
+            MetricEntry::counter(
+                "rejected_too_large",
+                "cogzilla_working_memory_rejected_too_large_total",
+                "Total working-memory reservation attempts denied because demand exceeded the budget limit.",
+                wm.rejected_too_large,
+            ),
+        ];
+
         let disk_cache = engine.store.disk_cache.as_ref().map(|dc| {
             let s = dc.stats();
             DiskCacheSnapshot {
@@ -313,6 +348,7 @@ impl MetricsSnapshot {
         Self {
             core,
             aimd: aimd_entries,
+            working_memory,
             disk_cache,
             gpu,
             #[cfg(feature = "pgstac")]
@@ -457,6 +493,10 @@ pub(super) fn render_stats_json(engine: &TileEngine) -> String {
         root.insert(e.json_key.to_string(), serde_json::Value::from(e.value));
     }
     root.insert("aimd".into(), serde_json::Value::Object(entries_to_json_map(&snap.aimd)));
+    root.insert(
+        "working_memory".into(),
+        serde_json::Value::Object(entries_to_json_map(&snap.working_memory)),
+    );
 
     let disk = snap.disk_cache.map(|dc| {
         let mut m = entries_to_json_map(&dc.entries);
@@ -505,6 +545,7 @@ pub(super) fn render_prometheus_metrics(engine: &TileEngine) -> String {
     let mut out = String::with_capacity(3072);
     write_prom_entries(&mut out, &snap.core);
     write_prom_entries(&mut out, &snap.aimd);
+    write_prom_entries(&mut out, &snap.working_memory);
 
     if let Some(dc) = &snap.disk_cache {
         write_prom_entries(&mut out, &dc.entries);

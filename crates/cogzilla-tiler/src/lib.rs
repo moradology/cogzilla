@@ -317,7 +317,7 @@ pub use crate::cog::{BandRequest, TileRequest};
 pub use crate::cog_reader::CogReader;
 #[cfg(any(feature = "stac", feature = "mosaic"))]
 pub use crate::context::{BoundedValidatedCache, CatalogCaches};
-pub use crate::context::TilerContext;
+pub use crate::context::{TilerContext, WORKING_MEM_RESERVE_THRESHOLD, attach_lease_to_bytes};
 pub use crate::encode::{
     encode_f32_plane_png, encode_f32_plane_rgba, encode_npy_f32_planes, encode_rgba_output,
     raster_content_type,

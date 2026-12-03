@@ -448,31 +448,57 @@ where
             extras.push(extra);
         }
     } else {
-        let parsed = Arc::new(parsed);
-        let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        const MAX_FC_BUSY_RETRIES_PER_FEATURE: u8 = 3;
         let compute = Arc::new(compute);
+        let upstream_tracker = cogzilla_tiler::deps::io::current_upstream_wait_tracker();
         let mut set = tokio::task::JoinSet::new();
-        for _ in 0..fc_worker_count(n_feats) {
-            let (parsed_c, next_c, compute_c) = (parsed.clone(), next_idx.clone(), compute.clone());
-            set.spawn(async move {
-                let mut local = Vec::new();
-                loop {
-                    let idx = next_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= parsed_c.len() { break; }
-                    let (ref mask, bbox) = parsed_c[idx];
-                    let (stats, extra) = compute_c(mask.clone(), bbox).await.map_err(|e| (idx, e))?;
-                    local.push((idx, stats, extra));
+        let mut pending: std::collections::VecDeque<(usize, u8)> =
+            (0..n_feats).map(|i| (i, 0u8)).collect();
+        let mut cur_max_workers = fc_worker_count(n_feats);
+        while !pending.is_empty() || !set.is_empty() {
+            while set.len() < cur_max_workers
+                && let Some((idx, retries)) = pending.pop_front()
+            {
+                let (mask, bbox) = parsed[idx].clone();
+                let compute_c = Arc::clone(&compute);
+                let tracker_c = upstream_tracker.clone();
+                let was_parallel = cur_max_workers > 1;
+                set.spawn(async move {
+                    let res = cogzilla_tiler::deps::io::maybe_scope_upstream_wait(
+                        tracker_c,
+                        compute_c(mask, bbox),
+                    )
+                    .await;
+                    (idx, retries, was_parallel, res)
+                });
+            }
+            let Some(joined) = set.join_next().await else {
+                break;
+            };
+            let (idx, retries, was_parallel, res) = joined
+                .map_err(|e| EngineError::BadRequest(format!("statistics worker failed: {e}")))?;
+            match res {
+                Ok((stats, extra)) => {
+                    insert_feature_stats(&mut features[idx], stats);
+                    extras.push(extra);
                 }
-                Ok::<_, (usize, EngineError)>(local)
-            });
-        }
-        while let Some(joined) = set.join_next().await {
-            let batch = joined
-                .map_err(|e| EngineError::BadRequest(format!("statistics worker failed: {e}")))?
-                .map_err(|(idx, e)| wrap_feature_error(idx, &features[idx], e))?;
-            for (idx, stats, extra) in batch {
-                insert_feature_stats(&mut features[idx], stats);
-                extras.push(extra);
+                Err(EngineError::Work(cogzilla_tiler::deps::raster::WorkError::Busy { .. }))
+                    if !set.is_empty() && retries < MAX_FC_BUSY_RETRIES_PER_FEATURE =>
+                {
+                    // Sibling workers of this FeatureCollection are still active; throttle
+                    // parallelism and retry (bounded) once an active worker releases its lease (#1755).
+                    cur_max_workers = set.len().max(1);
+                    pending.push_front((idx, retries + 1));
+                }
+                Err(EngineError::Work(cogzilla_tiler::deps::raster::WorkError::Busy { .. }))
+                    if was_parallel && retries < MAX_FC_BUSY_RETRIES_PER_FEATURE =>
+                {
+                    // Sibling finished right before this Busy was joined; do one fresh serial
+                    // admission attempt before shedding with 503 (#1755).
+                    cur_max_workers = 1;
+                    pending.push_front((idx, retries + 1));
+                }
+                Err(e) => return Err(wrap_feature_error(idx, &features[idx], e)),
             }
         }
     }
@@ -1033,5 +1059,54 @@ mod tests {
 
         let err_vert = preflight_geojson_bytes(fc, 10, 4).unwrap_err();
         assert!(matches!(err_vert, EngineError::BadRequest(ref s) if s.contains("maximum vertex limit")));
+    }
+
+    #[tokio::test]
+    async fn feature_collection_adapts_parallelism_on_working_mem_busy_and_sheds_when_saturated_1755() {
+        use cogzilla_tiler::deps::raster::{WorkError, WorkingMemoryBudget};
+        // Budget allows exactly 1 feature (100 B) in flight at a time.
+        let budget = Arc::new(WorkingMemoryBudget::new(100));
+        let make_fc = || {
+            serde_json::json!({
+                "type": "FeatureCollection",
+                "features": (0..6).map(|i| serde_json::json!({
+                    "type": "Feature",
+                    "id": format!("f{i}"),
+                    "properties": {},
+                    "geometry": null
+                })).collect::<Vec<_>>()
+            })
+        };
+
+        // 1. With 6 features and 1-feature budget, coordinator throttles down and completes 6/6.
+        let mut fc = make_fc();
+        let b1 = Arc::clone(&budget);
+        let extras = run_feature_collection_stats(&mut fc, None, move |_mask, _bbox| {
+            let b = Arc::clone(&b1);
+            async move {
+                let _lease = b.try_acquire(100)?;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                Ok((serde_json::json!({"ok": true}), 1usize))
+            }
+        })
+        .await
+        .expect("adaptive throttling should complete all 6 features");
+        assert_eq!(extras.len(), 6);
+        assert_eq!(budget.live_bytes(), 0);
+
+        // 2. When budget is externally saturated (0 active workers for this request), shed with Busy.
+        let _external = budget.try_acquire(100).unwrap();
+        let mut fc2 = make_fc();
+        let b2 = Arc::clone(&budget);
+        let err = run_feature_collection_stats(&mut fc2, None, move |_mask, _bbox| {
+            let b = Arc::clone(&b2);
+            async move {
+                let _lease = b.try_acquire(100)?;
+                Ok((serde_json::json!({"ok": true}), 1usize))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, EngineError::Work(WorkError::Busy { .. })));
     }
 }
