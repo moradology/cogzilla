@@ -5,6 +5,7 @@
 //! Store-generic and `wasm32`-clean: singleflight coalescing uses `tokio::sync::Notify` on
 //! `native-io` and runs inline on `wasm32` / `!native-io`.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,9 +29,14 @@ pub const MAX_SKETCH_SAMPLES: usize = 65_536;
 pub const MAX_SAMPLE_BLOCKS: usize = 16;
 /// Maximum number of cached quantile sketches kept in memory per instance.
 const MAX_CACHED_SKETCHES: usize = 4096;
+/// Maximum number of recently evicted source IDs remembered so an in-flight sample cannot
+/// publish an orphaned sketch after [`AutoRescaleCache::evict_sources`] runs.
+const MAX_EVICTED_SOURCES: usize = 256;
 
 struct CachedSketch {
     sorted: Arc<Vec<f64>>,
+    /// `OpenedCog::source_id` of every source the sketch was sampled from.
+    source_ids: Box<[u64]>,
     stamp: AtomicU64,
 }
 
@@ -86,9 +92,11 @@ pub struct AutoRescaleCache {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     inflight: SyncMap<String, InflightCell>,
     clear_epoch: AtomicU64,
-    /// Serializes miss-path epoch-checked publication (read lock) against `clear()` (write lock)
-    /// without touching the warm `get_cached` hit path (#1663).
-    publish_lock: std::sync::RwLock<()>,
+    /// Serializes miss-path epoch-checked publication (read lock) against `clear()` and
+    /// `evict_sources()` (write lock) without touching the warm `get_cached` hit path (#1663).
+    /// Stores a bounded ring of recently evicted source IDs so an in-flight sample cannot
+    /// publish an orphaned sketch after `evict_sources()` runs.
+    publish_lock: std::sync::RwLock<VecDeque<u64>>,
     clock: AtomicU64,
 }
 
@@ -113,25 +121,35 @@ impl AutoRescaleCache {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             inflight: SyncMap::new(),
             clear_epoch: AtomicU64::new(0),
-            publish_lock: std::sync::RwLock::new(()),
+            publish_lock: std::sync::RwLock::new(VecDeque::new()),
             clock: AtomicU64::new(0),
         }
     }
 
     pub fn clear(&self) {
-        let _guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
+        let mut evicted = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
         self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+        evicted.clear();
         self.sketches.clear();
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         self.inflight.clear();
     }
 
-    fn insert_if_epoch(&self, start_epoch: u64, key: String, sorted: Arc<Vec<f64>>) -> bool {
-        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
+    fn insert_if_epoch(
+        &self,
+        start_epoch: u64,
+        key: String,
+        sorted: Arc<Vec<f64>>,
+        source_ids: &[u64],
+    ) -> bool {
+        let evicted = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
         if self.clear_epoch.load(Ordering::Acquire) != start_epoch {
             return false;
         }
-        self.insert_bounded(key, sorted);
+        if !source_ids.is_empty() && source_ids.iter().any(|id| evicted.contains(id)) {
+            return false;
+        }
+        self.insert_bounded(key, sorted, source_ids);
         true
     }
 
@@ -144,6 +162,33 @@ impl AutoRescaleCache {
             .retain(|k, _| !uris.iter().any(|u| k.contains(u)));
     }
 
+    /// Evict cached rescale sketches sampled from any source in `source_ids`.
+    pub fn evict_sources(&self, source_ids: &[u64]) {
+        if source_ids.is_empty() {
+            return;
+        }
+        let mut evicted = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
+        for &id in source_ids {
+            if let Some(pos) = evicted.iter().position(|&existing| existing == id) {
+                evicted.remove(pos);
+            } else if evicted.len() >= MAX_EVICTED_SOURCES {
+                evicted.pop_front();
+            }
+            evicted.push_back(id);
+        }
+        self.sketches
+            .retain(|_, v| !v.source_ids.iter().any(|id| source_ids.contains(id)));
+    }
+
+    /// Number of cached sketches.
+    pub fn len(&self) -> usize {
+        self.sketches.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sketches.is_empty()
+    }
+
     pub fn get_cached(&self, key: &str) -> Option<Arc<Vec<f64>>> {
         self.sketches.with_value(key, |entry| {
             let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
@@ -152,7 +197,7 @@ impl AutoRescaleCache {
         })
     }
 
-    fn insert_bounded(&self, key: String, sorted: Arc<Vec<f64>>) {
+    fn insert_bounded(&self, key: String, sorted: Arc<Vec<f64>>, source_ids: &[u64]) {
         if self.sketches.len() >= MAX_CACHED_SKETCHES
             && !self.sketches.contains_key(&key)
             && let Some(oldest) = self
@@ -166,6 +211,7 @@ impl AutoRescaleCache {
             key,
             CachedSketch {
                 sorted,
+                source_ids: source_ids.into(),
                 stamp: AtomicU64::new(ts),
             },
         );
@@ -175,6 +221,21 @@ impl AutoRescaleCache {
     pub async fn get_or_sample<F, Fut>(
         &self,
         key: String,
+        sample_fn: F,
+    ) -> Result<Arc<Vec<f64>>, TilerError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Vec<f64>, TilerError>>,
+    {
+        self.get_or_sample_from(key, &[], sample_fn).await
+    }
+
+    /// [`Self::get_or_sample`], recording the sources sampled so [`Self::evict_sources`] can
+    /// find the sketch.
+    pub async fn get_or_sample_from<F, Fut>(
+        &self,
+        key: String,
+        source_ids: &[u64],
         sample_fn: F,
     ) -> Result<Arc<Vec<f64>>, TilerError>
     where
@@ -228,7 +289,7 @@ impl AutoRescaleCache {
                             vals.retain(|v| v.is_finite());
                             vals.sort_by(f64::total_cmp);
                             let arc = Arc::new(vals);
-                            self.insert_if_epoch(start_epoch, key, Arc::clone(&arc));
+                            self.insert_if_epoch(start_epoch, key, Arc::clone(&arc), source_ids);
                             guard.complete(Ok(Arc::clone(&arc)));
                             Ok(arc)
                         }
@@ -270,7 +331,7 @@ impl AutoRescaleCache {
             vals.retain(|v| v.is_finite());
             vals.sort_by(f64::total_cmp);
             let arc = Arc::new(vals);
-            self.insert_if_epoch(start_epoch, key, Arc::clone(&arc));
+            self.insert_if_epoch(start_epoch, key, Arc::clone(&arc), source_ids);
             Ok(arc)
         }
     }
@@ -747,5 +808,46 @@ mod tests {
             cache.get_cached("race_key").unwrap().as_slice(),
             &[20.0, 30.0]
         );
+    }
+
+    #[tokio::test]
+    async fn evict_sources_during_inflight_sample_does_not_reinsert_orphan() {
+        let cache = Arc::new(AutoRescaleCache::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = Arc::clone(&cache);
+        let s1 = Arc::clone(&started);
+        let r1 = Arc::clone(&release);
+        let h1 = tokio::spawn(async move {
+            c1.get_or_sample_from("src_42_key".into(), &[42], || async move {
+                s1.notify_one();
+                r1.notified().await;
+                Ok(vec![1.0, 2.0, 3.0])
+            })
+            .await
+            .unwrap()
+        });
+
+        started.notified().await;
+        cache.evict_sources(&[42]);
+        release.notify_one();
+
+        let v1 = h1.await.unwrap();
+        assert_eq!(v1.as_slice(), &[1.0, 2.0, 3.0]);
+        assert!(
+            cache.get_cached("src_42_key").is_none(),
+            "in-flight sample for evicted source must not be published into the cache"
+        );
+        assert!(cache.is_empty());
+
+        let v2 = cache
+            .get_or_sample_from("src_43_key".into(), &[43], || async move {
+                Ok(vec![10.0, 20.0])
+            })
+            .await
+            .unwrap();
+        assert_eq!(v2.as_slice(), &[10.0, 20.0]);
+        assert_eq!(cache.len(), 1);
     }
 }

@@ -161,3 +161,50 @@ async fn validatorless_uri_invalidation_preserves_unrelated_tiles_and_bounds_blo
 
     srv.abort();
 }
+
+/// Scoped invalidation must drop the auto-rescale sketches of the invalidated source. A
+/// validator-less source is reopened under a new id at every TTL expiry, so without this each
+/// expiry leaves one more sketch (up to 512 KiB) behind.
+#[tokio::test]
+async fn scoped_invalidation_drops_auto_rescale_sketches_of_the_source() {
+    let srv = MockHttpRangeServer::start().await;
+    let base = TileCoord { z: 10, x: 163, y: 395 };
+    // Empty etag => validator-less HTTP source.
+    let url_a = srv.put("/a.tif", build_tiled_3857_cog(base, 512, 256, 42), "").await;
+    let mut store = CogStore::builder().cache_mb(32).build();
+    store.remote_cache_ttl = Duration::from_millis(250);
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(
+        Arc::new(store),
+        32 * 1024 * 1024,
+    ));
+    let tile = format!("/cog/tiles/WebMercatorQuad/11/326/790.png?url={url_a}&rescale=auto");
+
+    let mut counts = Vec::new();
+    let mut epochs = Vec::new();
+    for round in 0..6 {
+        if round > 0 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let r = get(&engine, &tile).await;
+        assert_eq!(r.status, StatusCode::OK);
+        counts.push(engine.auto_rescale_cache.len());
+        epochs.push(
+            engine
+                .store
+                .invalidation_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+    }
+    assert_eq!(
+        counts,
+        vec![1; 6],
+        "auto-rescale sketches accumulate across TTL expiries"
+    );
+    for w in epochs.windows(2) {
+        assert!(
+            w[1] > w[0],
+            "expected store invalidation_epoch to advance on each TTL expiry, got {epochs:?}"
+        );
+    }
+    srv.abort();
+}

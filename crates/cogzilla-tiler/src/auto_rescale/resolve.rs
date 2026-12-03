@@ -419,9 +419,10 @@ pub async fn resolve_cog_rescale_core<S: CogBlockStore>(
                     let cogs_vec = cogs.to_vec();
                     let slot_vec = slot_bands.map(|s| s.to_vec());
                     let unscale = pq.unscale;
+                    let source_ids: Vec<u64> = cogs.iter().map(|c| c.source_id).collect();
                     tiler
                         .auto_rescale_cache
-                        .get_or_sample(key, || async move {
+                        .get_or_sample_from(key, &source_ids, || async move {
                             sample_channel_from_preloaded(
                                 &ch_clone,
                                 &cogs_vec,
