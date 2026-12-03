@@ -374,3 +374,109 @@ test('200 OK ignores stray Content-Range header and honors If-Match validator on
   assert.equal(w3.status, 412);
   assert.equal(weakOriginCalls, 3);
 });
+
+test('CORS preflight gate serializes first Range request per URL until headers arrive, then fans out', async () => {
+  const dispatched = [];
+  let releaseFirstHeaders;
+  const firstHeadersGate = new Promise((resolve) => {
+    releaseFirstHeaders = resolve;
+  });
+
+  const pool = new SharedFetchPool({
+    baseFetch: async (url, init) => {
+      const range = new Headers(init?.headers).get('range');
+      dispatched.push({ url, range });
+      if (dispatched.length === 1) {
+        await firstHeadersGate;
+      }
+      const r = parseExplicitRange(range);
+      const len = r.end - r.start + 1;
+      return new Response(new Uint8Array(len), {
+        status: 206,
+        headers: { 'Content-Range': `bytes ${r.start}-${r.end}/1000` },
+      });
+    },
+  });
+
+  const p1 = pool.fetch('https://s3.example/sar.tif', { headers: { Range: 'bytes=0-3' } });
+  const p2 = pool.fetch('https://s3.example/sar.tif', { headers: { Range: 'bytes=10-13' } });
+  const p3 = pool.fetch('https://s3.example/sar.tif', { headers: { Range: 'bytes=20-23' } });
+
+  // Yield a microtask: only the leader should have hit origin while preflight is cold
+  await Promise.resolve();
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].range, 'bytes=0-3');
+  assert.equal(pool.stats().preflightGateWaits, 2);
+
+  // Release the leader's headers: followers should fan out immediately
+  releaseFirstHeaders();
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+  assert.equal(r1.status, 206);
+  assert.equal(r2.status, 206);
+  assert.equal(r3.status, 206);
+  assert.equal(dispatched.length, 3);
+
+  // Subsequent burst on the now-warm URL must not wait on the preflight gate
+  const waitsBefore = pool.stats().preflightGateWaits;
+  await Promise.all([
+    pool.fetch('https://s3.example/sar.tif', { headers: { Range: 'bytes=30-33' } }),
+    pool.fetch('https://s3.example/sar.tif', { headers: { Range: 'bytes=40-43' } }),
+  ]);
+  assert.equal(pool.stats().preflightGateWaits, waitsBefore);
+});
+
+test('aborted follower waiting on preflight gate is pruned; aborted leader promotes next waiter', async () => {
+  const dispatched = [];
+  const pool = new SharedFetchPool({
+    baseFetch: (url, init) => {
+      const range = new Headers(init?.headers).get('range');
+      dispatched.push(range);
+      if (range === 'bytes=0-3') {
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      return Promise.resolve(
+        new Response(new Uint8Array([1, 2, 3, 4]), {
+          status: 206,
+          headers: { 'Content-Range': 'bytes 20-23/100' },
+        }),
+      );
+    },
+  });
+
+  const acLeader = new AbortController();
+  const acPruned = new AbortController();
+
+  const pLeader = pool.fetch('https://s3.example/abort.tif', {
+    headers: { Range: 'bytes=0-3' },
+    signal: acLeader.signal,
+  });
+  const pPruned = pool.fetch('https://s3.example/abort.tif', {
+    headers: { Range: 'bytes=10-13' },
+    signal: acPruned.signal,
+  });
+  const pSurvivor = pool.fetch('https://s3.example/abort.tif', {
+    headers: { Range: 'bytes=20-23' },
+  });
+
+  await Promise.resolve();
+  assert.deepEqual(dispatched, ['bytes=0-3']);
+
+  // Cancel the waiting follower before leader finishes -> never touches origin
+  acPruned.abort();
+  await assert.rejects(pPruned, { name: 'AbortError' });
+
+  // Cancel the leader -> gate releases without warming, survivor takes over and succeeds
+  acLeader.abort();
+  await assert.rejects(pLeader, { name: 'AbortError' });
+
+  const survivorResp = await pSurvivor;
+  assert.equal(survivorResp.status, 206);
+  assert.deepEqual(dispatched, ['bytes=0-3', 'bytes=20-23']);
+  assert.equal(pool.stats().prunedBeforeDispatch, 1);
+});
