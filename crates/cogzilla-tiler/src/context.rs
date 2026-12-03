@@ -514,15 +514,6 @@ impl TilerContext<cogzilla_io::CogStore> {
     }
 }
 
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-#[inline]
-fn heavy_lane_permits(total: usize) -> usize {
-    // Cap bulk heavy analytics (`run_heavy_cpu`) at 75% of CPU render permits (`(total * 3 / 4).max(1)`)
-    // so uncontended `/statistics` and `/bbox` sustain high throughput while guaranteeing at least
-    // 25% of cores remain immediately available for interactive tile renders and Tokio I/O.
-    (total.saturating_mul(3) / 4).max(1)
-}
-
 impl<S: CogBlockStore> TilerContext<S> {
     /// Create a new `TilerContext<S>` with a fresh decoded-block cache of `cache_max_bytes`
     /// and a 32 MiB raw-block cache.
@@ -586,9 +577,9 @@ impl<S: CogBlockStore> TilerContext<S> {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             cpu_render_sem: Arc::new(tokio::sync::Semaphore::new(default_cpu_render_permits())),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            heavy_lane_sem: Arc::new(tokio::sync::Semaphore::new(heavy_lane_permits(
-                default_cpu_render_permits(),
-            ))),
+            heavy_lane_sem: Arc::new(tokio::sync::Semaphore::new(
+                cogzilla_io::heavy_lane_permits(default_cpu_render_permits()),
+            )),
         }
     }
 
@@ -620,7 +611,9 @@ impl<S: CogBlockStore> TilerContext<S> {
     pub fn with_cpu_render_permits(mut self, permits: usize) -> Self {
         let total = permits.max(1);
         self.cpu_render_sem = Arc::new(tokio::sync::Semaphore::new(total));
-        self.heavy_lane_sem = Arc::new(tokio::sync::Semaphore::new(heavy_lane_permits(total)));
+        self.heavy_lane_sem = Arc::new(tokio::sync::Semaphore::new(
+            cogzilla_io::heavy_lane_permits(total),
+        ));
         self
     }
 
@@ -1011,8 +1004,13 @@ mod runtime_tests {
         assert_eq!(ctx.cpu_render_semaphore().available_permits(), cores);
         assert_eq!(
             ctx.heavy_lane_sem.available_permits(),
-            heavy_lane_permits(cores)
+            cogzilla_io::heavy_lane_permits(cores)
         );
+
+        let two_core =
+            TilerContext::new(MemoryByteStore::new(), 1024 * 1024).with_cpu_render_permits(2);
+        assert_eq!(two_core.cpu_render_semaphore().available_permits(), 2);
+        assert_eq!(two_core.heavy_lane_sem.available_permits(), 2);
 
         let bounded = Arc::new(
             TilerContext::new(MemoryByteStore::new(), 1024 * 1024).with_cpu_render_permits(4),
