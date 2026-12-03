@@ -2,7 +2,9 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicPtr, Ordering};
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+use std::sync::{Arc, Mutex};
 #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 use std::sync::Arc;
 
@@ -24,13 +26,63 @@ struct SlabPools {
 }
 
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+struct PidSlabPools {
+    pid: u32,
+    pools: SlabPools,
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+#[inline]
+fn current_pid() -> u32 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::process::id()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
+
+/// Return the process-owned [`SlabPools`], checking the owning PID atomically before touching any
+/// pool mutex. After `fork()`, a child process swaps in a fresh pool with unlocked mutexes and
+/// intentionally leaks the inherited pre-fork pool without locking or dropping it.
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 fn slab_pools() -> &'static SlabPools {
-    static POOLS: OnceLock<SlabPools> = OnceLock::new();
-    POOLS.get_or_init(|| SlabPools {
-        p256: Mutex::new(Vec::with_capacity(16)),
-        p512: Mutex::new(Vec::with_capacity(16)),
-        p1024: Mutex::new(Vec::with_capacity(4)),
-    })
+    static ACTIVE_POOLS: AtomicPtr<PidSlabPools> = AtomicPtr::new(std::ptr::null_mut());
+    let pid = current_pid();
+    loop {
+        let ptr = ACTIVE_POOLS.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: `ACTIVE_POOLS` only ever holds null or a leaked `Box<PidSlabPools>`
+            // valid for `'static`.
+            let entry = unsafe { &*ptr };
+            if entry.pid == pid {
+                return &entry.pools;
+            }
+        }
+        let fresh = Box::into_raw(Box::new(PidSlabPools {
+            pid,
+            pools: SlabPools {
+                p256: Mutex::new(Vec::with_capacity(16)),
+                p512: Mutex::new(Vec::with_capacity(16)),
+                p1024: Mutex::new(Vec::with_capacity(4)),
+            },
+        }));
+        match ACTIVE_POOLS.compare_exchange(ptr, fresh, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                // Any previous non-null `ptr` belonged to a pre-fork parent process and is
+                // intentionally leaked without locking or dropping its mutexes.
+                // SAFETY: `fresh` was just published and is never freed.
+                return unsafe { &(*fresh).pools };
+            }
+            Err(_) => {
+                // Another thread in this process won the race; drop our unpublished box.
+                // SAFETY: `fresh` was allocated in this process and never published.
+                unsafe { drop(Box::from_raw(fresh)) };
+            }
+        }
+    }
 }
 
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
@@ -1591,5 +1643,74 @@ mod tests {
         assert_eq!(fs.as_ptr(), ptr_before);
         fs[1] = 2.0;
         assert_eq!(f32_band.as_f32_slice().unwrap()[1], 2.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slab_pool_survives_fork_while_parent_holds_mutex() {
+        use std::sync::mpsc;
+
+        // SAFETY: Standard POSIX libc symbols for Unix fork regression test.
+        unsafe extern "C" {
+            fn fork() -> std::ffi::c_int;
+            fn waitpid(
+                pid: std::ffi::c_int,
+                status: *mut std::ffi::c_int,
+                options: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+            fn alarm(seconds: std::ffi::c_uint) -> std::ffi::c_uint;
+            fn _exit(status: std::ffi::c_int) -> !;
+        }
+
+        // Warm up the 256×256 slab pool in the parent process.
+        drop(AlignedF32Slab::filled(65_536, 1.0));
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = slab_pools().p256.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+
+        // Wait until the parent thread is guaranteed to hold `p256`'s mutex.
+        locked_rx.recv().unwrap();
+
+        // SAFETY: Child only uses fork-safe `slab_pools()`, allocation, and `_exit`.
+        let pid = unsafe { fork() };
+        assert!(pid >= 0, "fork() failed");
+        if pid == 0 {
+            // SAFETY: Set a 5-second watchdog so any deadlock fails loudly via SIGALRM.
+            unsafe { alarm(5) };
+            let slab = AlignedF32Slab::filled(65_536, 42.5);
+            if (slab[0] - 42.5).abs() > 1e-6 || (slab[65_535] - 42.5).abs() > 1e-6 {
+                // SAFETY: Immediate child termination without running parent atexit handlers.
+                unsafe { _exit(2) };
+            }
+            drop(slab);
+            // Re-pop from the child's own fresh recycle pool.
+            let recycled = AlignedF32Slab::new_uninit(65_536);
+            if recycled.len() != 65_536 {
+                // SAFETY: Immediate child termination.
+                unsafe { _exit(3) };
+            }
+            drop(recycled);
+            // SAFETY: Immediate child termination without running parent atexit handlers.
+            unsafe { _exit(0) };
+        }
+
+        let mut status: std::ffi::c_int = 0;
+        // SAFETY: `pid > 0` is the child returned by `fork()`.
+        let waited = unsafe { waitpid(pid, &mut status, 0) };
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+
+        assert_eq!(waited, pid, "waitpid failed");
+        let exited = (status & 0x7f) == 0;
+        let code = (status >> 8) & 0xff;
+        assert!(
+            exited && code == 0,
+            "child failed or deadlocked under held slab mutex (raw status={status})"
+        );
     }
 }

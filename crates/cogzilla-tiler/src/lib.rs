@@ -267,7 +267,7 @@ pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
 pub use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
 #[cfg(feature = "parquet")]
 pub use cogzilla_parquet as parquet;
-pub use cogzilla_proj::{CrsModel, ProjError, WEB_MERCATOR_MAX_LAT};
+pub use cogzilla_proj::{Crs, CrsModel, ProjError, WEB_MERCATOR_MAX_LAT};
 pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodedTile, OpennessKind,
     PansharpenMethod, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,

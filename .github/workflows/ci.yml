@@ -382,6 +382,6 @@ jobs:
         run: |
           uv venv --python 3.12 .venv
           export VIRTUAL_ENV="$PWD/.venv"
-          uv pip install --python .venv/bin/python maturin pytest numpy pyarrow
+          uv pip install --python .venv/bin/python maturin pytest numpy pyarrow xarray
           .venv/bin/maturin develop --manifest-path crates/cogzilla-py/Cargo.toml --release
           .venv/bin/pytest -v crates/cogzilla-py/tests

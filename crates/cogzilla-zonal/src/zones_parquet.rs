@@ -1148,12 +1148,20 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
                     .and_then(|v| v.get(r).copied().flatten())
                     .is_some();
                 if !row_had_bbox {
-                    let keep = match geometry.bbox() {
-                        Some(gb) => bboxes_intersect(qb, gb),
-                        None => false,
-                    };
-                    if !keep {
-                        continue;
+                    // For plain Parquet files without GeoParquet CRS metadata, a row with a
+                    // non-WGS84 embedded EWKB SRID may use projected units (e.g. EPSG:3857/900913
+                    // metres) rather than an assumed-WGS84 degree `query_bbox`; defer spatial
+                    // filtering until the caller resolves CRS/units.
+                    let defer_for_unknown_srid = self.reader.geo_crs_state.is_none()
+                        && srid.is_some_and(|s| s > 0 && s != 4326);
+                    if !defer_for_unknown_srid {
+                        let keep = match geometry.bbox() {
+                            Some(gb) => bboxes_intersect(qb, gb),
+                            None => false,
+                        };
+                        if !keep {
+                            continue;
+                        }
                     }
                 }
             }
@@ -2774,5 +2782,68 @@ mod pruning_evidence_tests {
         consistent_gc.extend_from_slice(&child_3857);
         let (_, consistent_srid) = wkb_to_zone_geometry(&consistent_gc).unwrap();
         assert_eq!(consistent_srid, Some(3857));
+    }
+
+    #[tokio::test]
+    async fn plain_parquet_defers_bbox_filter_for_embedded_ewkb_projected_srid_1706() {
+        use super::test_parquet_builder::{
+            GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb,
+        };
+        use cogzilla_io::MemoryByteStore;
+        use std::sync::Arc;
+
+        // EPSG:3857 and EPSG:900913 polygons in metre coordinates inside a plain Parquet file
+        // with NO GeoParquet `"geo"` metadata and NO bbox columns.
+        let poly = ZoneGeometry::Polygon(vec![vec![
+            [1_002_000.0, 2_002_000.0],
+            [1_014_000.0, 2_002_000.0],
+            [1_014_000.0, 2_014_000.0],
+            [1_002_000.0, 2_014_000.0],
+            [1_002_000.0, 2_002_000.0],
+        ]]);
+        for srid in [3857u32, 900913u32] {
+            let wkb = encode_wkb(&poly, true, Some(srid));
+            let mut props = BTreeMap::new();
+            props.insert("cls".to_string(), ZoneValue::Int(7));
+            let row = RowSpec {
+                wkb,
+                bbox: None,
+                props,
+            };
+            let cfg = GeoParquetBuildConfig {
+                geom_col: "geometry",
+                geo_json: None,
+                include_bbox_cols: false,
+                codec: CompressionCodec::Uncompressed,
+                use_dict_v2_for_geom: false,
+                pad_between_row_groups: 0,
+            };
+            let (bytes, _) = build_geoparquet(
+                &[vec![row]],
+                &[("cls", TestColKind::Int32 { signed: true })],
+                &cfg,
+            );
+            let store = Arc::new(MemoryByteStore::new());
+            store.insert("mem://plain_ewkb.parquet", bytes);
+
+            let src = GeoparquetZoneSource::open_with_store(store, "mem://plain_ewkb.parquet", 0)
+                .await
+                .unwrap();
+            assert!(src.geo_crs_state().is_none());
+
+            // Passing a WGS84 degree query_bbox must NOT discard the projected EWKB row.
+            let mut stream = src
+                .prepare_query(Some([8.9, 17.6, 9.2, 17.9]), None, Some(&["cls".into()]), 100)
+                .await
+                .unwrap();
+            let batch = stream
+                .next_batch()
+                .await
+                .unwrap()
+                .expect("projected EWKB row in plain Parquet must not be discarded");
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].srid, Some(srid));
+            assert_eq!(batch[0].properties.get("cls"), Some(&ZoneValue::Int(7)));
+        }
     }
 }

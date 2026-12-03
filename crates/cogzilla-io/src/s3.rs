@@ -911,13 +911,28 @@ impl BucketRegionCache {
     pub fn clear(&self) {
         self.map.clear();
     }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_shard_write_lock_for_test(&self, key: &str, f: impl FnOnce()) {
+        #[allow(clippy::expect_used)]
+        let _guard = self
+            .map
+            .get_mut(key)
+            .expect("inserted test bucket entry must exist");
+        f();
+    }
 }
 
 /// Global bounded LRU cache mapping `(endpoint, bucket) -> discovered AWS region` (populated
 /// automatically whenever S3 returns `301`/`307`/`400`/`403` with `x-amz-bucket-region`).
+///
+/// Fork-safe: checks the owning process ID atomically before touching any internal `DashMap`
+/// shard lock. After `fork()`, a child process swaps in a fresh cache and intentionally leaks
+/// the inherited pre-fork cache without locking or dropping it.
 pub fn bucket_region_cache() -> &'static BucketRegionCache {
-    static CACHE: std::sync::OnceLock<BucketRegionCache> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| BucketRegionCache::new(MAX_BUCKET_REGION_CACHE_ENTRIES))
+    static ACTIVE_CACHE: crate::fork_safe::ForkSafeStatic<BucketRegionCache> =
+        crate::fork_safe::ForkSafeStatic::new();
+    ACTIVE_CACHE.get_or_init(|| BucketRegionCache::new(MAX_BUCKET_REGION_CACHE_ENTRIES))
 }
 
 fn bucket_region_cache_key(cfg: &S3Config, bucket: &str) -> String {
