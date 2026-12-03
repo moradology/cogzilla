@@ -2766,6 +2766,16 @@ impl CogStore {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_range_coalesce_window(mut self, window: Duration) -> Self {
+        self.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new(
+            window,
+            range_gap_threshold_bytes(),
+            MAX_COALESCED_SPAN,
+        ));
+        self
+    }
+
     /// Run a heavy synchronous CPU closure on Tokio's blocking pool gated by `heavy_cpu_sem`
     /// (`num_cpus` permits) so large blocks, full-dataset statistics, and large bbox crops never stall
     /// Tokio's async I/O reactor threads or oversubscribe the blocking pool.
@@ -5605,7 +5615,11 @@ impl CogStore {
         self.allowlist.check_url(uri)?;
         let source = self.open_source_unchecked(uri)?;
         let len = end.saturating_sub(start);
-        if self.range_coalescer.is_enabled() && len > 0 && len <= u32::MAX as u64 {
+        if !source.is_local()
+            && self.range_coalescer.is_enabled()
+            && len > 0
+            && len <= u32::MAX as u64
+        {
             // High bit separates URI-hashed keys (e.g. Zarr v3 shard objects) from sequential
             // `OpenedCog::id` values (`1, 2, 3...`).
             let key = ahash::RandomState::with_seeds(
@@ -5688,7 +5702,7 @@ impl CogStore {
 
         let source = self.open_source_unchecked(uri)?;
 
-        if ranges.len() == 1 && self.range_coalescer.is_enabled() {
+        if !source.is_local() && ranges.len() == 1 && self.range_coalescer.is_enabled() {
             let (offset, len) = to_offset_len(&ranges[0]);
             if len == 0 {
                 return Ok(vec![bytes::Bytes::new()]);
