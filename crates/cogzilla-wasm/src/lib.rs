@@ -763,21 +763,14 @@ pub use browser_bindings::{
 #[cfg(test)]
 mod cancel_registry_tests {
     use std::future::Future;
-    use std::sync::Arc;
-    use std::task::{Context, Poll, Wake, Waker};
+    use std::task::{Context, Poll, Waker};
 
     use crate::cancel_registry::ActiveRenderRegistry;
-
-    struct NoopWake;
-    impl Wake for NoopWake {
-        fn wake(self: Arc<Self>) {}
-    }
 
     #[test]
     fn immediate_cancel_same_tick_reuse_and_cancel_biased_select_1664() {
         let reg = ActiveRenderRegistry::new();
-        let waker = Waker::from(Arc::new(NoopWake));
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
 
         // 1. Synchronous registration: cancel BEFORE first poll must return true and abort.
         let mut f_imm = Box::pin(

@@ -1775,7 +1775,6 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                                 Err(err) => return Err(IoError::Shared(err)),
                             }
                         }
-                        drop(fut);
                         let retry = Box::pin(fetch_cog_blocks_with_store::<S, APPLY_MASK>(
                             store,
                             cache,
@@ -4273,7 +4272,15 @@ impl CogStore {
                 let permit = match sem {
                     Some(s) => match s.acquire_owned().await {
                         Ok(p) => Some(p),
-                        Err(_) => return Err(item),
+                        Err(_) => {
+                            let err = Arc::new(IoError::Fs(std::io::Error::other(
+                                "heavy CPU semaphore closed",
+                            )));
+                            if let Some(guard) = item.guard {
+                                guard.fail(Arc::clone(&err));
+                            }
+                            return Err(Err(IoError::Shared(err)));
+                        }
                     },
                     None => None,
                 };
@@ -4304,10 +4311,10 @@ impl CogStore {
                     if let Some(guard) = item.guard {
                         guard.complete(arc.clone());
                     }
-                    return Ok::<_, OwnedBlockSlot>((item.slot, arc));
+                    return Ok::<_, Result<OwnedBlockSlot, IoError>>((item.slot, arc));
                 }
                 // Corrupt/evicted disk entry: fail-open and refetch from remote!
-                Err(item)
+                Err(Ok(item))
             });
         };
         for cand in iter.by_ref().take(max_disk_conc) {
@@ -4318,8 +4325,11 @@ impl CogStore {
                 Ok(Ok((orig_slot, arc))) => {
                     results[orig_slot] = Some(arc);
                 }
-                Ok(Err(miss)) => {
+                Ok(Err(Ok(miss))) => {
                     owned.push(miss);
+                }
+                Ok(Err(Err(fatal))) => {
+                    return Err(fatal);
                 }
                 Err(e) => {
                     return Err(IoError::Fs(std::io::Error::other(format!(

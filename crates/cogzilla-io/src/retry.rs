@@ -256,6 +256,9 @@ where
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok());
+            // Drop the unread error response *before* releasing the origin permit and sleeping
+            // so a stalled 429/503 body never holds a connection past permit release (#1666).
+            drop(resp);
             if is_throttle_response(status, has_retry_after) {
                 permit.on_throttle();
             } else {
@@ -468,6 +471,9 @@ where
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok());
+            // Drop the unread error response *before* releasing the origin permit and sleeping
+            // so a stalled 429/503 body never holds a connection past permit release (#1666).
+            drop(resp);
             if is_throttle_response(status, has_retry_after) {
                 permit.on_throttle();
             } else {
@@ -656,6 +662,9 @@ where
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok());
+            // Drop the unread error response *before* releasing the origin permit and sleeping
+            // so a stalled 429/503 body never holds a connection past permit release (#1666).
+            drop(resp);
             if is_throttle_response(status, has_retry_after) {
                 permit.on_throttle();
             } else {

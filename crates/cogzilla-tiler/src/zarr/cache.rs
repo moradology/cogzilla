@@ -1588,15 +1588,9 @@ mod tests {
     #[tokio::test]
     async fn zarr_hierarchy_and_geo_inflight_drop_prunes_registry_1661() {
         use std::future::Future;
-        use std::task::{Context, Poll, Wake, Waker};
+        use std::task::{Context, Poll, Waker};
 
-        struct NoopWake;
-        impl Wake for NoopWake {
-            fn wake(self: Arc<Self>) {}
-        }
-
-        let waker = Waker::from(Arc::new(NoopWake));
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
 
         // 1. ZarrHierarchyCache: leader + unpolled follower drop prunes inflight to 0.
         let hc = ZarrHierarchyCache::new();

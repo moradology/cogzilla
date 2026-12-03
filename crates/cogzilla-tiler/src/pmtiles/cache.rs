@@ -185,6 +185,8 @@ impl OpenedPmTiles {
 pub struct PmTilesArchiveCache {
     pub map: DashMap<String, Arc<OpenedPmTiles>, ahash::RandomState>,
     inflight: FlightLockRegistry<String>,
+    clear_epoch: AtomicU64,
+    publish_lock: std::sync::RwLock<()>,
     pub(crate) budget: ByteBudget,
 }
 
@@ -211,6 +213,8 @@ impl PmTilesArchiveCache {
         Self {
             map: DashMap::with_hasher(ahash::RandomState::new()),
             inflight: FlightLockRegistry::new(),
+            clear_epoch: AtomicU64::new(0),
+            publish_lock: std::sync::RwLock::new(()),
             budget: ByteBudget::new(1024),
         }
     }
@@ -228,9 +232,31 @@ impl PmTilesArchiveCache {
         self.inflight.len()
     }
 
+    #[inline(always)]
+    pub(crate) fn clear_epoch(&self) -> u64 {
+        self.clear_epoch.load(Ordering::Acquire)
+    }
+
     pub fn clear(&self) {
+        let _guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
         self.map.clear();
         self.inflight.clear();
+    }
+
+    pub(crate) fn insert_if_epoch(
+        &self,
+        expected_epoch: u64,
+        key: String,
+        entry: Arc<OpenedPmTiles>,
+        max_entries: usize,
+    ) -> bool {
+        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
+        if self.clear_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        self.insert_and_evict(key, entry, max_entries);
+        true
     }
 
     pub(crate) fn get_entry(&self, store_id: u64, url: &str) -> Option<Arc<OpenedPmTiles>> {

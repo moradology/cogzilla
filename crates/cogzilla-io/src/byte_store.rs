@@ -906,17 +906,6 @@ impl FetchByteStore {
         );
     }
 
-    fn record_known_size(
-        &self,
-        uri: &str,
-        size: u64,
-        etag: Option<&str>,
-        last_modified: Option<&str>,
-    ) {
-        let ep = self.next_size_epoch();
-        self.record_known_size_at(uri, ep, size, etag, last_modified);
-    }
-
     fn invalidate_known_size(&self, uri: &str) {
         self.known_sizes.borrow_mut().remove(uri);
     }
@@ -983,11 +972,11 @@ impl FetchByteStore {
         Ok(Bytes::from(vec))
     }
 
-    /// Cancel an unconsumed `Response.body` `ReadableStream` (best-effort) so the browser
-    /// aborts the underlying HTTP transfer immediately instead of draining it.
-    async fn cancel_response_body(resp: &web_sys::Response) {
+    /// Cancel an unconsumed `Response.body` `ReadableStream` without blocking (CSP-safe: avoids
+    /// `new Function()` and never hangs on an idle cloned `Response` sibling, #1665).
+    fn cancel_response_body(resp: &web_sys::Response) {
         use wasm_bindgen::{JsCast, JsValue};
-        use wasm_bindgen_futures::JsFuture;
+        use wasm_bindgen_futures::{JsFuture, spawn_local};
 
         let Ok(body) = js_sys::Reflect::get(resp.as_ref(), &JsValue::from_str("body")) else {
             return;
@@ -1004,7 +993,9 @@ impl FetchByteStore {
         if let Ok(p) = cancel_fn.call0(&body)
             && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
         {
-            let _ = JsFuture::from(promise).await;
+            spawn_local(async move {
+                let _ = JsFuture::from(promise).await;
+            });
         }
     }
 
@@ -1028,7 +1019,7 @@ impl FetchByteStore {
             .and_then(|s| s.trim().parse::<u64>().ok())
             && cl > max_bytes as u64
         {
-            Self::cancel_response_body(resp).await;
+            Self::cancel_response_body(resp);
             return Ok(Err((0, Some(cl))));
         }
 
@@ -1095,16 +1086,15 @@ impl FetchByteStore {
                 let chunk_len = u8arr.length() as usize;
                 total_read = total_read.saturating_add(chunk_len as u64);
                 if out.len().saturating_add(chunk_len) > max_bytes {
-                    // Fire-and-forget reader.cancel() with rejection swallowed so an idle cloned
-                    // Response sibling can never hang cleanup; `_lock_guard` releases the lock
-                    // immediately on return (#1665).
+                    // CSP-safe fire-and-forget reader.cancel(): never blocks on an idle cloned
+                    // Response sibling and never invokes `new Function()` (#1665).
                     if let Some(cancel) = cancel_fn
                         && let Ok(p) = cancel.call0(&reader)
-                        && let Ok(catch_fn) = js_sys::Reflect::get(&p, &JsValue::from_str("catch"))
-                            .and_then(|v| v.dyn_into::<js_sys::Function>())
+                        && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
                     {
-                        let noop = js_sys::Function::new_no_args("");
-                        let _ = catch_fn.call1(&p, &noop);
+                        wasm_bindgen_futures::spawn_local(async move {
+                            let _ = JsFuture::from(promise).await;
+                        });
                     }
                     return Ok(Err((total_read, None)));
                 }
@@ -1219,6 +1209,7 @@ impl FetchByteStore {
         }
 
         store.telemetry.borrow_mut().requests += 1;
+        let req_epoch = store.next_size_epoch();
         let end_incl = offset.saturating_add(len).saturating_sub(1);
         let range_hdr = format!("bytes={offset}-{end_incl}");
         let req = Self::build_request_with_signal(
@@ -1287,8 +1278,9 @@ impl FetchByteStore {
                 .as_deref()
                 .and_then(crate::backend::parse_content_range_total_str);
             if let Some(total) = total_size {
-                store.record_known_size(
+                store.record_known_size_at(
                     &uri_owned,
+                    req_epoch,
                     total,
                     etag.as_deref(),
                     last_modified.as_deref(),
@@ -1306,7 +1298,7 @@ impl FetchByteStore {
 
         // 200 OK: only valid when offset == 0 and body is bounded; reject for offset > 0.
         if offset > 0 {
-            Self::cancel_response_body(&resp).await;
+            Self::cancel_response_body(&resp);
             return Err(IoError::RangeNotSupported {
                 url: crate::backend::redact_http_url(&uri_owned),
             });
@@ -1322,8 +1314,9 @@ impl FetchByteStore {
             }
         };
         let total_size = Some(bytes.len() as u64);
-        store.record_known_size(
+        store.record_known_size_at(
             &uri_owned,
+            req_epoch,
             bytes.len() as u64,
             etag.as_deref(),
             last_modified.as_deref(),
@@ -1401,6 +1394,7 @@ impl ByteStore for FetchByteStore {
             // Fast path (#1401): when the object's total size was already observed from an earlier
             // `Content-Range`, `200 OK`, or `HEAD`, issue a CORS-safelisted `bytes=start-end`
             // range instead of `bytes=-N` to avoid an extra cross-origin `OPTIONS` preflight.
+            let req_epoch = store.next_size_epoch();
             let known_opt = store
                 .known_sizes
                 .borrow()
@@ -1433,8 +1427,9 @@ impl ByteStore for FetchByteStore {
                         etag.as_deref(),
                         last_modified.as_deref(),
                     ) {
-                        store.record_known_size(
+                        store.record_known_size_at(
                             &uri_owned,
+                            req_epoch,
                             known.size,
                             etag.as_deref().or(known.etag.as_deref()),
                             last_modified.as_deref().or(known.last_modified.as_deref()),
@@ -1455,8 +1450,9 @@ impl ByteStore for FetchByteStore {
                     let bytes = Self::read_response_bytes(&resp).await?;
                     store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
                     let total_size = bytes.len() as u64;
-                    store.record_known_size(
+                    store.record_known_size_at(
                         &uri_owned,
+                        req_epoch,
                         total_size,
                         etag.as_deref(),
                         last_modified.as_deref(),
@@ -1509,8 +1505,9 @@ impl ByteStore for FetchByteStore {
                 else {
                     return Ok(None);
                 };
-                store.record_known_size(
+                store.record_known_size_at(
                     &uri_owned,
+                    req_epoch,
                     total_size,
                     etag.as_deref(),
                     last_modified.as_deref(),
@@ -1535,8 +1532,9 @@ impl ByteStore for FetchByteStore {
                 }
             };
             let total_size = bytes.len() as u64;
-            store.record_known_size(
+            store.record_known_size_at(
                 &uri_owned,
+                req_epoch,
                 total_size,
                 etag.as_deref(),
                 last_modified.as_deref(),

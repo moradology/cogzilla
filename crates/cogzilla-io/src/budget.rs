@@ -1885,17 +1885,11 @@ mod tests {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     #[tokio::test]
     async fn singleflight_lru_leader_drop_then_unpolled_follower_prunes_inflight_1661() {
-        use std::task::{Context, Poll, Wake, Waker};
-
-        struct NoopWake;
-        impl Wake for NoopWake {
-            fn wake(self: Arc<Self>) {}
-        }
+        use std::task::{Context, Poll, Waker};
 
         let cache: SingleflightLruCache<Vec<u8>> = SingleflightLruCache::new(1024);
         let gate = Arc::new(tokio::sync::Notify::new());
-        let waker = Waker::from(Arc::new(NoopWake));
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
 
         // 1. Leader parks inside fetch().await; Follower parks at lock_owned().await.
         let g1 = gate.clone();

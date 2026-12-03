@@ -479,24 +479,37 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), MlError> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!(
-        "{}.tmp.{}.{seq}",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("part"),
-        std::process::id(),
-    ));
+    let (mut f, tmp) = {
+        let mut attempts = 0u32;
+        loop {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let cand = path.with_extension(format!(
+                "{}.tmp.{}.{seq}",
+                path.extension().and_then(|e| e.to_str()).unwrap_or("part"),
+                std::process::id(),
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&cand)
+            {
+                Ok(file) => break (file, cand),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 8 => {
+                    attempts += 1;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    };
     let mut guard = TmpGuard {
         path: tmp.clone(),
         committed: false,
     };
     {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
         f.write_all(bytes)?;
         f.flush()?;
     }
+    drop(f);
     std::fs::rename(&tmp, path)?;
     guard.committed = true;
     Ok(())

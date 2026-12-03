@@ -461,19 +461,18 @@ pub(crate) mod wasm_impl {
             });
         }
         if status != 206 {
-            // Best-effort fire-and-forget body cancel before falling back to FetchByteStore
-            // so the first response stream is not leaked (#1665).
+            // CSP-safe fire-and-forget body cancel before falling back to FetchByteStore (#1665).
             if let Ok(body) = js_sys::Reflect::get(&resp_val, &JsValue::from_str("body"))
                 && !body.is_null()
                 && !body.is_undefined()
                 && let Ok(cancel) = js_sys::Reflect::get(&body, &JsValue::from_str("cancel"))
                     .and_then(|v| v.dyn_into::<js_sys::Function>())
                 && let Ok(p) = cancel.call0(&body)
-                && let Ok(catch_fn) = js_sys::Reflect::get(&p, &JsValue::from_str("catch"))
-                    .and_then(|v| v.dyn_into::<js_sys::Function>())
+                && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
             {
-                let noop = js_sys::Function::new_no_args("");
-                let _ = catch_fn.call1(&p, &noop);
+                spawn_local(async move {
+                    let _ = JsFuture::from(promise).await;
+                });
             }
             // Fall back to FetchByteStore for 200 / 416 / error handling
             return Ok(false);
@@ -643,16 +642,15 @@ pub(crate) mod wasm_impl {
 
         loop {
             if active == 0 || flight.is_aborted() {
-                // Fire-and-forget reader.cancel() with rejection swallowed so an idle cloned
-                // Response sibling cannot hang cleanup; `_lock_guard` releases the lock
-                // immediately after breaking (#1665).
+                // CSP-safe fire-and-forget reader.cancel(): never blocks on an idle cloned
+                // Response sibling and never invokes `new Function()` (#1665).
                 if let Some(ref cancel) = cancel_fn
                     && let Ok(p) = cancel.call0(&reader)
-                    && let Ok(catch_fn) = js_sys::Reflect::get(&p, &JsValue::from_str("catch"))
-                        .and_then(|v| v.dyn_into::<js_sys::Function>())
+                    && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
                 {
-                    let noop = js_sys::Function::new_no_args("");
-                    let _ = catch_fn.call1(&p, &noop);
+                    spawn_local(async move {
+                        let _ = JsFuture::from(promise).await;
+                    });
                 }
                 break;
             }

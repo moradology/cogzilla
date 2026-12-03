@@ -71,6 +71,7 @@ pub async fn open_pmtiles<S: CogBlockStore>(
         return Ok(existing);
     }
 
+    let start_epoch = cache.clear_epoch();
     let _guard = cache.lock_inflight(store_id, url).await;
     if let Some(existing) = cache.get_entry(store_id, url)
         && is_cached_archive_fresh(io, pmtiles, &existing).await?
@@ -370,7 +371,8 @@ pub async fn open_pmtiles<S: CogBlockStore>(
                 .metrics
                 .archives_opened
                 .fetch_add(1, Ordering::Relaxed);
-            cache.insert_and_evict(
+            cache.insert_if_epoch(
+                start_epoch,
                 archive_cache_key(store_id, url),
                 Arc::clone(&arc),
                 io.max_open_uris(),
@@ -928,13 +930,8 @@ mod tests {
     #[tokio::test]
     async fn open_archive_drop_mid_fetch_prunes_inflight_1661() {
         use std::future::Future;
-        use std::task::{Context, Poll, Wake, Waker};
+        use std::task::{Context, Poll, Waker};
         use tokio::net::TcpListener;
-
-        struct NoopWake;
-        impl Wake for NoopWake {
-            fn wake(self: Arc<Self>) {}
-        }
 
         // Local TCP server that accepts a connection and stalls without replying.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -951,8 +948,7 @@ mod tests {
         let store = cogzilla_io::CogStore::new(1024 * 1024);
         let pmtiles = PmTilesState::new();
         let url = format!("http://{addr}/hung.pmtiles");
-        let waker = Waker::from(Arc::new(NoopWake));
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
 
         let mut fut = Box::pin(open_pmtiles(&store, &pmtiles, &url));
         assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));

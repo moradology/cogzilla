@@ -928,12 +928,7 @@ mod tests {
     #[test]
     fn flusher_drop_before_dispatch_detaches_batch_and_wakes_waiters_1660() {
         use std::future::Future;
-        use std::task::{Context, Poll, Wake, Waker};
-
-        struct NoopWake;
-        impl Wake for NoopWake {
-            fn wake(self: Arc<Self>) {}
-        }
+        use std::task::{Context, Poll, Waker};
 
         let dir = std::env::temp_dir().join(format!(
             "cogzilla-coalescer-1660-flusher-{}",
@@ -960,8 +955,7 @@ mod tests {
 
             let mut fut1 = Box::pin(coalescer.fetch_ranges(99, src.clone(), None, &[(0, 4)], None));
             let mut fut2 = Box::pin(coalescer.fetch_ranges(99, src.clone(), None, &[(4, 4)], None));
-            let waker = Waker::from(Arc::new(NoopWake));
-            let mut cx = Context::from_waker(&waker);
+            let mut cx = Context::from_waker(Waker::noop());
 
             {
                 let _enter = rt_a.enter();
@@ -1015,12 +1009,7 @@ mod tests {
     #[tokio::test]
     async fn local_file_atomic_replacement_never_coalesces_stale_fd_1660() {
         use std::future::Future;
-        use std::task::{Context, Wake, Waker};
-
-        struct NoopWake;
-        impl Wake for NoopWake {
-            fn wake(self: Arc<Self>) {}
-        }
+        use std::task::{Context, Waker};
 
         let dir = std::env::temp_dir().join(format!(
             "cogzilla-coalescer-1660-local-{}",
@@ -1038,8 +1027,7 @@ mod tests {
         std::fs::write(&target, b"AAAAAAAA").unwrap();
         {
             let mut fut_a = Box::pin(store.fetch_uri_range(&uri, 0, 8));
-            let waker = Waker::from(Arc::new(NoopWake));
-            let mut cx = Context::from_waker(&waker);
+            let mut cx = Context::from_waker(Waker::noop());
             let _ = fut_a.as_mut().poll(&mut cx);
             drop(fut_a);
         }

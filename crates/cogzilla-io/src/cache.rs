@@ -165,7 +165,7 @@ impl Drop for PortableNotified<'_> {
 }
 
 /// Target-agnostic singleflight notifier: delegates to `tokio::sync::Notify` under `native-io`
-/// and uses [`PortableNotify`] under `!native-io` / `wasm32`.
+/// and uses `PortableNotify` under `!native-io` / `wasm32`.
 pub struct SingleflightNotify {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     inner: tokio::sync::Notify,
