@@ -961,3 +961,633 @@ pub(super) fn surviving_rgs_in_partition(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::GeoparquetOptions;
+    use super::super::test_fixtures::{
+        RichStacRow, build_custom_stac_geoparquet, build_rich_stac_geoparquet,
+    };
+    use super::*;
+    use crate::datetime::parse_rfc3339_to_utc_ns;
+    use cogzilla_io::MemoryByteStore;
+
+    fn dummy_scene(id: &str) -> CatalogScene {
+        CatalogScene {
+            id: Some(id.to_string()),
+            collection: None,
+            bbox_wgs84: None,
+            assets: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn cache_key_with_id(id: i64) -> QueryCacheKey {
+        QueryCacheKey {
+            min_x_mm: id,
+            min_y_mm: 0,
+            max_x_mm: id + 1,
+            max_y_mm: 1,
+            cols: 0,
+            rows: 0,
+            mercator: false,
+            allow_coverage_pruning: false,
+            assets: Vec::new(),
+            datetime: None,
+            collections: Vec::new(),
+            filter_canonical: None,
+            scan_limit: 200,
+            sort_by_datetime: false,
+            epoch: 0,
+        }
+    }
+
+    fn empty_partition_source() -> PartitionSource {
+        PartitionSource {
+            uri: "mem://p.parquet".to_string(),
+            bbox_wgs84: None,
+            datetime_ns: None,
+            collections: None,
+            properties_bounds: HashMap::new(),
+            num_rows: None,
+            opened: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    #[test]
+    fn sorted_scene_candidate_orders_newest_first_then_seq_and_none_last() {
+        let candidates = vec![
+            SortedSceneCandidate {
+                ts_ns: None,
+                seq: 0,
+                scene: dummy_scene("none_0"),
+                polys: None,
+            },
+            SortedSceneCandidate {
+                ts_ns: Some(100),
+                seq: 1,
+                scene: dummy_scene("ts100_seq1"),
+                polys: None,
+            },
+            SortedSceneCandidate {
+                ts_ns: Some(200),
+                seq: 2,
+                scene: dummy_scene("ts200_seq2"),
+                polys: None,
+            },
+            SortedSceneCandidate {
+                ts_ns: Some(200),
+                seq: 0,
+                scene: dummy_scene("ts200_seq0"),
+                polys: None,
+            },
+            SortedSceneCandidate {
+                ts_ns: None,
+                seq: 3,
+                scene: dummy_scene("none_3"),
+                polys: None,
+            },
+        ];
+
+        // Simulate bounded top-K heap with cap = 3 (mirrors query.rs sorted path)
+        let cap = 3;
+        let mut heap: BinaryHeap<SortedSceneCandidate> = BinaryHeap::with_capacity(cap);
+        for cand in candidates {
+            if heap.len() < cap {
+                heap.push(cand);
+            } else if let Some(mut worst) = heap.peek_mut()
+                && cand < *worst
+            {
+                *worst = cand;
+            }
+        }
+        let ids: Vec<String> = heap
+            .into_sorted_vec()
+            .into_iter()
+            .filter_map(|c| c.scene.id)
+            .collect();
+        assert_eq!(ids, vec!["ts200_seq0", "ts200_seq2", "ts100_seq1"]);
+    }
+
+    #[test]
+    fn bounded_query_cache_handles_hit_miss_update_and_fifo_eviction() {
+        let mut cache = BoundedQueryCache::new();
+        let k0 = cache_key_with_id(0);
+        assert!(cache.get(&k0).is_none());
+
+        cache.insert(k0.clone(), vec![dummy_scene("v1")]);
+        assert_eq!(cache.get(&k0).unwrap()[0].id.as_deref(), Some("v1"));
+
+        // Overwriting an existing key updates in-place without duplicating queue entries
+        cache.insert(k0.clone(), vec![dummy_scene("v2")]);
+        assert_eq!(cache.get(&k0).unwrap()[0].id.as_deref(), Some("v2"));
+        assert_eq!(cache.order.len(), 1);
+        assert_eq!(cache.map.len(), 1);
+
+        // Fill up to QUERY_CACHE_CAP and insert one more -> k0 (oldest) is evicted
+        for i in 1..=(QUERY_CACHE_CAP as i64) {
+            cache.insert(cache_key_with_id(i), vec![dummy_scene(&format!("s{i}"))]);
+        }
+        assert_eq!(cache.map.len(), QUERY_CACHE_CAP);
+        assert_eq!(cache.order.len(), QUERY_CACHE_CAP);
+        assert!(cache.get(&k0).is_none(), "oldest key should be evicted");
+        assert!(
+            cache.get(&cache_key_with_id(1)).is_some(),
+            "second-oldest key should remain"
+        );
+        assert!(
+            cache.get(&cache_key_with_id(QUERY_CACHE_CAP as i64)).is_some(),
+            "newest key should be present"
+        );
+    }
+
+    #[test]
+    fn partition_matches_prunes_by_bbox_datetime_collections_and_cql2() {
+        let mut part = empty_partition_source();
+        // No metadata -> cannot prune
+        assert!(partition_matches(&part, [0.0, 0.0, 10.0, 10.0], None, &[], None));
+
+        // Bbox pruning (all 4 disjoint directions + touching edge)
+        part.bbox_wgs84 = Some([10.0, 20.0, 30.0, 40.0]);
+        assert!(!partition_matches(&part, [31.0, 20.0, 40.0, 40.0], None, &[], None)); // east
+        assert!(!partition_matches(&part, [0.0, 20.0, 9.0, 40.0], None, &[], None)); // west
+        assert!(!partition_matches(&part, [10.0, 41.0, 30.0, 50.0], None, &[], None)); // north
+        assert!(!partition_matches(&part, [10.0, 0.0, 30.0, 19.0], None, &[], None)); // south
+        assert!(partition_matches(&part, [30.0, 40.0, 35.0, 45.0], None, &[], None)); // touching corner
+
+        // Datetime pruning
+        let (t1, _) = parse_rfc3339_to_utc_ns("2025-05-01T00:00:00Z").unwrap();
+        let (t2, _) = parse_rfc3339_to_utc_ns("2025-05-31T23:59:59Z").unwrap();
+        part.datetime_ns = Some((t1, t2));
+        let june = DatetimeRange::parse("2025-06-01T00:00:00Z/2025-06-30T23:59:59Z").unwrap();
+        let may = DatetimeRange::parse("2025-05-15T00:00:00Z/2025-05-16T00:00:00Z").unwrap();
+        assert!(!partition_matches(&part, [10.0, 20.0, 30.0, 40.0], Some(june), &[], None));
+        assert!(partition_matches(&part, [10.0, 20.0, 30.0, 40.0], Some(may), &[], None));
+
+        // Collection pruning
+        part.collections = Some(vec!["s2-l2a".into(), "landsat".into()]);
+        assert!(!partition_matches(
+            &part,
+            [10.0, 20.0, 30.0, 40.0],
+            None,
+            &["naip".into()],
+            None
+        ));
+        assert!(partition_matches(
+            &part,
+            [10.0, 20.0, 30.0, 40.0],
+            None,
+            &["naip".into(), "landsat".into()],
+            None
+        ));
+
+        // CQL2 pruning via properties_bounds (both bare and "properties."-prefixed)
+        part.num_rows = Some(10);
+        part.properties_bounds.insert(
+            "eo:cloud_cover".into(),
+            ColumnStatSummary {
+                bound: Some(PropertyBound::Float(40.0, 80.0)),
+                null_count: Some(0),
+                num_rows: Some(10),
+            },
+        );
+        let f_cloud_miss = Cql2Filter::parse("eo:cloud_cover < 20", None).unwrap();
+        let f_cloud_prefixed_miss =
+            Cql2Filter::parse("properties.eo:cloud_cover < 20", None).unwrap();
+        let f_cloud_hit = Cql2Filter::parse("eo:cloud_cover <= 50", None).unwrap();
+        assert!(!partition_matches(
+            &part,
+            [10.0, 20.0, 30.0, 40.0],
+            None,
+            &[],
+            Some(&f_cloud_miss)
+        ));
+        assert!(!partition_matches(
+            &part,
+            [10.0, 20.0, 30.0, 40.0],
+            None,
+            &[],
+            Some(&f_cloud_prefixed_miss)
+        ));
+        assert!(partition_matches(
+            &part,
+            [10.0, 20.0, 30.0, 40.0],
+            None,
+            &[],
+            Some(&f_cloud_hit)
+        ));
+
+        // CQL2 pruning via synthetic datetime stat from part.datetime_ns
+        let f_dt_miss =
+            Cql2Filter::parse("datetime > TIMESTAMP('2025-07-01T00:00:00Z')", None).unwrap();
+        assert!(!partition_matches(
+            &part,
+            [10.0, 20.0, 30.0, 40.0],
+            None,
+            &[],
+            Some(&f_dt_miss)
+        ));
+
+        // CQL2 pruning via synthetic collection stat from part.collections
+        let f_col_miss = Cql2Filter::parse("collection = 'naip'", None).unwrap();
+        let f_col_hit = Cql2Filter::parse("collection = 's2-l2a'", None).unwrap();
+        assert!(!partition_matches(
+            &part,
+            [10.0, 20.0, 30.0, 40.0],
+            None,
+            &[],
+            Some(&f_col_miss)
+        ));
+        assert!(partition_matches(
+            &part,
+            [10.0, 20.0, 30.0, 40.0],
+            None,
+            &[],
+            Some(&f_col_hit)
+        ));
+
+        // Unknown property -> cannot prune (PossibleMatch)
+        let f_unknown = Cql2Filter::parse("sun_elevation > 45", None).unwrap();
+        assert!(partition_matches(
+            &part,
+            [10.0, 20.0, 30.0, 40.0],
+            None,
+            &[],
+            Some(&f_unknown)
+        ));
+    }
+
+    #[tokio::test]
+    async fn surviving_rgs_respects_fallback_datetime_null_guard_and_collection_and_cql2_stats() {
+        let ts_may = parse_rfc3339_to_utc_ns("2025-05-10T12:00:00Z").unwrap().0 / 1_000_000;
+        let ts_aug = parse_rfc3339_to_utc_ns("2025-08-10T12:00:00Z").unwrap().0 / 1_000_000;
+
+        let (pfile, _) = build_rich_stac_geoparquet(
+            &[
+                vec![RichStacRow {
+                    id: "r0",
+                    collection: "alpha",
+                    bbox: [-10.0, -10.0, 0.0, 0.0],
+                    datetime_ms: ts_may as i64,
+                    cloud_cover: 10.0,
+                    platform: "p1",
+                    red_href: "https://cdn.example/r0_red.tif",
+                    nir_href: "https://cdn.example/r0_nir.tif",
+                }],
+                vec![RichStacRow {
+                    id: "r1",
+                    collection: "zeta",
+                    bbox: [10.0, 10.0, 20.0, 20.0],
+                    datetime_ms: ts_aug as i64,
+                    cloud_cover: 75.0,
+                    platform: "p2",
+                    red_href: "https://cdn.example/r1_red.tif",
+                    nir_href: "https://cdn.example/r1_nir.tif",
+                }],
+            ],
+            false,
+        );
+        let store = Arc::new(MemoryByteStore::new());
+        store.insert("mem://rg/items.parquet", pfile);
+        let cat = GeoparquetCatalog::open(
+            Arc::clone(&store),
+            "mem://rg/items.parquet",
+            GeoparquetOptions::default(),
+        )
+        .await
+        .unwrap();
+        let opened = cat.partitions[0].opened.get().unwrap();
+
+        // Collection stat pruning
+        assert_eq!(
+            surviving_rgs_in_partition(opened, [-20.0, -20.0, 30.0, 30.0], None, &["alpha".into()], None),
+            vec![0]
+        );
+        assert_eq!(
+            surviving_rgs_in_partition(opened, [-20.0, -20.0, 30.0, 30.0], None, &["middle".into()], None),
+            Vec::<usize>::new()
+        );
+
+        // Datetime pruning when datetime has no nulls
+        let aug_range = DatetimeRange::parse("2025-08-01T00:00:00Z/2025-08-31T23:59:59Z").unwrap();
+        assert_eq!(
+            surviving_rgs_in_partition(opened, [-20.0, -20.0, 30.0, 30.0], Some(aug_range), &[], None),
+            vec![1]
+        );
+
+        // CQL2 row-group pruning
+        let low_cloud = Cql2Filter::parse("eo:cloud_cover <= 20", None).unwrap();
+        assert_eq!(
+            surviving_rgs_in_partition(opened, [-20.0, -20.0, 30.0, 30.0], None, &[], Some(&low_cloud)),
+            vec![0]
+        );
+
+        // Fallback datetime guard: if start_datetime_leaf is present AND datetime column has nulls
+        // (null_count != Some(0)), RG must NOT be pruned by datetime stats.
+        let mut meta_with_nulls = (*opened.meta).clone();
+        let dl = opened.datetime_leaf.unwrap();
+        if let Some(st) = meta_with_nulls.row_groups[0].columns[dl]
+            .meta_data
+            .as_mut()
+            .and_then(|cm| cm.statistics.as_mut())
+        {
+            st.null_count = Some(1);
+        }
+        let opened_with_fallback = OpenedPartition {
+            uri: opened.uri.clone(),
+            file_size: opened.file_size,
+            meta: Arc::new(meta_with_nulls),
+            bbox_cols: opened.bbox_cols,
+            rg_stats: opened.rg_stats.clone(),
+            geometry_leaf: opened.geometry_leaf,
+            datetime_leaf: opened.datetime_leaf,
+            start_datetime_leaf: Some(dl),
+            end_datetime_leaf: None,
+            collection_leaf: opened.collection_leaf,
+            id_leaf: opened.id_leaf,
+            asset_schema: opened.asset_schema.clone(),
+            bounds_wgs84: opened.bounds_wgs84,
+            prop_leaves: opened.prop_leaves.clone(),
+        };
+        assert_eq!(
+            surviving_rgs_in_partition(
+                &opened_with_fallback,
+                [-20.0, -20.0, 30.0, 30.0],
+                Some(aug_range),
+                &[],
+                None,
+            ),
+            vec![0, 1],
+            "RG0 has datetime nulls with fallback start_datetime column so it must not be pruned"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_rejects_degenerate_bboxes_without_io_and_handles_missing_asset_error() {
+        let ts = parse_rfc3339_to_utc_ns("2025-02-01T00:00:00Z").unwrap().0 / 1_000_000;
+        let (pfile, _) = build_rich_stac_geoparquet(
+            &[vec![RichStacRow {
+                id: "s0",
+                collection: "c",
+                bbox: [-5.0, -5.0, 5.0, 5.0],
+                datetime_ms: ts as i64,
+                cloud_cover: 1.0,
+                platform: "p",
+                red_href: "https://cdn.example/scene_red.tif",
+                nir_href: "https://cdn.example/scene_nir.tif",
+            }]],
+            false,
+        );
+        let store = Arc::new(MemoryByteStore::new());
+        store.insert("mem://deg/items.parquet", pfile);
+
+        let cat = GeoparquetCatalog::open(
+            Arc::clone(&store),
+            "mem://deg/items.parquet",
+            GeoparquetOptions::default(),
+        )
+        .await
+        .unwrap();
+        let reqs_after_open = store.requests();
+
+        for bad_bbox in [
+            [5.0, -5.0, -5.0, 5.0],            // west > east
+            [-5.0, 5.0, 5.0, -5.0],            // south > north
+            [f64::NAN, -1.0, 1.0, 1.0],        // NaN
+            [f64::NEG_INFINITY, -1.0, 1.0, 1.0],
+            [-1.0, -1.0, f64::INFINITY, 1.0],
+        ] {
+            let hits = cat.query_wgs84(bad_bbox, None).await.unwrap();
+            assert!(hits.is_empty(), "expected empty result for {bad_bbox:?}");
+        }
+        assert_eq!(
+            store.requests(),
+            reqs_after_open,
+            "degenerate bboxes must short-circuit before any store I/O"
+        );
+
+        // Requesting an asset not present in the StructHrefs schema yields BadRequest
+        let err = cat
+            .query_scenes_wgs84_with_opts(
+                [-1.0, -1.0, 1.0, 1.0],
+                None,
+                &CatalogQuery {
+                    assets: vec!["nonexistent_band".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::BadRequest(ref msg) if msg.contains("nonexistent_band")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_limit_and_sort_by_datetime_and_cache_invalidation_work_across_paths() {
+        let ts1 = parse_rfc3339_to_utc_ns("2025-01-01T00:00:00Z").unwrap().0 / 1_000_000;
+        let ts2 = parse_rfc3339_to_utc_ns("2025-03-01T00:00:00Z").unwrap().0 / 1_000_000;
+        let ts3 = parse_rfc3339_to_utc_ns("2025-06-01T00:00:00Z").unwrap().0 / 1_000_000;
+        let ts4 = parse_rfc3339_to_utc_ns("2025-09-01T00:00:00Z").unwrap().0 / 1_000_000;
+
+        let (pfile, _) = build_rich_stac_geoparquet(
+            &[vec![
+                RichStacRow {
+                    id: "s_jan",
+                    collection: "c",
+                    bbox: [0.0, 0.0, 2.0, 2.0],
+                    datetime_ms: ts1 as i64,
+                    cloud_cover: 1.0,
+                    platform: "p",
+                    red_href: "https://cdn.example/1.tif",
+                    nir_href: "https://cdn.example/1n.tif",
+                },
+                RichStacRow {
+                    id: "s_sep",
+                    collection: "c",
+                    bbox: [2.0, 0.0, 4.0, 2.0],
+                    datetime_ms: ts4 as i64,
+                    cloud_cover: 1.0,
+                    platform: "p",
+                    red_href: "https://cdn.example/4.tif",
+                    nir_href: "https://cdn.example/4n.tif",
+                },
+                RichStacRow {
+                    id: "s_mar",
+                    collection: "c",
+                    bbox: [4.0, 0.0, 6.0, 2.0],
+                    datetime_ms: ts2 as i64,
+                    cloud_cover: 1.0,
+                    platform: "p",
+                    red_href: "https://cdn.example/2.tif",
+                    nir_href: "https://cdn.example/2n.tif",
+                },
+                RichStacRow {
+                    id: "s_jun",
+                    collection: "c",
+                    bbox: [6.0, 0.0, 8.0, 2.0],
+                    datetime_ms: ts3 as i64,
+                    cloud_cover: 1.0,
+                    platform: "p",
+                    red_href: "https://cdn.example/3.tif",
+                    nir_href: "https://cdn.example/3n.tif",
+                },
+            ]],
+            false,
+        );
+        let store = Arc::new(MemoryByteStore::new());
+        store.insert("mem://lim/items.parquet", pfile);
+
+        let cat = GeoparquetCatalog::open(
+            Arc::clone(&store),
+            "mem://lim/items.parquet",
+            GeoparquetOptions {
+                assets: vec!["red".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1. Unsorted non-coverage path respects scan_limit
+        let unsorted = cat
+            .query_scenes_wgs84_with_opts(
+                [0.0, 0.0, 8.0, 2.0],
+                None,
+                &CatalogQuery {
+                    scan_limit: Some(2),
+                    sort_by_datetime: Some(false),
+                    allow_coverage_pruning: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let unsorted_ids: Vec<_> = unsorted.iter().filter_map(|s| s.id.as_deref()).collect();
+        assert_eq!(unsorted_ids, vec!["s_jan", "s_sep"]);
+
+        // 2. Early-exit coverage path respects scan_limit even before full coverage
+        let early = cat
+            .query_scenes_wgs84_with_opts(
+                [0.0, 0.0, 8.0, 2.0],
+                SampleGrid::for_image(32, 32, false),
+                &CatalogQuery {
+                    scan_limit: Some(2),
+                    sort_by_datetime: Some(false),
+                    allow_coverage_pruning: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(early.len(), 2);
+
+        // 3. Sorted path with scan_limit=2 picks the 2 newest scenes (Sep, Jun)
+        let sorted = cat
+            .query_scenes_wgs84_with_opts(
+                [0.0, 0.0, 8.0, 2.0],
+                None,
+                &CatalogQuery {
+                    scan_limit: Some(2),
+                    sort_by_datetime: Some(true),
+                    allow_coverage_pruning: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let sorted_ids: Vec<_> = sorted.iter().filter_map(|s| s.id.as_deref()).collect();
+        assert_eq!(sorted_ids, vec!["s_sep", "s_jun"]);
+
+        // 4. Query cache hit avoids additional store requests; invalidate() forces a fresh scan
+        let reqs_before_hit = store.requests();
+        let cached = cat
+            .query_scenes_wgs84_with_opts(
+                [0.0, 0.0, 8.0, 2.0],
+                None,
+                &CatalogQuery {
+                    scan_limit: Some(2),
+                    sort_by_datetime: Some(true),
+                    allow_coverage_pruning: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached.len(), 2);
+        assert_eq!(store.requests(), reqs_before_hit, "cache hit should do 0 I/O");
+
+        cat.invalidate();
+        let after_inv = cat
+            .query_scenes_wgs84_with_opts(
+                [0.0, 0.0, 8.0, 2.0],
+                None,
+                &CatalogQuery {
+                    scan_limit: Some(2),
+                    sort_by_datetime: Some(true),
+                    allow_coverage_pruning: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_inv.len(), 2);
+        assert!(
+            store.requests() > reqs_before_hit,
+            "invalidate() must bump epoch and bypass stale cache entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_partitions_bounded_preserves_order_above_concurrency_limit() {
+        let count = MAX_CONCURRENT_FOOTER_OPENS + 4;
+        let store = Arc::new(MemoryByteStore::new());
+        let mut part_entries = Vec::with_capacity(count);
+        for i in 0..count {
+            let x0 = (i as f64) * 2.0;
+            let href = format!("https://cdn.example/p{i}.tif");
+            let (pfile, _) = build_custom_stac_geoparquet(&[([x0, 0.0, x0 + 1.5, 1.5], &href)]);
+            let name = format!("p{i}.parquet");
+            store.insert(format!("mem://many/{name}"), pfile);
+            part_entries.push(serde_json::json!({
+                "href": name,
+                "bbox": [x0, 0.0, x0 + 1.5, 1.5],
+                "num_rows": 1
+            }));
+        }
+        let manifest = serde_json::json!({ "partitions": part_entries });
+        store.insert("mem://many/manifest.json", serde_json::to_vec(&manifest).unwrap());
+
+        let cat = GeoparquetCatalog::open(
+            Arc::clone(&store),
+            "mem://many/manifest.json",
+            GeoparquetOptions {
+                assets: vec!["visual".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let scenes = cat
+            .query_scenes_wgs84_with_opts(
+                [0.0, 0.0, (count as f64) * 2.0, 2.0],
+                None,
+                &CatalogQuery {
+                    allow_coverage_pruning: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(scenes.len(), count);
+        for (i, scene) in scenes.iter().enumerate() {
+            let expected = format!("https://cdn.example/p{i}.tif");
+            assert_eq!(
+                scene.assets.get("visual").map(String::as_str),
+                Some(expected.as_str()),
+                "partition {i} out of order"
+            );
+        }
+    }
+}
