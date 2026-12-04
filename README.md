@@ -140,6 +140,7 @@ Change the base URL. The `/cog`, `/stac`, `/mosaicjson`, `/zarr`, `/algorithms`,
 | [Benchmarks](docs/benchmarks.md) | Where each number comes from and what it does not show |
 | [GPU benchmarks](docs/gpu-benchmarks.md) | Metal/Vulkan GPU continuous batching and sustained map-server soak benchmarks |
 | [How it works](docs/architecture.md) | Why there is no GDAL, the 22-crate workspace graph, `DatasetReader`, CI boundary checks, and pipeline stages |
+| [Glossary & naming conventions](docs/glossary.md) | Canonical vocabulary (block/tile/strip, slab, window, store, source, bounds, CRS/GeoBox) and public type suffix rules |
 | [Cache architecture](docs/cache-tiers.md) | Tier 0–2 block/tile caches, Zarr/PMTiles/catalog/GPU caches, freshness, and invalidation |
 | [Zarr integration](docs/zarr-integration.md) | Zarr v2/v3, sharding, Icechunk, Kerchunk JSON/Parquet, curvilinear grids, and safety caps |
 | [Releasing](docs/releasing.md) | Version bumps, tagging, crates.io Trusted Publishing, dry-runs, and partial-release recovery |

@@ -49,6 +49,20 @@
 //!   [`TemporalCubeGpu`] offload), all guarded by pre-fetch [`ZarrCaps`] and
 //!   [`MAX_DECODED_CHUNK_BYTES`] safety caps.
 //!
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Open a Zarr v2/v3 array, pin dimensions, and read 2-D windows | [`ZarrArray`], [`ZarrArray::open`], [`ZarrArray::select_index`], [`ZarrArray::select_coord`], [`ZarrArray::read_window`], [`ZarrArray::read_cf_window`], [`ZarrWindow`], [`ZarrWindowData`] |
+//! | Inspect store hierarchies, groups, and multiscale pyramids | [`ZarrHierarchy`], [`GroupView`], [`GroupMeta`], [`ArrayMeta`], [`ZarrNode`], [`MultiscalePyramid`] |
+//! | Plug in local, in-memory, Kerchunk, or Icechunk stores | [`ZarrStore`], [`MemoryStore`], [`FsStore`], [`KerchunkStore`], [`IcechunkStore`], [`VirtualZarrStore`] |
+//! | Decode Zarr v2/v3 chunks, filters, and v3 sharded inner chunks | [`decode_chunk_bytes`], [`decode_string_chunk`], [`CodecSpec`], [`ShardingConfig`], [`ShardIndexCache`], [`SUPPORTED_CODECS`] |
+//! | Resolve CF/GeoZarr CRS and regular, rectilinear, or curvilinear grids | [`ZarrCrs`], [`resolve_crs`], [`ZarrGeo`], [`ZarrGrid`], [`resolve_geo`], [`RectilinearGrid`], [`CurvilinearGrid2D`] |
+//! | Select variables, arrange spatial axes, and parse `sel` / CF time | [`select_variable`], [`arrange_dims`], [`parse_sel_params`], [`resolve_sel_indices`], [`SelDimSpec`], [`CfTimeUnits`], [`CfCalendar`] |
+//! | Read spatial chunk windows for `BandSource` with safety caps | [`read_chunk_window`], [`ChunkWindowRequest`], [`ZarrWindowBlocks`], [`PixelWindow`], [`ZarrCaps`] |
+//! | Run streaming temporal reductions and timeseries slab reads | [`read_temporal_window_with_caps`], [`read_timeseries_tz_slab`], [`stream_timeseries_chunks`], [`TemporalWindowRequest`], [`TemporalOp`], [`TemporalParams`], [`TemporalCubeGpu`] |
+//! | Classify Zarr metadata, codec, and store errors | [`ZarrError`], [`ZarrErrorKind`] |
+//!
 //! # Example
 //!
 //! Open an in-memory Zarr v3 array via [`ZarrArray::open`], pin a non-spatial slice with

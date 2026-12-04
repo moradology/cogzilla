@@ -28,6 +28,20 @@
 //!   budget with sampled cold-first eviction and a two-pass thundering-herd bound, shared across block, disk,
 //!   and metadata caches.
 //!
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Read byte ranges portably (in-memory, WASM, or native) | [`ByteStore`], [`MemoryByteStore`], [`ByteRange`], [`RangeResponse`], `FetchByteStore` *(on `wasm32`)* |
+//! | Configure a cached native HTTP/S3/GCS/Azure/mmap store | `CogStore`, `CogStoreBuilder`, `CogSource` *(requires `native-io`)* |
+//! | Open a COG and fetch decoded/raw blocks over any store | [`OpenedCog`], [`OpenedCog::block_indices_for_window`], [`open_cog_with_store`], [`fetch_cog_blocks_with_store`], [`ConditionalBytes`] |
+//! | Coalesce adjacent byte ranges and classify conditional reads | [`coalesce_ranges`], [`CoalescedSpan`], [`TileByteReq`], [`classify_read`], [`ReadDecision`], [`ReadSpec`], [`PinPolicy`], [`RemoteValidator`], [`UriFreshness`] |
+//! | Cache decoded/raw blocks in RAM or on disk with singleflight | [`SingleflightBlockCache`], [`RawBlockCache`], [`BlockKey`], [`ByteBudget`], [`SingleflightLruCache`], `DiskBlockCache`, `DiskCacheStats` *(requires `native-io`)* |
+//! | Enforce SSRF URL allowlists and normalize local `file://` URIs | [`UrlAllowlist`], [`check_uri_allowed`], [`check_child_uri_allowed`], [`strip_file_uri_prefix`], [`is_remote_uri`], [`redact_http_url`] |
+//! | Configure S3, GCS, and Azure Blob auth & URI parsing | `S3Config`, `GcsConfig`, `AzureConfig`, `parse_s3_uri`, `parse_gcs_uri`, `parse_azure_uri` *(requires `native-io`)* |
+//! | Limit upstream concurrency, coalesce flights, and track wait time | `AimdLimiter`, `OriginLimiterPool`, `UpstreamWaitTracker`, `coalescer`, `retry` *(requires `native-io`)* |
+//! | Inspect I/O errors and telemetry | [`IoError`], [`ErrorKind`], [`IoMetrics`], [`SyncMap`] |
+//!
 //! ## Runtime & Feature Gates
 //!
 //! With the default `native-io` feature enabled, async storage backends (`CogStore`, HTTP/S3/GCS/Azure

@@ -10,6 +10,16 @@
 //! [`TmsDef::tiles_covering_wgs84`], or construct target raster grids with [`GeoBox`].
 //! Both [`CrsModel`] and [`Affine2D`] are re-exported at the crate root for ergonomic `GeoBox` use.
 //!
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Look up built-in OGC TileMatrixSet 2.0 definitions & JSON | [`TmsDef`], [`TmsDef::by_id`], [`ALL_TMS`], [`lookup_tms`], [`lookup_tms_or_err`], [`get_tms_def_json`], [`TileMatrixDef`] |
+//! | Map lon/lat points & WGS84 bboxes to tile coordinates | [`TmsDef::tile_at`], [`TmsDef::tiles_covering_wgs84`], [`TileRangeIter`], [`tile_origin_span`] |
+//! | Construct target raster grids from TMS tiles, bboxes, or affines | [`GeoBox`], [`GeoBox::from_tms_tile`], [`CrsModel`], [`Affine2D`], [`DEFAULT_MAX_GEOBOX_DIM`], [`SUBPIXEL_TOLERANCE`] |
+//! | Select an automatic WGS84 UTM zone EPSG code | [`auto_utm_epsg`], [`utm`] |
+//! | Handle TMS and `GeoBox` validation errors | [`TmsError`], [`ErrorKind`] |
+//!
 //! # Example
 //!
 //! ```
