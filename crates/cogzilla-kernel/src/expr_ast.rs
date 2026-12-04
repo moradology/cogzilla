@@ -106,26 +106,16 @@ impl ExprDialect {
                     }
                 };
             }
-            "median" if self == Self::TileF32 => {
-                return if (1..=MAX_EXPR_BANDS).contains(&arity) {
-                    Ok(ResolvedCall::Median(arity as u8))
-                } else {
-                    Err(format!("unknown function '{lower}' with {arity} args"))
-                };
-            }
-            "std" if self == Self::TileF32 => {
-                return if (1..=MAX_EXPR_BANDS).contains(&arity) {
-                    Ok(ResolvedCall::Std(arity as u8))
-                } else {
-                    Err(format!("unknown function '{lower}' with {arity} args"))
-                };
-            }
-            "var" if self == Self::TileF32 => {
-                return if (1..=MAX_EXPR_BANDS).contains(&arity) {
-                    Ok(ResolvedCall::Var(arity as u8))
-                } else {
-                    Err(format!("unknown function '{lower}' with {arity} args"))
-                };
+            "median" | "std" | "var" if self == Self::TileF32 => {
+                if (1..=MAX_EXPR_BANDS).contains(&arity) {
+                    let n = arity as u8;
+                    return Ok(match lower.as_str() {
+                        "median" => ResolvedCall::Median(n),
+                        "std" => ResolvedCall::Std(n),
+                        _ => ResolvedCall::Var(n),
+                    });
+                }
+                return Err(format!("unknown function '{lower}' with {arity} args"));
             }
             _ => {}
         }
@@ -386,6 +376,33 @@ pub enum CmpOp {
     Ge,
     Eq,
     Ne,
+}
+
+impl CmpOp {
+    /// Evaluate this comparison at the operands' native precision (caller handles NaN policy).
+    #[inline(always)]
+    pub(crate) fn eval<T: PartialOrd>(self, a: T, b: T) -> bool {
+        match self {
+            Self::Lt => a < b,
+            Self::Le => a <= b,
+            Self::Gt => a > b,
+            Self::Ge => a >= b,
+            Self::Eq => a == b,
+            Self::Ne => a != b,
+        }
+    }
+}
+
+/// Insert `item` into `list` in first-seen order if not already present, returning its index.
+#[inline]
+pub(crate) fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) -> usize {
+    if let Some(idx) = list.iter().position(|x| *x == item) {
+        idx
+    } else {
+        let idx = list.len();
+        list.push(item);
+        idx
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

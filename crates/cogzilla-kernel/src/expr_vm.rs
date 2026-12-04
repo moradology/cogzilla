@@ -2,12 +2,19 @@ use std::cell::RefCell;
 
 use crate::expr_ast::{
     BinaryOp, CmpOp, Expr, ExprDialect, MAX_EXPR_BANDS, ResolvedCall, UnaryOp, parse_expr,
+    push_unique,
 };
 use crate::expr_focal::{SpatialOp, eval_spatial_op};
 
 /// Near-zero denominator guard shared by `expr_vm`, `bandmath`, and `common_expr_vm.wgsl`.
 /// Tile rendering maps `|denom| < DIV_EPSILON` to `NaN` (transparent/nodata pixel).
 pub const DIV_EPSILON: f32 = 1e-12;
+
+/// Guarded tile-rendering division shared by scalar `Op::Div` and `bandmath` presets.
+#[inline(always)]
+pub(crate) fn tile_div(n: f32, d: f32) -> f32 {
+    if d.abs() < DIV_EPSILON { f32::NAN } else { n / d }
+}
 
 /// Fast IEEE-754 `10 * log10(power)` for SAR gamma-naught linear power -> decibels (dB).
 /// Accurate to `< 0.004 dB` across the entire positive `f32` range (far tighter than 8-bit PNG quantization)
@@ -561,138 +568,94 @@ pub enum Op {
     Var(u8),
 }
 
-impl Op {
-    /// Single authoritative wire opcode number shared with GPU WGSL expression evaluators.
-    ///
-    /// Returns `None` only for multi-band reductions (`Median`, `Std`, `Var`) that remain
-    /// CPU-only. Every other [`Op`] has a dense, stable wire opcode in `0..=52`.
-    pub const fn wire_opcode(self) -> Option<u32> {
-        Some(match self {
-            Self::PushConst(_) => 0,
-            Self::LoadBand(_) => 1,
-            Self::Add => 2,
-            Self::Sub => 3,
-            Self::Mul => 4,
-            Self::Div => 5,
-            Self::Pow => 6,
-            Self::Neg => 7,
-            Self::Log10 => 8,
-            Self::Ln => 9,
-            Self::Log2 => 10,
-            Self::Db => 11,
-            Self::Exp => 12,
-            Self::Sqrt => 13,
-            Self::Abs => 14,
-            Self::Sin => 15,
-            Self::Cos => 16,
-            Self::Tan => 17,
-            Self::Min => 18,
-            Self::Max => 19,
-            Self::Clip => 20,
-            Self::Lt => 21,
-            Self::Le => 22,
-            Self::Gt => 23,
-            Self::Ge => 24,
-            Self::Eq => 25,
-            Self::Ne => 26,
-            Self::Where => 27,
-            Self::Ceil => 28,
-            Self::Floor => 29,
-            Self::Round => 30,
-            Self::Mod => 31,
-            Self::ModPow2(_) => 32,
-            Self::BitAnd => 33,
-            Self::BitOr => 34,
-            Self::BitNot => 35,
-            Self::Log1p => 36,
-            Self::Expm1 => 37,
-            Self::Sign => 38,
-            Self::Arcsin => 39,
-            Self::Arccos => 40,
-            Self::Arctan => 41,
-            Self::Arctan2 => 42,
-            Self::Sinh => 43,
-            Self::Cosh => 44,
-            Self::Tanh => 45,
-            Self::Trunc => 46,
-            Self::BitXor => 47,
-            Self::BitNotInt => 48,
-            Self::Shl => 49,
-            Self::Shr => 50,
-            Self::Bit => 51,
-            Self::In(_) => 52,
-            Self::IsFinite
-            | Self::IsNan
-            | Self::IsInf
-            | Self::Median(_)
-            | Self::Std(_)
-            | Self::Var(_)
-            | Self::LoadStage(_) => return None,
-        })
-    }
+macro_rules! gpu_wire_ops {
+    ($( $variant:ident $( ( $($pat:tt)* ) )? => $id:expr ),* $(,)?) => {
+        impl Op {
+            /// Single authoritative wire opcode number shared with GPU WGSL expression evaluators.
+            ///
+            /// Returns `None` only for CPU-only ops (`IsFinite`, `IsNan`, `IsInf`, `Median`,
+            /// `Std`, `Var`, `LoadStage`). Every other [`Op`] has a dense, stable wire opcode in `0..=52`.
+            pub const fn wire_opcode(self) -> Option<u32> {
+                Some(match self {
+                    $( Self::$variant $( ( $($pat)* ) )? => $id, )*
+                    Self::IsFinite
+                    | Self::IsNan
+                    | Self::IsInf
+                    | Self::Median(_)
+                    | Self::Std(_)
+                    | Self::Var(_)
+                    | Self::LoadStage(_) => return None,
+                })
+            }
 
-    /// True when this opcode is supported by the GPU WGSL expression evaluator.
-    pub const fn gpu_supported(self) -> bool {
-        self.wire_opcode().is_some()
-    }
+            /// True when this opcode is supported by the GPU WGSL expression evaluator.
+            pub const fn gpu_supported(self) -> bool {
+                self.wire_opcode().is_some()
+            }
 
-    /// Exhaustive list of `(name, wire_opcode)` pairs for every GPU-supported opcode,
-    /// verified against `common_expr_vm.wgsl` by unit tests.
-    pub const GPU_WIRE_OPCODES: &[(&str, u32)] = &[
-        ("PushConst", 0),
-        ("LoadBand", 1),
-        ("Add", 2),
-        ("Sub", 3),
-        ("Mul", 4),
-        ("Div", 5),
-        ("Pow", 6),
-        ("Neg", 7),
-        ("Log10", 8),
-        ("Ln", 9),
-        ("Log2", 10),
-        ("Db", 11),
-        ("Exp", 12),
-        ("Sqrt", 13),
-        ("Abs", 14),
-        ("Sin", 15),
-        ("Cos", 16),
-        ("Tan", 17),
-        ("Min", 18),
-        ("Max", 19),
-        ("Clip", 20),
-        ("Lt", 21),
-        ("Le", 22),
-        ("Gt", 23),
-        ("Ge", 24),
-        ("Eq", 25),
-        ("Ne", 26),
-        ("Where", 27),
-        ("Ceil", 28),
-        ("Floor", 29),
-        ("Round", 30),
-        ("Mod", 31),
-        ("ModPow2", 32),
-        ("BitAnd", 33),
-        ("BitOr", 34),
-        ("BitNot", 35),
-        ("Log1p", 36),
-        ("Expm1", 37),
-        ("Sign", 38),
-        ("Arcsin", 39),
-        ("Arccos", 40),
-        ("Arctan", 41),
-        ("Arctan2", 42),
-        ("Sinh", 43),
-        ("Cosh", 44),
-        ("Tanh", 45),
-        ("Trunc", 46),
-        ("BitXor", 47),
-        ("BitNotInt", 48),
-        ("Shl", 49),
-        ("Shr", 50),
-        ("Bit", 51),
-        ("In", 52),
-    ];
+            /// Exhaustive list of `(name, wire_opcode)` pairs for every GPU-supported opcode,
+            /// verified against `common_expr_vm.wgsl` by unit tests.
+            pub const GPU_WIRE_OPCODES: &[(&str, u32)] = &[
+                $( (stringify!($variant), $id), )*
+            ];
+        }
+    };
+}
+
+gpu_wire_ops! {
+    PushConst(_) => 0,
+    LoadBand(_) => 1,
+    Add => 2,
+    Sub => 3,
+    Mul => 4,
+    Div => 5,
+    Pow => 6,
+    Neg => 7,
+    Log10 => 8,
+    Ln => 9,
+    Log2 => 10,
+    Db => 11,
+    Exp => 12,
+    Sqrt => 13,
+    Abs => 14,
+    Sin => 15,
+    Cos => 16,
+    Tan => 17,
+    Min => 18,
+    Max => 19,
+    Clip => 20,
+    Lt => 21,
+    Le => 22,
+    Gt => 23,
+    Ge => 24,
+    Eq => 25,
+    Ne => 26,
+    Where => 27,
+    Ceil => 28,
+    Floor => 29,
+    Round => 30,
+    Mod => 31,
+    ModPow2(_) => 32,
+    BitAnd => 33,
+    BitOr => 34,
+    BitNot => 35,
+    Log1p => 36,
+    Expm1 => 37,
+    Sign => 38,
+    Arcsin => 39,
+    Arccos => 40,
+    Arctan => 41,
+    Arctan2 => 42,
+    Sinh => 43,
+    Cosh => 44,
+    Tanh => 45,
+    Trunc => 46,
+    BitXor => 47,
+    BitNotInt => 48,
+    Shl => 49,
+    Shr => 50,
+    Bit => 51,
+    In(_) => 52,
 }
 
 #[inline(always)]
@@ -1058,24 +1021,15 @@ impl ExprProgram {
             }
         }
 
-        let stages = p
-            .stages
-            .into_iter()
-            .zip(out_halos)
-            .map(|(s, oh)| ExprStage {
-                op: s.op,
-                input_ops: s.input_ops,
-                input_max_depth: s.input_max_depth,
-                radius: s.radius,
-                out_halo: oh as u8,
-            })
-            .collect();
+        for (stage, oh) in p.stages.iter_mut().zip(out_halos) {
+            stage.out_halo = oh as u8;
+        }
 
         Ok(Self {
             ops: p.ops,
             used_bands: p.used_bands,
             max_depth,
-            stages,
+            stages: p.stages,
             halo_px: total_halo as u8,
         })
     }
@@ -1415,12 +1369,7 @@ fn eval_ops_scalar(
                 // NumPy `nan_to_num` (`1/0 -> f64::MAX`, `0/0 -> 0.0`) for TiTiler parity.
                 Op::Div => {
                     sp -= 1;
-                    let d = stack[sp];
-                    stack[sp - 1] = if d.abs() < DIV_EPSILON {
-                        f32::NAN
-                    } else {
-                        stack[sp - 1] / d
-                    };
+                    stack[sp - 1] = tile_div(stack[sp - 1], stack[sp]);
                 }
                 Op::ModPow2(c) => {
                     let a = stack[sp - 1];
@@ -1628,41 +1577,24 @@ fn eval_ops_scalar(
                         x.clamp(a, b)
                     };
                 }
-                Op::Lt => {
+                Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq | Op::Ne => {
+                    let cmp = match op {
+                        Op::Lt => CmpOp::Lt,
+                        Op::Le => CmpOp::Le,
+                        Op::Gt => CmpOp::Gt,
+                        Op::Ge => CmpOp::Ge,
+                        Op::Eq => CmpOp::Eq,
+                        _ => CmpOp::Ne,
+                    };
                     sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() { f32::NAN } else if a < b { 1.0 } else { 0.0 };
-                }
-                Op::Le => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() { f32::NAN } else if a <= b { 1.0 } else { 0.0 };
-                }
-                Op::Gt => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() { f32::NAN } else if a > b { 1.0 } else { 0.0 };
-                }
-                Op::Ge => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() { f32::NAN } else if a >= b { 1.0 } else { 0.0 };
-                }
-                Op::Eq => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() { f32::NAN } else if a == b { 1.0 } else { 0.0 };
-                }
-                Op::Ne => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() { f32::NAN } else if a != b { 1.0 } else { 0.0 };
+                    let (a, b) = (stack[sp - 1], stack[sp]);
+                    stack[sp - 1] = if a.is_nan() || b.is_nan() {
+                        f32::NAN
+                    } else if cmp.eval(a, b) {
+                        1.0
+                    } else {
+                        0.0
+                    };
                 }
                 Op::Where => {
                     let b = stack[sp - 1];
@@ -2698,28 +2630,15 @@ fn eval_ops_row_with_slice<const N: usize>(
         }
 }
 
-struct PendingStage {
-    op: SpatialOp,
-    input_ops: Vec<Op>,
-    input_max_depth: u8,
-    radius: u8,
-}
-
 struct VmCompiler {
     ops: Vec<Op>,
     used_bands: Vec<u16>,
-    stages: Vec<PendingStage>,
+    stages: Vec<ExprStage>,
 }
 
 impl VmCompiler {
     fn band_slot(&mut self, band_1based: u16) -> u8 {
-        if let Some(idx) = self.used_bands.iter().position(|&b| b == band_1based) {
-            idx as u8
-        } else {
-            let idx = self.used_bands.len() as u8;
-            self.used_bands.push(band_1based);
-            idx
-        }
+        push_unique(&mut self.used_bands, band_1based) as u8
     }
 
     fn lower(&mut self, expr: &Expr<'_>) -> Result<bool, String> {
@@ -2763,27 +2682,14 @@ impl VmCompiler {
             Expr::Binary { op, lhs, rhs } => {
                 let lhs_bool = self.lower(lhs)?;
                 let rhs_bool = self.lower(rhs)?;
-                match op {
-                    BinaryOp::Add => {
-                        self.ops.push(Op::Add);
-                        Ok(false)
-                    }
-                    BinaryOp::Sub => {
-                        self.ops.push(Op::Sub);
-                        Ok(false)
-                    }
-                    BinaryOp::Mul => {
-                        self.ops.push(Op::Mul);
-                        Ok(false)
-                    }
-                    BinaryOp::Div => {
-                        self.ops.push(Op::Div);
-                        Ok(false)
-                    }
+                let vm_op = match op {
+                    BinaryOp::Add => Op::Add,
+                    BinaryOp::Sub => Op::Sub,
+                    BinaryOp::Mul => Op::Mul,
+                    BinaryOp::Div => Op::Div,
                     BinaryOp::FloorDiv => {
                         self.ops.push(Op::Div);
-                        self.ops.push(Op::Floor);
-                        Ok(false)
+                        Op::Floor
                     }
                     BinaryOp::Mod => {
                         // Only fold `% c` into `Op::ModPow2(c)` for powers of two in
@@ -2799,33 +2705,19 @@ impl VmCompiler {
                                     && c.to_bits() & 0x007f_ffff == 0 =>
                             {
                                 self.ops.pop();
-                                self.ops.push(Op::ModPow2(c));
+                                Op::ModPow2(c)
                             }
-                            _ => self.ops.push(Op::Mod),
+                            _ => Op::Mod,
                         }
-                        Ok(false)
                     }
-                    BinaryOp::Pow => {
-                        self.ops.push(Op::Pow);
-                        Ok(false)
-                    }
-                    BinaryOp::BitAnd => {
-                        self.ops.push(Op::BitAnd);
-                        Ok(lhs_bool && rhs_bool)
-                    }
-                    BinaryOp::BitOr => {
-                        self.ops.push(Op::BitOr);
-                        Ok(lhs_bool && rhs_bool)
-                    }
-                    BinaryOp::Shl => {
-                        self.ops.push(Op::Shl);
-                        Ok(false)
-                    }
-                    BinaryOp::Shr => {
-                        self.ops.push(Op::Shr);
-                        Ok(false)
-                    }
-                }
+                    BinaryOp::Pow => Op::Pow,
+                    BinaryOp::BitAnd => Op::BitAnd,
+                    BinaryOp::BitOr => Op::BitOr,
+                    BinaryOp::Shl => Op::Shl,
+                    BinaryOp::Shr => Op::Shr,
+                };
+                self.ops.push(vm_op);
+                Ok(matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr) && lhs_bool && rhs_bool)
             }
             Expr::Cmp { op, lhs, rhs } => {
                 self.lower(lhs)?;
@@ -2966,11 +2858,12 @@ impl VmCompiler {
             ));
         }
         let stage_idx = self.stages.len() as u8;
-        self.stages.push(PendingStage {
+        self.stages.push(ExprStage {
             op,
             input_ops,
             input_max_depth,
             radius,
+            out_halo: 0,
         });
         self.ops.push(Op::LoadStage(stage_idx));
         Ok(false)
