@@ -1082,6 +1082,48 @@ impl std::ops::Deref for TestGpuBackend {
     }
 }
 
+/// Default wall-clock budget for GPU initialization before falling back to CPU.
+const DEFAULT_GPU_INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Run GPU initialization `f` on a dedicated OS thread with a bounded wall-clock timeout.
+///
+/// Returns `Some(val)` if `f` completes within `timeout`, or `None` if initialization stalls,
+/// panics, or the thread cannot be spawned — allowing the engine to fall back to CPU instead of
+/// hanging indefinitely on a wedged GPU driver (issue #2018).
+fn run_with_init_timeout<T, F>(timeout: std::time::Duration, f: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let spawn_res = std::thread::Builder::new()
+        .name("cogzilla-gpu-init".into())
+        .spawn(move || {
+            let result = f();
+            let _ = tx.send(result);
+        });
+    if let Err(e) = spawn_res {
+        tracing::warn!("failed to spawn GPU init thread ({e}); falling back to CPU");
+        return None;
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(val) => Some(val),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            tracing::warn!(
+                timeout_secs = timeout.as_secs_f64(),
+                "GPU backend initialization timed out; falling back to CPU"
+            );
+            None
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            tracing::warn!(
+                "GPU backend initialization thread exited without a result; falling back to CPU"
+            );
+            None
+        }
+    }
+}
+
 impl GpuBackend {
     #[cfg(test)]
     fn try_init_test_fresh(slab_cache_bytes: usize) -> Option<Arc<Self>> {
@@ -1185,10 +1227,21 @@ impl GpuBackend {
 
     /// Initialize GPU context + calibrated `DispatchPolicy` if a hardware GPU is available and
     /// `COGZILLA_GPU_POLICY != never`.
+    ///
+    /// Runs initialization on a dedicated thread bounded by [`DEFAULT_GPU_INIT_TIMEOUT`] so a
+    /// wedged driver (or a thread waiting behind one on `GPU_INIT_LOCK`) falls back to CPU
+    /// instead of hanging indefinitely.
     pub fn try_init(slab_cache_bytes: usize) -> Option<Arc<Self>> {
         if PolicyOverride::from_env() == PolicyOverride::Never {
             return None;
         }
+        run_with_init_timeout(DEFAULT_GPU_INIT_TIMEOUT, move || {
+            Self::try_init_inner(slab_cache_bytes)
+        })
+        .flatten()
+    }
+
+    fn try_init_inner(slab_cache_bytes: usize) -> Option<Arc<Self>> {
         let ctx = match GpuContext::new_default() {
             Ok(c) => c,
             Err(e) => {
