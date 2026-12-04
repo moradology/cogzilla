@@ -75,11 +75,18 @@ export function needsAllOverlaps(compositing) {
  * Normalizes and validates a WGS84 [west, south, east, north] bounding box.
  */
 export function normalizeBbox(input) {
-  const parts = Array.isArray(input)
-    ? input.map(Number)
-    : String(input || '')
-        .split(',')
-        .map((s) => Number(s.trim()));
+  let parts;
+  if (Array.isArray(input)) {
+    parts = input.map((v) => (v === '' || v === null || v === undefined ? NaN : Number(v)));
+  } else {
+    const tokens = String(input || '')
+      .split(',')
+      .map((s) => s.trim());
+    if (tokens.length !== 4 || tokens.some((t) => t === '')) {
+      throw new Error('Area bbox must be 4 finite numbers: west,south,east,north');
+    }
+    parts = tokens.map(Number);
+  }
   if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) {
     throw new Error('Area bbox must be 4 finite numbers: west,south,east,north');
   }
@@ -111,7 +118,22 @@ export function buildDatetimeRange(startDate, endDate) {
 }
 
 /**
- * Resolves a single asset href from a STAC item or pgSTAC asset record.
+ * Extracts a 2D WGS84 [w, s, e, n] bbox from a 4-element 2D or 6-element 3D STAC bbox.
+ */
+function extract2dBbox(bbox) {
+  if (!Array.isArray(bbox)) return null;
+  if (bbox.length === 4 && bbox.every((n) => Number.isFinite(Number(n)))) {
+    return bbox.map(Number);
+  }
+  if (bbox.length === 6 && bbox.every((n) => Number.isFinite(Number(n)))) {
+    return [Number(bbox[0]), Number(bbox[1]), Number(bbox[3]), Number(bbox[4])];
+  }
+  return null;
+}
+
+/**
+ * Resolves a single asset href from a STAC item or pgSTAC asset record,
+ * preferring the item's `rel=self` link as the base URL for relative hrefs.
  */
 export function resolveAssetHref(item, assetKey, baseUrl) {
   const assets = item?.assets;
@@ -125,9 +147,21 @@ export function resolveAssetHref(item, assetKey, baseUrl) {
   if (href.startsWith('http://') || href.startsWith('https://')) {
     return href;
   }
-  if (baseUrl) {
+  // Prefer item's rel=self link for relative asset paths (e.g. ./TCI.tif).
+  let effectiveBase = baseUrl;
+  if (Array.isArray(item?.links)) {
+    const selfLink = item.links.find((l) => l && l.rel === 'self' && typeof l.href === 'string' && l.href.trim());
+    if (selfLink) {
+      try {
+        effectiveBase = baseUrl ? new URL(selfLink.href.trim(), baseUrl).toString() : selfLink.href.trim();
+      } catch {
+        // fall back to baseUrl
+      }
+    }
+  }
+  if (effectiveBase) {
     try {
-      return new URL(href, baseUrl).toString();
+      return new URL(href, effectiveBase).toString();
     } catch {
       return href;
     }
@@ -172,7 +206,8 @@ export function extractScenesFromPayload(
       datetime: item.datetime ?? item.properties?.datetime ?? null,
       cloudCover: Number.isFinite(Number(cloud)) ? Number(cloud) : null,
       href,
-      bbox: Array.isArray(item.bbox) && item.bbox.length === 4 ? item.bbox : null,
+      bbox: extract2dBbox(item.bbox),
+      geometry: item.geometry && typeof item.geometry === 'object' ? item.geometry : null,
     });
   }
 
@@ -264,10 +299,13 @@ export async function discoverStacScenes({
       throw new Error('Catalog register response missing search `id`');
     }
 
+    // Always pass exitwhenfull=false&skipcovered=false so overlapping candidates up to
+    // items_limit survive footprint-only filtering (preserving both multi-scene compositing
+    // and first-valid-pixel fallback when a newer item lacks the asset or has nodata holes).
     const params = new URLSearchParams({
       items_limit: String(cap),
-      exitwhenfull: allOverlaps ? 'false' : 'true',
-      skipcovered: allOverlaps ? 'false' : 'true',
+      exitwhenfull: 'false',
+      skipcovered: 'false',
     });
     const assetsUrl = `${base}/searches/${encodeURIComponent(searchId)}/bbox/${normBbox.join(',')}/assets?${params}`;
     const assetsResp = await fetchImpl(assetsUrl, {
@@ -302,11 +340,14 @@ export async function discoverStacScenes({
     };
   }
 
-  // Standard STAC API POST /search
+  // Standard STAC API POST /search: request descending datetime order when supported,
+  // and fetch a bounded page margin so missing-asset items don't starve the capped result.
+  const pageLimit = Math.min(100, Math.max(cap * 2, 16));
   const searchBody = {
     collections: [col],
     bbox: normBbox,
-    limit: cap,
+    limit: pageLimit,
+    sortby: [{ field: 'properties.datetime', direction: 'desc' }],
   };
   if (datetime) searchBody.datetime = datetime;
   if (cloudCap !== null) {
@@ -314,12 +355,23 @@ export async function discoverStacScenes({
   }
 
   const searchUrl = `${base}/search`;
-  const resp = await fetchImpl(searchUrl, {
+  let resp = await fetchImpl(searchUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/geo+json, application/json' },
     body: JSON.stringify(searchBody),
     signal,
   });
+  // Some minimal STAC APIs return HTTP 400 when `sortby` is unsupported; retry once without it.
+  if (resp.status === 400) {
+    const fallbackBody = { ...searchBody };
+    delete fallbackBody.sortby;
+    resp = await fetchImpl(searchUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/geo+json, application/json' },
+      body: JSON.stringify(fallbackBody),
+      signal,
+    });
+  }
   if (!resp.ok) {
     const detail = await safeReadText(resp);
     throw new Error(`STAC /search failed (HTTP ${resp.status})${detail ? `: ${detail}` : ''}`);
@@ -377,6 +429,38 @@ export function buildStacMosaicSpec(scenes, { compositing = 'first', reproject =
     bounds,
     opts,
   };
+}
+
+/**
+ * Builds a GeoJSON FeatureCollection of STAC item footprints for MapLibre overlay,
+ * falling back to a bbox polygon when an item omits `geometry`.
+ */
+export function buildFootprintsGeoJson(scenes) {
+  const features = [];
+  if (Array.isArray(scenes)) {
+    scenes.forEach((sc, idx) => {
+      let geometry = sc.geometry;
+      if (!geometry && Array.isArray(sc.bbox) && sc.bbox.length === 4) {
+        const [w, s, e, n] = sc.bbox;
+        geometry = {
+          type: 'Polygon',
+          coordinates: [[[w, s], [e, s], [e, n], [w, n], [w, s]]],
+        };
+      }
+      if (!geometry) return;
+      features.push({
+        type: 'Feature',
+        properties: {
+          id: sc.id,
+          rank: idx + 1,
+          datetime: sc.datetime || '',
+          cloudCover: sc.cloudCover,
+        },
+        geometry,
+      });
+    });
+  }
+  return { type: 'FeatureCollection', features };
 }
 
 /**

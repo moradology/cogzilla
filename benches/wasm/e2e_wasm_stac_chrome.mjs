@@ -212,6 +212,12 @@ async function runSmoke() {
     Math.abs(rgbFirst[2] - rgbP25[2]),
   );
   assert(maxChannelDiff >= 80, 'p25 must be clearly distinguishable from first: first=' + rgbFirst + ' p25=' + rgbP25);
+  // Exact 4-scene type-7 25th percentile over (20,40,200), (40,180,60), (220,180,30), (240,240,240):
+  // R: 20 + 0.75*(40-20) = 35, G: 40 + 0.75*(180-40) = 145, B: 30 + 0.75*(60-30) = 52.5 -> ~52..53.
+  assert(
+    Math.abs(rgbP25[0] - 35) <= 2 && Math.abs(rgbP25[1] - 145) <= 2 && Math.abs(rgbP25[2] - 52) <= 2,
+    'p25 must match exact 4-scene percentile ~(35,145,52), got ' + rgbP25.join(',')
+  );
   report.p25 = { scenes: stP25.scenes.map(s => s.id), centerRgba: rgbP25, maxChannelDiff };
 
   // 3. Narrow date range (2026-06-01..2026-06-10) with first -> newest is scene-2026-06-08 (green 40,180,60)

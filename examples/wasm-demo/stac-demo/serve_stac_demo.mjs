@@ -14,8 +14,8 @@
  */
 
 import { createServer } from 'node:http';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { extname, join, resolve } from 'node:path';
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
+import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
@@ -63,8 +63,28 @@ function parseDatetimeFilter(dtStr) {
   return [Number.isFinite(s) ? s : null, Number.isFinite(e) ? e : null];
 }
 
+function resolveContainedFile(rootDir, rawSuffix) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawSuffix);
+  } catch {
+    return null;
+  }
+  if (!decoded || decoded.startsWith('/') || decoded.startsWith('\\') || decoded.includes('\0')) {
+    return null;
+  }
+  const full = resolve(rootDir, decoded);
+  const rel = relative(rootDir, full);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+    return null;
+  }
+  if (!existsSync(full) || !statSync(full).isFile()) {
+    return null;
+  }
+  return full;
+}
+
 function sendRange(req, res, filePath) {
-  const buf = readFileSync(filePath);
   const st = statSync(filePath);
   const etag = `"${st.size}-${Math.floor(st.mtimeMs)}"`;
   const headers = {
@@ -82,7 +102,7 @@ function sendRange(req, res, filePath) {
     return;
   }
   if (req.method === 'HEAD') {
-    res.writeHead(200, { ...headers, 'Content-Length': String(buf.length) });
+    res.writeHead(200, { ...headers, 'Content-Length': String(st.size) });
     res.end();
     return;
   }
@@ -91,24 +111,23 @@ function sendRange(req, res, filePath) {
     const m = /^bytes=(\d+)-(\d*)$/.exec(range);
     if (m) {
       const start = Number(m[1]);
-      const end = m[2] ? Math.min(Number(m[2]), buf.length - 1) : buf.length - 1;
-      if (start >= buf.length || start > end) {
-        res.writeHead(416, { ...headers, 'Content-Range': `bytes */${buf.length}` });
+      const end = m[2] ? Math.min(Number(m[2]), st.size - 1) : st.size - 1;
+      if (start >= st.size || start > end) {
+        res.writeHead(416, { ...headers, 'Content-Range': `bytes */${st.size}` });
         res.end();
         return;
       }
-      const slice = buf.subarray(start, end + 1);
       res.writeHead(206, {
         ...headers,
-        'Content-Range': `bytes ${start}-${end}/${buf.length}`,
-        'Content-Length': String(slice.length),
+        'Content-Range': `bytes ${start}-${end}/${st.size}`,
+        'Content-Length': String(end - start + 1),
       });
-      res.end(slice);
+      createReadStream(filePath, { start, end }).pipe(res);
       return;
     }
   }
-  res.writeHead(200, { ...headers, 'Content-Length': String(buf.length) });
-  res.end(buf);
+  res.writeHead(200, { ...headers, 'Content-Length': String(st.size) });
+  createReadStream(filePath).pipe(res);
 }
 
 const args = parseArgs(process.argv);
@@ -146,7 +165,7 @@ const server = createServer((req, res) => {
         const cloudLte = spec?.query?.['eo:cloud_cover']?.lte;
         const limit = Math.max(1, Math.min(100, Number(spec.limit) || 10));
 
-        const matched = catalog.features
+        const filtered = catalog.features
           .filter((item) => {
             if (cols && !cols.includes(item.collection)) return false;
             if (bbox && item.bbox && !bboxIntersects(item.bbox, bbox)) return false;
@@ -158,8 +177,8 @@ const server = createServer((req, res) => {
             }
             return true;
           })
-          .sort((a, b) => Date.parse(b.properties?.datetime || 0) - Date.parse(a.properties?.datetime || 0))
-          .slice(0, limit);
+          .sort((a, b) => Date.parse(b.properties?.datetime || 0) - Date.parse(a.properties?.datetime || 0));
+        const matched = filtered.slice(0, limit);
 
         res.writeHead(200, {
           'Content-Type': 'application/geo+json; charset=utf-8',
@@ -168,7 +187,7 @@ const server = createServer((req, res) => {
         res.end(
           JSON.stringify({
             type: 'FeatureCollection',
-            numberMatched: matched.length,
+            numberMatched: filtered.length,
             numberReturned: matched.length,
             features: matched,
           }),
@@ -182,8 +201,8 @@ const server = createServer((req, res) => {
   }
 
   if (p.startsWith('/cogs/')) {
-    const full = resolve(args.cogsDir, p.slice('/cogs/'.length));
-    if (full.startsWith(args.cogsDir) && existsSync(full) && statSync(full).isFile()) {
+    const full = resolveContainedFile(args.cogsDir, p.slice('/cogs/'.length));
+    if (full) {
       sendRange(req, res, full);
       return;
     }
@@ -194,16 +213,16 @@ const server = createServer((req, res) => {
 
   if (args.pkgDir && (p.startsWith('/pkg/') || p.startsWith('/pkg-scalar/'))) {
     const rel = p.replace(/^\/pkg(?:-scalar)?\//, '');
-    const full = resolve(args.pkgDir, rel);
-    if (full.startsWith(args.pkgDir) && existsSync(full) && statSync(full).isFile()) {
+    const full = resolveContainedFile(args.pkgDir, rel);
+    if (full) {
       sendRange(req, res, full);
       return;
     }
   }
 
   const relPath = p === '/' ? 'index.html' : p.replace(/^\/+/, '');
-  const full = resolve(DEMO_DIR, relPath);
-  if (full.startsWith(DEMO_DIR) && existsSync(full) && statSync(full).isFile()) {
+  const full = resolveContainedFile(DEMO_DIR, relPath);
+  if (full) {
     sendRange(req, res, full);
     return;
   }
