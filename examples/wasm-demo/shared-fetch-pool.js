@@ -1451,18 +1451,22 @@ export class SharedFetchPool {
       })();
 
       // Mid-body throughput-stall watchdog -> fires resume-hedge for remaining suffix!
+      // Rechecks every 250 ms when sockets are saturated or the stream stalls later.
       const primaryValidator = getValidator(resp.headers);
-      const primaryEtag = resp.headers.get('etag')?.trim() || null;
+      const recheckMs = Math.min(250, bodyStallMs);
 
-      stallTimer = setTimeout(() => {
+      const checkStall = () => {
         stallTimer = null;
         if (settled || parentSignal?.aborted) return;
-        // Require a strong validator (ETag or Last-Modified) so a resumed suffix can never
+        // Require a validator (ETag or Last-Modified) so a resumed suffix can never
         // splice bytes from a newer file version into the primary response's prefix.
         if (!primaryValidator) return;
-        // Never fire a hedge when the browser's 6-socket HTTP/1.1 pool is already saturated;
-        // otherwise the hedge just queues behind active flights and wastes tail bytes.
-        if (this._inFlight.size >= 5) return;
+        if (received >= knownLen * 0.65) return;
+        // Wait for a free socket before firing a hedge so it doesn't queue behind active flights.
+        if (this._inFlight.size >= 5) {
+          stallTimer = setTimeout(checkStall, recheckMs);
+          return;
+        }
         const elapsedSec = Math.max(0.05, (performance.now() - tStart) / 1000);
         const bps = received / elapsedSec;
         if (received >= 128 * 1024 && bps > this._peerFastBps) {
@@ -1470,7 +1474,10 @@ export class SharedFetchPool {
         }
         const relRatio = this._adaptiveCoalesce?.bodyRelativeRatio ?? this.bodyRelativeRatio ?? 0.35;
         const effectiveMinBps = Math.max(minBps, this._peerFastBps * relRatio);
-        if (received >= knownLen * 0.65 || bps >= effectiveMinBps) return;
+        if (bps >= effectiveMinBps) {
+          stallTimer = setTimeout(checkStall, recheckMs);
+          return;
+        }
 
         const resumeOffset = received;
         const resumeStart = explicitRange.start + resumeOffset;
@@ -1479,9 +1486,6 @@ export class SharedFetchPool {
         this._stats.hedgesFired += 1;
         const hedgeHeaders = new Headers(forwardInit.headers);
         hedgeHeaders.set('Range', `bytes=${resumeStart}-${explicitRange.end}`);
-        if (primaryEtag && !primaryEtag.startsWith('W/')) {
-          hedgeHeaders.set('If-Match', primaryEtag);
-        }
 
         (async () => {
           try {
@@ -1538,7 +1542,9 @@ export class SharedFetchPool {
             }
           }
         })();
-      }, bodyStallMs);
+      };
+
+      stallTimer = setTimeout(checkStall, bodyStallMs);
     });
   }
 

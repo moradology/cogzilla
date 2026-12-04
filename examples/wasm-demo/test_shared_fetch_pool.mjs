@@ -1711,7 +1711,7 @@ test('Stage 9 mid-body resume-hedging requests only remaining suffix on stall an
         });
       }
       assert.equal(r, 'bytes=512-1023', 'resume-hedge must request only the remaining suffix');
-      assert.equal(init.headers.get('if-match'), '"v1"', 'resume-hedge must pin strong ETag with If-Match');
+      assert.equal(init.headers.get('if-match'), null, 'resume-hedge must not add If-Match (avoids CORS preflight)');
       return new Response(payload.slice(512, 1024), {
         status: 206,
         headers: { 'content-range': 'bytes 512-1023/4096', 'content-length': '512', etag: '"v1"' },

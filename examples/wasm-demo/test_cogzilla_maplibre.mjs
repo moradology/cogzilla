@@ -11,9 +11,15 @@ test('buildCogzillaTileUrl and parseCogzillaTileUrl round-trip stateless style-J
     extra_urls: ['https://s3.example/B04.tif'],
     expression: '(b1 - b2) / (b1 + b2)',
     rescale: [-0.2, 0.8],
+    rescale_rgb: [[0, 3000], [0, 3000], [0, 3000]],
     colormap_name: 'rdylgn',
     reproject: 'bilinear',
     azimuth: 315,
+    window: 7,
+    looks: 4.5,
+    radius: 3,
+    interval: 25,
+    multidirectional: true,
     unscale: true,
   });
   assert.ok(tpl.startsWith('cogzilla://cog?'));
@@ -30,9 +36,15 @@ test('buildCogzillaTileUrl and parseCogzillaTileUrl round-trip stateless style-J
     extra_urls: ['https://s3.example/B04.tif'],
     expression: '(b1 - b2) / (b1 + b2)',
     rescale: [-0.2, 0.8],
+    rescale_rgb: [[0, 3000], [0, 3000], [0, 3000]],
     colormap_name: 'rdylgn',
     reproject: 'bilinear',
     azimuth: 315,
+    window: 7,
+    looks: 4.5,
+    radius: 3,
+    interval: 25,
+    multidirectional: true,
     unscale: true,
   });
 });

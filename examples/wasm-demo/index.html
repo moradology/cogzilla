@@ -192,46 +192,6 @@
     #hud b { font-size: 13px; }
     #hud span { font-size: 9.5px; }
   }
-  #io-viz {
-    position: absolute; right: 12px; bottom: 30px; z-index: 6;
-    width: 340px; max-width: calc(100vw - 24px);
-    background: rgba(15, 23, 42, 0.90); backdrop-filter: blur(8px);
-    border: 1px solid #334155; border-radius: 10px; padding: 10px 12px;
-    color: #e2e8f0; font-size: 11px; box-shadow: 0 8px 28px rgba(0,0,0,0.45);
-  }
-  #io-viz .viz-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; }
-  #io-viz .viz-hdr strong { font-size: 12px; letter-spacing: 0.2px; color: #f8fafc; }
-  #io-viz .viz-btns { display: flex; gap: 5px; }
-  #io-viz button {
-    background: #1e293b; color: #e2e8f0; border: 1px solid #475569; border-radius: 5px;
-    padding: 3px 7px; font-size: 10.5px; cursor: pointer; font-weight: 600;
-  }
-  #io-viz button[aria-pressed="true"] { background: #0284c7; border-color: #38bdf8; color: #fff; }
-  #io-viz button:disabled { opacity: 0.5; cursor: wait; }
-  #io-viz .viz-kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 8px; }
-  #io-viz .viz-kpi { background: rgba(30,41,59,0.75); border-radius: 6px; padding: 4px 6px; text-align: center; }
-  #io-viz .viz-kpi b { display: block; font-size: 13px; color: #38bdf8; }
-  #io-viz .viz-kpi span { font-size: 9.5px; color: #94a3b8; }
-  #io-viz .lanes { display: flex; flex-direction: column; gap: 3px; margin-bottom: 8px; }
-  #io-viz .lane { display: flex; align-items: center; gap: 6px; height: 14px; }
-  #io-viz .lane-lbl { width: 22px; font-size: 9.5px; color: #94a3b8; font-family: monospace; }
-  #io-viz .lane-track {
-    position: relative; flex: 1; height: 12px; background: rgba(30,41,59,0.9);
-    border-radius: 3px; overflow: hidden;
-  }
-  #io-viz .bar {
-    position: absolute; top: 1px; height: 10px; border-radius: 2px;
-    font-size: 8px; line-height: 10px; color: #0f172a; font-weight: 700;
-    overflow: hidden; white-space: nowrap; padding: 0 2px; box-sizing: border-box;
-  }
-  #io-viz .ab-box {
-    border-top: 1px solid #334155; padding-top: 6px; margin-top: 4px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px;
-  }
-  #io-viz .ab-table { width: 100%; border-collapse: collapse; margin-top: 4px; }
-  #io-viz .ab-table th, #io-viz .ab-table td { text-align: right; padding: 2px 4px; }
-  #io-viz .ab-table th:first-child, #io-viz .ab-table td:first-child { text-align: left; }
-  #io-viz .ab-win { color: #4ade80; font-weight: 700; }
 </style>
 </head>
 <body>
@@ -312,10 +272,8 @@
   <div id="cmp-right" class="cmp-label"></div>
   <div id="hud">
     <div><b id="s-tiles">0</b><span>tiles</span></div>
-    <div><b id="s-strips">0</b><span>4×1 strips</span></div>
     <div><b id="s-hit">–</b><span>cache hit</span></div>
     <div><b id="s-bytes">0 B</b><span>fetched</span></div>
-    <button id="w4-btn" type="button" aria-pressed="true" title="Toggle W4 4×1 horizontal row-strip metatile batching">W4 4×1: ON</button>
     <button id="compare-btn" type="button" aria-pressed="false">Split Compare</button>
     <button id="export-btn" type="button" aria-pressed="false">Export COG</button>
   </div>
@@ -351,32 +309,10 @@
     </div>
     <div id="export-status"></div>
   </div>
-  <div id="io-viz" aria-label="W4 I/O Strip Visualizer">
-    <div class="viz-hdr">
-      <strong>I/O &amp; 4×1 Strip Viz</strong>
-      <div class="viz-btns">
-        <button id="viz-overlay-btn" type="button" aria-pressed="true">Show Strips</button>
-        <button id="viz-ab-btn" type="button" title="Clear caches and benchmark this exact viewport cold: W4 OFF vs W4 ON">Cold A/B Bench</button>
-      </div>
-    </div>
-    <div class="viz-kpis">
-      <div class="viz-kpi"><b id="v-gets">0</b><span>origin GETs</span></div>
-      <div class="viz-kpi"><b id="v-dedup">0</b><span>deduped</span></div>
-      <div class="viz-kpi"><b id="v-ttft">–</b><span>last TTFT</span></div>
-      <div class="viz-kpi"><b id="v-tot">–</b><span>viewport</span></div>
-    </div>
-    <div class="lanes">
-      <div class="lane"><span class="lane-lbl">W0</span><div class="lane-track" id="lane-0"></div></div>
-      <div class="lane"><span class="lane-lbl">W1</span><div class="lane-track" id="lane-1"></div></div>
-      <div class="lane"><span class="lane-lbl">W2</span><div class="lane-track" id="lane-2"></div></div>
-      <div class="lane"><span class="lane-lbl">W3</span><div class="lane-track" id="lane-3"></div></div>
-    </div>
-    <div class="ab-box" id="viz-ab-out">Click <b>Cold A/B Bench</b> to measure this exact viewport cold with W4 OFF vs ON.</div>
-  </div>
 </div>
 
 <script type="module">
-import { createCogzillaEngine, DEFAULT_ADAPTIVE_IO } from './worker-pool.js';
+import { createCogzillaEngine } from './worker-pool.js';
 import {
   COMPOSITING_MODES,
   STAC_PRESETS,
@@ -649,27 +585,7 @@ const fmtBytes = (n) => {
 const activeConfigs = new Map();
 let cfgCounter = 0;
 
-const W3_ADAPTIVE_CFG = { ...DEFAULT_ADAPTIVE_IO };
 const engine = await createCogzillaEngine();
-let w4StripsOn = false;
-function applyIoMode() {
-  if (typeof engine.setStripBatching === 'function') {
-    engine.setStripBatching(w4StripsOn);
-  }
-  if (typeof engine.setAdaptiveCoalesce === 'function') {
-    engine.setAdaptiveCoalesce(W3_ADAPTIVE_CFG);
-  }
-  const btn = $('w4-btn');
-  if (btn) {
-    btn.setAttribute('aria-pressed', String(w4StripsOn));
-    btn.textContent = w4StripsOn ? 'W4 4×1 + S10: ON' : 'S10 Stream+Motion: ON';
-  }
-}
-applyIoMode();
-$('w4-btn')?.addEventListener('click', () => {
-  w4StripsOn = !w4StripsOn;
-  applyIoMode();
-});
 status('');
 
 maplibregl.addProtocol('cogzilla', async (params, abortController) => {
@@ -695,8 +611,6 @@ const map = new maplibregl.Map({
   container: 'map', style: baseStyle(), center: US_GFS.center, zoom: US_GFS.zoom, maxPitch: 80,
 });
 map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }));
-map.on('movestart', () => engine.setMotionActive?.(true));
-map.on('moveend', () => engine.setMotionActive?.(false));
 
 // Secondary map for A/B Split Compare (created lazily on first compare toggle)
 let compareMap = null;
@@ -1378,17 +1292,6 @@ setInterval(async () => {
   try {
     const s = await engine.cacheStats();
     $('s-tiles').textContent = s.tiles_rendered.toLocaleString();
-    if (typeof engine.stripStats === 'function') {
-      const st = engine.stripStats();
-      $('s-strips').textContent = `${st.stripsDispatched} (${st.tilesInStrips}t)`;
-    }
-    if (typeof engine.fetchStats === 'function') {
-      const fs = engine.fetchStats();
-      if (fs) {
-        $('v-gets').textContent = fs.originDispatches.toLocaleString();
-        $('v-dedup').textContent = fs.inFlightDedupHits.toLocaleString();
-      }
-    }
     const total = s.cache_hits + s.cache_misses;
     $('s-hit').textContent = total ? Math.round((100 * s.cache_hits) / total) + '%' : '–';
     $('s-bytes').textContent = fmtBytes(s.remote_bytes_fetched);
@@ -1539,285 +1442,6 @@ if (urlParams.get('comp')) $('stac-comp').value = urlParams.get('comp');
 if (urlParams.get('bbox')) $('stac-bbox').value = urlParams.get('bbox');
 if (urlParams.get('max_scenes')) $('stac-max').value = urlParams.get('max_scenes');
 if (urlParams.get('max_cloud')) $('stac-cloud').value = urlParams.get('max_cloud');
-
-// ---- W4 4x1 Strip Visualizer, Worker Timeline, and Cold A/B Bench ----
-const WORKER_COLORS = ['#38bdf8', '#4ade80', '#fbbf24', '#f472b6'];
-let showStripOverlay = true;
-let burstEventsByKey = new Map();
-
-function resetBurstViz() {
-  burstEventsByKey.clear();
-  for (let i = 0; i < 4; i++) {
-    const el = $(`lane-${i}`);
-    if (el) el.innerHTML = '';
-  }
-  refreshStripOverlay();
-}
-
-function tile2lon(x, z) { return (x / Math.pow(2, z)) * 360 - 180; }
-function tile2lat(y, z) {
-  const n = Math.PI - (2 * Math.PI * y) / Math.pow(2, z);
-  return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
-}
-
-function ensureStripOverlayLayers() {
-  if (!map.isStyleLoaded()) return false;
-  if (!map.getSource('w4-strips-src')) {
-    map.addSource('w4-strips-src', {
-      type: 'geojson',
-      data: { type: 'FeatureCollection', features: [] },
-    });
-    map.addLayer({
-      id: 'w4-strips-fill',
-      type: 'fill',
-      source: 'w4-strips-src',
-      paint: {
-        'fill-color': ['get', 'color'],
-        'fill-opacity': ['case', ['==', ['get', 'kind'], 'strip'], 0.14, 0.05],
-      },
-    });
-    map.addLayer({
-      id: 'w4-strips-line',
-      type: 'line',
-      source: 'w4-strips-src',
-      paint: {
-        'line-color': ['get', 'color'],
-        'line-width': ['case', ['==', ['get', 'kind'], 'strip'], 2.5, 1.2],
-        'line-dasharray': ['case', ['==', ['get', 'kind'], 'strip'], [1, 0], [3, 3]],
-      },
-    });
-    map.addLayer({
-      id: 'w4-strips-label',
-      type: 'symbol',
-      source: 'w4-strips-src',
-      layout: {
-        'text-field': ['get', 'label'],
-        'text-size': 11,
-        'text-allow-overlap': true,
-      },
-      paint: {
-        'text-color': '#ffffff',
-        'text-halo-color': '#0f172a',
-        'text-halo-width': 1.5,
-      },
-    });
-  }
-  return true;
-}
-
-function refreshStripOverlay() {
-  if (!ensureStripOverlayLayers()) return;
-  const src = map.getSource('w4-strips-src');
-  if (!src) return;
-  if (!showStripOverlay) {
-    src.setData({ type: 'FeatureCollection', features: [] });
-    return;
-  }
-  const features = [];
-  for (const ev of burstEventsByKey.values()) {
-    const west = tile2lon(ev.minX, ev.z);
-    const east = tile2lon(ev.maxX + 1, ev.z);
-    const north = tile2lat(ev.y, ev.z);
-    const south = tile2lat(ev.y + 1, ev.z);
-    const color = ev.kind === 'strip'
-      ? WORKER_COLORS[ev.workerIdx % WORKER_COLORS.length]
-      : '#94a3b8';
-    const w = ev.maxX - ev.minX + 1;
-    const label = ev.kind === 'strip'
-      ? `${w}×1 · W${ev.workerIdx} · ${Math.round(ev.durationMs)}ms`
-      : `1×1 · W${ev.workerIdx} · ${Math.round(ev.durationMs)}ms`;
-    features.push({
-      type: 'Feature',
-      properties: { kind: ev.kind, color, label },
-      geometry: {
-        type: 'Polygon',
-        coordinates: [[[west, north], [east, north], [east, south], [west, south], [west, north]]],
-      },
-    });
-  }
-  src.setData({ type: 'FeatureCollection', features });
-}
-
-function refreshWorkerLanes() {
-  for (let i = 0; i < 4; i++) {
-    const el = $(`lane-${i}`);
-    if (el) el.innerHTML = '';
-  }
-  const events = Array.from(burstEventsByKey.values());
-  if (events.length === 0) return;
-  let minT = Infinity, maxT = 0, ttft = Infinity;
-  for (const ev of events) {
-    minT = Math.min(minT, ev.startMs);
-    const end = ev.startMs + ev.durationMs;
-    maxT = Math.max(maxT, end);
-    ttft = Math.min(ttft, end);
-  }
-  const span = Math.max(50, maxT - minT);
-  $('v-ttft').textContent = `${Math.round(ttft - minT)}ms`;
-  $('v-tot').textContent = `${Math.round(maxT - minT)}ms`;
-  for (const ev of events) {
-    const track = $(`lane-${ev.workerIdx % 4}`);
-    if (!track) continue;
-    const leftPct = ((ev.startMs - minT) / span) * 100;
-    const widthPct = Math.max(2.5, (ev.durationMs / span) * 100);
-    const bar = document.createElement('div');
-    bar.className = 'bar';
-    bar.style.left = `${leftPct.toFixed(1)}%`;
-    bar.style.width = `${Math.min(100 - leftPct, widthPct).toFixed(1)}%`;
-    bar.style.background = ev.kind === 'strip'
-      ? WORKER_COLORS[ev.workerIdx % WORKER_COLORS.length]
-      : '#64748b';
-    const w = ev.maxX - ev.minX + 1;
-    bar.textContent = ev.kind === 'strip' ? `${w}×1` : '1';
-    bar.title = `${w}×1 (z=${ev.z}, y=${ev.y}, x=${ev.minX}..${ev.maxX}) · ${Math.round(ev.durationMs)}ms`;
-    track.appendChild(bar);
-  }
-}
-
-if (typeof engine.setStripEventListener === 'function') {
-  engine.setStripEventListener((ev) => {
-    const k = `${ev.z}/${ev.y}/${ev.minX}-${ev.maxX}`;
-    burstEventsByKey.set(k, ev);
-    if (burstEventsByKey.size > 96) {
-      const oldest = burstEventsByKey.keys().next().value;
-      burstEventsByKey.delete(oldest);
-    }
-    refreshWorkerLanes();
-    refreshStripOverlay();
-  });
-}
-
-// Pre-construct exact balanced 4×1 viewport strips at t=0 on pan/zoom end!
-map.on('movestart', () => {
-  resetBurstViz();
-  if (typeof engine.clearPrefetchedStrips === 'function') engine.clearPrefetchedStrips();
-});
-map.on('moveend', () => {
-  if (!w4StripsOn || typeof engine.prefetchViewportStrips !== 'function') return;
-  const cfgId = mapLayerCfgIds.get(map);
-  const cfg = cfgId ? activeConfigs.get(cfgId) : null;
-  if (!cfg || !activeDemo || activeDemo.kind === 'zarr') return;
-  const vp = currentViewportTiles();
-  if (vp.tiles.length >= 2 && vp.tiles.length <= 64) {
-    engine.prefetchViewportStrips(cfg.url, vp.z, vp.x0, vp.x1, vp.y0, vp.y1, cfg.handle);
-  }
-});
-
-$('viz-overlay-btn')?.addEventListener('click', () => {
-  showStripOverlay = !showStripOverlay;
-  $('viz-overlay-btn').setAttribute('aria-pressed', String(showStripOverlay));
-  refreshStripOverlay();
-});
-
-function currentViewportTiles() {
-  const b = map.getBounds();
-  const z = Math.max(0, Math.min(18, Math.round(map.getZoom())));
-  const n = Math.pow(2, z);
-  const lon2x = (lon) => Math.max(0, Math.min(n - 1, Math.floor(((lon + 180) / 360) * n)));
-  const lat2y = (lat) => {
-    const r = (lat * Math.PI) / 180;
-    return Math.max(0, Math.min(n - 1, Math.floor(((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n)));
-  };
-  const x0 = lon2x(b.getWest()), x1 = lon2x(b.getEast());
-  const y0 = lat2y(b.getNorth()), y1 = lat2y(b.getSouth());
-  const tiles = [];
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      tiles.push([z, x, y]);
-    }
-  }
-  return { z, x0, x1, y0, y1, w: x1 - x0 + 1, h: y1 - y0 + 1, tiles };
-}
-
-$('viz-ab-btn')?.addEventListener('click', async () => {
-  const btn = $('viz-ab-btn');
-  const out = $('viz-ab-out');
-  const cfgId = mapLayerCfgIds.get(map);
-  const cfg = cfgId ? activeConfigs.get(cfgId) : null;
-  if (!cfg || !activeDemo || activeDemo.kind === 'zarr') {
-    out.textContent = 'Select a COG demo first (Optical, Terrain, SAR, or Mosaic).';
-    return;
-  }
-  btn.disabled = true;
-  const prevW4 = w4StripsOn;
-  try {
-    const vp = currentViewportTiles();
-    if (vp.tiles.length === 0 || vp.tiles.length > 64) {
-      out.textContent = `Viewport has ${vp.tiles.length} tiles (zoom in slightly for 4–64 tiles).`;
-      return;
-    }
-
-    const runPass = async ({ enableW4, prePlan, adaptiveCfg, label }) => {
-      out.textContent = `Running cold ${vp.w}×${vp.h} (${vp.tiles.length} tiles): ${label}…`;
-      await engine.clearCaches();
-      const handle = await engine.compileOptions('cog', JSON.stringify(activeDemo.opts || {}));
-      if (typeof engine.setStripBatching === 'function') engine.setStripBatching(enableW4);
-      if (typeof engine.setAdaptiveCoalesce === 'function') engine.setAdaptiveCoalesce(adaptiveCfg);
-      if (typeof engine.resetStripStats === 'function') engine.resetStripStats();
-      resetBurstViz();
-      const fBefore = engine.fetchStats ? engine.fetchStats() : null;
-      const t0 = performance.now();
-      let ttft = Infinity;
-      if (enableW4 && prePlan && typeof engine.prefetchViewportStrips === 'function') {
-        engine.prefetchViewportStrips(cfg.url, vp.z, vp.x0, vp.x1, vp.y0, vp.y1, handle);
-      }
-      await Promise.all(
-        vp.tiles.map(async ([z, x, y]) => {
-          if (enableW4 && typeof engine.renderTileBitmap === 'function') {
-            const bm = await engine.renderTileBitmap(cfg.url, z, x, y, handle);
-            bm?.close?.();
-          } else {
-            await engine.renderTile(cfg.url, z, x, y, handle);
-          }
-          ttft = Math.min(ttft, performance.now() - t0);
-        }),
-      );
-      const total = performance.now() - t0;
-      const fAfter = engine.fetchStats ? engine.fetchStats() : null;
-      const st = engine.stripStats ? engine.stripStats() : { stripsDispatched: 0, tilesInStrips: 0 };
-      await engine.dropOptions(handle);
-      return {
-        gets: fAfter && fBefore ? fAfter.originDispatches - fBefore.originDispatches : 0,
-        dedup: fAfter && fBefore ? fAfter.inFlightDedupHits - fBefore.inFlightDedupHits : 0,
-        ttft: Math.round(ttft),
-        total: Math.round(total),
-        strips: st.stripsDispatched,
-      };
-    };
-
-    const base = await runPass({ enableW4: false, prePlan: false, adaptiveCfg: null, label: 'Baseline (single tiles)' });
-    const w3 = await runPass({
-      enableW4: false,
-      prePlan: false,
-      adaptiveCfg: { initialMs: 3, extendMs: 2, maxDeadlineMs: 10 },
-      label: 'W3 Adaptive (3/2/10ms)',
-    });
-    const w4 = await runPass({
-      enableW4: true,
-      prePlan: true,
-      adaptiveCfg: null,
-      label: 'W4 4×1 Pre-Planned (0ms wait)',
-    });
-    const fmtDelta = (v, b, unit = '') => {
-      const d = v - b;
-      return `${v}${unit} (${d >= 0 ? '+' : ''}${d}${unit})`;
-    };
-    out.innerHTML = `
-      <div>Cold <b>${vp.w}×${vp.h}</b> (${vp.tiles.length} tiles, z=${vp.z}):</div>
-      <table class="ab-table">
-        <tr><th>Mode</th><th>GETs</th><th>TTFT</th><th>Total</th><th>Strips</th></tr>
-        <tr><td>Base</td><td>${base.gets}</td><td>${base.ttft}ms</td><td>${base.total}ms</td><td>0</td></tr>
-        <tr><td><b>W3 3/2/10</b></td><td class="${w3.gets <= base.gets ? 'ab-win' : ''}">${fmtDelta(w3.gets, base.gets)}</td><td>${w3.ttft}ms</td><td class="${w3.total <= base.total ? 'ab-win' : ''}">${fmtDelta(w3.total, base.total, 'ms')}</td><td>0</td></tr>
-        <tr><td><b>W4 4×1</b></td><td class="${w4.gets <= base.gets ? 'ab-win' : ''}">${fmtDelta(w4.gets, base.gets)}</td><td>${w4.ttft}ms</td><td class="${w4.total <= base.total ? 'ab-win' : ''}">${fmtDelta(w4.total, base.total, 'ms')}</td><td>${w4.strips}</td></tr>
-      </table>`;
-  } catch (e) {
-    out.textContent = `A/B bench failed: ${e.message || e}`;
-  } finally {
-    w4StripsOn = prevW4;
-    applyIoMode();
-    btn.disabled = false;
-  }
-});
 
 window.__cogzillaDemo = {
   engine,
